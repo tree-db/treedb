@@ -153,26 +153,28 @@ func (s *Set) Count() uint64 {
 	}
 }
 
-// MemBytes returns the tracked heap memory bytes held by s's backing storage.
+// MemBytes returns the tracked heap memory bytes held by s's backing storage,
+// including retained slice capacity on reused destination sets.
 func (s *Set) MemBytes() uint64 {
 	if s == nil {
 		return 0
 	}
+	retainedCap := uint64(cap(s.small))*8 + uint64(cap(s.epochs))*uint64(unsafe.Sizeof(epochBitmap{}))
 	switch s.kind {
 	case KindEmpty, KindAll:
-		return 0
+		return retainedCap
 	case KindSmallSorted:
-		return uint64(len(s.small)) * 8
+		return retainedCap
 	case KindRoaring32:
-		if s.epoch0 == nil {
-			return 0
+		total := retainedCap
+		if s.epoch0 != nil {
+			if m := s.epoch0.MemSize(); m > 0 {
+				total += uint64(m)
+			}
 		}
-		if m := s.epoch0.MemSize(); m > 0 {
-			return uint64(m)
-		}
-		return 0
+		return total
 	case KindEpochRoaring:
-		total := uint64(len(s.epochs)) * uint64(unsafe.Sizeof(epochBitmap{}))
+		total := retainedCap
 		for _, e := range s.epochs {
 			if e.bm != nil {
 				if m := e.bm.MemSize(); m > 0 {
@@ -182,7 +184,7 @@ func (s *Set) MemBytes() uint64 {
 		}
 		return total
 	default:
-		return 0
+		return retainedCap
 	}
 }
 
@@ -224,7 +226,8 @@ func (s *Set) setEmpty() *Set {
 	s.kind = KindEmpty
 	s.universe = 0
 	s.count = 0
-	s.small = s.small[:0]
+	s.small = nil
+	s.epochs = nil
 	return s
 }
 
@@ -236,7 +239,8 @@ func (s *Set) setAll(limit uint64) *Set {
 	s.kind = KindAll
 	s.universe = limit
 	s.count = 0
-	s.small = s.small[:0]
+	s.small = nil
+	s.epochs = nil
 	return s
 }
 
@@ -259,12 +263,18 @@ func (s *Set) setSmallCopy(vals []uint64) *Set {
 
 func (s *Set) setRoaring32Take(bm *goaring.Bitmap, card uint64) *Set {
 	if bm == nil || card == 0 {
+		if s.epoch0 == bm {
+			s.epoch0 = nil
+		}
 		releaseBitmap(bm)
 		return s.setEmpty()
 	}
 	if card <= maxSmallSorted {
 		var buf [maxSmallSorted]uint64
 		n := collectBitmapU64(bm, 0, buf[:])
+		if s.epoch0 == bm {
+			s.epoch0 = nil
+		}
 		releaseBitmap(bm)
 		return s.setSmallCopy(buf[:n])
 	}
@@ -398,9 +408,14 @@ func FromSorted(ords []uint64) (*Set, error) {
 	}
 
 	if allU32 {
+		if err := checkSortedInputLimit(is32BitPlatform, len(ords)); err != nil {
+			return nil, err
+		}
 		b := acquireBuilder()
+		var addedItems uint64
 		for j := 0; j < smallLen; j++ {
 			b.Add(uint32(smallBuf[j]))
+			addedItems++
 		}
 		var chunk [256]uint32
 		cn := 0
@@ -413,6 +428,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 			last = v
 			chunk[cn] = uint32(v)
 			cn++
+			addedItems++
 			if cn == len(chunk) {
 				b.AddMany(chunk[:cn])
 				cn = 0
@@ -424,7 +440,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		dst := acquireBitmap()
 		b.Bitmap(dst)
 		memSize := dst.MemSize()
-		releaseBuilder(b, memSize)
+		releaseBuilder(b, memSize, addedItems, false)
 		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 			releaseBitmap(dst)
 			return nil, err
@@ -436,9 +452,13 @@ func FromSorted(ords []uint64) (*Set, error) {
 	}
 
 	// Multi-epoch sorted path.
+	if err := checkSortedInputLimit(is32BitPlatform, len(ords)); err != nil {
+		return nil, err
+	}
 	var epochs []epochBitmap
 	var curHi uint32
 	var curBuilder *goaring.Builder
+	var curAdded uint64
 	var curCount uint64
 	var total uint64
 	var chunk [256]uint32
@@ -458,8 +478,9 @@ func FromSorted(ords []uint64) (*Set, error) {
 		bm := acquireBitmap()
 		curBuilder.Bitmap(bm)
 		memSize := bm.MemSize()
-		releaseBuilder(curBuilder, memSize)
+		releaseBuilder(curBuilder, memSize, curAdded, false)
 		curBuilder = nil
+		curAdded = 0
 		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 			releaseBitmap(bm)
 			return err
@@ -476,6 +497,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		}
 		curHi = hi
 		curBuilder = acquireBuilder()
+		curAdded = 0
 		curCount = 0
 		return nil
 	}
@@ -497,6 +519,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		}
 		chunk[cn] = uint32(v)
 		cn++
+		curAdded++
 		if cn == len(chunk) {
 			flushChunk()
 		}
@@ -506,7 +529,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 	for j := 0; j < smallLen; j++ {
 		if err := addSorted(smallBuf[j]); err != nil {
 			if curBuilder != nil {
-				releaseBuilder(curBuilder, maxPooledBitmapBytes+1)
+				releaseBuilder(curBuilder, maxPooledBitmapBytes+1, curAdded, true)
 			}
 			releaseEpochs(epochs)
 			return nil, err
@@ -517,7 +540,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		v := ords[j]
 		if v < last {
 			if curBuilder != nil {
-				releaseBuilder(curBuilder, maxPooledBitmapBytes+1)
+				releaseBuilder(curBuilder, maxPooledBitmapBytes+1, curAdded, true)
 			}
 			releaseEpochs(epochs)
 			return nil, ErrUnsortedOrdinals
@@ -528,7 +551,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		last = v
 		if err := addSorted(v); err != nil {
 			if curBuilder != nil {
-				releaseBuilder(curBuilder, maxPooledBitmapBytes+1)
+				releaseBuilder(curBuilder, maxPooledBitmapBytes+1, curAdded, true)
 			}
 			releaseEpochs(epochs)
 			return nil, err
@@ -584,6 +607,9 @@ func FromSortedU32(ords []uint32) (*Set, error) {
 		}
 		tailPrev = v
 	}
+	if err := checkSortedInputLimit(is32BitPlatform, len(ords)); err != nil {
+		return nil, err
+	}
 
 	b := acquireBuilder()
 	for j := 0; j < smallLen; j++ {
@@ -593,7 +619,7 @@ func FromSortedU32(ords []uint32) (*Set, error) {
 	dst := acquireBitmap()
 	b.Bitmap(dst)
 	memSize := dst.MemSize()
-	releaseBuilder(b, memSize)
+	releaseBuilder(b, memSize, uint64(smallLen)+uint64(len(ords)-i), false)
 	if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 		releaseBitmap(dst)
 		return nil, err
@@ -631,6 +657,9 @@ func FromRange(lo, hiExcl uint64) (*Set, error) {
 	if numEpochs > maxEpochsDefault {
 		return nil, ErrNonMonotonicHighEntropyOrdinals
 	}
+	if estimateRangeTotalBytes(lo, hiExcl) > maxTotalMaterializedBytes {
+		return nil, ErrOrdinalSetMemoryLimit
+	}
 
 	if startHi == 0 && endHi == 0 {
 		bm, err := buildRangeBitmap(lo, hiExcl)
@@ -643,6 +672,7 @@ func FromRange(lo, hiExcl uint64) (*Set, error) {
 	}
 
 	epochs := make([]epochBitmap, 0, int(numEpochs))
+	var totalBytes uint64
 	for hi := startHi; ; hi++ {
 		var eLo, eHi uint64
 		if hi == startHi {
@@ -657,6 +687,14 @@ func FromRange(lo, hiExcl uint64) (*Set, error) {
 		if err != nil {
 			releaseEpochs(epochs)
 			return nil, err
+		}
+		if ms := bm.MemSize(); ms > 0 {
+			if uint64(ms) > maxTotalMaterializedBytes-totalBytes {
+				releaseBitmap(bm)
+				releaseEpochs(epochs)
+				return nil, ErrOrdinalSetMemoryLimit
+			}
+			totalBytes += uint64(ms)
 		}
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
 		if hi == endHi {
@@ -674,7 +712,8 @@ func buildRangeBitmap(lo, hiExcl uint64) (*goaring.Bitmap, error) {
 	dst := acquireBitmap()
 	b.Bitmap(dst)
 	memSize := dst.MemSize()
-	releaseBuilder(b, memSize)
+	oversize := hiExcl-lo > maxPooledBuilderItems
+	releaseBuilder(b, memSize, 0, oversize)
 	if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 		releaseBitmap(dst)
 		return nil, err
@@ -763,6 +802,10 @@ func (b *Builder) AddRange(lo, hiExcl uint64) {
 	numEpochs := uint64(endHi-startHi) + 1
 	if numEpochs > maxEpochsDefault {
 		b.err = ErrNonMonotonicHighEntropyOrdinals
+		return
+	}
+	if estimateRangeTotalBytes(lo, hiExcl) > maxTotalMaterializedBytes {
+		b.err = ErrOrdinalSetMemoryLimit
 		return
 	}
 	for hi := startHi; ; hi++ {
@@ -1732,8 +1775,12 @@ func orAllWith(dst *Set, limit uint64, b *Set) *Set {
 	if b.kind == KindAll {
 		return dst.setAll(max(limit, b.universe))
 	}
-	if maxB, ok := b.Max(); !ok || maxB < limit {
+	maxB, ok := b.Max()
+	if !ok || maxB < limit {
 		return dst.setAll(limit)
+	}
+	if maxB < math.MaxUint64 && b.RangeCount(limit, maxB) == maxB-limit+1 {
+		return dst.setAll(maxB + 1)
 	}
 	if limit > uint64(maxEpochsDefault)<<32 {
 		panic(ErrNonMonotonicHighEntropyOrdinals)
@@ -1755,6 +1802,9 @@ func materializeAll(limit uint64) (*Set, error) {
 	if uint64(endHi)+1 > maxEpochsDefault {
 		return nil, ErrNonMonotonicHighEntropyOrdinals
 	}
+	if estimateRangeTotalBytes(0, limit) > maxTotalMaterializedBytes {
+		return nil, ErrOrdinalSetMemoryLimit
+	}
 	if endHi == 0 {
 		bm, err := buildRangeBitmap(0, limit)
 		if err != nil {
@@ -1765,6 +1815,7 @@ func materializeAll(limit uint64) (*Set, error) {
 		return s, nil
 	}
 	epochs := make([]epochBitmap, 0, int(endHi)+1)
+	var totalBytes uint64
 	for hi := uint32(0); ; hi++ {
 		eHi := uint64(math.MaxUint32) + 1
 		if hi == endHi {
@@ -1774,6 +1825,14 @@ func materializeAll(limit uint64) (*Set, error) {
 		if err != nil {
 			releaseEpochs(epochs)
 			return nil, err
+		}
+		if ms := bm.MemSize(); ms > 0 {
+			if uint64(ms) > maxTotalMaterializedBytes-totalBytes {
+				releaseBitmap(bm)
+				releaseEpochs(epochs)
+				return nil, ErrOrdinalSetMemoryLimit
+			}
+			totalBytes += uint64(ms)
 		}
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
 		if hi == endHi {
@@ -1873,7 +1932,7 @@ func buildEpochMapFromSorted(vals []uint64) []epochBitmap {
 		bm := acquireBitmap()
 		b.Bitmap(bm)
 		memSize := bm.MemSize()
-		releaseBuilder(b, memSize)
+		releaseBuilder(b, memSize, uint64(len(vals)), false)
 		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 			releaseBitmap(bm)
 			releaseEpochs(out)
@@ -1952,6 +2011,9 @@ func AndNot(dst, a, b *Set) *Set {
 		return andNotByAll(dst, a, b.universe)
 	}
 	if a.kind == KindAll {
+		if minB, ok := b.Min(); !ok || minB >= a.universe {
+			return dst.setAll(a.universe)
+		}
 		mat, err := materializeAll(a.universe)
 		if err != nil {
 			panic(err)
@@ -2127,6 +2189,32 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		return cloneInto(dst, nonEmpty[0])
 	case 2:
 		return Or(dst, nonEmpty[0], nonEmpty[1])
+	}
+
+	// Check for a covering All operand before folding so operand order never
+	// triggers unnecessary materialization or epoch-cap panics.
+	var maxAll uint64
+	hasAll := false
+	for _, s := range nonEmpty {
+		if s.kind == KindAll && (!hasAll || s.universe > maxAll) {
+			maxAll = s.universe
+			hasAll = true
+		}
+	}
+	if hasAll {
+		covered := true
+		for _, s := range nonEmpty {
+			if s.kind == KindAll {
+				continue
+			}
+			if maxS, ok := s.Max(); ok && maxS >= maxAll {
+				covered = false
+				break
+			}
+		}
+		if covered {
+			return dst.setAll(maxAll)
+		}
 	}
 
 	// Fast path when every non-empty set is KindRoaring32: ping-pong directly

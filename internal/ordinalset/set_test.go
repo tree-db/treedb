@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jpg/goaring"
 	"treedb.dev/internal/crc"
 )
 
@@ -1194,4 +1195,178 @@ func BenchmarkOrdinalSet_Advance(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestReviewFix_DemoteReusedRoaring32DestReleasesOnce(t *testing.T) {
+	aVals := make([]uint64, 200)
+	bVals := make([]uint64, 200)
+	dVals := make([]uint64, 200)
+	for i := 0; i < 200; i++ {
+		aVals[i] = uint64(i * 2)
+		bVals[i] = uint64(10000 + i*2)
+		dVals[i] = uint64(50000 + i*2)
+	}
+	bVals[0] = 0
+	bVals[1] = 2
+
+	a := mustFromSorted(t, aVals)
+	defer ReleaseSet(a)
+	b := mustFromSorted(t, bVals)
+	defer ReleaseSet(b)
+	dst := mustFromSorted(t, dVals)
+	if dst.Kind() != KindRoaring32 {
+		t.Fatalf("dst.Kind() = %v, want Roaring32", dst.Kind())
+	}
+	origBM := dst.epoch0
+
+	// Demote populated Roaring32 destination to 2-element SmallSorted.
+	And(dst, a, b)
+	if dst.Kind() != KindSmallSorted || dst.Count() != 2 {
+		t.Fatalf("after And demote: kind=%v count=%d, want SmallSorted(2)", dst.Kind(), dst.Count())
+	}
+
+	// Drain up to 8 pooled bitmaps and verify origBM is returned at most once.
+	seen := 0
+	var held []*goaring.Bitmap
+	for i := 0; i < 8; i++ {
+		bm := acquireBitmap()
+		held = append(held, bm)
+		if bm == origBM {
+			seen++
+		}
+	}
+	for _, bm := range held {
+		releaseBitmap(bm)
+	}
+	if seen > 1 {
+		t.Fatalf("reused destination bitmap returned to pool %d times (double-release!)", seen)
+	}
+	ReleaseSet(dst)
+
+	// Also verify empty demotion on a populated Roaring32 destination.
+	dst2 := mustFromSorted(t, dVals)
+	empty := Empty()
+	origBM2 := dst2.epoch0
+	And(dst2, dst2, empty)
+	if !dst2.IsEmpty() {
+		t.Fatalf("expected empty after And with Empty")
+	}
+	seen2 := 0
+	held = held[:0]
+	for i := 0; i < 8; i++ {
+		bm := acquireBitmap()
+		held = append(held, bm)
+		if bm == origBM2 {
+			seen2++
+		}
+	}
+	for _, bm := range held {
+		releaseBitmap(bm)
+	}
+	if seen2 > 1 {
+		t.Fatalf("empty-demoted bitmap returned to pool %d times (double-release!)", seen2)
+	}
+	ReleaseSet(dst2)
+}
+
+func TestReviewFix_MultiEpochRangeAndMaterializePreflightBudget(t *testing.T) {
+	// 4,096 full epochs would consume ~4.8 GiB; must fail closed immediately.
+	hiLimit := uint64(maxEpochsDefault) << 32
+	if _, err := FromRange(1<<32, hiLimit); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("FromRange(4095 full epochs) err = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+	var b Builder
+	b.AddRange(1<<32, hiLimit)
+	if _, err := b.Build(); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("Builder.AddRange(4095 full epochs) err = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+	if _, err := materializeAll(hiLimit); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("materializeAll(4096 full epochs) err = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+}
+
+func TestReviewFix_32BitPreflightLimits(t *testing.T) {
+	if err := checkSortedInputLimit(true, maxSorted32BitInputLen+1); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("checkSortedInputLimit(32-bit over) = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+	if err := checkSortedInputLimit(false, maxSorted32BitInputLen+1); err != nil {
+		t.Fatalf("checkSortedInputLimit(64-bit) = %v, want nil", err)
+	}
+	if err := checkEncodedDecodeLimit(true, maxSingleBitmapBytes/estDecoded32BitGrowthFactor+1); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("checkEncodedDecodeLimit(32-bit over) = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+	if err := checkEncodedDecodeLimit(false, maxSingleBitmapBytes/estDecoded32BitGrowthFactor+1); err != nil {
+		t.Fatalf("checkEncodedDecodeLimit(64-bit) = %v, want nil", err)
+	}
+}
+
+func TestReviewFix_BuilderPoolRetentionUsesInputBound(t *testing.T) {
+	if !shouldDropBuilder(1024, maxPooledBuilderItems+1, false) {
+		t.Fatal("expected builder with addedItems > maxPooledBuilderItems to drop despite small result")
+	}
+	if !shouldDropBuilder(1024, 0, true) {
+		t.Fatal("expected oversize builder to drop despite small result")
+	}
+	if shouldDropBuilder(1024, 125_000, false) {
+		t.Fatal("expected normal 125k-item builder to remain pool-eligible")
+	}
+}
+
+func TestReviewFix_AllFastPathsAndOrAllCovering(t *testing.T) {
+	const bigLimit = uint64(maxEpochsDefault+10) << 32
+
+	// Disjoint AndNot(All(bigLimit), {bigLimit, bigLimit+5}) must stay O(1) All.
+	disjoint := mustFromSorted(t, []uint64{bigLimit, bigLimit + 5})
+	defer ReleaseSet(disjoint)
+	res := AndNot(nil, All(bigLimit), disjoint)
+	defer ReleaseSet(res)
+	if !res.IsAll() || res.Count() != bigLimit {
+		t.Fatalf("disjoint AndNot(All) = (%v, %d), want (All, %d)", res.Kind(), res.Count(), bigLimit)
+	}
+
+	// Contiguous Or(All(bigLimit), {bigLimit, bigLimit+1}) must stay O(1) All(bigLimit+2).
+	contig := mustFromSorted(t, []uint64{bigLimit, bigLimit + 1})
+	defer ReleaseSet(contig)
+	resOr := Or(nil, All(bigLimit), contig)
+	defer ReleaseSet(resOr)
+	if !resOr.IsAll() || resOr.Count() != bigLimit+2 {
+		t.Fatalf("contiguous Or(All) = (%v, %d), want (All, %d)", resOr.Kind(), resOr.Count(), bigLimit+2)
+	}
+
+	// OrAll with late covering All operand must not panic on earlier large-epoch sets.
+	s1 := mustFromSorted(t, []uint64{10})
+	defer ReleaseSet(s1)
+	s2 := mustFromSorted(t, []uint64{bigLimit - 10})
+	defer ReleaseSet(s2)
+	resAll := OrAll(nil, s1, s2, All(bigLimit))
+	defer ReleaseSet(resAll)
+	if !resAll.IsAll() || resAll.Count() != bigLimit {
+		t.Fatalf("OrAll covering All = (%v, %d), want (All, %d)", resAll.Kind(), resAll.Count(), bigLimit)
+	}
+}
+
+func TestReviewFix_MemBytesDropsBackingCapOnAllAndEmpty(t *testing.T) {
+	vals := []uint64{1, uint64(1) << 32, uint64(2) << 32}
+	s := mustFromSorted(t, vals)
+	defer ReleaseSet(s)
+	// Also build a multi-epoch roaring set so s.epochs has capacity.
+	var b Builder
+	b.AddRange(0, 100)
+	b.AddRange(uint64(1)<<32, (uint64(1)<<32)+100)
+	ep, err := b.Build()
+	if err != nil {
+		t.Fatalf("b.Build: %v", err)
+	}
+	if ep.MemBytes() == 0 {
+		t.Fatal("expected non-zero MemBytes for multi-epoch set")
+	}
+	ep.setAll(500)
+	if got := ep.MemBytes(); got != 0 {
+		t.Fatalf("after setAll, MemBytes() = %d, want 0 (retained cap=%d/%d)", got, cap(ep.small), cap(ep.epochs))
+	}
+	ep.setEmpty()
+	if got := ep.MemBytes(); got != 0 {
+		t.Fatalf("after setEmpty, MemBytes() = %d, want 0", got)
+	}
+	ReleaseSet(ep)
 }

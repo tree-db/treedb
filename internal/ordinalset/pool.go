@@ -18,9 +18,31 @@ const (
 	// exceeds 4 MiB is dropped to GC instead of pooled.
 	maxPooledBitmapBytes = 4 << 20
 
+	// maxPooledBuilderItems bounds conservative input cardinality retained by
+	// pooled *goaring.Builder scratch/free-lists so dense inputs compressed into
+	// small run containers cannot pin > 4 MiB of builder scratch in the pool.
+	maxPooledBuilderItems = 256 << 10
+
+	// maxTotalMaterializedBytes caps aggregate retained bitmap bytes across a
+	// multi-epoch FromRange / materializeAll / Builder.AddRange operation so
+	// 4,096 near-full epochs (~4.8 GiB) fail closed before allocating.
+	maxTotalMaterializedBytes = 256 << 20
+
 	// maxSingleBitmapBytes is the 32-bit safety ceiling matching goaring's
 	// internal uint32 offset limit (512 MiB, Guardrail 4).
 	maxSingleBitmapBytes = 512 << 20
+
+	// estBytesPerContainer is a conservative byte estimate per 65,536-ordinal
+	// container (index entry + shape + minimum run payload).
+	estBytesPerContainer = 20
+
+	// estDecoded32BitGrowthFactor conservatively bounds goaring memory.grow
+	// doubling + container expansion when preflighting Decode on 32-bit hosts.
+	estDecoded32BitGrowthFactor = 4
+
+	// maxSorted32BitInputLen conservatively bounds pre-growth allocation on
+	// 32-bit hosts before calling goaring.Builder.AddMany.
+	maxSorted32BitInputLen = maxSingleBitmapBytes / 8
 
 	// maxEpochsDefault caps the number of distinct 2^32-ordinal epochs inside
 	// a single Set (Guardrail 5: 4,096 epochs spans ~17.5 trillion ordinals and
@@ -114,15 +136,72 @@ func acquireBuilder() *goaring.Builder {
 	return b
 }
 
-func releaseBuilder(b *goaring.Builder, builtMemBytes int) {
+func shouldDropBuilder(builtMemBytes int, addedItems uint64, oversize bool) bool {
+	return oversize || addedItems > maxPooledBuilderItems || shouldDropBitmap(builtMemBytes)
+}
+
+func releaseBuilder(b *goaring.Builder, builtMemBytes int, addedItems uint64, oversize bool) {
 	if b == nil {
 		return
 	}
-	if shouldDropBitmap(builtMemBytes) {
+	if shouldDropBuilder(builtMemBytes, addedItems, oversize) {
 		return
 	}
 	b.Reset()
 	builderPool.Put(b)
+}
+
+func estimateRangeEpochBytes(eLo, eHiExcl uint64) uint64 {
+	if eLo >= eHiExcl {
+		return 0
+	}
+	endIncl := eHiExcl - 1
+	containers := (endIncl >> 16) - (eLo >> 16) + 1
+	return containers * estBytesPerContainer
+}
+
+func estimateRangeTotalBytes(lo, hiExcl uint64) uint64 {
+	if lo >= hiExcl {
+		return 0
+	}
+	endIncl := hiExcl - 1
+	startHi := uint32(lo >> 32)
+	endHi := uint32(endIncl >> 32)
+	var total uint64
+	for hi := startHi; ; hi++ {
+		var eLo, eHi uint64
+		if hi == startHi {
+			eLo = uint64(uint32(lo))
+		}
+		if hi == endHi {
+			eHi = uint64(uint32(endIncl)) + 1
+		} else {
+			eHi = uint64(1) << 32
+		}
+		est := estimateRangeEpochBytes(eLo, eHi)
+		if est > maxTotalMaterializedBytes || total > maxTotalMaterializedBytes-est {
+			return maxTotalMaterializedBytes + 1
+		}
+		total += est
+		if hi == endHi {
+			break
+		}
+	}
+	return total
+}
+
+func checkSortedInputLimit(is32Bit bool, n int) error {
+	if is32Bit && uint64(n) > maxSorted32BitInputLen {
+		return ErrOrdinalSetMemoryLimit
+	}
+	return nil
+}
+
+func checkEncodedDecodeLimit(is32Bit bool, encodedLen int) error {
+	if is32Bit && uint64(encodedLen) > maxSingleBitmapBytes/estDecoded32BitGrowthFactor {
+		return ErrOrdinalSetMemoryLimit
+	}
+	return nil
 }
 
 func checkBitmapMemLimit(bm *goaring.Bitmap) error {

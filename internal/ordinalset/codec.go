@@ -240,6 +240,9 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 // non-nil ordinalset-pooled *goaring.Bitmap, bypassing goaring's scratch and
 // opening pools (Guardrail 2).
 func decodeBitmapDirect(data []byte) (*goaring.Bitmap, error) {
+	if err := checkEncodedDecodeLimit(is32BitPlatform, len(data)); err != nil {
+		return nil, err
+	}
 	dst := acquireBitmap()
 	r := bytes.NewReader(data)
 	out, err := goaring.Decode(dst, r)

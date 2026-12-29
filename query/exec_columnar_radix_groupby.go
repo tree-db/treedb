@@ -11122,19 +11122,25 @@ type radixGlobalTopKBound struct {
 }
 
 type radixPhase2Collector struct {
-	cp          *CompiledPlan
-	mode        radixOutputMode
-	keep        int
-	maxMem      int64
-	foundGroups atomic.Int64
-	totalGroups atomic.Int64
-	activeHTMem atomic.Int64
-	peakMem     atomic.Int64
-	recSplits   atomic.Int64
-	l2SubSplits atomic.Int64
-	earlyStop   atomic.Bool
-	globalBound atomic.Pointer[radixGlobalTopKBound]
+	cp            *CompiledPlan
+	mode          radixOutputMode
+	keep          int
+	maxMem        int64
+	store         *radixSpillStore
+	pinnedDictMem int64
+	foundGroups   atomic.Int64
+	totalGroups   atomic.Int64
+	activeHTMem   atomic.Int64
+	topKMemAtomic atomic.Int64
+	memHolders    atomic.Int32
+	peakMem       atomic.Int64
+	recSplits     atomic.Int64
+	l2SubSplits   atomic.Int64
+	earlyStop     atomic.Bool
+	globalBound   atomic.Pointer[radixGlobalTopKBound]
 
+	memWaitMu      sync.Mutex
+	memWaitCond    *sync.Cond
 	mu             sync.Mutex
 	topKHeap       []radixTopKItem
 	topKMem        int64
@@ -11143,8 +11149,116 @@ type radixPhase2Collector struct {
 	collectedMem   int64
 }
 
+func (c *radixPhase2Collector) liveStoreBytes() int64 {
+	if c == nil || c.store == nil {
+		return 0
+	}
+	return c.store.LiveMemBytes()
+}
+
+func (c *radixPhase2Collector) sharedUsedMemLocked() int64 {
+	return c.liveStoreBytes() + c.activeHTMem.Load() + c.topKMem
+}
+
+func (c *radixPhase2Collector) broadcastMemReleased() {
+	if c == nil {
+		return
+	}
+	c.memWaitMu.Lock()
+	if c.memWaitCond != nil {
+		c.memWaitCond.Broadcast()
+	}
+	c.memWaitMu.Unlock()
+}
+
+func (c *radixPhase2Collector) acquireSpillReadMem(delta int64) bool {
+	if c == nil || delta <= 0 {
+		return true
+	}
+	if c.tryReserveActiveMem(delta) {
+		c.memHolders.Add(1)
+		return true
+	}
+	if c.maxMem <= 0 {
+		return true
+	}
+	for {
+		c.memWaitMu.Lock()
+		if c.tryReserveActiveMem(delta) {
+			c.memHolders.Add(1)
+			c.memWaitMu.Unlock()
+			return true
+		}
+		if c.memHolders.Load() == 0 || c.liveStoreBytes()+c.topKMemAtomic.Load()+delta > c.maxMem {
+			c.memWaitMu.Unlock()
+			return false
+		}
+		if c.memWaitCond == nil {
+			c.memWaitCond = sync.NewCond(&c.memWaitMu)
+		}
+		c.memWaitCond.Wait()
+		c.memWaitMu.Unlock()
+	}
+}
+
+func (c *radixPhase2Collector) releaseSpillReadMem(delta int64) {
+	if c == nil || delta <= 0 {
+		return
+	}
+	c.releaseActiveMem(delta)
+	c.memHolders.Add(-1)
+	c.broadcastMemReleased()
+}
+
+func (c *radixPhase2Collector) addHeldHTMem(delta int64) {
+	if c == nil || delta <= 0 {
+		return
+	}
+	c.activeHTMem.Add(delta)
+	c.memHolders.Add(1)
+}
+
+func (c *radixPhase2Collector) releaseHeldHTMem(delta int64) {
+	if c == nil || delta <= 0 {
+		return
+	}
+	c.activeHTMem.Add(-delta)
+	c.memHolders.Add(-1)
+	c.broadcastMemReleased()
+}
+
+func (c *radixPhase2Collector) tryReserveActiveMem(delta int64) bool {
+	if c == nil || delta <= 0 {
+		return true
+	}
+	if c.maxMem > 0 {
+		live := c.liveStoreBytes()
+		for {
+			prevHT := c.activeHTMem.Load()
+			nextHT := prevHT + delta
+			if live+nextHT+c.topKMemAtomic.Load() > c.maxMem {
+				return false
+			}
+			if c.activeHTMem.CompareAndSwap(prevHT, nextHT) {
+				break
+			}
+		}
+	} else {
+		c.activeHTMem.Add(delta)
+	}
+	c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
+	return true
+}
+
+func (c *radixPhase2Collector) releaseActiveMem(delta int64) {
+	if c == nil || delta <= 0 {
+		return
+	}
+	c.activeHTMem.Add(-delta)
+}
+
 func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
-	cur := liveChunks + c.activeHTMem.Load()
+	cur := liveChunks + c.activeHTMem.Load() + c.topKMemAtomic.Load()
 	for {
 		prev := c.peakMem.Load()
 		if cur <= prev {
@@ -11206,13 +11320,16 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	worse := func(i, j int) bool {
 		return c.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
 	}
+	sharedBase := c.sharedUsedMemLocked()
 	if len(h) < c.keep {
 		nextCap, growAllocBytes := c.topKHeapGrowAllocBytesLocked()
 		// Account for both the item payload and any new heap backing array
-		// BEFORE allocating or mutating c.topKMem. During copy(next, h), old
-		// and new backing arrays coexist, so the peak check adds growAllocBytes
-		// on top of the existing c.topKMem (which already includes c.topKHeapCapMem).
-		if c.maxMem > 0 && c.topKMem+item.memBytes+growAllocBytes > c.maxMem {
+		// against the shared Phase-2 budget BEFORE allocating or mutating
+		// c.topKMem. During copy(next, h), old and new backing arrays coexist,
+		// so the peak check adds growAllocBytes on top of sharedBase (which
+		// already includes c.topKHeapCapMem, live partition chunks, and
+		// activeHTMem).
+		if c.maxMem > 0 && sharedBase+item.memBytes+growAllocBytes > c.maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		if growAllocBytes > 0 {
@@ -11223,6 +11340,8 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 			c.topKHeapCapMem = growAllocBytes
 		}
 		c.topKMem += item.memBytes
+		c.topKMemAtomic.Store(c.topKMem)
+		c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
 		h = append(h, item)
 		i := len(h) - 1
 		for i > 0 {
@@ -11243,11 +11362,13 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 		return nil
 	}
 	if c.compareTopK(item.orderKeys, item.partSeq, item.entryIdx, h[0].orderKeys, h[0].partSeq, h[0].entryIdx) < 0 {
-		nextMem := c.topKMem + item.memBytes - h[0].memBytes
-		if c.maxMem > 0 && nextMem > c.maxMem {
+		delta := item.memBytes - h[0].memBytes
+		if c.maxMem > 0 && delta > 0 && sharedBase+delta > c.maxMem {
 			return ErrMemoryLimitExceeded
 		}
-		c.topKMem = nextMem
+		c.topKMem += delta
+		c.topKMemAtomic.Store(c.topKMem)
+		c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
 		h[0] = item
 		hn := len(h)
 		i := 0
@@ -12192,6 +12313,38 @@ func (c *radixPhase2Collector) harvestTable(
 		// Final check against the latest global bound before materializing owned
 		// tuples so entries already beaten by other partitions skip allocation.
 		gbFinal := c.globalBound.Load()
+		if c.maxMem > 0 {
+			// Stream one materialized winner at a time under a memory budget so
+			// harvestTable never double-buffers len(lh) owned tuples alongside
+			// the live hash table and global Top-K heap.
+			for _, item := range lh {
+				if gbFinal != nil && len(item.orderKeys) > 0 {
+					cmp := CompareForSort(item.orderKeys[0], gbFinal.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+					if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbFinal.partSeq) {
+						continue
+					}
+				}
+				row, err := tbl.materializeEntryOwned(item.entryIdx, &scratch.RowArena)
+				if err != nil {
+					return err
+				}
+				w := radixTopKItem{
+					orderKeys: item.orderKeys,
+					row:       row,
+					partSeq:   partSeq,
+					entryIdx:  item.entryIdx,
+					memBytes:  item.keyBytes + tupleOwnedBytes(row),
+				}
+				c.mu.Lock()
+				pushErr := c.pushGlobalTopKLocked(w)
+				c.mu.Unlock()
+				if pushErr != nil {
+					return pushErr
+				}
+				gbFinal = c.globalBound.Load()
+			}
+			return nil
+		}
 		winners := make([]radixTopKItem, 0, len(lh))
 		for _, item := range lh {
 			if gbFinal != nil && len(item.orderKeys) > 0 {
@@ -18989,15 +19142,23 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	// Check if any non-empty partitions exist.
 	var totalRows int64
+	var totalBytes int64
 	var maxPartRows int64
+	var maxPartTblEst int64
 	nonEmptyParts := 0
 	for p := 0; p < activeParts; p++ {
 		rc := store.PartitionRowCount(p)
 		if rc > 0 {
 			nonEmptyParts++
 			totalRows += rc
+			tb := store.PartitionTotalBytes(p)
+			totalBytes += tb
 			if rc > maxPartRows {
 				maxPartRows = rc
+			}
+			canZC := plan.hasStrKey && !store.parts[p].spilled && uint64(tb) <= math.MaxUint32
+			if tblEst := plan.worstCasePhase2TableBytes(rc, tb, canZC); tblEst > maxPartTblEst {
+				maxPartTblEst = tblEst
 			}
 		}
 	}
@@ -19040,6 +19201,29 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				p2TargetLive = maxMem - reserve
 			}
 		}
+		topKReserve := int64(0)
+		if mode == radixOutTopK && keep > 0 {
+			avgRowBytes := plan.entryBytesEstimate() + 256
+			if totalRows > 0 {
+				if est := (totalBytes / totalRows) * 3; est > avgRowBytes {
+					avgRowBytes = est
+				}
+			}
+			topKReserve = int64(keep) * (radixTopKItemStructBytes + avgRowBytes)
+			// Reserve headroom in the shared Phase-2 budget for the global Top-K
+			// heap (backing array + materialized winner tuples) so tight-budget
+			// queries spill excess partition chunks before Phase 2 rather than
+			// exhausting maxMem during harvestTable / pushGlobalTopKLocked.
+			if capReserve := maxMem / 2; topKReserve > capReserve {
+				topKReserve = capReserve
+			}
+			if p2TargetLive > maxMem/2-topKReserve {
+				p2TargetLive = maxMem/2 - topKReserve
+			}
+			if p2TargetLive < 0 {
+				p2TargetLive = 0
+			}
+		}
 		if pinnedDictMem > 0 {
 			if p2TargetLive > pinnedDictMem {
 				p2TargetLive -= pinnedDictMem
@@ -19066,22 +19250,54 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	var partBudget int64
 	if maxMem > 0 {
 		htTotalBudget := maxMem - store.LiveMemBytes() - pinnedDictMem
+		if mode == radixOutTopK && keep > 0 {
+			avgRowBytes := plan.entryBytesEstimate() + 256
+			if totalRows > 0 {
+				if est := (totalBytes / totalRows) * 3; est > avgRowBytes {
+					avgRowBytes = est
+				}
+			}
+			topKReserve := int64(keep) * (radixTopKItemStructBytes + avgRowBytes)
+			if maxReserve := htTotalBudget / 2; topKReserve > maxReserve {
+				topKReserve = maxReserve
+			}
+			htTotalBudget -= topKReserve
+		}
 		minHTBudget := maxMem / 2
+		if mode == radixOutTopK && keep > 0 {
+			minHTBudget = max(maxMem/4, int64(16*1024))
+		}
 		if maxMem >= 1<<30 {
 			minHTBudget = maxMem / 8
 		}
-		if avail := maxMem - pinnedDictMem; minHTBudget > avail {
+		if avail := maxMem - store.LiveMemBytes() - pinnedDictMem; minHTBudget > avail {
 			minHTBudget = avail
 		}
 		if htTotalBudget < minHTBudget {
 			htTotalBudget = minHTBudget
 		}
 		estPartMem := maxPartRows * plan.entryBytesEstimate()
+		if (mode == radixOutTopK || maxMem <= 4<<20) && maxPartTblEst > estPartMem {
+			estPartMem = maxPartTblEst
+		}
 		if estPartMem < 4096 {
 			estPartMem = 4096
 		}
 		for p2Workers > 1 && int64(p2Workers)*estPartMem > htTotalBudget {
 			p2Workers--
+		}
+		if p2Workers > 1 {
+			var maxSpillRead int64
+			for p := 0; p < activeParts; p++ {
+				if r := store.PartitionSpillReadMemBytes(p); r > maxSpillRead {
+					maxSpillRead = r
+				}
+			}
+			if maxSpillRead > 0 {
+				for p2Workers > 1 && int64(p2Workers)*maxSpillRead > htTotalBudget/2 {
+					p2Workers--
+				}
+			}
 		}
 		partBudget = htTotalBudget / int64(p2Workers)
 		if partBudget < 1024 {
@@ -19098,11 +19314,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}
 	collector := &radixPhase2Collector{
-		cp:     cp,
-		mode:   mode,
-		keep:   keep,
-		maxMem: collectorMaxMem,
+		cp:            cp,
+		mode:          mode,
+		keep:          keep,
+		maxMem:        collectorMaxMem,
+		store:         store,
+		pinnedDictMem: pinnedDictMem,
 	}
+	store.readBudget = collector
 	collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 
 	p2Ctx, cancelP2 := context.WithCancel(ctx)
@@ -19248,10 +19467,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					}
 				}
 
-				if canRunL2 {
+				if canRunL2 && collector.tryReserveActiveMem(subBufMem) {
+					if subBufMem > 0 {
+						collector.memHolders.Add(1)
+					}
 					st.ReleasePartition(partIdx)
 					collector.l2SubSplits.Add(1)
-					collector.activeHTMem.Add(subBufMem)
 					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 
 					var subBudget int64
@@ -19318,10 +19539,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							break
 						}
 						htMem := subTbl.memBytes()
-						collector.activeHTMem.Add(htMem)
+						collector.addHeldHTMem(htMem)
 						collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 						harvestErr := collector.harvestTable(wCtx, subTbl, partSeq+int64(sp), scratch)
-						collector.activeHTMem.Add(-htMem)
+						collector.releaseHeldHTMem(htMem)
 						// Drop chunk and dict references BEFORE advancing to the next sub-partition or resetting splitter.bufs.
 						if len(subTbl.chunkRefs) > 0 {
 							clear(subTbl.chunkRefs)
@@ -19339,7 +19560,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							break
 						}
 					}
-					collector.activeHTMem.Add(-subBufMem)
+					collector.releaseHeldHTMem(subBufMem)
 					splitter.shrinkIfOversized(radixMaxRetainedL2SubBufBytes)
 					return firstErr
 				}
@@ -19385,10 +19606,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		if err == nil {
 			htMem := tbl.memBytes()
-			collector.activeHTMem.Add(htMem)
+			collector.addHeldHTMem(htMem)
 			collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 			harvestErr := collector.harvestTable(wCtx, tbl, partSeq, scratch)
-			collector.activeHTMem.Add(-htMem)
+			collector.releaseHeldHTMem(htMem)
 			// Drop chunk and dict references BEFORE st.ReleasePartition recycles partition slabs.
 			if len(tbl.chunkRefs) > 0 {
 				clear(tbl.chunkRefs)
@@ -19432,6 +19653,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		// Ensure parent store has a spill dir so sub-partitions nest cleanly under it.
 		subStore := newRadixSpillStore(subParts, budget, store.SpillDir())
+		subStore.readBudget = collector
 		defer subStore.Close()
 		// Force sub-partitions to spill aggressively so sub-partition RAM stays tiny.
 		if subStore.spillTrigger > budget/4 {
@@ -19461,6 +19683,21 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 		if err := subStore.EnsureMaxLiveBytes(budget / 4); err != nil {
 			return err
+		}
+		subLive := subStore.LiveMemBytes()
+		if subLive > 0 {
+			if !collector.tryReserveActiveMem(subLive) {
+				if err := subStore.EnsureMaxLiveBytes(0); err != nil {
+					return err
+				}
+				subLive = subStore.LiveMemBytes()
+				if subLive > 0 && !collector.tryReserveActiveMem(subLive) {
+					return ErrMemoryLimitExceeded
+				}
+			}
+			if subLive > 0 {
+				defer collector.releaseActiveMem(subLive)
+			}
 		}
 
 		// Propagate sub-spill observability back to parent store counters.

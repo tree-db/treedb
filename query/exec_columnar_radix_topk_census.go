@@ -43,6 +43,7 @@ var (
 	radixTopKCensusLastRuns             atomic.Int64
 	radixTopKCensusLastMemFallbacks     atomic.Int64
 	radixTopKCensusLastParallelFallback atomic.Int64
+	radixTopKCensusLastVerifyAttempts   atomic.Int64
 )
 
 // radixFlatK64Slot is a 16-byte direct-addressed hash slot for Phase-2a
@@ -2774,6 +2775,13 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	if p2Workers < 1 {
 		p2Workers = 1
 	}
+	if collector.store == nil {
+		collector.store = store
+		collector.pinnedDictMem = pinnedDictMem
+	}
+	if store.readBudget == nil {
+		store.readBudget = collector
+	}
 
 	mem := &radixCensusMemTracker{
 		collector:     collector,
@@ -2796,7 +2804,22 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		if len(parts) == 0 {
 			return nil
 		}
-		if p2Workers <= 1 || len(parts) == 1 {
+		nw := min(p2Workers, len(parts))
+		if collector.maxMem > 0 && nw > 1 {
+			var maxSpillRead int64
+			for _, p := range parts {
+				if r := store.PartitionSpillReadMemBytes(p); r > maxSpillRead {
+					maxSpillRead = r
+				}
+			}
+			if maxSpillRead > 0 {
+				avail := collector.maxMem - store.LiveMemBytes() - collector.topKMemAtomic.Load()
+				for nw > 1 && int64(nw)*maxSpillRead > avail/2 {
+					nw--
+				}
+			}
+		}
+		if nw <= 1 {
 			scratch := AcquireExecutorScratch(collector.maxMem)
 			defer scratch.Release()
 			var chunkScratch []byte
@@ -2841,7 +2864,6 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				})
 			}
 		}
-		nw := min(p2Workers, len(parts))
 		for wi := 0; wi < nw; wi++ {
 			fbWG.Add(1)
 			go func() {
@@ -3280,6 +3302,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 		collector.topKHeap = h
 		collector.topKMem = newMem + collector.topKHeapCapMem
+		collector.topKMemAtomic.Store(collector.topKMem)
 		if len(h) == collector.keep && len(h[0].orderKeys) > 0 {
 			collector.globalBound.Store(&radixGlobalTopKBound{
 				key0:    h[0].orderKeys[0],
@@ -3397,23 +3420,44 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			// Preserve the exact legacy partBudget so aggregatePartition uses the
 			// same L2-split / recursive-repartition layout (and thus exact partSeq
-			// and entryIdx tie-break order) as census-disabled execution. Also
-			// account for ForEachChunk's spill reader buffer and chunk scratch
-			// BEFORE entering aggregatePartition; if retained census state leaves
-			// insufficient room for both, release census state and fall back cleanly.
+			// and entryIdx tie-break order) as census-disabled execution. Check
+			// whether this partition's actual estimated aggregation footprint plus
+			// its spill-read buffer fits alongside retained census state; only fall
+			// back when it cannot fit (so a 1-worker query whose partBudget equals
+			// all remaining memory does not abandon census on an in-memory sentinel).
+			// ForEachChunk reserves spillIOBytes at the actual read boundary.
 			spillIOBytes := store.PartitionSpillReadMemBytes(x.partIdx)
 			if collector.maxMem > 0 {
-				needAgg := partBudget
-				if needAgg < 16*1024 {
-					needAgg = 16 * 1024
+				rc := store.PartitionRowCount(x.partIdx)
+				tb := store.PartitionTotalBytes(x.partIdx)
+				canZC := (plan.hasStrKey || plan.dictPreAggStr) && !store.parts[x.partIdx].spilled && uint64(tb) <= math.MaxUint32
+				estAgg := plan.worstCasePhase2TableBytes(rc, tb, canZC)
+				if !plan.hasStrKey && plan.dictPreAggStr && !canZC {
+					estAgg += max(tb*2, 4096)
+				}
+				if estAgg < 4096 {
+					estAgg = 4096
+				}
+				if partBudget > 0 && estAgg > partBudget {
+					estAgg = partBudget
+				}
+				// Also account for Top-K heap growth that harvestTable may perform
+				// while the sentinel's hash table and retained census metadata are
+				// simultaneously charged to activeHTMem.
+				var needTopK int64
+				if remSlots := keep - len(collector.topKHeap); remSlots > 0 {
+					avgRow := plan.entryBytesEstimate() + 256
+					if rc > 0 && tb > 0 {
+						if est := (tb / rc) * 3; est > avgRow {
+							avgRow = est
+						}
+					}
+					needTopK = int64(remSlots)*avgRow + int64(keep)*radixTopKItemStructBytes
 				}
 				avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load() - collector.topKMem
-				if avail < needAgg+spillIOBytes {
+				if avail < estAgg+spillIOBytes+needTopK {
 					return fallbackRemainingParallel(true, 0, true)
 				}
-			}
-			if spillIOBytes > 0 && !mem.tryReserve(spillIOBytes) {
-				return fallbackRemainingParallel(true, 0, true)
 			}
 			serialSentinels++
 			sentineled[x.partIdx] = true
@@ -3441,9 +3485,6 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				l2Split = nil
 			}
 			aggChunkScratch = nil
-			if spillIOBytes > 0 {
-				mem.release(spillIOBytes)
-			}
 			if aggErr != nil {
 				return aggErr
 			}
@@ -3454,6 +3495,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			continue
 		}
 		verifiedPart[x.partIdx] = true
+		radixTopKCensusLastVerifyAttempts.Add(1)
 		// Batch every non-sentinel candidate in this partition into one scan
 		// so a partition supplying many winners is never rescanned up to K times.
 		wantKeysBytes := int64(len(outs[x.partIdx].cands)) * 8
@@ -3496,16 +3538,20 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			partMaxTiedCount[x.partIdx] = maxTied
 		}
-		for _, it := range items {
-			if collector.maxMem > 0 {
-				_, growAllocBytes := collector.topKHeapGrowAllocBytesLocked()
-				if growAllocBytes > 0 && store.LiveMemBytes()+mem.reserved.Load()+collector.topKMem+growAllocBytes > collector.maxMem {
-					mem.release(itemsMem)
-					return fallbackRemainingParallel(true, 0, true)
-				}
+		remItemsMem := itemsMem
+		for idx := range items {
+			it := items[idx]
+			items[idx] = radixTopKItem{}
+			// Transfer each payload's reservation from the verification batch
+			// into the collector heap (or discard it if rejected) so later
+			// heap growth in the same batch never double-counts retained rows.
+			releasePayload := min(it.memBytes, remItemsMem)
+			if releasePayload > 0 {
+				mem.release(releasePayload)
+				remItemsMem -= releasePayload
 			}
 			if err := collector.pushGlobalTopKLocked(it); err != nil {
-				mem.release(itemsMem)
+				mem.release(remItemsMem)
 				if errors.Is(err, ErrMemoryLimitExceeded) {
 					return fallbackRemainingParallel(true, 0, true)
 				}
@@ -3513,7 +3559,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			mem.topKMem.Store(collector.topKMem)
 		}
-		mem.release(itemsMem)
+		mem.release(remItemsMem)
 	}
 
 	// If ORDER BY does not uniquely identify every group key, any verified

@@ -172,6 +172,7 @@ type radixSpillStore struct {
 	preAggNearUnique  atomic.Int32
 	preAggLowHit      atomic.Int32
 	preAggGoodWindows atomic.Int32
+	readBudget        *radixPhase2Collector
 	preAggDisabled    atomic.Bool
 }
 
@@ -801,6 +802,20 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 		return nil
 	}
 
+	if s.readBudget != nil && s.readBudget.maxMem > 0 {
+		// Drop any previously retained scratch before reserving so concurrent
+		// fallback workers and recursive substores never hold uncharged buffers.
+		*scratchBuf = nil
+		needRead := s.PartitionSpillReadMemBytes(partIdx)
+		if !s.readBudget.acquireSpillReadMem(needRead) {
+			return ErrMemoryLimitExceeded
+		}
+		defer func() {
+			*scratchBuf = nil
+			s.readBudget.releaseSpillReadMem(needRead)
+		}()
+	}
+
 	f, err := os.Open(p.spillPath)
 	if err != nil {
 		return fmt.Errorf("query: open spill partition %d: %w", partIdx, err)
@@ -823,14 +838,19 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 		}
 		buf := *scratchBuf
 		if cap(buf) < n {
+			// Drop the previous smaller scratch slice before allocating the
+			// replacement so peak scratch memory stays bounded to a single chunk.
+			*scratchBuf = nil
+			buf = nil
 			buf = make([]byte, n)
+			*scratchBuf = buf
 		} else {
 			buf = buf[:n]
+			*scratchBuf = buf
 		}
 		if _, err := io.ReadFull(br, buf); err != nil {
 			return fmt.Errorf("query: read spill chunk body: %w", err)
 		}
-		*scratchBuf = buf
 		if err := fn(buf); err != nil {
 			return err
 		}

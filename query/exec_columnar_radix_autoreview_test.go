@@ -256,7 +256,7 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 		shape:         radixShapeInt64Int64String,
 		countStarOnly: true,
 		packHashMask:  true,
-		preAggBit:     0x80,
+		preAggBit:     1 << 3,
 		keyOffset:     8,
 	}
 	lp := &radixLocalPreAgg{plan: plan}

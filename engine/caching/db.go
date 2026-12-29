@@ -13024,10 +13024,56 @@ func reserveAppendOnlyMemtableEntries(db *DB, mt *memtable.AppendOnly, additiona
 	if db != nil {
 		db.observeAppendOnlyReserveDemandEntries(demand)
 	}
-	mt.ReserveAdditionalEntries(additional)
+	mt.ReserveEntryCapacity(additional)
 	if db != nil {
 		db.observeAppendOnlyReserveDemandEntries(mt.EntryCapacity())
 	}
+}
+
+func reserveMemtableBatchEntries(db *DB, mt memtable.Table, entries []batch.Entry, trustedSorted bool) {
+	n := len(entries)
+	if n <= 0 {
+		return
+	}
+	if appendOnly, ok := mt.(*memtable.AppendOnly); ok {
+		current := appendOnly.Len()
+		demand := current + n
+		if demand < current {
+			demand = int(^uint(0) >> 1)
+		}
+		if db != nil {
+			db.observeAppendOnlyReserveDemandEntries(demand)
+		}
+		appendOnly.ReserveBatchEntries(entries, trustedSorted)
+		if db != nil {
+			db.observeAppendOnlyReserveDemandEntries(appendOnly.EntryCapacity())
+		}
+		return
+	}
+	reserveMemtableEntries(db, mt, n)
+}
+
+func reserveMemtableIndexedBatchEntries(db *DB, mt memtable.Table, entries []batch.Entry, idxs []int, trustedSorted bool) {
+	n := len(idxs)
+	if n <= 0 {
+		return
+	}
+	if appendOnly, ok := mt.(*memtable.AppendOnly); ok {
+		current := appendOnly.Len()
+		demand := current + n
+		if demand < current {
+			demand = int(^uint(0) >> 1)
+		}
+		if db != nil {
+			db.observeAppendOnlyReserveDemandEntries(demand)
+		}
+		appendOnly.ReserveIndexedBatchEntries(entries, idxs, trustedSorted)
+		if db != nil {
+			db.observeAppendOnlyReserveDemandEntries(appendOnly.EntryCapacity())
+		}
+		return
+	}
+	reserveMemtableEntries(db, mt, n)
 }
 
 // memtableBatchSet applies a cached batch write while preserving the ownership

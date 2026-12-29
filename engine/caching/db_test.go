@@ -4534,3 +4534,183 @@ func TestRelaxedCommandWALWriteBurstMultipleRotationsBoundsFirstPointMiss(t *tes
 		u64DB.flushMu.Unlock()
 	})
 }
+
+func TestCachedBatchSingleWidthDoesNotGrowUnusedMixedAppendOnlyHashIndex(t *testing.T) {
+	openMixedPopulated := func(t *testing.T) (*DB, *memtable.AppendOnly) {
+		t.Helper()
+		db, err := Open(t.TempDir(), NewMockBackend(), Options{
+			DisableWAL:     true,
+			RelaxedSync:    true,
+			AllowUnsafe:    true,
+			MemtableMode:   "append_only",
+			MemtableShards: 1,
+			FlushThreshold: 64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		// Seed 350 descending generic keys and 350 descending 8-byte keys (512-slot
+		// hash tables have max load 358, leaving only 8 entries of headroom).
+		val := []byte("v")
+		var gk [12]byte
+		copy(gk[:4], "mix:")
+		var uk [8]byte
+		seedBatch := db.NewBatch()
+		for i := 350; i >= 1; i-- {
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			if err := seedBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("seed generic Set: %v", err)
+			}
+			binary.BigEndian.PutUint64(uk[:], uint64(100_000+i))
+			if err := seedBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("seed u64 Set: %v", err)
+			}
+		}
+		if err := seedBatch.Write(); err != nil {
+			t.Fatalf("seedBatch.Write: %v", err)
+		}
+		_ = seedBatch.Close()
+
+		// Break ordering across >256 runs via point writes and issue a point read so
+		// the mutable AppendOnly shard promotes hasPointReaders=true with both
+		// latest (generic) and latest64 (8-byte) populated at 512 slots each.
+		for i := 350; i >= 1; i-- {
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			if err := db.Set(gk[:], val); err != nil {
+				t.Fatalf("point generic Set: %v", err)
+			}
+			binary.BigEndian.PutUint64(uk[:], uint64(100_000+i))
+			if err := db.Set(uk[:], val); err != nil {
+				t.Fatalf("point u64 Set: %v", err)
+			}
+		}
+		if _, err := db.Get([]byte("mix:missing")); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		ao := db.memtables.Load().rootPointShards[0].mutable.(*memtable.AppendOnly)
+		genCap, u64Cap := ao.LatestIndexCaps()
+		if genCap == 0 || u64Cap == 0 {
+			t.Fatalf("expected both generic and u64 hash indexes populated, got caps=(%d, %d)", genCap, u64Cap)
+		}
+		return db, ao
+	}
+
+	t.Run("u64_only_flat_grouped_and_delete_batches_keep_generic_index_unchanged", func(t *testing.T) {
+		db, ao := openMixedPopulated(t)
+		genCapBefore, _ := ao.LatestIndexCaps()
+		val := []byte("v")
+		var uk [8]byte
+
+		// 1. Small flat indexed path (64 entries <= 128; 350 + 64 = 414 > 358 load limit).
+		flatBatch := db.NewBatch()
+		for i := 1; i <= 64; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(200_000+i))
+			if err := flatBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("flatBatch.Set: %v", err)
+			}
+		}
+		if err := flatBatch.Write(); err != nil {
+			t.Fatalf("flatBatch.Write: %v", err)
+		}
+		_ = flatBatch.Close()
+		if genCapAfter, _ := ao.LatestIndexCaps(); genCapAfter != genCapBefore {
+			t.Fatalf("flat indexed 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfter)
+		}
+
+		// 2. Grouped shard path (512 entries > 128).
+		relocBeforeGrouped := ao.LatestIndexRelocatedEntries()
+		_, u64CapBeforeGrouped := ao.LatestIndexCaps()
+		groupedBatch := db.NewBatch()
+		for i := 1; i <= 512; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(300_000+i))
+			if err := groupedBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("groupedBatch.Set: %v", err)
+			}
+		}
+		if err := groupedBatch.Write(); err != nil {
+			t.Fatalf("groupedBatch.Write: %v", err)
+		}
+		_ = groupedBatch.Close()
+		genCapAfterGrouped, u64CapAfterGrouped := ao.LatestIndexCaps()
+		if genCapAfterGrouped != genCapBefore {
+			t.Fatalf("grouped 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfterGrouped)
+		}
+		if u64CapAfterGrouped <= u64CapBeforeGrouped {
+			t.Fatalf("expected 8-byte index to grow for 512 new keys: cap %d->%d", u64CapBeforeGrouped, u64CapAfterGrouped)
+		}
+		// Pre-sizing before insertion relocates at most the 414 existing u64 entries once.
+		if relocDelta := ao.LatestIndexRelocatedEntries() - relocBeforeGrouped; relocDelta > 414 {
+			t.Fatalf("grouped 8-byte batch relocated %d entries, want <= 414 (single pre-size)", relocDelta)
+		}
+
+		// 3. Delete-only batch path (1,024 8-byte deletes).
+		relocBeforeDel := ao.LatestIndexRelocatedEntries()
+		delBatch := db.NewBatch()
+		for i := 1; i <= 1024; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(400_000+i))
+			if err := delBatch.Delete(uk[:]); err != nil {
+				t.Fatalf("delBatch.Delete: %v", err)
+			}
+		}
+		if err := delBatch.Write(); err != nil {
+			t.Fatalf("delBatch.Write: %v", err)
+		}
+		_ = delBatch.Close()
+		if genCapAfterDel, _ := ao.LatestIndexCaps(); genCapAfterDel != genCapBefore {
+			t.Fatalf("delete-only 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfterDel)
+		}
+		if relocDelta := ao.LatestIndexRelocatedEntries() - relocBeforeDel; relocDelta > 926 {
+			t.Fatalf("delete-only 8-byte batch relocated %d entries, want <= 926 (single pre-size)", relocDelta)
+		}
+	})
+
+	t.Run("generic_only_flat_grouped_and_delete_batches_keep_u64_index_unchanged", func(t *testing.T) {
+		db, ao := openMixedPopulated(t)
+		_, u64CapBefore := ao.LatestIndexCaps()
+		val := []byte("v")
+		var gk [12]byte
+		copy(gk[:4], "gen:")
+
+		flatBatch := db.NewBatch()
+		for i := 1; i <= 64; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(200_000+i))
+			if err := flatBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("flatBatch.Set: %v", err)
+			}
+		}
+		if err := flatBatch.Write(); err != nil {
+			t.Fatalf("flatBatch.Write: %v", err)
+		}
+		_ = flatBatch.Close()
+
+		groupedBatch := db.NewBatch()
+		for i := 1; i <= 512; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(300_000+i))
+			if err := groupedBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("groupedBatch.Set: %v", err)
+			}
+		}
+		if err := groupedBatch.Write(); err != nil {
+			t.Fatalf("groupedBatch.Write: %v", err)
+		}
+		_ = groupedBatch.Close()
+
+		delBatch := db.NewBatch()
+		for i := 1; i <= 1024; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(400_000+i))
+			if err := delBatch.Delete(gk[:]); err != nil {
+				t.Fatalf("delBatch.Delete: %v", err)
+			}
+		}
+		if err := delBatch.Write(); err != nil {
+			t.Fatalf("delBatch.Write: %v", err)
+		}
+		_ = delBatch.Close()
+
+		if _, u64CapAfter := ao.LatestIndexCaps(); u64CapAfter != u64CapBefore {
+			t.Fatalf("generic-only cached batches grew unused 8-byte index: cap %d->%d", u64CapBefore, u64CapAfter)
+		}
+	})
+}

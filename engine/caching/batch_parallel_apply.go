@@ -350,7 +350,7 @@ func (b *Batch) applyShardDeleteIdxsLocked(
 ) batchShardApplyResult {
 	var res batchShardApplyResult
 	shard := &b.db.mutableShards[shardIdx]
-	reserveMemtableEntries(b.db, shard.mem, len(idxs))
+	reserveMemtableIndexedBatchEntries(b.db, shard.mem, b.entries, idxs, b.streamEligible)
 	useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
 	useSteal = allowBatchArenaBorrow && useSteal
 	if stealSuppressedDeferred && allowBatchArenaBorrow {
@@ -422,8 +422,8 @@ func (b *Batch) applyShardEntriesLocked(
 ) batchShardApplyResult {
 	var res batchShardApplyResult
 	shard := &b.db.mutableShards[shardIdx]
-	reserveMemtableEntries(b.db, shard.mem, len(entries))
 	useStream := b.streamEligible
+	reserveMemtableBatchEntries(b.db, shard.mem, entries, useStream)
 	useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
 	useSteal = allowBatchArenaBorrow && useSteal
 	if stealSuppressedDeferred && allowBatchArenaBorrow {
@@ -885,7 +885,7 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 			continue
 		}
 		shard := &b.db.mutableShards[shardIdx]
-		reserveMemtableEntries(b.db, shard.mem, len(idxs))
+		reserveMemtableIndexedBatchEntries(b.db, shard.mem, b.entries, idxs, useStream)
 		useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
 		useSteal = allowBatchArenaBorrow && useSteal
 		if stealSuppressedDeferred && allowBatchArenaBorrow {

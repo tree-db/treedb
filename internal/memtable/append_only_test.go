@@ -1931,5 +1931,33 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 		if got := mtMixedActive.latest64.relocated.Load(); got > 300 {
 			t.Fatalf("8-byte-only ApplyIndexedBatch relocated %d u64 entries, want <= 300 (single pre-size)", got)
 		}
+
+		// Even a count-only ReserveAdditionalEntries on an already-mixed table
+		// (where both latest and latest64 are populated near their 512-slot max
+		// load of 358) must not speculatively grow the unused generic index.
+		mtCountOnlyMixed := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mtCountOnlyMixed.ReleaseDropEntries() })
+		for i := 350; i >= 1; i-- {
+			var gk [12]byte
+			copy(gk[:4], "cnt:")
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			mtCountOnlyMixed.Set(gk[:], val)
+			var uk [8]byte
+			binary.BigEndian.PutUint64(uk[:], uint64(200_000+i))
+			mtCountOnlyMixed.Set(uk[:], val)
+		}
+		countGenCapBefore, _ := mtCountOnlyMixed.LatestIndexCaps()
+		countGenRelocBefore := mtCountOnlyMixed.latest.relocated.Load()
+		mtCountOnlyMixed.ReserveAdditionalEntries(1024)
+		for i := 1024; i >= 1; i-- {
+			var uk [8]byte
+			binary.BigEndian.PutUint64(uk[:], uint64(300_000+i))
+			mtCountOnlyMixed.Set(uk[:], val)
+		}
+		countGenCapAfter, _ := mtCountOnlyMixed.LatestIndexCaps()
+		if countGenCapAfter != countGenCapBefore || mtCountOnlyMixed.latest.relocated.Load() != countGenRelocBefore {
+			t.Fatalf("count-only ReserveAdditionalEntries on mixed table grew unused generic index: cap %d->%d",
+				countGenCapBefore, countGenCapAfter)
+		}
 	})
 }

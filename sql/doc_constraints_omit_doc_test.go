@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -241,11 +242,17 @@ func TestDocConstraintsOmitDoc_NonPKScanFallbackAndTxDeleteBudget(t *testing.T) 
 		t.Fatalf("OpenCollection big_doc: %v", err)
 	}
 
-	// Non-PK join fallback (WHERE big_doc.balance = v.bal) in autocommit and explicit tx:
-	// omitting _doc keeps note/doc out of the target scan layout's _doc slot.
-	res, err := db.ExecContext(ctx, `UPDATE big_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE big_doc.balance = v.bal`)
+	// Non-PK join fallback (WHERE big_doc.balance = v.bal) in autocommit:
+	// with a 32 KiB memory budget, omitting _doc fits (~26 KiB) while the
+	// control referencing _doc retains the full JSON document (>42 KiB) and fails.
+	budgetDB := OpenDB(conn.mgr, WithMaxMemoryBytes(32<<10))
+	defer func() { _ = budgetDB.Close() }()
+	if _, err := budgetDB.ExecContext(ctx, `UPDATE big_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE big_doc.balance = v.bal AND big_doc._doc IS NOT NULL`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected autocommit control non-PK UPDATE referencing _doc to return ErrMemoryLimitExceeded, got: %v", err)
+	}
+	res, err := budgetDB.ExecContext(ctx, `UPDATE big_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE big_doc.balance = v.bal`)
 	if err != nil {
-		t.Fatalf("autocommit non-PK UPDATE FROM: %v", err)
+		t.Fatalf("autocommit non-PK UPDATE FROM under 32 KiB budget: %v", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("autocommit non-PK rows = %d (err=%v), want 1", n, err)

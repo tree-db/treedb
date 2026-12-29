@@ -3035,6 +3035,15 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 	}
 }
 
+func (w *radixPhase1Worker) takeOversizePart(partIdx int, store *radixSpillStore) int64 {
+	if w == nil || w.oversizeMem == nil || store == nil || store.phase1ExtraMem != w.oversizeMem || partIdx < 0 || partIdx >= len(w.oversizeByPart) {
+		return 0
+	}
+	n := w.oversizeByPart[partIdx]
+	w.oversizeByPart[partIdx] = 0
+	return n
+}
+
 func (w *radixPhase1Worker) releaseOversizePart(partIdx int) {
 	if w == nil || w.oversizeMem == nil || partIdx < 0 || partIdx >= len(w.oversizeByPart) {
 		return
@@ -3149,7 +3158,8 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 		if w.flushes[partIdx] < 255 {
 			w.flushes[partIdx]++
 		}
-		err := store.AppendOwnedChunk(partIdx, ch, cnt)
+		extra := w.takeOversizePart(partIdx, store)
+		err := store.AppendOwnedChunkTransfer(partIdx, ch, cnt, extra)
 		w.releaseOversizePart(partIdx)
 		return err
 	}
@@ -4567,6 +4577,7 @@ func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 			w.counts[p] = 0
 			if len(ch) == 0 || cnt <= 0 {
 				releaseRadixSpillChunk(ch)
+				w.releaseOversizePart(p)
 				continue
 			}
 			// Compact sparse end-of-Phase-1 tails via AppendChunk so multiple
@@ -4575,12 +4586,16 @@ func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 			if len(ch) < cap(ch)/2 {
 				err := store.AppendChunk(p, ch, cnt)
 				releaseRadixSpillChunk(ch)
+				w.releaseOversizePart(p)
 				if err != nil {
 					return err
 				}
 				continue
 			}
-			if err := store.AppendOwnedChunk(p, ch, cnt); err != nil {
+			extra := w.takeOversizePart(p, store)
+			err := store.AppendOwnedChunkTransfer(p, ch, cnt, extra)
+			w.releaseOversizePart(p)
+			if err != nil {
 				return err
 			}
 		}

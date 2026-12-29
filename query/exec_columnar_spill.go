@@ -540,6 +540,42 @@ func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {
 	return true
 }
 
+func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int64) bool {
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	capBytes := s.effectivePhase1CapLocked()
+	if capBytes <= 0 {
+		if releaseExtra > 0 && s.phase1ExtraMem != nil {
+			s.phase1ExtraMem.Add(-releaseExtra)
+		}
+		if addLive > 0 {
+			s.liveMemBytes.Add(addLive)
+		}
+		return true
+	}
+	var extra int64
+	if s.phase1ExtraMem != nil {
+		extra = s.phase1ExtraMem.Load()
+	}
+	postExtra := extra - releaseExtra
+	if postExtra < 0 {
+		postExtra = 0
+	}
+	if s.liveMemBytes.Load()+postExtra+addLive > capBytes {
+		return false
+	}
+	if releaseExtra > 0 && s.phase1ExtraMem != nil {
+		s.phase1ExtraMem.Add(-releaseExtra)
+	}
+	if addLive > 0 {
+		s.liveMemBytes.Add(addLive)
+	}
+	if releaseExtra > addLive && s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	return true
+}
+
 func (s *radixSpillStore) tryReserveExtraMem(delta int64) bool {
 	if delta <= 0 || s == nil || s.phase1ExtraMem == nil || s.phase1Cap <= 0 {
 		return true
@@ -711,11 +747,27 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 // of its backing array (e.g. from acquireRadixSpillChunk or make([]byte, ...)),
 // never a sub-slice of a larger staging slab.
 func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64) error {
+	return s.AppendOwnedChunkTransfer(partIdx, chunk, rows, 0)
+}
+
+// AppendOwnedChunkTransfer behaves like AppendOwnedChunk while atomically
+// transferring releaseExtra bytes from phase1ExtraMem into resident store
+// liveMemBytes (or releasing releaseExtra after spilling directly to disk if
+// combined resident + extra memory cannot fit within the shared Phase-1 cap).
+func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, rows int64, releaseExtra int64) error {
+	releaseExtraIfAny := func() {
+		if releaseExtra > 0 {
+			s.releaseExtraMem(releaseExtra)
+			releaseExtra = 0
+		}
+	}
 	if len(chunk) == 0 || rows <= 0 {
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return nil
 	}
 	if s.closed.Load() {
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return errors.New("query: radix spill store closed")
 	}
@@ -734,6 +786,7 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 			s.spillCount.Add(1)
 		}
 		p.mu.Unlock()
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return err
 	}
@@ -746,19 +799,96 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 		if cap(last)-len(last) >= len(chunk) {
 			p.chunks[len(p.chunks)-1] = append(last, chunk...)
 			p.mu.Unlock()
+			releaseExtraIfAny()
 			releaseRadixSpillChunk(chunk)
 			return nil
 		}
 	}
 
+	addedMem := int64(cap(chunk))
+	if s.phase1Cap > 0 {
+		reserved := s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem)
+		if !reserved {
+			capBytes := s.spillTrigger
+			if capBytes <= 0 || s.phase1Cap < capBytes {
+				capBytes = s.phase1Cap
+			}
+			var extra int64
+			if s.phase1ExtraMem != nil {
+				extra = s.phase1ExtraMem.Load()
+			}
+			postExtra := extra - releaseExtra
+			if postExtra < 0 {
+				postExtra = 0
+			}
+			if postExtra+addedMem > capBytes {
+				p.mu.Unlock()
+				err := s.spillAndWriteDirect(partIdx, chunk)
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			p.mu.Unlock()
+			target := capBytes - postExtra - addedMem
+			if err := s.evictToTarget(target); err != nil {
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			p.mu.Lock()
+			if p.spilled {
+				s.maybeRestoreSpillWriterBufLocked(p)
+				err := writeFramedChunkLocked(p, chunk)
+				if err == nil {
+					p.diskBytes += n
+					s.spilledBytes.Add(n)
+					s.spillCount.Add(1)
+				}
+				p.mu.Unlock()
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			if len(chunk) < cap(chunk)/2 && len(p.chunks) > 0 {
+				last := p.chunks[len(p.chunks)-1]
+				if cap(last)-len(last) >= len(chunk) {
+					p.chunks[len(p.chunks)-1] = append(last, chunk...)
+					p.mu.Unlock()
+					releaseExtraIfAny()
+					releaseRadixSpillChunk(chunk)
+					return nil
+				}
+			}
+			if !s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem) {
+				p.mu.Unlock()
+				err := s.spillAndWriteDirect(partIdx, chunk)
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+		}
+		releaseExtra = 0
+		p.appendChunkLocked(chunk)
+		p.memBytes += addedMem
+		p.memBytesAtomic.Store(p.memBytes)
+		live := s.liveMemBytes.Load()
+		p.mu.Unlock()
+		if s.spillTrigger > 0 && live > s.spillTrigger {
+			if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Zero-copy ownership handoff: store chunk directly in p.chunks and charge
 	// its full backing-array capacity to liveMemBytes.
 	p.appendChunkLocked(chunk)
-	addedMem := int64(cap(chunk))
 	p.memBytes += addedMem
 	p.memBytesAtomic.Store(p.memBytes)
 	live := s.liveMemBytes.Add(addedMem)
 	p.mu.Unlock()
+	releaseExtraIfAny()
 
 	if s.spillTrigger > 0 && live > s.spillTrigger {
 		if err := s.evictToTarget(s.spillEvictTarget()); err != nil {

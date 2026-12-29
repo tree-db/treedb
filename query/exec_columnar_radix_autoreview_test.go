@@ -3455,4 +3455,48 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("control record within compact budget failed: %v", err)
 		}
 	})
+
+	// 16. Zero-copy AppendOwnedChunkTransfer enforces the shared Phase-1 cap,
+	//     atomically transfers oversize staging charges into liveMemBytes, and
+	//     spills directly to disk without exceeding cap when retention cannot fit.
+	t.Run("ZeroCopyFlushEnforcesSharedPhase1Budget", func(t *testing.T) {
+		var extra atomic.Int64
+		st := newRadixSpillStore(2, 16<<10, t.TempDir())
+		defer st.Close()
+		st.setPhase1SharedBudget(&extra, 8<<10)
+
+		// Charge 5 KiB of active peer oversize staging; flushing a 4 KiB owned
+		// chunk without releasing extra would total 9 KiB > 8 KiB cap and must
+		// spill directly to disk without leaving liveMemBytes + extra > 8 KiB.
+		if !st.tryReserveExtraMem(5 << 10) {
+			t.Fatalf("tryReserveExtraMem(5 KiB) failed")
+		}
+		ch4K := make([]byte, 4<<10)
+		if err := st.AppendOwnedChunkTransfer(0, ch4K, 1, 0); err != nil {
+			t.Fatalf("AppendOwnedChunkTransfer overflow direct spill: %v", err)
+		}
+		if got := st.LiveMemBytes() + extra.Load(); got > 8<<10 {
+			t.Fatalf("combined live+extra=%d exceeded shared cap 8 KiB", got)
+		}
+		if !st.parts[0].spilled {
+			t.Fatalf("expected partition 0 to spill directly when live+extra+chunk > cap")
+		}
+
+		// Now atomically transfer a 4 KiB oversize staging charge into a 4 KiB
+		// owned chunk on partition 1: post-transfer extra=1 KiB + live=4 KiB = 5 KiB <= 8 KiB!
+		chTransfer := make([]byte, 4<<10)
+		if err := st.AppendOwnedChunkTransfer(1, chTransfer, 1, 4<<10); err != nil {
+			t.Fatalf("AppendOwnedChunkTransfer atomic transfer: %v", err)
+		}
+		if extra.Load() != 1<<10 {
+			t.Fatalf("expected extra=1 KiB after 4 KiB atomic transfer, got %d", extra.Load())
+		}
+		if st.parts[1].memBytes != 4<<10 {
+			t.Fatalf("expected part 1 memBytes=4 KiB after transfer, got %d", st.parts[1].memBytes)
+		}
+		if got := st.LiveMemBytes() + extra.Load(); got > 8<<10 {
+			t.Fatalf("combined live+extra=%d exceeded shared cap 8 KiB after transfer", got)
+		}
+		st.releaseExtraMem(1 << 10)
+	})
 }

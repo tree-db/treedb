@@ -3170,4 +3170,80 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		t.Fatalf("expected partition 0 spilled directly")
 	}
 	directExtra.Store(0)
+
+	// 12. Two oversized records in different partitions that each fit the
+	//     shared Phase-1 cap individually (6 KiB each vs 8 KiB cap) but NOT
+	//     simultaneously (12 KiB > 8 KiB) must succeed by flushing completed
+	//     oversized records promptly and before failing the next reservation.
+	var twoExtra atomic.Int64
+	twoStore := newRadixSpillStore(2, 16384, t.TempDir())
+	defer twoStore.Close()
+	twoStore.spillTrigger = 8192
+	twoStore.spillWriterBufBytes = 1024
+	twoStore.setPhase1SharedBudget(&twoExtra, 8192)
+	stTwo := acquireRadixPhase1StagingBounded(2, 256)
+	wTwo := &radixPhase1Worker{
+		staging:     stTwo,
+		bufs:        stTwo.bufs,
+		counts:      stTwo.counts,
+		oversizeMem: &twoExtra,
+		oversizeCap: 8192,
+	}
+	defer wTwo.release()
+
+	// Stage a completed 6 KiB oversized record in partition 0.
+	b0, n0, err := wTwo.reserveBufSlow(0, 6144, twoStore)
+	if err != nil {
+		t.Fatalf("reserveBufSlow(part 0, 6144): %v", err)
+	}
+	b0[n0] = 0xAA
+	wTwo.bufs[0] = b0
+	wTwo.counts[0] = 1
+	// Now reserve a 6 KiB oversized record in partition 1: must flush partition
+	// 0's completed oversized record first and succeed without exceeding 8 KiB!
+	b1, n1, err := wTwo.reserveBufSlow(1, 6144, twoStore)
+	if err != nil {
+		t.Fatalf("reserveBufSlow(part 1, 6144) after part 0 oversized record: %v", err)
+	}
+	b1[n1] = 0xBB
+	wTwo.bufs[1] = b1
+	wTwo.counts[1] = 1
+	if err := wTwo.flushPart(1, twoStore); err != nil {
+		t.Fatalf("flushPart(1): %v", err)
+	}
+	if twoExtra.Load() != 0 {
+		t.Fatalf("oversize staging charge leaked: %d", twoExtra.Load())
+	}
+	if twoStore.PartitionRowCount(0) != 1 || twoStore.PartitionRowCount(1) != 1 {
+		t.Fatalf("partition row counts = (%d, %d), want (1, 1)", twoStore.PartitionRowCount(0), twoStore.PartitionRowCount(1))
+	}
+
+	// Also verify prompt flush via flushOversizeVarCursor releases staging
+	// immediately so a second worker can reserve right away.
+	cursors := wTwo.initVarCursors(2)
+	if err := wTwo.refillVarCursor(0, &cursors[0], 6144, twoStore); err != nil {
+		t.Fatalf("refillVarCursor(part 0, 6144): %v", err)
+	}
+	cursors[0].off = 6144
+	cursors[0].count = 1
+	if err := wTwo.flushOversizeVarCursor(0, &cursors[0], twoStore); err != nil {
+		t.Fatalf("flushOversizeVarCursor(part 0): %v", err)
+	}
+	if twoExtra.Load() != 0 {
+		t.Fatalf("flushOversizeVarCursor did not release oversize staging immediately: %d", twoExtra.Load())
+	}
+	// Peer worker can now immediately reserve a 6 KiB record under the same 8 KiB cap.
+	stPeer := acquireRadixPhase1StagingBounded(2, 256)
+	wPeer := &radixPhase1Worker{
+		staging:     stPeer,
+		bufs:        stPeer.bufs,
+		counts:      stPeer.counts,
+		oversizeMem: &twoExtra,
+		oversizeCap: 8192,
+	}
+	defer wPeer.release()
+	if err := wPeer.reserveOversizeBuf(1, 6144, twoStore); err != nil {
+		t.Fatalf("peer reserveOversizeBuf(6144) failed after worker 1 prompt flush: %v", err)
+	}
+	wPeer.releaseOversizePart(1)
 }

@@ -2820,6 +2820,54 @@ type radixPhase1Worker struct {
 	oversizeByPart   []int64
 }
 
+func (w *radixPhase1Worker) hasOversizePart(partIdx int) bool {
+	return partIdx < len(w.oversizeByPart) && w.oversizeByPart[partIdx] > 0
+}
+
+func (w *radixPhase1Worker) flushOversizeVarCursor(partIdx int, c *radixVarCursor, store *radixSpillStore) error {
+	if c.count > 0 {
+		w.bufs[partIdx] = w.bufs[partIdx][:c.off]
+		w.counts[partIdx] += c.count
+		c.count = 0
+	}
+	if err := w.flushPart(partIdx, store); err != nil {
+		c.base = nil
+		c.off = 0
+		c.cap = 0
+		return err
+	}
+	b := w.bufs[partIdx]
+	c.base = unsafe.Pointer(unsafe.SliceData(b))
+	c.off = uint32(len(b))
+	c.cap = uint32(cap(b))
+	return nil
+}
+
+func (w *radixPhase1Worker) flushOtherOversizeParts(skipPart int, store *radixSpillStore) error {
+	if store == nil || len(w.oversizeByPart) == 0 {
+		return nil
+	}
+	for j, charged := range w.oversizeByPart {
+		if j == skipPart || charged <= 0 {
+			continue
+		}
+		if len(w.bufs[j]) > 0 && w.counts[j] > 0 {
+			if err := w.flushPart(j, store); err != nil {
+				return err
+			}
+		} else {
+			if w.staging != nil && w.staging.slotCap > 0 {
+				off := j * w.staging.slotCap
+				w.bufs[j] = w.staging.slab[off : off : off+w.staging.slotCap]
+			} else {
+				w.bufs[j] = nil
+			}
+			w.releaseOversizePart(j)
+		}
+	}
+	return nil
+}
+
 func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSpillStore) error {
 	if w == nil || w.oversizeCap <= 0 || w.oversizeMem == nil {
 		return nil
@@ -2845,6 +2893,15 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			recordCharge()
 			return nil
 		}
+		// Flush any completed oversized records staged for other partitions on
+		// this worker first so they release their staging charges before failing.
+		if err := w.flushOtherOversizeParts(partIdx, store); err != nil {
+			return err
+		}
+		if store.tryReserveExtraMem(delta) {
+			recordCharge()
+			return nil
+		}
 		if store.liveMemBytes.Load() > 0 {
 			target := store.phase1Cap - w.oversizeMem.Load() - delta
 			if target < 0 {
@@ -2860,6 +2917,7 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 		}
 		return ErrMemoryLimitExceeded
 	}
+	flushedOther := false
 	evicted := false
 	for {
 		live := int64(0)
@@ -2868,6 +2926,13 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 		}
 		cur := w.oversizeMem.Load()
 		if live+cur+delta > w.oversizeCap {
+			if !flushedOther && store != nil {
+				flushedOther = true
+				if err := w.flushOtherOversizeParts(partIdx, store); err != nil {
+					return err
+				}
+				continue
+			}
 			if !evicted && store != nil && live > 0 {
 				evicted = true
 				target := w.oversizeCap - cur - delta
@@ -5076,6 +5141,11 @@ func (w *radixPhase1Worker) flushLocalPreAggCrossPart(
 			}
 			bufs[partIdx] = b
 			counts[partIdx]++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
 		}
 
 	case radixShapeInt64Pair:
@@ -5112,6 +5182,11 @@ func (w *radixPhase1Worker) flushLocalPreAggCrossPart(
 			}
 			bufs[partIdx] = b
 			counts[partIdx]++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	lp.resetWindow()
@@ -5336,6 +5411,12 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 
 	case radixShapeInt64Int64String:
@@ -5610,6 +5691,12 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 	}
 	w.syncVarCursors(cursors)
@@ -15971,6 +16058,12 @@ func (cp *CompiledPlan) emitRadixDictPreAggCountSparse(
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 		w.syncVarCursors(cursors)
 	}
@@ -16128,6 +16221,12 @@ func (cp *CompiledPlan) emitRadixDictPreAggCountDense(
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 	} else {
 		var dictArenaBase unsafe.Pointer
@@ -16204,6 +16303,12 @@ func (cp *CompiledPlan) emitRadixDictPreAggCountDense(
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 	}
 	w.syncVarCursors(cursors)
@@ -16309,6 +16414,11 @@ func (cp *CompiledPlan) emitRadixDictPreAggAggs(
 		writePreAggStrStates(b[n:], 0, h, aggs, dictAggs[base:base+numAggs], sb, ss, useStr)
 		bufs[partIdx] = b
 		counts[partIdx]++
+		if w.hasOversizePart(partIdx) {
+			if err := w.flushPart(partIdx, store); err != nil {
+				return err
+			}
+		}
 	}
 	if nullSeen {
 		h := radixHashString(nil, true, 0)
@@ -16437,6 +16547,12 @@ func (cp *CompiledPlan) emitRadixDictPreAggDistinct(
 		}
 		c.off = off + uint32(need)
 		c.count++
+		if w.hasOversizePart(partIdx) {
+			if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+				w.syncVarCursors(cursors)
+				return err
+			}
+		}
 	}
 	w.syncVarCursors(cursors)
 	if nullSeen {
@@ -17603,6 +17719,11 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 			writePreAggStrStates(b[n:], byte(mask&1), h, plan.aggs, singleRowStates, sb, ss, useStr)
 			bufs[partIdx] = b
 			counts[partIdx]++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if plan.dictPreAggStrNoAgg {
@@ -17637,6 +17758,11 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 			}
 			bufs[partIdx] = b
 			counts[partIdx]++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 
@@ -17712,6 +17838,11 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		}
 		bufs[partIdx] = b
 		counts[partIdx]++
+		if w.hasOversizePart(partIdx) {
+			if err := w.flushPart(partIdx, store); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -18026,6 +18157,11 @@ func scatterDenseI64StrCodes[C ~int64 | ~uint32](
 					}
 					c.off = off + uint32(need)
 					c.count++
+					if w.hasOversizePart(partIdx) {
+						if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+							return err
+						}
+					}
 					return nil
 				}
 				need := 28 + strLen
@@ -18042,6 +18178,11 @@ func scatterDenseI64StrCodes[C ~int64 | ~uint32](
 				}
 				c.off = off + uint32(need)
 				c.count++
+				if w.hasOversizePart(partIdx) {
+					if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+						return err
+					}
+				}
 				return nil
 			}
 			h := radixHashInt64String(k0, nil, 2, 0)
@@ -18193,6 +18334,11 @@ func scatterDenseI64StrCodes[C ~int64 | ~uint32](
 				}
 				c.off = off + uint32(need)
 				c.count++
+				if w.hasOversizePart(partIdx) {
+					if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+						return err
+					}
+				}
 				return nil
 			}
 			need := 28 + strLen
@@ -18209,6 +18355,11 @@ func scatterDenseI64StrCodes[C ~int64 | ~uint32](
 			}
 			c.off = off + uint32(need)
 			c.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, c, store); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		h := radixHashInt64String(k0, nil, 2, 0)
@@ -18952,6 +19103,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					}
 					cur.off = off + uint32(need)
 					cur.count++
+					if w.hasOversizePart(partIdx) {
+						if err := w.flushOversizeVarCursor(partIdx, cur, store); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
 					continue
 				}
 				var k1 int64
@@ -19002,6 +19159,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				}
 				cur.off = off + uint32(need)
 				cur.count++
+				if w.hasOversizePart(partIdx) {
+					if err := w.flushOversizeVarCursor(partIdx, cur, store); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
 			}
 		}
 		w.syncVarCursors(cursors)
@@ -19092,6 +19255,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				}
 				cur.off = off + uint32(need)
 				cur.count++
+				if w.hasOversizePart(partIdx) {
+					if err := w.flushOversizeVarCursor(partIdx, cur, store); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
 			}
 		}
 		w.syncVarCursors(cursors)
@@ -19172,6 +19341,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				}
 				cur.off = off + uint32(need)
 				cur.count++
+				if w.hasOversizePart(partIdx) {
+					if err := w.flushOversizeVarCursor(partIdx, cur, store); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
 			}
 		}
 		w.syncVarCursors(cursors)
@@ -19257,6 +19432,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 			}
 			cur.off = off + uint32(need)
 			cur.count++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushOversizeVarCursor(partIdx, cur, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
 		}
 	}
 	w.syncVarCursors(cursors)

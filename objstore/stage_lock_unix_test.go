@@ -713,7 +713,7 @@ func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *te
 	t.Setenv("TEMP", badTmp)
 	if dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error when os.TempDir() fails stat with ENOTDIR, got dir=%q", dir)
@@ -739,7 +739,7 @@ func TestStageSnapshot_RejectsWriteOnlyMode0300Root(t *testing.T) {
 
 	if dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: root0300,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error for mode-0300 staging root, got dir=%q", dir)
@@ -866,7 +866,7 @@ func TestStageSnapshot_CleanupRetryableOnLocklessStage(t *testing.T) {
 
 	var cleanupErrs []error
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
 	if err != nil {
@@ -932,7 +932,7 @@ func TestStageSnapshot_FailedStagingReleasesLockForSweep(t *testing.T) {
 	verifySentinel := errors.New("verify boom")
 	dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot:    stagingRoot,
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		VerifySnapshot: func(context.Context, string) error { return verifySentinel },
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
@@ -980,7 +980,7 @@ func TestStageSnapshot_CleanupRetriesOwnerLockRemoval(t *testing.T) {
 	var cleanupErrs []error
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot:    stagingRoot,
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
 	if err != nil {
@@ -1065,7 +1065,7 @@ func TestStageSnapshot_CleanupOnCleanupErrorReentrant(t *testing.T) {
 		reentered bool
 	)
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
-		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+		LiveDB: d,
 		OnCleanupError: func(error) {
 			if !reentered && roSub != "" {
 				reentered = true
@@ -1113,7 +1113,7 @@ func TestStageSnapshot_CleanupRetriesQuarantinedStageWhenOriginalOccupied(t *tes
 	var cleanupErrs []error
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot:    stagingRoot,
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
 	if err != nil {
@@ -1407,7 +1407,7 @@ func TestStageSnapshot_CleanupOnErrorHonorsCanceledContext(t *testing.T) {
 		go func() {
 			_, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 				StagingRoot: stagingRoot,
-				Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+				LiveDB:      d,
 				VerifySnapshot: func(context.Context, string) error {
 					rel, acq, rErr := acquireStagingRootLock(context.Background(), stagingRoot, true)
 					if rErr != nil || !acq {
@@ -1468,7 +1468,7 @@ func TestStageSnapshot_CleanupOnErrorHonorsCanceledContext(t *testing.T) {
 		verifyErr := errors.New("verify failed")
 		_, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 			StagingRoot: stagingRoot,
-			Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+			LiveDB:      d,
 			VerifySnapshot: func(context.Context, string) error {
 				cancel()
 				return verifyErr
@@ -1637,7 +1637,7 @@ func TestStageSnapshot_CleanupPreservesReplacedOwnerLock(t *testing.T) {
 	}
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir: %v", err)
@@ -1793,7 +1793,7 @@ func TestStageSnapshot_CleanupRetryPreservesReplacedQuarantineWrapper(t *testing
 	}
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir: %v", err)
@@ -1885,7 +1885,7 @@ func TestStageSnapshot_FailedLocklessStagingReturnsRetryableCleanup(t *testing.T
 	var cleanupErrs []error
 	verifyErr := errors.New("verify boom")
 	dir, retryCleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		VerifySnapshot: func(context.Context, string) error { return verifyErr },
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
@@ -1932,7 +1932,7 @@ func TestStageSnapshot_ExplicitRootWorksWhenTMPDIRMissing(t *testing.T) {
 
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir with explicit root and missing TMPDIR: %v", err)
@@ -1962,7 +1962,7 @@ func TestStageSnapshot_VerifySnapshotPanicCleansUpAndReleasesLock(t *testing.T) 
 		defer func() { recovered = recover() }()
 		_, _, _ = StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 			StagingRoot: stagingRoot,
-			Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+			LiveDB:      d,
 			VerifySnapshot: func(context.Context, string) error {
 				panic(panicVal)
 			},
@@ -2002,7 +2002,7 @@ func TestStageSnapshot_OnCleanupErrorPanicReleasesOwnerLockForSweep(t *testing.T
 		defer func() { recovered = recover() }()
 		_, _, _ = StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 			StagingRoot:    stagingRoot,
-			Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+			LiveDB:         d,
 			VerifySnapshot: func(context.Context, string) error { return errors.New("verify failed") },
 			OnCleanupError: func(error) { panic(cleanupPanic) },
 		})
@@ -2031,7 +2031,7 @@ func TestStageSnapshot_RetryQuarantinedStageWithMissingNonceViaOwnerRecord(t *te
 	var cleanupErrs []error
 	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot:    stagingRoot,
-		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		LiveDB:         d,
 		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 	})
 	if err != nil {
@@ -2099,9 +2099,12 @@ func TestStageSnapshot_CanceledContextSkipsCheckpoint(t *testing.T) {
 	called := false
 	if _, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint: func(context.Context) error {
-			called = true
-			return nil
+		LiveDB: checkpointHookDB{
+			dir: dbDir,
+			checkpoint: func() error {
+				called = true
+				return nil
+			},
 		},
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)

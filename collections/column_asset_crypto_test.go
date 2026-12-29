@@ -707,4 +707,75 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 	); errors.Is(err, crypto.ErrAuthFailed) {
 		t.Fatalf("typed-column vector setup failed auth with ro1.FrameCipher(): %v", err)
 	}
+
+	// Verify InspectTypedColumnPartMetadata binds readCache.cipher to the
+	// reading handle's FrameCipher while ro2 shadows keyID=2.
+	_, srcCol, closeSrc, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+	defer closeSrc()
+	srcView, closeSrcView, err := srcCol.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanAllSidecars())
+	if err != nil {
+		t.Fatalf("prepare source view for InspectTypedColumnPartMetadata: %v", err)
+	}
+	if len(srcView.AssetRefs) != 1 || len(srcView.TypedColumnPartRefs) != 1 {
+		closeSrcView()
+		t.Fatalf("source fixture refs row=%d typed=%d want 1/1", len(srcView.AssetRefs), len(srcView.TypedColumnPartRefs))
+	}
+	srcRow := srcView.AssetRefs[0]
+	srcTyped := srcView.TypedColumnPartRefs[0]
+	typedPlain, err := readColumnPhysicalAssetFromManager(srcView.ColumnAssetRootDir, srcTyped.Ref)
+	if err != nil {
+		closeSrcView()
+		t.Fatalf("read source typed part: %v", err)
+	}
+	typedCfg := srcView.FullConfig
+	closeSrcView()
+
+	RegisterColumnAssetCipher(rootDir, colAssetCipher)
+	typedApp, typedAppErr := newColumnPhysicalAssetSegmentAppender(rootDir, typedCfg, columnAssetM12ASegmentFileID+1)
+	if typedAppErr != nil {
+		UnregisterColumnAssetCipher(rootDir)
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender(typed): %v", typedAppErr)
+	}
+	encTypedRefs, err := typedApp.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: typedPlain, kind: srcTyped.Ref.Kind, generation: srcTyped.Ref.Generation, partID: srcTyped.Ref.PartID},
+	})
+	typedCloseErr := typedApp.close()
+	UnregisterColumnAssetCipher(rootDir)
+	if err != nil || typedCloseErr != nil || len(encTypedRefs) != 1 {
+		t.Fatalf("append encrypted typed part: err=%v closeErr=%v refs=%d", err, typedCloseErr, len(encTypedRefs))
+	}
+	rowVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		Ref:      srcRow.Ref,
+		Rows:     srcRow.Rows,
+		Bytes:    srcRow.Ref.Length,
+		PartRole: srcRow.Role,
+		Reason:   string(srcRow.Reason),
+	})
+	if err != nil {
+		t.Fatalf("encode row manifest record: %v", err)
+	}
+	typedVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		Ref:      encTypedRefs[0],
+		Rows:     srcTyped.Rows,
+		Bytes:    encTypedRefs[0].Length,
+		PartRole: srcTyped.Role,
+		Reason:   string(srcTyped.Reason),
+	})
+	if err != nil {
+		t.Fatalf("encode typed manifest record: %v", err)
+	}
+	recs := []columnManifestRecord{
+		{key: columnManifestPartRecordKey(srcRow.Ref.Generation, srcRow.Ref.PartID), value: rowVal},
+		{key: columnManifestPartRecordKey(encTypedRefs[0].Generation, encTypedRefs[0].PartID), value: typedVal},
+	}
+	if _, err := inspectTypedColumnPartMetadataFromRecords(context.Background(), ro2, typedCfg, recs, false); err == nil {
+		t.Fatal("expected inspectTypedColumnPartMetadataFromRecords with conflicting ro2 to fail")
+	}
+	summaries, err := inspectTypedColumnPartMetadataFromRecords(context.Background(), ro1, typedCfg, recs, false)
+	if err != nil {
+		t.Fatalf("inspectTypedColumnPartMetadataFromRecords with ro1 failed while ro2 shadows keyID=2: %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Generation != srcRow.Ref.Generation || summaries[0].Rows != srcRow.Rows || summaries[0].TypedPartBytes != encTypedRefs[0].Length {
+		t.Fatalf("unexpected metadata summaries: %+v (want gen=%d rows=%d bytes=%d)", summaries, srcRow.Ref.Generation, srcRow.Rows, encTypedRefs[0].Length)
+	}
 }

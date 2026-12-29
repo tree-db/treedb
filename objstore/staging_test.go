@@ -17,6 +17,14 @@ import (
 	"treedb.dev/internal/lockfile"
 )
 
+type checkpointHookDB struct {
+	dir        string
+	checkpoint func() error
+}
+
+func (c checkpointHookDB) Dir() string       { return c.dir }
+func (c checkpointHookDB) Checkpoint() error { return c.checkpoint() }
+
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
 	t.Helper()
 	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dir)
@@ -222,7 +230,7 @@ func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) 
 		t.Fatalf("symlink db dir: %v", err)
 	}
 	staged, cleanup, err := StageSnapshotDir(ctx, symDBDir, StageDirOptions{
-		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+		LiveDB: d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir on symlinked dbDir: %v", err)
@@ -260,9 +268,12 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	checkpointCalled := false
 	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint: func(context.Context) error {
-			checkpointCalled = true
-			return d.Checkpoint()
+		LiveDB: checkpointHookDB{
+			dir: d.Dir(),
+			checkpoint: func() error {
+				checkpointCalled = true
+				return d.Checkpoint()
+			},
 		},
 	})
 	if err != nil {
@@ -325,7 +336,7 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	if stagedOver, cleanupOver, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
 		MaxBytes:    8,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanupOver()
 		t.Fatalf("expected ErrStagingBudgetExceeded for 8-byte cap, got dir=%q", stagedOver)
@@ -383,7 +394,7 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	}
 	sentinel := errors.New("checkpoint boom")
 	if _, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
-		Checkpoint: func(context.Context) error { return sentinel },
+		LiveDB: checkpointHookDB{dir: d.Dir(), checkpoint: func() error { return sentinel }},
 	}); !errors.Is(err, sentinel) {
 		t.Fatalf("expected checkpoint error %v, got %v", sentinel, err)
 	}
@@ -559,7 +570,7 @@ func TestStageSnapshot_RejectsUnfinishedIndexSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
-		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+		LiveDB: d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error for live DB with index.db.new.ready, got dir=%q", dir)
@@ -848,7 +859,7 @@ func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T
 	}
 	staged, cleanup, err := StageSnapshotDir(ctx, corruptDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return nil },
+		LiveDB:      checkpointHookDB{dir: corruptDir, checkpoint: func() error { return nil }},
 	})
 	_ = lk.Close()
 	if err == nil {
@@ -894,7 +905,7 @@ func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T
 
 	if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		badCleanup()
 		t.Fatalf("expected live encrypted store without VerifySnapshot to fail closed, got dir=%q", badDir)
@@ -905,7 +916,7 @@ func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T
 	verified := false
 	okDir, okCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 		VerifySnapshot: func(_ context.Context, stageDir string) error {
 			roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, stageDir)
 			roOpts.ReadOnly = true
@@ -988,7 +999,7 @@ func TestStageSnapshot_LivePermanentVerifySnapshotErrorNotRetried(t *testing.T) 
 	dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
 		MaxBytes:    oneAttemptBudget,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 		VerifySnapshot: func(context.Context, string) error {
 			calls++
 			return wrappedSentinel
@@ -1039,7 +1050,7 @@ func TestStageSnapshot_RelativeTMPDIRReturnsAbsoluteAndCleansUpAfterChdir(t *tes
 	t.Setenv("TEMP", relTmp)
 
 	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
-		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+		LiveDB: d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir(relative TMPDIR=%q): %v", relTmp, err)
@@ -1073,7 +1084,7 @@ func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
 	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir: %v", err)
@@ -1156,11 +1167,11 @@ func TestStageSnapshot_SameProcessReadOnlyHandleWithoutCheckpoint(t *testing.T) 
 	}
 	defer func() { _ = ro.Close() }()
 
-	// StageSnapshotDir must succeed with Checkpoint == nil alongside an open
+	// StageSnapshotDir must succeed with LiveDB == nil alongside an open
 	// read-only handle in the same process.
 	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{})
 	if err != nil {
-		t.Fatalf("StageSnapshotDir(same-process ReadOnly, nil Checkpoint): %v", err)
+		t.Fatalf("StageSnapshotDir(same-process ReadOnly, nil LiveDB): %v", err)
 	}
 	defer cleanup()
 	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
@@ -1190,9 +1201,12 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	checkpointCalled := false
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: dbDir,
-		Checkpoint: func(context.Context) error {
-			checkpointCalled = true
-			return d.Checkpoint()
+		LiveDB: checkpointHookDB{
+			dir: d.Dir(),
+			checkpoint: func() error {
+				checkpointCalled = true
+				return d.Checkpoint()
+			},
 		},
 	}); err == nil {
 		cleanup()
@@ -1213,7 +1227,7 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	nested := filepath.Join(dbDir, "staging-sub")
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: nested,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error for nested stagingRoot %q, got dir=%q", nested, dir)
@@ -1229,14 +1243,14 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	}
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: symToDB,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error for symlinked stagingRoot == dbDir, got dir=%q", dir)
 	}
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: filepath.Join(symToDB, "sub"),
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	}); err == nil {
 		cleanup()
 		t.Fatalf("expected error for symlinked nested stagingRoot, got dir=%q", dir)
@@ -1253,9 +1267,12 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	}
 	tmpCheckpointCalled := false
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
-		Checkpoint: func(context.Context) error {
-			tmpCheckpointCalled = true
-			return d.Checkpoint()
+		LiveDB: checkpointHookDB{
+			dir: d.Dir(),
+			checkpoint: func() error {
+				tmpCheckpointCalled = true
+				return d.Checkpoint()
+			},
 		},
 	}); err == nil {
 		cleanup()
@@ -1292,7 +1309,7 @@ func TestStageSnapshot_RelativeDBDirWithAbsoluteDisjointStagingRoot(t *testing.T
 	// Disjoint absolute stagingRoot must succeed with relative dbDir.
 	staged, cleanup, err := StageSnapshotDir(ctx, relDBDir, StageDirOptions{
 		StagingRoot: stagingRoot,
-		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		LiveDB:      d,
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir(relDBDir=%q, absStagingRoot=%q): %v", relDBDir, stagingRoot, err)
@@ -1392,7 +1409,7 @@ func TestStageSnapshot_SkipsLocksWhenExplicitRootIsOSTempDir(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 				StagingRoot: tc.root,
-				Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+				LiveDB:      d,
 			})
 			if err != nil {
 				t.Fatalf("StageSnapshotDir(%q): %v", tc.root, err)
@@ -1412,5 +1429,68 @@ func TestStageSnapshot_SkipsLocksWhenExplicitRootIsOSTempDir(t *testing.T) {
 				t.Fatalf("expected no sibling owner lock %q when explicit root resolves to os.TempDir(), stat err=%v", stageOwnerLockPath(staged), err)
 			}
 		})
+	}
+}
+
+func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
+	ctx := context.Background()
+	dirA := filepath.Join(t.TempDir(), "db-a")
+	dirB := filepath.Join(t.TempDir(), "db-b")
+	dbA := openStagingTestDB(t, dirA)
+	defer func() { _ = dbA.Close() }()
+	dbB := openStagingTestDB(t, dirB)
+	defer func() { _ = dbB.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	calledB := false
+	if dir, cleanup, err := StageSnapshotDir(ctx, dirA, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: dbB.Dir(),
+			checkpoint: func() error {
+				calledB = true
+				return dbB.Checkpoint()
+			},
+		},
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected mismatch error when LiveDB points to dirB, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("expected mismatch error, got %v", err)
+	}
+	if calledB {
+		t.Fatal("expected mismatched LiveDB.Checkpoint() not to be called")
+	}
+
+	calledEmpty := false
+	if dir, cleanup, err := StageSnapshotDir(ctx, dirA, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: "",
+			checkpoint: func() error {
+				calledEmpty = true
+				return nil
+			},
+		},
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected empty-dir error for LiveDB, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "empty directory") {
+		t.Fatalf("expected empty directory error, got %v", err)
+	}
+	if calledEmpty {
+		t.Fatal("expected empty-dir LiveDB.Checkpoint() not to be called")
+	}
+
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no staged entries in %q, got %d", stagingRoot, len(entries))
 	}
 }

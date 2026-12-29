@@ -47,6 +47,13 @@ const (
 	snapshotStageLockFileName    = "LOCK"
 )
 
+// CheckpointDB is a live database handle bound to the source directory being
+// staged by StageSnapshotDir. *db.DB satisfies this interface directly.
+type CheckpointDB interface {
+	Dir() string
+	Checkpoint() error
+}
+
 // StageDirOptions configures StageSnapshotDir.
 type StageDirOptions struct {
 	// StagingRoot is an optional dedicated directory under which temporary
@@ -57,15 +64,16 @@ type StageDirOptions struct {
 	// (metadata files, .log segments, and .tca column assets). Zero means
 	// unbounded.
 	MaxBytes int64
-	// Checkpoint is an optional pre-stage callback run before resolving and
-	// staging dbDir. Required when dbDir is held exclusively by a live RW store
-	// (so acknowledged writes are flushed out of wal/ before staging); closed or
-	// read-only unencrypted stores verified via db.PrepareSnapshot may leave it
-	// nil. Closed encrypted stores are not supported by verified closed-store
-	// staging because db.PrepareSnapshot opens the source without a key ring;
-	// open encrypted stores with their key ring and pass Checkpoint (and
-	// VerifySnapshot) instead.
-	Checkpoint func(context.Context) error
+	// LiveDB is an optional live database handle bound to dbDir. When non-nil,
+	// StageSnapshotDir resolves dbDir and verifies LiveDB.Dir() refers to the
+	// same directory before calling LiveDB.Checkpoint(). Required when dbDir is
+	// held exclusively by a live RW store (so acknowledged writes are flushed
+	// out of wal/ before staging); closed or read-only unencrypted stores
+	// verified via db.PrepareSnapshot may leave it nil. Closed encrypted stores
+	// are not supported by verified closed-store staging because
+	// db.PrepareSnapshot opens the source without a key ring; open encrypted
+	// stores with their key ring and pass LiveDB (and VerifySnapshot) instead.
+	LiveDB CheckpointDB
 	// VerifySnapshot is an optional verifier invoked on the private rebound
 	// stageDir copy (with no LOCK file present) after staging a live or
 	// PrivateClosed snapshot. Callers staging encrypted live stores supply a
@@ -673,7 +681,32 @@ func waitRetryBackoff(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// StageSnapshotDir optionally checkpoints dbDir and materializes an isolated
+func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
+	if d == nil {
+		return nil
+	}
+	dbDir := strings.TrimSpace(d.Dir())
+	if dbDir == "" {
+		return errors.New("objstore: open DB has empty directory")
+	}
+	cleanDBDir := filepath.Clean(dbDir)
+	cleanLocalDir := filepath.Clean(localDir)
+	dbInfo, err := os.Stat(cleanDBDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat open DB directory %q: %w", cleanDBDir, err)
+	}
+	localInfo, err := os.Stat(cleanLocalDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	}
+	if !os.SameFile(dbInfo, localInfo) {
+		return fmt.Errorf("objstore: localDir %q does not match open DB directory %q", cleanLocalDir, cleanDBDir)
+	}
+	return nil
+}
+
+// StageSnapshotDir optionally checkpoints opts.LiveDB (after verifying its
+// directory matches dbDir) and materializes an isolated physical snapshot
 // physical snapshot directory (copying metadata files, .log segments, and .tca
 // column assets bounded to their captured size) so uploads never read a
 // mutating live DB directory. When opts.StagingRoot is non-empty and distinct
@@ -723,11 +756,6 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	if opts.Checkpoint != nil {
-		if err := opts.Checkpoint(ctx); err != nil {
-			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
-		}
-	}
 	absDir, err := filepath.Abs(filepath.Clean(dbDir))
 	if err != nil {
 		return "", nil, fmt.Errorf("objstore: resolve snapshot source %q: %w", dbDir, err)
@@ -738,10 +766,24 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 
 	if effectiveRoot != "" {
-		// Re-validate against the resolved source DB directory BEFORE creating
-		// any directory inside dbDir.
+		// Re-validate against the resolved source DB directory BEFORE running
+		// Checkpoint or creating any directory inside dbDir.
 		if err := validateStagingRootAgainstDirsCtx(ctx, effectiveRoot, []string{resolvedDir}); err != nil {
 			return "", nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if opts.LiveDB != nil {
+		if err := verifyLiveDBDirMatches(opts.LiveDB, resolvedDir); err != nil {
+			return "", nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		if err := opts.LiveDB.Checkpoint(); err != nil {
+			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
 		}
 	}
 	if stagingRoot != "" {
@@ -1030,7 +1072,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			handedOff = true
 			return stageDir, stageCleanup, nil
 		}
-		if opts.Checkpoint != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {
+		if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {
 			if _, idxErr := os.Stat(filepath.Join(resolvedDir, "index.db")); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
 				if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
 					return "", nil, sleepErr
@@ -1041,7 +1083,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		break
 	}
 	if errors.Is(prepErr, crypto.ErrMissingKeyRing) {
-		return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.Checkpoint for live staging): %w", prepErr)
+		return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.LiveDB for live staging): %w", prepErr)
 	}
 	if opts.PrivateClosed && isMissingLockErr(prepErr) {
 		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
@@ -1059,14 +1101,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		handedOff = true
 		return stageDir, stageCleanup, nil
 	}
-	missingDuringLiveSwap := opts.Checkpoint != nil && isMissingCanonicalIndexDuringSwap(resolvedDir, prepErr)
+	missingDuringLiveSwap := opts.LiveDB != nil && isMissingCanonicalIndexDuringSwap(resolvedDir, prepErr)
 	if !errors.Is(prepErr, db.ErrLocked) && !missingDuringLiveSwap {
 		return "", nil, prepErr
 	}
-	// Require Checkpoint on the live exclusive-writer fallback so
-	// uncheckpointed cached writes in wal/ are never silently omitted.
-	if opts.Checkpoint == nil {
-		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.Checkpoint: %w", resolvedDir, db.ErrLocked)
+	// Require LiveDB on the live exclusive-writer fallback so uncheckpointed
+	// cached writes in wal/ are never silently omitted.
+	if opts.LiveDB == nil {
+		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.LiveDB: %w", resolvedDir, db.ErrLocked)
 	}
 
 	// Live RW stores hold LOCK_EX via flock, so retry metadata-verified staging

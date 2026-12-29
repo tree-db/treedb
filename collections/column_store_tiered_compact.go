@@ -102,14 +102,17 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 	if c == nil {
 		return nil, errCollectionNil
 	}
-	if c.db == nil {
-		return nil, errCollectionDBNil
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.nativeJSON != nil {
+		return c.inspectNativeTypedColumnPartMetadata(ctx)
+	}
+	if c.db == nil {
+		return nil, errCollectionDBNil
 	}
 	if _, err := c.FlushColumnarBuffer(); err != nil {
 		return nil, err
@@ -121,11 +124,50 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 	if err != nil {
 		return nil, err
 	}
+	return inspectTypedColumnPartMetadataFromRecords(ctx, c.db, state.cfg, state.records, c.nativeOperationLocalReads)
+}
 
+func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) ([]CompactedPartMetadataSummary, error) {
+	if c.manager.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = read.Close() }()
+	if read.database == nil || !nativeTypedMeta(read.meta) || read.collection == nil {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if read.meta.Options.ColumnStore == nil || !read.meta.Options.ColumnStore.Enabled {
+		return nil, errors.New("collections: column store compaction requires enabled column_store")
+	}
+	cfg := read.meta.Options.ColumnStore.copy()
+	if cfg.AssetManager == nil {
+		return nil, errors.New("collections: column store compaction requires column asset manager metadata")
+	}
+	manifest, ok := read.collection.domains.Get("column/manifest")
+	if !ok {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	records, err := loadColumnManifestRecordsFromRoot(read.capture.Snapshot(), manifest.baseRoot)
+	if err != nil {
+		return nil, err
+	}
+	return inspectTypedColumnPartMetadataFromRecords(ctx, read.database, cfg, records, true)
+}
+
+func inspectTypedColumnPartMetadataFromRecords(
+	ctx context.Context,
+	handle *backenddb.DB,
+	cfg ColumnStoreConfig,
+	records []columnManifestRecord,
+	operationLocal bool,
+) ([]CompactedPartMetadataSummary, error) {
 	genRows := make(map[uint64]int)
 	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
 	aggNamesByGen := make(map[uint64][]string)
-	for _, rec := range state.records {
+	for _, rec := range records {
 		switch {
 		case bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes):
 			part, err := decodeColumnManifestPartRecord(rec.value)
@@ -158,17 +200,18 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 	sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
 
 	int64TypedCols := make([]string, 0)
-	for _, col := range state.cfg.Columns {
+	for _, col := range cfg.Columns {
 		if col.ValueType == ColumnStoreValueInt64 && columnStoreColumnIsTypedColumnPart(col) {
 			int64TypedCols = append(int64TypedCols, col.Name)
 		}
 	}
 
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(handle.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
 	if err != nil {
 		return nil, err
 	}
-	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.cipher = handle.FrameCipher()
+	readCache.operationLocal = operationLocal
 	defer func() { _ = readCache.close() }()
 
 	summaries := make([]CompactedPartMetadataSummary, 0, len(gens))

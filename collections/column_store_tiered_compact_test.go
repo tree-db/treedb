@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
@@ -1724,5 +1725,81 @@ func TestTieredCompactSinglePassReclaimsSupersededL0Segments(t *testing.T) {
 		if getErr != nil || len(doc) == 0 {
 			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
 		}
+	}
+}
+
+func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
+	if !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("stable relative namespace unavailable")
+	}
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() {
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf("owner.Close: %v", closeErr)
+		}
+	}()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() {
+		if closeErr := mgr.Close(); closeErr != nil {
+			t.Errorf("mgr.Close: %v", closeErr)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "native_meta_docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{
+					{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_meta_docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.nativeJSON == nil || col.db != nil {
+		t.Fatalf("expected native typed collection with nativeJSON!=nil and db==nil, got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
+	}
+	ids := [][]byte{[]byte("d1"), []byte("d2"), []byte("d3"), []byte("d4")}
+	docs := [][]byte{
+		[]byte(`{"ts":10}`),
+		[]byte(`{"ts":20}`),
+		[]byte(`{"ts":30}`),
+		[]byte(`{"ts":40}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(native): %v", err)
+	}
+	if len(parts) == 0 {
+		t.Fatal("expected at least one typed-column part metadata summary")
+	}
+	var totalRows int
+	for _, part := range parts {
+		totalRows += part.Rows
+	}
+	if totalRows != len(ids) {
+		t.Fatalf("total rows=%d want %d (parts=%+v)", totalRows, len(ids), parts)
 	}
 }

@@ -69,6 +69,11 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 			return 0, errFP32ImageBoundLayout
 		}
 		n.add(64 + int64(align-1) + int64(len("part_dictionaries")) + 4 + 4 + int64(len(name)) + 4)
+		if imageOpts.PerColumnDictionaryBlocks {
+			// Indexed v2 dictionaries use a 12-byte header and a 36-byte+name
+			// index entry instead of raw's 4-byte count and 8-byte+name header.
+			n.add(int64(dictionaryIndexedHeaderBytes+dictionaryIndexedMinEntryBytes) - 12)
+		}
 		// Account for a potential v3 layout-contract auxiliary dictionary entry (name len + name + 20-byte section).
 		n.add(4 + int64(len(name)) + 20)
 		for value := range entries {

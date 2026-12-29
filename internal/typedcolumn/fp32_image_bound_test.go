@@ -129,6 +129,31 @@ func TestFP32ImageEncodedUpperBoundSnappy(t *testing.T) {
 	if _, err := FP32ImageEncodedUpperBound(opts, 1, ColumnPartImageOptions{SectionCompression: CompressionSnappy}); err == nil {
 		t.Fatal("unsupported ordinal ZSTD accepted")
 	}
+	// Verify v3 indexed per-column metadata dictionary bound holds for 1-row FP32 parts.
+	idxOpts := fp32BoundOptions()
+	idxPart, err := BuildColumnPart(9, idxOpts, Batch{
+		Rows:           1,
+		Columns:        map[string][]int64{"id": {0}},
+		Float32Vectors: map[string][]float32{"embedding": make([]float32, 8)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxImgOpts := ColumnPartImageOptions{
+		PerColumnDictionaryBlocks: true,
+		Dictionaries:              map[string]map[string]int64{"__treedb_adapter_metadata": {"m": 0}},
+	}
+	idxImg, err := BuildColumnPartImage(idxPart, idxImgOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBound, err := FP32ImageEncodedUpperBound(idxOpts, 1, idxImgOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(idxImg.Bytes)) > idxBound {
+		t.Fatalf("indexed dict FP32 encoded=%d exceeds bound=%d", len(idxImg.Bytes), idxBound)
+	}
 }
 
 func TestFP32ImageEncodedUpperBoundAdmission(t *testing.T) {

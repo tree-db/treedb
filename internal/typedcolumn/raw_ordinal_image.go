@@ -219,7 +219,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	bound.add(&meta, 16, pn, uint64(len(SortKeyAsc)))             // sort key
 	bound.add(&meta, 4, bound.product(uint64(g), 60+2*pn))        // marks
 	bound.add(&meta, rowLocatorContiguousPayloadBytes+4)          // locators, including empty representation
-	bound.add(&meta, 56+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
+	bound.add(&meta, 80+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
 	if list {
 		bound.add(&meta, 56)
 	}
@@ -230,6 +230,12 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	if uint64(len(imageOpts.Dictionaries)) > math.MaxUint32 {
 		return plan, ErrRawOrdinalImageUnsupported
 	}
+	var (
+		dictNameBytes    uint64
+		dictPayloadBytes uint64
+		maxDictRawBytes  uint64
+		maxDictEntries   uint64
+	)
 	for name, entries := range imageOpts.Dictionaries {
 		if uint64(len(entries)) > math.MaxUint32 {
 			return plan, ErrRawOrdinalImageUnsupported
@@ -237,15 +243,45 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 		if len(name) > maxColumnPartImageStringBytes {
 			return plan, ErrRawOrdinalImageUnsupported
 		}
-		bound.add(&meta, 2*(8+uint64(len(name)))) // raw and compact name/count
-		for text := range entries {
-			if len(text) > maxColumnPartImageStringBytes {
-				return plan, ErrRawOrdinalImageUnsupported
+		if uint64(len(entries)) > maxDictEntries {
+			maxDictEntries = uint64(len(entries))
+		}
+		bound.add(&dictNameBytes, uint64(len(name)))
+		var colRawBytes uint64
+		if imageOpts.PerColumnDictionaryBlocks {
+			// Indexed v2 table entry (36 + len(name)) plus v3 layout-contract
+			// auxiliary dictionary entry (4 + len(name) + 20).
+			bound.add(&meta, uint64(dictionaryIndexedMinEntryBytes)+uint64(len(name)), 24+uint64(len(name)))
+			for text := range entries {
+				if len(text) > maxColumnPartImageStringBytes {
+					return plan, ErrRawOrdinalImageUnsupported
+				}
+				entryBytes := 12 + uint64(len(text))
+				bound.add(&meta, entryBytes)
+				bound.add(&colRawBytes, entryBytes)
 			}
-			bound.add(&meta, 8+2*(4+uint64(len(text))))
+		} else {
+			bound.add(&meta, 2*(8+uint64(len(name)))) // raw and compact name/count
+			for text := range entries {
+				if len(text) > maxColumnPartImageStringBytes {
+					return plan, ErrRawOrdinalImageUnsupported
+				}
+				bound.add(&meta, 8+2*(4+uint64(len(text))))
+				bound.add(&colRawBytes, 12+uint64(len(text)))
+			}
+		}
+		bound.add(&dictPayloadBytes, colRawBytes)
+		if colRawBytes > maxDictRawBytes {
+			maxDictRawBytes = colRawBytes
 		}
 	}
-	bound.add(&meta, 4+12) // raw/compact dictionary headers
+	if len(imageOpts.Dictionaries) > 0 {
+		if imageOpts.PerColumnDictionaryBlocks {
+			bound.add(&meta, uint64(dictionaryIndexedHeaderBytes))
+		} else {
+			bound.add(&meta, 4+12) // raw/compact dictionary headers
+		}
+	}
 	stats := v.Type == ColumnTypeInt64 && !v.StatsDisabled
 	pruningPayload := uint64(0)
 	if stats {
@@ -320,8 +356,45 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	add(imageBound)
 	// Encoder dictionary/name sorting and stats/pruning envelope conversion.
 	array(uint64(len(imageOpts.Dictionaries)), unsafe.Sizeof(string("")))
+	array(uint64(len(imageOpts.Dictionaries)), unsafe.Sizeof(preparedDictionaryColumn{}))
+	array(maxDictEntries, 1)
 	for _, entries := range imageOpts.Dictionaries {
 		array(uint64(len(entries)), unsafe.Sizeof(dictionaryImageEntry{}))
+	}
+	if imageOpts.PerColumnDictionaryBlocks && len(imageOpts.Dictionaries) > 0 {
+		numDicts := uint64(len(imageOpts.Dictionaries))
+		dictWorkers := uint64(1)
+		if imageOpts.EncodeWorkers > 1 && numDicts > 1 {
+			dictWorkers = min(uint64(4), min(numDicts, uint64(imageOpts.EncodeWorkers)))
+		}
+		array(numDicts, unsafe.Sizeof(encodedIndexedDictionaryColumn{}))
+		// payloadBuf cap hint + doubling growth during per-column appends.
+		add(charge.product(2, dictPayloadBytes))
+		add(64 << 10)
+		array(dictWorkers, unsafe.Sizeof(indexedDictColScratch{}))
+		for w := uint64(0); w < dictWorkers; w++ {
+			add(maxDictRawBytes) // rawScratch
+			add(maxDictRawBytes) // frontScratch
+			if imageOpts.AllowFSSTDictionaries {
+				add(maxDictRawBytes)
+				add(512 << 10) // TrainFSST / BuildIndex scratch
+			}
+		}
+		if dictWorkers > 1 {
+			array(numDicts, unsafe.Sizeof(int(0)))
+			array(numDicts, unsafe.Sizeof(int(0)))
+			array(numDicts, unsafe.Sizeof(encodedIndexedDictResult{}))
+			array(numDicts, unsafe.Sizeof(error(nil)))
+			array(numDicts, 16)
+			add(dictPayloadBytes)
+		}
+		// Layout contract initial build, refresh build, and final certification
+		// each inspect the indexed v2 dictionary header and materialize aux entries.
+		for i := 0; i < 2; i++ {
+			array(charge.product(2, numDicts), unsafe.Sizeof(ColumnPartLayoutContractAuxDictionary{}))
+		}
+		array(numDicts, unsafe.Sizeof(ColumnPartLayoutContractAuxDictionary{}))
+		add(dictNameBytes)
 	}
 	array(1, unsafe.Sizeof(string("")))
 	array(1, unsafe.Sizeof(string("")))
@@ -406,6 +479,17 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	for i := 0; i < 2; i++ {
 		mapCharge(1, unsafe.Sizeof(""), unsafe.Sizeof(int(0)))
 		mapCharge(0, unsafe.Sizeof(""), unsafe.Sizeof(int(0)))
+	}
+	if imageOpts.PerColumnDictionaryBlocks && len(imageOpts.Dictionaries) > 0 {
+		numDicts := uint64(len(imageOpts.Dictionaries))
+		for i := 0; i < 3; i++ {
+			array(numDicts, unsafe.Sizeof(indexedDictionaryColumnEntry{}))
+			mapCharge(numDicts, unsafe.Sizeof(""), 0)
+			mapCharge(numDicts, unsafe.Sizeof(""), unsafe.Sizeof(indexedDictionaryColumnEntry{}))
+			mapCharge(2, unsafe.Sizeof(""), 0)
+			add(dictNameBytes)
+		}
+		mapCharge(numDicts, unsafe.Sizeof(""), 0) // seenAux in DecodeColumnPartLayoutContract
 	}
 	// Bounded helper/sort controls and boxed reflection values: one per actual
 	// sort invocation, plus builder/certification/accounting control records.

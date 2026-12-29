@@ -1871,6 +1871,92 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT (payload->>'x')::bigint FROM ins_fold WHERE id = 1`).Scan(&gotPX); err != nil || gotPX != 10 {
 				t.Fatalf("ins_fold payload.x after PAYLOAD.\"x\"+1 = %d err=%v, want 10", gotPX, err)
 			}
+
+			// #24 (PRRT_kwDOWSOVKs7J065O [P1]): exact-match domain check on tx increment for quoted "A" vs a.
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_case_d AS BIGINT CHECK (VALUE > 0)`); err != nil {
+				t.Fatalf("CREATE DOMAIN pos_case_d: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dom_case (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, "A" pos_case_d NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dom_case: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_case (id, a, "A") VALUES (1, 1, 1)`); err != nil {
+				t.Fatalf("seed dom_case: %v", err)
+			}
+			txDC, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx dom_case: %v", err)
+			}
+			if _, err := txDC.ExecContext(ctx, `UPDATE dom_case SET "A" = "A" - 2 WHERE id = 1`); err == nil {
+				_ = txDC.Rollback()
+				t.Fatalf("expected domain check error on tx UPDATE \"A\" = \"A\" - 2")
+			}
+			_ = txDC.Rollback()
+			txDC2, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx dom_case returning: %v", err)
+			}
+			var gotRetA int64
+			if err := txDC2.QueryRowContext(ctx, `UPDATE dom_case SET "A" = "A" - 2 WHERE id = 1 RETURNING "A"`).Scan(&gotRetA); err == nil {
+				_ = txDC2.Rollback()
+				t.Fatalf("expected domain check error on tx UPDATE \"A\" = \"A\" - 2 RETURNING \"A\"")
+			}
+			_ = txDC2.Rollback()
+			var checkA int64
+			if err := db.QueryRowContext(ctx, `SELECT "A" FROM dom_case WHERE id = 1`).Scan(&checkA); err != nil || checkA != 1 {
+				t.Fatalf("dom_case.\"A\" after rejected tx increments = %d err=%v, want 1", checkA, err)
+			}
+
+			// #25 (PRRT_kwDOWSOVKs7J03gt + PRRT_kwDOWSOVKs7J03gv): unquoted mixed-case FoldName column + ON CONFLICT.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE fold_phys (id BIGINT PRIMARY KEY, Email TEXT UNIQUE NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE fold_phys: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO fold_phys (id, email) VALUES (1, 'a@b')`); err != nil {
+				t.Fatalf("INSERT fold_phys email: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE fold_phys SET email = 'c@d' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE fold_phys email: %v", err)
+			}
+			var gotEmail string
+			if err := db.QueryRowContext(ctx, `SELECT "Email" FROM fold_phys WHERE id = 1`).Scan(&gotEmail); err != nil || gotEmail != "c@d" {
+				t.Fatalf("fold_phys.Email = %q err=%v, want c@d", gotEmail, err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO fold_phys (id, email) VALUES (2, 'c@d') ON CONFLICT (email) DO NOTHING`); err != nil {
+				t.Fatalf("ON CONFLICT (email) on physical Email UNIQUE: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fold_phys`).Scan(&cnt); err != nil || cnt != 1 {
+				t.Fatalf("fold_phys count after ON CONFLICT (email) = %d err=%v, want 1", cnt, err)
+			}
+
+			// #26 (PRRT_kwDOWSOVKs7J03gx): duplicate resolved INSERT paths rejected; distinct siblings allowed.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dup_ins (id BIGINT PRIMARY KEY, amount BIGINT, payload JSON) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dup_ins: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `INSERT INTO dup_ins (id, Amount, amount) VALUES (1, 1, 2)`)
+			assertSQLState(t, err, "42701", "duplicate resolved top-level INSERT column")
+			_, err = db.ExecContext(ctx, `INSERT INTO dup_ins (id, payload.x, PAYLOAD.x) VALUES (1, 1, 2)`)
+			assertSQLState(t, err, "42701", "duplicate resolved nested INSERT path")
+			if _, err := db.ExecContext(ctx, `INSERT INTO dup_ins (id, payload.x, payload.y) VALUES (1, 1, 2)`); err != nil {
+				t.Fatalf("distinct sibling nested INSERT paths failed: %v", err)
+			}
+
+			// #27 (PRRT_kwDOWSOVKs7J03g3): non-boolean cast in ON CONFLICT WHERE rejected with 42804.
+			_, err = db.ExecContext(ctx, `INSERT INTO ub_mid (id, v) VALUES (3, 1) ON CONFLICT (id) WHERE 42::bigint DO NOTHING`)
+			assertSQLState(t, err, "42804", "non-boolean cast in ON CONFLICT WHERE")
+
+			// #28 (addendum): quoted excluded."A" preserved in ON CONFLICT DO UPDATE expression.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE oc_qexpr (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, "A" BIGINT NOT NULL, copied BIGINT NOT NULL DEFAULT 0) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE oc_qexpr: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_qexpr (id, a, "A") VALUES (1, 1, 2)`); err != nil {
+				t.Fatalf("seed oc_qexpr: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_qexpr (id, a, "A") VALUES (1, 10, 99) ON CONFLICT (id) DO UPDATE SET copied = excluded."A"`); err != nil {
+				t.Fatalf("ON CONFLICT excluded.\"A\": %v", err)
+			}
+			var gotCopied int64
+			if err := db.QueryRowContext(ctx, `SELECT copied FROM oc_qexpr WHERE id = 1`).Scan(&gotCopied); err != nil || gotCopied != 99 {
+				t.Fatalf("oc_qexpr.copied = %d err=%v, want 99 (from excluded.\"A\", not excluded.a)", gotCopied, err)
+			}
 		})
 	}
 }

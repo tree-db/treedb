@@ -289,7 +289,7 @@ func validateDomainIncOpsOnTxDocWithDC(
 			continue
 		}
 		for ci, sc := range effSchema.Columns {
-			if strings.EqualFold(sc.Name, op.Path) {
+			if sc.Name == op.Path {
 				checks = append(checks, txDomainCheck{idx: ci, ut: ut})
 				break
 			}

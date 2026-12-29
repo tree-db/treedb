@@ -49,10 +49,10 @@ func indexDefinitionFields(idx collections.IndexDefinition) []string {
 }
 
 func sameColumnSetFold(a, b []string) bool {
-	return sameColumnSetTarget(a, nil, b)
+	return sameColumnSetTarget(a, nil, b, nil)
 }
 
-func sameColumnSetTarget(a []string, aQuoted []bool, b []string) bool {
+func sameColumnSetTarget(a []string, aQuoted []bool, b []string, dc *collections.DocumentConstraints) bool {
 	if len(a) != len(b) || len(a) == 0 {
 		return false
 	}
@@ -64,13 +64,7 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string) bool {
 			if used[j] {
 				continue
 			}
-			if quoted {
-				if target == s {
-					used[j] = true
-					matched = true
-					break
-				}
-			} else if target == strings.ToLower(s) {
+			if onConflictColMatches(s, quoted, target, dc) {
 				used[j] = true
 				matched = true
 				break
@@ -83,9 +77,12 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string) bool {
 	return true
 }
 
-func onConflictColMatches(want string, quoted bool, actual string) bool {
+func onConflictColMatches(want string, quoted bool, actual string, dc *collections.DocumentConstraints) bool {
 	if quoted {
 		return actual == want
+	}
+	if dc != nil {
+		return actual == resolveDocAssignmentColumn(dc, want, false)
 	}
 	return actual == strings.ToLower(want)
 }
@@ -147,6 +144,12 @@ func validateOnConflictTargetWhere(meta collections.CollectionMeta, table string
 			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
 		}
 	case *BetweenExpr, *InExpr, *LikeExpr, *ExistsExpr:
+		return nil
+	case *CastExpr:
+		t := strings.ToUpper(strings.TrimSpace(e.TargetType))
+		if t != "BOOL" && t != "BOOLEAN" {
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
 		return nil
 	case *ArrayExpr:
 		return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
@@ -227,17 +230,17 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	if len(oc.TargetColumns) == 1 {
 		col := oc.TargetColumns[0]
 		quoted := len(oc.TargetColumnsQuoted) > 0 && oc.TargetColumnsQuoted[0]
-		if onConflictColMatches(col, quoted, "_id") {
+		if onConflictColMatches(col, quoted, "_id", nil) {
 			return onConflictTarget{matchPK: true}, nil
 		}
 		if meta.Options.RowSchema != nil {
 			for _, c := range meta.Options.RowSchema.Columns {
-				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name) {
+				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, nil) {
 					return onConflictTarget{matchPK: true}, nil
 				}
 			}
 		} else if meta.Options.DocumentConstraints != nil {
-			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name) {
+			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, meta.Options.DocumentConstraints) {
 				return onConflictTarget{matchPK: true}, nil
 			}
 		}
@@ -250,7 +253,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	}
 	var matchedNames []string
 	for _, ui := range allUnique {
-		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields) {
+		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta.Options.DocumentConstraints) {
 			continue
 		}
 		if ui.partialFilter == nil {
@@ -2237,26 +2240,39 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 	}
 	var row []query.Value
 
-	addCol := func(name string, v query.Value, qualifiedOnly bool, prefix string) {
+	addCol := func(name string, v query.Value, qualifiedOnly bool, prefix string, src map[string]query.Value) {
 		slot := len(tbl.columns)
 		tbl.columns = append(tbl.columns, name)
 		row = append(row, v)
 		lowName := strings.ToLower(name)
 		if !qualifiedOnly {
 			tbl.colIndex[name] = slot
-			tbl.colIndex[lowName] = slot
+			if lowName != name {
+				if _, exists := src[lowName]; !exists {
+					if _, taken := tbl.colIndex[lowName]; !taken {
+						tbl.colIndex[lowName] = slot
+					}
+				}
+			}
 		}
 		if prefix != "" {
 			tbl.colIndex[prefix+"."+name] = slot
-			tbl.colIndex[prefix+"."+lowName] = slot
+			if lowName != name {
+				if _, exists := src[lowName]; !exists {
+					qLow := prefix + "." + lowName
+					if _, taken := tbl.colIndex[qLow]; !taken {
+						tbl.colIndex[qLow] = slot
+					}
+				}
+			}
 		}
 	}
 
 	for k, v := range existing {
-		addCol(k, v, false, lowerTable)
+		addCol(k, v, false, lowerTable, existing)
 	}
 	for k, v := range excluded {
-		addCol(k, v, true, "excluded")
+		addCol(k, v, true, "excluded", excluded)
 	}
 	return tbl, row
 }
@@ -2343,21 +2359,29 @@ func normalizeOnConflictExpr(e Expr, table string) Expr {
 	switch n := e.(type) {
 	case *IdentExpr:
 		if len(n.Parts) >= 2 {
+			colQuoted := len(n.quotedParts) > 1 && n.quotedParts[1]
+			colName := n.Parts[1]
+			if !colQuoted {
+				colName = strings.ToLower(colName)
+			}
 			if strings.EqualFold(n.Parts[0], "excluded") {
 				parts := make([]string, len(n.Parts))
 				parts[0] = "excluded"
-				parts[1] = strings.ToLower(n.Parts[1])
+				parts[1] = colName
 				copy(parts[2:], n.Parts[2:])
-				return &IdentExpr{Parts: parts}
+				return &IdentExpr{Parts: parts, quotedParts: append([]bool(nil), n.quotedParts...)}
 			}
 			if strings.EqualFold(n.Parts[0], table) {
 				parts := make([]string, len(n.Parts))
 				parts[0] = lowerTable
-				parts[1] = strings.ToLower(n.Parts[1])
+				parts[1] = colName
 				copy(parts[2:], n.Parts[2:])
-				return &IdentExpr{Parts: parts}
+				return &IdentExpr{Parts: parts, quotedParts: append([]bool(nil), n.quotedParts...)}
 			}
 		} else if len(n.Parts) == 1 {
+			if len(n.quotedParts) > 0 && n.quotedParts[0] {
+				return &IdentExpr{Parts: []string{n.Parts[0]}, quotedParts: []bool{true}}
+			}
 			return &IdentExpr{Parts: []string{strings.ToLower(n.Parts[0])}}
 		}
 		return n

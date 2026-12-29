@@ -371,25 +371,26 @@ func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName str
 	if dc == nil || colName == "" || quoted {
 		return colName
 	}
+	resolveTop := func(seg string) string {
+		lower := strings.ToLower(seg)
+		if docConstraintsColumnIndexByName(dc, lower) >= 0 {
+			return lower
+		}
+		for _, c := range dc.Columns {
+			if c.FoldName && strings.ToLower(c.Name) == lower {
+				return c.Name
+			}
+		}
+		if docConstraintsColumnIndexByName(dc, seg) >= 0 {
+			return seg
+		}
+		return seg
+	}
 	if dot := strings.IndexByte(colName, '.'); dot >= 0 {
 		top := colName[:dot]
-		lower := strings.ToLower(top)
-		if docConstraintsColumnIndexByName(dc, lower) >= 0 {
-			return lower + colName[dot:]
-		}
-		if docConstraintsColumnIndexByName(dc, top) >= 0 {
-			return colName
-		}
-		return colName
+		return resolveTop(top) + colName[dot:]
 	}
-	lower := strings.ToLower(colName)
-	if docConstraintsColumnIndexByName(dc, lower) >= 0 {
-		return lower
-	}
-	if docConstraintsColumnIndexByName(dc, colName) >= 0 {
-		return colName
-	}
-	return colName
+	return resolveTop(colName)
 }
 
 func allTrueSlice(n int) []bool {
@@ -718,6 +719,7 @@ func prepareInsertDocsWithConstraints(
 	pkIsID := hasPK && pkDef.Name == "_id"
 
 	resolvedCols := make([]string, len(stmt.Columns))
+	seenPaths := make(map[string]struct{}, len(stmt.Columns))
 	insertToDC := make([]int, len(stmt.Columns))
 	nestedToDC := make([]int, len(stmt.Columns))
 	provided := make([]bool, numCols)
@@ -725,6 +727,10 @@ func prepareInsertDocsWithConstraints(
 	for ci, rawColName := range stmt.Columns {
 		topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
 		colName := resolveDocAssignmentColumn(dc, rawColName, topQuoted)
+		if _, dup := seenPaths[colName]; dup {
+			return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+		}
+		seenPaths[colName] = struct{}{}
 		resolvedCols[ci] = colName
 		nestedToDC[ci] = -1
 		di := docConstraintsColumnIndexByName(dc, colName)

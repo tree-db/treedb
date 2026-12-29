@@ -2497,8 +2497,6 @@ type columnBlockCache struct {
 	memSamples            [3]metrics.Sample
 	lastTrimGCCycle       atomic.Uint64
 	hasTrimmed            atomic.Bool
-	sameCycleFreed        int64                        // guarded by memTrimMu: bytes unlinked in lastTrimGCCycle
-	sameCyclePassLimited  bool                         // guarded by memTrimMu: true if last trim hit maxPasses short of target
 	memLimitFn            func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
 	memUsageFn            func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
 	memTrimFloorCap       int64                        // optional test hook; <= 0 -> columnBlockCacheMemTrimFloorMaxBytes
@@ -4200,57 +4198,31 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		return
 	}
 	// Wait for at least one GC cycle to complete after a trim so unlinked
-	// cache memory is reclaimed before deciding whether another trim is needed,
-	// unless the prior trim in this cycle stopped early at the pass budget
-	// short of its byte target. In that case continue shedding while crediting
-	// bytes already unlinked this cycle so stale runtime metrics cannot over-evict.
-	continuingPassLimited := false
+	// cache memory is reclaimed before deciding whether another trim is needed.
 	if c.hasTrimmed.Load() && gcCycle <= c.lastTrimGCCycle.Load() {
-		if !c.sameCyclePassLimited {
-			return
-		}
-		continuingPassLimited = true
-	} else {
-		c.sameCycleFreed = 0
-		c.sameCyclePassLimited = false
+		return
 	}
 	highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
-	if highWater < 0 {
+	if highWater < 0 || runtimeUsed <= highWater {
 		return
 	}
 	targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100
-	effectiveUsed := runtimeUsed - c.sameCycleFreed
-	if continuingPassLimited {
-		if effectiveUsed <= targetUsed {
-			c.sameCyclePassLimited = false
-			return
-		}
-	} else if effectiveUsed <= highWater {
-		return
-	}
-	excess := effectiveUsed - targetUsed
+	excess := runtimeUsed - targetUsed
 	if excess <= 0 {
-		c.sameCyclePassLimited = false
 		return
 	}
 	minFloor := c.memTrimFloorBytes(limit)
 	curCache := c.usedBytes.Load()
 	avail := curCache - minFloor
 	if avail <= 0 {
-		c.sameCyclePassLimited = false
 		return
 	}
 	if excess > avail {
 		excess = avail
 	}
-	freed, hitPassLimit := c.evictColdBytesDetailed(excess, avail)
-	if freed > 0 {
-		c.sameCycleFreed += freed
+	if freed := c.evictColdBytes(excess, avail); freed > 0 {
 		c.lastTrimGCCycle.Store(gcCycle)
 		c.hasTrimmed.Store(true)
-		c.sameCyclePassLimited = hitPassLimit && freed < excess && freed < avail
-	} else {
-		c.sameCyclePassLimited = false
 	}
 }
 
@@ -4262,13 +4234,8 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 // preserving the caller's cache floor. Must never be called with any shard
 // lock held.
 func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
-	freed, _ := c.evictColdBytesDetailed(targetBytes, maxFreed)
-	return freed
-}
-
-func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (int64, bool) {
 	if targetBytes <= 0 || c.closed.Load() {
-		return 0, false
+		return 0
 	}
 	n := len(c.shards)
 	var totalFreed int64
@@ -4306,11 +4273,8 @@ func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (
 	unbounded := false
 	const maxPasses = 64
 	const maxOversizedSkipsPerShard = 64
-	pass := 0
-	exhausted := false
-	for ; pass < maxPasses && totalFreed < targetBytes; pass++ {
+	for pass := 0; pass < maxPasses && totalFreed < targetBytes; pass++ {
 		if c.closed.Load() {
-			exhausted = true
 			break
 		}
 		var watermark uint64
@@ -4330,7 +4294,6 @@ func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (
 				nonEmpty++
 			}
 			if nonEmpty == 0 {
-				exhausted = true
 				break
 			}
 			if nonEmpty == 1 {
@@ -4343,7 +4306,13 @@ func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (
 				// Use the lower median tail timestamp as the watermark so the colder
 				// half of shards sheds cold entries first without touching a strictly
 				// hotter shard (e.g., when nonEmpty == 2, tails[0] protects tails[1]).
-				watermark = tails[(nonEmpty-1)/2]
+				mid := (nonEmpty - 1) / 2
+				watermark = tails[mid]
+				if mid+1 < nonEmpty && tails[mid+1] > watermark {
+					// Drain every entry strictly older than the next warmer shard's
+					// tail in a single pass without touching the warmer half of shards.
+					watermark = tails[mid+1] - 1
+				}
 				if watermark < minWatermark {
 					watermark = minWatermark
 				}
@@ -4448,7 +4417,6 @@ func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (
 				continue
 			}
 			if unbounded {
-				exhausted = true
 				break
 			}
 			if nextHigherAccess > watermark {
@@ -4463,9 +4431,7 @@ func (c *columnBlockCache) evictColdBytesDetailed(targetBytes, maxFreed int64) (
 		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
 		c.pruneNeeded.Store(true)
 	}
-	hitPassLimit := pass == maxPasses && !exhausted && !c.closed.Load() &&
-		totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed)
-	return totalFreed, hitPassLimit
+	return totalFreed
 }
 
 // maybePruneUnusedInterners opportunistically prunes unreferenced interned

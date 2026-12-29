@@ -2265,14 +2265,13 @@ func TestColumnBlockCache_EmergencyTrimFloorIndependentOfLargerBudget(t *testing
 	})
 }
 
-func TestColumnBlockCache_PassLimitedTrimContinuesInSameGCCycleWithoutOverEvicting(t *testing.T) {
+func TestColumnBlockCache_SkewedTwoShardColdTrimReachesTargetInSingleCall(t *testing.T) {
 	// Construct a 2-shard cache with 160 older 64 KiB granules in shard 0 and 1
-	// strictly newer granule in shard 1. With 2 nonempty shards, the lower-median
-	// watermark evicts 1 entry per pass from shard 0, so the 64-pass cap frees
-	// only ~4 MiB (< 7 MiB target). Subsequent checks in the same GC cycle with
-	// stale runtime metrics must continue shedding up to the 7 MiB target while
-	// crediting already-unlinked bytes, and must stop without over-evicting once
-	// the target is reached.
+	// strictly newer granule in shard 1. Setting the watermark to tails[mid+1]-1
+	// drains shard 0's run of older entries in a single pass without touching
+	// hot shard 1, so a single maybeTrimForMemoryLimit() call reaches the full
+	// 7 MiB target (instead of stopping at 64 entries / ~4 MiB), while a second
+	// call in the same GC cycle remains a no-op (zero over-eviction).
 	const (
 		maxBytes int64 = 64 << 20
 		simLimit int64 = 40 << 20 // highWater = 31.2 MiB, targetUsed = 26 MiB, floor = 2.5 MiB
@@ -2283,9 +2282,11 @@ func TestColumnBlockCache_PassLimitedTrimContinuesInSameGCCycleWithoutOverEvicti
 	var (
 		usedBytes atomic.Int64
 		gcCycle   atomic.Uint64
+		passCount atomic.Int32
 	)
 	cache.memLimitFn = func() int64 { return simLimit }
 	cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+	cache.testEvictColdPassHook = func(int) { passCount.Add(1) }
 
 	makeGran := func(seed int64) *columnBlockCachedGranule {
 		vals := make([]int64, 8192) // 64 KiB payload
@@ -2343,43 +2344,25 @@ func TestColumnBlockCache_PassLimitedTrimContinuesInSameGCCycleWithoutOverEvicti
 	usedBytes.Store(33 << 20)
 	gcCycle.Store(10)
 
-	// Call 1: hits the 64-pass cap at ~4 MiB (< 7 MiB target) and marks continuation.
+	// Single call reaches the full 7 MiB target in 1 pass while keeping shard 1 resident.
 	cache.maybeTrimForMemoryLimit()
 	after1 := cache.Stats().UsedBytes
 	freed1 := before - after1
-	if freed1 <= 3<<20 || freed1 >= wantExcess {
-		t.Fatalf("call 1 expected pass-limited partial trim in (3 MiB, 7 MiB), got freed=%d (%d MiB)", freed1, freed1>>20)
+	if freed1 < wantExcess || freed1 > wantExcess+(256<<10) {
+		t.Fatalf("single call freed=%d (%d MiB), want ~7 MiB", freed1, freed1>>20)
 	}
-	if !cache.sameCyclePassLimited || cache.sameCycleFreed != freed1 {
-		t.Fatalf("call 1 expected sameCyclePassLimited=true sameCycleFreed=%d, got (%v, %d)",
-			freed1, cache.sameCyclePassLimited, cache.sameCycleFreed)
-	}
-
-	// Call 2 (same GC cycle, same stale runtimeUsed=33 MiB): effectiveUsed is
-	// ~29 MiB (< 31.2 MiB high-water, > 26 MiB target), so continuation must shed
-	// the remaining ~3 MiB to reach the 7 MiB target and clear sameCyclePassLimited.
-	cache.maybeTrimForMemoryLimit()
-	after2 := cache.Stats().UsedBytes
-	totalFreed := before - after2
-	if after2 >= after1 {
-		t.Fatalf("call 2 did not continue pass-limited trim in same GC cycle: after1=%d after2=%d", after1, after2)
-	}
-	if totalFreed < wantExcess || totalFreed > wantExcess+(256<<10) {
-		t.Fatalf("call 2 totalFreed=%d (%d MiB), want ~7 MiB without over-eviction", totalFreed, totalFreed>>20)
-	}
-	if cache.sameCyclePassLimited {
-		t.Fatalf("call 2 expected sameCyclePassLimited=false after reaching target")
+	if passes := passCount.Load(); passes != 1 {
+		t.Fatalf("expected single-pass cold drain, got %d passes", passes)
 	}
 	if _, ok := cache.getGranuleCompact(hotKey); !ok {
 		t.Fatal("hot shard 1 entry was unexpectedly evicted")
 	}
 
-	// Call 3 (same GC cycle, same stale runtimeUsed=33 MiB): target already met,
-	// so further checks in this GC cycle must NOT over-evict.
+	// Second call in the same GC cycle must be a no-op (zero over-eviction).
 	cache.maybeTrimForMemoryLimit()
-	after3 := cache.Stats().UsedBytes
-	if after3 != after2 {
-		t.Fatalf("call 3 over-evicted in same GC cycle after target reached: after2=%d after3=%d", after2, after3)
+	after2 := cache.Stats().UsedBytes
+	if after2 != after1 {
+		t.Fatalf("same-GC-cycle call over-evicted: after1=%d after2=%d", after1, after2)
 	}
 }
 

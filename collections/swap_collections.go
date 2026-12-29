@@ -27,10 +27,88 @@ import (
 // is moved to Backup (or dropped when Backup is empty) and Replacement is
 // installed under Target inside the same storage-level catalog publication.
 type CollectionSwapSpec struct {
-	Target               string
-	Replacement          string
-	Backup               string
-	RequireSnapshotFresh bool
+	Target                         string
+	Replacement                    string
+	Backup                         string
+	RequireSnapshotFresh           bool
+	ExpectedReplacementIncarnation uint64
+	BackupRLSPolicy                *RLSPolicy
+}
+
+// CollectionIncarnation returns the persisted catalog incarnation for name,
+// or (0, ErrCollectionNotFound) when the collection does not exist.
+func (m *CollectionManager) CollectionIncarnation(name string) (uint64, error) {
+	if m == nil {
+		return 0, errCollectionManagerNil
+	}
+	if m.isClosing() {
+		return 0, backenddb.ErrClosed
+	}
+	if strings.TrimSpace(name) == "" {
+		return 0, ErrCollectionNotFound
+	}
+	if m.nativeJSON != nil {
+		col, err := m.openNativeCollection(name)
+		if err != nil {
+			return 0, err
+		}
+		if col.nativeIncarnation == 0 {
+			return 0, ErrCollectionNotFound
+		}
+		return col.nativeIncarnation, nil
+	}
+	if m.db == nil {
+		return 0, errCollectionDBNil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return 0, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	inc, err := loadLegacyCatalogIncarnation(snap, name)
+	if err != nil {
+		return 0, err
+	}
+	if inc == 0 {
+		cat, cErr := loadCollectionCatalog(snap, name)
+		if cErr != nil {
+			return 0, cErr
+		}
+		if cat == nil {
+			return 0, ErrCollectionNotFound
+		}
+	}
+	return inc, nil
+}
+
+// bindSwapBackupRLSPolicies binds any BackupRLSPolicy specs onto their backup
+// collection names AFTER storage has confirmed backup-name vacancy under the
+// catalog swap lock. The returned rollback closure clears ONLY the policies
+// bound by this call if publication fails before becoming visible.
+func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapSpec) func() {
+	if owner == nil {
+		return func() {}
+	}
+	var bound []string
+	for _, spec := range swaps {
+		if spec.Backup != "" && spec.BackupRLSPolicy != nil && spec.BackupRLSPolicy.Enabled {
+			owner.SetCollectionRLSPolicy(spec.Backup, *spec.BackupRLSPolicy)
+			bound = append(bound, spec.Backup)
+		}
+	}
+	if len(bound) == 0 {
+		return func() {}
+	}
+	rolledBack := false
+	return func() {
+		if rolledBack {
+			return
+		}
+		rolledBack = true
+		for _, name := range bound {
+			owner.SetCollectionRLSPolicy(name, RLSPolicy{})
+		}
+	}
 }
 
 // CollectionSwapInstalledState captures the exact post-swap identity and
@@ -681,9 +759,13 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 	}
 
 	var (
-		publishErr error
-		outcome    SwapCollectionsResult
+		publishErr        error
+		outcome           SwapCollectionsResult
+		rollbackBackupRLS = func() {}
 	)
+	if replay == nil {
+		rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swaps)
+	}
 	func() {
 		var csCaptured bool
 		if replay == nil {
@@ -723,6 +805,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 	}()
 
 	if publishErr != nil && !outcome.Published && !outcome.Ambiguous {
+		rollbackBackupRLS()
 		return outcome, publishErr
 	}
 
@@ -890,7 +973,7 @@ func loadAndBuildLegacySwapEntries(
 			if targetCat == nil && i < len(expectations) && expectations[i].active {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
-			if replCat == nil && i < len(replExpectations) && replExpectations[i].active {
+			if replCat == nil && ((i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			return nil, nil, nil, false, ErrCollectionNotFound
@@ -936,6 +1019,15 @@ func loadAndBuildLegacySwapEntries(
 			return nil, nil, nil, false, err
 		}
 		item.replIncarnation = bytes.Clone(item.replIncarnation)
+		if !isReplay && spec.ExpectedReplacementIncarnation != 0 {
+			if !item.hasReplInc {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			curReplInc, incErr := nativeCatalogIdentityValue(item.replIncarnation, false)
+			if incErr != nil || curReplInc != spec.ExpectedReplacementIncarnation {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+		}
 		if len(replCat.meta.VectorIndexes) > 0 {
 			item.replVecVers = make(map[string][]byte, len(replCat.meta.VectorIndexes))
 			for _, vidx := range replCat.meta.VectorIndexes {
@@ -1321,6 +1413,11 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			return
 		}
 
+		// Backup vacancy is now confirmed under nativeCreateMu + m.mu; bind
+		// any backup RLS policies BEFORE publication and roll them back only
+		// if publication fails without becoming visible.
+		rollbackBackupRLS := bindSwapBackupRLSPolicies(owner, swaps)
+
 		var result backenddb.NativePublicationResult
 		if hookRes, hookErr, fired := runTestNativeSwapWriteHook(swaps); fired {
 			result = hookRes
@@ -1339,6 +1436,9 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			}
 		}
 		outcome.Installed = installedStates
+		if err != nil && !outcome.Published && !outcome.Ambiguous {
+			rollbackBackupRLS()
+		}
 		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) && csCaptured {
 			owner.emitSwapCollectionChangeEvents(swaps)
 		}
@@ -1438,10 +1538,13 @@ func prepareNativeSwapInputsAndEffects(
 
 		repl, replFound := base.names.Get(spec.Replacement)
 		if !replFound || repl == nil {
-			if i < len(replExpectations) && replExpectations[i].active {
+			if (i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			return nil, nil, nil, false, ErrCollectionNotFound
+		}
+		if spec.ExpectedReplacementIncarnation != 0 && repl.incarnation != spec.ExpectedReplacementIncarnation {
+			return nil, nil, nil, false, ErrTxnConflict
 		}
 		if i < len(replExpectations) && replExpectations[i].active {
 			if err := replExpectations[i].checkNativeCollection(repl); err != nil {

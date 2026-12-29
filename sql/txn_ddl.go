@@ -2469,8 +2469,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	var stagedSwaps []stagedTxTableSwap
 	cleanupStagedTemps := func() {
 		for _, s := range stagedSwaps {
-			if s.tempName != "" {
-				_, _ = mgr.DropCollection(s.tempName)
+			if s.tempName != "" && s.tempIncarnation != 0 {
+				_, _ = mgr.DropCollectionIfIncarnation(s.tempName, s.tempIncarnation)
 			}
 		}
 	}
@@ -2492,7 +2492,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				policy = origCol.RLSPolicy()
 			}
 		}
-		tempName, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		tempName, tempInc, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
 		if stageErr != nil {
 			cleanupStagedTemps()
 			return errors.Join(stageErr, runUndo())
@@ -2501,6 +2501,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
 			table:                tblName,
 			tempName:             tempName,
+			tempIncarnation:      tempInc,
 			backupName:           backupName,
 			policy:               policy,
 			requireSnapshotFresh: isSchemaAlter,
@@ -2515,17 +2516,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				stagedSwaps[i].policy = curPolicy
 				mgr.SetCollectionRLSPolicy(stagedSwaps[i].tempName, curPolicy)
 			}
-			// Bind the original table's RLS policy to the backup collection name
-			// BEFORE publishing the swap so the backup is never readable without
-			// tenant enforcement while it exists.
+			var backupPolicy *collections.RLSPolicy
 			if stagedSwaps[i].policy.Enabled {
-				mgr.SetCollectionRLSPolicy(stagedSwaps[i].backupName, stagedSwaps[i].policy)
+				p := stagedSwaps[i].policy
+				backupPolicy = &p
 			}
 			swapSpecs[i] = collections.CollectionSwapSpec{
-				Target:               stagedSwaps[i].table,
-				Replacement:          stagedSwaps[i].tempName,
-				Backup:               stagedSwaps[i].backupName,
-				RequireSnapshotFresh: stagedSwaps[i].requireSnapshotFresh,
+				Target:                         stagedSwaps[i].table,
+				Replacement:                    stagedSwaps[i].tempName,
+				Backup:                         stagedSwaps[i].backupName,
+				RequireSnapshotFresh:           stagedSwaps[i].requireSnapshotFresh,
+				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
+				BackupRLSPolicy:                backupPolicy,
 			}
 		}
 		// Track whether this combined commit also includes co-committed DML on
@@ -2571,12 +2573,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				var recErr error
 				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
 					recErr = reconcileAbortedTxSwaps(mgr, stagedSwaps, swapRes.Installed, swapRes.Published)
-				} else {
-					for _, s := range stagedSwaps {
-						if s.policy.Enabled {
-							mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
-						}
-					}
 				}
 				cleanupStagedTemps()
 				undoErr := runUndo()
@@ -2801,6 +2797,7 @@ func runPhase4CommitHook(ctx context.Context, tx *collections.Transaction) (erro
 type stagedTxTableSwap struct {
 	table                string
 	tempName             string
+	tempIncarnation      uint64
 	backupName           string
 	policy               collections.RLSPolicy
 	requireSnapshotFresh bool
@@ -2855,7 +2852,7 @@ func stageTxTableReplacement(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
-) (string, error) {
+) (string, uint64, error) {
 	var tempName string
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
@@ -2863,7 +2860,7 @@ func stageTxTableReplacement(
 		tempMeta.Name = cand
 		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
 		if cErr != nil {
-			return "", cErr
+			return "", 0, cErr
 		}
 		if !existed {
 			tempName = cand
@@ -2871,33 +2868,40 @@ func stageTxTableReplacement(
 		}
 	}
 	if tempName == "" {
-		return "", fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
+		return "", 0, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
+	}
+	tempInc, incErr := mgr.CollectionIncarnation(tempName)
+	if incErr != nil || tempInc == 0 {
+		if incErr == nil {
+			incErr = fmt.Errorf("treedb/sql: staging collection %q has zero incarnation", tempName)
+		}
+		return "", 0, incErr
 	}
 	stagedOK := false
 	defer func() {
 		if !stagedOK {
-			_, _ = mgr.DropCollection(tempName)
+			_, _ = mgr.DropCollectionIfIncarnation(tempName, tempInc)
 		}
 	}()
 
 	tempCol, err := mgr.OpenCollection(tempName)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(ids); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", 0, err
 			}
 			end := min(start+chunkSize, len(ids))
 			if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
-				return "", err
+				return "", 0, err
 			}
 		}
 	} else {
@@ -2906,7 +2910,7 @@ func stageTxTableReplacement(
 		if format == collections.DocumentFormatTemplateV1 && origCol != nil {
 			mat, err = origCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				return "", err
+				return "", 0, err
 			}
 			defer func() { _ = mat.Close() }()
 		}
@@ -2938,16 +2942,16 @@ func stageTxTableReplacement(
 			return true, nil
 		})
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", 0, err
 			}
 			end := min(start+chunkSize, len(savedIDs))
 			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return "", err
+				return "", 0, err
 			}
 		}
 	}
@@ -2960,7 +2964,7 @@ func stageTxTableReplacement(
 	}
 
 	stagedOK = true
-	return tempName, nil
+	return tempName, tempInc, nil
 }
 
 // A view is a document, a table is a collection. Their normal MVCC checks

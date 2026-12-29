@@ -2122,3 +2122,146 @@ func TestSwapCollections_ConcurrentDropWithChangeStreamNoDeadlock(t *testing.T) 
 		}
 	}
 }
+
+func TestCommitWithCollectionSwaps_ReboundReplacementAndOccupiedBackupRLS(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, bk.legacy)
+			defer cleanup()
+
+			for _, name := range []string{"inc_target", "inc_repl", "inc_occupied_bak"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			origReplInc, err := mgr.CollectionIncarnation("inc_repl")
+			if err != nil || origReplInc == 0 {
+				t.Fatalf("CollectionIncarnation(inc_repl) = (%d, %v), want non-zero", origReplInc, err)
+			}
+
+			// Rebind inc_repl to a new incarnation; swap with ExpectedReplacementIncarnation
+			// must reject with ErrTxnConflict without modifying inc_target.
+			if _, err := mgr.DropCollection("inc_repl"); err != nil {
+				t.Fatalf("DropCollection inc_repl: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "inc_repl",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("re-CreateCollection inc_repl: %v", err)
+			}
+			reboundCol, _ := mgr.OpenCollection("inc_repl")
+			_, _ = reboundCol.Insert([]byte("k"), []byte(`{"v":"rebound"}`))
+
+			tx1, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction tx1: %v", err)
+			}
+			_, _ = tx1.Get("inc_target", []byte("probe"))
+			_, swapErr := tx1.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:                         "inc_target",
+				Replacement:                    "inc_repl",
+				Backup:                         "inc_bak_unused",
+				ExpectedReplacementIncarnation: origReplInc,
+			}})
+			_ = tx1.Abort()
+			if !errors.Is(swapErr, ErrTxnConflict) {
+				t.Fatalf("rebound replacement swap err = %v, want ErrTxnConflict", swapErr)
+			}
+			// DropCollectionIfIncarnation with stale origReplInc must leave rebound inc_repl intact.
+			if dropped, dropErr := mgr.DropCollectionIfIncarnation("inc_repl", origReplInc); dropped || !errors.Is(dropErr, ErrTxnConflict) {
+				t.Fatalf("DropCollectionIfIncarnation(stale) = (%v, %v), want (false, ErrTxnConflict)", dropped, dropErr)
+			}
+
+			// Occupied backup name with an existing RLS policy must NOT have its
+			// policy overwritten or cleared when swap rejects with ErrCollectionExists.
+			existingPolicy := RLSPolicy{Enabled: true, TenantField: "existing_tenant"}
+			mgr.SetCollectionRLSPolicy("inc_occupied_bak", existingPolicy)
+			newBackupPolicy := RLSPolicy{Enabled: true, TenantField: "other_tenant"}
+			newReplInc, err := mgr.CollectionIncarnation("inc_repl")
+			if err != nil || newReplInc == 0 {
+				t.Fatalf("CollectionIncarnation(rebound inc_repl) = (%d, %v)", newReplInc, err)
+			}
+			tx2, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction tx2: %v", err)
+			}
+			_, _ = tx2.Get("inc_target", []byte("probe"))
+			_, bakErr := tx2.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:                         "inc_target",
+				Replacement:                    "inc_repl",
+				Backup:                         "inc_occupied_bak",
+				ExpectedReplacementIncarnation: newReplInc,
+				BackupRLSPolicy:                &newBackupPolicy,
+			}})
+			_ = tx2.Abort()
+			if !errors.Is(bakErr, ErrCollectionExists) {
+				t.Fatalf("occupied backup swap err = %v, want ErrCollectionExists", bakErr)
+			}
+			gotPolicy := mgr.CollectionRLSPolicy("inc_occupied_bak")
+			if !gotPolicy.Enabled || gotPolicy.TenantField != "existing_tenant" {
+				t.Fatalf("occupied backup RLS policy mutated to %+v, want existing_tenant", gotPolicy)
+			}
+		})
+	}
+}
+
+func TestCommitWithCollectionSwaps_NoopDMLPreservesTrackedReadDependencies(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"noop_a", "noop_a_repl", "noop_b", "noop_c"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	cCol, _ := mgr.OpenCollection("noop_c")
+	if _, err := cCol.Insert([]byte("c1"), []byte(`{"v":"v1"}`)); err != nil {
+		t.Fatalf("Insert noop_c: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	_, _ = tx.Get("noop_a", []byte("probe"))
+	if _, err := tx.Get("noop_c", []byte("c1")); err != nil {
+		t.Fatalf("tx.Get noop_c: %v", err)
+	}
+	// Buffer an insert + delete of a previously absent key in noop_b so
+	// hasAnyWrites is true while anyPhysicalMutation resolves to false.
+	if _, err := tx.Insert("noop_b", []byte("ephemeral"), []byte(`{"tmp":1}`)); err != nil {
+		t.Fatalf("tx.Insert noop_b: %v", err)
+	}
+	if _, err := tx.Delete("noop_b", []byte("ephemeral")); err != nil {
+		t.Fatalf("tx.Delete noop_b: %v", err)
+	}
+
+	// Concurrent direct write to tracked read dependency noop_c MUST reject the swap.
+	if _, err := cCol.Replace([]byte("c1"), []byte(`{"v":"v2"}`)); err != nil {
+		t.Fatalf("direct Replace noop_c: %v", err)
+	}
+
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "noop_a",
+		Replacement: "noop_a_repl",
+	}})
+	if !errors.Is(err, ErrTxnConflict) || res.Published {
+		t.Fatalf("no-op DML fallback with stale read dep = (res=%+v, err=%v), want (Published=false, ErrTxnConflict)", res, err)
+	}
+}

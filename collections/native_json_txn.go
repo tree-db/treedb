@@ -2217,13 +2217,15 @@ type nativeJSONLogicalInsert struct {
 }
 
 type nativeCatalogSwapPlan struct {
-	swaps            []CollectionSwapSpec
-	expectations     []txnCollectionFreshnessExpectation
-	readExpectations []txnCollectionFreshnessExpectation
-	txnBatches       []commitlog.CollectionTxnBatch
-	installed        *[]CollectionSwapInstalledState
-	inputs           *[]nativeCatalogSwapInput
-	pubResult        *backenddb.NativePublicationResult
+	swaps             []CollectionSwapSpec
+	expectations      []txnCollectionFreshnessExpectation
+	readExpectations  []txnCollectionFreshnessExpectation
+	txnBatches        []commitlog.CollectionTxnBatch
+	owner             *CollectionManager
+	rollbackBackupRLS *func()
+	installed         *[]CollectionSwapInstalledState
+	inputs            *[]nativeCatalogSwapInput
+	pubResult         *backenddb.NativePublicationResult
 }
 
 type nativeJSONLogicalGroup struct {
@@ -2344,6 +2346,12 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 				return backenddb.NativeFinalizedPublication{}, backenddb.ErrRootPublicationBasisMismatch
 			}
 			return backenddb.NativeFinalizedPublication{}, err
+		}
+		if p.swapPlan.rollbackBackupRLS != nil {
+			if *p.swapPlan.rollbackBackupRLS != nil {
+				(*p.swapPlan.rollbackBackupRLS)()
+			}
+			*p.swapPlan.rollbackBackupRLS = bindSwapBackupRLSPolicies(p.swapPlan.owner, p.swapPlan.swaps)
 		}
 		swapNames := make(map[string]struct{}, 3*len(p.swapPlan.swaps))
 		for _, spec := range p.swapPlan.swaps {

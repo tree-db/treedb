@@ -3627,10 +3627,11 @@ func (tx *Transaction) isColSkippedForDMLCommitLocked(name string, st *txnCollec
 }
 
 type txnSwapCommitState struct {
-	swaps        []CollectionSwapSpec
-	expectations []txnCollectionFreshnessExpectation
-	result       SwapCollectionsResult
-	retrySync    bool
+	swaps            []CollectionSwapSpec
+	expectations     []txnCollectionFreshnessExpectation
+	readExpectations []txnCollectionFreshnessExpectation
+	result           SwapCollectionsResult
+	retrySync        bool
 }
 
 // txnRowLockKeyScratch holds the small inline buffer backing short row-lock
@@ -8966,9 +8967,19 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 				tx.cold.swapExcludeTargets = nil
 			}
 		}()
+		var readExpectations []txnCollectionFreshnessExpectation
+		if replayIntent == nil {
+			var reErr error
+			readExpectations, reErr = tx.captureReadDependencyFreshnessExpectationsLocked(tx.manager, swapTargetSet)
+			if reErr != nil {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, reErr
+			}
+		}
 		swapState = &txnSwapCommitState{
-			swaps:        swaps,
-			expectations: expectations,
+			swaps:            swaps,
+			expectations:     expectations,
+			readExpectations: readExpectations,
 		}
 	}
 
@@ -9006,15 +9017,7 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 	// read dependencies and publish the swaps under txnCommitMu.
 	if !hasAnyWrites && swapState != nil {
 		m := tx.manager
-		var readExpectations []txnCollectionFreshnessExpectation
-		if replayIntent == nil {
-			var reErr error
-			readExpectations, reErr = tx.captureReadDependencyFreshnessExpectationsLocked(m, swapTargetSet)
-			if reErr != nil {
-				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return SwapCollectionsResult{}, reErr
-			}
-		}
+		readExpectations := swapState.readExpectations
 		m.txnCommitMu.Lock()
 		guards.manager = m
 		guards.cs = tx.getCommitState()
@@ -11498,7 +11501,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	if !anyPhysicalMutation {
 		if swapState != nil {
-			swapRes, swapErr := tx.manager.swapCollectionsWithCommandWALIntentAndExpectations(swapState.swaps, nil, swapState.expectations, nil, nil)
+			swapRes, swapErr := tx.manager.swapCollectionsWithCommandWALIntentAndExpectations(swapState.swaps, nil, swapState.expectations, nil, swapState.readExpectations)
 			swapState.result = swapRes
 			if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
 				tx.addRebaseCommitStats(fastPathCount, rebasedCount)
@@ -11547,11 +11550,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 
 	var (
-		nativeSwapCoord  *collectionDBSchemaCoordinators
-		nativeSwapLocked bool
-		swapInstalled    []CollectionSwapInstalledState
-		swapInputs       []nativeCatalogSwapInput
-		swapPubResult    backenddb.NativePublicationResult
+		nativeSwapCoord   *collectionDBSchemaCoordinators
+		nativeSwapLocked  bool
+		swapInstalled     []CollectionSwapInstalledState
+		swapInputs        []nativeCatalogSwapInput
+		swapPubResult     backenddb.NativePublicationResult
+		rollbackBackupRLS func()
 	)
 	unlockNativeSwap := func() {
 		if nativeSwapLocked {
@@ -11574,13 +11578,28 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if swapState != nil {
 		prep.hookWantBeforeDur = false
 		ntx.commitHooks = prep
+		var readOnlyExps []txnCollectionFreshnessExpectation
+		if len(swapState.readExpectations) > 0 {
+			writtenSet := make(map[string]struct{}, len(swapTxnBatches))
+			for _, b := range swapTxnBatches {
+				writtenSet[b.Collection] = struct{}{}
+			}
+			for _, re := range swapState.readExpectations {
+				if _, written := writtenSet[re.name]; !written {
+					readOnlyExps = append(readOnlyExps, re)
+				}
+			}
+		}
 		ntx.swapPlan = &nativeCatalogSwapPlan{
-			swaps:        swapState.swaps,
-			expectations: swapState.expectations,
-			txnBatches:   swapTxnBatches,
-			installed:    &swapInstalled,
-			inputs:       &swapInputs,
-			pubResult:    &swapPubResult,
+			swaps:             swapState.swaps,
+			expectations:      swapState.expectations,
+			readExpectations:  readOnlyExps,
+			txnBatches:        swapTxnBatches,
+			owner:             tx.manager,
+			rollbackBackupRLS: &rollbackBackupRLS,
+			installed:         &swapInstalled,
+			inputs:            &swapInputs,
+			pubResult:         &swapPubResult,
 		}
 	} else if concurrentNative {
 		if prep.beforeLogicalInstallFn == nil {
@@ -11635,6 +11654,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		allSwapNames := swapCollectionAllNames(swapState.swaps)
 		needDetachFence := err == nil || outcome.Published || outcome.Ambiguous
+		if !needDetachFence && rollbackBackupRLS != nil {
+			rollbackBackupRLS()
+		}
 		if needDetachFence {
 			m.nativeJSON.invalidateNativeSwapCaches(swapInputs, allSwapNames)
 		}
@@ -12337,11 +12359,24 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	}
 
 	var (
-		swapEntryMap  map[string]systemTargetEntry
-		swapLoaded    []legacySwapLoaded
-		swapInstalled []CollectionSwapInstalledState
+		swapEntryMap      map[string]systemTargetEntry
+		swapLoaded        []legacySwapLoaded
+		swapInstalled     []CollectionSwapInstalledState
+		rollbackBackupRLS = func() {}
 	)
 	if swapState != nil {
+		var readOnlyExps []txnCollectionFreshnessExpectation
+		if len(swapState.readExpectations) > 0 {
+			writtenSet := make(map[string]struct{}, len(commits))
+			for _, c := range commits {
+				writtenSet[c.col.name] = struct{}{}
+			}
+			for _, re := range swapState.readExpectations {
+				if _, written := writtenSet[re.name]; !written {
+					readOnlyExps = append(readOnlyExps, re)
+				}
+			}
+		}
 		var swapNoop bool
 		var swapErr error
 		swapEntryMap, swapLoaded, swapInstalled, swapNoop, swapErr = loadAndBuildLegacySwapEntries(
@@ -12350,7 +12385,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			swapState.swaps,
 			swapState.expectations,
 			nil,
-			nil,
+			readOnlyExps,
 			replayIntent != nil,
 		)
 		if swapErr != nil {
@@ -12365,6 +12400,14 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			swapState.result = SwapCollectionsResult{Published: true}
 			*legacyPublished = true
 			return nil
+		}
+		if replayIntent == nil {
+			rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swapState.swaps)
+			defer func() {
+				if !swapState.result.Published && !swapState.result.Ambiguous {
+					rollbackBackupRLS()
+				}
+			}()
 		}
 	}
 

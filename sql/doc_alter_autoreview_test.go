@@ -1610,24 +1610,14 @@ func TestDocAlter_BackupEnforcesRLSPolicyAndDirectWriteRefusesRollbackOverwrite(
 			return collections.SwapCollectionsResult{Published: true}, simErr
 		}
 		backupName = swaps[0].Backup
-		// 1. Verify cross-tenant read on the live backup collection is denied by RLS.
-		bakCol, oErr := mgr.OpenCollection(backupName)
-		if oErr != nil {
-			rlsErr = fmt.Errorf("OpenCollection backup: %w", oErr)
-		} else {
-			tenantBCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "tenant_b"})
-			var leaked int
-			_, scanErr := bakCol.ScanBorrowedDocumentsRangeFuncContext(tenantBCtx, collections.PrimaryKeyRangeScanOptions{}, 100, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-				leaked++
-				return true, nil
-			})
-			if scanErr != nil {
-				rlsErr = fmt.Errorf("ScanDocuments backup tenant_b: %w", scanErr)
-			} else if leaked != 0 {
-				rlsErr = fmt.Errorf("cross-tenant read on backup %q leaked %d row(s)", backupName, leaked)
-			}
-			checkedBackupRLS.Store(true)
+		// 1. Verify the live backup collection is fenced from public reads AND
+		//    retains the target's RLS policy.
+		if _, oErr := mgr.OpenCollection(backupName); !errors.Is(oErr, collections.ErrCollectionNotFound) {
+			rlsErr = fmt.Errorf("OpenCollection fenced backup = %v, want ErrCollectionNotFound", oErr)
+		} else if pol := mgr.CollectionRLSPolicy(backupName); !pol.Enabled || pol.TenantField != "tenant_id" {
+			rlsErr = fmt.Errorf("backup RLS policy = %+v, want Enabled=true TenantField=tenant_id", pol)
 		}
+		checkedBackupRLS.Store(true)
 		// 2. Simulate a direct collection writer acknowledging a write on the
 		// newly visible target before rollback runs.
 		liveTarget, tErr := mgr.OpenCollection("rls_alter_tbl")
@@ -1664,12 +1654,15 @@ func TestDocAlter_BackupEnforcesRLSPolicyAndDirectWriteRefusesRollbackOverwrite(
 	if err != nil || !strings.Contains(string(gotDoc), "acknowledged_direct") {
 		t.Fatalf("acknowledged direct write was discarded: (%q, %v)", gotDoc, err)
 	}
-	// Backup must remain retained and still enforce RLS.
-	bakCol, err := mgr.OpenCollection(backupName)
-	if err != nil {
-		t.Fatalf("expected backup %q retained after refused rollback: %v", backupName, err)
+	// Backup must remain fenced from public OpenCollection/DropCollection and
+	// still retain its RLS policy after refused rollback.
+	if _, err := mgr.OpenCollection(backupName); !errors.Is(err, collections.ErrCollectionNotFound) {
+		t.Fatalf("expected fenced backup %q hidden from OpenCollection after refused rollback, got %v", backupName, err)
 	}
-	if !bakCol.RLSPolicy().Enabled {
+	if _, err := mgr.DropCollection(backupName); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("expected fenced backup %q retained against public DropCollection after refused rollback, got %v", backupName, err)
+	}
+	if !mgr.CollectionRLSPolicy(backupName).Enabled {
 		t.Fatalf("retained backup %q lost its RLS policy", backupName)
 	}
 }
@@ -2043,40 +2036,44 @@ func TestDocAlter_BackupCleanupRetainsRLSPolicyOnReboundBackup(t *testing.T) {
 	})
 	defer restorePreSwap()
 
-	var capturedBackup string
+	var (
+		capturedBackup string
+		fenceCheckErr  error
+	)
 	restorePostSwap := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
 		if len(swaps) == 1 {
 			capturedBackup = swaps[0].Backup
-			// Rebind the backup name to a new collection incarnation before
-			// deferred backup cleanup runs so DropCollectionIfIncarnation
-			// refuses to drop it and must retain the RLS policy + surface error.
-			if _, dErr := mgr.DropCollection(capturedBackup); dErr != nil {
-				return collections.SwapCollectionsResult{Published: true}, dErr
-			}
-			if _, cErr := mgr.CreateCollection(&collections.CollectionMeta{
-				Name:    capturedBackup,
-				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
-			}); cErr != nil {
-				return collections.SwapCollectionsResult{Published: true}, cErr
+			// SQL-owned backups are fenced with persisted PrivateStaging: external
+			// OpenCollection and public DropCollection must fail closed while the
+			// backup retains the target's RLS policy.
+			if _, oErr := mgr.OpenCollection(capturedBackup); !errors.Is(oErr, collections.ErrCollectionNotFound) {
+				fenceCheckErr = fmt.Errorf("public OpenCollection(%q) = %v, want ErrCollectionNotFound", capturedBackup, oErr)
+			} else if _, dErr := mgr.DropCollection(capturedBackup); !errors.Is(dErr, collections.ErrTxnConflict) {
+				fenceCheckErr = fmt.Errorf("public DropCollection(%q) = %v, want ErrTxnConflict", capturedBackup, dErr)
+			} else if pol := mgr.CollectionRLSPolicy(capturedBackup); !pol.Enabled || pol.TenantField != "tenant_id" {
+				fenceCheckErr = fmt.Errorf("fenced backup RLS = %+v, want Enabled=true TenantField=tenant_id", pol)
 			}
 		}
 		return collections.SwapCollectionsResult{Published: true}, nil
 	})
 	defer restorePostSwap()
 
-	commitErr := tx.Commit()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
 	if capturedBackup == "" {
 		t.Fatalf("expected backup name to be captured")
 	}
-	if !errors.Is(commitErr, collections.ErrTxnConflict) {
-		t.Fatalf("commitErr = %v, want ErrTxnConflict from backup incarnation mismatch", commitErr)
+	if fenceCheckErr != nil {
+		t.Fatalf("fenced backup check failed: %v", fenceCheckErr)
 	}
-	// Rebound collection must still exist and its RLS policy must NOT have been cleared!
-	if _, err := mgr.OpenCollection(capturedBackup); err != nil {
-		t.Fatalf("rebound backup collection %q was dropped unexpectedly: %v", capturedBackup, err)
+	// After normal commit cleanup drops the fenced backup, it must remain
+	// absent and its temporary backup RLS policy must be cleared.
+	if _, err := mgr.OpenCollection(capturedBackup); !errors.Is(err, collections.ErrCollectionNotFound) {
+		t.Fatalf("OpenCollection(%q) after cleanup = %v, want ErrCollectionNotFound", capturedBackup, err)
 	}
-	if !mgr.CollectionRLSPolicy(capturedBackup).Enabled {
-		t.Fatalf("RLS policy on %q was cleared despite failed DropCollectionIfIncarnation", capturedBackup)
+	if mgr.CollectionRLSPolicy(capturedBackup).Enabled {
+		t.Fatalf("temporary backup RLS policy on %q was not cleared after cleanup", capturedBackup)
 	}
 }
 

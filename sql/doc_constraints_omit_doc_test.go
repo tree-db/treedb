@@ -363,6 +363,36 @@ func TestDocConstraintsOmitDoc_TxCreatedTargetNonPKJoinTightBudget(t *testing.T)
 	if _, _, _, err := evalMultiDMLJoinWithRCLock(ctx, conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil); err == nil {
 		t.Fatal("expected control tx-created target non-PK join WITH _doc to exceed 32 KiB budget")
 	}
+
+	// SQL-level verification: exercise the same 32 KiB budget end-to-end through
+	// OpenDB(WithMaxMemoryBytes) and Tx.ExecContext on a tx-created target table.
+	budgetDB := OpenDB(conn.mgr, WithMaxMemoryBytes(32<<10))
+	defer func() { _ = budgetDB.Close() }()
+	sqlTx, err := budgetDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("budgetDB.BeginTx: %v", err)
+	}
+	defer func() { _ = sqlTx.Rollback() }()
+	if _, err := sqlTx.ExecContext(ctx, `CREATE TABLE tx_big_doc_sql (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("sql CREATE TABLE tx_big_doc_sql: %v", err)
+	}
+	if _, err := sqlTx.ExecContext(ctx, `INSERT INTO tx_big_doc_sql (id, balance, note) VALUES (1, 100, $1), (2, 200, $2)`, bigNote, bigNote); err != nil {
+		t.Fatalf("sql INSERT tx_big_doc_sql: %v", err)
+	}
+	updRes, err := sqlTx.ExecContext(ctx, `UPDATE tx_big_doc_sql SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE tx_big_doc_sql.balance = v.bal`)
+	if err != nil {
+		t.Fatalf("sql UPDATE FROM under 32 KiB budget: %v", err)
+	}
+	if n, err := updRes.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("sql UPDATE FROM rows affected = %d (err=%v), want 1", n, err)
+	}
+	var gotBal int64
+	if err := sqlTx.QueryRowContext(ctx, `SELECT balance FROM tx_big_doc_sql WHERE id = 1`).Scan(&gotBal); err != nil {
+		t.Fatalf("sql SELECT updated balance: %v", err)
+	}
+	if gotBal != 150 {
+		t.Fatalf("sql SELECT updated balance = %d, want 150", gotBal)
+	}
 }
 
 func BenchmarkDocConstraintsOmitDoc_BSONLoadRows(b *testing.B) {

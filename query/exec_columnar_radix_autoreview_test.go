@@ -1634,3 +1634,160 @@ func TestRadixCombinedDictLUTFallbackEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestRadixChunkedCompositeDictPreAgg_PreservesDedupAndAvoidsFalseCutoff(t *testing.T) {
+	ctx := context.Background()
+	// 128 distinct composite keys repeated across 4 chunks of 128 rows each
+	// (512 rows total): each chunk alone has 128/128 unique keys (>= 64, near-
+	// unique chunk-locally!), which previously flushed 4x (512 Phase-1 records)
+	// and tripped store.isPreAggDisabled() after 3 chunk flushes. Keeping the
+	// bounded composite table across chunks of the same batch must emit exactly
+	// 128 Phase-1 records and keep store.isPreAggDisabled() == false.
+	const (
+		distinctKeys = 128
+		numChunks    = 4
+		nRows        = distinctKeys * numChunks
+	)
+	var arena []byte
+	offs := make([]uint32, distinctKeys+1)
+	for i := 0; i < distinctKeys; i++ {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, fmt.Sprintf("s-%03d", i)...)
+	}
+	offs[distinctKeys] = uint32(len(arena))
+
+	k0s := make([]int64, nRows)
+	k1s := make([]int64, nRows)
+	codes := make([]uint32, nRows)
+	for r := 0; r < nRows; r++ {
+		key := r % distinctKeys
+		k0s[r] = int64(key)
+		k1s[r] = int64(key * 10)
+		codes[r] = uint32(key)
+	}
+
+	batch := &collections.ProjectedColumnBatch{
+		Rows: nRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "k0", Kind: collections.ProjectedColumnInt64, Int64s: k0s},
+			{Name: "k1", Kind: collections.ProjectedColumnInt64, Int64s: k1s},
+			{Name: "s", Kind: collections.ProjectedColumnString, DictArena: arena, DictOffsets: offs, DictCodesU32: codes},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		plan *radixGroupByPlan
+	}{
+		{
+			name: "int64_dict",
+			plan: &radixGroupByPlan{
+				shape:               radixShapeInt64String,
+				numIntKeys:          1,
+				intKeys:             [2]radixIntKeySource{{colSlot: 0}},
+				hasStrKey:           true,
+				strKeySlot:          2,
+				countStarOnly:       true,
+				supportsLocalPreAgg: true,
+				packHashMask:        true,
+				preAggBit:           1 << 2,
+				fixedBytes:          28,
+				preAggFixedBytes:    36,
+			},
+		},
+		{
+			name: "int64_int64_dict",
+			plan: &radixGroupByPlan{
+				shape:               radixShapeInt64Int64String,
+				numIntKeys:          2,
+				intKeys:             [2]radixIntKeySource{{colSlot: 0}, {colSlot: 1}},
+				hasStrKey:           true,
+				strKeySlot:          2,
+				countStarOnly:       true,
+				supportsLocalPreAgg: true,
+				packHashMask:        true,
+				preAggBit:           1 << 3,
+				fixedBytes:          36,
+				preAggFixedBytes:    44,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const numParts = 8
+			shift := uint(64 - 3)
+			store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+			defer store.Close()
+			st := acquireRadixPhase1Staging(numParts, 4096)
+			defer radixPhase1StagingPool.Put(st)
+			ws := &radixPhase1Worker{
+				staging: st,
+				bufs:    st.bufs,
+				counts:  st.counts,
+			}
+			defer ws.release()
+			cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+			prepared := radixBatchComputedLUTs{deferDictFlush: true}
+			for chIdx := 0; chIdx < numChunks; chIdx++ {
+				chunk := make([]int, distinctKeys)
+				base := chIdx * distinctKeys
+				for i := range chunk {
+					chunk[i] = base + i
+				}
+				if err := cp.partitionBatchRadixWithLUTs(ctx, tc.plan, batch, ws, store, shift, numParts, false, 1<<20, true, chunk, nil, &prepared); err != nil {
+					t.Fatalf("chunk %d: %v", chIdx, err)
+				}
+			}
+			if err := ws.finishLocalPreAggDictBatch(ctx, &batch.Columns[tc.plan.strKeySlot], store, shift, 1<<20); err != nil {
+				t.Fatalf("finishLocalPreAggDictBatch: %v", err)
+			}
+			if err := ws.flushAll(store); err != nil {
+				t.Fatalf("flushAll: %v", err)
+			}
+			var totalRecs int64
+			for p := 0; p < numParts; p++ {
+				totalRecs += store.PartitionRowCount(p)
+			}
+			if totalRecs != distinctKeys {
+				t.Fatalf("%s emitted %d Phase-1 records across %d chunks, want %d (deduplicated across chunks)", tc.name, totalRecs, numChunks, distinctKeys)
+			}
+			if store.isPreAggDisabled() {
+				t.Fatalf("%s falsely tripped shared store.isPreAggDisabled() across chunked batch", tc.name)
+			}
+		})
+	}
+
+	// Verify prepareRadixBatchComputedLUTs caches extLUTHasNull accurately for
+	// both non-null and nullable computed-key dictionaries.
+	w := &radixPhase1Worker{}
+	extPlan := &radixGroupByPlan{
+		shape:      radixShapeInt64,
+		numIntKeys: 1,
+		intKeys: [2]radixIntKeySource{
+			{colSlot: 0, isExtract: true, isStrExtract: true, extractField: extractFieldHour},
+		},
+	}
+	nonNullBatch := &collections.ProjectedColumnBatch{
+		Rows: 2,
+		Columns: []collections.ProjectedColumnSlice{{
+			Kind:      collections.ProjectedColumnString,
+			Dict:      []string{"2026-01-01 01:00:00", "2026-01-01 02:00:00"},
+			DictCodes: []int64{0, 1},
+		}},
+	}
+	gotNoNull, err := prepareRadixBatchComputedLUTs(extPlan, nonNullBatch, w, true)
+	if err != nil || !gotNoNull.hasExtLUT[0] || gotNoNull.extLUTHasNull[0] {
+		t.Fatalf("non-null LUT got (%+v, %v), want hasExtLUT=true extLUTHasNull=false", gotNoNull, err)
+	}
+	nullBatch := &collections.ProjectedColumnBatch{
+		Rows: 2,
+		Columns: []collections.ProjectedColumnSlice{{
+			Kind:      collections.ProjectedColumnString,
+			Dict:      []string{"2026-01-01 01:00:00", "not-a-timestamp"},
+			DictCodes: []int64{0, 1},
+		}},
+	}
+	gotWithNull, err := prepareRadixBatchComputedLUTs(extPlan, nullBatch, w, true)
+	if err != nil || !gotWithNull.hasExtLUT[0] || !gotWithNull.extLUTHasNull[0] {
+		t.Fatalf("nullable LUT got (%+v, %v), want hasExtLUT=true extLUTHasNull=true", gotWithNull, err)
+	}
+}

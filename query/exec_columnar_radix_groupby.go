@@ -13992,6 +13992,52 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 	return false, nil
 }
 
+func (w *radixPhase1Worker) finishLocalPreAggDictBatch(
+	ctx context.Context,
+	sc *collections.ProjectedColumnSlice,
+	store *radixSpillStore,
+	shift uint,
+	perWorkerPreAggBudget int64,
+) error {
+	lp := w.localPreAgg
+	if lp == nil || (lp.count == 0 && lp.windowRows == 0) {
+		return nil
+	}
+	batchCount := lp.count
+	batchRowsSeen := lp.windowRows
+	if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
+		return err
+	}
+	if batchCount >= 64 && batchRowsSeen*8 < batchCount*9 {
+		nearU := batchRowsSeen*20 < batchCount*21
+		store.recordPreAggWindow(nearU, true)
+		lp.lowHitStrikes++
+		if nearU {
+			lp.nearUniqueStrikes++
+		} else {
+			lp.nearUniqueStrikes = 0
+		}
+		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
+			lp.disabled = true
+		} else {
+			if lp.partSkipStep == 0 {
+				lp.partSkipStep = radixLocalPreAggPartSkipInit
+			} else {
+				lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
+			}
+			lp.partSkipLeft = lp.partSkipStep
+		}
+	} else if batchCount < 64 || batchRowsSeen*7 >= batchCount*8 {
+		if batchRowsSeen >= 64 && batchRowsSeen*7 >= batchCount*8 {
+			store.recordPreAggWindow(false, false)
+		}
+		lp.nearUniqueStrikes = 0
+		lp.lowHitStrikes = 0
+		lp.partSkipStep = 0
+	}
+	return nil
+}
+
 func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 	ctx context.Context,
 	k0s []int64,
@@ -14005,6 +14051,7 @@ func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 	perWorkerPreAggBudget int64,
 	filtered bool,
 	matched []int,
+	deferDictFlush bool,
 ) (done bool, startRow int, remMatched []int, err error) {
 	n := batchRows
 	if filtered {
@@ -14120,37 +14167,10 @@ func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 		return true, 0, nil, nil
 	}
 
-	batchCount := lp.count
-	batchRowsSeen := lp.windowRows
-	if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
-		return false, 0, nil, err
-	}
-	if batchCount >= 64 && batchRowsSeen*8 < batchCount*9 {
-		nearU := batchRowsSeen*20 < batchCount*21
-		store.recordPreAggWindow(nearU, true)
-		lp.lowHitStrikes++
-		if nearU {
-			lp.nearUniqueStrikes++
-		} else {
-			lp.nearUniqueStrikes = 0
+	if !deferDictFlush {
+		if err := w.finishLocalPreAggDictBatch(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
+			return false, 0, nil, err
 		}
-		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
-			lp.disabled = true
-		} else {
-			if lp.partSkipStep == 0 {
-				lp.partSkipStep = radixLocalPreAggPartSkipInit
-			} else {
-				lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
-			}
-			lp.partSkipLeft = lp.partSkipStep
-		}
-	} else if batchCount < 64 || batchRowsSeen*7 >= batchCount*8 {
-		if batchRowsSeen >= 64 && batchRowsSeen*7 >= batchCount*8 {
-			store.recordPreAggWindow(false, false)
-		}
-		lp.nearUniqueStrikes = 0
-		lp.lowHitStrikes = 0
-		lp.partSkipStep = 0
 	}
 	return true, 0, nil, nil
 }
@@ -14209,6 +14229,7 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 	perWorkerPreAggBudget int64,
 	filtered bool,
 	matched []int,
+	deferDictFlush bool,
 ) (done bool, startRow int, remMatched []int, err error) {
 	n := batchRows
 	if filtered {
@@ -14482,37 +14503,10 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 		}
 	}
 
-	batchCount := lp.count
-	batchRowsSeen := lp.windowRows
-	if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
-		return false, 0, nil, err
-	}
-	if batchCount >= 64 && batchRowsSeen*8 < batchCount*9 {
-		nearU := batchRowsSeen*20 < batchCount*21
-		store.recordPreAggWindow(nearU, true)
-		lp.lowHitStrikes++
-		if nearU {
-			lp.nearUniqueStrikes++
-		} else {
-			lp.nearUniqueStrikes = 0
+	if !deferDictFlush {
+		if err := w.finishLocalPreAggDictBatch(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
+			return false, 0, nil, err
 		}
-		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
-			lp.disabled = true
-		} else {
-			if lp.partSkipStep == 0 {
-				lp.partSkipStep = radixLocalPreAggPartSkipInit
-			} else {
-				lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
-			}
-			lp.partSkipLeft = lp.partSkipStep
-		}
-	} else if batchCount < 64 || batchRowsSeen*7 >= batchCount*8 {
-		if batchRowsSeen >= 64 && batchRowsSeen*7 >= batchCount*8 {
-			store.recordPreAggWindow(false, false)
-		}
-		lp.nearUniqueStrikes = 0
-		lp.lowHitStrikes = 0
-		lp.partSkipStep = 0
 	}
 	return true, 0, nil, nil
 }
@@ -14812,6 +14806,8 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	shift uint,
 	perWorkerPreAggBudget int64,
 	hasExtLUT [2]bool,
+	hasExtLUTNull [2]bool,
+	preparedLUTs *radixBatchComputedLUTs,
 	filtered bool,
 	matched []int,
 ) (done bool, startRow int, remMatched []int, err error) {
@@ -14878,8 +14874,20 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		return false, 0, matched, nil
 	}
 
+	deferDictFlush := isDictShape && preparedLUTs != nil && preparedLUTs.deferDictFlush
 	if isDictShape {
-		if lp.partSkipLeft > 0 {
+		if preparedLUTs != nil && preparedLUTs.deferDictFlush {
+			if !preparedLUTs.dictPreAggChecked {
+				preparedLUTs.dictPreAggChecked = true
+				if lp.partSkipLeft > 0 {
+					lp.partSkipLeft--
+					preparedLUTs.skipDictPreAgg = true
+					return false, 0, matched, nil
+				}
+			} else if preparedLUTs.skipDictPreAgg || lp.partSkipLeft > 0 {
+				return false, 0, matched, nil
+			}
+		} else if lp.partSkipLeft > 0 {
 			lp.partSkipLeft--
 			return false, 0, matched, nil
 		}
@@ -14959,7 +14967,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	if useFlatI64 && hasExtLUT[0] && batch.Visible == nil {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
 		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.DictCodesU32) >= batch.Rows || len(kc.DictCodes) >= batch.Rows) &&
-			len(w.extractVals[0]) > 0 && bytes.IndexByte(w.extractNull[0], 1) < 0 {
+			len(w.extractVals[0]) > 0 && !hasExtLUTNull[0] {
 			if len(kc.DictCodesU32) >= batch.Rows || (filtered && len(kc.DictCodesU32) > 0) {
 				return tryLocalPreAggDenseLUTFlatI64(ctx, kc.DictCodesU32, w.extractVals[0], batch.Rows, w, store, shift, filtered, matched)
 			}
@@ -14970,9 +14978,9 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		if c0.Valid == nil && c0.Missing == nil && (filtered || (len(c0.Int64s) >= batch.Rows && (len(strCodesU32) >= batch.Rows || len(strCodes) >= batch.Rows))) {
 			if len(strCodesU32) >= batch.Rows || (filtered && len(strCodesU32) > 0) {
-				return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+				return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			}
-			return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 		}
 	}
 	if plan.shape == radixShapeInt64Int64String && plan.countStarOnly && !plan.intKeys[0].isComputed() &&
@@ -14988,13 +14996,13 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			strU32 := len(strCodesU32) >= batch.Rows || (filtered && len(strCodesU32) > 0)
 			switch {
 			case k1U32 && strU32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			case strU32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			case k1U32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			default:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			}
 		}
 	}
@@ -15287,38 +15295,9 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		}
 	}
 
-	if isDictShape {
-		batchCount := lp.count
-		batchRows := lp.windowRows
-		if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
+	if isDictShape && !deferDictFlush {
+		if err := w.finishLocalPreAggDictBatch(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
 			return false, 0, nil, err
-		}
-		if batchCount >= 64 && batchRows*8 < batchCount*9 {
-			nearU := batchRows*20 < batchCount*21
-			store.recordPreAggWindow(nearU, true)
-			lp.lowHitStrikes++
-			if nearU {
-				lp.nearUniqueStrikes++
-			} else {
-				lp.nearUniqueStrikes = 0
-			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
-				lp.disabled = true
-			} else {
-				if lp.partSkipStep == 0 {
-					lp.partSkipStep = radixLocalPreAggPartSkipInit
-				} else {
-					lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
-				}
-				lp.partSkipLeft = lp.partSkipStep
-			}
-		} else if batchCount < 64 || batchRows*7 >= batchCount*8 {
-			if batchRows >= 64 && batchRows*7 >= batchCount*8 {
-				store.recordPreAggWindow(false, false)
-			}
-			lp.nearUniqueStrikes = 0
-			lp.lowHitStrikes = 0
-			lp.partSkipStep = 0
 		}
 	}
 	return true, 0, nil, nil
@@ -16255,8 +16234,12 @@ func (cp *CompiledPlan) emitRadixDictPreAggDistinct(
 }
 
 type radixBatchComputedLUTs struct {
-	prepared  bool
-	hasExtLUT [2]bool
+	prepared          bool
+	deferDictFlush    bool
+	dictPreAggChecked bool
+	skipDictPreAgg    bool
+	hasExtLUT         [2]bool
+	extLUTHasNull     [2]bool
 }
 
 func prepareRadixBatchComputedLUTs(
@@ -16289,6 +16272,7 @@ func prepareRadixBatchComputedLUTs(
 						w.extractVals[i] = w.extractVals[i][:0]
 						w.extractNull[i] = w.extractNull[i][:0]
 						out.hasExtLUT[i] = true
+						out.extLUTHasNull[i] = false
 						continue
 					}
 					w.extractValsI8[i] = w.extractValsI8[i][:0]
@@ -16301,6 +16285,9 @@ func prepareRadixBatchComputedLUTs(
 				&w.extractVals[i],
 				&w.extractNull[i],
 			)
+			if out.hasExtLUT[i] && len(w.extractVals[i]) > 0 {
+				out.extLUTHasNull[i] = bytes.IndexByte(w.extractNull[i], 1) >= 0
+			}
 		} else if src.isDateTrunc && src.isStrDateTrunc {
 			builtAny = true
 			hasLUT, ok := prepareDateTruncLUT(
@@ -16313,6 +16300,9 @@ func prepareRadixBatchComputedLUTs(
 				return radixBatchComputedLUTs{}, errRadixFallback
 			}
 			out.hasExtLUT[i] = hasLUT
+			if hasLUT && len(w.extractVals[i]) > 0 {
+				out.extLUTHasNull[i] = bytes.IndexByte(w.extractNull[i], 1) >= 0
+			}
 		}
 	}
 	if builtAny {
@@ -16505,16 +16495,21 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 	// Precompute extract/DATE_TRUNC LUTs once per batch for dictionary-encoded
 	// timestamp columns (e.g. Q18, Q42), reusing preparedLUTs across chunks.
 	var hasExtLUT [2]bool
+	var hasExtLUTNull [2]bool
 	if preparedLUTs != nil && preparedLUTs.prepared {
 		hasExtLUT = preparedLUTs.hasExtLUT
+		hasExtLUTNull = preparedLUTs.extLUTHasNull
 	} else {
 		built, lutErr := prepareRadixBatchComputedLUTs(plan, batch, w, filtered)
 		if lutErr != nil {
 			return lutErr
 		}
 		hasExtLUT = built.hasExtLUT
+		hasExtLUTNull = built.extLUTHasNull
 		if preparedLUTs != nil {
-			*preparedLUTs = built
+			preparedLUTs.prepared = true
+			preparedLUTs.hasExtLUT = built.hasExtLUT
+			preparedLUTs.extLUTHasNull = built.extLUTHasNull
 		}
 	}
 
@@ -16523,7 +16518,7 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 	// LIMIT mode where direct hash filtering rejects ~97% of rows immediately.
 	startRow := 0
 	if plan.supportsLocalPreAgg && !isSampled && (w.localPreAgg == nil || !w.localPreAgg.disabled) {
-		done, sr, remM, err := cp.tryLocalPreAggBatch(ctx, plan, batch, w, store, shift, perWorkerPreAggBudget, hasExtLUT, filtered, matched)
+		done, sr, remM, err := cp.tryLocalPreAggBatch(ctx, plan, batch, w, store, shift, perWorkerPreAggBudget, hasExtLUT, hasExtLUTNull, preparedLUTs, filtered, matched)
 		if err != nil {
 			return err
 		}
@@ -19704,16 +19699,27 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					return ws.selRows[:0:selChunkCap]
 				}
 				var dictAcc radixChunkedDictPreAgg
-				var batchComputedLUTs radixBatchComputedLUTs
+				batchComputedLUTs := radixBatchComputedLUTs{deferDictFlush: selChunkCap > 0}
 				if selChunkCap > 0 {
 					dictAcc = initRadixChunkedDictPreAgg(plan, batch, ws, perWorkerPreAggBudget)
 				}
+				isCompositeDictPreAgg := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
 				finishChunked := func(chunkErr error) error {
 					if chunkErr != nil {
 						dictAcc.abort()
+						if isCompositeDictPreAgg && batchComputedLUTs.deferDictFlush && ws.localPreAgg != nil {
+							ws.localPreAgg.resetWindow()
+						}
 						return chunkErr
 					}
-					return dictAcc.flush(ctx, cp, store, scatterShift, activeParts)
+					if err := dictAcc.flush(ctx, cp, store, scatterShift, activeParts); err != nil {
+						return err
+					}
+					if isCompositeDictPreAgg && batchComputedLUTs.deferDictFlush && ws.localPreAgg != nil &&
+						(ws.localPreAgg.count > 0 || ws.localPreAgg.windowRows > 0) {
+						return ws.finishLocalPreAggDictBatch(ctx, &batch.Columns[plan.strKeySlot], store, scatterShift, perWorkerPreAggBudget)
+					}
+					return nil
 				}
 				// dispatchPartitionChunk sends rows that have already satisfied
 				// the full WHERE clause directly to sampling and partitioning

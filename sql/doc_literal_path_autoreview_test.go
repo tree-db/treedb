@@ -589,3 +589,91 @@ func TestDocLiteralPath_DeleteReturningConstrainedColumn(t *testing.T) {
 		t.Fatalf("remaining rows = %d, want 0", rem)
 	}
 }
+
+func TestDocLiteralColumn_RightJoinDocAliasNotShadowedByOtherSourceDocColumn(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE left_has_doc_col (id INT PRIMARY KEY, doc JSONB)`); err != nil {
+		t.Fatalf("CREATE TABLE left_has_doc_col: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO left_has_doc_col (id, doc) VALUES (1, '{"city":"left_doc_city"}')`); err != nil {
+		t.Fatalf("INSERT left_has_doc_col: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE right_alias_target (id INT PRIMARY KEY, city TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE right_alias_target: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO right_alias_target (id, city) VALUES (1, 'right_alias_city')`); err != nil {
+		t.Fatalf("INSERT right_alias_target: %v", err)
+	}
+
+	var arrowText, jsonExtract, arrowVal string
+	if err := db.QueryRow(`
+		SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), doc->'city'
+		FROM left_has_doc_col
+		RIGHT JOIN right_alias_target AS doc ON left_has_doc_col.id = doc.id
+	`).Scan(&arrowText, &jsonExtract, &arrowVal); err != nil {
+		t.Fatalf("RIGHT JOIN AS doc SELECT: %v", err)
+	}
+	if arrowText != "right_alias_city" || jsonExtract != "right_alias_city" || arrowVal != "right_alias_city" {
+		t.Fatalf("RIGHT JOIN AS doc = (arrowText=%q, jsonExtract=%q, arrowVal=%q), want all right_alias_city", arrowText, jsonExtract, arrowVal)
+	}
+}
+
+func TestDocLiteralColumn_DeleteUsingPreservesDeclaredDocMetadataWhenAbsent(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	declaredCols := []string{"id", "city", "doc"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "del_using_decl_absent",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &declaredCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(del_using_decl_absent): %v", err)
+	}
+	col, err := mgr.OpenCollection("del_using_decl_absent")
+	if err != nil {
+		t.Fatalf("OpenCollection(del_using_decl_absent): %v", err)
+	}
+	if _, err := col.Insert([]byte("r1"), []byte(`{"id":1,"city":"top_city"}`)); err != nil {
+		t.Fatalf("Insert r1: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE del_using_filter (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE del_using_filter: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO del_using_filter (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT del_using_filter: %v", err)
+	}
+
+	res, err := db.Exec(`
+		DELETE FROM del_using_decl_absent
+		USING del_using_filter
+		WHERE del_using_decl_absent.id = del_using_filter.id
+		  AND doc->>'city' = 'top_city'
+	`)
+	if err != nil {
+		t.Fatalf("DELETE USING: %v", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		t.Fatalf("RowsAffected: %v", err)
+	}
+	if affected != 0 {
+		t.Fatalf("DELETE USING deleted %d row(s), want 0 (absent declared doc column must produce NULL)", affected)
+	}
+	var rem int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM del_using_decl_absent`).Scan(&rem); err != nil {
+		t.Fatalf("COUNT remaining: %v", err)
+	}
+	if rem != 1 {
+		t.Fatalf("remaining rows = %d, want 1", rem)
+	}
+}

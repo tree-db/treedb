@@ -1167,6 +1167,24 @@ func (t *memTable) isDeclaredDocColumn() bool {
 	return t != nil && (t.hasDeclaredDocCol || t.resolveSlot("doc") >= 0)
 }
 
+// resolveMemJSONTarget classifies an unqualified identifier used as the target
+// of ->/->>/JSON_EXTRACT on a memTable. Registered source aliases are checked
+// first so a joined alias literally named "doc" is never shadowed by another
+// source's "doc" column; isDeclaredDocColumn only disambiguates the implicit
+// whole-document "doc" shorthand from a regular column named "doc".
+func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
+	if t == nil {
+		return false, false
+	}
+	if t.rootAliases[base] {
+		return true, false
+	}
+	if base == "_doc" || (base == "doc" && !t.isDeclaredDocColumn()) {
+		return false, true
+	}
+	return false, false
+}
+
 type memTableRows struct {
 	cols            []string
 	colTypes        []string
@@ -2226,9 +2244,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
 			if isDecJSON {
 				if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
-					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] && !(id.Parts[0] == "doc" && src.isDeclaredDocColumn()) {
-						if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
-							isDecJSON = false
+					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+						if isRoot, _ := src.resolveMemJSONTarget(id.Parts[0]); isRoot {
+							if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
+								isDecJSON = false
+							}
 						}
 					}
 				}
@@ -7902,8 +7922,8 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil && len(n.Path) > 0 {
 			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
 				base := id.Parts[0]
-				isDeclaredDoc := base == "doc" && tbl.isDeclaredDocColumn()
-				if !isDeclaredDoc && tbl.rootAliases[base] {
+				isRoot, isDoc := tbl.resolveMemJSONTarget(base)
+				if isRoot {
 					if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
 						if len(n.Path) == 1 {
 							out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -7915,7 +7935,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 					} else {
 						out = query.Lit(query.NullValue())
 					}
-				} else if base == "_doc" || (base == "doc" && !isDeclaredDoc) {
+				} else if isDoc {
 					if slot, exists := tbl.colIndex[n.Path[0]]; exists {
 						if len(n.Path) == 1 {
 							out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -8085,9 +8105,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if tbl != nil {
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
 					base := id.Parts[0]
-					isDeclaredDoc := base == "doc" && tbl.isDeclaredDocColumn()
-					isRoot := !isDeclaredDoc && tbl.rootAliases[base]
-					isDoc := !isRoot && (base == "_doc" || (base == "doc" && !isDeclaredDoc))
+					isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 					if isRoot || isDoc {
 						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {
 							p := strings.TrimPrefix(pv.AsString(), "$.")

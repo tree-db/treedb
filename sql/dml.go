@@ -6431,16 +6431,17 @@ func evalMultiDMLJoin(
 	}
 
 	joinedTbl := &memTable{
-		columns:         outCols,
-		scalarTypes:     joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
-		dbTypes:         joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
-		decodedJSONCols: joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
-		hidden:          outHidden,
-		colIndex:        colIdx,
-		rootAliases:     outRoots,
-		databaseName:    DatabaseNameFromContext(ctx),
-		sessionLookup:   SessionParamLookupFromContext(ctx),
-		catalogCtx:      ctx,
+		columns:           outCols,
+		scalarTypes:       joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
+		dbTypes:           joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
+		decodedJSONCols:   joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
+		hidden:            outHidden,
+		colIndex:          colIdx,
+		rootAliases:       outRoots,
+		hasDeclaredDocCol: targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		databaseName:      DatabaseNameFromContext(ctx),
+		sessionLookup:     SessionParamLookupFromContext(ctx),
+		catalogCtx:        ctx,
 	}
 
 	var (

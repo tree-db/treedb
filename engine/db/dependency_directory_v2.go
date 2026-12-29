@@ -245,7 +245,7 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 					return validateRemoteColumnDurableDependencyMetadataV1(size, entry, false)
 				}
 			}
-			return validateDurableDependencyContentV1(file, entry)
+			return validateDurableDependencyContentWithOptions(file, entry, false, db.deferColumnAssetOpenChecksumVerify)
 		case rootpublication.ResourceDictionary, rootpublication.ResourceTemplate, rootpublication.ResourceOuterLeafPack, rootpublication.ResourceOuterLeafManifest:
 			// Directory decoding already checks exact owner/frontier/field.
 			return nil

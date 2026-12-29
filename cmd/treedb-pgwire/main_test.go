@@ -1171,3 +1171,43 @@ func TestPGWireLiveCopyFromFileAndMaxMemoryBytes(t *testing.T) {
 		t.Fatalf("COUNT(*) after column COPY: rows=%v err=%v", colRows, err)
 	}
 }
+
+func TestPGWireVerifyColumnAssetsOnOpenFlagAndDefault(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		wantDefer bool
+	}{
+		{
+			name:      "default_defers_open_checksum_verify",
+			args:      []string{"-dir", t.TempDir()},
+			wantDefer: true,
+		},
+		{
+			name:      "verify_on_open_flag_true",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open=true"},
+			wantDefer: false,
+		},
+		{
+			name:      "verify_on_open_flag_bare",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open"},
+			wantDefer: false,
+		},
+		{
+			name:      "verify_on_open_flag_false",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open=false"},
+			wantDefer: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parsePGWireArgs(tc.args)
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(%v): %v", tc.args, err)
+			}
+			if cfg.storeOpts.DeferColumnAssetOpenChecksumVerify != tc.wantDefer {
+				t.Fatalf("DeferColumnAssetOpenChecksumVerify=%v want %v", cfg.storeOpts.DeferColumnAssetOpenChecksumVerify, tc.wantDefer)
+			}
+		})
+	}
+}

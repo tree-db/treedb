@@ -90,6 +90,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	allowCopyFromFile := fs.Bool("allow-copy-from-file", false, "enable server-side COPY <table> FROM '<path_or_glob>' (disabled by default)")
 	copyFromRootsRaw := fs.String("copy-from-roots", "", "comma-separated allowed root directories for COPY FROM file (when empty and -allow-copy-from-file is set, any readable path is permitted)")
 	maxMemoryBytes := fs.Int64("max-memory-bytes", 0, "per-query memory budget in bytes; 0 uses engine default (64 MiB)")
+	verifyColumnAssetsOnOpen := fs.Bool("verify-column-assets-on-open", false, "verify full byte checksums of all column-store .tca assets during startup Open (slow O(DB size); when false, metadata/bounds/file-size are verified at Open and CRC32 checksums are verified on read)")
 
 	if err := fs.Parse(args); err != nil {
 		return pgwireCLIOptions{}, err
@@ -118,6 +119,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 			opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
 		}
 	}
+	opts.DeferColumnAssetOpenChecksumVerify = !*verifyColumnAssetsOnOpen
 	opts.MaxWALBytes = *maxWALBytes
 	if *maxCOWGenBytes > 0 {
 		opts.COWMemtableLimits.MaxGenerationBytes = *maxCOWGenBytes

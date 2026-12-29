@@ -3498,5 +3498,40 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("combined live+extra=%d exceeded shared cap 8 KiB after transfer", got)
 		}
 		st.releaseExtraMem(1 << 10)
+
+		// Equal-size transfer (releaseExtra == addLive) must still wake a peer
+		// sleeping in reserveOversizeBuf because the transferred bytes are now
+		// evictable resident spill memory.
+		var wakeExtra atomic.Int64
+		wakeStore := newRadixSpillStore(2, 16<<10, t.TempDir())
+		defer wakeStore.Close()
+		wakeStore.setPhase1SharedBudget(&wakeExtra, 8<<10)
+		if !wakeStore.tryReserveExtraMem(6 << 10) {
+			t.Fatalf("wakeStore tryReserveExtraMem(6 KiB) failed")
+		}
+		stWaiter := acquireRadixPhase1StagingBounded(2, 256)
+		wWaiter := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     stWaiter,
+			bufs:        stWaiter.bufs,
+			counts:      stWaiter.counts,
+			oversizeMem: &wakeExtra,
+			oversizeCap: 8 << 10,
+			phase1Store: wakeStore,
+		}
+		defer wWaiter.release()
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- wWaiter.reserveOversizeBuf(1, 6<<10, wakeStore)
+		}()
+		// Transfer the 6 KiB staging charge into a 6 KiB owned chunk (releaseExtra == addLive).
+		ch6K := make([]byte, 6<<10)
+		if err := wakeStore.AppendOwnedChunkTransfer(0, ch6K, 1, 6<<10); err != nil {
+			t.Fatalf("wakeStore AppendOwnedChunkTransfer(6 KiB): %v", err)
+		}
+		if err := <-waitDone; err != nil {
+			t.Fatalf("waiting peer reserveOversizeBuf failed to wake on equal-size transfer: %v", err)
+		}
+		wWaiter.releaseOversizePart(1)
 	})
 }

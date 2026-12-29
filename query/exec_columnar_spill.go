@@ -570,7 +570,7 @@ func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int6
 	if addLive > 0 {
 		s.liveMemBytes.Add(addLive)
 	}
-	if releaseExtra > addLive && s.phase1BudgetCond != nil {
+	if releaseExtra > 0 && s.phase1BudgetCond != nil {
 		s.phase1BudgetCond.Broadcast()
 	}
 	return true

@@ -1438,4 +1438,90 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 			t.Fatalf("Freeze() triggered whole-index grow relocations: relocDelta=%d, want 0", relocDelta)
 		}
 	})
+
+	populateIteratorThenAppendNearLoadLimit := func(t *testing.T) (*AppendOnly, uint64) {
+		t.Helper()
+		const (
+			preIterEntries  = 180_000
+			postIterEntries = 3_501 // 183,501 > 183,500 load limit, while 3,501 < 4,096 dirty-tail threshold
+		)
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var keyBuf [12]byte
+		copy(keyBuf[:4], "i12:")
+		val := []byte("v")
+		total := preIterEntries + postIterEntries
+		for i := total; i > postIterEntries; i-- {
+			binary.BigEndian.PutUint64(keyBuf[4:], uint64(i))
+			k := keyBuf[:]
+			mt.SetEntryWithRevisionHash(k, val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(k))
+		}
+		it := mt.NewIterator(nil, nil)
+		if !it.Valid() {
+			_ = it.Close()
+			t.Fatal("expected valid iterator after 180k writes")
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("it.Close(): %v", err)
+		}
+		for i := postIterEntries; i >= 1; i-- {
+			binary.BigEndian.PutUint64(keyBuf[4:], uint64(i))
+			k := keyBuf[:]
+			mt.SetEntryWithRevisionHash(k, val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(k))
+		}
+		return mt, postIterEntries
+	}
+
+	t.Run("iterator_then_append_point_lookup_does_not_resize", func(t *testing.T) {
+		mt, wantTail := populateIteratorThenAppendNearLoadLimit(t)
+		mt.mu.RLock()
+		capBefore := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtBefore := mt.LatestIndexEntriesBuilt()
+		relocBefore := mt.LatestIndexRelocatedEntries()
+
+		missKey := []byte("i12:missing!")
+		if _, _, _, _, found := mt.GetEntryWithRevisionHash(missKey, xxhash.Sum64(missKey)); found {
+			t.Fatal("unexpected hit on missing key")
+		}
+
+		mt.mu.RLock()
+		capAfter := mt.latest.cap()
+		mt.mu.RUnlock()
+		if capAfter != capBefore {
+			t.Fatalf("point lookup after mutable iteration resized latest hash index: capBefore=%d capAfter=%d", capBefore, capAfter)
+		}
+		if got := mt.LatestIndexEntriesBuilt() - builtBefore; got != wantTail {
+			t.Fatalf("point lookup builtDelta=%d, want %d", got, wantTail)
+		}
+		if got := mt.LatestIndexRelocatedEntries() - relocBefore; got != 0 {
+			t.Fatalf("point lookup after mutable iteration relocated %d slots, want 0", got)
+		}
+	})
+
+	t.Run("iterator_then_append_freeze_does_not_resize", func(t *testing.T) {
+		mt, wantTail := populateIteratorThenAppendNearLoadLimit(t)
+		mt.mu.RLock()
+		capBefore := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtBefore := mt.LatestIndexEntriesBuilt()
+		relocBefore := mt.LatestIndexRelocatedEntries()
+
+		mt.Freeze()
+
+		mt.mu.RLock()
+		capAfter := mt.latest.cap()
+		mt.mu.RUnlock()
+		if capAfter != capBefore {
+			t.Fatalf("Freeze() after mutable iteration resized latest hash index: capBefore=%d capAfter=%d", capBefore, capAfter)
+		}
+		if got := mt.LatestIndexEntriesBuilt() - builtBefore; got != wantTail {
+			t.Fatalf("Freeze() builtDelta=%d, want %d", got, wantTail)
+		}
+		if got := mt.LatestIndexRelocatedEntries() - relocBefore; got != 0 {
+			t.Fatalf("Freeze() after mutable iteration relocated %d slots, want 0", got)
+		}
+	})
 }

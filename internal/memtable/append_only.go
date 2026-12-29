@@ -2051,10 +2051,8 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 		// the accumulated run entries already reach the dirty-tail cap, sync the
 		// hash index immediately so the unindexed tail always stays strictly below
 		// AppendOnlyLazyLatestMaxDirtyEntries.
-		if !m.lazyLatest || m.hasPointReaders.Load() {
+		if !m.lazyLatest || m.hasPointReaders.Load() || m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
 			m.syncLatestIndexLocked()
-		} else if m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
-			m.syncLatestIndexWithHeadroomLocked(true)
 		}
 	}
 }
@@ -2284,10 +2282,6 @@ func (m *AppendOnly) reserveLazyLatestHeadroomLocked() {
 }
 
 func (m *AppendOnly) syncLatestIndexLocked() int {
-	return m.syncLatestIndexWithHeadroomLocked(false)
-}
-
-func (m *AppendOnly) syncLatestIndexWithHeadroomLocked(reserveNextDirtyBatch bool) int {
 	m.clearSortedRunsLocked()
 	if m.count == 0 {
 		m.latest.clear()
@@ -2302,6 +2296,11 @@ func (m *AppendOnly) syncLatestIndexWithHeadroomLocked(reserveNextDirtyBatch boo
 		}
 		return 0
 	}
+	// Any sync that leaves the table in the mutable write-only lazy state
+	// (write-batch syncs as well as mutable unordered iteration/sort syncs) must
+	// exit with headroom for the next dirty tail so a subsequent point read or
+	// Freeze() never resizes/rehashes the whole table.
+	reserveNextDirtyBatch := !m.frozen && m.lazyLatest && !m.hasPointReaders.Load()
 	start := m.latestIndexedCount
 	if start <= 0 || start > m.count {
 		m.latest.clear()
@@ -2664,7 +2663,7 @@ func (m *AppendOnly) finalizeAppendedEntryLocked(idx int, ent *appendOnlyEntry, 
 	if m.lazyLatest && !m.hasPointReaders.Load() {
 		m.latestDirty = m.latestIndexedCount < m.count
 		if m.count-m.latestIndexedCount >= AppendOnlyLazyLatestMaxDirtyEntries {
-			m.syncLatestIndexWithHeadroomLocked(true)
+			m.syncLatestIndexLocked()
 		}
 		m.clearSnapshotLocked()
 		return ent
@@ -4032,11 +4031,11 @@ func (m *AppendOnly) Freeze() {
 		m.mu.Unlock()
 		return
 	}
+	m.frozen = true
 	if !m.ordered && m.latestDirty {
 		m.syncLatestIndexLocked()
 	}
 	m.buildOrderedKey64Locked()
-	m.frozen = true
 	m.frozenFast.Store(true)
 	m.mu.Unlock()
 }

@@ -134,6 +134,26 @@ func TestDictTrigramLikeParityAndUnicode(t *testing.T) {
 	if gotBad != wantBad || gotBad == 0 {
 		t.Fatalf("valid-UTF8 dict invalid-UTF8 LIKE hits=%d want=%d (must be > 0)", gotBad, wantBad)
 	}
+
+	// 3. Ineligible pattern (e.g. LIKE '%ab%') must never warm or build the cache.
+	shortCol := buildTestURLDict(2560, nil)
+	shortKey := makeDictTrigramKey(shortCol.DictArena, shortCol.DictOffsets, 2560)
+	shortPred := &columnarFastPred{
+		kind:        colPredDictLike,
+		likeFast:    likeFastContains,
+		likeNeedle:  []byte("ab"),
+		likePattern: []byte("%ab%"),
+	}
+	_ = buildDictPredLUT(shortCol, shortPred, lutGot[:2560])
+	_ = buildDictPredLUT(shortCol, shortPred, lutGot[:2560])
+	sh := globalDictTrigramCache.shardFor(shortKey)
+	sh.mu.Lock()
+	_, warmed := sh.seen[shortKey]
+	_, built := sh.entries[shortKey]
+	sh.mu.Unlock()
+	if warmed || built {
+		t.Fatalf("ineligible pattern warmed=%t built=%t, want false/false", warmed, built)
+	}
 }
 
 func TestDictTrigramWeakPointerRelease(t *testing.T) {

@@ -24,8 +24,12 @@ const (
 	dictTrigramMaxQueryGrams  = 8
 	dictTrigramCacheShards    = 16
 	dictTrigramMaxCacheBytes  = 64 << 20
+	dictTrigramMaxBuildPairs  = 4 << 20 // 32 MiB max transient pairs slice
+	dictTrigramMaxBuilds      = 2
 	dictTrigramMaxSeenPerShrd = 4096
 )
+
+var dictTrigramBuildsInFlight atomic.Int32
 
 type dictTrigramKey struct {
 	arenaPtr uintptr
@@ -134,8 +138,9 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 			sh.mu.Unlock()
 			return ent
 		}
-		// Stale GC'd entry whose address was reused: drop it.
+		// Stale GC'd entry whose address was reused: drop it and its FIFO slot.
 		delete(sh.entries, key)
+		sh.removeOrderKeyLocked(key)
 		c.totalBytes.Add(-ent.memBytes)
 	}
 	if _, seen := sh.seen[key]; !seen {
@@ -148,7 +153,12 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	}
 	sh.mu.Unlock()
 
+	if dictTrigramBuildsInFlight.Add(1) > dictTrigramMaxBuilds {
+		dictTrigramBuildsInFlight.Add(-1)
+		return nil
+	}
 	idx := buildDictTrigramIndex(arena, offs, dictLen, basePtr)
+	dictTrigramBuildsInFlight.Add(-1)
 	if idx == nil {
 		return nil
 	}
@@ -159,6 +169,7 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 		return existing
 	}
 	if old, ok := sh.entries[key]; ok {
+		sh.removeOrderKeyLocked(key)
 		c.totalBytes.Add(-old.memBytes)
 	}
 	sh.entries[key] = idx
@@ -194,6 +205,16 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 		c.evictOverflow()
 	}
 	return idx
+}
+
+func (sh *dictTrigramShard) removeOrderKeyLocked(k dictTrigramKey) {
+	kept := sh.order[:0]
+	for _, existing := range sh.order {
+		if existing != k {
+			kept = append(kept, existing)
+		}
+	}
+	sh.order = kept
 }
 
 func (c *dictTrigramCache) evictOverflow() {
@@ -235,8 +256,16 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 		return nil
 	}
 	// Collect deduplicated (trigram<<16)|blockID pairs per block using a
-	// compact sort-and-dedup per block (low peak scratch, zero map overhead).
-	pairs := make([]uint64, 0, dictLen*4)
+	// compact sort-and-dedup per block with a bounded pre-allocation cap so
+	// huge dictionaries never trigger an unbounded transient spike.
+	initCap := dictLen * 4
+	if initCap > len(arena) {
+		initCap = len(arena)
+	}
+	if initCap > 65536 {
+		initCap = 65536
+	}
+	pairs := make([]uint64, 0, initCap)
 	var blockBuf []uint32
 	for b := 0; b < numBlocks; b++ {
 		start := b << dictTrigramBlockShift
@@ -252,6 +281,9 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 			}
 			s := arena[lo:hi]
 			for i := 0; i+2 < len(s); i++ {
+				if len(blockBuf) >= dictTrigramMaxBuildPairs {
+					return nil
+				}
 				blockBuf = append(blockBuf, packTrigram(s[i], s[i+1], s[i+2]))
 			}
 		}
@@ -264,6 +296,9 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 		for _, tg := range blockBuf {
 			if tg != prev {
 				prev = tg
+				if len(pairs) >= dictTrigramMaxBuildPairs {
+					return nil
+				}
 				pairs = append(pairs, (uint64(tg)<<16)|bID)
 			}
 		}
@@ -427,15 +462,10 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 	if p.kind == colPredDictLike && p.likeFast == likeFastMatchAll {
 		return 0, false
 	}
-	idx := globalDictTrigramCache.getOrBuild(col.DictArena, col.DictOffsets, dictLen)
-	if idx == nil {
-		return 0, false
-	}
-	numWords := (idx.numBlocks + 63) >> 6
-	var maskBuf [1024]uint64
-	mask := maskBuf[:numWords]
+	// Extract and verify trigram eligibility BEFORE touching/warming the cache
+	// so short/ineligible patterns (e.g. LIKE '%ab%') never trigger a build.
 	var gramsBuf [dictTrigramMaxQueryGrams]uint32
-
+	var singleGrams []uint32
 	switch p.kind {
 	case colPredDictLike:
 		var src []byte
@@ -446,17 +476,36 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 			src = p.likePattern
 			isPat = true
 		}
-		grams := extractLiteralTrigrams(src, isPat, p.caseInsensitive, col.DictAllASCII, col.DictValidUTF8, gramsBuf[:0])
-		if len(grams) == 0 {
-			return 0, false
-		}
-		if !idx.intersectTrigrams(grams, mask) {
+		singleGrams = extractLiteralTrigrams(src, isPat, p.caseInsensitive, col.DictAllASCII, col.DictValidUTF8, gramsBuf[:0])
+		if len(singleGrams) == 0 {
 			return 0, false
 		}
 	case colPredDictMultiLike:
 		if len(p.acNeedles) == 0 {
 			return 0, false
 		}
+		for _, needle := range p.acNeedles {
+			g := extractLiteralTrigrams(needle, false, false, col.DictAllASCII, col.DictValidUTF8, gramsBuf[:0])
+			if len(g) == 0 {
+				return 0, false
+			}
+		}
+	}
+
+	idx := globalDictTrigramCache.getOrBuild(col.DictArena, col.DictOffsets, dictLen)
+	if idx == nil {
+		return 0, false
+	}
+	numWords := (idx.numBlocks + 63) >> 6
+	var maskBuf [1024]uint64
+	mask := maskBuf[:numWords]
+
+	switch p.kind {
+	case colPredDictLike:
+		if !idx.intersectTrigrams(singleGrams, mask) {
+			return 0, false
+		}
+	case colPredDictMultiLike:
 		var needleBuf [1024]uint64
 		needleMask := needleBuf[:numWords]
 		clear(mask)
@@ -477,8 +526,10 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 	// Evaluate only candidate blocks; skipped blocks are guaranteed non-matching
 	// for the positive pattern (0 when !negated, 1 when negated).
 	// If too many blocks remain active for a SIMD-eligible positive/negative
-	// literal scan, hand back to the contiguous SIMD loop to avoid regression.
-	if (p.kind == colPredDictLike && !p.caseInsensitive && p.likeFast == likeFastContains) || p.kind == colPredDictMultiLike {
+	// literal scan (including general LIKE with a contiguous prefilter), hand
+	// back to the contiguous SIMD loop to avoid regression.
+	simdEligible := (p.kind == colPredDictLike && !p.caseInsensitive && (p.likeFast == likeFastContains || (p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2))) || p.kind == colPredDictMultiLike
+	if simdEligible {
 		candBlocks := 0
 		for w := 0; w < numWords; w++ {
 			candBlocks += bits.OnesCount64(mask[w])
@@ -508,23 +559,47 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 			continue
 		}
 		if p.kind == colPredDictMultiLike {
-			for code := start; code < end; code++ {
-				entry := arena[offs[code]:offs[code+1]]
-				m := false
-				for _, needle := range p.acNeedles {
-					if bytes.Contains(entry, needle) {
-						m = true
-						break
+			if p.ac != nil && len(p.ac.nodes) > 0 {
+				nodes := p.ac.nodes
+				for code := start; code < end; code++ {
+					entry := arena[offs[code]:offs[code+1]]
+					state := int32(0)
+					m := nodes[0].match
+					for i := 0; i < len(entry) && !m; i++ {
+						state = nodes[state].next[entry[i]]
+						if nodes[state].match {
+							m = true
+						}
+					}
+					if p.negated {
+						m = !m
+					}
+					if m {
+						lut[code] = 1
+						hits++
+					} else {
+						lut[code] = 0
 					}
 				}
-				if p.negated {
-					m = !m
-				}
-				if m {
-					lut[code] = 1
-					hits++
-				} else {
-					lut[code] = 0
+			} else {
+				for code := start; code < end; code++ {
+					entry := arena[offs[code]:offs[code+1]]
+					m := false
+					for _, needle := range p.acNeedles {
+						if bytes.Contains(entry, needle) {
+							m = true
+							break
+						}
+					}
+					if p.negated {
+						m = !m
+					}
+					if m {
+						lut[code] = 1
+						hits++
+					} else {
+						lut[code] = 0
+					}
 				}
 			}
 		} else {

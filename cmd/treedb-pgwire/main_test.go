@@ -1296,6 +1296,48 @@ func TestPGWireDefaultEngineColumnAndHybridPreserveColumnSchemas(t *testing.T) {
 			t.Fatalf("SELECT events after restart = %v, want [[7 9.25 hello]]", rows)
 		}
 	})
+
+	// Switching a populated legacy column/hybrid directory to -storage-backend=native
+	// must surface an actionable startup hint pointing back to auto/backend-only.
+	t.Run("native_preflight_rejection_hints_previous_backend", func(t *testing.T) {
+		dir := t.TempDir()
+		autoCfg, err := parsePGWireArgs([]string{
+			"-dir", dir,
+			"-durability", "durable",
+			"-default-engine", "column",
+		})
+		if err != nil {
+			t.Fatalf("parsePGWireArgs(auto): %v", err)
+		}
+		addr, stop := startTestPGWireServerWithBackend(t, autoCfg.storageBackend, autoCfg.storeOpts, autoCfg.serverConfig())
+		cli := dialMinimalPG(t, addr)
+		if _, err := cli.query(`CREATE TABLE metrics_dbl (id BIGINT NOT NULL, score DOUBLE PRECISION) ORDER BY (id)`); err != nil {
+			cli.close()
+			t.Fatalf("CREATE TABLE metrics_dbl: %v", err)
+		}
+		cli.close()
+		if err := stop(); err != nil {
+			t.Fatalf("stop auto server: %v", err)
+		}
+
+		nativeCfg, err := parsePGWireArgs([]string{
+			"-dir", dir,
+			"-durability", "durable",
+			"-default-engine", "column",
+			"-storage-backend", "native",
+		})
+		if err != nil {
+			t.Fatalf("parsePGWireArgs(native): %v", err)
+		}
+		mgr, owner, err := openPGWireStoreForMode(nativeCfg.defaultEngine, nativeCfg.storageBackend, nativeCfg.storeOpts)
+		if err == nil {
+			_ = closePGWireStack(nil, mgr, owner)
+			t.Fatalf("expected native catalog preflight to reject DOUBLE PRECISION column table")
+		}
+		if !strings.Contains(err.Error(), "-storage-backend=auto") || !strings.Contains(err.Error(), "-storage-backend=backend-only") {
+			t.Fatalf("expected startup hint for -storage-backend=auto / backend-only, got: %v", err)
+		}
+	})
 }
 
 func TestPGWireStorageBackendNativeSupportsCreateTextIndexWithColumnAndHybridDefault(t *testing.T) {

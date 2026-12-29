@@ -98,6 +98,18 @@ var copyFromFileCompactFn = func(ctx context.Context, col *collections.Collectio
 	return col.ColumnStoreCompact(ctx, opts)
 }
 
+// SetCopyFromFileCompactHookForTest replaces the post-COPY compaction function
+// for cross-package tests (e.g. protocol/pgwire) and returns a restore callback.
+func SetCopyFromFileCompactHookForTest(fn func(context.Context, *collections.Collection, collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error)) func() {
+	prev := copyFromFileCompactFn
+	if fn != nil {
+		copyFromFileCompactFn = fn
+	}
+	return func() {
+		copyFromFileCompactFn = prev
+	}
+}
+
 // WithAllowCopyFromFile enables or disables SQL `COPY <table> FROM '<path_or_glob>'`.
 // Disabled (fail-closed) by default so untrusted remote connections cannot read
 // arbitrary server-side files.

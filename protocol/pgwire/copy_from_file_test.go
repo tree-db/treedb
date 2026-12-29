@@ -377,3 +377,128 @@ func TestPGWire_CopyFromFile_CompactPreIngestRLSDeniedReturns42501(t *testing.T)
 		t.Fatalf("expected 0 rows ingested after pre-ingest RLS denial, got %v", rows)
 	}
 }
+
+func TestPGWire_CopyFromFile_HandlersPostCompactFailureSealsAndMapsError(t *testing.T) {
+	for _, mode := range []string{"direct_session", "regular_handler"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			ndPath := filepath.Join(dataDir, "rows.ndjson")
+			if err := os.WriteFile(ndPath, []byte(
+				`{"grp":1,"id":1,"val":10}`+"\n"+
+					`{"grp":2,"id":2,"val":20}`+"\n",
+			), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			db, err := backenddb.Open(backenddb.Options{
+				Dir:        t.TempDir(),
+				Durability: backenddb.DurabilityDurable,
+				CommandWAL: true,
+			})
+			if err != nil {
+				t.Fatalf("open durable command-wal backend db: %v", err)
+			}
+			mgr := collections.NewCollectionManager(db)
+			t.Cleanup(func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			})
+
+			srv := New(mgr, Config{
+				AllowCopyFromFile: true,
+				CopyFromRoots:     []string{dataDir},
+			})
+			t.Cleanup(func() { _ = srv.Close() })
+
+			// Create a real ENGINE = column table via SQL.
+			dsSetup, err := srv.connector.OpenDirectSession()
+			if err != nil {
+				t.Fatalf("OpenDirectSession(setup): %v", err)
+			}
+			t.Cleanup(func() { _ = dsSetup.Close() })
+			if _, err := dsSetup.ExecDirect(ctx, `CREATE TABLE col_compact (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL) ENGINE = column ORDER BY (grp, id)`, nil, nil); err != nil {
+				t.Fatalf("CREATE TABLE col_compact: %v", err)
+			}
+
+			var ch *connHandler
+			if mode == "direct_session" {
+				ds, err := srv.connector.OpenDirectSession()
+				if err != nil {
+					t.Fatalf("OpenDirectSession: %v", err)
+				}
+				t.Cleanup(func() { _ = ds.Close() })
+				ch = &connHandler{srv: srv, directSess: ds}
+			} else {
+				ch = &connHandler{srv: srv}
+			}
+
+			copySQL := fmt.Sprintf(`COPY col_compact FROM '%s' (FORMAT ndjson, WORKERS 1, BATCH_SIZE 1, COMPACT true)`, ndPath)
+
+			// 1. Injected post-COPY cancellation -> 1 seal call, SQLSTATE 57014 with committed-row count.
+			restoreCompact1 := tdbsql.SetCopyFromFileCompactHookForTest(func(context.Context, *collections.Collection, collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+				return collections.ColumnStoreCompactStats{}, context.Canceled
+			})
+			var sealCalls int
+			origSeal := sealLegacyDurableWriteForCopyFn
+			sealLegacyDurableWriteForCopyFn = func(m *collections.CollectionManager) error {
+				sealCalls++
+				return origSeal(m)
+			}
+			t.Cleanup(func() {
+				sealLegacyDurableWriteForCopyFn = origSeal
+				restoreCompact1()
+			})
+
+			_, err = ch.handleCopyFromFileActive(ctx, copySQL)
+			restoreCompact1()
+			if err == nil {
+				t.Fatalf("%s: expected post-COPY cancellation error, got nil", mode)
+			}
+			if sealCalls != 1 {
+				t.Fatalf("%s: SealLegacyDurableWrite calls = %d, want 1", mode, sealCalls)
+			}
+			var pgErr *PGError
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("%s: expected *PGError, got %T (%v)", mode, err, err)
+			}
+			if pgErr.Code != SQLStateQueryCanceled {
+				t.Fatalf("%s: pgErr.Code = %q, want %q (msg=%q)", mode, pgErr.Code, SQLStateQueryCanceled, pgErr.Message)
+			}
+			if !strings.Contains(pgErr.Message, "committed 2 rows") {
+				t.Fatalf("%s: pgErr.Message = %q, want committed row count", mode, pgErr.Message)
+			}
+
+			// 2. Injected post-COPY cancellation + seal failure -> 1 more seal call,
+			//    SQLSTATE XX000 preserving BOTH committed-row count and seal error.
+			restoreCompact2 := tdbsql.SetCopyFromFileCompactHookForTest(func(context.Context, *collections.Collection, collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+				return collections.ColumnStoreCompactStats{}, context.DeadlineExceeded
+			})
+			sealLegacyDurableWriteForCopyFn = func(m *collections.CollectionManager) error {
+				sealCalls++
+				return errors.New("injected seal failure")
+			}
+			t.Cleanup(restoreCompact2)
+
+			_, err = ch.handleCopyFromFileActive(ctx, copySQL)
+			restoreCompact2()
+			if err == nil {
+				t.Fatalf("%s: expected post-COPY + seal error, got nil", mode)
+			}
+			if sealCalls != 2 {
+				t.Fatalf("%s: SealLegacyDurableWrite calls = %d, want 2", mode, sealCalls)
+			}
+			pgErr = nil
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("%s: expected *PGError, got %T (%v)", mode, err, err)
+			}
+			if pgErr.Code != SQLStateInternalError {
+				t.Fatalf("%s: pgErr.Code = %q, want %q (msg=%q)", mode, pgErr.Code, SQLStateInternalError, pgErr.Message)
+			}
+			if !strings.Contains(pgErr.Message, "committed 2 rows") || !strings.Contains(pgErr.Message, "injected seal failure") {
+				t.Fatalf("%s: pgErr.Message = %q, want both committed count and seal failure", mode, pgErr.Message)
+			}
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/pgwire"
 )
 
@@ -82,7 +83,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
-	storageBackend := fs.String("storage-backend", "auto", "storage backend mode: auto (native for document/row/vector; backend-only cached-leaf-log for column/hybrid to preserve full column schemas, which does not support CREATE TEXT INDEX in WAL mode), native (always use native semantic owner, supporting CREATE TEXT INDEX in WAL mode), or backend-only (always use cached-leaf-log backend)")
+	storageBackend := fs.String("storage-backend", "auto", "storage backend mode: auto (native for document/row/vector; backend-only cached-leaf-log for column/hybrid to preserve full column schemas, which does not support CREATE TEXT INDEX in WAL mode), native (always use native semantic owner, supporting CREATE TEXT INDEX in WAL mode; NOT an in-place migration for existing column/hybrid directories), or backend-only (always use cached-leaf-log backend)")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
@@ -340,6 +341,13 @@ func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *tree
 	}
 	mgr := collections.NewCollectionManager(backend)
 	if _, _, err := mgr.ListCollectionsBounded(1); err != nil {
+		if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			return nil, nil, errors.Join(
+				fmt.Errorf("preflight collections catalog: %w (native storage backend is not an in-place migration for existing column/hybrid schemas; retry with -storage-backend=auto or -storage-backend=backend-only)", err),
+				mgr.Close(),
+				owner.Close(),
+			)
+		}
 		return nil, nil, errors.Join(fmt.Errorf("preflight collections catalog: %w", err), mgr.Close(), owner.Close())
 	}
 	return mgr, owner, nil

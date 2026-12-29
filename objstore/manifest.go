@@ -675,6 +675,9 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 	}
 	// 4. Opaque wrapper exposing PrimarySupportsVerifiedRange().
 	if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+		if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
+			return true
+		}
 		if fb := embeddedFailoverBackend(cur); fb != nil {
 			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
 		}

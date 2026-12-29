@@ -194,6 +194,9 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 			return backendSupportsVerifiedRangeForReader(next, allowFallback, seenFailover, transparentDepth+1)
 		}
 	}
+	if _, hasRVR := b.(RoutedVerifiedRangeBackend); hasRVR {
+		return true
+	}
 	if vr, ok := unroutedVerifiedRangeBackend(b); ok && vr != nil {
 		return true
 	}

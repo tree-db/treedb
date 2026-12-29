@@ -5383,3 +5383,108 @@ func TestCachedRangeReaderAt_SequentialRawToVerifiedRejected(t *testing.T) {
 		t.Fatalf("ReadAt block 1 err=%v, want ErrUnsupported (no raw->verified switch)", err)
 	}
 }
+
+type plainNoVRWithCondFO struct {
+	*plainNoVRFOBackend
+	getRngCalls atomic.Int64
+}
+
+func (b *plainNoVRWithCondFO) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	b.getRngCalls.Add(1)
+	return b.plainNoVRFOBackend.GetRange(ctx, key, offset, length)
+}
+func (b *plainNoVRWithCondFO) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *plainNoVRWithCondFO) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+type explicitRoutedVROverBaseFailover struct {
+	*FailoverBackend
+	mem         *MemoryBackend
+	routedCalls atomic.Int64
+}
+
+func (w *explicitRoutedVROverBaseFailover) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.routedCalls.Add(1)
+	return w.mem.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func (w *explicitRoutedVROverBaseFailover) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.mem.GetWithETag(ctx, key)
+}
+
+func TestExplicitRoutedVROverBaseFailover_ReaderAndInventoryStaging(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryBackend()
+	plainPrimary := &plainNoVRWithCondFO{plainNoVRFOBackend: &plainNoVRFOBackend{inner: mem}}
+	plainMirror := &plainNoVRWithCondFO{plainNoVRFOBackend: &plainNoVRFOBackend{inner: NewMemoryBackend()}}
+	fb, err := NewFailoverBackend(plainPrimary, plainMirror, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	w := &explicitRoutedVROverBaseFailover{FailoverBackend: fb, mem: mem}
+
+	idxData := []byte("idx-explicit-rvr-fo")
+	idxSHA := sha256HexBytes(idxData)
+	segData := []byte("explicit-routed-vr-over-base-failover-segment")
+	segSHA := sha256HexBytes(segData)
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	// Inventory-backed staging must honor the explicit RoutedVerifiedRangeBackend
+	// instead of rejecting via the embedded base-only *FailoverBackend.
+	m, err := StageIncrementalSnapshot(ctx, nil, localDir, w, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-explicit-rvr-fo",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag == "" {
+		t.Fatalf("RemoteSegments=%+v, want pinned ETag", m.RemoteSegments)
+	}
+
+	// Pinned CachedRangeReaderAt must invoke GetRangeVerifiedRouted and never raw GetRange.
+	objKey := "pfx/" + m.RemoteSegments[0].ObjectKey
+	r, err := NewCachedRangeReaderAt(w, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
+		ETag:    m.RemoteSegments[0].ETag,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	got := make([]byte, len(segData))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if !bytes.Equal(got, segData) {
+		t.Fatalf("got=%q, want %q", got, segData)
+	}
+	if w.routedCalls.Load() == 0 {
+		t.Fatalf("expected GetRangeVerifiedRouted to be invoked")
+	}
+	if plainPrimary.getRngCalls.Load() != 0 || plainMirror.getRngCalls.Load() != 0 {
+		t.Fatalf("raw GetRange called: primary=%d mirror=%d, want (0, 0)", plainPrimary.getRngCalls.Load(), plainMirror.getRngCalls.Load())
+	}
+}

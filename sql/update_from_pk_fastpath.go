@@ -1547,6 +1547,7 @@ func loadCollectionRowsByIDsWithOptions(
 	var matBuf []byte
 
 	projPaths := make([]string, 0, len(cols))
+	projRawNames := make([]string, 0, len(cols))
 	colToProj := make([]int, len(cols))
 	idSlotIdx := -1
 	for i, cn := range cols {
@@ -1560,7 +1561,8 @@ func loadCollectionRowsByIDsWithOptions(
 			continue
 		}
 		colToProj[i] = len(projPaths)
-		projPaths = append(projPaths, cn)
+		projPaths = append(projPaths, escapeRowFieldProjectorPath(cn))
+		projRawNames = append(projRawNames, cn)
 	}
 
 	var proj *collections.RowFieldProjector
@@ -1802,8 +1804,8 @@ func loadCollectionRowsByIDsWithOptions(
 					return nil, err
 				}
 				if meta.Options.RowSchema != nil {
-					for pi, path := range projPaths {
-						tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
+					for pi, rawName := range projRawNames {
+						tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, rawName, tuple[pi])
 					}
 				}
 			} else {

@@ -800,7 +800,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
-		readCache.setCipher(v.collection.db.FrameCipher())
+		readCache.setCipherBound(resolveHandleColumnAssetCipher(v.collection.db))
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -833,7 +833,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
-		readCache.setCipher(v.collection.db.FrameCipher())
+		readCache.setCipherBound(resolveHandleColumnAssetCipher(v.collection.db))
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest

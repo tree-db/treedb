@@ -1859,6 +1859,65 @@ func TestStageSnapshot_CleanupRetryPreservesReplacedQuarantineWrapper(t *testing
 	}
 }
 
+func TestStageSnapshot_CleanupRetryUnlinksOwnerLockWhenQuarantineWrapperRemoved(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	lockPath := stageOwnerLockPath(filepath.Dir(staged))
+
+	origRmLock := removeStageOwnerLockFunc
+	failOnce := true
+	removeStageOwnerLockFunc = func(p string, info os.FileInfo) error {
+		if failOnce && p == lockPath {
+			failOnce = false
+			return errors.New("lock unlink transient")
+		}
+		return origRmLock(p, info)
+	}
+	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
+
+	// Call 1 removes stage dir, fails to unlink .lock, retains reap wrapper + .owner.
+	cleanup()
+	var reapDir string
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), stageReapDirPrefix) && !strings.HasSuffix(entry.Name(), stageReapOwnerSuffix) {
+			reapDir = filepath.Join(stagingRoot, entry.Name())
+		}
+	}
+	if reapDir == "" {
+		t.Fatal("expected quarantine wrapper retained after lock unlink failure")
+	}
+
+	// Simulate a sweeper having already removed the empty wrapper + .owner.
+	if err := os.Remove(reapDir); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(stageReapOwnerPath(reapDir))
+
+	// Call 2 MUST proceed to unlink and release the owner lock.
+	cleanup()
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner lock removed when quarantine wrapper already absent, statErr=%v", statErr)
+	}
+}
+
 func TestStageSnapshot_FailedLocklessStagingReturnsRetryableCleanup(t *testing.T) {
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")

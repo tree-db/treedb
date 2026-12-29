@@ -147,14 +147,18 @@ func (a *columnVectorGraphSourceAccess) withAsset(ctx context.Context, rootDir s
 }
 
 func withColumnVectorGraphSourceAsset(access *columnVectorGraphSourceAccess, ctx context.Context, rootDir string, ref ColumnAssetRef, reason string, fn func([]byte) error) error {
-	return withColumnVectorGraphSourceAssetWithCipher(access, ctx, rootDir, ref, reason, nil, fn)
+	return withColumnVectorGraphSourceAssetWithCipherBound(access, ctx, rootDir, ref, reason, nil, false, fn)
 }
 
 func withColumnVectorGraphSourceAssetWithCipher(access *columnVectorGraphSourceAccess, ctx context.Context, rootDir string, ref ColumnAssetRef, reason string, cipher *crypto.FrameCipher, fn func([]byte) error) error {
+	return withColumnVectorGraphSourceAssetWithCipherBound(access, ctx, rootDir, ref, reason, cipher, true, fn)
+}
+
+func withColumnVectorGraphSourceAssetWithCipherBound(access *columnVectorGraphSourceAccess, ctx context.Context, rootDir string, ref ColumnAssetRef, reason string, cipher *crypto.FrameCipher, cipherBound bool, fn func([]byte) error) error {
 	if access != nil {
 		return access.withAsset(ctx, rootDir, ref, reason, fn)
 	}
-	raw, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, ref, cipher)
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 	if err != nil {
 		return err
 	}

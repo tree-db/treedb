@@ -477,6 +477,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		RecoveryManifestChecksum:   cfg.RecoveryAuthoritativeManifest.Checksum,
 		AppliedCommandLSN:          cfg.RecoveryAuthoritativeAppliedCommandLSN,
 	}
+	handleCipher, handleCipherBound := resolveHandleColumnAssetCipher(c.db)
 	rowAssetConfig := columnStoreRowAssetConfig(cfg)
 	view := columnPhysicalScanSnapshotView{
 		CollectionName:     collectionName,
@@ -489,8 +490,8 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		Diagnostics:        diag,
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     cfg.AssetManager.Namespace,
-		cipher:             c.db.FrameCipher(),
-		cipherBound:        true,
+		cipher:             handleCipher,
+		cipherBound:        handleCipherBound,
 	}
 
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {

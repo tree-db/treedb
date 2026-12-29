@@ -983,14 +983,24 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				}
 			}
 		} else if !lockRemoved {
-			if reapDir != "" && reapDirInfo != nil && !sameQuarantineWrapper(reapDir, reapDirInfo) {
-				// Retained quarantine wrapper was replaced; preserve the
-				// replacement wrapper, its .owner record, and the owner lock.
-				cleanupMu.Unlock()
-				if opts.OnCleanupError != nil {
-					opts.OnCleanupError(fmt.Errorf("objstore: quarantine wrapper %q changed before retry cleanup", reapDir))
+			if reapDir != "" && reapDirInfo != nil {
+				if _, statErr := os.Lstat(reapDir); statErr == nil {
+					if !sameQuarantineWrapper(reapDir, reapDirInfo) {
+						// Retained quarantine wrapper was replaced; preserve the
+						// replacement wrapper, its .owner record, and the owner lock.
+						cleanupMu.Unlock()
+						if opts.OnCleanupError != nil {
+							opts.OnCleanupError(fmt.Errorf("objstore: quarantine wrapper %q changed before retry cleanup", reapDir))
+						}
+						return
+					}
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					cleanupMu.Unlock()
+					if opts.OnCleanupError != nil {
+						opts.OnCleanupError(statErr)
+					}
+					return
 				}
-				return
 			}
 			if rmLockErr := removeStageOwnerLockFunc(lockPath, stageLockInf); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
 				reportErr = rmLockErr

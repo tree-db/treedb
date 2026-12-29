@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 )
@@ -17,16 +20,63 @@ const (
 
 var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
 
+var (
+	explicitColumnAssetCiphersMu sync.RWMutex
+	explicitColumnAssetCiphers   = make(map[string]int)
+)
+
 // RegisterColumnAssetCipher associates an optional FrameCipher with rootDir for
 // transparent encrypt-after-compress .tca column-asset block writes and reads.
 // Passing nil unregisters any cipher for rootDir.
 func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
+	if rootDir != "" {
+		clean := filepath.Clean(rootDir)
+		explicitColumnAssetCiphersMu.Lock()
+		if fc != nil {
+			explicitColumnAssetCiphers[clean]++
+		} else if n := explicitColumnAssetCiphers[clean]; n > 1 {
+			explicitColumnAssetCiphers[clean] = n - 1
+		} else {
+			delete(explicitColumnAssetCiphers, clean)
+		}
+		explicitColumnAssetCiphersMu.Unlock()
+	}
 	crypto.RegisterDirCipher(rootDir, fc)
 }
 
 // UnregisterColumnAssetCipher removes any FrameCipher association for rootDir.
 func UnregisterColumnAssetCipher(rootDir string) {
-	crypto.UnregisterDirCipher(rootDir)
+	RegisterColumnAssetCipher(rootDir, nil)
+}
+
+func hasExplicitColumnAssetCipher(rootDir string) bool {
+	if rootDir == "" {
+		return false
+	}
+	clean := filepath.Clean(rootDir)
+	explicitColumnAssetCiphersMu.RLock()
+	n := explicitColumnAssetCiphers[clean]
+	explicitColumnAssetCiphersMu.RUnlock()
+	return n > 0
+}
+
+// resolveHandleColumnAssetCipher returns the cipher and binding flag for a
+// database handle. Keyed handles are always strictly bound to their own
+// FrameCipher. Unkeyed handles remain strictly bound to nil (so they never
+// inherit another handle's RegisterDirCipherHandle key), unless the caller
+// explicitly registered a column-asset-only cipher via RegisterColumnAssetCipher
+// for the handle's asset root.
+func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
+	if db == nil {
+		return nil, true
+	}
+	if fc := db.FrameCipher(); fc != nil {
+		return fc, true
+	}
+	if hasExplicitColumnAssetCipher(db.ColumnAssetRootDir()) {
+		return nil, false
+	}
+	return nil, true
 }
 
 func columnAssetCipherForRoot(rootDir string) *crypto.FrameCipher {
@@ -76,7 +126,7 @@ func acquireColumnVectorGraphSectionHandle(
 	opts mappedresource.AcquireOptions,
 	access *columnVectorGraphSourceAccess,
 ) (*mappedresource.Handle, error) {
-	return acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, sectionOffset, sectionLength, manager, key, scope, opts, access, nil)
+	return acquireColumnVectorGraphSectionHandleWithCipherBound(rootDir, ref, sectionOffset, sectionLength, manager, key, scope, opts, access, nil, false)
 }
 
 func acquireColumnVectorGraphSectionHandleWithCipher(
@@ -91,10 +141,29 @@ func acquireColumnVectorGraphSectionHandleWithCipher(
 	access *columnVectorGraphSourceAccess,
 	cipher *crypto.FrameCipher,
 ) (*mappedresource.Handle, error) {
-	effectiveCipher := columnAssetCipherOrRoot(cipher, rootDir)
+	return acquireColumnVectorGraphSectionHandleWithCipherBound(rootDir, ref, sectionOffset, sectionLength, manager, key, scope, opts, access, cipher, true)
+}
+
+func acquireColumnVectorGraphSectionHandleWithCipherBound(
+	rootDir string,
+	ref ColumnAssetRef,
+	sectionOffset int64,
+	sectionLength int64,
+	manager *mappedresource.Manager,
+	key mappedresource.Key,
+	scope mappedresource.Scope,
+	opts mappedresource.AcquireOptions,
+	access *columnVectorGraphSourceAccess,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
+) (*mappedresource.Handle, error) {
+	effectiveCipher := cipher
+	if !cipherBound {
+		effectiveCipher = columnAssetCipherOrRoot(cipher, rootDir)
+	}
 	if effectiveCipher != nil || columnAssetIsEncryptedOnDisk(rootDir, ref) {
 		var sectionBytes []byte
-		if err := withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, ref, opts.Reason, cipher, func(raw []byte) error {
+		if err := withColumnVectorGraphSourceAssetWithCipherBound(access, nil, rootDir, ref, opts.Reason, cipher, cipherBound, func(raw []byte) error {
 			plain := raw
 			if hasColumnAssetEncryptedEnvelope(raw) {
 				var decErr error

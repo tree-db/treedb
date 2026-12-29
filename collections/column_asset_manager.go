@@ -3667,6 +3667,11 @@ func (c *columnPhysicalAssetReadCache) setCipher(fc *crypto.FrameCipher) {
 	c.cipherBound = true
 }
 
+func (c *columnPhysicalAssetReadCache) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	c.cipher = fc
+	c.cipherBound = bound
+}
+
 func (c *columnPhysicalAssetReadCache) copyCipherFrom(src columnPhysicalAssetReadCache) {
 	c.cipher = src.cipher
 	c.cipherBound = src.cipherBound
@@ -5475,7 +5480,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.effectiveCipher() != nil {
+	if c.cipherBound || c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5528,7 +5533,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.effectiveCipher() != nil {
+	if c.cipherBound || c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5592,7 +5597,7 @@ func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return columnPhysicalAssetProjectedView{}, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.effectiveCipher() != nil {
+	if c.cipherBound || c.effectiveCipher() != nil {
 		return columnPhysicalAssetProjectedView{}, false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {

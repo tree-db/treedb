@@ -1017,4 +1017,97 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 		}
 		t.Fatalf("expected bound-nil readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher to return ErrMissingKeyRing, got %v", err)
 	}
+
+	// 5. Unbound section acquisition and source access preserve DirCipher lookup,
+	// while bound-nil fails closed with ErrMissingKeyRing.
+	if err := withColumnVectorGraphSourceAsset(nil, context.Background(), rootDir, ref, "unbound section test", func(got []byte) error {
+		if !bytes.Equal(got, plain) {
+			return fmt.Errorf("got %q want %q", got, plain)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("expected unbound withColumnVectorGraphSourceAsset to resolve DirCipher, got %v", err)
+	}
+	if err := withColumnVectorGraphSourceAssetWithCipher(nil, context.Background(), rootDir, ref, "bound nil section test", nil, func([]byte) error { return nil }); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil withColumnVectorGraphSourceAssetWithCipher to return ErrMissingKeyRing, got %v", err)
+	}
+	secMgr := mappedresource.NewManager()
+	secKey := mappedresource.Key{
+		Class:      mappedresource.ClassTypedColumnAsset,
+		Namespace:  ref.Namespace,
+		Kind:       string(ref.Kind),
+		Generation: ref.Generation,
+		PartID:     ref.PartID,
+		FileID:     ref.FileID,
+		Offset:     ref.Offset,
+		Length:     int64(len(plain)),
+		Checksum:   uint64(page.Checksum(plain)),
+	}
+	secScope := mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: "unbound-section-test", Namespace: ref.Namespace, Generation: ref.Generation, Reason: "unbound section test"}
+	secOpts := mappedresource.AcquireOptions{Reason: "unbound section test", ValidationMode: mappedresource.ValidationVerify, PreferMapped: true, AllowHeapCopy: true, ResourceRoot: rootDir}
+	if h, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, secKey.Offset, secKey.Length, secMgr, secKey, secScope, secOpts, nil); err != nil {
+		t.Fatalf("expected unbound acquireColumnVectorGraphSectionHandle to resolve DirCipher, got %v", err)
+	} else {
+		if !bytes.Equal(h.Bytes(), plain) {
+			_ = h.Release()
+			t.Fatalf("unbound section bytes=%q want %q", h.Bytes(), plain)
+		}
+		if relErr := h.Release(); relErr != nil {
+			t.Fatalf("h.Release: %v", relErr)
+		}
+	}
+	if badH, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, secKey.Offset, secKey.Length, secMgr, secKey, secScope, secOpts, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		if badH != nil {
+			_ = badH.Release()
+		}
+		t.Fatalf("expected bound-nil acquireColumnVectorGraphSectionHandleWithCipher to return ErrMissingKeyRing, got %v", err)
+	}
+
+	// 6. Bound-nil reader must NOT reuse persistent-pool verification warmed by keyed reader.
+	warmCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, cfg.AssetManager.Namespace, ColumnAssetReadIntegrityCachedVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity(warm): %v", err)
+	}
+	warmCache.setCipher(rw.FrameCipher())
+	warmCache.returnViews = true
+	if got, err := warmCache.read(ref, nil); err != nil || !bytes.Equal(got, plain) {
+		_ = warmCache.close()
+		t.Fatalf("warm keyed read = (%q, %v), want %q", got, err, plain)
+	}
+	defer func() { _ = warmCache.close() }()
+
+	boundNilCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, cfg.AssetManager.Namespace, ColumnAssetReadIntegrityCachedVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity(boundNil): %v", err)
+	}
+	boundNilCache.setCipher(nil)
+	boundNilCache.returnViews = true
+	defer func() { _ = boundNilCache.close() }()
+	if verified, err := boundNilCache.isVerifiedInPersistentPool(ref); err != nil || verified {
+		t.Fatalf("expected bound-nil isVerifiedInPersistentPool == (false, nil), got (%t, %v)", verified, err)
+	}
+	if _, err := boundNilCache.read(ref, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil read after warm cache to return ErrMissingKeyRing, got %v", err)
+	}
+
+	// 7. Explicit RegisterColumnAssetCipher on an unkeyed DB permits reading its own
+	// encrypted assets via resolveHandleColumnAssetCipher while keeping DB-handle-keyed
+	// dirs isolated from unkeyed handles.
+	unkeyedDir := t.TempDir()
+	unkeyedDB, err := backenddb.Open(backenddb.Options{Dir: unkeyedDir})
+	if err != nil {
+		t.Fatalf("Open(unkeyedDB): %v", err)
+	}
+	defer func() { _ = unkeyedDB.Close() }()
+	if _, bound := resolveHandleColumnAssetCipher(unkeyedDB); !bound {
+		t.Fatal("expected unkeyed handle without RegisterColumnAssetCipher to be strictly bound-nil")
+	}
+	if _, bound := resolveHandleColumnAssetCipher(rw); !bound {
+		t.Fatal("expected keyed handle to be strictly bound")
+	}
+	RegisterColumnAssetCipher(unkeyedDB.ColumnAssetRootDir(), fc)
+	defer UnregisterColumnAssetCipher(unkeyedDB.ColumnAssetRootDir())
+	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); bound || gotCipher != nil {
+		t.Fatalf("expected unkeyed handle with explicit RegisterColumnAssetCipher to return (nil, false), got (%v, %t)", gotCipher, bound)
+	}
 }

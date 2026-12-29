@@ -36,6 +36,19 @@ const (
 	// container (index entry + shape + minimum run payload).
 	estBytesPerContainer = 20
 
+	// estBuilderBytesPerContainer conservatively charges mutable goaring.Builder
+	// scratch (24B part record + lookup page + run payload) separately from
+	// finished bitmap size.
+	estBuilderBytesPerContainer = 48
+
+	// maxBuilderScratchBytes caps cumulative mutable builder scratch estimated
+	// across AddRange calls on a single Builder.
+	maxBuilderScratchBytes = 256 << 20
+
+	// estUnion32BitGrowthFactor conservatively bounds goaring memory.grow
+	// doubling during pairwise bitmap union on 32-bit hosts.
+	estUnion32BitGrowthFactor = 2
+
 	// estDecoded32BitGrowthFactor conservatively bounds goaring memory.grow
 	// doubling + container expansion when preflighting Decode on 32-bit hosts.
 	estDecoded32BitGrowthFactor = 4
@@ -237,6 +250,35 @@ func checkBitmapBytesLimit(is32Bit bool, memSize int) error {
 
 func checkEstimated32BitBytes(is32Bit bool, estBytes uint64) error {
 	if is32Bit && estBytes > maxSingleBitmapBytes {
+		return ErrOrdinalSetMemoryLimit
+	}
+	return nil
+}
+
+// check32BitUnionBudget conservatively bounds goaring's allocation growth
+// before executing a pairwise goaring.Or on 32-bit hosts.
+func check32BitUnionBudget(is32Bit bool, a, b *goaring.Bitmap) error {
+	if !is32Bit {
+		return nil
+	}
+	var sum uint64
+	if a != nil {
+		if m := a.MemSize(); m < 0 {
+			return ErrOrdinalSetMemoryLimit
+		} else {
+			sum += uint64(m)
+		}
+	}
+	if b != nil {
+		if m := b.MemSize(); m < 0 {
+			return ErrOrdinalSetMemoryLimit
+		} else if uint64(m) > maxSingleBitmapBytes || sum > maxSingleBitmapBytes-uint64(m) {
+			return ErrOrdinalSetMemoryLimit
+		} else {
+			sum += uint64(m)
+		}
+	}
+	if sum > maxSingleBitmapBytes/estUnion32BitGrowthFactor {
 		return ErrOrdinalSetMemoryLimit
 	}
 	return nil

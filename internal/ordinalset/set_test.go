@@ -1387,7 +1387,7 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	// cumulatively exceed 256 MiB must latch ErrOrdinalSetMemoryLimit.
 	// Using container spans directly avoids allocating huge bitmaps in unit test.
 	var bCum Builder
-	const containersPerBatch = (maxTotalMaterializedBytes / estBytesPerContainer) / 2
+	const containersPerBatch = (maxBuilderScratchBytes / estBuilderBytesPerContainer) / 2
 	const batchSpan = containersPerBatch << 16
 	if !bCum.chargeRangeBudget(0, batchSpan) {
 		t.Fatal("first half batch unexpectedly rejected")
@@ -1395,13 +1395,21 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	if !bCum.chargeRangeBudget(batchSpan, 2*batchSpan) {
 		t.Fatal("second half batch unexpectedly rejected")
 	}
-	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+1) {
+	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+(2<<16)) {
 		t.Fatal("overflowing cumulative batch unexpectedly accepted")
 	}
 	// Reset clears budget tracking cleanly.
 	bCum.Reset()
 	if !bCum.chargeRangeBudget(0, batchSpan) {
 		t.Fatal("budget not cleared after Reset")
+	}
+
+	// 200 full epochs (~250 MiB finished, ~600 MiB builder scratch) must fail
+	// closed before calling epoch builders.
+	var bBig Builder
+	bBig.AddRange(0, uint64(200)<<32)
+	if _, err := bBig.Build(); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("AddRange(200 epochs) err = %v, want ErrOrdinalSetMemoryLimit", err)
 	}
 }
 
@@ -1411,22 +1419,50 @@ func TestReviewFix_OrAllCollectivelyContiguousExtensions(t *testing.T) {
 	defer ReleaseSet(sL)
 	sL1 := mustFromSorted(t, []uint64{bigLimit + 1})
 	defer ReleaseSet(sL1)
+	sEven := mustFromSorted(t, []uint64{bigLimit, bigLimit + 2})
+	defer ReleaseSet(sEven)
 
 	for _, tc := range []struct {
 		name string
 		sets []*Set
+		want uint64
 	}{
-		{"ascending", []*Set{All(bigLimit), sL, sL1}},
-		{"descending", []*Set{All(bigLimit), sL1, sL}},
-		{"all_last", []*Set{sL1, sL, All(bigLimit)}},
+		{"ascending", []*Set{All(bigLimit), sL, sL1}, bigLimit + 2},
+		{"descending", []*Set{All(bigLimit), sL1, sL}, bigLimit + 2},
+		{"all_last", []*Set{sL1, sL, All(bigLimit)}, bigLimit + 2},
+		{"interleaved_1", []*Set{All(bigLimit), sEven, sL1}, bigLimit + 3},
+		{"interleaved_2", []*Set{All(bigLimit), sL1, sEven}, bigLimit + 3},
+		{"interleaved_3", []*Set{sEven, All(bigLimit), sL1}, bigLimit + 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := OrAll(nil, tc.sets...)
 			defer ReleaseSet(res)
-			if !res.IsAll() || res.Count() != bigLimit+2 {
-				t.Fatalf("OrAll(%s) = (%v, %d), want (All, %d)", tc.name, res.Kind(), res.Count(), bigLimit+2)
+			if !res.IsAll() || res.Count() != tc.want {
+				t.Fatalf("OrAll(%s) = (%v, %d), want (All, %d)", tc.name, res.Kind(), res.Count(), tc.want)
 			}
 		})
+	}
+}
+
+func TestReviewFix_AndNotSuffixAnd32BitUnionBudget(t *testing.T) {
+	const bigLimit = uint64(maxEpochsDefault+1) << 32
+	end := mustFromSorted(t, []uint64{bigLimit - 1})
+	defer ReleaseSet(end)
+	res := AndNot(nil, All(bigLimit), end)
+	defer ReleaseSet(res)
+	if !res.IsAll() || res.Count() != bigLimit-1 {
+		t.Fatalf("AndNot(All(%d), {%d}) = (%v, %d), want (All, %d)", bigLimit, bigLimit-1, res.Kind(), res.Count(), bigLimit-1)
+	}
+
+	// Verify 32-bit union preflight rejects nil/normal safely and never panics
+	// on small bitmaps.
+	small := mustFromSorted(t, []uint64{1, 2, 3, 4})
+	defer ReleaseSet(small)
+	if err := check32BitUnionBudget(true, small.epoch0, small.epoch0); err != nil {
+		t.Fatalf("small 32-bit union rejected: %v", err)
+	}
+	if err := check32BitUnionBudget(false, nil, nil); err != nil {
+		t.Fatalf("64-bit union rejected: %v", err)
 	}
 }
 

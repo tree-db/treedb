@@ -1043,11 +1043,11 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 	if addedContainers == 0 {
 		return true
 	}
-	if addedContainers > maxTotalMaterializedBytes/estBytesPerContainer {
+	if addedContainers > maxBuilderScratchBytes/estBuilderBytesPerContainer {
 		return false
 	}
-	addedBytes := addedContainers * estBytesPerContainer
-	if addedBytes > maxTotalMaterializedBytes-b.rangeEstBytes {
+	addedBytes := addedContainers * estBuilderBytesPerContainer
+	if addedBytes > maxBuilderScratchBytes-b.rangeEstBytes {
 		return false
 	}
 	b.rangeEstBytes += addedBytes
@@ -1814,8 +1814,13 @@ func Or(dst, a, b *Set) *Set {
 	}
 	// Fast path: Roaring32 ∪ Roaring32.
 	if a.kind == KindRoaring32 && b.kind == KindRoaring32 {
+		if err := check32BitUnionBudget(is32BitPlatform, a.epoch0, b.epoch0); err != nil {
+			panic(err)
+		}
 		target := dst.epoch0
-		direct := dst != a && dst != b && target != nil && target != a.epoch0 && target != b.epoch0
+		// On 32-bit hosts always compute into a fresh pooled bitmap so a
+		// post-check panic can never leave dst.epoch0 mutated with stale Count.
+		direct := !is32BitPlatform && dst != a && dst != b && target != nil && target != a.epoch0 && target != b.epoch0
 		if !direct {
 			target = acquireBitmap()
 		}
@@ -1974,6 +1979,10 @@ func orSetWithSmall(dst, base *Set, small []uint64) *Set {
 		var bm *goaring.Bitmap
 		switch {
 		case bmA != nil && bmB != nil:
+			if err := check32BitUnionBudget(is32BitPlatform, bmA, bmB); err != nil {
+				releaseEpochs(epochs)
+				panic(err)
+			}
 			bm = acquireBitmap()
 			goaring.Or(bm, bmA, bmB)
 			if err := checkBitmapMemLimit(bm); err != nil {
@@ -2030,6 +2039,10 @@ func orEpochs(dst, a, b *Set) *Set {
 		var bm *goaring.Bitmap
 		switch {
 		case bmA != nil && bmB != nil:
+			if err := check32BitUnionBudget(is32BitPlatform, bmA, bmB); err != nil {
+				releaseEpochs(epochs)
+				panic(err)
+			}
 			bm = acquireBitmap()
 			goaring.Or(bm, bmA, bmB)
 			if err := checkBitmapMemLimit(bm); err != nil {
@@ -2091,20 +2104,17 @@ func AndNot(dst, a, b *Set) *Set {
 		if !ok || minB >= a.universe {
 			return dst.setAll(a.universe)
 		}
+		if b.RangeCount(minB, a.universe-1) == a.universe-minB {
+			return dst.setAll(minB)
+		}
 		if minB == 0 {
-			if maxB, okMax := b.Max(); okMax {
-				if maxB >= a.universe-1 {
-					if b.RangeCount(0, a.universe-1) == a.universe {
-						return dst.setEmpty()
-					}
-				} else if b.RangeCount(0, maxB) == maxB+1 {
-					res, err := FromRange(maxB+1, a.universe)
-					if err != nil {
-						panic(err)
-					}
-					defer ReleaseSet(res)
-					return moveSet(dst, res)
+			if maxB, okMax := b.Max(); okMax && maxB+1 < a.universe && b.RangeCount(0, maxB) == maxB+1 {
+				res, err := FromRange(maxB+1, a.universe)
+				if err != nil {
+					panic(err)
 				}
+				defer ReleaseSet(res)
+				return moveSet(dst, res)
 			}
 		}
 		mat, err := materializeAll(a.universe)
@@ -2259,6 +2269,29 @@ func andNotEpochs(dst, a, b *Set) *Set {
 	return dst.setEpochsTake(epochs, total)
 }
 
+// contiguousPrefixEnd returns (end, true) when s contains start and covers
+// the maximal contiguous half-open run [start, end) within [start, maxS],
+// avoiding overflow past math.MaxUint64.
+func contiguousPrefixEnd(s *Set, start, maxS uint64) (uint64, bool) {
+	if maxS == math.MaxUint64 || !s.Contains(start) {
+		return start, false
+	}
+	if s.RangeCount(start, maxS) == maxS-start+1 {
+		return maxS + 1, true
+	}
+	// Binary search for the largest hi in [start, maxS-1] with full coverage.
+	lo, hi := start, maxS-1
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if s.RangeCount(start, mid) == mid-start+1 {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo + 1, true
+}
+
 // OrAll writes the union of all sets into dst (allocating a new Set if
 // dst == nil) and returns dst. Multi-set unions ping-pong between two distinct
 // ordinalset-pooled accumulators, bypassing goaring's global scratch pool
@@ -2286,7 +2319,7 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 
 	// Check for a covering (or collectively contiguously extended) All operand
 	// before folding so operand order never triggers unnecessary materialization
-	// or epoch-cap panics.
+	// or epoch-cap panics. Supports interleaved tails across multiple operands.
 	var maxAll uint64
 	hasAll := false
 	for _, s := range nonEmpty {
@@ -2307,10 +2340,12 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 				if !ok || maxS < maxAll {
 					continue
 				}
-				if maxS < math.MaxUint64 && s.RangeCount(maxAll, maxS) == maxS-maxAll+1 {
-					maxAll = maxS + 1
+				if nextAll, okExt := contiguousPrefixEnd(s, maxAll, maxS); okExt {
+					maxAll = nextAll
 					extended = true
-					continue
+					if maxS < maxAll {
+						continue
+					}
 				}
 				allCovered = false
 			}
@@ -2335,16 +2370,32 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 	if allR32 {
 		cur := acquireBitmap()
 		next := acquireBitmap()
+		if err := check32BitUnionBudget(is32BitPlatform, nonEmpty[0].epoch0, nonEmpty[1].epoch0); err != nil {
+			releaseBitmap(cur)
+			releaseBitmap(next)
+			panic(err)
+		}
 		goaring.Or(cur, nonEmpty[0].epoch0, nonEmpty[1].epoch0)
+		if err := checkBitmapMemLimit(cur); err != nil {
+			releaseBitmap(cur)
+			releaseBitmap(next)
+			panic(err)
+		}
 		for _, s := range nonEmpty[2:] {
+			if err := check32BitUnionBudget(is32BitPlatform, cur, s.epoch0); err != nil {
+				releaseBitmap(cur)
+				releaseBitmap(next)
+				panic(err)
+			}
 			goaring.Or(next, cur, s.epoch0)
+			if err := checkBitmapMemLimit(next); err != nil {
+				releaseBitmap(cur)
+				releaseBitmap(next)
+				panic(err)
+			}
 			cur, next = next, cur
 		}
 		releaseBitmap(next)
-		if err := checkBitmapMemLimit(cur); err != nil {
-			releaseBitmap(cur)
-			panic(err)
-		}
 		return dst.setRoaring32Take(cur, cur.Count())
 	}
 

@@ -2834,10 +2834,22 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 
 	var (
-		recs     []collections.DocumentRecord
-		rawJSONs [][]byte
-		tplEnc   collections.TemplateV1Encoder
+		recs       []collections.DocumentRecord
+		rawJSONs   [][]byte
+		tplEnc     collections.TemplateV1Encoder
+		tplPatches []collections.TemplateV1FieldPatch
 	)
+	if format == collections.DocumentFormatTemplateV1 && mat != nil {
+		var pErr error
+		tplPatches, pErr = buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+			Kind: updateOpSet,
+			Path: colName,
+			Val:  defaultVal,
+		}})
+		if pErr != nil {
+			return pErr
+		}
+	}
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -2869,38 +2881,40 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			}
 			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: out})
 		case collections.DocumentFormatTemplateV1:
-			var jsonDoc []byte
-			if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-				jsonDoc = stagedRaw
-			} else if mat != nil {
-				var mErr error
-				jsonDoc, mErr = mat.MaterializeJSONInto(nil, rec.Document)
-				if mErr != nil {
-					return false, mErr
+			if mat != nil {
+				patched, _, pErr := mat.PatchTemplateV1DocumentInto(nil, rec.Document, tplPatches)
+				if pErr != nil {
+					return false, pErr
 				}
+				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			} else {
-				jsonDoc = rec.Document
+				var jsonDoc []byte
+				if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+					jsonDoc = stagedRaw
+				} else {
+					jsonDoc = rec.Document
+				}
+				dec := json.NewDecoder(bytes.NewReader(jsonDoc))
+				dec.UseNumber()
+				var docMap map[string]any
+				if err := dec.Decode(&docMap); err != nil {
+					return false, err
+				}
+				if docMap == nil {
+					docMap = make(map[string]any)
+				}
+				setNestedMap(docMap, colName, goDefault)
+				newJSON, err := json.Marshal(docMap)
+				if err != nil {
+					return false, err
+				}
+				encoded, err := tplEnc.EncodeDocumentJSON(newJSON)
+				if err != nil {
+					return false, err
+				}
+				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
+				rawJSONs = append(rawJSONs, newJSON)
 			}
-			dec := json.NewDecoder(bytes.NewReader(jsonDoc))
-			dec.UseNumber()
-			var docMap map[string]any
-			if err := dec.Decode(&docMap); err != nil {
-				return false, err
-			}
-			if docMap == nil {
-				docMap = make(map[string]any)
-			}
-			setNestedMap(docMap, colName, goDefault)
-			newJSON, err := json.Marshal(docMap)
-			if err != nil {
-				return false, err
-			}
-			encoded, err := tplEnc.EncodeDocumentJSON(newJSON)
-			if err != nil {
-				return false, err
-			}
-			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
-			rawJSONs = append(rawJSONs, newJSON)
 		default:
 			dec := json.NewDecoder(bytes.NewReader(rec.Document))
 			dec.UseNumber()
@@ -2928,8 +2942,10 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 	if format == collections.DocumentFormatTemplateV1 {
 		delete(c.stagedTemplateJSON, table)
-		for i := range recs {
-			setStagedTemplateJSON(&c.stagedTemplateJSON, table, recs[i].ID, rawJSONs[i])
+		if mat == nil {
+			for i := range recs {
+				setStagedTemplateJSON(&c.stagedTemplateJSON, table, recs[i].ID, rawJSONs[i])
+			}
 		}
 	}
 	return nil

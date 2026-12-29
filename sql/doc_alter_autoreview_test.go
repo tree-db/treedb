@@ -297,8 +297,11 @@ func TestDocAlter_DomainDefaultBackfillInTx(t *testing.T) {
 				wantOID  = bson.NewObjectID()
 				wantTime = bson.NewDateTimeFromTime(time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC))
 				wantBin  = bson.Binary{Subtype: 0x80, Data: []byte{0xDE, 0xAD, 0xBE, 0xEF}}
-				wantI32  = int32(42)
-				bsonID   = []byte("bson_rich_row")
+				wantI32    = int32(42)
+				bsonID     = []byte("bson_rich_row")
+				tv1ID      = []byte("tv1_rich_row")
+				wantTV1Bin = []byte{0xde, 0xad, 0xbe, 0xef}
+				isTV1      = strings.Contains(tc.with, "template_v1")
 			)
 			if tc.isBSON {
 				col, err := mgr.OpenCollection(tbl)
@@ -318,6 +321,22 @@ func TestDocAlter_DomainDefaultBackfillInTx(t *testing.T) {
 				}
 				if _, err := col.Insert(bsonID, richDoc); err != nil {
 					t.Fatalf("col.Insert richDoc: %v", err)
+				}
+			}
+			if isTV1 {
+				col, err := mgr.OpenCollection(tbl)
+				if err != nil {
+					t.Fatalf("OpenCollection template_v1: %v", err)
+				}
+				richTV1, err := collections.EncodeTemplateV1Document(
+					[]string{"id", "name", "raw_bin"},
+					[]any{int64(2), "rich_tv1", wantTV1Bin},
+				)
+				if err != nil {
+					t.Fatalf("EncodeTemplateV1Document richTV1: %v", err)
+				}
+				if _, err := col.Insert(tv1ID, richTV1); err != nil {
+					t.Fatalf("col.Insert richTV1: %v", err)
 				}
 			}
 
@@ -390,7 +409,7 @@ func TestDocAlter_DomainDefaultBackfillInTx(t *testing.T) {
 					t.Fatalf("%s rows.Err: %v", phase, err)
 				}
 				wantCount := 2
-				if tc.isBSON {
+				if tc.isBSON || isTV1 {
 					wantCount = 3
 				}
 				if count != wantCount {
@@ -407,6 +426,22 @@ func TestDocAlter_DomainDefaultBackfillInTx(t *testing.T) {
 
 			// Verify AFTER commit
 			checkRows(db, "post-commit")
+
+			// For template-v1, verify the unrelated native templateV1KindBytes field
+			// remained native []byte (not corrupted into a base64 JSON string).
+			if isTV1 {
+				var rawBin any
+				if err := db.QueryRowContext(ctx, `SELECT raw_bin FROM `+tbl+` WHERE id = 2`).Scan(&rawBin); err != nil {
+					t.Fatalf("post-commit SELECT raw_bin: %v", err)
+				}
+				gotBytes, ok := rawBin.([]byte)
+				if !ok {
+					t.Fatalf("template-v1 raw_bin corrupted from []byte to %T (%v)", rawBin, rawBin)
+				}
+				if !bytes.Equal(gotBytes, wantTV1Bin) {
+					t.Fatalf("template-v1 raw_bin = %x, want %x", gotBytes, wantTV1Bin)
+				}
+			}
 
 			// 3. Column-level NOT NULL + domain default ordering check on a populated
 			// DocumentConstraints ENGINE = document table (and negative check without default).

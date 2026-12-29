@@ -299,8 +299,23 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 			}
 		}
 
-		// Verify external-recovery marker still blocks profile-less stores.
+		// Verify external-recovery marker (including dangling symlink) still blocks profile-less stores.
 		markerPath := filepath.Join(dir, "external-recovery.json")
+		if err := os.Symlink(filepath.Join(dir, "nonexistent-target.json"), markerPath); err != nil {
+			t.Fatalf("symlink dangling external-recovery.json: %v", err)
+		}
+		if b, cl, err := openBackendForVlogGC(dir); err == nil {
+			if cl != nil {
+				_ = cl()
+			} else if b != nil {
+				_ = b.Close()
+			}
+			t.Fatal("openBackendForVlogGC succeeded on profile-less store with dangling external-recovery.json symlink")
+		} else if !errors.Is(err, treedb.ErrExternalRecovery) {
+			t.Fatalf("dangling symlink err=%v, want treedb.ErrExternalRecovery", err)
+		}
+		_ = os.Remove(markerPath)
+
 		if err := os.WriteFile(markerPath, []byte("{}\n"), 0o600); err != nil {
 			t.Fatalf("write external-recovery.json: %v", err)
 		}
@@ -323,6 +338,96 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 		defer func() { _ = cleanup() }()
 		if _, err := backend.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{DryRun: true}); err != nil {
 			t.Fatalf("ValueLogGC(dry-run) on profile-less: %v", err)
+		}
+	})
+
+	t.Run("profileless_backend_store_exercises_dict_callbacks", func(t *testing.T) {
+		dir := t.TempDir()
+		live := seedOuterLeafValueLogDB(t, dir, 32)
+		ctx := context.Background()
+
+		// Seed an outer_leaf ZSTD dictionary via OpenBackendWithCachedLeafLog,
+		// then clear DurabilityProfile so openBackendForVlogGC takes the
+		// profile-less branch and must wire dictdb callbacks itself.
+		dictBytes := buildVlogGCTestDict(t, "vlog-gc-profileless-outer-leaf", 103)
+		seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir, ReadOnly: false})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog(seed dict): %v", err)
+		}
+		store := dictdb.New(seedBackend)
+		dictID, err := store.PutDictBytes(ctx, dictBytes)
+		if err != nil {
+			_ = seedCleanup()
+			t.Fatalf("PutDictBytes: %v", err)
+		}
+		if err := store.SetCurrentForClass(ctx, "outer_leaf", dictID); err != nil {
+			_ = seedCleanup()
+			t.Fatalf("SetCurrentForClass: %v", err)
+		}
+		if err := store.SetLeafPayloadMode(ctx, dictID, false); err != nil {
+			_ = seedCleanup()
+			t.Fatalf("SetLeafPayloadMode: %v", err)
+		}
+		if err := seedCleanup(); err != nil {
+			t.Fatalf("seedCleanup: %v", err)
+		}
+
+		// Append a dict-compressed value-log record referencing dictID so
+		// ValueLogGC / CompactStorage must resolve dictdb callbacks.
+		vlogDir := treedbdb.ValueLogDirPath(dir)
+		appendDictCompressedValueLogSegment(t, vlogDir, 1, 90, 900001, dictID, dictBytes, 4)
+
+		backendDir := resolveMainDBDir(dir)
+		cfg, ok, err := treedbdb.LoadFormatConfig(backendDir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig: ok=%t err=%v", ok, err)
+		}
+		cfg.DurabilityProfile = ""
+		if err := treedbdb.SaveFormatConfig(backendDir, cfg); err != nil {
+			t.Fatalf("SaveFormatConfig(clear profile): %v", err)
+		}
+
+		// First confirm openBackendForVlogGC + CompactStorage succeed on the
+		// profile-less store and exercise the wired dict callbacks.
+		backend, cleanup, err := openBackendForVlogGC(dir)
+		if err != nil {
+			t.Fatalf("openBackendForVlogGC(profile-less with dict): %v", err)
+		}
+		if _, err := backend.CompactStorage(ctx, treedbdb.CompactStorageOptions{
+			Mode: treedbdb.CompactStorageExhaustive,
+		}); err != nil {
+			_ = cleanup()
+			t.Fatalf("CompactStorage(profile-less): %v", err)
+		}
+		if _, err := backend.ValueLogGC(ctx, treedbdb.ValueLogGCOptions{DryRun: false}); err != nil {
+			_ = cleanup()
+			t.Fatalf("ValueLogGC(profile-less): %v", err)
+		}
+		// Verify every seeded key still decodes intact through the wired
+		// lookup/class callbacks.
+		for k, want := range live {
+			got, err := backend.Get([]byte(k))
+			if err != nil {
+				_ = cleanup()
+				t.Fatalf("Get(%q) after CompactStorage/ValueLogGC: %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				_ = cleanup()
+				t.Fatalf("Get(%q) mismatch: got=%dB want=%dB", k, len(got), len(want))
+			}
+		}
+		vStore := dictdb.New(backend)
+		gotClassDict, err := vStore.GetCurrentForClass(ctx, "outer_leaf")
+		if err != nil {
+			_ = cleanup()
+			t.Fatalf("GetCurrentForClass(outer_leaf): %v", err)
+		}
+		if gotClassDict == 0 {
+			_ = cleanup()
+			t.Fatal("GetCurrentForClass(outer_leaf)=0 after profile-less CompactStorage")
+		}
+		if err := cleanup(); err != nil {
+			t.Fatalf("cleanup(profile-less with dict): %v", err)
 		}
 	})
 }

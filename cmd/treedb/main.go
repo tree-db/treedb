@@ -857,13 +857,28 @@ func openBackendForVlogGC(dir string) (*treedbdb.DB, func() error, error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			defer func() { _ = lock.Close() }()
 			if err := refuseVlogGCExternalRecovery(rootDir); err != nil {
+				_ = lock.Close()
 				return nil, nil, err
 			}
+			// Re-load format.json under INIT.LOCK so intervening compression
+			// or profile updates are never overwritten by a stale pre-lock read.
+			lockedCfg, lockedOK, err := treedbdb.LoadFormatConfig(backendDir)
+			if err != nil {
+				_ = lock.Close()
+				return nil, nil, err
+			}
+			if !lockedOK || lockedCfg.DurabilityProfile != "" {
+				_ = lock.Close()
+				if lockedOK && lockedCfg.DurabilityProfile == treedb.ProfileBenchUnsafe {
+					treedb.ApplyBenchmarkProfile(&opts, lockedCfg.DurabilityProfile)
+				}
+				return treedb.OpenBackend(opts)
+			}
+			defer func() { _ = lock.Close() }()
 			opts.Dir = backendDir
-			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
-			cfg.ApplyToOptions(&opts)
+			opts.CommandWAL = opts.CommandWAL || lockedCfg.RequiresCommandWALV1()
+			lockedCfg.ApplyToOptions(&opts)
 			backend, err := treedbdb.Open(opts)
 			if err != nil {
 				return nil, nil, err
@@ -885,7 +900,7 @@ func openBackendForVlogGC(dir string) (*treedbdb.DB, func() error, error) {
 }
 
 func refuseVlogGCExternalRecovery(dir string) error {
-	if _, err := os.Stat(filepath.Join(dir, "external-recovery.json")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dir, "external-recovery.json")); err == nil {
 		return treedb.ErrExternalRecovery
 	} else if !os.IsNotExist(err) {
 		return err

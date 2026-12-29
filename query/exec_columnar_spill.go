@@ -9,26 +9,29 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
 
 const (
-	radixDefaultPartitions            = 512
-	radixLargeMemPartitions           = 1024
-	radixLargeMemThreshold            = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
-	radixMinPartitions                = 8
-	radixWorkerBufBytes               = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
-	radixHighPartWorkerBufBytes       = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
-	radixMinWorkerBufBytes            = 512       // floor for very tight memory budgets
-	radixMemSlabTinyBytes             = 4 * 1024  // 4 KiB initial worker/partition chunk slab
-	radixMemSlabSmallBytes            = 8 * 1024  // 8 KiB small partition chunk slab
-	radixMemSlabMedBytes              = 16 * 1024 // 16 KiB medium partition chunk slab
-	radixMemSlabBytes                 = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
-	radixSpillIOBufBytes              = 64 * 1024 // 64 KiB buffered spill file reader/writer
-	radixMaxRecursiveDepth            = 4
-	radixMaxZeroCopyWorkerBudgetBytes = 256 << 20 // 256 MiB ceiling across all workers
-	radixUnboundedZeroCopyBudgetBytes = 128 << 20 // 128 MiB default when maxMem == 0
+	radixDefaultPartitions               = 512
+	radixLargeMemPartitions              = 1024
+	radixLargeMemThreshold               = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
+	radixHighCoreWorkersThreshold        = 64             // >= 64 workers -> scale unbounded/large layouts to 1024 partitions
+	radixMinPartitions                   = 8
+	radixWorkerBufBytes                  = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
+	radixHighPartWorkerBufBytes          = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
+	radixMinWorkerBufBytes               = 512       // floor for very tight memory budgets
+	radixMemSlabTinyBytes                = 4 * 1024  // 4 KiB initial worker/partition chunk slab
+	radixMemSlabSmallBytes               = 8 * 1024  // 8 KiB small partition chunk slab
+	radixMemSlabMedBytes                 = 16 * 1024 // 16 KiB medium partition chunk slab
+	radixMemSlabBytes                    = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
+	radixSpillIOBufBytes                 = 64 * 1024 // 64 KiB buffered spill file reader/writer
+	radixMaxRecursiveDepth               = 4
+	radixMaxZeroCopyWorkerBudgetBytes    = 256 << 20      // 256 MiB base ceiling across all workers when maxMem > 0
+	radixUnboundedZeroCopyBudgetBytes    = 128 << 20      // 128 MiB default when maxMem == 0
+	radixUnboundedZeroCopyMaxBudgetBytes = int64(2) << 30 // 2 GiB safety ceiling when maxMem == 0
 )
 
 // radixSpillTestHooks provides optional deterministic test instrumentation
@@ -198,7 +201,7 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 		workers = 1
 	}
 	numParts = radixDefaultPartitions
-	if maxMem >= radixLargeMemThreshold {
+	if maxMem >= radixLargeMemThreshold || (workers >= radixHighCoreWorkersThreshold && maxMem <= 0) {
 		numParts = radixLargeMemPartitions
 	}
 
@@ -241,25 +244,72 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 // pooled chunk size for zero-copy Phase-1 handoff, or 0 when the memory budget
 // is too tight for 4 KiB pooled slabs (falling back to compact staging slabs).
 func chooseRadixZeroCopyMaxSlab(workers, activeParts int, maxMem, spillTrigger int64) int {
+	goMemLimit := int64(math.MaxInt64)
+	if maxMem <= 0 {
+		goMemLimit = debug.SetMemoryLimit(-1)
+	}
+	return chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts, maxMem, spillTrigger, goMemLimit)
+}
+
+// chooseRadixZeroCopyMaxSlabWithInputs computes the zero-copy slab ceiling from
+// explicit inputs (with goMemLimit matching runtime/debug.SetMemoryLimit(-1),
+// where math.MaxInt64 or a negative value indicates no finite memory limit).
+func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spillTrigger, goMemLimit int64) int {
 	if workers < 1 {
 		workers = 1
 	}
 	if activeParts < 1 {
 		return 0
 	}
-	slots := int64(workers) * int64(activeParts)
+	w64 := int64(workers)
+	p64 := int64(activeParts)
+	if p64 > math.MaxInt64/w64 {
+		return 0
+	}
+	slots := w64 * p64
+	minTinyBudget := int64(math.MaxInt64)
+	if slots <= math.MaxInt64/radixMemSlabTinyBytes {
+		minTinyBudget = slots * radixMemSlabTinyBytes
+	}
+
 	var budget int64
 	if maxMem > 0 {
 		budget = maxMem / 4
-		if budget > radixMaxZeroCopyWorkerBudgetBytes {
-			budget = radixMaxZeroCopyWorkerBudgetBytes
+		capBytes := int64(radixMaxZeroCopyWorkerBudgetBytes)
+		if minTinyBudget > capBytes {
+			capBytes = minTinyBudget
+		}
+		if budget > capBytes {
+			budget = capBytes
+		}
+		if spillTrigger > 0 {
+			if spillTrigger >= maxMem {
+				return 0
+			}
+			if headroom := maxMem - spillTrigger; budget > headroom {
+				budget = headroom
+			}
 		}
 	} else {
 		budget = radixUnboundedZeroCopyBudgetBytes
+		if minTinyBudget > budget {
+			budget = minTinyBudget
+		}
+		if budget > radixUnboundedZeroCopyMaxBudgetBytes {
+			budget = radixUnboundedZeroCopyMaxBudgetBytes
+		}
+		if goMemLimit >= 0 && goMemLimit < math.MaxInt64 {
+			if memCap := goMemLimit / 4; budget > memCap {
+				budget = memCap
+			}
+		}
 	}
 	maxPerSlot := budget / slots
 	if spillTrigger > 0 {
-		perPartCap := spillTrigger / int64(activeParts*2)
+		if p64 > math.MaxInt64/2 {
+			return 0
+		}
+		perPartCap := spillTrigger / (p64 * 2)
 		if maxPerSlot > perPartCap {
 			maxPerSlot = perPartCap
 		}

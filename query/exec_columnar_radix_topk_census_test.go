@@ -1,6 +1,8 @@
 package query
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -2555,6 +2557,54 @@ func TestRadixCollector_SharedBudgetAtomicityAndParallelWaitNoDeadlock(t *testin
 		}
 		if got := c.activeHTMem.Load(); got != 400 {
 			t.Fatalf("failed upfront reservation mutated activeHTMem: got %d want 400", got)
+		}
+	})
+
+	t.Run("winner_spill_codec_preserves_datetime_and_special_values", func(t *testing.T) {
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		oid := [12]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		orig := radixTopKItem{
+			orderKeys: []Value{DateTimeValue(1735689600123), MicroTimestampValue(9876543210)},
+			row: []Value{
+				DateTimeValue(1735689600123),
+				ObjectIDValue(oid),
+				BytesWithSubtypeValue([]byte{0xde, 0xad}, 0x80),
+				StringValue("dt_winner"),
+			},
+			partSeq:  42,
+			entryIdx: 7,
+			memBytes: 384,
+		}
+		if err := encodeRadixTopKItem(bw, orig); err != nil {
+			t.Fatalf("encodeRadixTopKItem: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		br := bufio.NewReader(&buf)
+		hdr, err := readRadixTopKItemHeader(br)
+		if err != nil {
+			t.Fatalf("readRadixTopKItemHeader: %v", err)
+		}
+		if hdr.memBytes != orig.memBytes || hdr.partSeq != orig.partSeq || hdr.entryIdx != orig.entryIdx {
+			t.Fatalf("hdr=%+v want partSeq=%d entryIdx=%d memBytes=%d", hdr, orig.partSeq, orig.entryIdx, orig.memBytes)
+		}
+		got, err := decodeRadixTopKItemBody(br, hdr)
+		if err != nil {
+			t.Fatalf("decodeRadixTopKItemBody: %v", err)
+		}
+		if got.orderKeys[0].Kind != KindDateTime || got.orderKeys[0].I64 != 1735689600123 {
+			t.Fatalf("orderKey[0] = %+v, want DateTime(1735689600123)", got.orderKeys[0])
+		}
+		if got.orderKeys[1].Kind != KindInt64 || got.orderKeys[1].tsUnit != tsUnitMicro || got.orderKeys[1].I64 != 9876543210 {
+			t.Fatalf("orderKey[1] = %+v, want MicroTimestamp(9876543210)", got.orderKeys[1])
+		}
+		if got.row[1].Kind != KindObjectID || !bytes.Equal(got.row[1].Bytes, oid[:]) {
+			t.Fatalf("row[1] = %+v, want ObjectID(%x)", got.row[1], oid)
+		}
+		if got.row[2].Kind != KindBytes || byte(got.row[2].I64) != 0x80 || !bytes.Equal(got.row[2].Bytes, []byte{0xde, 0xad}) {
+			t.Fatalf("row[2] = %+v, want Bytes(0x80, dead)", got.row[2])
 		}
 	})
 }

@@ -11570,6 +11570,13 @@ func encodeRadixSpillValue(w *bufio.Writer, v Value) error {
 		}
 		return w.WriteByte(0)
 	case KindInt64:
+		if err := w.WriteByte(v.tsUnit); err != nil {
+			return err
+		}
+		binary.LittleEndian.PutUint64(buf[:], uint64(v.I64))
+		_, err := w.Write(buf[:])
+		return err
+	case KindDateTime:
 		binary.LittleEndian.PutUint64(buf[:], uint64(v.I64))
 		_, err := w.Write(buf[:])
 		return err
@@ -11581,7 +11588,17 @@ func encodeRadixSpillValue(w *bufio.Writer, v Value) error {
 		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v.F64))
 		_, err := w.Write(buf[:])
 		return err
-	case KindString, KindBytes:
+	case KindString, KindObjectID:
+		binary.LittleEndian.PutUint32(buf[:4], uint32(len(v.Bytes)))
+		if _, err := w.Write(buf[:4]); err != nil {
+			return err
+		}
+		_, err := w.Write(v.Bytes)
+		return err
+	case KindBytes:
+		if err := w.WriteByte(byte(v.I64)); err != nil {
+			return err
+		}
 		binary.LittleEndian.PutUint32(buf[:4], uint32(len(v.Bytes)))
 		if _, err := w.Write(buf[:4]); err != nil {
 			return err
@@ -11623,10 +11640,19 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 		}
 		return BoolValue(b != 0), nil
 	case KindInt64:
+		unit, err := r.ReadByte()
+		if err != nil {
+			return Value{}, err
+		}
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Value{}, err
 		}
-		return Int64Value(int64(binary.LittleEndian.Uint64(buf[:]))), nil
+		return Value{Kind: KindInt64, tsUnit: unit, I64: int64(binary.LittleEndian.Uint64(buf[:]))}, nil
+	case KindDateTime:
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return Value{}, err
+		}
+		return DateTimeValue(int64(binary.LittleEndian.Uint64(buf[:]))), nil
 	case KindUint64:
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Value{}, err
@@ -11637,7 +11663,7 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 			return Value{}, err
 		}
 		return Float64Value(math.Float64frombits(binary.LittleEndian.Uint64(buf[:]))), nil
-	case KindString, KindBytes:
+	case KindString, KindObjectID:
 		if _, err := io.ReadFull(r, buf[:4]); err != nil {
 			return Value{}, err
 		}
@@ -11649,6 +11675,22 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 			}
 		}
 		return Value{Kind: kind, Bytes: data}, nil
+	case KindBytes:
+		sub, err := r.ReadByte()
+		if err != nil {
+			return Value{}, err
+		}
+		if _, err := io.ReadFull(r, buf[:4]); err != nil {
+			return Value{}, err
+		}
+		n := binary.LittleEndian.Uint32(buf[:4])
+		data := make([]byte, n)
+		if n > 0 {
+			if _, err := io.ReadFull(r, data); err != nil {
+				return Value{}, err
+			}
+		}
+		return BytesWithSubtypeValue(data, sub), nil
 	case KindArray, KindObject:
 		if _, err := io.ReadFull(r, buf[:4]); err != nil {
 			return Value{}, err
@@ -11695,19 +11737,34 @@ func encodeRadixTopKItem(w *bufio.Writer, item radixTopKItem) error {
 	return nil
 }
 
-func decodeRadixTopKItem(r *bufio.Reader) (radixTopKItem, error) {
+type radixTopKItemHeader struct {
+	partSeq  int64
+	entryIdx int
+	memBytes int64
+	nKeys    uint32
+}
+
+func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
 	var hdr [28]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return radixTopKItem{}, err
+		return radixTopKItemHeader{}, err
 	}
-	item := radixTopKItem{
+	return radixTopKItemHeader{
 		partSeq:  int64(binary.LittleEndian.Uint64(hdr[0:8])),
 		entryIdx: int(binary.LittleEndian.Uint64(hdr[8:16])),
 		memBytes: int64(binary.LittleEndian.Uint64(hdr[16:24])),
+		nKeys:    binary.LittleEndian.Uint32(hdr[24:28]),
+	}, nil
+}
+
+func decodeRadixTopKItemBody(r *bufio.Reader, hdr radixTopKItemHeader) (radixTopKItem, error) {
+	item := radixTopKItem{
+		partSeq:  hdr.partSeq,
+		entryIdx: hdr.entryIdx,
+		memBytes: hdr.memBytes,
 	}
-	nKeys := binary.LittleEndian.Uint32(hdr[24:28])
-	if nKeys > 0 {
-		item.orderKeys = make([]Value, nKeys)
+	if hdr.nKeys > 0 {
+		item.orderKeys = make([]Value, hdr.nKeys)
 		for i := range item.orderKeys {
 			v, err := decodeRadixSpillValue(r)
 			if err != nil {
@@ -11732,6 +11789,14 @@ func decodeRadixTopKItem(r *bufio.Reader) (radixTopKItem, error) {
 		}
 	}
 	return item, nil
+}
+
+func decodeRadixTopKItem(r *bufio.Reader) (radixTopKItem, error) {
+	hdr, err := readRadixTopKItemHeader(r)
+	if err != nil {
+		return radixTopKItem{}, err
+	}
+	return decodeRadixTopKItemBody(r, hdr)
 }
 
 // topKHeapGrowAllocBytesLocked returns the exact backing-array allocation size
@@ -11770,11 +11835,15 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 	}
 	if len(h) < c.keep {
 		nextCap, growAllocBytes := c.topKHeapGrowAllocBytesLocked()
-		// Atomically transfer any pre-reserved payload bytes from activeHTMem to
-		// topKMem and reserve any remaining item/backing-array delta under
+		needTotal := item.memBytes + growAllocBytes
+		if preReserved != nil && needTotal > 0 {
+			transfer = min(needTotal, *preReserved)
+		}
+		// Atomically transfer any pre-reserved payload/growth bytes from
+		// activeHTMem to topKMem and reserve any remaining delta under
 		// memWaitMu so concurrent spill-read/table reservations cannot race in
 		// between release and commit.
-		addMem := (item.memBytes - transfer) + growAllocBytes
+		addMem := needTotal - transfer
 		c.memWaitMu.Lock()
 		if c.maxMem > 0 && addMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+addMem > c.maxMem {
 			c.memWaitMu.Unlock()
@@ -12966,41 +13035,59 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						return openErr
 					}
 					defer func() { _ = rf.Close() }()
-					br := bufio.NewReaderSize(rf, 4096)
+					const spillWinnerReaderMaxBytes = 4096
+					spillWinnerReaderBytes := int64(spillWinnerReaderMaxBytes)
+					if c.maxMem > 0 && c.maxMem <= 256<<10 {
+						spillWinnerReaderBytes = 512
+					}
+					if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, selfHolders, selfHeldBytes) {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						return ErrMemoryLimitExceeded
+					}
+					defer c.releaseActiveMemHolder(spillWinnerReaderBytes)
+					readerSelfHolders := selfHolders + 1
+					readerSelfHeldBytes := selfHeldBytes + spillWinnerReaderBytes
+					br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
 					for {
-						rw, decErr := decodeRadixTopKItem(br)
-						if errors.Is(decErr, io.EOF) {
+						hdr, hdrErr := readRadixTopKItemHeader(br)
+						if errors.Is(hdrErr, io.EOF) {
 							return nil
 						}
+						if hdrErr != nil {
+							return hdrErr
+						}
+						// Reserve both the decoded winner payload and any pending
+						// heap-growth allocation BEFORE decoding the body so
+						// parallel fallback workers never retain uncharged decoded
+						// items while waiting for shared memory headroom.
+						c.mu.Lock()
+						_, growBytes := c.topKHeapGrowAllocBytesLocked()
+						c.mu.Unlock()
+						reserveBytes := hdr.memBytes + growBytes
+						if reserveBytes > 0 && !c.acquireActiveMemWait(ctx, reserveBytes, readerSelfHolders, readerSelfHeldBytes) {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+							return ErrMemoryLimitExceeded
+						}
+						rw, decErr := decodeRadixTopKItemBody(br, hdr)
 						if decErr != nil {
+							if reserveBytes > 0 {
+								c.releaseActiveMemHolder(reserveBytes)
+							}
 							return decErr
 						}
-						for {
-							c.mu.Lock()
-							pErr := c.pushGlobalTopKLocked(rw)
-							c.mu.Unlock()
-							if pErr == nil {
-								break
-							}
-							if !errors.Is(pErr, ErrMemoryLimitExceeded) {
-								return pErr
-							}
-							// Wait for other active holders to release headroom if possible.
-							if !c.acquireActiveMemWait(ctx, rw.memBytes, selfHolders, selfHeldBytes) {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-								return ErrMemoryLimitExceeded
-							}
-							held := rw.memBytes
-							c.mu.Lock()
-							pErr = c.pushGlobalTopKFromReservedLocked(rw, &held)
-							c.mu.Unlock()
+						held := reserveBytes
+						c.mu.Lock()
+						pErr := c.pushGlobalTopKFromReservedLocked(rw, &held)
+						c.mu.Unlock()
+						if reserveBytes > 0 {
 							c.releaseActiveMemHolder(held)
-							if pErr != nil {
-								return pErr
-							}
-							break
+						}
+						if pErr != nil {
+							return pErr
 						}
 					}
 				}
@@ -20126,7 +20213,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 
 				canRunL2 := scatErr == nil
-				var subBufMem, maxSubCnt, maxSubTB int64
+				var subBufMem, maxSubCnt, maxSubTB, maxSubTblNeed int64
 				if canRunL2 {
 					subBufMem = splitter.totalCapBytes()
 					for sp := 0; sp < l2SubParts; sp++ {
@@ -20141,17 +20228,23 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if sbLen > maxSubTB {
 							maxSubTB = sbLen
 						}
-						if effBudget > 0 {
-							canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
-							if subBufMem+plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) > effBudget {
-								canRunL2 = false
-								break
-							}
+						canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
+						need := plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC)
+						if need > maxSubTblNeed {
+							maxSubTblNeed = need
+						}
+						if effBudget > 0 && subBufMem+need > effBudget {
+							canRunL2 = false
+							break
 						}
 					}
 				}
 
-				if canRunL2 && collector.tryReserveActiveMemHeld(subBufMem) {
+				l2Reserve := subBufMem
+				if collector.maxMem > 0 {
+					l2Reserve += maxSubTblNeed
+				}
+				if canRunL2 && collector.tryReserveActiveMemHeld(l2Reserve) {
 					st.ReleasePartition(partIdx)
 					collector.l2SubSplits.Add(1)
 					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
@@ -20162,6 +20255,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if subBudget < 1024 {
 							subBudget = 1024
 						}
+					}
+					if collector.maxMem > 0 && maxSubTblNeed > 0 && (subBudget <= 0 || maxSubTblNeed < subBudget) {
+						subBudget = maxSubTblNeed
 					}
 					var firstErr error
 					firstSub := true
@@ -20206,7 +20302,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								releaseRadixPartTable(*reusableTbl)
 								*reusableTbl = nil
 							}
-							subTbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, initCnt, initTB, subBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canSubZC, true, collector)
+							// maxSubTblNeed is already reserved inside l2Reserve in collector.activeHTMem,
+							// so pass shared=nil and bound subTbl strictly by subBudget <= maxSubTblNeed.
+							subTbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, initCnt, initTB, subBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canSubZC, true, nil)
 						}
 						if err == nil {
 							subTbl.dictRefs = dictRefs
@@ -20216,11 +20314,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						if err != nil {
 							releaseRadixPartTable(subTbl)
-							if errors.Is(err, errRadixPartitionTooLarge) && sp == 0 && collector.maxMem > 0 {
-								// Transient shared-budget contention before any L2 sub-partition
-								// was harvested: fall back to recursive sub-partitioning.
-								firstErr = errRadixPartitionTooLarge
-							} else if errors.Is(err, errRadixPartitionTooLarge) {
+							if errors.Is(err, errRadixPartitionTooLarge) {
 								firstErr = ErrMemoryLimitExceeded
 							} else {
 								firstErr = err
@@ -20248,10 +20342,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							}
 						}
 						l2SelfHolders := int32(0)
-						if subBufMem > 0 {
+						if l2Reserve > 0 {
 							l2SelfHolders = 1
 						}
-						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders, subBufMem+inheritedHeldBytes)
+						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders, l2Reserve+inheritedHeldBytes)
 						if !subTblReleased {
 							// Drop chunk and dict references BEFORE advancing to the next sub-partition or resetting splitter.bufs.
 							if len(subTbl.chunkRefs) > 0 {
@@ -20271,11 +20365,8 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							break
 						}
 					}
-					collector.releaseHeldHTMem(subBufMem)
+					collector.releaseHeldHTMem(l2Reserve)
 					splitter.shrinkIfOversized(radixMaxRetainedL2SubBufBytes)
-					if errors.Is(firstErr, errRadixPartitionTooLarge) {
-						return ErrMemoryLimitExceeded
-					}
 					return firstErr
 				}
 				// Skew exceeded budget in one sub-partition: release all temporary

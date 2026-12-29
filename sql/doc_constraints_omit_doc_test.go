@@ -402,6 +402,79 @@ func TestDocConstraintsOmitDoc_TxCreatedTargetNonPKJoinTightBudget(t *testing.T)
 	}
 }
 
+func TestDocConstraintsOmitDoc_MultiDMLReturningTightBudget(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ret_doc (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE ret_doc: %v", err)
+	}
+	bigNote := make([]byte, 8192)
+	for i := range bigNote {
+		bigNote[i] = 'r'
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ret_doc (id, balance, note) VALUES (1, 100, $1), (2, 200, $2)`, string(bigNote), string(bigNote)); err != nil {
+		t.Fatalf("INSERT ret_doc: %v", err)
+	}
+
+	// RETURNING shares the statement budget across the join, postDoc, and
+	// buildReturningMemTableFromStoredDocs (~68.5 KiB total without _doc in the
+	// join vs ~76.3 KiB with _doc); 70,000 B separates the two cleanly.
+	budgetDB := OpenDB(conn.mgr, WithMaxMemoryBytes(70000))
+	defer func() { _ = budgetDB.Close() }()
+
+	// 1. Autocommit UPDATE ... FROM ... RETURNING (declared cols only) fits in 70,000 B.
+	var id, bal int64
+	if err := budgetDB.QueryRowContext(ctx, `UPDATE ret_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE ret_doc.balance = v.bal RETURNING ret_doc.id, ret_doc.balance`).Scan(&id, &bal); err != nil {
+		t.Fatalf("autocommit UPDATE FROM RETURNING under 70000 B: %v", err)
+	}
+	if id != 1 || bal != 150 {
+		t.Fatalf("autocommit UPDATE RETURNING got (%d, %d), want (1, 150)", id, bal)
+	}
+	// Control referencing _doc exceeds 70,000 B.
+	var tmpDoc any
+	if err := budgetDB.QueryRowContext(ctx, `UPDATE ret_doc SET balance = 160 FROM (VALUES (150)) AS v(bal) WHERE ret_doc.balance = v.bal AND ret_doc._doc IS NOT NULL RETURNING ret_doc.id`).Scan(&tmpDoc); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("autocommit UPDATE RETURNING _doc control got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// 2. Transactional UPDATE ... FROM ... RETURNING and DELETE ... USING ... RETURNING
+	// (~76.6 KiB without _doc vs ~101.3 KiB with _doc); 80,000 B separates the two cleanly.
+	txBudgetDB := OpenDB(conn.mgr, WithMaxMemoryBytes(80000))
+	defer func() { _ = txBudgetDB.Close() }()
+	tx, err := txBudgetDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRowContext(ctx, `UPDATE ret_doc SET balance = 250 FROM (VALUES (200)) AS v(bal) WHERE ret_doc.balance = v.bal RETURNING ret_doc.id, ret_doc.balance`).Scan(&id, &bal); err != nil {
+		t.Fatalf("tx UPDATE FROM RETURNING under 80000 B: %v", err)
+	}
+	if id != 2 || bal != 250 {
+		t.Fatalf("tx UPDATE RETURNING got (%d, %d), want (2, 250)", id, bal)
+	}
+	if err := tx.QueryRowContext(ctx, `UPDATE ret_doc SET balance = 260 FROM (VALUES (250)) AS v(bal) WHERE ret_doc.balance = v.bal AND ret_doc._doc IS NOT NULL RETURNING ret_doc.id`).Scan(&tmpDoc); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("tx UPDATE RETURNING _doc control got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+	if err := tx.QueryRowContext(ctx, `DELETE FROM ret_doc USING (VALUES (250)) AS v(bal) WHERE ret_doc.balance = v.bal RETURNING ret_doc.id, ret_doc.balance`).Scan(&id, &bal); err != nil {
+		t.Fatalf("tx DELETE USING RETURNING under 80000 B: %v", err)
+	}
+	if id != 2 || bal != 250 {
+		t.Fatalf("tx DELETE RETURNING got (%d, %d), want (2, 250)", id, bal)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx Commit: %v", err)
+	}
+
+	// 3. Autocommit DELETE ... USING ... RETURNING fits in 70,000 B.
+	if err := budgetDB.QueryRowContext(ctx, `DELETE FROM ret_doc USING (VALUES (150)) AS v(bal) WHERE ret_doc.balance = v.bal RETURNING ret_doc.id, ret_doc.balance`).Scan(&id, &bal); err != nil {
+		t.Fatalf("autocommit DELETE USING RETURNING under 70000 B: %v", err)
+	}
+	if id != 1 || bal != 150 {
+		t.Fatalf("autocommit DELETE RETURNING got (%d, %d), want (1, 150)", id, bal)
+	}
+}
+
 func BenchmarkDocConstraintsOmitDoc_BSONLoadRows(b *testing.B) {
 	ctx := context.Background()
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, b.TempDir())

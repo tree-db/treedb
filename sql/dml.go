@@ -6378,6 +6378,14 @@ func multiDMLScanOmitDocFromCtx(ctx context.Context) bool {
 	return v
 }
 
+// multiDMLShouldOmitTargetDoc reports whether target loaders may omit the
+// synthetic hidden _doc JSON column (either with pooling via
+// withMultiDMLOmitDoc, or scan-only without pooling via
+// withMultiDMLScanOmitDoc for RETURNING paths).
+func multiDMLShouldOmitTargetDoc(ctx context.Context) bool {
+	return multiDMLOmitDocFromCtx(ctx) || multiDMLScanOmitDocFromCtx(ctx)
+}
+
 func buildDMLFromQuals(from *TableRef) map[string]struct{} {
 	if from == nil {
 		return nil
@@ -6970,7 +6978,7 @@ func evalMultiDMLJoin(
 		if fromTbl != nil {
 			fromTbl.detachPooledSlabToExact()
 		}
-		if multiDMLOmitDocFromCtx(ctx) {
+		if multiDMLShouldOmitTargetDoc(ctx) {
 			targetTbl, err = ec.loadTargetTableOmitDoc(targetTable, effTargetAlias)
 		} else {
 			targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)

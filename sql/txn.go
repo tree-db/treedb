@@ -3461,7 +3461,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 			// and recompute SET ops and RETURNING FROM-row alignment from the
 			// refreshed rows.
 			var err error
-			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+			rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && c.connector.mgr != nil && c.connector.mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+			joinCtx := ctx
+			if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
+				joinCtx = withMultiDMLScanOmitDoc(ctx)
+			}
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 			if err != nil {
 				return nil, err
 			}
@@ -3833,7 +3838,12 @@ func (c *sqlConn) execDeleteReturningInTx(
 	)
 	if stmt.Using != nil {
 		var err error
-		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && c.connector.mgr != nil && c.connector.mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+		joinCtx := ctx
+		if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
+			joinCtx = withMultiDMLScanOmitDoc(ctx)
+		}
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return nil, err
 		}

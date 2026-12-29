@@ -4047,6 +4047,10 @@ type transparentVRWrapper struct {
 	transparentSimpleWrapper
 }
 
+func (w transparentVRWrapper) ForwardsVerifiedRange() bool {
+	return true
+}
+
 func (w transparentVRWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
 	return w.inner.(objstore.VerifiedRangeBackend).GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
 }
@@ -4786,4 +4790,106 @@ func TestStageIncrementalSnapshot_HTTPFullGETOmitsETagFallsBackToVerifiedRange(t
 			t.Fatalf("expected 0 range calls for metadata requireETag=false, got %d", rangeCalls)
 		}
 	})
+}
+
+type selfVerifyingTransparentWrapper struct {
+	inner      *condPlainNonVRBackend
+	rangeCalls int
+}
+
+func (w *selfVerifyingTransparentWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *selfVerifyingTransparentWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.inner.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (w *selfVerifyingTransparentWrapper) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return w.inner.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (w *selfVerifyingTransparentWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *selfVerifyingTransparentWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *selfVerifyingTransparentWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+func (w *selfVerifyingTransparentWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	w.rangeCalls++
+	return w.inner.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *selfVerifyingTransparentWrapper) UnwrapTransparentBackend() objstore.Backend {
+	return w.inner
+}
+
+func TestStageIncrementalSnapshot_SelfVerifyingTransparentPrimaryOnFailover(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jz7Bq: a *FailoverBackend whose primary is a
+	// self-verifying transparent wrapper over a non-VerifiedRangeBackend inner
+	// backend must be accepted by inventory-backed staging and dispatch
+	// GetRangeVerified through the wrapper, while a non-VR transparent wrapper
+	// over a non-VR inner backend remains rejected with ErrUnsupported.
+	segData := []byte("self-verifying-transparent-primary-seg")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-self-verifying-tp")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	// (a) Self-verifying transparent wrapper over non-VR backend -> accepted.
+	svPrimary := &selfVerifyingTransparentWrapper{inner: &condPlainNonVRBackend{inner: objstore.NewMemoryBackend()}}
+	fbOK, err := objstore.NewFailoverBackend(svPrimary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(sv): %v", err)
+	}
+	if !fbOK.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == true for self-verifying transparent primary")
+	}
+	m, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fbOK, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-sv-tp-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(sv): %v", err)
+	}
+	if len(m.RemoteSegments) != 1 {
+		t.Fatalf("unexpected RemoteSegments: %+v", m.RemoteSegments)
+	}
+	rr, err := fbOK.GetRangeVerified(context.Background(), "pfx/"+m.RemoteSegments[0].ObjectKey, 0, int64(len(segData)), int64(len(segData)), m.RemoteSegments[0].ETag)
+	if err != nil || string(rr.Data) != string(segData) || svPrimary.rangeCalls != 1 {
+		t.Fatalf("GetRangeVerified = (%q, %v) rangeCalls=%d, want (%q, nil, 1)", rr.Data, err, svPrimary.rangeCalls, segData)
+	}
+
+	// (b) Non-VR transparent wrapper over non-VR backend -> still rejected.
+	nonVRPrimary := transparentSimpleWrapper{inner: &condPlainNonVRBackend{inner: objstore.NewMemoryBackend()}}
+	fbReject, err := objstore.NewFailoverBackend(nonVRPrimary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(nonVR): %v", err)
+	}
+	if fbReject.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == false for non-VR transparent primary")
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fbReject, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-nonvr-tp-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(nonVR) err=%v, want errors.ErrUnsupported", err)
+	}
 }

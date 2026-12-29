@@ -465,6 +465,13 @@ func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
 			if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
 				return false
 			}
+			// Recurse only through transparent wrappers known to forward
+			// GetRangeVerified (such as objstore/meter's capVerifiedRange). A
+			// self-verifying transparent wrapper satisfies failover.go's
+			// verified-read dispatch directly.
+			if fwd, ok := cur.(interface{ ForwardsVerifiedRange() bool }); !ok || !fwd.ForwardsVerifiedRange() {
+				return true
+			}
 			next := uw.UnwrapTransparentBackend()
 			if next == nil {
 				return false
@@ -1635,7 +1642,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		break
 	}
 	if expected != nil && origIsVR && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
-		if !authIsVR || !primarySupportsVerifiedRangeThroughTransparent(backend) {
+		if !primarySupportsVerifiedRangeThroughTransparent(backend) {
 			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
 		}
 	}

@@ -2922,7 +2922,7 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 		}
 		selfHeld := w.selfOversizeBytes()
 		if selfHeld+delta > store.phase1Cap {
-			return ErrMemoryLimitExceeded
+			return errRadixOversizeAdmission
 		}
 		var stopCancel func() bool
 		defer func() {

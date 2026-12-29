@@ -425,28 +425,29 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		var currentWALBytes atomic.Int64
 		currentWALBytes.Store(4 << 20)
 		db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
-		// Use a long deferral timeout (2s) with an already-expired deferral start
-		// so attempt 1 runs immediately; if an incomplete attempt wrongly cleared
-		// commandWALCleanupDeferredSince, attempt 2 would be delayed by a second
-		// full 2s deferral window instead of completing on the next 250ms retry tick.
-		db.commandWALCleanupDeferTimeoutNanos.Store(int64(2 * time.Second))
-		expired := time.Now().Add(-3 * time.Second)
-		db.commandWALCleanupDeferredSince.Store(&expired)
-		// Periodic checkpoints disabled (interval=0), idle timer active (50ms) so every
-		// idle tick re-arms while the foreground iterator stays open.
-		db.StartAutoCheckpoint(0, 64<<20, 50*time.Millisecond)
-		// Arm the idle timer by marking idle pending while WAL > 0.
-		db.autoCheckpointIdlePending.Store(true)
-		db.wakeAutoCheckpointWorker()
-
 		it, err := db.Iterator(nil, nil)
 		if err != nil {
 			t.Fatalf("Iterator: %v", err)
 		}
 		defer func() { _ = it.Close() }()
 
+		// Use a long deferral timeout (2s) with an already-expired deferral start
+		// and latched pending cleanup debt BEFORE starting the worker so an early
+		// wake-up cannot observe empty debt and clear commandWALCleanupDeferredSince.
+		// Attempt 1 runs immediately; if an incomplete attempt wrongly cleared
+		// commandWALCleanupDeferredSince, attempt 2 would be delayed by a second
+		// full 2s deferral window instead of completing on the next 250ms retry tick.
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(2 * time.Second))
+		expired := time.Now().Add(-3 * time.Second)
+		db.commandWALCleanupDeferredSince.Store(&expired)
+		db.commandWALCleanupPending.Store(true)
+		db.autoCheckpointIdlePending.Store(true)
+
 		start := time.Now()
-		db.requestCommandWALCleanup()
+		// Periodic checkpoints disabled (interval=0), idle timer active (50ms) so every
+		// idle tick re-arms while the foreground iterator stays open.
+		db.StartAutoCheckpoint(0, 64<<20, 50*time.Millisecond)
+		db.wakeAutoCheckpointWorker()
 
 		// Must complete well inside the 2s deferral timeout (within ~1.2s, proving
 		// attempt 2 did NOT restart a fresh 2s deferral window after incomplete attempt 1).

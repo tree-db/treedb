@@ -4220,7 +4220,8 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	if excess > avail {
 		excess = avail
 	}
-	if freed := c.evictColdBytes(excess, avail); freed > 0 {
+	drainAll := limit == 0 && excess >= curCache
+	if freed := c.evictColdBytesWithMode(excess, avail, drainAll); freed > 0 {
 		c.lastTrimGCCycle.Store(gcCycle)
 		c.hasTrimmed.Store(true)
 	}
@@ -4234,6 +4235,10 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 // preserving the caller's cache floor. Must never be called with any shard
 // lock held.
 func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
+	return c.evictColdBytesWithMode(targetBytes, maxFreed, false)
+}
+
+func (c *columnBlockCache) evictColdBytesWithMode(targetBytes, maxFreed int64, drainAll bool) int64 {
 	if targetBytes <= 0 || c.closed.Load() {
 		return 0
 	}
@@ -4270,10 +4275,13 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 		resumeIdx[i] = columnBlockCacheNoIdx
 	}
 	var minWatermark uint64
-	unbounded := false
-	const maxPasses = 64
+	unbounded := drainAll
+	const maxNoProgressPasses = 64
+	const maxPausedPassesWithoutFree = 1024
 	const maxOversizedSkipsPerShard = 64
-	for pass := 0; pass < maxPasses && totalFreed < targetBytes; pass++ {
+	noProgressPasses := 0
+	pausedPassesWithoutFree := 0
+	for pass := 0; totalFreed < targetBytes; pass++ {
 		if c.closed.Load() {
 			break
 		}
@@ -4414,18 +4422,29 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 		if c.testEvictColdPassHook != nil {
 			c.testEvictColdPassHook(pass)
 		}
-		if passFreed == 0 {
-			if shardPaused {
-				continue
-			}
-			if unbounded {
+		if passFreed > 0 {
+			noProgressPasses = 0
+			pausedPassesWithoutFree = 0
+			continue
+		}
+		if shardPaused {
+			pausedPassesWithoutFree++
+			if pausedPassesWithoutFree >= maxPausedPassesWithoutFree {
 				break
 			}
-			if nextHigherAccess > watermark {
-				minWatermark = nextHigherAccess
-			} else {
-				unbounded = true
-			}
+			continue
+		}
+		if unbounded {
+			break
+		}
+		noProgressPasses++
+		if noProgressPasses >= maxNoProgressPasses {
+			break
+		}
+		if nextHigherAccess > watermark {
+			minWatermark = nextHigherAccess
+		} else {
+			unbounded = true
 		}
 	}
 	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||

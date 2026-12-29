@@ -376,6 +376,7 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		}
 		defer func() { _ = it1.Close() }()
 
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
 		db.requestCommandWALCleanup()
 
 		// Initially deferred while age < 100ms.
@@ -391,7 +392,6 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		}
 		defer func() { _ = it2.Close() }()
 
-		beforeCompletions := db.commandWALCleanupCompletions.Load()
 		deadline := time.Now().Add(2 * time.Second)
 		completed := false
 		for time.Now().Before(deadline) {
@@ -449,15 +449,16 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		db.commandWALCleanupPending.Store(true)
 		db.autoCheckpointIdlePending.Store(true)
 
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
 		start := time.Now()
 		// Periodic checkpoints disabled (interval=0), idle timer active (50ms) so every
-		// idle tick re-arms while the foreground iterator stays open.
+		// idle tick re-arms while the foreground iterator stays open. Do NOT call
+		// wakeAutoCheckpointWorker(): worker startup runs attempt 1 and the retry
+		// timer itself must drive attempt 2.
 		db.StartAutoCheckpoint(0, 64<<20, 50*time.Millisecond)
-		db.wakeAutoCheckpointWorker()
 
 		// Must complete well inside the 2s deferral timeout (within ~1.2s, proving
 		// attempt 2 did NOT restart a fresh 2s deferral window after incomplete attempt 1).
-		beforeCompletions := db.commandWALCleanupCompletions.Load()
 		deadline := start.Add(1200 * time.Millisecond)
 		completed := false
 		for time.Now().Before(deadline) {
@@ -478,6 +479,62 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		}
 		if db.commandWALCleanupDeferredSince.Load() != nil {
 			t.Fatalf("expected commandWALCleanupDeferredSince cleared after retry completed")
+		}
+	})
+
+	t.Run("disabled_size_threshold_not_overridden_by_second_start", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		// Large WAL bytes that would exceed a later positive maxWALBytes/2, but the
+		// worker is configured with maxWALBytes=0 (size threshold disabled).
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return 64 << 20 }, nil)
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(250 * time.Millisecond))
+
+		// First StartAutoCheckpoint configures the worker with maxWALBytes=0.
+		db.StartAutoCheckpoint(5*time.Second, 0, 0)
+		// Second StartAutoCheckpoint supplies a positive maxWALBytes, which must NOT
+		// override the already-configured worker's disabled size threshold.
+		db.StartAutoCheckpoint(5*time.Second, 8<<20, 0)
+
+		it, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		db.requestCommandWALCleanup()
+
+		// Must remain deferred while age < 250ms despite 64MiB WAL > (8MiB/2).
+		time.Sleep(80 * time.Millisecond)
+		if got := backend.cleanupCalls.Load(); got != 0 {
+			t.Fatalf("expected worker with disabled size threshold to keep deferring before age bound, got %d cleanup call(s)", got)
+		}
+
+		// Once the 250ms age bound expires, cleanup must run and complete.
+		deadline := time.Now().Add(2 * time.Second)
+		completed := false
+		for time.Now().Before(deadline) {
+			if db.commandWALCleanupCompletions.Load() > beforeCompletions {
+				completed = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !completed {
+			t.Fatalf("expected age-bound cleanup completion after deferral timeout; calls=%d completions=%d", backend.cleanupCalls.Load(), db.commandWALCleanupCompletions.Load())
 		}
 	})
 

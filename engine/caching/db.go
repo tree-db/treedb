@@ -31983,9 +31983,6 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		}
 		ageExceeded := since != nil && time.Since(*since) >= maxDefer
 		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
-		if maxWAL <= 0 {
-			maxWAL = db.autoCheckpointMaxWALBytes.Load()
-		}
 		bytesExceeded := maxWAL > 0 && db.effectiveWALBytes() >= maxWAL/2
 		if !ageExceeded && !bytesExceeded {
 			return true

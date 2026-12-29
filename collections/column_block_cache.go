@@ -4385,7 +4385,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		c.trimLifeMu.Unlock()
 		if handedOff {
 			bgCursor := cursor.clone()
-			go c.finishMemoryLimitTrimBackground(bgCursor, limit, minFloor, activeCycle, unlinkedInCycle, checkHighWater)
+			go c.finishMemoryLimitTrimBackground(bgCursor, limit, minFloor, drainAll, activeCycle, unlinkedInCycle, checkHighWater)
 		}
 	}
 }
@@ -4400,6 +4400,7 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 	cursor *evictColdScanCursor,
 	prevLimit int64,
 	prevMinFloor int64,
+	prevDrainAll bool,
 	activeCycle uint64,
 	unlinkedInCycle int64,
 	checkHighWater bool,
@@ -4463,13 +4464,14 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 			return
 		}
 		drainAll := limit == 0 && remTarget >= curCache
-		if minFloor < prevMinFloor || (drainAll && !cursor.unbounded) || (!drainAll && prevLimit == 0) {
+		if minFloor < prevMinFloor || drainAll != prevDrainAll {
 			// Floor relaxed or drain mode changed; reset cursor skips so
 			// previously ineligible victims are reconsidered cleanly.
 			cursor.reset(drainAll)
 		}
 		prevLimit = limit
 		prevMinFloor = minFloor
+		prevDrainAll = drainAll
 
 		freed, incomplete := c.evictColdBytesChunk(
 			remTarget,
@@ -4690,9 +4692,9 @@ func (c *columnBlockCache) evictColdBytesChunk(
 					if nextHigherAccess == 0 || va < nextHigherAccess {
 						nextHigherAccess = va
 					}
-					if oversizedSkips > 0 {
+					if victimIdx != shard.tail {
 						cursor.saveResume(i, shard, victimIdx)
-						if canCountAdvance {
+						if oversizedSkips > 0 && canCountAdvance {
 							passCursorAdvanced = true
 						}
 					}
@@ -4746,9 +4748,9 @@ func (c *columnBlockCache) evictColdBytesChunk(
 					if hitLockEvictCap && victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark {
 						shardHitEvictCap = true
 					}
-					if oversizedSkips > 0 && victimIdx != columnBlockCacheNoIdx {
+					if victimIdx != columnBlockCacheNoIdx && victimIdx != shard.tail {
 						cursor.saveResume(i, shard, victimIdx)
-						if canCountAdvance {
+						if oversizedSkips > 0 && canCountAdvance {
 							passCursorAdvanced = true
 						}
 					}

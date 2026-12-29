@@ -191,6 +191,63 @@ func TestColumnBlockCache_W12_MemoryLimitAdaptiveShedding(t *testing.T) {
 	if afterTrim2 < 0 || afterTrim2 > maxBytes {
 		t.Fatalf("invalid UsedBytes after trim: %d", afterTrim2)
 	}
+
+	// 7. If a GC cycle completes DURING eviction (pre=10, post=11), the
+	// post-eviction sample must anchor minNextTrimGCCycle at postCycle+2 = 13,
+	// so cycle 12 cannot double-trim and cycle 13 can.
+	t.Run("gc_cycle_completes_during_eviction", func(t *testing.T) {
+		c2 := newColumnBlockCache(maxBytes)
+		defer c2.Close()
+
+		var (
+			lim2   atomic.Int64
+			used2  atomic.Int64
+			cycle2 atomic.Uint64
+			hooked atomic.Bool
+		)
+		lim2.Store(20 << 20)
+		cycle2.Store(10)
+		c2.memLimitFn = func() int64 { return lim2.Load() }
+		c2.memUsageFn = func() (int64, uint64, bool) { return used2.Load(), cycle2.Load(), true }
+		c2.testEvictColdPassHook = func(pass int) {
+			if pass == 0 && hooked.CompareAndSwap(false, true) {
+				cycle2.Store(11)
+			}
+		}
+
+		for i := 0; i < 88; i++ {
+			pk := i5BlockCachePartKey("/tmp/w12_mem_midgc", "ns", uint32(i+1), 0)
+			if !c2.putGranule(pk, "col", 0, makeGran(int64(i))) {
+				t.Fatalf("put granule %d failed", i)
+			}
+		}
+		before := c2.Stats().UsedBytes
+		used2.Store(17 << 20) // 85% > 78%; target=13 MiB -> excess=4 MiB
+		c2.maybeTrimForMemoryLimit()
+		if !hooked.Load() {
+			t.Fatalf("expected testEvictColdPassHook to fire during first trim")
+		}
+		after1 := c2.Stats().UsedBytes
+		if after1 >= before-(3<<20) {
+			t.Fatalf("expected first trim to shed >= 3 MiB: before=%d after=%d", before, after1)
+		}
+
+		// Cycle 12 is postCycle+1 (not preCycle+2), so it must still be blocked.
+		used2.Store(19 << 20)
+		cycle2.Store(12)
+		c2.maybeTrimForMemoryLimit()
+		if got := c2.Stats().UsedBytes; got != after1 {
+			t.Fatalf("trimmed too early on cycle 12 after mid-eviction GC (postCycle=11): after1=%d got=%d", after1, got)
+		}
+
+		// Cycle 13 is postCycle+2, so persistent pressure must trim again.
+		cycle2.Store(13)
+		c2.maybeTrimForMemoryLimit()
+		after2 := c2.Stats().UsedBytes
+		if after2 >= after1 {
+			t.Fatalf("expected further trim on cycle 13 (postCycle+2): after1=%d after2=%d", after1, after2)
+		}
+	})
 }
 
 func TestColumnBlockCache_W12_ForwardUpgradeNoDoubleAccounting(t *testing.T) {

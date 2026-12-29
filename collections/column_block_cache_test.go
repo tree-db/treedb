@@ -2208,6 +2208,61 @@ func TestColumnBlockCache_EmergencyTrimFloorIndependentOfLargerBudget(t *testing
 			t.Fatalf("expected trim down toward %d MiB floorCap, got after=%d (before=%d)", floorCap>>20, after, before)
 		}
 	})
+
+	// Regression 3: GOMEMLIMIT=0 is a valid finite soft limit in Go, so a
+	// populated cache must actively shed entries down to 0 when runtime usage
+	// is positive, whereas negative limits remain a no-op.
+	t.Run("zero_and_negative_memlimit_shedding", func(t *testing.T) {
+		const maxBytes int64 = 16 << 20
+		cache := newColumnBlockCache(maxBytes)
+		defer cache.Close()
+
+		if got := cache.memTrimFloorBytes(0); got != 0 {
+			t.Fatalf("memTrimFloorBytes(0)=%d, want 0", got)
+		}
+		if got := cache.memTrimFloorBytes(-1); got != 0 {
+			t.Fatalf("memTrimFloorBytes(-1)=%d, want 0", got)
+		}
+
+		var (
+			simLimit  atomic.Int64
+			usedBytes atomic.Int64
+			gcCycle   atomic.Uint64
+		)
+		cache.memLimitFn = func() int64 { return simLimit.Load() }
+		cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+		for i := 0; i < 24; i++ {
+			vals := make([]int64, 16384) // ~128 KiB each -> ~3 MiB total
+			vals[0] = (int64(1) << 40) + int64(i)
+			pk := i5BlockCachePartKey("/tmp/emerg_trim_zero_limit", "ns", uint32(i+1), 0)
+			if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("putGranule %d failed", i)
+			}
+		}
+		before := cache.Stats().UsedBytes
+		if before < 2<<20 {
+			t.Fatalf("expected >= 2 MiB cached, got %d", before)
+		}
+
+		// Negative limit is treated as unset (no-op).
+		simLimit.Store(-1)
+		usedBytes.Store(28 << 20)
+		gcCycle.Store(1)
+		cache.maybeTrimForMemoryLimit()
+		if got := cache.Stats().UsedBytes; got != before {
+			t.Fatalf("negative GOMEMLIMIT unexpectedly trimmed cache: before=%d after=%d", before, got)
+		}
+
+		// Zero limit is finite: runtime usage > 0 must shed cached entries cleanly down to 0.
+		simLimit.Store(0)
+		cache.maybeTrimForMemoryLimit()
+		st := cache.Stats()
+		if st.UsedBytes != 0 || st.ActiveEntries != 0 {
+			t.Fatalf("expected GOMEMLIMIT=0 trim to shed all entries cleanly: before=%d after=%d active=%d",
+				before, st.UsedBytes, st.ActiveEntries)
+		}
+	})
 }
 
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {

@@ -2512,6 +2512,9 @@ const (
 )
 
 func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
+	if limit <= 0 {
+		return 0
+	}
 	minFloor := c.maxBytes / 4
 	// Keep emergency retention capped at min(GOMEMLIMIT/16, 384 MiB) so raising
 	// normal cache budgets above the 1.5 GiB baseline or up to GOMEMLIMIT/2
@@ -2525,6 +2528,9 @@ func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
 	}
 	if minFloor > floorCap {
 		minFloor = floorCap
+	}
+	if minFloor < 0 {
+		return 0
 	}
 	return minFloor
 }
@@ -4179,7 +4185,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		}
 	}
 	limit := c.currentMemLimit()
-	if limit <= 0 || limit == math.MaxInt64 {
+	if limit < 0 || limit == math.MaxInt64 {
 		return
 	}
 	if !c.memTrimMu.TryLock() {
@@ -4197,7 +4203,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		return
 	}
 	highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
-	if highWater <= 0 || runtimeUsed <= highWater {
+	if highWater < 0 || runtimeUsed <= highWater {
 		return
 	}
 	targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100

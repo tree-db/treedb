@@ -2532,12 +2532,17 @@ func (c *selectCompiler) stripPrimaryParts(parts []string) []string {
 }
 
 func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
+	parts := c.stripPrimaryParts(id.Parts)
+	if len(parts) > 1 && (c.isForeignPrefix(parts[0]) ||
+		(c.unnestAlias != "" && parts[0] == c.unnestAlias) ||
+		(c.joinTable != "" && !strings.Contains(c.joinTable, ".") && len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.joinTable)) {
+		return c.stripPrimaryPrefix(id.Path())
+	}
 	path := c.stripPrimaryPrefix(id.Path())
 	if metaHasDeclaredColumn(c.meta, path) {
 		return escapeRowFieldProjectorPath(path)
 	}
-	parts := c.stripPrimaryParts(id.Parts)
-	if len(parts) > 1 && !c.isForeignPrefix(parts[0]) && !(c.unnestAlias != "" && parts[0] == c.unnestAlias) && metaHasDeclaredColumn(c.meta, parts[0]) {
+	if len(parts) > 1 && metaHasDeclaredColumn(c.meta, parts[0]) {
 		return encodeProjectorSegments(parts)
 	}
 	return escapeRowFieldProjectorPathForMeta(c.meta, path)

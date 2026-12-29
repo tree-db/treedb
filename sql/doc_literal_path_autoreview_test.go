@@ -1888,3 +1888,49 @@ func TestDocLiteralPath_EscapedStructuredProjectionsAndStrictSlotNoStringReparse
 		})
 	}
 }
+
+func TestDocLiteralPath_ForeignQualifierPrecedesLiteralPrimaryRowSchemaColumn(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Primary table created via collections API with a declared column literally
+	// named "r.score" alongside a joined table aliased as `r` with column `score`.
+	declaredCols := []string{"id", "fk", "r.score"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "lit_join_items",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &declaredCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection lit_join_items: %v", err)
+	}
+	lCol, _ := mgr.OpenCollection("lit_join_items")
+	if _, err := lCol.Insert([]byte("i1"), []byte(`{"id":1,"fk":10,"r.score":999}`)); err != nil {
+		t.Fatalf("Insert lit_join_items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE lit_join_scores (id INT PRIMARY KEY, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE lit_join_scores: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO lit_join_scores (id, score) VALUES (10, 42)`); err != nil {
+		t.Fatalf("INSERT lit_join_scores: %v", err)
+	}
+
+	// Arithmetic expression `r.score + 0` reaches resolveIdentProjectorPath and
+	// must read the foreign table's `score` (42), while quoted `"r.score" + 0`
+	// reads the primary table's literal `"r.score"` column (999).
+	var foreignScore, primaryLitScore int64
+	if err := db.QueryRow(`
+		SELECT r.score + 0, "r.score" + 0
+		FROM lit_join_items AS l
+		JOIN lit_join_scores AS r ON l.fk = r.id
+	`).Scan(&foreignScore, &primaryLitScore); err != nil {
+		t.Fatalf("JOIN SELECT r.score + 0: %v", err)
+	}
+	if foreignScore != 42 || primaryLitScore != 999 {
+		t.Fatalf("got (foreign=%d, primaryLit=%d), want (42, 999)", foreignScore, primaryLitScore)
+	}
+}

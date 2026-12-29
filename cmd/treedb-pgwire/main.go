@@ -14,6 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/pgwire"
 )
 
@@ -35,9 +36,11 @@ type pgwireCLIOptions struct {
 	storeOpts                 treedb.Options
 	docFormat                 collections.DocumentFormat
 	defaultEngine             string
+	storageBackend            string
 	defaultCompressionProfile treedb.CompressionBalanceProfile
 	maxFrameBytes             int
 	maxMemoryBytes            int64
+	goMemLimit                int64
 	allowCopyFromFile         bool
 	copyFromRoots             []string
 }
@@ -80,7 +83,8 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	addr := fs.String("addr", "127.0.0.1:5432", "listen address (host:port for tcp, socket path for unix)")
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
-	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
+	defaultEngine := fs.String("default-engine", "auto", "default CREATE TABLE engine: auto (row for typed tables, document for schemaless tables), document, row, column, hybrid, or vector")
+	storageBackend := fs.String("storage-backend", "auto", "storage backend mode: auto (native for document/row/vector; backend-only cached-leaf-log for column/hybrid to preserve full column schemas, which does not support CREATE TEXT INDEX in WAL mode), native (always use native semantic owner, supporting CREATE TEXT INDEX in WAL mode; NOT an in-place migration for existing column/hybrid directories), or backend-only (always use cached-leaf-log backend)")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
@@ -91,6 +95,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	copyFromRootsRaw := fs.String("copy-from-roots", "", "comma-separated allowed root directories for COPY FROM file (when empty and -allow-copy-from-file is set, any readable path is permitted)")
 	maxMemoryBytes := fs.Int64("max-memory-bytes", 0, "per-query memory budget in bytes; 0 uses engine default (64 MiB)")
 	verifyColumnAssetsOnOpen := fs.Bool("verify-column-assets-on-open", false, "verify full byte checksums of all column-store .tca assets during startup Open (slow O(DB size); when false, metadata/bounds/file-size are verified at Open and CRC32 checksums are verified on read)")
+	goMemLimit := fs.Int64("go-mem-limit", 0, "soft Go memory limit (GOMEMLIMIT) in bytes; 0 auto-sizes from host/cgroup RAM when GOMEMLIMIT is unset, <0 disables auto SetMemoryLimit")
 
 	if err := fs.Parse(args); err != nil {
 		return pgwireCLIOptions{}, err
@@ -137,6 +142,10 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	if err != nil {
 		return pgwireCLIOptions{}, err
 	}
+	backendMode, err := parseStorageBackend(*storageBackend)
+	if err != nil {
+		return pgwireCLIOptions{}, err
+	}
 	if err := validateEngineDurability(eng, opts); err != nil {
 		return pgwireCLIOptions{}, err
 	}
@@ -146,9 +155,11 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		storeOpts:                 opts,
 		docFormat:                 docFormat,
 		defaultEngine:             eng,
+		storageBackend:            backendMode,
 		defaultCompressionProfile: compProfile,
 		maxFrameBytes:             *maxFrameBytes,
 		maxMemoryBytes:            *maxMemoryBytes,
+		goMemLimit:                *goMemLimit,
 		allowCopyFromFile:         *allowCopyFromFile,
 		copyFromRoots:             copyFromRoots,
 	}, nil
@@ -190,8 +201,9 @@ func run(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
+	applyPGWireGoMemLimit(cfg.goMemLimit)
 
-	mgr, owner, err := openPGWireStoreForEngine(cfg.defaultEngine, cfg.storeOpts)
+	mgr, owner, err := openPGWireStoreForMode(cfg.defaultEngine, cfg.storageBackend, cfg.storeOpts)
 	if err != nil {
 		return err
 	}
@@ -276,8 +288,33 @@ func (f closerFunc) Close() error {
 	return f()
 }
 
+func resolvePGWireBackendOnly(defaultEngine, storageBackend string) (bool, error) {
+	mode, err := parseStorageBackend(storageBackend)
+	if err != nil {
+		return false, err
+	}
+	switch mode {
+	case "native":
+		return false, nil
+	case "backend-only":
+		return true, nil
+	case "auto":
+		return defaultEngine == "column" || defaultEngine == "hybrid", nil
+	default:
+		return false, fmt.Errorf("unsupported -storage-backend %q (expected auto, native, or backend-only)", storageBackend)
+	}
+}
+
 func openPGWireStoreForEngine(defaultEngine string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
-	if defaultEngine == "column" || defaultEngine == "hybrid" {
+	return openPGWireStoreForMode(defaultEngine, "auto", opts)
+}
+
+func openPGWireStoreForMode(defaultEngine, storageBackend string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+	backendOnly, err := resolvePGWireBackendOnly(defaultEngine, storageBackend)
+	if err != nil {
+		return nil, nil, err
+	}
+	if backendOnly {
 		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			if strings.Contains(err.Error(), "has no persisted durability_profile") {
@@ -308,6 +345,13 @@ func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *tree
 	}
 	mgr := collections.NewCollectionManager(backend)
 	if _, _, err := mgr.ListCollectionsBounded(1); err != nil {
+		if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) && !strings.Contains(err.Error(), "retired or ambiguous") {
+			return nil, nil, errors.Join(
+				fmt.Errorf("preflight collections catalog: %w (if this directory contains column/hybrid schemas created under -storage-backend=auto or -storage-backend=backend-only, retry with that mode; native mode is not an in-place migration)", err),
+				mgr.Close(),
+				owner.Close(),
+			)
+		}
 		return nil, nil, errors.Join(fmt.Errorf("preflight collections catalog: %w", err), mgr.Close(), owner.Close())
 	}
 	return mgr, owner, nil
@@ -350,10 +394,23 @@ func parseFormat(raw string) (collections.DocumentFormat, error) {
 
 func parseDefaultEngine(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "document", "row", "column", "hybrid", "vector":
+	case "auto", "document", "row", "column", "hybrid", "vector":
 		return strings.ToLower(strings.TrimSpace(raw)), nil
 	default:
-		return "", fmt.Errorf("unsupported -default-engine %q (expected document, row, column, hybrid, or vector)", raw)
+		return "", fmt.Errorf("unsupported -default-engine %q (expected auto, document, row, column, hybrid, or vector)", raw)
+	}
+}
+
+func parseStorageBackend(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "native":
+		return "native", nil
+	case "backend-only", "backend_only":
+		return "backend-only", nil
+	default:
+		return "", fmt.Errorf("unsupported -storage-backend %q (expected auto, native, or backend-only)", raw)
 	}
 }
 

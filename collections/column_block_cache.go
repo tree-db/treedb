@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -2654,10 +2655,10 @@ func detectCgroupMemoryLimitBytesWithReader(readFile func(string) ([]byte, error
 			}
 			if parts[0] == "0" && ctrl == "" {
 				// cgroup v2 unified hierarchy: walk up from rel to root.
-				cur := filepath.Clean("/" + rel)
+				cur := path.Clean("/" + rel)
 				for cur != "/" && cur != "." {
-					consider(filepath.Join("/sys/fs/cgroup", cur, "memory.max"))
-					next := filepath.Dir(cur)
+					consider(path.Join("/sys/fs/cgroup", cur, "memory.max"))
+					next := path.Dir(cur)
 					if next == cur {
 						break
 					}
@@ -2665,10 +2666,10 @@ func detectCgroupMemoryLimitBytesWithReader(readFile func(string) ([]byte, error
 				}
 			} else if ctrl == "memory" || strings.Contains(","+ctrl+",", ",memory,") {
 				// cgroup v1 memory controller: walk up from rel to root.
-				cur := filepath.Clean("/" + rel)
+				cur := path.Clean("/" + rel)
 				for cur != "/" && cur != "." {
-					consider(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes"))
-					next := filepath.Dir(cur)
+					consider(path.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes"))
+					next := path.Dir(cur)
 					if next == cur {
 						break
 					}
@@ -2841,6 +2842,17 @@ var globalColumnBlockCache atomic.Pointer[columnBlockCache]
 
 func init() {
 	globalColumnBlockCache.Store(newColumnBlockCache(columnBlockCacheMaxBytesFromEnv()))
+}
+
+func refreshGlobalColumnBlockCacheForMemoryLimit() {
+	want := columnBlockCacheMaxBytesFromEnv()
+	cur := globalColumnBlockCache.Load()
+	if cur == nil || cur.closed.Load() || cur.maxBytes == want {
+		return
+	}
+	if cur.usedBytes.Load() == 0 {
+		globalColumnBlockCache.CompareAndSwap(cur, newColumnBlockCache(want))
+	}
 }
 
 func activeColumnBlockCache() *columnBlockCache {

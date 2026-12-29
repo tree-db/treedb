@@ -2155,7 +2155,7 @@ func (c *Collection) PatchRow(id []byte, patches []RowFieldPatch) (modified bool
 		fieldPatches = append(fieldPatches, fp)
 	}
 
-	_, modified, stats, err = c.updateTemplateV1PatchValidated(id, fieldPatches, true)
+	_, modified, stats, err = c.updateTemplateV1PatchValidated(id, fieldPatches, true, false)
 	return modified, stats, err
 }
 

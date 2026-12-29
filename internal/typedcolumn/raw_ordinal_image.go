@@ -133,7 +133,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 			return plan, ErrRawOrdinalImageUnsupported
 		}
 	}
-	if imageOpts.BuildCodec != nil || imageOpts.SectionCompression != CompressionNone || imageOpts.RowLocatorSectionCompression != CompressionNone || imageOpts.DictionarySectionCompression != CompressionNone || imageOpts.PruningMetadataSectionCompression != CompressionNone {
+	if imageOpts.BuildCodec != nil || imageOpts.SectionAutoCodec || (imageOpts.PerColumnDictionaryBlocks && len(imageOpts.Dictionaries) > 0) || imageOpts.SectionCompression != CompressionNone || imageOpts.RowLocatorSectionCompression != CompressionNone || imageOpts.DictionarySectionCompression != CompressionNone || imageOpts.PruningMetadataSectionCompression != CompressionNone {
 		return plan, ErrRawOrdinalImageUnsupported
 	}
 	for _, name := range []string{p.Name, v.Name} {
@@ -219,7 +219,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	bound.add(&meta, 16, pn, uint64(len(SortKeyAsc)))             // sort key
 	bound.add(&meta, 4, bound.product(uint64(g), 60+2*pn))        // marks
 	bound.add(&meta, rowLocatorContiguousPayloadBytes+4)          // locators, including empty representation
-	bound.add(&meta, 56+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
+	bound.add(&meta, 80+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
 	if list {
 		bound.add(&meta, 56)
 	}

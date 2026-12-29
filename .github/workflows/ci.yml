@@ -43,9 +43,9 @@ jobs:
             fi
           done
 
-  vet-guards-and-wasm:
+  vet-and-wasm:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       CGO_ENABLED: "0"
     steps:
@@ -71,21 +71,60 @@ jobs:
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
-      - name: Vet, Guards & Wasm
+      - name: Vet & Wasm
         run: |
           umask 0022
           python3 -B -m unittest discover -s .github/scripts -p '*_test.py'
           go vet -trimpath ./...
+          GOOS=js GOARCH=wasm go build -trimpath ./readonly
+          GOOS=wasip1 GOARCH=wasm go build -trimpath -o /dev/null ./examples/treedb_wasi
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  guards-and-powerloss-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Repo Guards & Source Contracts
+        run: |
+          umask 0022
           go test -trimpath -v ./internal/repoguards
           go test -trimpath ./objstore -v -run '^TestReadonlyPackageDoesNotImportObjstore$'
           go test -trimpath ./internal/authorityinventory ./replication ./internal/typedcolumn ./internal/powerlosscert
           go test -trimpath ./engine/db -v -run '^(TestPublicationSourceGuard|TestCollectionPublicationPathsConvergeOnCoherentSnapshotPublication$|TestDurablePagerCandidateWriteLockContract$|TestHistoricalStaleBuildV1ArchiveExactLineageAndNoCurrentCoverage$)'
           go test -trimpath ./engine/kv -v -run '^(TestDurabilityProfilePublicEntrypointInventory$|TestDurabilityProfileOrderedSubmissionEntrypointInventory$)'
           go test -trimpath ./internal/node -bench=BenchmarkLeafPageDensity -run='^$' -benchtime=1x
-          GOOS=js GOARCH=wasm go build -trimpath ./readonly
-          GOOS=wasip1 GOARCH=wasm go build -trimpath -o /dev/null ./examples/treedb_wasi
-      - name: dstlint (map-order)
-        run: go run github.com/prince776/go-dst-kit/dstlint/cmd/dstlint@v0.4.0 -only map-order ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog ./engine/db ./engine/caching
       - name: Continuous Power-Loss Smoke & Zero-Lean Golden Verification
         run: |
           umask 0022
@@ -103,10 +142,9 @@ jobs:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
-  pure-go-core:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+  dstlint:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       CGO_ENABLED: "0"
     steps:
@@ -132,10 +170,10 @@ jobs:
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
-      - name: Test Core, CLI, Query, SQL, Objstore & PGWire
+      - name: dstlint (map-order)
         run: |
           umask 0022
-          go test -trimpath -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/crc ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./objstore/meter ./replication ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
+          go run github.com/prince776/go-dst-kit/dstlint/cmd/dstlint@v0.4.0 -only map-order ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog ./engine/db ./engine/caching
       - name: Prune unused Go build cache entries (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
@@ -145,6 +183,126 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  vet-guards-and-wasm:
+    needs: [vet-and-wasm, guards-and-powerloss-smoke, dstlint]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify shard results
+        env:
+          VET_RESULT: ${{ needs.vet-and-wasm.result }}
+          GUARDS_RESULT: ${{ needs.guards-and-powerloss-smoke.result }}
+          DSTLINT_RESULT: ${{ needs.dstlint.result }}
+        run: |
+          set -euo pipefail
+          echo "vet-and-wasm=${VET_RESULT} guards-and-powerloss-smoke=${GUARDS_RESULT} dstlint=${DSTLINT_RESULT}"
+          test "${VET_RESULT}" = "success"
+          test "${GUARDS_RESULT}" = "success"
+          test "${DSTLINT_RESULT}" = "success"
+
+  pure-go-core-query-sql:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Test Query, SQL & PGWire
+        run: |
+          umask 0022
+          go test -trimpath -short -timeout 20m ./query ./sql ./protocol/pgwire
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  pure-go-core-cli-storage:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Test Core, CLI & Objstore
+        run: |
+          umask 0022
+          go test -trimpath -short -timeout 20m ./engine/batch ./cmd/... ./examples/... ./internal/crc ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./objstore/meter ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  pure-go-core:
+    needs: [pure-go-core-query-sql, pure-go-core-cli-storage]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify shard results
+        env:
+          QUERY_SQL_RESULT: ${{ needs.pure-go-core-query-sql.result }}
+          CLI_STORAGE_RESULT: ${{ needs.pure-go-core-cli-storage.result }}
+        run: |
+          set -euo pipefail
+          echo "pure-go-core-query-sql=${QUERY_SQL_RESULT} pure-go-core-cli-storage=${CLI_STORAGE_RESULT}"
+          test "${QUERY_SQL_RESULT}" = "success"
+          test "${CLI_STORAGE_RESULT}" = "success"
 
   race-smoke:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -187,10 +345,13 @@ jobs:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
-  lean-proofs:
+  lean-proofs-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    outputs:
+      run_lean: ${{ steps.changes.outputs.run_lean }}
+      oracle_artifact: ${{ steps.changes.outputs.oracle_artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -202,6 +363,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          echo "oracle_artifact=treedb-lean-oracle-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_REF" ]; then
             echo "run_lean=true" >> "$GITHUB_OUTPUT"
             echo "reason=event-${EVENT_NAME}" >> "$GITHUB_OUTPUT"
@@ -314,7 +476,15 @@ jobs:
       - name: Verify Lean 4 Proofs
         if: steps.changes.outputs.run_lean == 'true'
         run: ./internal/proofs/verify.sh
-      - name: Verify Live Lean Differential Suites, Contracts & 14-Mutant Gate (-race)
+      - name: Upload Lean oracle binary
+        if: steps.changes.outputs.run_lean == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.changes.outputs.oracle_artifact }}
+          path: internal/proofs/.lake/build/bin/treedb-lean-oracle
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify Live Lean Proof Contracts (-race)
         if: steps.changes.outputs.run_lean == 'true'
         env:
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
@@ -322,16 +492,6 @@ jobs:
           umask 0022
           export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
           go test -trimpath -race -count=1 -v ./internal/proofs/...
-          go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
-          go test -trimpath -race -count=1 -v ./engine/kv -run '^TestBgStorageMaintainLean'
-          go test -trimpath -race -count=1 -v ./internal/rootpublication
-          go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
-          go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
-          go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
-          PL_EVIDENCE="$(mktemp -d)"
-          trap 'rm -rf "$PL_EVIDENCE"' EXIT
-          CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
-          TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
       - name: Prune unused Go build cache entries (main only)
         if: steps.changes.outputs.run_lean == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
@@ -341,18 +501,201 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
-      - name: Skip Lean proofs (no coupled files changed)
-        if: steps.changes.outputs.run_lean != 'true'
+
+  lean-proofs-db-rootpub:
+    needs: [lean-proofs-build]
+    if: ${{ needs.lean-proofs-build.outputs.run_lean == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Download Lean oracle binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
+          path: ${{ runner.temp }}/lean-oracle
+      - name: Verify Lean DB, RootPublication, Pager, Tree & Freelist (-race)
         env:
+          TREEDB_REQUIRE_LEAN_ORACLE: "1"
+        run: |
+          umask 0022
+          export TREEDB_LEAN_ORACLE="$RUNNER_TEMP/lean-oracle/treedb-lean-oracle"
+          chmod +x "$TREEDB_LEAN_ORACLE"
+          go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          go test -trimpath -race -count=1 -v ./internal/rootpublication
+          go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
+          go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
+          go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  lean-proofs-kv:
+    needs: [lean-proofs-build]
+    if: ${{ needs.lean-proofs-build.outputs.run_lean == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Download Lean oracle binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
+          path: ${{ runner.temp }}/lean-oracle
+      - name: Verify Lean KV (-race)
+        env:
+          TREEDB_REQUIRE_LEAN_ORACLE: "1"
+        run: |
+          umask 0022
+          export TREEDB_LEAN_ORACLE="$RUNNER_TEMP/lean-oracle/treedb-lean-oracle"
+          chmod +x "$TREEDB_LEAN_ORACLE"
+          go test -trimpath -race -count=1 -v ./engine/kv -run '^TestBgStorageMaintainLean'
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  lean-proofs-powerloss:
+    needs: [lean-proofs-build]
+    if: ${{ needs.lean-proofs-build.outputs.run_lean == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Download Lean oracle binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
+          path: ${{ runner.temp }}/lean-oracle
+      - name: Verify Lean Power-Loss Oracle & 14-Mutant Gate (-race)
+        env:
+          TREEDB_REQUIRE_LEAN_ORACLE: "1"
+        run: |
+          umask 0022
+          export TREEDB_LEAN_ORACLE="$RUNNER_TEMP/lean-oracle/treedb-lean-oracle"
+          chmod +x "$TREEDB_LEAN_ORACLE"
+          PL_EVIDENCE="$(mktemp -d)"
+          trap 'rm -rf "$PL_EVIDENCE"' EXIT
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
+          TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  lean-proofs:
+    needs: [lean-proofs-build, lean-proofs-db-rootpub, lean-proofs-kv, lean-proofs-powerloss]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify shard results
+        env:
+          BUILD_RESULT: ${{ needs.lean-proofs-build.result }}
+          RUN_LEAN: ${{ needs.lean-proofs-build.outputs.run_lean }}
+          DB_RESULT: ${{ needs.lean-proofs-db-rootpub.result }}
+          KV_RESULT: ${{ needs.lean-proofs-kv.result }}
+          PL_RESULT: ${{ needs.lean-proofs-powerloss.result }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          echo "Skipped lean-proofs: no Lean or oracle-coupled files changed."
-          {
-            echo "### lean-proofs skipped"
-            echo "No Lean or oracle-coupled files changed against \`origin/${BASE_REF}\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          echo "lean-proofs-build=${BUILD_RESULT} run_lean=${RUN_LEAN} db-rootpub=${DB_RESULT} kv=${KV_RESULT} powerloss=${PL_RESULT}"
+          test "${BUILD_RESULT}" = "success"
+          if [ "${RUN_LEAN}" = "true" ]; then
+            test "${DB_RESULT}" = "success"
+            test "${KV_RESULT}" = "success"
+            test "${PL_RESULT}" = "success"
+          elif [ "${RUN_LEAN}" = "false" ]; then
+            echo "Skipped lean-proofs: no Lean or oracle-coupled files changed."
+            {
+              echo "### lean-proofs skipped"
+              echo "No Lean or oracle-coupled files changed against \`origin/${BASE_REF}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Unexpected run_lean output: '${RUN_LEAN}'" >&2
+            exit 1
+          fi
 
-  storage-maintenance-and-budgets:
+  storage-maintenance-kv:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -379,12 +722,92 @@ jobs:
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
-      - name: Storage Maintenance & Resource Budgets (-race)
+      - name: Storage Maintenance KV (-race)
+        run: |
+          umask 0022
+          go test -trimpath -race -count=1 ./engine/kv -run '^Test(BackgroundStorageCompaction|BgStorageMaintain|CompactStorage)'
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  storage-maintenance-db-valuelog:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Storage Maintenance DB & ValueLog (-race)
         run: |
           umask 0022
           go test -trimpath -race -count=1 ./engine/db -run '^Test(MaintenanceBudget|CompactStorage|MaintenanceReachability|LeafGenerationSubtreeStatsCacheBounded)'
-          go test -trimpath -race -count=1 ./engine/kv -run '^Test(BackgroundStorageCompaction|BgStorageMaintain|CompactStorage)'
           go test -trimpath -race -count=1 ./internal/valuelog -run '^Test(ValuelogBudget|SealedLazyMmap|ReadUnsafeToWithWindow|ManagerReadUnsafeAppendBatch|ReadUnsafeAppendBatch)'
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  storage-maintenance-collections-certify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
+      - name: Storage Maintenance Collections & Compaction Certify (-race)
+        run: |
+          umask 0022
           go test -trimpath -race -count=1 ./collections -run '^Test(CollectionsBudget|InspectTextV2RootContext_HonorsCancellation|CollectionManagerAutoRegistersStorageMaintenanceHook|HasActionableCollectionMaintenanceDebt|CollectionManager_E2E_OpenBackendWithCachedLeafLog)'
           CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify -subset smoke
       - name: Prune unused Go build cache entries (main only)
@@ -396,6 +819,24 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  storage-maintenance-and-budgets:
+    needs: [storage-maintenance-kv, storage-maintenance-db-valuelog, storage-maintenance-collections-certify]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify shard results
+        env:
+          KV_RESULT: ${{ needs.storage-maintenance-kv.result }}
+          DB_VL_RESULT: ${{ needs.storage-maintenance-db-valuelog.result }}
+          COLL_RESULT: ${{ needs.storage-maintenance-collections-certify.result }}
+        run: |
+          set -euo pipefail
+          echo "storage-maintenance-kv=${KV_RESULT} storage-maintenance-db-valuelog=${DB_VL_RESULT} storage-maintenance-collections-certify=${COLL_RESULT}"
+          test "${KV_RESULT}" = "success"
+          test "${DB_VL_RESULT}" = "success"
+          test "${COLL_RESULT}" = "success"
 
   arm64-neon-parity:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false

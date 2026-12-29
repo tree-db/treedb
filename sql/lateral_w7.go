@@ -783,18 +783,19 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 	}
 	return &memTable{
-		columns:       outCols,
-		populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
-		recordSlots:   joinRecordIndexes(left, right),
-		hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
-		asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
-		asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
-		scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
-		colIndex:      colIdx,
-		rootAliases:   outRoots,
-		databaseName:  left.databaseName,
-		sessionLookup: left.sessionLookup,
-		catalogCtx:    left.catalogCtx,
+		columns:         outCols,
+		populateCols:    joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+		recordSlots:     joinRecordIndexes(left, right),
+		hidden:          joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+		asPGArrayCols:   joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+		asJSONBCols:     joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+		decodedJSONCols: joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
+		scalarTypes:     joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+		colIndex:        colIdx,
+		rootAliases:     outRoots,
+		databaseName:    left.databaseName,
+		sessionLookup:   left.sessionLookup,
+		catalogCtx:      left.catalogCtx,
 	}
 }
 

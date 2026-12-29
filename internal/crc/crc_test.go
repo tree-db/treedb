@@ -52,6 +52,72 @@ func TestChecksumIEEERandomizedCompatibility(t *testing.T) {
 	}
 }
 
+func TestUpdateIEEESlicing8AllShortLengthsAndSeeds(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewSource(0x1876c321))
+	backing := make([]byte, 1024+32)
+	if _, err := rng.Read(backing); err != nil {
+		t.Fatalf("rng.Read: %v", err)
+	}
+	seeds := []uint32{
+		0x00000000,
+		0x00000001,
+		0x12345678,
+		0x80000000,
+		0xcbf43926,
+		0xdeadbeef,
+		0xffffffff,
+	}
+	for i := 0; i < 8; i++ {
+		seeds = append(seeds, rng.Uint32())
+	}
+
+	// Exhaustively cover lengths 0..160 across sub-slice alignments 0..15 and all seeds,
+	// plus 512..1024 lengths that exercise updateAMD64Stepped <64B and >=64B tails.
+	for align := 0; align < 16; align++ {
+		for n := 0; n <= 160; n++ {
+			slice := backing[align : align+n]
+			wantZero := stdcrc32.ChecksumIEEE(slice)
+			if got := updateIEEESlicing8(0, slice); got != wantZero {
+				t.Fatalf("updateIEEESlicing8(0) align=%d len=%d got=0x%08x want=0x%08x", align, n, got, wantZero)
+			}
+			if got := Checksum(slice); got != wantZero {
+				t.Fatalf("Checksum align=%d len=%d got=0x%08x want=0x%08x", align, n, got, wantZero)
+			}
+			for _, seed := range seeds {
+				want := stdcrc32.Update(seed, stdcrc32.IEEETable, slice)
+				if got := updateIEEESlicing8(seed, slice); got != want {
+					t.Fatalf("updateIEEESlicing8(seed=0x%08x) align=%d len=%d got=0x%08x want=0x%08x", seed, align, n, got, want)
+				}
+				if got := Update(seed, slice); got != want {
+					t.Fatalf("Update(seed=0x%08x) align=%d len=%d got=0x%08x want=0x%08x", seed, align, n, got, want)
+				}
+			}
+		}
+	}
+
+	for n := 512; n <= 1024; n++ {
+		slice := backing[:n]
+		wantZero := stdcrc32.ChecksumIEEE(slice)
+		if got := Checksum(slice); got != wantZero {
+			t.Fatalf("Checksum stepped len=%d got=0x%08x want=0x%08x", n, got, wantZero)
+		}
+		if got := updateAMD64Stepped(0, slice); got != wantZero {
+			t.Fatalf("updateAMD64Stepped(0) len=%d got=0x%08x want=0x%08x", n, got, wantZero)
+		}
+		for _, seed := range seeds[:4] {
+			want := stdcrc32.Update(seed, stdcrc32.IEEETable, slice)
+			if got := Update(seed, slice); got != want {
+				t.Fatalf("Update stepped(seed=0x%08x) len=%d got=0x%08x want=0x%08x", seed, n, got, want)
+			}
+			if got := updateAMD64Stepped(seed, slice); got != want {
+				t.Fatalf("updateAMD64Stepped(seed=0x%08x) len=%d got=0x%08x want=0x%08x", seed, n, got, want)
+			}
+		}
+	}
+}
+
 func TestUpdateAndChecksumPartsStreamingCompatibility(t *testing.T) {
 	t.Parallel()
 

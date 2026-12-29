@@ -179,6 +179,17 @@ func MapError(err error) *PGError {
 	if errors.As(err, &pgErr) {
 		return pgErr
 	}
+	var postCompactErr *tdbsql.CopyPostCompactError
+	if errors.As(err, &postCompactErr) {
+		code := postCompactErr.SQLState()
+		if errors.Is(err, collections.ErrCommitAmbiguous) {
+			code = SQLStateInternalError
+		}
+		return &PGError{Code: code, Message: err.Error()}
+	}
+	if errors.Is(err, collections.ErrRLSMissingPrincipal) || errors.Is(err, collections.ErrRLSDenied) {
+		return &PGError{Code: SQLStateInsufficientPrivilege, Message: err.Error()}
+	}
 	var stateErr *tdbsql.SQLStateError
 	if errors.As(err, &stateErr) {
 		return &PGError{Code: stateErr.Code, Message: stateErr.Message}

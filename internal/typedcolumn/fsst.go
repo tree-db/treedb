@@ -382,59 +382,276 @@ func (t *FSSTTable) DecodeInto(dst, src []byte) ([]byte, error) {
 	return t.DecodeIntoBounded(dst, src, math.MaxInt)
 }
 
+// growFSSTDecodeBuf grows out (which has len(out) == cap(out)) to hold at least
+// pos + minNeed + 8 bytes while preserving out[:pos], returning a full-capacity
+// slice. Marked noinline to keep the decode hot path compact.
+//
+//go:noinline
+func growFSSTDecodeBuf(out []byte, pos, minNeed int) []byte {
+	need := pos + minNeed + 8
+	if need < pos {
+		need = math.MaxInt
+	}
+	newCap := cap(out) * 2
+	if newCap < need {
+		newCap = need
+	}
+	grown := make([]byte, newCap)
+	copy(grown, out[:pos])
+	return grown
+}
+
+//go:noinline
+func fsstErrNegativeBudget() error {
+	return errors.New("typedcolumn: fsst negative decode budget")
+}
+
+//go:noinline
+func fsstErrBudget(maxBytes int) error {
+	return fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
+}
+
+//go:noinline
+func fsstErrTruncatedEscape() error {
+	return errors.New("typedcolumn: fsst truncated escape sequence")
+}
+
+//go:noinline
+func fsstErrCodeOutOfRange(code, count uint8) error {
+	return fmt.Errorf("typedcolumn: fsst code=%d out of range count=%d", code, count)
+}
+
+//go:noinline
+func fsstErrInvalidSymLen(code, l uint8) error {
+	return fmt.Errorf("typedcolumn: invalid fsst symbol[%d] len=%d", code, l)
+}
+
+// decodeFSSTTail handles remaining bytes when within 8 bytes of cap(out) or
+// maxPos, growing out safely when capacity is exhausted and re-entering the
+// branchless 8-byte word-store loop whenever slack is available.
+//
+//go:noinline
+func (t *FSSTTable) decodeFSSTTail(out, src []byte, pos, startLen, maxBytes int) ([]byte, error) {
+	maxPos := math.MaxInt
+	if maxBytes < math.MaxInt-startLen {
+		maxPos = startLen + maxBytes
+	}
+	count := t.Count
+	lens := &t.Lens
+	syms := &t.Symbols
+	for len(src) > 0 {
+		code := src[0]
+		if code < count {
+			l := lens[code]
+			if l-1 >= 8 {
+				return nil, fsstErrInvalidSymLen(code, l)
+			}
+			li := int(l)
+			if pos > maxPos-li {
+				return nil, fsstErrBudget(maxBytes)
+			}
+			if pos <= len(out)-8 && pos <= maxPos-8 {
+				word := binary.LittleEndian.Uint64(syms[code][:])
+				binary.LittleEndian.PutUint64(out[pos:pos+8], word)
+			} else if li <= len(out)-pos {
+				copy(out[pos:pos+li], syms[code][:li])
+			} else {
+				out = growFSSTDecodeBuf(out, pos, li)
+				if pos <= maxPos-8 {
+					word := binary.LittleEndian.Uint64(syms[code][:])
+					binary.LittleEndian.PutUint64(out[pos:pos+8], word)
+				} else {
+					copy(out[pos:pos+li], syms[code][:li])
+				}
+			}
+			pos += li
+			src = src[1:]
+		} else if code == FSSTEscape {
+			if len(src) < 2 {
+				return nil, fsstErrTruncatedEscape()
+			}
+			if pos >= maxPos {
+				return nil, fsstErrBudget(maxBytes)
+			}
+			if pos >= len(out) {
+				out = growFSSTDecodeBuf(out, pos, 1)
+			}
+			out[pos] = src[1]
+			pos++
+			src = src[2:]
+		} else {
+			return nil, fsstErrCodeOutOfRange(code, count)
+		}
+
+		// Re-enter branchless word-store loop if we grew out and have slack.
+		bound := len(out)
+		if maxPos < bound {
+			bound = maxPos
+		}
+		if bound-pos >= 8 && len(src) > 0 {
+			w := out[pos:bound]
+			wStart := len(w)
+			for len(w) >= 8 && len(src) > 0 {
+				c := src[0]
+				if c < count {
+					l := lens[c]
+					if l-1 >= 8 {
+						return nil, fsstErrInvalidSymLen(c, l)
+					}
+					binary.LittleEndian.PutUint64(w, binary.LittleEndian.Uint64(syms[c][:]))
+					w = w[l:]
+					src = src[1:]
+					continue
+				}
+				if c == FSSTEscape {
+					if len(src) < 2 {
+						return nil, fsstErrTruncatedEscape()
+					}
+					w[0] = src[1]
+					w = w[1:]
+					src = src[2:]
+					continue
+				}
+				return nil, fsstErrCodeOutOfRange(c, count)
+			}
+			pos += wStart - len(w)
+		}
+	}
+	return out[:pos], nil
+}
+
 // DecodeIntoBounded expands FSST-encoded bytes src using t, appending to dst,
 // and failing closed without exceeding maxBytes appended bytes.
 func (t *FSSTTable) DecodeIntoBounded(dst, src []byte, maxBytes int) ([]byte, error) {
-	if maxBytes < 0 {
-		return nil, errors.New("typedcolumn: fsst negative decode budget")
+	n := len(src)
+	if maxBytes <= 0 || n == 0 {
+		if maxBytes < 0 {
+			return nil, fsstErrNegativeBudget()
+		}
+		if n == 0 {
+			return dst, nil
+		}
+		return nil, fsstErrBudget(maxBytes)
 	}
-	if len(src) == 0 {
-		return dst, nil
-	}
-	if maxBytes == 0 {
-		return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
-	}
-	// Pre-size conservatively (2x, clamped to maxBytes) and leave 8-byte tail slack.
-	est := len(src) * 2
-	if est > maxBytes {
+	startLen := len(dst)
+	remCap := cap(dst) - startLen
+	// Conservative initial estimate: 2x input, clamped to maxBytes. Avoid
+	// reallocating caller-provided exact-capacity buffers (e.g. dictionary arenas)
+	// when cap(dst)-startLen already satisfies est.
+	est := n * 2
+	if est > maxBytes || est < n {
 		est = maxBytes
 	}
-	need := len(dst) + est + 8
-	if cap(dst) < need {
-		grown := make([]byte, len(dst), need)
-		copy(grown, dst)
-		dst = grown
+	var out []byte
+	if remCap < est {
+		out = growFSSTDecodeBuf(dst[:cap(dst)], startLen, est)
+		remCap = len(out) - startLen
+	} else {
+		out = dst[:cap(dst)]
 	}
-	count := t.Count
-	startLen := len(dst)
+	bound := len(out)
+	if maxBytes < remCap {
+		bound = startLen + maxBytes
+	}
+
+	pos := startLen
 	i := 0
-	for i < len(src) {
-		code := src[i]
-		i++
-		if code == FSSTEscape {
-			if i >= len(src) {
-				return nil, errors.New("typedcolumn: fsst truncated escape sequence")
+	if bound-pos >= 8 {
+		count := t.Count
+		lens := &t.Lens
+		syms := &t.Symbols
+		work := out[:bound]
+
+		// 4-symbol unrolled branchless word-store fast path using plain integer
+		// indices pos and i. All 4 symbol words are loaded before any store to
+		// work (avoiding store-load aliasing stalls) and each l-1 < 8 check lets
+		// Go's prove pass elide bounds checks on d[p1:], d[p2:], d[p3:].
+		if n >= 4 && bound >= 32 {
+			safe4 := bound - 32
+			n4 := n - 4
+			for uint(i) <= uint(n4) && uint(pos) <= uint(safe4) {
+				for uint(i) <= uint(n4) && uint(pos) <= uint(safe4) {
+					s4 := src[i : i+4]
+					c0, c1, c2, c3 := s4[0], s4[1], s4[2], s4[3]
+					if c0 >= count || c1 >= count || c2 >= count || c3 >= count {
+						break
+					}
+					l0, l1, l2, l3 := lens[c0], lens[c1], lens[c2], lens[c3]
+					if l0-1 >= 8 || l1-1 >= 8 || l2-1 >= 8 || l3-1 >= 8 {
+						break
+					}
+					w0 := binary.LittleEndian.Uint64(syms[c0][:])
+					w1 := binary.LittleEndian.Uint64(syms[c1][:])
+					w2 := binary.LittleEndian.Uint64(syms[c2][:])
+					w3 := binary.LittleEndian.Uint64(syms[c3][:])
+					p1 := int(l0)
+					p2 := p1 + int(l1)
+					l23 := int(l2) + int(l3)
+					p3 := p2 + int(l2)
+					d := (*[32]byte)(work[pos : pos+32])
+					binary.LittleEndian.PutUint64(d[0:], w0)
+					binary.LittleEndian.PutUint64(d[p1:], w1)
+					binary.LittleEndian.PutUint64(d[p2:], w2)
+					binary.LittleEndian.PutUint64(d[p3:], w3)
+					pos += p2 + l23
+					i += 4
+				}
+				if uint(i) > uint(n4) || uint(pos) > uint(safe4) {
+					break
+				}
+				// Advance past the non-fast byte (escape or error) then resume 4-wide.
+				code := src[i]
+				if code < count {
+					l := lens[code]
+					if l-1 >= 8 {
+						return nil, fsstErrInvalidSymLen(code, l)
+					}
+					binary.LittleEndian.PutUint64(work[pos:pos+8], binary.LittleEndian.Uint64(syms[code][:]))
+					pos += int(l)
+					i++
+					continue
+				}
+				if code == FSSTEscape {
+					work[pos] = src[i+1]
+					pos++
+					i += 2
+					continue
+				}
+				return nil, fsstErrCodeOutOfRange(code, count)
 			}
-			if len(dst)-startLen >= maxBytes {
-				return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
+		}
+
+		// 1-symbol branchless word-store fast path while pos+8 <= bound.
+		safe1 := bound - 8
+		for uint(i) < uint(n) && uint(pos) <= uint(safe1) {
+			code := src[i]
+			if code < count {
+				l := lens[code]
+				if l-1 >= 8 {
+					return nil, fsstErrInvalidSymLen(code, l)
+				}
+				binary.LittleEndian.PutUint64(work[pos:pos+8], binary.LittleEndian.Uint64(syms[code][:]))
+				pos += int(l)
+				i++
+				continue
 			}
-			dst = append(dst, src[i])
-			i++
-			continue
+			if code == FSSTEscape {
+				if i+1 >= n {
+					return nil, fsstErrTruncatedEscape()
+				}
+				work[pos] = src[i+1]
+				pos++
+				i += 2
+				continue
+			}
+			return nil, fsstErrCodeOutOfRange(code, count)
 		}
-		if code >= count {
-			return nil, fmt.Errorf("typedcolumn: fsst code=%d out of range count=%d", code, count)
+		if i >= n {
+			return out[:pos], nil
 		}
-		l := int(t.Lens[code])
-		if l == 0 || l > 8 {
-			return nil, fmt.Errorf("typedcolumn: invalid fsst symbol[%d] len=%d", code, l)
-		}
-		if maxBytes-(len(dst)-startLen) < l {
-			return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
-		}
-		dst = append(dst, t.Symbols[code][:l]...)
 	}
-	return dst, nil
+
+	return t.decodeFSSTTail(out, src[i:], pos, startLen, maxBytes)
 }
 
 // MarshalBinary serializes FSSTTable compactly: [count:1][lens:count][packed symbols].

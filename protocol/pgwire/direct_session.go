@@ -632,14 +632,9 @@ func (c *connHandler) handleCopyFromFileActive(ctx context.Context, sqlStr strin
 
 	rowsInserted, err := c.execSimpleDirectExec(ctx, sqlStr, nil, nil)
 	if err != nil {
-		return 0, MapError(err)
+		return 0, c.mapCopyFromFileError(err)
 	}
-	if rowsInserted > 0 {
-		if err := c.srv.mgr.SealLegacyDurableWrite(); err != nil {
-			return 0, MapError(&collections.CommitAmbiguousError{Operation: "COPY", Err: err})
-		}
-	}
-	return rowsInserted, nil
+	return c.sealCopyFromFileCommit(rowsInserted)
 }
 
 func (c *connHandler) handleCopyActive(ctx context.Context, sqlStr string, extended bool) (int64, error) {
@@ -664,7 +659,7 @@ func (c *connHandler) handleCopyActive(ctx context.Context, sqlStr string, exten
 		return 0, MapError(err)
 	}
 	meta := col.Meta()
-	schema := meta.Options.RowSchema
+	schema := copySchemaForMeta(meta)
 
 	if spec.format == copyFormatJSON {
 		if c.hasExplicitTx() {

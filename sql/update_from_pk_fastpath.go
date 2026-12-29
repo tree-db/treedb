@@ -1239,11 +1239,7 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	if isExplicitZeroColumnTable(meta) {
 		return nil, false, nil
 	}
-	schema := meta.Options.RowSchema
-	if schema == nil {
-		return nil, false, nil
-	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
 	if !hasPK {
 		return nil, false, nil
 	}
@@ -1531,27 +1527,10 @@ func loadCollectionRowsByIDsWithOptions(
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
 	}
-	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
-	markMemTableJSONBCols(tbl, meta.Options.RowSchema)
-	if schema := meta.Options.RowSchema; schema != nil && len(schema.Columns) > 0 {
-		colOffset := 0
-		if !hasID {
-			colOffset = 1
-		}
-		needLen := colOffset + len(schema.Columns)
-		for i, column := range schema.Columns {
-			typ := sqlTypeToMemScalarString(TypeFromRowColumn(column))
-			if typ == "" {
-				continue
-			}
-			if len(tbl.scalarTypes) < needLen {
-				grown := make([]string, needLen)
-				copy(grown, tbl.scalarTypes)
-				tbl.scalarTypes = grown
-			}
-			tbl.scalarTypes[colOffset+i] = typ
-		}
-	}
+	tempSchema := docConstraintsAsTempRowSchema(meta)
+	markMemTablePGArrayCols(tbl, tempSchema)
+	markMemTableJSONBCols(tbl, tempSchema)
+	applyCollectionMemTableTypes(tbl, meta)
 	if len(ids) == 0 {
 		return tbl, nil
 	}
@@ -1586,7 +1565,7 @@ func loadCollectionRowsByIDsWithOptions(
 
 	var proj *collections.RowFieldProjector
 	if len(projPaths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(meta, projPaths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

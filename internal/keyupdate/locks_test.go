@@ -56,6 +56,46 @@ func lockUnlockWithDefer(locks *Locks, key []byte) {
 	defer guard.Unlock()
 }
 
+func TestLockHashMatchesLockStripe(t *testing.T) {
+	var nilLocks *Locks
+	nilLocks.Lock([]byte("nil")).Unlock()
+	nilLocks.LockHash(12345).Unlock()
+
+	var locks Locks
+	for i := 0; i < 512; i++ {
+		key := []byte{byte(i), byte(i >> 8), 'k', byte(i * 31)}
+		hash := xxhash.Sum64(key)
+		g := locks.LockHash(hash)
+		wantIdx := hash & (stripes - 1)
+		if g.index != wantIdx {
+			g.Unlock()
+			t.Fatalf("LockHash(%d) index=%d want=%d", i, g.index, wantIdx)
+		}
+		if locks.stripes[wantIdx].TryLock() {
+			locks.stripes[wantIdx].Unlock()
+			g.Unlock()
+			t.Fatalf("LockHash(%d) did not lock stripe %d", i, wantIdx)
+		}
+		g.Unlock()
+
+		g2 := locks.Lock(key)
+		if g2.index != wantIdx {
+			g2.Unlock()
+			t.Fatalf("Lock(%d) index=%d want=%d", i, g2.index, wantIdx)
+		}
+		g2.Unlock()
+	}
+
+	hash := xxhash.Sum64([]byte("hot-key"))
+	allocs := testing.AllocsPerRun(1000, func() {
+		g := locks.LockHash(hash)
+		g.Unlock()
+	})
+	if allocs != 0 {
+		t.Fatalf("LockHash/Unlock allocs=%v want 0", allocs)
+	}
+}
+
 func BenchmarkLockUnlock(b *testing.B) {
 	var locks Locks
 	key := []byte("hot-key")

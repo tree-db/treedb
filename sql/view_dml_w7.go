@@ -90,6 +90,7 @@ func resolveUpdatableViewSQL(
 	var stepSelectAll bool
 	var stepCols []string
 	var stepToBase map[string]string
+	var stepToBaseQuoted map[string]bool
 	if len(sel.Select) == 1 && sel.Select[0].Star {
 		if sel.Select[0].Expr != nil {
 			q, ok := starQualifier(sel.Select[0])
@@ -101,11 +102,12 @@ func resolveUpdatableViewSQL(
 	} else {
 		stepCols = make([]string, 0, len(sel.Select))
 		stepToBase = make(map[string]string, len(sel.Select))
+		stepToBaseQuoted = make(map[string]bool, len(sel.Select))
 		for _, item := range sel.Select {
 			if item.Star {
 				return nil, viewDMLError(op, viewName, "mixed wildcard and column projections are not supported")
 			}
-			srcCol, ok := extractSimpleViewColumnRef(item.Expr, sel.From)
+			srcCol, srcQuoted, ok := extractSimpleViewColumnRefQuoted(item.Expr, sel.From)
 			if !ok {
 				return nil, viewDMLError(op, viewName, "view projection must reference simple base table columns")
 			}
@@ -118,6 +120,7 @@ func resolveUpdatableViewSQL(
 			}
 			stepCols = append(stepCols, outCol)
 			stepToBase[outCol] = srcCol
+			stepToBaseQuoted[outCol] = srcQuoted
 		}
 	}
 
@@ -143,6 +146,27 @@ func resolveUpdatableViewSQL(
 		return nil, err
 	}
 	if !innerIsView {
+		if !stepSelectAll && mgr != nil && fromName != "" {
+			if col, cErr := mgr.OpenCollectionShared(fromName); cErr == nil {
+				meta := col.Meta()
+				for k, v := range stepToBase {
+					if stepToBaseQuoted[k] {
+						continue
+					}
+					if meta.Options.RowSchema != nil {
+						if rc, ok := rowSchemaColumnByName(meta.Options.RowSchema, v); ok && !rc.FoldName {
+							continue
+						}
+						stepToBase[k] = resolveRowSchemaColumnName(meta.Options.RowSchema, v, false)
+					} else if meta.Options.DocumentConstraints != nil {
+						if dcCol, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, v); ok && !dcCol.FoldName {
+							continue
+						}
+						stepToBase[k] = resolveDocAssignmentColumn(meta.Options.DocumentConstraints, v, false)
+					}
+				}
+			}
+		}
 		return &updatableViewSpec{
 			viewName: viewName, baseTable: fromName,
 			selectAll: stepSelectAll, viewCols: stepCols, viewToBase: stepToBase, baseWhere: stepWhere,
@@ -223,19 +247,24 @@ func validateUpdatableViewSelect(sel *SelectStmt, op, viewName string) error {
 }
 
 func extractSimpleViewColumnRef(e Expr, from TableRef) (string, bool) {
+	col, _, ok := extractSimpleViewColumnRefQuoted(e, from)
+	return col, ok
+}
+
+func extractSimpleViewColumnRefQuoted(e Expr, from TableRef) (string, bool, bool) {
 	id, ok := e.(*IdentExpr)
 	if !ok || len(id.Parts) == 0 {
-		return "", false
+		return "", false, false
 	}
 	switch len(id.Parts) {
 	case 1:
-		return id.Parts[0], true
+		return id.Parts[0], len(id.quotedParts) > 0 && id.quotedParts[0], true
 	case 2:
-		return id.Parts[1], sourceMatchesStarQualifier(id.Parts[0], from.Alias, from.Name)
+		return id.Parts[1], len(id.quotedParts) > 1 && id.quotedParts[1], sourceMatchesStarQualifier(id.Parts[0], from.Alias, from.Name)
 	case 3:
-		return id.Parts[2], strings.EqualFold(id.Parts[0], "public") && sourceMatchesStarQualifier(id.Parts[1], from.Alias, from.Name)
+		return id.Parts[2], len(id.quotedParts) > 2 && id.quotedParts[2], strings.EqualFold(id.Parts[0], "public") && sourceMatchesStarQualifier(id.Parts[1], from.Alias, from.Name)
 	default:
-		return "", false
+		return "", false, false
 	}
 }
 
@@ -419,8 +448,17 @@ func (o viewExprRewriteOpts) matchesTargetQualifier(q string) bool {
 }
 
 func (o viewExprRewriteOpts) mapColumn(col string) (string, bool) {
+	return o.mapColumnQuoted(col, true)
+}
+
+func (o viewExprRewriteOpts) mapColumnQuoted(col string, quoted bool) (string, bool) {
 	if o.spec == nil || o.spec.selectAll {
 		return col, true
+	}
+	if !quoted {
+		if base, ok := o.spec.viewToBase[strings.ToLower(col)]; ok {
+			return base, true
+		}
 	}
 	base, ok := o.spec.viewToBase[col]
 	return base, ok
@@ -757,26 +795,28 @@ func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 	}
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
+		origQ := len(id.quotedParts) > 0 && id.quotedParts[0]
+		mappedQ := (opts.spec != nil && !opts.spec.selectAll) || origQ
 		if opts.inSubquery {
 			if opts.innerCols == nil || opts.innerCols[col] {
-				return &IdentExpr{Parts: []string{col}}, nil
+				return &IdentExpr{Parts: []string{col}, quotedParts: []bool{origQ}}, nil
 			}
-			if baseCol, ok := opts.mapColumn(col); ok {
+			if baseCol, ok := opts.mapColumnQuoted(col, origQ); ok {
 				qual := opts.rewrittenAlias
 				if qual == "" && opts.spec != nil {
 					qual = opts.spec.baseTable
 				}
 				if qual != "" {
-					return &IdentExpr{Parts: []string{qual, baseCol}}, nil
+					return &IdentExpr{Parts: []string{qual, baseCol}, quotedParts: []bool{false, mappedQ}}, nil
 				}
-				return &IdentExpr{Parts: []string{baseCol}}, nil
+				return &IdentExpr{Parts: []string{baseCol}, quotedParts: []bool{mappedQ}}, nil
 			}
 			if opts.hasExtraSources {
 				return resolveExtraSourceColumn(col, opts)
 			}
-			return &IdentExpr{Parts: []string{col}}, nil
+			return &IdentExpr{Parts: []string{col}, quotedParts: []bool{origQ}}, nil
 		}
-		baseCol, ok := opts.mapColumn(col)
+		baseCol, ok := opts.mapColumnQuoted(col, origQ)
 		if !ok {
 			if opts.hasExtraSources {
 				return resolveExtraSourceColumn(col, opts)
@@ -784,41 +824,43 @@ func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 			return nil, viewDMLError(opts.op, opts.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 		}
 		if opts.hasExtraSources && opts.rewrittenAlias != "" {
-			return &IdentExpr{Parts: []string{opts.rewrittenAlias, baseCol}}, nil
+			return &IdentExpr{Parts: []string{opts.rewrittenAlias, baseCol}, quotedParts: []bool{false, mappedQ}}, nil
 		}
-		return &IdentExpr{Parts: []string{baseCol}}, nil
+		return &IdentExpr{Parts: []string{baseCol}, quotedParts: []bool{mappedQ}}, nil
 	}
 
 	qualIdx, colIdx := 0, 1
 	if len(id.Parts) == 3 && strings.EqualFold(id.Parts[0], "public") {
 		qualIdx, colIdx = 1, 2
 	} else if len(id.Parts) != 2 {
-		return &IdentExpr{Parts: append([]string(nil), id.Parts...)}, nil
+		return &IdentExpr{Parts: append([]string(nil), id.Parts...), quotedParts: append([]bool(nil), id.quotedParts...)}, nil
 	}
 	qual, col := id.Parts[qualIdx], id.Parts[colIdx]
+	origColQ := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+	mappedColQ := (opts.spec != nil && !opts.spec.selectAll) || origColQ
 
 	if opts.inSubquery && opts.innerAliases[qual] {
-		return &IdentExpr{Parts: append([]string(nil), id.Parts...)}, nil
+		return &IdentExpr{Parts: append([]string(nil), id.Parts...), quotedParts: append([]bool(nil), id.quotedParts...)}, nil
 	}
 	if opts.allowExcluded && strings.EqualFold(qual, "excluded") {
-		baseCol, ok := opts.mapColumn(col)
+		baseCol, ok := opts.mapColumnQuoted(col, origColQ)
 		if !ok {
 			return nil, viewDMLError(opts.op, opts.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 		}
-		return &IdentExpr{Parts: []string{qual, baseCol}}, nil
+		return &IdentExpr{Parts: []string{qual, baseCol}, quotedParts: []bool{false, mappedColQ}}, nil
 	}
 	if opts.matchesTargetQualifier(qual) {
-		baseCol, ok := opts.mapColumn(col)
+		baseCol, ok := opts.mapColumnQuoted(col, origColQ)
 		if !ok {
 			return nil, viewDMLError(opts.op, opts.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 		}
 		if opts.rewrittenAlias != "" {
-			return &IdentExpr{Parts: []string{opts.rewrittenAlias, baseCol}}, nil
+			return &IdentExpr{Parts: []string{opts.rewrittenAlias, baseCol}, quotedParts: []bool{false, mappedColQ}}, nil
 		}
 		if opts.inSubquery && opts.spec != nil {
-			return &IdentExpr{Parts: []string{opts.spec.baseTable, baseCol}}, nil
+			return &IdentExpr{Parts: []string{opts.spec.baseTable, baseCol}, quotedParts: []bool{false, mappedColQ}}, nil
 		}
-		return &IdentExpr{Parts: []string{baseCol}}, nil
+		return &IdentExpr{Parts: []string{baseCol}, quotedParts: []bool{mappedColQ}}, nil
 	}
 	return &IdentExpr{Parts: append([]string(nil), id.Parts...)}, nil
 }
@@ -934,23 +976,33 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 	}
 	if len(srcCols) > 0 {
 		mapped := make([]string, len(srcCols))
+		mappedQuoted := make([]bool, len(srcCols))
 		seenBase := make(map[string]bool, len(srcCols))
 		for i, col := range srcCols {
 			bc := col
+			q := i < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[i]
 			if !spec.selectAll {
 				var ok bool
-				bc, ok = spec.viewToBase[col]
+				if !q {
+					bc, ok = spec.viewToBase[strings.ToLower(col)]
+				}
+				if !ok {
+					bc, ok = spec.viewToBase[col]
+				}
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 				}
+				q = true
 			}
 			if seenBase[bc] {
 				return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("multiple assignments to base column %q", bc))
 			}
 			seenBase[bc] = true
 			mapped[i] = bc
+			mappedQuoted[i] = q
 		}
 		cp.Columns = mapped
+		cp.ColumnsQuoted = mappedQuoted
 	}
 
 	if stmt.OnConflict != nil {
@@ -958,14 +1010,22 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 		ocOpts := viewExprRewriteOpts{mgr: mgr, spec: spec, origTable: stmt.Table, allowExcluded: true, op: "INSERT", viewName: spec.viewName}
 		if len(oc.TargetColumns) > 0 {
 			tc := make([]string, len(oc.TargetColumns))
+			tcQuoted := make([]bool, len(oc.TargetColumns))
 			for i, col := range oc.TargetColumns {
-				bc, ok := ocOpts.mapColumn(col)
+				origQ := i < len(oc.TargetColumnsQuoted) && oc.TargetColumnsQuoted[i]
+				bc, ok := ocOpts.mapColumnQuoted(col, origQ)
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("ON CONFLICT column %q is not exposed by view", col))
 				}
 				tc[i] = bc
+				if spec.selectAll {
+					tcQuoted[i] = origQ
+				} else {
+					tcQuoted[i] = true
+				}
 			}
 			oc.TargetColumns = tc
+			oc.TargetColumnsQuoted = tcQuoted
 		}
 		if oc.TargetWhere, err = rewriteViewExpr(oc.TargetWhere, ocOpts); err != nil {
 			return nil, err
@@ -973,7 +1033,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 		if len(oc.Assignments) > 0 {
 			asgns := make([]Assignment, len(oc.Assignments))
 			for i, a := range oc.Assignments {
-				bc, ok := ocOpts.mapColumn(a.Column)
+				bc, ok := ocOpts.mapColumnQuoted(a.Column, a.ColumnQuoted)
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("ON CONFLICT SET column %q is not exposed by view", a.Column))
 				}
@@ -981,7 +1041,8 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 				if err != nil {
 					return nil, err
 				}
-				asgns[i] = Assignment{Column: bc, Value: val}
+				q := !spec.selectAll || a.ColumnQuoted
+				asgns[i] = Assignment{Column: bc, ColumnQuoted: q, Value: val}
 			}
 			oc.Assignments = asgns
 		}
@@ -1027,7 +1088,7 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 	asgns := make([]Assignment, len(stmt.Assignments))
 	seenBase := make(map[string]bool, len(stmt.Assignments))
 	for i, a := range stmt.Assignments {
-		bc, ok := exprOpts.mapColumn(a.Column)
+		bc, ok := exprOpts.mapColumnQuoted(a.Column, a.ColumnQuoted)
 		if !ok {
 			return nil, viewDMLError("UPDATE", spec.viewName, fmt.Sprintf("column %q is not exposed by view", a.Column))
 		}
@@ -1039,7 +1100,8 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 		if err != nil {
 			return nil, err
 		}
-		asgns[i] = Assignment{Column: bc, Value: val}
+		q := !spec.selectAll || a.ColumnQuoted
+		asgns[i] = Assignment{Column: bc, ColumnQuoted: q, Value: val}
 	}
 	cp.Assignments = asgns
 

@@ -256,23 +256,25 @@ const (
 //	ON CONFLICT [(target_col, ...) [WHERE index_predicate] | ON CONSTRAINT constraint_name]
 //	DO NOTHING | DO UPDATE SET ... [WHERE update_predicate]
 type OnConflictClause struct {
-	TargetColumns  []string
-	TargetWhere    Expr
-	ConstraintName string
-	Action         OnConflictAction
-	Assignments    []Assignment
-	Where          Expr
+	TargetColumns       []string
+	TargetColumnsQuoted []bool
+	TargetWhere         Expr
+	ConstraintName      string
+	Action              OnConflictAction
+	Assignments         []Assignment
+	Where               Expr
 }
 
 // InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [ON CONFLICT ...] [RETURNING ...].
 type InsertStmt struct {
-	Table      string
-	Columns    []string
-	Rows       [][]Expr
-	Select     *SelectStmt
-	OnConflict *OnConflictClause
-	Returning  []SelectItem
-	NumParam   int
+	Table         string
+	Columns       []string
+	ColumnsQuoted []bool
+	Rows          [][]Expr
+	Select        *SelectStmt
+	OnConflict    *OnConflictClause
+	Returning     []SelectItem
+	NumParam      int
 
 	hasCurrentTimestamp bool
 }
@@ -296,6 +298,7 @@ func (*UpdateStmt) stmtNode() {}
 // Assignment is one col = expr pair in an UPDATE SET clause.
 type Assignment struct {
 	Column              string
+	ColumnQuoted        bool
 	Value               Expr
 	deferredNullDefault bool
 	parentDefaultCol    *collections.RowColumnDef
@@ -645,8 +648,9 @@ func (e *IdentExpr) postgresPath() string {
 
 // LiteralExpr represents a constant SQL literal value.
 type LiteralExpr struct {
-	Val       query.Value
-	AsPGArray bool
+	Val         query.Value
+	AsPGArray   bool
+	FromJSONCol bool
 }
 
 func (*LiteralExpr) exprNode() {}

@@ -351,6 +351,10 @@ func (b *Batch) applyShardDeleteIdxsLocked(
 	var res batchShardApplyResult
 	shard := &b.db.mutableShards[shardIdx]
 	reserveMemtableEntries(b.db, shard.mem, len(idxs))
+	if ao, ok := shard.mem.(*memtable.AppendOnly); ok {
+		ao.BeginPerEntryIndexedBatchWidths(b.entries, idxs, b.streamEligible)
+		defer ao.EndPerEntryBatchWidths()
+	}
 	useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
 	useSteal = allowBatchArenaBorrow && useSteal
 	if stealSuppressedDeferred && allowBatchArenaBorrow {
@@ -506,6 +510,10 @@ func (b *Batch) applyShardEntriesLocked(
 		}
 	}
 	if !appliedSortedRun {
+		if ao, ok := shard.mem.(*memtable.AppendOnly); ok {
+			ao.BeginPerEntryBatchWidths(entries, useStream)
+			defer ao.EndPerEntryBatchWidths()
+		}
 		_, isValueBorrower := shard.mem.(memtable.ValueBorrower)
 		allowValueBorrow := allowBatchArenaBorrow
 		canBorrowStable := !allowValueBorrow && allowStableViewValueBorrow && !useSteal
@@ -1014,6 +1022,10 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 		}
 
 		if !appliedFast {
+			aoPerEntry, hasAOPerEntry := shard.mem.(*memtable.AppendOnly)
+			if hasAOPerEntry {
+				aoPerEntry.BeginPerEntryIndexedBatchWidths(b.entries, idxs, useStream)
+			}
 			_, isValueBorrower := shard.mem.(memtable.ValueBorrower)
 			allowValueBorrow := allowBatchArenaBorrow
 			canBorrowStable := !allowValueBorrow && allowStableViewValueBorrow && !useSteal
@@ -1032,6 +1044,9 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 				}
 				if op.Type == batch.OpDelete {
 					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, op.Key, op.Revision, keyHash, hasHash); err != nil {
+						if hasAOPerEntry {
+							aoPerEntry.EndPerEntryBatchWidths()
+						}
 						if borrowedMainArena {
 							*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
 						}
@@ -1059,6 +1074,9 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 				if !useStream {
 					shard.rng.add(op.Key)
 				}
+			}
+			if hasAOPerEntry {
+				aoPerEntry.EndPerEntryBatchWidths()
 			}
 			if borrowedMainArena {
 				*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)

@@ -711,13 +711,13 @@ func (c *sqlConn) materializeInsertSelectForTriggersInTx(ctx context.Context, s 
 	if err := c.checkInsertTargetTxSupport(s); err != nil {
 		return nil, -1, err
 	}
-	colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, s.Select, params)
+	colCount, selRows, jsonCols, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, s.Select, params)
 	if err != nil {
 		return nil, -1, err
 	}
 	copied := *s
 	copied.Select = nil
-	copied.Rows = valuesToLiteralExprRows(selRows)
+	copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 	return &copied, colCount, nil
 }
 

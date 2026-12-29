@@ -232,7 +232,23 @@ func validateDomainIncOpsOnTxDoc(
 	patchedJSON []byte,
 	ops []compiledUpdateOp,
 ) error {
-	if mgr == nil || schema == nil || len(ops) == 0 {
+	return validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, schema, nil, table, id, format, repl, patchedJSON, ops)
+}
+
+func validateDomainIncOpsOnTxDocWithDC(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+	table string,
+	id []byte,
+	format collections.DocumentFormat,
+	repl []byte,
+	patchedJSON []byte,
+	ops []compiledUpdateOp,
+) error {
+	if mgr == nil || (schema == nil && dc == nil) || len(ops) == 0 {
 		return nil
 	}
 	hasInc := false
@@ -253,7 +269,17 @@ func validateDomainIncOpsOnTxDoc(
 		idx int
 		ut  *persistedUserType
 	}
-	var checks []txDomainCheck
+	var (
+		checks    []txDomainCheck
+		effSchema = schema
+	)
+	if effSchema == nil {
+		cols := make([]collections.RowColumnDef, len(dc.Columns))
+		for i, c := range dc.Columns {
+			cols[i] = c.ToRowColumnDef()
+		}
+		effSchema = &collections.RowSchema{Columns: cols}
+	}
 	for _, op := range ops {
 		if op.Kind != updateOpInc {
 			continue
@@ -262,8 +288,8 @@ func validateDomainIncOpsOnTxDoc(
 		if !ok || ut.Kind != UserTypeDomain {
 			continue
 		}
-		for ci, sc := range schema.Columns {
-			if strings.EqualFold(sc.Name, op.Path) {
+		for ci, sc := range effSchema.Columns {
+			if sc.Name == op.Path {
 				checks = append(checks, txDomainCheck{idx: ci, ut: ut})
 				break
 			}
@@ -272,7 +298,7 @@ func validateDomainIncOpsOnTxDoc(
 	if len(checks) == 0 {
 		return nil
 	}
-	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 	if err != nil {
 		return err
 	}
@@ -2815,9 +2841,6 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
 			if len(s.Returning) > 0 {
-				if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
-					return err
-				}
 				insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 				if mErr != nil {
 					return mErr
@@ -2843,9 +2866,6 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				return fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 			}
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
-				return err
-			}
-			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
 				return err
 			}
 			insStmt, selectColCount, sErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
@@ -2882,9 +2902,6 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
-				return err
-			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
@@ -3036,30 +3053,47 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	sel *SelectStmt,
 	params []ParamValue,
 ) (int, [][]query.Value, error) {
+	nCols, rows, _, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, sel, params)
+	return nCols, rows, err
+}
+
+func (c *sqlConn) materializeSelectForInsertInTxWithJSONCols(
+	ctx context.Context,
+	sel *SelectStmt,
+	params []ParamValue,
+) (int, [][]query.Value, []bool, error) {
 	if sel.Explain {
-		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+		return 0, nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
 	}
 	var rows driver.Rows
 	var qErr error
 	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
 	if pErr != nil {
-		return 0, nil, pErr
+		return 0, nil, nil, pErr
 	}
 	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCastCtx(ctx, sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
-		if _, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
+		if meta, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
 			if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 				} else {
-					return 0, nil, metaErr
+					return 0, nil, nil, metaErr
 				}
 			} else {
-				return 0, nil, metaErr
+				return 0, nil, nil, metaErr
 			}
+		} else if selectHasMixedJSONWithLookup(sel, meta, func(name string) (collections.CollectionMeta, bool) {
+			jm, jErr := c.activeTx.MetaView(name)
+			if jErr != nil {
+				return collections.CollectionMeta{}, false
+			}
+			return jm, true
+		}) {
+			rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 		} else {
 			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 			cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
@@ -3067,29 +3101,20 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 				if releaseValues != nil {
 					releaseValues()
 				}
-				return 0, nil, err
+				return 0, nil, nil, err
 			}
 			rows = newQueryRowsPooled(cs, res, releaseValues)
 		}
 	}
 	if qErr != nil {
-		return 0, nil, qErr
+		return 0, nil, nil, qErr
 	}
-	return drainDriverRowsToQueryValues(rows)
-}
-
-func (c *sqlConn) rejectUnsupportedDocumentConstraintsInTx(table string) error {
-	if c == nil || c.activeTx == nil {
-		return nil
-	}
-	meta, err := c.activeTx.MetaView(table)
+	jsonCols := driverRowsJSONCols(rows)
+	nCols, vals, err := drainDriverRowsToQueryValues(rows)
 	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil
-		}
-		return err
+		return 0, nil, nil, err
 	}
-	return rejectUnsupportedDocumentConstraintsSQLWrite(meta)
+	return nCols, vals, jsonCols, nil
 }
 
 func (c *sqlConn) execInsertReturningInTx(
@@ -3122,14 +3147,14 @@ func (c *sqlConn) execInsertReturningInTx(
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
-		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		colCount, selRows, jsonCols, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, stmt.Select, params)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		effectiveStmt = &copied
 	}
 	if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, effectiveStmt.Table); pErr != nil {
@@ -3139,9 +3164,6 @@ func (c *sqlConn) execInsertReturningInTx(
 	}
 	meta, err := c.activeTx.MetaView(effectiveStmt.Table)
 	if err != nil {
-		return nil, err
-	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return nil, err
 	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
@@ -3166,6 +3188,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		}
 		copied := *effectiveStmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(effectiveStmt.Columns) {
 		return nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(effectiveStmt.Columns))
@@ -3285,7 +3308,11 @@ func (c *sqlConn) execInsertReturningInTx(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, c.connector.mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return nil, err
+	}
+
+	ids, docs, err := prepareInsertDocsWithMeta(c.withStagedSerialCtx(ctx, c.activeTx, effectiveStmt.Table), c.connector.mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -3387,8 +3414,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, err
+	ctx = c.withStagedSerialCtx(ctx, c.activeTx, stmt.Table)
+	if meta.Options.RowSchema == nil {
+		if err := docConstraintsRejectPKUpdate(meta.Options.DocumentConstraints, stmt.Table, stmt.Assignments); err != nil {
+			return nil, err
+		}
 	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
@@ -3428,7 +3458,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+			perRowOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints)
 			if err != nil {
 				return nil, err
 			}
@@ -3459,7 +3489,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			ctx = ensureColumnDefaultStatementCtx(ctx)
 			var err error
 			var singleOpsStack [4]compiledUpdateOp
-			singleOps, err = compileUpdateOpsWithMgrInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
+			singleOps, err = compileUpdateOpsWithDocConstraintsInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
 			}
@@ -3519,12 +3549,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 			return nil, err
 		}
 		if changed {
-			if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+			if err := validateDomainIncOpsOnTxDocWithDC(ctx, c.connector.mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 				return nil, err
 			}
 		}
 		newID := id
-		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
+		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
 			nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
 			if err != nil {
@@ -3559,6 +3589,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 		postDoc := cur
 		if changed {
 			postDoc = repl
+			if format == collections.DocumentFormatTemplateV1 && col == nil && len(patchedJSON) > 0 {
+				postDoc = patchedJSON
+			}
+		} else if format == collections.DocumentFormatTemplateV1 && col == nil && hasStagedRaw && len(stagedRaw) > 0 {
+			postDoc = stagedRaw
 		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,
@@ -3580,7 +3615,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
 	// memory-budget, partition-bounds, or runtime expression errors leave zero
 	// partial writes.
-	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
+	retFmt := format
+	if format == collections.DocumentFormatTemplateV1 && col == nil {
+		retFmt = collections.DocumentFormatJSON
+	}
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, retFmt, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -3618,32 +3657,32 @@ func (c *sqlConn) execUpdateReturningInTx(
 		return nil, err
 	}
 	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
-	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments)
 	var (
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
 	)
-	if hasConstraints && meta.Options.RowSchema != nil {
-		schema := meta.Options.RowSchema
+	constraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && constraintSchema != nil {
 		oldTuples = make([][]query.Value, len(pending))
 		newTuples = make([][]query.Value, len(pending))
 		for i, pu := range pending {
-			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, constraintSchema)
 			if err != nil {
 				return nil, err
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, constraintSchema)
 				if err != nil {
 					return nil, err
 				}
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, nt); err != nil {
 					return nil, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, ot); err != nil {
 					return nil, err
 				}
 				newTuples[i] = ot
@@ -3710,11 +3749,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 				}
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil {
-			schema := meta.Options.RowSchema
+		if hasConstraints && constraintSchema != nil {
 			var parentChanges []parentRowChange
 			for i := range pending {
-				if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, schema, newTuples[i]); err != nil {
+				if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, constraintSchema, newTuples[i]); err != nil {
 					return err
 				}
 				if pending[i].changed {
@@ -3722,7 +3760,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 				}
 			}
 			if len(parentChanges) > 0 {
-				if err := c.enforceParentUpdateFKsInTx(ctx, c.activeTx, stmt.Table, schema, parentChanges, nil); err != nil {
+				if err := c.enforceParentUpdateFKsInTx(ctx, c.activeTx, stmt.Table, constraintSchema, parentChanges, nil); err != nil {
 					return err
 				}
 			}
@@ -3876,11 +3914,11 @@ func (c *sqlConn) execDeleteReturningInTx(
 	}
 	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
 	var deletedTuples [][]query.Value
-	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
-		schema := meta.Options.RowSchema
+	delConstraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && delConstraintSchema != nil && len(pending) > 0 {
 		deletedTuples = make([][]query.Value, 0, len(pending))
 		for _, pd := range pending {
-			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, delConstraintSchema)
 			if err != nil {
 				return nil, err
 			}
@@ -3906,8 +3944,8 @@ func (c *sqlConn) execDeleteReturningInTx(
 				}
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
-			if err := c.enforceParentDeleteFKsInTx(ctx, c.activeTx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+		if hasConstraints && delConstraintSchema != nil && len(actualDeleted) > 0 {
+			if err := c.enforceParentDeleteFKsInTx(ctx, c.activeTx, stmt.Table, delConstraintSchema, actualDeleted, nil); err != nil {
 				return err
 			}
 		}
@@ -3949,9 +3987,6 @@ func execInsertInTx(
 	if err != nil {
 		return 0, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, err
-	}
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 
@@ -3971,6 +4006,7 @@ func execInsertInTx(
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
@@ -4078,7 +4114,11 @@ func execInsertInTx(
 		return int64(len(ids)), nil
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+	if err := docConstraintsRejectRawDoc(meta, stmt, docColIdx); err != nil {
+		return 0, err
+	}
+
+	ids, docs, err := prepareInsertDocsWithMeta(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -4767,15 +4807,18 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, err
-	}
+	ctx = conn.withStagedSerialCtx(ctx, tx, stmt.Table)
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0
 	hasFKs := conn != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table)
 	hasConstraints := conn != nil && (hasChecks || hasFKs)
-	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
+	if meta.Options.RowSchema == nil {
+		if err := docConstraintsRejectPKUpdate(meta.Options.DocumentConstraints, stmt.Table, stmt.Assignments); err != nil {
+			return 0, err
+		}
+	}
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments)
 	partGuard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table)
 	hasStagedTableDDL := false
 	if tx != nil && tx.HasStagedDDL() {
@@ -5243,7 +5286,7 @@ func execUpdateInTx(
 			return 0, err
 		}
 		defer joinRes.releaseJoinedSlab()
-		perRowOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, true)
+		perRowOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, true)
 		joinRes.releaseJoinedSlab()
 		if err != nil {
 			return 0, err
@@ -5257,14 +5300,14 @@ func execUpdateInTx(
 		updScratch = acquireSQLSingleUpdateScratch()
 		defer releaseSQLSingleUpdateScratch(updScratch)
 		var err error
-		singleOps, err = compileUpdateOpsWithMgrInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithDocConstraintsInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
+			if pointID, ok, err := extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -5337,7 +5380,7 @@ func execUpdateInTx(
 							return nil, false, pErr
 						}
 						if chg {
-							if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+							if dErr := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
 								return nil, false, dErr
 							}
 							if partGuard != nil {
@@ -5509,7 +5552,7 @@ func execUpdateInTx(
 			repl = patchSlab.finish(patchDst, repl)
 		}
 		if changed {
-			if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+			if err := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 				return 0, err
 			}
 		}
@@ -5587,27 +5630,27 @@ func execUpdateInTx(
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
 	)
-	if hasConstraints && meta.Options.RowSchema != nil {
-		schema := meta.Options.RowSchema
+	constraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && constraintSchema != nil {
 		oldTuples = make([][]query.Value, len(pending))
 		newTuples = make([][]query.Value, len(pending))
 		for i, pu := range pending {
-			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, constraintSchema)
 			if err != nil {
 				return 0, err
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, constraintSchema)
 				if err != nil {
 					return 0, err
 				}
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, nt); err != nil {
 					return 0, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, ot); err != nil {
 					return 0, err
 				}
 				newTuples[i] = ot
@@ -5733,11 +5776,10 @@ func execUpdateInTx(
 				affected++
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil {
-			schema := meta.Options.RowSchema
+		if hasConstraints && constraintSchema != nil {
 			var parentChanges []parentRowChange
 			for i := range pending {
-				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, schema, newTuples[i]); err != nil {
+				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, constraintSchema, newTuples[i]); err != nil {
 					return err
 				}
 				if pending[i].changed {
@@ -5745,7 +5787,7 @@ func execUpdateInTx(
 				}
 			}
 			if len(parentChanges) > 0 {
-				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, schema, parentChanges, nil); err != nil {
+				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, constraintSchema, parentChanges, nil); err != nil {
 					return err
 				}
 			}
@@ -6048,7 +6090,7 @@ func execDeleteInTx(
 		if !hasConstraints {
 			pointPKBuf := txPointPKBufPool.Get().(*[16]byte)
 			defer txPointPKBufPool.Put(pointPKBuf)
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), pointPKBuf); err != nil {
+			if pointID, ok, err := extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), pointPKBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -6127,11 +6169,11 @@ func execDeleteInTx(
 		return 0, err
 	}
 	var deletedTuples [][]query.Value
-	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
-		schema := meta.Options.RowSchema
+	delConstraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && delConstraintSchema != nil && len(pending) > 0 {
 		deletedTuples = make([][]query.Value, 0, len(pending))
 		for _, pd := range pending {
-			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, delConstraintSchema)
 			if err != nil {
 				return 0, err
 			}
@@ -6159,8 +6201,8 @@ func execDeleteInTx(
 				deletedCount++
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
-			if err := conn.enforceParentDeleteFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+		if hasConstraints && delConstraintSchema != nil && len(actualDeleted) > 0 {
+			if err := conn.enforceParentDeleteFKsInTx(ctx, tx, stmt.Table, delConstraintSchema, actualDeleted, nil); err != nil {
 				return err
 			}
 		}
@@ -6207,7 +6249,7 @@ func resolveAndLockDMLIDsInTx(
 		ids [][]byte
 		err error
 	)
-	if pointID, ok, pErr := extractPointIDPredicateForSchema(where, params, meta.Options.RowSchema, table, dmlTargetAlias(table, alias)); pErr != nil {
+	if pointID, ok, pErr := extractPointIDPredicateForMeta(where, params, meta, table, dmlTargetAlias(table, alias)); pErr != nil {
 		return nil, pErr
 	} else if ok {
 		if len(pointID) == 0 {
@@ -6896,9 +6938,6 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 			defer func() {
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
-			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
-				return err
-			}
 			insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 			if mErr != nil {
 				return mErr
@@ -6953,9 +6992,6 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
-				return err
-			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
@@ -7575,6 +7611,33 @@ func canElideExactPKFilter(
 	hasPointID bool,
 	hasPointIDs bool,
 ) bool {
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	return canElideExactPKFilterForPK(sel, plan, col, mgr, pkCol, hasPK, hasPointID, hasPointIDs)
+}
+
+func canElideExactPKFilterForMeta(
+	sel *SelectStmt,
+	plan query.QueryPlan,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	meta collections.CollectionMeta,
+	hasPointID bool,
+	hasPointIDs bool,
+) bool {
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+	return canElideExactPKFilterForPK(sel, plan, col, mgr, pkCol, hasPK, hasPointID, hasPointIDs)
+}
+
+func canElideExactPKFilterForPK(
+	sel *SelectStmt,
+	plan query.QueryPlan,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	pkCol collections.RowColumnDef,
+	hasPK bool,
+	hasPointID bool,
+	hasPointIDs bool,
+) bool {
 	if !hasPointID && !hasPointIDs {
 		return false
 	}
@@ -7590,7 +7653,6 @@ func canElideExactPKFilter(
 	if sel.Where == nil || plan.Filter == nil {
 		return false
 	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 	matchesExactField := func(field *query.Expr) bool {
 		if field == nil || field.Kind != query.ExprFieldRef {
 			return false
@@ -9469,7 +9531,7 @@ func executeSelectInTxCoreWithMeta(
 		hasPointIDs bool
 	)
 	if sel.Join == nil && sel.Unnest == nil && plan.Lookup == nil && plan.Unnest == nil {
-		pointID, hasPointID, err = extractPointIDPredicateForSchemaInto(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, &pointPKBuf)
+		pointID, hasPointID, err = extractPointIDPredicateForMetaInto(sel.Where, params, txMeta, sel.From.Name, sel.From.Alias, &pointPKBuf)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -9477,7 +9539,7 @@ func executeSelectInTxCoreWithMeta(
 			if in, ok := sel.Where.(*InExpr); ok && !in.Negated && len(in.List) > 0 {
 				pkSetScratch := acquirePointIDSetScratch()
 				defer releasePointIDSetScratch(pkSetScratch)
-				pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchemaWithScratch(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, pkSetScratch)
+				pointIDs, hasPointIDs, err = extractPointIDSetPredicateForMetaWithScratch(sel.Where, params, txMeta, sel.From.Name, sel.From.Alias, pkSetScratch)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -9487,7 +9549,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var compiledFilter *query.CompiledExpr
 	if plan.Filter != nil {
-		if canElideExactPKFilter(sel, plan, col, mgr, txMeta.Options.RowSchema, hasPointID, hasPointIDs) {
+		if canElideExactPKFilterForMeta(sel, plan, col, mgr, txMeta, hasPointID, hasPointIDs) {
 			txPKFilterElidedHits.Add(1)
 		} else {
 			compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)

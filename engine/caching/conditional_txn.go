@@ -776,6 +776,13 @@ func (db *DB) conditionalRecordCommittedEntries(entries []batch.Entry, ranges []
 	db.conditionalOracleRecordedRanges.Add(uint64(len(ranges)))
 }
 func (db *DB) conditionalRecordPointWrite(op batch.OpType, key []byte) {
+	if db == nil {
+		return
+	}
+	if db.conditionalTxnUnsupported || db.conditionalActiveTxnCount.Load() == 0 {
+		db.conditionalSeq.Add(1)
+		return
+	}
 	entry := [1]batch.Entry{{Type: op, Key: key}}
 	db.conditionalRecordCommittedEntries(entry[:], nil)
 }

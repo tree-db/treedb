@@ -49,21 +49,134 @@ func indexDefinitionFields(idx collections.IndexDefinition) []string {
 }
 
 func sameColumnSetFold(a, b []string) bool {
+	return sameColumnSetTarget(a, nil, b, nil, nil)
+}
+
+func sameColumnSetTarget(a []string, aQuoted []bool, b []string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
 	if len(a) != len(b) || len(a) == 0 {
 		return false
 	}
-	seen := make(map[string]int, len(a))
-	for _, s := range a {
-		seen[strings.ToLower(s)]++
-	}
-	for _, s := range b {
-		k := strings.ToLower(s)
-		if seen[k] == 0 {
+	used := make([]bool, len(b))
+	for i, s := range a {
+		quoted := i < len(aQuoted) && aQuoted[i]
+		matched := false
+		for j, target := range b {
+			if used[j] {
+				continue
+			}
+			if onConflictColMatches(s, quoted, target, schema, dc) {
+				used[j] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
-		seen[k]--
 	}
 	return true
+}
+
+func resolveRowSchemaColumnName(schema *collections.RowSchema, colName string, quoted bool) string {
+	if schema == nil || colName == "" || quoted {
+		return colName
+	}
+	lower := strings.ToLower(colName)
+	for _, c := range schema.Columns {
+		if c.Name == lower {
+			return c.Name
+		}
+	}
+	for _, c := range schema.Columns {
+		if c.FoldName && strings.ToLower(c.Name) == lower {
+			return c.Name
+		}
+	}
+	return colName
+}
+
+func onConflictColMatches(want string, quoted bool, actual string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
+	if quoted {
+		return actual == want
+	}
+	if schema != nil {
+		return actual == resolveRowSchemaColumnName(schema, want, false)
+	}
+	if dc != nil {
+		return actual == resolveDocAssignmentColumn(dc, want, false)
+	}
+	return strings.EqualFold(actual, want)
+}
+
+func validateOnConflictTargetWhere(meta collections.CollectionMeta, table string, expr Expr, params []ParamValue) error {
+	switch e := expr.(type) {
+	case nil:
+		return nil
+	case *LiteralExpr:
+		if e.Val.Kind == query.KindBool || e.Val.Kind == query.KindNull {
+			return nil
+		}
+		return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+	case *ParamExpr:
+		if e.Index >= 0 && e.Index < len(params) {
+			if params[e.Index].Val.Kind != query.KindBool && params[e.Index].Val.Kind != query.KindNull {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		}
+		return nil
+	case *IdentExpr:
+		if len(e.Parts) == 0 {
+			return nil
+		}
+		name := e.Parts[len(e.Parts)-1]
+		quoted := len(e.quotedParts) > 0 && e.quotedParts[len(e.quotedParts)-1]
+		if !quoted {
+			name = strings.ToLower(name)
+		}
+		if meta.Options.RowSchema != nil {
+			if col, ok := rowSchemaColumnByName(meta.Options.RowSchema, name); ok && col.Type != collections.RowColBool {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		} else if meta.Options.DocumentConstraints != nil {
+			if col, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, name); ok && col.Type != collections.RowColBool {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		}
+		return nil
+	case *UnaryExpr:
+		switch e.Op {
+		case query.OpNot:
+			return validateOnConflictTargetWhere(meta, table, e.Child, params)
+		case query.OpIsNull, query.OpIsNotNull:
+			return nil
+		default:
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
+	case *BinaryExpr:
+		switch e.Op {
+		case query.OpAnd, query.OpOr:
+			if err := validateOnConflictTargetWhere(meta, table, e.Left, params); err != nil {
+				return err
+			}
+			return validateOnConflictTargetWhere(meta, table, e.Right, params)
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+			return nil
+		default:
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
+	case *BetweenExpr, *InExpr, *LikeExpr, *ExistsExpr:
+		return nil
+	case *CastExpr:
+		t := strings.ToUpper(strings.TrimSpace(e.TargetType))
+		if t != "BOOL" && t != "BOOLEAN" {
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
+		return nil
+	case *ArrayExpr:
+		return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+	default:
+		return nil
+	}
 }
 
 func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc *OnConflictClause, params []ParamValue) (onConflictTarget, error) {
@@ -130,16 +243,26 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 			uniqueIndexNames: names,
 		}, nil
 	}
+	if oc.TargetWhere != nil {
+		if err := validateOnConflictTargetWhere(meta, table, oc.TargetWhere, params); err != nil {
+			return onConflictTarget{}, err
+		}
+	}
 	if len(oc.TargetColumns) == 1 {
 		col := oc.TargetColumns[0]
-		if strings.EqualFold(col, "_id") {
+		quoted := len(oc.TargetColumnsQuoted) > 0 && oc.TargetColumnsQuoted[0]
+		if onConflictColMatches(col, quoted, "_id", nil, nil) {
 			return onConflictTarget{matchPK: true}, nil
 		}
 		if meta.Options.RowSchema != nil {
 			for _, c := range meta.Options.RowSchema.Columns {
-				if c.PrimaryKey && strings.EqualFold(c.Name, col) {
+				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, meta.Options.RowSchema, nil) {
 					return onConflictTarget{matchPK: true}, nil
 				}
+			}
+		} else if meta.Options.DocumentConstraints != nil {
+			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, nil, meta.Options.DocumentConstraints) {
+				return onConflictTarget{matchPK: true}, nil
 			}
 		}
 	}
@@ -151,7 +274,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	}
 	var matchedNames []string
 	for _, ui := range allUnique {
-		if !sameColumnSetFold(oc.TargetColumns, ui.fields) {
+		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta.Options.RowSchema, meta.Options.DocumentConstraints) {
 			continue
 		}
 		if ui.partialFilter == nil {
@@ -720,13 +843,15 @@ type onConflictDefaultCacheKey struct {
 }
 
 type preparedOnConflictInsert struct {
-	format       collections.DocumentFormat
-	hasRowSchema bool
-	schemaCols   []collections.RowColumnDef
-	ids          [][]byte
-	docs         [][]byte
-	rawJSONs     [][]byte
-	rowValues    [][]collections.RowValue
+	format            collections.DocumentFormat
+	hasRowSchema      bool
+	schemaCols        []collections.RowColumnDef
+	hasDocConstraints bool
+	docConstraints    *collections.DocumentConstraints
+	ids               [][]byte
+	docs              [][]byte
+	rawJSONs          [][]byte
+	rowValues         [][]collections.RowValue
 }
 
 type onConflictRetryCache struct {
@@ -946,14 +1071,14 @@ func (c *sqlConn) execInsertOnConflictReturningInTx(
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
-		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		colCount, selRows, jsonCols, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, stmt.Select, params)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		effectiveStmt = &copied
 	}
 	_, _, rows, err := execInsertOnConflictInTxWithTarget(
@@ -1041,9 +1166,6 @@ func execInsertOnConflictInTxWithTargetInner(
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, onConflictTarget{}, nil, err
-	}
 	if wantReturning {
 		if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return 0, onConflictTarget{}, nil, err
@@ -1072,6 +1194,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return 0, target, nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
@@ -1105,10 +1228,13 @@ func execInsertOnConflictInTxWithTargetInner(
 	)
 	retryCache := onConflictRetryCacheFromCtx(ctx)
 	hasRowSchema := meta.Options.RowSchema != nil
+	hasDocConstraints := meta.Options.DocumentConstraints != nil
 	if retryCache != nil && retryCache.prepared != nil &&
 		retryCache.prepared.format == format &&
 		retryCache.prepared.hasRowSchema == hasRowSchema &&
-		equalRowSchemaCols(retryCache.prepared.schemaCols, meta.Options.RowSchema) {
+		equalRowSchemaCols(retryCache.prepared.schemaCols, meta.Options.RowSchema) &&
+		retryCache.prepared.hasDocConstraints == hasDocConstraints &&
+		equalDocumentConstraints(retryCache.prepared.docConstraints, meta.Options.DocumentConstraints) {
 		ids = retryCache.prepared.ids
 		docs = retryCache.prepared.docs
 		rawJSONs = retryCache.prepared.rawJSONs
@@ -1127,7 +1253,10 @@ func execInsertOnConflictInTxWithTargetInner(
 				return 0, target, nil, err
 			}
 		} else {
-			ids, docs, err = prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+			if err := docConstraintsRejectRawDoc(meta, stmt, docColIdx); err != nil {
+				return 0, target, nil, err
+			}
+			ids, docs, err = prepareInsertDocsWithMeta(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
 			if err != nil {
 				return 0, target, nil, err
 			}
@@ -1155,13 +1284,15 @@ func execInsertOnConflictInTxWithTargetInner(
 				schemaCols = append([]collections.RowColumnDef(nil), meta.Options.RowSchema.Columns...)
 			}
 			retryCache.prepared = &preparedOnConflictInsert{
-				format:       format,
-				hasRowSchema: hasRowSchema,
-				schemaCols:   schemaCols,
-				ids:          ids,
-				docs:         docs,
-				rawJSONs:     rawJSONs,
-				rowValues:    rowValues,
+				format:            format,
+				hasRowSchema:      hasRowSchema,
+				schemaCols:        schemaCols,
+				hasDocConstraints: hasDocConstraints,
+				docConstraints:    cloneDocumentConstraints(meta.Options.DocumentConstraints),
+				ids:               ids,
+				docs:              docs,
+				rawJSONs:          rawJSONs,
+				rowValues:         rowValues,
 			}
 		}
 	}
@@ -1234,7 +1365,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			proposedFields = rowSchemaValuesToFieldMap(meta.Options.RowSchema, rowValues[i], proposedID)
 		} else {
 			var fErr error
-			proposedFields, fErr = decodeDocToFieldMap(col, format, meta.Options.RowSchema, proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
+			proposedFields, fErr = decodeDocToFieldMap(col, format, docConstraintsAsTempRowSchema(meta), proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
 			if fErr != nil {
 				rollbackStmt()
 				return 0, target, nil, fErr
@@ -1327,7 +1458,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
-		existingFields, dErr := decodeDocToFieldMap(col, format, meta.Options.RowSchema, existingDoc, stagedRaw, hasStagedRaw, conflictID)
+		existingFields, dErr := decodeDocToFieldMap(col, format, docConstraintsAsTempRowSchema(meta), existingDoc, stagedRaw, hasStagedRaw, conflictID)
 		if dErr != nil {
 			rollbackStmt()
 			return 0, target, nil, dErr
@@ -1363,13 +1494,27 @@ func execInsertOnConflictInTxWithTargetInner(
 
 		// Evaluate all SET assignments.
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
+		mixedJSONEncoded := make([]bool, len(stmt.OnConflict.Assignments))
 		var (
 			defEnumCols       map[string]*persistedUserType
 			defEnumColsLoaded bool
 		)
 		for aIdx, assign := range stmt.OnConflict.Assignments {
-			if meta.Options.RowSchema != nil {
-				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok {
+			if meta.Options.RowSchema != nil || meta.Options.DocumentConstraints != nil {
+				var (
+					sc collections.RowColumnDef
+					ok bool
+				)
+				if meta.Options.RowSchema != nil {
+					sc, ok = rowSchemaColumnByName(meta.Options.RowSchema, assign.Column)
+				} else {
+					targetCol := resolveDocAssignmentColumn(meta.Options.DocumentConstraints, assign.Column, assign.ColumnQuoted)
+					if dcCol, _, found := docConstraintsColumnByName(meta.Options.DocumentConstraints, targetCol); found {
+						sc = dcCol.ToRowColumnDef()
+						ok = true
+					}
+				}
+				if ok {
 					if sc.GeneratedExpr != "" {
 						if isDefaultKeywordExpr(assign.Value) {
 							continue
@@ -1377,66 +1522,115 @@ func execInsertOnConflictInTxWithTargetInner(
 						rollbackStmt()
 						return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
 					}
-					if sc.DefaultExpr != "" && isDefaultKeywordExpr(assign.Value) {
-						defCol := sc
-						if !defEnumColsLoaded {
-							var eErr error
-							defEnumCols, eErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
-							if eErr != nil {
-								rollbackStmt()
-								return 0, target, nil, eErr
-							}
-							defEnumColsLoaded = true
-						}
-						if ut, isUT := defEnumCols[defCol.Name]; isUT {
-							defCol = resolveColumnDefaultDomainType(defCol, ut)
-						}
-						expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
-						if pErr != nil {
-							rollbackStmt()
-							return 0, target, nil, pErr
-						}
-						if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
-							rollbackStmt()
-							return 0, target, nil, vErr
-						}
-						if columnDefaultIsVolatile(expr) {
-							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-								targetType := rowDeclaredSQLType(defCol)
-								if targetType == "" {
-									targetType = string(defCol.Type)
-								}
-								rollbackStmt()
-								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-							}
-						}
-						var rv collections.RowValue
-						cacheKey := onConflictDefaultCacheKey{
-							rowIdx:      i,
-							assignIdx:   aIdx,
-							colName:     defCol.Name,
-							defaultExpr: defCol.DefaultExpr,
-						}
-						if retryCache != nil && retryCache.doUpdateDefaults != nil {
-							if cached, ok := retryCache.doUpdateDefaults[cacheKey]; ok {
-								rv = cached
-								evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
-								continue
-							}
-						}
-						var dErr error
-						rv, dErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
+					if isDefaultKeywordExpr(assign.Value) {
+						defCol, hasDefault, dErr := resolveEffectiveColumnDefault(ctx, mgr, stmt.Table, sc, &defEnumCols, &defEnumColsLoaded)
 						if dErr != nil {
 							rollbackStmt()
 							return 0, target, nil, dErr
 						}
-						if retryCache != nil {
-							if retryCache.doUpdateDefaults == nil {
-								retryCache.doUpdateDefaults = make(map[onConflictDefaultCacheKey]collections.RowValue)
+						if hasDefault {
+							if defCol.AutoIncrement {
+								serialCtx := conn.withStagedSerialCtx(ctx, tx, stmt.Table)
+								nextVal, sErr := nextSerialValue(serialCtx, mgr, col, stmt.Table, defCol.Name)
+								if sErr != nil {
+									rollbackStmt()
+									return 0, target, nil, sErr
+								}
+								if defCol.Type == collections.RowColUint64 {
+									evaluatedVals[aIdx] = query.Uint64Value(uint64(nextVal))
+								} else {
+									evaluatedVals[aIdx] = query.Int64Value(nextVal)
+								}
+								continue
 							}
-							retryCache.doUpdateDefaults[cacheKey] = rv
+							expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
+							if pErr != nil {
+								rollbackStmt()
+								return 0, target, nil, pErr
+							}
+							if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
+								rollbackStmt()
+								return 0, target, nil, vErr
+							}
+							if columnDefaultIsVolatile(expr) {
+								if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+									targetType := rowDeclaredSQLType(defCol)
+									if targetType == "" {
+										targetType = string(defCol.Type)
+									}
+									rollbackStmt()
+									return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+								}
+							}
+							var rv collections.RowValue
+							cacheKey := onConflictDefaultCacheKey{
+								rowIdx:      i,
+								assignIdx:   aIdx,
+								colName:     defCol.Name,
+								defaultExpr: defCol.DefaultExpr,
+							}
+							if retryCache != nil && retryCache.doUpdateDefaults != nil {
+								if cached, ok := retryCache.doUpdateDefaults[cacheKey]; ok {
+									rv = cached
+									evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+									continue
+								}
+							}
+							var evalErr error
+							rv, evalErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
+							if evalErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(evalErr, defCol.Name)
+							}
+							if retryCache != nil {
+								if retryCache.doUpdateDefaults == nil {
+									retryCache.doUpdateDefaults = make(map[onConflictDefaultCacheKey]collections.RowValue)
+								}
+								retryCache.doUpdateDefaults[cacheKey] = rv
+							}
+							evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+							continue
 						}
-						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+						if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil {
+							if !sc.Nullable {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(sc.Name)
+							}
+							evaluatedVals[aIdx] = query.NullValue()
+							continue
+						}
+					}
+				}
+			}
+			if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && !isDefaultKeywordExpr(assign.Value) {
+				dc := meta.Options.DocumentConstraints
+				targetCol := resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
+				if tc, _, hasTC := docConstraintsColumnByName(dc, targetCol); hasTC && tc.Type == collections.RowColJSON && tc.ToRowColumnDef().ArrayElementType == "" {
+					idIsJSON := onConflictIdentIsJSON(dc, stmt.Table)
+					if exprHasMixedJSON(assign.Value, idIsJSON) {
+						evalSub := func(sub Expr) (query.Value, error) {
+							normSub := normalizeOnConflictExpr(sub, stmt.Table)
+							ce, cErr := compileMemExpr(normSub, evalTbl, params)
+							if cErr != nil {
+								return query.Value{}, cErr
+							}
+							return ce.eval(evalRow)
+						}
+						v, isDec, eErr := evalExprWithJSONProvenance(assign.Value, idIsJSON, evalSub)
+						if eErr != nil {
+							rollbackStmt()
+							return 0, target, nil, eErr
+						}
+						if v.Kind == query.KindMissing {
+							v = query.NullValue()
+						}
+						if v.Kind == query.KindString && isDec {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+								mixedJSONEncoded[aIdx] = true
+							}
+						}
+						evaluatedVals[aIdx] = v
 						continue
 					}
 				}
@@ -1461,6 +1655,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		var (
 			replDoc     []byte
 			replRawJSON []byte
+			docChanged  = true
 		)
 		if meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
@@ -1596,23 +1791,184 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 		} else {
 			ops := make([]compiledUpdateOp, 0, len(stmt.OnConflict.Assignments))
+			dc := meta.Options.DocumentConstraints
+			var (
+				docRowCols []collections.RowColumnDef
+				enumCols   map[string]*persistedUserType
+			)
+			if dc != nil {
+				docRowCols = make([]collections.RowColumnDef, len(stmt.OnConflict.Assignments))
+				var eLoadErr error
+				enumCols, eLoadErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+				if eLoadErr != nil {
+					rollbackStmt()
+					return 0, target, nil, eLoadErr
+				}
+			}
 			for aIdx, assign := range stmt.OnConflict.Assignments {
-				if strings.EqualFold(assign.Column, "_id") {
+				targetCol := assign.Column
+				if dc != nil {
+					targetCol = resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
+				}
+				if strings.EqualFold(targetCol, "_id") {
 					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
 						rollbackStmt()
 						return 0, target, nil, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
 					}
 					continue
 				}
-				ops = append(ops, compiledUpdateOp{
-					Path: assign.Column,
+				op := compiledUpdateOp{
+					Path: targetCol,
 					Kind: updateOpSet,
 					Val:  evaluatedVals[aIdx],
-				})
+				}
+				if dc != nil {
+					rc, dcErr := docConstraintRowColDef(dc, targetCol)
+					if dcErr != nil {
+						rollbackStmt()
+						return 0, target, nil, dcErr
+					}
+					enumLoaded := true
+					if err := rejectDocNestedDomainUpdate(ctx, mgr, stmt.Table, dc, targetCol, &enumCols, &enumLoaded); err != nil {
+						rollbackStmt()
+						return 0, target, nil, err
+					}
+					if rc != nil {
+						docRowCols[aIdx] = *rc
+						op.RowCol = &docRowCols[aIdx]
+						if op.Val.IsNullOrMissing() && !rc.Nullable {
+							rollbackStmt()
+							return 0, target, nil, errDocNotNullViolation(rc.Name)
+						}
+						if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" {
+							if idExpr, ok := assign.Value.(*IdentExpr); ok && len(idExpr.Parts) >= 1 && len(idExpr.Parts) <= 2 {
+								var (
+									srcDoc       []byte
+									srcRaw       []byte
+									hasSrcRaw    bool
+									srcFieldName string
+									srcQuoted    bool
+									isDirectCopy bool
+								)
+								if len(idExpr.Parts) == 2 {
+									srcQuoted = len(idExpr.quotedParts) > 1 && idExpr.quotedParts[1]
+									if strings.EqualFold(idExpr.Parts[0], "excluded") {
+										srcDoc, srcRaw, hasSrcRaw = proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0
+										srcFieldName = idExpr.Parts[1]
+										isDirectCopy = true
+									} else if strings.EqualFold(idExpr.Parts[0], stmt.Table) {
+										srcDoc, srcRaw, hasSrcRaw = existingDoc, stagedRaw, hasStagedRaw
+										srcFieldName = idExpr.Parts[1]
+										isDirectCopy = true
+									}
+								} else {
+									srcQuoted = len(idExpr.quotedParts) > 0 && idExpr.quotedParts[0]
+									srcDoc, srcRaw, hasSrcRaw = existingDoc, stagedRaw, hasStagedRaw
+									srcFieldName = idExpr.Parts[0]
+									isDirectCopy = true
+								}
+								if isDirectCopy {
+									srcFieldName = resolveDocAssignmentColumn(dc, srcFieldName, srcQuoted)
+									srcCol, _, hasSrcCol := docConstraintsColumnByName(dc, srcFieldName)
+									isDirectCopy = hasSrcCol && srcCol.Type == collections.RowColJSON && srcCol.ToRowColumnDef().ArrayElementType == ""
+								}
+								if isDirectCopy {
+									rawBytes, foundRaw, rErr := extractRawJSONFieldBytes(col, format, srcDoc, srcRaw, hasSrcRaw, srcFieldName)
+									if rErr != nil {
+										rollbackStmt()
+										return 0, target, nil, rErr
+									}
+									if !foundRaw || bytes.Equal(rawBytes, []byte("null")) {
+										if !rc.Nullable {
+											rollbackStmt()
+											return 0, target, nil, errDocNotNullViolation(rc.Name)
+										}
+										op.Val = query.NullValue()
+									} else {
+										op.Val = query.StringValue(string(rawBytes))
+									}
+									if ut, isEnum := enumCols[rc.Name]; isEnum && ut.Kind == UserTypeDomain {
+										rv := collections.RowNull()
+										if !op.Val.IsNullOrMissing() {
+											rv = collections.RowJSON(op.Val.Bytes)
+										}
+										rv, dErr := coerceRowValueForDomainContext(ctx, ut, *rc, rv)
+										if dErr != nil {
+											rollbackStmt()
+											return 0, target, nil, wrapDocNotNullErr(dErr, rc.Name)
+										}
+										op.Val = defaultRowValueToUpdateQueryValue(*rc, rv)
+										if op.Val.IsNullOrMissing() && !rc.Nullable {
+											rollbackStmt()
+											return 0, target, nil, errDocNotNullViolation(rc.Name)
+										}
+									}
+									ops = append(ops, op)
+									continue
+								}
+							}
+						}
+						if !mixedJSONEncoded[aIdx] && rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, stmt.Table, assign.Value) {
+							if quoted, mErr := json.Marshal(op.Val.AsString()); mErr == nil {
+								op.Val = query.StringValue(string(quoted))
+								evaluatedVals[aIdx] = op.Val
+							}
+						}
+						if ut, isEnum := enumCols[rc.Name]; isEnum {
+							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, *rc, mgr)
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(rc.Name)
+							}
+							if ut.Kind == UserTypeDomain {
+								rv, rErr = coerceRowValueForDomainContext(ctx, ut, *rc, rv)
+							} else {
+								rErr = validateRowValueForEnumContext(ctx, ut, rv)
+							}
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							op.Val = defaultRowValueToUpdateQueryValue(*rc, rv)
+							if op.Val.IsNullOrMissing() && !rc.Nullable {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(rc.Name)
+							}
+						}
+						if err := checkDocUpdateOpIntBounds(op); err != nil {
+							rollbackStmt()
+							return 0, target, nil, err
+						}
+						if rc.PrimaryKey {
+							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: op.Val}, nil, *rc, mgr)
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							newID, idErr := collections.EncodeRowPrimaryKeyID(*rc, rv)
+							if idErr != nil {
+								rollbackStmt()
+								return 0, target, nil, idErr
+							}
+							if !bytes.Equal(newID, conflictID) {
+								rollbackStmt()
+								return 0, target, nil, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, rc.Name)
+							}
+						} else if _, pErr := buildTemplateV1PatchForRowColumn(op); pErr != nil {
+							rollbackStmt()
+							return 0, target, nil, wrapDocNotNullErr(pErr, rc.Name)
+						}
+					}
+				}
+				ops = append(ops, op)
 			}
 			var patchedJSON []byte
 			var pErr error
-			replDoc, patchedJSON, _, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
+			replDoc, patchedJSON, docChanged, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
 			if pErr != nil {
 				rollbackStmt()
 				return 0, target, nil, pErr
@@ -1624,13 +1980,45 @@ func execInsertOnConflictInTxWithTargetInner(
 			if len(ops) == 0 && len(replRawJSON) == 0 && hasStagedRaw && len(stagedRaw) > 0 {
 				replRawJSON = stagedRaw
 			}
+			if docChanged && conn != nil && meta.Options.DocumentConstraints != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table) {
+				if tmpSchema := docConstraintsAsTempRowSchema(meta); tmpSchema != nil {
+					oldTuple, oErr := extractSchemaTupleFromTxDoc(col, format, existingDoc, stagedRaw, hasStagedRaw, conflictID, tmpSchema)
+					if oErr != nil {
+						rollbackStmt()
+						return 0, target, nil, oErr
+					}
+					newTuple, nErr := extractSchemaTupleFromTxDoc(col, format, replDoc, replRawJSON, len(replRawJSON) > 0, conflictID, tmpSchema)
+					if nErr != nil {
+						rollbackStmt()
+						return 0, target, nil, nErr
+					}
+					parentChanges = append(parentChanges, parentRowChange{oldTuple: oldTuple, newTuple: newTuple})
+				}
+			}
 		}
 
 		if len(target.uniqueIndexNames) > 0 {
-			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, stagedRaw)
-			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, replRawJSON)
+			oldRaw := stagedRaw
+			newRaw := replRawJSON
+			if format == collections.DocumentFormatTemplateV1 && col != nil && (len(oldRaw) == 0 || len(newRaw) == 0) {
+				if mat, mErr := col.NewStoredDocumentJSONMaterializer(); mErr == nil {
+					if len(oldRaw) == 0 {
+						if b, bErr := mat.MaterializeJSONInto(nil, existingDoc); bErr == nil {
+							oldRaw = b
+						}
+					}
+					if len(newRaw) == 0 {
+						if b, bErr := mat.MaterializeJSONInto(nil, replDoc); bErr == nil {
+							newRaw = b
+						}
+					}
+					_ = mat.Close()
+				}
+			}
+			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, oldRaw)
+			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, newRaw)
 			if okErr != nil || nkErr != nil || !equalExtractedIndexKeys(oldKeys, newKeys) {
-				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
+				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, newRaw)
 				if dErr != nil {
 					rollbackStmt()
 					return 0, target, nil, dErr
@@ -1642,26 +2030,28 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 		}
 
-		prevDocCopy := append([]byte(nil), existingDoc...)
-		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
-			rollbackStmt()
-			return 0, target, nil, rErr
-		}
-		undoLog = append(undoLog, undoEntry{
-			id:          append([]byte(nil), conflictID...),
-			existed:     true,
-			prevDoc:     prevDocCopy,
-			hadPrevRaw:  hasStagedRaw,
-			prevRawJSON: stagedRaw,
-		})
-		if format == collections.DocumentFormatTemplateV1 {
-			if len(replRawJSON) > 0 {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
-				if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
-					conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+		if docChanged {
+			prevDocCopy := append([]byte(nil), existingDoc...)
+			if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
+				rollbackStmt()
+				return 0, target, nil, rErr
+			}
+			undoLog = append(undoLog, undoEntry{
+				id:          append([]byte(nil), conflictID...),
+				existed:     true,
+				prevDoc:     prevDocCopy,
+				hadPrevRaw:  hasStagedRaw,
+				prevRawJSON: stagedRaw,
+			})
+			if format == collections.DocumentFormatTemplateV1 {
+				if len(replRawJSON) > 0 {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
+					if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+						conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+					}
+				} else {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 				}
-			} else {
-				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 			}
 		}
 		if wantReturning {
@@ -1681,17 +2071,19 @@ func execInsertOnConflictInTxWithTargetInner(
 		updatedCount++
 	}
 
-	if conn != nil && meta.Options.RowSchema != nil {
-		for _, pt := range postTuples {
-			if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, pt); err != nil {
-				rollbackStmt()
-				return 0, target, nil, err
+	if conn != nil {
+		if schema := docConstraintsAsTempRowSchema(meta); schema != nil {
+			for _, pt := range postTuples {
+				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, schema, pt); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
 			}
-		}
-		if len(parentChanges) > 0 {
-			if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, parentChanges, nil); err != nil {
-				rollbackStmt()
-				return 0, target, nil, err
+			if len(parentChanges) > 0 {
+				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, schema, parentChanges, nil); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
 			}
 		}
 	}
@@ -1828,6 +2220,24 @@ func findUniqueIndexConflictInTx(
 	proposedDoc []byte,
 	proposedRawJSON []byte,
 ) ([]byte, []byte, bool, error) {
+	var (
+		mat    *collections.StoredDocumentJSONMaterializer
+		matBuf []byte
+		err    error
+	)
+	if format == collections.DocumentFormatTemplateV1 && col != nil {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+		if len(proposedRawJSON) == 0 {
+			proposedRawJSON, err = mat.MaterializeJSONInto(nil, proposedDoc)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
+	}
 	proposedKeys, err := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, proposedDoc, proposedRawJSON)
 	if err != nil {
 		return nil, nil, false, err
@@ -1849,20 +2259,10 @@ func findUniqueIndexConflictInTx(
 		return nil, nil, false, nil
 	}
 
-	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 && col != nil {
-		mat, err = col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, nil, false, err
-		}
-		defer func() { _ = mat.Close() }()
-	}
-
 	var (
 		conflictID  []byte
 		conflictDoc []byte
 		found       bool
-		matBuf      []byte
 	)
 	_, err = tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		var existingRawJSON []byte
@@ -1915,26 +2315,39 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 	}
 	var row []query.Value
 
-	addCol := func(name string, v query.Value, qualifiedOnly bool, prefix string) {
+	addCol := func(name string, v query.Value, qualifiedOnly bool, prefix string, src map[string]query.Value) {
 		slot := len(tbl.columns)
 		tbl.columns = append(tbl.columns, name)
 		row = append(row, v)
 		lowName := strings.ToLower(name)
 		if !qualifiedOnly {
 			tbl.colIndex[name] = slot
-			tbl.colIndex[lowName] = slot
+			if lowName != name {
+				if _, exists := src[lowName]; !exists {
+					if _, taken := tbl.colIndex[lowName]; !taken {
+						tbl.colIndex[lowName] = slot
+					}
+				}
+			}
 		}
 		if prefix != "" {
 			tbl.colIndex[prefix+"."+name] = slot
-			tbl.colIndex[prefix+"."+lowName] = slot
+			if lowName != name {
+				if _, exists := src[lowName]; !exists {
+					qLow := prefix + "." + lowName
+					if _, taken := tbl.colIndex[qLow]; !taken {
+						tbl.colIndex[qLow] = slot
+					}
+				}
+			}
 		}
 	}
 
 	for k, v := range existing {
-		addCol(k, v, false, lowerTable)
+		addCol(k, v, false, lowerTable, existing)
 	}
 	for k, v := range excluded {
-		addCol(k, v, true, "excluded")
+		addCol(k, v, true, "excluded", excluded)
 	}
 	return tbl, row
 }
@@ -1942,6 +2355,211 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 // normalizeOnConflictExpr rewrites case variations of EXCLUDED.<col> and
 // <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
 // memTable.resolvePath matches them regardless of SQL identifier casing.
+func onConflictIdentIsJSON(dc *collections.DocumentConstraints, table string) func(*IdentExpr) bool {
+	if dc == nil {
+		return nil
+	}
+	bareTable := bareTableQualifier(table)
+	return func(id *IdentExpr) bool {
+		if len(id.Parts) == 0 {
+			return false
+		}
+		colIdx := 0
+		if len(id.Parts) >= 2 && (strings.EqualFold(id.Parts[0], "excluded") ||
+			(table != "" && (strings.EqualFold(id.Parts[0], table) || strings.EqualFold(id.Parts[0], bareTable)))) {
+			colIdx = 1
+		}
+		quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+		field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
+		col, _, ok := docConstraintsColumnByName(dc, field)
+		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+	}
+}
+
+func onConflictExprIsJSON(dc *collections.DocumentConstraints, table string, expr Expr) bool {
+	if dc == nil {
+		return false
+	}
+	return exprIsJSON(expr, onConflictIdentIsJSON(dc, table))
+}
+
+func exprHasMixedJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
+	if expr == nil {
+		return false
+	}
+	var hasDecoded, hasOther bool
+	var walk func(Expr)
+	walk = func(cur Expr) {
+		switch e := cur.(type) {
+		case *FuncExpr:
+			if e.Name == "COALESCE" {
+				for _, arg := range e.Args {
+					if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+						continue
+					}
+					walk(arg)
+				}
+				return
+			}
+			if e.Name == "NULLIF" && len(e.Args) >= 1 {
+				walk(e.Args[0])
+				return
+			}
+		case *CaseExpr:
+			for _, w := range e.Whens {
+				if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+					continue
+				}
+				walk(w.Result)
+			}
+			if e.Else != nil {
+				if lit, ok := e.Else.(*LiteralExpr); !ok || lit.Val.Kind != query.KindNull {
+					walk(e.Else)
+				}
+			}
+			return
+		}
+		if exprIsJSON(cur, identIsJSON) {
+			hasDecoded = true
+		} else {
+			hasOther = true
+		}
+	}
+	walk(expr)
+	return hasDecoded && hasOther
+}
+
+func evalExprWithJSONProvenance(
+	expr Expr,
+	identIsJSON func(*IdentExpr) bool,
+	evalSub func(Expr) (query.Value, error),
+) (query.Value, bool, error) {
+	switch e := expr.(type) {
+	case *FuncExpr:
+		if e.Name == "COALESCE" {
+			for _, arg := range e.Args {
+				v, dec, err := evalExprWithJSONProvenance(arg, identIsJSON, evalSub)
+				if err != nil {
+					return query.Value{}, false, err
+				}
+				if !v.IsNullOrMissing() {
+					return v, dec, nil
+				}
+			}
+			return query.NullValue(), false, nil
+		}
+		if e.Name == "NULLIF" && len(e.Args) >= 2 {
+			v0, dec0, err := evalExprWithJSONProvenance(e.Args[0], identIsJSON, evalSub)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			v1, err := evalSub(e.Args[1])
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			if !v0.IsNullOrMissing() && !v1.IsNullOrMissing() {
+				if cmp, ok := query.CompareValues(v0, v1, query.NullSemanticsSQL); ok && cmp == 0 {
+					return query.NullValue(), false, nil
+				}
+			}
+			return v0, dec0, nil
+		}
+	case *CaseExpr:
+		var operandVal query.Value
+		hasOperand := e.Operand != nil
+		if hasOperand {
+			var err error
+			operandVal, err = evalSub(e.Operand)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+		}
+		for _, w := range e.Whens {
+			cv, err := evalSub(w.Cond)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			matched := false
+			if hasOperand {
+				if !operandVal.IsNullOrMissing() && !cv.IsNullOrMissing() {
+					if cmp, ok := query.CompareValues(operandVal, cv, query.NullSemanticsSQL); ok && cmp == 0 {
+						matched = true
+					}
+				}
+			} else {
+				matched = cv.Kind == query.KindBool && cv.Bool
+			}
+			if matched {
+				return evalExprWithJSONProvenance(w.Result, identIsJSON, evalSub)
+			}
+		}
+		if e.Else != nil {
+			return evalExprWithJSONProvenance(e.Else, identIsJSON, evalSub)
+		}
+		return query.NullValue(), false, nil
+	}
+	v, err := evalSub(expr)
+	if err != nil {
+		return query.Value{}, false, err
+	}
+	return v, exprIsJSON(expr, identIsJSON), nil
+}
+
+func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *IdentExpr:
+		return identIsJSON != nil && identIsJSON(e)
+	case *JSONPathExpr:
+		return !e.AsText
+	case *LiteralExpr:
+		return e.Val.Kind == query.KindNull || e.FromJSONCol
+	case *FuncExpr:
+		switch e.Name {
+		case "JSON_EXTRACT":
+			return true
+		case "COALESCE":
+			sawJSON := false
+			for _, arg := range e.Args {
+				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+					continue
+				}
+				if !exprIsJSON(arg, identIsJSON) {
+					return false
+				}
+				sawJSON = true
+			}
+			return sawJSON
+		case "NULLIF":
+			return len(e.Args) >= 1 && exprIsJSON(e.Args[0], identIsJSON)
+		}
+		return false
+	case *CaseExpr:
+		sawJSON := false
+		for _, w := range e.Whens {
+			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+				continue
+			}
+			if !exprIsJSON(w.Result, identIsJSON) {
+				return false
+			}
+			sawJSON = true
+		}
+		if e.Else != nil {
+			if lit, ok := e.Else.(*LiteralExpr); !ok || lit.Val.Kind != query.KindNull {
+				if !exprIsJSON(e.Else, identIsJSON) {
+					return false
+				}
+				sawJSON = true
+			}
+		}
+		return sawJSON
+	}
+	return false
+}
+
 func normalizeOnConflictExpr(e Expr, table string) Expr {
 	if e == nil {
 		return nil
@@ -1950,21 +2568,29 @@ func normalizeOnConflictExpr(e Expr, table string) Expr {
 	switch n := e.(type) {
 	case *IdentExpr:
 		if len(n.Parts) >= 2 {
+			colQuoted := len(n.quotedParts) > 1 && n.quotedParts[1]
+			colName := n.Parts[1]
+			if !colQuoted {
+				colName = strings.ToLower(colName)
+			}
 			if strings.EqualFold(n.Parts[0], "excluded") {
 				parts := make([]string, len(n.Parts))
 				parts[0] = "excluded"
-				parts[1] = strings.ToLower(n.Parts[1])
+				parts[1] = colName
 				copy(parts[2:], n.Parts[2:])
-				return &IdentExpr{Parts: parts}
+				return &IdentExpr{Parts: parts, quotedParts: append([]bool(nil), n.quotedParts...)}
 			}
 			if strings.EqualFold(n.Parts[0], table) {
 				parts := make([]string, len(n.Parts))
 				parts[0] = lowerTable
-				parts[1] = strings.ToLower(n.Parts[1])
+				parts[1] = colName
 				copy(parts[2:], n.Parts[2:])
-				return &IdentExpr{Parts: parts}
+				return &IdentExpr{Parts: parts, quotedParts: append([]bool(nil), n.quotedParts...)}
 			}
 		} else if len(n.Parts) == 1 {
+			if len(n.quotedParts) > 0 && n.quotedParts[0] {
+				return &IdentExpr{Parts: []string{n.Parts[0]}, quotedParts: []bool{true}}
+			}
 			return &IdentExpr{Parts: []string{strings.ToLower(n.Parts[0])}}
 		}
 		return n

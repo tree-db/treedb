@@ -697,6 +697,7 @@ func planPartitionedInsert(
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return nil, parentMeta, nil, nil, nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
@@ -1852,6 +1853,7 @@ func captureChildUpdateForBeforeTriggers(
 	if err != nil {
 		return nil, err
 	}
+	ctx = conn.withStagedSerialCtx(ctx, tx, childStmt.Table)
 	schema := meta.Options.RowSchema
 	childCol := openCollectionOptionalInTx(mgr, tx, childStmt.Table)
 	budget := newMemBudget(qOpts)
@@ -1860,7 +1862,7 @@ func captureChildUpdateForBeforeTriggers(
 		if err != nil {
 			return nil, err
 		}
-		perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+		perRowOps, err := evalMultiUpdateOpsWithDocConstraints(joinRes, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints)
 		if err != nil {
 			return nil, err
 		}
@@ -1886,7 +1888,7 @@ func captureChildUpdateForBeforeTriggers(
 			return nil, err
 		}
 	}
-	ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, childStmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints, mgr, childStmt.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -2014,7 +2016,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 			if err != nil {
 				return nil, 0, err
 			}
-			perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+			perRowOps, err := evalMultiUpdateOpsWithDocConstraints(joinRes, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -2041,7 +2043,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 					return nil, 0, err
 				}
 			}
-			ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, child.Name)
+			ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints, mgr, child.Name)
 			if err != nil {
 				return nil, 0, err
 			}

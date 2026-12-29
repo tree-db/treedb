@@ -3858,6 +3858,151 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("expected keyPin detached from topKHeap[0] after refs reached 0")
 		}
 
+		// 10e. Autoreview 6552680198 regressions:
+		//      (1) Unseeded Pass-1 selection merges against live c.topKHeap before Pass 2
+		//          so an early wide row beaten by a later narrow winner is never materialized.
+		//      (2) Oversized key equal to cutoff / beaten by a later narrow winner uses
+		//          on-disk streaming comparison instead of aborting Pass 1 prematurely.
+		//      (3) Malformed oversized string length in spill stream fails with io.ErrUnexpectedEOF
+		//          before allocating.
+		cp2 := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+		}
+		// (1) Unseeded merge: K=2, global heap holds [10, 50], budget cannot fit O(K) global
+		//     snapshot + 2 pins OR the 32 KiB early wide row (key=30), while later narrow winner
+		//     (key=20) beats key=30 so exact merged top-2 is [10, 20].
+		gBest := radixTopKItem{
+			orderKeys: []Value{Int64Value(10)},
+			row:       []Value{Int64Value(10)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		gBest.memBytes = tupleOwnedBytes(gBest.orderKeys) + tupleOwnedBytes(gBest.row)
+		gWorst := radixTopKItem{
+			orderKeys: []Value{Int64Value(50)},
+			row:       []Value{Int64Value(50)},
+			partSeq:   0,
+			entryIdx:  1,
+		}
+		gWorst.memBytes = tupleOwnedBytes(gWorst.orderKeys) + tupleOwnedBytes(gWorst.row)
+		earlyWide := radixTopKItem{
+			orderKeys: []Value{Int64Value(30)},
+			row:       []Value{StringValue(strings.Repeat("W", 32<<10))},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		earlyWide.memBytes = tupleOwnedBytes(earlyWide.orderKeys) + tupleOwnedBytes(earlyWide.row)
+		laterNarrow := radixTopKItem{
+			orderKeys: []Value{Int64Value(20)},
+			row:       []Value{Int64Value(20)},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		laterNarrow.memBytes = tupleOwnedBytes(laterNarrow.orderKeys) + tupleOwnedBytes(laterNarrow.row)
+
+		spillUnseeded := filepath.Join(t.TempDir(), "unseeded_merge.spill")
+		fu, err := os.Create(spillUnseeded)
+		if err != nil {
+			t.Fatalf("create unseeded_merge.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fu, earlyWide); err != nil {
+			_ = fu.Close()
+			t.Fatalf("encode earlyWide: %v", err)
+		}
+		if err := encodeRadixTopKItem(fu, laterNarrow); err != nil {
+			_ = fu.Close()
+			t.Fatalf("encode laterNarrow: %v", err)
+		}
+		if err := fu.Close(); err != nil {
+			t.Fatalf("close unseeded_merge.spill: %v", err)
+		}
+		cUnseeded := &radixPhase2Collector{
+			cp:       cp2,
+			mode:     radixOutTopK,
+			keep:     2,
+			topKHeap: []radixTopKItem{gWorst, gBest}, // max-heap root is gWorst(50)
+			topKMem:  gBest.memBytes + gWorst.memBytes,
+			// Well below 32 KiB earlyWide row, enough for Pass 1 keys + narrow winner.
+			maxMem: gBest.memBytes + gWorst.memBytes + 4096,
+		}
+		cUnseeded.topKMemAtomic.Store(cUnseeded.topKMem)
+		if err := cUnseeded.replaySpilledTopKWinners(context.Background(), spillUnseeded, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners unseeded early-wide/later-narrow: %v", err)
+		}
+		if len(cUnseeded.topKHeap) != 2 || cUnseeded.topKHeap[0].orderKeys[0].I64 != 20 {
+			t.Fatalf("unseeded merge unexpected heap root=%+v", cUnseeded.topKHeap)
+		}
+
+		// (2) Wide key equal to cutoff (tie broken by partSeq, or beaten by later smaller winner)
+		//     must NOT abort Pass 1 with ErrMemoryLimitExceeded.
+		wideCut := strings.Repeat("M", 16<<10)
+		seedWide := radixTopKItem{
+			orderKeys: []Value{StringValue(wideCut)},
+			row:       []Value{StringValue("seed")},
+			partSeq:   10,
+			entryIdx:  0,
+		}
+		seedWide.memBytes = tupleOwnedBytes(seedWide.orderKeys) + tupleOwnedBytes(seedWide.row)
+		candWideBetter := radixTopKItem{
+			orderKeys: []Value{StringValue(wideCut)},
+			row:       []Value{StringValue("wide_early")},
+			partSeq:   5, // ties key, beats partSeq=10, but key > budget slack!
+			entryIdx:  0,
+		}
+		candWideBetter.memBytes = tupleOwnedBytes(candWideBetter.orderKeys) + tupleOwnedBytes(candWideBetter.row)
+		candSmallBest := radixTopKItem{
+			orderKeys: []Value{StringValue("A")},
+			row:       []Value{StringValue("small_best")},
+			partSeq:   20,
+			entryIdx:  0,
+		}
+		candSmallBest.memBytes = tupleOwnedBytes(candSmallBest.orderKeys) + tupleOwnedBytes(candSmallBest.row)
+
+		spillWideKey := filepath.Join(t.TempDir(), "wide_key_evicted.spill")
+		fw, err := os.Create(spillWideKey)
+		if err != nil {
+			t.Fatalf("create wide_key_evicted.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fw, candWideBetter); err != nil {
+			_ = fw.Close()
+			t.Fatalf("encode candWideBetter: %v", err)
+		}
+		if err := encodeRadixTopKItem(fw, candSmallBest); err != nil {
+			_ = fw.Close()
+			t.Fatalf("encode candSmallBest: %v", err)
+		}
+		if err := fw.Close(); err != nil {
+			t.Fatalf("close wide_key_evicted.spill: %v", err)
+		}
+		cWide := &radixPhase2Collector{
+			cp:       cp2,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seedWide},
+			topKMem:  seedWide.memBytes,
+			// Cannot fit a second 16 KiB key in RAM, only enough for small_best.
+			maxMem: seedWide.memBytes + 2048,
+		}
+		cWide.topKMemAtomic.Store(cWide.topKMem)
+		if err := cWide.replaySpilledTopKWinners(context.Background(), spillWideKey, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners wide key beaten by later small winner: %v", err)
+		}
+		if len(cWide.topKHeap) != 1 || cWide.topKHeap[0].row[0].AsString() != "small_best" {
+			t.Fatalf("wide key replay unexpected winner: %+v", cWide.topKHeap)
+		}
+
+		// (3) Bounded spill value decoder rejects malformed oversized string length before allocation.
+		var badBuf bytes.Buffer
+		badBuf.WriteByte(byte(KindString))
+		var badLen [4]byte
+		binary.LittleEndian.PutUint32(badLen[:], 1<<30) // 1 GiB claim in 5-byte stream
+		badBuf.Write(badLen[:])
+		badBudget := spillDecodeBudget{remEnc: int64(badBuf.Len()), remMem: 64}
+		if _, err := decodeRadixSpillValueBounded(&badBuf, &badBudget); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("decodeRadixSpillValueBounded oversized length = %v, want io.ErrUnexpectedEOF", err)
+		}
+
 		// Budget only allows seed + pin struct slack (24B): cannot allocate
 		// pass1Heap (64B+), 10-key slice (320B), OR loserStr (33 KiB).
 		cLoser := &radixPhase2Collector{

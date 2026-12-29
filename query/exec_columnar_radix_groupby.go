@@ -12589,15 +12589,54 @@ func readOneByte(r io.Reader) (byte, error) {
 	return b[0], nil
 }
 
+type spillDecodeBudget struct {
+	remEnc int64
+	remMem int64 // < 0 means unbounded
+}
+
+func (b *spillDecodeBudget) consumeEnc(n int64) error {
+	if n < 0 || n > b.remEnc {
+		return io.ErrUnexpectedEOF
+	}
+	b.remEnc -= n
+	return nil
+}
+
+func (b *spillDecodeBudget) consumeMem(n int64) error {
+	if n < 0 {
+		return io.ErrUnexpectedEOF
+	}
+	if b.remMem >= 0 {
+		if n > b.remMem {
+			return io.ErrUnexpectedEOF
+		}
+		b.remMem -= n
+	}
+	return nil
+}
+
 func decodeRadixSpillValue(r io.Reader) (Value, error) {
 	k, err := readOneByte(r)
 	if err != nil {
 		return Value{}, err
 	}
-	return decodeRadixSpillValueAfterKind(r, ValueKind(k))
+	return decodeRadixSpillValueAfterKindBounded(r, ValueKind(k), nil)
 }
 
-func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) {
+func decodeRadixSpillValueBounded(r io.Reader, b *spillDecodeBudget) (Value, error) {
+	if b != nil {
+		if err := b.consumeEnc(1); err != nil {
+			return Value{}, err
+		}
+	}
+	k, err := readOneByte(r)
+	if err != nil {
+		return Value{}, err
+	}
+	return decodeRadixSpillValueAfterKindBounded(r, ValueKind(k), b)
+}
+
+func decodeRadixSpillValueAfterKindBounded(r io.Reader, kind ValueKind, b *spillDecodeBudget) (Value, error) {
 	var buf [8]byte
 	switch kind {
 	case KindNull:
@@ -12605,12 +12644,22 @@ func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) 
 	case KindMissing:
 		return MissingValue(), nil
 	case KindBool:
-		b, err := readOneByte(r)
+		if b != nil {
+			if err := b.consumeEnc(1); err != nil {
+				return Value{}, err
+			}
+		}
+		bv, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
 		}
-		return BoolValue(b != 0), nil
+		return BoolValue(bv != 0), nil
 	case KindInt64:
+		if b != nil {
+			if err := b.consumeEnc(9); err != nil {
+				return Value{}, err
+			}
+		}
 		unit, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
@@ -12620,25 +12669,53 @@ func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) 
 		}
 		return Value{Kind: KindInt64, tsUnit: unit, I64: int64(binary.LittleEndian.Uint64(buf[:]))}, nil
 	case KindDateTime:
+		if b != nil {
+			if err := b.consumeEnc(8); err != nil {
+				return Value{}, err
+			}
+		}
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Value{}, err
 		}
 		return DateTimeValue(int64(binary.LittleEndian.Uint64(buf[:]))), nil
 	case KindUint64:
+		if b != nil {
+			if err := b.consumeEnc(8); err != nil {
+				return Value{}, err
+			}
+		}
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Value{}, err
 		}
 		return Uint64Value(binary.LittleEndian.Uint64(buf[:])), nil
 	case KindFloat64:
+		if b != nil {
+			if err := b.consumeEnc(8); err != nil {
+				return Value{}, err
+			}
+		}
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Value{}, err
 		}
 		return Float64Value(math.Float64frombits(binary.LittleEndian.Uint64(buf[:]))), nil
 	case KindString, KindObjectID:
+		if b != nil {
+			if err := b.consumeEnc(4); err != nil {
+				return Value{}, err
+			}
+		}
 		if _, err := io.ReadFull(r, buf[:4]); err != nil {
 			return Value{}, err
 		}
 		n := binary.LittleEndian.Uint32(buf[:4])
+		if b != nil {
+			if err := b.consumeEnc(int64(n)); err != nil {
+				return Value{}, err
+			}
+			if err := b.consumeMem(int64(n)); err != nil {
+				return Value{}, err
+			}
+		}
 		data := make([]byte, n)
 		if n > 0 {
 			if _, err := io.ReadFull(r, data); err != nil {
@@ -12647,6 +12724,11 @@ func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) 
 		}
 		return Value{Kind: kind, Bytes: data}, nil
 	case KindBytes:
+		if b != nil {
+			if err := b.consumeEnc(5); err != nil {
+				return Value{}, err
+			}
+		}
 		sub, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
@@ -12655,6 +12737,14 @@ func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) 
 			return Value{}, err
 		}
 		n := binary.LittleEndian.Uint32(buf[:4])
+		if b != nil {
+			if err := b.consumeEnc(int64(n)); err != nil {
+				return Value{}, err
+			}
+			if err := b.consumeMem(int64(n)); err != nil {
+				return Value{}, err
+			}
+		}
 		data := make([]byte, n)
 		if n > 0 {
 			if _, err := io.ReadFull(r, data); err != nil {
@@ -12663,13 +12753,27 @@ func decodeRadixSpillValueAfterKind(r io.Reader, kind ValueKind) (Value, error) 
 		}
 		return BytesWithSubtypeValue(data, sub), nil
 	case KindArray, KindObject:
+		if b != nil {
+			if err := b.consumeEnc(4); err != nil {
+				return Value{}, err
+			}
+		}
 		if _, err := io.ReadFull(r, buf[:4]); err != nil {
 			return Value{}, err
 		}
 		n := binary.LittleEndian.Uint32(buf[:4])
+		if b != nil {
+			// Each nested element encodes at least 1 byte on disk and costs valueElemSize in Elems.
+			if int64(n) > b.remEnc || int64(n) > math.MaxInt64/valueElemSize {
+				return Value{}, io.ErrUnexpectedEOF
+			}
+			if err := b.consumeMem(int64(n) * valueElemSize); err != nil {
+				return Value{}, err
+			}
+		}
 		elems := make([]Value, n)
 		for i := range elems {
-			el, err := decodeRadixSpillValue(r)
+			el, err := decodeRadixSpillValueBounded(r, b)
 			if err != nil {
 				return Value{}, err
 			}
@@ -12816,6 +12920,19 @@ func decodeRadixTopKItemKeys(r io.Reader, nKeys uint32) ([]Value, error) {
 }
 
 func decodeRadixTopKItemRow(r io.Reader) ([]Value, error) {
+	return decodeRadixTopKItemRowBounded(r, -1, -1)
+}
+
+func decodeRadixTopKItemRowBounded(r io.Reader, rowEncodedBytes, rowMemBudget int64) ([]Value, error) {
+	var bPtr *spillDecodeBudget
+	var budget spillDecodeBudget
+	if rowEncodedBytes >= 0 {
+		budget = spillDecodeBudget{remEnc: rowEncodedBytes, remMem: rowMemBudget}
+		bPtr = &budget
+		if err := budget.consumeEnc(4); err != nil {
+			return nil, err
+		}
+	}
 	var rowLen [4]byte
 	if _, err := io.ReadFull(r, rowLen[:]); err != nil {
 		return nil, err
@@ -12824,9 +12941,17 @@ func decodeRadixTopKItemRow(r io.Reader) ([]Value, error) {
 	if nRow == 0 {
 		return nil, nil
 	}
+	if bPtr != nil {
+		if int64(nRow) > budget.remEnc || int64(nRow) > math.MaxInt64/valueElemSize {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if err := budget.consumeMem(int64(nRow) * valueElemSize); err != nil {
+			return nil, err
+		}
+	}
 	row := make([]Value, nRow)
 	for i := range row {
-		v, err := decodeRadixSpillValue(r)
+		v, err := decodeRadixSpillValueBounded(r, bPtr)
 		if err != nil {
 			return nil, err
 		}
@@ -13278,16 +13403,19 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	// pinned live global heap root so losing candidates are rejected before
 	// reserving trailing keys or row payloads.
 	type pass1Candidate struct {
-		itemIdx   int // -1 for seeded global-heap entries
-		partSeq   int64
-		entryIdx  int
-		orderKeys []Value
-		keyMem    int64
-		holders   int32
-		keyPin    *radixTopKKeyPin
+		itemIdx         int // -1 for seeded global-heap entries
+		partSeq         int64
+		entryIdx        int
+		orderKeys       []Value
+		keyMem          int64
+		holders         int32
+		keyPin          *radixTopKKeyPin
+		keysOffset      int64
+		keyEncodedBytes int64
+		nKeys           uint32
+		keysOnDisk      bool
 	}
 	const pass1CandidateStructBytes = int64(unsafe.Sizeof(pass1Candidate{}))
-	const selectedIdxElemBytes = int64(unsafe.Sizeof(int(0)))
 	var (
 		pass1Heap       []pass1Candidate
 		pass1HeldBytes  int64
@@ -13373,9 +13501,348 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return nil
 	}
 
+	// Bounded O(1)-stack-memory comparator for pass1Candidate items whose keys
+	// exceeded Pass 1 RAM (keysOnDisk == true) and are read on demand via
+	// io.NewSectionReader(rf, ...) without disturbing the sequential reader.
+	var pass1CmpErr error
+	streamCompareStringBytesToSlice := func(r *io.SectionReader, n int, sub byte, kind ValueKind, cutVal Value, ob compiledOrderBy) (int, error) {
+		cutBytes := cutVal.Bytes
+		if kind == KindBytes && c.cp.opts.NullSemantics == NullSemanticsMongo {
+			if n != len(cutBytes) {
+				cmp := -1
+				if n > len(cutBytes) {
+					cmp = 1
+				}
+				if ob.desc {
+					cmp = -cmp
+				}
+				return cmp, nil
+			}
+			if int64(sub) != cutVal.I64 {
+				cmp := -1
+				if int64(sub) > cutVal.I64 {
+					cmp = 1
+				}
+				if ob.desc {
+					cmp = -cmp
+				}
+				return cmp, nil
+			}
+		}
+		var buf [256]byte
+		off := 0
+		minLen := n
+		if len(cutBytes) < minLen {
+			minLen = len(cutBytes)
+		}
+		for off < minLen {
+			want := minLen - off
+			if want > len(buf) {
+				want = len(buf)
+			}
+			if _, err := io.ReadFull(r, buf[:want]); err != nil {
+				return 0, err
+			}
+			if rawCmp := bytes.Compare(buf[:want], cutBytes[off:off+want]); rawCmp != 0 {
+				if ob.desc {
+					return -rawCmp, nil
+				}
+				return rawCmp, nil
+			}
+			off += want
+		}
+		rawCmp := 0
+		if n < len(cutBytes) {
+			rawCmp = -1
+		} else if n > len(cutBytes) {
+			rawCmp = 1
+		}
+		if ob.desc {
+			return -rawCmp, nil
+		}
+		return rawCmp, nil
+	}
+	streamCompareStringBytesStreams := func(ra *io.SectionReader, na int, subA byte, rb *io.SectionReader, nb int, subB byte, kind ValueKind, ob compiledOrderBy) (int, error) {
+		if kind == KindBytes && c.cp.opts.NullSemantics == NullSemanticsMongo {
+			if na != nb {
+				cmp := -1
+				if na > nb {
+					cmp = 1
+				}
+				if ob.desc {
+					cmp = -cmp
+				}
+				return cmp, nil
+			}
+			if subA != subB {
+				cmp := -1
+				if subA > subB {
+					cmp = 1
+				}
+				if ob.desc {
+					cmp = -cmp
+				}
+				return cmp, nil
+			}
+		}
+		var bufA, bufB [256]byte
+		off := 0
+		minLen := na
+		if nb < minLen {
+			minLen = nb
+		}
+		for off < minLen {
+			want := minLen - off
+			if want > len(bufA) {
+				want = len(bufA)
+			}
+			if _, err := io.ReadFull(ra, bufA[:want]); err != nil {
+				return 0, err
+			}
+			if _, err := io.ReadFull(rb, bufB[:want]); err != nil {
+				return 0, err
+			}
+			if rawCmp := bytes.Compare(bufA[:want], bufB[:want]); rawCmp != 0 {
+				if ob.desc {
+					return -rawCmp, nil
+				}
+				return rawCmp, nil
+			}
+			off += want
+		}
+		rawCmp := 0
+		if na < nb {
+			rawCmp = -1
+		} else if na > nb {
+			rawCmp = 1
+		}
+		if ob.desc {
+			return -rawCmp, nil
+		}
+		return rawCmp, nil
+	}
+	compareOnDiskToKeys := func(a pass1Candidate, bKeys []Value, bPart int64, bEntry int) (int, error) {
+		sr := io.NewSectionReader(rf, a.keysOffset, a.keyEncodedBytes)
+		var pos int64
+		nCheck := int(a.nKeys)
+		if len(bKeys) < nCheck {
+			nCheck = len(bKeys)
+		}
+		if len(c.cp.orderBy) < nCheck {
+			nCheck = len(c.cp.orderBy)
+		}
+		for ki := 0; ki < nCheck; ki++ {
+			kEncLen, kMemBytes, err := readRadixTopKKeyHeader(sr)
+			if err != nil {
+				return 0, err
+			}
+			pos += 16
+			nextPos := pos + kEncLen
+			if kEncLen < 1 || nextPos > a.keyEncodedBytes {
+				return 0, io.ErrUnexpectedEOF
+			}
+			kb, err := readOneByte(sr)
+			if err != nil {
+				return 0, err
+			}
+			kind := ValueKind(kb)
+			ob := c.cp.orderBy[ki]
+			var cmp int
+			if kind == KindString || kind == KindBytes {
+				cutVal := bKeys[ki]
+				if c.cp.opts.NullSemantics == NullSemanticsMongo {
+					cutVal = mongoSortKey(cutVal, ob.desc)
+				}
+				if cutVal.Kind != kind {
+					cmp = CompareForSort(Value{Kind: kind}, bKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+				} else {
+					var sub byte
+					hdrExtra := int64(5)
+					if kind == KindBytes {
+						sub, err = readOneByte(sr)
+						if err != nil {
+							return 0, err
+						}
+						hdrExtra = 6
+					}
+					var lb [4]byte
+					if _, err := io.ReadFull(sr, lb[:]); err != nil {
+						return 0, err
+					}
+					n := int(binary.LittleEndian.Uint32(lb[:]))
+					if int64(n) > kEncLen-hdrExtra {
+						return 0, io.ErrUnexpectedEOF
+					}
+					cmp, err = streamCompareStringBytesToSlice(sr, n, sub, kind, cutVal, ob)
+					if err != nil {
+						return 0, err
+					}
+				}
+			} else {
+				decB := spillDecodeBudget{remEnc: kEncLen - 1, remMem: max(int64(0), kMemBytes-valueElemSize)}
+				kv, err := decodeRadixSpillValueAfterKindBounded(sr, kind, &decB)
+				if err != nil {
+					return 0, err
+				}
+				cmp = CompareForSort(kv, bKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+			}
+			if cmp != 0 {
+				return cmp, nil
+			}
+			if _, err := sr.Seek(nextPos, io.SeekStart); err != nil {
+				return 0, err
+			}
+			pos = nextPos
+		}
+		if a.partSeq != bPart {
+			if a.partSeq < bPart {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		if a.entryIdx != bEntry {
+			if a.entryIdx < bEntry {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		return 0, nil
+	}
+	compareOnDiskToOnDisk := func(a, b pass1Candidate) (int, error) {
+		srA := io.NewSectionReader(rf, a.keysOffset, a.keyEncodedBytes)
+		srB := io.NewSectionReader(rf, b.keysOffset, b.keyEncodedBytes)
+		var posA, posB int64
+		nCheck := int(a.nKeys)
+		if int(b.nKeys) < nCheck {
+			nCheck = int(b.nKeys)
+		}
+		if len(c.cp.orderBy) < nCheck {
+			nCheck = len(c.cp.orderBy)
+		}
+		for ki := 0; ki < nCheck; ki++ {
+			kEncA, kMemA, err := readRadixTopKKeyHeader(srA)
+			if err != nil {
+				return 0, err
+			}
+			kEncB, kMemB, err := readRadixTopKKeyHeader(srB)
+			if err != nil {
+				return 0, err
+			}
+			posA += 16
+			posB += 16
+			nextA := posA + kEncA
+			nextB := posB + kEncB
+			if kEncA < 1 || nextA > a.keyEncodedBytes || kEncB < 1 || nextB > b.keyEncodedBytes {
+				return 0, io.ErrUnexpectedEOF
+			}
+			kbA, err := readOneByte(srA)
+			if err != nil {
+				return 0, err
+			}
+			kbB, err := readOneByte(srB)
+			if err != nil {
+				return 0, err
+			}
+			kindA, kindB := ValueKind(kbA), ValueKind(kbB)
+			ob := c.cp.orderBy[ki]
+			var cmp int
+			if (kindA == KindString || kindA == KindBytes) && kindA == kindB {
+				var subA, subB byte
+				hdrExtra := int64(5)
+				if kindA == KindBytes {
+					if subA, err = readOneByte(srA); err != nil {
+						return 0, err
+					}
+					if subB, err = readOneByte(srB); err != nil {
+						return 0, err
+					}
+					hdrExtra = 6
+				}
+				var lbA, lbB [4]byte
+				if _, err := io.ReadFull(srA, lbA[:]); err != nil {
+					return 0, err
+				}
+				if _, err := io.ReadFull(srB, lbB[:]); err != nil {
+					return 0, err
+				}
+				nA := int(binary.LittleEndian.Uint32(lbA[:]))
+				nB := int(binary.LittleEndian.Uint32(lbB[:]))
+				if int64(nA) > kEncA-hdrExtra || int64(nB) > kEncB-hdrExtra {
+					return 0, io.ErrUnexpectedEOF
+				}
+				cmp, err = streamCompareStringBytesStreams(srA, nA, subA, srB, nB, subB, kindA, ob)
+				if err != nil {
+					return 0, err
+				}
+			} else if (kindA == KindString || kindA == KindBytes) && (kindB == KindString || kindB == KindBytes) {
+				cmp = CompareForSort(Value{Kind: kindA}, Value{Kind: kindB}, c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+			} else if (kindA == KindString || kindA == KindBytes) && kindB != KindArray {
+				cmp = CompareForSort(Value{Kind: kindA}, Value{Kind: kindB}, c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+			} else if (kindB == KindString || kindB == KindBytes) && kindA != KindArray {
+				cmp = CompareForSort(Value{Kind: kindA}, Value{Kind: kindB}, c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+			} else {
+				decA := spillDecodeBudget{remEnc: kEncA - 1, remMem: max(int64(0), kMemA-valueElemSize)}
+				vA, err := decodeRadixSpillValueAfterKindBounded(srA, kindA, &decA)
+				if err != nil {
+					return 0, err
+				}
+				decB := spillDecodeBudget{remEnc: kEncB - 1, remMem: max(int64(0), kMemB-valueElemSize)}
+				vB, err := decodeRadixSpillValueAfterKindBounded(srB, kindB, &decB)
+				if err != nil {
+					return 0, err
+				}
+				cmp = CompareForSort(vA, vB, c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+			}
+			if cmp != 0 {
+				return cmp, nil
+			}
+			if _, err := srA.Seek(nextA, io.SeekStart); err != nil {
+				return 0, err
+			}
+			if _, err := srB.Seek(nextB, io.SeekStart); err != nil {
+				return 0, err
+			}
+			posA = nextA
+			posB = nextB
+		}
+		if a.partSeq != b.partSeq {
+			if a.partSeq < b.partSeq {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		if a.entryIdx != b.entryIdx {
+			if a.entryIdx < b.entryIdx {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		return 0, nil
+	}
+	comparePass1Cand := func(a, b pass1Candidate) int {
+		if !a.keysOnDisk && !b.keysOnDisk {
+			return c.compareTopK(a.orderKeys, a.partSeq, a.entryIdx, b.orderKeys, b.partSeq, b.entryIdx)
+		}
+		var (
+			cmp int
+			err error
+		)
+		switch {
+		case a.keysOnDisk && !b.keysOnDisk:
+			cmp, err = compareOnDiskToKeys(a, b.orderKeys, b.partSeq, b.entryIdx)
+		case !a.keysOnDisk && b.keysOnDisk:
+			cmp, err = compareOnDiskToKeys(b, a.orderKeys, a.partSeq, a.entryIdx)
+			cmp = -cmp
+		default:
+			cmp, err = compareOnDiskToOnDisk(a, b)
+		}
+		if err != nil && pass1CmpErr == nil {
+			pass1CmpErr = err
+		}
+		return cmp
+	}
 	pass1Worse := func(i, j int) bool {
-		return c.compareTopK(pass1Heap[i].orderKeys, pass1Heap[i].partSeq, pass1Heap[i].entryIdx,
-			pass1Heap[j].orderKeys, pass1Heap[j].partSeq, pass1Heap[j].entryIdx) > 0
+		return comparePass1Cand(pass1Heap[i], pass1Heap[j]) > 0
 	}
 	pass1Push := func(cand pass1Candidate) {
 		pass1Heap = append(pass1Heap, cand)
@@ -13435,7 +13902,8 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		cutEntry int,
 		extraBaseHolders int32,
 		extraBaseHeld int64,
-	) (keys []Value, keyHeld int64, keyHolders int32, lost bool, err error) {
+		allowOnDiskFallback bool,
+	) (keys []Value, keyHeld int64, keyHolders int32, lost bool, keysOnDisk bool, err error) {
 		remKeyBytes := hdr.keyEncodedBytes
 		var keyStack [8]Value
 		useStack := true
@@ -13488,15 +13956,20 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				keyHeld = 0
 				keyHolders = 0
 			}
+			keys = nil
 		}
 		cmpState := 0
 		for ki := uint32(0); ki < hdr.nKeys; ki++ {
 			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(reader)
 			if khErr != nil {
 				releaseKeyMem()
-				return nil, 0, 0, false, khErr
+				return nil, 0, 0, false, false, khErr
 			}
 			remKeyBytes -= 16
+			if kEncLen < 1 || kEncLen > remKeyBytes {
+				releaseKeyMem()
+				return nil, 0, 0, false, false, io.ErrUnexpectedEOF
+			}
 			// Charge only payload bytes per key; slice element slots are
 			// reserved lazily when growing past the 8-slot stack buffer or on clone.
 			kPayloadMem := kMemBytes - valueElemSize
@@ -13506,9 +13979,10 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			kindByte, kErr := readOneByte(reader)
 			if kErr != nil {
 				releaseKeyMem()
-				return nil, 0, 0, false, kErr
+				return nil, 0, 0, false, false, kErr
 			}
 			remKeyBytes--
+			keyRemEnc := kEncLen - 1
 			kind := ValueKind(kindByte)
 			var kv Value
 			compared := false
@@ -13532,21 +14006,35 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				} else {
 					var sub byte
 					if kind == KindBytes {
+						if keyRemEnc < 1 {
+							releaseKeyMem()
+							return nil, 0, 0, false, false, io.ErrUnexpectedEOF
+						}
 						var sErr error
 						sub, sErr = readOneByte(reader)
 						if sErr != nil {
 							releaseKeyMem()
-							return nil, 0, 0, false, sErr
+							return nil, 0, 0, false, false, sErr
 						}
 						remKeyBytes--
+						keyRemEnc--
+					}
+					if keyRemEnc < 4 {
+						releaseKeyMem()
+						return nil, 0, 0, false, false, io.ErrUnexpectedEOF
 					}
 					var lenBuf [4]byte
 					if _, lErr := io.ReadFull(reader, lenBuf[:]); lErr != nil {
 						releaseKeyMem()
-						return nil, 0, 0, false, lErr
+						return nil, 0, 0, false, false, lErr
 					}
 					remKeyBytes -= 4
+					keyRemEnc -= 4
 					n := int(binary.LittleEndian.Uint32(lenBuf[:]))
+					if int64(n) > keyRemEnc || int64(n) > kPayloadMem {
+						releaseKeyMem()
+						return nil, 0, 0, false, false, io.ErrUnexpectedEOF
+					}
 					cutBytes := cutVal.Bytes
 					decided := false
 					sortCmp := 0
@@ -13588,9 +14076,10 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 							}
 							if _, rErr := io.ReadFull(reader, cmpBuf[:want]); rErr != nil {
 								releaseKeyMem()
-								return nil, 0, 0, false, rErr
+								return nil, 0, 0, false, false, rErr
 							}
 							remKeyBytes -= int64(want)
+							keyRemEnc -= int64(want)
 							if rawCmp := bytes.Compare(cmpBuf[:want], cutBytes[off:off+want]); rawCmp != 0 {
 								sortCmp = rawCmp
 								if ob.desc {
@@ -13621,14 +14110,31 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					if sortCmp < 0 {
 						cmpState = -1
 					}
-					if kPayloadMem > 0 {
-						if !acquireReplayMem(kPayloadMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld) {
-							releaseKeyMem()
+					// If we already switched to keysOnDisk mode or cannot reserve
+					// kPayloadMem in Pass 1, skip the unread tail of this key and
+					// continue evaluating remaining keys/tie-breakers before deciding!
+					if keysOnDisk || (kPayloadMem > 0 && !acquireReplayMem(kPayloadMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld)) {
+						if !keysOnDisk {
 							if cErr := ctx.Err(); cErr != nil {
-								return nil, 0, 0, false, cErr
+								releaseKeyMem()
+								return nil, 0, 0, false, false, cErr
 							}
-							return nil, 0, 0, false, ErrMemoryLimitExceeded
+							if !allowOnDiskFallback {
+								releaseKeyMem()
+								return nil, 0, 0, false, false, ErrMemoryLimitExceeded
+							}
+							releaseKeyMem()
+							keysOnDisk = true
 						}
+						if keyRemEnc > 0 {
+							if skipErr := skipSpillBytesCtx(keyRemEnc); skipErr != nil {
+								return nil, 0, 0, false, false, skipErr
+							}
+							remKeyBytes -= keyRemEnc
+						}
+						continue
+					}
+					if kPayloadMem > 0 {
 						keyHeld += kPayloadMem
 						keyHolders++
 					}
@@ -13643,7 +14149,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					if off < n {
 						if _, rErr := io.ReadFull(reader, data[off:]); rErr != nil {
 							releaseKeyMem()
-							return nil, 0, 0, false, rErr
+							return nil, 0, 0, false, false, rErr
 						}
 						remKeyBytes -= int64(n - off)
 					}
@@ -13653,36 +14159,65 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 						kv = Value{Kind: KindString, Bytes: data}
 					}
 					if err := ensureKeySlot(); err != nil {
+						if errors.Is(err, ErrMemoryLimitExceeded) && allowOnDiskFallback {
+							releaseKeyMem()
+							keysOnDisk = true
+							continue
+						}
 						releaseKeyMem()
-						return nil, 0, 0, false, err
+						return nil, 0, 0, false, false, err
 					}
 					keys = append(keys, kv)
 					continue
 				}
 			}
+			if keysOnDisk && (!hasCutoff || cmpState != 0 || int(ki) >= len(c.cp.orderBy) || int(ki) >= len(cutKeys)) {
+				if keyRemEnc > 0 {
+					if skipErr := skipSpillBytesCtx(keyRemEnc); skipErr != nil {
+						return nil, 0, 0, false, false, skipErr
+					}
+					remKeyBytes -= keyRemEnc
+				}
+				continue
+			}
 			if kPayloadMem > 0 {
 				if !acquireReplayMem(kPayloadMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld) {
-					releaseKeyMem()
 					if cErr := ctx.Err(); cErr != nil {
-						return nil, 0, 0, false, cErr
+						releaseKeyMem()
+						return nil, 0, 0, false, false, cErr
 					}
-					return nil, 0, 0, false, ErrMemoryLimitExceeded
+					if !allowOnDiskFallback {
+						releaseKeyMem()
+						return nil, 0, 0, false, false, ErrMemoryLimitExceeded
+					}
+					releaseKeyMem()
+					keysOnDisk = true
+					if keyRemEnc > 0 {
+						if skipErr := skipSpillBytesCtx(keyRemEnc); skipErr != nil {
+							return nil, 0, 0, false, false, skipErr
+						}
+						remKeyBytes -= keyRemEnc
+					}
+					continue
 				}
 				keyHeld += kPayloadMem
 				keyHolders++
 			}
+			decBudget := spillDecodeBudget{remEnc: keyRemEnc, remMem: kPayloadMem}
 			var kvErr error
-			kv, kvErr = decodeRadixSpillValueAfterKind(reader, kind)
+			kv, kvErr = decodeRadixSpillValueAfterKindBounded(reader, kind, &decBudget)
 			if kvErr != nil {
 				releaseKeyMem()
-				return nil, 0, 0, false, kvErr
+				return nil, 0, 0, false, false, kvErr
 			}
-			remKeyBytes -= kEncLen - 1
-			if err := ensureKeySlot(); err != nil {
-				releaseKeyMem()
-				return nil, 0, 0, false, err
+			remKeyBytes -= keyRemEnc - decBudget.remEnc
+			if decBudget.remEnc > 0 {
+				if skipErr := skipSpillBytesCtx(decBudget.remEnc); skipErr != nil {
+					releaseKeyMem()
+					return nil, 0, 0, false, false, skipErr
+				}
+				remKeyBytes -= decBudget.remEnc
 			}
-			keys = append(keys, kv)
 			if !compared && hasCutoff && cmpState == 0 && int(ki) < len(c.cp.orderBy) && int(ki) < len(cutKeys) {
 				ob := c.cp.orderBy[ki]
 				cmp := CompareForSort(kv, cutKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
@@ -13694,6 +14229,22 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					cmpState = -1
 				}
 			}
+			if keysOnDisk {
+				if kPayloadMem > 0 {
+					releaseKeyMem()
+				}
+				continue
+			}
+			if err := ensureKeySlot(); err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) && allowOnDiskFallback {
+					releaseKeyMem()
+					keysOnDisk = true
+					continue
+				}
+				releaseKeyMem()
+				return nil, 0, 0, false, false, err
+			}
+			keys = append(keys, kv)
 		}
 		if !lost && hasCutoff && cmpState == 0 {
 			if hdr.partSeq > cutPart || (hdr.partSeq == cutPart && hdr.entryIdx >= cutEntry) {
@@ -13704,19 +14255,26 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			releaseKeyMem()
 			if skipBytes := remKeyBytes + hdr.rowEncodedBytes; skipBytes > 0 {
 				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
-					return nil, 0, 0, true, skipErr
+					return nil, 0, 0, true, false, skipErr
 				}
 			}
-			return nil, 0, 0, true, nil
+			return nil, 0, 0, true, false, nil
+		}
+		if keysOnDisk {
+			releaseKeyMem()
+			return nil, 0, 0, false, true, nil
 		}
 		if useStack && len(keys) > 0 {
 			sliceMem := int64(len(keys)) * valueElemSize
 			if !acquireReplayMem(sliceMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld) {
 				releaseKeyMem()
 				if cErr := ctx.Err(); cErr != nil {
-					return nil, 0, 0, false, cErr
+					return nil, 0, 0, false, false, cErr
 				}
-				return nil, 0, 0, false, ErrMemoryLimitExceeded
+				if allowOnDiskFallback {
+					return nil, 0, 0, false, true, nil
+				}
+				return nil, 0, 0, false, false, ErrMemoryLimitExceeded
 			}
 			keyHeld += sliceMem
 			keyHolders++
@@ -13724,7 +14282,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			copy(owned, keys)
 			keys = owned
 		}
-		return keys, keyHeld, keyHolders, false, nil
+		return keys, keyHeld, keyHolders, false, false, nil
 	}
 
 	// Lazily seed pass1Heap with pinned references to existing global heap
@@ -13781,7 +14339,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	}
 
 	snapshotCutoff := func(includePass1 bool) (hasCutoff bool, keys []Value, partSeq int64, entryIdx int, pin *radixTopKKeyPin) {
-		if includePass1 && len(pass1Heap) >= c.keep && c.keep > 0 {
+		if includePass1 && len(pass1Heap) >= c.keep && c.keep > 0 && !pass1Heap[0].keysOnDisk {
 			r := pass1Heap[0]
 			hasCutoff, keys, partSeq, entryIdx = true, r.orderKeys, r.partSeq, r.entryIdx
 		}
@@ -13807,6 +14365,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return hasCutoff, keys, partSeq, entryIdx, pin
 	}
 
+	var filePos int64
 	for itemIdx := 0; ; itemIdx++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -13825,11 +14384,14 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
+		keysOffset := filePos + 60
+		filePos = keysOffset + hdr.keyEncodedBytes + hdr.rowEncodedBytes
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(true)
-		candKeys, candKeyHeld, candHolders, lost, decErr := decodeKeysIncremental(
+		candKeys, candKeyHeld, candHolders, lost, candOnDisk, decErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
 			pass1Holders+pass1CapHolders,
 			pass1HeldBytes+pass1CapMem,
+			true,
 		)
 		c.unpinTopKKey(cutPin)
 		if decErr != nil {
@@ -13849,12 +14411,16 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 		}
 		cand := pass1Candidate{
-			itemIdx:   itemIdx,
-			partSeq:   hdr.partSeq,
-			entryIdx:  hdr.entryIdx,
-			orderKeys: candKeys,
-			keyMem:    candKeyHeld,
-			holders:   candHolders,
+			itemIdx:         itemIdx,
+			partSeq:         hdr.partSeq,
+			entryIdx:        hdr.entryIdx,
+			orderKeys:       candKeys,
+			keyMem:          candKeyHeld,
+			holders:         candHolders,
+			keysOffset:      keysOffset,
+			keyEncodedBytes: hdr.keyEncodedBytes,
+			nKeys:           hdr.nKeys,
+			keysOnDisk:      candOnDisk,
 		}
 		if !pass1Seeded {
 			if err := seedPass1FromGlobal(cand.holders, cand.keyMem); err != nil {
@@ -13872,35 +14438,98 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				return err
 			}
 			pass1Push(cand)
-		} else if c.compareTopK(cand.orderKeys, cand.partSeq, cand.entryIdx,
-			pass1Heap[0].orderKeys, pass1Heap[0].partSeq, pass1Heap[0].entryIdx) < 0 {
+		} else if comparePass1Cand(cand, pass1Heap[0]) < 0 {
 			pass1ReplaceRoot(cand)
 		} else if cand.holders > 0 {
 			c.releaseActiveMemHolders(cand.keyMem, cand.holders)
 		}
+		if pass1CmpErr != nil {
+			return pass1CmpErr
+		}
 	}
 
-	// Release all Pass 1 decoded keys and global pins IN PLACE while keeping
-	// only the selected spill item indices inside the existing pass1Heap
-	// backing array so transitioning to Pass 2 never requires a second
-	// allocation at peak memory.
-	nSelected := 0
+	// Keep ONLY spill candidates (itemIdx >= 0) first, releasing any seeded
+	// global pins immediately, then merge against the live global heap in
+	// best-first order with zero extra memory so Pass 2 never materializes a
+	// provisional wide row that loses to a better spill or global candidate.
+	nSpill := 0
 	for i := range pass1Heap {
 		if pass1Heap[i].keyPin != nil {
 			c.unpinTopKKey(pass1Heap[i].keyPin)
 			pass1Heap[i].keyPin = nil
 		}
+		if pass1Heap[i].itemIdx >= 0 {
+			if nSpill != i {
+				pass1Heap[nSpill] = pass1Heap[i]
+			}
+			nSpill++
+		}
+	}
+	for i := nSpill; i < len(pass1Heap); i++ {
+		pass1Heap[i] = pass1Candidate{}
+	}
+	pass1Heap = pass1Heap[:nSpill]
+	if nSpill == 0 {
+		releasePass1()
+		return nil
+	}
+	if nSpill > 1 {
+		sort.Slice(pass1Heap, func(i, j int) bool {
+			return comparePass1Cand(pass1Heap[i], pass1Heap[j]) < 0
+		})
+		if pass1CmpErr != nil {
+			return pass1CmpErr
+		}
+	}
+	// Exact merged Top-K cutoff against live c.topKHeap: pass1Heap[mid] belongs
+	// in the merged top c.keep iff mid + betterGlobal(pass1Heap[mid]) < c.keep.
+	keepSpill := nSpill
+	if c.keep > 0 {
+		c.mu.Lock()
+		lo, hi := 0, nSpill
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			cand := pass1Heap[mid]
+			betterGlobal := 0
+			for gi := range c.topKHeap {
+				gr := &c.topKHeap[gi]
+				var gBetter bool
+				if !cand.keysOnDisk {
+					gBetter = c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, cand.orderKeys, cand.partSeq, cand.entryIdx) < 0
+				} else {
+					cmp, err := compareOnDiskToKeys(cand, gr.orderKeys, gr.partSeq, gr.entryIdx)
+					if err != nil && pass1CmpErr == nil {
+						pass1CmpErr = err
+					}
+					gBetter = cmp > 0
+				}
+				if gBetter {
+					betterGlobal++
+					if mid+betterGlobal >= c.keep {
+						break
+					}
+				}
+			}
+			if mid+betterGlobal < c.keep {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		keepSpill = lo
+		c.mu.Unlock()
+		if pass1CmpErr != nil {
+			return pass1CmpErr
+		}
+	}
+	// Release all Pass 1 decoded keys IN PLACE while retaining only the exact
+	// surviving spill item indices inside the existing pass1Heap backing array.
+	for i := range pass1Heap {
 		pass1Heap[i].orderKeys = nil
 		pass1Heap[i].keyMem = 0
 		pass1Heap[i].holders = 0
-		if pass1Heap[i].itemIdx >= 0 {
-			if nSelected != i {
-				pass1Heap[nSelected] = pass1Heap[i]
-			}
-			nSelected++
-		}
 	}
-	for i := nSelected; i < len(pass1Heap); i++ {
+	for i := keepSpill; i < len(pass1Heap); i++ {
 		pass1Heap[i] = pass1Candidate{}
 	}
 	if pass1Holders > 0 {
@@ -13908,11 +14537,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		pass1HeldBytes = 0
 		pass1Holders = 0
 	}
-	if nSelected == 0 {
+	if keepSpill == 0 {
 		releasePass1()
 		return nil
 	}
-	pass1Heap = pass1Heap[:nSelected]
+	pass1Heap = pass1Heap[:keepSpill]
 	sort.Slice(pass1Heap, func(i, j int) bool {
 		return pass1Heap[i].itemIdx < pass1Heap[j].itemIdx
 	})
@@ -13956,9 +14585,10 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		selPos++
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
-		orderKeys, keyHeld, itemHolders, lost, keyErr := decodeKeysIncremental(
+		orderKeys, keyHeld, itemHolders, lost, _, keyErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
 			pass1CapHolders, pass1CapMem,
+			false,
 		)
 		c.unpinTopKKey(cutPin)
 		if keyErr != nil {
@@ -14033,7 +14663,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
-		rowVals, rowErr := decodeRadixTopKItemRow(reader)
+		rowVals, rowErr := decodeRadixTopKItemRowBounded(reader, hdr.rowEncodedBytes, rowMem)
 		if rowErr != nil {
 			if itemHolders > 0 {
 				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)

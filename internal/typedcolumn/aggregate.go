@@ -646,6 +646,7 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
+	var chunkScratch [pforChunkSize]uint32
 	pos := uint32PFORHeaderBytes
 	for off := 0; off < rows; off += pforChunkSize {
 		chunkLen := min(pforChunkSize, rows-off)
@@ -659,11 +660,17 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 			return 0, errUint32PFORInvalidBitWidth(b, maxBW)
 		}
 		packedLen := (chunkLen*b + 7) >> 3
+		needsRangeCheck := maxBW == 32 || (uint32(1)<<maxBW) > cardinality
+		dstChunk := chunkScratch[:chunkLen]
 		if b == maxBW {
 			if len(raw)-pos < packedLen {
 				return 0, errUint32PFORTruncatedPayload()
 			}
-			if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
+			if needsRangeCheck {
+				if err := unpackUint32Bits(dstChunk, raw[pos:pos+packedLen], b); err != nil {
+					return 0, err
+				}
+			} else if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
 				if raw[pos+packedLen-1]>>remBits != 0 {
 					return 0, errUint32PFORNonZeroPadding()
 				}
@@ -685,7 +692,11 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 			if len(raw)-pos < packedLen {
 				return 0, errUint32PFORTruncatedPayload()
 			}
-			if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
+			if needsRangeCheck {
+				if err := unpackUint32Bits(dstChunk, raw[pos:pos+packedLen], b); err != nil {
+					return 0, err
+				}
+			} else if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
 				if raw[pos+packedLen-1]>>remBits != 0 {
 					return 0, errUint32PFORNonZeroPadding()
 				}
@@ -720,8 +731,15 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 				if resBits < 32 && res >= (uint32(1)<<resBits) {
 					return 0, errUint32PFORNonZeroPadding()
 				}
-				if shifted := res << b; shifted >= cardinality {
-					return 0, errUint32PFORCodeOutOfRange(shifted, cardinality)
+				if needsRangeCheck {
+					dstChunk[idx] |= res << b
+				}
+			}
+		}
+		if needsRangeCheck {
+			for _, v := range dstChunk {
+				if v >= cardinality {
+					return 0, errUint32PFORCodeOutOfRange(v, cardinality)
 				}
 			}
 		}

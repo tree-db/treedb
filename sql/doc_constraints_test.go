@@ -2539,6 +2539,66 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT payload FROM json_sel_src WHERE id = 2 UNION SELECT CAST('"123"' AS JSONB)) u`).Scan(&uCnt); err != nil || uCnt != 1 {
 				t.Fatalf("UNION distinct decoded+CAST \"123\" count = %d err=%v, want 1", uCnt, err)
 			}
+
+			// #49 (Codex P2 PRRT_kwDOWSOVKs7J3AFz + PRRT_kwDOWSOVKs7J3AF5):
+			// (a) Mixed decoded/CAST conditionals in ON CONFLICT DO UPDATE (COALESCE, CASE, NULL).
+			for _, tc49 := range []struct {
+				sql  string
+				want string
+			}{
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, CAST('{}' AS JSONB))`, `"123"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"hello"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, CAST('{}' AS JSONB))`, `"hello"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(NULL, EXCLUDED.payload, CAST('{}' AS JSONB))`, `"123"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(CAST('{}' AS JSONB), EXCLUDED.payload)`, `{}`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = CASE WHEN EXCLUDED.id > 0 THEN EXCLUDED.payload ELSE CAST('{}' AS JSONB) END`, `"123"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"hello"', 'x') ON CONFLICT (id) DO UPDATE SET payload = CASE WHEN EXCLUDED.id > 0 THEN EXCLUDED.payload ELSE CAST('{}' AS JSONB) END`, `"hello"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = CASE WHEN EXCLUDED.id < 0 THEN EXCLUDED.payload ELSE CAST('{}' AS JSONB) END`, `{}`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, NULL)`, `"123"`},
+			} {
+				if _, err := db.ExecContext(ctx, tc49.sql); err != nil {
+					t.Fatalf("mixed JSON conditional %s: %v", tc49.sql, err)
+				}
+				if got := readPayload(1); got != tc49.want {
+					t.Fatalf("mixed JSON conditional %s got %s, want %s", tc49.sql, got, tc49.want)
+				}
+			}
+			// (b) Also verify NULL EXCLUDED.payload falls back to CAST('{}' AS JSONB) in nullable table.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) VALUES (95, '"old"')`); err != nil {
+				t.Fatalf("seed json_sel_dst 95: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) VALUES (95, NULL) ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, CAST('{}' AS JSONB))`); err != nil {
+				t.Fatalf("COALESCE(NULL, CAST) on json_sel_dst: %v", err)
+			}
+			if got, ok := readDstPayload(95); !ok || got != `{}` {
+				t.Fatalf("json_sel_dst(95).payload = (%q, ok=%v), want {}", got, ok)
+			}
+			// (c) 3-branch UNION ALL preserving JSONB metadata across NULL-only middle branch.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 100, CAST('{}' AS JSONB) UNION ALL SELECT 101, NULL UNION ALL SELECT id + 101, payload FROM json_sel_src WHERE id IN (1, 2)`); err != nil {
+				t.Fatalf("3-branch UNION ALL CAST+NULL+decoded: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 109, payload FROM json_sel_src WHERE id IN (1, 2) UNION ALL SELECT 112, NULL UNION ALL SELECT 113, CAST('{}' AS JSONB)`); err != nil {
+				t.Fatalf("3-branch UNION ALL decoded+NULL+CAST: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{100, `{}`},
+				{102, `"hello"`},
+				{103, `"123"`},
+				{110, `"hello"`},
+				{111, `"123"`},
+				{113, `{}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from 3-branch UNION ALL = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			for _, nullID := range []int64{101, 112} {
+				if got, ok := readDstPayload(nullID); ok {
+					t.Fatalf("json_sel_dst(%d).payload = %q, want NULL", nullID, got)
+				}
+			}
 		})
 	}
 }

@@ -7206,15 +7206,45 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 			} else if hasDefaultVal != nil && hasDefaultVal[i] {
 				op.Val = defaultVals[i]
 			} else {
-				v, err := compiledExprs[i].eval(row)
-				if err != nil {
-					return nil, lease, err
-				}
-				if dc != nil && rowCols[i] != nil && rowCols[i].Type == collections.RowColJSON && rowCols[i].ArrayElementType == "" && v.Kind == query.KindString {
-					if exprIsJSON(a.Value, func(id *IdentExpr) bool { return memTableColIsJSON(res.joinedTbl, id) }) {
-						if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
-							v = query.StringValue(string(quoted))
+				var (
+					v   query.Value
+					err error
+				)
+				if dc != nil && rowCols[i] != nil && rowCols[i].Type == collections.RowColJSON && rowCols[i].ArrayElementType == "" {
+					idIsJSON := func(id *IdentExpr) bool { return memTableColIsJSON(res.joinedTbl, id) }
+					if exprHasMixedJSON(a.Value, idIsJSON) {
+						evalSub := func(sub Expr) (query.Value, error) {
+							ce, cErr := compileMemExpr(sub, res.joinedTbl, params)
+							if cErr != nil {
+								return query.Value{}, cErr
+							}
+							return ce.eval(row)
 						}
+						var isDec bool
+						v, isDec, err = evalExprWithJSONProvenance(a.Value, idIsJSON, evalSub)
+						if err != nil {
+							return nil, lease, err
+						}
+						if v.Kind == query.KindString && isDec {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+							}
+						}
+					} else {
+						v, err = compiledExprs[i].eval(row)
+						if err != nil {
+							return nil, lease, err
+						}
+						if v.Kind == query.KindString && exprIsJSON(a.Value, idIsJSON) {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+							}
+						}
+					}
+				} else {
+					v, err = compiledExprs[i].eval(row)
+					if err != nil {
+						return nil, lease, err
 					}
 				}
 				op.Val = v

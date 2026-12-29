@@ -1494,6 +1494,7 @@ func execInsertOnConflictInTxWithTargetInner(
 
 		// Evaluate all SET assignments.
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
+		mixedJSONEncoded := make([]bool, len(stmt.OnConflict.Assignments))
 		var (
 			defEnumCols       map[string]*persistedUserType
 			defEnumColsLoaded bool
@@ -1601,6 +1602,39 @@ func execInsertOnConflictInTxWithTargetInner(
 					}
 				}
 			}
+			if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && !isDefaultKeywordExpr(assign.Value) {
+				dc := meta.Options.DocumentConstraints
+				targetCol := resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
+				if tc, _, hasTC := docConstraintsColumnByName(dc, targetCol); hasTC && tc.Type == collections.RowColJSON && tc.ToRowColumnDef().ArrayElementType == "" {
+					idIsJSON := onConflictIdentIsJSON(dc, stmt.Table)
+					if exprHasMixedJSON(assign.Value, idIsJSON) {
+						evalSub := func(sub Expr) (query.Value, error) {
+							normSub := normalizeOnConflictExpr(sub, stmt.Table)
+							ce, cErr := compileMemExpr(normSub, evalTbl, params)
+							if cErr != nil {
+								return query.Value{}, cErr
+							}
+							return ce.eval(evalRow)
+						}
+						v, isDec, eErr := evalExprWithJSONProvenance(assign.Value, idIsJSON, evalSub)
+						if eErr != nil {
+							rollbackStmt()
+							return 0, target, nil, eErr
+						}
+						if v.Kind == query.KindMissing {
+							v = query.NullValue()
+						}
+						if v.Kind == query.KindString && isDec {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+								mixedJSONEncoded[aIdx] = true
+							}
+						}
+						evaluatedVals[aIdx] = v
+						continue
+					}
+				}
+			}
 			normVal := normalizeOnConflictExpr(assign.Value, stmt.Table)
 			ce, cErr := compileMemExpr(normVal, evalTbl, params)
 			if cErr != nil {
@@ -1621,6 +1655,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		var (
 			replDoc     []byte
 			replRawJSON []byte
+			docChanged  = true
 		)
 		if meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
@@ -1873,7 +1908,7 @@ func execInsertOnConflictInTxWithTargetInner(
 								}
 							}
 						}
-						if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, stmt.Table, assign.Value) {
+						if !mixedJSONEncoded[aIdx] && rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, stmt.Table, assign.Value) {
 							if quoted, mErr := json.Marshal(op.Val.AsString()); mErr == nil {
 								op.Val = query.StringValue(string(quoted))
 								evaluatedVals[aIdx] = op.Val
@@ -1933,7 +1968,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 			var patchedJSON []byte
 			var pErr error
-			replDoc, patchedJSON, _, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
+			replDoc, patchedJSON, docChanged, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
 			if pErr != nil {
 				rollbackStmt()
 				return 0, target, nil, pErr
@@ -1980,26 +2015,28 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 		}
 
-		prevDocCopy := append([]byte(nil), existingDoc...)
-		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
-			rollbackStmt()
-			return 0, target, nil, rErr
-		}
-		undoLog = append(undoLog, undoEntry{
-			id:          append([]byte(nil), conflictID...),
-			existed:     true,
-			prevDoc:     prevDocCopy,
-			hadPrevRaw:  hasStagedRaw,
-			prevRawJSON: stagedRaw,
-		})
-		if format == collections.DocumentFormatTemplateV1 {
-			if len(replRawJSON) > 0 {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
-				if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
-					conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+		if docChanged {
+			prevDocCopy := append([]byte(nil), existingDoc...)
+			if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
+				rollbackStmt()
+				return 0, target, nil, rErr
+			}
+			undoLog = append(undoLog, undoEntry{
+				id:          append([]byte(nil), conflictID...),
+				existed:     true,
+				prevDoc:     prevDocCopy,
+				hadPrevRaw:  hasStagedRaw,
+				prevRawJSON: stagedRaw,
+			})
+			if format == collections.DocumentFormatTemplateV1 {
+				if len(replRawJSON) > 0 {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
+					if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+						conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+					}
+				} else {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 				}
-			} else {
-				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 			}
 		}
 		if wantReturning {
@@ -2301,12 +2338,12 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 // normalizeOnConflictExpr rewrites case variations of EXCLUDED.<col> and
 // <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
 // memTable.resolvePath matches them regardless of SQL identifier casing.
-func onConflictExprIsJSON(dc *collections.DocumentConstraints, table string, expr Expr) bool {
+func onConflictIdentIsJSON(dc *collections.DocumentConstraints, table string) func(*IdentExpr) bool {
 	if dc == nil {
-		return false
+		return nil
 	}
 	bareTable := bareTableQualifier(table)
-	return exprIsJSON(expr, func(id *IdentExpr) bool {
+	return func(id *IdentExpr) bool {
 		if len(id.Parts) == 0 {
 			return false
 		}
@@ -2319,7 +2356,136 @@ func onConflictExprIsJSON(dc *collections.DocumentConstraints, table string, exp
 		field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
 		col, _, ok := docConstraintsColumnByName(dc, field)
 		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
-	})
+	}
+}
+
+func onConflictExprIsJSON(dc *collections.DocumentConstraints, table string, expr Expr) bool {
+	if dc == nil {
+		return false
+	}
+	return exprIsJSON(expr, onConflictIdentIsJSON(dc, table))
+}
+
+func exprHasMixedJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
+	if expr == nil {
+		return false
+	}
+	var hasDecoded, hasOther bool
+	var walk func(Expr)
+	walk = func(cur Expr) {
+		switch e := cur.(type) {
+		case *FuncExpr:
+			if e.Name == "COALESCE" {
+				for _, arg := range e.Args {
+					if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+						continue
+					}
+					walk(arg)
+				}
+				return
+			}
+			if e.Name == "NULLIF" && len(e.Args) >= 1 {
+				walk(e.Args[0])
+				return
+			}
+		case *CaseExpr:
+			for _, w := range e.Whens {
+				if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+					continue
+				}
+				walk(w.Result)
+			}
+			if e.Else != nil {
+				if lit, ok := e.Else.(*LiteralExpr); !ok || lit.Val.Kind != query.KindNull {
+					walk(e.Else)
+				}
+			}
+			return
+		}
+		if exprIsJSON(cur, identIsJSON) {
+			hasDecoded = true
+		} else {
+			hasOther = true
+		}
+	}
+	walk(expr)
+	return hasDecoded && hasOther
+}
+
+func evalExprWithJSONProvenance(
+	expr Expr,
+	identIsJSON func(*IdentExpr) bool,
+	evalSub func(Expr) (query.Value, error),
+) (query.Value, bool, error) {
+	switch e := expr.(type) {
+	case *FuncExpr:
+		if e.Name == "COALESCE" {
+			for _, arg := range e.Args {
+				v, dec, err := evalExprWithJSONProvenance(arg, identIsJSON, evalSub)
+				if err != nil {
+					return query.Value{}, false, err
+				}
+				if !v.IsNullOrMissing() {
+					return v, dec, nil
+				}
+			}
+			return query.NullValue(), false, nil
+		}
+		if e.Name == "NULLIF" && len(e.Args) >= 2 {
+			v0, dec0, err := evalExprWithJSONProvenance(e.Args[0], identIsJSON, evalSub)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			v1, err := evalSub(e.Args[1])
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			if !v0.IsNullOrMissing() && !v1.IsNullOrMissing() {
+				if cmp, ok := query.CompareValues(v0, v1, query.NullSemanticsSQL); ok && cmp == 0 {
+					return query.NullValue(), false, nil
+				}
+			}
+			return v0, dec0, nil
+		}
+	case *CaseExpr:
+		var operandVal query.Value
+		hasOperand := e.Operand != nil
+		if hasOperand {
+			var err error
+			operandVal, err = evalSub(e.Operand)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+		}
+		for _, w := range e.Whens {
+			cv, err := evalSub(w.Cond)
+			if err != nil {
+				return query.Value{}, false, err
+			}
+			matched := false
+			if hasOperand {
+				if !operandVal.IsNullOrMissing() && !cv.IsNullOrMissing() {
+					if cmp, ok := query.CompareValues(operandVal, cv, query.NullSemanticsSQL); ok && cmp == 0 {
+						matched = true
+					}
+				}
+			} else {
+				matched = cv.Kind == query.KindBool && cv.Bool
+			}
+			if matched {
+				return evalExprWithJSONProvenance(w.Result, identIsJSON, evalSub)
+			}
+		}
+		if e.Else != nil {
+			return evalExprWithJSONProvenance(e.Else, identIsJSON, evalSub)
+		}
+		return query.NullValue(), false, nil
+	}
+	v, err := evalSub(expr)
+	if err != nil {
+		return query.Value{}, false, err
+	}
+	return v, exprIsJSON(expr, identIsJSON), nil
 }
 
 func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {

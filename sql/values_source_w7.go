@@ -484,9 +484,15 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 				rhsRows = encodeDecodedJSONStringCol(rhsRows, i)
 			}
 		}
-		for i, isJSONB := range res.asJSONBCols {
-			if isJSONB && !rhsTbl.isJSONB(i) {
-				res.asJSONBCols[i] = false
+		for i := range res.columns {
+			lhsJSONB := res.isJSONB(i)
+			rhsJSONB := rhsTbl.isJSONB(i)
+			if lhsJSONB && !rhsJSONB {
+				if !allRowsNullOrMissing(rhsRows, i) {
+					res.asJSONBCols[i] = false
+				}
+			} else if !lhsJSONB && rhsJSONB && allRowsNullOrMissing(rows, i) {
+				markAsPGArrayCol(&res.asJSONBCols, i)
 			}
 		}
 		for i, typ := range res.scalarTypes {

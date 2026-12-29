@@ -2503,10 +2503,22 @@ type columnBlockCache struct {
 }
 
 const (
-	columnBlockCacheMemCheckIntervalNS int64 = int64(50 * time.Millisecond)
-	columnBlockCacheMemHighWaterPct    int64 = 78
-	columnBlockCacheMemTargetPct       int64 = 65
+	columnBlockCacheMemCheckIntervalNS   int64 = int64(50 * time.Millisecond)
+	columnBlockCacheMemHighWaterPct      int64 = 78
+	columnBlockCacheMemTargetPct         int64 = 65
+	columnBlockCacheMemTrimFloorLimitDiv int64 = 16 // emergency trim retention cap: 6.25% of GOMEMLIMIT
 )
+
+func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
+	minFloor := c.maxBytes / 4
+	// Keep emergency retention capped at GOMEMLIMIT/16 (the legacy
+	// (GOMEMLIMIT/4)/4 bound) so raising normal cache budgets up to
+	// GOMEMLIMIT/2 does not raise the memory-pressure shedding floor.
+	if q := limit / columnBlockCacheMemTrimFloorLimitDiv; q < minFloor {
+		minFloor = q
+	}
+	return minFloor
+}
 
 func (c *columnBlockCache) dictColSoftCap() int64 {
 	return (c.maxBytes * 3) / 4
@@ -4182,10 +4194,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	if excess <= 0 {
 		return
 	}
-	minFloor := c.maxBytes / 4
-	if q := limit / 4; q < minFloor {
-		minFloor = q
-	}
+	minFloor := c.memTrimFloorBytes(limit)
 	curCache := c.usedBytes.Load()
 	avail := curCache - minFloor
 	if avail <= 0 {

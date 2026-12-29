@@ -169,7 +169,7 @@ func TestColumnBlockCache_W12_MemoryLimitAdaptiveShedding(t *testing.T) {
 		t.Fatalf("double-trimmed within same GC cycle: afterTrim1=%d afterSecondCall=%d", afterTrim1, got)
 	}
 
-	// 5. Next GC cycle with persistent pressure trims down to minFloor (maxBytes/4 = 4 MiB)
+	// 5. Next GC cycle with persistent pressure trims down to minFloor (min(maxBytes/4, limit/16))
 	// and never violates budget or drops below 0.
 	simGCCycle.Store(11)
 	simUsed.Store(19 << 20)
@@ -696,15 +696,15 @@ func TestColumnBlockCache_W12_ZeroCopyScanChecksMemoryPressure(t *testing.T) {
 }
 
 func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testing.T) {
-	// 16 MiB cache, 20 MiB GOMEMLIMIT -> 4 MiB floor. Two 3 MiB entries (6 MiB
-	// total) give a 2 MiB floor allowance; evicting either 3 MiB entry would
-	// drop below the 4 MiB floor, so neither may be removed.
+	// 16 MiB cache, 64 MiB GOMEMLIMIT -> min(16/4, 64/16) = 4 MiB floor. Two 3 MiB
+	// entries (6 MiB total) give a 2 MiB floor allowance; evicting either 3 MiB entry
+	// would drop below the 4 MiB floor, so neither may be removed.
 	const maxBytes int64 = 16 << 20
 	cache := newColumnBlockCache(maxBytes)
 	defer cache.Close()
 
-	cache.memLimitFn = func() int64 { return 20 << 20 }
-	cache.memUsageFn = func() (int64, uint64, bool) { return 18 << 20, 1, true }
+	cache.memLimitFn = func() int64 { return 64 << 20 }
+	cache.memUsageFn = func() (int64, uint64, bool) { return 56 << 20, 1, true }
 
 	makeWideGranule := func(n int) *columnBlockCachedGranule {
 		vals := make([]int64, n)

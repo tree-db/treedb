@@ -2017,6 +2017,77 @@ func TestRefreshMemoryLimitDefaults_BlockCacheScaling(t *testing.T) {
 	}
 }
 
+func TestColumnBlockCache_EmergencyTrimFloorIndependentOfLargerBudget(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("64-bit emergency trim floor scaling test")
+	}
+
+	// Verify 64 GiB host + 16 GiB GOMEMLIMIT: normal budget doubles from 4 GiB
+	// to 8 GiB, while the emergency trim floor stays capped at GOMEMLIMIT/16 = 1 GiB
+	// (rather than rising to maxBytes/4 = 2 GiB).
+	const (
+		host64GiB  int64 = 64 << 30
+		limit16GiB int64 = 16 << 30
+	)
+	budget := resolveDefaultColumnBlockCacheMaxBytesWithInputs(host64GiB, limit16GiB)
+	if budget != 8<<30 {
+		t.Fatalf("resolveDefaultColumnBlockCacheMaxBytesWithInputs(64GiB, 16GiB)=%d, want 8 GiB", budget)
+	}
+	c64 := newColumnBlockCache(budget)
+	defer c64.Close()
+	if gotFloor := c64.memTrimFloorBytes(limit16GiB); gotFloor != 1<<30 {
+		t.Fatalf("memTrimFloorBytes(16GiB)=%d (%d MiB), want 1 GiB (GOMEMLIMIT/16)", gotFloor, gotFloor>>20)
+	}
+
+	// Regression test with runtime memory usage above 78% high-water and cache
+	// occupancy strictly between the independent floor (limit/16 = 2 MiB) and
+	// the naive maxBytes/4 floor (4 MiB): emergency trimming must actively shed
+	// down toward 2 MiB without dropping below the 2 MiB floor.
+	const (
+		simLimit int64 = 32 << 20
+		maxBytes int64 = simLimit / 2  // 16 MiB (GOMEMLIMIT/2)
+		wantMin  int64 = simLimit / 16 // 2 MiB (GOMEMLIMIT/16)
+		naiveMin int64 = maxBytes / 4  // 4 MiB
+	)
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	var (
+		usedBytes atomic.Int64
+		gcCycle   atomic.Uint64
+	)
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+	for i := 0; i < 28; i++ {
+		vals := make([]int64, 16384) // ~128 KiB each -> ~3.5 MiB total
+		vals[0] = (int64(1) << 40) + int64(i)
+		pk := i5BlockCachePartKey("/tmp/emerg_trim_floor", "ns", uint32(i+1), 0)
+		if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule %d failed", i)
+		}
+	}
+	before := cache.Stats().UsedBytes
+	if before <= 3<<20 || before >= naiveMin {
+		t.Fatalf("expected occupancy strictly in (3 MiB, 4 MiB), got %d", before)
+	}
+
+	usedBytes.Store(28 << 20) // 87.5% > 78% high-water
+	gcCycle.Store(1)
+	cache.maybeTrimForMemoryLimit()
+
+	after := cache.Stats().UsedBytes
+	if after >= before {
+		t.Fatalf("expected emergency trim to evict entries between limit/16 and maxBytes/4: before=%d after=%d", before, after)
+	}
+	if after < wantMin {
+		t.Fatalf("emergency trim violated GOMEMLIMIT/16 floor: after=%d < floor=%d", after, wantMin)
+	}
+	if after > wantMin+(256<<10) {
+		t.Fatalf("expected trim down toward %d MiB floor, got after=%d (before=%d)", wantMin>>20, after, before)
+	}
+}
+
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit container memory limit test")

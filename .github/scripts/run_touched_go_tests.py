@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Detect and run newly added or modified Go Test* functions under -race on PRs."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Iterable
+
+
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclasses.dataclass(frozen=True)
+class FuncSpan:
+    name: str
+    start_line: int
+    end_line: int
+
+
+@dataclasses.dataclass(frozen=True)
+class HunkSpan:
+    new_start: int
+    new_count: int
+
+    def intersects(self, fn: FuncSpan) -> bool:
+        if self.new_count == 0:
+            # Pure deletion between new_start and new_start + 1 in the new file:
+            # match only when the deletion point lies strictly inside [start_line, end_line].
+            return fn.start_line <= self.new_start < fn.end_line
+        hunk_end = self.new_start + self.new_count - 1
+        return not (hunk_end < fn.start_line or self.new_start > fn.end_line)
+
+
+@dataclasses.dataclass
+class PackagePlan:
+    module_dir: str  # POSIX relative path from repo root ("." for root module)
+    package: str     # "./..." relative to module_dir ("." for module root package)
+    touched_files: list[str]
+    tests: list[str]
+
+    def to_dict(self) -> dict[str, object]:
+        mode = "run_tests" if self.tests else "compile_only"
+        run_regex = f"^({'|'.join(self.tests)})$" if self.tests else None
+        return {
+            "module_dir": self.module_dir,
+            "package": self.package,
+            "mode": mode,
+            "touched_files": list(self.touched_files),
+            "tests": list(self.tests),
+            "run_regex": run_regex,
+        }
+
+
+def _is_go_test_name(name: str) -> bool:
+    """Follow Go testing rules: TestXxx where char after 'Test' is not ASCII lowercase, excluding TestMain."""
+    if not name.startswith("Test") or name == "TestMain":
+        return False
+    if len(name) == 4:
+        return True
+    ch = name[4]
+    return not ("a" <= ch <= "z")
+
+
+def tokenize_go(source: str) -> list[tuple[str, str, int, int]]:
+    """Comment/string/raw-backtick-aware Go tokenizer returning (kind, text, start_line, end_line)."""
+    tokens: list[tuple[str, str, int, int]] = []
+    n = len(source)
+    i = 0
+    line = 1
+
+    while i < n:
+        ch = source[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch in (" ", "\t", "\r", "\f", "\v"):
+            i += 1
+            continue
+
+        # Line comment //
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            i += 2
+            while i < n:
+                if source[i] == "\n":
+                    line += 1
+                    i += 1
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    i += 2
+                    break
+                else:
+                    i += 1
+            continue
+
+        # Raw string literal `...` (no backslash escapes; may span lines)
+        if ch == "`":
+            start_line = line
+            start = i
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\n":
+                    line += 1
+                    i += 1
+                elif c == "`":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            tokens.append(("STR", source[start:i], start_line, line))
+            continue
+
+        # Interpreted string literal "..." or rune literal '...'
+        if ch in ('"', "'"):
+            quote = ch
+            start_line = line
+            start = i
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\":
+                    if i + 1 < n and source[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                elif c == "\n":
+                    line += 1
+                    i += 1
+                    break
+                elif c == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            tokens.append(("STR", source[start:i], start_line, line))
+            continue
+
+        # Identifier
+        if ch == "_" or ch.isalpha():
+            start = i
+            i += 1
+            while i < n and (source[i] == "_" or source[i].isalnum()):
+                i += 1
+            tokens.append(("IDENT", source[start:i], line, line))
+            continue
+
+        # Number literal (consume contiguous alnum so identifiers inside hex literals aren't misread)
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+            tokens.append(("NUM", source[start:i], line, line))
+            continue
+
+        tokens.append(("PUNCT", ch, line, line))
+        i += 1
+
+    return tokens
+
+
+def _is_single_testing_t_param(param_tokens: list[tuple[str, str, int, int]]) -> bool:
+    """Return True iff parameter tokens represent a single `*testing.T` parameter."""
+    cleaned = [(k, t) for (k, t, _, _) in param_tokens]
+    if cleaned and cleaned[-1] == ("PUNCT", ","):
+        cleaned = cleaned[:-1]
+    if any(tok == ("PUNCT", ",") for tok in cleaned):
+        return False
+    star_testing_t = [
+        ("PUNCT", "*"),
+        ("IDENT", "testing"),
+        ("PUNCT", "."),
+        ("IDENT", "T"),
+    ]
+    if cleaned == star_testing_t:
+        return True
+    if len(cleaned) == 5 and cleaned[0][0] == "IDENT" and cleaned[1:] == star_testing_t:
+        return True
+    return False
+
+
+def parse_go_test_functions(source: str) -> list[FuncSpan]:
+    """Extract top-level `func TestXxx(t *testing.T)` line spans from Go source."""
+    tokens = tokenize_go(source)
+    m = len(tokens)
+    idx = 0
+    brace_depth = 0
+    results: list[FuncSpan] = []
+
+    while idx < m:
+        kind, text, start_line, _ = tokens[idx]
+        if kind == "PUNCT":
+            if text == "{":
+                brace_depth += 1
+            elif text == "}" and brace_depth > 0:
+                brace_depth -= 1
+            idx += 1
+            continue
+
+        if brace_depth == 0 and kind == "IDENT" and text == "func":
+            func_line = start_line
+            j = idx + 1
+            # Method receiver: func (r *Recv) Name(...)
+            if j < m and tokens[j][:2] == ("PUNCT", "("):
+                pdepth = 1
+                j += 1
+                while j < m and pdepth > 0:
+                    if tokens[j][:2] == ("PUNCT", "("):
+                        pdepth += 1
+                    elif tokens[j][:2] == ("PUNCT", ")"):
+                        pdepth -= 1
+                    j += 1
+                idx = j
+                continue
+
+            if j >= m or tokens[j][0] != "IDENT":
+                idx += 1
+                continue
+            fn_name = tokens[j][1]
+            j += 1
+
+            # Generic functions `func TestFoo[T any](...)` are not runnable by `go test`.
+            if j >= m or tokens[j][:2] != ("PUNCT", "("):
+                idx = j
+                continue
+
+            # Collect parameter list `(...)`
+            param_tokens: list[tuple[str, str, int, int]] = []
+            pdepth = 1
+            j += 1
+            while j < m and pdepth > 0:
+                tk = tokens[j]
+                if tk[:2] == ("PUNCT", "("):
+                    pdepth += 1
+                    param_tokens.append(tk)
+                elif tk[:2] == ("PUNCT", ")"):
+                    pdepth -= 1
+                    if pdepth > 0:
+                        param_tokens.append(tk)
+                else:
+                    param_tokens.append(tk)
+                j += 1
+
+            # Runnable `func TestXxx(t *testing.T)` has no return signature; `{` follows immediately.
+            if (
+                _is_go_test_name(fn_name)
+                and _is_single_testing_t_param(param_tokens)
+                and j < m
+                and tokens[j][:2] == ("PUNCT", "{")
+            ):
+                bdepth = 1
+                end_line = tokens[j][3]
+                j += 1
+                while j < m and bdepth > 0:
+                    tk = tokens[j]
+                    if tk[:2] == ("PUNCT", "{"):
+                        bdepth += 1
+                    elif tk[:2] == ("PUNCT", "}"):
+                        bdepth -= 1
+                        if bdepth == 0:
+                            end_line = tk[3]
+                    j += 1
+                results.append(FuncSpan(name=fn_name, start_line=func_line, end_line=end_line))
+                idx = j
+                continue
+
+        idx += 1
+
+    return results
+
+
+def parse_diff_hunks(diff_text: str) -> list[HunkSpan]:
+    hunks: list[HunkSpan] = []
+    for line in diff_text.splitlines():
+        match = HUNK_RE.match(line)
+        if not match:
+            continue
+        new_start = int(match.group(1))
+        new_count = int(match.group(2)) if match.group(2) is not None else 1
+        hunks.append(HunkSpan(new_start=new_start, new_count=new_count))
+    return hunks
+
+
+def _run_git(repo_root: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def _is_excluded_test_path(rel_posix: str) -> bool:
+    if not rel_posix.endswith("_test.go"):
+        return True
+    parts = pathlib.PurePosixPath(rel_posix).parts
+    return "vendor" in parts or "testdata" in parts
+
+
+def _blob_exists_at_commit(repo_root: str, commit: str, rel_posix: str) -> bool:
+    proc = _run_git(repo_root, ["cat-file", "-e", f"{commit}:{rel_posix}"], check=False)
+    return proc.returncode == 0
+
+
+def _resolve_module_and_package(repo_root: str, commit: str, rel_posix: str) -> tuple[str, str]:
+    pure = pathlib.PurePosixPath(rel_posix)
+    pkg_dir = pure.parent
+    cur = pkg_dir
+    mod_dir = pathlib.PurePosixPath(".")
+    while True:
+        gomod_rel = "go.mod" if str(cur) in ("", ".") else f"{cur.as_posix()}/go.mod"
+        if _blob_exists_at_commit(repo_root, commit, gomod_rel):
+            mod_dir = cur
+            break
+        if str(cur) in ("", "."):
+            break
+        cur = cur.parent
+
+    mod_str = "." if str(mod_dir) in ("", ".") else mod_dir.as_posix()
+    if pkg_dir == mod_dir:
+        pkg_arg = "."
+    elif mod_str == ".":
+        pkg_arg = f"./{pkg_dir.as_posix()}"
+    else:
+        rel_pkg = pkg_dir.relative_to(mod_dir).as_posix()
+        pkg_arg = f"./{rel_pkg}"
+    return mod_str, pkg_arg
+
+
+def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[str, str, list[PackagePlan]]:
+    head_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{head_ref}^{{commit}}"]).stdout.strip()
+    base_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"]).stdout.strip()
+    merge_base = _run_git(repo_root, ["merge-base", base_sha, head_sha]).stdout.strip()
+
+    names_out = _run_git(
+        repo_root,
+        ["diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{merge_base}..{head_sha}"],
+    ).stdout
+    touched_test_files = sorted(
+        rel.strip()
+        for rel in names_out.splitlines()
+        if rel.strip() and not _is_excluded_test_path(rel.strip())
+    )
+
+    grouped: dict[tuple[str, str], tuple[list[str], set[str]]] = {}
+    for rel_posix in touched_test_files:
+        diff_out = _run_git(
+            repo_root,
+            ["diff", "-U0", "--no-renames", f"{merge_base}..{head_sha}", "--", rel_posix],
+        ).stdout
+        hunks = parse_diff_hunks(diff_out)
+        if not hunks:
+            continue
+        src = _run_git(repo_root, ["show", f"{head_sha}:{rel_posix}"]).stdout
+        funcs = parse_go_test_functions(src)
+        matched = {
+            fn.name
+            for fn in funcs
+            if any(h.intersects(fn) for h in hunks)
+        }
+        key = _resolve_module_and_package(repo_root, head_sha, rel_posix)
+        if key not in grouped:
+            grouped[key] = ([], set())
+        grouped[key][0].append(rel_posix)
+        grouped[key][1].update(matched)
+
+    plans: list[PackagePlan] = []
+    for (mod_dir, pkg_arg) in sorted(grouped.keys()):
+        files, tests = grouped[(mod_dir, pkg_arg)]
+        plans.append(
+            PackagePlan(
+                module_dir=mod_dir,
+                package=pkg_arg,
+                touched_files=sorted(files),
+                tests=sorted(tests),
+            )
+        )
+    return merge_base, head_sha, plans
+
+
+def _package_has_active_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) -> tuple[bool, str]:
+    proc = subprocess.run(
+        [
+            "go",
+            "list",
+            "-e",
+            "-f",
+            "{{if .Error}}ERR:{{.Error.Err}}{{else}}{{len .TestGoFiles}}:{{len .XTestGoFiles}}{{end}}",
+            pkg_arg,
+        ],
+        cwd=mod_cwd,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or out.startswith("ERR:"):
+        err_msg = out[4:] if out.startswith("ERR:") else (proc.stderr.strip() or out)
+        lower = err_msg.lower()
+        if "build constraints exclude all go files" in lower or "no go files" in lower:
+            return False, err_msg
+        # Surface genuine syntax/type/import errors via `go test` so the step fails loudly.
+        return True, ""
+    parts = out.split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        total = int(parts[0]) + int(parts[1])
+        if total == 0:
+            return False, "0 active *_test.go files for current GOOS/GOARCH/tags"
+    return True, ""
+
+
+def execute_plans(
+    repo_root: str,
+    plans: Iterable[PackagePlan],
+    timeout: str = "15m",
+    short: bool = False,
+) -> int:
+    plan_list = list(plans)
+    if not plan_list:
+        print("No touched *_test.go packages found; nothing to run.", flush=True)
+        return 0
+
+    env = os.environ.copy()
+    env["CGO_ENABLED"] = "1"
+
+    for plan in plan_list:
+        mod_cwd = repo_root if plan.module_dir == "." else os.path.join(repo_root, *plan.module_dir.split("/"))
+        active, skip_reason = _package_has_active_test_files(mod_cwd, plan.package, env)
+        if not active:
+            print(
+                f"[skip] module={plan.module_dir} pkg={plan.package}: {skip_reason}",
+                flush=True,
+            )
+            continue
+
+        if plan.tests:
+            run_regex = f"^({'|'.join(plan.tests)})$"
+            cmd = [
+                "go",
+                "test",
+                "-trimpath",
+                "-race",
+                "-count=1",
+                "-timeout",
+                timeout,
+            ]
+            if short:
+                cmd.append("-short")
+            cmd.extend(["-v", plan.package, "-run", run_regex])
+            print(
+                f"[run-touched-tests] (module={plan.module_dir}) {' '.join(cmd)}",
+                flush=True,
+            )
+            res = subprocess.run(cmd, cwd=mod_cwd, env=env, check=False)
+            if res.returncode != 0:
+                return res.returncode
+        else:
+            with tempfile.TemporaryDirectory(prefix="treedb-touched-test-") as tmpdir:
+                out_bin = os.path.join(tmpdir, "pkg.test")
+                cmd = [
+                    "go",
+                    "test",
+                    "-trimpath",
+                    "-c",
+                    "-race",
+                    "-o",
+                    out_bin,
+                    plan.package,
+                ]
+                print(
+                    f"[compile-touched-test-pkg] (module={plan.module_dir}) {' '.join(cmd)}",
+                    flush=True,
+                )
+                res = subprocess.run(cmd, cwd=mod_cwd, env=env, check=False)
+                if res.returncode != 0:
+                    return res.returncode
+
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run newly added or modified Go Test* functions under -race."
+    )
+    parser.add_argument("--repo-root", default=".", help="Path to git repository root (default: .)")
+    parser.add_argument("--base", required=True, help="Base commit/ref (resolved via git merge-base)")
+    parser.add_argument("--head", default="HEAD", help="Head commit/ref (default: HEAD)")
+    parser.add_argument("--timeout", default="15m", help="Per-package go test -timeout (default: 15m)")
+    parser.add_argument("--short", action="store_true", help="Pass -short to go test")
+    parser.add_argument("--dry-run", action="store_true", help="Emit JSON execution plan without running go test")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    repo_root = os.path.abspath(args.repo_root)
+    merge_base, head_sha, plans = build_execution_plan(repo_root, args.base, args.head)
+    payload = {
+        "merge_base": merge_base,
+        "head": head_sha,
+        "packages": [p.to_dict() for p in plans],
+    }
+    if args.dry_run:
+        print(json.dumps(payload, indent=2), flush=True)
+        return 0
+    print(
+        f"Touched Go test plan ({merge_base[:12]}..{head_sha[:12]}): {len(plans)} package(s)",
+        flush=True,
+    )
+    return execute_plans(repo_root, plans, timeout=args.timeout, short=args.short)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

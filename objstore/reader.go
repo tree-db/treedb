@@ -361,13 +361,6 @@ func (r *rangeSource) pinForReplica(replicaPath string) string {
 	return pin
 }
 
-func (r *rangeSource) hasAnyPin() bool {
-	r.etagMu.Lock()
-	ok := len(r.replicaPins) > 0
-	r.etagMu.Unlock()
-	return ok
-}
-
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.replicaPins[""]
@@ -403,7 +396,6 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			allowRaw:            allowRaw,
 			verifiedModeLatched: verifiedModeLatched,
 			pinLookup:           r.pinForReplica,
-			hasAnyPin:           r.hasAnyPin,
 		}
 		start := time.Now()
 		data, etag, rp, verified, ferr := r.failover.readRangeForCachedReader(ctx, req)
@@ -500,20 +492,6 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 					return nil, routedErr
 				}
 				return nil, errors.ErrUnsupported
-			}
-			if r.failover != nil && respETag != "" {
-				pinned := r.replicaPins[servedReplica]
-				if pinned == "" {
-					if isStrongETag(respETag) {
-						if r.replicaPins == nil {
-							r.replicaPins = make(map[string]string, 2)
-						}
-						r.replicaPins[servedReplica] = normalizeETag(respETag)
-					}
-				} else if !etagsMatch(respETag, pinned) {
-					r.etagMu.Unlock()
-					return nil, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, respETag, r.key)
-				}
 			}
 			r.mode = rangeModeRaw
 		}

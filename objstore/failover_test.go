@@ -317,7 +317,7 @@ func TestFailoverBackend_CachedRangeReaderAtDistinctETags(t *testing.T) {
 		t.Fatalf("NewFailoverBackend: %v", err)
 	}
 
-	reader, err := NewCachedRangeReaderAt(fb, "seg.tca", "abababababababababababababababababababababababababababababababab", int64(len(payload)), RangeReaderOptions{
+	reader, err := NewCachedRangeReaderAt(fb, "seg.tca", sha256HexBytes(payload), int64(len(payload)), RangeReaderOptions{
 		BlockSize: 64 << 10,
 	})
 	if err != nil {

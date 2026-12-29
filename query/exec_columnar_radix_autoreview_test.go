@@ -386,3 +386,114 @@ func TestEvalColumnarFastFilterMaskNoLUTPreservesAlwaysTrueOmittedFilterOnlyColu
 		t.Fatalf("matched rows = %v, want %v", got, want)
 	}
 }
+
+func TestPreFilterReclaimLUTShrinkRespectsMaxMemAndGranuleFallbackCachesPerPart(t *testing.T) {
+	t.Run("reclaim_shrink_never_exceeds_maxMem", func(t *testing.T) {
+		var curMem atomic.Int64
+		pf := &columnarPreFilterSpec{
+			workers: make([]columnarPreFilterWorkerState, 1),
+			curMem:  &curMem,
+			maxMem:  100, // old buffer=80, active len=32 => 80+32=112 > 100, must skip shrink
+		}
+		ws := &pf.workers[0]
+		big := make([]uint8, 32, 80)
+		ws.lutBufs = [][]uint8{big}
+		ws.luts = [][]uint8{big}
+		ws.lutBufAcc = []int64{80}
+		curMem.Store(80)
+
+		if reclaimed := pf.reclaimWorkerLUTBufs(ws, 1); reclaimed {
+			t.Fatalf("expected shrink skipped when reserving replacement would exceed maxMem (curMem=%d)", curMem.Load())
+		}
+		if curMem.Load() != 80 || ws.lutBufAcc[0] != 80 {
+			t.Fatalf("unexpected accounting after skipped shrink: curMem=%d acc=%d", curMem.Load(), ws.lutBufAcc[0])
+		}
+
+		// With headroom >= 32 (maxMem=128), shrink succeeds and refunds oldAcc cleanly.
+		pf.maxMem = 128
+		if reclaimed := pf.reclaimWorkerLUTBufs(ws, 1); !reclaimed {
+			t.Fatalf("expected shrink to succeed when replacement fits in headroom")
+		}
+		if got := curMem.Load(); got != ws.lutBufAcc[0] || got >= 80 {
+			t.Fatalf("unexpected accounting after shrink: curMem=%d acc=%d", got, ws.lutBufAcc[0])
+		}
+	})
+
+	t.Run("granule_fallback_avoids_rebuilding_partial_luts_and_keeps_scan_limit", func(t *testing.T) {
+		makeDictCol := func(name string, n int) collections.ProjectedColumnSlice {
+			var arena []byte
+			offs := make([]uint32, n+1)
+			for i := 0; i < n; i++ {
+				offs[i] = uint32(len(arena))
+				arena = append(arena, fmt.Sprintf("v-%04d", i)...)
+			}
+			offs[n] = uint32(len(arena))
+			return collections.ProjectedColumnSlice{
+				Name:         name,
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1},
+			}
+		}
+		preds := []columnarFastPred{
+			{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+			{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+		}
+		pf := &columnarPreFilterSpec{
+			preCols:   []string{"c0", "c1"},
+			prePreds:  preds,
+			fullPreds: preds,
+			semantics: NullSemanticsSQL,
+			workers:   make([]columnarPreFilterWorkerState, 1),
+		}
+		var curMem atomic.Int64
+		// Budget allows c0 (16 bytes) but rejects c1 (128 bytes).
+		pf.setMemoryBudget(&curMem, 48)
+		pf.setFailOpenOnBudget(true)
+		defer pf.release()
+
+		var scanCount atomic.Int64
+		fn := pf.makePreFilterGranuleFn(context.Background(), &scanCount, 5, nil)
+
+		batch := &collections.ProjectedColumnBatch{
+			Rows:       2,
+			PartIdx:    0,
+			Generation: 7,
+			PartID:     42,
+			Columns: []collections.ProjectedColumnSlice{
+				makeDictCol("c0", 16),
+				makeDictCol("c1", 128),
+			},
+		}
+
+		// Granule 1: c1 exceeds budget -> fail open, release partial c0 LUT, cache part fallback.
+		keep, err := fn(0, batch)
+		if err != nil || !keep {
+			t.Fatalf("granule 1: keep=%v err=%v, want (true, nil)", keep, err)
+		}
+		if curMem.Load() != 0 {
+			t.Fatalf("expected partial LUT bytes refunded on budget fallback, got curMem=%d", curMem.Load())
+		}
+		if _, _, cached := pf.consumeCachedActiveLUTs(0, batch); cached {
+			t.Fatalf("partial fallback LUTs must never be exposed via consumeCachedActiveLUTs")
+		}
+
+		// Granule 2 of same part: hits cached fallback without rebuilding c0 LUT.
+		keep, err = fn(0, batch)
+		if err != nil || !keep {
+			t.Fatalf("granule 2: keep=%v err=%v, want (true, nil)", keep, err)
+		}
+		if curMem.Load() != 0 {
+			t.Fatalf("granule 2 rebuilt LUTs instead of reusing part fallback, curMem=%d", curMem.Load())
+		}
+		if scanCount.Load() != 4 {
+			t.Fatalf("scanCount=%d, want 4", scanCount.Load())
+		}
+
+		// Granule 3 exceeds maxScan=5 -> scan-limit accounting must still fire.
+		if _, err := fn(0, batch); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("granule 3: err=%v, want ErrScanLimitExceeded", err)
+		}
+	})
+}

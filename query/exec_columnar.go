@@ -322,15 +322,19 @@ type columnarPreFilterWorkerState struct {
 	order       []int
 	fnOrder     []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
 	physStarts  []int // physical start row offset for each kept granule when trackPhysGranules is true
-	partIdx     int
-	gen         uint64
-	partID      uint64
-	valid       bool
-	granuleMode bool
-	impossible  bool
-	physPartIdx int
-	physGen     uint64
-	physPartID  uint64
+	partIdx         int
+	gen             uint64
+	partID          uint64
+	valid           bool
+	granuleMode     bool
+	impossible      bool
+	fallbackPartIdx int
+	fallbackGen     uint64
+	fallbackPartID  uint64
+	fallbackActive  bool
+	physPartIdx     int
+	physGen         uint64
+	physPartID      uint64
 }
 
 // columnarPartLUTCache caches per-part dictionary LUTs per worker across
@@ -889,6 +893,7 @@ func (pf *columnarPreFilterSpec) release() {
 		ws.fnOrder = ws.fnOrder[:0]
 		ws.valid = false
 		ws.impossible = false
+		ws.fallbackActive = false
 		if pf.curMem != nil {
 			for i := range ws.lutBufAcc {
 				if ws.lutBufAcc[i] > 0 {
@@ -934,18 +939,36 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 		}
 		active := ws.luts[j]
 		oldAcc := ws.lutBufAcc[j]
-		if oldAcc <= int64(len(active)) {
+		need := int64(len(active))
+		if oldAcc <= need {
+			continue
+		}
+		// Reserve the replacement's full size BEFORE allocating it so live LUT
+		// bytes never exceed pf.maxMem while old and new slices coexist; refund
+		// oldAcc only after replacing both references.
+		if pf.maxMem > 0 && !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
 			continue
 		}
 		shrunk := make([]uint8, len(active))
 		newAcc := int64(cap(shrunk))
+		if pf.maxMem > 0 {
+			if extra := newAcc - need; extra > 0 {
+				if !tryReserveAtomicMem(pf.curMem, nil, extra, pf.maxMem) {
+					pf.curMem.Add(-need)
+					continue
+				}
+			}
+		} else {
+			pf.curMem.Add(newAcc)
+		}
 		if newAcc >= oldAcc {
+			pf.curMem.Add(-newAcc)
 			continue
 		}
 		copy(shrunk, active)
 		ws.luts[j] = shrunk
 		ws.lutBufs[j] = shrunk
-		pf.curMem.Add(newAcc - oldAcc)
+		pf.curMem.Add(-oldAcc)
 		ws.lutBufAcc[j] = newAcc
 		reclaimed = true
 	}
@@ -1391,6 +1414,10 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			ws = &pf.workers[workerID]
 		}
 		canCachePart := ws != nil && (batch.Generation != 0 || batch.PartID != 0)
+		if canCachePart && ws.fallbackActive &&
+			ws.fallbackPartIdx == batch.PartIdx && ws.fallbackGen == batch.Generation && ws.fallbackPartID == batch.PartID {
+			return true, nil
+		}
 		samePart := canCachePart && ws.valid && ws.granuleMode &&
 			ws.partIdx == batch.PartIdx && ws.gen == batch.Generation && ws.partID == batch.PartID
 		if samePart && ws.impossible {
@@ -1414,6 +1441,7 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			activeWS.valid = false
 			activeWS.granuleMode = true
 			activeWS.impossible = false
+			activeWS.fallbackActive = false
 			pf.prepareWorkerLUTSlices(activeWS)
 		}
 
@@ -1446,7 +1474,14 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 				buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
 				if err != nil {
 					if pf.failOpenOnBudget && errors.Is(err, ErrMemoryLimitExceeded) {
+						pf.releaseWorkerState(activeWS)
 						activeWS.valid = false
+						if canCachePart {
+							activeWS.fallbackPartIdx = batch.PartIdx
+							activeWS.fallbackGen = batch.Generation
+							activeWS.fallbackPartID = batch.PartID
+							activeWS.fallbackActive = true
+						}
 						return true, nil
 					}
 					if onErr != nil {

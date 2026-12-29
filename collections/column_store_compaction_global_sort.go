@@ -15,10 +15,13 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
@@ -27,33 +30,62 @@ import (
 )
 
 const (
-	globalSortMaxSpillBuckets                         = 256
-	globalSortMaxSamplesTotal                         = 262144
-	globalSortSpillBufBytes                           = 512 << 10
-	globalSortSpillReadBufBytes                       = 1 << 20
-	globalSortSpillChunkCompressedFlag         uint32 = 1 << 31
-	globalSortSpillMaxFramePayloadBytes        int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
-	defaultGlobalSortSpillMaxFramePayloadBytes int64  = 64 << 20      // 64 MiB default target spill frame payload budget
-	globalSortMaxWorkers                              = 16
-	globalSortMergeMaxBucketWorkers                   = 16
-	defaultGlobalSortMergeMemoryBudgetBytes           = 512 << 20
-	globalSortMergeAutoPerWorkerTargetBytes           = 256 << 20
-	globalSortScatterAutoPerWorkerTargetBytes         = 256 << 20
-	globalSortMergeMinPerWorkerBudgetBytes            = 64 << 20
-	globalSortExternalRunChunkRows                    = 2048
-	globalSortMergeMaxFanIn                           = 64
+	globalSortMaxSpillBuckets                            = 256
+	globalSortHighCoreMaxSpillBuckets                    = 512
+	globalSortHighCoreSpillMinProcs                      = 64
+	globalSortHighRAMAutoBudgetThresholdBytes     int64  = 8 << 30
+	globalSortVeryHighRAMAutoBudgetThresholdBytes int64  = 32 << 30
+	globalSortMaxSamplesTotal                            = 262144
+	globalSortSpillBufBytes                              = 512 << 10
+	globalSortHighCoreSpillBufBytes                      = 256 << 10
+	globalSortSpillReadBufBytes                          = 1 << 20
+	globalSortSpillMinCompressBytes                      = 1024
+	globalSortSpillChunkCompressedFlag            uint32 = 1 << 31
+	globalSortSpillMaxFramePayloadBytes           int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
+	defaultGlobalSortSpillMaxFramePayloadBytes    int64  = 64 << 20      // 64 MiB default target spill frame payload budget
+	globalSortMaxWorkers                                 = 192
+	globalSortMergeMaxBucketWorkers                      = 192
+	defaultGlobalSortMergeMemoryBudgetBytes              = 512 << 20
+	globalSortMergeAutoPerWorkerTargetBytes              = 256 << 20
+	globalSortScatterAutoPerWorkerTargetBytes            = 256 << 20
+	globalSortMergeMinPerWorkerBudgetBytes               = 64 << 20
+	globalSortExternalRunChunkRows                       = 2048
+	globalSortMergeMaxFanIn                              = 64
+	defaultGlobalSortMergeMaxTotalFDs                    = 512
+	defaultGlobalSortMergeDarwinMaxTotalFDs              = 128
+	minGlobalSortMergeMaxTotalFDs                        = 4
 )
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
-// scatter total budget when callers do not specify GlobalSortMergeMemoryBudgetBytes.
+// scatter total budget on <= 32 GiB hosts when callers do not specify
+// GlobalSortMergeMemoryBudgetBytes.
 const maxGlobalSortInMemAutoTotalBudgetBytes int64 = 4 << 30
 
+// maxGlobalSortInMemHighRAMAutoTotalBudgetBytes caps the automatic Phase 1
+// in-memory scatter total budget on > 32 GiB hosts (e.g. 96 GiB = 25% of a
+// 384 GiB c8g.metal-48xl host).
+const maxGlobalSortInMemHighRAMAutoTotalBudgetBytes int64 = 96 << 30
+
 // maxGlobalSortPhase3AutoTotalBudgetBytes caps the automatic Phase 3 bucket
-// worker live-heap target when callers do not specify an explicit budget.
-// Wide schemas (e.g. 105-column ClickBench) still saturate all CPU cores via
-// inner per-column parallelism (ColumnPartBuilder.BuildWorkers) without holding
-// 10+ full decoded buckets and scratch slabs in RAM simultaneously.
+// worker live-heap target on <= 32 GiB hosts when callers do not specify an
+// explicit budget. Wide schemas (e.g. 105-column ClickBench) still saturate
+// all CPU cores via inner per-column parallelism (ColumnPartBuilder.BuildWorkers)
+// without holding 10+ full decoded buckets and scratch slabs in RAM simultaneously.
 const maxGlobalSortPhase3AutoTotalBudgetBytes int64 = 2560 << 20
+
+// maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes caps the automatic Phase 3
+// bucket worker live-heap target on > 32 GiB hosts.
+const maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes int64 = 32 << 30
+
+// maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes caps automatic per-worker
+// Phase 3 budgets when the resolved Phase 3 total budget exceeds
+// maxGlobalSortPhase3AutoTotalBudgetBytes so wide buckets stay in RAM on
+// high-memory hosts without spurious external spill runs.
+const maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes int64 = 2 << 30
+
+// globalSortCgroupUnlimitedBytes treats cgroup v1/v2 memory limits at or above
+// 1 EiB (e.g. Linux cgroup v1 unlimited sentinels near math.MaxInt64) as unbounded.
+const globalSortCgroupUnlimitedBytes int64 = 1 << 60
 
 // globalSortSpillStreamMaxRetainRawBufBytes caps per-worker spill read buffer
 // retention across buckets so occasional wide uncompressed chunks do not stay
@@ -138,10 +170,251 @@ func runGlobalSortMergeBucketEmitTestHook(bucketIdx int) error {
 	return hook(bucketIdx)
 }
 
+func parseGlobalSortCgroupMemoryLimitBytes(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v >= globalSortCgroupUnlimitedBytes {
+		return 0
+	}
+	return v
+}
+
+func readGlobalSortCgroupLimitFile(path string) int64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	return parseGlobalSortCgroupMemoryLimitBytes(string(data))
+}
+
+func clampMinPositiveInt64(cur, candidate int64) int64 {
+	if candidate <= 0 {
+		return cur
+	}
+	if cur <= 0 || candidate < cur {
+		return candidate
+	}
+	return cur
+}
+
+func detectGlobalSortCgroupMemoryLimitBytes() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	var limit int64
+	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory.max"))
+	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+
+	procData, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return limit
+	}
+	for _, line := range strings.Split(string(procData), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		subsys, rel := parts[1], strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
+		if rel == "" || rel == "." {
+			continue
+		}
+		if parts[0] == "0" && subsys == "" {
+			for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
+				limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup", cur, "memory.max")))
+				if filepath.Dir(cur) == cur {
+					break
+				}
+			}
+			continue
+		}
+		for _, ctrl := range strings.Split(subsys, ",") {
+			if ctrl == "memory" {
+				for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
+					limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes")))
+					if filepath.Dir(cur) == cur {
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	return limit
+}
+
+func resolveGlobalSortRawAutoTotalBudgetBytes() int64 {
+	return resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(
+		resolveInsertOnlyMergeWindowMemoryBudgetBytes(0),
+		detectGlobalSortCgroupMemoryLimitBytes(),
+	)
+}
+
+func resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(rawAutoTotalBudget, cgroupMemLimitBytes int64) int64 {
+	budget := rawAutoTotalBudget
+	if cgroupMemLimitBytes > 0 {
+		cgroupBudget := cgroupMemLimitBytes / 4
+		if cgroupBudget < 1 {
+			cgroupBudget = 1
+		}
+		if budget <= 0 || cgroupBudget < budget {
+			budget = cgroupBudget
+		}
+	}
+	return budget
+}
+
+func parseProcSelfLimitsMaxOpenFiles(raw string) int {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, "Max open files") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "Max open files"))
+		fields := strings.Fields(rest)
+		if len(fields) == 0 || fields[0] == "unlimited" {
+			return 0
+		}
+		v, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || v <= 0 {
+			return 0
+		}
+		if v > math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int(v)
+	}
+	return 0
+}
+
+func detectGlobalSortProcessSoftNoFileLimit() int {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	data, err := os.ReadFile("/proc/self/limits")
+	if err != nil {
+		return 0
+	}
+	return parseProcSelfLimitsMaxOpenFiles(string(data))
+}
+
+func resolveGlobalSortMergeMaxTotalFDs() int {
+	return resolveGlobalSortMergeMaxTotalFDsWithInputs(runtime.GOOS, detectGlobalSortProcessSoftNoFileLimit())
+}
+
+func resolveGlobalSortMergeMaxTotalFDsWithInputs(goos string, softNoFileLimit int) int {
+	budget := defaultGlobalSortMergeMaxTotalFDs
+	if goos == "darwin" {
+		budget = defaultGlobalSortMergeDarwinMaxTotalFDs
+	}
+	if softNoFileLimit > 0 {
+		half := softNoFileLimit / 2
+		if half < minGlobalSortMergeMaxTotalFDs {
+			half = minGlobalSortMergeMaxTotalFDs
+		}
+		if half < budget {
+			budget = half
+		}
+	}
+	return budget
+}
+
+func resolveGlobalSortMergeMaxFanInWithInputs(bucketWorkers int, maxTotalFDs int) int {
+	maxFanIn, _ := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(bucketWorkers, maxTotalFDs, 0)
+	return maxFanIn
+}
+
+func resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
+	bucketWorkers int,
+	maxTotalFDs int,
+	fanInOverride int,
+) (maxFanIn int, maxConcurrentMergers int) {
+	if bucketWorkers < 1 {
+		bucketWorkers = 1
+	}
+	if maxTotalFDs < 3 {
+		maxTotalFDs = 3
+	}
+	if fanInOverride >= 2 {
+		maxFanIn = fanInOverride
+	} else {
+		// Reserve 1 FD per concurrent merger for the intermediate-pass output run
+		// file so aggregate open input + output FDs stay <= maxTotalFDs.
+		maxFanIn = (maxTotalFDs / bucketWorkers) - 1
+		if maxFanIn > globalSortMergeMaxFanIn {
+			maxFanIn = globalSortMergeMaxFanIn
+		}
+		if maxFanIn < 2 {
+			maxFanIn = 2
+		}
+	}
+	maxConcurrentMergers = maxTotalFDs / (maxFanIn + 1)
+	if maxConcurrentMergers < 1 {
+		maxConcurrentMergers = 1
+	}
+	if maxConcurrentMergers > bucketWorkers {
+		maxConcurrentMergers = bucketWorkers
+	}
+	return maxFanIn, maxConcurrentMergers
+}
+
+func resolveGlobalSortMaxSpillBuckets(explicitMemBudget int64) int {
+	if runtime.GOOS != "linux" {
+		return globalSortMaxSpillBuckets
+	}
+	if softNoFile := detectGlobalSortProcessSoftNoFileLimit(); softNoFile > 0 && softNoFile < globalSortHighCoreMaxSpillBuckets*2 {
+		return globalSortMaxSpillBuckets
+	}
+	budget := explicitMemBudget
+	if budget <= 0 {
+		budget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortMaxSpillBucketsWithInputs(runtime.GOMAXPROCS(0), budget)
+}
+
+func resolveGlobalSortMaxSpillBucketsWithInputs(maxProcs int, rawAutoTotalBudget int64) int {
+	if maxProcs >= globalSortHighCoreSpillMinProcs && rawAutoTotalBudget > globalSortHighRAMAutoBudgetThresholdBytes {
+		return globalSortHighCoreMaxSpillBuckets
+	}
+	return globalSortMaxSpillBuckets
+}
+
+func resolveGlobalSortSpillWriterBufBytes(bucketCount int) int {
+	if bucketCount > globalSortMaxSpillBuckets {
+		return globalSortHighCoreSpillBufBytes
+	}
+	return globalSortSpillBufBytes
+}
+
+func resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget int64) int64 {
+	if rawAutoTotalBudget <= 0 {
+		return rawAutoTotalBudget
+	}
+	if rawAutoTotalBudget <= globalSortHighRAMAutoBudgetThresholdBytes {
+		if rawAutoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+			return maxGlobalSortPhase3AutoTotalBudgetBytes
+		}
+		return rawAutoTotalBudget
+	}
+	scaled := rawAutoTotalBudget / 2
+	if scaled > maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes {
+		scaled = maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes
+	}
+	if scaled < maxGlobalSortPhase3AutoTotalBudgetBytes {
+		scaled = maxGlobalSortPhase3AutoTotalBudgetBytes
+	}
+	return scaled
+}
+
 func resolveGlobalSortScatterWorkers(explicitMemBudget int64, numParts int) int {
 	var autoTotalBudget int64
 	if explicitMemBudget <= 0 {
-		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+		autoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
 	}
 	return resolveGlobalSortScatterWorkersWithInputs(
 		explicitMemBudget,
@@ -183,12 +456,12 @@ func resolveGlobalSortScatterWorkersWithInputs(
 		return workers
 	}
 	if explicitMemBudget > 0 {
-		maxByMem := int(explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes)
+		maxByMem := explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes
 		if maxByMem < 1 {
 			maxByMem = 1
 		}
-		if maxByMem < workers {
-			workers = maxByMem
+		if maxByMem < int64(workers) {
+			workers = int(maxByMem)
 		}
 		return workers
 	}
@@ -197,12 +470,12 @@ func resolveGlobalSortScatterWorkersWithInputs(
 	if totalBudget <= 0 {
 		totalBudget = defaultGlobalSortMergeMemoryBudgetBytes
 	}
-	maxByMem := int(totalBudget / globalSortScatterAutoPerWorkerTargetBytes)
+	maxByMem := totalBudget / globalSortScatterAutoPerWorkerTargetBytes
 	if maxByMem < 1 {
 		maxByMem = 1
 	}
-	if maxByMem < workers {
-		workers = maxByMem
+	if maxByMem < int64(workers) {
+		workers = int(maxByMem)
 	}
 	return workers
 }
@@ -255,7 +528,7 @@ func resolveGlobalSortMergeBucketWorkersAndBudget(explicitMemBudget int64, nonEm
 func resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget int64, nonEmptyBuckets int, cols []ColumnStoreColumn, targetRows int) (int, int64) {
 	var rawAutoTotalBudget int64
 	if explicitMemBudget <= 0 {
-		rawAutoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
 	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 		explicitMemBudget,
@@ -278,8 +551,8 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 	targetRows int,
 ) (int, int64) {
 	autoTotalBudget := rawAutoTotalBudget
-	if explicitMemBudget <= 0 && autoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
-		autoTotalBudget = maxGlobalSortPhase3AutoTotalBudgetBytes
+	if explicitMemBudget <= 0 {
+		autoTotalBudget = resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget)
 	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		explicitMemBudget,
@@ -338,12 +611,12 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 
 	if explicitMemBudget > 0 {
 		if workersOverride <= 0 {
-			maxByMem := int(explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes)
+			maxByMem := explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes
 			if maxByMem < 1 {
 				maxByMem = 1
 			}
-			if maxByMem < workers {
-				workers = maxByMem
+			if maxByMem < int64(workers) {
+				workers = int(maxByMem)
 			}
 		}
 		perWorkerBudget := explicitMemBudget / int64(workers)
@@ -361,17 +634,21 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		autoPerWorkerTargetBytes = globalSortMergeAutoPerWorkerTargetBytes
 	}
 	if workersOverride <= 0 {
-		maxByMem := int(totalBudget / autoPerWorkerTargetBytes)
+		maxByMem := totalBudget / autoPerWorkerTargetBytes
 		if maxByMem < 1 {
 			maxByMem = 1
 		}
-		if maxByMem < workers {
-			workers = maxByMem
+		if maxByMem < int64(workers) {
+			workers = int(maxByMem)
 		}
 	}
 	perWorkerBudget := totalBudget / int64(workers)
-	if perWorkerBudget > defaultGlobalSortMergeMemoryBudgetBytes {
-		perWorkerBudget = defaultGlobalSortMergeMemoryBudgetBytes
+	maxPerWorker := int64(defaultGlobalSortMergeMemoryBudgetBytes)
+	if totalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+		maxPerWorker = maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
+	}
+	if perWorkerBudget > maxPerWorker {
+		perWorkerBudget = maxPerWorker
 	}
 	if perWorkerBudget < 1 {
 		perWorkerBudget = 1
@@ -2469,6 +2746,7 @@ type globalSortSpillEncodeScratch struct {
 	preflightGen     []uint32
 	preflightEpoch   uint32
 	preflightStrMaps []map[string]uint32
+	compBuf          []byte
 }
 
 func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) uint32 {
@@ -2649,14 +2927,34 @@ func inMemBucketsFitBudgetWithSortScratch(
 }
 
 func resolveGlobalSortInMemScatterTotalBudget(explicitMemBudget int64) int64 {
+	var rawAutoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitMemBudget, rawAutoTotalBudget)
+}
+
+func resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitMemBudget, rawAutoTotalBudget int64) int64 {
 	if explicitMemBudget > 0 {
 		return explicitMemBudget
 	}
-	budget := resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
-	if budget > maxGlobalSortInMemAutoTotalBudgetBytes {
-		budget = maxGlobalSortInMemAutoTotalBudgetBytes
+	if rawAutoTotalBudget <= globalSortHighRAMAutoBudgetThresholdBytes {
+		if rawAutoTotalBudget > maxGlobalSortInMemAutoTotalBudgetBytes {
+			return maxGlobalSortInMemAutoTotalBudgetBytes
+		}
+		return rawAutoTotalBudget
 	}
-	return budget
+	scaled := rawAutoTotalBudget / 2
+	if rawAutoTotalBudget >= globalSortVeryHighRAMAutoBudgetThresholdBytes {
+		scaled = rawAutoTotalBudget
+	}
+	if scaled > maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		scaled = maxGlobalSortInMemHighRAMAutoTotalBudgetBytes
+	}
+	if scaled < maxGlobalSortInMemAutoTotalBudgetBytes {
+		scaled = maxGlobalSortInMemAutoTotalBudgetBytes
+	}
+	return scaled
 }
 
 func estimateGlobalSortSpillChunkBytes(cols []ColumnStoreColumn, partIDs *globalSortPartIDs, n int) int {
@@ -3951,18 +4249,35 @@ func encodeGlobalSortSpillFrameHeader(payloadLen int64, compressed bool) (uint32
 // uncompressed spill chunk buffer has a 4-byte header matching its payload
 // length and fitting strictly within the 31-bit length limit without bit 31 set.
 func validateGlobalSortSpillFramedChunkHeader(framedLen int64, rawHdr uint32) error {
+	return validateGlobalSortSpillPreFramedHeader(framedLen, rawHdr, false)
+}
+
+// validateGlobalSortSpillPreFramedHeader verifies that a pre-framed spill chunk
+// buffer has a 4-byte header matching its payload length and compression flag,
+// fitting strictly within the 31-bit length limit (and non-empty when compressed).
+func validateGlobalSortSpillPreFramedHeader(framedLen int64, rawHdr uint32, compressed bool) error {
 	if framedLen < 4 {
 		return fmt.Errorf("collections: global sort-merge framed spill chunk too short (%d bytes)", framedLen)
 	}
 	payloadLen := framedLen - 4
-	wantHdr, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
+	if compressed && payloadLen == 0 {
+		return fmt.Errorf("collections: global sort-merge compressed spill chunk cannot be empty")
+	}
+	wantHdr, err := encodeGlobalSortSpillFrameHeader(payloadLen, compressed)
 	if err != nil {
 		return err
 	}
 	if rawHdr != wantHdr {
-		return fmt.Errorf("collections: global sort-merge framed spill chunk header 0x%08x does not match payload length %d (want 0x%08x)", rawHdr, payloadLen, wantHdr)
+		return fmt.Errorf("collections: global sort-merge framed spill chunk header 0x%08x does not match payload length %d (compressed=%v, want 0x%08x)", rawHdr, payloadLen, compressed, wantHdr)
 	}
 	return nil
+}
+
+// shouldAcceptGlobalSortSpillCompressed reports whether an S2-compressed spill
+// frame achieves at least a 6.25% size reduction over rawLen, guaranteeing
+// 0 < compLen < rawLen <= globalSortSpillMaxFramePayloadBytes.
+func shouldAcceptGlobalSortSpillCompressed(rawLen, compLen int) bool {
+	return compLen > 0 && compLen < rawLen-(rawLen>>4)
 }
 
 func shrinkGlobalSortSpillBatchCount(curCount int, payloadLen, maxFramePayload int64) int {
@@ -4003,25 +4318,60 @@ func maybeReleaseOversizedSpillBuf(buf []byte, maxFramePayload int64) []byte {
 	return buf
 }
 
-func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
+func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, compBuf *[]byte) error {
 	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(raw)), false)
 	if err != nil {
 		return err
 	}
+	payload := raw
+	usedCompBuf := false
+	if len(raw) >= globalSortSpillMinCompressBytes {
+		if maxEnc := s2.MaxEncodedLen(len(raw)); maxEnc > 0 {
+			var localBuf []byte
+			bufPtr := compBuf
+			if bufPtr == nil {
+				bufPtr = &localBuf
+			}
+			*bufPtr = growGlobalSortByteBuf(*bufPtr, maxEnc)
+			usedCompBuf = compBuf != nil
+			comp := s2.Encode((*bufPtr)[:maxEnc], raw)
+			if shouldAcceptGlobalSortSpillCompressed(len(raw), len(comp)) {
+				compHdr, err := encodeGlobalSortSpillFrameHeader(int64(len(comp)), true)
+				if err != nil {
+					if usedCompBuf {
+						*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+					}
+					return err
+				}
+				hdrVal = compHdr
+				payload = comp
+			}
+		}
+	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], hdrVal)
 	if _, err := bw.Write(hdr[:]); err != nil {
+		if usedCompBuf {
+			*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+		}
 		return err
 	}
-	_, err = bw.Write(raw)
+	_, err = bw.Write(payload)
+	if usedCompBuf {
+		*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+	}
 	return err
 }
 
 func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount int) error {
+	return w.appendPreFramedChunk(framed, false, rowCount)
+}
+
+func (w *globalSortSpillBucketWriter) appendPreFramedChunk(framed []byte, compressed bool, rowCount int) error {
 	if len(framed) < 4 {
-		return validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), 0)
+		return validateGlobalSortSpillPreFramedHeader(int64(len(framed)), 0, compressed)
 	}
-	if err := validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), binary.LittleEndian.Uint32(framed[:4])); err != nil {
+	if err := validateGlobalSortSpillPreFramedHeader(int64(len(framed)), binary.LittleEndian.Uint32(framed[:4]), compressed); err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -4046,6 +4396,9 @@ func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount 
 }
 
 func (w *globalSortSpillBucketWriter) appendChunk(payload []byte, compressed bool, rowCount int) error {
+	if compressed && len(payload) == 0 {
+		return fmt.Errorf("collections: global sort-merge compressed spill chunk cannot be empty")
+	}
 	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(payload)), compressed)
 	if err != nil {
 		return err
@@ -5301,7 +5654,29 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	compressed := (rawHdr & globalSortSpillChunkCompressedFlag) != 0
 	payloadLen := int(rawHdr &^ globalSortSpillChunkCompressedFlag)
 	if compressed {
-		return nil, false, fmt.Errorf("collections: global sort-merge unexpected compressed spill chunk (len=%d)", payloadLen)
+		if payloadLen == 0 {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt empty compressed spill chunk")
+		}
+		s.compBuf = growGlobalSortByteBuf(s.compBuf, payloadLen)
+		if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
+			return nil, false, err
+		}
+		decLen, err := s2.DecodedLen(s.compBuf)
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt compressed spill chunk header: %w", err)
+		}
+		if decLen < 0 || int64(decLen) > globalSortSpillMaxFramePayloadBytes {
+			return nil, false, fmt.Errorf("collections: global sort-merge compressed spill chunk decoded length %d exceeds limit %d", decLen, globalSortSpillMaxFramePayloadBytes)
+		}
+		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, decLen)
+		out, err := s2.Decode(s.rawBuf, s.compBuf)
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt compressed spill chunk: %w", err)
+		}
+		if len(out) != decLen {
+			return nil, false, fmt.Errorf("collections: global sort-merge compressed spill chunk decoded length mismatch: got %d want %d", len(out), decLen)
+		}
+		return out, true, nil
 	}
 	s.rawBuf = growGlobalSortByteBuf(s.rawBuf, payloadLen)
 	if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
@@ -5316,6 +5691,9 @@ func (s *globalSortSpillStream) close() error {
 	}
 	if cap(s.rawBuf) > globalSortSpillStreamMaxRetainRawBufBytes {
 		s.rawBuf = nil
+	}
+	if cap(s.compBuf) > globalSortSpillStreamMaxRetainRawBufBytes {
+		s.compBuf = nil
 	}
 	if s.file == nil {
 		return nil
@@ -5557,6 +5935,8 @@ func processSpillBucketBounded(
 	splitThreshold int,
 	memBudget int64,
 	expectedRows int,
+	externalMergeMaxFanIn int,
+	externalMergeLimiter chan struct{},
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
@@ -5713,6 +6093,8 @@ func processSpillBucketBounded(
 		targetRows,
 		runChunkRows,
 		memBudget,
+		externalMergeMaxFanIn,
+		externalMergeLimiter,
 		workerState,
 		emitPart,
 	)
@@ -5731,14 +6113,29 @@ func mergeSortedExternalRunsToParts(
 	targetRows int,
 	runChunkRows int,
 	memBudget int64,
+	maxFanIn int,
+	mergeLimiter chan struct{},
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
+	// Gate concurrent external-run merges against the shared FD budget when
+	// bucket worker concurrency exceeds maxTotalFDs / (maxFanIn + 1). Acquire
+	// before opening cursors so LIFO defers close all run FDs before releasing.
+	if mergeLimiter != nil {
+		select {
+		case mergeLimiter <- struct{}{}:
+			defer func() { <-mergeLimiter }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	// Cap simultaneously open run files using multi-pass intermediate merges so
 	// heavily skewed collections stay well under ordinary file-descriptor limits.
-	maxFanIn := globalSortMergeMaxFanIn
 	if globalSortMergeMaxFanInOverride >= 2 {
 		maxFanIn = globalSortMergeMaxFanInOverride
+	} else if maxFanIn < 2 {
+		maxFanIn = globalSortMergeMaxFanIn
 	}
 	for mergePass := 1; len(runPaths) > maxFanIn; mergePass++ {
 		nextRuns := make([]string, 0, (len(runPaths)+maxFanIn-1)/maxFanIn)
@@ -7239,8 +7636,9 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if numBuckets < 1 {
 		numBuckets = 1
 	}
-	if numBuckets > globalSortMaxSpillBuckets {
-		numBuckets = globalSortMaxSpillBuckets
+	maxSpillBuckets := resolveGlobalSortMaxSpillBuckets(opts.GlobalSortMergeMemoryBudgetBytes)
+	if numBuckets > maxSpillBuckets {
+		numBuckets = maxSpillBuckets
 	}
 
 	view, err := c.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
@@ -7493,6 +7891,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 			}
 			defer closeAllWriters()
+			spillBufBytes := resolveGlobalSortSpillWriterBufBytes(bucketCount)
 			for b := 0; b < bucketCount; b++ {
 				p := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d.spill", b))
 				fh, err := os.Create(p)
@@ -7502,7 +7901,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				writers[b] = &globalSortSpillBucketWriter{
 					path: p,
 					file: fh,
-					bw:   bufio.NewWriterSize(fh, globalSortSpillBufBytes),
+					bw:   bufio.NewWriterSize(fh, spillBufBytes),
 				}
 			}
 
@@ -7665,6 +8064,15 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+	externalMergeMaxFanIn, externalMergeMaxConcurrency := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
+		bucketWorkers,
+		resolveGlobalSortMergeMaxTotalFDs(),
+		globalSortMergeMaxFanInOverride,
+	)
+	var externalMergeLimiter chan struct{}
+	if externalMergeMaxConcurrency < bucketWorkers {
+		externalMergeLimiter = make(chan struct{}, externalMergeMaxConcurrency)
+	}
 	maxProcs := runtime.GOMAXPROCS(0)
 	if maxProcs < 1 {
 		maxProcs = 1
@@ -8038,6 +8446,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				targetRows,
 				runChunkRows,
 				perWorkerBudget,
+				externalMergeMaxFanIn,
+				externalMergeLimiter,
 				workerState,
 				emit,
 			)
@@ -8094,6 +8504,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 				readCache.operationLocal = c.nativeOperationLocalReads
 				readCache.returnViews = true
+				readCache.setCipherBound(view.cipher, view.cipherBound)
 				defer func() { _ = readCache.close() }()
 
 				typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, opts.ReadIntegrity)
@@ -8103,6 +8514,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 				typedReadCache.operationLocal = c.nativeOperationLocalReads
 				typedReadCache.returnViews = true
+				typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 				defer func() { _ = typedReadCache.close() }()
 
 				typedCache := typedColumnPartReconstructionCache{
@@ -8236,6 +8648,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				splitThreshold,
 				perWorkerBudget,
 				w.rows,
+				externalMergeMaxFanIn,
+				externalMergeLimiter,
 				workerState,
 				emitPartForBucket(workCtx, b),
 			); err != nil {
@@ -8277,6 +8691,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						splitThreshold,
 						perWorkerBudget,
 						bw.rows,
+						externalMergeMaxFanIn,
+						externalMergeLimiter,
 						workerState,
 						emitPartForBucket(workCtx, b),
 					); err != nil {
@@ -8656,6 +9072,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 			}
 			rc.operationLocal = c.nativeOperationLocalReads
 			rc.returnViews = true
+			rc.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = rc.close() }()
 
 			var rawScratch []byte
@@ -8893,6 +9310,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			}
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCache.returnViews = true
+			readCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = readCache.close() }()
 
 			typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -8902,6 +9320,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			}
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
 			typedReadCache.returnViews = true
+			typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = typedReadCache.close() }()
 
 			typedCache := typedColumnPartReconstructionCache{
@@ -9514,11 +9933,32 @@ func writeGlobalSortScatterBucketSpillChunks(
 				return chunkRaw, chunksWritten, err
 			}
 			framed := chunkRaw
+			compressed := false
+			if len(rawPayload) >= globalSortSpillMinCompressBytes {
+				if maxEnc := s2.MaxEncodedLen(len(rawPayload)); maxEnc > 0 && int64(maxEnc) <= math.MaxInt-4 {
+					encodeScratch.compBuf = growGlobalSortByteBuf(encodeScratch.compBuf, 4+maxEnc)
+					comp := s2.Encode(encodeScratch.compBuf[4:4+maxEnc], rawPayload)
+					if shouldAcceptGlobalSortSpillCompressed(len(rawPayload), len(comp)) {
+						compHdr, err := encodeGlobalSortSpillFrameHeader(int64(len(comp)), true)
+						if err != nil {
+							return chunkRaw, chunksWritten, err
+						}
+						if &comp[0] != &encodeScratch.compBuf[4] {
+							encodeScratch.compBuf = growGlobalSortByteBuf(encodeScratch.compBuf, 4+len(comp))
+							copy(encodeScratch.compBuf[4:], comp)
+						}
+						framed = encodeScratch.compBuf[:4+len(comp)]
+						hdrVal = compHdr
+						compressed = true
+					}
+				}
+			}
 			binary.LittleEndian.PutUint32(framed[:4], hdrVal)
-			if err := writer.appendFramedChunk(framed, len(subRefs)); err != nil {
+			if err := writer.appendPreFramedChunk(framed, compressed, len(subRefs)); err != nil {
 				return chunkRaw, chunksWritten, err
 			}
 			chunkRaw = maybeReleaseOversizedSpillBuf(chunkRaw, maxFramePayload)
+			encodeScratch.compBuf = maybeReleaseOversizedSpillBuf(encodeScratch.compBuf, maxFramePayload)
 			chunksWritten++
 			start = end
 			break
@@ -10115,6 +10555,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 			}
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCache.returnViews = true
+			readCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = readCache.close() }()
 
 			typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -10124,6 +10565,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 			}
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
 			typedReadCache.returnViews = true
+			typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = typedReadCache.close() }()
 
 			typedCache := typedColumnPartReconstructionCache{

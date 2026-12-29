@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -371,4 +372,70 @@ func TestReplicationImportFirewall(t *testing.T) {
 
 	checkImports("production imports", listImports(`{{range .Imports}}{{.}}{{"\n"}}{{end}}`), false)
 	checkImports("test imports", listImports(`{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}`), true)
+}
+
+func TestNoUnpairedAMD64Assembly(t *testing.T) {
+	root := repoRoot(t)
+
+	// Narrow explicit allowlist for *_amd64.s files without a matching *_arm64.s peer.
+	// Any entry whose *_arm64.s peer now exists fails this test so stale entries are
+	// removed immediately.
+	allowlist := map[string]string{
+		"internal/vectorops/dot_amd64.s":              "ARM64 uses internal/vectorops/dot_arm64.go via simd-go",
+		"internal/tree/internal_route_search_amd64.s": "B-tree point-lookup route helper",
+	}
+	seenAllowlist := make(map[string]bool, len(allowlist))
+
+	isX86ISAExtension := func(name string) bool {
+		return strings.Contains(name, "_avx512") || strings.HasSuffix(name, "_vnni.s") || strings.Contains(name, "_vnni_")
+	}
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (name == "vendor" || strings.HasPrefix(name, ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, "_amd64.s") || isX86ISAExtension(name) {
+			return nil
+		}
+
+		relOS, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relOS)
+		arm64Rel := strings.TrimSuffix(rel, "_amd64.s") + "_arm64.s"
+		_, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(arm64Rel)))
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return statErr
+		}
+		hasArm64 := statErr == nil
+
+		if reason, allowed := allowlist[rel]; allowed {
+			seenAllowlist[rel] = true
+			if hasArm64 {
+				t.Errorf("allowlisted %s now has ARM64 peer %s; remove stale entry from allowlist (was: %s)", rel, arm64Rel, reason)
+			}
+			return nil
+		}
+		if !hasArm64 {
+			t.Errorf("unpaired AMD64 assembly file %s is missing ARM64 peer %s (add %s or justify in allowlist)", rel, arm64Rel, arm64Rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo root %s: %v", root, err)
+	}
+
+	for rel := range allowlist {
+		if !seenAllowlist[rel] {
+			t.Errorf("stale allowlist entry %s: file does not exist", rel)
+		}
+	}
 }

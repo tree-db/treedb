@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,23 +51,26 @@ const (
 )
 
 const (
-	defaultIngestFilesBatchSize        = 256_000
-	defaultIngestFilesTargetBatchBytes = 96 << 20 // 96 MiB
-	defaultIngestFilesMaxLineBytes     = 16 << 20 // 16 MiB
-	defaultIngestFilesReadBufBytes     = 256 << 10
-	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
-	defaultIngestLineChunkBytes        = 4 << 20   // 4 MiB line-aligned chunk size
-	defaultIngestLiveByteBudget        = 256 << 20 // 256 MiB ingest-wide live batch byte budget floor
-	ingestCompactWideSchemaCols        = 32
-	ingestCompactMaxBulkAutoBudget     = 384 << 20 // 384 MiB cap on wide-schema bulk ingest live budget
-	ingestCompactMinWorkerBatchBytes   = 16 << 20  // 16 MiB floor for scaled per-worker compact batch target
-	ingestCompactMaxPoolRetainBytes    = 256 << 20 // 256 MiB cap on total retained compactSortBucketPool capacity
-	ingestCompactWideCommitChCap       = 2
-	ingestCompactReleaseChCap          = 2
-	ingestLineMaxConcurrentFeeders     = 8
-	ingestLineMaxWorkChDepth           = 32
-	ingestDocArenaSize                 = 2 << 20 // 2 MiB contiguous JSON slab per worker
-	ingestIDArenaSize                  = 64 << 10
+	defaultIngestFilesBatchSize           = 256_000
+	defaultIngestFilesTargetBatchBytes    = 96 << 20 // 96 MiB
+	defaultIngestFilesMaxLineBytes        = 16 << 20 // 16 MiB
+	defaultIngestFilesReadBufBytes        = 256 << 10
+	defaultIngestFilesPreparedMaxOwned    = 512 << 20 // 512 MiB
+	defaultIngestLineChunkBytes           = 4 << 20   // 4 MiB line-aligned chunk size
+	defaultIngestLiveByteBudget           = 256 << 20 // 256 MiB ingest-wide live batch byte budget floor
+	ingestCompactWideSchemaCols           = 32
+	ingestCompactMaxBulkAutoBudget        = 384 << 20       // 384 MiB cap on wide-schema bulk ingest live budget (<= 32 GiB hosts)
+	ingestCompactHighRAMThresholdBytes    = int64(32) << 30 // 32 GiB host RAM threshold above which wide-schema bulk budget scales
+	ingestCompactMaxBulkAutoBudgetHighRAM = int64(8) << 30  // 8 GiB ceiling on wide-schema bulk ingest live budget on high-RAM hosts
+	ingestCompactMinWorkerBatchBytes      = 16 << 20        // 16 MiB floor for scaled per-worker compact batch target
+	ingestCompactMaxPoolRetainBytes       = 256 << 20       // 256 MiB cap on total retained compactSortBucketPool capacity (<= 384 MiB budget)
+	ingestCompactWideCommitChCap          = 2
+	ingestCompactWideCommitChMaxCap       = 32
+	ingestCompactReleaseChCap             = 2
+	ingestLineMaxConcurrentFeeders        = 8
+	ingestLineMaxWorkChDepth              = 32
+	ingestDocArenaSize                    = 2 << 20 // 2 MiB contiguous JSON slab per worker
+	ingestIDArenaSize                     = 64 << 10
 )
 
 // Test hooks for deterministic line-chunk splitting and ingest byte budget verification.
@@ -526,31 +530,81 @@ type ingestCompactMemoryPolicy struct {
 	releaseChCap            int
 }
 
+func resolveIngestWideBulkAutoBudgetCapWithInputs(hostMemBytes, goMemLimitBytes int64) int64 {
+	capBytes := int64(ingestCompactMaxBulkAutoBudget)
+	if strconv.IntSize >= 64 && hostMemBytes > ingestCompactHighRAMThresholdBytes {
+		scaled := hostMemBytes / 16
+		if scaled > ingestCompactMaxBulkAutoBudgetHighRAM {
+			scaled = ingestCompactMaxBulkAutoBudgetHighRAM
+		}
+		if scaled > capBytes {
+			capBytes = scaled
+		}
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		memLimitCap := goMemLimitBytes / 4
+		if memLimitCap < ingestCompactMinWorkerBatchBytes {
+			memLimitCap = ingestCompactMinWorkerBatchBytes
+		}
+		if memLimitCap < capBytes {
+			capBytes = memLimitCap
+		}
+	}
+	return capBytes
+}
+
 func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool) int64 {
-	budgetLimit := normOpts.TargetBatchBytes * 4
+	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, detectHostMemoryBytes(), debug.SetMemoryLimit(-1))
+}
+
+func computeIngestBudgetLimitWithInputs(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool, hostMemBytes, goMemLimitBytes int64) int64 {
+	var budgetLimit int64
+	if normOpts.TargetBatchBytes > math.MaxInt64/4 {
+		budgetLimit = math.MaxInt64
+	} else {
+		budgetLimit = normOpts.TargetBatchBytes * 4
+	}
 	if budgetLimit < defaultIngestLiveByteBudget {
 		budgetLimit = defaultIngestLiveByteBudget
 	}
+	wideBulkCap := resolveIngestWideBulkAutoBudgetCapWithInputs(hostMemBytes, goMemLimitBytes)
+	maxBulkAutoBudget := int64(1 << 30)
+	if wideBulkCap > maxBulkAutoBudget {
+		maxBulkAutoBudget = wideBulkCap
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		memLimitCap := goMemLimitBytes / 4
+		if memLimitCap < ingestCompactMinWorkerBatchBytes {
+			memLimitCap = ingestCompactMinWorkerBatchBytes
+		}
+		if memLimitCap < maxBulkAutoBudget {
+			maxBulkAutoBudget = memLimitCap
+		}
+	}
+	if colCount >= ingestCompactWideSchemaCols {
+		maxBulkAutoBudget = wideBulkCap
+	}
 	if canBulkAtomicCommit && normOpts.Workers > 4 {
 		mult := int64(normOpts.Workers)
-		if mult > 8 {
-			mult = 8
-		}
-		scaled := normOpts.TargetBatchBytes * mult
-		maxBulkAutoBudget := int64(1 << 30)
-		if colCount >= ingestCompactWideSchemaCols {
-			maxBulkAutoBudget = ingestCompactMaxBulkAutoBudget
-		}
-		if scaled > maxBulkAutoBudget {
-			scaled = maxBulkAutoBudget
+		scaled := maxBulkAutoBudget
+		if normOpts.TargetBatchBytes <= 0 {
+			scaled = 0
+		} else if mult <= maxBulkAutoBudget/normOpts.TargetBatchBytes {
+			scaled = normOpts.TargetBatchBytes * mult
 		}
 		if scaled > budgetLimit {
 			budgetLimit = scaled
 		}
 	}
-	if canBulkAtomicCommit && colCount >= ingestCompactWideSchemaCols && normOpts.Workers > 1 {
-		if budgetLimit > ingestCompactMaxBulkAutoBudget {
-			budgetLimit = ingestCompactMaxBulkAutoBudget
+	if canBulkAtomicCommit && normOpts.Workers > 1 {
+		if colCount >= ingestCompactWideSchemaCols {
+			if budgetLimit > wideBulkCap {
+				budgetLimit = wideBulkCap
+			}
+		} else if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+			if budgetLimit > maxBulkAutoBudget {
+				budgetLimit = maxBulkAutoBudget
+			}
 		}
 	}
 	return budgetLimit
@@ -579,7 +633,13 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 	}
 	poolMaxRetainBytes := max(workerBatchBytes+workerBatchBytes/4, int64(16<<20))
 	poolMaxTotalRetainBytes := int64(ingestCompactMaxPoolRetainBytes)
-	if budgetLimit > 0 && budgetLimit < poolMaxTotalRetainBytes {
+	if budgetLimit > ingestCompactMaxBulkAutoBudget {
+		scaledPoolTotal := max(int64(ingestCompactMaxPoolRetainBytes), budgetLimit/2)
+		if scaledPoolTotal > budgetLimit {
+			scaledPoolTotal = budgetLimit
+		}
+		poolMaxTotalRetainBytes = scaledPoolTotal
+	} else if budgetLimit > 0 && budgetLimit < poolMaxTotalRetainBytes {
 		poolMaxTotalRetainBytes = budgetLimit
 	}
 	if workerCount == 1 && poolMaxRetainBytes < poolMaxTotalRetainBytes {
@@ -590,8 +650,26 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 	if commitChCap > 4 {
 		commitChCap = 4
 	}
-	if colCount >= ingestCompactWideSchemaCols && workerCount >= 4 && commitChCap > ingestCompactWideCommitChCap {
-		commitChCap = ingestCompactWideCommitChCap
+	if colCount >= ingestCompactWideSchemaCols && workerCount >= 4 {
+		if budgetLimit > ingestCompactMaxBulkAutoBudget {
+			maxWideCap := workerCount
+			if maxWideCap > ingestCompactWideCommitChMaxCap {
+				maxWideCap = ingestCompactWideCommitChMaxCap
+			}
+			wideCap := int64(ingestCompactWideCommitChCap)
+			if workerBatchBytes > 0 {
+				wideCap = (budgetLimit / workerBatchBytes) / 2
+			}
+			if wideCap < ingestCompactWideCommitChCap {
+				wideCap = ingestCompactWideCommitChCap
+			}
+			if wideCap > int64(maxWideCap) {
+				wideCap = int64(maxWideCap)
+			}
+			commitChCap = int(wideCap)
+		} else if commitChCap > ingestCompactWideCommitChCap {
+			commitChCap = ingestCompactWideCommitChCap
+		}
 	}
 	if commitChCap < 2 {
 		commitChCap = 2

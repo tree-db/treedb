@@ -6,6 +6,10 @@ import (
 )
 
 func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Section, error) {
+	return s.handleCreateCollectionForState(nil, sections)
+}
+
+func (s *Server) handleCreateCollectionForState(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
@@ -15,8 +19,11 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	replay, remember, err := s.beginMetadataIdempotency(iwire.CommandCreateCollection, sections)
-	if err != nil || replay != nil {
-		return replay, err
+	if err != nil {
+		return nil, err
+	}
+	if replay != nil {
+		return adaptCollectionMetaSectionsForState(replay, state)
 	}
 	if err := s.checkCatalogGuard(sections); err != nil {
 		return nil, err
@@ -61,10 +68,15 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 	if err != nil {
 		return nil, err
 	}
-	return remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}), nil
+	saved := remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}})
+	return adaptCollectionMetaSectionsForState(saved, state)
 }
 
 func (s *Server) handleListCollections() ([]iwire.Section, error) {
+	return s.handleListCollectionsForState(nil)
+}
+
+func (s *Server) handleListCollectionsForState(state *connState) ([]iwire.Section, error) {
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
@@ -72,7 +84,7 @@ func (s *Server) handleListCollections() ([]iwire.Section, error) {
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
-	encoded, err := encodeCollectionMetaVector(metas)
+	encoded, err := encodeCollectionMetaVectorForState(metas, state)
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +101,11 @@ func (s *Server) handleCreateIndex(state *connState, sections []iwire.Section) (
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	replay, remember, err := s.beginMetadataIdempotency(iwire.CommandCreateIndex, sections)
-	if err != nil || replay != nil {
-		return replay, err
+	if err != nil {
+		return nil, err
+	}
+	if replay != nil {
+		return adaptCollectionMetaSectionsForState(replay, state)
 	}
 	if err := s.checkCatalogGuard(sections); err != nil {
 		return nil, err
@@ -136,7 +151,8 @@ func (s *Server) handleCreateIndex(state *connState, sections []iwire.Section) (
 	if err != nil {
 		return nil, err
 	}
-	return remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}), nil
+	saved := remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}})
+	return adaptCollectionMetaSectionsForState(saved, state)
 }
 
 func (s *Server) handleListIndexes(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
@@ -162,8 +178,11 @@ func (s *Server) handleDropIndex(state *connState, sections []iwire.Section) ([]
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	replay, remember, err := s.beginMetadataIdempotency(iwire.CommandDropIndex, sections)
-	if err != nil || replay != nil {
-		return replay, err
+	if err != nil {
+		return nil, err
+	}
+	if replay != nil {
+		return adaptCollectionMetaSectionsForState(replay, state)
 	}
 	if err := s.checkCatalogGuard(sections); err != nil {
 		return nil, err
@@ -200,7 +219,8 @@ func (s *Server) handleDropIndex(state *connState, sections []iwire.Section) ([]
 	if err != nil {
 		return nil, err
 	}
-	return remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}), nil
+	saved := remember([]iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}})
+	return adaptCollectionMetaSectionsForState(saved, state)
 }
 
 func (s *Server) handleOpenCollection(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
@@ -274,7 +294,7 @@ func (s *Server) handleCreateVectorIndex(state *connState, sections []iwire.Sect
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +341,7 @@ func (s *Server) handleDropVectorIndex(state *connState, sections []iwire.Sectio
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +391,7 @@ func (s *Server) handleCreateTextIndex(state *connState, sections []iwire.Sectio
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +441,7 @@ func (s *Server) handleDropTextIndex(state *connState, sections []iwire.Section)
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}

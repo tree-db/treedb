@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -340,7 +341,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
 		}
 	}
-	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, options, preparationBudget, autoWorkers)
+	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity, refs, options, preparationBudget, autoWorkers)
 	if err != nil {
 		return nil, err
 	}
@@ -414,19 +415,21 @@ func (c *Collection) prepareQueryReadyBaseAssetFromRefsWithAutoRetry(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
 	options QueryReadyColumnPreparationOptions,
 	preparationBudget int64,
 	autoWorkers bool,
 ) (*queryReadyPreparedGeneration, QueryReadyColumnPreparationStats, []int64, error) {
-	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, baseIdentity, refs, options, preparationBudget)
+	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, cipher, cipherBound, baseIdentity, refs, options, preparationBudget)
 	var boundErr *QueryReadyColumnPreparationBoundError
 	if err != nil && autoWorkers && options.MaxWorkers > 1 && errors.As(err, &boundErr) {
 		retryOpts := options
 		retryOpts.MaxWorkers = 1
 		if retryCoordinator, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
-			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
+			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, cipher, cipherBound, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
 		}
 	}
 	return prepared, stats, primaryBases, err
@@ -436,6 +439,8 @@ func prepareQueryReadyBaseAssetFromRefs(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
 	options QueryReadyColumnPreparationOptions,
@@ -510,7 +515,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 		}
 		defer func() { releasePassOne(reserved) }()
 		readStarted := time.Now()
-		raw, err := readColumnPhysicalAssetFromManager(assetRootDir, ref)
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 		readDur := time.Since(readStarted)
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: read query-ready source[%d]: %w", index, err)}
@@ -637,7 +642,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 		}
 		source := refs[index]
 		readStarted := time.Now()
-		raw, err := readColumnPhysicalAssetFromManager(assetRootDir, source.Ref)
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, source.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 		emitReadNanos.Add(time.Since(readStarted).Nanoseconds())
 		if err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, fmt.Errorf("collections: reread query-ready source[%d]: %w", index, err)

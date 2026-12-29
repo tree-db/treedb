@@ -2,7 +2,10 @@ package sql_test
 
 import (
 	stdsql "database/sql"
+	"strings"
 	"testing"
+
+	tdbsql "treedb.dev/sql"
 )
 
 func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
@@ -322,5 +325,76 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	var chainNatts int64
 	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'chain_v5' AND relkind = 'v'`).Scan(&chainNatts); err != nil || chainNatts != 4 {
 		t.Fatalf("chain_v5 relnatts = (%d, %v), want (4, nil)", chainNatts, err)
+	}
+}
+
+func TestSQLPGCatalogDocumentPrimaryKeys(t *testing.T) {
+	formats := []struct {
+		name    string
+		withOpt string
+	}{
+		{name: "template_v1", withOpt: ""},
+		{name: "json", withOpt: " WITH (document_format = 'json')"},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+	}
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`CREATE TABLE doc_cat (id INT PRIMARY KEY, name TEXT NOT NULL) ENGINE = document` + tc.withOpt); err != nil {
+				t.Fatalf("CREATE TABLE doc_cat: %v", err)
+			}
+
+			var relOID int64
+			var relHasIndex bool
+			if err := db.QueryRow(`SELECT oid, relhasindex FROM pg_catalog.pg_class WHERE relname = 'doc_cat' AND relkind = 'r'`).Scan(&relOID, &relHasIndex); err != nil {
+				t.Fatalf("pg_class doc_cat: %v", err)
+			}
+			if !relHasIndex {
+				t.Fatalf("expected doc_cat relhasindex=true")
+			}
+
+			var pkIdxOID int64
+			if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'doc_cat_pkey' AND relkind = 'i'`).Scan(&pkIdxOID); err != nil {
+				t.Fatalf("pg_class doc_cat_pkey: %v", err)
+			}
+
+			var regOID int64
+			if err := db.QueryRow(`SELECT to_regclass('doc_cat_pkey')`).Scan(&regOID); err != nil {
+				t.Fatalf("to_regclass(doc_cat_pkey): %v", err)
+			}
+			if regOID != pkIdxOID {
+				t.Fatalf("doc_cat_pkey regclass OID = %d, want %d", regOID, pkIdxOID)
+			}
+
+			var conName, conType string
+			var conRelID, conIndID int64
+			if err := db.QueryRow(`SELECT conname, contype, conrelid, conindid FROM pg_catalog.pg_constraint WHERE conrelid = $1 AND contype = 'p'`, relOID).Scan(&conName, &conType, &conRelID, &conIndID); err != nil {
+				t.Fatalf("pg_constraint doc_cat PK: %v", err)
+			}
+			if conName != "doc_cat_pkey" || conType != "p" || conRelID != relOID || conIndID != pkIdxOID {
+				t.Fatalf("pg_constraint doc_cat PK = (%q, %q, %d, %d), want (doc_cat_pkey, p, %d, %d)", conName, conType, conRelID, conIndID, relOID, pkIdxOID)
+			}
+
+			var indUnique, indPrimary, indValid bool
+			var indNatts int64
+			if err := db.QueryRow(`SELECT indnatts, indisunique, indisprimary, indisvalid FROM pg_catalog.pg_index WHERE indexrelid = $1 AND indrelid = $2`, pkIdxOID, relOID).Scan(&indNatts, &indUnique, &indPrimary, &indValid); err != nil {
+				t.Fatalf("pg_index doc_cat_pkey: %v", err)
+			}
+			if indNatts != 1 || !indUnique || !indPrimary || !indValid {
+				t.Fatalf("pg_index doc_cat_pkey = (%d, %v, %v, %v), want (1, true, true, true)", indNatts, indUnique, indPrimary, indValid)
+			}
+
+			var idxDef string
+			if err := db.QueryRow(`SELECT pg_get_indexdef($1)`, pkIdxOID).Scan(&idxDef); err != nil {
+				t.Fatalf("pg_get_indexdef(doc_cat_pkey): %v", err)
+			}
+			if !strings.Contains(idxDef, "doc_cat_pkey") || !strings.Contains(idxDef, "(id)") {
+				t.Fatalf("pg_get_indexdef(doc_cat_pkey) = %q", idxDef)
+			}
+		})
 	}
 }

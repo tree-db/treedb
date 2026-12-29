@@ -148,10 +148,11 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 	}
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
-	if !hasRow && !hasCol {
+	hasDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+	if !hasRow && !hasCol && !hasDocConstraints {
 		return nil
 	}
-	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+	if hasRow && !hasCol && !hasDocConstraints && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
 		rowCols := meta.Options.RowSchema.Columns
 		out := make([]string, len(cols))
 		anySet := false
@@ -167,11 +168,27 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 		return out
 	}
 	lookup := make(map[string]string, len(cols))
+	exactLookup := make(map[string]string, len(cols))
+	setType := func(name, st string) {
+		if st == "" {
+			return
+		}
+		if exactLookup[name] == "" {
+			exactLookup[name] = st
+		}
+		key := strings.ToLower(name)
+		if lookup[key] == "" {
+			lookup[key] = st
+		}
+	}
 	if hasRow {
 		for _, rc := range meta.Options.RowSchema.Columns {
-			if st := canonicalRowColumnSQLType(rc); st != "" {
-				lookup[strings.ToLower(rc.Name)] = st
-			}
+			setType(rc.Name, canonicalRowColumnSQLType(rc))
+		}
+	}
+	if hasDocConstraints {
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			setType(cc.Name, canonicalRowColumnSQLType(cc.ToRowColumnDef()))
 		}
 	}
 	if hasCol {
@@ -180,19 +197,19 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 			if name == "" {
 				name = cs.Path
 			}
-			key := strings.ToLower(name)
-			if lookup[key] != "" {
-				continue
-			}
 			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-				lookup[key] = st
+				setType(name, st)
 			}
 		}
 	}
 	out := make([]string, len(cols))
 	anySet := false
 	for i, name := range cols {
-		if st := lookup[strings.ToLower(name)]; st != "" {
+		st := exactLookup[name]
+		if st == "" {
+			st = lookup[strings.ToLower(name)]
+		}
+		if st != "" {
 			out[i] = st
 			anySet = true
 		}
@@ -231,7 +248,8 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	meta := *metaPtr
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
-	if !hasRow && !hasCol {
+	hasDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+	if !hasRow && !hasCol && !hasDocConstraints {
 		if useCache {
 			selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
 				sel:       sel,
@@ -247,7 +265,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 
 	var out []string
 	anySet := false
-	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+	if hasRow && !hasCol && !hasDocConstraints && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
 		rowCols := meta.Options.RowSchema.Columns
 		primaryShort := sel.From.Name
 		if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
@@ -296,11 +314,33 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 		}
 	} else {
 		lookup := make(map[string]string, len(outCols))
+		exactLookup := make(map[string]string, len(outCols))
+		setType := func(name, st string) {
+			if st == "" {
+				return
+			}
+			if exactLookup[name] == "" {
+				exactLookup[name] = st
+			}
+			key := strings.ToLower(name)
+			if lookup[key] == "" {
+				lookup[key] = st
+			}
+		}
+		getType := func(name string) string {
+			if st := exactLookup[name]; st != "" {
+				return st
+			}
+			return lookup[strings.ToLower(name)]
+		}
 		if hasRow {
 			for _, rc := range meta.Options.RowSchema.Columns {
-				if st := canonicalRowColumnSQLType(rc); st != "" {
-					lookup[strings.ToLower(rc.Name)] = st
-				}
+				setType(rc.Name, canonicalRowColumnSQLType(rc))
+			}
+		}
+		if hasDocConstraints {
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				setType(cc.Name, canonicalRowColumnSQLType(cc.ToRowColumnDef()))
 			}
 		}
 		if hasCol {
@@ -309,12 +349,8 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				if name == "" {
 					name = cs.Path
 				}
-				key := strings.ToLower(name)
-				if lookup[key] != "" {
-					continue
-				}
 				if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-					lookup[key] = st
+					setType(name, st)
 				}
 			}
 		}
@@ -342,7 +378,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 						if outIdx >= len(outCols) {
 							break
 						}
-						if st := lookup[strings.ToLower(rc.Name)]; st != "" {
+						if st := getType(rc.Name); st != "" {
 							out[outIdx] = st
 							anySet = true
 						}
@@ -351,12 +387,12 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 					continue
 				}
 				if hasTypedStar {
-					if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-						for _, colName := range *meta.Options.DeclaredColumns {
+					if declared := documentDeclaredAndConstrainedColumns(meta); len(declared) > 0 {
+						for _, colName := range declared {
 							if outIdx >= len(outCols) {
 								break
 							}
-							if st := lookup[strings.ToLower(colName)]; st != "" {
+							if st := getType(colName); st != "" {
 								out[outIdx] = st
 								anySet = true
 							}
@@ -371,12 +407,25 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 							if name == "" {
 								name = cs.Path
 							}
-							if st := lookup[strings.ToLower(name)]; st != "" {
+							if st := getType(name); st != "" {
 								out[outIdx] = st
 								anySet = true
 							}
 							outIdx++
 						}
+					}
+					continue
+				}
+				if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+					for _, colName := range documentDeclaredAndConstrainedColumns(meta) {
+						if outIdx >= len(outCols) {
+							break
+						}
+						if st := getType(colName); st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+						outIdx++
 					}
 					continue
 				}
@@ -392,14 +441,14 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 			if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
 				switch len(id.Parts) {
 				case 1:
-					if st := lookup[strings.ToLower(id.Parts[0])]; st != "" {
+					if st := getType(id.Parts[0]); st != "" {
 						out[outIdx] = st
 						anySet = true
 					}
 				case 2:
 					qual := strings.ToLower(id.Parts[0])
 					if qual == primaryLower || qual == primaryShort || (aliasLower != "" && qual == aliasLower) {
-						if st := lookup[strings.ToLower(id.Parts[1])]; st != "" {
+						if st := getType(id.Parts[1]); st != "" {
 							out[outIdx] = st
 							anySet = true
 						}

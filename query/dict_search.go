@@ -243,6 +243,37 @@ func pickTwoByteOffsets(needle []byte) (int, int) {
 	return bestA, bestB
 }
 
+func pickThreeByteOffsets(needle []byte) (int, int, int) {
+	a, b := pickTwoByteOffsets(needle)
+	n := len(needle)
+	if n < 3 {
+		return a, b, b
+	}
+	bestC := -1
+	rankC := uint8(255)
+	for i := 0; i < n; i++ {
+		if i == a || i == b {
+			continue
+		}
+		r := urlByteFreqRank[needle[i]]
+		if needle[i] == needle[a] || needle[i] == needle[b] {
+			if r < 245 {
+				r += 10
+			} else {
+				r = 255
+			}
+		}
+		if bestC < 0 || r < rankC {
+			rankC = r
+			bestC = i
+		}
+	}
+	if bestC < 0 {
+		return a, b, b
+	}
+	return a, b, bestC
+}
+
 func firstIndexInArena(arena, needle []byte) int {
 	nLen := len(needle)
 	if nLen == 0 || nLen > len(arena) {
@@ -251,8 +282,8 @@ func firstIndexInArena(arena, needle []byte) int {
 	if nLen == 1 {
 		return bytes.IndexByte(arena, needle[0])
 	}
-	offA, offB := pickTwoByteOffsets(needle)
-	return indexNeedleFast(arena, needle, offA, offB)
+	offA, offB, offC := pickThreeByteOffsets(needle)
+	return indexNeedleFast3(arena, needle, offA, offB, offC)
 }
 
 // markDictContainsContiguous scans the contiguous DictArena in a single
@@ -330,7 +361,7 @@ func markDictContainsContiguousFrom(
 		}
 		return marked
 	}
-	offA, offB := pickTwoByteOffsets(needle)
+	offA, offB, offC := pickThreeByteOffsets(needle)
 	for {
 		pos := cursor + rel
 		code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
@@ -361,7 +392,7 @@ func markDictContainsContiguousFrom(
 		if cursor+nLen > arenaLen {
 			break
 		}
-		rel = indexNeedleFast(arena[cursor:], needle, offA, offB)
+		rel = indexNeedleFast3(arena[cursor:], needle, offA, offB, offC)
 		if rel < 0 {
 			break
 		}

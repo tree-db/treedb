@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -263,13 +264,126 @@ func TestSQLDocumentTableWithDeclaredDocColumnName(t *testing.T) {
 }
 
 func TestSQLDocumentTableRejectsPrimaryKey(t *testing.T) {
-	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
-	defer cleanup()
-	db := tdbsql.OpenDB(mgr)
-	defer func() { _ = db.Close() }()
+	formats := []struct {
+		name    string
+		withOpt string
+	}{
+		{name: "template_v1", withOpt: ""},
+		{name: "json", withOpt: " WITH (document_format = 'json')"},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+	}
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr, cleanup := openNonWALBackendTestManager(t, dir)
+			db := tdbsql.OpenDB(mgr)
 
-	if _, err := db.Exec(`CREATE TABLE bad_pk (id INT PRIMARY KEY, name TEXT) ENGINE = document`); err == nil || !strings.Contains(err.Error(), "PRIMARY KEY") {
-		t.Fatalf("expected PRIMARY KEY rejection on ENGINE = document, got %v", err)
+			if _, err := db.Exec(`CREATE TABLE doc_pk (id INT PRIMARY KEY, name TEXT) ENGINE = document` + tc.withOpt); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE TABLE doc_pk: %v", err)
+			}
+			// Invalid combinations must still fail closed.
+			invalidDDLs := []string{
+				`CREATE TABLE bad_multi_pk (a INT PRIMARY KEY, b INT PRIMARY KEY) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_id_pk (_id TEXT, a INT PRIMARY KEY) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_json_pk (j JSONB PRIMARY KEY) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_vec_pk (v VECTOR(4) PRIMARY KEY) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_uuid_pk (u UUID PRIMARY KEY) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_gen (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE bad_cols (a INT) ENGINE = document WITH (columns = (a))`,
+				`CREATE TABLE bad_ord (a INT PRIMARY KEY, b INT) ENGINE = document ORDER BY (a)` + tc.withOpt,
+			}
+			for _, ddl := range invalidDDLs {
+				if _, err := db.Exec(ddl); err == nil {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected error for %q, got nil", ddl)
+				}
+			}
+			// ALTER TABLE ADD COLUMN ... PRIMARY KEY must fail closed.
+			if _, err := db.Exec(`ALTER TABLE doc_pk ADD COLUMN alt_pk INT PRIMARY KEY`); err == nil || !strings.Contains(err.Error(), "PRIMARY KEY") {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected PRIMARY KEY rejection on ALTER TABLE ENGINE = document, got %v", err)
+			}
+			// Array columns cannot be represented faithfully in DocumentConstraints yet and must fail closed with 0A000.
+			if _, err := db.Exec(`CREATE TABLE bad_arr_doc (id INT PRIMARY KEY, tags INT[]) ENGINE = document` + tc.withOpt); err == nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document CREATE TABLE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected SQLSTATE 0A000 for array column on CREATE TABLE, got %v", err)
+				}
+			}
+			if _, err := db.Exec(`ALTER TABLE doc_pk ADD COLUMN tags INT[]`); err == nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document ALTER TABLE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected SQLSTATE 0A000 for array column on ALTER TABLE, got %v", err)
+				}
+			}
+			if tc.name != "template_v1" {
+				txArr, err := db.Begin()
+				if err != nil {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("Begin txArr: %v", err)
+				}
+				if _, err := txArr.Exec(`ALTER TABLE doc_pk ADD COLUMN tags INT[]`); err == nil {
+					_ = txArr.Rollback()
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document tx ALTER TABLE")
+				} else {
+					var se *tdbsql.SQLStateError
+					_ = txArr.Rollback()
+					if !errors.As(err, &se) || se.Code != "0A000" {
+						_ = db.Close()
+						cleanup()
+						t.Fatalf("expected SQLSTATE 0A000 for array column on tx ALTER TABLE, got %v", err)
+					}
+				}
+			}
+
+			if err := db.Close(); err != nil {
+				cleanup()
+				t.Fatalf("db.Close: %v", err)
+			}
+			cleanup()
+
+			mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+			defer cleanup2()
+			col, err := mgr2.OpenCollection("doc_pk")
+			if err != nil {
+				t.Fatalf("OpenCollection after reopen: %v", err)
+			}
+			dc := col.Meta().Options.DocumentConstraints
+			if dc == nil {
+				t.Fatalf("expected persisted DocumentConstraints after reopen")
+			}
+			if !dc.OrderedPrimaryKeyIDs {
+				t.Fatalf("expected OrderedPrimaryKeyIDs=true after reopen")
+			}
+			if len(dc.Columns) != 2 {
+				t.Fatalf("got %d columns, want 2: %+v", len(dc.Columns), dc.Columns)
+			}
+			if dc.Columns[0].Name != "id" || !dc.Columns[0].PrimaryKey || !dc.Columns[0].NotNull || dc.Columns[0].Type != collections.RowColInt64 {
+				t.Fatalf("unexpected pk column constraint: %+v", dc.Columns[0])
+			}
+			if dc.Columns[1].Name != "name" || dc.Columns[1].PrimaryKey || dc.Columns[1].NotNull || dc.Columns[1].Type != collections.RowColString {
+				t.Fatalf("unexpected name column constraint: %+v", dc.Columns[1])
+			}
+		})
 	}
 }
 
@@ -334,9 +448,10 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		withOpt string
+		docFmt  collections.DocumentFormat
 	}{
-		{name: "template_v1", withOpt: ""},
-		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+		{name: "template_v1", withOpt: "", docFmt: collections.DocumentFormatTemplateV1},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')", docFmt: collections.DocumentFormatBSON},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
@@ -363,15 +478,55 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 			}
 			col.SetRLSPolicy(policy)
 
-			// Without AllowBypass principal, ALTER TABLE must fail closed.
+			// Without AllowBypass principal, ALTER TABLE must fail closed (autocommit and tx).
 			if _, err := db.Exec(`ALTER TABLE rls_doc ADD COLUMN note TEXT`); err == nil {
 				t.Fatalf("expected RLS error without AllowBypass principal")
 			}
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				txNoBypass, err := db.Begin()
+				if err != nil {
+					t.Fatalf("Begin txNoBypass: %v", err)
+				}
+				if _, err := txNoBypass.Exec(`ALTER TABLE rls_doc ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+					_ = txNoBypass.Rollback()
+					t.Fatalf("expected ErrRLSMissingPrincipal on tx ALTER TABLE without principal, got %v", err)
+				}
+				_ = txNoBypass.Rollback()
 
-			// With AllowBypass principal, ALTER TABLE succeeds on non-empty table and preserves rows + RLS policy.
+				nonBypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+				txNonBypass, err := db.BeginTx(nonBypassCtx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx txNonBypass: %v", err)
+				}
+				if _, err := txNonBypass.ExecContext(nonBypassCtx, `ALTER TABLE rls_doc ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSDenied) {
+					_ = txNonBypass.Rollback()
+					t.Fatalf("expected ErrRLSDenied on tx ALTER TABLE with non-bypass principal, got %v", err)
+				}
+				_ = txNonBypass.Rollback()
+			}
+
+			// With AllowBypass principal, autocommit ALTER TABLE succeeds on non-empty table and preserves rows + RLS policy.
 			bypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
 			if _, err := db.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN note TEXT`); err != nil {
 				t.Fatalf("ALTER TABLE rls_doc with AllowBypass: %v", err)
+			}
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				colBypass, oErr := mgr.OpenCollection("rls_doc")
+				if oErr != nil {
+					t.Fatalf("OpenCollection rls_doc: %v", oErr)
+				}
+				colBypass.SetRLSPolicy(policy)
+				// collections.Transaction.ensureCollectionLocked unconditionally rejects
+				// RLS-enabled collections until Transaction carries a Principal context.
+				txBypass, err := db.BeginTx(bypassCtx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx txBypass: %v", err)
+				}
+				if _, err := txBypass.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN tx_note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+					_ = txBypass.Rollback()
+					t.Fatalf("expected ErrRLSMissingPrincipal from Transaction on RLS-enabled table, got %v", err)
+				}
+				_ = txBypass.Rollback()
 			}
 
 			colAfter, err := mgr.OpenCollection("rls_doc")
@@ -394,19 +549,177 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 }
 
 func TestSQLDocumentTableRejectsNotNullConstraint(t *testing.T) {
-	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
-	defer cleanup()
-	db := tdbsql.OpenDB(mgr)
-	defer func() { _ = db.Close() }()
+	formats := []struct {
+		name    string
+		withOpt string
+		docFmt  collections.DocumentFormat
+	}{
+		{name: "template_v1", withOpt: "", docFmt: collections.DocumentFormatTemplateV1},
+		{name: "json", withOpt: " WITH (document_format = 'json')", docFmt: collections.DocumentFormatJSON},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')", docFmt: collections.DocumentFormatBSON},
+	}
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr, cleanup := openNonWALBackendTestManager(t, dir)
+			db := tdbsql.OpenDB(mgr)
 
-	if _, err := db.Exec(`CREATE TABLE bad_nn (a INT NOT NULL, b TEXT) ENGINE = document`); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
-		t.Fatalf("expected NOT NULL rejection on CREATE TABLE ENGINE = document, got %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE doc_nn (a INT) ENGINE = document`); err != nil {
-		t.Fatalf("CREATE TABLE doc_nn: %v", err)
-	}
-	if _, err := db.Exec(`ALTER TABLE doc_nn ADD COLUMN req TEXT NOT NULL`); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
-		t.Fatalf("expected NOT NULL rejection on ALTER TABLE ENGINE = document, got %v", err)
+			if _, err := db.Exec(`CREATE TABLE doc_nn (a INT NOT NULL, b TEXT) ENGINE = document` + tc.withOpt); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE TABLE doc_nn: %v", err)
+			}
+			// ALTER TABLE ADD COLUMN ... NOT NULL succeeds on empty table (autocommit).
+			if _, err := db.Exec(`ALTER TABLE doc_nn ADD COLUMN req TEXT NOT NULL`); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("ALTER TABLE doc_nn ADD COLUMN req NOT NULL (empty): %v", err)
+			}
+			wantCols := []string{"a", "b", "req"}
+			wantNotNull := []bool{true, false, true}
+			// Transactional ALTER TABLE ADD COLUMN ... NOT NULL succeeds on empty json/bson tables.
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				tx, err := db.Begin()
+				if err != nil {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("Begin: %v", err)
+				}
+				if _, err := tx.Exec(`ALTER TABLE doc_nn ADD COLUMN tx_req INT NOT NULL`); err != nil {
+					_ = tx.Rollback()
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("tx ALTER TABLE doc_nn ADD COLUMN tx_req NOT NULL (empty): %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("tx.Commit: %v", err)
+				}
+				wantCols = append(wantCols, "tx_req")
+				wantNotNull = append(wantNotNull, true)
+			}
+			// ALTER TABLE ADD COLUMN ... DEFAULT remains rejected.
+			if _, err := db.Exec(`ALTER TABLE doc_nn ADD COLUMN d INT DEFAULT 1`); err == nil || !strings.Contains(err.Error(), "DEFAULT") {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected DEFAULT rejection on ALTER TABLE, got %v", err)
+			}
+
+			// Reopen and confirm DocumentConstraints and DeclaredColumns stay in sync.
+			if err := db.Close(); err != nil {
+				cleanup()
+				t.Fatalf("db.Close: %v", err)
+			}
+			cleanup()
+
+			mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+			defer cleanup2()
+			db2 := tdbsql.OpenDB(mgr2)
+			defer func() { _ = db2.Close() }()
+
+			col, err := mgr2.OpenCollection("doc_nn")
+			if err != nil {
+				t.Fatalf("OpenCollection doc_nn after reopen: %v", err)
+			}
+			dc := col.Meta().Options.DocumentConstraints
+			if dc == nil || len(dc.Columns) != len(wantCols) {
+				t.Fatalf("expected %d DocumentConstraints columns after reopen, got %+v", len(wantCols), dc)
+			}
+			gotDeclared := tdbsql.DeclaredSchemaColumns(col.Meta())
+			if len(gotDeclared) != len(wantCols) {
+				t.Fatalf("DeclaredSchemaColumns mismatch: got %v, want %v", gotDeclared, wantCols)
+			}
+			for i, want := range wantCols {
+				if gotDeclared[i] != want {
+					t.Fatalf("DeclaredSchemaColumns[%d] = %q, want %q", i, gotDeclared[i], want)
+				}
+				if dc.Columns[i].NotNull != wantNotNull[i] {
+					t.Fatalf("DocumentConstraints[%d].NotNull = %v, want %v", i, dc.Columns[i].NotNull, wantNotNull[i])
+				}
+			}
+
+			// Non-empty table must reject ALTER TABLE ADD COLUMN ... NOT NULL (autocommit and tx).
+			// Seed via raw col.Insert because D1's temporary 0A000 SQL write guard remains active until D4.
+			var seedRaw []byte
+			switch tc.docFmt {
+			case collections.DocumentFormatTemplateV1:
+				fields := []string{"a", "b", "req"}
+				vals := []any{int64(1), "ok", "r"}
+				seedRaw, err = collections.EncodeTemplateV1Document(fields, vals)
+			case collections.DocumentFormatJSON:
+				seedRaw = []byte(`{"a":1,"b":"ok","req":"r"}`)
+			case collections.DocumentFormatBSON:
+				seedRaw, err = bson.Marshal(bson.D{
+					{Key: "_id", Value: "seed1"},
+					{Key: "a", Value: int64(1)},
+					{Key: "b", Value: "ok"},
+					{Key: "req", Value: "r"},
+				})
+			}
+			if err != nil {
+				t.Fatalf("encode seed doc (%s): %v", tc.docFmt, err)
+			}
+			if _, err := col.Insert([]byte("seed1"), seedRaw); err != nil {
+				t.Fatalf("col.Insert seed doc (%s): %v", tc.docFmt, err)
+			}
+			if _, err := db2.Exec(`ALTER TABLE doc_nn ADD COLUMN late_nn INT NOT NULL`); err == nil || !strings.Contains(err.Error(), "non-empty") {
+				t.Fatalf("expected non-empty NOT NULL rejection (autocommit), got %v", err)
+			}
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				tx2, err := db2.Begin()
+				if err != nil {
+					t.Fatalf("Begin tx2: %v", err)
+				}
+				if _, err := tx2.Exec(`ALTER TABLE doc_nn ADD COLUMN late_nn INT NOT NULL`); err == nil || !strings.Contains(err.Error(), "non-empty") {
+					_ = tx2.Rollback()
+					t.Fatalf("expected non-empty NOT NULL rejection (tx), got %v", err)
+				}
+				_ = tx2.Rollback()
+			}
+			if _, err := db2.Exec(`ALTER TABLE doc_nn ADD COLUMN late_ser SERIAL`); err == nil || !strings.Contains(err.Error(), "non-empty") {
+				t.Fatalf("expected non-empty SERIAL rejection, got %v", err)
+			}
+
+			// Pre-D3 document table with DeclaredColumns and DocumentConstraints == nil
+			// must still handle ALTER TABLE ADD COLUMN safely without crashing.
+			legacyDeclared := []string{"old_a"}
+			legacyOpts, err := collections.CollectionOptionsForEngine(collections.EngineDocument, collections.EnginePresetConfig{
+				DocumentFormat: tc.docFmt,
+			})
+			if err != nil {
+				t.Fatalf("CollectionOptionsForEngine: %v", err)
+			}
+			legacyOpts.DeclaredColumns = &legacyDeclared
+			if _, err := mgr2.CreateCollection(&collections.CollectionMeta{
+				Name:    "legacy_doc",
+				Options: legacyOpts,
+			}); err != nil {
+				t.Fatalf("CreateCollection legacy_doc: %v", err)
+			}
+			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_b TEXT`); err != nil {
+				t.Fatalf("ALTER TABLE legacy_doc ADD COLUMN old_b: %v", err)
+			}
+			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_c INT NOT NULL`); err == nil || !strings.Contains(err.Error(), "document_constraints") {
+				t.Fatalf("expected document_constraints rejection adding NOT NULL to legacy_doc, got %v", err)
+			}
+			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_s SERIAL`); err == nil || !strings.Contains(err.Error(), "document_constraints") {
+				t.Fatalf("expected document_constraints rejection adding SERIAL to legacy_doc, got %v", err)
+			}
+			if _, err := db2.Exec(`INSERT INTO legacy_doc (old_a, old_b) VALUES ('hello', 'world')`); err != nil {
+				t.Fatalf("INSERT plain strings into legacy_doc: %v", err)
+			}
+			legacyCol, err := mgr2.OpenCollection("legacy_doc")
+			if err != nil {
+				t.Fatalf("OpenCollection legacy_doc: %v", err)
+			}
+			if got := tdbsql.DeclaredSchemaColumns(legacyCol.Meta()); len(got) != 2 || got[0] != "old_a" || got[1] != "old_b" {
+				t.Fatalf("legacy_doc DeclaredSchemaColumns = %v, want [old_a old_b]", got)
+			}
+			if ldc := legacyCol.Meta().Options.DocumentConstraints; ldc != nil {
+				t.Fatalf("expected legacy_doc DocumentConstraints to stay nil after nullable ALTER, got %+v", ldc)
+			}
+		})
 	}
 }
 

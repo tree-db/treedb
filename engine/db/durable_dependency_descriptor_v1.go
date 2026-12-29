@@ -14,6 +14,10 @@ import (
 // completed-COMMIT proof. Handles remain borrowed; this helper grants no token,
 // registry enrollment, namespace effect, or lifetime authority.
 func validateDurableDependencyDescriptorV1(dir string, parent, file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool) error {
+	return validateDurableDependencyDescriptorWithOptionsV1(dir, parent, file, entry, physicalOnly, false)
+}
+
+func validateDurableDependencyDescriptorWithOptionsV1(dir string, parent, file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool, deferColumnAssetChecksums bool) error {
 	if parent == nil || file == nil {
 		return rootpublication.ErrUnresolvedResource
 	}
@@ -39,13 +43,17 @@ func validateDurableDependencyDescriptorV1(dir string, parent, file *os.File, en
 			return err
 		}
 	}
-	return validateDurableDependencyContentDescriptorV1(dir, file, entry, physicalOnly)
+	return validateDurableDependencyContentDescriptorWithOptionsV1(dir, file, entry, physicalOnly, deferColumnAssetChecksums)
 }
 
 // Both original registered raw files and retained temporary proof handles use
 // these same physical/content checks. Namespace provenance stays at their
 // respective original producer: no extra parent open or namespace is invented.
 func validateDurableDependencyContentDescriptorV1(dir string, file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool) error {
+	return validateDurableDependencyContentDescriptorWithOptionsV1(dir, file, entry, physicalOnly, false)
+}
+
+func validateDurableDependencyContentDescriptorWithOptionsV1(dir string, file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool, deferColumnAssetChecksums bool) error {
 	if file == nil || entry.Generation == 0 || entry.Identity.Generation != entry.Generation ||
 		entry.LogicalLane == "" || entry.ResourceID == "" || len(entry.Reachability) == 0 {
 		return fmt.Errorf("%w: incomplete durable dependency descriptor", rootpublication.ErrUnresolvedResource)
@@ -113,6 +121,6 @@ func validateDurableDependencyContentDescriptorV1(dir string, file *os.File, ent
 		}
 		return nil
 	default:
-		return validateDurableDependencyContent(file, entry, physicalOnly)
+		return validateDurableDependencyContentWithOptions(file, entry, physicalOnly, deferColumnAssetChecksums)
 	}
 }

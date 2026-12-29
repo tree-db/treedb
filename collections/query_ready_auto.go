@@ -11,6 +11,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -334,7 +335,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 				len(state.deltas)+len(groups) <= maxDeltaGens &&
 				state.deltaPartCount+len(newRefs) <= defaults.MaxAccumulatedDeltaParts {
 				newAssets, newFiles, newDescs, nextPrimaryID, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil, preparationBudget,
+					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil, preparationBudget,
 				)
 				if deltaErr == nil {
 					allDeltas := append(append([]*queryReadySharedAsset(nil), state.deltas...), newAssets...)
@@ -372,7 +373,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 			tombstones, resolveErr := resolveQueryReadyAutoTombstones(view, state.baseParts, tailRanges, identity.ManifestGeneration)
 			if resolveErr == nil {
 				newAssets, newFiles, newDescs, _, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones, preparationBudget,
+					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones, preparationBudget,
 				)
 				if deltaErr == nil {
 					deltaStats.TotalTime = time.Since(started)
@@ -402,7 +403,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 				return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation requires insert-only base parts when mutation count is zero", ErrColumnQueryPlanUnsupported)
 			}
 		}
-		prepared, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, opts, preparationBudget, autoWorkers)
+		prepared, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity, refs, opts, preparationBudget, autoWorkers)
 		if err != nil {
 			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
@@ -445,7 +446,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	}
 	baseGen := baseRefs[len(baseRefs)-1].Ref.Generation
 	baseIdentity := typedcolumn.QueryReadyBaseIdentity{Generation: baseGen, SchemaHash: key.Identity.SchemaHash}
-	preparedBase, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, baseIdentity, baseRefs, opts, preparationBudget, autoWorkers)
+	preparedBase, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, baseIdentity, baseRefs, opts, preparationBudget, autoWorkers)
 	if err != nil {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
@@ -464,7 +465,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	}
 	groups := []queryReadyAutoGenGroup{{generation: identity.ManifestGeneration, refs: deltaRefs}}
 	deltaAssets, deltaFiles, deltaDescs, _, deltaStats, err := buildQueryReadyAutoDeltaChain(
-		ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
+		ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
 	)
 	if err != nil {
 		_ = baseAsset.release()
@@ -738,6 +739,8 @@ func buildQueryReadyAutoDeltaChain(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
 	schemaHash [32]byte,
 	groups []queryReadyAutoGenGroup,
 	startPrimaryID int64,
@@ -773,7 +776,7 @@ func buildQueryReadyAutoDeltaChain(
 				}
 			}
 			readStarted := time.Now()
-			raw, err := readColumnPhysicalAssetFromManager(assetRootDir, source.Ref)
+			raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, source.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 			stats.SourceReadTime += time.Since(readStarted)
 			if err != nil {
 				cleanup()

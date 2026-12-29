@@ -1234,3 +1234,140 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 		t.Fatalf("expected unbound row_ref pooled decode to resolve DirCipher, got %v", err)
 	}
 }
+
+func TestColumnAssetEncryptionCombinedExplicitRegistrations(t *testing.T) {
+	t.Run("keyed_handle_reads_own_and_explicit_asset_key", func(t *testing.T) {
+		dir := t.TempDir()
+		ownRing := testTCAKeyRing(t, 11, 0x11)
+		explicitRing := testTCAKeyRing(t, 22, 0x22)
+		siblingRing := testTCAKeyRing(t, 33, 0x33)
+
+		explicitFC, err := crypto.NewFrameCipher(explicitRing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		siblingFC, err := crypto.NewFrameCipher(siblingRing)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rw, err := backenddb.Open(backenddb.Options{
+			Dir:               dir,
+			EncryptionKeyRing: ownRing,
+		})
+		if err != nil {
+			t.Fatalf("Open(rw): %v", err)
+		}
+		defer func() { _ = rw.Close() }()
+
+		rootDir := rw.ColumnAssetRootDir()
+		RegisterColumnAssetCipher(rootDir, explicitFC)
+		defer UnregisterColumnAssetCipher(rootDir)
+
+		// Register an unrelated sibling handle cipher directly in crypto.DirCipher.
+		unregSibling := crypto.RegisterDirCipherHandle(rootDir, siblingFC)
+		defer unregSibling()
+
+		resolved, bound := resolveHandleColumnAssetCipher(rw)
+		if !bound || resolved == nil {
+			t.Fatalf("resolveHandleColumnAssetCipher = (%v, %v), want non-nil bound cipher", resolved, bound)
+		}
+
+		// Writer key selection remains the keyed handle's own active key.
+		ownPlain := []byte("owned-key-payload")
+		ownSealed, err := SealColumnAssetBlock(resolved, 1, 0, ownPlain)
+		if err != nil {
+			t.Fatalf("SealColumnAssetBlock(resolved): %v", err)
+		}
+		if got, err := OpenColumnAssetBlock(rw.FrameCipher(), 1, 0, ownSealed); err != nil || !bytes.Equal(got, ownPlain) {
+			t.Fatalf("expected keyed handle's own key to decrypt block written via resolved cipher: (%q, %v)", got, err)
+		}
+
+		// Reads succeed for both the handle's own key and the active explicit asset key.
+		expPlain := []byte("explicit-asset-key-payload")
+		expSealed, err := SealColumnAssetBlock(explicitFC, 2, 0, expPlain)
+		if err != nil {
+			t.Fatalf("SealColumnAssetBlock(explicit): %v", err)
+		}
+		if got, err := OpenColumnAssetBlock(resolved, 2, 0, expSealed); err != nil || !bytes.Equal(got, expPlain) {
+			t.Fatalf("keyed handle failed to read explicit asset key: (%q, %v)", got, err)
+		}
+
+		// Sibling handle's key registered only in DirCipher MUST NOT be inherited.
+		sibSealed, err := SealColumnAssetBlock(siblingFC, 3, 0, []byte("sibling-only-payload"))
+		if err != nil {
+			t.Fatalf("SealColumnAssetBlock(sibling): %v", err)
+		}
+		if _, err := OpenColumnAssetBlock(resolved, 3, 0, sibSealed); !errors.Is(err, crypto.ErrKeyNotFound) {
+			t.Fatalf("expected ErrKeyNotFound for sibling-only key on keyed handle, got %v", err)
+		}
+	})
+
+	t.Run("unkeyed_handle_reads_multiple_explicit_keys_without_sibling", func(t *testing.T) {
+		dir := t.TempDir()
+		expRing1 := testTCAKeyRing(t, 41, 0x41)
+		expRing2 := testTCAKeyRing(t, 42, 0x42)
+		siblingRing := testTCAKeyRing(t, 43, 0x43)
+
+		expFC1, err := crypto.NewFrameCipher(expRing1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expFC2, err := crypto.NewFrameCipher(expRing2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		siblingFC, err := crypto.NewFrameCipher(siblingRing)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open(unkeyed): %v", err)
+		}
+		defer func() { _ = rw.Close() }()
+
+		rootDir := rw.ColumnAssetRootDir()
+		RegisterColumnAssetCipher(rootDir, expFC1)
+		defer UnregisterColumnAssetCipher(rootDir)
+		RegisterColumnAssetCipher(rootDir, expFC2)
+		defer UnregisterColumnAssetCipher(rootDir)
+
+		unregSibling := crypto.RegisterDirCipherHandle(rootDir, siblingFC)
+		defer unregSibling()
+
+		resolved, bound := resolveHandleColumnAssetCipher(rw)
+		if !bound || resolved == nil {
+			t.Fatalf("resolveHandleColumnAssetCipher = (%v, %v), want non-nil bound cipher", resolved, bound)
+		}
+
+		// Both active explicit keys decrypt through the combined bound policy.
+		plain1 := []byte("explicit-key-one")
+		sealed1, err := SealColumnAssetBlock(expFC1, 1, 0, plain1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := OpenColumnAssetBlock(resolved, 1, 0, sealed1); err != nil || !bytes.Equal(got, plain1) {
+			t.Fatalf("unkeyed handle failed to read first explicit key: (%q, %v)", got, err)
+		}
+
+		plain2 := []byte("explicit-key-two")
+		sealed2, err := SealColumnAssetBlock(expFC2, 2, 0, plain2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := OpenColumnAssetBlock(resolved, 2, 0, sealed2); err != nil || !bytes.Equal(got, plain2) {
+			t.Fatalf("unkeyed handle failed to read second explicit key: (%q, %v)", got, err)
+		}
+
+		// Unregistered sibling handle key MUST still be rejected.
+		sibSealed, err := SealColumnAssetBlock(siblingFC, 3, 0, []byte("sibling-secret"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenColumnAssetBlock(resolved, 3, 0, sibSealed); !errors.Is(err, crypto.ErrKeyNotFound) {
+			t.Fatalf("expected ErrKeyNotFound for sibling-only key on unkeyed handle, got %v", err)
+		}
+	})
+}

@@ -175,18 +175,19 @@ type serverCursor struct {
 }
 
 type connState struct {
-	id              uint64
-	ctx             context.Context
-	cancel          context.CancelFunc
-	hello           bool
-	compression     CompressionCodec
-	syncedDropEpoch uint64
-	mu              sync.Mutex
-	nextHandle      uint64
-	handles         map[CollectionHandle]string
-	handleCols      map[CollectionHandle]*collections.Collection
-	handleEpochs    map[CollectionHandle]uint64
-	collections     map[string]*collections.Collection
+	id                  uint64
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	hello               bool
+	documentConstraints bool
+	compression         CompressionCodec
+	syncedDropEpoch     uint64
+	mu                  sync.Mutex
+	nextHandle          uint64
+	handles             map[CollectionHandle]string
+	handleCols          map[CollectionHandle]*collections.Collection
+	handleEpochs        map[CollectionHandle]uint64
+	collections         map[string]*collections.Collection
 
 	reader            *bufio.Reader
 	headerBuf         [iwire.FrameHeaderLenV1]byte
@@ -1009,6 +1010,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {
 		responseSections, err = s.handleClusterMutation(ctx, header, cmd)
+		if err == nil && cmd.Header.ID == iwire.CommandCreateCollection {
+			responseSections, err = adaptCollectionMetaSectionsForState(responseSections, state)
+		}
 	} else {
 		if cmd.Schema.Kind == iwire.CommandKindRead && !coordinatedReadCommand(cmd.Header.ID) {
 			if err := rejectUnsupportedReadConsistencyPolicy(cmd); err != nil {
@@ -1019,9 +1023,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		}
 		switch cmd.Header.ID {
 		case iwire.CommandCreateCollection:
-			responseSections, err = s.handleCreateCollection(cmd.Known)
+			responseSections, err = s.handleCreateCollectionForState(state, cmd.Known)
 		case iwire.CommandListCollections:
-			responseSections, err = s.handleListCollections()
+			responseSections, err = s.handleListCollectionsForState(state)
 		case iwire.CommandCreateIndex:
 			responseSections, err = s.handleCreateIndex(state, cmd.Known)
 		case iwire.CommandListIndexes:
@@ -1173,6 +1177,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 	}
 	caps["max_frame_size"] = strconv.FormatUint(s.limits.MaxFrameSize, 10)
 	caps["compressions"] = supportedCompressionCapability
+	caps[documentConstraintsCapabilityKey] = documentConstraintsCapabilityVersion
 	if s.clusterSubmitter == nil && s.collections != nil {
 		if _, ok := s.registry.LookupCommand(iwire.CommandGetMany, 1); ok {
 			caps["get_many_versions"] = "1"
@@ -1219,38 +1224,46 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 }
 
 func (s *Server) validateHelloBody(body []byte, state *connState) error {
-	if state != nil {
-		state.compression = CompressionNone
-	}
-	if len(body) == 0 {
-		return nil
-	}
-	sections, err := iwire.DecodeSections(body, s.limits)
-	if err != nil {
-		return err
-	}
-	for _, section := range sections {
-		switch section.ID {
-		case iwire.SectionCapabilitySet,
-			iwire.SectionTraceContext:
-			continue
-		case iwire.SectionCompression:
-			if len(section.Bytes) != 1 {
-				return protocolError(iwire.ErrMalformedFrame, "invalid hello compression section length %d", len(section.Bytes))
-			}
-			codec := CompressionCodec(section.Bytes[0])
-			if !validCompressionCodec(codec) {
-				return protocolError(iwire.ErrUnsupportedFeature, "unsupported hello compression codec %d", codec)
-			}
-			if state != nil {
-				state.compression = codec
-			}
-			continue
-		default:
-			if section.Critical() {
-				return protocolError(iwire.ErrUnsupportedFeature, "unknown critical hello section %d", section.ID)
+	compression := CompressionNone
+	documentConstraints := false
+	if len(body) > 0 {
+		sections, err := iwire.DecodeSections(body, s.limits)
+		if err != nil {
+			return err
+		}
+		for _, section := range sections {
+			switch section.ID {
+			case iwire.SectionCapabilitySet:
+				caps, err := decodeStringMap(section.Bytes)
+				if err != nil {
+					return protocolError(iwire.ErrMalformedFrame, "invalid hello capability set: %v", err)
+				}
+				if supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
+					documentConstraints = true
+				}
+				continue
+			case iwire.SectionTraceContext:
+				continue
+			case iwire.SectionCompression:
+				if len(section.Bytes) != 1 {
+					return protocolError(iwire.ErrMalformedFrame, "invalid hello compression section length %d", len(section.Bytes))
+				}
+				codec := CompressionCodec(section.Bytes[0])
+				if !validCompressionCodec(codec) {
+					return protocolError(iwire.ErrUnsupportedFeature, "unsupported hello compression codec %d", codec)
+				}
+				compression = codec
+				continue
+			default:
+				if section.Critical() {
+					return protocolError(iwire.ErrUnsupportedFeature, "unknown critical hello section %d", section.ID)
+				}
 			}
 		}
+	}
+	if state != nil {
+		state.compression = compression
+		state.documentConstraints = documentConstraints
 	}
 	return nil
 }

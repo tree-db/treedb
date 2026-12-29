@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5181,12 +5182,19 @@ func TestCompactParquetRowHintAndBucketPool(t *testing.T) {
 				b2.rows, len(b2.idArena), len(b2.cols[0].i64), b2.cols[1].strDict.count())
 		}
 
-		// Oversized bucket must be dropped instead of retained.
+		// Oversized bucket must be trimmed to within maxRetainBytes (or dropped
+		// when even the minimal structural capacity exceeds maxRetainBytes).
 		tinyPool := newCompactSortBucketPool(2, 128)
 		big := tinyPool.acquire(specs, 1024)
 		tinyPool.release(big)
-		reacq := tinyPool.acquire(specs, 16)
-		if reacq == big {
+		if gotCap := big.capacityBytes(); gotCap > 128 {
+			t.Fatalf("expected released bucket capacity <= 128 after trim, got %d", gotCap)
+		}
+		unpoolablePool := newCompactSortBucketPool(2, 1)
+		tooBig := unpoolablePool.acquire(specs, 1024)
+		unpoolablePool.release(tooBig)
+		reacq := unpoolablePool.acquire(specs, 16)
+		if reacq == tooBig {
 			t.Fatalf("expected oversized bucket to be dropped instead of pooled")
 		}
 
@@ -5423,6 +5431,10 @@ func TestCompactParquetWideMultiFlushAllocs(t *testing.T) {
 }
 
 func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
+	const (
+		host16GiB = int64(16) << 30
+		host32GiB = int64(32) << 30
+	)
 	defaultOpts := IngestFilesOptions{
 		Workers:          8,
 		BatchSize:        defaultIngestFilesBatchSize,
@@ -5432,7 +5444,7 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	// Single-worker keeps full TargetBatchBytes untouched.
 	singleOpts := defaultOpts
 	singleOpts.Workers = 1
-	singleBudget := computeIngestBudgetLimit(singleOpts, 105, true)
+	singleBudget := computeIngestBudgetLimitWithInputs(singleOpts, 105, true, host16GiB, math.MaxInt64)
 	singlePol := computeIngestCompactMemoryPolicy(singleOpts, 1, 105, singleBudget)
 	if singlePol.workerBatchBytes != defaultIngestFilesTargetBatchBytes {
 		t.Fatalf("single-worker workerBatchBytes=%d, want %d", singlePol.workerBatchBytes, int64(defaultIngestFilesTargetBatchBytes))
@@ -5456,16 +5468,16 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	// Non-bulk wide-schema ingest is not clamped to ingestCompactMaxBulkAutoBudget.
 	nonBulkOpts := defaultOpts
 	nonBulkOpts.TargetBatchBytes = 128 << 20
-	nonBulkBudget := computeIngestBudgetLimit(nonBulkOpts, 105, false)
+	nonBulkBudget := computeIngestBudgetLimitWithInputs(nonBulkOpts, 105, false, host16GiB, math.MaxInt64)
 	if nonBulkBudget != nonBulkOpts.TargetBatchBytes*4 {
 		t.Fatalf("non-bulk wide budgetLimit=%d, want %d", nonBulkBudget, nonBulkOpts.TargetBatchBytes*4)
 	}
 
-	// 64-worker wide schema bounds rowHint batch bytes by actual per-worker share
-	// (384 MiB / 64 = 6 MiB) without the 16 MiB flush floor.
+	// 64-worker wide schema on <= 32 GiB host bounds rowHint batch bytes by actual
+	// per-worker share (384 MiB / 64 = 6 MiB) without the 16 MiB flush floor.
 	w64Opts := defaultOpts
 	w64Opts.Workers = 64
-	w64Budget := computeIngestBudgetLimit(w64Opts, 105, true)
+	w64Budget := computeIngestBudgetLimitWithInputs(w64Opts, 105, true, host16GiB, math.MaxInt64)
 	w64Pol := computeIngestCompactMemoryPolicy(w64Opts, 64, 105, w64Budget)
 	if w64Pol.workerRowHintBatchBytes != 6<<20 {
 		t.Fatalf("64-worker workerRowHintBatchBytes=%d, want %d", w64Pol.workerRowHintBatchBytes, int64(6<<20))
@@ -5474,28 +5486,31 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 		t.Fatalf("64-worker workerBatchBytes=%d, want floor %d", w64Pol.workerBatchBytes, int64(ingestCompactMinWorkerBatchBytes))
 	}
 
-	// Narrow schema with 8 workers keeps full TargetBatchBytes.
-	narrowBudget := computeIngestBudgetLimit(defaultOpts, 8, true)
+	// Narrow schema with 8 workers on <= 32 GiB host keeps full TargetBatchBytes.
+	narrowBudget := computeIngestBudgetLimitWithInputs(defaultOpts, 8, true, host16GiB, math.MaxInt64)
+	if narrowBudget != defaultOpts.TargetBatchBytes*8 {
+		t.Fatalf("narrow 8-worker budgetLimit=%d, want %d", narrowBudget, defaultOpts.TargetBatchBytes*8)
+	}
 	narrowPol := computeIngestCompactMemoryPolicy(defaultOpts, 8, 8, narrowBudget)
 	if narrowPol.workerBatchBytes != defaultIngestFilesTargetBatchBytes {
 		t.Fatalf("narrow workerBatchBytes=%d, want %d", narrowPol.workerBatchBytes, int64(defaultIngestFilesTargetBatchBytes))
 	}
 
-	// Wide schema with 2-3 workers also respects the 384 MiB aggregate budget cap
-	// even when a larger TargetBatchBytes is requested.
+	// Wide schema with 2-3 workers on <= 32 GiB host also respects the 384 MiB
+	// aggregate budget cap even when a larger TargetBatchBytes is requested.
 	twoWorkerOpts := defaultOpts
 	twoWorkerOpts.Workers = 2
 	twoWorkerOpts.TargetBatchBytes = 128 << 20
-	twoWorkerBudget := computeIngestBudgetLimit(twoWorkerOpts, 105, true)
+	twoWorkerBudget := computeIngestBudgetLimitWithInputs(twoWorkerOpts, 105, true, host16GiB, math.MaxInt64)
 	if twoWorkerBudget > ingestCompactMaxBulkAutoBudget {
 		t.Fatalf("2-worker wide budgetLimit=%d exceeds cap %d", twoWorkerBudget, int64(ingestCompactMaxBulkAutoBudget))
 	}
 
-	// Wide schema (105 cols) with 8 workers bounds aggregate live budget,
-	// per-worker batch target, commit/release queue depth, and pool retention.
-	wideBudget := computeIngestBudgetLimit(defaultOpts, 105, true)
-	if wideBudget > ingestCompactMaxBulkAutoBudget {
-		t.Fatalf("wide budgetLimit=%d exceeds cap %d", wideBudget, int64(ingestCompactMaxBulkAutoBudget))
+	// Wide schema (105 cols) with 8 workers on 16 GiB host preserves exact
+	// 384 MiB / 256 MiB / commitChCap=2 policy.
+	wideBudget := computeIngestBudgetLimitWithInputs(defaultOpts, 105, true, host16GiB, math.MaxInt64)
+	if wideBudget != ingestCompactMaxBulkAutoBudget {
+		t.Fatalf("wide 8-worker 16GiB budgetLimit=%d, want %d", wideBudget, int64(ingestCompactMaxBulkAutoBudget))
 	}
 	widePol := computeIngestCompactMemoryPolicy(defaultOpts, 8, 105, wideBudget)
 	if widePol.workerBatchBytes != 48<<20 {
@@ -5504,11 +5519,30 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	if widePol.poolMaxRetainBytes != 60<<20 {
 		t.Fatalf("wide poolMaxRetainBytes=%d, want %d", widePol.poolMaxRetainBytes, int64(60<<20))
 	}
-	if widePol.poolMaxTotalRetainBytes > ingestCompactMaxPoolRetainBytes {
-		t.Fatalf("wide poolMaxTotalRetainBytes=%d exceeds %d", widePol.poolMaxTotalRetainBytes, int64(ingestCompactMaxPoolRetainBytes))
+	if widePol.poolMaxTotalRetainBytes != ingestCompactMaxPoolRetainBytes {
+		t.Fatalf("wide poolMaxTotalRetainBytes=%d, want %d", widePol.poolMaxTotalRetainBytes, int64(ingestCompactMaxPoolRetainBytes))
 	}
 	if widePol.commitChCap != 2 || widePol.releaseChCap != 2 {
 		t.Fatalf("wide queue caps commit=%d release=%d, want 2/2", widePol.commitChCap, widePol.releaseChCap)
+	}
+
+	// Wide schema (105 cols) with 16 workers on 32 GiB host preserves exact
+	// 384 MiB / 256 MiB / commitChCap=2 parity.
+	w16Opts := defaultOpts
+	w16Opts.Workers = 16
+	w16Budget := computeIngestBudgetLimitWithInputs(w16Opts, 105, true, host32GiB, math.MaxInt64)
+	if w16Budget != ingestCompactMaxBulkAutoBudget {
+		t.Fatalf("wide 16-worker 32GiB budgetLimit=%d, want %d", w16Budget, int64(ingestCompactMaxBulkAutoBudget))
+	}
+	w16Pol := computeIngestCompactMemoryPolicy(w16Opts, 16, 105, w16Budget)
+	if w16Pol.workerBatchBytes != 24<<20 {
+		t.Fatalf("wide 16-worker 32GiB workerBatchBytes=%d, want %d", w16Pol.workerBatchBytes, int64(24<<20))
+	}
+	if w16Pol.poolMaxTotalRetainBytes != ingestCompactMaxPoolRetainBytes {
+		t.Fatalf("wide 16-worker 32GiB poolMaxTotalRetainBytes=%d, want %d", w16Pol.poolMaxTotalRetainBytes, int64(ingestCompactMaxPoolRetainBytes))
+	}
+	if w16Pol.commitChCap != ingestCompactWideCommitChCap || w16Pol.releaseChCap != ingestCompactReleaseChCap {
+		t.Fatalf("wide 16-worker 32GiB queue caps commit=%d release=%d, want %d/%d", w16Pol.commitChCap, w16Pol.releaseChCap, ingestCompactWideCommitChCap, ingestCompactReleaseChCap)
 	}
 
 	// compactParquetRowHint must stay well above 4096 (no Wave C doubling regression)
@@ -5550,4 +5584,185 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	if afterRetained != 0 {
 		t.Fatalf("pool retainedBytes=%d after draining all buckets, want 0", afterRetained)
 	}
+}
+
+func TestIngestCompactMemoryPolicyHighRAMAndGoMemLimit(t *testing.T) {
+	const (
+		host16GiB  = int64(16) << 30
+		host32GiB  = int64(32) << 30
+		host64GiB  = int64(64) << 30
+		host128GiB = int64(128) << 30
+		host384GiB = int64(384) << 30
+	)
+
+	t.Run("ResolveWideBulkAutoBudgetCap", func(t *testing.T) {
+		if got := resolveIngestWideBulkAutoBudgetCapWithInputs(0, math.MaxInt64); got != ingestCompactMaxBulkAutoBudget {
+			t.Fatalf("unknown host cap=%d, want %d", got, int64(ingestCompactMaxBulkAutoBudget))
+		}
+		if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host16GiB, math.MaxInt64); got != ingestCompactMaxBulkAutoBudget {
+			t.Fatalf("16GiB host cap=%d, want %d", got, int64(ingestCompactMaxBulkAutoBudget))
+		}
+		if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host32GiB, math.MaxInt64); got != ingestCompactMaxBulkAutoBudget {
+			t.Fatalf("32GiB host cap=%d, want %d", got, int64(ingestCompactMaxBulkAutoBudget))
+		}
+		if strconv.IntSize >= 64 {
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host64GiB, math.MaxInt64); got != 4<<30 {
+				t.Fatalf("64GiB host cap=%d, want %d", got, int64(4<<30))
+			}
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host128GiB, math.MaxInt64); got != 8<<30 {
+				t.Fatalf("128GiB host cap=%d, want %d", got, int64(8<<30))
+			}
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host384GiB, math.MaxInt64); got != 8<<30 {
+				t.Fatalf("384GiB host cap=%d, want %d", got, int64(8<<30))
+			}
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host384GiB, 2<<30); got != 512<<20 {
+				t.Fatalf("384GiB + 2GiB GOMEMLIMIT cap=%d, want %d", got, int64(512<<20))
+			}
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host384GiB, 1<<30); got != 256<<20 {
+				t.Fatalf("384GiB + 1GiB GOMEMLIMIT cap=%d, want %d", got, int64(256<<20))
+			}
+			if got := resolveIngestWideBulkAutoBudgetCapWithInputs(host384GiB, 32<<20); got != ingestCompactMinWorkerBatchBytes {
+				t.Fatalf("384GiB + 32MiB GOMEMLIMIT cap=%d, want floor %d", got, int64(ingestCompactMinWorkerBatchBytes))
+			}
+		}
+	})
+
+	if strconv.IntSize < 64 {
+		return
+	}
+
+	baseOpts := IngestFilesOptions{
+		Workers:          192,
+		BatchSize:        defaultIngestFilesBatchSize,
+		TargetBatchBytes: defaultIngestFilesTargetBatchBytes,
+	}
+
+	t.Run("Wide192Workers384GiB", func(t *testing.T) {
+		budget := computeIngestBudgetLimitWithInputs(baseOpts, 105, true, host384GiB, math.MaxInt64)
+		if budget < 4<<30 {
+			t.Fatalf("192-worker 384GiB budgetLimit=%d, want >= %d", budget, int64(4<<30))
+		}
+		if budget != 8<<30 {
+			t.Fatalf("192-worker 384GiB budgetLimit=%d, want %d", budget, int64(8<<30))
+		}
+		if budget/192 < ingestCompactMinWorkerBatchBytes {
+			t.Fatalf("192-worker 384GiB per-worker share=%d, want >= %d", budget/192, int64(ingestCompactMinWorkerBatchBytes))
+		}
+		pol := computeIngestCompactMemoryPolicy(baseOpts, 192, 105, budget)
+		if pol.workerBatchBytes < ingestCompactMinWorkerBatchBytes {
+			t.Fatalf("192-worker 384GiB workerBatchBytes=%d, want >= %d", pol.workerBatchBytes, int64(ingestCompactMinWorkerBatchBytes))
+		}
+		if pol.workerRowHintBatchBytes != budget/192 {
+			t.Fatalf("192-worker 384GiB workerRowHintBatchBytes=%d, want %d", pol.workerRowHintBatchBytes, budget/192)
+		}
+		if pol.poolMaxTotalRetainBytes <= ingestCompactMaxPoolRetainBytes {
+			t.Fatalf("192-worker 384GiB poolMaxTotalRetainBytes=%d, want > %d", pol.poolMaxTotalRetainBytes, int64(ingestCompactMaxPoolRetainBytes))
+		}
+		if pol.poolMaxTotalRetainBytes != budget/2 {
+			t.Fatalf("192-worker 384GiB poolMaxTotalRetainBytes=%d, want %d", pol.poolMaxTotalRetainBytes, budget/2)
+		}
+		if pol.commitChCap < 8 || pol.commitChCap > ingestCompactWideCommitChMaxCap {
+			t.Fatalf("192-worker 384GiB commitChCap=%d, want in [8, %d]", pol.commitChCap, ingestCompactWideCommitChMaxCap)
+		}
+		if pol.commitChCap != 32 {
+			t.Fatalf("192-worker 384GiB commitChCap=%d, want 32", pol.commitChCap)
+		}
+	})
+
+	t.Run("Wide192Workers64GiBAnd128GiB", func(t *testing.T) {
+		b64 := computeIngestBudgetLimitWithInputs(baseOpts, 105, true, host64GiB, math.MaxInt64)
+		if b64 != 4<<30 {
+			t.Fatalf("192-worker 64GiB budgetLimit=%d, want %d", b64, int64(4<<30))
+		}
+		p64 := computeIngestCompactMemoryPolicy(baseOpts, 192, 105, b64)
+		if p64.workerBatchBytes != b64/192 || p64.workerBatchBytes < ingestCompactMinWorkerBatchBytes {
+			t.Fatalf("192-worker 64GiB workerBatchBytes=%d, want %d (>= %d)", p64.workerBatchBytes, b64/192, int64(ingestCompactMinWorkerBatchBytes))
+		}
+		if p64.poolMaxTotalRetainBytes != 2<<30 {
+			t.Fatalf("192-worker 64GiB poolMaxTotalRetainBytes=%d, want %d", p64.poolMaxTotalRetainBytes, int64(2<<30))
+		}
+		if p64.commitChCap != 32 {
+			t.Fatalf("192-worker 64GiB commitChCap=%d, want 32", p64.commitChCap)
+		}
+
+		b128 := computeIngestBudgetLimitWithInputs(baseOpts, 105, true, host128GiB, math.MaxInt64)
+		if b128 != 8<<30 {
+			t.Fatalf("192-worker 128GiB budgetLimit=%d, want %d", b128, int64(8<<30))
+		}
+	})
+
+	t.Run("Wide16Workers384GiBProportionalScaling", func(t *testing.T) {
+		w16Opts := baseOpts
+		w16Opts.Workers = 16
+		budget := computeIngestBudgetLimitWithInputs(w16Opts, 105, true, host384GiB, math.MaxInt64)
+		wantBudget := w16Opts.TargetBatchBytes * 16
+		if budget != wantBudget {
+			t.Fatalf("16-worker 384GiB budgetLimit=%d, want %d", budget, wantBudget)
+		}
+		pol := computeIngestCompactMemoryPolicy(w16Opts, 16, 105, budget)
+		if pol.workerBatchBytes != w16Opts.TargetBatchBytes {
+			t.Fatalf("16-worker 384GiB workerBatchBytes=%d, want %d", pol.workerBatchBytes, w16Opts.TargetBatchBytes)
+		}
+		if pol.poolMaxTotalRetainBytes != budget/2 {
+			t.Fatalf("16-worker 384GiB poolMaxTotalRetainBytes=%d, want %d", pol.poolMaxTotalRetainBytes, budget/2)
+		}
+		if pol.commitChCap != 8 {
+			t.Fatalf("16-worker 384GiB commitChCap=%d, want 8", pol.commitChCap)
+		}
+	})
+
+	t.Run("GoMemLimitBoundsWideAndNarrow", func(t *testing.T) {
+		const (
+			goMemLimit2GiB = int64(2) << 30
+			goMemLimit1GiB = int64(1) << 30
+		)
+		wideBudget := computeIngestBudgetLimitWithInputs(baseOpts, 105, true, host384GiB, goMemLimit2GiB)
+		if wideBudget > 512<<20 {
+			t.Fatalf("wide 192-worker 384GiB + 2GiB GOMEMLIMIT budgetLimit=%d, want <= %d", wideBudget, int64(512<<20))
+		}
+		if wideBudget != 512<<20 {
+			t.Fatalf("wide 192-worker 384GiB + 2GiB GOMEMLIMIT budgetLimit=%d, want %d", wideBudget, int64(512<<20))
+		}
+		widePol2GiB := computeIngestCompactMemoryPolicy(baseOpts, 192, 105, wideBudget)
+		if widePol2GiB.poolMaxTotalRetainBytes != 256<<20 {
+			t.Fatalf("wide 2GiB GOMEMLIMIT poolMaxTotalRetainBytes=%d, want %d", widePol2GiB.poolMaxTotalRetainBytes, int64(256<<20))
+		}
+
+		narrowBudget := computeIngestBudgetLimitWithInputs(baseOpts, 8, true, host384GiB, goMemLimit2GiB)
+		if narrowBudget > 512<<20 {
+			t.Fatalf("narrow 192-worker 384GiB + 2GiB GOMEMLIMIT budgetLimit=%d, want <= %d", narrowBudget, int64(512<<20))
+		}
+		if narrowBudget != 512<<20 {
+			t.Fatalf("narrow 192-worker 384GiB + 2GiB GOMEMLIMIT budgetLimit=%d, want %d", narrowBudget, int64(512<<20))
+		}
+
+		// Tight 1 GiB GOMEMLIMIT clamps below the 384 MiB baseline for both wide and narrow bulk ingest.
+		if got := computeIngestBudgetLimitWithInputs(baseOpts, 105, true, host384GiB, goMemLimit1GiB); got != 256<<20 {
+			t.Fatalf("wide 192-worker 384GiB + 1GiB GOMEMLIMIT budgetLimit=%d, want %d", got, int64(256<<20))
+		}
+		if got := computeIngestBudgetLimitWithInputs(baseOpts, 8, true, host384GiB, goMemLimit1GiB); got != 256<<20 {
+			t.Fatalf("narrow 192-worker 384GiB + 1GiB GOMEMLIMIT budgetLimit=%d, want %d", got, int64(256<<20))
+		}
+
+		narrowUnbounded := computeIngestBudgetLimitWithInputs(baseOpts, 8, true, host384GiB, math.MaxInt64)
+		if narrowUnbounded != 8<<30 {
+			t.Fatalf("narrow 192-worker 384GiB unbounded budgetLimit=%d, want %d", narrowUnbounded, int64(8<<30))
+		}
+	})
+
+	t.Run("OverflowSafety", func(t *testing.T) {
+		hugeOpts := IngestFilesOptions{
+			Workers:          1 << 20,
+			BatchSize:        defaultIngestFilesBatchSize,
+			TargetBatchBytes: math.MaxInt64 / 2,
+		}
+		budget := computeIngestBudgetLimitWithInputs(hugeOpts, 105, true, host384GiB, math.MaxInt64)
+		if budget != 8<<30 {
+			t.Fatalf("overflow-safe wide budgetLimit=%d, want %d", budget, int64(8<<30))
+		}
+		pol := computeIngestCompactMemoryPolicy(hugeOpts, hugeOpts.Workers, 105, budget)
+		if pol.commitChCap < ingestCompactWideCommitChCap || pol.commitChCap > ingestCompactWideCommitChMaxCap {
+			t.Fatalf("overflow-safe commitChCap=%d, want in [%d, %d]", pol.commitChCap, ingestCompactWideCommitChCap, ingestCompactWideCommitChMaxCap)
+		}
+	})
 }

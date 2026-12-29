@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/bits"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -357,6 +359,313 @@ func TestRadixZeroCopyWorker_LayoutLazyProgressiveAndRelease(t *testing.T) {
 	if w2.bufs != nil || w2.zcMeta != nil {
 		t.Fatalf("expected w2.release to clear state")
 	}
+}
+
+func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
+	radixTestHooks.Store(nil)
+	defer radixTestHooks.Store(nil)
+
+	t.Run("PartitionLayoutHighCoreAndSmallHostParity", func(t *testing.T) {
+		// High-core hosts (>= 64 workers) scale unbounded and >= 4 GiB layouts to 1024 parts.
+		for _, tc := range []struct {
+			name      string
+			workers   int
+			maxMem    int64
+			wantParts int
+			wantBuf   int
+		}{
+			{"small_16w_unbounded", 16, 0, 512, 4096},
+			{"boundary_63w_unbounded", 63, 0, 512, 4096},
+			{"high_64w_unbounded", 64, 0, 1024, 4096},
+			{"high_65w_unbounded", 65, 0, 1024, 4096},
+			{"high_128w_unbounded", 128, 0, 1024, 4096},
+			{"high_192w_unbounded", 192, 0, 1024, 4096},
+			{"small_16w_3GiB", 16, 3 << 30, 512, 4096},
+			{"small_16w_4GiB", 16, 4 << 30, 1024, 4096},
+			{"small_16w_16MiB", 16, 16 << 20, 256, 1024},
+			{"high_192w_3GiB", 192, 3 << 30, 512, 4096},
+			{"high_192w_4GiB", 192, 4 << 30, 1024, 4096},
+			{"high_192w_64GiB", 192, 64 << 30, 1024, 4096},
+		} {
+			gotParts, gotBuf := chooseRadixPartitionLayout(tc.workers, tc.maxMem)
+			if gotParts != tc.wantParts || gotBuf != tc.wantBuf {
+				t.Errorf("%s: chooseRadixPartitionLayout(%d, %d) = (%d, %d), want (%d, %d)",
+					tc.name, tc.workers, tc.maxMem, gotParts, gotBuf, tc.wantParts, tc.wantBuf)
+			}
+		}
+
+		// Tight budget with 192 workers must shrink numParts and workerBufBytes safely.
+		parts, buf := chooseRadixPartitionLayout(192, 16<<20)
+		if parts < radixMinPartitions || parts&(parts-1) != 0 {
+			t.Fatalf("192w@16MiB: invalid parts=%d", parts)
+		}
+		if parts >= radixDefaultPartitions {
+			t.Fatalf("192w@16MiB: expected numParts to shrink below %d, got %d", radixDefaultPartitions, parts)
+		}
+		if int64(192)*int64(parts)*int64(buf) > (16<<20)/4 {
+			t.Fatalf("192w@16MiB: staging=%d exceeds maxMem/4=%d", int64(192)*int64(parts)*int64(buf), (16<<20)/4)
+		}
+	})
+
+	t.Run("HighCoreZeroCopyActive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			workers      int
+			activeParts  int
+			maxMem       int64
+			spillTrigger int64
+			wantMin      int
+		}{
+			{"65w_512p_unbounded", 65, 512, 0, 0, radixMemSlabTinyBytes},
+			{"65w_1024p_unbounded", 65, 1024, 0, 0, radixMemSlabTinyBytes},
+			{"128w_512p_unbounded", 128, 512, 0, 0, radixMemSlabTinyBytes},
+			{"128w_1024p_unbounded", 128, 1024, 0, 0, radixMemSlabTinyBytes},
+			{"192w_512p_unbounded", 192, 512, 0, 0, radixMemSlabTinyBytes},
+			{"192w_1024p_unbounded", 192, 1024, 0, 0, radixMemSlabTinyBytes},
+			{"65w_1024p_64GiB", 65, 1024, 64 << 30, 56 << 30, radixMemSlabTinyBytes},
+			{"128w_1024p_64GiB", 128, 1024, 64 << 30, 56 << 30, radixMemSlabTinyBytes},
+			{"192w_1024p_64GiB_notrigger", 192, 1024, 64 << 30, 0, radixMemSlabTinyBytes},
+			{"192w_1024p_64GiB_trigger", 192, 1024, 64 << 30, 56 << 30, radixMemSlabTinyBytes},
+			{"192w_512p_3GiB_trigger", 192, 512, 3 << 30, 2560 << 20, radixMemSlabTinyBytes},
+			{"192w_1024p_6GiB_trigger", 192, 1024, 6 << 30, 5376 << 20, radixMemSlabTinyBytes},
+		} {
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, math.MaxInt64)
+			if got < tc.wantMin {
+				t.Errorf("%s: chooseRadixZeroCopyMaxSlabWithInputs(%d, %d, %d, %d, 0, unbounded) = %d, want >= %d",
+					tc.name, tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, got, tc.wantMin)
+			}
+		}
+	})
+
+	t.Run("MediumAndTightBudgetNeverExceedMaxMem", func(t *testing.T) {
+		// Medium-budget safety: maxMem=3GiB, spillTrigger=2560MiB leaves 512MiB
+		// headroom, which is < 192*1024*4KiB (768MiB), so zero-copy must disable (0)
+		// rather than letting spillTrigger + worker slab budget exceed maxMem.
+		if got := chooseRadixZeroCopyMaxSlab(192, 1024, 3<<30, 2560<<20); got != 0 {
+			t.Fatalf("192x1024@3GiB/2560MiB: got=%d want=0 (would exceed maxMem)", got)
+		}
+		if got := chooseRadixZeroCopyMaxSlab(192, 1024, 4<<30, 3584<<20); got != 0 {
+			t.Fatalf("192x1024@4GiB/3584MiB: got=%d want=0 (would exceed maxMem)", got)
+		}
+
+		// Tight budgets must still return 0.
+		for _, parts := range []int{16, 512, 1024} {
+			if got := chooseRadixZeroCopyMaxSlab(192, parts, 16<<20, 8<<20); got != 0 {
+				t.Fatalf("192x%d@16MiB: got=%d want=0", parts, got)
+			}
+		}
+
+		// Sweep spill store configurations to prove spillTrigger + slabBudget <= maxMem.
+		for _, maxMem := range []int64{16 << 20, 2 << 30, 3 << 30, 4 << 30, 6 << 30, 64 << 30} {
+			for _, parts := range []int{512, 1024} {
+				store := newRadixSpillStore(parts, maxMem, "")
+				trigger := store.spillTrigger
+				store.Close()
+				for _, workers := range []int{16, 65, 128, 192} {
+					slab := chooseRadixZeroCopyMaxSlab(workers, parts, maxMem, trigger)
+					if slab > 0 {
+						worstBudget := int64(workers) * int64(parts) * int64(slab)
+						if trigger+worstBudget > maxMem {
+							t.Errorf("workers=%d parts=%d maxMem=%d trigger=%d slab=%d: trigger+budget=%d > maxMem",
+								workers, parts, maxMem, trigger, slab, trigger+worstBudget)
+						}
+					}
+				}
+			}
+		}
+
+		// Preserve spillTrigger / (activeParts*2) clamp (independent of GOMEMLIMIT).
+		if got := chooseRadixZeroCopyMaxSlabWithInputs(192, 512, 0, 4<<20, 0, math.MaxInt64); got != radixMemSlabTinyBytes {
+			t.Fatalf("spillTrigger perPartCap 4KiB: got=%d want=%d", got, radixMemSlabTinyBytes)
+		}
+		if got := chooseRadixZeroCopyMaxSlabWithInputs(192, 512, 0, 2<<20, 0, math.MaxInt64); got != 0 {
+			t.Fatalf("spillTrigger perPartCap 2KiB: got=%d want=0", got)
+		}
+	})
+
+	t.Run("SmallHostParityWith8f8dec2f", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			workers      int
+			activeParts  int
+			maxMem       int64
+			spillTrigger int64
+			want         int
+		}{
+			{"1w_512p_unbounded", 1, 512, 0, 0, radixMemSlabBytes},
+			{"8w_512p_unbounded", 8, 512, 0, 0, radixMemSlabMedBytes},
+			{"16w_512p_unbounded", 16, 512, 0, 0, radixMemSlabMedBytes},
+			{"16w_1024p_unbounded", 16, 1024, 0, 0, radixMemSlabSmallBytes},
+			{"16w_512p_3GiB", 16, 512, 3 << 30, 2560 << 20, radixMemSlabMedBytes},
+			{"16w_1024p_4GiB", 16, 1024, 4 << 30, 3584 << 20, radixMemSlabMedBytes},
+			{"16w_1024p_64GiB", 16, 1024, 64 << 30, 56 << 30, radixMemSlabMedBytes},
+			{"16w_512p_16MiB", 16, 512, 16 << 20, 8 << 20, 0},
+		} {
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, math.MaxInt64)
+			if got != tc.want {
+				t.Errorf("%s: got=%d want=%d", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("FiniteGoMemLimitAndSafetyCeiling", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			workers      int
+			activeParts  int
+			maxMem       int64
+			spillTrigger int64
+			goMemLimit   int64
+			want         int
+		}{
+			// Finite GOMEMLIMIT clamps maxMem==0 budget to goMemLimit/4.
+			{"192w_1024p_gomemlimit_1GiB", 192, 1024, 0, 0, 1 << 30, 0},
+			{"192w_512p_gomemlimit_1GiB", 192, 512, 0, 0, 1 << 30, 0},
+			{"65w_512p_gomemlimit_1GiB", 65, 512, 0, 0, 1 << 30, radixMemSlabTinyBytes},
+			{"192w_1024p_gomemlimit_2GiB", 192, 1024, 0, 0, 2 << 30, 0},
+			{"192w_512p_gomemlimit_2GiB", 192, 512, 0, 0, 2 << 30, radixMemSlabTinyBytes},
+			{"128w_1024p_gomemlimit_2GiB", 128, 1024, 0, 0, 2 << 30, radixMemSlabTinyBytes},
+			{"192w_1024p_gomemlimit_4GiB", 192, 1024, 0, 0, 4 << 30, radixMemSlabTinyBytes},
+			{"16w_512p_gomemlimit_64MiB", 16, 512, 0, 0, 64 << 20, 0},
+			{"16w_512p_gomemlimit_0", 16, 512, 0, 0, 0, 0},
+			{"16w_512p_gomemlimit_unbounded", 16, 512, 0, 0, math.MaxInt64, radixMemSlabMedBytes},
+			// Unbounded 2 GiB safety ceiling prevents runaway allocation on extreme worker counts.
+			{"512w_1024p_at_2GiB_cap", 512, 1024, 0, 0, math.MaxInt64, radixMemSlabTinyBytes},
+			{"513w_1024p_above_2GiB_cap", 513, 1024, 0, 0, math.MaxInt64, 0},
+			{"1024w_1024p_above_2GiB_cap", 1024, 1024, 0, 0, math.MaxInt64, 0},
+			// Exhausted spillTrigger headroom and overflow guards.
+			{"spillTrigger_eq_maxMem", 16, 512, 1 << 30, 1 << 30, math.MaxInt64, 0},
+			{"spillTrigger_gt_maxMem", 16, 512, 1 << 30, 2 << 30, math.MaxInt64, 0},
+			{"overflow_workers_parts", math.MaxInt, 1024, 0, 0, math.MaxInt64, 0},
+		} {
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, tc.goMemLimit)
+			if got != tc.want {
+				t.Errorf("%s: got=%d want=%d", tc.name, got, tc.want)
+			}
+		}
+
+		// Verify chooseRadixZeroCopyMaxSlab delegates using the live runtime GOMEMLIMIT.
+		liveLimit := debug.SetMemoryLimit(-1)
+		for _, tc := range []struct {
+			workers      int
+			activeParts  int
+			maxMem       int64
+			spillTrigger int64
+		}{
+			{16, 512, 0, 0},
+			{65, 512, 0, 0},
+			{128, 1024, 0, 0},
+			{192, 512, 0, 0},
+			{192, 1024, 0, 0},
+			{192, 1024, 64 << 30, 56 << 30},
+		} {
+			got := chooseRadixZeroCopyMaxSlab(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger)
+			want := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, liveLimit)
+			if got != want {
+				t.Errorf("wrapper(%d, %d, %d, %d) = %d, want %d (liveLimit=%d)",
+					tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, got, want, liveLimit)
+			}
+		}
+	})
+
+	t.Run("ReservedDictAndLUTHeadroomNeverExceedsMaxMem", func(t *testing.T) {
+		// Regression for Codex P2: dictPinCap and lutMemCap deducted from
+		// store.spillTrigger in execRadixGroupByPass must also be excluded from
+		// available zero-copy slab headroom so spillTrigger + dictPinCap +
+		// lutMemCap + slabBudget <= maxMem.
+		const (
+			mem4GiB  = int64(4) << 30
+			mem64GiB = int64(64) << 30
+		)
+		// 192w x 1024p @ 4 GiB: newRadixSpillStore starts spillTrigger at 3584 MiB
+		// (512 MiB headroom). Deducting 1 GiB dictPinCap lowers spillTrigger to
+		// 2560 MiB, leaving only 512 MiB unreserved headroom (< 768 MiB needed for
+		// 192*1024*4KiB), so zero-copy must disable (0) instead of overshooting 4 GiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 2560<<20, 1<<30); got != 0 {
+			t.Fatalf("192x1024@4GiB dictPin=1GiB: got=%d want=0", got)
+		}
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 3072<<20, 512<<20); got != 0 {
+			t.Fatalf("192x1024@4GiB lutMem=512MiB: got=%d want=0", got)
+		}
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 2048<<20, (1<<30)+(512<<20)); got != 0 {
+			t.Fatalf("192x1024@4GiB dictPin+lutMem=1.5GiB: got=%d want=0", got)
+		}
+
+		// 192w x 1024p @ 64 GiB with both dictPin (16 GiB) and lutMem (8 GiB)
+		// reserved (spillTrigger=32 GiB) still leaves 8 GiB headroom >= 768 MiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem64GiB, 32<<30, (16<<30)+(8<<30)); got < radixMemSlabTinyBytes {
+			t.Fatalf("192x1024@64GiB dictPin+lutMem=24GiB: got=%d want>=%d", got, radixMemSlabTinyBytes)
+		}
+
+		// 192w x 512p @ 3 GiB with both dictPin (768 MiB) and lutMem (384 MiB)
+		// reserved (spillTrigger=1408 MiB) leaves 512 MiB headroom >= 384 MiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 512, 3<<30, 1408<<20, (768<<20)+(384<<20)); got != radixMemSlabTinyBytes {
+			t.Fatalf("192x512@3GiB dictPin+lutMem=1152MiB: got=%d want=%d", got, radixMemSlabTinyBytes)
+		}
+
+		// Small-host parity with both dictPin and lutMem reserved.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(16, 1024, mem4GiB, 2048<<20, (1<<30)+(512<<20)); got != radixMemSlabMedBytes {
+			t.Fatalf("16x1024@4GiB dictPin+lutMem=1.5GiB: got=%d want=%d", got, radixMemSlabMedBytes)
+		}
+
+		// Exhausted headroom via reservedBytes.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(16, 512, 1<<30, 512<<20, 512<<20); got != 0 {
+			t.Fatalf("exhausted reservedBytes: got=%d want=0", got)
+		}
+
+		// Mirror execRadixGroupByPass spillTrigger + dictPinCap + lutMemCap
+		// accounting across regimes and verify the combined budget never exceeds maxMem.
+		for _, maxMem := range []int64{16 << 20, 2 << 30, 3 << 30, 4 << 30, 6 << 30, 64 << 30} {
+			for _, parts := range []int{512, 1024} {
+				for _, withDict := range []bool{false, true} {
+					for _, withFilter := range []bool{false, true} {
+						store := newRadixSpillStore(parts, maxMem, "")
+						trigger := store.spillTrigger
+						store.Close()
+
+						var dictPinCap, lutMemCap int64
+						if withDict && maxMem >= 4096 {
+							dictPinCap = maxMem / 4
+							if reduced := trigger - dictPinCap; reduced >= 4096 {
+								trigger = reduced
+							} else if maxMem/4 >= 1024 {
+								trigger = maxMem / 4
+							} else {
+								trigger = 1024
+							}
+						}
+						if withFilter {
+							if maxMem >= 8192 {
+								lutMemCap = maxMem / 8
+							} else if maxMem >= 4096 {
+								lutMemCap = maxMem / 4
+							} else {
+								lutMemCap = maxMem
+							}
+							if reduced := trigger - lutMemCap; reduced >= 4096 {
+								trigger = reduced
+							} else if maxMem/4 >= 1024 {
+								trigger = maxMem / 4
+							} else {
+								trigger = 1024
+							}
+						}
+						reserved := dictPinCap + lutMemCap
+						for _, workers := range []int{16, 65, 128, 192} {
+							slab := chooseRadixZeroCopyMaxSlabWithReserved(workers, parts, maxMem, trigger, reserved)
+							if slab > 0 {
+								slabBudget := int64(workers) * int64(parts) * int64(slab)
+								if trigger+reserved+slabBudget > maxMem {
+									t.Errorf("workers=%d parts=%d maxMem=%d dict=%v filter=%v: trigger(%d)+reserved(%d)+slabBudget(%d)=%d > maxMem",
+										workers, parts, maxMem, withDict, withFilter, trigger, reserved, slabBudget, trigger+reserved+slabBudget)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestRadixPartTable_PreSizeFromRowCountAndTotalBytes(t *testing.T) {

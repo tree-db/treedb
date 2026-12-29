@@ -1305,6 +1305,9 @@ func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
 		}
 		return out
 	}
+	if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+		return documentDeclaredAndConstrainedColumns(meta)
+	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
 		out := make([]string, len(layout.Fields))
 		for i, f := range layout.Fields {
@@ -2975,6 +2978,34 @@ func navigateNestedValue(v query.Value, subPath string) query.Value {
 	return cur
 }
 
+func applyCollectionMemTableTypes(tbl *memTable, meta collections.CollectionMeta) {
+	if tbl == nil {
+		return
+	}
+	if schema := meta.Options.RowSchema; schema != nil {
+		for _, column := range schema.Columns {
+			if slot, ok := tbl.colIndex[column.Name]; ok {
+				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+				if st := canonicalRowColumnSQLType(column); st != "" {
+					setMemScalarType(&tbl.dbTypes, slot, st)
+				}
+			}
+		}
+		return
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+		for _, cc := range dc.Columns {
+			if slot, ok := tbl.colIndex[cc.Name]; ok {
+				column := cc.ToRowColumnDef()
+				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+				if st := canonicalRowColumnSQLType(column); st != "" {
+					setMemScalarType(&tbl.dbTypes, slot, st)
+				}
+			}
+		}
+	}
+}
+
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
@@ -3018,7 +3049,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		for _, cn := range schemaColNames {
 			cols = append(cols, cn)
-			expr := query.Field(cn)
+			expr := query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
@@ -3044,22 +3075,19 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			return nil, err
 		}
 		tbl := newMemTable(cols)
-		if docColIdx >= 0 {
+		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
-			tbl.hidden[docColIdx] = true
+			if docColIdx >= 0 {
+				tbl.hidden[docColIdx] = true
+			}
+			if hideSyntheticID {
+				tbl.hidden[0] = true
+			}
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
-		if schema := meta.Options.RowSchema; schema != nil {
-			for _, column := range schema.Columns {
-				if slot, ok := tbl.colIndex[column.Name]; ok {
-					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
-					if st := canonicalRowColumnSQLType(column); st != "" {
-						setMemScalarType(&tbl.dbTypes, slot, st)
-					}
-				}
-			}
-		}
+		applyCollectionMemTableTypes(tbl, meta)
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))

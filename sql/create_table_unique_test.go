@@ -225,25 +225,340 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 		}
 	}
 
-	// 15. UNIQUE constraints on ENGINE = document fail closed with 0A000
-	// (both explicit and copied via LIKE ... INCLUDING INDEXES).
-	if _, err := db.Exec(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`); err == nil {
-		t.Fatalf("expected SQLSTATE 0A000 for UNIQUE on ENGINE = document")
-	} else {
-		var se *tdbsql.SQLStateError
-		if !errors.As(err, &se) || se.Code != "0A000" {
-			t.Fatalf("doc UNIQUE error = %v, want SQLSTATE 0A000", err)
-		}
+	// 15. UNIQUE constraints on ENGINE = document succeed across template-v1,
+	// json, and bson (explicit UNIQUE, NULLS DISTINCT, pg_constraint OID,
+	// DROP INDEX -> 2BP01, autocommit DROP CONSTRAINT via DropConstraintIndexes,
+	// mixed DROP CONSTRAINT + DROP COLUMN fail-closed, row-source LIKE ...
+	// INCLUDING INDEXES -> doc target, reopen persistence, same-name replacement
+	// conflict, and transactional DROP CONSTRAINT failing closed with 0A000).
+	for _, tc := range []struct {
+		name    string
+		withOpt string
+	}{
+		{name: "template_v1", withOpt: ""},
+		{name: "json", withOpt: " WITH (document_format = 'json')"},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+	} {
+		t.Run("doc_unique_"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			docMgr, docCleanup := openNonWALBackendTestManager(t, dir)
+			docDB := tdbsql.OpenDB(docMgr)
+
+			alterMustExec(t, docDB, `CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			duMeta := createTableLikeMeta(t, docMgr, "doc_u")
+			if collections.InferCollectionEngine(duMeta) != collections.EngineDocument {
+				_ = docDB.Close()
+				docCleanup()
+				t.Fatalf("expected ENGINE = document, got %q", collections.InferCollectionEngine(duMeta))
+			}
+			if len(duMeta.Indexes) != 1 || !duMeta.Indexes[0].Unique || !duMeta.Indexes[0].Constraint || !duMeta.Indexes[0].Sparse || duMeta.Indexes[0].Name != "doc_u_email_key" {
+				_ = docDB.Close()
+				docCleanup()
+				t.Fatalf("unexpected doc_u indexes: %+v", duMeta.Indexes)
+			}
+
+			alterMustExec(t, docDB, `INSERT INTO doc_u (email) VALUES (NULL)`)
+			alterMustExec(t, docDB, `INSERT INTO doc_u (email) VALUES (NULL)`)
+			alterMustExec(t, docDB, `INSERT INTO doc_u (email) VALUES ('a@example.com')`)
+			if _, err := docDB.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				_ = docDB.Close()
+				docCleanup()
+				t.Fatalf("duplicate doc_u.email: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// Reopen persistence: constraint metadata and duplicate rejection survive reopen.
+			if err := docDB.Close(); err != nil {
+				docCleanup()
+				t.Fatalf("docDB.Close: %v", err)
+			}
+			docCleanup()
+
+			docMgr2, docCleanup2 := openNonWALBackendTestManager(t, dir)
+			defer docCleanup2()
+			docDB2 := tdbsql.OpenDB(docMgr2)
+			defer func() { _ = docDB2.Close() }()
+
+			duMeta2 := createTableLikeMeta(t, docMgr2, "doc_u")
+			if len(duMeta2.Indexes) != 1 || !duMeta2.Indexes[0].Unique || !duMeta2.Indexes[0].Constraint || !duMeta2.Indexes[0].Sparse || duMeta2.Indexes[0].Name != "doc_u_email_key" {
+				t.Fatalf("unexpected doc_u indexes after reopen: %+v", duMeta2.Indexes)
+			}
+			if _, err := docDB2.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate doc_u.email after reopen: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// pg_catalog.pg_constraint exposes document UNIQUE constraint with backing index OID.
+			var conType string
+			var conIndID, idxOID int64
+			if err := docDB2.QueryRow(`SELECT c.contype, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&conType, &conIndID, &idxOID); err != nil {
+				t.Fatalf("pg_constraint lookup for doc_u_email_key: %v", err)
+			}
+			if conType != "u" || conIndID == 0 || conIndID != idxOID {
+				t.Fatalf("unexpected pg_constraint row: contype=%q conindid=%d idx_oid=%d", conType, conIndID, idxOID)
+			}
+
+			// Non-constraint index cannot be dropped via DROP CONSTRAINT.
+			alterMustExec(t, docDB2, `CREATE INDEX doc_u_plain_idx ON doc_u (email)`)
+			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_plain_idx`); err == nil || !strings.Contains(err.Error(), "does not exist") {
+				t.Fatalf("DROP CONSTRAINT on non-constraint index: got %v, want does not exist", err)
+			}
+
+			// Direct DROP INDEX on constraint-backed index fails with 2BP01.
+			if _, err := docDB2.Exec(`DROP INDEX doc_u_email_key ON doc_u`); err == nil {
+				t.Fatalf("expected SQLSTATE 2BP01 on DROP INDEX of doc UNIQUE constraint")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "2BP01" {
+					t.Fatalf("DROP INDEX doc constraint error = %v, want SQLSTATE 2BP01", err)
+				}
+			}
+
+			// Transactional DROP CONSTRAINT on ENGINE = document fails closed with 0A000.
+			txDoc, err := docDB2.Begin()
+			if err != nil {
+				t.Fatalf("BEGIN txDoc: %v", err)
+			}
+			if _, err := txDoc.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key`); err == nil {
+				_ = txDoc.Rollback()
+				t.Fatalf("expected SQLSTATE 0A000 for transactional DROP CONSTRAINT on ENGINE = document")
+			} else {
+				_ = txDoc.Rollback()
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					t.Fatalf("transactional doc DROP CONSTRAINT error = %v, want SQLSTATE 0A000", err)
+				}
+			}
+			if _, err := docDB2.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate after rejected tx DROP CONSTRAINT: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// Mixed DROP CONSTRAINT + DROP COLUMN fails closed and leaves constraint intact.
+			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key, DROP COLUMN email`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("mixed DROP CONSTRAINT + DROP COLUMN: got %v, want ErrUnsupportedSQL", err)
+			}
+			if _, err := docDB2.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate after rejected mixed ALTER: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// Atomic missing-constraint check leaves existing intact; IF EXISTS succeeds.
+			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key, DROP CONSTRAINT no_such_c`); err == nil || !strings.Contains(err.Error(), "does not exist") {
+				t.Fatalf("DROP CONSTRAINT existing + missing: got %v, want does not exist", err)
+			}
+			if _, err := docDB2.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate after failed multi DROP CONSTRAINT: got %v, want ErrUniqueIndexConflict", err)
+			}
+			alterMustExec(t, docDB2, `ALTER TABLE doc_u DROP CONSTRAINT IF EXISTS no_such_c`)
+
+			// Autocommit DROP CONSTRAINT removes the constraint (keeping plain index) and allows duplicates.
+			alterMustExec(t, docDB2, `ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key`)
+			var remainingCon int64
+			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&remainingCon); err != nil {
+				t.Fatalf("pg_constraint count after DROP CONSTRAINT: %v", err)
+			}
+			if remainingCon != 0 {
+				t.Fatalf("expected 0 pg_constraint rows after DROP CONSTRAINT, got %d", remainingCon)
+			}
+			after := createTableLikeMeta(t, docMgr2, "doc_u")
+			if len(after.Indexes) != 1 || after.Indexes[0].Name != "doc_u_plain_idx" || after.Indexes[0].Constraint {
+				t.Fatalf("expected only doc_u_plain_idx preserved after DROP CONSTRAINT, got %+v", after.Indexes)
+			}
+			alterMustExec(t, docDB2, `INSERT INTO doc_u (email) VALUES ('a@example.com')`)
+
+			// Atomic multi-constraint DROP CONSTRAINT removes both backing indexes in one call.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_multi_u (a TEXT UNIQUE, b TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			alterMustExec(t, docDB2, `INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b1')`)
+			if _, err := docDB2.Exec(`INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b2')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate doc_multi_u.a: got %v, want ErrUniqueIndexConflict", err)
+			}
+			alterMustExec(t, docDB2, `ALTER TABLE doc_multi_u DROP CONSTRAINT doc_multi_u_a_key, DROP CONSTRAINT doc_multi_u_b_key`)
+			if mAfter := createTableLikeMeta(t, docMgr2, "doc_multi_u"); len(mAfter.Indexes) != 0 {
+				t.Fatalf("expected doc_multi_u indexes dropped, got %+v", mAfter.Indexes)
+			}
+			alterMustExec(t, docDB2, `INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b1')`)
+
+			// Row-source LIKE ... INCLUDING INDEXES -> ENGINE = document target works.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_src_u (code TEXT UNIQUE)`)
+			alterMustExec(t, docDB2, `CREATE TABLE doc_like_u (LIKE doc_src_u INCLUDING INDEXES) ENGINE = document`+tc.withOpt)
+			dlMeta := createTableLikeMeta(t, docMgr2, "doc_like_u")
+			if collections.InferCollectionEngine(dlMeta) != collections.EngineDocument {
+				t.Fatalf("expected doc_like_u ENGINE = document, got %q", collections.InferCollectionEngine(dlMeta))
+			}
+			if len(dlMeta.Indexes) != 1 || !dlMeta.Indexes[0].Unique || !dlMeta.Indexes[0].Constraint {
+				t.Fatalf("unexpected doc_like_u indexes: %+v", dlMeta.Indexes)
+			}
+			likeIdxName := dlMeta.Indexes[0].Name
+			alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
+			if _, err := docDB2.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate doc_like_u.code: got %v, want ErrUniqueIndexConflict", err)
+			}
+			if _, err := docDB2.Exec(`DROP INDEX "` + likeIdxName + `" ON doc_like_u`); err == nil {
+				t.Fatalf("expected SQLSTATE 2BP01 on DROP INDEX of doc_like_u UNIQUE constraint")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "2BP01" {
+					t.Fatalf("DROP INDEX doc_like_u error = %v, want SQLSTATE 2BP01", err)
+				}
+			}
+			alterMustExec(t, docDB2, `ALTER TABLE doc_like_u DROP CONSTRAINT "`+likeIdxName+`"`)
+			if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
+				t.Fatalf("expected doc_like_u constraint dropped, got %+v", afterLike.Indexes)
+			}
+			alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
+
+			// DropConstraintIndexes rejects both ordinary replacement and same-name
+			// UNIQUE constraint replacement on a different field (ErrTxnConflict).
+			alterMustExec(t, docDB2, `CREATE TABLE doc_rep_u (email TEXT UNIQUE, alt TEXT) ENGINE = document`+tc.withOpt)
+			repCol, err := docMgr2.OpenCollection("doc_rep_u")
+			if err != nil {
+				t.Fatalf("OpenCollection(doc_rep_u): %v", err)
+			}
+			origDef := repCol.Meta().Indexes[0]
+			if _, err := repCol.DropIndex(origDef.Name); err != nil {
+				t.Fatalf("repCol.DropIndex: %v", err)
+			}
+			if _, err := repCol.CreateIndex(collections.IndexDefinition{
+				Name:       origDef.Name,
+				Field:      "email",
+				ValueType:  collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{{Field: "email", Direction: collections.IndexDirectionAscending}},
+			}); err != nil {
+				t.Fatalf("repCol.CreateIndex ordinary replacement: %v", err)
+			}
+			if _, err := repCol.DropConstraintIndexes([]collections.IndexDefinition{origDef}); !errors.Is(err, collections.ErrTxnConflict) {
+				t.Fatalf("DropConstraintIndexes on ordinary replacement: got %v, want ErrTxnConflict", err)
+			}
+			if _, err := repCol.DropIndex(origDef.Name); err != nil {
+				t.Fatalf("repCol.DropIndex ordinary: %v", err)
+			}
+			if _, err := repCol.CreateIndex(collections.IndexDefinition{
+				Name:       origDef.Name,
+				Field:      "alt",
+				ValueType:  collections.IndexValueBSONOrderedV2,
+				Unique:     true,
+				Sparse:     true,
+				Constraint: true,
+				Components: []collections.IndexComponent{{Field: "alt", Direction: collections.IndexDirectionAscending}},
+			}); err != nil {
+				t.Fatalf("repCol.CreateIndex different-field UNIQUE replacement: %v", err)
+			}
+			if _, err := repCol.DropConstraintIndexes([]collections.IndexDefinition{origDef}); !errors.Is(err, collections.ErrTxnConflict) {
+				t.Fatalf("DropConstraintIndexes on different-field UNIQUE replacement: got %v, want ErrTxnConflict", err)
+			}
+			if rMeta := createTableLikeMeta(t, docMgr2, "doc_rep_u"); len(rMeta.Indexes) != 1 || rMeta.Indexes[0].Field != "alt" {
+				t.Fatalf("expected replaced constraint on 'alt' preserved, got %+v", rMeta.Indexes)
+			}
+
+			// Array-, VECTOR-, and JSON-typed document UNIQUE declarations (inline,
+			// table-level, and copied via LIKE ... INCLUDING INDEXES) fail closed with 0A000.
+			// On BSON document tables, BYTEA UNIQUE is also rejected with 0A000 because
+			// BSON binary values are unsupported by the ordered v2 index key codec.
+			alterMustExec(t, docDB2, `CREATE TABLE src_arr_u (tags TEXT[] UNIQUE)`)
+			alterMustExec(t, docDB2, `CREATE TABLE src_vec_u (emb VECTOR UNIQUE)`)
+			badUniqueSQLs := []string{
+				`CREATE TABLE doc_arr_inline_u (tags TEXT[] UNIQUE) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_arr_tbl_u (tags TEXT[], UNIQUE (tags)) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_like_arr_u (LIKE src_arr_u INCLUDING INDEXES) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_v (emb VECTOR(3) UNIQUE) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_v_tbl (emb VECTOR(3), UNIQUE (emb)) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_like_vec_u (LIKE src_vec_u INCLUDING INDEXES) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_json_u (payload JSONB UNIQUE) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_json_tbl_u (payload JSON, UNIQUE (payload)) ENGINE = document` + tc.withOpt,
+			}
+			if tc.name == "bson" {
+				alterMustExec(t, docDB2, `CREATE TABLE src_bytes_u (raw BYTEA UNIQUE)`)
+				badUniqueSQLs = append(badUniqueSQLs,
+					`CREATE TABLE doc_bytes_u (raw BYTEA UNIQUE) ENGINE = document`+tc.withOpt,
+					`CREATE TABLE doc_bytes_tbl_u (raw BYTEA, UNIQUE (raw)) ENGINE = document`+tc.withOpt,
+					`CREATE TABLE doc_like_bytes_u (LIKE src_bytes_u INCLUDING INDEXES) ENGINE = document`+tc.withOpt,
+				)
+			}
+			for _, badSQL := range badUniqueSQLs {
+				if _, err := docDB2.Exec(badSQL); err == nil {
+					t.Fatalf("expected SQLSTATE 0A000 for %s", badSQL)
+				} else {
+					var se *tdbsql.SQLStateError
+					if !errors.As(err, &se) || se.Code != "0A000" {
+						t.Fatalf("%s: got %v, want SQLSTATE 0A000", badSQL, err)
+					}
+				}
+			}
+
+			// SHOW CREATE TABLE rejects ENGINE = document tables with UNIQUE constraints
+			// rather than emitting DDL that drops the constraint.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_show_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			if rows, err := docDB2.Query(`SHOW CREATE TABLE doc_show_u`); err == nil {
+				_ = rows.Close()
+				t.Fatalf("expected SQLSTATE 0A000 for SHOW CREATE TABLE on ENGINE = document with UNIQUE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					t.Fatalf("SHOW CREATE TABLE doc_show_u: got %v, want SQLSTATE 0A000", err)
+				}
+			}
+
+			// Document DROP CONSTRAINT succeeds even when an unrelated vector index exists,
+			// leaving the vector index intact.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_vec_u (email TEXT UNIQUE, emb VECTOR(3)) ENGINE = document`+tc.withOpt)
+			alterMustExec(t, docDB2, `CREATE VECTOR INDEX doc_vec_u_vidx ON doc_vec_u (emb) WITH (dimensions = 3)`)
+			alterMustExec(t, docDB2, `ALTER TABLE doc_vec_u DROP CONSTRAINT doc_vec_u_email_key`)
+			if vMeta := createTableLikeMeta(t, docMgr2, "doc_vec_u"); len(vMeta.Indexes) != 0 || len(vMeta.VectorIndexes) != 1 || vMeta.VectorIndexes[0].Name != "doc_vec_u_vidx" {
+				t.Fatalf("expected UNIQUE dropped and vector index preserved, got indexes=%+v vector=%+v", vMeta.Indexes, vMeta.VectorIndexes)
+			}
+		})
 	}
-	alterMustExec(t, db, `CREATE TABLE src_u_nopk (code TEXT UNIQUE)`)
-	if _, err := db.Exec(`CREATE TABLE doc_like_u (LIKE src_u_nopk INCLUDING INDEXES) ENGINE = document`); err == nil {
-		t.Fatalf("expected SQLSTATE 0A000 for LIKE INCLUDING INDEXES UNIQUE on ENGINE = document")
-	} else {
-		var se *tdbsql.SQLStateError
-		if !errors.As(err, &se) || se.Code != "0A000" {
-			t.Fatalf("doc LIKE UNIQUE error = %v, want SQLSTATE 0A000", err)
+
+	// Catalog OID keys separate table and constraint/index names unambiguously:
+	// constraint "b.x" on table "a" and constraint "x" on table "a.b" must get
+	// distinct OIDs and join cleanly to their own backing index.
+	t.Run("pg_catalog_unambiguous_constraint_index_oids", func(t *testing.T) {
+		oidDir := t.TempDir()
+		oidMgr, oidCleanup := openNonWALBackendTestManager(t, oidDir)
+		defer oidCleanup()
+		oidDB := tdbsql.OpenDB(oidMgr)
+		defer func() { _ = oidDB.Close() }()
+
+		alterMustExec(t, oidDB, `CREATE TABLE a (email TEXT, CONSTRAINT "b.x" UNIQUE (email)) ENGINE = document WITH (document_format = 'json')`)
+		alterMustExec(t, oidDB, `CREATE SCHEMA a`)
+		alterMustExec(t, oidDB, `CREATE TABLE a.b (email TEXT, CONSTRAINT "x" UNIQUE (email)) ENGINE = document WITH (document_format = 'json')`)
+
+		var conOID1, indOID1, clsOID1 int64
+		if err := oidDB.QueryRow(`SELECT c.oid, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE n.nspname = 'public' AND t.relname = 'a' AND c.conname = 'b.x'`).Scan(&conOID1, &indOID1, &clsOID1); err != nil {
+			t.Fatalf("pg_constraint lookup for a / b.x: %v", err)
 		}
-	}
+		var conOID2, indOID2, clsOID2 int64
+		if err := oidDB.QueryRow(`SELECT c.oid, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE n.nspname = 'a' AND t.relname = 'b' AND c.conname = 'x'`).Scan(&conOID2, &indOID2, &clsOID2); err != nil {
+			t.Fatalf("pg_constraint lookup for a.b / x: %v", err)
+		}
+		if conOID1 == conOID2 || indOID1 == indOID2 || indOID1 != clsOID1 || indOID2 != clsOID2 {
+			t.Fatalf("OID collision or mismatch: a/b.x=(con=%d ind=%d cls=%d) a.b/x=(con=%d ind=%d cls=%d)", conOID1, indOID1, clsOID1, conOID2, indOID2, clsOID2)
+		}
+	})
+
+	// Command-WAL backend also rejects transactional DROP CONSTRAINT on ENGINE = document with 0A000.
+	t.Run("doc_unique_command_wal_tx_reject", func(t *testing.T) {
+		walDir := t.TempDir()
+		walMgr, walCleanup := openCommandWALTestManager(t, walDir)
+		defer walCleanup()
+		walDB := tdbsql.OpenDB(walMgr)
+		defer func() { _ = walDB.Close() }()
+		alterMustExec(t, walDB, `CREATE TABLE doc_wal_u (email TEXT UNIQUE) ENGINE = document WITH (document_format = 'json')`)
+		txWal, err := walDB.Begin()
+		if err != nil {
+			t.Fatalf("BEGIN txWal: %v", err)
+		}
+		if _, err := txWal.Exec(`ALTER TABLE doc_wal_u DROP CONSTRAINT doc_wal_u_email_key`); err == nil {
+			_ = txWal.Rollback()
+			t.Fatalf("expected SQLSTATE 0A000 for transactional DROP CONSTRAINT on Command-WAL ENGINE = document")
+		} else {
+			_ = txWal.Rollback()
+			var se *tdbsql.SQLStateError
+			if !errors.As(err, &se) || se.Code != "0A000" {
+				t.Fatalf("Command-WAL tx DROP CONSTRAINT error = %v, want SQLSTATE 0A000", err)
+			}
+		}
+		if wMeta := createTableLikeMeta(t, walMgr, "doc_wal_u"); len(wMeta.Indexes) != 1 || !wMeta.Indexes[0].Constraint {
+			t.Fatalf("expected constraint intact after rejected Command-WAL tx drop, got %+v", wMeta.Indexes)
+		}
+	})
 
 	// 16. Unquoted UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
 	alterMustExec(t, db, `CREATE TABLE fold_pref (id INT PRIMARY KEY, "A" INT, a INT, UNIQUE(A))`)

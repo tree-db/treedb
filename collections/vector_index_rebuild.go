@@ -651,7 +651,8 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 			var deltaRecords []columnManifestRecord
 			var nextIdentity ColumnManifestIdentity
 			prepareStarted := time.Now()
-			preparedAsset, preparedRecords, preparedIdentity, prepareErr := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSource(baseMeta.Name, *cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), typedSource, &timing, nil, capture)
+			cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+			preparedAsset, preparedRecords, preparedIdentity, prepareErr := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(baseMeta.Name, *cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), typedSource, &timing, nil, capture, cipher, cipherBound)
 			timing.AssetPreparation = collectionObservedElapsedSince(prepareStarted)
 			if prepareErr != nil {
 				return nil, prepareErr
@@ -913,7 +914,8 @@ func (c *Collection) rebuildCosineNormalizedF32V1ColumnGraph(name string, snap *
 	var updatedMeta CollectionMeta
 	var captured *typedGraphBaseAlias
 	buildContextDeltas := func(ctx backenddb.CommandWALPublishContext) ([]backenddb.OrderedRootDeltaPublishInput, error) {
-		graph, finalRecords, finalIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimed(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, baseHeader, baseManifest.Records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, true)
+		cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+		graph, finalRecords, finalIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, baseHeader, baseManifest.Records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, true, cipher, cipherBound)
 		if err != nil {
 			return nil, err
 		}
@@ -1437,7 +1439,8 @@ func (c *Collection) rebuildEmptyColumnGraphVectorIndexWithoutBaseManifestRoot(n
 			return nil, err
 		}
 		prepareStarted := time.Now()
-		preparedAsset, deltaRecords, nextIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimed(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, nil, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, capture)
+		cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+		preparedAsset, deltaRecords, nextIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, nil, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, capture, cipher, cipherBound)
 		if timing != nil {
 			timing.AssetPreparation = collectionObservedElapsedSince(prepareStarted)
 		}
@@ -2504,19 +2507,29 @@ func prepareColumnVectorGraphRebuildManifestForPublication(collection string, cf
 }
 
 func prepareColumnVectorGraphRebuildManifestForPublicationTimed(collection string, cfg ColumnStoreConfig, activeVectorIndexes []VectorIndexDefinition, def VectorIndexDefinition, manifest columnManifestSnapshot, records []columnManifestRecord, appliedCommandLSN uint64, rows []columnVectorGraphAssetRow, assetRootDir string, registry *rootpublication.IdentityPinRegistry, timing *ColumnGraphBuildTiming, admission *typedGraphFoldAssetAdmission, capture bool) (columnVectorGraphPreparedPhysicalAsset, []columnManifestRecord, ColumnManifestIdentity, error) {
-	return prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSource(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, registry, nil, timing, admission, capture)
+	return prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, registry, nil, timing, admission, capture, nil, false)
+}
+
+func prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(collection string, cfg ColumnStoreConfig, activeVectorIndexes []VectorIndexDefinition, def VectorIndexDefinition, manifest columnManifestSnapshot, records []columnManifestRecord, appliedCommandLSN uint64, rows []columnVectorGraphAssetRow, assetRootDir string, registry *rootpublication.IdentityPinRegistry, timing *ColumnGraphBuildTiming, admission *typedGraphFoldAssetAdmission, capture bool, cipher *crypto.FrameCipher, cipherBound bool) (columnVectorGraphPreparedPhysicalAsset, []columnManifestRecord, ColumnManifestIdentity, error) {
+	return prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, registry, nil, timing, admission, capture, cipher, cipherBound)
 }
 
 // prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSource
 // keeps a rebuild-local typed source alive while rows are consumed, then closes
 // it after pack emission and before the pack validation mapping is acquired.
 func prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSource(collection string, cfg ColumnStoreConfig, activeVectorIndexes []VectorIndexDefinition, def VectorIndexDefinition, manifest columnManifestSnapshot, records []columnManifestRecord, appliedCommandLSN uint64, rows []columnVectorGraphAssetRow, assetRootDir string, registry *rootpublication.IdentityPinRegistry, typedSource *columnVectorGraphTypedColumnVectorSource, timing *ColumnGraphBuildTiming, admission *typedGraphFoldAssetAdmission, capture bool) (columnVectorGraphPreparedPhysicalAsset, []columnManifestRecord, ColumnManifestIdentity, error) {
+	return prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, registry, typedSource, timing, admission, capture, nil, false)
+}
+
+func prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(collection string, cfg ColumnStoreConfig, activeVectorIndexes []VectorIndexDefinition, def VectorIndexDefinition, manifest columnManifestSnapshot, records []columnManifestRecord, appliedCommandLSN uint64, rows []columnVectorGraphAssetRow, assetRootDir string, registry *rootpublication.IdentityPinRegistry, typedSource *columnVectorGraphTypedColumnVectorSource, timing *ColumnGraphBuildTiming, admission *typedGraphFoldAssetAdmission, capture bool, cipher *crypto.FrameCipher, cipherBound bool) (columnVectorGraphPreparedPhysicalAsset, []columnManifestRecord, ColumnManifestIdentity, error) {
 	if ordinaryColumnStableAuthorityEnabled() {
 		authority, err := newColumnVectorGraphStableResourceAccumulator(registry)
 		if err != nil {
 			return columnVectorGraphPreparedPhysicalAsset{}, nil, ColumnManifestIdentity{}, err
 		}
 		authority.candidateAdmission = admission
+		authority.cipher = cipher
+		authority.cipherBound = cipherBound
 		prepared, nextRecords, identity, err := prepareColumnVectorGraphRebuildManifestWithAuthorityTimed(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, authority, typedSource, timing, capture)
 		if err != nil {
 			authority.abandon()
@@ -2756,7 +2769,13 @@ func prepareColumnVectorGraphRebuildAssets(collection string, cfg ColumnStoreCon
 			return columnVectorGraphPreparedPhysicalAsset{}, columnVectorGraphManifestSnapshot{}, columnVectorIndexStateSnapshot{}, false, err
 		}
 	}
-	if err := validateColumnHNSWSearchPackPreparedAsset(assetRootDir, preparedSearchPack, graph, def); err != nil {
+	var validateCipher *crypto.FrameCipher
+	var validateCipherBound bool
+	if authority != nil && authority.cipherBound {
+		validateCipher = authority.cipher
+		validateCipherBound = true
+	}
+	if err := validateColumnHNSWSearchPackPreparedAssetWithCipherBound(assetRootDir, preparedSearchPack, graph, def, validateCipher, validateCipherBound); err != nil {
 		return columnVectorGraphPreparedPhysicalAsset{}, columnVectorGraphManifestSnapshot{}, columnVectorIndexStateSnapshot{}, false, err
 	}
 	if timing != nil {

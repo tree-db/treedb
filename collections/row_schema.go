@@ -307,6 +307,15 @@ type InsertBatchStats struct {
 	TemplateReused bool
 }
 
+func isValidRowColumnType(t RowColumnType) bool {
+	switch t {
+	case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColJSON, RowColFloat32Vector:
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateRowSchema validates schema fail-closed.
 func ValidateRowSchema(schema *RowSchema) error {
 	if schema == nil {
@@ -335,9 +344,7 @@ func ValidateRowSchema(schema *RowSchema) error {
 			return fmt.Errorf("collections: row_schema duplicate column name %q", col.Name)
 		}
 		seen[col.Name] = struct{}{}
-		switch col.Type {
-		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColJSON, RowColFloat32Vector:
-		default:
+		if !isValidRowColumnType(col.Type) {
 			return fmt.Errorf("collections: row_schema column %q has unsupported type %q", col.Name, col.Type)
 		}
 		if col.ArrayElementType != "" && col.Type != RowColJSON {

@@ -39,6 +39,7 @@ import (
 )
 
 const (
+	collectionMetaVersionV8      = 8
 	collectionMetaVersion        = 7
 	collectionMetaVersionV6      = 6
 	collectionMetaVersionV5      = 5
@@ -2495,6 +2496,12 @@ type CollectionOptions struct {
 	// RowSchema declares an optional strict column schema for EngineRow and
 	// EngineHybrid collections backed by native binary TD1D storage.
 	RowSchema *RowSchema `json:"row_schema,omitempty"`
+	// DocumentConstraints declares optional SQL-enforced column constraints
+	// (PRIMARY KEY, NOT NULL, DEFAULT, AUTO_INCREMENT) for EngineDocument
+	// collections across template-v1, json, and bson formats. This is
+	// SQL-enforced metadata only: non-SQL collections.Collection.Insert*,
+	// mongo_gateway, nativewire, and COPY do not enforce it.
+	DocumentConstraints *DocumentConstraints `json:"document_constraints,omitempty"`
 	// DeclaredColumns optionally preserves the original SQL column declaration
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).
@@ -7143,6 +7150,27 @@ func (c *Collection) DropIndexes(names []string) (*CollectionMeta, error) {
 	return c.dropIndexes(nameSet, false)
 }
 
+// DropConstraintIndexes atomically drops the named indexes only if every target
+// still matches its expected UNIQUE constraint-backed IndexDefinition under the
+// collections schema lock. If any target was concurrently replaced by a
+// non-constraint, non-unique, or differently defined index, it returns
+// ErrTxnConflict without modifying collection metadata.
+func (c *Collection) DropConstraintIndexes(expected []IndexDefinition) (*CollectionMeta, error) {
+	if len(expected) == 0 {
+		return nil, ErrIndexNotFound
+	}
+	nameSet := make(map[string]struct{}, len(expected))
+	expectedByName := make(map[string]IndexDefinition, len(expected))
+	for _, def := range expected {
+		if err := ValidateIndexName(def.Name); err != nil {
+			return nil, err
+		}
+		nameSet[def.Name] = struct{}{}
+		expectedByName[def.Name] = def
+	}
+	return c.dropIndexesWithConstraintCheck(nameSet, false, nil, expectedByName)
+}
+
 func (c *Collection) DropAllIndexes() (*CollectionMeta, error) {
 	return c.dropIndexes(nil, true)
 }
@@ -7152,6 +7180,10 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 }
 
 func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+	return c.dropIndexesWithConstraintCheck(names, all, appliedIntent, nil)
+}
+
+func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent, expectedConstraints map[string]IndexDefinition) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -7159,7 +7191,7 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 		if c.manager.isClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		return c.nativeMutateIndexes(nil, names, all)
+		return c.nativeMutateIndexesWithConstraintCheck(nil, names, all, expectedConstraints)
 	}
 	if c.db == nil {
 		return nil, errCollectionDBNil
@@ -7206,6 +7238,12 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 			continue
 		}
 		if _, ok := names[idx.Name]; ok {
+			if expectedConstraints != nil {
+				want := expectedConstraints[idx.Name]
+				if !idx.Constraint || !idx.Unique || !indexDefinitionValuesEqual(idx, want) {
+					return nil, fmt.Errorf("%w: index %q no longer matches expected UNIQUE constraint definition on %q", ErrTxnConflict, idx.Name, baseMeta.Name)
+				}
+			}
 			dropped++
 			clearedRootNames = append(clearedRootNames, collectionSecondaryRootName(baseMeta.Name, idx.Name))
 			continue
@@ -34064,11 +34102,18 @@ func encodeCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	return encodeNormalizedCollectionMeta(normalized)
 }
 
+func encodedCollectionMetaVersion(meta CollectionMeta) int {
+	if meta.Options.DocumentConstraints != nil {
+		return collectionMetaVersionV8
+	}
+	return collectionMetaVersion
+}
+
 // encodeNormalizedCollectionMeta requires meta to already be normalized by
 // normalizeCollectionMeta so disk metadata preserves canonical defaults/order.
 func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	raw, err := json.Marshal(collectionMetaDisk{
-		Version:       collectionMetaVersion,
+		Version:       encodedCollectionMetaVersion(meta),
 		Name:          meta.Name,
 		Options:       meta.Options,
 		Indexes:       meta.Indexes,
@@ -34095,8 +34140,11 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return CollectionMeta{}, nil, err
 	}
-	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion {
+	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
+	}
+	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV5 {
 		for _, index := range disk.Indexes {
@@ -34105,7 +34153,7 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 			}
 		}
 	}
-	if disk.Version != collectionMetaVersion {
+	if disk.Version < collectionMetaVersion {
 		for _, index := range disk.VectorIndexes {
 			if index.Representation != "" {
 				return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define vector representation %q", disk.Version, index.Representation)

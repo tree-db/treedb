@@ -1659,11 +1659,14 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 }
 
 func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
-	if opts.RowSchema == nil && opts.DeclaredColumns == nil && opts.TypedColumnOrderBy == nil && opts.ColumnSidecars == nil && opts.ColumnStore == nil {
+	if opts.RowSchema == nil && opts.DocumentConstraints == nil && opts.DeclaredColumns == nil && opts.TypedColumnOrderBy == nil && opts.ColumnSidecars == nil && opts.ColumnStore == nil {
 		return opts
 	}
 	if opts.RowSchema != nil {
 		opts.RowSchema = copyRowSchema(opts.RowSchema)
+	}
+	if opts.DocumentConstraints != nil {
+		opts.DocumentConstraints = copyDocumentConstraints(opts.DocumentConstraints)
 	}
 	if opts.DeclaredColumns != nil {
 		cloned := make([]string, len(*opts.DeclaredColumns))
@@ -1709,7 +1712,10 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 	if !declaredColumnsEqual(a.TypedColumnOrderBy, b.TypedColumnOrderBy) {
 		return false
 	}
-	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
+	return rowSchemaEqual(a.RowSchema, b.RowSchema) &&
+		documentConstraintsEqual(a.DocumentConstraints, b.DocumentConstraints) &&
+		projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) &&
+		columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
 }
 func declaredColumnsEqual(a, b *[]string) bool {
 	if (a == nil) != (b == nil) {

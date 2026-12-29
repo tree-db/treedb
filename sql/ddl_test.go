@@ -1652,3 +1652,156 @@ func TestSQLHybridAndColumnNullableUint64PreservesRowAssetOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLDDLDocumentConstraintsPersistAcrossReopen(t *testing.T) {
+	formats := []struct {
+		name    string
+		withOpt string
+		docFmt  collections.DocumentFormat
+	}{
+		{name: "template_v1", withOpt: "", docFmt: collections.DocumentFormatTemplateV1},
+		{name: "json", withOpt: " WITH (document_format = 'json')", docFmt: collections.DocumentFormatJSON},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')", docFmt: collections.DocumentFormatBSON},
+	}
+
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr, cleanup := openNonWALBackendTestManager(t, dir)
+			db := tdbsql.OpenDB(mgr)
+
+			if _, err := db.Exec(`CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0) ENGINE = document` + tc.withOpt); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE TABLE accounts: %v", err)
+			}
+			if _, err := db.Exec(`CREATE TABLE transfers (id BIGSERIAL PRIMARY KEY, from_id BIGINT NOT NULL, to_id BIGINT NOT NULL, amount BIGINT NOT NULL DEFAULT 1) ENGINE = document` + tc.withOpt); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE TABLE transfers: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				cleanup()
+				t.Fatalf("db.Close: %v", err)
+			}
+			cleanup()
+
+			mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+			defer cleanup2()
+
+			accCol, err := mgr2.OpenCollection("accounts")
+			if err != nil {
+				t.Fatalf("OpenCollection accounts after reopen: %v", err)
+			}
+			if got := collections.InferCollectionEngine(accCol.Meta()); got != collections.EngineDocument {
+				t.Fatalf("accounts engine = %q, want %q", got, collections.EngineDocument)
+			}
+			if got := accCol.StorageLayoutSummary().DocumentFormat; got != tc.docFmt {
+				t.Fatalf("accounts document_format = %q, want %q", got, tc.docFmt)
+			}
+			accDC := accCol.Meta().Options.DocumentConstraints
+			if accDC == nil || !accDC.OrderedPrimaryKeyIDs || len(accDC.Columns) != 2 {
+				t.Fatalf("unexpected accounts DocumentConstraints: %+v", accDC)
+			}
+			if accDC.Columns[0].Name != "id" || accDC.Columns[0].Type != collections.RowColInt64 || !accDC.Columns[0].PrimaryKey || !accDC.Columns[0].NotNull || accDC.Columns[0].AutoIncrement {
+				t.Fatalf("unexpected accounts.id constraint: %+v", accDC.Columns[0])
+			}
+			if accDC.Columns[1].Name != "balance" || accDC.Columns[1].Type != collections.RowColInt64 || !accDC.Columns[1].NotNull || accDC.Columns[1].DefaultExpr != "0" {
+				t.Fatalf("unexpected accounts.balance constraint: %+v", accDC.Columns[1])
+			}
+
+			trCol, err := mgr2.OpenCollection("transfers")
+			if err != nil {
+				t.Fatalf("OpenCollection transfers after reopen: %v", err)
+			}
+			trDC := trCol.Meta().Options.DocumentConstraints
+			if trDC == nil || !trDC.OrderedPrimaryKeyIDs || len(trDC.Columns) != 4 {
+				t.Fatalf("unexpected transfers DocumentConstraints: %+v", trDC)
+			}
+			if trDC.Columns[0].Name != "id" || trDC.Columns[0].Type != collections.RowColInt64 || !trDC.Columns[0].PrimaryKey || !trDC.Columns[0].NotNull || !trDC.Columns[0].AutoIncrement {
+				t.Fatalf("unexpected transfers.id constraint: %+v", trDC.Columns[0])
+			}
+			if trDC.Columns[1].Name != "from_id" || !trDC.Columns[1].NotNull {
+				t.Fatalf("unexpected transfers.from_id constraint: %+v", trDC.Columns[1])
+			}
+			if trDC.Columns[2].Name != "to_id" || !trDC.Columns[2].NotNull {
+				t.Fatalf("unexpected transfers.to_id constraint: %+v", trDC.Columns[2])
+			}
+			if trDC.Columns[3].Name != "amount" || !trDC.Columns[3].NotNull || trDC.Columns[3].DefaultExpr != "1" {
+				t.Fatalf("unexpected transfers.amount constraint: %+v", trDC.Columns[3])
+			}
+
+			// Document table PRIMARY KEY must reserve <table>_pkey in constraint name checks.
+			db2 := tdbsql.OpenDB(mgr2)
+			defer func() { _ = db2.Close() }()
+			if _, err := db2.Exec(`CREATE TABLE doc_u_rt (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, amount BIGINT NOT NULL DEFAULT 1) ENGINE = document` + tc.withOpt); err != nil {
+				t.Fatalf("CREATE TABLE doc_u_rt: %v", err)
+			}
+			if _, err := db2.Exec(`CREATE TABLE doc_pk_collide (x TEXT, CONSTRAINT doc_u_rt_pkey UNIQUE (x)) ENGINE = document` + tc.withOpt); err == nil || !strings.Contains(err.Error(), "doc_u_rt_pkey") {
+				t.Fatalf("expected doc_u_rt_pkey collision error, got %v", err)
+			}
+
+			// SHOW CREATE TABLE emits faithful replayable DDL including DocumentConstraints,
+			// UNIQUE constraints, and non-default document_format.
+			var showTbl, showDDL string
+			if err := db2.QueryRow(`SHOW CREATE TABLE doc_u_rt`).Scan(&showTbl, &showDDL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE doc_u_rt: %v", err)
+			}
+			if tc.docFmt == collections.DocumentFormatJSON && !strings.Contains(showDDL, `document_format = 'json'`) {
+				t.Fatalf("SHOW CREATE TABLE missing json document_format: %s", showDDL)
+			}
+			if tc.docFmt == collections.DocumentFormatBSON && !strings.Contains(showDDL, `document_format = 'bson'`) {
+				t.Fatalf("SHOW CREATE TABLE missing bson document_format: %s", showDDL)
+			}
+			if tc.docFmt == collections.DocumentFormatTemplateV1 && strings.Contains(showDDL, `document_format =`) {
+				t.Fatalf("SHOW CREATE TABLE should omit default template-v1 document_format: %s", showDDL)
+			}
+			if !strings.Contains(showDDL, `id BIGSERIAL PRIMARY KEY`) || !strings.Contains(showDDL, `email TEXT NOT NULL`) || !strings.Contains(showDDL, `amount BIGINT NOT NULL DEFAULT 1`) || !strings.Contains(showDDL, `CONSTRAINT doc_u_rt_email_key UNIQUE (email)`) {
+				t.Fatalf("SHOW CREATE TABLE doc_u_rt unexpected DDL: %s", showDDL)
+			}
+			rtDDL := strings.Replace(showDDL, "doc_u_rt", "doc_u_rt2", 1)
+			rtDDL = strings.Replace(rtDDL, "doc_u_rt_email_key", "doc_u_rt2_email_key", 1)
+			if _, err := db2.Exec(rtDDL); err != nil {
+				t.Fatalf("replay SHOW CREATE TABLE DDL %q: %v", rtDDL, err)
+			}
+			rtCol, err := mgr2.OpenCollection("doc_u_rt2")
+			if err != nil {
+				t.Fatalf("OpenCollection doc_u_rt2: %v", err)
+			}
+			if got := rtCol.StorageLayoutSummary().DocumentFormat; got != tc.docFmt {
+				t.Fatalf("replayed doc_u_rt2 document_format = %q, want %q", got, tc.docFmt)
+			}
+			rtDC := rtCol.Meta().Options.DocumentConstraints
+			if rtDC == nil || !rtDC.OrderedPrimaryKeyIDs || len(rtDC.Columns) != 3 {
+				t.Fatalf("unexpected replayed doc_u_rt2 DocumentConstraints: %+v", rtDC)
+			}
+			if len(rtCol.Meta().Indexes) != 1 || !rtCol.Meta().Indexes[0].Unique || !rtCol.Meta().Indexes[0].Constraint {
+				t.Fatalf("unexpected replayed doc_u_rt2 UNIQUE indexes: %+v", rtCol.Meta().Indexes)
+			}
+			// Commit-time collision check: tx stages CREATE TABLE doc_tx_pk (... PRIMARY KEY) ENGINE = document
+			// while another connection commits a conflicting UNIQUE constraint named doc_tx_pk_pkey.
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				tx1, err := db2.Begin()
+				if err != nil {
+					t.Fatalf("Begin tx1: %v", err)
+				}
+				if _, err := tx1.Exec(`CREATE TABLE doc_tx_pk (id INT PRIMARY KEY) ENGINE = document` + tc.withOpt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 CREATE TABLE doc_tx_pk: %v", err)
+				}
+				if _, err := db2.Exec(`CREATE TABLE doc_tx_other (x TEXT, CONSTRAINT doc_tx_pk_pkey UNIQUE (x)) ENGINE = document` + tc.withOpt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("db2 CREATE TABLE doc_tx_other: %v", err)
+				}
+				if err := tx1.Commit(); err == nil {
+					t.Fatalf("expected commit-time 42P07 collision for doc_tx_pk_pkey, got nil")
+				} else {
+					var se *tdbsql.SQLStateError
+					if !errors.As(err, &se) || se.Code != "42P07" {
+						t.Fatalf("expected SQLSTATE 42P07 on commit-time pkey collision, got %v", err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -4455,10 +4455,14 @@ func durableColumnLogicalObligationDigestV1(obligation rootpublication.StableLog
 }
 
 func validateDurableDependencyContentV1(file *os.File, entry rootpublication.DependencyManifestEntryV1) error {
-	return validateDurableDependencyContent(file, entry, false)
+	return validateDurableDependencyContentWithOptions(file, entry, false, false)
 }
 
 func validateDurableDependencyContent(file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool) error {
+	return validateDurableDependencyContentWithOptions(file, entry, physicalOnly, false)
+}
+
+func validateDurableDependencyContentWithOptions(file *os.File, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool, deferColumnAssetChecksums bool) error {
 	if file == nil || entry.Frontier.Bytes == 0 || entry.Frontier.MaxLSN != 0 || len(entry.Frontier.RIDs()) != 0 {
 		return fmt.Errorf("%w: invalid external frontier for %q", rootpublication.ErrUnresolvedResource, entry.DiagnosticPath)
 	}
@@ -4471,6 +4475,13 @@ func validateDurableDependencyContent(file *os.File, entry rootpublication.Depen
 		if err != nil || fileID == 0 || entry.Generation != fileID || entry.Digest != durableColumnSegmentDigestV1(entry.LogicalLane, uint32(fileID)) {
 			return fmt.Errorf("%w: invalid column resource identity or digest", rootpublication.ErrResourceConflict)
 		}
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() < 0 || uint64(info.Size()) < entry.Frontier.Bytes {
+			return fmt.Errorf("%w: %s %q size %d < required frontier %d", rootpublication.ErrFrontierBeyondResource, entry.Kind, entry.DiagnosticPath, info.Size(), entry.Frontier.Bytes)
+		}
 		if !physicalOnly && len(entry.LogicalObligations) == 0 {
 			return fmt.Errorf("%w: column resource has no logical obligations", rootpublication.ErrUnresolvedResource)
 		}
@@ -4482,8 +4493,10 @@ func validateDurableDependencyContent(file *os.File, entry rootpublication.Depen
 				return fmt.Errorf("%w: invalid column logical obligation", rootpublication.ErrResourceConflict)
 			}
 		}
-		if err := validateColumnLogicalObligationChecksums(file, entry.LogicalObligations); err != nil {
-			return err
+		if !deferColumnAssetChecksums {
+			if err := validateColumnLogicalObligationChecksums(file, entry.LogicalObligations); err != nil {
+				return err
+			}
 		}
 	case rootpublication.ResourceOuterLeafPack:
 		fileID, err := strconv.ParseUint(entry.ResourceID, 10, 32)
@@ -4595,7 +4608,7 @@ func (db *DB) validateGenericDurableDependencyEntryWithMetadataV1(builder *rootp
 		return err
 	}
 	defer file.Close()
-	if err = validateDurableDependencyDescriptorV1(db.dir, parent, file, entry, physicalOnly); err != nil {
+	if err = validateDurableDependencyDescriptorWithOptionsV1(db.dir, parent, file, entry, physicalOnly, db.deferColumnAssetOpenChecksumVerify); err != nil {
 		return err
 	}
 	identity, err := rootpublication.StableIdentityFromFile(file)

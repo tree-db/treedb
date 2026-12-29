@@ -547,8 +547,8 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			nonEmptyBuckets: 96,
 			maxProcs:        16,
 			autoTotalBudget: 7 * GiB,
-			wantWorkers:     globalSortMergeMaxBucketWorkers,
-			wantPerWorker:   (7 * GiB) / int64(globalSortMergeMaxBucketWorkers),
+			wantWorkers:     16,
+			wantPerWorker:   (7 * GiB) / 16,
 		},
 		{
 			name:            "auto_8GiB_8c_96buckets",
@@ -563,8 +563,24 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			nonEmptyBuckets: 96,
 			maxProcs:        16,
 			autoTotalBudget: 4 * GiB,
-			wantWorkers:     globalSortMergeMaxBucketWorkers,
-			wantPerWorker:   (4 * GiB) / int64(globalSortMergeMaxBucketWorkers),
+			wantWorkers:     16,
+			wantPerWorker:   (4 * GiB) / 16,
+		},
+		{
+			name:            "auto_384GiB_192c_200buckets_phase3_32GiB",
+			nonEmptyBuckets: 200,
+			maxProcs:        192,
+			autoTotalBudget: 32 * GiB,
+			wantWorkers:     128,
+			wantPerWorker:   256 * MiB,
+		},
+		{
+			name:            "auto_384GiB_192c_8buckets_scales_perWorker_to_2GiB",
+			nonEmptyBuckets: 8,
+			maxProcs:        192,
+			autoTotalBudget: 32 * GiB,
+			wantWorkers:     8,
+			wantPerWorker:   2 * GiB,
 		},
 		{
 			name:            "auto_tight_gomemlimit_clamps_to_1",
@@ -599,21 +615,38 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			wantPerWorker:     64 * MiB,
 		},
 		{
-			name:              "explicit_1GiB_scales_to_max_bucket_workers",
+			name:              "explicit_1GiB_scales_to_16_workers",
 			explicitMemBudget: 1 * GiB,
 			nonEmptyBuckets:   24,
 			maxProcs:          16,
+			wantWorkers:       16,
+			wantPerWorker:     (1 * GiB) / 16,
+		},
+		{
+			name:              "explicit_16GiB_192c_scales_to_max_bucket_workers",
+			explicitMemBudget: 16 * GiB,
+			nonEmptyBuckets:   256,
+			maxProcs:          192,
 			wantWorkers:       globalSortMergeMaxBucketWorkers,
-			wantPerWorker:     (1 * GiB) / int64(globalSortMergeMaxBucketWorkers),
+			wantPerWorker:     (16 * GiB) / int64(globalSortMergeMaxBucketWorkers),
 		},
 		{
 			name:            "override_clamped_by_nonEmptyBuckets",
 			nonEmptyBuckets: 2,
 			maxProcs:        16,
 			workersOverride: 4,
-			autoTotalBudget: 4 * GiB,
+			autoTotalBudget: maxGlobalSortPhase3AutoTotalBudgetBytes,
 			wantWorkers:     2,
 			wantPerWorker:   defaultGlobalSortMergeMemoryBudgetBytes,
+		},
+		{
+			name:            "override_clamped_by_nonEmptyBuckets_high_ram",
+			nonEmptyBuckets: 2,
+			maxProcs:        16,
+			workersOverride: 4,
+			autoTotalBudget: 32 * GiB,
+			wantWorkers:     2,
+			wantPerWorker:   2 * GiB,
 		},
 		{
 			name:              "override_with_tight_explicit_budget_splits_evenly",
@@ -1147,7 +1180,21 @@ func TestI6FastCompactResolveScatterWorkers(t *testing.T) {
 			numParts:        64,
 			maxProcs:        16,
 			autoTotalBudget: 7 * GiB,
+			wantWorkers:     16,
+		},
+		{
+			name:            "auto_384GiB_192c_400parts",
+			numParts:        400,
+			maxProcs:        192,
+			autoTotalBudget: 96 * GiB,
 			wantWorkers:     globalSortMaxWorkers,
+		},
+		{
+			name:            "auto_32GiB_192c_400parts_bounded_by_mem",
+			numParts:        400,
+			maxProcs:        192,
+			autoTotalBudget: 8 * GiB,
+			wantWorkers:     32,
 		},
 		{
 			name:            "auto_8GiB_8c_64parts",
@@ -1178,10 +1225,17 @@ func TestI6FastCompactResolveScatterWorkers(t *testing.T) {
 			wantWorkers:       2,
 		},
 		{
-			name:              "explicit_1GiB_scales_to_max",
+			name:              "explicit_1GiB_scales_to_16",
 			explicitMemBudget: 1 * GiB,
 			numParts:          32,
 			maxProcs:          16,
+			wantWorkers:       16,
+		},
+		{
+			name:              "explicit_16GiB_192c_scales_to_max",
+			explicitMemBudget: 16 * GiB,
+			numParts:          400,
+			maxProcs:          192,
 			wantWorkers:       globalSortMaxWorkers,
 		},
 		{
@@ -1520,8 +1574,8 @@ func TestResolveGlobalSortMergeBucketWorkersForWideSchema(t *testing.T) {
 		t.Fatalf("narrowTarget=%d want %d", narrowTarget, globalSortMergeAutoPerWorkerTargetBytes)
 	}
 	narrowWorkers, _ := resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(0, 96, 16, 0, 7<<30, narrowTarget)
-	if narrowWorkers != globalSortMergeMaxBucketWorkers {
-		t.Fatalf("narrowWorkers=%d want %d", narrowWorkers, globalSortMergeMaxBucketWorkers)
+	if narrowWorkers != 16 {
+		t.Fatalf("narrowWorkers=%d want 16", narrowWorkers)
 	}
 
 	// Wide 105-column table (~1M rows/part) on a 29-32 GiB host (7.25-8 GiB
@@ -1925,14 +1979,43 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 
 func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) {
 	// Explicit budget is honored verbatim as the total Phase 1 scatter budget
-	// (not divided by worker count).
+	// (not divided by worker count), even on 384 GiB hosts.
 	if got := resolveGlobalSortInMemScatterTotalBudget(512 << 20); got != 512<<20 {
 		t.Fatalf("explicit budget: got %d want %d", got, 512<<20)
 	}
-	// Auto budget is positive and capped safely at maxGlobalSortInMemAutoTotalBudgetBytes.
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(512<<20, 96<<30); got != 512<<20 {
+		t.Fatalf("explicit budget on 384GiB host: got %d want %d", got, 512<<20)
+	}
+	// Auto budget is deterministic for <= 32 GiB hosts (capped at 4 GiB), halves
+	// on mid-tier hosts (64 GiB -> 8 GiB, 96 GiB -> 12 GiB), and scales up to
+	// RAM/4 (capped at 96 GiB) on >= 128 GiB hosts regardless of CI runner RAM.
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 4<<30); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("16GiB host auto budget: got %d want %d", got, maxGlobalSortInMemAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 8<<30); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("32GiB host auto budget: got %d want %d", got, maxGlobalSortInMemAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 16<<30); got != 8<<30 {
+		t.Fatalf("64GiB host auto budget: got %d want %d", got, int64(8<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 24<<30); got != 12<<30 {
+		t.Fatalf("96GiB host auto budget: got %d want %d", got, int64(12<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 32<<30); got != 32<<30 {
+		t.Fatalf("128GiB host auto budget: got %d want %d", got, int64(32<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 64<<30); got != 64<<30 {
+		t.Fatalf("256GiB host auto budget: got %d want %d", got, int64(64<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 96<<30); got != maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		t.Fatalf("384GiB host auto budget: got %d want %d", got, maxGlobalSortInMemHighRAMAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 128<<30); got != maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		t.Fatalf("512GiB host auto budget cap: got %d want %d", got, maxGlobalSortInMemHighRAMAutoTotalBudgetBytes)
+	}
 	auto := resolveGlobalSortInMemScatterTotalBudget(0)
-	if auto <= 0 || auto > maxGlobalSortInMemAutoTotalBudgetBytes {
-		t.Fatalf("auto budget out of bounds: got %d (max %d)", auto, maxGlobalSortInMemAutoTotalBudgetBytes)
+	if auto <= 0 || auto > maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		t.Fatalf("auto budget out of bounds: got %d (max %d)", auto, maxGlobalSortInMemHighRAMAutoTotalBudgetBytes)
 	}
 
 	// Spill chunk estimate covers header, dense row IDs, and fixed scalar columns.
@@ -1949,9 +2032,9 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
 	}
 
-	// Verify uncompressed spill frame round-trips through globalSortSpillStream
-	// with pre-sized buffers.
-	t.Run("uncompressed", func(t *testing.T) {
+	// Verify both S2-compressed and uncompressed fallback spill frames
+	// round-trip through globalSortSpillStream with pre-sized buffers.
+	t.Run("compressed_and_uncompressed", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "chunk.spill")
 		f, err := os.Create(path)
 		if err != nil {
@@ -1959,13 +2042,17 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		}
 		bw := bufio.NewWriterSize(f, 4096)
 		var compBuf []byte
-		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
-		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)    // 1088 B, compressible
+		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128) // 2432 B, compressible
+		p3 := []byte("small-uncompressed-frame")               // < 1024 B, uncompressed
 		if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
 			t.Fatalf("write frame 1: %v", err)
 		}
 		if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
 			t.Fatalf("write frame 2: %v", err)
+		}
+		if err := writeGlobalSortSpillFrame(bw, p3, &compBuf); err != nil {
+			t.Fatalf("write frame 3: %v", err)
 		}
 		if err := bw.Flush(); err != nil {
 			t.Fatalf("flush: %v", err)
@@ -1974,19 +2061,27 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 			t.Fatalf("close writer: %v", err)
 		}
 
+		// Verify on-disk file shrunk substantially due to S2 compression of p1+p2.
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat spill file: %v", err)
+		}
+		rawTotal := int64(len(p1) + len(p2) + len(p3) + 12)
+		if info.Size() >= rawTotal/3 {
+			t.Fatalf("expected compressed spill file << raw (%d bytes vs raw %d bytes)", info.Size(), rawTotal)
+		}
+
 		stream, err := openGlobalSortSpillStream(path)
 		if err != nil {
 			t.Fatalf("openGlobalSortSpillStream: %v", err)
 		}
 		defer func() { _ = stream.close() }()
 
-		got1, ok, err := stream.nextChunk()
-		if err != nil || !ok || !bytes.Equal(got1, p1) {
-			t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
-		}
-		got2, ok, err := stream.nextChunk()
-		if err != nil || !ok || !bytes.Equal(got2, p2) {
-			t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+		for idx, want := range [][]byte{p1, p2, p3} {
+			got, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got, want) {
+				t.Fatalf("frame %d mismatch: ok=%v err=%v len=%d want=%d", idx+1, ok, err, len(got), len(want))
+			}
 		}
 		if _, ok, err := stream.nextChunk(); err != nil || ok {
 			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
@@ -2187,21 +2282,33 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 			lowWorkers, lowPerWorker, 341<<20)
 	}
 
-	// 2. globalSortSpillStream.close() releases oversized rawBuf (> 4 MiB)
-	// while retaining modest buffers.
-	bigStream := &globalSortSpillStream{rawBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024)}
+	// 2. globalSortSpillStream.close() releases oversized rawBuf and compBuf
+	// (> 4 MiB) while retaining modest buffers.
+	bigStream := &globalSortSpillStream{
+		rawBuf:  make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024),
+		compBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+2048),
+	}
 	if err := bigStream.close(); err != nil {
 		t.Fatalf("bigStream.close(): %v", err)
 	}
 	if bigStream.rawBuf != nil {
 		t.Fatalf("expected oversized rawBuf to be released on close, got cap=%d", cap(bigStream.rawBuf))
 	}
-	smallStream := &globalSortSpillStream{rawBuf: make([]byte, 0, 64<<10)}
+	if bigStream.compBuf != nil {
+		t.Fatalf("expected oversized compBuf to be released on close, got cap=%d", cap(bigStream.compBuf))
+	}
+	smallStream := &globalSortSpillStream{
+		rawBuf:  make([]byte, 0, 64<<10),
+		compBuf: make([]byte, 0, 32<<10),
+	}
 	if err := smallStream.close(); err != nil {
 		t.Fatalf("smallStream.close(): %v", err)
 	}
 	if cap(smallStream.rawBuf) != (64 << 10) {
 		t.Fatalf("expected small rawBuf to stay retained, got cap=%d", cap(smallStream.rawBuf))
+	}
+	if cap(smallStream.compBuf) != (32 << 10) {
+		t.Fatalf("expected small compBuf to stay retained, got cap=%d", cap(smallStream.compBuf))
 	}
 
 	// 3. compactBucketBatchScratch.trimOversized() releases oversized string
@@ -2234,5 +2341,241 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 	}
 	if cap(scratch.strColScratch[2].packedBytes) != (32 << 10) {
 		t.Fatalf("expected small strColScratch[2] to stay retained, got cap=%d", cap(scratch.strColScratch[2].packedBytes))
+	}
+}
+
+func TestGlobalSortMergeHighCore192Scaling(t *testing.T) {
+	// Phase 1 scatter workers on a 192-core / 384 GiB host (96 GiB raw auto budget)
+	// must scale well beyond the legacy 16-worker ceiling.
+	scatter192 := resolveGlobalSortScatterWorkersWithInputs(0, 400, 192, 0, 96<<30)
+	if scatter192 < 64 {
+		t.Fatalf("resolveGlobalSortScatterWorkersWithInputs(192c, 96GiB)=%d want >= 64", scatter192)
+	}
+
+	// Phase 3 bucket workers and per-worker budget for a 105-column ClickBench-like
+	// schema on a 192-core / 384 GiB host must scale past 16 workers and allow
+	// > 512 MiB per worker so wide buckets do not spuriously spill.
+	wide105Cols := make([]ColumnStoreColumn, 105)
+	for i := range wide105Cols {
+		vt := ColumnStoreValueInt64
+		if i%3 == 0 {
+			vt = ColumnStoreValueString
+		} else if i%5 == 0 {
+			vt = ColumnStoreValueInt16
+		}
+		wide105Cols[i] = ColumnStoreColumn{
+			Name:       fmt.Sprintf("w%d", i),
+			Path:       fmt.Sprintf("w%d", i),
+			ValueType:  vt,
+			Dictionary: vt == ColumnStoreValueString,
+			Owner:      TypedStorageOwnerColumnPart,
+		}
+	}
+	workers192, perWorker192 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 200, 192, 0, 96<<30, wide105Cols, 256_000,
+	)
+	if workers192 < 16 {
+		t.Fatalf("Phase 3 192c wide workers=%d want >= 16", workers192)
+	}
+	if perWorker192 <= (512 << 20) {
+		t.Fatalf("Phase 3 192c wide perWorkerBudget=%d want > 512 MiB", perWorker192)
+	}
+	if perWorker192 > maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes {
+		t.Fatalf("Phase 3 192c wide perWorkerBudget=%d want <= 2 GiB", perWorker192)
+	}
+
+	// Verify <= 32 GiB / 16-core exact parity for Phase 1 scatter, Phase 3 budget,
+	// Phase 1 in-mem budget, and spill bucket limits.
+	for _, rawAuto := range []int64{4 << 30, 8 << 30} {
+		if got := resolveGlobalSortScatterWorkersWithInputs(0, 400, 16, 0, rawAuto); got != 16 {
+			t.Fatalf("16c rawAuto=%d scatter workers=%d want 16", rawAuto, got)
+		}
+		if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAuto); got != maxGlobalSortPhase3AutoTotalBudgetBytes {
+			t.Fatalf("<=32GiB rawAuto=%d phase3 budget=%d want %d", rawAuto, got, maxGlobalSortPhase3AutoTotalBudgetBytes)
+		}
+		if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, rawAuto); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+			t.Fatalf("<=32GiB rawAuto=%d inMem budget=%d want %d", rawAuto, got, maxGlobalSortInMemAutoTotalBudgetBytes)
+		}
+		if got := resolveGlobalSortMaxSpillBucketsWithInputs(16, rawAuto); got != globalSortMaxSpillBuckets {
+			t.Fatalf("16c rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
+		}
+		if got := resolveGlobalSortMaxSpillBucketsWithInputs(192, rawAuto); got != globalSortMaxSpillBuckets {
+			t.Fatalf("192c <=32GiB rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
+		}
+		w32, perW32 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+			0, 200, 16, 0, rawAuto, wide105Cols, 256_000,
+		)
+		if w32 < 1 || w32 > 4 {
+			t.Fatalf("16c rawAuto=%d wide Phase 3 workers=%d want in [1,4]", rawAuto, w32)
+		}
+		if perW32 > defaultGlobalSortMergeMemoryBudgetBytes {
+			t.Fatalf("16c rawAuto=%d wide Phase 3 perWorker=%d exceeds 512 MiB cap", rawAuto, perW32)
+		}
+	}
+
+	// Spill bucket fan-out scales to 512 only when maxProcs >= 64 && rawAuto > 8 GiB,
+	// and scales per-bucket bufio writer size down to 256 KiB so total bufio RAM stays <= 128 MiB.
+	if got := resolveGlobalSortMaxSpillBucketsWithInputs(63, 96<<30); got != globalSortMaxSpillBuckets {
+		t.Fatalf("63c 96GiB maxSpillBuckets=%d want %d", got, globalSortMaxSpillBuckets)
+	}
+	if got := resolveGlobalSortMaxSpillBucketsWithInputs(64, 8<<30); got != globalSortMaxSpillBuckets {
+		t.Fatalf("64c 8GiB maxSpillBuckets=%d want %d", got, globalSortMaxSpillBuckets)
+	}
+	if got := resolveGlobalSortMaxSpillBucketsWithInputs(64, (8<<30)+1); got != globalSortHighCoreMaxSpillBuckets {
+		t.Fatalf("64c >8GiB maxSpillBuckets=%d want %d", got, globalSortHighCoreMaxSpillBuckets)
+	}
+	if got := resolveGlobalSortMaxSpillBucketsWithInputs(192, 96<<30); got != globalSortHighCoreMaxSpillBuckets {
+		t.Fatalf("192c 96GiB maxSpillBuckets=%d want %d", got, globalSortHighCoreMaxSpillBuckets)
+	}
+	if got := resolveGlobalSortSpillWriterBufBytes(256); got != globalSortSpillBufBytes {
+		t.Fatalf("256 buckets spillBufBytes=%d want %d", got, globalSortSpillBufBytes)
+	}
+	if got := resolveGlobalSortSpillWriterBufBytes(512); got != globalSortHighCoreSpillBufBytes {
+		t.Fatalf("512 buckets spillBufBytes=%d want %d", got, globalSortHighCoreSpillBufBytes)
+	}
+	if int64(512)*int64(resolveGlobalSortSpillWriterBufBytes(512)) > 128<<20 {
+		t.Fatalf("512 spill writers bufio RAM exceeds 128 MiB")
+	}
+
+	// Phase 3 auto budget scaling curve & monotonicity.
+	if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(16 << 30); got != 8<<30 {
+		t.Fatalf("64GiB host Phase 3 auto budget=%d want %d", got, int64(8<<30))
+	}
+	if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(96 << 30); got != maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes {
+		t.Fatalf("384GiB host Phase 3 auto budget=%d want %d", got, maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(512 << 20); got != 512<<20 {
+		t.Fatalf("constrained Phase 3 auto budget=%d want %d", got, int64(512<<20))
+	}
+
+	// Explicit memory budgets are strictly honored even on 192-core / 384 GiB inputs.
+	const explicitBudget int64 = 256 << 20
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitBudget, 96<<30); got != explicitBudget {
+		t.Fatalf("explicit inMem budget=%d want %d", got, explicitBudget)
+	}
+	if got := resolveGlobalSortScatterWorkersWithInputs(explicitBudget, 400, 192, 0, 96<<30); got != 4 {
+		t.Fatalf("explicit 256MiB scatter workers=%d want 4", got)
+	}
+	expW, expPerW := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		explicitBudget, 200, 192, 0, 96<<30, wide105Cols, 256_000,
+	)
+	if expW != 4 || expPerW != 64<<20 || int64(expW)*expPerW > explicitBudget {
+		t.Fatalf("explicit 256MiB Phase 3 got (workers=%d, perWorker=%d), want (4, 64MiB)", expW, expPerW)
+	}
+
+	// Cgroup memory limit parser and clamp keep containers on large hosts bounded.
+	if got := parseGlobalSortCgroupMemoryLimitBytes("max\n"); got != 0 {
+		t.Fatalf("cgroup v2 max parsed as %d, want 0", got)
+	}
+	if got := parseGlobalSortCgroupMemoryLimitBytes("9223372036854771712\n"); got != 0 {
+		t.Fatalf("cgroup v1 unlimited sentinel parsed as %d, want 0", got)
+	}
+	if got := parseGlobalSortCgroupMemoryLimitBytes("17179869184\n"); got != 16<<30 {
+		t.Fatalf("cgroup 16GiB parsed as %d, want %d", got, int64(16<<30))
+	}
+	if got := resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(96<<30, 16<<30); got != 4<<30 {
+		t.Fatalf("cgroup 16GiB clamp on 384GiB host=%d want %d", got, int64(4<<30))
+	}
+	if got := resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(96<<30, 0); got != 96<<30 {
+		t.Fatalf("unlimited cgroup on 384GiB host=%d want %d", got, int64(96<<30))
+	}
+}
+
+func TestGlobalSortMergeExternalFanInAndFDBudget(t *testing.T) {
+	workerCounts := []int{1, 8, 16, 64, 128, 192}
+	fdBudgets := []int{128, 256, 512, 1024}
+
+	for _, budget := range fdBudgets {
+		for _, workers := range workerCounts {
+			maxFanIn, concurrentMergers := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(workers, budget, 0)
+			if maxFanIn < 2 || maxFanIn > globalSortMergeMaxFanIn {
+				t.Fatalf("workers=%d budget=%d: maxFanIn=%d want in [2, %d]", workers, budget, maxFanIn, globalSortMergeMaxFanIn)
+			}
+			if got := resolveGlobalSortMergeMaxFanInWithInputs(workers, budget); got != maxFanIn {
+				t.Fatalf("workers=%d budget=%d: resolveGlobalSortMergeMaxFanInWithInputs=%d want %d", workers, budget, got, maxFanIn)
+			}
+			if concurrentMergers < 1 || concurrentMergers > workers {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers=%d want in [1, %d]", workers, budget, concurrentMergers, workers)
+			}
+			if concurrentMergers*maxFanIn > budget {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers(%d)*maxFanIn(%d)=%d exceeds budget",
+					workers, budget, concurrentMergers, maxFanIn, concurrentMergers*maxFanIn)
+			}
+			if concurrentMergers*(maxFanIn+1) > budget {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers(%d)*(maxFanIn+1)(%d)=%d exceeds budget",
+					workers, budget, concurrentMergers, maxFanIn+1, concurrentMergers*(maxFanIn+1))
+			}
+		}
+	}
+
+	// Single worker keeps full 64-way fan-in under default 512 FD budget.
+	if got := resolveGlobalSortMergeMaxFanInWithInputs(1, defaultGlobalSortMergeMaxTotalFDs); got != globalSortMergeMaxFanIn {
+		t.Fatalf("1 worker default FD budget maxFanIn=%d want %d", got, globalSortMergeMaxFanIn)
+	}
+	// 128 workers under default 512 FD budget bounds fan-in so 128*(fanIn+1) <= 512.
+	fanIn128, conc128 := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(128, 512, 0)
+	if fanIn128 != 3 || conc128 != 128 {
+		t.Fatalf("128 workers 512 FDs: got (fanIn=%d, conc=%d) want (3, 128)", fanIn128, conc128)
+	}
+	// 192 workers under tight 128 FD budget clamps fan-in to 2 and gates concurrency.
+	fanIn192Tight, conc192Tight := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(192, 128, 0)
+	if fanIn192Tight != 2 || conc192Tight != 42 {
+		t.Fatalf("192 workers 128 FDs: got (fanIn=%d, conc=%d) want (2, 42)", fanIn192Tight, conc192Tight)
+	}
+	// Explicit test override is honored while still bounding concurrency.
+	fanInOvr, concOvr := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(128, 128, 15)
+	if fanInOvr != 15 || concOvr != 8 {
+		t.Fatalf("override fanIn=15 on 128 FDs: got (fanIn=%d, conc=%d) want (15, 8)", fanInOvr, concOvr)
+	}
+
+	// /proc/self/limits parser and OS/RLIMIT_NOFILE budget resolution.
+	const sampleProcLimits = "Limit                     Soft Limit           Hard Limit           Units\n" +
+		"Max cpu time              unlimited            unlimited            seconds\n" +
+		"Max open files            1024                 1048576              files\n"
+	if got := parseProcSelfLimitsMaxOpenFiles(sampleProcLimits); got != 1024 {
+		t.Fatalf("parseProcSelfLimitsMaxOpenFiles(1024)=%d want 1024", got)
+	}
+	if got := parseProcSelfLimitsMaxOpenFiles("Max open files            unlimited            unlimited            files\n"); got != 0 {
+		t.Fatalf("parseProcSelfLimitsMaxOpenFiles(unlimited)=%d want 0", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 1024); got != 512 {
+		t.Fatalf("linux softNoFile=1024 budget=%d want 512", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 256); got != 128 {
+		t.Fatalf("linux softNoFile=256 budget=%d want 128", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 65536); got != 512 {
+		t.Fatalf("linux softNoFile=65536 budget=%d want 512", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("darwin", 0); got != 128 {
+		t.Fatalf("darwin budget=%d want 128", got)
+	}
+
+	// Verify mergeSortedExternalRunsToParts respects mergeLimiter context cancellation.
+	blockedLimiter := make(chan struct{}, 1)
+	blockedLimiter <- struct{}{}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var cleanupRuns []string
+	err := mergeSortedExternalRunsToParts(
+		cancelCtx,
+		nil,
+		&cleanupRuns,
+		t.TempDir(),
+		0,
+		nil,
+		nil,
+		nil,
+		nil,
+		100,
+		64,
+		1<<20,
+		2,
+		blockedLimiter,
+		nil,
+		func(*compactBucketRowView, *compactBucketBatchScratch) error { return nil },
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when mergeLimiter is full, got %v", err)
 	}
 }

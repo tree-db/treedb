@@ -1818,3 +1818,105 @@ func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
 		t.Fatalf("expected native allocator leases/reserved restored after InspectTypedColumnPartMetadata: before=%+v after=%+v", beforeStats, afterStats)
 	}
 }
+
+func TestReclaimSupersededColumnAssets_Exported(t *testing.T) {
+	// Edge cases: nil receiver, canceled context, empty candidates.
+	var nilCol *Collection
+	if _, err := nilCol.ReclaimSupersededColumnAssets(context.Background(), []ColumnAssetRef{{FileID: 1}}); !errors.Is(err, errCollectionNil) {
+		t.Fatalf("nil receiver err=%v want errCollectionNil", err)
+	}
+
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "exported_reclaim_events", tieredCompactTypedStorageConfig(nil))
+
+	if _, err := col.ReclaimSupersededColumnAssets(context.Background(), nil); err != nil {
+		t.Fatalf("empty candidates err=%v want nil", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := col.ReclaimSupersededColumnAssets(canceledCtx, []ColumnAssetRef{{FileID: 1}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err=%v want context.Canceled", err)
+	}
+
+	const batchCount = 4
+	const batchRows = 100
+	const totalRows = batchCount * batchRows
+	for b := 0; b < batchCount; b++ {
+		ids, docs := tieredCompactMakeBatch(b*batchRows+1, batchRows)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	ctx := context.Background()
+	compactStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		GlobalSortMerge:      true,
+		TargetMergedPartRows: totalRows,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(GlobalSortMerge): %v", err)
+	}
+	if !compactStats.Compacted || len(compactStats.SupersededRefs) == 0 {
+		t.Fatalf("expected GlobalSortMerge compaction with superseded refs, got %+v", compactStats)
+	}
+
+	gcStats, err := col.ReclaimSupersededColumnAssets(ctx, compactStats.SupersededRefs)
+	if err != nil {
+		t.Fatalf("ReclaimSupersededColumnAssets: %v", err)
+	}
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if gcStats.SegmentsDeleted < 1 || gcStats.BytesDeleted <= 0 {
+			t.Fatalf("expected ReclaimSupersededColumnAssets to delete superseded L0 segments, got %+v", gcStats)
+		}
+		if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 || gcStats.Plan.Segments.Missing != 0 {
+			t.Fatalf("post-reclaim GC plan not clean: %+v", gcStats.Plan.Segments)
+		}
+		for _, ref := range compactStats.SupersededRefs {
+			segPath, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+			if pathErr != nil {
+				t.Fatalf("columnAssetSegmentPath(%+v): %v", ref, pathErr)
+			}
+			if _, statErr := os.Stat(segPath); !os.IsNotExist(statErr) {
+				t.Fatalf("superseded L0 segment %s still exists after ReclaimSupersededColumnAssets (statErr=%v)", segPath, statErr)
+			}
+		}
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	closed = true
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("exported_reclaim_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for i := 1; i <= totalRows; i += 29 {
+		id := []byte(fmt.Sprintf("row-%06d", i))
+		doc, getErr := reopenedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}

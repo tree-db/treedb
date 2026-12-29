@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
 )
 
@@ -193,6 +194,125 @@ func TestGlobalSortSpillFrameHeader31BitValidation(t *testing.T) {
 		}
 		if _, ok, err := stream.nextChunk(); err != nil || ok {
 			t.Fatalf("expected EOF after single valid frame: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("validate_pre_framed_header_compressed_and_direct_write", func(t *testing.T) {
+		if err := validateGlobalSortSpillPreFramedHeader(4+1, 1|globalSortSpillChunkCompressedFlag, true); err != nil {
+			t.Fatalf("valid 1-byte compressed frame rejected: %v", err)
+		}
+		if err := validateGlobalSortSpillPreFramedHeader(4+0x7fffffff, 0xffffffff, true); err != nil {
+			t.Fatalf("valid max 31-bit compressed frame rejected: %v", err)
+		}
+
+		rejectCases := []struct {
+			name      string
+			framedLen int64
+			rawHdr    uint32
+		}{
+			{name: "short_header", framedLen: 3, rawHdr: globalSortSpillChunkCompressedFlag},
+			{name: "empty_compressed_frame", framedLen: 4, rawHdr: globalSortSpillChunkCompressedFlag},
+			{name: "missing_compressed_bit", framedLen: 4 + 16, rawHdr: 16},
+			{name: "bit31_overflow", framedLen: 4 + 0x80000000, rawHdr: 0x80000000},
+			{name: "uint32_wrap_overflow", framedLen: 4 + int64(math.MaxUint32) + 1, rawHdr: globalSortSpillChunkCompressedFlag},
+			{name: "length_mismatch_short", framedLen: 4 + 16, rawHdr: 15 | globalSortSpillChunkCompressedFlag},
+			{name: "length_mismatch_long", framedLen: 4 + 16, rawHdr: 17 | globalSortSpillChunkCompressedFlag},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := validateGlobalSortSpillPreFramedHeader(tc.framedLen, tc.rawHdr, true); err == nil {
+					t.Fatalf("validateGlobalSortSpillPreFramedHeader(len=%d, hdr=0x%08x, true) succeeded; want error", tc.framedLen, tc.rawHdr)
+				}
+			})
+		}
+
+		path := filepath.Join(t.TempDir(), "preframed_compressed.spill")
+		fh, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		w := &globalSortSpillBucketWriter{
+			path: path,
+			file: fh,
+			bw:   bufio.NewWriterSize(fh, 256), // tiny buffer so large compressed frame takes direct-write path
+		}
+
+		// Empty compressed frame must fail closed without incrementing rows.
+		emptyComp := make([]byte, 4)
+		binary.LittleEndian.PutUint32(emptyComp[:4], globalSortSpillChunkCompressedFlag)
+		if err := w.appendPreFramedChunk(emptyComp, true, 3); err == nil {
+			t.Fatalf("expected error for empty compressed pre-framed chunk")
+		}
+		// Header with compressed bit clear must fail closed when compressed=true.
+		wrongFlag := make([]byte, 4+8)
+		binary.LittleEndian.PutUint32(wrongFlag[:4], 8)
+		if err := w.appendPreFramedChunk(wrongFlag, true, 4); err == nil {
+			t.Fatalf("expected error for missing compressed bit when compressed=true")
+		}
+		if w.rows != 0 {
+			t.Fatalf("expected rows=0 after rejected compressed frames, got %d", w.rows)
+		}
+
+		// Valid small buffered compressed frame + large direct-write compressed frame.
+		rawSmall := bytes.Repeat([]byte("preframed-small-"), 128)
+		compSmall := s2.Encode(nil, rawSmall)
+		framedSmall := make([]byte, 4+len(compSmall))
+		hdrSmall, err := encodeGlobalSortSpillFrameHeader(int64(len(compSmall)), true)
+		if err != nil {
+			t.Fatalf("encode small header: %v", err)
+		}
+		binary.LittleEndian.PutUint32(framedSmall[:4], hdrSmall)
+		copy(framedSmall[4:], compSmall)
+
+		// Build a compressed frame whose compressed length still exceeds bw.Size() (256 B).
+		rawLarge := make([]byte, 8192)
+		var x uint64 = 0x9e3779b97f4a7c15
+		for i := 0; i < len(rawLarge); i += 16 {
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			if i%32 == 0 {
+				binary.LittleEndian.PutUint64(rawLarge[i:], x)
+			}
+		}
+		compLarge := s2.Encode(nil, rawLarge)
+		if len(compLarge)+4 < w.bw.Size() {
+			t.Fatalf("expected direct-write compressed frame >= %d bytes, got %d", w.bw.Size(), len(compLarge)+4)
+		}
+		framedLarge := make([]byte, 4+len(compLarge))
+		hdrLarge, err := encodeGlobalSortSpillFrameHeader(int64(len(compLarge)), true)
+		if err != nil {
+			t.Fatalf("encode large header: %v", err)
+		}
+		binary.LittleEndian.PutUint32(framedLarge[:4], hdrLarge)
+		copy(framedLarge[4:], compLarge)
+
+		if err := w.appendPreFramedChunk(framedSmall, true, 5); err != nil {
+			t.Fatalf("appendPreFramedChunk small compressed: %v", err)
+		}
+		if err := w.appendPreFramedChunk(framedLarge, true, 7); err != nil {
+			t.Fatalf("appendPreFramedChunk large compressed: %v", err)
+		}
+		if err := w.close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+		if w.rows != 12 {
+			t.Fatalf("rows=%d want 12", w.rows)
+		}
+
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
+		for idx, want := range [][]byte{rawSmall, rawLarge} {
+			got, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got, want) {
+				t.Fatalf("compressed pre-framed chunk %d mismatch: ok=%v err=%v len=%d want=%d", idx, ok, err, len(got), len(want))
+			}
+		}
+		if _, ok, err := stream.nextChunk(); err != nil || ok {
+			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
 		}
 	})
 
@@ -600,7 +720,7 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 		return b, order
 	}
 
-	inspectFrames := func(t *testing.T, path string, maxMultiRowPayload int) (frameCount int, decoded *compactSortBucket) {
+	inspectFrames := func(t *testing.T, path string, maxMultiRowPayload int) (frameCount int, compressedFrames int, decoded *compactSortBucket) {
 		t.Helper()
 		rawBytes, err := os.ReadFile(path)
 		if err != nil {
@@ -614,24 +734,34 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 				t.Fatalf("truncated frame header at offset %d", off)
 			}
 			hdr := binary.LittleEndian.Uint32(rawBytes[off : off+4])
-			if (hdr & globalSortSpillChunkCompressedFlag) != 0 {
-				t.Fatalf("frame %d has unexpected compressed bit set: 0x%08x", frameCount, hdr)
-			}
-			payloadLen := int(hdr)
+			compressed := (hdr & globalSortSpillChunkCompressedFlag) != 0
+			payloadLen := int(hdr &^ globalSortSpillChunkCompressedFlag)
 			off += 4
 			if payloadLen > len(rawBytes)-off {
 				t.Fatalf("frame %d truncated payload: need %d have %d", frameCount, payloadLen, len(rawBytes)-off)
 			}
 			payload := rawBytes[off : off+payloadLen]
 			off += payloadLen
+			rawPayload := payload
+			if compressed {
+				compressedFrames++
+				var decErr error
+				rawPayload, decErr = s2.Decode(nil, payload)
+				if decErr != nil {
+					t.Fatalf("s2.Decode frame %d: %v", frameCount, decErr)
+				}
+				if payloadLen >= len(rawPayload) {
+					t.Fatalf("compressed frame %d did not shrink payload: comp=%d raw=%d", frameCount, payloadLen, len(rawPayload))
+				}
+			}
 			rowsBefore := decoded.rows
-			if err := decodeGlobalSortSpillChunkIntoBucket(payload, decoded, &scratch); err != nil {
+			if err := decodeGlobalSortSpillChunkIntoBucket(rawPayload, decoded, &scratch); err != nil {
 				t.Fatalf("decode frame %d: %v", frameCount, err)
 			}
 			frameRows := decoded.rows - rowsBefore
-			if frameRows > 1 && payloadLen > maxMultiRowPayload {
-				t.Fatalf("multi-row frame %d exceeded budget: rows=%d payloadLen=%d max=%d",
-					frameCount, frameRows, payloadLen, maxMultiRowPayload)
+			if frameRows > 1 && len(rawPayload) > maxMultiRowPayload {
+				t.Fatalf("multi-row frame %d exceeded budget: rows=%d rawPayloadLen=%d max=%d",
+					frameCount, frameRows, len(rawPayload), maxMultiRowPayload)
 			}
 			frameCount++
 		}
@@ -658,7 +788,7 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 		if streamFrames != frameCount {
 			t.Fatalf("streamFrames=%d want %d", streamFrames, frameCount)
 		}
-		return frameCount, decoded
+		return frameCount, compressedFrames, decoded
 	}
 
 	tmpDir := t.TempDir()
@@ -671,9 +801,12 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 		if err := writeSortedExternalRunFile(p, b, order, 1000, &scratch); err != nil {
 			t.Fatalf("writeSortedExternalRunFile(%d): %v", r, err)
 		}
-		frames, decoded := inspectFrames(t, p, 2<<10)
+		frames, compressedFrames, decoded := inspectFrames(t, p, 2<<10)
 		if frames <= 4 {
 			t.Fatalf("run %d expected >4 split frames from 1 chunkRows batch, got %d", r, frames)
+		}
+		if compressedFrames == 0 {
+			t.Fatalf("run %d expected S2-compressed frames for compressible string payloads, got 0/%d", r, frames)
 		}
 		if decoded.rows != b.rows {
 			t.Fatalf("run %d decoded rows=%d want %d", r, decoded.rows, b.rows)
@@ -706,9 +839,12 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mergeExternalRunBatchToRunFile: %v", err)
 	}
-	mergedFrames, mergedDecoded := inspectFrames(t, mergedPath, 2<<10)
+	mergedFrames, mergedCompressed, mergedDecoded := inspectFrames(t, mergedPath, 2<<10)
 	if mergedFrames <= 10 {
 		t.Fatalf("expected >10 split frames from merged run, got %d", mergedFrames)
+	}
+	if mergedCompressed == 0 {
+		t.Fatalf("expected S2-compressed frames in merged run, got 0/%d", mergedFrames)
 	}
 	if mergedDecoded.rows != 180 {
 		t.Fatalf("merged rows=%d want 180", mergedDecoded.rows)
@@ -1855,5 +1991,641 @@ func TestGlobalSortSpillPreflightZeroCopyFallbackSizing(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocations during fallback preflight sizing, got %.1f", allocs)
+	}
+}
+
+func TestGlobalSortSpillS2CompressionRatioAndFallback(t *testing.T) {
+	incompressibleBytes := func(n int, seed uint64) []byte {
+		out := make([]byte, n)
+		x := seed
+		for i := 0; i < n; i += 8 {
+			x += 0x9e3779b97f4a7c15
+			z := x
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+			z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+			z ^= z >> 31
+			var tmp [8]byte
+			binary.LittleEndian.PutUint64(tmp[:], z)
+			copy(out[i:], tmp[:])
+		}
+		return out
+	}
+
+	t.Run("phase1_scatter_compressible_columnar_ratio_and_roundtrip", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+			{Name: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true},
+			{Name: "UserID", ValueType: ColumnStoreValueInt64},
+			{Name: "URL", ValueType: ColumnStoreValueString, Dictionary: true},
+			{Name: "RegionID", ValueType: ColumnStoreValueInt32},
+			{Name: "IsLink", ValueType: ColumnStoreValueBool},
+		}
+		colRoutes := make([]insertOnlyColumnRoute, len(cols))
+		for i := range cols {
+			colRoutes[i] = insertOnlyColumnRoute{isTyped: true, srcIdx: i}
+		}
+
+		const rows = 4096
+		cids := make([]int64, rows)
+		dateCodes := make([]int64, rows)
+		uids := make([]int64, rows)
+		urlCodes := make([]int64, rows)
+		regions := make([]int32, rows)
+		isLinks := make([]int64, rows)
+		refs := make([]spillRowRef, rows)
+
+		dateDict := make([]string, 31)
+		for i := range dateDict {
+			dateDict[i] = fmt.Sprintf("2013-07-%02d", i+1)
+		}
+		urlDict := make([]string, 64)
+		for i := range urlDict {
+			urlDict[i] = fmt.Sprintf("https://news.example.com/articles/2013/07/section-%02d/item-%04d?utm_source=clickbench", i%8, i)
+		}
+
+		for i := 0; i < rows; i++ {
+			cids[i] = int64(62 + (i % 4))
+			dateCodes[i] = int64(i % len(dateDict))
+			uids[i] = int64(1_000_000 + (i % 128))
+			urlCodes[i] = int64(i % len(urlDict))
+			regions[i] = int32(225 + (i % 3))
+			isLinks[i] = int64(i & 1)
+			refs[i] = spillRowRef{physRow: uint32(i), partRow: uint32(i)}
+		}
+
+		partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 100_000}
+		partBuf := &globalSortTypedPartBuffer{
+			rows: rows,
+			columns: []globalSortTypedPartCol{
+				{colName: "CounterID", kind: gsPartColInt64, i64: cids},
+				{colName: "EventDate", kind: gsPartColString, i64: dateCodes, dictByCode: dateDict},
+				{colName: "UserID", kind: gsPartColInt64, i64: uids},
+				{colName: "URL", kind: gsPartColString, i64: urlCodes, dictByCode: urlDict},
+				{colName: "RegionID", kind: gsPartColInt32, i32: regions},
+				{colName: "IsLink", kind: gsPartColBool, i64: isLinks},
+			},
+		}
+
+		// Measure exact raw encoded chunk size for comparison.
+		var rawScratch globalSortSpillEncodeScratch
+		rawEncoded, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &rawScratch)
+		if err != nil {
+			t.Fatalf("encodeGlobalSortSpillChunkAt: %v", err)
+		}
+		rawBytes := len(rawEncoded) - 4
+
+		path := filepath.Join(t.TempDir(), "scatter_s2.spill")
+		fh, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		w := &globalSortSpillBucketWriter{
+			path: path,
+			file: fh,
+			bw:   bufio.NewWriterSize(fh, 4096),
+		}
+		var chunkRaw []byte
+		var encodeScratch globalSortSpillEncodeScratch
+		_, chunksWritten, err := writeGlobalSortScatterBucketSpillChunks(
+			w, chunkRaw, defaultGlobalSortSpillMaxFramePayloadBytes, int64(rawBytes),
+			cols, colRoutes, partIDs, nil, partBuf, refs, &encodeScratch,
+		)
+		if err != nil {
+			_ = w.close()
+			t.Fatalf("writeGlobalSortScatterBucketSpillChunks: %v", err)
+		}
+		if err := w.close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+		if chunksWritten != 1 {
+			t.Fatalf("chunksWritten=%d want 1", chunksWritten)
+		}
+
+		fileBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read spill file: %v", err)
+		}
+		hdr := binary.LittleEndian.Uint32(fileBytes[:4])
+		if (hdr & globalSortSpillChunkCompressedFlag) == 0 {
+			t.Fatalf("expected compressed flag bit 31 to be set on compressible columnar spill chunk, hdr=0x%08x", hdr)
+		}
+		compBytes := int(hdr &^ globalSortSpillChunkCompressedFlag)
+		if compBytes != len(fileBytes)-4 {
+			t.Fatalf("header payloadLen=%d != file payload %d", compBytes, len(fileBytes)-4)
+		}
+		ratio := float64(rawBytes) / float64(compBytes)
+		t.Logf("Phase-1 scatter columnar spill S2 compression: raw=%d B compressed=%d B ratio=%.2fx", rawBytes, compBytes, ratio)
+		if ratio < 3.0 {
+			t.Fatalf("expected >= 3.0x compression ratio on compressible columnar spill batch, got %.2fx (raw=%d comp=%d)", ratio, rawBytes, compBytes)
+		}
+
+		// Round-trip through globalSortSpillStream and verify every row/column.
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
+		gotChunk, ok, err := stream.nextChunk()
+		if err != nil || !ok {
+			t.Fatalf("nextChunk: ok=%v err=%v", ok, err)
+		}
+		if !bytes.Equal(gotChunk, rawEncoded[4:]) {
+			t.Fatalf("decoded scatter chunk bytes mismatch: got len=%d want len=%d", len(gotChunk), rawBytes)
+		}
+		decoded := newCompactSortBucket(cols, rows)
+		var decScratch globalSortSpillDecodeScratch
+		if err := decodeGlobalSortSpillChunkIntoBucket(gotChunk, decoded, &decScratch); err != nil {
+			t.Fatalf("decodeGlobalSortSpillChunkIntoBucket: %v", err)
+		}
+		if decoded.rows != rows {
+			t.Fatalf("decoded rows=%d want %d", decoded.rows, rows)
+		}
+		for i := 0; i < rows; i++ {
+			if decoded.cols[0].valueAt(i).Int64 != cids[i] ||
+				decoded.cols[1].valueAt(i).String != dateDict[dateCodes[i]] ||
+				decoded.cols[2].valueAt(i).Int64 != uids[i] ||
+				decoded.cols[3].valueAt(i).String != urlDict[urlCodes[i]] ||
+				decoded.cols[4].valueAt(i).Int32 != regions[i] ||
+				decoded.cols[5].valueAt(i).Bool != (isLinks[i] != 0) {
+				t.Fatalf("row %d mismatch after compressed scatter round-trip", i)
+			}
+		}
+
+		// Also verify Phase-3 writeSortedExternalRunFile achieves strong S2 compression
+		// on the exact decoded bucket.
+		order := make([]uint32, rows)
+		for i := range order {
+			order[i] = uint32(i)
+		}
+		decoded.sealDictionaries()
+		rawRunChunk := encodeCompactBucketSpillChunk(nil, decoded, order, &rawScratch)
+		runPath := filepath.Join(t.TempDir(), "phase3_s2.spill")
+		if err := writeSortedExternalRunFile(runPath, decoded, order, rows, &rawScratch); err != nil {
+			t.Fatalf("writeSortedExternalRunFile: %v", err)
+		}
+		runInfo, err := os.Stat(runPath)
+		if err != nil {
+			t.Fatalf("stat phase3 run: %v", err)
+		}
+		runRatio := float64(len(rawRunChunk)+4) / float64(runInfo.Size())
+		t.Logf("Phase-3 external-run columnar spill S2 compression: raw=%d B compressed=%d B ratio=%.2fx", len(rawRunChunk)+4, runInfo.Size(), runRatio)
+		if runRatio < 3.0 {
+			t.Fatalf("expected >= 3.0x Phase-3 external-run compression ratio, got %.2fx (raw=%d comp=%d)", runRatio, len(rawRunChunk)+4, runInfo.Size())
+		}
+
+		// Verify oversized encodeScratch.compBuf is trimmed after an outlier frame.
+		encodeScratch.compBuf = make([]byte, 0, 9<<20)
+		path2 := filepath.Join(t.TempDir(), "scatter_trim.spill")
+		fh2, err := os.Create(path2)
+		if err != nil {
+			t.Fatalf("create spill file 2: %v", err)
+		}
+		w2 := &globalSortSpillBucketWriter{path: path2, file: fh2, bw: bufio.NewWriterSize(fh2, 4096)}
+		_, _, err = writeGlobalSortScatterBucketSpillChunks(
+			w2, nil, 64<<10, 64<<10,
+			cols, colRoutes, partIDs, nil, partBuf, refs[:64], &encodeScratch,
+		)
+		_ = w2.close()
+		if err != nil {
+			t.Fatalf("writeGlobalSortScatterBucketSpillChunks trim check: %v", err)
+		}
+		if encodeScratch.compBuf != nil {
+			t.Fatalf("expected oversized encodeScratch.compBuf (>8 MiB) to be trimmed, got cap=%d", cap(encodeScratch.compBuf))
+		}
+	})
+
+	t.Run("phase1_scatter_small_and_incompressible_fallback", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "Raw", ValueType: ColumnStoreValueBytes},
+		}
+		colRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}}
+		partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+
+		cases := []struct {
+			name string
+			data []byte
+		}{
+			{name: "small_below_min_compress_threshold", data: bytes.Repeat([]byte("A"), 256)},
+			{name: "incompressible_high_entropy_above_threshold", data: incompressibleBytes(8192, 0x123456789abcdef0)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				partBuf := &globalSortTypedPartBuffer{
+					rows: 1,
+					columns: []globalSortTypedPartCol{
+						{
+							colName: "Raw",
+							kind:    gsPartColFallback,
+							fallbackVals: []columnDeclaredValue{
+								{Type: ColumnStoreValueBytes, Present: true, Bytes: tc.data},
+							},
+						},
+					},
+				}
+				refs := []spillRowRef{{physRow: 0, partRow: 0}}
+				path := filepath.Join(t.TempDir(), tc.name+".spill")
+				fh, err := os.Create(path)
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				w := &globalSortSpillBucketWriter{path: path, file: fh, bw: bufio.NewWriterSize(fh, 4096)}
+				var scratch globalSortSpillEncodeScratch
+				_, written, err := writeGlobalSortScatterBucketSpillChunks(
+					w, nil, defaultGlobalSortSpillMaxFramePayloadBytes, int64(len(tc.data)),
+					cols, colRoutes, partIDs, nil, partBuf, refs, &scratch,
+				)
+				if err != nil {
+					_ = w.close()
+					t.Fatalf("writeGlobalSortScatterBucketSpillChunks: %v", err)
+				}
+				if err := w.close(); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+				if written != 1 {
+					t.Fatalf("written=%d want 1", written)
+				}
+
+				fileBytes, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				hdr := binary.LittleEndian.Uint32(fileBytes[:4])
+				if (hdr & globalSortSpillChunkCompressedFlag) != 0 {
+					t.Fatalf("expected uncompressed fallback (bit 31 clear), got hdr=0x%08x", hdr)
+				}
+
+				stream, err := openGlobalSortSpillStream(path)
+				if err != nil {
+					t.Fatalf("openGlobalSortSpillStream: %v", err)
+				}
+				defer func() { _ = stream.close() }()
+				raw, ok, err := stream.nextChunk()
+				if err != nil || !ok {
+					t.Fatalf("nextChunk: ok=%v err=%v", ok, err)
+				}
+				decoded := newCompactSortBucket(cols, 1)
+				var decScratch globalSortSpillDecodeScratch
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				if decoded.rows != 1 || !bytes.Equal(decoded.cols[0].valueAt(0).Bytes, tc.data) {
+					t.Fatalf("decoded bytes mismatch")
+				}
+			})
+		}
+	})
+
+	t.Run("phase3_writeGlobalSortSpillFrame_mixed_and_nil_compBuf", func(t *testing.T) {
+		frames := []struct {
+			name           string
+			payload        []byte
+			wantCompressed bool
+			nilCompBuf     bool
+		}{
+			{name: "compressible_16KiB", payload: bytes.Repeat([]byte("clickbench-column-payload-0123456789-"), 440), wantCompressed: true},
+			{name: "small_512B", payload: bytes.Repeat([]byte("Z"), 512), wantCompressed: false},
+			{name: "incompressible_8KiB", payload: incompressibleBytes(8192, 0xfeedfacecafebeef), wantCompressed: false},
+			{name: "compressible_nil_compBuf", payload: bytes.Repeat([]byte("nil-scratch-compressible-"), 128), wantCompressed: true, nilCompBuf: true},
+		}
+
+		path := filepath.Join(t.TempDir(), "mixed_frames.spill")
+		fh, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		bw := bufio.NewWriterSize(fh, 4096)
+		var compBuf []byte
+		for _, f := range frames {
+			var ptr *[]byte
+			if !f.nilCompBuf {
+				ptr = &compBuf
+			}
+			if err := writeGlobalSortSpillFrame(bw, f.payload, ptr); err != nil {
+				_ = fh.Close()
+				t.Fatalf("writeGlobalSortSpillFrame(%s): %v", f.name, err)
+			}
+		}
+		if err := bw.Flush(); err != nil {
+			_ = fh.Close()
+			t.Fatalf("flush: %v", err)
+		}
+		if err := fh.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		// Inspect raw frame headers on disk.
+		rawFile, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		off := 0
+		for i, f := range frames {
+			hdr := binary.LittleEndian.Uint32(rawFile[off : off+4])
+			gotCompressed := (hdr & globalSortSpillChunkCompressedFlag) != 0
+			payloadLen := int(hdr &^ globalSortSpillChunkCompressedFlag)
+			off += 4 + payloadLen
+			if gotCompressed != f.wantCompressed {
+				t.Fatalf("frame %d (%s): compressed=%v want %v (hdr=0x%08x)", i, f.name, gotCompressed, f.wantCompressed, hdr)
+			}
+			if f.wantCompressed && float64(len(f.payload))/float64(payloadLen) < 3.0 {
+				t.Fatalf("frame %d (%s): expected >=3x compression, got raw=%d comp=%d", i, f.name, len(f.payload), payloadLen)
+			}
+			if !f.wantCompressed && payloadLen != len(f.payload) {
+				t.Fatalf("frame %d (%s): uncompressed payloadLen=%d want %d", i, f.name, payloadLen, len(f.payload))
+			}
+		}
+		if off != len(rawFile) {
+			t.Fatalf("trailing bytes: off=%d len=%d", off, len(rawFile))
+		}
+
+		// Round-trip all frames through globalSortSpillStream.
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
+		for i, f := range frames {
+			got, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got, f.payload) {
+				t.Fatalf("stream frame %d (%s) mismatch: ok=%v err=%v len=%d want=%d", i, f.name, ok, err, len(got), len(f.payload))
+			}
+		}
+		if _, ok, err := stream.nextChunk(); err != nil || ok {
+			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
+		}
+
+		// Oversized compBuf is trimmed after writeGlobalSortSpillFrame.
+		prevOverride := globalSortSpillMaxFramePayloadBytesOverride
+		globalSortSpillMaxFramePayloadBytesOverride = 64 << 10
+		defer func() { globalSortSpillMaxFramePayloadBytesOverride = prevOverride }()
+		oversized := make([]byte, 0, 9<<20)
+		var out bytes.Buffer
+		bw2 := bufio.NewWriter(&out)
+		if err := writeGlobalSortSpillFrame(bw2, frames[0].payload, &oversized); err != nil {
+			t.Fatalf("writeGlobalSortSpillFrame trim: %v", err)
+		}
+		if oversized != nil {
+			t.Fatalf("expected oversized compBuf to be trimmed, got cap=%d", cap(oversized))
+		}
+	})
+}
+
+func TestGlobalSortSpillStreamCompressedFailClosed(t *testing.T) {
+	writeRawSpill := func(t *testing.T, name string, raw []byte) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name+".spill")
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	makeFrame := func(hdr uint32, body []byte) []byte {
+		buf := make([]byte, 4+len(body))
+		binary.LittleEndian.PutUint32(buf[:4], hdr)
+		copy(buf[4:], body)
+		return buf
+	}
+
+	t.Run("empty_compressed_frame", func(t *testing.T) {
+		p := writeRawSpill(t, "empty_comp", makeFrame(globalSortSpillChunkCompressedFlag, nil))
+		s, err := openGlobalSortSpillStream(p)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = s.close() }()
+		if _, _, err := s.nextChunk(); err == nil {
+			t.Fatalf("expected error on empty compressed spill frame")
+		}
+	})
+
+	t.Run("truncated_compressed_frame", func(t *testing.T) {
+		comp := s2.Encode(nil, bytes.Repeat([]byte("abcde"), 512))
+		hdr, err := encodeGlobalSortSpillFrameHeader(int64(len(comp)), true)
+		if err != nil {
+			t.Fatalf("encode header: %v", err)
+		}
+		// Truncate body by half.
+		p := writeRawSpill(t, "trunc_comp", makeFrame(hdr, comp[:len(comp)/2]))
+		s, err := openGlobalSortSpillStream(p)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = s.close() }()
+		if _, _, err := s.nextChunk(); err == nil {
+			t.Fatalf("expected error on truncated compressed spill frame")
+		}
+	})
+
+	t.Run("corrupt_s2_payload", func(t *testing.T) {
+		// Valid varint decoded length (64), followed by invalid S2 opcode/copy offset.
+		corrupt := []byte{64, 0x01, 0xff, 0xff, 0x02, 0xff, 0xff, 0xff, 0xff}
+		hdr, err := encodeGlobalSortSpillFrameHeader(int64(len(corrupt)), true)
+		if err != nil {
+			t.Fatalf("encode header: %v", err)
+		}
+		p := writeRawSpill(t, "corrupt_s2", makeFrame(hdr, corrupt))
+		s, err := openGlobalSortSpillStream(p)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = s.close() }()
+		if _, _, err := s.nextChunk(); err == nil {
+			t.Fatalf("expected error on corrupt S2 payload")
+		}
+	})
+
+	t.Run("oversized_decoded_len_bomb_rejected_without_alloc", func(t *testing.T) {
+		// Varint encoding of 0x80000000 (2 GiB = globalSortSpillMaxFramePayloadBytes + 1)
+		// and 0xc0000000 (3 GiB). Both must be rejected BEFORE growing rawBuf.
+		bombs := []struct {
+			name   string
+			decLen uint64
+		}{
+			{name: "exact_bit31_2GiB", decLen: uint64(globalSortSpillMaxFramePayloadBytes) + 1},
+			{name: "3GiB_bomb", decLen: 3 << 30},
+		}
+		for _, tc := range bombs {
+			t.Run(tc.name, func(t *testing.T) {
+				var body [16]byte
+				n := binary.PutUvarint(body[:], tc.decLen)
+				body[n] = 0x00 // trailing dummy byte
+				payload := body[:n+1]
+				hdr, err := encodeGlobalSortSpillFrameHeader(int64(len(payload)), true)
+				if err != nil {
+					t.Fatalf("encode header: %v", err)
+				}
+				p := writeRawSpill(t, tc.name, makeFrame(hdr, payload))
+				s, err := openGlobalSortSpillStream(p)
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				defer func() { _ = s.close() }()
+				if _, _, err := s.nextChunk(); err == nil {
+					t.Fatalf("expected oversized S2 decoded length bomb (%d) to fail closed", tc.decLen)
+				}
+				if cap(s.rawBuf) != 0 {
+					t.Fatalf("expected rawBuf not to be allocated on bomb rejection, got cap=%d", cap(s.rawBuf))
+				}
+			})
+		}
+	})
+}
+
+func TestGlobalSortMergeCompactionForcedSpillS2CompressionParity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	mgr := NewCollectionManager(d)
+	col := createGlobalSortHitsSchemaCollection(t, mgr, "hits_s2_spill", false)
+
+	type rowRec struct {
+		counterID int64
+		eventDate string
+		userID    int64
+		url       string
+		noteNull  bool
+		note      string
+	}
+	const (
+		numParts    = 8
+		rowsPerPart = 256
+		totalRows   = numParts * rowsPerPart
+	)
+	want := make([]rowRec, 0, totalRows)
+	rowID := 0
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for r := 0; r < rowsPerPart; r++ {
+			cid := int64((r*7 + p*5) % 64)
+			dt := fmt.Sprintf("2013-07-%02d", (rowID%31)+1)
+			uid := int64(500_000 + (rowID * 17))
+			url := fmt.Sprintf("https://example.com/clickbench/category/%02d/page/%03d?ref=global_sort_spill", cid%12, r%32)
+			noteNull := rowID%6 == 0
+			note := ""
+			if !noteNull {
+				note = fmt.Sprintf("session-note-%03d-%s", rowID%24, strings.Repeat("x", 64))
+			}
+			want = append(want, rowRec{
+				counterID: cid, eventDate: dt, userID: uid, url: url, noteNull: noteNull, note: note,
+			})
+			ids[r] = []byte(fmt.Sprintf("hit-%06d", rowID))
+			docObj := map[string]any{
+				"CounterID": cid,
+				"EventDate": dt,
+				"UserID":    uid,
+				"URL":       url,
+				"Note":      note,
+			}
+			if noteNull {
+				docObj["Note"] = nil
+			}
+			raw, err := json.Marshal(docObj)
+			if err != nil {
+				t.Fatalf("marshal %d: %v", rowID, err)
+			}
+			docs[r] = raw
+			rowID++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	sort.Slice(want, func(i, j int) bool {
+		if want[i].counterID != want[j].counterID {
+			return want[i].counterID < want[j].counterID
+		}
+		if want[i].eventDate != want[j].eventDate {
+			return want[i].eventDate < want[j].eventDate
+		}
+		return want[i].userID < want[j].userID
+	})
+
+	spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+	inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+	// Tiny explicit budget forces Phase-1 disk spill AND Phase-3 external run spills.
+	compacted, partsBefore, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, 256, 4<<10)
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("ColumnStoreCompact forced spill: %v", err)
+	}
+	if !compacted || partsBefore != numParts || rowsCompacted != totalRows || partsAfter < 2 {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("unexpected stats: compacted=%v partsBefore=%d partsAfter=%d rows=%d", compacted, partsBefore, partsAfter, rowsCompacted)
+	}
+	if gotInMem := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore; gotInMem != 0 {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("expected 0 in-mem compactions with 4KiB budget, got %d", gotInMem)
+	}
+	if gotSpill := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore; gotSpill == 0 {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("expected >0 Phase-1 scatter spill chunks")
+	}
+
+	if err := mgr.Close(); err != nil {
+		_ = d.Close()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+
+	// Reopen and verify exact row parity, sort order, and zone-map pruning.
+	d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	mgr2 := NewCollectionManager(d2)
+	defer func() { _ = mgr2.Close() }()
+	col2, err := mgr2.OpenCollection("hits_s2_spill")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+
+	readStr := func(col ProjectedColumnSlice, r int) string {
+		if len(col.Dict) > 0 && len(col.DictCodes) > r {
+			return col.Dict[col.DictCodes[r]]
+		}
+		return col.Strings[r]
+	}
+	var got []rowRec
+	_, err = col2.ScanProjectedColumnsParallel(ctx, []string{"CounterID", "EventDate", "UserID", "URL", "Note"}, ColumnarBatchScanOptions{
+		Workers: 1,
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		for i := 0; i < batch.Rows; i++ {
+			noteNull := batch.Columns[4].Valid != nil && !batch.Columns[4].Valid[i]
+			note := ""
+			if !noteNull {
+				note = readStr(batch.Columns[4], i)
+			}
+			got = append(got, rowRec{
+				counterID: batch.Columns[0].Int64s[i],
+				eventDate: readStr(batch.Columns[1], i),
+				userID:    batch.Columns[2].Int64s[i],
+				url:       readStr(batch.Columns[3], i),
+				noteNull:  noteNull,
+				note:      note,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("reopened full scan: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rows=%d want %d", len(got), len(want))
+	}
+	// Verify every row matches in exact global sort order (parts are ordered and internally sorted).
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d mismatch:\n got=%+v\nwant=%+v", i, got[i], want[i])
+		}
 	}
 }

@@ -210,7 +210,10 @@ func TestW13Distinct_ResolveSameColDictFilter_InvalidatesCacheOnUncacheableBatch
 		PartIdx:    0,
 		Columns:    []collections.ProjectedColumnSlice{keyCol},
 	}
-	fm1, _, hits1, lut1 := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	fm1, _, hits1, lut1, err := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if err != nil {
+		t.Fatalf("batch 1 unexpected err: %v", err)
+	}
 	if fm1 != dictFilterLUTMode || hits1 != 2 || lut1[0] != 0 || lut1[1] != 0 || lut1[2] == 0 || lut1[3] == 0 {
 		t.Fatalf("unexpected batch 1 LUT: mode=%v hits=%d lut=%v", fm1, hits1, lut1)
 	}
@@ -231,7 +234,10 @@ func TestW13Distinct_ResolveSameColDictFilter_InvalidatesCacheOnUncacheableBatch
 		Columns:             []collections.ProjectedColumnSlice{keyCol},
 	}
 	b2.AlwaysTrueZonePreds[0] = true
-	fm2, fc2, hits2, lut2 := resolveSameColDictFilter(&cache, nil, 0, b2, &b2.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	fm2, fc2, hits2, lut2, err := resolveSameColDictFilter(&cache, nil, 0, b2, &b2.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if err != nil {
+		t.Fatalf("batch 2 unexpected err: %v", err)
+	}
 	if fm2 != dictFilterSingleExcl || fc2 != 1 || hits2 != 3 || lut2[0] == 0 || lut2[1] != 0 {
 		t.Fatalf("unexpected batch 2 LUT: mode=%v code=%d hits=%d lut=%v", fm2, fc2, hits2, lut2)
 	}
@@ -240,7 +246,10 @@ func TestW13Distinct_ResolveSameColDictFilter_InvalidatesCacheOnUncacheableBatch
 	}
 
 	// Batch 3: same part & mask=0 as Batch 1 -> must rebuild cleanly and reject both "a" and "b".
-	fm3, _, hits3, lut3 := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	fm3, _, hits3, lut3, err := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if err != nil {
+		t.Fatalf("batch 3 unexpected err: %v", err)
+	}
 	if fm3 != dictFilterLUTMode || hits3 != 2 || lut3[0] != 0 || lut3[1] != 0 || lut3[2] == 0 || lut3[3] == 0 {
 		t.Fatalf("unexpected batch 3 LUT after cache invalidation: mode=%v hits=%d lut=%v", fm3, hits3, lut3)
 	}
@@ -590,7 +599,7 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 								// Seed 640 KiB of worker slabs per worker. Pool.New makes
 								// this independent of GC and the race runtime dropping entries.
 								dictDistinctWorkerPartsPool = &sync.Pool{New: func() any {
-									wp := &dictDistinctWorkerParts{}
+									wp := newDictDistinctWorkerParts(dictDistinctDefaultParts)
 									for i := 0; i < 40; i++ {
 										wp.parts[i].sealAndAllocSlab(dictSlabTier1Size)
 									}

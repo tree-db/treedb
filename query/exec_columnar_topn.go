@@ -1235,7 +1235,13 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		workerLazyMemos   [][]topKLazyDictPredMemo
 		workerSeedScratch []topKProgressiveSeedScratch
 	)
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].setMemoryBudget(&totalMem, maxMem)
+	}
 	defer func() {
+		for i := range workerPartLUTs {
+			workerPartLUTs[i].release()
+		}
 		for _, s := range workerScrat {
 			if s != nil {
 				s.Release()
@@ -1334,6 +1340,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		workerSeedScratch = make([]topKProgressiveSeedScratch, workers)
 	} else if len(phase1FastFilter) > 0 {
 		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, phase1FastFilter, cp.opts.NullSemantics, workers, true)
+		preFilter.setMemoryBudget(&totalMem, maxMem)
+		defer preFilter.release()
 	}
 
 	// Enable granule-level Top-K and zone pruning in Phase 1. Whenever granules
@@ -2199,6 +2207,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 						// Full fallback: build/reuse part-cached LUT and scan unvisited rows.
 						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, phase1FastFilter, cp.opts.NullSemantics)
+						if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+							return recordFatal(err)
+						}
 						if valid {
 							if impossible {
 								return nil
@@ -2529,8 +2540,11 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, phase1FastFilter, luts, order, workerMatch[workerID][:0])
 				ok = true
-			} else if (useZeroCopyGranules || orderFirstPF != nil) && fastFilterHasDictPred(phase1FastFilter) {
+			} else if fastFilterHasDictPred(phase1FastFilter) {
 				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, phase1FastFilter, cp.opts.NullSemantics)
+				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+					return recordFatal(err)
+				}
 				if valid {
 					if allTrue {
 						if batch.Visible == nil {
@@ -2752,6 +2766,10 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	merged.entries = nil
 	winners = surviving
 	workerHeaps = nil
+	preFilter.release()
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].release()
+	}
 
 	// Phase 2: Group winning (Generation, PartID, rowIdx) coordinates by part
 	// and fetch ONLY the remaining output columns for those specific rows.

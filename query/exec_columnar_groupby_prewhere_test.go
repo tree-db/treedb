@@ -140,10 +140,14 @@ func TestPairFlatSetAndDictPairCacheUnit(t *testing.T) {
 		t.Fatalf("expected miss after generation wraparound")
 	}
 
-	// Verify layout scaling across memory budgets.
+	// Verify layout scaling across worker counts and memory budgets.
 	np, sc, cc := choosePairL2Layout(4, 0)
-	if np != pairL2MaxParts || sc != pairL2DefaultStage || cc != pairL2DefaultChunk {
-		t.Fatalf("unbounded layout=(%d,%d,%d)", np, sc, cc)
+	if np != pairL2DefaultParts || sc != pairL2DefaultStage || cc != pairL2DefaultChunk {
+		t.Fatalf("unbounded w=4 layout=(%d,%d,%d) want (%d,%d,%d)", np, sc, cc, pairL2DefaultParts, pairL2DefaultStage, pairL2DefaultChunk)
+	}
+	np192, sc192, cc192 := choosePairL2Layout(192, 0)
+	if np192 != pairL2MaxParts || sc192 != pairL2DefaultStage || cc192 != pairL2DefaultChunk {
+		t.Fatalf("unbounded w=192 layout=(%d,%d,%d) want (%d,%d,%d)", np192, sc192, cc192, pairL2MaxParts, pairL2DefaultStage, pairL2DefaultChunk)
 	}
 	npTight, scTight, ccTight := choosePairL2Layout(4, 64<<10)
 	if npTight > 64 || int64(4*npTight*scTight*16) > 64<<10 {

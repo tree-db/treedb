@@ -1,4 +1,4 @@
-//go:build !amd64 || purego || noasm
+//go:build (!amd64 && !arm64) || purego || noasm
 
 package query
 
@@ -18,4 +18,8 @@ func indexNeedleFast(arena, needle []byte, _, _ int) int {
 		return bytes.IndexByte(arena, needle[0])
 	}
 	return bytes.Index(arena, needle)
+}
+
+func indexNeedleFast3(arena, needle []byte, _, _, _ int) int {
+	return indexNeedleFast(arena, needle, 0, 0)
 }

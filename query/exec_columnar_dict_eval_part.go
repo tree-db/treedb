@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -50,19 +51,66 @@ import (
 //          zero bytes, then hands surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	dictEvalPartBits         = 6
-	dictEvalPartCount        = 1 << dictEvalPartBits // 64 L2-resident partitions (64 L1d write streams)
-	dictEvalPartShift        = 64 - dictEvalPartBits // top 6 bits: h >> 58
-	dictEvalMaxGroupsPerTbl  = 1 << 24               // 24-bit group index in 4-byte packed bucket
-	dictEvalStrUnset         = math.MaxUint32        // sentinel for NULL/unset string MIN/MAX
-	dictEvalChunkPfxValid    = uint32(1 << 31)       // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
-	dictEvalLocalPfxValid    = int32(1 << 30)        // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
-	dictEvalLocalCodeMask    = int32((1 << 30) - 1)  // low 30 bits of Phase-1 local strCodes: dict code index
+	dictEvalDefaultParts     = 64                   // default L2-resident partitions for <= 16 workers (64 L1d write streams)
+	dictEvalMaxParts         = 1024                 // upper partition cap for 192+ core hosts (5.33 parts/worker at 192c)
+	maxPhase2PartTiers       = 11                   // power-of-2 pool tiers covering 1..1024 partitions
+	dictEvalMaxGroupsPerTbl  = 1 << 24              // 24-bit group index in 4-byte packed bucket
+	dictEvalStrUnset         = math.MaxUint32       // sentinel for NULL/unset string MIN/MAX
+	dictEvalChunkPfxValid    = uint32(1 << 31)      // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
+	dictEvalLocalPfxValid    = int32(1 << 30)       // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
+	dictEvalLocalCodeMask    = int32((1 << 30) - 1) // low 30 bits of Phase-1 local strCodes: dict code index
 	dictEvalPartCompactMin   = 8192
 	dictEvalPartCompactBytes = 1 << 20
 	maxPooledDictEvalWorkerB = 8 << 20 // max retained primary-slab bytes per pooled workerParts
 	dictEvalTopKMaxKeep      = 65536
 )
+
+// partTierIndex returns the power-of-2 pool tier index in [0, maxPhase2PartTiers)
+// for a valid partition count in [1, 1024], or -1 otherwise.
+func partTierIndex(numParts int) int {
+	if numParts <= 0 || numParts > 1024 || numParts&(numParts-1) != 0 {
+		return -1
+	}
+	return bits.TrailingZeros(uint(numParts))
+}
+
+// phase2TargetParts returns max(defaultParts, nextPow2(workers*4)) capped at
+// maxParts, preserving defaultParts on small hosts while providing >= 4
+// partitions per worker on high-core-count machines (64–192+ cores).
+func phase2TargetParts(workers, defaultParts, maxParts int) int {
+	if workers < 1 {
+		workers = 1
+	}
+	if workers >= maxParts/4 {
+		return maxParts
+	}
+	target := workers * 4
+	if target <= defaultParts {
+		return defaultParts
+	}
+	return 1 << bits.Len(uint(target-1))
+}
+
+func chooseDictEvalParts(workers int, maxMem int64) (numParts int, partShift uint) {
+	if workers < 1 {
+		workers = 1
+	}
+	numParts = phase2TargetParts(workers, dictEvalDefaultParts, dictEvalMaxParts)
+	if maxMem > 0 {
+		budget := maxMem / 4
+		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+			numParts >>= 1
+		}
+		if int64(workers)*int64(numParts) > budget/512 {
+			numParts = 16
+			if int64(workers)*16 > budget/256 {
+				numParts = 1
+			}
+		}
+	}
+	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
+	return numParts, partShift
+}
 
 // ============================================================================
 // Shared Tiered Pooled Fixed-Size Byte Slabs (Zero Growth Memmove, 0 GC Scan)
@@ -1327,36 +1375,68 @@ func (pb *dictEvalPartBuf) compactInPlace(
 }
 
 type dictEvalWorkerParts struct {
-	parts          [dictEvalPartCount]dictEvalPartBuf
+	parts          []dictEvalPartBuf
 	cachedCapBytes int64
 }
 
-var dictEvalWorkerPartsPool sync.Pool // *dictEvalWorkerParts
+var (
+	dictEvalWorkerPartsPool      sync.Pool // *dictEvalWorkerParts (64-part default tier)
+	dictEvalWorkerPartsTierPools [maxPhase2PartTiers]sync.Pool
+)
 
-func acquireDictEvalWorkerParts(perWorkerMemCap int64) *dictEvalWorkerParts {
-	if p := dictEvalWorkerPartsPool.Get(); p != nil {
-		wp := p.(*dictEvalWorkerParts)
-		var sum int64
-		for i := range wp.parts {
-			pb := &wp.parts[i]
-			pb.buf = pb.buf[:0]
-			pb.curRecs = 0
-			pb.count = 0
-			pb.totalBytes = 0
-			pb.compactedCount = 0
-			pb.compactedBytes = 0
-			pb.capBytes = int64(cap(pb.buf))
-			if perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap {
-				pb.releaseAll(nil)
-				continue
-			}
-			pb.accounted = pb.capBytes
-			sum += pb.capBytes
-		}
-		wp.cachedCapBytes = sum
-		return wp
+func dictEvalWorkerPartsPoolFor(numParts int) *sync.Pool {
+	if numParts == dictEvalDefaultParts {
+		return &dictEvalWorkerPartsPool
 	}
-	return &dictEvalWorkerParts{}
+	if tier := partTierIndex(numParts); tier >= 0 {
+		return &dictEvalWorkerPartsTierPools[tier]
+	}
+	return nil
+}
+
+func newDictEvalWorkerParts(numParts int) *dictEvalWorkerParts {
+	return &dictEvalWorkerParts{
+		parts: make([]dictEvalPartBuf, numParts),
+	}
+}
+
+func acquireDictEvalWorkerParts(numParts, maxWarmSlabCap int, perWorkerMemCap int64) *dictEvalWorkerParts {
+	if pool := dictEvalWorkerPartsPoolFor(numParts); pool != nil {
+		if p := pool.Get(); p != nil {
+			wp := p.(*dictEvalWorkerParts)
+			if len(wp.parts) < numParts {
+				for i := range wp.parts {
+					wp.parts[i].releaseAll(nil)
+				}
+				wp.parts = make([]dictEvalPartBuf, numParts)
+			} else if len(wp.parts) > numParts {
+				for i := numParts; i < len(wp.parts); i++ {
+					wp.parts[i].releaseAll(nil)
+				}
+				wp.parts = wp.parts[:numParts]
+			}
+			var sum int64
+			for i := 0; i < numParts; i++ {
+				pb := &wp.parts[i]
+				pb.buf = pb.buf[:0]
+				pb.curRecs = 0
+				pb.count = 0
+				pb.totalBytes = 0
+				pb.compactedCount = 0
+				pb.compactedBytes = 0
+				pb.capBytes = int64(cap(pb.buf))
+				if cap(pb.buf) > maxWarmSlabCap || (perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap) {
+					pb.releaseAll(nil)
+					continue
+				}
+				pb.accounted = pb.capBytes
+				sum += pb.capBytes
+			}
+			wp.cachedCapBytes = sum
+			return wp
+		}
+	}
+	return newDictEvalWorkerParts(numParts)
 }
 
 func releaseDictEvalWorkerParts(wp *dictEvalWorkerParts, curMem *atomic.Int64) {
@@ -1366,8 +1446,10 @@ func releaseDictEvalWorkerParts(wp *dictEvalWorkerParts, curMem *atomic.Int64) {
 	var total int64
 	for i := range wp.parts {
 		pb := &wp.parts[i]
-		if pb.accounted > 0 && curMem != nil {
-			curMem.Add(-pb.accounted)
+		if pb.accounted > 0 {
+			if curMem != nil {
+				curMem.Add(-pb.accounted)
+			}
 			pb.accounted = 0
 		}
 		pb.releaseOverflow(nil)
@@ -1378,7 +1460,9 @@ func releaseDictEvalWorkerParts(wp *dictEvalWorkerParts, curMem *atomic.Int64) {
 		total += pb.capBytes
 	}
 	wp.cachedCapBytes = total
-	dictEvalWorkerPartsPool.Put(wp)
+	if pool := dictEvalWorkerPartsPoolFor(len(wp.parts)); pool != nil {
+		pool.Put(wp)
+	}
 }
 
 // ============================================================================
@@ -1392,7 +1476,7 @@ type dictEvalStrMeta struct {
 }
 
 type dictEvalPhase2Table struct {
-	buckets        []uint32 // 0 = empty; (tag<<24)|idx with tag = (h>>50)&0xFF (clamped 0->1)
+	buckets        []uint32 // 0 = empty; (tag<<24)|idx with tag = (h>>46)&0xFF (clamped 0->1)
 	keys           []sameDictKeyMeta
 	keyChunk       []uint32 // chunk index into zeroCopyChunks when zero-copy mode is active
 	keyArena       []byte
@@ -1535,7 +1619,7 @@ func (t *dictEvalPhase2Table) grow() {
 	mask := uint64(newCap - 1)
 	for i := range t.keys {
 		h := t.keys[i].hash
-		tagHi := uint32((h>>50)&0xFF) << 24
+		tagHi := uint32((h>>46)&0xFF) << 24
 		if tagHi == 0 {
 			tagHi = 1 << 24
 		}
@@ -1587,7 +1671,7 @@ func (t *dictEvalPhase2Table) findOrInsertZeroCopy(
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
-	tagHi := uint32((h>>50)&0xFF) << 24
+	tagHi := uint32((h>>46)&0xFF) << 24
 	if tagHi == 0 {
 		tagHi = 1 << 24
 	}
@@ -1986,7 +2070,12 @@ func tupleOwnedApproxBytes(tup []Value) int64 {
 // dictEvalPartForceDisable is an internal test-only switch used by A/B
 // benchmarks and parity tests to compare the 2-phase partitioned executor
 // against the legacy per-worker arenaGroupTable path.
-var dictEvalPartForceDisable atomic.Bool
+var (
+	dictEvalPartForceDisable    atomic.Bool
+	dictEvalPartExecHits        atomic.Int64
+	dictEvalPartLastNumParts    atomic.Int64
+	dictEvalPartLastInitWorkers atomic.Int64
+)
 
 // tryExecColumnarDictEvalPartitioned executes same-column dictionary-eval
 // GROUP BY queries (e.g., ClickBench Q28: REGEXP_REPLACE(Referer, ...) +
@@ -2042,6 +2131,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workers = 1
 	}
 
+	numParts, partShift := chooseDictEvalParts(workers, maxMem)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
 	isFastURLHost := isRegexp && plan.keyExpr.fastURLHostExtract
 	stride := layout.scalarStride
@@ -2053,7 +2143,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	// steady-state pooled slabs stay warm with zero growth memmove.
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
-	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, dictEvalPartCount, maxMem)
+	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
 
 	var (
 		scanCount                 atomic.Int64
@@ -2069,28 +2159,39 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerCodeCountsZeroedCap = make([]int, workers)
 		workerActiveCodes         = make([][]uint32, workers)
 		workerSelRows             = make([][]int, workers)
-		workerLutScratch          = make([][]uint8, workers)
-		workerLutTmp              = make([][]uint8, workers)
+		workerPartLUTs            = make([]columnarPartLUTCache, workers)
 		workerRowArenas           = make([]ByteArena, workers)
 	)
 
+	maxWarmSlabCap := dictSlabTier2Size
+	if minSlabCap < dictSlabTier0Size {
+		maxWarmSlabCap = minSlabCap
+	}
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
 		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
 	}
 	for w := 0; w < workers; w++ {
-		if tinyBudget {
-			workerParts[w] = &dictEvalWorkerParts{}
-			continue
+		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
+	}
+	getWorkerParts := func(workerID int) *dictEvalWorkerParts {
+		if wp := workerParts[workerID]; wp != nil {
+			return wp
 		}
-		wp := acquireDictEvalWorkerParts(perWorkerPoolCap)
-		workerParts[w] = wp
-		if wp.cachedCapBytes > 0 {
-			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
-				releaseDictEvalWorkerParts(wp, nil)
-				workerParts[w] = &dictEvalWorkerParts{}
+		var wp *dictEvalWorkerParts
+		if tinyBudget {
+			wp = newDictEvalWorkerParts(numParts)
+		} else {
+			wp = acquireDictEvalWorkerParts(numParts, maxWarmSlabCap, perWorkerPoolCap)
+			if wp.cachedCapBytes > 0 {
+				if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
+					releaseDictEvalWorkerParts(wp, nil)
+					wp = newDictEvalWorkerParts(numParts)
+				}
 			}
 		}
+		workerParts[workerID] = wp
+		return wp
 	}
 	defer func() {
 		for w := range workerLocals {
@@ -2116,21 +2217,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				workerCodeCounts[w] = nil
 			}
 		}
-		for w := range workerLutScratch {
-			if workerLutScratch[w] != nil {
-				releaseUint8Slab(workerLutScratch[w])
-				workerLutScratch[w] = nil
-			}
-		}
-		for w := range workerLutTmp {
-			if workerLutTmp[w] != nil {
-				releaseUint8Slab(workerLutTmp[w])
-				workerLutTmp[w] = nil
-			}
+		for w := range workerPartLUTs {
+			workerPartLUTs[w].release()
 		}
 		for w := range workerParts {
-			releaseDictEvalWorkerParts(workerParts[w], &curMem)
-			workerParts[w] = nil
+			if wp := workerParts[w]; wp != nil {
+				releaseDictEvalWorkerParts(wp, &curMem)
+				workerParts[w] = nil
+			}
 		}
 		for w := range workerRowArenas {
 			workerRowArenas[w].Release()
@@ -2255,7 +2349,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				recSize += len(sb)
 			}
 		}
-		partIdx := int(h >> dictEvalPartShift)
+		partIdx := int(h >> partShift)
 		pb := &wp.parts[partIdx]
 
 		// Zero-alloc, zero-atomic fast path when active slab already has room.
@@ -2357,6 +2451,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		}
 	}
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
 		Workers:                       workers,
@@ -2429,28 +2527,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if dictLen == 0 {
 					return nil
 				}
-				if cap(workerLutScratch[workerID]) < dictLen {
-					if workerLutScratch[workerID] != nil {
-						releaseUint8Slab(workerLutScratch[workerID])
-					}
-					workerLutScratch[workerID] = acquireUint8Slab(dictLen)
-				} else {
-					workerLutScratch[workerID] = workerLutScratch[workerID][:dictLen]
+				lut, lutErr := workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				if lutErr != nil {
+					return lutErr
 				}
-				lut := workerLutScratch[workerID]
 				if buildDictPredLUT(keyCol, &fastFilter[0], lut) == 0 {
 					return nil
 				}
 				if len(fastFilter) > 1 {
-					if cap(workerLutTmp[workerID]) < dictLen {
-						if workerLutTmp[workerID] != nil {
-							releaseUint8Slab(workerLutTmp[workerID])
-						}
-						workerLutTmp[workerID] = acquireUint8Slab(dictLen)
-					} else {
-						workerLutTmp[workerID] = workerLutTmp[workerID][:dictLen]
+					tmp, tmpErr := workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					if tmpErr != nil {
+						return tmpErr
 					}
-					tmp := workerLutTmp[workerID]
 					for pi := 1; pi < len(fastFilter); pi++ {
 						if buildDictPredLUT(keyCol, &fastFilter[pi], tmp) == 0 {
 							return nil
@@ -2478,12 +2566,21 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				{
-					var ok bool
-					matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, &workerLutScratch[workerID], cp.opts.NullSemantics)
+					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+						return budgetErr
+					}
 					if !ok {
 						fallbackNeeded.Store(true)
 						return collections.ErrColumnQueryPlanUnsupported
 					}
+					if impossible {
+						return nil
+					}
+					if allTrue || len(order) == 0 {
+						goto doneFilter
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
 				}
 			haveMatched:
 				workerSelRows[workerID] = matched[:0]
@@ -2491,6 +2588,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return nil
 				}
 				filtered = true
+			doneFilter:
 			}
 		}
 
@@ -2565,7 +2663,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		allASCII := plan.hasLenAgg && !hasRuneLens && keyCol.DictAllASCII
 		validUTF8 := plan.hasLenAgg && !hasRuneLens && !allASCII && keyCol.DictValidUTF8
 
-		wp := workerParts[workerID]
+		wp := getWorkerParts(workerID)
 		var strScratchBuf [4][]byte
 		var recStrs [][]byte
 		if numStr <= len(strScratchBuf) {
@@ -3079,7 +3177,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				recSize := hdrSize + len(kb) + len(sb)
-				pb := &wp.parts[km.hash>>dictEvalPartShift]
+				pb := &wp.parts[km.hash>>partShift]
 				if len(pb.buf)+recSize <= cap(pb.buf) && uint64(len(kb)) <= math.MaxUint32 && uint64(len(sb)) < dictEvalStrUnset {
 					pb.appendRecord1StrInline(km.hash, kb, sc, stride, sb, recSize)
 					continue
@@ -3115,6 +3213,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		return nil
 	})
+	preFilter.release()
+	for w := range workerPartLUTs {
+		workerPartLUTs[w].release()
+	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
 			return nil, false, nil
@@ -3136,20 +3238,44 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	// Only compact/shrink Phase-1 buffers when actually under memory pressure.
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
 		for w := 0; w < workers; w++ {
-			_ = compactAllWorkerParts(w, workerParts[w], -1)
+			if wp := workerParts[w]; wp != nil {
+				_ = compactAllWorkerParts(w, wp, -1)
+			}
+		}
+	}
+
+	var initWorkers int64
+	for w := 0; w < workers; w++ {
+		if workerParts[w] != nil {
+			initWorkers++
 		}
 	}
 
 	// Identify non-empty partitions for Phase 2 and schedule largest-first to
 	// avoid stragglers across worker cores.
-	var nonEmptyParts [dictEvalPartCount]int
-	var partItemCounts [dictEvalPartCount]int
-	var partByteSizes [dictEvalPartCount]int
+	var (
+		nonEmptyStack  [dictEvalDefaultParts]int
+		itemCntStack   [dictEvalDefaultParts]int
+		byteSizeStack  [dictEvalDefaultParts]int
+		nonEmptyParts  = nonEmptyStack[:]
+		partItemCounts = itemCntStack[:]
+		partByteSizes  = byteSizeStack[:]
+	)
+	if numParts > dictEvalDefaultParts {
+		buf := make([]int, numParts*3)
+		nonEmptyParts = buf[:numParts]
+		partItemCounts = buf[numParts : numParts*2]
+		partByteSizes = buf[numParts*2 : numParts*3]
+	}
 	nonEmptyCount := 0
-	for p := 0; p < dictEvalPartCount; p++ {
+	for p := 0; p < numParts; p++ {
 		cnt, bs := 0, 0
 		for w := 0; w < workers; w++ {
-			pb := &workerParts[w].parts[p]
+			wp := workerParts[w]
+			if wp == nil {
+				continue
+			}
+			pb := &wp.parts[p]
 			cnt += pb.count
 			bs += pb.totalBytes
 		}
@@ -3160,15 +3286,21 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			nonEmptyCount++
 		}
 	}
-	for i := 1; i < nonEmptyCount; i++ {
-		p := nonEmptyParts[i]
-		bs := partByteSizes[p]
-		j := i - 1
-		for j >= 0 && partByteSizes[nonEmptyParts[j]] < bs {
-			nonEmptyParts[j+1] = nonEmptyParts[j]
-			j--
+	if nonEmptyCount <= dictEvalDefaultParts {
+		for i := 1; i < nonEmptyCount; i++ {
+			p := nonEmptyParts[i]
+			bs := partByteSizes[p]
+			j := i - 1
+			for j >= 0 && partByteSizes[nonEmptyParts[j]] < bs {
+				nonEmptyParts[j+1] = nonEmptyParts[j]
+				j--
+			}
+			nonEmptyParts[j+1] = p
 		}
-		nonEmptyParts[j+1] = p
+	} else {
+		sort.Slice(nonEmptyParts[:nonEmptyCount], func(i, j int) bool {
+			return partByteSizes[nonEmptyParts[i]] > partByteSizes[nonEmptyParts[j]]
+		})
 	}
 
 	// Fast HAVING pre-filter for simple `COUNT_agg <cmp> int64_const` predicates
@@ -3221,6 +3353,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 	nullCount := totalNullRows.Load()
 	if nonEmptyCount == 0 && nullCount == 0 {
+		dictEvalPartExecHits.Add(1)
+		dictEvalPartLastNumParts.Store(int64(numParts))
+		dictEvalPartLastInitWorkers.Store(initWorkers)
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -3442,7 +3577,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 			// Stream every worker's chunked slabs for partition p zero-copy into tbl.
 			for w := 0; w < workers; w++ {
-				pb := &workerParts[w].parts[p]
+				wp := workerParts[w]
+				if wp == nil {
+					continue
+				}
+				pb := &wp.parts[p]
 				if pb.count == 0 {
 					continue
 				}
@@ -3579,7 +3718,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
 			for w := 0; w < workers; w++ {
-				pb := &workerParts[w].parts[p]
+				wp := workerParts[w]
+				if wp == nil {
+					continue
+				}
+				pb := &wp.parts[p]
 				if underPressure {
 					pb.releaseAll(&curMem)
 				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
@@ -3655,6 +3798,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		combined = append(combined, nullTup)
 	}
 
+	dictEvalPartExecHits.Add(1)
+	dictEvalPartLastNumParts.Store(int64(numParts))
+	dictEvalPartLastInitWorkers.Store(initWorkers)
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0

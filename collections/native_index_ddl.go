@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -262,16 +263,24 @@ func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollection
 // Every DDL operation conflicts on the catalog name already read by native
 // transaction bindings. The facade holds its shared vector mutation gate.
 func (m *NativeJSONManager) mutateIndexFamilies(owner *Collection, name string, create *IndexDefinition, remove map[string]struct{}, all bool, vector *VectorIndexDefinition, dropVector string, text *nativeTextIndexDDL) (out *CollectionMeta, resultErr error) {
+	return m.mutateIndexFamiliesWithConstraintCheck(owner, name, create, remove, all, vector, dropVector, text, nil)
+}
+
+func (m *NativeJSONManager) mutateIndexFamiliesWithConstraintCheck(owner *Collection, name string, create *IndexDefinition, remove map[string]struct{}, all bool, vector *VectorIndexDefinition, dropVector string, text *nativeTextIndexDDL, expectedConstraints map[string]IndexDefinition) (out *CollectionMeta, resultErr error) {
 	if m == nil || m.db == nil {
 		return nil, backenddb.ErrClosed
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.mutateIndexFamiliesLocked(owner, name, create, remove, all, vector, dropVector, text)
+	return m.mutateIndexFamiliesLockedWithConstraintCheck(owner, name, create, remove, all, vector, dropVector, text, expectedConstraints)
 }
 
 // mutateIndexFamiliesLocked requires the manager DDL authority and vector mutation gate.
 func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name string, create *IndexDefinition, remove map[string]struct{}, all bool, vector *VectorIndexDefinition, dropVector string, text *nativeTextIndexDDL) (out *CollectionMeta, resultErr error) {
+	return m.mutateIndexFamiliesLockedWithConstraintCheck(owner, name, create, remove, all, vector, dropVector, text, nil)
+}
+
+func (m *NativeJSONManager) mutateIndexFamiliesLockedWithConstraintCheck(owner *Collection, name string, create *IndexDefinition, remove map[string]struct{}, all bool, vector *VectorIndexDefinition, dropVector string, text *nativeTextIndexDDL, expectedConstraints map[string]IndexDefinition) (out *CollectionMeta, resultErr error) {
 	read, err := m.Capture(name)
 	if err != nil {
 		return nil, err
@@ -377,6 +386,12 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			for _, index := range meta.Indexes {
 				_, selected := remove[index.Name]
 				if all || selected {
+					if selected && expectedConstraints != nil {
+						want := expectedConstraints[index.Name]
+						if !index.Constraint || !index.Unique || !indexDefinitionValuesEqual(index, want) {
+							return nil, fmt.Errorf("%w: index %q no longer matches expected UNIQUE constraint definition on %q", ErrTxnConflict, index.Name, name)
+						}
+					}
 					dropped++
 				} else {
 					kept = append(kept, index)
@@ -742,7 +757,7 @@ func nativeIndexSchemaScratch(meta CollectionMeta, create *IndexDefinition, admi
 	if err != nil {
 		return err
 	}
-	encoded, err := nativeIndexJSONBound(reflect.ValueOf(collectionMetaDisk{Version: collectionMetaVersion, Name: meta.Name, Options: meta.Options, Indexes: meta.Indexes, VectorIndexes: meta.VectorIndexes, TextIndexes: meta.TextIndexes}), 0)
+	encoded, err := nativeIndexJSONBound(reflect.ValueOf(collectionMetaDisk{Version: encodedCollectionMetaVersion(meta), Name: meta.Name, Options: meta.Options, Indexes: meta.Indexes, VectorIndexes: meta.VectorIndexes, TextIndexes: meta.TextIndexes}), 0)
 	if err != nil {
 		return err
 	}
@@ -955,12 +970,16 @@ func (c *Collection) nativeDropVectorIndex(name string) (*CollectionMeta, error)
 	return meta, err
 }
 func (c *Collection) nativeMutateIndexes(create *IndexDefinition, remove map[string]struct{}, all bool) (*CollectionMeta, error) {
+	return c.nativeMutateIndexesWithConstraintCheck(create, remove, all, nil)
+}
+
+func (c *Collection) nativeMutateIndexesWithConstraintCheck(create *IndexDefinition, remove map[string]struct{}, all bool, expectedConstraints map[string]IndexDefinition) (*CollectionMeta, error) {
 	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
 		return nil, err
 	}
 	unlock := c.lockVectorIndexMutation()
 	defer unlock()
-	meta, err := c.nativeJSON.mutateIndexFamilies(c, c.name, create, remove, all, nil, "", nil)
+	meta, err := c.nativeJSON.mutateIndexFamiliesWithConstraintCheck(c, c.name, create, remove, all, nil, "", nil, expectedConstraints)
 	if meta != nil {
 		if coord := c.collectionSchemaCoordinator(); coord != nil {
 			coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))

@@ -462,6 +462,7 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 		dependencyDirectoryRequiredFeature: requiresDependencyDirectory,
 		dir:                                opts.Dir,
 		columnAssetRootDir:                 layout.columnAssetDir,
+		deferColumnAssetOpenChecksumVerify: opts.DeferColumnAssetOpenChecksumVerify,
 		remoteColumnAssets:                 remoteColAssets,
 		remoteColumnUnregisters:            remoteColUnregs,
 		readOnly:                           true,

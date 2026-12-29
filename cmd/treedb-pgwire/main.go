@@ -37,6 +37,40 @@ type pgwireCLIOptions struct {
 	defaultEngine             string
 	defaultCompressionProfile treedb.CompressionBalanceProfile
 	maxFrameBytes             int
+	maxMemoryBytes            int64
+	allowCopyFromFile         bool
+	copyFromRoots             []string
+}
+
+func (o pgwireCLIOptions) serverConfig() pgwire.Config {
+	return pgwire.Config{
+		DefaultEngine:             o.defaultEngine,
+		DefaultFormat:             o.docFormat,
+		DefaultCompressionProfile: o.defaultCompressionProfile,
+		MaxFrameBytes:             o.maxFrameBytes,
+		MaxMemoryBytes:            o.maxMemoryBytes,
+		AllowCopyFromFile:         o.allowCopyFromFile,
+		CopyFromRoots:             o.copyFromRoots,
+	}
+}
+
+func parseCopyFromRootsFlag(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	roots := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		roots = append(roots, trimmed)
+	}
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("invalid -copy-from-roots %q: must contain at least one non-empty directory path", raw)
+	}
+	return roots, nil
 }
 
 func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
@@ -53,8 +87,20 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	benchTuning := fs.Bool("bench-tuning", false, "apply postgres_fdw REPORT.md storage tuning (PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard)")
 	compressionProfile := fs.String("compression-profile", "", "semantic compression balance profile: auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, or off")
 	compressionGoal := fs.String("compression-goal", "", "alias for -compression-profile")
+	allowCopyFromFile := fs.Bool("allow-copy-from-file", false, "enable server-side COPY <table> FROM '<path_or_glob>' (disabled by default)")
+	copyFromRootsRaw := fs.String("copy-from-roots", "", "comma-separated allowed root directories for COPY FROM file (when empty and -allow-copy-from-file is set, any readable path is permitted)")
+	maxMemoryBytes := fs.Int64("max-memory-bytes", 0, "per-query memory budget in bytes; 0 uses engine default (64 MiB)")
+	verifyColumnAssetsOnOpen := fs.Bool("verify-column-assets-on-open", false, "verify full byte checksums of all column-store .tca assets during startup Open (slow O(DB size); when false, metadata/bounds/file-size are verified at Open and CRC32 checksums are verified on read)")
 
 	if err := fs.Parse(args); err != nil {
+		return pgwireCLIOptions{}, err
+	}
+
+	if *maxMemoryBytes < 0 {
+		return pgwireCLIOptions{}, fmt.Errorf("invalid -max-memory-bytes %d: must be >= 0", *maxMemoryBytes)
+	}
+	copyFromRoots, err := parseCopyFromRootsFlag(*copyFromRootsRaw)
+	if err != nil {
 		return pgwireCLIOptions{}, err
 	}
 
@@ -73,6 +119,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 			opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
 		}
 	}
+	opts.DeferColumnAssetOpenChecksumVerify = !*verifyColumnAssetsOnOpen
 	opts.MaxWALBytes = *maxWALBytes
 	if *maxCOWGenBytes > 0 {
 		opts.COWMemtableLimits.MaxGenerationBytes = *maxCOWGenBytes
@@ -101,6 +148,9 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		defaultEngine:             eng,
 		defaultCompressionProfile: compProfile,
 		maxFrameBytes:             *maxFrameBytes,
+		maxMemoryBytes:            *maxMemoryBytes,
+		allowCopyFromFile:         *allowCopyFromFile,
+		copyFromRoots:             copyFromRoots,
 	}, nil
 }
 
@@ -141,17 +191,12 @@ func run(args []string) (retErr error) {
 		return err
 	}
 
-	mgr, owner, err := openPGWireStore(cfg.storeOpts)
+	mgr, owner, err := openPGWireStoreForEngine(cfg.defaultEngine, cfg.storeOpts)
 	if err != nil {
 		return err
 	}
 
-	srv := pgwire.New(mgr, pgwire.Config{
-		DefaultEngine:             cfg.defaultEngine,
-		DefaultFormat:             cfg.docFormat,
-		DefaultCompressionProfile: cfg.defaultCompressionProfile,
-		MaxFrameBytes:             cfg.maxFrameBytes,
-	})
+	srv := pgwire.New(mgr, cfg.serverConfig())
 
 	ln, err := srv.Listen(cfg.network, cfg.addr)
 	if err != nil {
@@ -220,6 +265,33 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 		opts.MemtableShards = 1
 	}
 	return opts, nil
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error {
+	if f == nil {
+		return nil
+	}
+	return f()
+}
+
+func openPGWireStoreForEngine(defaultEngine string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+	if defaultEngine == "column" || defaultEngine == "hybrid" {
+		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			if strings.Contains(err.Error(), "has no persisted durability_profile") {
+				return nil, nil, fmt.Errorf("open treedb backend: %w (pre-alpha data directory created before durability-profile unification; export existing data and rebuild into a fresh -dir — see docs/guides/pgwire-quickstart.md)", err)
+			}
+			return nil, nil, fmt.Errorf("open treedb backend: %w", err)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		if _, _, err := mgr.ListCollectionsBounded(1); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("preflight collections catalog: %w", err), mgr.Close(), cleanup())
+		}
+		return mgr, closerFunc(cleanup), nil
+	}
+	return openPGWireStore(opts)
 }
 
 func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *treedb.DB, error) {

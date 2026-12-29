@@ -45,6 +45,10 @@ type Config struct {
 	// MaxFrameBytes bounds incoming PG wire message lengths (defaults to 64 MiB).
 	MaxFrameBytes int
 
+	// MaxMemoryBytes sets the per-query memory budget in bytes for SQL sessions
+	// opened by the server. Values <= 0 use the engine default (64 MiB).
+	MaxMemoryBytes int64
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -103,7 +107,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
-		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+4)
+		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+5)
 		if cfg.DefaultFormat != "" {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
@@ -111,6 +115,9 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 			opts = append(opts, tdbsql.WithDefaultCompressionProfile(cfg.DefaultCompressionProfile))
 		}
 		opts = append(opts, cfg.SQLOptions...)
+		if cfg.MaxMemoryBytes > 0 {
+			opts = append(opts, tdbsql.WithMaxMemoryBytes(cfg.MaxMemoryBytes))
+		}
 		// Apply server-level COPY FROM security guardrails last so cfg.SQLOptions
 		// cannot relax AllowCopyFromFile or CopyFromRoots.
 		opts = append(opts, tdbsql.WithAllowCopyFromFile(cfg.AllowCopyFromFile))
@@ -4561,6 +4568,16 @@ func (c *connHandler) lookupScopeSource(name string, explicitSchema bool, param 
 	if schema := c.lookupRowSchema(name); schema != nil && len(schema.Columns) > 0 {
 		return schema, nil, nil
 	}
+	if meta, ok := c.lookupCollectionMeta(name); ok {
+		mapOID := sqlTypeToWireOID
+		if param {
+			mapOID = sqlTypeToParamOID
+		}
+		if dcCols := docConstraintsColsWithMapper(meta, mapOID); len(dcCols) > 0 {
+			oids, pop := colDescOIDMap(dcCols)
+			return nil, oids, pop
+		}
+	}
 	if describeViewFields {
 		if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
 			(hasPopulate || (views != nil && views.recheck)) {
@@ -4759,6 +4776,32 @@ func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []u
 	return c.describeSelectASTWithContext(ast, paramOIDs, false, nil, nil, nil)
 }
 
+func docConstraintsCols(meta *collections.CollectionMeta) []colDesc {
+	return docConstraintsColsWithMapper(meta, sqlTypeToWireOID)
+}
+
+func docConstraintsColsWithMapper(meta *collections.CollectionMeta, mapOID func(tdbsql.SQLType) uint32) []colDesc {
+	if meta == nil || meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+		return nil
+	}
+	cols := tdbsql.DeclaredSchemaColumns(*meta)
+	byName := make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+	for _, cc := range meta.Options.DocumentConstraints.Columns {
+		byName[cc.Name] = cc
+	}
+	out := make([]colDesc, 0, len(cols))
+	for _, name := range cols {
+		oid := OIDText
+		if cc, ok := byName[name]; ok {
+			if mapped := mapOID(tdbsql.TypeFromRowColumn(cc.ToRowColumnDef())); mapped != 0 {
+				oid = mapped
+			}
+		}
+		out = append(out, colDesc{Name: name, OID: oid})
+	}
+	return out
+}
+
 func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	if c.srv.mgr == nil || table == "" {
 		return nil, false
@@ -4788,6 +4831,9 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 			out = append(out, colDesc{Name: sc.Name, OID: oid})
 		}
 		return out, true
+	}
+	if dcCols := docConstraintsCols(&meta); len(dcCols) > 0 {
+		return dcCols, true
 	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
 		hasID := false
@@ -5095,7 +5141,7 @@ func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, para
 				// schemaless collections.
 				name := c.resolveDescriptionRelation(s.From.Name, s.From.HasExplicitSchema(), seenViews)
 				if meta, ok := c.lookupCollectionMeta(name); ok {
-					if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
+					if meta.Options.RowSchema == nil && (meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
 						continue
 					}
 					if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
@@ -5106,6 +5152,10 @@ func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, para
 							}
 							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
 						}
+						continue
+					}
+					if dcCols := docConstraintsCols(meta); len(dcCols) > 0 {
+						cols = append(cols, dcCols...)
 						continue
 					}
 				} else if !extended && matchesQual(s.From.Alias, s.From.Name, false) {
@@ -5743,6 +5793,12 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 func (c *connHandler) lookupTableParamOIDMap(table string) map[string]uint32 {
 	if m := schemaParamOIDMap(c.lookupRowSchema(table)); m != nil {
 		return m
+	}
+	if meta, ok := c.lookupCollectionMeta(table); ok {
+		if dcCols := docConstraintsColsWithMapper(meta, sqlTypeToParamOID); len(dcCols) > 0 {
+			oids, _ := colDescOIDMap(dcCols)
+			return oids
+		}
 	}
 	if layout, ok := c.lookupTypedStorageLayout(table); ok {
 		m := make(map[string]uint32, len(layout.Fields))

@@ -10,6 +10,7 @@ import (
 	"os"
 
 	internalcrc "treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 )
 
@@ -316,13 +317,17 @@ func buildColumnHNSWSearchPackRowRefs(rows []columnVectorGraphAssetRow, baseGene
 }
 
 func validateColumnHNSWSearchPackPreparedAsset(rootDir string, prepared columnHNSWSearchPackPreparedAsset, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition) error {
+	return validateColumnHNSWSearchPackPreparedAssetWithCipherBound(rootDir, prepared, graph, def, nil, false)
+}
+
+func validateColumnHNSWSearchPackPreparedAssetWithCipherBound(rootDir string, prepared columnHNSWSearchPackPreparedAsset, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition, cipher *crypto.FrameCipher, cipherBound bool) error {
 	if !prepared.Present {
 		return errors.New("collections: hnsw search pack asset is not present")
 	}
 	if prepared.Ref.Kind != ColumnAssetKindTCS1HNSWSearchPack || prepared.Ref.Generation != graph.BaseManifestGeneration || prepared.Ref.Length != prepared.Bytes || prepared.Rows != graph.RowCount {
 		return fmt.Errorf("collections: invalid hnsw search pack asset %+v graph rows/generation=(%d,%d)", prepared, graph.RowCount, graph.BaseManifestGeneration)
 	}
-	return validateColumnHNSWSearchPackAssetPayload(rootDir, prepared.Ref, prepared.Bytes, graph, def)
+	return validateColumnHNSWSearchPackAssetPayloadWithManagerAndCipherBound(rootDir, prepared.Ref, prepared.Bytes, graph, def, mappedresource.NewManager(), cipher, cipherBound)
 }
 
 func columnHNSWSearchPackStateAssetSnapshot(prepared columnHNSWSearchPackPreparedAsset) (columnVectorIndexStateAssetSnapshot, bool) {
@@ -395,6 +400,10 @@ func validateColumnHNSWSearchPackAssetPayload(rootDir string, ref ColumnAssetRef
 }
 
 func validateColumnHNSWSearchPackAssetPayloadWithManager(rootDir string, ref ColumnAssetRef, bytes int64, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition, manager *mappedresource.Manager) error {
+	return validateColumnHNSWSearchPackAssetPayloadWithManagerAndCipherBound(rootDir, ref, bytes, graph, def, manager, nil, false)
+}
+
+func validateColumnHNSWSearchPackAssetPayloadWithManagerAndCipherBound(rootDir string, ref ColumnAssetRef, bytes int64, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition, manager *mappedresource.Manager, cipher *crypto.FrameCipher, cipherBound bool) error {
 	if manager == nil {
 		return errors.New("collections: hnsw search pack validation requires mapped resource manager")
 	}
@@ -426,12 +435,14 @@ func validateColumnHNSWSearchPackAssetPayloadWithManager(rootDir string, ref Col
 	})
 	if err != nil {
 		if errors.Is(err, mappedresource.ErrMmapUnsupported) {
-			return validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path, ref, graph, def)
+			return validateColumnHNSWSearchPackAssetPayloadDirectFileWithRootAndCipherBound(rootDir, path, ref, graph, def, cipher, cipherBound)
 		}
 		return err
 	}
 	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
-		DecryptRootDir: rootDir,
+		DecryptRootDir:     rootDir,
+		DecryptCipher:      cipher,
+		DecryptCipherBound: cipherBound,
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: graph.BaseManifestGeneration,
 			ManifestChecksum:   graph.BaseManifestChecksum,
@@ -453,6 +464,10 @@ func validateColumnHNSWSearchPackAssetPayloadDirectFile(path string, ref ColumnA
 }
 
 func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path string, ref ColumnAssetRef, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition) error {
+	return validateColumnHNSWSearchPackAssetPayloadDirectFileWithRootAndCipherBound(rootDir, path, ref, graph, def, nil, false)
+}
+
+func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRootAndCipherBound(rootDir, path string, ref ColumnAssetRef, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition, cipher *crypto.FrameCipher, cipherBound bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -477,7 +492,11 @@ func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path st
 		if got := internalcrc.Checksum(raw); got != ref.Checksum {
 			return fmt.Errorf("collections: hnsw search pack encrypted checksum=%d want %d", got, ref.Checksum)
 		}
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		effectiveCipher := cipher
+		if !cipherBound {
+			effectiveCipher = columnAssetCipherOrRoot(cipher, rootDir)
+		}
+		plain, decErr := OpenColumnAssetBlock(effectiveCipher, ref.FileID, ref.Offset, raw)
 		if decErr != nil {
 			return decErr
 		}
@@ -491,7 +510,9 @@ func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path st
 			return acqErr
 		}
 		view, viewErr := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
-			DecryptRootDir: rootDir,
+			DecryptRootDir:     rootDir,
+			DecryptCipher:      cipher,
+			DecryptCipherBound: cipherBound,
 			ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 				ManifestGeneration: graph.BaseManifestGeneration,
 				ManifestChecksum:   graph.BaseManifestChecksum,

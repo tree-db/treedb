@@ -64,9 +64,14 @@ func TestPGWire_CreateTableUniqueConstraints(t *testing.T) {
 	mustTag(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, "INSERT 0 1")
 	mustCode(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, SQLStateUniqueViolation)
 
-	// 9. UNIQUE/CHECK constraint name collision and ENGINE = document rejection.
+	// 9. UNIQUE/CHECK constraint name collision fails with 42710; ENGINE = document UNIQUE works.
 	mustCode(`CREATE TABLE chk_collide (id SERIAL PRIMARY KEY, a INT, CONSTRAINT c_dup UNIQUE (a), CONSTRAINT c_dup CHECK (a > 0))`, "42710")
-	mustCode(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`, "0A000")
+	mustTag(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`, "CREATE TABLE")
+	mustTag(`INSERT INTO doc_u (email) VALUES ('d@example.com')`, "INSERT 0 1")
+	mustCode(`INSERT INTO doc_u (email) VALUES ('d@example.com')`, SQLStateUniqueViolation)
+	mustCode(`DROP INDEX "doc_u_email_key"`, "2BP01")
+	mustTag(`ALTER TABLE doc_u DROP CONSTRAINT "doc_u_email_key"`, "ALTER TABLE")
+	mustTag(`INSERT INTO doc_u (email) VALUES ('d@example.com')`, "INSERT 0 1")
 
 	// 10. Explicit UNIQUE name colliding with existing relation returns 42P07.
 	mustTag(`CREATE TABLE rel_owner (id INT PRIMARY KEY)`, "CREATE TABLE")

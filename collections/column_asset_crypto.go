@@ -49,45 +49,63 @@ func UnregisterColumnAssetCipher(rootDir string) {
 	RegisterColumnAssetCipher(rootDir, nil)
 }
 
-func explicitColumnAssetCipherForDir(dir string) *crypto.FrameCipher {
-	if dir == "" {
-		return nil
-	}
-	clean := filepath.Clean(dir)
-	explicitColumnAssetCiphersMu.RLock()
-	defer explicitColumnAssetCiphersMu.RUnlock()
-	if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
-		return stack[len(stack)-1]
-	}
-	parent := filepath.Dir(clean)
-	if parent != clean {
-		if stack := explicitColumnAssetCiphers[parent]; len(stack) > 0 {
-			return stack[len(stack)-1]
-		}
-	}
-	return nil
-}
-
 // resolveHandleColumnAssetCipher returns the cipher and binding flag for a
 // database handle. Always returns bound=true so handle reads never fall back
-// to crypto.DirCipher (which merges sibling handles' keys). Keyed handles bind
-// strictly to db.FrameCipher(). Unkeyed handles bind strictly to the explicit
-// RegisterColumnAssetCipher registration on the handle's asset root (or parent
-// / db.Dir()), or nil when none exists.
+// to crypto.DirCipher (which merges sibling handles' keys). The combined
+// policy checks db.FrameCipher() first (when non-nil), followed by all active
+// explicit RegisterColumnAssetCipher registrations matching the handle's asset
+// root (or parent) and db.Dir() (or parent) newest-first. Returns (nil, true)
+// when neither the handle nor any explicit registration applies.
 func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
 	if db == nil {
 		return nil, true
 	}
+	var ciphers []*crypto.FrameCipher
 	if fc := db.FrameCipher(); fc != nil {
-		return fc, true
+		ciphers = append(ciphers, fc)
 	}
-	if fc := explicitColumnAssetCipherForDir(db.ColumnAssetRootDir()); fc != nil {
-		return fc, true
+	assetRoot := db.ColumnAssetRootDir()
+	dbDir := db.Dir()
+	var seen [4]string
+	seenN := 0
+	explicitColumnAssetCiphersMu.RLock()
+	appendDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		for i := 0; i < seenN; i++ {
+			if seen[i] == clean {
+				return
+			}
+		}
+		if seenN < len(seen) {
+			seen[seenN] = clean
+			seenN++
+		}
+		if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
+			for i := len(stack) - 1; i >= 0; i-- {
+				ciphers = append(ciphers, stack[i])
+			}
+		}
 	}
-	if fc := explicitColumnAssetCipherForDir(db.Dir()); fc != nil {
-		return fc, true
+	appendDir(assetRoot)
+	if assetRoot != "" {
+		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
+			appendDir(filepath.Dir(clean))
+		}
 	}
-	return nil, true
+	appendDir(dbDir)
+	if dbDir != "" {
+		if clean := filepath.Clean(dbDir); filepath.Dir(clean) != clean {
+			appendDir(filepath.Dir(clean))
+		}
+	}
+	explicitColumnAssetCiphersMu.RUnlock()
+	if len(ciphers) == 0 {
+		return nil, true
+	}
+	return crypto.NewCombinedFrameCipher(ciphers...), true
 }
 
 func handleColumnAssetCipher(db *backenddb.DB) *crypto.FrameCipher {

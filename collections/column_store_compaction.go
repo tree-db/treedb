@@ -846,6 +846,7 @@ func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx con
 		return nil, visible.Diagnostics, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	if !preEvolGensResolved && state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
@@ -987,6 +988,7 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerationsFromDisk(state 
 		return nil, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	return c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 }

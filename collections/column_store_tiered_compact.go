@@ -2671,6 +2671,45 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 	return false, nil
 }
 
+// ReclaimSupersededColumnAssets eagerly reclaims superseded column-asset
+// segments produced by a column-store compaction (such as SQL
+// COPY ... (COMPACT true) or COMPACT TABLE). It evacuates any mixed segments,
+// converges the durable fallback root slot so unpinned superseded segments
+// become immediately reclaimable, and runs ColumnAssetGC.
+//
+// On native semantic collections or platforms where stable relative namespace
+// persistence is unsupported, it degrades gracefully and returns (stats, nil).
+// Transient plan-staleness contention (ErrColumnAssetGCPlanStale or
+// ErrRecoverableRootSetStale) is also treated as non-fatal and returns
+// (stats, nil).
+func (c *Collection) ReclaimSupersededColumnAssets(ctx context.Context, candidates []ColumnAssetRef) (ColumnAssetGCStats, error) {
+	if c == nil {
+		return ColumnAssetGCStats{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColumnAssetGCStats{}, err
+	}
+	if len(candidates) == 0 || c.nativeJSON != nil {
+		return ColumnAssetGCStats{}, nil
+	}
+	if c.db == nil {
+		return ColumnAssetGCStats{}, errCollectionDBNil
+	}
+	gcStats, _, err := c.reclaimSupersededColumnAssetsEager(ctx, candidates)
+	if err != nil {
+		if errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) ||
+			errors.Is(err, ErrColumnAssetGCPlanStale) ||
+			errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			return gcStats, nil
+		}
+		return gcStats, err
+	}
+	return gcStats, nil
+}
+
 func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, candidates []ColumnAssetRef) (ColumnAssetGCStats, []ColumnAssetRef, error) {
 	if len(candidates) == 0 {
 		return ColumnAssetGCStats{}, nil, nil
@@ -2690,14 +2729,19 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 			evacuateUnknownSegments: true,
 		})
 	}
+	if rwErr != nil && (errors.Is(rwErr, context.Canceled) || errors.Is(rwErr, context.DeadlineExceeded) || errors.Is(rwErr, backenddb.ErrClosed)) {
+		return ColumnAssetGCStats{}, allCandidates, rwErr
+	}
 	if rwErr == nil && len(rwStats.SupersededRefs) > 0 {
 		allCandidates = append(allCandidates, rwStats.SupersededRefs...)
 	}
 
 	// Converge the fallback durable root slot so unpinned superseded segments
 	// are eligible for immediate reclamation rather than waiting on a future write.
-	if c.db != nil && c.db.CommandWALEnabled() {
-		_ = c.db.CheckpointAndConvergeCommandWAL()
+	if c.db != nil {
+		if c.db.CommandWALEnabled() {
+			_ = c.db.CheckpointAndConvergeCommandWAL()
+		}
 		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
 				return ColumnAssetGCStats{}, allCandidates, err
@@ -2710,6 +2754,9 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 			DryRun:        true,
 			CandidateRefs: allCandidates,
 		})
+		if errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			return dryStats, nil, nil
+		}
 		return dryStats, nil, err
 	}
 

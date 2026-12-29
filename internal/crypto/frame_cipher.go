@@ -452,6 +452,31 @@ type dirCipherEntry struct {
 	regs []dirCipherRegistration
 }
 
+// NewCombinedFrameCipher returns a callback-free FrameCipher backed by a
+// multiKeyRing over ciphers in priority order (ciphers[0] is consulted first).
+// Returns nil when all inputs are nil, and returns the sole non-nil cipher
+// directly without wrapping.
+func NewCombinedFrameCipher(ciphers ...*FrameCipher) *FrameCipher {
+	var single *FrameCipher
+	rings := make([]KeyRing, 0, len(ciphers))
+	for i := len(ciphers) - 1; i >= 0; i-- {
+		fc := ciphers[i]
+		if fc == nil || fc.ring == nil {
+			continue
+		}
+		single = fc
+		rings = append(rings, fc.ring)
+	}
+	switch len(rings) {
+	case 0:
+		return nil
+	case 1:
+		return single
+	default:
+		return newFrameCipherNoCheck(&multiKeyRing{rings: rings})
+	}
+}
+
 func pickBestDirCipher(regs []dirCipherRegistration) *FrameCipher {
 	if len(regs) == 0 {
 		return nil

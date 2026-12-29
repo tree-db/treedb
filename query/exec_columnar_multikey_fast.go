@@ -47,15 +47,14 @@ import (
 //      surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	mkPartBits            = 6
-	mkPartCount           = 1 << mkPartBits // 64 L2-resident partitions
-	mkPartShift           = 64 - mkPartBits // top 6 bits: h >> 58
-	mkMaxGroupsPerTbl     = (1 << 24) - 2   // 24-bit group index in 4-byte packed bucket
-	mkLocalBuckets        = 2048            // 8 KiB buckets -> L1d resident
-	mkLocalMaxEntries     = 1024            // 50% load factor -> zero rehashes
-	mkLocalEarlyCheck     = 256             // bail early on near-unique streams
-	mkSlabSmallCap        = 4 << 10         // 4 KiB first chunk per partition
-	mkSlabLargeCap        = 64 << 10        // 64 KiB subsequent chunks per partition
+	mkDefaultParts        = 64            // default L2-resident partitions for <= 16 workers
+	mkMaxParts            = 1024          // upper partition cap for 192+ core hosts (5.33 parts/worker at 192c)
+	mkMaxGroupsPerTbl     = (1 << 24) - 2 // 24-bit group index in 4-byte packed bucket
+	mkLocalBuckets        = 2048          // 8 KiB buckets -> L1d resident
+	mkLocalMaxEntries     = 1024          // 50% load factor -> zero rehashes
+	mkLocalEarlyCheck     = 256           // bail early on near-unique streams
+	mkSlabSmallCap        = 4 << 10       // 4 KiB first chunk per partition
+	mkSlabLargeCap        = 64 << 10      // 64 KiB subsequent chunks per partition
 	mkTopKMaxKeep         = 65536
 	mkMaxPooledP2Mem      = 4 << 20
 	mkDictRefMaxPinBytes  = int64(256 << 20)
@@ -67,12 +66,38 @@ const (
 	mkWordSlabLargeWords  = 8192 // 64 KiB
 )
 
+func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
+	if workers < 1 {
+		workers = 1
+	}
+	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
+	if maxMem > 0 {
+		// Slabs are allocated lazily on demand and strictly guarded by runtime
+		// mkTryReserveMem checks; size partitions using conservative per-slot
+		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
+		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
+		budget := maxMem / 4
+		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+			numParts >>= 1
+		}
+		if int64(workers)*int64(numParts) > budget/512 {
+			numParts = 16
+			if int64(workers)*16 > budget/256 {
+				numParts = 1
+			}
+		}
+	}
+	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
+	return numParts, partShift
+}
+
 var (
 	errMultiKeyFallback = errors.New("multikey groupby fallback")
 
 	// Internal test/benchmark hooks (unexported).
 	multiKeyFastForceDisable     atomic.Bool
 	multiKeyFastExecHits         atomic.Int64
+	mkFastLastNumParts           atomic.Int64
 	mkDictRefForceDisable        atomic.Bool
 	mkDictRefLastPassRefs        atomic.Int64
 	mkDictRefLastPassPinnedBytes atomic.Int64
@@ -3677,7 +3702,7 @@ func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte, plan *mkPlan, dic
 	}
 }
 
-func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly bool, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+func (t *mkLocalTable) flushToParts(parts []mkPartBuf, partShift uint, countStarOnly bool, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
 	n := len(t.hashes)
 	if n == 0 {
 		return true
@@ -3686,7 +3711,7 @@ func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly
 		for gi := 0; gi < n; gi++ {
 			h := t.hashes[gi]
 			kb := t.keyArena[t.keyOffs[gi]:t.keyOffs[gi+1]]
-			p := int(h >> mkPartShift)
+			p := int(h >> partShift)
 			if !parts[p].appendCountStarRec(h, kb, t.aggWords[gi], largeSlabOK, maxMem, curMem, peakMem) {
 				return false
 			}
@@ -3697,7 +3722,7 @@ func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly
 		for gi := 0; gi < n; gi++ {
 			h := t.hashes[gi]
 			kb := t.keyArena[t.keyOffs[gi]:t.keyOffs[gi+1]]
-			p := int(h >> mkPartShift)
+			p := int(h >> partShift)
 			var aw []uint64
 			if stride > 0 {
 				aw = t.aggWords[gi*stride : (gi+1)*stride]
@@ -3712,7 +3737,7 @@ func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly
 		for gi := 0; gi < n; gi++ {
 			h := t.hashes[gi]
 			kb := t.keyArena[t.keyOffs[gi]:t.keyOffs[gi+1]]
-			p := int(h >> mkPartShift)
+			p := int(h >> partShift)
 			var aw []uint64
 			if stride > 0 {
 				aw = t.aggWords[gi*stride : (gi+1)*stride]
@@ -3854,7 +3879,7 @@ func (t *mkPhase2Table) grow(maxMem int64, curMem, peakMem *atomic.Int64) error 
 	nb := make([]uint32, newCap)
 	mask := uint32(newCap - 1)
 	for gi, h := range t.hashes {
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		pos := uint32(h) & mask
 		for nb[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -3902,9 +3927,9 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, plan *mkPlan, useDic
 			pos += cn
 		}
 
-		// Partition index uses top 6 bits (h >> 58), so use bits 48..55 for
-		// 8 fully independent fingerprint tag bits.
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		// Partition index uses up to top 10 bits (h >> 54), so use bits 46..53
+		// for 8 fully independent fingerprint tag bits.
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -4001,7 +4026,7 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, useDictR
 			pos += 8
 		}
 
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -4130,7 +4155,7 @@ func (t *mkPhase2Table) consumeChunkGeneralWithStr(
 			}
 		}
 
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -5667,7 +5692,8 @@ func (t *mkWordLocalTable) insert(k int, rec *[mkWordMaxKeys]uint64) int {
 }
 
 func (t *mkWordLocalTable) flushToWordParts(
-	parts *[mkPartCount]mkWordPartBuf,
+	parts []mkWordPartBuf,
+	partShift uint,
 	keyKinds []mkValKind,
 	dictRefs []mkDictRef,
 	largeSlabOK bool,
@@ -5685,7 +5711,7 @@ func (t *mkWordLocalTable) flushToWordParts(
 		off := gi * k
 		kw := keys[off : off+k]
 		h := mkWordCanonicalHash(kw, keyKinds, dictRefs)
-		if !parts[h>>mkPartShift].appendWordRec(h, counts[gi], k, kw, largeSlabOK, maxMem, curMem, peakMem) {
+		if !parts[h>>partShift].appendWordRec(h, counts[gi], k, kw, largeSlabOK, maxMem, curMem, peakMem) {
 			return false
 		}
 	}
@@ -5694,7 +5720,8 @@ func (t *mkWordLocalTable) flushToWordParts(
 }
 
 func (t *mkWordLocalTable) flushToByteParts(
-	parts *[mkPartCount]mkPartBuf,
+	parts []mkPartBuf,
+	partShift uint,
 	plan *mkPlan,
 	keyKinds []mkValKind,
 	dictRefs []mkDictRef,
@@ -5715,7 +5742,7 @@ func (t *mkWordLocalTable) flushToByteParts(
 		kw := keys[off : off+k]
 		h := mkWordCanonicalHash(kw, keyKinds, dictRefs)
 		keyBuf = encodeMKWordTupleToBytes(keyBuf[:0], kw, plan)
-		if !parts[h>>mkPartShift].appendCountStarRec(h, keyBuf, counts[gi], largeSlabOK, maxMem, curMem, peakMem) {
+		if !parts[h>>partShift].appendCountStarRec(h, keyBuf, counts[gi], largeSlabOK, maxMem, curMem, peakMem) {
 			return keyBuf, false
 		}
 	}
@@ -5724,8 +5751,8 @@ func (t *mkWordLocalTable) flushToByteParts(
 }
 
 func drainMKWordPartsToByteParts(
-	wordParts *[mkPartCount]mkWordPartBuf,
-	byteParts *[mkPartCount]mkPartBuf,
+	wordParts []mkWordPartBuf,
+	byteParts []mkPartBuf,
 	plan *mkPlan,
 	keyBuf []byte,
 	largeSlabOK bool,
@@ -5734,7 +5761,7 @@ func drainMKWordPartsToByteParts(
 ) ([]byte, bool) {
 	k := len(plan.keys)
 	recWords := k + 2
-	for p := 0; p < mkPartCount; p++ {
+	for p := 0; p < len(wordParts); p++ {
 		wpb := &wordParts[p]
 		wpb.sealCur()
 		if wpb.count == 0 {
@@ -5921,7 +5948,7 @@ func (t *mkWordPhase2Table) grow(maxMem int64, curMem, peakMem *atomic.Int64) er
 	}
 	mask := uint32(newCap - 1)
 	for gi, h := range t.hashes {
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		pos := uint32(h) & mask
 		for nb[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -5958,7 +5985,7 @@ func (t *mkWordPhase2Table) consumeSingleChunk(
 		h := chunk[pos]
 		recKeys := chunk[pos+1 : pos+recWords]
 
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -6054,7 +6081,7 @@ func (t *mkWordPhase2Table) consumeSingleChunk5(
 		h := rec[0]
 		k0, k1, k2, k3, k4 := rec[1], rec[2], rec[3], rec[4], rec[5]
 
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -6153,7 +6180,7 @@ func (t *mkWordPhase2Table) consumeChunk(
 		cnt := chunk[pos+1]
 		recKeys := chunk[pos+2 : pos+recWords]
 
-		tag := uint32(((h >> 48) & 0xFF) << 24)
+		tag := uint32(((h >> 46) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -6430,16 +6457,40 @@ func publishMKGlobalTopKCutoff(val *atomic.Int64, candidate int64, desc bool) {
 // Main Entrypoint: tryExecColumnarMultiKeyGroupBy
 // ============================================================================
 
-var mkPhase1WorkerPool = sync.Pool{
-	New: func() any {
-		return &mkPhase1Worker{
-			keyScratch: make([]byte, 0, 512),
-		}
-	},
+var (
+	mkPhase1WorkerPool      sync.Pool // *mkPhase1Worker (64-part default tier)
+	mkPhase1WorkerTierPools [maxPhase2PartTiers]sync.Pool
+)
+
+func mkPhase1WorkerPoolFor(numParts int) *sync.Pool {
+	if numParts == mkDefaultParts {
+		return &mkPhase1WorkerPool
+	}
+	if tier := partTierIndex(numParts); tier >= 0 {
+		return &mkPhase1WorkerTierPools[tier]
+	}
+	return nil
 }
 
-func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
-	ws := mkPhase1WorkerPool.Get().(*mkPhase1Worker)
+func acquireMKPhase1Worker(numParts, numCols, numKeys, aggStride int) *mkPhase1Worker {
+	var ws *mkPhase1Worker
+	if pool := mkPhase1WorkerPoolFor(numParts); pool != nil {
+		if p := pool.Get(); p != nil {
+			ws = p.(*mkPhase1Worker)
+		}
+	}
+	if ws == nil {
+		ws = &mkPhase1Worker{
+			parts:       make([]mkPartBuf, numParts),
+			wordParts:   make([]mkWordPartBuf, numParts),
+			wordPartCur: make([][]uint64, numParts),
+			keyScratch:  make([]byte, 0, 512),
+		}
+	} else if len(ws.parts) != numParts {
+		ws.parts = make([]mkPartBuf, numParts)
+		ws.wordParts = make([]mkWordPartBuf, numParts)
+		ws.wordPartCur = make([][]uint64, numParts)
+	}
 	ws.localDisabled = false
 	ws.wordMode = false
 	ws.wordLocalDisabled = false
@@ -6447,7 +6498,7 @@ func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	ws.wordLastGen = 0
 	ws.wordLastPartID = 0
 	ws.wordLastPartIdx = 0
-	clear(ws.wordPartCur[:])
+	clear(ws.wordPartCur)
 	if cap(ws.strCols) < numCols {
 		ws.strCols = make([]mkBatchStrCol, numCols)
 	} else {
@@ -6477,7 +6528,11 @@ func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	ws.selRows = ws.selRows[:0]
 	ws.lutScratch = ws.lutScratch[:0]
 	ws.keyScratch = ws.keyScratch[:0]
+	ws.partLUTs.release()
+	ws.partLUTs.setMemoryBudget(nil, 0)
 	ws.partLUTs = columnarPartLUTCache{}
+	ws.lazyLike.release()
+	ws.lazyLike.setMemoryBudget(nil, nil, 0)
 	ws.lazyLike.reset()
 	return ws
 }
@@ -6492,13 +6547,18 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 	clear(ws.boundKeys)
 	clear(ws.wordKeys)
 	ws.wordKeys = ws.wordKeys[:0]
-	clear(ws.wordPartCur[:])
+	clear(ws.wordPartCur)
 	if cap(ws.keyScratch) > 64<<10 {
 		ws.keyScratch = make([]byte, 0, 512)
 	}
+	ws.partLUTs.release()
+	ws.partLUTs.setMemoryBudget(nil, 0)
 	ws.partLUTs = columnarPartLUTCache{}
 	ws.lazyLike.release()
-	mkPhase1WorkerPool.Put(ws)
+	ws.lazyLike.setMemoryBudget(nil, nil, 0)
+	if pool := mkPhase1WorkerPoolFor(len(ws.parts)); pool != nil {
+		pool.Put(ws)
+	}
 }
 
 var mkLocalTablePool sync.Pool
@@ -6537,9 +6597,9 @@ func releaseMKLocalTable(t *mkLocalTable) {
 }
 
 type mkPhase1Worker struct {
-	parts             [mkPartCount]mkPartBuf
-	wordParts         [mkPartCount]mkWordPartBuf
-	wordPartCur       [mkPartCount][]uint64 // L1d-resident (1.5 KiB) active single-rec slab cursors
+	parts             []mkPartBuf
+	wordParts         []mkWordPartBuf
+	wordPartCur       [][]uint64 // L1d-resident active single-rec slab cursors
 	local             *mkLocalTable
 	localDisabled     bool
 	wordLocal         *mkWordLocalTable
@@ -6585,7 +6645,7 @@ func (ws *mkPhase1Worker) ensureWordPartSingle(p, k int, largeSlabOK bool, maxMe
 
 func (ws *mkPhase1Worker) syncWordPartCurAll(k int) {
 	recWords := k + 1
-	for p := 0; p < mkPartCount; p++ {
+	for p := 0; p < len(ws.wordPartCur); p++ {
 		if d := ws.wordPartCur[p]; d != nil {
 			pb := &ws.wordParts[p]
 			if pb.curSingle != nil {
@@ -6679,6 +6739,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if workers < 1 {
 		workers = 1
 	}
+	numParts, partShift := chooseMKParts(workers, maxMem)
 
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
@@ -6714,7 +6775,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	useZeroCopyGranules := preFilter == nil
 
 	// Under tight memory budgets, use smaller 4 KiB slabs to minimize overhead.
-	largeSlabOK := maxMem == 0 || maxMem >= int64(workers)*mkPartCount*mkSlabLargeCap*2
+	largeSlabOK := maxMem == 0 || int64(workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
 
 	var (
 		scanCount       atomic.Int64
@@ -6723,6 +6784,10 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		anyWordFallback atomic.Bool
 		workerState     = make([]*mkPhase1Worker, workers)
 	)
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 
 	var dictReg *mkDictRefRegistry
 	if plan.hasStrColKey && plan.dictRefBytes > 0 && !mkDictRefForceDisable.Load() {
@@ -6756,7 +6821,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			if ws == nil {
 				continue
 			}
-			for p := 0; p < mkPartCount; p++ {
+			for p := 0; p < len(ws.parts); p++ {
 				ws.parts[p].release(&curMem)
 				ws.wordParts[p].release(&curMem)
 			}
@@ -6789,7 +6854,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		if ws := workerState[workerID]; ws != nil {
 			return ws, nil
 		}
-		ws := acquireMKPhase1Worker(len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws := acquireMKPhase1Worker(numParts, len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws.partLUTs.setMemoryBudget(&curMem, maxMem)
+		ws.lazyLike.setMemoryBudget(&curMem, &peakMem, maxMem)
 		ws.lazyLike.setAdaptiveReorder(useAdaptiveReorder)
 		ws.dictReg = dictReg
 		for ki := range plan.keys {
@@ -6908,11 +6975,17 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					ok = true
 				} else if useLazyDictLike {
 					matched, ok = ws.lazyLike.evalFilter(batch, fastFilter, ws.selRows[:0], semantics)
+					if err := ws.lazyLike.takeBudgetErr(); err != nil {
+						return err
+					}
 					if ok {
 						useMatched = true
 					}
 				} else if (useZeroCopyGranules || usePreFilterGranule) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := ws.partLUTs.evalActiveLUTs(batch, fastFilter, semantics)
+					if err := ws.partLUTs.takeBudgetErr(); err != nil {
+						return err
+					}
 					if valid {
 						if allTrue {
 							if batch.Visible == nil {
@@ -7033,7 +7106,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					ws.wordLastPartIdx == batch.PartIdx
 				if !samePart {
 					if ws.wordLocal != nil && len(ws.wordLocal.counts) > 0 {
-						if !ws.wordLocal.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+						if !ws.wordLocal.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
 							return errMultiKeyFallback
 						}
 					}
@@ -7067,7 +7140,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						}
 						nEnt := wlt.insert(k, &rec)
 						if nEnt == mkWordLocalEarlyCheck && wlt.rowsSeen*100 < nEnt*115 {
-							if !wlt.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+							if !wlt.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
 								return errMultiKeyFallback
 							}
 							ws.wordLocalDisabled = true
@@ -7075,7 +7148,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							break
 						} else if nEnt >= mkWordLocalMaxEntries {
 							keepLocal := wlt.rowsSeen*100 >= nEnt*115
-							if !wlt.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+							if !wlt.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
 								return errMultiKeyFallback
 							}
 							if !keepLocal {
@@ -7104,13 +7177,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							break
 						}
 						hBuf := ws.vecHashes[:bn]
-						partCur := &ws.wordPartCur
+						partCur := ws.wordPartCur
 						switch k {
 						case 2:
 							c0, c1 := ws.vecCols[0][:bn], ws.vecCols[1][:bn]
 							for j := 0; j < bn; j++ {
 								h := hBuf[j]
-								p := int(h >> mkPartShift)
+								p := int(h >> partShift)
 								d := partCur[p]
 								if len(d)+3 > cap(d) {
 									if !ws.ensureWordPartSingle(p, 2, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -7129,7 +7202,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							c0, c1, c2 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn]
 							for j := 0; j < bn; j++ {
 								h := hBuf[j]
-								p := int(h >> mkPartShift)
+								p := int(h >> partShift)
 								d := partCur[p]
 								if len(d)+4 > cap(d) {
 									if !ws.ensureWordPartSingle(p, 3, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -7149,7 +7222,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							c0, c1, c2, c3 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn], ws.vecCols[3][:bn]
 							for j := 0; j < bn; j++ {
 								h := hBuf[j]
-								p := int(h >> mkPartShift)
+								p := int(h >> partShift)
 								d := partCur[p]
 								if len(d)+5 > cap(d) {
 									if !ws.ensureWordPartSingle(p, 4, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -7170,7 +7243,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							c0, c1, c2, c3, c4 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn], ws.vecCols[3][:bn], ws.vecCols[4][:bn]
 							for j := 0; j < bn; j++ {
 								h := hBuf[j]
-								p := int(h >> mkPartShift)
+								p := int(h >> partShift)
 								d := partCur[p]
 								if len(d)+6 > cap(d) {
 									if !ws.ensureWordPartSingle(p, 5, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -7191,7 +7264,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						default:
 							for j := 0; j < bn; j++ {
 								h := hBuf[j]
-								p := int(h >> mkPartShift)
+								p := int(h >> partShift)
 								d := partCur[p]
 								if len(d)+singleRecWords > cap(d) {
 									if !ws.ensureWordPartSingle(p, k, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -7222,7 +7295,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			ws.wordMode = false
 			if ws.wordLocal != nil {
 				var ok bool
-				keyBuf, ok = ws.wordLocal.flushToByteParts(&ws.parts, plan, keyValKinds, dictReg.loadSnapshot(), keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				keyBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictReg.loadSnapshot(), keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
 				if !ok {
 					return errMultiKeyFallback
 				}
@@ -7235,7 +7308,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 			ws.syncWordPartCurAll(len(plan.keys))
 			var drainOK bool
-			keyBuf, drainOK = drainMKWordPartsToByteParts(&ws.wordParts, &ws.parts, plan, keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			keyBuf, drainOK = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
 			if !drainOK {
 				return errMultiKeyFallback
 			}
@@ -7330,7 +7403,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				nEnt := len(lt.hashes)
 				if nEnt == mkLocalEarlyCheck && lt.rowsSeen*100 < nEnt*115 {
 					// Near-unique stream (< ~13% hit rate): flush & disable local pre-agg.
-					if !lt.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+					if !lt.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
 					}
 					if lt.accounted > 0 {
@@ -7344,7 +7417,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					break
 				} else if nEnt >= mkLocalMaxEntries || len(lt.keyArena)+len(lt.strArena) >= 512<<10 {
 					keepLocal := lt.rowsSeen*100 >= nEnt*115
-					if !lt.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+					if !lt.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
 					}
 					if !keepLocal {
@@ -7382,7 +7455,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							r = matched[i]
 						}
 						kl, h := encodeAndHashMKRowKeyFixed(fixedBuf, boundKeys, hdr, r)
-						pb := &ws.parts[h>>mkPartShift]
+						pb := &ws.parts[h>>partShift]
 						if cur := pb.cur; cur != nil && len(cur.data)+10+kl <= cap(cur.data) {
 							off := len(cur.data)
 							b := cur.data[:off+10+kl]
@@ -7409,7 +7482,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						}
 						var h uint64
 						keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r, useDictRef, fastFixedBound)
-						pb := &ws.parts[h>>mkPartShift]
+						pb := &ws.parts[h>>partShift]
 						kl := len(keyBuf)
 						if cur := pb.cur; cur != nil && kl < 0x80 && len(cur.data)+10+kl <= cap(cur.data) {
 							off := len(cur.data)
@@ -7441,7 +7514,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					if aggStride > 0 {
 						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
 					}
-					if !ws.parts[h>>mkPartShift].appendGeneralStrRowRec(h, keyBuf, ws.aggScratch, plan.strAggs, strCols, r, largeSlabOK, maxMem, &curMem, &peakMem) {
+					if !ws.parts[h>>partShift].appendGeneralStrRowRec(h, keyBuf, ws.aggScratch, plan.strAggs, strCols, r, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
 					}
 				}
@@ -7461,7 +7534,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					if aggStride > 0 {
 						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
 					}
-					if !ws.parts[h>>mkPartShift].appendGeneralRec(h, keyBuf, ws.aggScratch, largeSlabOK, maxMem, &curMem, &peakMem) {
+					if !ws.parts[h>>partShift].appendGeneralRec(h, keyBuf, ws.aggScratch, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
 					}
 				}
@@ -7493,18 +7566,34 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		mkDictRefLastPassPinnedBytes.Store(0)
 	}
 
+	// Release scan-only LUT caches before flushing worker partitions so
+	// flush slab reservations have full headroom under MaxMemoryBytes.
+	preFilter.release()
+	for _, ws := range workerState {
+		if ws != nil {
+			ws.partLUTs.release()
+			ws.lazyLike.release()
+		}
+	}
+
 	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
 
-	// Flush all remaining worker-local pre-agg tables into their 64 partition
+	// Flush all remaining worker-local pre-agg tables into their partition
 	// buffers and seal open chunks.
-	var partCounts [mkPartCount]int64
+	var partCountsStack [mkDefaultParts]int64
+	partCounts := partCountsStack[:]
+	if numParts > mkDefaultParts {
+		partCounts = make([]int64, numParts)
+	} else {
+		partCounts = partCounts[:numParts]
+	}
 	if wordModePhase2 {
 		for _, ws := range workerState {
 			if ws == nil {
 				continue
 			}
 			if ws.wordLocal != nil {
-				if !ws.wordLocal.flushToWordParts(&ws.wordParts, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
+				if !ws.wordLocal.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
 					return nil, false, nil
 				}
 				if ws.wordLocal.accounted > 0 {
@@ -7515,7 +7604,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				ws.wordLocal = nil
 			}
 			ws.syncWordPartCurAll(len(plan.keys))
-			for p := 0; p < mkPartCount; p++ {
+			for p := 0; p < numParts; p++ {
 				ws.wordParts[p].sealCur()
 				partCounts[p] += ws.wordParts[p].count
 			}
@@ -7528,7 +7617,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 			if ws.wordLocal != nil {
 				var ok bool
-				drainBuf, ok = ws.wordLocal.flushToByteParts(&ws.parts, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
 				if !ok {
 					return nil, false, nil
 				}
@@ -7542,13 +7631,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			if planWordCapable {
 				ws.syncWordPartCurAll(len(plan.keys))
 				var ok bool
-				drainBuf, ok = drainMKWordPartsToByteParts(&ws.wordParts, &ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
 				if !ok {
 					return nil, false, nil
 				}
 			}
 			if ws.local != nil {
-				if !ws.local.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+				if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
 					return nil, false, nil
 				}
 				if ws.local.accounted > 0 {
@@ -7558,7 +7647,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				releaseMKLocalTable(ws.local)
 				ws.local = nil
 			}
-			for p := 0; p < mkPartCount; p++ {
+			for p := 0; p < numParts; p++ {
 				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
@@ -7566,9 +7655,15 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	// Collect non-empty partitions sorted largest-first for balanced Phase-2 work stealing.
-	var nonEmptyParts [mkPartCount]int
+	var nonEmptyStack [mkDefaultParts]int
+	nonEmptyParts := nonEmptyStack[:]
+	if numParts > mkDefaultParts {
+		nonEmptyParts = make([]int, numParts)
+	} else {
+		nonEmptyParts = nonEmptyParts[:numParts]
+	}
 	nonEmptyCount := 0
-	for p := 0; p < mkPartCount; p++ {
+	for p := 0; p < numParts; p++ {
 		if partCounts[p] > 0 {
 			nonEmptyParts[nonEmptyCount] = p
 			nonEmptyCount++
@@ -7584,6 +7679,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 
 		multiKeyFastExecHits.Add(1)
+		mkFastLastNumParts.Store(int64(numParts))
 		if wordModePhase2 {
 			mkWordFastExecHits.Add(1)
 		}
@@ -8369,6 +8465,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	multiKeyFastExecHits.Add(1)
+	mkFastLastNumParts.Store(int64(numParts))
 	if wordModePhase2 {
 		mkWordFastExecHits.Add(1)
 	}

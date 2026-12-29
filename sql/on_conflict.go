@@ -1041,6 +1041,9 @@ func execInsertOnConflictInTxWithTargetInner(
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return 0, onConflictTarget{}, nil, err
+	}
 	if wantReturning {
 		if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return 0, onConflictTarget{}, nil, err

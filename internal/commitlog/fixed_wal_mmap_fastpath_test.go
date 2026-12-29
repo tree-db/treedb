@@ -373,6 +373,37 @@ func TestFixedWALAtomicMmapRelaxed_BulkStreamReturnsToFixedOnPointBurst(t *testi
 		}
 	}
 
+	// Relaxed writes intentionally defer bulkStream -> fixedWAL return while an
+	// async fromBulkStream ahead preallocation is still in flight (so foreground
+	// writes do not stall on a synchronous fallocate + fdatasync reserve). On
+	// fast CI runners all 70 writes can finish before that background reserve
+	// completes, and the worker may mark the reserve ready right before we check
+	// (the worker itself does not rotate). Wait if still in flight, and issue
+	// one more point write whenever the writer is still in bulkStream mode.
+	j.mu.Lock()
+	stillBulkStream := j.writer != nil && j.writer.fixed == nil && j.writer.containerSelection.bulkStream
+	aheadInFlight := stillBulkStream &&
+		j.fixedAhead != nil && j.fixedAhead.fromBulkStream && !j.fixedAhead.ready && !j.fixedAhead.done
+	j.mu.Unlock()
+	if aheadInFlight {
+		aheadWait(t, j, func(s *fixedWALAheadSlot) bool {
+			return s == nil || !s.fromBulkStream || s.ready || s.done
+		})
+	}
+	if stillBulkStream {
+		if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(
+			CommandDurabilityRelaxed, 0, RawKVOpSet, []byte("arbitrary-key-length-12345"), smallVal, 71, true, false, nil,
+			func(_ uint64, rotations []*CommandJournalStableRotation) error {
+				for _, r := range rotations {
+					r.Release()
+				}
+				return nil
+			},
+		); err != nil {
+			t.Fatalf("AppendRawKVPointCommandV2ObservedAndFlush(71): %v", err)
+		}
+	}
+
 	j.mu.Lock()
 	returnedToFixedMmap := j.writer != nil && j.writer.fixed != nil && len(j.writer.fixed.mmap) > 0
 	j.mu.Unlock()

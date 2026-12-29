@@ -303,6 +303,63 @@ func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile c
 	return formatShowCreateTableWithProfileAndDefault(meta, profile, collections.CompressionBalanceAuto)
 }
 
+func formatShowCreateRowColumnDef(col collections.RowColumnDef, vectorDimsByCol map[string]int) string {
+	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
+	if col.AutoIncrement && col.Type == collections.RowColInt64 {
+		typeStr = "BIGSERIAL"
+	} else if col.Type == collections.RowColFloat32Vector {
+		if dim := vectorDimsByCol[col.Name]; dim > 0 {
+			typeStr = fmt.Sprintf("VECTOR(%d)", dim)
+		}
+	} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
+		d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
+		if d == "DATE" || d == "UUID" ||
+			d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
+			d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
+			typeStr = d
+		}
+	}
+	def := quoteShowCreateIdent(col.Name) + " " + typeStr
+	if !col.Nullable && !col.AutoIncrement {
+		def += " NOT NULL"
+	}
+	if col.DefaultExpr != "" {
+		def += " DEFAULT " + col.DefaultExpr
+	}
+	if col.PrimaryKey {
+		def += " PRIMARY KEY"
+	}
+	return def
+}
+
+func formatShowCreateUniqueConstraints(indexes []collections.IndexDefinition) []string {
+	var out []string
+	for _, idx := range indexes {
+		if !idx.Constraint {
+			continue
+		}
+		var ub strings.Builder
+		if idx.Name != "" {
+			ub.WriteString("CONSTRAINT ")
+			ub.WriteString(quotePGUniqueIdent(idx.Name))
+			ub.WriteByte(' ')
+		}
+		ub.WriteString("UNIQUE (")
+		if len(idx.Components) > 0 {
+			qCols := make([]string, len(idx.Components))
+			for i, c := range idx.Components {
+				qCols[i] = quotePGUniqueIdent(c.Field)
+			}
+			ub.WriteString(strings.Join(qCols, ", "))
+		} else {
+			ub.WriteString(quotePGUniqueIdent(idx.Field))
+		}
+		ub.WriteByte(')')
+		out = append(out, ub.String())
+	}
+	return out
+}
+
 func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
@@ -325,32 +382,7 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 	var colDefs []string
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		for _, col := range meta.Options.RowSchema.Columns {
-			typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
-			if col.AutoIncrement && col.Type == collections.RowColInt64 {
-				typeStr = "BIGSERIAL"
-			} else if col.Type == collections.RowColFloat32Vector {
-				if dim := vectorDimsByCol[col.Name]; dim > 0 {
-					typeStr = fmt.Sprintf("VECTOR(%d)", dim)
-				}
-			} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
-				d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
-				if d == "DATE" || d == "UUID" ||
-					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
-					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
-					typeStr = d
-				}
-			}
-			def := quoteShowCreateIdent(col.Name) + " " + typeStr
-			if !col.Nullable && !col.AutoIncrement {
-				def += " NOT NULL"
-			}
-			if col.DefaultExpr != "" {
-				def += " DEFAULT " + col.DefaultExpr
-			}
-			if col.PrimaryKey {
-				def += " PRIMARY KEY"
-			}
-			colDefs = append(colDefs, def)
+			colDefs = append(colDefs, formatShowCreateRowColumnDef(col, vectorDimsByCol))
 		}
 		for _, cc := range meta.Options.RowSchema.CheckConstraints {
 			var cb strings.Builder
@@ -402,29 +434,12 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 			}
 			colDefs = append(colDefs, fb.String())
 		}
-		for _, idx := range meta.Indexes {
-			if !idx.Constraint {
-				continue
-			}
-			var ub strings.Builder
-			if idx.Name != "" {
-				ub.WriteString("CONSTRAINT ")
-				ub.WriteString(quotePGUniqueIdent(idx.Name))
-				ub.WriteByte(' ')
-			}
-			ub.WriteString("UNIQUE (")
-			if len(idx.Components) > 0 {
-				qCols := make([]string, len(idx.Components))
-				for i, c := range idx.Components {
-					qCols[i] = quotePGUniqueIdent(c.Field)
-				}
-				ub.WriteString(strings.Join(qCols, ", "))
-			} else {
-				ub.WriteString(quotePGUniqueIdent(idx.Field))
-			}
-			ub.WriteByte(')')
-			colDefs = append(colDefs, ub.String())
+		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
+	} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			colDefs = append(colDefs, formatShowCreateRowColumnDef(cc.ToRowColumnDef(), vectorDimsByCol))
 		}
+		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
 			typeStr := formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
@@ -466,10 +481,22 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 		b.WriteString(")")
 	}
 
+	var withOpts []string
+	if eng == collections.EngineDocument {
+		switch meta.Options.DocumentFormat {
+		case collections.DocumentFormatJSON:
+			withOpts = append(withOpts, "document_format = 'json'")
+		case collections.DocumentFormatBSON:
+			withOpts = append(withOpts, "document_format = 'bson'")
+		}
+	}
 	if profile.Valid() && (profile != collections.CompressionBalanceAuto || defaultProfile != collections.CompressionBalanceAuto) {
-		b.WriteString(" WITH (compression_profile = '")
-		b.WriteString(profile.String())
-		b.WriteString("')")
+		withOpts = append(withOpts, "compression_profile = '"+profile.String()+"'")
+	}
+	if len(withOpts) > 0 {
+		b.WriteString(" WITH (")
+		b.WriteString(strings.Join(withOpts, ", "))
+		b.WriteByte(')')
 	}
 
 	return b.String()
@@ -503,6 +530,22 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
 }
 
+func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
+	if meta.Options.RowSchema == nil &&
+		(meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) &&
+		collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		for _, idx := range meta.Indexes {
+			if idx.Constraint && idx.Unique {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -514,6 +557,9 @@ func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.Co
 			}
 			if st.StagedDropped {
 				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
+			}
+			if err := validateShowCreateTableSupported(st.Meta); err != nil {
+				return nil, err
 			}
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
@@ -540,6 +586,9 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 		return nil, fmt.Errorf("treedb/sql: table %q does not exist: %w", table, err)
 	}
 	meta := col.Meta()
+	if err := validateShowCreateTableSupported(meta); err != nil {
+		return nil, err
+	}
 	return &showCreateTableRows{
 		table:     meta.Name,
 		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),

@@ -186,14 +186,19 @@ func (c *minimalPGClient) query(sqlStr string) ([][]string, error) {
 
 func startTestPGWireServer(tb testing.TB, opts treedb.Options, defaultEngine string, docFormat collections.DocumentFormat) (string, func() error) {
 	tb.Helper()
-	mgr, owner, err := openPGWireStore(opts)
-	if err != nil {
-		tb.Fatalf("openPGWireStore: %v", err)
-	}
-	srv := pgwire.New(mgr, pgwire.Config{
+	return startTestPGWireServerWithConfig(tb, opts, pgwire.Config{
 		DefaultEngine: defaultEngine,
 		DefaultFormat: docFormat,
 	})
+}
+
+func startTestPGWireServerWithConfig(tb testing.TB, opts treedb.Options, srvCfg pgwire.Config) (string, func() error) {
+	tb.Helper()
+	mgr, owner, err := openPGWireStoreForEngine(srvCfg.DefaultEngine, opts)
+	if err != nil {
+		tb.Fatalf("openPGWireStoreForEngine(%q): %v", srvCfg.DefaultEngine, err)
+	}
+	srv := pgwire.New(mgr, srvCfg)
 	ln, err := srv.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		_ = closePGWireStack(srv, mgr, owner)
@@ -988,6 +993,220 @@ func TestPGWireMaxCOWGenBytesFlagAndDefault(t *testing.T) {
 			}
 			if cfg.storeOpts.COWMemtableLimits.MaxGenerationBytes != tc.want {
 				t.Fatalf("MaxGenerationBytes=%d want %d", cfg.storeOpts.COWMemtableLimits.MaxGenerationBytes, tc.want)
+			}
+		})
+	}
+}
+
+func TestPGWireCopyFromAndMaxMemoryFlags(t *testing.T) {
+	// 1. Default flags fail closed: AllowCopyFromFile=false, empty roots, MaxMemoryBytes=0.
+	defCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir()})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(default): %v", err)
+	}
+	if defCfg.allowCopyFromFile {
+		t.Fatalf("expected default allowCopyFromFile=false")
+	}
+	if len(defCfg.copyFromRoots) != 0 {
+		t.Fatalf("expected default copyFromRoots empty, got %v", defCfg.copyFromRoots)
+	}
+	if defCfg.maxMemoryBytes != 0 {
+		t.Fatalf("expected default maxMemoryBytes=0, got %d", defCfg.maxMemoryBytes)
+	}
+	defSrv := defCfg.serverConfig()
+	if defSrv.AllowCopyFromFile || len(defSrv.CopyFromRoots) != 0 || defSrv.MaxMemoryBytes != 0 {
+		t.Fatalf("unexpected default serverConfig: %+v", defSrv)
+	}
+
+	// 2. Valid flag values parse and propagate into pgwire.Config.
+	cfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-allow-copy-from-file",
+		"-copy-from-roots", " /data/a , /data/b ",
+		"-max-memory-bytes", "268435456",
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(valid): %v", err)
+	}
+	if !cfg.allowCopyFromFile {
+		t.Fatalf("expected allowCopyFromFile=true")
+	}
+	if len(cfg.copyFromRoots) != 2 || cfg.copyFromRoots[0] != "/data/a" || cfg.copyFromRoots[1] != "/data/b" {
+		t.Fatalf("copyFromRoots=%v want [/data/a /data/b]", cfg.copyFromRoots)
+	}
+	if cfg.maxMemoryBytes != 268435456 {
+		t.Fatalf("maxMemoryBytes=%d want 268435456", cfg.maxMemoryBytes)
+	}
+	srvCfg := cfg.serverConfig()
+	if !srvCfg.AllowCopyFromFile || len(srvCfg.CopyFromRoots) != 2 || srvCfg.MaxMemoryBytes != 268435456 {
+		t.Fatalf("unexpected serverConfig: %+v", srvCfg)
+	}
+
+	// 3. Malformed non-empty -copy-from-roots that parses to 0 entries MUST fail closed.
+	for _, badRoots := range []string{" , ", ",", "   ", ",,, "} {
+		t.Run("bad_roots_"+fmt.Sprintf("%q", badRoots), func(t *testing.T) {
+			if _, err := parsePGWireArgs([]string{
+				"-dir", t.TempDir(),
+				"-allow-copy-from-file",
+				"-copy-from-roots", badRoots,
+			}); err == nil {
+				t.Fatalf("expected error for malformed -copy-from-roots %q, got nil", badRoots)
+			}
+		})
+	}
+
+	// 4. Negative -max-memory-bytes MUST fail closed.
+	for _, badMem := range []string{"-1", "-4096"} {
+		t.Run("bad_max_mem_"+badMem, func(t *testing.T) {
+			if _, err := parsePGWireArgs([]string{
+				"-dir", t.TempDir(),
+				"-max-memory-bytes", badMem,
+			}); err == nil {
+				t.Fatalf("expected error for negative -max-memory-bytes %s, got nil", badMem)
+			}
+		})
+	}
+}
+
+func TestPGWireLiveCopyFromFileAndMaxMemoryBytes(t *testing.T) {
+	baseDir := t.TempDir()
+	allowedDir := filepath.Join(baseDir, "allowed")
+	outsideDir := filepath.Join(baseDir, "outside")
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	allowedFile := filepath.Join(allowedDir, "ok.ndjson")
+	outsideFile := filepath.Join(outsideDir, "secret.ndjson")
+	if err := os.WriteFile(allowedFile, []byte(`{"id":1,"name":"alice"}`+"\n"+`{"id":2,"name":"bob"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte(`{"id":99,"name":"secret"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default CLI flags keep COPY FROM file fail-closed (SQLSTATE 42501).
+	closedCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-default-engine", "row"})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(closed): %v", err)
+	}
+	closedAddr, _ := startTestPGWireServerWithConfig(t, closedCfg.storeOpts, closedCfg.serverConfig())
+	closedCli := dialMinimalPG(t, closedAddr)
+	defer closedCli.close()
+	if _, err := closedCli.query(`CREATE TABLE items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE (closed): %v", err)
+	}
+	if _, err := closedCli.query(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson)`, allowedFile)); err == nil || !strings.Contains(err.Error(), "C=42501") {
+		t.Fatalf("expected SQLSTATE 42501 when -allow-copy-from-file is false, got: %v", err)
+	}
+
+	// 2. Enabled CLI flags enforce -copy-from-roots and propagate -max-memory-bytes.
+	const wantMem int64 = 128 << 20
+	openCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-default-engine", "row",
+		"-allow-copy-from-file",
+		"-copy-from-roots", allowedDir,
+		"-max-memory-bytes", fmt.Sprintf("%d", wantMem),
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(open): %v", err)
+	}
+	openAddr, _ := startTestPGWireServerWithConfig(t, openCfg.storeOpts, openCfg.serverConfig())
+	openCli := dialMinimalPG(t, openAddr)
+	defer openCli.close()
+
+	memRows, err := openCli.query(`SELECT current_setting('max_memory_bytes')`)
+	if err != nil {
+		t.Fatalf("SELECT current_setting('max_memory_bytes'): %v", err)
+	}
+	if len(memRows) != 1 || len(memRows[0]) != 1 || memRows[0][0] != fmt.Sprintf("%d", wantMem) {
+		t.Fatalf("current_setting('max_memory_bytes')=%v want [[%d]]", memRows, wantMem)
+	}
+
+	if _, err := openCli.query(`CREATE TABLE items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE (open): %v", err)
+	}
+	if _, err := openCli.query(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson)`, allowedFile)); err != nil {
+		t.Fatalf("allowed COPY FROM failed: %v", err)
+	}
+	cntRows, err := openCli.query(`SELECT COUNT(*) FROM items`)
+	if err != nil || len(cntRows) != 1 || cntRows[0][0] != "2" {
+		t.Fatalf("COUNT(*) after allowed COPY: rows=%v err=%v", cntRows, err)
+	}
+
+	// Outside root and ../ traversal must fail with SQLSTATE 42501.
+	if _, err := openCli.query(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson)`, outsideFile)); err == nil || !strings.Contains(err.Error(), "C=42501") {
+		t.Fatalf("expected SQLSTATE 42501 for outside file, got: %v", err)
+	}
+	traversal := allowedDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "outside" + string(filepath.Separator) + "secret.ndjson"
+	if _, err := openCli.query(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson)`, traversal)); err == nil || !strings.Contains(err.Error(), "C=42501") {
+		t.Fatalf("expected SQLSTATE 42501 for ../ traversal, got: %v", err)
+	}
+
+	// 3. -default-engine column with -allow-copy-from-file supports CREATE TABLE + COPY ... (COMPACT true).
+	colCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-durability", "durable",
+		"-default-engine", "column",
+		"-allow-copy-from-file",
+		"-copy-from-roots", allowedDir,
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(column): %v", err)
+	}
+	colAddr, _ := startTestPGWireServerWithConfig(t, colCfg.storeOpts, colCfg.serverConfig())
+	colCli := dialMinimalPG(t, colAddr)
+	defer colCli.close()
+	if _, err := colCli.query(`CREATE TABLE col_items (id BIGINT NOT NULL, name TEXT NOT NULL) ORDER BY (id)`); err != nil {
+		t.Fatalf("CREATE TABLE (column): %v", err)
+	}
+	if _, err := colCli.query(fmt.Sprintf(`COPY col_items FROM '%s' (FORMAT ndjson, COMPACT true)`, allowedFile)); err != nil {
+		t.Fatalf("COPY col_items COMPACT true failed: %v", err)
+	}
+	colRows, err := colCli.query(`SELECT COUNT(*) FROM col_items`)
+	if err != nil || len(colRows) != 1 || colRows[0][0] != "2" {
+		t.Fatalf("COUNT(*) after column COPY: rows=%v err=%v", colRows, err)
+	}
+}
+
+func TestPGWireVerifyColumnAssetsOnOpenFlagAndDefault(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		wantDefer bool
+	}{
+		{
+			name:      "default_defers_open_checksum_verify",
+			args:      []string{"-dir", t.TempDir()},
+			wantDefer: true,
+		},
+		{
+			name:      "verify_on_open_flag_true",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open=true"},
+			wantDefer: false,
+		},
+		{
+			name:      "verify_on_open_flag_bare",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open"},
+			wantDefer: false,
+		},
+		{
+			name:      "verify_on_open_flag_false",
+			args:      []string{"-dir", t.TempDir(), "-verify-column-assets-on-open=false"},
+			wantDefer: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parsePGWireArgs(tc.args)
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(%v): %v", tc.args, err)
+			}
+			if cfg.storeOpts.DeferColumnAssetOpenChecksumVerify != tc.wantDefer {
+				t.Fatalf("DeferColumnAssetOpenChecksumVerify=%v want %v", cfg.storeOpts.DeferColumnAssetOpenChecksumVerify, tc.wantDefer)
 			}
 		})
 	}

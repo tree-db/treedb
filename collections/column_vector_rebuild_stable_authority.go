@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -16,6 +17,8 @@ type columnVectorGraphStableResourceAccumulator struct {
 	candidateAdmission *typedGraphFoldAssetAdmission
 	registry           *rootpublication.IdentityPinRegistry
 	builder            *rootpublication.StableResourceSetBuilder
+	cipher             *crypto.FrameCipher
+	cipherBound        bool
 	segments           uint64
 	contentSyncs       uint64
 	namespaceSyncs     uint64
@@ -49,6 +52,9 @@ func (authority *columnVectorGraphStableResourceAccumulator) newAppender(rootDir
 	}
 	appender.stableVectorGraphAuthority = true
 	appender.candidateAdmission = authority.candidateAdmission
+	if authority.cipherBound {
+		appender.setCipherBound(authority.cipher, true)
+	}
 	return appender, nil
 }
 

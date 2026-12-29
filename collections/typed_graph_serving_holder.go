@@ -89,6 +89,7 @@ func (p *ColumnAssetLifecyclePinSet) bindTypedGraphServingKey(key columnVectorGr
 		return ErrVectorIndexSnapshotMismatch
 	}
 	key.db = nil
+	key.cipherGen = 0
 	p.servingProof = typedGraphServingPinProof{key: key, id: p.id, dbID: dbID}
 	return nil
 }
@@ -102,6 +103,7 @@ func (p *ColumnAssetLifecyclePinSet) authorizesTypedGraphServingKey(key columnVe
 	proof := p.servingProof
 	keyIdentity := key
 	keyIdentity.db = nil
+	keyIdentity.cipherGen = 0
 	if p.closed || p.id == 0 || p.source != ColumnAssetLifecyclePinSourcePreparedQuery || proof.key != keyIdentity || proof.id != p.id || proof.dbID == 0 {
 		return false
 	}
@@ -244,6 +246,7 @@ func (c *Collection) acquireColumnVectorGraphServingPreparedSearch(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	_, _, key.cipherGen = resolveHandleColumnAssetCipherWithGen(c.db)
 
 	c.vectorPreparedSearchMu.Lock()
 	if c.vectorPreparedSearch == nil {
@@ -390,7 +393,7 @@ func (c *Collection) acquireColumnVectorGraphServingBuildContext(key columnVecto
 	// The first cache-miss caller may be canceled while construction runs. The
 	// synchronous builder nevertheless completes from its own background-lived
 	// snapshot and exact guardian; only the caller's later wait observes cancel.
-	return c.acquireColumnVectorGraphServingPinnedSnapshot(context.Background(), key, nil, "typed_graph_serving_holder_guardian", admissionBuild)
+	return c.acquireColumnVectorGraphServingPinnedSnapshot(context.Background(), key.withoutCipherGen(), nil, "typed_graph_serving_holder_guardian", admissionBuild)
 }
 
 func (c *Collection) buildColumnVectorGraphServingPreparedSearchFromBase(snap *backenddb.Snapshot, base *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {

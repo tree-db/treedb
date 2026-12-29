@@ -73,6 +73,7 @@ type columnVectorGraphPhysicalRowReader struct {
 	documentIDSource              *columnVectorGraphDocumentIDStateSource
 	documentIDStateFallbackReason typeddecode.Reason
 	quantizedAssetStatus          map[string]columnVectorGraphQuantizedAssetLoadStatus
+	legacyScalarU8Leases          []func() error
 	useResourceQuantizedAssets    bool
 	skipQuantizedAssets           bool
 	allowOlderBaseGeneration      bool
@@ -649,6 +650,17 @@ func (r *columnVectorGraphPhysicalRowReader) Close() error {
 			closeErr = err
 		}
 		r.quantizedAssetStatus = nil
+	}
+	if len(r.legacyScalarU8Leases) > 0 {
+		for _, release := range r.legacyScalarU8Leases {
+			if release == nil {
+				continue
+			}
+			if err := release(); closeErr == nil && err != nil {
+				closeErr = err
+			}
+		}
+		r.legacyScalarU8Leases = nil
 	}
 	if r.adjacencyLayerSources != nil {
 		if err := r.adjacencyLayerSources.Close(); closeErr == nil && err != nil {

@@ -10,6 +10,8 @@ import (
 	"time"
 	"unsafe"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/quantizedasset"
 )
 
@@ -390,6 +392,220 @@ func TestSharedPreparedLegacyScalarU8ReloadsOnCipherGenChange(t *testing.T) {
 	secondResource.mu.Unlock()
 	if !firstClosed || !secondClosed {
 		t.Fatalf("expected holder close to release retired and current resources, got firstClosed=%t secondClosed=%t", firstClosed, secondClosed)
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8ReleasesRetiredEntryOnLastLeaseClose(t *testing.T) {
+	holder := &columnVectorGraphSharedPreparedSearch{}
+	descriptor := columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{
+		definition: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+	}
+	res1 := &columnVectorGraphQuantizedAssetResource{}
+	res2 := &columnVectorGraphQuantizedAssetResource{}
+	res3 := &columnVectorGraphQuantizedAssetResource{}
+	isClosed := func(r *columnVectorGraphQuantizedAssetResource) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed
+	}
+	makeLoader := func(res *columnVectorGraphQuantizedAssetResource) func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		return func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+			return columnVectorGraphQuantizedAssetLoadStatus{
+				Definition:   descriptor.definition,
+				Asset:        descriptor.assets.Codes,
+				Prepared:     &quantizedasset.Prepared{},
+				resource:     res,
+				ownsResource: true,
+			}, nil
+		}
+	}
+
+	// Acquire gen=1 with an active borrower lease, then retire it via gen=2.
+	_, rel1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 1, makeLoader(res1))
+	if err != nil {
+		t.Fatalf("acquire gen=1: %v", err)
+	}
+	_, rel2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 2, makeLoader(res2))
+	if err != nil {
+		t.Fatalf("acquire gen=2: %v", err)
+	}
+	if isClosed(res1) {
+		t.Fatal("retired res1 must remain open while its borrower lease is held")
+	}
+	// Closing the last borrower of retired res1 MUST close res1 immediately
+	// while the holder and res2 remain live.
+	if err := rel1(); err != nil {
+		t.Fatalf("rel1: %v", err)
+	}
+	if !isClosed(res1) {
+		t.Fatal("expected retired res1 to close immediately when its last borrower lease released")
+	}
+	if isClosed(res2) {
+		t.Fatal("current res2 must stay open")
+	}
+
+	// Release gen=2's lease FIRST so it is idle, then supersede it via gen=3.
+	// Idle res2 MUST close immediately upon retirement without waiting for holder close.
+	if err := rel2(); err != nil {
+		t.Fatalf("rel2: %v", err)
+	}
+	_, rel3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 3, makeLoader(res3))
+	if err != nil {
+		t.Fatalf("acquire gen=3: %v", err)
+	}
+	if !isClosed(res2) {
+		t.Fatal("expected idle res2 to close immediately upon retirement")
+	}
+	if isClosed(res3) {
+		t.Fatal("current res3 must stay open")
+	}
+	if err := rel3(); err != nil {
+		t.Fatalf("rel3: %v", err)
+	}
+	if err := holder.close(); err != nil {
+		t.Fatalf("holder.close: %v", err)
+	}
+	if !isClosed(res3) {
+		t.Fatal("expected holder.close to close current res3")
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8ZeroRowRevalidatesOnCipherGenChange(t *testing.T) {
+	q := QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1}
+	cache := &columnVectorGraphLegacyScalarU8ZeroRowValidationCache{
+		descriptors: []columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{{definition: q}},
+		entries:     make([]columnVectorGraphLegacyScalarU8ZeroRowValidationEntry, 1),
+	}
+	cache.cond = sync.NewCond(&cache.mu)
+
+	calls := 0
+	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 1 {
+		t.Fatalf("gen=1 first validate=(%v) calls=%d, want nil and 1", err, calls)
+	}
+	// Same cipher generation reuses cached success.
+	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 1 {
+		t.Fatalf("gen=1 cached validate=(%v) calls=%d, want nil and 1", err, calls)
+	}
+	// Changed cipher generation MUST re-validate (and fail when key is missing).
+	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return crypto.ErrMissingKeyRing
+	}); !errors.Is(err, crypto.ErrMissingKeyRing) || calls != 2 {
+		t.Fatalf("gen=2 validate=(%v) calls=%d, want ErrMissingKeyRing and 2", err, calls)
+	}
+	// Failed validation is retried on the next call for gen=2.
+	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 3 {
+		t.Fatalf("gen=2 retry validate=(%v) calls=%d, want nil and 3", err, calls)
+	}
+}
+
+func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	root, err := normalizeColumnServingRoot(rw.ColumnAssetRootDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseKey := columnVectorGraphSharedPreparedSearchKey{
+		family:     columnVectorGraphSharedPreparedSearchKeyServing,
+		db:         rw,
+		assetRoot:  root,
+		collection: "docs",
+		namespace:  "ns",
+		logical:    "idx",
+		refsDigest: [32]byte{1, 2, 3},
+		refsCount:  1,
+	}
+	k1 := baseKey
+	k1.cipherGen = 1
+	k2 := baseKey
+	k2.cipherGen = 2
+	if !k1.valid() || !k2.valid() {
+		t.Fatal("expected serving keys with non-zero cipherGen to be valid")
+	}
+	if k1 == k2 {
+		t.Fatal("expected serving keys with different cipherGen not to compare equal")
+	}
+	if k1.withoutCipherGen() != baseKey || k2.withoutCipherGen() != baseKey {
+		t.Fatal("expected withoutCipherGen to normalize back to physical closure key")
+	}
+	badGeneric := genericColumnVectorGraphSharedPreparedSearchKey("idx")
+	badGeneric.cipherGen = 1
+	if badGeneric.valid() {
+		t.Fatal("expected generic key with non-zero cipherGen to be invalid")
+	}
+
+	// Verify explicit cipher register/unregister forces acquireColumnVectorGraphServingPreparedSearch
+	// to miss cache and invoke build again while unrelated DB changes still hit cache.
+	col := &Collection{db: rw, name: "docs"}
+	limits := typedGraphPhysicalResourceLimits{Segments: 1, Descriptors: 1, MappedBytes: 1, FallbackBytes: 1, InventoryBytes: 1}
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 141, 0x21))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	sentinel := errors.New("build-invoked")
+	buildCalls := 0
+	buildFn := func(*backenddb.Snapshot, *typedGraphServingBaseMetadata, *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
+		buildCalls++
+		return nil, sentinel
+	}
+	// Pre-populate a ready entry for the current generation (simulating an open holder).
+	_, _, gen1 := resolveHandleColumnAssetCipherWithGen(rw)
+	entryKey1 := baseKey
+	entryKey1.cipherGen = gen1
+	oldEntry := &columnVectorGraphSharedPreparedSearchCacheEntry{
+		ready:         make(chan struct{}),
+		serving:       true,
+		servingLimits: limits,
+		refs:          1, // simulate an existing reader pinning oldEntry
+		holder: &columnVectorGraphSharedPreparedSearch{
+			key: entryKey1,
+		},
+	}
+	close(oldEntry.ready)
+	col.vectorPreparedSearch = map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry{
+		entryKey1: oldEntry,
+	}
+	// Unrelated DB registration change MUST NOT change gen1 or miss cache.
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	UnregisterColumnAssetCipher(unrelatedDir)
+	_, _, genAfterUnrelated := resolveHandleColumnAssetCipherWithGen(rw)
+	if genAfterUnrelated != gen1 {
+		t.Fatalf("expected unrelated cipher change not to bump gen: gen1=%d after=%d", gen1, genAfterUnrelated)
+	}
+	hitRef, _ := col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)
+	if col.vectorPreparedSearchHits != 1 || col.vectorPreparedSearchMisses != 0 {
+		t.Fatalf("expected hits=1 misses=0 after unrelated cipher change, got hits=%d misses=%d", col.vectorPreparedSearchHits, col.vectorPreparedSearchMisses)
+	}
+	if hitRef != nil {
+		_ = hitRef.release()
+	}
+	// Unregistering this DB's explicit cipher bumps gen so acquire misses oldEntry
+	// and enters the build path instead of reusing oldEntry.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	_, _ = col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)
+	if col.vectorPreparedSearchMisses != 1 {
+		t.Fatalf("expected cache miss (misses=1) after matching cipher unregister, got misses=%d hits=%d", col.vectorPreparedSearchMisses, col.vectorPreparedSearchHits)
+	}
+	// Verify the old entry remains untouched in the map for existing readers.
+	if col.vectorPreparedSearch[entryKey1] != oldEntry {
+		t.Fatal("expected oldEntry to stay intact for existing readers")
 	}
 }
 

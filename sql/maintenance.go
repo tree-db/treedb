@@ -471,7 +471,8 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 			BalanceProfile:         overrideProfile,
 			OverrideBalanceProfile: stmt.HasCompactBalanceProfile,
 		}
-		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
+		compactStats, err := col.ColumnStoreCompact(ctx, compactOpts)
+		if err != nil {
 			if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
 				return nil, err
 			}
@@ -483,6 +484,11 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 			}
 			if _, csErr := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); csErr != nil {
 				return nil, csErr
+			}
+		} else if len(compactStats.SupersededRefs) > 0 {
+			if _, gcErr := col.ReclaimSupersededColumnAssets(ctx, compactStats.SupersededRefs); isFatalPostCompactReclaimError(gcErr) {
+				c.connector.invalidateCollection(table)
+				return nil, gcErr
 			}
 		}
 	} else {
@@ -504,6 +510,18 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 	}
 	c.connector.invalidateCollection(table)
 	return driver.RowsAffected(0), nil
+}
+
+// isFatalPostCompactReclaimError reports errors from post-compaction asset
+// reclamation that should surface to the caller. Non-fatal contention or
+// platform limitations must not clobber an already-committed COPY or COMPACT.
+func isFatalPostCompactReclaimError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, backenddb.ErrClosed)
 }
 
 // maintenanceTableMeta resolves a table's metadata, observing the active

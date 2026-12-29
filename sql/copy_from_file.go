@@ -716,10 +716,16 @@ func execCopyFromFileResolved(ctx context.Context, mgr *collections.CollectionMa
 			MergeInsertOnlyParts: true,
 			GlobalSortMerge:      len(collections.CollectionOrderByColumns(meta)) > 0,
 		}
-		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
+		compactStats, err := col.ColumnStoreCompact(ctx, compactOpts)
+		if err != nil {
 			return res, tableName, true, err
 		}
 		compacted = true
+		if len(compactStats.SupersededRefs) > 0 {
+			if _, gcErr := col.ReclaimSupersededColumnAssets(ctx, compactStats.SupersededRefs); isFatalPostCompactReclaimError(gcErr) {
+				return res, tableName, true, gcErr
+			}
+		}
 	}
 	return res, tableName, compacted, nil
 }

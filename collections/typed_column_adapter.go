@@ -8196,7 +8196,15 @@ func (p *typedColumnAdapterPart) ensureAttachedColumnPart() error {
 
 func (p *typedColumnAdapterPart) resolveBlockGranule(colName string, blockIdx int, block *typedcolumn.ColumnBlock) (typedcolumn.EncodedGranule, error) {
 	g := block.Granule
-	if p == nil || !p.detachedPayloads || len(g.Payload) > 0 || block.Descriptor.StoredBytes <= 0 {
+	if p == nil || len(g.Payload) > 0 || block.Descriptor.StoredBytes <= 0 {
+		return g, nil
+	}
+	if !p.detachedPayloads {
+		if p.Part != nil {
+			if pc, ok := p.Part.Columns[colName]; ok && blockIdx >= 0 && blockIdx < len(pc.Blocks) {
+				return pc.Blocks[blockIdx].Granule, nil
+			}
+		}
 		return g, nil
 	}
 	if p.cachedMeta != nil {

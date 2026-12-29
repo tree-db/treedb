@@ -1567,7 +1567,7 @@ func loadCollectionRowsByIDsWithOptions(
 
 	var proj *collections.RowFieldProjector
 	if len(projPaths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(meta, projPaths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

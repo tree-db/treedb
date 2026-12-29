@@ -691,10 +691,6 @@ type capVerifiedRange struct {
 	vrMeter *Meter
 }
 
-func (c capVerifiedRange) ForwardsVerifiedRange() bool {
-	return true
-}
-
 func (c capVerifiedRange) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
 	start := time.Now()
 	rr, err := c.vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)

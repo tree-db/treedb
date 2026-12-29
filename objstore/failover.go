@@ -493,7 +493,13 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 }
 
 func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
-	if vb, ok := b.(VerifiedRangeBackend); ok {
+	if rvr, ok := b.(RoutedVerifiedRangeBackend); ok {
+		resp, err := rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return resp, err
+		}
+	}
+	if vb, ok := unroutedVerifiedRangeBackend(b); ok {
 		return vb.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
 	}
 	if offset < 0 || length <= 0 {

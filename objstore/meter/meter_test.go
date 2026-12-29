@@ -4515,3 +4515,230 @@ func TestStageIncrementalSnapshot_MeteredRoutedOnlyConditionalStreamingPut(t *te
 		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=1 BytesIn=%d Errors=0", st, len(segData))
 	}
 }
+
+type routedOnlyVRStageBackend struct {
+	mu           sync.Mutex
+	data         map[string][]byte
+	statETag     string
+	rangeETag    string
+	putETag      string
+	routedVRCnt  atomic.Int64
+	allowMissing bool
+}
+
+func (b *routedOnlyVRStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (b *routedOnlyVRStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (b *routedOnlyVRStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+
+func (b *routedOnlyVRStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: b.statETag}, nil
+}
+
+func (b *routedOnlyVRStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	if b.allowMissing {
+		return "", objstore.ErrConditionalPutMissingETag
+	}
+	return b.putETag, nil
+}
+
+func (b *routedOnlyVRStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func (b *routedOnlyVRStageBackend) GetRangeVerifiedRouted(_ context.Context, key string, offset, length, expectedSize int64, _ string) (objstore.RangeResponse, error) {
+	b.routedVRCnt.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.RangeResponse{}, objstore.ErrNotFound
+	}
+	return objstore.RangeResponse{
+		Data:      append([]byte(nil), v[offset:offset+length]...),
+		TotalSize: expectedSize,
+		ETag:      b.rangeETag,
+	}, nil
+}
+
+func (b *routedOnlyVRStageBackend) GetWithETagRouted(_ context.Context, key string) ([]byte, string, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, "", err
+	}
+	return v, b.rangeETag, nil
+}
+
+type plainNoVRStageBackend struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (b *plainNoVRStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+func (b *plainNoVRStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+func (b *plainNoVRStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+func (b *plainNoVRStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v))}, nil
+}
+func (b *plainNoVRStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	return "", objstore.ErrConditionalPutMissingETag
+}
+func (b *plainNoVRStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+func (b *plainNoVRStageBackend) OpenGetWithETagRouted(_ context.Context, key string) (io.ReadCloser, string, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(v)), "", nil
+}
+
+func TestStageIncrementalSnapshot_RoutedOnlyVerifiedRangePinsETag(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-rvr-pin")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segData := []byte("routed-only-vr-pin-etag-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	t.Run("direct_routed_only_pins_strong_etag", func(t *testing.T) {
+		raw := &routedOnlyVRStageBackend{
+			data:         map[string][]byte{segKey: segData},
+			statETag:     `W/"weak-stat"`,
+			rangeETag:    `"strong-from-range"`,
+			allowMissing: true,
+		}
+		m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, raw, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-rvr-direct",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-from-range"` {
+			t.Fatalf("RemoteSegments=%+v, want ETag \"strong-from-range\"", m.RemoteSegments)
+		}
+		if raw.routedVRCnt.Load() == 0 {
+			t.Fatalf("expected GetRangeVerifiedRouted to be invoked")
+		}
+	})
+
+	t.Run("metered_routed_only_rejects_weak_etag", func(t *testing.T) {
+		raw := &routedOnlyVRStageBackend{
+			data:         map[string][]byte{segKey: segData},
+			statETag:     `W/"weak-stat"`,
+			rangeETag:    `W/"still-weak"`,
+			allowMissing: true,
+		}
+		wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+		if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-rvr-metered-weak",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); err == nil {
+			t.Fatalf("expected weak ETag to be rejected on metered routed-only VR backend")
+		}
+	})
+
+	t.Run("metered_no_vr_allows_missing_etag", func(t *testing.T) {
+		raw := &plainNoVRStageBackend{data: map[string][]byte{}}
+		wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+		m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-novr-metered",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot on metered non-VR backend: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != "" {
+			t.Fatalf("RemoteSegments=%+v, want empty ETag allowed", m.RemoteSegments)
+		}
+	})
+}

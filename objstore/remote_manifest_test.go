@@ -4924,3 +4924,213 @@ func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
 		t.Fatalf("expected overridden GetRange fallback to be invoked")
 	}
 }
+
+type selfVerifyingEmbeddedMemWrapper struct {
+	*MemoryBackend
+	prefix    string
+	gvCalls   atomic.Int64
+	staleOnce bool
+}
+
+func (w *selfVerifyingEmbeddedMemWrapper) SelfVerifiesRange() bool { return true }
+
+func (w *selfVerifyingEmbeddedMemWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.gvCalls.Add(1)
+	if w.staleOnce && expectedETag != "" {
+		return RangeResponse{}, fmt.Errorf("%w: etag mismatch", ErrRemoteSnapshotStale)
+	}
+	return w.MemoryBackend.GetRangeVerified(ctx, w.prefix+key, offset, length, expectedSize, expectedETag)
+}
+
+func TestCachedRangeReaderAt_SelfVerifyingRejectsStaleETag(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryBackend()
+	data := []byte("self-verifying-stale-etag-payload")
+	sha := sha256HexBytes(data)
+	if err := mem.Put(ctx, "ns/obj.bin", data, "application/octet-stream"); err != nil {
+		t.Fatalf("Put translated: %v", err)
+	}
+	if err := mem.Put(ctx, "obj.bin", bytes.Repeat([]byte("X"), len(data)), "application/octet-stream"); err != nil {
+		t.Fatalf("Put untranslated: %v", err)
+	}
+	w := &selfVerifyingEmbeddedMemWrapper{MemoryBackend: mem, prefix: "ns/", staleOnce: true}
+	r, err := NewCachedRangeReaderAt(w, "obj.bin", sha, int64(len(data)), RangeReaderOptions{
+		ETag:    `"stale-etag"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	buf := make([]byte, len(data))
+	if _, err := r.ReadAt(buf, 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("ReadAt err=%v, want ErrRemoteSnapshotStale", err)
+	}
+	if w.gvCalls.Load() != 1 {
+		t.Fatalf("gvCalls=%d, want 1", w.gvCalls.Load())
+	}
+}
+
+type routedVerifiedThenUnsupportedBackend struct {
+	data           []byte
+	failOffset     int64
+	getRangeCalls  atomic.Int64
+	routedVRCcalls atomic.Int64
+}
+
+func (b *routedVerifiedThenUnsupportedBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *routedVerifiedThenUnsupportedBackend) Get(_ context.Context, _ string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *routedVerifiedThenUnsupportedBackend) Stat(_ context.Context, _ string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data)), ETag: `"v1"`}, nil
+}
+func (b *routedVerifiedThenUnsupportedBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	b.getRangeCalls.Add(1)
+	return append([]byte(nil), b.data[offset:offset+length]...), nil
+}
+func (b *routedVerifiedThenUnsupportedBackend) GetRangeVerifiedRouted(_ context.Context, _ string, offset, length, expectedSize int64, _ string) (RangeResponse, error) {
+	b.routedVRCcalls.Add(1)
+	if offset >= b.failOffset {
+		return RangeResponse{}, errors.ErrUnsupported
+	}
+	return RangeResponse{
+		Data:      append([]byte(nil), b.data[offset:offset+length]...),
+		TotalSize: expectedSize,
+		ETag:      `"v1"`,
+	}, nil
+}
+
+func TestCachedRangeReaderAt_NoUnverifiedFallbackAfterVerifiedRead(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	data := make([]byte, 2*blockSize)
+	copy(data[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(data[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+	sha := sha256HexBytes(data)
+
+	b := &routedVerifiedThenUnsupportedBackend{data: data, failOffset: blockSize}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha, int64(len(data)), RangeReaderOptions{
+		BlockSize: blockSize,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Block 0 succeeds via routed verified read and sets hasVerifiedRead = true.
+	buf0 := make([]byte, 16)
+	if _, err := r.ReadAt(buf0, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	// Block 1 returns ErrUnsupported from routed verified read: must NOT fall
+	// back to unverified GetRange and must NOT cache an unverified block.
+	buf1 := make([]byte, 16)
+	if _, err := r.ReadAt(buf1, blockSize); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadAt block 1 err=%v, want ErrUnsupported", err)
+	}
+	if _, err := r.ReadAt(buf1, blockSize); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("repeat ReadAt block 1 err=%v, want ErrUnsupported (must not have cached unverified block)", err)
+	}
+	if b.getRangeCalls.Load() != 0 {
+		t.Fatalf("getRangeCalls=%d, want 0", b.getRangeCalls.Load())
+	}
+}
+
+type foKeyRewriteMem struct {
+	*MemoryBackend
+	prefix      string
+	statCalls   atomic.Int64
+	getRngCalls atomic.Int64
+}
+
+func (w *foKeyRewriteMem) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+func (w *foKeyRewriteMem) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	w.statCalls.Add(1)
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w *foKeyRewriteMem) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	w.getRngCalls.Add(1)
+	return w.MemoryBackend.GetRange(ctx, w.prefix+key, offset, length)
+}
+
+type foKeyRewriteMemRouted struct {
+	*foKeyRewriteMem
+	routedCalls atomic.Int64
+}
+
+func (w *foKeyRewriteMemRouted) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.routedCalls.Add(1)
+	return w.MemoryBackend.GetRangeVerified(ctx, w.prefix+key, offset, length, expectedSize, expectedETag)
+}
+
+func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("translated-failover-bytes")
+	wrong := []byte("UNTRANSLATED-WRONG-BYTES!")
+
+	seed := func(t *testing.T) (*MemoryBackend, *MemoryBackend) {
+		t.Helper()
+		mem := NewMemoryBackend()
+		if err := mem.Put(ctx, "ns/obj.bin", want, "application/octet-stream"); err != nil {
+			t.Fatalf("seed translated: %v", err)
+		}
+		if err := mem.Put(ctx, "obj.bin", wrong, "application/octet-stream"); err != nil {
+			t.Fatalf("seed untranslated: %v", err)
+		}
+		return mem, NewMemoryBackend()
+	}
+
+	t.Run("routed_verified_preferred", func(t *testing.T) {
+		mem, mirror := seed(t)
+		primary := &foKeyRewriteMemRouted{foKeyRewriteMem: &foKeyRewriteMem{MemoryBackend: mem, prefix: "ns/"}}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(want)), int64(len(want)), "")
+		if err != nil {
+			t.Fatalf("GetRangeVerified: %v", err)
+		}
+		if !bytes.Equal(resp.Data, want) || primary.routedCalls.Load() != 1 {
+			t.Fatalf("data=%q routedCalls=%d, want (%q, 1)", resp.Data, primary.routedCalls.Load(), want)
+		}
+	})
+
+	t.Run("opaque_wrapper_falls_back_to_routed_stat_getrange", func(t *testing.T) {
+		mem, mirror := seed(t)
+		primary := &foKeyRewriteMem{MemoryBackend: mem, prefix: "ns/"}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(want)), int64(len(want)), "")
+		if err != nil {
+			t.Fatalf("GetRangeVerified: %v", err)
+		}
+		if !bytes.Equal(resp.Data, want) || primary.statCalls.Load() != 1 || primary.getRngCalls.Load() != 1 {
+			t.Fatalf("data=%q statCalls=%d getRngCalls=%d, want (%q, 1, 1)", resp.Data, primary.statCalls.Load(), primary.getRngCalls.Load(), want)
+		}
+	})
+
+	t.Run("self_verifying_wrapper_allowed", func(t *testing.T) {
+		mem, mirror := seed(t)
+		primary := &selfVerifyingEmbeddedMemWrapper{MemoryBackend: mem, prefix: "ns/"}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(want)), int64(len(want)), "")
+		if err != nil {
+			t.Fatalf("GetRangeVerified: %v", err)
+		}
+		if !bytes.Equal(resp.Data, want) || primary.gvCalls.Load() != 1 {
+			t.Fatalf("data=%q gvCalls=%d, want (%q, 1)", resp.Data, primary.gvCalls.Load(), want)
+		}
+	})
+}

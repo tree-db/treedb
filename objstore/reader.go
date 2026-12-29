@@ -81,9 +81,7 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	if v, ok := backend.(RoutedVerifiedRangeBackend); ok {
 		rvr = v
 	}
-	if canUseUnroutedOptionalMethod(backend, verifiedRangeBackendType) {
-		vr, _ = backend.(VerifiedRangeBackend)
-	}
+	vr, _ = unroutedVerifiedRangeBackend(backend)
 	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -159,20 +157,24 @@ type rangeSource struct {
 	key            string
 	size           int64
 
-	etagMu sync.Mutex
-	etag   string
+	etagMu          sync.Mutex
+	etag            string
+	hasVerifiedRead bool
 }
 
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
+	alreadyVerified := r.hasVerifiedRead
 	r.etagMu.Unlock()
 
 	var (
-		raw      []byte
-		respETag string
-		err      error
-		handled  bool
+		raw        []byte
+		respETag   string
+		err        error
+		routedErr  error
+		handled    bool
+		verifiedOK bool
 	)
 	if r.routedVerified != nil {
 		res, verr := r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
@@ -184,6 +186,9 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			raw = res.Data
 			respETag = res.ETag
 			handled = true
+			verifiedOK = true
+		} else {
+			routedErr = verr
 		}
 	}
 	if !handled && r.verified != nil {
@@ -195,22 +200,37 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		raw = res.Data
 		respETag = res.ETag
 		handled = true
+		verifiedOK = true
 	}
 	if !handled {
+		r.etagMu.Lock()
+		alreadyVerified = r.hasVerifiedRead
+		r.etagMu.Unlock()
+		if alreadyVerified {
+			if routedErr != nil {
+				return nil, routedErr
+			}
+			return nil, errors.ErrUnsupported
+		}
 		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if int64(len(raw)) == fetchLen && respETag != "" {
+	if int64(len(raw)) == fetchLen {
 		r.etagMu.Lock()
-		if r.etag == "" {
-			r.etag = respETag
-		} else if r.etag != respETag {
-			got := r.etag
-			r.etagMu.Unlock()
-			return raw, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, got, respETag, r.key)
+		if respETag != "" {
+			if r.etag == "" {
+				r.etag = respETag
+			} else if r.etag != respETag {
+				got := r.etag
+				r.etagMu.Unlock()
+				return raw, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, got, respETag, r.key)
+			}
+		}
+		if verifiedOK {
+			r.hasVerifiedRead = true
 		}
 		r.etagMu.Unlock()
 	}

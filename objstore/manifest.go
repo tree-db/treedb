@@ -653,15 +653,18 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 		if transparentDepth >= maxBackendUnwrapDepth {
 			return false
 		}
-		if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
-			return false
-		}
 		if fwd, ok := cur.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
 			next := uw.UnwrapTransparentBackend()
 			if next == nil {
 				return false
 			}
 			return primarySupportsVerifiedRangeWithSeen(next, seenFailover, seenWrappers, transparentDepth+1)
+		}
+		if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
+			return true
+		}
+		if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
+			return false
 		}
 		// Do not blindly treat a promoted FailoverBackend.GetRangeVerified as
 		// self-verifying on a transparent wrapper that embeds *FailoverBackend.
@@ -687,8 +690,30 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 		return pvr.PrimarySupportsVerifiedRange()
 	}
 	// 5. Leaf backend.
+	if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
+		return true
+	}
 	_, hasVR := cur.(VerifiedRangeBackend)
 	return hasVR
+}
+
+// unroutedVerifiedRangeBackend returns b as a VerifiedRangeBackend when
+// calling b.GetRangeVerified directly is safe: either b explicitly opts in via
+// SelfVerifyingRangeBackend or b does not inherit VerifiedRangeBackend through
+// an opaque embedded struct.
+func unroutedVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	if b == nil {
+		return nil, false
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		vr, hasVR := b.(VerifiedRangeBackend)
+		return vr, hasVR
+	}
+	if canUseUnroutedOptionalMethod(b, verifiedRangeBackendType) {
+		vr, hasVR := b.(VerifiedRangeBackend)
+		return vr, hasVR
+	}
+	return nil, false
 }
 
 func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
@@ -1754,9 +1779,8 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, err
 	}
 	_, origIsVR := backend.(VerifiedRangeBackend)
-	_, authIsVR := authBackend.(VerifiedRangeBackend)
-	conflictRequireETag := (origIsVR && primarySupportsVerifiedRangeThroughTransparent(backend)) ||
-		(authIsVR && primarySupportsVerifiedRangeThroughTransparent(authBackend))
+	conflictRequireETag := primarySupportsVerifiedRangeThroughTransparent(backend) ||
+		primarySupportsVerifiedRangeThroughTransparent(authBackend)
 	requireRangeETag := expected != nil && conflictRequireETag
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)

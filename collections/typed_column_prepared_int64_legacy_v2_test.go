@@ -71,6 +71,9 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 	skip(2)  // reserved
 	skip(8)  // manifest_bytes
 	skip(20) // descriptor section (offset i64 + length i64 + checksum u32)
+	headerEndV2 := off
+	skip(20) // v3 dictionary_index_header section (stripped when downgrading to legacy v2)
+	bodyStartV3 := off
 	colCount := int(readU32())
 	found := false
 	for i := 0; i < colCount; i++ {
@@ -109,6 +112,34 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 	}
 	if !found {
 		t.Fatalf("layout contract column %q not found", targetColumn)
+	}
+	// Downgrade the persisted layout_contract section from v3 to authentic legacy v2:
+	// set version=2, strip the 20-byte DictionaryIndexHeader, and update manifest section Length/RawBytes.
+	binary.LittleEndian.PutUint16(buf[0:2], 2)
+	v2Len := len(buf) - (bodyStartV3 - headerEndV2)
+	copy(buf[headerEndV2:v2Len], buf[bodyStartV3:])
+	clear(buf[v2Len:])
+	secCount := binary.LittleEndian.Uint32(out[28:32])
+	mOff := 32
+	updatedManifest := false
+	for i := uint32(0); i < secCount; i++ {
+		entryStart := mOff
+		mOff += 56
+		nameLen := int(binary.LittleEndian.Uint32(out[mOff : mOff+4]))
+		mOff += 4
+		secName := string(out[mOff : mOff+nameLen])
+		mOff += nameLen
+		colLen := int(binary.LittleEndian.Uint32(out[mOff : mOff+4]))
+		mOff += 4 + colLen
+		if secName == "writer_layout_contract" {
+			binary.LittleEndian.PutUint64(out[entryStart+12:entryStart+20], uint64(v2Len))
+			binary.LittleEndian.PutUint64(out[entryStart+48:entryStart+56], uint64(v2Len))
+			updatedManifest = true
+			break
+		}
+	}
+	if !updatedManifest {
+		t.Fatalf("manifest missing writer_layout_contract section")
 	}
 	return out
 }

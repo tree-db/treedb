@@ -90,10 +90,10 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 	// reserve its fixed payload too for tiny/empty parts.
 	n.add(rowLocatorContiguousPayloadBytes + 4)
 	n.product(int64(rows), 32)
-	// Layout contract: fixed header; scalar/vector column metadata (no offset
+	// Layout contract: fixed v3 header (76 bytes); scalar/vector column metadata (no offset
 	// list extensions/dictionaries); 88 bytes per block. Logical strings owned
 	// by image options are included rather than assuming their spelling.
-	n.add(56 + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
+	n.add(76 + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
 	n.product(g, 2*88)
 	n.product(int64(rows), binary.MaxVarintLen64)
 	n.product(int64(rows), 4*int64(v.FixedWidthElements))

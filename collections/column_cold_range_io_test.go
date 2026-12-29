@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -183,11 +185,15 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
 	}
-	if fast.partID != full.PartID || fast.rows != full.Rows || fast.imageVersion != full.ImageVersion || fast.manifestBytes != full.ManifestBytes {
-		t.Fatalf("header mismatch: fast=%+v full=(part=%d rows=%d ver=%d manifest=%d)", fast, full.PartID, full.Rows, full.ImageVersion, full.ManifestBytes)
+	if fast.version != full.Version || fast.partID != full.PartID || fast.rows != full.Rows || fast.imageVersion != full.ImageVersion || fast.manifestBytes != full.ManifestBytes {
+		t.Fatalf("header mismatch: fast=%+v full=(ver=%d part=%d rows=%d imgver=%d manifest=%d)", fast, full.Version, full.PartID, full.Rows, full.ImageVersion, full.ManifestBytes)
 	}
 	if fast.descriptor != full.Descriptor {
 		t.Fatalf("descriptor mismatch: fast=%+v full=%+v", fast.descriptor, full.Descriptor)
+	}
+	wantHasDictHdr := full.DictionaryIndexHeader != (typedcolumn.ColumnPartLayoutContractSection{})
+	if fast.hasDictIndexHeader != wantHasDictHdr || fast.dictIndexHeader != full.DictionaryIndexHeader {
+		t.Fatalf("dictIndexHeader mismatch: fast=(%v,%+v) full=(%v,%+v)", fast.hasDictIndexHeader, fast.dictIndexHeader, wantHasDictHdr, full.DictionaryIndexHeader)
 	}
 	if len(fast.columns) != len(full.Columns) {
 		t.Fatalf("column count=%d want %d", len(fast.columns), len(full.Columns))
@@ -209,6 +215,20 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 		if got.hasDictionary && got.dictionary != want.DictionarySection {
 			t.Fatalf("col %q dict section=%+v want %+v", want.Name, got.dictionary, want.DictionarySection)
 		}
+	}
+
+	// Legacy v2 contract parity: strip the 20-byte DictionaryIndexHeader and set version=2.
+	v2ContractBytes := dictContractV3DowngradeContractBytesToV2(t, contractBytes)
+	fullV2, err := typedcolumn.DecodeColumnPartLayoutContract(v2ContractBytes)
+	if err != nil {
+		t.Fatalf("DecodeColumnPartLayoutContract(v2): %v", err)
+	}
+	fastV2, err := parseColumnPartLayoutChecksumsFast(v2ContractBytes)
+	if err != nil {
+		t.Fatalf("parseColumnPartLayoutChecksumsFast(v2): %v", err)
+	}
+	if fastV2.version != 2 || fullV2.Version != 2 || fastV2.hasDictIndexHeader || fastV2.descriptor != fullV2.Descriptor || len(fastV2.columns) != len(fullV2.Columns) {
+		t.Fatalf("v2 parity mismatch: fast=%+v full.Version=%d", fastV2, fullV2.Version)
 	}
 
 	// Negative cases: truncated, trailing byte, non-zero reserved field.
@@ -577,14 +597,22 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 	t.Run("corrupt_compact_dictionary_section", func(t *testing.T) {
 		col, d, ref, img, cleanup := newFixture(t)
 		defer cleanup()
-		dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
-		if !ok || dictSec.Length == 0 {
-			t.Fatalf("missing dictionaries section")
+		contractSec, err := img.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
 		}
-		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(dictSec.Offset+dictSec.Length/2))
+		contract, err := typedcolumn.DecodeColumnPartLayoutContract(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		if err != nil {
+			t.Fatalf("DecodeColumnPartLayoutContract: %v", err)
+		}
+		smallTagContract, ok := contract.Column("small_tag")
+		if !ok || smallTagContract.DictionarySection.Length == 0 {
+			t.Fatalf("missing small_tag dictionary contract: ok=%v sec=%+v", ok, smallTagContract.DictionarySection)
+		}
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(smallTagContract.DictionarySection.Offset+smallTagContract.DictionarySection.Length/2))
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 
-		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
 			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
 		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "checksum") {
@@ -594,7 +622,8 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 
 	t.Run("corrupt_large_indexed_v2_dictionary_section", func(t *testing.T) {
 		// Build a part with an indexed-v2 dictionary section > 256 KiB and verify
-		// that flipping a byte in the dictionary payload fails closed with checksum.
+		// that flipping the last byte (inside s_b's dictionary block) leaves a cold
+		// scan of uncorrupted s_a succeeding while scanning s_b fails closed.
 		d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
 		if err != nil {
 			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
@@ -669,11 +698,20 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(dictSec.Offset+dictSec.Length-1))
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 
+		// Scanning only s_a must NOT touch s_b's corrupted dictionary block.
 		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"s_a"}, ColumnarBatchScanOptions{
 			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
 		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err != nil {
+			t.Fatalf("CachedVerify scan of untouched s_a failed unexpectedly: %v", err)
+		}
+
+		// Scanning s_b MUST fail closed with checksum failure!
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"s_b"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "checksum") {
-			t.Fatalf("CachedVerify corrupt large indexed-v2 dict err=%v want checksum failure", err)
+			t.Fatalf("CachedVerify corrupt large indexed-v2 dict s_b err=%v want checksum failure", err)
 		}
 	})
 
@@ -938,4 +976,367 @@ func BenchmarkColdMetadataAgg_WideTable(b *testing.B) {
 		totalSecCRC += columnAssetSectionChecksumBytes.Load() - secBefore
 	}
 	b.ReportMetric(float64(totalFullCRC+totalSecCRC)/float64(b.N), "crc-bytes/op")
+}
+
+func dictContractV3DowngradeContractBytesToV2(t *testing.T, v3Bytes []byte) []byte {
+	t.Helper()
+	if len(v3Bytes) < columnPartLayoutContractV3HeaderBytes {
+		t.Fatalf("v3 contract bytes too short: %d", len(v3Bytes))
+	}
+	out := make([]byte, 0, len(v3Bytes)-columnPartLayoutContractSectionBytes)
+	out = append(out, v3Bytes[:52]...)
+	out = append(out, v3Bytes[72:]...)
+	binary.LittleEndian.PutUint16(out[0:2], 2)
+	return out
+}
+
+func dictContractV3BuildLargeStringDictCollection(t *testing.T, numParts, rowsPerPart int) (*Collection, *backenddb.DB, func()) {
+	t.Helper()
+	d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	cleanup := func() {
+		if d != nil {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+		}
+		_ = cleanupErr()
+	}
+	mgr := NewCollectionManager(d)
+	cols := []ColumnStoreColumn{
+		{Name: "small_tag", Path: "small_tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "small_tag_2", Path: "small_tag_2", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "large_url_0", Path: "large_url_0", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "large_url_1", Path: "large_url_1", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "large_url_2", Path: "large_url_2", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "large_url_3", Path: "large_url_3", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+		DocumentFormat:      DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		cleanup()
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "dict_v3_cold_io", Options: colOpts}); err != nil {
+		cleanup()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("dict_v3_cold_io")
+	if err != nil {
+		cleanup()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for r := 0; r < rowsPerPart; r++ {
+			seed := uint64(p*1_000_003 + r + 1)
+			mix := func(salt uint64) string {
+				h1 := (seed*0x9e3779b97f4a7c15 + salt) ^ (seed >> 3)
+				h2 := (h1*0xbf58476d1ce4e5b9 + salt*7) ^ (h1 >> 17)
+				h3 := (h2*0x94d049bb133111eb + salt*13) ^ (h2 >> 19)
+				h4 := (h3*0x2545f4914f6cdd1d + salt*29) ^ (h3 >> 23)
+				return fmt.Sprintf("https://cdn.example.invalid/%016x/%016x/%016x/%016x", h1, h2, h3, h4)
+			}
+			row := map[string]any{
+				"small_tag":   fmt.Sprintf("tag_%02d", (p+r)%16),
+				"small_tag_2": fmt.Sprintf("grp_%02d", (p*3+r)%16),
+				"large_url_0": mix(1),
+				"large_url_1": mix(2),
+				"large_url_2": mix(3),
+				"large_url_3": mix(4),
+			}
+			raw, err := json.Marshal(row)
+			if err != nil {
+				cleanup()
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ids[r] = []byte(fmt.Sprintf("p%02d_r%06d", p, r))
+			docs[r] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			cleanup()
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+	return col, d, cleanup
+}
+
+func dictContractV3InspectFirstPart(t *testing.T, col *Collection, d *backenddb.DB) (ColumnAssetRef, typedcolumn.ColumnPartImage, typedcolumn.ColumnPartLayoutContract) {
+	t.Helper()
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	ref := view.TypedColumnPartRefs[0].Ref
+	closeView()
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("read part: %v", err)
+	}
+	img, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+	contractSec, err := img.LayoutContractSection()
+	if err != nil {
+		t.Fatalf("LayoutContractSection: %v", err)
+	}
+	contract, err := typedcolumn.DecodeColumnPartLayoutContract(raw[contractSec.Offset : contractSec.Offset+contractSec.Length])
+	if err != nil {
+		t.Fatalf("DecodeColumnPartLayoutContract: %v", err)
+	}
+	return ref, img, contract
+}
+
+func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap view requires unix platform")
+	}
+	ctx := context.Background()
+
+	t.Run("cold_scan_and_metadata_agg_reduction_gt_10x", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 2, 2048)
+		defer cleanup()
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		var totalDictBytes int64
+		for _, pref := range view.TypedColumnPartRefs {
+			raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(d.ColumnAssetRootDir(), pref.Ref, nil, ColumnAssetReadIntegrityVerify)
+			if err != nil {
+				closeView()
+				t.Fatalf("read part: %v", err)
+			}
+			img, err := typedcolumn.ParseColumnPartImage(raw)
+			if err != nil {
+				closeView()
+				t.Fatalf("ParseColumnPartImage: %v", err)
+			}
+			dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
+			if !ok {
+				closeView()
+				t.Fatalf("missing dictionaries section")
+			}
+			totalDictBytes += int64(dictSec.Length)
+		}
+		closeView()
+		if totalDictBytes < 512<<10 {
+			t.Fatalf("expected large totalDictBytes >= 512 KiB, got %d", totalDictBytes)
+		}
+
+		// 1. Cold ScanProjectedColumnsParallel on small_tag: >10x reduction vs monolithic dict bytes!
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		fullBefore := columnAssetFullChecksumBytes.Load()
+		secBefore := columnAssetSectionChecksumBytes.Load()
+		var rowsSeen atomic.Int64
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+			Workers:          2,
+			ReadIntegrity:    ColumnAssetReadIntegrityCachedVerify,
+			ZeroCopyGranules: true,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			rowsSeen.Add(int64(batch.Rows))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("cold ScanProjectedColumnsParallel(small_tag): %v", err)
+		}
+		if rowsSeen.Load() != 2*2048 {
+			t.Fatalf("rowsSeen=%d want %d", rowsSeen.Load(), 2*2048)
+		}
+		scanFullCRC := columnAssetFullChecksumBytes.Load() - fullBefore
+		scanSecCRC := columnAssetSectionChecksumBytes.Load() - secBefore
+		if scanFullCRC != 0 {
+			t.Fatalf("cold ScanProjectedColumnsParallel ran full-part CRC on %d bytes", scanFullCRC)
+		}
+		scanRatio := float64(totalDictBytes) / float64(scanSecCRC)
+		t.Logf("cold ScanProjectedColumnsParallel(small_tag): totalDictBytes=%d scanSecCRC=%d (%.1fx reduction)", totalDictBytes, scanSecCRC, scanRatio)
+		if scanRatio <= 10.0 {
+			t.Fatalf("expected >10x reduction in section checksum bytes on cold scan of small_tag, got %.2fx (totalDict=%d secCRC=%d)", scanRatio, totalDictBytes, scanSecCRC)
+		}
+
+		// 2. Cold QueryColumnMetadataAggregates on small_tag: >10x reduction vs monolithic dict bytes!
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		fullBefore = columnAssetFullChecksumBytes.Load()
+		secBefore = columnAssetSectionChecksumBytes.Load()
+		aggRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggMin, Column: "small_tag"},
+			{Op: ColumnMetadataAggMax, Column: "small_tag"},
+		})
+		if err != nil {
+			t.Fatalf("cold QueryColumnMetadataAggregates(small_tag): %v", err)
+		}
+		if aggRes.Values[0].String != "tag_00" || aggRes.Values[1].String != "tag_15" {
+			t.Fatalf("unexpected min/max=%q/%q want tag_00/tag_15", aggRes.Values[0].String, aggRes.Values[1].String)
+		}
+		aggFullCRC := columnAssetFullChecksumBytes.Load() - fullBefore
+		aggSecCRC := columnAssetSectionChecksumBytes.Load() - secBefore
+		if aggFullCRC != 0 {
+			t.Fatalf("cold QueryColumnMetadataAggregates ran full-part CRC on %d bytes", aggFullCRC)
+		}
+		aggRatio := float64(totalDictBytes) / float64(aggSecCRC)
+		t.Logf("cold QueryColumnMetadataAggregates(small_tag): totalDictBytes=%d aggSecCRC=%d (%.1fx reduction)", totalDictBytes, aggSecCRC, aggRatio)
+		if aggRatio <= 10.0 {
+			t.Fatalf("expected >10x reduction in section checksum bytes on cold metadata agg of small_tag, got %.2fx (totalDict=%d secCRC=%d)", aggRatio, totalDictBytes, aggSecCRC)
+		}
+	})
+
+	t.Run("multi_column_scan_verifies_second_requested_column_and_isolates_unrequested", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 1024)
+		defer cleanup()
+		ref, _, contract := dictContractV3InspectFirstPart(t, col, d)
+		small2Contract, ok := contract.Column("small_tag_2")
+		if !ok || small2Contract.DictionarySection.Length == 0 {
+			t.Fatalf("missing small_tag_2 dictionary contract")
+		}
+		// Corrupt the 2nd requested string column's dictionary block.
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(small2Contract.DictionarySection.Offset+small2Contract.DictionarySection.Length/2))
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		// Scanning ONLY small_tag must succeed (small_tag_2 is unrequested).
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err != nil {
+			t.Fatalf("scan of uncorrupted small_tag failed: %v", err)
+		}
+
+		// Multi-column scan of ["small_tag", "small_tag_2"] MUST verify BOTH and fail closed on small_tag_2!
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"small_tag", "small_tag_2"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("multi-column scan with corrupt 2nd column err=%v want checksum failure", err)
+		}
+
+		// Multi-column QueryColumnMetadataAggregates MUST also verify BOTH and fail closed on small_tag_2!
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		_, err = col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggMin, Column: "small_tag"},
+			{Op: ColumnMetadataAggMin, Column: "small_tag_2"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("multi-column metadata agg with corrupt 2nd column err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("corrupt_v2_dictionary_index_header_fails_closed", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 1024)
+		defer cleanup()
+		ref, _, contract := dictContractV3InspectFirstPart(t, col, d)
+		if contract.DictionaryIndexHeader.Length <= 0 {
+			t.Fatalf("expected non-empty DictionaryIndexHeader, got %+v", contract.DictionaryIndexHeader)
+		}
+		// Flip a byte inside the v2 dictionary index header.
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(contract.DictionaryIndexHeader.Offset+contract.DictionaryIndexHeader.Length/2))
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("scan with corrupt v2 dict index header err=%v want checksum failure", err)
+		}
+
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		_, err = col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggMin, Column: "small_tag"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("metadata agg with corrupt v2 dict index header err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("corrupt_unrequested_large_dict_block_not_touched", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 1024)
+		defer cleanup()
+		ref, _, contract := dictContractV3InspectFirstPart(t, col, d)
+		large0, ok := contract.Column("large_url_0")
+		if !ok || large0.DictionarySection.Length == 0 {
+			t.Fatalf("missing large_url_0 dictionary contract")
+		}
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(large0.DictionarySection.Offset+large0.DictionarySection.Length/2))
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		// Scanning small_tag or aggregating small_tag does NOT touch large_url_0.
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err != nil {
+			t.Fatalf("scan of small_tag touched corrupted unrequested large_url_0: %v", err)
+		}
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		aggRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggMin, Column: "small_tag"},
+		})
+		if err != nil || aggRes.Values[0].String != "tag_00" {
+			t.Fatalf("metadata agg of small_tag err=%v res=%+v", err, aggRes)
+		}
+
+		// Requesting large_url_0 MUST fail closed with checksum failure!
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"large_url_0"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("scan of corrupted large_url_0 err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("legacy_v2_monolithic_dict_verification_compat", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 512)
+		defer cleanup()
+		ref, img, contract := dictContractV3InspectFirstPart(t, col, d)
+		dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
+		if !ok {
+			t.Fatalf("missing dictionaries section")
+		}
+		fullDictSec := typedcolumn.ColumnPartLayoutContractSection{
+			Offset:   dictSec.Offset,
+			Length:   dictSec.Length,
+			Checksum: crc.Checksum(img.Bytes[dictSec.Offset : dictSec.Offset+dictSec.Length]),
+		}
+		legacyLC := &columnPartLayoutChecksums{
+			version:            2,
+			partID:             contract.PartID,
+			rows:               contract.Rows,
+			imageVersion:       contract.ImageVersion,
+			manifestBytes:      contract.ManifestBytes,
+			descriptor:         contract.Descriptor,
+			hasDictIndexHeader: false,
+			columns: map[string]columnPartColumnLayoutChecksums{
+				"small_tag":   {dictionary: fullDictSec, hasDictionary: true},
+				"large_url_0": {dictionary: fullDictSec, hasDictionary: true},
+			},
+		}
+		rc := columnPhysicalAssetReadCache{rootDir: d.ColumnAssetRootDir()}
+		pview := columnPhysicalAssetProjectedView{raw: img.Bytes, sectionScoped: true}
+
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, legacyLC, []string{"small_tag"}); err != nil {
+			t.Fatalf("legacy v2 monolithic dict verify failed: %v", err)
+		}
+		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, legacyLC, map[string]typedColumnAdapterDictionaryMode{"small_tag": {Forward: true}}); err != nil {
+			t.Fatalf("legacy v2 monolithic dict modes verify failed: %v", err)
+		}
+
+		// Flipping a byte in the monolithic section fails closed under legacy v2.
+		corruptRaw := bytes.Clone(img.Bytes)
+		corruptRaw[dictSec.Offset+dictSec.Length-1] ^= 0xff
+		corruptPview := columnPhysicalAssetProjectedView{raw: corruptRaw, sectionScoped: true}
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, corruptPview, img, nil, legacyLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("legacy v2 corrupt monolithic dict err=%v want checksum failure", err)
+		}
+	})
 }

@@ -1319,6 +1319,7 @@ type RemoteHandle struct {
 	backend            Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 }
 
 // Close closes the underlying TreeDB instance and all remote readers.
@@ -1385,7 +1386,7 @@ func (h *RemoteHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*CachedRangeR
 	if h == nil {
 		return nil, errors.New("objstore: RemoteHandle is nil")
 	}
-	rd, err := OpenRemoteAssetReader(h.backend, h.prefix, ref, h.readerOpts)
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.backend, h.prefix, ref, h.readerOpts, h.manifestReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -1419,6 +1420,7 @@ type RemoteBackendHandle struct {
 	storageBackend     Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 }
 
 // Close closes the underlying backend DB and all remote readers.
@@ -1489,7 +1491,7 @@ func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*Cache
 	if h == nil {
 		return nil, errors.New("objstore: RemoteBackendHandle is nil")
 	}
-	rd, err := OpenRemoteAssetReader(h.storageBackend, h.prefix, ref, h.readerOpts)
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.storageBackend, h.prefix, ref, h.readerOpts, h.manifestReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -1511,6 +1513,10 @@ func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*Cache
 // using backend and opts, sharing the same DisableDataCache, telemetry, and
 // ETag/Content-Range verification path as mounted snapshot segments.
 func OpenRemoteAssetReader(backend Backend, prefix string, ref RemoteObjectRef, opts RangeReaderOptions) (*CachedRangeReaderAt, error) {
+	return openRemoteAssetReaderWithReplicaPin(backend, prefix, ref, opts, "")
+}
+
+func openRemoteAssetReaderWithReplicaPin(backend Backend, prefix string, ref RemoteObjectRef, opts RangeReaderOptions, initialPinReplica string) (*CachedRangeReaderAt, error) {
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
@@ -1520,7 +1526,7 @@ func OpenRemoteAssetReader(backend Backend, prefix string, ref RemoteObjectRef, 
 	if opts.ETag == "" {
 		opts.ETag = ref.ETag
 	}
-	return NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, ref.ObjectKey), ref.SHA256, ref.Bytes, opts)
+	return newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, ref.ObjectKey), ref.SHA256, ref.Bytes, opts, initialPinReplica)
 }
 
 func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
@@ -3830,6 +3836,7 @@ type preparedRemoteOpen struct {
 	backend            Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 	dbOpts             treedb.Options
 }
 
@@ -3868,7 +3875,8 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		manifestRelKey = DefaultManifestFileName
 	}
 	manifestFullKey := joinPrefixKey(prefix, manifestRelKey)
-	manifestRaw, err := backend.Get(ctx, manifestFullKey)
+	manifestRec := &replicaPathRecorder{}
+	manifestRaw, err := backend.Get(withReplicaPathRecorder(ctx, manifestRec), manifestFullKey)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
 	}
@@ -4042,7 +4050,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	for _, seg := range manifest.RemoteSegments {
 		segOpts := baseReaderOpts
 		segOpts.ETag = seg.ETag
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, segOpts)
+		rd, err := newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, segOpts, manifestRec.path)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for segment %q: %w", seg.Path, err)
@@ -4059,7 +4067,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	for _, asset := range manifest.RemoteColumnAssets {
 		assetOpts := baseReaderOpts
 		assetOpts.ETag = asset.ETag
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, assetOpts)
+		rd, err := newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, assetOpts, manifestRec.path)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for column asset %q: %w", asset.Path, err)
@@ -4102,6 +4110,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		backend:            backend,
 		prefix:             prefix,
 		readerOpts:         baseReaderOpts,
+		manifestReplica:    manifestRec.path,
 		dbOpts:             dbOpts,
 	}, nil
 }
@@ -4143,6 +4152,7 @@ func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backe
 		backend:            prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }
 
@@ -4188,6 +4198,7 @@ func OpenHybridSnapshot(ctx context.Context, localDir string, backend Backend, p
 		backend:            prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }
 
@@ -4229,5 +4240,6 @@ func OpenRemoteBackend(ctx context.Context, localIndexDir string, backend Backen
 		storageBackend:     prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }

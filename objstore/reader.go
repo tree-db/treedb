@@ -61,6 +61,10 @@ type CachedRangeReaderAt remotereader.Reader
 // object at key with immutable content hash segmentSHA256 and exact byte length
 // size.
 func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int64, opts RangeReaderOptions) (*CachedRangeReaderAt, error) {
+	return newCachedRangeReaderAtWithReplicaPin(backend, key, segmentSHA256, size, opts, "")
+}
+
+func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 string, size int64, opts RangeReaderOptions, initialPinReplica string) (*CachedRangeReaderAt, error) {
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
@@ -90,7 +94,31 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 		rvr = nil
 		vr = nil
 	}
-	source := rangeSource{backend: backend, failover: fo, failoverMeters: meters, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, isFailover: isFailover, key: cleanedKey, size: size, etag: opts.ETag}
+	var replicaPins map[string]string
+	if opts.ETag != "" {
+		pinKey := ""
+		if fo != nil {
+			pinKey = initialPinReplica
+			if pinKey == "" {
+				pinKey = defaultPrimaryReplicaPath(fo)
+			}
+		}
+		replicaPins = map[string]string{pinKey: opts.ETag}
+	}
+	source := rangeSource{
+		backend:        backend,
+		failover:       fo,
+		failoverMeters: meters,
+		routedVerified: rvr,
+		verified:       vr,
+		hasVerifier:    hasVerifier,
+		isFailover:     isFailover,
+		initialPinned:  opts.ETag != "",
+		key:            cleanedKey,
+		sha:            sha,
+		size:           size,
+		replicaPins:    replicaPins,
+	}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
 		PrefetchBlocks:      opts.PrefetchBlocks,
@@ -316,39 +344,69 @@ type rangeSource struct {
 	verified       VerifiedRangeBackend
 	hasVerifier    bool
 	isFailover     bool
+	initialPinned  bool
 	key            string
+	sha            string
 	size           int64
 
-	etagMu sync.Mutex
-	etag   string
-	mode   rangeReadMode
+	etagMu      sync.Mutex
+	replicaPins map[string]string
+	mode        rangeReadMode
+}
+
+func (r *rangeSource) pinForReplica(replicaPath string) string {
+	r.etagMu.Lock()
+	pin := r.replicaPins[replicaPath]
+	r.etagMu.Unlock()
+	return pin
+}
+
+func (r *rangeSource) hasAnyPin() bool {
+	r.etagMu.Lock()
+	ok := len(r.replicaPins) > 0
+	r.etagMu.Unlock()
+	return ok
 }
 
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
-	expectedETag := r.etag
+	expectedETag := r.replicaPins[""]
 	verifiedModeLatched := r.mode == rangeModeVerified
 	// When a failover reader has verified-range capability (e.g. a verified
-	// mirror with FallbackOnNotFound: true) and is pinned by an ETag, disallow
-	// raw primary results so the read routes through the verified mirror.
-	allowRaw := !verifiedModeLatched && !(r.hasVerifier && expectedETag != "")
+	// mirror with FallbackOnNotFound: true) and was explicitly pinned at open
+	// time, disallow raw primary results so the read routes through the
+	// verified mirror. Retaining a raw primary ETag on an unpinned reader does
+	// not disable raw primary reads.
+	allowRaw := !verifiedModeLatched && !(r.hasVerifier && r.initialPinned)
 	r.etagMu.Unlock()
 
 	var (
-		raw        []byte
-		respETag   string
-		err        error
-		routedErr  error
-		handled    bool
-		verifiedOK bool
+		raw           []byte
+		respETag      string
+		servedReplica string
+		err           error
+		routedErr     error
+		handled       bool
+		verifiedOK    bool
 	)
 	if r.failover != nil {
 		// Validate metadata (verified range when supported, or non-atomic
 		// Stat+GetRange on base-only candidates) strictly on the exact
 		// candidate backend that serves the range bytes. This also keeps a
 		// verified mirror available when a base-only primary's circuit opens.
+		req := cachedFailoverReadReq{
+			key:                 r.key,
+			offset:              startOff,
+			length:              fetchLen,
+			expectedSize:        r.size,
+			expectedSHA:         r.sha,
+			allowRaw:            allowRaw,
+			verifiedModeLatched: verifiedModeLatched,
+			pinLookup:           r.pinForReplica,
+			hasAnyPin:           r.hasAnyPin,
+		}
 		start := time.Now()
-		data, etag, verified, ferr := r.failover.readRangeForCachedReader(ctx, r.key, startOff, fetchLen, r.size, expectedETag, allowRaw, verifiedModeLatched)
+		data, etag, rp, verified, ferr := r.failover.readRangeForCachedReader(ctx, req)
 		elapsed := time.Since(start)
 		for _, m := range r.failoverMeters {
 			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
@@ -358,6 +416,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		}
 		raw = data
 		respETag = etag
+		servedReplica = rp
 		handled = true
 		verifiedOK = verified
 	}
@@ -395,7 +454,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// same replica). Plain non-failover backends preserve legacy GetRange
 		// reads even with a nonempty manifest ETag.
 		r.etagMu.Lock()
-		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.etag != "" || expectedETag != ""))
+		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.initialPinned || r.replicaPins[""] != "" || expectedETag != ""))
 		r.etagMu.Unlock()
 		if disallowRaw {
 			if routedErr != nil {
@@ -420,22 +479,41 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 				return nil, errors.ErrUnsupported
 			}
 			if respETag != "" {
-				if r.etag == "" {
-					r.etag = respETag
-				} else if r.etag != respETag {
-					got := r.etag
+				pinned := r.replicaPins[servedReplica]
+				if pinned == "" {
+					if isStrongETag(respETag) {
+						if r.replicaPins == nil {
+							r.replicaPins = make(map[string]string, 2)
+						}
+						r.replicaPins[servedReplica] = normalizeETag(respETag)
+					}
+				} else if !etagsMatch(respETag, pinned) {
 					r.etagMu.Unlock()
-					return raw, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, got, respETag, r.key)
+					return nil, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, respETag, r.key)
 				}
 			}
 			r.mode = rangeModeVerified
 		} else {
-			if r.mode == rangeModeVerified || (r.hasVerifier && r.etag != "") {
+			if r.mode == rangeModeVerified || (r.hasVerifier && r.initialPinned) {
 				r.etagMu.Unlock()
 				if routedErr != nil {
 					return nil, routedErr
 				}
 				return nil, errors.ErrUnsupported
+			}
+			if r.failover != nil && respETag != "" {
+				pinned := r.replicaPins[servedReplica]
+				if pinned == "" {
+					if isStrongETag(respETag) {
+						if r.replicaPins == nil {
+							r.replicaPins = make(map[string]string, 2)
+						}
+						r.replicaPins[servedReplica] = normalizeETag(respETag)
+					}
+				} else if !etagsMatch(respETag, pinned) {
+					r.etagMu.Unlock()
+					return nil, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, respETag, r.key)
+				}
 			}
 			r.mode = rangeModeRaw
 		}

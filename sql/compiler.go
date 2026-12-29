@@ -939,9 +939,14 @@ func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) 
 	if c.isForeignPrefix(id.Parts[0]) {
 		return id.Parts[1:], true
 	}
-	if c.joinTable != "" && !strings.Contains(c.joinTable, ".") && len(id.Parts) >= 3 &&
-		strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.joinTable {
-		return id.Parts[2:], true
+	if c.joinTable != "" {
+		if strings.Contains(c.joinTable, ".") {
+			if len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == c.joinTable {
+				return id.Parts[2:], true
+			}
+		} else if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.joinTable {
+			return id.Parts[2:], true
+		}
 	}
 	return nil, false
 }
@@ -2582,7 +2587,11 @@ func (c *selectCompiler) stripPrimaryParts(parts []string) []string {
 		if parts[0] == c.primaryTable {
 			return parts[1:]
 		}
-		if !strings.Contains(c.primaryTable, ".") && len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.primaryTable {
+		if strings.Contains(c.primaryTable, ".") {
+			if len(parts) >= 3 && parts[0]+"."+parts[1] == c.primaryTable {
+				return parts[2:]
+			}
+		} else if len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.primaryTable {
 			return parts[2:]
 		}
 	}

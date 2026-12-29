@@ -760,9 +760,13 @@ func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
 	if len(t.populateCols) == 0 {
 		if len(id.Parts) == 1 {
 			name := id.Parts[0]
+			colIdxSlot, hasColIdx := t.colIndex[name]
 			for i, c := range t.columns {
 				if c == name && !t.isSyntheticRawDocCol(i) {
-					return i, "", true
+					if !hasColIdx || i < colIdxSlot {
+						return i, "", true
+					}
+					break
 				}
 			}
 		} else if len(id.Parts) > 2 {

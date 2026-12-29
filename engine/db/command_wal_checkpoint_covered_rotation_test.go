@@ -315,6 +315,9 @@ func TestCloseCommandWALCheckpointPrefixStillSyncsUnderDurabilityCut(t *testing.
 }
 
 func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines(t *testing.T) {
+	if !commandWALDeletionBarrierSupportedFn() {
+		t.Skip("platform does not support deletion directory sync barriers; relaxed checkpoints preserve all rotation syncs")
+	}
 	const (
 		envChildFlag = "TREEDB_TEST_CRASH_IMMEDIATE_CHECKPOINT_CHILD"
 		envChildDir  = "TREEDB_TEST_CRASH_IMMEDIATE_CHECKPOINT_DIR"

@@ -2553,6 +2553,8 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 				return nil, err
 			}
 			stmt.Columns = append(stmt.Columns, colIdent.Path())
+			topQuoted := len(colIdent.quotedParts) > 0 && colIdent.quotedParts[0]
+			stmt.ColumnsQuoted = append(stmt.ColumnsQuoted, topQuoted)
 			if p.cur.Kind != TokComma {
 				break
 			}

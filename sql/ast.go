@@ -267,13 +267,14 @@ type OnConflictClause struct {
 
 // InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [ON CONFLICT ...] [RETURNING ...].
 type InsertStmt struct {
-	Table      string
-	Columns    []string
-	Rows       [][]Expr
-	Select     *SelectStmt
-	OnConflict *OnConflictClause
-	Returning  []SelectItem
-	NumParam   int
+	Table         string
+	Columns       []string
+	ColumnsQuoted []bool
+	Rows          [][]Expr
+	Select        *SelectStmt
+	OnConflict    *OnConflictClause
+	Returning     []SelectItem
+	NumParam      int
 
 	hasCurrentTimestamp bool
 }

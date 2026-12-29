@@ -1481,9 +1481,12 @@ func execInsertOnConflictInTxWithTargetInner(
 				)
 				if meta.Options.RowSchema != nil {
 					sc, ok = rowSchemaColumnByName(meta.Options.RowSchema, assign.Column)
-				} else if dcCol, _, found := docConstraintsColumnByName(meta.Options.DocumentConstraints, assign.Column); found {
-					sc = dcCol.ToRowColumnDef()
-					ok = true
+				} else {
+					targetCol := resolveDocAssignmentColumn(meta.Options.DocumentConstraints, assign.Column, assign.ColumnQuoted)
+					if dcCol, _, found := docConstraintsColumnByName(meta.Options.DocumentConstraints, targetCol); found {
+						sc = dcCol.ToRowColumnDef()
+						ok = true
+					}
 				}
 				if ok {
 					if sc.GeneratedExpr != "" {
@@ -1843,6 +1846,12 @@ func execInsertOnConflictInTxWithTargetInner(
 									ops = append(ops, op)
 									continue
 								}
+							}
+						}
+						if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, assign.Value) {
+							if quoted, mErr := json.Marshal(op.Val.AsString()); mErr == nil {
+								op.Val = query.StringValue(string(quoted))
+								evaluatedVals[aIdx] = op.Val
 							}
 						}
 						if ut, isEnum := enumCols[rc.Name]; isEnum {
@@ -2254,6 +2263,70 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 // normalizeOnConflictExpr rewrites case variations of EXCLUDED.<col> and
 // <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
 // memTable.resolvePath matches them regardless of SQL identifier casing.
+func onConflictExprIsJSON(dc *collections.DocumentConstraints, expr Expr) bool {
+	if dc == nil || expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *IdentExpr:
+		if len(e.Parts) == 0 {
+			return false
+		}
+		quoted := false
+		if len(e.Parts) >= 2 {
+			quoted = len(e.quotedParts) > 1 && e.quotedParts[1]
+		} else {
+			quoted = len(e.quotedParts) > 0 && e.quotedParts[0]
+		}
+		field := resolveDocAssignmentColumn(dc, e.Parts[len(e.Parts)-1], quoted)
+		col, _, ok := docConstraintsColumnByName(dc, field)
+		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+	case *LiteralExpr:
+		return e.Val.Kind == query.KindNull
+	case *CastExpr:
+		return strings.EqualFold(e.TargetType, "JSON") || strings.EqualFold(e.TargetType, "JSONB")
+	case *FuncExpr:
+		switch e.Name {
+		case "COALESCE":
+			sawJSON := false
+			for _, arg := range e.Args {
+				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+					continue
+				}
+				if !onConflictExprIsJSON(dc, arg) {
+					return false
+				}
+				sawJSON = true
+			}
+			return sawJSON
+		case "NULLIF":
+			return len(e.Args) >= 1 && onConflictExprIsJSON(dc, e.Args[0])
+		}
+		return false
+	case *CaseExpr:
+		sawJSON := false
+		for _, w := range e.Whens {
+			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+				continue
+			}
+			if !onConflictExprIsJSON(dc, w.Result) {
+				return false
+			}
+			sawJSON = true
+		}
+		if e.Else != nil {
+			if lit, ok := e.Else.(*LiteralExpr); !ok || lit.Val.Kind != query.KindNull {
+				if !onConflictExprIsJSON(dc, e.Else) {
+					return false
+				}
+				sawJSON = true
+			}
+		}
+		return sawJSON
+	}
+	return false
+}
+
 func normalizeOnConflictExpr(e Expr, table string) Expr {
 	if e == nil {
 		return nil

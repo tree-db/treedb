@@ -1660,6 +1660,54 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			assertSQLState(t, err, "23502", "unquoted SET BALANCE = NULL")
 			_, err = db.ExecContext(ctx, `INSERT INTO fold_upd (id, balance) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET BALANCE = NULL`)
 			assertSQLState(t, err, "23502", "unquoted ON CONFLICT SET BALANCE = NULL")
+
+			// #12 (PRRT_kwDOWSOVKs7J0QtA): Unquoted INSERT column folding (BALANCE -> balance, PAYLOAD.x -> payload.x).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE ins_fold (id BIGINT PRIMARY KEY, balance INTEGER NOT NULL DEFAULT 7, payload JSON NOT NULL DEFAULT '{}') ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE ins_fold: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ins_fold (id, BALANCE, PAYLOAD.x) VALUES (1, 100, 2)`); err != nil {
+				t.Fatalf("INSERT ins_fold BALANCE/PAYLOAD.x: %v", err)
+			}
+			var gotBal, gotPX int64
+			if err := db.QueryRowContext(ctx, `SELECT balance, (payload->>'x')::bigint FROM ins_fold WHERE id = 1`).Scan(&gotBal, &gotPX); err != nil || gotBal != 100 || gotPX != 2 {
+				t.Fatalf("ins_fold = (balance=%d, payload.x=%d) err=%v, want (100, 2)", gotBal, gotPX, err)
+			}
+
+			// #13 (PRRT_kwDOWSOVKs7J0QtF): ON CONFLICT DO UPDATE SET BALANCE = DEFAULT.
+			if _, err := db.ExecContext(ctx, `INSERT INTO ins_fold (id, balance) VALUES (1, 50) ON CONFLICT (id) DO UPDATE SET BALANCE = DEFAULT`); err != nil {
+				t.Fatalf("ON CONFLICT SET BALANCE = DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance FROM ins_fold WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 7 {
+				t.Fatalf("ins_fold.balance after ON CONFLICT BALANCE=DEFAULT = %d err=%v, want 7", gotBal, err)
+			}
+
+			// #14 (PRRT_kwDOWSOVKs7J0QtC): UPDATE t SET a = "A" + 1 must NOT miscompile as a = a + 1.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE inc_case (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, "A" BIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE inc_case: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO inc_case (id, a, "A") VALUES (1, 1, 100)`); err != nil {
+				t.Fatalf("seed inc_case: %v", err)
+			}
+			if _, uErr := db.ExecContext(ctx, `UPDATE inc_case SET a = "A" + 1 WHERE id = 1`); uErr == nil {
+				var gotA int64
+				if err := db.QueryRowContext(ctx, `SELECT a FROM inc_case WHERE id = 1`).Scan(&gotA); err != nil || gotA != 101 {
+					t.Fatalf("inc_case.a after SET a = \"A\" + 1 = %d err=%v, want 101 (must not miscompile as a+1)", gotA, err)
+				}
+			}
+
+			// #15 (PRRT_kwDOWSOVKs7J0QtK): COALESCE(EXCLUDED.payload, payload) preserves JSON string scalars.
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '"123"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, payload)`); err != nil {
+				t.Fatalf("ON CONFLICT COALESCE payload 123: %v", err)
+			}
+			if got := readPayload(1); got != `"123"` {
+				t.Fatalf("COALESCE payload \"123\" got %s, want \"123\"", got)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '"hello"', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload, payload)`); err != nil {
+				t.Fatalf("ON CONFLICT COALESCE payload hello: %v", err)
+			}
+			if got := readPayload(1); got != `"hello"` {
+				t.Fatalf("COALESCE payload \"hello\" got %s, want \"hello\"", got)
+			}
 		})
 	}
 }

@@ -355,6 +355,24 @@ func docConstraintsAssignmentsTouchPK(dc *collections.DocumentConstraints, assig
 	return false
 }
 
+func isSameDocUpdateTarget(dc *collections.DocumentConstraints, target string, id *IdentExpr) bool {
+	if id == nil {
+		return false
+	}
+	rhs := id.Path()
+	if dc == nil {
+		return rhs == target
+	}
+	rhsQuoted := false
+	for _, q := range id.quotedParts {
+		if q {
+			rhsQuoted = true
+			break
+		}
+	}
+	return resolveDocAssignmentColumn(dc, rhs, rhsQuoted) == target
+}
+
 func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName string, quoted bool) string {
 	if dc == nil || colName == "" {
 		return colName
@@ -586,11 +604,15 @@ func prepareInsertDocsWithConstraints(
 	pkDef, pkIdx, hasPK := docConstraintsPKCol(dc)
 	pkIsID := hasPK && pkDef.Name == "_id"
 
+	resolvedCols := make([]string, len(stmt.Columns))
 	insertToDC := make([]int, len(stmt.Columns))
 	nestedToDC := make([]int, len(stmt.Columns))
 	provided := make([]bool, numCols)
 	nestedProvided := make([]bool, numCols)
-	for ci, colName := range stmt.Columns {
+	for ci, rawColName := range stmt.Columns {
+		topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
+		colName := resolveDocAssignmentColumn(dc, rawColName, topQuoted)
+		resolvedCols[ci] = colName
 		nestedToDC[ci] = -1
 		di := docConstraintsColumnIndexByName(dc, colName)
 		insertToDC[ci] = di
@@ -698,7 +720,7 @@ func prepareInsertDocsWithConstraints(
 		}
 
 		for ci, expr := range row {
-			colName, di := stmt.Columns[ci], insertToDC[ci]
+			colName, di := resolvedCols[ci], insertToDC[ci]
 			if di < 0 {
 				if ci == idColIdx || (isDefaultKeywordExpr(expr) && enumCols[colName] != nil && enumCols[colName].Kind == UserTypeDomain) {
 					continue

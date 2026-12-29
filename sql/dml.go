@@ -674,7 +674,7 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
-			if id, ok := bin.Left.(*IdentExpr); ok && (id.Path() == a.Column || (dc != nil && !a.ColumnQuoted && strings.EqualFold(id.Path(), a.Column))) {
+			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTarget(dc, a.Column, id) {
 				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err

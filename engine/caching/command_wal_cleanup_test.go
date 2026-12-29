@@ -260,6 +260,13 @@ func TestAutoCheckpointCoveredPrefixCleanupRunsAfterWriterAdmissionRelease(t *te
 func TestAutoCheckpointCoveredPrefixCleanupCoalescesAndRetries(t *testing.T) {
 	backend := &checkpointBoundaryBackend{cleanupComplete: false}
 	database := &DB{backend: backend}
+	baseNow := time.Now()
+	var offsetNanos atomic.Int64
+	nowFn := func() time.Time {
+		return baseNow.Add(time.Duration(offsetNanos.Load()))
+	}
+	database.commandWALCleanupNow.Store(&nowFn)
+
 	database.requestCommandWALCleanup()
 	database.requestCommandWALCleanup()
 	database.requestCommandWALCleanup()
@@ -275,16 +282,27 @@ func TestAutoCheckpointCoveredPrefixCleanupCoalescesAndRetries(t *testing.T) {
 		t.Fatalf("coalesced requests=%d want 2", got)
 	}
 
+	// Before the backoff deadline expires, an immediate retry must be skipped.
 	backend.cleanupComplete = true
 	database.runPendingCommandWALCleanup()
+	if got := backend.cleanupCalls; got != 1 {
+		t.Fatalf("cleanup calls before backoff deadline=%d want 1", got)
+	}
+
+	// Advance past the 250ms initial backoff deadline and verify retry succeeds.
+	offsetNanos.Store(int64(defaultCommandWALCleanupBackoffMin + time.Millisecond))
+	database.runPendingCommandWALCleanup()
 	if got := backend.cleanupCalls; got != 2 {
-		t.Fatalf("cleanup calls after later event=%d want 2", got)
+		t.Fatalf("cleanup calls after backoff expiry=%d want 2", got)
 	}
 	if database.commandWALCleanupPending.Load() {
 		t.Fatal("cleanup debt remained after retry succeeded")
 	}
 	if got := database.commandWALCleanupCompletions.Load(); got != 1 {
 		t.Fatalf("cleanup completions=%d want 1", got)
+	}
+	if got := database.commandWALCleanupBackoffUntil.Load(); got != nil {
+		t.Fatalf("backoff deadline=%v want nil after success", *got)
 	}
 }
 

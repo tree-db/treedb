@@ -603,58 +603,91 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 			}
 		}()
 
+		// Drive backoff with a deterministic controllable monotonic clock so
+		// scheduler jitter never causes premature timer retries or missed backoff
+		// publication checks.
+		baseNow := time.Now()
+		var offsetNanos atomic.Int64
+		nowFn := func() time.Time {
+			return baseNow.Add(time.Duration(offsetNanos.Load()))
+		}
+		db.commandWALCleanupNow.Store(&nowFn)
+
 		db.SetAutoCheckpointWALBytesHooks(func() int64 { return 0 }, nil)
 		db.commandWALCleanupBackoffMinNanos.Store(int64(80 * time.Millisecond))
 		db.commandWALCleanupBackoffMaxNanos.Store(int64(320 * time.Millisecond))
 		db.StartAutoCheckpoint(0, 64<<20, 0)
 
-		db.requestCommandWALCleanup()
-		// Wait for attempt 1 (immediate -> sets 80ms backoff).
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) && backend.cleanupCalls.Load() < 1 {
-			time.Sleep(5 * time.Millisecond)
+		waitUntil := func(cond func() bool, msg string) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if cond() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %s (calls=%d retries=%d skipped=%d backoff=%v)",
+				msg, backend.cleanupCalls.Load(), db.commandWALCleanupRetries.Load(),
+				db.commandWALCleanupSkippedDuringBackoff.Load(), time.Duration(db.commandWALCleanupBackoffNanos.Load()))
 		}
+
+		db.requestCommandWALCleanup()
+		// Wait for attempt 1 AND its backoff publication (retries is incremented
+		// strictly after noteCommandWALCleanupBackoff stores backoff + deadline).
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 1 }, "attempt 1 backoff publication")
 		if got := backend.cleanupCalls.Load(); got != 1 {
 			t.Fatalf("expected attempt 1 immediately, got %d", got)
 		}
-		// Repeated worker wakeups during the active backoff window must NOT
-		// invoke the backend cleanup lock.
-		for i := 0; i < 5; i++ {
-			db.wakeAutoCheckpointWorker()
-			time.Sleep(5 * time.Millisecond)
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 80*time.Millisecond {
+			t.Fatalf("attempt 1 backoff = %v, want 80ms", got)
 		}
+
+		// Wake the worker before the deadline expires; verify the worker actually
+		// processed the wake and skipped backend cleanup during backoff.
+		beforeSkipped := db.commandWALCleanupSkippedDuringBackoff.Load()
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupSkippedDuringBackoff.Load() > beforeSkipped }, "worker backoff skip acknowledgement")
 		if got := backend.cleanupCalls.Load(); got != 1 {
-			t.Fatalf("expected wakeups during backoff to skip backend cleanup, got %d calls", got)
+			t.Fatalf("expected wakeup during backoff to skip backend cleanup, got %d calls", got)
 		}
 
-		// Wait through attempt 2 (after 80ms -> sets 160ms backoff) and verify
-		// backoff grew and stays bounded by 320ms.
-		deadline = time.Now().Add(time.Second)
-		for time.Now().Before(deadline) && backend.cleanupCalls.Load() < 2 {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got := backend.cleanupCalls.Load(); got < 2 {
-			t.Fatalf("expected attempt 2 after initial backoff, got %d", got)
-		}
-		if gotBackoff := time.Duration(db.commandWALCleanupBackoffNanos.Load()); gotBackoff < 160*time.Millisecond || gotBackoff > 320*time.Millisecond {
-			t.Fatalf("expected doubled capped backoff in [160ms, 320ms], got %v", gotBackoff)
+		// Advance past 80ms -> attempt 2 publishes 160ms backoff.
+		offsetNanos.Add(int64(81 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 2 }, "attempt 2 backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 160*time.Millisecond {
+			t.Fatalf("attempt 2 backoff = %v, want 160ms", got)
 		}
 
-		// Clear the persistent blocker; the next retry completes and resets backoff to 0.
-		backend.incompleteFirstN.Store(0)
+		// Advance past 160ms -> attempt 3 publishes 320ms backoff (at cap).
+		offsetNanos.Add(int64(161 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 3 }, "attempt 3 backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 320*time.Millisecond {
+			t.Fatalf("attempt 3 backoff = %v, want 320ms", got)
+		}
+
+		// Advance past 320ms -> attempt 4 remains capped at 320ms.
+		offsetNanos.Add(int64(321 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 4 }, "attempt 4 capped backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 320*time.Millisecond {
+			t.Fatalf("attempt 4 capped backoff = %v, want 320ms", got)
+		}
+
+		// Capture completion baseline BEFORE clearing the persistent blocker so
+		// the successful retry cannot race ahead of the baseline read.
 		beforeCompletions := db.commandWALCleanupCompletions.Load()
-		deadline = time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && db.commandWALCleanupCompletions.Load() <= beforeCompletions {
-			time.Sleep(15 * time.Millisecond)
-		}
-		if db.commandWALCleanupCompletions.Load() <= beforeCompletions {
-			t.Fatalf("expected cleanup completion after blocker cleared; calls=%d pending=%v", backend.cleanupCalls.Load(), db.commandWALCleanupPending.Load())
-		}
+		backend.incompleteFirstN.Store(0)
+		offsetNanos.Add(int64(321 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupCompletions.Load() > beforeCompletions }, "cleanup completion after blocker cleared")
 		if got := db.commandWALCleanupBackoffNanos.Load(); got != 0 {
 			t.Fatalf("expected backoff reset to 0 after successful cleanup, got %v", time.Duration(got))
 		}
-		if got := db.commandWALCleanupBackoffUntilUnixNano.Load(); got != 0 {
-			t.Fatalf("expected backoff deadline reset to 0 after successful cleanup, got %d", got)
+		if got := db.commandWALCleanupBackoffUntil.Load(); got != nil {
+			t.Fatalf("expected backoff deadline reset to nil after successful cleanup, got %v", *got)
 		}
 	})
 }

@@ -1043,6 +1043,7 @@ func (t *memTable) resolveSlot(path string) int {
 type memTableRows struct {
 	cols          []string
 	colTypes      []string
+	dbTypes       []string
 	rows          [][]query.Value
 	asPGArrayCols []bool
 	pos           int
@@ -1278,7 +1279,7 @@ func execExtendedSelectWithLoader(
 		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
 		return &explainRows{plan: plan}, nil
 	}
-	return &memTableRows{cols: tbl.columns, colTypes: memTableColumnTypes(tbl), rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
+	return &memTableRows{cols: tbl.columns, colTypes: memTableColumnTypes(tbl), dbTypes: tbl.dbTypes, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {

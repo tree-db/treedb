@@ -1417,14 +1417,14 @@ func execInsertReturning(
 	}
 	selectColCount := -1
 	if stmt.Select != nil {
-		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
+		colCount, selRows, jsonCols, err := materializeSelectForInsertWithJSONCols(ctx, mgr, stmt.Select, params, qOpts)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		stmt = &copied
 	}
 	if err := prevalidateReturningProjection(collections.CollectionMeta{}, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {

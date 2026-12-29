@@ -2199,6 +2199,138 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("dom_vol_conc.v (returning=%v) after concurrent volatile DEFAULT decrements = %d err=%v, want >= 0", returning, finalV, err)
 				}
 			}
+
+			// #40 (PRRT_kwDOWSOVKs7J1q0Q): INSERT ... SELECT preserves JSON string values ("hello", "123") while raw text literals still parse as JSON.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE json_sel_src (id BIGINT PRIMARY KEY, payload JSONB) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE json_sel_src: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE json_sel_dst (id BIGINT PRIMARY KEY, payload JSONB) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE json_sel_dst: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_src (id, payload) VALUES (1, '"hello"'), (2, '"123"'), (3, NULL)`); err != nil {
+				t.Fatalf("seed json_sel_src: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id, payload FROM json_sel_src`); err != nil {
+				t.Fatalf("INSERT ... SELECT json_sel_dst: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 10, payload FROM json_sel_src ORDER BY id`); err != nil {
+				t.Fatalf("INSERT ... SELECT ORDER BY json_sel_dst: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 20, '{"a":1}'`); err != nil {
+				t.Fatalf("INSERT ... SELECT raw JSON text literal: %v", err)
+			}
+			readDstPayload := func(pk int64) (string, bool) {
+				t.Helper()
+				rCol, rErr := mgr.OpenCollectionShared("json_sel_dst")
+				if rErr != nil {
+					t.Fatalf("OpenCollectionShared json_sel_dst: %v", rErr)
+				}
+				pkBytes, _ := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64}, collections.RowInt64(pk))
+				doc, found, gErr := rCol.GetInto(pkBytes, nil)
+				if gErr != nil || !found {
+					t.Fatalf("GetInto json_sel_dst(%d): found=%v err=%v", pk, found, gErr)
+				}
+				if tc.format == collections.DocumentFormatBSON {
+					var docD bson.D
+					if uErr := bson.Unmarshal(doc, &docD); uErr != nil {
+						t.Fatalf("bson.Unmarshal: %v", uErr)
+					}
+					for _, e := range docD {
+						if e.Key == "payload" {
+							if e.Value == nil {
+								return "", false
+							}
+							b, _ := json.Marshal(e.Value)
+							return string(b), true
+						}
+					}
+					return "", false
+				}
+				raw := doc
+				if tc.format == collections.DocumentFormatTemplateV1 {
+					mat, mErr := rCol.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						t.Fatalf("materializer: %v", mErr)
+					}
+					defer func() { _ = mat.Close() }()
+					j, jErr := mat.MaterializeJSONInto(nil, doc)
+					if jErr != nil {
+						t.Fatalf("MaterializeJSONInto: %v", jErr)
+					}
+					raw = j
+				}
+				var m map[string]json.RawMessage
+				if uErr := json.Unmarshal(raw, &m); uErr != nil {
+					t.Fatalf("json.Unmarshal: %v", uErr)
+				}
+				v, ok := m["payload"]
+				if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+					return "", false
+				}
+				return strings.ReplaceAll(string(v), " ", ""), true
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{1, `"hello"`},
+				{2, `"123"`},
+				{11, `"hello"`},
+				{12, `"123"`},
+				{20, `{"a":1}`},
+			} {
+				got, ok := readDstPayload(check.id)
+				if !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			if got, ok := readDstPayload(3); ok {
+				t.Fatalf("json_sel_dst(3).payload = %q, want NULL", got)
+			}
+
+			// #41 (PRRT_kwDOWSOVKs7J1q0X): Reject empty non-NULL vectors on document INSERT while allowing SQL NULL.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE empty_vec (id BIGINT PRIMARY KEY, v VECTOR(2)) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE empty_vec: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO empty_vec (id, v) VALUES (1, [])`); err == nil {
+				t.Fatalf("expected error inserting empty array literal into VECTOR column")
+			}
+			if stmt, pErr := tdbsql.Parse(`INSERT INTO empty_vec (id, v) VALUES (2, $1)`); pErr != nil {
+				t.Fatalf("Parse empty_vec param insert: %v", pErr)
+			} else if _, err := tdbsql.ExecInsert(ctx, mgr, stmt.(*tdbsql.InsertStmt), []tdbsql.ParamValue{{IsVec: true, Vec: []float32{}}}, tc.format); err == nil {
+				t.Fatalf("expected error inserting empty float32 slice param into VECTOR column")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO empty_vec (id, v) VALUES (3, NULL)`); err != nil {
+				t.Fatalf("expected NULL vector insert to succeed, got: %v", err)
+			}
+
+			// #42 (PRRT_kwDOWSOVKs7J1q0e): Reject overlapping nested INSERT targets in both orders; allow siblings.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE nested_dup (id BIGINT PRIMARY KEY, j JSONB) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE nested_dup: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dup (id, j.a, j.a.b) VALUES (1, 2, 3)`); err == nil {
+				t.Fatalf("expected error for overlapping nested INSERT targets (j.a, j.a.b)")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dup (id, j.a.b, j.a) VALUES (2, 3, 2)`); err == nil {
+				t.Fatalf("expected error for overlapping nested INSERT targets (j.a.b, j.a)")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dup (id, j.a, j.b) VALUES (3, 1, 2)`); err != nil {
+				t.Fatalf("expected sibling nested INSERT targets (j.a, j.b) to succeed: %v", err)
+			}
+
+			// #43 (Codex P2 on bcfd7f75): Reject non-finite float increment results (1e308 + 1e308 -> 22003).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE flt_ovf (id BIGINT PRIMARY KEY, v DOUBLE PRECISION NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE flt_ovf: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO flt_ovf (id, v) VALUES (1, 1e308)`); err != nil {
+				t.Fatalf("seed flt_ovf: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE flt_ovf SET v = v + 1e308 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "float64 increment overflow")
+			var gotFlt float64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM flt_ovf WHERE id = 1`).Scan(&gotFlt); err != nil || gotFlt != 1e308 || math.IsInf(gotFlt, 0) {
+				t.Fatalf("flt_ovf.v after failed overflow = %v err=%v, want 1e308", gotFlt, err)
+			}
 		})
 	}
 }

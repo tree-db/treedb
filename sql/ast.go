@@ -648,8 +648,9 @@ func (e *IdentExpr) postgresPath() string {
 
 // LiteralExpr represents a constant SQL literal value.
 type LiteralExpr struct {
-	Val       query.Value
-	AsPGArray bool
+	Val         query.Value
+	AsPGArray   bool
+	FromJSONCol bool
 }
 
 func (*LiteralExpr) exprNode() {}

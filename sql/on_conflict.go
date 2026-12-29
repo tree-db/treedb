@@ -1071,14 +1071,14 @@ func (c *sqlConn) execInsertOnConflictReturningInTx(
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
-		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		colCount, selRows, jsonCols, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, stmt.Select, params)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		effectiveStmt = &copied
 	}
 	_, _, rows, err := execInsertOnConflictInTxWithTarget(

@@ -744,6 +744,9 @@ func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue,
 		}
 		return parsed, nil
 	case collections.RowColFloat32Vector:
+		if len(rv.Float32Vector) == 0 {
+			return nil, fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", col.Name)
+		}
 		out := make([]float32, len(rv.Float32Vector))
 		copy(out, rv.Float32Vector)
 		return out, nil
@@ -820,6 +823,15 @@ func prepareInsertDocsWithConstraints(
 				}
 				nestedToDC[ci] = topIdx
 				nestedProvided[topIdx] = true
+			}
+		}
+	}
+	for i := 0; i < len(resolvedCols); i++ {
+		a := resolvedCols[i]
+		for j := i + 1; j < len(resolvedCols); j++ {
+			b := resolvedCols[j]
+			if strings.HasPrefix(b, a+".") || strings.HasPrefix(a, b+".") {
+				return nil, nil, fmt.Errorf("%w: conflicting nested INSERT targets %q and %q", ErrSyntax, a, b)
 			}
 		}
 	}
@@ -956,7 +968,13 @@ func prepareInsertDocsWithConstraints(
 				default:
 					evalCtx = getStmtCtx()
 				}
-				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
+				if lit, ok := expr.(*LiteralExpr); ok && lit.FromJSONCol && lit.Val.Kind == query.KindString && rc.Type == collections.RowColJSON && rc.ArrayElementType == "" {
+					quoted, mErr := json.Marshal(lit.Val.AsString())
+					if mErr != nil {
+						return nil, nil, fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", rc.Name, mErr)
+					}
+					rv = collections.RowJSON(quoted)
+				} else if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
 					if rc.Type == collections.RowColInt64 {
 						err = wrapDocIntRangeErr(err)
 					}

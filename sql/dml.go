@@ -85,14 +85,14 @@ func execInsertWithQueryOpts(
 	}
 	selectColCount := -1
 	if stmt.Select != nil {
-		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
+		colCount, selRows, jsonCols, err := materializeSelectForInsertWithJSONCols(ctx, mgr, stmt.Select, params, qOpts)
 		if err != nil {
 			return 0, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		stmt = &copied
 	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
@@ -2088,7 +2088,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				default:
 					return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q (%T)", op.Path, cur)
 				}
-				setNestedMap(m, op.Path, base+opFloatDelta(op))
+				next, err := checkedAddFloat64(base, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 				continue
 			}
 			switch cv := cur.(type) {
@@ -2133,7 +2137,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				}
 				setNestedMap(m, op.Path, next)
 			case float64:
-				setNestedMap(m, op.Path, cv+opFloatDelta(op))
+				next, err := checkedAddFloat64(cv, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			case uint64:
 				next, err := applyUint64Inc(cv, op)
 				if err != nil {
@@ -2165,7 +2173,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 				}
-				setNestedMap(m, op.Path, f+opFloatDelta(op))
+				next, err := checkedAddFloat64(f, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
@@ -2206,7 +2218,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q for increment", op.Path)
 				}
-				setNestedMap(m, op.Path, f+opFloatDelta(op))
+				next, err := checkedAddFloat64(f, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			default:
 				return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 			}
@@ -3180,8 +3196,16 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 			}
 		case collections.ProjectedScalarFloat64:
 			if op.IsUint {
+				nextF, err := checkedAddFloat64(v.Float64, opFloatDelta(op), op.Path)
+				if err != nil {
+					return nil, err
+				}
 				ensureRewritten()
-				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Float64Value(v.Float64 + opFloatDelta(op)), RowCol: op.RowCol}
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Float64Value(nextF), RowCol: op.RowCol}
+			} else if op.IsFloat {
+				if _, err := checkedAddFloat64(v.Float64, opFloatDelta(op), op.Path); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -5211,6 +5235,56 @@ func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]
 	return EncodeRowPrimaryKeyID(col, v)
 }
 
+func checkedAddFloat64(base, delta float64, path string) (float64, error) {
+	next := base + delta
+	if math.IsNaN(next) || math.IsInf(next, 0) {
+		return 0, schemaErr("22003", "treedb/sql: numeric overflow incrementing field %q", path)
+	}
+	return next, nil
+}
+
+func isJSONScalarSQLType(st string) bool {
+	u := strings.ToUpper(strings.TrimSpace(st))
+	return u == "JSON" || u == "JSONB"
+}
+
+func driverRowsJSONCols(rows driver.Rows) []bool {
+	switch r := rows.(type) {
+	case *queryRows:
+		if len(r.colTypes) == 0 {
+			return nil
+		}
+		var out []bool
+		for i, st := range r.colTypes {
+			if i < len(r.asTextCols) && r.asTextCols[i] {
+				continue
+			}
+			if isJSONScalarSQLType(st) {
+				if out == nil {
+					out = make([]bool, len(r.cols))
+				}
+				out[i] = true
+			}
+		}
+		return out
+	case *memTableRows:
+		if len(r.dbTypes) == 0 {
+			return nil
+		}
+		var out []bool
+		for i, st := range r.dbTypes {
+			if isJSONScalarSQLType(st) {
+				if out == nil {
+					out = make([]bool, len(r.cols))
+				}
+				out[i] = true
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func materializeSelectForInsert(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -5218,11 +5292,22 @@ func materializeSelectForInsert(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int, [][]query.Value, error) {
-	cols, rows, err := materializeSelectWithCols(ctx, mgr, sel, params, qOpts)
+	nCols, rows, _, err := materializeSelectForInsertWithJSONCols(ctx, mgr, sel, params, qOpts)
+	return nCols, rows, err
+}
+
+func materializeSelectForInsertWithJSONCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (int, [][]query.Value, []bool, error) {
+	cols, rows, jsonCols, err := materializeSelectWithColsAndJSON(ctx, mgr, sel, params, qOpts)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return len(cols), rows, nil
+	return len(cols), rows, jsonCols, nil
 }
 
 func materializeSelectWithCols(
@@ -5232,22 +5317,33 @@ func materializeSelectWithCols(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) ([]string, [][]query.Value, error) {
+	cols, rows, _, err := materializeSelectWithColsAndJSON(ctx, mgr, sel, params, qOpts)
+	return cols, rows, err
+}
+
+func materializeSelectWithColsAndJSON(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([]string, [][]query.Value, []bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if sel.Explain {
-		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
 	selIsPart, pErr := selectInvolvesPartitionedParent(mgr, sel)
 	if pErr != nil {
-		return nil, nil, pErr
+		return nil, nil, nil, pErr
 	}
 	if sel.HasExtended || selIsPart {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return drainDriverRowsWithCols(rows)
+		return drainDriverRowsWithColsAndJSON(rows)
 	}
 	col, err := mgr.OpenCollection(sel.From.Name)
 	if err != nil {
@@ -5255,53 +5351,54 @@ func materializeSelectWithCols(
 			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); (vErr == nil && isView) || isVirtualCatalogTable(sel.From.Name) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
-				return drainDriverRowsWithCols(rows)
+				return drainDriverRowsWithColsAndJSON(rows)
 			}
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if sel.Join != nil {
 		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); (vErr == nil && isView) || isVirtualCatalogTable(sel.Join.Table) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
-				return drainDriverRowsWithCols(rows)
+				return drainDriverRowsWithColsAndJSON(rows)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(mgr, sel, nil) {
 			rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			return drainDriverRowsWithCols(rows)
+			return drainDriverRowsWithColsAndJSON(rows)
 		}
 	}
 	cs, err := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if cs.LimitZero {
 		cols := append([]string(nil), cs.Columns...)
-		return cols, nil, nil
+		return cols, nil, nil, nil
 	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return drainDriverRowsWithCols(newQueryRows(cs, res))
+	return drainDriverRowsWithColsAndJSON(newQueryRows(cs, res))
 }
 
-func drainDriverRowsWithCols(rows driver.Rows) ([]string, [][]query.Value, error) {
+func drainDriverRowsWithColsAndJSON(rows driver.Rows) ([]string, [][]query.Value, []bool, error) {
 	cols := append([]string(nil), rows.Columns()...)
+	jsonCols := driverRowsJSONCols(rows)
 	_, vals, err := drainDriverRowsToQueryValues(rows)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return cols, vals, nil
+	return cols, vals, jsonCols, nil
 }
 
 func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error) {
@@ -5366,6 +5463,10 @@ func driverValueToQueryValue(dv driver.Value) query.Value {
 }
 
 func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
+	return valuesToLiteralExprRowsWithJSONCols(rows, nil)
+}
+
+func valuesToLiteralExprRowsWithJSONCols(rows [][]query.Value, jsonCols []bool) [][]Expr {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -5376,7 +5477,10 @@ func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
 			if v.Kind == query.KindMissing {
 				v = query.NullValue()
 			}
-			exprRow[j] = &LiteralExpr{Val: v}
+			exprRow[j] = &LiteralExpr{
+				Val:         v,
+				FromJSONCol: j < len(jsonCols) && jsonCols[j] && v.Kind == query.KindString,
+			}
 		}
 		out[i] = exprRow
 	}

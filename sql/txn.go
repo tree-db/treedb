@@ -3053,14 +3053,23 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	sel *SelectStmt,
 	params []ParamValue,
 ) (int, [][]query.Value, error) {
+	nCols, rows, _, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, sel, params)
+	return nCols, rows, err
+}
+
+func (c *sqlConn) materializeSelectForInsertInTxWithJSONCols(
+	ctx context.Context,
+	sel *SelectStmt,
+	params []ParamValue,
+) (int, [][]query.Value, []bool, error) {
 	if sel.Explain {
-		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+		return 0, nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
 	}
 	var rows driver.Rows
 	var qErr error
 	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
 	if pErr != nil {
-		return 0, nil, pErr
+		return 0, nil, nil, pErr
 	}
 	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCastCtx(ctx, sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
@@ -3072,10 +3081,10 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 				} else {
-					return 0, nil, metaErr
+					return 0, nil, nil, metaErr
 				}
 			} else {
-				return 0, nil, metaErr
+				return 0, nil, nil, metaErr
 			}
 		} else {
 			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
@@ -3084,15 +3093,20 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 				if releaseValues != nil {
 					releaseValues()
 				}
-				return 0, nil, err
+				return 0, nil, nil, err
 			}
 			rows = newQueryRowsPooled(cs, res, releaseValues)
 		}
 	}
 	if qErr != nil {
-		return 0, nil, qErr
+		return 0, nil, nil, qErr
 	}
-	return drainDriverRowsToQueryValues(rows)
+	jsonCols := driverRowsJSONCols(rows)
+	nCols, vals, err := drainDriverRowsToQueryValues(rows)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return nCols, vals, jsonCols, nil
 }
 
 func (c *sqlConn) execInsertReturningInTx(
@@ -3125,14 +3139,14 @@ func (c *sqlConn) execInsertReturningInTx(
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
-		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		colCount, selRows, jsonCols, err := c.materializeSelectForInsertInTxWithJSONCols(ctx, stmt.Select, params)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		effectiveStmt = &copied
 	}
 	if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, effectiveStmt.Table); pErr != nil {

@@ -2945,4 +2945,72 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 	if w2 != 1 || trig2 < 1 || trig2 > 512 {
 		t.Fatalf("exact fit got (w=%d, trig=%d), want (1, [1..512])", w2, trig2)
 	}
+
+	// 4. Bounded staging acquisition must NOT reuse a larger pooled slab.
+	big := acquireRadixPhase1Staging(16, 4096) // 64 KiB
+	radixPhase1StagingPool.Put(big)
+	small := acquireRadixPhase1StagingBounded(8, 512) // 4 KiB
+	if cap(small.slab) != 8*512 {
+		t.Fatalf("acquireRadixPhase1StagingBounded reused oversized slab: cap=%d want %d", cap(small.slab), 8*512)
+	}
+
+	// 5. AppendChunk under a tight spillTrigger (< 4 KiB) must never allocate a
+	//    4 KiB chunk that exceeds spillTrigger and must spill directly when full.
+	tightStore := newRadixSpillStore(8, 6144, t.TempDir())
+	defer tightStore.Close()
+	tightStore.spillTrigger = 1536
+	if err := tightStore.AppendChunk(0, make([]byte, 512), 1); err != nil {
+		t.Fatalf("tight AppendChunk 0: %v", err)
+	}
+	if got := tightStore.LiveMemBytes(); got > tightStore.spillTrigger {
+		t.Fatalf("AppendChunk exceeded spillTrigger on first flush: live=%d > trigger=%d", got, tightStore.spillTrigger)
+	}
+	if err := tightStore.AppendChunk(1, make([]byte, 2048), 1); err != nil {
+		t.Fatalf("oversized AppendChunk 1: %v", err)
+	}
+	if got := tightStore.LiveMemBytes(); got > tightStore.spillTrigger {
+		t.Fatalf("oversized AppendChunk exceeded spillTrigger: live=%d > trigger=%d", got, tightStore.spillTrigger)
+	}
+
+	// 6. Compact worker oversize packed-key allocation must enforce remaining
+	//    budget BEFORE allocating and release charge on flush.
+	var ovMem atomic.Int64
+	wkr := &radixPhase1Worker{
+		staging:     small,
+		bufs:        small.bufs,
+		counts:      small.counts,
+		oversizeMem: &ovMem,
+		oversizeCap: 1536,
+	}
+	defer wkr.release()
+	var vc radixVarCursor
+	if err := wkr.refillVarCursor(0, &vc, 2048, tightStore); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("oversized packed key > remaining budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+	if ovMem.Load() != 0 {
+		t.Fatalf("rejected oversize buffer leaked charge: %d", ovMem.Load())
+	}
+	if err := wkr.refillVarCursor(0, &vc, 1024, tightStore); err != nil {
+		t.Fatalf("fitting oversize packed key (1024 <= 1536): %v", err)
+	}
+	if ovMem.Load() != 1024 {
+		t.Fatalf("expected ovMem=1024 while oversize buffer live, got %d", ovMem.Load())
+	}
+	wkr.bufs[0] = wkr.bufs[0][:1024]
+	wkr.counts[0] = 1
+	if err := wkr.flushPart(0, tightStore); err != nil {
+		t.Fatalf("flushPart oversize: %v", err)
+	}
+	if ovMem.Load() != 0 {
+		t.Fatalf("flushPart did not release oversize charge: %d", ovMem.Load())
+	}
+
+	// 7. Disabled dictionary LUT caches must bypass LUT allocation completely.
+	var lutCur atomic.Int64
+	var lutCache columnarPartLUTCache
+	lutCache.setMemoryBudget(&lutCur, 0)
+	lutCache.setDisableLUT(true)
+	if _, _, _, _, ok := lutCache.evalActiveLUTs(&collections.ProjectedColumnBatch{Rows: 1}, nil, NullSemanticsSQL); ok {
+		t.Fatalf("expected disabled LUT cache to bypass LUT evaluation")
+	}
 }

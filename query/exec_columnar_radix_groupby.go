@@ -2712,6 +2712,14 @@ func acquireRadixPhase1ZeroCopyBufs(numParts int) *radixPhase1ZeroCopyBufs {
 }
 
 func acquireRadixPhase1Staging(numParts, slotCap int) *radixPhase1Staging {
+	return acquireRadixPhase1StagingMode(numParts, slotCap, false)
+}
+
+func acquireRadixPhase1StagingBounded(numParts, slotCap int) *radixPhase1Staging {
+	return acquireRadixPhase1StagingMode(numParts, slotCap, true)
+}
+
+func acquireRadixPhase1StagingMode(numParts, slotCap int, exactCap bool) *radixPhase1Staging {
 	if slotCap < 256 {
 		slotCap = 256
 	}
@@ -2719,7 +2727,11 @@ func acquireRadixPhase1Staging(numParts, slotCap int) *radixPhase1Staging {
 	total := numParts * slotCap
 	if v := radixPhase1StagingPool.Get(); v != nil {
 		st := v.(*radixPhase1Staging)
-		if cap(st.slab) >= total && cap(st.bufs) >= numParts && cap(st.counts) >= numParts {
+		capMatch := cap(st.slab) >= total
+		if exactCap {
+			capMatch = cap(st.slab) == total
+		}
+		if capMatch && cap(st.bufs) >= numParts && cap(st.counts) >= numParts {
 			st.slab = st.slab[:total]
 			st.bufs = st.bufs[:numParts]
 			st.counts = st.counts[:numParts]
@@ -2803,6 +2815,77 @@ type radixPhase1Worker struct {
 	lastDictRefID    uint32
 	l1PairStage      []radixRec5U64
 	l1Rec4Stage      []radixRec4U64
+	oversizeMem      *atomic.Int64
+	oversizeCap      int64
+	oversizeByPart   []int64
+}
+
+func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSpillStore) error {
+	if w == nil || w.oversizeCap <= 0 || w.oversizeMem == nil {
+		return nil
+	}
+	need64 := int64(need)
+	if partIdx < len(w.oversizeByPart) && w.oversizeByPart[partIdx] >= need64 {
+		return nil
+	}
+	delta := need64
+	if partIdx < len(w.oversizeByPart) {
+		delta -= w.oversizeByPart[partIdx]
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		live := int64(0)
+		if store != nil {
+			live = store.liveMemBytes.Load()
+		}
+		cur := w.oversizeMem.Load()
+		if live+cur+delta > w.oversizeCap {
+			if attempt == 0 && store != nil && live > 0 {
+				target := w.oversizeCap - cur - delta
+				if target < 0 {
+					target = 0
+				}
+				if err := store.evictToTarget(target); err != nil {
+					return err
+				}
+				continue
+			}
+			return ErrMemoryLimitExceeded
+		}
+		if w.oversizeMem.CompareAndSwap(cur, cur+delta) {
+			if store != nil && store.liveMemBytes.Load()+cur+delta > w.oversizeCap {
+				w.oversizeMem.Add(-delta)
+				if attempt == 0 && store.liveMemBytes.Load() > 0 {
+					target := w.oversizeCap - cur - delta
+					if target < 0 {
+						target = 0
+					}
+					if err := store.evictToTarget(target); err != nil {
+						return err
+					}
+					continue
+				}
+				return ErrMemoryLimitExceeded
+			}
+			if len(w.oversizeByPart) <= partIdx {
+				next := make([]int64, len(w.bufs))
+				copy(next, w.oversizeByPart)
+				w.oversizeByPart = next
+			}
+			w.oversizeByPart[partIdx] += delta
+			return nil
+		}
+	}
+	return ErrMemoryLimitExceeded
+}
+
+func (w *radixPhase1Worker) releaseOversizePart(partIdx int) {
+	if w == nil || w.oversizeMem == nil || partIdx < 0 || partIdx >= len(w.oversizeByPart) {
+		return
+	}
+	if n := w.oversizeByPart[partIdx]; n > 0 {
+		w.oversizeMem.Add(-n)
+		w.oversizeByPart[partIdx] = 0
+	}
 }
 
 func (w *radixPhase1Worker) tryRegisterImmutableDict(sc *collections.ProjectedColumnSlice, dictLen int) (uint32, bool) {
@@ -2913,6 +2996,7 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 	if w.staging != nil && cap(w.bufs[partIdx]) > w.staging.slotCap {
 		off := partIdx * w.staging.slotCap
 		w.bufs[partIdx] = w.staging.slab[off : off : off+w.staging.slotCap]
+		w.releaseOversizePart(partIdx)
 	} else {
 		w.bufs[partIdx] = w.bufs[partIdx][:0]
 	}
@@ -2957,6 +3041,9 @@ func (w *radixPhase1Worker) reserveBufSlow(partIdx, need int, store *radixSpillS
 		b = b[:need]
 		w.bufs[partIdx] = b
 		return b, 0, nil
+	}
+	if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
+		return nil, 0, err
 	}
 	ch := make([]byte, need)
 	w.bufs[partIdx] = ch
@@ -3367,6 +3454,12 @@ func (w *radixPhase1Worker) refillVarCursor(partIdx int, c *radixVarCursor, need
 	}
 	b := w.bufs[partIdx]
 	if cap(b) < need {
+		if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
+			c.base = nil
+			c.off = 0
+			c.cap = 0
+			return err
+		}
 		b = make([]byte, 0, need)
 		w.bufs[partIdx] = b
 	}
@@ -4378,6 +4471,12 @@ func (w *radixPhase1Worker) release() {
 		}
 		w.staging = nil
 	}
+	for i := range w.oversizeByPart {
+		w.releaseOversizePart(i)
+	}
+	w.oversizeByPart = nil
+	w.oversizeMem = nil
+	w.oversizeCap = 0
 	w.bufs = nil
 	w.counts = nil
 	w.flushes = nil
@@ -19655,18 +19754,41 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
+	var (
+		disableDictLUTs bool
+		oversizeMem     atomic.Int64
+		oversizeCap     int64
+	)
 	phase1Reserved := dictPinCap + lutMemCap + selMemCap
 	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Fit compact staging + Phase-1 reserves + spill trigger strictly within
-		// maxMem, reducing Phase-1 worker count if needed and failing closed if
-		// minimum staging + one spill chunk cannot fit.
+		// maxMem. Before failing closed, retry with optional dictionary reserves
+		// (LUTs, then dictionary pinning) disabled so tight budgets still run on
+		// bounded no-LUT filtering and inline string records.
 		effWorkers, effTrigger, fitErr := fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		if fitErr != nil && lutMemCap > 0 {
+			lutMemCap = 0
+			disableDictLUTs = true
+			phase1Reserved = dictPinCap + selMemCap
+			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		}
+		if fitErr != nil && dictPinCap > 0 {
+			dictPinCap = 0
+			dictReg = nil
+			phase1Reserved = lutMemCap + selMemCap
+			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		}
 		if fitErr != nil {
 			return nil, false, false, fitErr
 		}
 		workers = effWorkers
 		store.spillTrigger = effTrigger
+		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
+		oversizeCap = maxMem - compactStaging - phase1Reserved
+		if oversizeCap < 1 {
+			oversizeCap = 1
+		}
 	}
 
 	var (
@@ -19701,17 +19823,28 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				flushes:  zc.flushes,
 			}
 		} else {
-			st := acquireRadixPhase1Staging(activeParts, workerBufBytes)
+			var st *radixPhase1Staging
+			if maxMem > 0 {
+				st = acquireRadixPhase1StagingBounded(activeParts, workerBufBytes)
+			} else {
+				st = acquireRadixPhase1Staging(activeParts, workerBufBytes)
+			}
 			ws = &radixPhase1Worker{
-				staging: st,
-				bufs:    st.bufs,
-				counts:  st.counts,
+				staging:     st,
+				bufs:        st.bufs,
+				counts:      st.counts,
+				oversizeMem: &oversizeMem,
+				oversizeCap: oversizeCap,
 			}
 		}
 		ws.dictReg = dictReg
 		if hasDictFilterPred {
-			ws.partLUTs.setMemoryBudget(&lutMem, lutMemCap)
-			ws.partLUTs.setFailOpenOnBudget(lutMemCap > 0 && lutMemCap < maxMem)
+			if disableDictLUTs {
+				ws.partLUTs.setDisableLUT(true)
+			} else {
+				ws.partLUTs.setMemoryBudget(&lutMem, lutMemCap)
+				ws.partLUTs.setFailOpenOnBudget(lutMemCap > 0 && lutMemCap < maxMem)
+			}
 		}
 		wStates[workerID] = ws
 		return ws, nil
@@ -19746,10 +19879,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	var preFilter *columnarPreFilterSpec
 	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-		if hasDictFilterPred && lutMemCap > 0 {
-			preFilter.setMemoryBudget(&lutMem, lutMemCap)
-			if lutMemCap < maxMem {
-				preFilter.setFailOpenOnBudget(true)
+		if hasDictFilterPred {
+			if disableDictLUTs {
+				preFilter.setDisableLUT(true)
+			} else if lutMemCap > 0 {
+				preFilter.setMemoryBudget(&lutMem, lutMemCap)
+				if lutMemCap < maxMem {
+					preFilter.setFailOpenOnBudget(true)
+				}
 			}
 		}
 		defer preFilter.release()

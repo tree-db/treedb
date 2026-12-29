@@ -392,6 +392,7 @@ type columnarPartLUTCache struct {
 	curMem           *atomic.Int64
 	maxMem           int64
 	failOpenOnBudget bool
+	disableLUT       bool
 	budgetErr        error
 }
 
@@ -463,6 +464,13 @@ func (c *columnarPartLUTCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) 
 
 func (c *columnarPartLUTCache) setFailOpenOnBudget(failOpen bool) {
 	c.failOpenOnBudget = failOpen
+}
+
+func (c *columnarPartLUTCache) setDisableLUT(disable bool) {
+	c.disableLUT = disable
+	if disable {
+		c.releaseBuffers()
+	}
 }
 
 func (c *columnarPartLUTCache) takeBudgetErr() error {
@@ -687,6 +695,9 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 	semantics NullSemantics,
 ) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool, ok bool) {
 	c.budgetErr = nil
+	if c.disableLUT {
+		return nil, nil, false, false, false
+	}
 	if !validateDictFilterBatch(batch, preds, semantics) {
 		return nil, nil, false, false, false
 	}
@@ -1051,6 +1062,7 @@ type columnarPreFilterSpec struct {
 	curMem            *atomic.Int64
 	maxMem            int64
 	failOpenOnBudget  bool
+	disableLUT        bool
 }
 
 func (pf *columnarPreFilterSpec) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
@@ -1072,6 +1084,16 @@ func (pf *columnarPreFilterSpec) setFailOpenOnBudget(failOpen bool) {
 		return
 	}
 	pf.failOpenOnBudget = failOpen
+}
+
+func (pf *columnarPreFilterSpec) setDisableLUT(disable bool) {
+	if pf == nil {
+		return
+	}
+	pf.disableLUT = disable
+	if disable {
+		pf.release()
+	}
 }
 
 func (pf *columnarPreFilterSpec) release() {
@@ -1715,6 +1737,9 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 				activeMask |= uint64(1) << uint(i)
 			}
 			minActiveBytes += int64(dLen)
+		}
+		if pf.disableLUT && minActiveBytes > 0 {
+			return true, nil
 		}
 		if pf.failOpenOnBudget && pf.maxMem > 0 && pf.curMem != nil {
 			if minActiveBytes > pf.maxMem || (canCachePart && trackMask && activeMask != 0 && ws.hasFallbackMask(batch.PartIdx, batch.Generation, batch.PartID, activeMask)) {

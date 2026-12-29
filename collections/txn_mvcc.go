@@ -11779,17 +11779,6 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 
 func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool, swapState *txnSwapCommitState) error {
 	m := tx.manager
-	// Collect touched collections in deterministic sorted order.
-	allNames := make([]string, 0, tx.colCountLocked())
-	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if tx.isColSkippedForDMLCommitLocked(name, st) {
-			return true
-		}
-		allNames = append(allNames, name)
-		return true
-	})
-	sort.Strings(allNames)
-
 	var (
 		swapAllNames        []string
 		swapAllSet          map[string]struct{}
@@ -11805,14 +11794,37 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		for _, name := range swapAllNames {
 			swapAllSet[name] = struct{}{}
 		}
-		for _, name := range allNames {
-			if _, clash := swapAllSet[name]; clash {
-				return ErrTxnConflict
-			}
-		}
 		swapCoordsByName = make(map[string]*collectionSchemaCoordinator, len(swapAllNames))
 		swapDomainsByName = make(map[string][]*collectionWriteDomain, len(swapAllNames))
 	}
+
+	// Collect touched collections in deterministic sorted order.
+	// Read-only swap participants (e.g., a replacement that was only read in tx)
+	// are excluded from the separate DML lock/commit list because their read
+	// expectations are validated under the swap locks; buffered writes to any
+	// non-excluded swap participant remain rejected with ErrTxnConflict.
+	allNames := make([]string, 0, tx.colCountLocked())
+	var swapWriteClash bool
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
+			return true
+		}
+		if swapState != nil {
+			if _, clash := swapAllSet[name]; clash {
+				if st != nil && st.hasWrites {
+					swapWriteClash = true
+					return false
+				}
+				return true
+			}
+		}
+		allNames = append(allNames, name)
+		return true
+	})
+	if swapWriteClash {
+		return ErrTxnConflict
+	}
+	sort.Strings(allNames)
 	// Deferred BEFORE schemaUnlocks/mutationUnlocks/unlockDomains so LIFO
 	// executes finishRetireLegacySwappedCollections strictly AFTER every lock
 	// is released.

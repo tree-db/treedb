@@ -101,6 +101,7 @@ type CollectionSwapSpec struct {
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
 	BackupRLSPolicy                *RLSPolicy
 	PreserveTargetRLSOnBackup      bool
+	ClearReplacementRLS            bool
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -621,8 +622,9 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 	backupExpectations := make([]txnCollectionFreshnessExpectation, len(installed))
 	for i, st := range installed {
 		reverseSpecs[i] = CollectionSwapSpec{
-			Target:      st.Target,
-			Replacement: st.Backup,
+			Target:              st.Target,
+			Replacement:         st.Backup,
+			ClearReplacementRLS: true,
 		}
 		if st.native {
 			targetExpectations[i] = txnCollectionFreshnessExpectation{
@@ -986,9 +988,19 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		return outcome, publishErr
 	}
 
-	// Publication succeeded or became visible/ambiguous. Invalidate counts,
-	// retire cached domains, bump namespace epochs, and detach workers under
-	// schemaMu so subsequent opens/reconciliations observe the new catalog.
+	// Publication succeeded or became visible/ambiguous. Clear any consumed
+	// replacement RLS policies (e.g., reverse-swap backups) while still holding
+	// schemaMu so a concurrently recreated name cannot have its policy stripped.
+	if replay == nil && (publishErr == nil || outcome.Published) {
+		for _, spec := range swaps {
+			if spec.ClearReplacementRLS {
+				m.SetCollectionRLSPolicy(spec.Replacement, RLSPolicy{})
+			}
+		}
+	}
+	// Invalidate counts, retire cached domains, bump namespace epochs, and
+	// detach workers under schemaMu so subsequent opens/reconciliations observe
+	// the new catalog.
 	detachedBufs, detachedWorkers := m.retireLegacySwappedCollectionsLocked(allNames, loaded, coordsByName, domainsByName)
 	// Unlock schemaMu before stopping update combiners / background workers.
 	unlockSchemas()
@@ -1626,8 +1638,15 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		if err != nil && !outcome.Published && !outcome.Ambiguous {
 			rollbackBackupRLS()
 		}
-		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) && csCaptured {
-			owner.emitSwapCollectionChangeEvents(swaps)
+		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) {
+			for _, spec := range swaps {
+				if spec.ClearReplacementRLS {
+					owner.SetCollectionRLSPolicy(spec.Replacement, RLSPolicy{})
+				}
+			}
+			if csCaptured {
+				owner.emitSwapCollectionChangeEvents(swaps)
+			}
 		}
 
 		allNames := swapCollectionAllNames(swaps)

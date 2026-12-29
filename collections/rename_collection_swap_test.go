@@ -2661,3 +2661,150 @@ func TestCommitWithCollectionSwaps_RejectsUnincorporatedTargetWritesAndMutatedRe
 		t.Fatalf("post-RefreshSnapshot stale tracked dep = (res=%+v, err=%v), want ErrTxnConflict", res, err)
 	}
 }
+
+func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup(t *testing.T) {
+	// 1. Legacy mixed commit: reading the replacement (read-only) while writing
+	// an unrelated collection and swapping target->replacement must succeed when
+	// the replacement is fresh, and fail with ErrTxnConflict if mutated.
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"ro_t", "ro_r", "ro_other"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	tCol, _ := mgr.OpenCollection("ro_t")
+	rCol, _ := mgr.OpenCollection("ro_r")
+	oCol, _ := mgr.OpenCollection("ro_other")
+	_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"old_t"}`))
+	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"new_r"}`))
+	_, _ = oCol.Insert([]byte("o1"), []byte(`{"v":"o1"}`))
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Get("ro_t", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get ro_t: %v", err)
+	}
+	if _, err := tx.Get("ro_r", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get ro_r: %v", err)
+	}
+	if _, err := tx.Insert("ro_other", []byte("o2"), []byte(`{"v":"o2"}`)); err != nil {
+		t.Fatalf("tx.Insert ro_other: %v", err)
+	}
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "ro_t",
+		Replacement: "ro_r",
+	}})
+	if err != nil || !res.Published {
+		t.Fatalf("legacy mixed commit with read-only replacement: res=%+v err=%v", res, err)
+	}
+	if got, err := oCol.Get([]byte("o2")); err != nil || string(got) != `{"v":"o2"}` {
+		t.Fatalf("ro_other o2 = (%q, %v), want o2", string(got), err)
+	}
+
+	// Negative control: if the read-only replacement IS concurrently mutated
+	// before CommitWithCollectionSwaps, the tracked read expectation MUST reject.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "ro_r2",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection ro_r2: %v", err)
+	}
+	r2Col, _ := mgr.OpenCollection("ro_r2")
+	_, _ = r2Col.Insert([]byte("k1"), []byte(`{"v":"r2_v1"}`))
+	txStale, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction txStale: %v", err)
+	}
+	if _, err := txStale.Get("ro_t", []byte("k1")); err != nil {
+		t.Fatalf("txStale.Get ro_t: %v", err)
+	}
+	if _, err := txStale.Get("ro_r2", []byte("k1")); err != nil {
+		t.Fatalf("txStale.Get ro_r2: %v", err)
+	}
+	if _, err := txStale.Insert("ro_other", []byte("o3"), []byte(`{"v":"o3"}`)); err != nil {
+		t.Fatalf("txStale.Insert ro_other: %v", err)
+	}
+	if _, err := r2Col.Replace([]byte("k1"), []byte(`{"v":"r2_v2"}`)); err != nil {
+		t.Fatalf("concurrent Replace ro_r2: %v", err)
+	}
+	if staleRes, staleErr := txStale.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "ro_t",
+		Replacement: "ro_r2",
+	}}); !errors.Is(staleErr, ErrTxnConflict) || staleRes.Published {
+		t.Fatalf("stale read-only replacement swap = (res=%+v, err=%v), want ErrTxnConflict", staleRes, staleErr)
+	}
+
+	// 2. Both native and legacy: DropCollectionIfIncarnation clears RLS policy
+	// atomically under its namespace lock (and leaves rebound collection's RLS
+	// untouched on mismatch), and RollbackSwappedCollections clears the backup's
+	// RLS policy inside the reverse swap.
+	for _, native := range []bool{false, true} {
+		mode := "legacy"
+		if native {
+			mode = "native"
+		}
+		t.Run(mode, func(t *testing.T) {
+			m, _, clean := openSwapTestManager(t, native)
+			defer clean()
+
+			pol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+			for _, name := range []string{"rls_t", "rls_r"} {
+				if _, err := m.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			m.SetCollectionRLSPolicy("rls_t", pol)
+
+			res, err := m.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "rls_t",
+				Replacement:               "rls_r",
+				Backup:                    "rls_bak",
+				PreserveTargetRLSOnBackup: true,
+			}})
+			if err != nil || !res.Published || len(res.Installed) != 1 {
+				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+			}
+			if !m.CollectionRLSPolicy("rls_bak").Enabled {
+				t.Fatalf("expected rls_bak to inherit target RLS policy")
+			}
+
+			// RollbackSwappedCollections clears rls_bak's RLS policy atomically.
+			rbRes, rbErr := m.RollbackSwappedCollections(res.Installed, true)
+			if rbErr != nil || !rbRes.Published {
+				t.Fatalf("RollbackSwappedCollections: res=%+v err=%v", rbRes, rbErr)
+			}
+			if m.CollectionRLSPolicy("rls_bak").Enabled {
+				t.Fatalf("expected RollbackSwappedCollections to clear rls_bak RLS policy under namespace lock")
+			}
+
+			// DropCollectionIfIncarnation clears RLS on matching drop, and does
+			// NOT clear RLS on incarnation mismatch.
+			inc, err := m.CollectionIncarnation("rls_t")
+			if err != nil || inc == 0 {
+				t.Fatalf("CollectionIncarnation: inc=%d err=%v", inc, err)
+			}
+			if dropped, err := m.DropCollectionIfIncarnation("rls_t", inc+999); !errors.Is(err, ErrTxnConflict) || dropped {
+				t.Fatalf("mismatched drop = (%v, %v), want (false, ErrTxnConflict)", dropped, err)
+			}
+			if !m.CollectionRLSPolicy("rls_t").Enabled {
+				t.Fatalf("mismatched DropCollectionIfIncarnation must not clear rls_t RLS policy")
+			}
+			if dropped, err := m.DropCollectionIfIncarnation("rls_t", inc); err != nil || !dropped {
+				t.Fatalf("matching drop = (%v, %v), want (true, nil)", dropped, err)
+			}
+			if m.CollectionRLSPolicy("rls_t").Enabled {
+				t.Fatalf("matching DropCollectionIfIncarnation must clear rls_t RLS policy under namespace lock")
+			}
+		})
+	}
+}

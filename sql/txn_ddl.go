@@ -2611,10 +2611,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		}
 		for i, s := range stagedSwaps {
-			// Target keeps its live name-bound RLS policy automatically; never
-			// overwrite it with a pre-swap cached snapshot. Track backup policy
-			// cleanup based on whether the backup actually received a policy.
-			bakPolicyEnabled := mgr.CollectionRLSPolicy(s.backupName).Enabled
 			var bakInc uint64
 			if i < len(swapRes.Installed) {
 				bakInc = swapRes.Installed[i].BackupIncarnation()
@@ -2623,7 +2619,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				name        string
 				incarnation uint64
 				hasPolicy   bool
-			}{name: s.backupName, incarnation: bakInc, hasPolicy: bakPolicyEnabled})
+			}{name: s.backupName, incarnation: bakInc})
 			publishedInEarlyPhase[s.table] = true
 		}
 	} else {
@@ -2655,12 +2651,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// ownership even if sequence persistence or Phase 5/6 fails.
 	defer func() {
 		for _, bak := range cleanupBackups {
+			// DropCollectionIfIncarnation clears the backup's RLS policy
+			// atomically under its namespace lock when the matching incarnation
+			// is dropped; never clear by name after namespace locks are released.
 			_, dropErr := mgr.DropCollectionIfIncarnation(bak.name, bak.incarnation)
-			if dropErr == nil || backenddb.CommitPublicationAccepted(dropErr) {
-				if bak.hasPolicy {
-					mgr.SetCollectionRLSPolicy(bak.name, collections.RLSPolicy{})
-				}
-			}
 			if dropErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup backup %q: %w", bak.name, dropErr))
 			}
@@ -2839,21 +2833,15 @@ func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedT
 	rbRes, err := mgr.RollbackSwappedCollections(installed, forwardPublished)
 	if err != nil {
 		if rbRes.Published {
-			// The reverse swap became logically visible even though post-publish
-			// durability returned an error: target retains its live name-bound
-			// RLS policy; clear only the consumed backup policy.
-			for _, s := range swaps {
-				mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
-			}
+			// The reverse swap became logically visible (and cleared the
+			// consumed backup RLS policy under the swap namespace lock) even
+			// though post-publish durability returned an error.
 			return fmt.Errorf("sql: rollback of published DDL swap published with durability error: %w", err)
 		}
 		// Preserve backups (still protected under their original RLS policies)
 		// and never fall back to unconditional overwrite so concurrent
 		// acknowledged direct writes on swapped targets are never discarded.
 		return fmt.Errorf("sql: incomplete rollback of published DDL swap (backups retained): %w", err)
-	}
-	for _, s := range swaps {
-		mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
 	}
 	return nil
 }

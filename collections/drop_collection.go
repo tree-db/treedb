@@ -85,7 +85,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
-		dropped, err := m.nativeJSON.dropCollectionWithIncarnation(name, expectedIncarnation)
+		dropped, err := m.nativeJSON.dropCollectionWithIncarnation(m, name, expectedIncarnation)
 		if err == nil && dropped && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
@@ -326,6 +326,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 		}
 	}()
 	if publishErr != nil {
+		if backenddb.CommitPublicationAccepted(publishErr) {
+			m.SetCollectionRLSPolicy(name, RLSPolicy{})
+		}
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 				countCoord.liveDocCount.invalidate()
@@ -336,6 +339,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 	if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 		countCoord.liveDocCount.invalidate()
 	}
+	m.SetCollectionRLSPolicy(name, RLSPolicy{})
 
 	// Tombstones are now published. Mark every retiring domain dropped and
 	// detach it while still holding schemaMu so any concurrent writer or queued
@@ -515,10 +519,10 @@ func isPrePublicationNativeCOWCapacity(err error) bool {
 // DropCollection removes a collection from the native COW catalog state and
 // persists the tombstones through the native publication pipeline.
 func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr error) {
-	return m.dropCollectionWithIncarnation(name, 0)
+	return m.dropCollectionWithIncarnation(nil, name, 0)
 }
 
-func (m *NativeJSONManager) dropCollectionWithIncarnation(name string, expectedIncarnation uint64) (dropped bool, resultErr error) {
+func (m *NativeJSONManager) dropCollectionWithIncarnation(owner *CollectionManager, name string, expectedIncarnation uint64) (dropped bool, resultErr error) {
 	if m == nil || m.db == nil {
 		return false, backenddb.ErrClosed
 	}
@@ -542,7 +546,7 @@ func (m *NativeJSONManager) dropCollectionWithIncarnation(name string, expectedI
 			}
 			return false, err
 		}
-		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(name, expectedIncarnation)
+		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(owner, name, expectedIncarnation)
 		detachedBgWorker.Stop()
 		if err == nil {
 			return dropped, nil
@@ -565,7 +569,7 @@ func (m *NativeJSONManager) dropCollectionWithIncarnation(name string, expectedI
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(name string, expectedIncarnation uint64) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name string, expectedIncarnation uint64) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
 		return false, false, false, nil, backenddb.ErrClosed
@@ -693,6 +697,9 @@ func (m *NativeJSONManager) dropCollectionOnce(name string, expectedIncarnation 
 		}
 	}
 	if err != nil {
+		if owner != nil && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
+			owner.SetCollectionRLSPolicy(name, RLSPolicy{})
+		}
 		if result.Assigned || result.LogicalInstalled {
 			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
 		}
@@ -707,6 +714,9 @@ func (m *NativeJSONManager) dropCollectionOnce(name string, expectedIncarnation 
 			return false, false, true, nil, err
 		}
 		return false, false, false, nil, err
+	}
+	if owner != nil {
+		owner.SetCollectionRLSPolicy(name, RLSPolicy{})
 	}
 	m.openCache.Delete(name)
 	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)

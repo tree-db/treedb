@@ -779,6 +779,10 @@ func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind
 // segment creation until the caller invokes the returned releasePin func
 // (after prepared-asset registration or cleanup).
 func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir, cfg, registry, kind, generation, partID, nil, false, writeFn)
+}
+
+func writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
 	if cfg.AssetManager == nil {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires asset manager")
 	}
@@ -921,7 +925,7 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 		return ColumnAssetRef{}, nil, err
 	}
 	clearColumnAssetSegmentDirSyncKnown(assetPath)
-	ref, _, err = writeColumnAssetStreamToOpenedSegment(rootDir, cfg, namespace, assetPath, file, true, true, ref, writeFn)
+	ref, _, err = writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir, cfg, namespace, assetPath, file, true, true, ref, cipher, cipherBound, writeFn)
 	if err != nil {
 		releasePin()
 		return ColumnAssetRef{}, nil, err
@@ -930,10 +934,14 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 }
 
 func writeColumnAssetToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetToFreshSegmentWithCipherBound(rootDir, cfg, registry, payload, kind, generation, partID, nil, false)
+}
+
+func writeColumnAssetToFreshSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, payload []byte, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool) (ColumnAssetRef, func(), error) {
 	if len(payload) == 0 {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
-	return writeColumnAssetStreamToFreshSegment(rootDir, cfg, registry, kind, generation, partID, func(rw ColumnAssetStreamReadWriter) (int64, error) {
+	return writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir, cfg, registry, kind, generation, partID, cipher, cipherBound, func(rw ColumnAssetStreamReadWriter) (int64, error) {
 		n, err := rw.WriteAt(payload, 0)
 		if err != nil {
 			return 0, err
@@ -1001,6 +1009,10 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 }
 
 func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+	return writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir, cfg, namespace, assetPath, file, needsDirSync, created, ref, nil, false, writeFn)
+}
+
+func writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
 	fileID := ref.FileID
 	kind := ref.Kind
 	var closeStats columnPhysicalAssetSegmentCloseStats
@@ -1055,7 +1067,11 @@ func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig
 	}
 	var length int64
 	var checksum uint32
-	if fc := columnAssetCipherForRoot(rootDir); fc != nil {
+	fc := cipher
+	if !cipherBound {
+		fc = columnAssetCipherForRoot(rootDir)
+	}
+	if fc != nil {
 		memRW := &columnAssetMemRW{}
 		plainLen, werr := writeFn(memRW)
 		if werr != nil {

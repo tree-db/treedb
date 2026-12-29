@@ -17,6 +17,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
+	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
 )
 
@@ -1788,5 +1789,187 @@ func TestSharedPreparedLegacyScalarU8IgnoresUnrelatedCipherGenChange(t *testing.
 	_, _, gen4 := resolveHandleColumnAssetCipherWithGen(rw)
 	if gen3 <= gen0 || gen4 <= gen3 {
 		t.Fatalf("expected matching cipher changes to strictly bump handle gen: gen0=%d gen3=%d gen4=%d", gen0, gen3, gen4)
+	}
+}
+
+func TestQueryReadyEncryptedManualBaseAndAutoBasePlusDelta(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	dir := t.TempDir()
+	const keyID = uint32(131)
+	ownRing := testTCAKeyRing(t, keyID, 0x31)
+	siblingRing := testTCAKeyRing(t, keyID, 0x99)
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: ownRing,
+	})
+	if err != nil {
+		t.Fatalf("Open(keyed): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Register a conflicting sibling key sharing keyID=131 in DirCipher.
+	// Handle-bound query-ready builds and opens MUST use d's own key, not siblingFC.
+	unregSibling := crypto.RegisterDirCipherHandle(d.ColumnAssetRootDir(), siblingFC)
+	defer unregSibling()
+
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	cfg := &ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "qr_enc_docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("qr_enc_docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	assertRangeEncrypted := func(label string, file QueryReadyColumnGenerationFile) {
+		t.Helper()
+		f, err := os.Open(file.Path)
+		if err != nil {
+			t.Fatalf("%s: open %q: %v", label, file.Path, err)
+		}
+		defer f.Close()
+		var hdr [columnAssetEncryptedHeaderLen]byte
+		if _, err := f.ReadAt(hdr[:], file.Offset); err != nil {
+			t.Fatalf("%s: ReadAt header: %v", label, err)
+		}
+		if !hasColumnAssetEncryptedMagic(hdr[:]) {
+			t.Fatalf("%s: expected encrypted header magic in %q at offset=%d", label, file.Path, file.Offset)
+		}
+	}
+
+	// Batch 1 + manual base preparation.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("k1"), []byte("k2")},
+		[][]byte{[]byte(`{"ts":10}`), []byte(`{"ts":20}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+	prepared, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("PrepareQueryReadyColumnGeneration(encrypted): %v", err)
+	}
+	assertRangeEncrypted("manual base", prepared.Files().Base)
+	if err := prepared.Close(); err != nil {
+		t.Fatalf("prepared.Close: %v", err)
+	}
+
+	// Auto base installation.
+	autoBaseFiles, _, _, rel1, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("ensurePinnedQueryReadyFiles(base): %v", err)
+	}
+	assertRangeEncrypted("auto base", autoBaseFiles.Base)
+	if rel1 != nil {
+		if err := rel1(); err != nil {
+			t.Fatalf("release auto base: %v", err)
+		}
+	}
+
+	// Batch 2 + auto base+delta installation.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("k3"), []byte("k4")},
+		[][]byte{[]byte(`{"ts":30}`), []byte(`{"ts":40}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+	autoDeltaFiles, _, _, rel2, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("ensurePinnedQueryReadyFiles(base+delta): %v", err)
+	}
+	if len(autoDeltaFiles.Deltas) == 0 {
+		t.Fatal("expected auto installation to append at least one delta generation")
+	}
+	assertRangeEncrypted("auto base (with delta)", autoDeltaFiles.Base)
+	assertRangeEncrypted("auto delta", autoDeltaFiles.Deltas[0])
+	if rel2 != nil {
+		if err := rel2(); err != nil {
+			t.Fatalf("release auto delta: %v", err)
+		}
+	}
+}
+
+func TestQueryReadyBoundNilDoesNotInheritSiblingDirCipher(t *testing.T) {
+	rootDir := t.TempDir()
+	siblingFC, err := crypto.NewFrameCipher(testTCAKeyRing(t, 132, 0x42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreg := crypto.RegisterDirCipherHandle(rootDir, siblingFC)
+	defer unreg()
+
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.AssetManager = testTCAAssetManagerConfig("qr_bound_nil_ns")
+	plain := []byte("plaintext-must-not-be-sealed-by-sibling-dir-cipher")
+	ref, releasePin, err := writeColumnAssetStreamToFreshSegmentWithCipherBound(
+		rootDir, cfg, nil, ColumnAssetKindQueryReadyBase, 1, queryReadyBaseAssetPartID,
+		nil, true,
+		func(rw ColumnAssetStreamReadWriter) (int64, error) {
+			n, werr := rw.WriteAt(plain, 0)
+			return int64(n), werr
+		},
+	)
+	if releasePin != nil {
+		defer releasePin()
+	}
+	if err != nil {
+		t.Fatalf("writeColumnAssetStreamToFreshSegmentWithCipherBound: %v", err)
+	}
+	if ref.Length != int64(len(plain)) {
+		t.Fatalf("expected plaintext stored length %d, got %d", len(plain), ref.Length)
+	}
+	segPath, err := columnAssetSegmentPath(rootDir, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, ref.Length)
+	f, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.ReadAt(got, ref.Offset); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, plain) || hasColumnAssetEncryptedMagic(got) {
+		t.Fatalf("expected bound-nil write to store plaintext without sibling encryption")
+	}
+}
+
+func TestQueryReadyStreamingEncryptionAdmissionBudget(t *testing.T) {
+	const plainOut = int64(4096)
+	overhead, err := estimateQueryReadyStreamingEncryptionOverheadBytes(plainOut)
+	if err != nil {
+		t.Fatalf("estimateQueryReadyStreamingEncryptionOverheadBytes: %v", err)
+	}
+	want := plainOut*3 + columnAssetEncryptedOverhead
+	if overhead != want {
+		t.Fatalf("overhead=%d, want %d", overhead, want)
+	}
+	// Overflow check.
+	if _, err := estimateQueryReadyStreamingEncryptionOverheadBytes((1 << 62)); err == nil {
+		t.Fatal("expected overflow error for huge plainOutputBytes")
 	}
 }

@@ -2503,6 +2503,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			if openErr != nil {
 				return false, openErr
 			}
+			readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCacheOpen = true
 		}

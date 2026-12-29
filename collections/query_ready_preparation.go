@@ -629,11 +629,21 @@ func prepareQueryReadyBaseAssetFromRefs(
 	if err != nil {
 		return nil, stats, nil, err
 	}
+	if cipher != nil {
+		extra, encErr := estimateQueryReadyStreamingEncryptionOverheadBytes(plan.OutputBytes())
+		if encErr != nil {
+			return nil, stats, nil, encErr
+		}
+		if extra > math.MaxInt64-buildWorkingBytes {
+			return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}
+		}
+		buildWorkingBytes += extra
+	}
 	if buildWorkingBytes > preparationBudget {
 		return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
 	}
 	var emitReadNanos, emitDecodeNanos atomic.Int64
-	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
+	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, Cipher: cipher, CipherBound: cipherBound, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
 		if err := ctx.Err(); err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, err
 		}

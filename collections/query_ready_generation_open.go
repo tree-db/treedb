@@ -4,10 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -75,11 +81,12 @@ type collectionQueryReadyGenerationCacheSnapshot struct {
 }
 
 type collectionQueryReadyGenerationCacheEntry struct {
-	identity ColumnStoreCacheIdentity
-	files    typedcolumn.QueryReadyGenerationOpenFiles
-	cache    *typedcolumn.QueryReadyGenerationOpenCache
-	refs     int
-	stale    bool
+	identity  ColumnStoreCacheIdentity
+	files     typedcolumn.QueryReadyGenerationOpenFiles
+	cipherGen uint64
+	cache     *typedcolumn.QueryReadyGenerationOpenCache
+	refs      int
+	stale     bool
 }
 
 // collectionQueryReadyGenerationFileSelectionEqual compares the immutable
@@ -156,10 +163,13 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 		return nil, &typedcolumn.QueryReadyGenerationOpenError{State: typedcolumn.QueryReadyOpenUnsupportedOrStale, Err: errors.New("collections: query-ready file set does not match current column-store identity")}
 	}
 
+	openCipher, openCipherBound, openCipherGen := resolveHandleColumnAssetCipherWithGen(c.db)
+	files.DecryptFileRange = queryReadyDecryptFileRangeFunc(openCipher, openCipherBound)
+
 	var closeOld *typedcolumn.QueryReadyGenerationOpenCache
 	c.queryReadyGenerationMu.Lock()
 	entry := c.queryReadyGenerationEntry
-	if entry != nil && entry.identity == identity && collectionQueryReadyGenerationFileSelectionEqual(entry.files, files) {
+	if entry != nil && entry.identity == identity && entry.cipherGen == openCipherGen && collectionQueryReadyGenerationFileSelectionEqual(entry.files, files) {
 		c.queryReadyGenerationHits++
 	} else {
 		if entry != nil {
@@ -169,7 +179,7 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 			}
 			c.queryReadyGenerationInvalidations++
 		}
-		entry = &collectionQueryReadyGenerationCacheEntry{identity: identity, files: cloneCollectionQueryReadyGenerationOpenFiles(files), cache: typedcolumn.NewQueryReadyGenerationOpenCache(key)}
+		entry = &collectionQueryReadyGenerationCacheEntry{identity: identity, files: cloneCollectionQueryReadyGenerationOpenFiles(files), cipherGen: openCipherGen, cache: typedcolumn.NewQueryReadyGenerationOpenCache(key)}
 		c.queryReadyGenerationEntry = entry
 		c.queryReadyGenerationBuilds++
 	}
@@ -194,6 +204,66 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 		return nil, errors.Join(backenddb.ErrClosed, c.releaseCollectionQueryReadyGenerationLease(entry))
 	}
 	return &collectionQueryReadyGenerationLease{collection: c, entry: entry, prepared: prepared}, nil
+}
+
+func parseColumnAssetSegmentFileIDFromPath(path string) (uint32, error) {
+	base := filepath.Base(path)
+	if !strings.HasPrefix(base, columnAssetSegmentFilePrefix) || !strings.HasSuffix(base, columnAssetSegmentFileSuffix) {
+		return 0, fmt.Errorf("collections: invalid column asset segment path %q", path)
+	}
+	numStr := strings.TrimSuffix(strings.TrimPrefix(base, columnAssetSegmentFilePrefix), columnAssetSegmentFileSuffix)
+	id, err := strconv.ParseUint(numStr, 10, 32)
+	if err != nil || id == 0 {
+		return 0, fmt.Errorf("collections: invalid column asset segment file id in %q", path)
+	}
+	return uint32(id), nil
+}
+
+func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool) func(path string, offset, length int64) ([]byte, bool, error) {
+	return func(path string, offset, length int64) ([]byte, bool, error) {
+		if length <= 0 || offset < 0 {
+			return nil, false, nil
+		}
+		var hdr [columnAssetEncryptedHeaderLen]byte
+		if length < int64(len(hdr)) {
+			return nil, false, nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, false, err
+		}
+		defer f.Close()
+		if _, err := f.ReadAt(hdr[:], offset); err != nil {
+			return nil, false, err
+		}
+		if !hasColumnAssetEncryptedMagic(hdr[:]) {
+			return nil, false, nil
+		}
+		info, err := f.Stat()
+		if err != nil {
+			return nil, false, err
+		}
+		if offset > info.Size() || length > info.Size()-offset {
+			return nil, false, fmt.Errorf("collections: encrypted query-ready range offset=%d length=%d outside size=%d", offset, length, info.Size())
+		}
+		fileID, err := parseColumnAssetSegmentFileIDFromPath(path)
+		if err != nil {
+			return nil, false, err
+		}
+		raw := make([]byte, length)
+		if _, err := f.ReadAt(raw, offset); err != nil {
+			return nil, false, err
+		}
+		effectiveCipher := cipher
+		if !cipherBound {
+			effectiveCipher = nil
+		}
+		plain, decErr := OpenColumnAssetBlock(effectiveCipher, fileID, offset, raw)
+		if decErr != nil {
+			return nil, true, decErr
+		}
+		return plain, true, nil
+	}
 }
 
 func (c *Collection) releaseCollectionQueryReadyGenerationLease(entry *collectionQueryReadyGenerationCacheEntry) error {

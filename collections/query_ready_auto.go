@@ -821,10 +821,12 @@ func buildQueryReadyAutoDeltaChain(
 			tombstones = finalTombstones
 		}
 		req := queryReadyBuildRequest{
-			Kind:       queryReadyBuildDelta,
-			Identity:   typedcolumn.QueryReadyBaseIdentity{Generation: group.generation, SchemaHash: schemaHash},
-			Parts:      parts,
-			Tombstones: tombstones,
+			Kind:        queryReadyBuildDelta,
+			Identity:    typedcolumn.QueryReadyBaseIdentity{Generation: group.generation, SchemaHash: schemaHash},
+			Parts:       parts,
+			Tombstones:  tombstones,
+			Cipher:      cipher,
+			CipherBound: cipherBound,
 		}
 		prepared, err := coordinator.prepare(ctx, req)
 		if err != nil {

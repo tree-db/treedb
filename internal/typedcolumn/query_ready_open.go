@@ -62,6 +62,10 @@ type QueryReadyGenerationOpenFiles struct {
 	SnapshotGeneration   uint64
 	Bound                QueryReadyDeltaBoundPolicy
 	SkipPayloadChecksums bool
+	// DecryptFileRange, when non-nil, inspects a segment byte range and returns
+	// (decryptedBytes, true, nil) for encrypted ranges or (nil, false, nil) for
+	// plaintext ranges (preserving the mmap fast path).
+	DecryptFileRange func(path string, offset, length int64) ([]byte, bool, error)
 }
 
 type QueryReadyGenerationOpenStats struct {
@@ -405,11 +409,27 @@ func openQueryReadyPreparedGeneration(key QueryReadyGenerationOpenKey, files Que
 	var consolidated *QueryReadyDeltaGeneration
 	var err error
 	baseOpts := QueryReadyBaseOpenOptions{SkipPayloadChecksums: files.SkipPayloadChecksums}
+	var basePlain []byte
+	var baseEncrypted bool
+	if files.DecryptFileRange != nil {
+		basePlain, baseEncrypted, err = files.DecryptFileRange(files.Base.Path, files.Base.Offset, files.Base.Length)
+		if err != nil {
+			return nil, stats, fmt.Errorf("open base %q: %w", files.Base.Path, err)
+		}
+	}
 	switch files.Base.Kind {
 	case QueryReadyGenerationBase:
-		base, err = OpenQueryReadyBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
+		if baseEncrypted {
+			base, err = OpenQueryReadyBaseGenerationWithOptions(basePlain, files.Base.Identity, baseOpts)
+		} else {
+			base, err = OpenQueryReadyBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
+		}
 	case QueryReadyGenerationConsolidatedBase:
-		consolidated, err = OpenQueryReadyConsolidatedBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
+		if baseEncrypted {
+			consolidated, err = OpenQueryReadyConsolidatedBaseGenerationWithOptions(basePlain, files.Base.Identity, baseOpts)
+		} else {
+			consolidated, err = OpenQueryReadyConsolidatedBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
+		}
 	default:
 		err = fmt.Errorf("typedcolumn: unsupported query-ready base file kind %d", files.Base.Kind)
 	}
@@ -429,7 +449,20 @@ func openQueryReadyPreparedGeneration(key QueryReadyGenerationOpenKey, files Que
 	}
 	deltas := make([]*QueryReadyDeltaGeneration, 0, len(files.Deltas))
 	for _, file := range files.Deltas {
-		delta, openErr := OpenQueryReadyDeltaGenerationFileRange(file.Path, file.Offset, file.Length, file.Identity)
+		var delta *QueryReadyDeltaGeneration
+		var openErr error
+		if files.DecryptFileRange != nil {
+			var deltaPlain []byte
+			var deltaEncrypted bool
+			deltaPlain, deltaEncrypted, openErr = files.DecryptFileRange(file.Path, file.Offset, file.Length)
+			if openErr == nil && deltaEncrypted {
+				delta, openErr = OpenQueryReadyDeltaGeneration(deltaPlain, file.Identity)
+			} else if openErr == nil {
+				delta, openErr = OpenQueryReadyDeltaGenerationFileRange(file.Path, file.Offset, file.Length, file.Identity)
+			}
+		} else {
+			delta, openErr = OpenQueryReadyDeltaGenerationFileRange(file.Path, file.Offset, file.Length, file.Identity)
+		}
 		if openErr != nil {
 			closePartial(deltas)
 			return nil, stats, fmt.Errorf("open delta %q: %w", file.Path, openErr)

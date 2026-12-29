@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -41,6 +42,8 @@ type queryReadyBuildRequest struct {
 	Bound             typedcolumn.QueryReadyDeltaBoundPolicy
 	StreamingBasePlan *typedcolumn.QueryReadyBaseStreamingPlan
 	StreamingBaseLoad func(int) (typedcolumn.QueryReadyBasePartInput, error)
+	Cipher            *crypto.FrameCipher
+	CipherBound       bool
 }
 
 type queryReadyBuildLimits struct {
@@ -218,7 +221,12 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	required, err := estimateQueryReadyBuildWorkingBytes(request)
+	writeCipher := request.Cipher
+	writeCipherBound := request.CipherBound
+	if !writeCipherBound {
+		writeCipher, writeCipherBound = resolveHandleColumnAssetCipher(c.collection.db)
+	}
+	required, err := estimateQueryReadyBuildWorkingBytesWithCipher(request, writeCipher)
 	if err != nil {
 		return nil, err
 	}
@@ -307,13 +315,15 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 				return nil, errors.New("collections: query-ready build requires existing column asset manager")
 			}
 			prepareStarted := time.Now()
-			streamedRef, releaseConstructionPin, err = writeColumnAssetStreamToFreshSegment(
+			streamedRef, releaseConstructionPin, err = writeColumnAssetStreamToFreshSegmentWithCipherBound(
 				c.collection.db.ColumnAssetRootDir(),
 				*meta.Options.ColumnStore,
 				c.collection.db.StableResourceIdentityPinRegistry(),
 				kind,
 				request.Identity.Generation,
 				partID,
+				writeCipher,
+				writeCipherBound,
 				func(rw ColumnAssetStreamReadWriter) (int64, error) {
 					var emitErr error
 					built, emitErr = request.StreamingBasePlan.EmitToReadWriterAt(rw, request.StreamingBaseLoad)
@@ -327,7 +337,7 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 				return nil, err
 			}
 			streamedToManager = true
-			streamedCleanupAsset = ColumnPreparedAsset{Ref: streamedRef, Rows: queryReadyRowsAsInt(built.Stats.Rows), Bytes: built.Stats.OutputBytes, GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
+			streamedCleanupAsset = ColumnPreparedAsset{Ref: streamedRef, Rows: queryReadyRowsAsInt(built.Stats.Rows), Bytes: streamedRef.Length, GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
 			totalStreamElapsed := time.Since(prepareStarted)
 			if totalStreamElapsed > built.Stats.BuildTime {
 				stats.AssetPreparationTime = totalStreamElapsed - built.Stats.BuildTime
@@ -402,12 +412,15 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		}
 		prepareStarted := time.Now()
 		var err error
-		ref, releaseConstructionPin, err = writeColumnAssetToFreshSegment(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, c.collection.db.StableResourceIdentityPinRegistry(), payload, kind, request.Identity.Generation, partID)
+		ref, releaseConstructionPin, err = writeColumnAssetToFreshSegmentWithCipherBound(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, c.collection.db.StableResourceIdentityPinRegistry(), payload, kind, request.Identity.Generation, partID, writeCipher, writeCipherBound)
 		stats.AssetPreparationTime = time.Since(prepareStarted)
 		if err != nil {
 			return nil, err
 		}
-		assetBytes = int64(len(payload))
+		assetBytes = ref.Length
+	}
+	if streamedToManager {
+		assetBytes = ref.Length
 	}
 	asset := ColumnPreparedAsset{Ref: ref, Rows: queryReadyRowsAsInt(stats.Rows), Bytes: assetBytes, GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
 	assetPath, err := columnAssetSegmentPath(c.collection.db.ColumnAssetRootDir(), ref)
@@ -442,8 +455,39 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 }
 
 func estimateQueryReadyBuildWorkingBytes(request queryReadyBuildRequest) (int64, error) {
+	return estimateQueryReadyBuildWorkingBytesWithCipher(request, nil)
+}
+
+func estimateQueryReadyStreamingEncryptionOverheadBytes(plainOutputBytes int64) (int64, error) {
+	if plainOutputBytes < 0 {
+		return 0, errors.New("collections: query-ready streaming output size is negative")
+	}
+	// Encrypted streaming writes hold a growing plaintext buffer (up to 2x
+	// plainOutputBytes during append growth) plus a separate ciphertext buffer
+	// (plainOutputBytes + columnAssetEncryptedOverhead) simultaneously.
+	if plainOutputBytes > (math.MaxInt64-columnAssetEncryptedOverhead)/3 {
+		return 0, errors.New("collections: query-ready encrypted streaming build size overflow")
+	}
+	return plainOutputBytes*3 + columnAssetEncryptedOverhead, nil
+}
+
+func estimateQueryReadyBuildWorkingBytesWithCipher(request queryReadyBuildRequest, writeCipher *crypto.FrameCipher) (int64, error) {
 	if request.Kind == queryReadyBuildBase && request.StreamingBasePlan != nil {
-		return request.StreamingBasePlan.EstimatedStreamingFilePeakBytes()
+		base, err := request.StreamingBasePlan.EstimatedStreamingFilePeakBytes()
+		if err != nil {
+			return 0, err
+		}
+		if writeCipher != nil {
+			extra, err := estimateQueryReadyStreamingEncryptionOverheadBytes(request.StreamingBasePlan.OutputBytes())
+			if err != nil {
+				return 0, err
+			}
+			if extra > math.MaxInt64-base {
+				return 0, errors.New("collections: query-ready encrypted streaming build size overflow")
+			}
+			base += extra
+		}
+		return base, nil
 	}
 	// These estimates intentionally cover allocations created after admission,
 	// not the immutable input images already owned by the caller. In addition to

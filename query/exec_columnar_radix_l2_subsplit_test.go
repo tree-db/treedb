@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -916,4 +917,50 @@ func BenchmarkRadixPhase2_ConsumeChunk_Int64Pair_98k(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestRadixSpillReadBudgetDeniedMatchesOOMAndSharedBudgetCountsCollectedMem(t *testing.T) {
+	// 1. ForEachChunkWithHeld returns errRadixSpillReadBudgetDenied (matching
+	// both errRadixSpillReadBudgetDenied and ErrMemoryLimitExceeded) when the
+	// spill-read buffer cannot fit alongside already-held memory.
+	store := newRadixSpillStore(2, 4096, t.TempDir())
+	defer store.Close()
+	payload := make([]byte, 128<<10)
+	if err := store.AppendChunk(0, payload, 1); err != nil {
+		t.Fatalf("AppendChunk: %v", err)
+	}
+	if !store.parts[0].spilled {
+		t.Fatalf("expected partition 0 to spill to disk")
+	}
+	collector := &radixPhase2Collector{
+		maxMem: 4096,
+		store:  store,
+	}
+	store.readBudget = collector
+	var scratch []byte
+	err := store.ForEachChunkWithHeld(context.Background(), 0, &scratch, 1, 4096, func([]byte) error {
+		t.Fatalf("callback should not run when spill-read reservation is denied")
+		return nil
+	})
+	if !errors.Is(err, errRadixSpillReadBudgetDenied) || !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("ForEachChunkWithHeld err = %v, want errRadixSpillReadBudgetDenied wrapping ErrMemoryLimitExceeded", err)
+	}
+
+	// 2. Non-Top-K retained collectedMem is counted against subsequent shared
+	// memory reservations (tryReserveActiveMem and acquireActiveMemWait).
+	c2 := &radixPhase2Collector{maxMem: 1024}
+	if !c2.tryReserveActiveMemHeld(600) {
+		t.Fatalf("expected initial 600B reservation to succeed")
+	}
+	c2.commitCollectedMem(600, true, 600)
+	if got := c2.collectedMemAtomic.Load(); got != 600 {
+		t.Fatalf("collectedMemAtomic = %d, want 600", got)
+	}
+	if c2.tryReserveActiveMem(500) {
+		t.Fatalf("expected 500B reservation to fail with 600B collectedMem against 1024B maxMem")
+	}
+	if !c2.tryReserveActiveMem(400) {
+		t.Fatalf("expected 400B reservation to fit alongside 600B collectedMem against 1024B maxMem")
+	}
+	c2.releaseActiveMem(400)
 }

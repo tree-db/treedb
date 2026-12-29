@@ -11847,9 +11847,10 @@ type radixPhase2Collector struct {
 	pinnedDictMem int64
 	foundGroups   atomic.Int64
 	totalGroups   atomic.Int64
-	activeHTMem   atomic.Int64
-	topKMemAtomic atomic.Int64
-	memHolders    atomic.Int32
+	activeHTMem        atomic.Int64
+	topKMemAtomic      atomic.Int64
+	collectedMemAtomic atomic.Int64
+	memHolders         atomic.Int32
 	peakMem       atomic.Int64
 	recSplits     atomic.Int64
 	l2SubSplits   atomic.Int64
@@ -11889,7 +11890,7 @@ func (c *radixPhase2Collector) tryReserveActiveMemLocked(delta int64) bool {
 	if c == nil || delta <= 0 {
 		return true
 	}
-	if c.maxMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+delta > c.maxMem {
+	if c.maxMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+delta > c.maxMem {
 		return false
 	}
 	c.activeHTMem.Add(delta)
@@ -11931,7 +11932,7 @@ func (c *radixPhase2Collector) acquireActiveMemWait(ctx context.Context, delta i
 		// waiting here and releasing all other active holders' memory could
 		// leave enough headroom alongside our own retained reservations.
 		if c.memHolders.Load() <= c.waiterHeldCount+selfHolders ||
-			c.liveStoreBytes()+c.topKMem+selfHeldBytes+delta > c.maxMem {
+			c.liveStoreBytes()+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
 			c.memWaitMu.Unlock()
 			if stopCancel != nil {
 				stopCancel()
@@ -11986,7 +11987,7 @@ func (c *radixPhase2Collector) acquireActiveMemDeltaWait(ctx context.Context, de
 			return false
 		}
 		if c.memHolders.Load() <= c.waiterHeldCount+selfHolders ||
-			c.liveStoreBytes()+c.topKMem+selfHeldBytes+delta > c.maxMem {
+			c.liveStoreBytes()+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
 			c.memWaitMu.Unlock()
 			if stopCancel != nil {
 				stopCancel()
@@ -12095,7 +12096,7 @@ func (c *radixPhase2Collector) releaseActiveMem(delta int64) {
 }
 
 func (c *radixPhase2Collector) observePeakMemLocked(liveChunks int64) {
-	cur := liveChunks + c.activeHTMem.Load() + c.topKMem
+	cur := liveChunks + c.activeHTMem.Load() + c.topKMem + c.collectedMem
 	for {
 		prev := c.peakMem.Load()
 		if cur <= prev {
@@ -12105,6 +12106,29 @@ func (c *radixPhase2Collector) observePeakMemLocked(liveChunks int64) {
 			return
 		}
 	}
+}
+
+func (c *radixPhase2Collector) commitCollectedMem(reserved int64, held bool, fallbackBytes int64) {
+	if c == nil {
+		return
+	}
+	c.memWaitMu.Lock()
+	if reserved > 0 {
+		c.activeHTMem.Add(-reserved)
+		c.collectedMem += reserved
+		c.collectedMemAtomic.Store(c.collectedMem)
+	} else if fallbackBytes > 0 {
+		c.collectedMem += fallbackBytes
+		c.collectedMemAtomic.Store(c.collectedMem)
+	}
+	if held {
+		c.memHolders.Add(-1)
+		if c.memWaitCond != nil {
+			c.memWaitCond.Broadcast()
+		}
+	}
+	c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+	c.memWaitMu.Unlock()
 }
 
 func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
@@ -12498,7 +12522,7 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		// between release and commit.
 		addMem := needTotal - transfer
 		c.memWaitMu.Lock()
-		if c.maxMem > 0 && addMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+addMem > c.maxMem {
+		if c.maxMem > 0 && addMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+addMem > c.maxMem {
 			c.memWaitMu.Unlock()
 			return ErrMemoryLimitExceeded
 		}
@@ -12547,7 +12571,7 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		delta := item.memBytes - h[0].memBytes
 		netAdd := delta - transfer
 		c.memWaitMu.Lock()
-		if c.maxMem > 0 && netAdd > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+netAdd > c.maxMem {
+		if c.maxMem > 0 && netAdd > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+netAdd > c.maxMem {
 			c.memWaitMu.Unlock()
 			return ErrMemoryLimitExceeded
 		}
@@ -12694,8 +12718,38 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 
 	switch c.mode {
 	case radixOutUnorderedLimit:
-		var local [][]Value
-		var localMem int64
+		const rowSliceHdrBytes = int64(unsafe.Sizeof([]Value{}))
+		var (
+			local         [][]Value
+			localMem      int64
+			localReserved int64
+			localHeld     bool
+		)
+		defer func() {
+			if localHeld {
+				c.releaseActiveMemHolder(localReserved)
+			} else if localReserved > 0 {
+				c.releaseActiveMem(localReserved)
+			}
+		}()
+		reserveLocal := func(delta int64) bool {
+			if c.maxMem <= 0 || delta <= 0 {
+				return true
+			}
+			if !localHeld {
+				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders, selfHeldBytes) {
+					localHeld = true
+					localReserved += delta
+					return true
+				}
+				return false
+			}
+			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+1, selfHeldBytes+localReserved) {
+				localReserved += delta
+				return true
+			}
+			return false
+		}
 		keep64 := int64(c.keep)
 		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
@@ -12728,7 +12782,14 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			if err != nil {
 				return err
 			}
-			localMem += tupleOwnedBytes(row)
+			rowBytes := tupleOwnedBytes(row) + rowSliceHdrBytes
+			if !reserveLocal(rowBytes) {
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return ErrMemoryLimitExceeded
+			}
+			localMem += rowBytes
 			local = append(local, row)
 			if c.foundGroups.Add(1) >= keep64 {
 				c.earlyStop.Store(true)
@@ -12737,13 +12798,11 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		}
 		if len(local) > 0 {
 			c.mu.Lock()
-			c.collectedMem += localMem
-			if c.maxMem > 0 && c.collectedMem > c.maxMem {
-				c.mu.Unlock()
-				return ErrMemoryLimitExceeded
-			}
 			c.partRows = append(c.partRows, radixPartChunkRows{partSeq: partSeq, rows: local})
 			c.mu.Unlock()
+			c.commitCollectedMem(localReserved, localHeld, localMem)
+			localReserved = 0
+			localHeld = false
 		}
 		return nil
 
@@ -14236,11 +14295,48 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		return nil
 
 	default: // radixOutAll
-		local := make([][]Value, 0, min(n, 1024))
-		var localMem int64
+		const rowSliceHdrBytes = int64(unsafe.Sizeof([]Value{}))
+		var (
+			local         [][]Value
+			localMem      int64
+			localReserved int64
+			localHeld     bool
+		)
+		if c.maxMem <= 0 {
+			local = make([][]Value, 0, min(n, 1024))
+		}
+		defer func() {
+			if localHeld {
+				c.releaseActiveMemHolder(localReserved)
+			} else if localReserved > 0 {
+				c.releaseActiveMem(localReserved)
+			}
+		}()
+		reserveLocal := func(delta int64) bool {
+			if c.maxMem <= 0 || delta <= 0 {
+				return true
+			}
+			if !localHeld {
+				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders, selfHeldBytes) {
+					localHeld = true
+					localReserved += delta
+					return true
+				}
+				return false
+			}
+			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+1, selfHeldBytes+localReserved) {
+				localReserved += delta
+				return true
+			}
+			return false
+		}
 		var valSlab []Value
 		slabPos := 0
 		emitted := 0
+		maxSlabRows := 256
+		if c.maxMem > 0 {
+			maxSlabRows = 16
+		}
 		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -14270,8 +14366,8 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				if rem < 1 {
 					rem = 1
 				}
-				if rem > 256 {
-					rem = 256
+				if rem > maxSlabRows {
+					rem = maxSlabRows
 				}
 				valSlab = make([]Value, rem*numCols)
 				slabPos = 0
@@ -14286,21 +14382,23 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			if tbl.plan.hasDerivedKeys {
 				scratch.RowArena.Reset()
 			}
-			localMem += tupleOwnedBytes(row)
-			if c.maxMem > 0 && localMem > c.maxMem {
+			rowBytes := tupleOwnedBytes(row) + rowSliceHdrBytes
+			if !reserveLocal(rowBytes) {
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return ErrMemoryLimitExceeded
 			}
+			localMem += rowBytes
 			local = append(local, row)
 		}
 		if len(local) > 0 {
 			c.mu.Lock()
-			c.collectedMem += localMem
-			if c.maxMem > 0 && c.collectedMem > c.maxMem {
-				c.mu.Unlock()
-				return ErrMemoryLimitExceeded
-			}
 			c.partRows = append(c.partRows, radixPartChunkRows{partSeq: partSeq, rows: local})
 			c.mu.Unlock()
+			c.commitCollectedMem(localReserved, localHeld, localMem)
+			localReserved = 0
+			localHeld = false
 		}
 		return nil
 	}
@@ -21247,7 +21345,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		// pushing winners into topKHeap, so no extra table cushion is needed.
 		effBudget := budget
 		if collector.maxMem > 0 && budget > 0 {
-			rem := collector.maxMem - store.LiveMemBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load()
+			rem := collector.maxMem - store.LiveMemBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load() - collector.collectedMemAtomic.Load()
 			if rem < effBudget {
 				effBudget = rem
 			}
@@ -21316,7 +21414,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						return nil
 					})
-					if scatErr != nil && !errors.Is(scatErr, errRadixL2BudgetExceeded) {
+					if scatErr != nil && !errors.Is(scatErr, errRadixL2BudgetExceeded) && !errors.Is(scatErr, errRadixSpillReadBudgetDenied) {
 						if collector.maxMem > 0 {
 							splitter.release()
 						} else {

@@ -37,6 +37,16 @@ const (
 
 // radixSpillTestHooks provides optional deterministic test instrumentation
 // (only mutated by single-threaded unit tests in exec_columnar_radix_groupby_test.go).
+// radixSpillReadBudgetDeniedError distinguishes a spill-read memory reservation
+// denial (before opening the spill file) from cancellation, I/O errors, or
+// callback errors while still matching errors.Is(err, ErrMemoryLimitExceeded).
+type radixSpillReadBudgetDeniedError struct{}
+
+func (radixSpillReadBudgetDeniedError) Error() string { return ErrMemoryLimitExceeded.Error() }
+func (radixSpillReadBudgetDeniedError) Unwrap() error { return ErrMemoryLimitExceeded }
+
+var errRadixSpillReadBudgetDenied error = radixSpillReadBudgetDeniedError{}
+
 type radixSpillTestHooks struct {
 	forcePartitions  int // if > 0 and power-of-two, override partition count
 	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
@@ -916,7 +926,7 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return ErrMemoryLimitExceeded
+			return errRadixSpillReadBudgetDenied
 		}
 		defer func() {
 			*scratchBuf = nil

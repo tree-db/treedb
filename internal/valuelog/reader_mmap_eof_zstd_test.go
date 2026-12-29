@@ -91,22 +91,8 @@ func craftZstdRawLiteralFrame(t *testing.T, raw []byte) []byte {
 			}
 		}
 	}
-	// Hand-craft a minimal valid zstd frame (magic + FHD + FCS + 1 last compressed
-	// block) with raw literals and 1 sequence so this test never depends on
-	// encoder heuristics:
-	//   decoded = "0123456789ABCDEF" (16 raw literals) + match(offset=1, len=16) = 32 bytes.
-	// Wait: use literalsBlockRaw (litType=0, sizeFormat=0 -> 1-byte header: len<<3 | 0)
-	// and predefined FSE tables (modes byte = 0x00) with 1 sequence encoding ll=16, ml=16, off=1?
-	// Instead, simply use SpeedDefault on a slightly larger mixed literal+repeat input.
-	// Fall back to a slightly larger mixed literal+repeat input.
-	var mix []byte
-	for i := 0; i < 40; i++ {
-		mix = append(mix, byte('a'+i%26))
-	}
-	mix = append(mix, bytes.Repeat(mix[:16], 16)...)
-	z := enc.EncodeAll(mix, nil)
-	t.Logf("craftZstdRawLiteralFrame: using fallback frame len=%d", len(z))
-	return z
+	t.Fatalf("craftZstdRawLiteralFrame: no candidate produced a compressed block (blkType=2) with raw literals (litType=0)")
+	return nil
 }
 
 func appendGroupedZstdRecord(t *testing.T, f *os.File, fileID uint32, rawVal, zstdPayload []byte) page.ValuePtr {

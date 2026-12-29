@@ -302,36 +302,44 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var stale []*collectionVectorIndexPreparedSearch
-		var slots []collectionVectorIndexPreparedSearchCacheSlot
+		type detachedKeeper struct {
+			prepared *collectionVectorIndexPreparedSearch
+			done     chan struct{}
+		}
+		var detached []detachedKeeper
+		// Perform authoritative stamp validation and exact-entry detachment
+		// atomically under vectorBufferedSearchMu -> explicitColumnAssetCiphersMu.RLock
+		// without acquiring old.mu.RLock (so blocked readers never stall cancel).
 		handle.vectorBufferedSearchMu.Lock()
+		explicitColumnAssetCiphersMu.RLock()
+		latestStamp := resolveHandleColumnAssetCipherStampLocked(key.db)
+		if latestStamp != key.cipherStamp {
+			explicitColumnAssetCiphersMu.RUnlock()
+			handle.vectorBufferedSearchMu.Unlock()
+			return nil
+		}
 		for slot, entry := range handle.vectorBufferedSearch {
 			if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || entry == nil || entry.building || entry.prepared == nil {
 				continue
 			}
-			if entry.cipherStamp == currentStamp {
+			if entry.cipherStamp == latestStamp {
 				continue
 			}
-			stale = append(stale, entry.prepared)
-			slots = append(slots, slot)
+			if capturedBaseKeyWithoutStamp(entry.prepared) != targetBase {
+				continue
+			}
+			delete(handle.vectorBufferedSearch, slot)
+			handle.vectorBufferedSearchInvalidations++
+			done := handle.registerCapturedBaseClosing(entry.prepared)
+			detached = append(detached, detachedKeeper{prepared: entry.prepared, done: done})
 		}
+		explicitColumnAssetCiphersMu.RUnlock()
 		handle.vectorBufferedSearchMu.Unlock()
-		for i, old := range stale {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			// Revalidate authoritative stamp right before detaching each keeper.
-			if _, _, latestStamp := resolveHandleColumnAssetCipherWithStamp(key.db); latestStamp != currentStamp {
-				return nil
-			}
-			old.mu.RLock()
-			match := !old.closed && old.capturedBase != nil && old.capturedBase.holderRef() != nil &&
-				old.capturedBase.holderRef().key.withoutCipherStamp() == targetBase &&
-				old.capturedBase.holderRef().key.cipherStamp != currentStamp
-			old.mu.RUnlock()
-			if match {
-				handle.invalidateCollectionVectorIndexPreparedSearch(slots[i], old)
-			}
+		for _, item := range detached {
+			go func(h *Collection, p *collectionVectorIndexPreparedSearch, d chan struct{}) {
+				_ = p.Close()
+				h.finishCapturedBaseClosing(d)
+			}(handle, item.prepared, item.done)
 		}
 		if err := handle.waitCapturedBaseClosingContext(ctx, targetBase); err != nil {
 			return err

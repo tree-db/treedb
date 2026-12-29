@@ -20,6 +20,7 @@ import (
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/lockfile"
 )
 
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
@@ -898,6 +899,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
+	checkpointed := false
 	if opts.LiveDB != nil {
 		if err := verifyLiveDBDirMatches(opts.LiveDB, resolvedDir); err != nil {
 			return "", nil, err
@@ -905,8 +907,19 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
-		if err := checkpointLiveDB(ctx, opts.LiveDB); err != nil {
-			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
+		// Probe LOCK_SH before creating any staging directory: read-only
+		// handles do not hold LOCK_EX and skip checkpointing, while exclusive
+		// live writers checkpoint before createAndValidateStagingRoot so any
+		// symlink redirect or cancellation during Checkpoint leaves no stage dir.
+		sharedLock, lockErr := lockfile.AcquireShared(filepath.Join(resolvedDir, snapshotStageLockFileName))
+		if sharedLock != nil {
+			_ = sharedLock.Close()
+		}
+		if errors.Is(lockErr, lockfile.ErrLocked) {
+			if err := checkpointLiveDB(ctx, opts.LiveDB); err != nil {
+				return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
+			}
+			checkpointed = true
 		}
 	}
 	if stagingRoot != "" {
@@ -1239,9 +1252,17 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, prepErr
 	}
 	// Require LiveDB on the live exclusive-writer fallback so uncheckpointed
-	// cached writes in wal/ are never silently omitted.
+	// cached writes in wal/ are never silently omitted. Checkpoint only here
+	// (after shared PrepareSnapshot returned ErrLocked or saw an active swap)
+	// so matching read-only handles whose Checkpoint returns ErrReadOnly work.
 	if opts.LiveDB == nil {
 		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.LiveDB: %w", resolvedDir, db.ErrLocked)
+	}
+	if !checkpointed {
+		if err := checkpointLiveDB(ctx, opts.LiveDB); err != nil {
+			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
+		}
+		checkpointed = true
 	}
 
 	// Live RW stores hold LOCK_EX via flock, so retry metadata-verified staging

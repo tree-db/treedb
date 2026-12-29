@@ -117,6 +117,49 @@ func resolveHandleColumnAssetCipherWithStamp(db *backenddb.DB) (cipher *crypto.F
 	return resolveHandleColumnAssetCipherFromIdentityWithStamp(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
 }
 
+// resolveHandleColumnAssetCipherStampLocked returns the authoritative explicit
+// cipher stamp for db. Callers MUST hold explicitColumnAssetCiphersMu.RLock().
+// Lock ordering contract: callers that also hold vectorBufferedSearchMu acquire
+// vectorBufferedSearchMu before explicitColumnAssetCiphersMu; explicitColumnAssetCiphersMu
+// is a leaf lock with respect to all collection cache mutexes.
+func resolveHandleColumnAssetCipherStampLocked(db *backenddb.DB) (stamp columnAssetCipherStamp) {
+	if db == nil {
+		return columnAssetCipherStamp{}
+	}
+	assetRoot := db.ColumnAssetRootDir()
+	dbDir := db.Dir()
+	var seen [3]string
+	seenN := 0
+	appendDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		for i := 0; i < seenN; i++ {
+			if seen[i] == clean {
+				return
+			}
+		}
+		if seenN < len(seen) {
+			seen[seenN] = clean
+			seenN++
+		}
+		if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
+			for i := len(stack) - 1; i >= 0; i-- {
+				stamp.mixDirAndReg(clean, stack[i].regID)
+			}
+		}
+	}
+	appendDir(assetRoot)
+	if assetRoot != "" {
+		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
+			appendDir(filepath.Dir(clean))
+		}
+	}
+	appendDir(dbDir)
+	return stamp
+}
+
 func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
 	cipher, bound, _ = resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher, assetRoot, dbDir)
 	return cipher, bound

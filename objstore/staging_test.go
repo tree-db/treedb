@@ -1821,9 +1821,8 @@ func (c *contextCheckpointHookDB) CheckpointContext(ctx context.Context) error {
 func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
 	dbDir := filepath.Join(t.TempDir(), "db")
 	stagingRoot := filepath.Join(t.TempDir(), "stage")
-	if err := os.MkdirAll(dbDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll(dbDir): %v", err)
-	}
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
 	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
 		t.Fatalf("MkdirAll(stagingRoot): %v", err)
 	}
@@ -1863,6 +1862,40 @@ func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no staging dir created on canceled checkpoint, got %d", len(entries))
+	}
+}
+
+func TestStageSnapshot_ReadOnlyLiveDBDoesNotCheckpoint(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	d := openStagingTestDB(t, dbDir)
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll(stagingRoot): %v", err)
+	}
+	checkpointCalled := false
+	roHandle := checkpointHookDB{
+		dir: dbDir,
+		checkpoint: func() error {
+			checkpointCalled = true
+			return db.ErrReadOnly
+		},
+	}
+	stageDir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      roHandle,
+	})
+	if err != nil {
+		t.Fatalf("expected verified shared staging to succeed with read-only LiveDB, got %v", err)
+	}
+	defer cleanup()
+	if checkpointCalled {
+		t.Fatal("expected Checkpoint not to be called when shared PrepareSnapshot succeeded")
+	}
+	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr != nil {
+		t.Fatalf("expected staged index.db to exist, got %v", statErr)
 	}
 }
 

@@ -435,12 +435,36 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		}
 		var oldEntryCipherStamp columnAssetCipherStamp
 		var oldCloseDone chan struct{}
-		if entry != nil {
+		var oldCloseBase columnVectorGraphSharedPreparedSearchKey
+		if database != nil {
+			// Verify the sampled cipher stamp is still authoritative atomically
+			// under vectorBufferedSearchMu -> explicitColumnAssetCiphersMu.RLock
+			// so a delayed caller cannot evict a keeper built for a newer stamp.
+			explicitColumnAssetCiphersMu.RLock()
+			currentStamp := resolveHandleColumnAssetCipherStampLocked(database)
+			if currentStamp != cipherStamp {
+				explicitColumnAssetCiphersMu.RUnlock()
+				c.vectorBufferedSearchMu.Unlock()
+				continue
+			}
+			if entry != nil {
+				delete(c.vectorBufferedSearch, slot)
+				oldPrepared = entry.prepared
+				oldEntryCipherStamp = entry.cipherStamp
+				c.vectorBufferedSearchInvalidations++
+				if oldPrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && oldEntryCipherStamp != cipherStamp {
+					oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
+					oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
+				}
+			}
+			explicitColumnAssetCiphersMu.RUnlock()
+		} else if entry != nil {
 			delete(c.vectorBufferedSearch, slot)
 			oldPrepared = entry.prepared
 			oldEntryCipherStamp = entry.cipherStamp
 			c.vectorBufferedSearchInvalidations++
 			if oldPrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && oldEntryCipherStamp != cipherStamp {
+				oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
 				oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
 			}
 		}
@@ -460,11 +484,30 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		c.vectorBufferedSearchMu.Unlock()
 
 		if oldPrepared != nil && (slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || oldCloseDone != nil) {
-			_ = oldPrepared.Close()
 			if oldCloseDone != nil {
-				c.finishCapturedBaseClosing(oldCloseDone)
+				// Close detached stale cipher keeper asynchronously and wait
+				// cancelably so blocked readers/closes never hang cancellation.
+				go func(col *Collection, p *collectionVectorIndexPreparedSearch, done chan struct{}) {
+					_ = p.Close()
+					col.finishCapturedBaseClosing(done)
+				}(c, oldPrepared, oldCloseDone)
+				oldPrepared = nil
+				if err := c.waitCapturedBaseClosingContext(opts.Context, oldCloseBase); err != nil {
+					c.vectorBufferedSearchMu.Lock()
+					if c.vectorBufferedSearch[slot] == entry {
+						delete(c.vectorBufferedSearch, slot)
+						c.vectorBufferedSearchErrors++
+					}
+					entry.err = err
+					entry.building = false
+					close(entry.ready)
+					c.vectorBufferedSearchMu.Unlock()
+					return nil, response, acquireStats, err
+				}
+			} else {
+				_ = oldPrepared.Close()
+				oldPrepared = nil
 			}
-			oldPrepared = nil
 		}
 
 		callCollectionVectorIndexPreparedSearchBuildHookForTest(opts.IndexName)

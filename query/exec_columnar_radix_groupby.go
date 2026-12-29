@@ -15324,6 +15324,936 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	return true, 0, nil, nil
 }
 
+type radixChunkedDictPreAggKind uint8
+
+const (
+	radixChunkedDictNone radixChunkedDictPreAggKind = iota
+	radixChunkedDictCountSparse
+	radixChunkedDictCountDense
+	radixChunkedDictAggs
+	radixChunkedDictDistinct
+)
+
+// radixChunkedDictPreAgg accumulates dictionary pre-aggregation state across
+// bounded selection chunks from the same batch and emits Phase-1 records once
+// when the batch finishes, preserving batch-level deduplication without
+// unbounded per-batch selection slices.
+type radixChunkedDictPreAgg struct {
+	kind         radixChunkedDictPreAggKind
+	initialized  bool
+	plan         *radixGroupByPlan
+	batch        *collections.ProjectedColumnBatch
+	sc           *collections.ProjectedColumnSlice
+	dictLen      int
+	w            *radixPhase1Worker
+	curGen       uint32
+	active       []uint32
+	nullCnt      int64
+	nullSeen     bool
+	numAggs      int
+	hAggStack    [8]radixHoistedAggInput
+	hAggs        []radixHoistedAggInput
+	nullAggStack [8]radixAggState
+	nullAggs     []radixAggState
+}
+
+func initRadixChunkedDictPreAgg(
+	plan *radixGroupByPlan,
+	batch *collections.ProjectedColumnBatch,
+	w *radixPhase1Worker,
+	perWorkerPreAggBudget int64,
+) radixChunkedDictPreAgg {
+	if plan == nil || batch == nil || w == nil {
+		return radixChunkedDictPreAgg{}
+	}
+	if plan.dictPreAggStr {
+		sc := &batch.Columns[plan.strKeySlot]
+		if dictLen := radixDictLen(sc); dictLen > 0 {
+			maxDictBytes := int64(8 << 20)
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+				maxDictBytes = perWorkerPreAggBudget
+			}
+			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+				kind := radixChunkedDictCountDense
+				if int64(dictLen)*16 <= maxDictBytes {
+					kind = radixChunkedDictCountSparse
+				}
+				return radixChunkedDictPreAgg{
+					kind:    kind,
+					plan:    plan,
+					batch:   batch,
+					sc:      sc,
+					dictLen: dictLen,
+					w:       w,
+				}
+			}
+		}
+		return radixChunkedDictPreAgg{}
+	}
+	if plan.dictPreAggStrAggs {
+		sc := &batch.Columns[plan.strKeySlot]
+		if dictLen := radixDictLen(sc); dictLen > 0 {
+			numAggs := len(plan.aggs)
+			maxPreAggBytes := int64(16 << 20)
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
+				maxPreAggBytes = perWorkerPreAggBudget
+			}
+			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
+			if dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
+				return radixChunkedDictPreAgg{
+					kind:    radixChunkedDictAggs,
+					plan:    plan,
+					batch:   batch,
+					sc:      sc,
+					dictLen: dictLen,
+					w:       w,
+					numAggs: numAggs,
+				}
+			}
+		}
+		return radixChunkedDictPreAgg{}
+	}
+	if plan.dictPreAggStrNoAgg {
+		sc := &batch.Columns[plan.strKeySlot]
+		if dictLen := radixDictLen(sc); dictLen > 0 {
+			maxDictBytes := int64(8 << 20)
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+				maxDictBytes = perWorkerPreAggBudget
+			}
+			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+				return radixChunkedDictPreAgg{
+					kind:    radixChunkedDictDistinct,
+					plan:    plan,
+					batch:   batch,
+					sc:      sc,
+					dictLen: dictLen,
+					w:       w,
+				}
+			}
+		}
+	}
+	return radixChunkedDictPreAgg{}
+}
+
+func (a *radixChunkedDictPreAgg) enabled() bool {
+	return a != nil && a.kind != radixChunkedDictNone
+}
+
+func (a *radixChunkedDictPreAgg) initOnFirstChunk() {
+	a.initialized = true
+	w := a.w
+	dictLen := a.dictLen
+	switch a.kind {
+	case radixChunkedDictCountSparse:
+		a.curGen = w.nextDictGen(dictLen)
+		if cap(w.dictCounts) < dictLen {
+			w.dictCounts = make([]int64, dictLen)
+		} else {
+			w.dictCounts = w.dictCounts[:dictLen]
+		}
+		a.active = w.dictActive[:0]
+	case radixChunkedDictCountDense:
+		if cap(w.dictCounts) < dictLen {
+			w.dictCounts = make([]int64, dictLen)
+		} else {
+			w.dictCounts = w.dictCounts[:dictLen]
+			clear(w.dictCounts)
+		}
+	case radixChunkedDictAggs:
+		a.curGen = w.nextDictGen(dictLen)
+		needStates := dictLen * a.numAggs
+		if cap(w.dictAggs) < needStates {
+			w.dictAggs = make([]radixAggState, needStates)
+		} else {
+			w.dictAggs = w.dictAggs[:needStates]
+		}
+		a.active = w.dictActive[:0]
+		if len(a.plan.aggInputs) <= len(a.hAggStack) {
+			a.hAggs = a.hAggStack[:len(a.plan.aggInputs)]
+		} else {
+			a.hAggs = make([]radixHoistedAggInput, len(a.plan.aggInputs))
+		}
+		hoistRadixAggInputs(a.batch, a.plan, a.hAggs)
+		if a.numAggs <= len(a.nullAggStack) {
+			a.nullAggs = a.nullAggStack[:a.numAggs]
+		} else {
+			a.nullAggs = make([]radixAggState, a.numAggs)
+		}
+	case radixChunkedDictDistinct:
+		a.curGen = w.nextDictGen(dictLen)
+		a.active = w.dictActive[:0]
+	}
+}
+
+func (a *radixChunkedDictPreAgg) consumeChunk(ctx context.Context, chunk []int, sem NullSemantics) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if !a.initialized {
+		a.initOnFirstChunk()
+	}
+	sc := a.sc
+	scValid := sc.Valid
+	scMissing := sc.Missing
+	nullable := scValid != nil || scMissing != nil
+	uDict := uint32(a.dictLen)
+	w := a.w
+
+	switch a.kind {
+	case radixChunkedDictCountSparse:
+		var n int64
+		if codesU32 := sc.DictCodesU32; len(codesU32) == a.batch.Rows {
+			a.active, n = radixDictPreAggCountSparse(codesU32, scValid, scMissing, nullable, uDict, a.curGen, w.dictGen, w.dictCounts, a.active, chunk)
+		} else {
+			a.active, n = radixDictPreAggCountSparse(sc.DictCodes, scValid, scMissing, nullable, uDict, a.curGen, w.dictGen, w.dictCounts, a.active, chunk)
+		}
+		a.nullCnt += n
+		return nil
+	case radixChunkedDictCountDense:
+		var n int64
+		if codesU32 := sc.DictCodesU32; len(codesU32) == a.batch.Rows {
+			n = radixDictPreAggCountDense(codesU32, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, w.dictCounts)
+		} else {
+			n = radixDictPreAggCountDense(sc.DictCodes, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, w.dictCounts)
+		}
+		a.nullCnt += n
+		return nil
+	case radixChunkedDictAggs:
+		var ns bool
+		var err error
+		if codesU32 := sc.DictCodesU32; len(codesU32) == a.batch.Rows {
+			a.active, ns, err = radixDictPreAggAccumAggs(ctx, codesU32, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, a.curGen, w.dictGen, w.dictAggs, a.numAggs, a.plan.aggs, a.hAggs, sem, a.active, a.nullAggs)
+		} else {
+			a.active, ns, err = radixDictPreAggAccumAggs(ctx, sc.DictCodes, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, a.curGen, w.dictGen, w.dictAggs, a.numAggs, a.plan.aggs, a.hAggs, sem, a.active, a.nullAggs)
+		}
+		if ns {
+			a.nullSeen = true
+		}
+		return err
+	case radixChunkedDictDistinct:
+		var ns bool
+		if codesU32 := sc.DictCodesU32; len(codesU32) == a.batch.Rows {
+			a.active, ns = radixDictPreAggMarkDistinct(codesU32, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, a.curGen, w.dictGen, a.active)
+		} else {
+			a.active, ns = radixDictPreAggMarkDistinct(sc.DictCodes, scValid, scMissing, nullable, uDict, a.batch.Rows, a.batch.Visible, true, chunk, nil, a.curGen, w.dictGen, a.active)
+		}
+		if ns {
+			a.nullSeen = true
+		}
+		return nil
+	}
+	return nil
+}
+
+func (a *radixChunkedDictPreAgg) abort() {
+	if a == nil || !a.initialized {
+		return
+	}
+	if a.w != nil && a.active != nil {
+		a.w.dictActive = a.active[:0]
+	}
+	a.active = nil
+	a.initialized = false
+}
+
+func (a *radixChunkedDictPreAgg) flush(
+	ctx context.Context,
+	cp *CompiledPlan,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+) error {
+	if a == nil || !a.initialized {
+		return nil
+	}
+	w := a.w
+	active := a.active
+	if active != nil {
+		w.dictActive = active[:0]
+	}
+	a.active = nil
+	a.initialized = false
+
+	switch a.kind {
+	case radixChunkedDictCountSparse:
+		return cp.emitRadixDictPreAggCountSparse(ctx, a.sc, a.dictLen, w, store, shift, partLimit, active, w.dictCounts, a.nullCnt)
+	case radixChunkedDictCountDense:
+		return cp.emitRadixDictPreAggCountDense(ctx, a.sc, a.dictLen, w, store, shift, partLimit, w.dictCounts, nil, a.nullCnt)
+	case radixChunkedDictAggs:
+		return cp.emitRadixDictPreAggAggs(ctx, a.plan, a.sc, a.dictLen, w, store, shift, partLimit, active, w.dictAggs, a.numAggs, a.nullSeen, a.nullAggs)
+	case radixChunkedDictDistinct:
+		return cp.emitRadixDictPreAggDistinct(ctx, a.sc, a.dictLen, w, store, shift, partLimit, active, a.nullSeen)
+	}
+	return nil
+}
+
+func (cp *CompiledPlan) emitRadixDictPreAggCountNull(
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	nullCnt int64,
+) error {
+	if nullCnt <= 0 {
+		return nil
+	}
+	h := radixHashString(nil, true, 0)
+	partIdx := int(h >> shift)
+	if partIdx < partLimit {
+		b := w.bufs[partIdx]
+		n := len(b)
+		if n+20 <= cap(b) {
+			b = b[:n+20]
+		} else {
+			var err error
+			b, n, err = w.reserveBufSlow(partIdx, 20, store)
+			if err != nil {
+				return err
+			}
+		}
+		binary.LittleEndian.PutUint64(b[n:], packRadixHdr(h, 1))
+		binary.LittleEndian.PutUint64(b[n+8:], uint64(nullCnt))
+		binary.LittleEndian.PutUint32(b[n+16:], 0)
+		w.bufs[partIdx] = b
+		w.counts[partIdx]++
+	}
+	return nil
+}
+
+func (cp *CompiledPlan) emitRadixDictPreAggCountSparse(
+	ctx context.Context,
+	sc *collections.ProjectedColumnSlice,
+	dictLen int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	active []uint32,
+	dc []int64,
+	nullCnt int64,
+) error {
+	dictBytes := sc.DictBytes
+	dictArena := sc.DictArena
+	dictOffsets := sc.DictOffsets
+	dictStrs := sc.Dict
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
+	var dictKind uint8
+	switch {
+	case dictBytes != nil:
+		dictKind = 0
+	case len(dictOffsets) > 1:
+		dictKind = 1
+	default:
+		dictKind = 2
+	}
+	cursors := w.initVarCursors(partLimit)
+	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
+	if refID, ok := w.tryRegisterImmutableDict(sc, dictLen); ok {
+		refHashes := sc.DictHashes[:dictLen]
+		refOffsets := sc.DictOffsets
+		emptyCode, emptyExact := findRadixDictEmptyCode(sc)
+		refBase := uint64(refID) << 32
+		checkLimit := partLimit < (1 << (64 - shift))
+		for i, uc := range active {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			cnt := dc[uc]
+			h := refHashes[uc]
+			partIdx := int(h >> shift)
+			if checkLimit && partIdx >= partLimit {
+				continue
+			}
+			refCode := refBase | uint64(uc)
+			if uc == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[uc] == refOffsets[uc+1]) {
+				refCode = radixDictRefEmptyPacked
+			}
+			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+			off := c.off
+			if uint64(24) > uint64(c.cap-off) {
+				if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+				off = c.off
+			}
+			writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
+			c.off = off + 24
+			c.count++
+		}
+		w.syncVarCursors(cursors)
+	} else {
+		var dictArenaBase unsafe.Pointer
+		if dictKind == 1 && len(dictArena) > 0 {
+			dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
+		}
+		for i, uc := range active {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			cnt := dc[uc]
+			var h uint64
+			var strLen int
+			var srcPtr unsafe.Pointer
+			switch dictKind {
+			case 0:
+				sb := dictBytes[uc]
+				strLen = len(sb)
+				if strLen > 0 {
+					srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
+				}
+				if hasPreHashes {
+					h = preHashes[uc]
+				} else {
+					h = xxh3.Hash(sb)
+				}
+			case 1:
+				sStart := dictOffsets[uc]
+				sEnd := dictOffsets[uc+1]
+				strLen = int(sEnd - sStart)
+				if strLen > 0 {
+					srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
+				}
+				if hasPreHashes {
+					h = preHashes[uc]
+				} else {
+					h = xxh3.Hash(dictArena[sStart:sEnd])
+				}
+			default:
+				ss := dictStrs[uc]
+				strLen = len(ss)
+				if strLen > 0 {
+					srcPtr = unsafe.Pointer(unsafe.StringData(ss))
+				}
+				if hasPreHashes {
+					h = preHashes[uc]
+				} else {
+					h = xxh3.HashString(ss)
+				}
+			}
+			partIdx := int(h >> shift)
+			if partIdx >= partLimit {
+				continue
+			}
+			need := 20 + strLen
+			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+			off := c.off
+			if uint64(need) > uint64(c.cap-off) {
+				if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+				off = c.off
+			}
+			p := unsafe.Add(c.base, uintptr(off))
+			writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
+			if strLen > 0 {
+				copyShortPtr(unsafe.Add(p, 20), srcPtr, strLen)
+			}
+			c.off = off + uint32(need)
+			c.count++
+		}
+		w.syncVarCursors(cursors)
+	}
+	return cp.emitRadixDictPreAggCountNull(w, store, shift, partLimit, nullCnt)
+}
+
+func (cp *CompiledPlan) emitRadixDictPreAggCountDense(
+	ctx context.Context,
+	sc *collections.ProjectedColumnSlice,
+	dictLen int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	dc []int64,
+	dictFilterLUT []uint8,
+	nullCnt int64,
+) error {
+	dictBytes := sc.DictBytes
+	dictArena := sc.DictArena
+	dictOffsets := sc.DictOffsets
+	dictStrs := sc.Dict
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
+	var dictKind uint8
+	switch {
+	case dictBytes != nil:
+		dictKind = 0
+	case len(dictOffsets) > 1:
+		dictKind = 1
+	default:
+		dictKind = 2
+	}
+	cursors := w.initVarCursors(partLimit)
+	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
+	if refID, ok := w.tryRegisterImmutableDict(sc, dictLen); ok {
+		// Zero-copy dict-ref path: fixed 24B records [hdr, (refID<<32)|code, cnt],
+		// zero dictArena touch and zero string byte copies (e.g. Q33/Q34).
+		refHashes := sc.DictHashes[:dictLen]
+		refOffsets := sc.DictOffsets
+		emptyCode, emptyExact := findRadixDictEmptyCode(sc)
+		refBase := uint64(refID) << 32
+		checkLimit := partLimit < (1 << (64 - shift))
+		_ = refHashes[dictLen-1]
+		if dictFilterLUT == nil {
+			for ci, cnt := range dc {
+				if ci&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
+				if cnt == 0 {
+					continue
+				}
+				h := refHashes[ci]
+				partIdx := int(h >> shift)
+				if checkLimit && partIdx >= partLimit {
+					continue
+				}
+				refCode := refBase | uint64(ci)
+				if uint32(ci) == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[ci] == refOffsets[ci+1]) {
+					refCode = radixDictRefEmptyPacked
+				}
+				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+				off := c.off
+				if uint64(24) > uint64(c.cap-off) {
+					if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
+				c.off = off + 24
+				c.count++
+			}
+		} else {
+			for ci, cnt := range dc {
+				if ci&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
+				if cnt == 0 || dictFilterLUT[ci] == 0 {
+					continue
+				}
+				h := refHashes[ci]
+				partIdx := int(h >> shift)
+				if checkLimit && partIdx >= partLimit {
+					continue
+				}
+				refCode := refBase | uint64(ci)
+				if uint32(ci) == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[ci] == refOffsets[ci+1]) {
+					refCode = radixDictRefEmptyPacked
+				}
+				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+				off := c.off
+				if uint64(24) > uint64(c.cap-off) {
+					if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
+				c.off = off + 24
+				c.count++
+			}
+		}
+	} else if dictKind == 1 && hasPreHashes && dictFilterLUT == nil {
+		// Hottest production path: FlatDict + cached DictHashes (Q33/Q34).
+		var dictArenaBase unsafe.Pointer
+		if len(dictArena) > 0 {
+			dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
+		}
+		checkLimit := partLimit < (1 << (64 - shift))
+		_ = dictOffsets[dictLen]
+		_ = preHashes[dictLen-1]
+		for ci, cnt := range dc {
+			if ci&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			if cnt == 0 {
+				continue
+			}
+			h := preHashes[ci]
+			partIdx := int(h >> shift)
+			if checkLimit && partIdx >= partLimit {
+				continue
+			}
+			sStart := dictOffsets[ci]
+			strLen := int(dictOffsets[ci+1] - sStart)
+			need := 20 + strLen
+			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+			off := c.off
+			if uint64(need) > uint64(c.cap-off) {
+				if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+				off = c.off
+			}
+			p := unsafe.Add(c.base, uintptr(off))
+			writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
+			if strLen > 0 {
+				copyShortPtr(unsafe.Add(p, 20), unsafe.Add(dictArenaBase, uintptr(sStart)), strLen)
+			}
+			c.off = off + uint32(need)
+			c.count++
+		}
+	} else {
+		var dictArenaBase unsafe.Pointer
+		if dictKind == 1 && len(dictArena) > 0 {
+			dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
+		}
+		for ci, cnt := range dc {
+			if ci&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			if cnt == 0 || (dictFilterLUT != nil && dictFilterLUT[ci] == 0) {
+				continue
+			}
+			var h uint64
+			var strLen int
+			var srcPtr unsafe.Pointer
+			switch dictKind {
+			case 0:
+				sb := dictBytes[ci]
+				strLen = len(sb)
+				if strLen > 0 {
+					srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
+				}
+				if hasPreHashes {
+					h = preHashes[ci]
+				} else {
+					h = xxh3.Hash(sb)
+				}
+			case 1:
+				sStart := dictOffsets[ci]
+				sEnd := dictOffsets[ci+1]
+				strLen = int(sEnd - sStart)
+				if strLen > 0 {
+					srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
+				}
+				if hasPreHashes {
+					h = preHashes[ci]
+				} else {
+					h = xxh3.Hash(dictArena[sStart:sEnd])
+				}
+			default:
+				ss := dictStrs[ci]
+				strLen = len(ss)
+				if strLen > 0 {
+					srcPtr = unsafe.Pointer(unsafe.StringData(ss))
+				}
+				if hasPreHashes {
+					h = preHashes[ci]
+				} else {
+					h = xxh3.HashString(ss)
+				}
+			}
+			partIdx := int(h >> shift)
+			if partIdx >= partLimit {
+				continue
+			}
+			need := 20 + strLen
+			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+			off := c.off
+			if uint64(need) > uint64(c.cap-off) {
+				if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+				off = c.off
+			}
+			p := unsafe.Add(c.base, uintptr(off))
+			writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
+			if strLen > 0 {
+				copyShortPtr(unsafe.Add(p, 20), srcPtr, strLen)
+			}
+			c.off = off + uint32(need)
+			c.count++
+		}
+	}
+	w.syncVarCursors(cursors)
+	if dictFilterLUT == nil {
+		return cp.emitRadixDictPreAggCountNull(w, store, shift, partLimit, nullCnt)
+	}
+	return nil
+}
+
+func (cp *CompiledPlan) emitRadixDictPreAggAggs(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	sc *collections.ProjectedColumnSlice,
+	dictLen int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	active []uint32,
+	dictAggs []radixAggState,
+	numAggs int,
+	nullSeen bool,
+	nullAggs []radixAggState,
+) error {
+	bufs := w.bufs
+	counts := w.counts
+	fixedBytes := plan.fixedBytes
+	aggs := plan.aggs
+	dictBytes := sc.DictBytes
+	dictArena := sc.DictArena
+	dictOffsets := sc.DictOffsets
+	dictStrs := sc.Dict
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
+	var dictKind uint8
+	switch {
+	case dictBytes != nil:
+		dictKind = 0
+	case len(dictOffsets) > 1:
+		dictKind = 1
+	default:
+		dictKind = 2
+	}
+
+	for i, uc := range active {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var sb []byte
+		var ss string
+		var useStr bool
+		var h uint64
+		var strLen int
+		switch dictKind {
+		case 0:
+			sb = dictBytes[uc]
+			strLen = len(sb)
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.Hash(sb)
+			}
+		case 1:
+			sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
+			strLen = len(sb)
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.Hash(sb)
+			}
+		default:
+			ss = dictStrs[uc]
+			useStr = true
+			strLen = len(ss)
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.HashString(ss)
+			}
+		}
+		partIdx := int(h >> shift)
+		if partIdx >= partLimit {
+			continue
+		}
+		base := int(uc) * numAggs
+		need := fixedBytes + strLen
+		b := bufs[partIdx]
+		n := len(b)
+		if n+need <= cap(b) {
+			b = b[:n+need]
+		} else {
+			var err error
+			b, n, err = w.reserveBufSlow(partIdx, need, store)
+			if err != nil {
+				return err
+			}
+		}
+		writePreAggStrStates(b[n:], 0, h, aggs, dictAggs[base:base+numAggs], sb, ss, useStr)
+		bufs[partIdx] = b
+		counts[partIdx]++
+	}
+	if nullSeen {
+		h := radixHashString(nil, true, 0)
+		partIdx := int(h >> shift)
+		if partIdx < partLimit {
+			b := bufs[partIdx]
+			n := len(b)
+			if n+fixedBytes <= cap(b) {
+				b = b[:n+fixedBytes]
+			} else {
+				var err error
+				b, n, err = w.reserveBufSlow(partIdx, fixedBytes, store)
+				if err != nil {
+					return err
+				}
+			}
+			writePreAggStrStates(b[n:], 1, h, aggs, nullAggs, nil, "", false)
+			bufs[partIdx] = b
+			counts[partIdx]++
+		}
+	}
+	return nil
+}
+
+func (cp *CompiledPlan) emitRadixDictPreAggDistinct(
+	ctx context.Context,
+	sc *collections.ProjectedColumnSlice,
+	dictLen int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	active []uint32,
+	nullSeen bool,
+) error {
+	bufs := w.bufs
+	counts := w.counts
+	dictBytes := sc.DictBytes
+	dictArena := sc.DictArena
+	dictOffsets := sc.DictOffsets
+	dictStrs := sc.Dict
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
+	var dictKind uint8
+	switch {
+	case dictBytes != nil:
+		dictKind = 0
+	case len(dictOffsets) > 1:
+		dictKind = 1
+	default:
+		dictKind = 2
+	}
+	cursors := w.initVarCursors(partLimit)
+	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
+	var dictArenaBase unsafe.Pointer
+	if dictKind == 1 && len(dictArena) > 0 {
+		dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
+	}
+	for i, uc := range active {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				w.syncVarCursors(cursors)
+				return err
+			}
+		}
+		var h uint64
+		var strLen int
+		var srcPtr unsafe.Pointer
+		switch dictKind {
+		case 0:
+			sb := dictBytes[uc]
+			strLen = len(sb)
+			if strLen > 0 {
+				srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
+			}
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.Hash(sb)
+			}
+		case 1:
+			sStart := dictOffsets[uc]
+			sEnd := dictOffsets[uc+1]
+			strLen = int(sEnd - sStart)
+			if strLen > 0 {
+				srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
+			}
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.Hash(dictArena[sStart:sEnd])
+			}
+		default:
+			ss := dictStrs[uc]
+			strLen = len(ss)
+			if strLen > 0 {
+				srcPtr = unsafe.Pointer(unsafe.StringData(ss))
+			}
+			if hasPreHashes {
+				h = preHashes[uc]
+			} else {
+				h = xxh3.HashString(ss)
+			}
+		}
+		partIdx := int(h >> shift)
+		if partIdx >= partLimit {
+			continue
+		}
+		need := 12 + strLen
+		c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+		off := c.off
+		if uint64(need) > uint64(c.cap-off) {
+			if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
+				w.syncVarCursors(cursors)
+				return err
+			}
+			off = c.off
+		}
+		p := unsafe.Add(c.base, uintptr(off))
+		writeRadixVarHdr12(p, packRadixHdr(h, 0), uint32(strLen))
+		if strLen > 0 {
+			copyShortPtr(unsafe.Add(p, 12), srcPtr, strLen)
+		}
+		c.off = off + uint32(need)
+		c.count++
+	}
+	w.syncVarCursors(cursors)
+	if nullSeen {
+		h := radixHashString(nil, true, 0)
+		partIdx := int(h >> shift)
+		if partIdx < partLimit {
+			b := bufs[partIdx]
+			n := len(b)
+			if n+12 <= cap(b) {
+				b = b[:n+12]
+			} else {
+				var err error
+				b, n, err = w.reserveBufSlow(partIdx, 12, store)
+				if err != nil {
+					return err
+				}
+			}
+			binary.LittleEndian.PutUint64(b[n:], packRadixHdr(h, 1))
+			binary.LittleEndian.PutUint32(b[n+8:], 0)
+			bufs[partIdx] = b
+			counts[partIdx]++
+		}
+	}
+	return nil
+}
+
 func (cp *CompiledPlan) partitionBatchRadix(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -15372,396 +16302,21 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						active, nullCnt = radixDictPreAggCountSparse(sc.DictCodes, scValid, scMissing, nullable, uDict, curGen, gen, dc, active, matched)
 					}
 					w.dictActive = active[:0]
-					dictBytes := sc.DictBytes
-					dictArena := sc.DictArena
-					dictOffsets := sc.DictOffsets
-					dictStrs := sc.Dict
-					preHashes := sc.DictHashes
-					hasPreHashes := len(preHashes) >= dictLen
-					if hasPreHashes {
-						preHashes = preHashes[:dictLen]
-					}
-					var dictKind uint8
-					switch {
-					case dictBytes != nil:
-						dictKind = 0
-					case len(dictOffsets) > 1:
-						dictKind = 1
-					default:
-						dictKind = 2
-					}
-					cursors := w.initVarCursors(partLimit)
-					cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
-					if refID, ok := w.tryRegisterImmutableDict(sc, dictLen); ok {
-						refHashes := sc.DictHashes[:dictLen]
-						refOffsets := sc.DictOffsets
-						emptyCode, emptyExact := findRadixDictEmptyCode(sc)
-						refBase := uint64(refID) << 32
-						checkLimit := partLimit < (1 << (64 - shift))
-						for i, uc := range active {
-							if i&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-							}
-							cnt := dc[uc]
-							h := refHashes[uc]
-							partIdx := int(h >> shift)
-							if checkLimit && partIdx >= partLimit {
-								continue
-							}
-							refCode := refBase | uint64(uc)
-							if uc == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[uc] == refOffsets[uc+1]) {
-								refCode = radixDictRefEmptyPacked
-							}
-							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-							off := c.off
-							if uint64(24) > uint64(c.cap-off) {
-								if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-								off = c.off
-							}
-							writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
-							c.off = off + 24
-							c.count++
-						}
-						w.syncVarCursors(cursors)
-					} else {
-						var dictArenaBase unsafe.Pointer
-						if dictKind == 1 && len(dictArena) > 0 {
-							dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
-						}
-						for i, uc := range active {
-							if i&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-							}
-							cnt := dc[uc]
-							var h uint64
-							var strLen int
-							var srcPtr unsafe.Pointer
-							switch dictKind {
-							case 0:
-								sb := dictBytes[uc]
-								strLen = len(sb)
-								if strLen > 0 {
-									srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
-								}
-								if hasPreHashes {
-									h = preHashes[uc]
-								} else {
-									h = xxh3.Hash(sb)
-								}
-							case 1:
-								sStart := dictOffsets[uc]
-								sEnd := dictOffsets[uc+1]
-								strLen = int(sEnd - sStart)
-								if strLen > 0 {
-									srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
-								}
-								if hasPreHashes {
-									h = preHashes[uc]
-								} else {
-									h = xxh3.Hash(dictArena[sStart:sEnd])
-								}
-							default:
-								ss := dictStrs[uc]
-								strLen = len(ss)
-								if strLen > 0 {
-									srcPtr = unsafe.Pointer(unsafe.StringData(ss))
-								}
-								if hasPreHashes {
-									h = preHashes[uc]
-								} else {
-									h = xxh3.HashString(ss)
-								}
-							}
-							partIdx := int(h >> shift)
-							if partIdx >= partLimit {
-								continue
-							}
-							need := 20 + strLen
-							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-							off := c.off
-							if uint64(need) > uint64(c.cap-off) {
-								if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-								off = c.off
-							}
-							p := unsafe.Add(c.base, uintptr(off))
-							writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
-							if strLen > 0 {
-								copyShortPtr(unsafe.Add(p, 20), srcPtr, strLen)
-							}
-							c.off = off + uint32(need)
-							c.count++
-						}
-						w.syncVarCursors(cursors)
-					}
+					return cp.emitRadixDictPreAggCountSparse(ctx, sc, dictLen, w, store, shift, partLimit, active, dc, nullCnt)
+				}
+				if cap(w.dictCounts) < dictLen {
+					w.dictCounts = make([]int64, dictLen)
 				} else {
-					if cap(w.dictCounts) < dictLen {
-						w.dictCounts = make([]int64, dictLen)
-					} else {
-						w.dictCounts = w.dictCounts[:dictLen]
-						clear(w.dictCounts)
-					}
-					dc := w.dictCounts
-					if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
-						nullCnt = radixDictPreAggCountDense(codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
-					} else {
-						nullCnt = radixDictPreAggCountDense(sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
-					}
-
-					// Emit active dictionary entries into partition buffers.
-					dictBytes := sc.DictBytes
-					dictArena := sc.DictArena
-					dictOffsets := sc.DictOffsets
-					dictStrs := sc.Dict
-					preHashes := sc.DictHashes
-					hasPreHashes := len(preHashes) >= dictLen
-					if hasPreHashes {
-						preHashes = preHashes[:dictLen]
-					}
-					var dictKind uint8
-					switch {
-					case dictBytes != nil:
-						dictKind = 0
-					case len(dictOffsets) > 1:
-						dictKind = 1
-					default:
-						dictKind = 2
-					}
-					cursors := w.initVarCursors(partLimit)
-					cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
-					if refID, ok := w.tryRegisterImmutableDict(sc, dictLen); ok {
-						// Zero-copy dict-ref path: fixed 24B records [hdr, (refID<<32)|code, cnt],
-						// zero dictArena touch and zero string byte copies (e.g. Q33/Q34).
-						refHashes := sc.DictHashes[:dictLen]
-						refOffsets := sc.DictOffsets
-						emptyCode, emptyExact := findRadixDictEmptyCode(sc)
-						refBase := uint64(refID) << 32
-						checkLimit := partLimit < (1 << (64 - shift))
-						_ = refHashes[dictLen-1]
-						if dictFilterLUT == nil {
-							for ci, cnt := range dc {
-								if ci&4095 == 0 {
-									if err := ctx.Err(); err != nil {
-										w.syncVarCursors(cursors)
-										return err
-									}
-								}
-								if cnt == 0 {
-									continue
-								}
-								h := refHashes[ci]
-								partIdx := int(h >> shift)
-								if checkLimit && partIdx >= partLimit {
-									continue
-								}
-								refCode := refBase | uint64(ci)
-								if uint32(ci) == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[ci] == refOffsets[ci+1]) {
-									refCode = radixDictRefEmptyPacked
-								}
-								c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-								off := c.off
-								if uint64(24) > uint64(c.cap-off) {
-									if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
-										w.syncVarCursors(cursors)
-										return err
-									}
-									off = c.off
-								}
-								writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
-								c.off = off + 24
-								c.count++
-							}
-						} else {
-							for ci, cnt := range dc {
-								if ci&4095 == 0 {
-									if err := ctx.Err(); err != nil {
-										w.syncVarCursors(cursors)
-										return err
-									}
-								}
-								if cnt == 0 || dictFilterLUT[ci] == 0 {
-									continue
-								}
-								h := refHashes[ci]
-								partIdx := int(h >> shift)
-								if checkLimit && partIdx >= partLimit {
-									continue
-								}
-								refCode := refBase | uint64(ci)
-								if uint32(ci) == emptyCode || (!emptyExact && h == radixEmptyStrHash && refOffsets[ci] == refOffsets[ci+1]) {
-									refCode = radixDictRefEmptyPacked
-								}
-								c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-								off := c.off
-								if uint64(24) > uint64(c.cap-off) {
-									if err := w.refillVarCursor(partIdx, c, 24, store); err != nil {
-										w.syncVarCursors(cursors)
-										return err
-									}
-									off = c.off
-								}
-								writeRadixRec3U64Ptr(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, radixDictRefFlag), refCode, uint64(cnt))
-								c.off = off + 24
-								c.count++
-							}
-						}
-					} else if dictKind == 1 && hasPreHashes && dictFilterLUT == nil {
-						// Hottest production path: FlatDict + cached DictHashes (Q33/Q34).
-						var dictArenaBase unsafe.Pointer
-						if len(dictArena) > 0 {
-							dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
-						}
-						checkLimit := partLimit < (1 << (64 - shift))
-						_ = dictOffsets[dictLen]
-						_ = preHashes[dictLen-1]
-						for ci, cnt := range dc {
-							if ci&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-							}
-							if cnt == 0 {
-								continue
-							}
-							h := preHashes[ci]
-							partIdx := int(h >> shift)
-							if checkLimit && partIdx >= partLimit {
-								continue
-							}
-							sStart := dictOffsets[ci]
-							strLen := int(dictOffsets[ci+1] - sStart)
-							need := 20 + strLen
-							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-							off := c.off
-							if uint64(need) > uint64(c.cap-off) {
-								if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-								off = c.off
-							}
-							p := unsafe.Add(c.base, uintptr(off))
-							writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
-							if strLen > 0 {
-								copyShortPtr(unsafe.Add(p, 20), unsafe.Add(dictArenaBase, uintptr(sStart)), strLen)
-							}
-							c.off = off + uint32(need)
-							c.count++
-						}
-					} else {
-						var dictArenaBase unsafe.Pointer
-						if dictKind == 1 && len(dictArena) > 0 {
-							dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
-						}
-						for ci, cnt := range dc {
-							if ci&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-							}
-							if cnt == 0 || (dictFilterLUT != nil && dictFilterLUT[ci] == 0) {
-								continue
-							}
-							var h uint64
-							var strLen int
-							var srcPtr unsafe.Pointer
-							switch dictKind {
-							case 0:
-								sb := dictBytes[ci]
-								strLen = len(sb)
-								if strLen > 0 {
-									srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
-								}
-								if hasPreHashes {
-									h = preHashes[ci]
-								} else {
-									h = xxh3.Hash(sb)
-								}
-							case 1:
-								sStart := dictOffsets[ci]
-								sEnd := dictOffsets[ci+1]
-								strLen = int(sEnd - sStart)
-								if strLen > 0 {
-									srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
-								}
-								if hasPreHashes {
-									h = preHashes[ci]
-								} else {
-									h = xxh3.Hash(dictArena[sStart:sEnd])
-								}
-							default:
-								ss := dictStrs[ci]
-								strLen = len(ss)
-								if strLen > 0 {
-									srcPtr = unsafe.Pointer(unsafe.StringData(ss))
-								}
-								if hasPreHashes {
-									h = preHashes[ci]
-								} else {
-									h = xxh3.HashString(ss)
-								}
-							}
-							partIdx := int(h >> shift)
-							if partIdx >= partLimit {
-								continue
-							}
-							need := 20 + strLen
-							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-							off := c.off
-							if uint64(need) > uint64(c.cap-off) {
-								if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
-									w.syncVarCursors(cursors)
-									return err
-								}
-								off = c.off
-							}
-							p := unsafe.Add(c.base, uintptr(off))
-							writeRadixVarHdr20(p, packRadixHdr(h, 0), uint64(cnt), uint32(strLen))
-							if strLen > 0 {
-								copyShortPtr(unsafe.Add(p, 20), srcPtr, strLen)
-							}
-							c.off = off + uint32(need)
-							c.count++
-						}
-					}
-					w.syncVarCursors(cursors)
+					w.dictCounts = w.dictCounts[:dictLen]
+					clear(w.dictCounts)
 				}
-				if nullCnt > 0 && dictFilterLUT == nil {
-					h := radixHashString(nil, true, 0)
-					partIdx := int(h >> shift)
-					if partIdx < partLimit {
-						b := w.bufs[partIdx]
-						n := len(b)
-						if n+20 <= cap(b) {
-							b = b[:n+20]
-						} else {
-							var err error
-							b, n, err = w.reserveBufSlow(partIdx, 20, store)
-							if err != nil {
-								return err
-							}
-						}
-						binary.LittleEndian.PutUint64(b[n:], packRadixHdr(h, 1))
-						binary.LittleEndian.PutUint64(b[n+8:], uint64(nullCnt))
-						binary.LittleEndian.PutUint32(b[n+16:], 0)
-						w.bufs[partIdx] = b
-						w.counts[partIdx]++
-					}
+				dc := w.dictCounts
+				if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+					nullCnt = radixDictPreAggCountDense(codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
+				} else {
+					nullCnt = radixDictPreAggCountDense(sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
 				}
-				return nil
+				return cp.emitRadixDictPreAggCountDense(ctx, sc, dictLen, w, store, shift, partLimit, dc, dictFilterLUT, nullCnt)
 			}
 		}
 	}
@@ -15826,108 +16381,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					return accErr
 				}
 				w.dictActive = active[:0]
-				bufs := w.bufs
-				counts := w.counts
-				fixedBytes := plan.fixedBytes
-				dictBytes := sc.DictBytes
-				dictArena := sc.DictArena
-				dictOffsets := sc.DictOffsets
-				dictStrs := sc.Dict
-				preHashes := sc.DictHashes
-				hasPreHashes := len(preHashes) >= dictLen
-				if hasPreHashes {
-					preHashes = preHashes[:dictLen]
-				}
-				var dictKind uint8
-				switch {
-				case dictBytes != nil:
-					dictKind = 0
-				case len(dictOffsets) > 1:
-					dictKind = 1
-				default:
-					dictKind = 2
-				}
-
-				for i, uc := range active {
-					if i&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					var sb []byte
-					var ss string
-					var useStr bool
-					var h uint64
-					var strLen int
-					switch dictKind {
-					case 0:
-						sb = dictBytes[uc]
-						strLen = len(sb)
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.Hash(sb)
-						}
-					case 1:
-						sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
-						strLen = len(sb)
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.Hash(sb)
-						}
-					default:
-						ss = dictStrs[uc]
-						useStr = true
-						strLen = len(ss)
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.HashString(ss)
-						}
-					}
-					partIdx := int(h >> shift)
-					if partIdx >= partLimit {
-						continue
-					}
-					base := int(uc) * numAggs
-					need := fixedBytes + strLen
-					b := bufs[partIdx]
-					n := len(b)
-					if n+need <= cap(b) {
-						b = b[:n+need]
-					} else {
-						var err error
-						b, n, err = w.reserveBufSlow(partIdx, need, store)
-						if err != nil {
-							return err
-						}
-					}
-					writePreAggStrStates(b[n:], 0, h, aggs, dictAggs[base:base+numAggs], sb, ss, useStr)
-					bufs[partIdx] = b
-					counts[partIdx]++
-				}
-				if nullSeen {
-					h := radixHashString(nil, true, 0)
-					partIdx := int(h >> shift)
-					if partIdx < partLimit {
-						b := bufs[partIdx]
-						n := len(b)
-						if n+fixedBytes <= cap(b) {
-							b = b[:n+fixedBytes]
-						} else {
-							var err error
-							b, n, err = w.reserveBufSlow(partIdx, fixedBytes, store)
-							if err != nil {
-								return err
-							}
-						}
-						writePreAggStrStates(b[n:], 1, h, aggs, nullAggs, nil, "", false)
-						bufs[partIdx] = b
-						counts[partIdx]++
-					}
-				}
-				return nil
+				return cp.emitRadixDictPreAggAggs(ctx, plan, sc, dictLen, w, store, shift, partLimit, active, dictAggs, numAggs, nullSeen, nullAggs)
 			}
 		}
 	}
@@ -15956,123 +16410,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					active, nullSeen = radixDictPreAggMarkDistinct(sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, curGen, gen, active)
 				}
 				w.dictActive = active[:0]
-				bufs := w.bufs
-				counts := w.counts
-				dictBytes := sc.DictBytes
-				dictArena := sc.DictArena
-				dictOffsets := sc.DictOffsets
-				dictStrs := sc.Dict
-				preHashes := sc.DictHashes
-				hasPreHashes := len(preHashes) >= dictLen
-				if hasPreHashes {
-					preHashes = preHashes[:dictLen]
-				}
-				var dictKind uint8
-				switch {
-				case dictBytes != nil:
-					dictKind = 0
-				case len(dictOffsets) > 1:
-					dictKind = 1
-				default:
-					dictKind = 2
-				}
-				cursors := w.initVarCursors(partLimit)
-				cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
-				var dictArenaBase unsafe.Pointer
-				if dictKind == 1 && len(dictArena) > 0 {
-					dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
-				}
-				for i, uc := range active {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							w.syncVarCursors(cursors)
-							return err
-						}
-					}
-					var h uint64
-					var strLen int
-					var srcPtr unsafe.Pointer
-					switch dictKind {
-					case 0:
-						sb := dictBytes[uc]
-						strLen = len(sb)
-						if strLen > 0 {
-							srcPtr = unsafe.Pointer(unsafe.SliceData(sb))
-						}
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.Hash(sb)
-						}
-					case 1:
-						sStart := dictOffsets[uc]
-						sEnd := dictOffsets[uc+1]
-						strLen = int(sEnd - sStart)
-						if strLen > 0 {
-							srcPtr = unsafe.Add(dictArenaBase, uintptr(sStart))
-						}
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.Hash(dictArena[sStart:sEnd])
-						}
-					default:
-						ss := dictStrs[uc]
-						strLen = len(ss)
-						if strLen > 0 {
-							srcPtr = unsafe.Pointer(unsafe.StringData(ss))
-						}
-						if hasPreHashes {
-							h = preHashes[uc]
-						} else {
-							h = xxh3.HashString(ss)
-						}
-					}
-					partIdx := int(h >> shift)
-					if partIdx >= partLimit {
-						continue
-					}
-					need := 12 + strLen
-					c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-					off := c.off
-					if uint64(need) > uint64(c.cap-off) {
-						if err := w.refillVarCursor(partIdx, c, need, store); err != nil {
-							w.syncVarCursors(cursors)
-							return err
-						}
-						off = c.off
-					}
-					p := unsafe.Add(c.base, uintptr(off))
-					writeRadixVarHdr12(p, packRadixHdr(h, 0), uint32(strLen))
-					if strLen > 0 {
-						copyShortPtr(unsafe.Add(p, 12), srcPtr, strLen)
-					}
-					c.off = off + uint32(need)
-					c.count++
-				}
-				w.syncVarCursors(cursors)
-				if nullSeen {
-					h := radixHashString(nil, true, 0)
-					partIdx := int(h >> shift)
-					if partIdx < partLimit {
-						b := bufs[partIdx]
-						n := len(b)
-						if n+12 <= cap(b) {
-							b = b[:n+12]
-						} else {
-							var err error
-							b, n, err = w.reserveBufSlow(partIdx, 12, store)
-							if err != nil {
-								return err
-							}
-						}
-						binary.LittleEndian.PutUint64(b[n:], packRadixHdr(h, 1))
-						binary.LittleEndian.PutUint32(b[n+8:], 0)
-						bufs[partIdx] = b
-						counts[partIdx]++
-					}
-				}
-				return nil
+				return cp.emitRadixDictPreAggDistinct(ctx, sc, dictLen, w, store, shift, partLimit, active, nullSeen)
 			}
 		}
 	}
@@ -19308,9 +19646,22 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					}
 					return ws.selRows[:0:selChunkCap]
 				}
+				var dictAcc radixChunkedDictPreAgg
+				if selChunkCap > 0 {
+					dictAcc = initRadixChunkedDictPreAgg(plan, batch, ws, perWorkerPreAggBudget)
+				}
+				finishChunked := func(chunkErr error) error {
+					if chunkErr != nil {
+						dictAcc.abort()
+						return chunkErr
+					}
+					return dictAcc.flush(ctx, cp, store, scatterShift, activeParts)
+				}
 				// dispatchPartitionChunk sends rows that have already satisfied
 				// the full WHERE clause directly to sampling and partitioning
-				// (without re-evaluating residual conjuncts).
+				// (without re-evaluating residual conjuncts). When a dictionary
+				// pre-agg fast path applies, chunks accumulate into batch-wide
+				// state and emit once when the batch finishes.
 				dispatchPartitionChunk := func(chunk []int) error {
 					if len(chunk) == 0 {
 						return nil
@@ -19322,6 +19673,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 					} else if isSampled {
 						matchedRows.Add(int64(len(chunk)))
+					}
+					if dictAcc.enabled() {
+						return dictAcc.consumeChunk(ctx, chunk, cp.opts.NullSemantics)
 					}
 					return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, nil)
 				}
@@ -19364,14 +19718,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				if hasPushedFilter {
 					if haveFetchedLUTs {
 						if selChunkCap > 0 {
-							return evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, fetchedLUTs, fetchedOrder, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk)
+							return finishChunked(evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, fetchedLUTs, fetchedOrder, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk))
 						}
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, fetchedLUTs, fetchedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
 						fastMatched = true
 					} else if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 						if selChunkCap > 0 {
-							return evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, cachedLuts, cachedOrder, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk)
+							return finishChunked(evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, cachedLuts, cachedOrder, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk))
 						}
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
@@ -19384,7 +19738,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							if allTrue || len(order) == 0 {
 								if hasResidualFilter {
 									if selChunkCap > 0 {
-										return emitVisibleRowChunks(ctx, batch, ensureBoundedSelBuf(), selChunkCap, dispatchPushedChunk)
+										return finishChunked(emitVisibleRowChunks(ctx, batch, ensureBoundedSelBuf(), selChunkCap, dispatchPushedChunk))
 									}
 									matched = fillAllVisibleRowIndices(batch, ws.selRows[:0])
 									ws.selRows = matched[:0]
@@ -19393,7 +19747,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								}
 							} else {
 								if selChunkCap > 0 {
-									return evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, luts, order, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk)
+									return finishChunked(evalColumnarDictFilterMaskWithLUTsChunked(ctx, batch, fastFilter, luts, order, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk))
 								}
 								matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
 								ws.selRows = matched[:0]
@@ -19409,10 +19763,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if selChunkCap > 0 {
 							ok, err := evalColumnarFastFilterMaskNoLUTChunked(ctx, batch, fastFilter, ensureBoundedSelBuf(), selChunkCap, cp.opts.NullSemantics, dispatchPushedChunk)
 							if err != nil {
-								return err
+								return finishChunked(err)
 							}
 							if ok {
-								return nil
+								return finishChunked(nil)
 							}
 						} else {
 							rows, ok, err := evalColumnarFastFilterMaskNoLUT(ctx, batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics)
@@ -19464,7 +19818,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						for r := 0; r < batch.Rows; r++ {
 							if r&1023 == 0 {
 								if err := ctx.Err(); err != nil {
-									return err
+									return finishChunked(err)
 								}
 							}
 							if vis != nil && !vis[r] {
@@ -19474,13 +19828,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							pass, evalErr := cp.filterExpr.EvalBool(ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
 							ws.scratch.RowArena.Reset()
 							if evalErr != nil {
-								return evalErr
+								return finishChunked(evalErr)
 							}
 							if pass {
 								sel = append(sel, r)
 								if len(sel) >= selChunkCap {
 									if err := dispatchPartitionChunk(sel); err != nil {
-										return err
+										return finishChunked(err)
 									}
 									sel = sel[:0]
 								}
@@ -19488,10 +19842,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						if len(sel) > 0 {
 							if err := dispatchPartitionChunk(sel); err != nil {
-								return err
+								return finishChunked(err)
 							}
 						}
-						return nil
+						return finishChunked(nil)
 					}
 					sel := ws.selRows[:0]
 					for r := 0; r < batch.Rows; r++ {

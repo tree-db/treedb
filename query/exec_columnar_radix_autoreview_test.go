@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unsafe"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 )
 
@@ -1106,4 +1107,260 @@ func TestColumnarDictFilterMaskWithLUTsChunked_LargeBatchVisibilityAndZoneMask(t
 	if len(visGot) != len(wantVis) {
 		t.Fatalf("emitVisibleRowChunks len=%d want %d", len(visGot), len(wantVis))
 	}
+}
+
+func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
+	ctx := context.Background()
+	const nRows = 2048
+	const chunkCap = 32 // 64 chunks across the batch
+	const dictLen = 5
+
+	var arena []byte
+	offs := make([]uint32, dictLen+1)
+	for i := 0; i < dictLen; i++ {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, fmt.Sprintf("key-%d", i)...)
+	}
+	offs[dictLen] = uint32(len(arena))
+
+	codes := make([]uint32, nRows)
+	valid := make([]bool, nRows)
+	vals := make([]int64, nRows)
+	wantCounts := make(map[string]int64, dictLen+1)
+	wantSums := make(map[string]int64, dictLen+1)
+	for r := 0; r < nRows; r++ {
+		vals[r] = int64((r % 11) + 1)
+		if r%17 == 0 {
+			valid[r] = false
+			codes[r] = 0
+			wantCounts["<NULL>"]++
+			wantSums["<NULL>"] += vals[r]
+		} else {
+			valid[r] = true
+			c := uint32(r % dictLen)
+			codes[r] = c
+			k := fmt.Sprintf("key-%d", c)
+			wantCounts[k]++
+			wantSums[k] += vals[r]
+		}
+	}
+
+	batch := &collections.ProjectedColumnBatch{
+		Rows: nRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Name:         "k",
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: codes,
+				Valid:        valid,
+			},
+			{
+				Name:   "v",
+				Kind:   collections.ProjectedColumnInt64,
+				Int64s: vals,
+			},
+		},
+	}
+
+	runChunked := func(t *testing.T, plan *radixGroupByPlan, budget int64, wantKind radixChunkedDictPreAggKind) int64 {
+		t.Helper()
+		const numParts = 8
+		shift := uint(64 - 3)
+		store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+		defer store.Close()
+		st := acquireRadixPhase1Staging(numParts, 4096)
+		defer radixPhase1StagingPool.Put(st)
+		ws := &radixPhase1Worker{
+			staging: st,
+			bufs:    st.bufs,
+			counts:  st.counts,
+		}
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+
+		acc := initRadixChunkedDictPreAgg(plan, batch, ws, budget)
+		if acc.kind != wantKind {
+			t.Fatalf("initRadixChunkedDictPreAgg kind=%v, want %v", acc.kind, wantKind)
+		}
+		for start := 0; start < nRows; start += chunkCap {
+			end := min(start+chunkCap, nRows)
+			ch := make([]int, end-start)
+			for i := range ch {
+				ch[i] = start + i
+			}
+			if err := acc.consumeChunk(ctx, ch, NullSemanticsSQL); err != nil {
+				t.Fatalf("consumeChunk [%d:%d]: %v", start, end, err)
+			}
+		}
+		if err := acc.flush(ctx, cp, store, shift, numParts); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if err := ws.flushAll(store); err != nil {
+			t.Fatalf("flushAll: %v", err)
+		}
+		var totalRecs int64
+		for p := 0; p < numParts; p++ {
+			totalRecs += store.PartitionRowCount(p)
+		}
+		return totalRecs
+	}
+
+	t.Run("count_star_sparse", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			strKeySlot:    0,
+			countStarOnly: true,
+			dictPreAggStr: true,
+			fixedBytes:    20,
+		}
+		gotRecs := runChunked(t, plan, 1<<20, radixChunkedDictCountSparse)
+		if gotRecs != dictLen+1 {
+			t.Fatalf("sparse COUNT(*) emitted %d Phase-1 records across %d chunks, want %d (one per batch key + NULL)", gotRecs, nRows/chunkCap, dictLen+1)
+		}
+	})
+
+	t.Run("count_star_dense", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			strKeySlot:    0,
+			countStarOnly: true,
+			dictPreAggStr: true,
+			fixedBytes:    20,
+		}
+		// dictLen*8 = 40 <= budget < dictLen*16 = 80 forces dense batch accumulation.
+		gotRecs := runChunked(t, plan, int64(dictLen)*8, radixChunkedDictCountDense)
+		if gotRecs != dictLen+1 {
+			t.Fatalf("dense COUNT(*) emitted %d Phase-1 records across %d chunks, want %d (one per batch key + NULL)", gotRecs, nRows/chunkCap, dictLen+1)
+		}
+	})
+
+	t.Run("general_aggs", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:             radixShapeString,
+			strKeySlot:        0,
+			dictPreAggStrAggs: true,
+			aggs: []radixAggSpec{
+				{op: AggCountStar, colSlot: -1, inputIdx: -1, wireBytes: 8},
+				{op: AggSum, colSlot: 1, inputIdx: 0, wireBytes: 16},
+			},
+			aggInputs:  []radixAggInput{{colSlot: 1}},
+			fixedBytes: 12 + 8 + 16,
+		}
+		gotRecs := runChunked(t, plan, 1<<20, radixChunkedDictAggs)
+		if gotRecs != dictLen+1 {
+			t.Fatalf("general aggs emitted %d Phase-1 records across %d chunks, want %d (one per batch key + NULL)", gotRecs, nRows/chunkCap, dictLen+1)
+		}
+	})
+
+	t.Run("distinct_no_agg", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:              radixShapeString,
+			strKeySlot:         0,
+			dictPreAggStrNoAgg: true,
+			fixedBytes:         12,
+		}
+		gotRecs := runChunked(t, plan, 1<<20, radixChunkedDictDistinct)
+		if gotRecs != dictLen+1 {
+			t.Fatalf("DISTINCT emitted %d Phase-1 records across %d chunks, want %d (one per batch key + NULL)", gotRecs, nRows/chunkCap, dictLen+1)
+		}
+	})
+
+	// End-to-end columnar parity check: tight MaxMemoryBytes (forcing chunked
+	// selection with repeated dictionary keys across chunks) matches unbounded execution.
+	t.Run("e2e_chunked_dict_groupby_parity", func(t *testing.T) {
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+			Columns: []collections.ColumnStoreColumn{
+				{Name: "grp", Path: "grp", ValueType: collections.ColumnStoreValueString, Dictionary: true},
+				{Name: "flag", Path: "flag", ValueType: collections.ColumnStoreValueInt64},
+				{Name: "val", Path: "val", ValueType: collections.ColumnStoreValueInt64},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "chunk_dict_parity",
+			Options: colOpts,
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("chunk_dict_parity")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		const total = 4096
+		ids := make([][]byte, total)
+		docs := make([][]byte, total)
+		for i := 0; i < total; i++ {
+			ids[i] = []byte(fmt.Sprintf("r-%05d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"grp":"grp-%02d","flag":%d,"val":%d}`, i%12, i%4, (i%7)+1))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			aggs []AggSpec
+		}{
+			{name: "count_star", aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}}},
+			{name: "sum_and_count", aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}, {Name: "sum_v", Op: AggSum, Expr: Field("val")}}},
+			{name: "distinct", aggs: nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				qPlan := QueryPlan{
+					CollectionName: "chunk_dict_parity",
+					Filter:         Neq(Field("flag"), Lit(Int64Value(0))),
+					GroupBy: &GroupBySpec{
+						Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+						Aggs: tc.aggs,
+					},
+					OrderBy: []OrderBySpec{{Field: "grp"}},
+				}
+				cpUnbounded, err := Compile(col, mgr, qPlan, QueryOptions{NullSemantics: NullSemanticsSQL})
+				if err != nil {
+					t.Fatalf("Compile unbounded: %v", err)
+				}
+				resUnbounded, err := cpUnbounded.Execute(ctx)
+				if err != nil {
+					t.Fatalf("Execute unbounded: %v", err)
+				}
+
+				cpTight, err := Compile(col, mgr, qPlan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					MaxMemoryBytes: 512 << 10,
+					Workers:        2,
+				})
+				if err != nil {
+					t.Fatalf("Compile tight: %v", err)
+				}
+				resTight, err := cpTight.Execute(ctx)
+				if err != nil {
+					t.Fatalf("Execute tight: %v", err)
+				}
+				if len(resTight.Rows) != len(resUnbounded.Rows) {
+					t.Fatalf("row count tight=%d unbounded=%d", len(resTight.Rows), len(resUnbounded.Rows))
+				}
+				for ri := range resUnbounded.Rows {
+					for ci := range resUnbounded.Rows[ri].Values {
+						if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
+							t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+						}
+					}
+				}
+			})
+		}
+	})
 }

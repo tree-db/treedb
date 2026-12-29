@@ -6768,13 +6768,15 @@ func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRot
 	// establish that recovery baseline; an explicit durable append/barrier may
 	// independently advance commandWALDurableLSN through its own contract.
 	advanced = durableWALLSN >= db.commandWALSessionAppliedLSN && durableWALLSN < frontier
+	deletionBarrierSupported := commandWALDeletionBarrierSupportedFn()
 	coveredByDurableRoot := (db.durability == DurabilityWALOnRelaxed || db.durability == DurabilityDurable) &&
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
-	skipActiveSync := coveredByDurableRoot && !requireDurableAnchor
+	skipActiveSync := coveredByDurableRoot && !requireDurableAnchor && (db.durability != DurabilityWALOnRelaxed || deletionBarrierSupported)
 	var skipCoveredRotationThroughLSN uint64
 	if deferCoveredRelaxedRotationSync &&
+		deletionBarrierSupported &&
 		db.durability == DurabilityWALOnRelaxed &&
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&

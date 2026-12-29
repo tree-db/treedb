@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1767,6 +1768,15 @@ func (db *DB) syncCommandWALCleanupNamespaceIfDirty() error {
 		db.commandWALCleanupBytes.Add(removedBytes)
 	}
 	return nil
+}
+
+// commandWALDeletionBarrierSupportedFn reports whether the current platform
+// provides a real directory-sync barrier for WAL segment deletion ordering.
+// On Windows, syncDirFn is a no-op, so relaxed checkpoints must not skip
+// syncing older covered WAL segments that would rely on a directory barrier
+// before removing a same-lane recovery anchor.
+var commandWALDeletionBarrierSupportedFn = func() bool {
+	return runtime.GOOS != "windows"
 }
 
 func (db *DB) syncCommandWALCleanupBarrierDir(dir string) error {

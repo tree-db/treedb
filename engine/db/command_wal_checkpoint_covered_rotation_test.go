@@ -124,12 +124,25 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 	}
 
 	syncsBefore := commandWALFileSyncCalls(t, d)
+	var syncedRotated atomic.Int64
+	d.commandWALDebt.testObserveRotationFileSync = func(*rootpublication.StableResourceToken) {
+		syncedRotated.Add(1)
+	}
 	if err := d.CheckpointAndConvergeCommandWAL(); err != nil {
 		t.Fatalf("CheckpointAndConvergeCommandWAL: %v", err)
 	}
 	syncsAfter := commandWALFileSyncCalls(t, d)
-	if delta := syncsAfter - syncsBefore; delta != 1 {
-		t.Fatalf("expected covered relaxed CheckpointAndConvergeCommandWAL to skip N-1 superseded rotation syncs and keep exactly 1 durable anchor sync (rotatedBefore=%d): before=%d after=%d delta=%d", rotatedBefore, syncsBefore, syncsAfter, delta)
+	if commandWALDeletionBarrierSupportedFn() {
+		if delta := syncsAfter - syncsBefore; delta != 1 {
+			t.Fatalf("expected covered relaxed CheckpointAndConvergeCommandWAL to skip N-1 superseded rotation syncs and keep exactly 1 durable anchor sync (rotatedBefore=%d): before=%d after=%d delta=%d", rotatedBefore, syncsBefore, syncsAfter, delta)
+		}
+		if got := syncedRotated.Load(); got > 1 || got >= int64(rotatedBefore) {
+			t.Fatalf("expected at most 1 durable anchor rotated segment synced when deletion barrier is supported (rotatedBefore=%d), got %d", rotatedBefore, got)
+		}
+	} else {
+		if got := syncedRotated.Load(); got < int64(rotatedBefore) {
+			t.Fatalf("expected platform without deletion dir-sync barrier to sync all %d rotated segments, got %d", rotatedBefore, got)
+		}
 	}
 
 	if err := d.Close(); err != nil {
@@ -152,6 +165,62 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 		if !bytes.Equal(got, relaxedRotatedCommandWALTestValue('r', idx)) {
 			t.Fatalf("Get(%d) mismatch", idx)
 		}
+	}
+}
+
+func TestCloseCommandWALCheckpointPrefixWithoutDeletionBarrierPreservesRotationSyncs(t *testing.T) {
+	origSupported := commandWALDeletionBarrierSupportedFn
+	commandWALDeletionBarrierSupportedFn = func() bool { return false }
+	defer func() { commandWALDeletionBarrierSupportedFn = origSupported }()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                             dir,
+		Durability:                      DurabilityWALOnRelaxed,
+		CommandWAL:                      true,
+		WALMaxSegmentBytes:              64 << 10,
+		FreshRelaxedStandaloneWALStream: true,
+		IndexOuterLeavesInValueLog:      true,
+		DisableBackgroundPrune:          true,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1 << 20,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	seedRelaxedRotatedCommandWAL(t, d, 16, 16, 'w')
+	if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+		t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
+	}
+
+	activeBefore, _ := d.commandWALActiveSegmentSnapshot()
+	segsBefore, err := listWALSegments(d.dir)
+	if err != nil {
+		t.Fatalf("listWALSegments: %v", err)
+	}
+	rotatedBefore := 0
+	for _, seg := range segsBefore {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && !samePath(seg.path, activeBefore) {
+			rotatedBefore++
+		}
+	}
+	if rotatedBefore < 2 {
+		t.Fatalf("expected >= 2 rotated WAL segments before Checkpoint, got %d", rotatedBefore)
+	}
+
+	var syncedRotated atomic.Int64
+	d.commandWALDebt.testObserveRotationFileSync = func(*rootpublication.StableResourceToken) {
+		syncedRotated.Add(1)
+	}
+	if err := d.CheckpointAndConvergeCommandWAL(); err != nil {
+		t.Fatalf("CheckpointAndConvergeCommandWAL: %v", err)
+	}
+	if got := syncedRotated.Load(); got < int64(rotatedBefore) {
+		t.Fatalf("without deletion barrier, expected all %d rotated segments synced via rotation debt barrier, got %d", rotatedBefore, got)
 	}
 }
 

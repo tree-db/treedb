@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/internal/remotereader"
@@ -118,7 +121,7 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		ramCache = opts.RAMCache
 		diskCache = opts.DiskCache
 	}
-	source := rangeSource{
+	source := &rangeSource{
 		backend:          backend,
 		failover:         fo,
 		failoverMeters:   meters,
@@ -144,6 +147,7 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		Context:             opts.Context,
 		StaleError:          ErrRemoteSnapshotStale,
 		ReadRange:           source.read,
+		OnClose:             source.close,
 	}
 	if opts.RAMCache != nil {
 		cfg.RAMCache = opts.RAMCache
@@ -352,6 +356,123 @@ const (
 	rangeModeRaw
 )
 
+var (
+	maxBaseVerifySpoolObjectBytes int64 = 64 << 20  // 64 MiB per object
+	maxBaseVerifySpoolGlobalBytes int64 = 256 << 20 // 256 MiB process-wide
+	baseVerifySpoolUsedBytes      atomic.Int64
+)
+
+func reserveBaseVerifySpoolBudget(size int64) bool {
+	if size <= 0 || size > maxBaseVerifySpoolObjectBytes {
+		return false
+	}
+	for {
+		cur := baseVerifySpoolUsedBytes.Load()
+		if cur+size > maxBaseVerifySpoolGlobalBytes {
+			return false
+		}
+		if baseVerifySpoolUsedBytes.CompareAndSwap(cur, cur+size) {
+			return true
+		}
+	}
+}
+
+func releaseBaseVerifySpoolBudget(size int64) {
+	if size <= 0 {
+		return
+	}
+	for {
+		cur := baseVerifySpoolUsedBytes.Load()
+		next := cur - size
+		if next < 0 {
+			next = 0
+		}
+		if baseVerifySpoolUsedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+type verifiedSpool struct {
+	mem       []byte
+	file      *os.File
+	path      string
+	size      int64
+	reserved  int64
+	failed    bool
+	closeOnce sync.Once
+}
+
+func (s *verifiedSpool) appendChunk(chunk []byte) bool {
+	if s == nil || s.failed {
+		return false
+	}
+	if s.mem != nil {
+		s.mem = append(s.mem, chunk...)
+		return true
+	}
+	if s.file != nil {
+		if _, err := s.file.Write(chunk); err != nil {
+			s.failed = true
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (s *verifiedSpool) valid() bool {
+	if s == nil || s.failed {
+		return false
+	}
+	if s.mem != nil {
+		return int64(len(s.mem)) == s.size
+	}
+	return s.file != nil
+}
+
+func (s *verifiedSpool) readAt(p []byte, off int64) (int, error) {
+	if s == nil || s.failed {
+		return 0, os.ErrClosed
+	}
+	if s.mem != nil {
+		if off < 0 || off >= int64(len(s.mem)) {
+			return 0, io.EOF
+		}
+		n := copy(p, s.mem[off:])
+		if n < len(p) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	if s.file != nil {
+		return s.file.ReadAt(p, off)
+	}
+	return 0, os.ErrClosed
+}
+
+func (s *verifiedSpool) release() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.failed = true
+		if s.file != nil {
+			_ = s.file.Close()
+			s.file = nil
+		}
+		if s.path != "" {
+			_ = os.Remove(s.path)
+			s.path = ""
+		}
+		s.mem = nil
+		if s.reserved > 0 {
+			releaseBaseVerifySpoolBudget(s.reserved)
+			s.reserved = 0
+		}
+	})
+}
+
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
@@ -375,33 +496,138 @@ type rangeSource struct {
 	replicaPins map[string]string
 	mode        rangeReadMode
 
-	baseVerifyMu     sync.Mutex
-	baseVerifyFlight *baseVerifyFlight
+	baseVerifyMu      sync.Mutex
+	baseVerifyFlights map[string]*baseVerifyFlight
+
+	spoolMu       sync.RWMutex
+	closed        bool
+	verifiedSpool *verifiedSpool
+	spoolCleanup  runtime.Cleanup
+}
+
+func (r *rangeSource) close() error {
+	r.spoolMu.Lock()
+	r.closed = true
+	sp := r.verifiedSpool
+	r.verifiedSpool = nil
+	r.spoolCleanup.Stop()
+	r.spoolMu.Unlock()
+	if sp != nil {
+		sp.release()
+	}
+	return nil
 }
 
 func (r *rangeSource) canCacheVerifiedBlocks() bool {
 	return !r.disableDataCache && (r.ramCache != nil || r.diskCache != nil) && r.blockSize > 0
 }
 
-func (r *rangeSource) acquire() (*baseVerifyFlight, bool) {
+func (r *rangeSource) acquire(replicaPath string) (*baseVerifyFlight, bool) {
 	r.baseVerifyMu.Lock()
 	defer r.baseVerifyMu.Unlock()
-	if r.baseVerifyFlight != nil {
-		return r.baseVerifyFlight, false
+	if fl, ok := r.baseVerifyFlights[replicaPath]; ok && fl != nil {
+		return fl, false
+	}
+	if r.baseVerifyFlights == nil {
+		r.baseVerifyFlights = make(map[string]*baseVerifyFlight, 2)
 	}
 	fl := &baseVerifyFlight{done: make(chan struct{})}
-	r.baseVerifyFlight = fl
+	r.baseVerifyFlights[replicaPath] = fl
 	return fl, true
 }
 
-func (r *rangeSource) finish(fl *baseVerifyFlight, err error) {
+func (r *rangeSource) finish(replicaPath string, fl *baseVerifyFlight, err error, callerCanceled bool) {
 	r.baseVerifyMu.Lock()
 	fl.err = err
-	if r.baseVerifyFlight == fl {
-		r.baseVerifyFlight = nil
+	fl.callerCanceled = callerCanceled
+	if r.baseVerifyFlights[replicaPath] == fl {
+		delete(r.baseVerifyFlights, replicaPath)
 	}
 	close(fl.done)
 	r.baseVerifyMu.Unlock()
+}
+
+func (r *rangeSource) prepareSpool(totalSize int64) *verifiedSpool {
+	if !r.canCacheVerifiedBlocks() || totalSize <= 0 {
+		return nil
+	}
+	r.spoolMu.RLock()
+	skip := r.closed || r.verifiedSpool != nil
+	r.spoolMu.RUnlock()
+	if skip {
+		return nil
+	}
+	fitsInRAM := r.ramCache != nil && totalSize <= r.ramCache.MaxBytes()
+	if fitsInRAM && totalSize <= maxInMemoryVerifyBufferBytes {
+		return &verifiedSpool{
+			mem:  make([]byte, 0, totalSize),
+			size: totalSize,
+		}
+	}
+	if !reserveBaseVerifySpoolBudget(totalSize) {
+		return nil
+	}
+	if totalSize <= maxInMemoryVerifyBufferBytes {
+		return &verifiedSpool{
+			mem:      make([]byte, 0, totalSize),
+			size:     totalSize,
+			reserved: totalSize,
+		}
+	}
+	f, err := os.CreateTemp("", "treedb-objstore-verify-*")
+	if err != nil {
+		releaseBaseVerifySpoolBudget(totalSize)
+		return nil
+	}
+	return &verifiedSpool{
+		file:     f,
+		path:     f.Name(),
+		size:     totalSize,
+		reserved: totalSize,
+	}
+}
+
+func (r *rangeSource) onVerified(spool *verifiedSpool) {
+	if spool == nil {
+		return
+	}
+	if !r.canCacheVerifiedBlocks() || !spool.valid() {
+		spool.release()
+		return
+	}
+	// If the entire object fits in RAMCache without self-eviction, populate
+	// RAMCache directly (keeping DiskRangeBlockCache strictly demand-driven)
+	// and release the temporary buffer/spool immediately.
+	if r.ramCache != nil && spool.size <= r.ramCache.MaxBytes() {
+		for blkIdx, off := int64(0), int64(0); off < spool.size; blkIdx, off = blkIdx+1, off+r.blockSize {
+			blkLen := min(r.blockSize, spool.size-off)
+			buf := make([]byte, blkLen)
+			n, err := spool.readAt(buf, off)
+			if (err != nil && !errors.Is(err, io.EOF)) || int64(n) != blkLen {
+				break
+			}
+			r.ramCache.Put(remotereader.BlockKey{
+				SegmentSHA256: r.sha,
+				BlockSize:     r.blockSize,
+				BlockIdx:      blkIdx,
+			}, buf)
+		}
+		spool.release()
+		return
+	}
+	// Otherwise retain the bounded verified spool on this reader until Close()
+	// so sequential reads over objects larger than RAMCache (or DiskCache-only
+	// readers) avoid re-downloading the full object without thrashing RAM or
+	// eagerly writing unrequested blocks to persistent DiskRangeBlockCache.
+	r.spoolMu.Lock()
+	if r.closed || r.verifiedSpool != nil {
+		r.spoolMu.Unlock()
+		spool.release()
+		return
+	}
+	r.verifiedSpool = spool
+	r.spoolCleanup = runtime.AddCleanup(r, func(sp *verifiedSpool) { sp.release() }, spool)
+	r.spoolMu.Unlock()
 }
 
 func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
@@ -412,6 +638,20 @@ func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
 	if wantEnd == offset {
 		return []byte{}, true
 	}
+
+	r.spoolMu.RLock()
+	sp := r.verifiedSpool
+	if sp != nil && !r.closed {
+		out := make([]byte, wantEnd-offset)
+		n, err := sp.readAt(out, offset)
+		r.spoolMu.RUnlock()
+		if (err == nil || errors.Is(err, io.EOF)) && int64(n) == wantEnd-offset {
+			return out, true
+		}
+	} else {
+		r.spoolMu.RUnlock()
+	}
+
 	out := make([]byte, wantEnd-offset)
 	firstBlk := offset / r.blockSize
 	lastBlk := (wantEnd - 1) / r.blockSize
@@ -447,30 +687,6 @@ func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
 		copy(out[ovStart-offset:ovEnd-offset], blk[ovStart-blkStart:ovEnd-blkStart])
 	}
 	return out, true
-}
-
-func (r *rangeSource) populateCache(src io.ReaderAt, totalSize int64) {
-	if !r.canCacheVerifiedBlocks() || src == nil || totalSize <= 0 {
-		return
-	}
-	for blkIdx, off := int64(0), int64(0); off < totalSize; blkIdx, off = blkIdx+1, off+r.blockSize {
-		blkLen := min(r.blockSize, totalSize-off)
-		buf := make([]byte, blkLen)
-		if _, err := src.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
-			return
-		}
-		blkKey := remotereader.BlockKey{
-			SegmentSHA256: r.sha,
-			BlockSize:     r.blockSize,
-			BlockIdx:      blkIdx,
-		}
-		if r.diskCache != nil {
-			_ = r.diskCache.Put(blkKey, buf)
-		}
-		if r.ramCache != nil {
-			r.ramCache.Put(blkKey, buf)
-		}
-	}
 }
 
 func (r *rangeSource) pinForReplica(replicaPath string) string {
@@ -529,12 +745,14 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			baseVerify:          coord,
 		}
 		start := time.Now()
-		data, etag, rp, verified, ferr := r.failover.readRangeForCachedReader(ctx, req)
+		data, etag, rp, verified, attempted, ferr := r.failover.readRangeForCachedReader(ctx, req)
 		elapsed := time.Since(start)
-		for _, m := range r.failoverMeters {
-			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
-			if ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0) {
-				m.RecordTransparentVerificationIO(ioCounter.statCalls, ioCounter.rangeCalls, ioCounter.bytesDown, 1, int64(len(data)))
+		if attempted || ferr != nil {
+			for _, m := range r.failoverMeters {
+				m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
+				if ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0) {
+					m.RecordTransparentVerificationIO(ioCounter.statCalls, ioCounter.rangeCalls, ioCounter.bytesDown, 1, int64(len(data)))
+				}
 			}
 		}
 		if ferr != nil {

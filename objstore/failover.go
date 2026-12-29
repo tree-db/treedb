@@ -1,14 +1,12 @@
 package objstore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -583,7 +581,7 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 
 var errFailoverTryMirror = errors.New("objstore: failover retry on mirror")
 
-const maxInMemoryVerifyBufferBytes int64 = 4 << 20 // 4 MiB
+var maxInMemoryVerifyBufferBytes int64 = 4 << 20 // 4 MiB
 
 type verifyIOCounter struct {
 	statCalls  int64
@@ -610,15 +608,17 @@ func (c *verifyIOCounter) addFrom(other *verifyIOCounter) {
 }
 
 type baseVerifyCoordinator interface {
-	acquire() (flight *baseVerifyFlight, isLeader bool)
-	finish(flight *baseVerifyFlight, err error)
+	acquire(replicaPath string) (flight *baseVerifyFlight, isLeader bool)
+	finish(replicaPath string, flight *baseVerifyFlight, err error, callerCanceled bool)
 	tryCache(offset, length int64) ([]byte, bool)
-	populateCache(src io.ReaderAt, totalSize int64)
+	prepareSpool(totalSize int64) *verifiedSpool
+	onVerified(spool *verifiedSpool)
 }
 
 type baseVerifyFlight struct {
-	done chan struct{}
-	err  error
+	done           chan struct{}
+	err            error
+	callerCanceled bool
 }
 
 type cachedFailoverReadReq struct {
@@ -661,10 +661,9 @@ func withPerOpTimeout(ctx context.Context, timeout time.Duration) (context.Conte
 // directly from the verified pass without re-reading. When useVerifiedRange is
 // true, it enforces any strong ETag observed during the pass and returns a
 // strong ETag from chunk 0 (if present) for replica-local pinning without
-// rejecting unpinned replicas that omit ETags. When populateCache is non-nil,
-// chunks are captured into a bounded memory buffer (<= 4 MiB) or temporary
-// spool file and populated into the reader's block cache ONLY after SHA-256
-// succeeds.
+// rejecting unpinned replicas that omit ETags. When spool is non-nil, chunks
+// are captured into spool during the pass; callers must only publish spool
+// after verifyCandidateRangeBySHA256 returns err == nil.
 func verifyCandidateRangeBySHA256(
 	ctx context.Context,
 	b Backend,
@@ -674,47 +673,29 @@ func verifyCandidateRangeBySHA256(
 	useVerifiedRange bool,
 	opTimeout time.Duration,
 	ioCounter *verifyIOCounter,
-	populateCache func(src io.ReaderAt, totalSize int64),
-) ([]byte, string, bool, error) {
+	spool *verifiedSpool,
+) ([]byte, string, bool, bool, error) {
 	if expectedSize < 0 || expectedSHA == "" || offset < 0 || length < 0 || offset > expectedSize {
-		return nil, "", useVerifiedRange, fmt.Errorf("%w: invalid failover verification parameters for %q", ErrRemoteSnapshotStale, key)
+		return nil, "", useVerifiedRange, false, fmt.Errorf("%w: invalid failover verification parameters for %q", ErrRemoteSnapshotStale, key)
 	}
 	wantEnd := min(offset+length, expectedSize)
 	rangeBytes := make([]byte, wantEnd-offset)
 	if expectedSize == 0 {
 		if sha256HexBytes(nil) != expectedSHA {
-			return nil, "", useVerifiedRange, fmt.Errorf("%w: failover candidate sha256 mismatch for %q", ErrRemoteSnapshotStale, key)
+			return nil, "", useVerifiedRange, false, fmt.Errorf("%w: failover candidate sha256 mismatch for %q", ErrRemoteSnapshotStale, key)
 		}
-		return rangeBytes, "", useVerifiedRange, nil
-	}
-
-	var (
-		memBuf    []byte
-		spoolFile *os.File
-	)
-	if populateCache != nil {
-		if expectedSize <= maxInMemoryVerifyBufferBytes {
-			memBuf = make([]byte, 0, expectedSize)
-		} else if f, err := os.CreateTemp("", "treedb-objstore-verify-*"); err == nil {
-			spoolFile = f
-			defer func() {
-				if spoolFile != nil {
-					name := spoolFile.Name()
-					_ = spoolFile.Close()
-					_ = os.Remove(name)
-				}
-			}()
-		}
+		return rangeBytes, "", useVerifiedRange, false, nil
 	}
 
 	h := sha256.New()
 	var (
-		strongETag  string
-		canLatchPin bool
+		strongETag       string
+		canLatchPin      bool
+		backendAttempted bool
 	)
 	for off := int64(0); off < expectedSize; {
 		if err := ctx.Err(); err != nil {
-			return nil, "", useVerifiedRange, err
+			return nil, "", useVerifiedRange, backendAttempted, err
 		}
 		chunkLen := min(verifyObjectChunkBytes, expectedSize-off)
 		var chunkData []byte
@@ -723,10 +704,11 @@ func verifyCandidateRangeBySHA256(
 			resp, err := readRangeVerifiedBackend(opCtx, b, key, off, chunkLen, expectedSize, strongETag)
 			cancel()
 			if !errors.Is(err, errors.ErrUnsupported) {
+				backendAttempted = true
 				ioCounter.add(0, 1, int64(len(resp.Data)))
 			}
 			if err != nil {
-				return nil, "", true, err
+				return nil, "", true, backendAttempted, err
 			}
 			chunkData = resp.Data
 			gotETag := normalizeETag(resp.ETag)
@@ -738,20 +720,21 @@ func verifyCandidateRangeBySHA256(
 					}
 				}
 			} else if !etagsMatch(gotETag, strongETag) {
-				return nil, "", true, fmt.Errorf("%w: verified failover replica ETag drifted across chunks for %q (%q vs %q)", ErrRemoteSnapshotStale, key, gotETag, strongETag)
+				return nil, "", true, backendAttempted, fmt.Errorf("%w: verified failover replica ETag drifted across chunks for %q (%q vs %q)", ErrRemoteSnapshotStale, key, gotETag, strongETag)
 			}
 		} else {
 			opCtx, cancel := withPerOpTimeout(ctx, opTimeout)
 			var err error
 			chunkData, err = b.GetRange(opCtx, key, off, chunkLen)
 			cancel()
+			backendAttempted = true
 			ioCounter.add(0, 1, int64(len(chunkData)))
 			if err != nil {
-				return nil, "", false, err
+				return nil, "", false, backendAttempted, err
 			}
 		}
 		if int64(len(chunkData)) != chunkLen {
-			return nil, "", useVerifiedRange, fmt.Errorf("%w: failover candidate short range during sha256 verification for %q (got %d, want %d)", ErrRemoteSnapshotStale, key, len(chunkData), chunkLen)
+			return nil, "", useVerifiedRange, backendAttempted, fmt.Errorf("%w: failover candidate short range during sha256 verification for %q (got %d, want %d)", ErrRemoteSnapshotStale, key, len(chunkData), chunkLen)
 		}
 		_, _ = h.Write(chunkData)
 		chunkEnd := off + chunkLen
@@ -760,39 +743,28 @@ func verifyCandidateRangeBySHA256(
 		if ovStart < ovEnd {
 			copy(rangeBytes[ovStart-offset:ovEnd-offset], chunkData[ovStart-off:ovEnd-off])
 		}
-		if memBuf != nil {
-			memBuf = append(memBuf, chunkData...)
-		} else if spoolFile != nil {
-			if _, werr := spoolFile.Write(chunkData); werr != nil {
-				name := spoolFile.Name()
-				_ = spoolFile.Close()
-				_ = os.Remove(name)
-				spoolFile = nil
+		if spool != nil {
+			if !spool.appendChunk(chunkData) {
+				spool.release()
+				spool = nil
 			}
 		}
 		off += chunkLen
 	}
 	gotSHA := hex.EncodeToString(h.Sum(nil))
 	if gotSHA != expectedSHA {
-		return nil, "", useVerifiedRange, fmt.Errorf("%w: failover candidate sha256 mismatch for %q (got %s, want %s)", ErrRemoteSnapshotStale, key, gotSHA, expectedSHA)
-	}
-	if populateCache != nil {
-		if memBuf != nil {
-			populateCache(bytes.NewReader(memBuf), expectedSize)
-		} else if spoolFile != nil {
-			populateCache(spoolFile, expectedSize)
-		}
+		return nil, "", useVerifiedRange, backendAttempted, fmt.Errorf("%w: failover candidate sha256 mismatch for %q (got %s, want %s)", ErrRemoteSnapshotStale, key, gotSHA, expectedSHA)
 	}
 	if !useVerifiedRange {
-		return rangeBytes, "", false, nil
+		return rangeBytes, "", false, backendAttempted, nil
 	}
 	if !canLatchPin {
 		strongETag = ""
 	}
-	return rangeBytes, strongETag, true, nil
+	return rangeBytes, strongETag, true, backendAttempted, nil
 }
 
-func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cachedFailoverReadReq, replicaPath string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, error) {
+func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cachedFailoverReadReq, replicaPath string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
 	if nf, meters := transparentFailoverBackendWithMeters(b); nf != nil {
 		nestedReq := req
 		var nestedIO *verifyIOCounter
@@ -801,18 +773,20 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 			nestedReq.ioCounter = nestedIO
 		}
 		start := time.Now()
-		data, etag, servedRP, verified, err := nf.readRangeForCachedReaderWithSeen(ctx, nestedReq, replicaPath, seen)
+		data, etag, servedRP, verified, attempted, err := nf.readRangeForCachedReaderWithSeen(ctx, nestedReq, replicaPath, seen)
 		elapsed := time.Since(start)
 		if nestedIO != nil {
 			req.ioCounter.addFrom(nestedIO)
 		}
-		for _, m := range meters {
-			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, err)
-			if nestedIO != nil && (nestedIO.statCalls > 0 || nestedIO.rangeCalls > 0 || nestedIO.bytesDown > 0) {
-				m.RecordTransparentVerificationIO(nestedIO.statCalls, nestedIO.rangeCalls, nestedIO.bytesDown, 1, int64(len(data)))
+		if attempted || err != nil {
+			for _, m := range meters {
+				m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, err)
+				if nestedIO != nil && (nestedIO.statCalls > 0 || nestedIO.rangeCalls > 0 || nestedIO.bytesDown > 0) {
+					m.RecordTransparentVerificationIO(nestedIO.statCalls, nestedIO.rangeCalls, nestedIO.bytesDown, 1, int64(len(data)))
+				}
 			}
 		}
-		return data, etag, servedRP, verified, err
+		return data, etag, servedRP, verified, attempted, err
 	}
 	pinnedETag := ""
 	if req.pinLookup != nil {
@@ -823,68 +797,80 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 	if hasRVR || hasVR {
 		if pinnedETag != "" {
 			if err := ctx.Err(); err != nil {
-				return nil, "", replicaPath, true, err
+				return nil, "", replicaPath, true, false, err
 			}
 			opCtx, cancel := withPerOpTimeout(ctx, req.opTimeout)
 			resp, err := readRangeVerifiedBackend(opCtx, b, req.key, req.offset, req.length, req.expectedSize, pinnedETag)
 			cancel()
 			if !errors.Is(err, errors.ErrUnsupported) {
-				return resp.Data, resp.ETag, replicaPath, true, err
+				return resp.Data, resp.ETag, replicaPath, true, true, err
 			}
 		} else {
-			data, strongETag, _, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, true, req.opTimeout, req.ioCounter, nil)
+			data, strongETag, _, attempted, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, true, req.opTimeout, req.ioCounter, nil)
 			if !errors.Is(err, errors.ErrUnsupported) {
-				return data, strongETag, replicaPath, true, err
+				return data, strongETag, replicaPath, true, attempted, err
 			}
 		}
 	}
 	if !req.allowRaw || isFailoverThroughTransparent(b) {
-		return nil, "", replicaPath, false, errors.ErrUnsupported
+		return nil, "", replicaPath, false, false, errors.ErrUnsupported
 	}
 
 	// When block caching is enabled, coalesce concurrent base-only verification
-	// passes on the same reader and populate the bounded block cache once the
-	// digest verifies.
+	// passes per replica path and share verified bytes via RAMCache or a
+	// bounded verified spool cleaned up on reader Close.
 	var (
-		flight        *baseVerifyFlight
-		populateCache func(src io.ReaderAt, totalSize int64)
+		flight *baseVerifyFlight
+		spool  *verifiedSpool
 	)
 	if req.baseVerify != nil {
 		for {
 			if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
-				return cached, "", replicaPath, false, nil
+				return cached, "", replicaPath, false, false, nil
 			}
-			fl, isLeader := req.baseVerify.acquire()
+			fl, isLeader := req.baseVerify.acquire(replicaPath)
 			if isLeader {
 				flight = fl
-				populateCache = req.baseVerify.populateCache
+				spool = req.baseVerify.prepareSpool(req.expectedSize)
 				break
 			}
 			select {
 			case <-fl.done:
 			case <-ctx.Done():
-				return nil, "", replicaPath, false, ctx.Err()
+				return nil, "", replicaPath, false, false, ctx.Err()
 			}
 			if fl.err == nil {
 				if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
-					return cached, "", replicaPath, false, nil
+					return cached, "", replicaPath, false, false, nil
 				}
-				// Cache capacity was too small and evicted our block; run a
-				// direct uncached verification pass without infinite looping.
+				// Object was not retained in cache/spool (e.g. over spool
+				// budget); run a direct verification pass without looping.
 				break
 			}
-			if !errors.Is(fl.err, context.Canceled) && !errors.Is(fl.err, context.DeadlineExceeded) {
-				return nil, "", replicaPath, false, fl.err
+			if fl.callerCanceled {
+				continue
 			}
+			return nil, "", replicaPath, false, false, fl.err
 		}
 	}
-	var retErr error
+	var (
+		retErr         error
+		callerCanceled bool
+	)
 	if flight != nil {
 		defer func() {
-			req.baseVerify.finish(flight, retErr)
+			req.baseVerify.finish(replicaPath, flight, retErr, callerCanceled)
+		}()
+	}
+	if spool != nil {
+		defer func() {
+			if spool != nil {
+				spool.release()
+			}
 		}()
 	}
 
+	attempted := false
 	// Pre-flight Stat fails fast on size mismatch or explicit replica-pin
 	// mismatch before streaming, while the bytes served are always bound to a
 	// full digest-verified pass (never relying on non-atomic Stat+GetRange or
@@ -892,31 +878,45 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 	if req.expectedSize >= 0 || pinnedETag != "" {
 		if err := ctx.Err(); err != nil {
 			retErr = err
-			return nil, "", replicaPath, false, err
+			callerCanceled = true
+			return nil, "", replicaPath, false, false, err
 		}
 		opCtx, cancel := withPerOpTimeout(ctx, req.opTimeout)
 		meta, err := b.Stat(opCtx, req.key)
 		cancel()
+		attempted = true
 		req.ioCounter.add(1, 0, 0)
 		if err != nil {
 			retErr = err
-			return nil, "", replicaPath, false, err
+			callerCanceled = ctx.Err() != nil
+			return nil, "", replicaPath, false, true, err
 		}
 		if req.expectedSize >= 0 && meta.Size != req.expectedSize {
 			retErr = fmt.Errorf("%w: base-only failover size mismatch for %q (got %d, want %d)", ErrRemoteSnapshotStale, req.key, meta.Size, req.expectedSize)
-			return nil, "", replicaPath, false, retErr
+			return nil, "", replicaPath, false, true, retErr
 		}
 		if pinnedETag != "" {
 			metaETag := normalizeETag(meta.ETag)
 			if metaETag == "" || !etagsMatch(metaETag, pinnedETag) {
 				retErr = fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, req.key, metaETag, pinnedETag)
-				return nil, "", replicaPath, false, retErr
+				return nil, "", replicaPath, false, true, retErr
 			}
 		}
 	}
-	data, _, _, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, false, req.opTimeout, req.ioCounter, populateCache)
+	data, _, _, verifyAttempted, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, false, req.opTimeout, req.ioCounter, spool)
+	attempted = attempted || verifyAttempted
 	retErr = err
-	return data, "", replicaPath, false, err
+	if err != nil {
+		callerCanceled = ctx.Err() != nil
+		return nil, "", replicaPath, false, attempted, err
+	}
+	if spool != nil {
+		if spool.valid() {
+			req.baseVerify.onVerified(spool)
+			spool = nil
+		}
+	}
+	return data, "", replicaPath, false, attempted, nil
 }
 
 // readRangeForCachedReader serves CachedRangeReaderAt reads by validating
@@ -924,11 +924,11 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 // base-only candidates when allowRaw is true) strictly on the exact candidate
 // backend that serves the range bytes. Never runs Stat on primary followed by
 // GetRange on fallback.
-func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, req cachedFailoverReadReq) ([]byte, string, string, bool, error) {
+func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, req cachedFailoverReadReq) ([]byte, string, string, bool, bool, error) {
 	return f.readRangeForCachedReaderWithSeen(ctx, req, "", nil)
 }
 
-func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, req cachedFailoverReadReq, replicaPrefix string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, error) {
+func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, req cachedFailoverReadReq, replicaPrefix string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -936,7 +936,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		seen = make(map[*FailoverBackend]struct{})
 	}
 	if _, dup := seen[f]; dup {
-		return nil, "", replicaPrefix, false, errors.ErrUnsupported
+		return nil, "", replicaPrefix, false, false, errors.ErrUnsupported
 	}
 	seen[f] = struct{}{}
 	defer delete(seen, f)
@@ -948,58 +948,86 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 	primaryReq.opTimeout = minPositiveDuration(req.opTimeout, f.primaryTimeout)
 
 	if primaryOnlyReads(ctx) {
-		data, etag, servedRP, verified, err := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
-		if err == nil {
+		data, etag, servedRP, verified, attempted, err := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
+		if err == nil && attempted {
 			f.primaryReads.Add(1)
 		}
-		return data, etag, servedRP, verified, err
+		return data, etag, servedRP, verified, attempted, err
 	}
+	primaryAttempted := false
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
 		probeHandled := false
-		data, etag, servedRP, verified, err := func() ([]byte, string, string, bool, error) {
+		data, etag, servedRP, verified, attempted, err := func() ([]byte, string, string, bool, bool, error) {
 			defer func() {
 				if isProbe && !probeHandled {
 					f.releaseProbe(true)
 				}
 			}()
-			d, e, rp, v, rerr := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
+			d, e, rp, v, att, rerr := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
+			if !att {
+				f.releaseProbe(isProbe)
+				probeHandled = true
+				if rerr == nil {
+					return d, e, rp, v, false, nil
+				}
+				if ctx.Err() != nil {
+					return nil, "", rp, v, false, ctx.Err()
+				}
+				if errors.Is(rerr, ErrNotFound) {
+					if f.fallbackOnNotFound && f.fallback != nil {
+						return nil, "", rp, false, false, errFailoverTryMirror
+					}
+					return nil, "", rp, v, false, rerr
+				}
+				if errors.Is(rerr, errors.ErrUnsupported) || errors.Is(rerr, ErrRemoteSnapshotStale) {
+					return nil, "", rp, v, false, rerr
+				}
+				if f.fallback != nil {
+					return nil, "", rp, false, false, errFailoverTryMirror
+				}
+				return nil, "", rp, v, false, rerr
+			}
 			if errors.Is(rerr, ErrNotFound) {
 				f.releaseProbe(isProbe)
 				probeHandled = true
 				if f.fallbackOnNotFound && f.fallback != nil {
-					return nil, "", rp, false, errFailoverTryMirror
+					return nil, "", rp, false, true, errFailoverTryMirror
 				}
-				return nil, "", rp, v, rerr
+				return nil, "", rp, v, true, rerr
 			}
 			if errors.Is(rerr, errors.ErrUnsupported) || errors.Is(rerr, ErrRemoteSnapshotStale) {
 				f.releaseProbe(isProbe)
 				probeHandled = true
-				return nil, "", rp, v, rerr
+				return nil, "", rp, v, true, rerr
 			}
 			useFallback, retErr := f.shouldFallback(ctx, rerr, isProbe)
 			probeHandled = true
 			if !useFallback {
-				return d, e, rp, v, retErr
+				return d, e, rp, v, true, retErr
 			}
-			return nil, "", rp, false, errFailoverTryMirror
+			return nil, "", rp, false, true, errFailoverTryMirror
 		}()
+		primaryAttempted = attempted
 		if !errors.Is(err, errFailoverTryMirror) {
 			if !(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched) && f.fallback != nil) {
-				if err == nil {
+				if err == nil && attempted {
 					f.primaryReads.Add(1)
 				}
-				return data, etag, servedRP, verified, err
+				return data, etag, servedRP, verified, attempted, err
 			}
 		}
 	}
 	if f.fallback == nil {
-		return nil, "", fallbackRP, false, errors.ErrUnsupported
+		return nil, "", fallbackRP, false, primaryAttempted, errors.ErrUnsupported
 	}
-	f.fallbackReads.Add(1)
 	fallbackReq := req
 	fallbackReq.opTimeout = 0
-	return readCandidateRangeForCachedReader(ctx, f.fallback, fallbackReq, fallbackRP, seen)
+	data, etag, servedRP, verified, fallbackAttempted, err := readCandidateRangeForCachedReader(ctx, f.fallback, fallbackReq, fallbackRP, seen)
+	if fallbackAttempted {
+		f.fallbackReads.Add(1)
+	}
+	return data, etag, servedRP, verified, primaryAttempted || fallbackAttempted, err
 }
 
 func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {

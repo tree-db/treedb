@@ -7359,3 +7359,515 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverCoalescingAndBlockCaching(t *testin
 		}
 	})
 }
+
+type gatedFaultBaseBackend struct {
+	mu           sync.Mutex
+	data         []byte
+	etag         string
+	statErr      error
+	rangeErr     error
+	delay        time.Duration
+	statCalls    atomic.Int64
+	rangeCalls   atomic.Int64
+	bytesServed  atomic.Int64
+	onFirstRange chan struct{}
+	releaseRange chan struct{}
+	once         sync.Once
+}
+
+func (b *gatedFaultBaseBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *gatedFaultBaseBackend) Get(context.Context, string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.data...), nil
+}
+func (b *gatedFaultBaseBackend) Stat(ctx context.Context, _ string) (ObjectMeta, error) {
+	b.statCalls.Add(1)
+	b.mu.Lock()
+	err := b.statErr
+	size := int64(len(b.data))
+	etag := b.etag
+	b.mu.Unlock()
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	return ObjectMeta{Size: size, ETag: etag}, nil
+}
+func (b *gatedFaultBaseBackend) GetRange(ctx context.Context, _ string, offset, length int64) ([]byte, error) {
+	b.rangeCalls.Add(1)
+	if b.onFirstRange != nil {
+		b.once.Do(func() { close(b.onFirstRange) })
+	}
+	if b.releaseRange != nil {
+		select {
+		case <-b.releaseRange:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	d := b.delay
+	err := b.rangeErr
+	data := b.data
+	b.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	end := min(offset+length, int64(len(data)))
+	out := append([]byte(nil), data[offset:end]...)
+	b.bytesServed.Add(int64(len(out)))
+	return out, nil
+}
+
+func TestCachedRangeReaderAt_PerReplicaFlightIsolation(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*13 + 7) & 0xff)
+	}
+	corrupt := bytes.Repeat([]byte("X"), len(want))
+	sha := sha256HexBytes(want)
+
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	primary := &gatedFaultBaseBackend{data: want, etag: `"p-ok"`}
+	mirror := &gatedFaultBaseBackend{
+		data:         corrupt,
+		etag:         `"m-corrupt"`,
+		onFirstRange: make(chan struct{}),
+		releaseRange: make(chan struct{}),
+	}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		Cooldown:         5 * time.Second,
+		FailureThreshold: 1,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	// Open circuit so goroutine 1 routes directly to mirror ("f").
+	fb.mu.Lock()
+	fb.consecutiveFailures = 1
+	fb.openUntil = now.Add(5 * time.Second)
+	fb.mu.Unlock()
+
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		RAMCache:  NewSharedRangeBlockCache(4 << 20),
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Goroutine 1 starts a mirror ("f") flight that will fail with ErrRemoteSnapshotStale.
+	mirrorErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := r.ReadAt(make([]byte, 32), 0)
+		mirrorErrCh <- rerr
+	}()
+	<-mirror.onFirstRange
+
+	// Advance clock past cooldown so goroutine 2 becomes a half-open primary ("p") probe.
+	advance(10 * time.Second)
+	got := make([]byte, 32)
+	if _, err := r.ReadAt(got, blockSize); err != nil {
+		close(mirror.releaseRange)
+		t.Fatalf("half-open primary probe blocked/failed by mirror flight: %v", err)
+	}
+	if !bytes.Equal(got, want[blockSize:blockSize+32]) {
+		close(mirror.releaseRange)
+		t.Fatalf("primary probe bytes mismatch")
+	}
+
+	close(mirror.releaseRange)
+	if merr := <-mirrorErrCh; !errors.Is(merr, ErrRemoteSnapshotStale) {
+		t.Fatalf("mirror flight err=%v, want ErrRemoteSnapshotStale", merr)
+	}
+}
+
+func TestCachedRangeReaderAt_CoalescedPrimaryFailureCountedOnceInCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const workers = 4
+	want := make([]byte, workers*blockSize)
+	for i := range want {
+		want[i] = byte((i*23 + 3) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	for _, tc := range []struct {
+		name           string
+		primaryTimeout time.Duration
+		primaryDelay   time.Duration
+		primaryErr     error
+	}{
+		{
+			name:       "transient_error_counted_once",
+			primaryErr: errors.New("primary 503"),
+		},
+		{
+			name:           "primary_timeout_counted_once",
+			primaryTimeout: 25 * time.Millisecond,
+			primaryDelay:   80 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &gatedFaultBaseBackend{
+				data:         want,
+				etag:         `"p-fail"`,
+				rangeErr:     tc.primaryErr,
+				delay:        tc.primaryDelay,
+				onFirstRange: make(chan struct{}),
+				releaseRange: make(chan struct{}),
+			}
+			mirror := &gatedFaultBaseBackend{data: want, etag: `"m-ok"`}
+			fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+				FailureThreshold: 2,
+				PrimaryTimeout:   tc.primaryTimeout,
+				Cooldown:         time.Minute,
+			})
+			if err != nil {
+				t.Fatalf("NewFailoverBackend: %v", err)
+			}
+			r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+				BlockSize: blockSize,
+				RAMCache:  NewSharedRangeBlockCache(4 << 20),
+				Context:   ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+
+			errs := make(chan error, workers)
+			for i := 0; i < workers; i++ {
+				off := int64(i) * blockSize
+				go func(off int64) {
+					got := make([]byte, 32)
+					if _, err := r.ReadAt(got, off); err != nil {
+						errs <- err
+						return
+					}
+					if !bytes.Equal(got, want[off:off+32]) {
+						errs <- fmt.Errorf("bytes mismatch at %d", off)
+						return
+					}
+					errs <- nil
+				}(off)
+			}
+			<-primary.onFirstRange
+			time.Sleep(15 * time.Millisecond)
+			close(primary.releaseRange)
+
+			for i := 0; i < workers; i++ {
+				if err := <-errs; err != nil {
+					t.Fatalf("worker err: %v", err)
+				}
+			}
+			st := fb.Stats()
+			if st.PrimaryErrors != 1 || st.CircuitTrips != 0 || st.CircuitOpen || fb.consecutiveFailures != 1 {
+				t.Fatalf("coalesced failure overcounted in circuit breaker: stats=%+v consecutiveFailures=%d, want PrimaryErrors=1 CircuitTrips=0 CircuitOpen=false consecutiveFailures=1", st, fb.consecutiveFailures)
+			}
+			if primary.rangeCalls.Load() != 1 {
+				t.Fatalf("primary.rangeCalls=%d, want 1", primary.rangeCalls.Load())
+			}
+		})
+	}
+}
+
+func TestCachedRangeReaderAt_HalfOpenProbeCacheHitDoesNotCloseCircuit(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*37 + 5) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	primary := &gatedFaultBaseBackend{data: want, etag: `"p-down"`, statErr: errors.New("primary still down")}
+	mirror := &gatedFaultBaseBackend{data: want, etag: `"m-ok"`}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		Cooldown:         5 * time.Second,
+		FailureThreshold: 1,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	// Open circuit initially.
+	fb.mu.Lock()
+	fb.consecutiveFailures = 1
+	fb.openUntil = now.Add(5 * time.Second)
+	fb.mu.Unlock()
+
+	// Use DiskCache only (RAMCache=nil) so block 0 read via mirror retains the verified
+	// spool on reader r while block 1 is NOT in remotereader's RAMCache/DiskCache.
+	diskCache, err := NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		DiskCache: diskCache,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Block 0 reads from mirror (circuit open) and installs the verified spool on r.
+	if _, err := r.ReadAt(make([]byte, 32), 0); err != nil {
+		t.Fatalf("ReadAt block 0 from mirror: %v", err)
+	}
+
+	// Cooldown expires; block 1 misses remotereader's DiskCache, enters rangeSource.read
+	// as a half-open primary probe, and hits r's retained verified spool without contacting primary.
+	advance(10 * time.Second)
+	got1 := make([]byte, 32)
+	if _, err := r.ReadAt(got1, blockSize); err != nil {
+		t.Fatalf("ReadAt block 1 from spool during half-open probe: %v", err)
+	}
+	if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+		t.Fatalf("block 1 bytes mismatch")
+	}
+	if primary.statCalls.Load() != 0 || fb.Stats().PrimaryReads != 0 {
+		t.Fatalf("spool hit unexpectedly contacted primary: statCalls=%d stats=%+v", primary.statCalls.Load(), fb.Stats())
+	}
+	fb.mu.Lock()
+	consec := fb.consecutiveFailures
+	openUntilZero := fb.openUntil.IsZero()
+	probeInFlight := fb.probeInFlight
+	fb.mu.Unlock()
+	if consec != 1 || openUntilZero || probeInFlight {
+		t.Fatalf("half-open probe spool hit closed/corrupted circuit: consec=%d openUntilZero=%v probeInFlight=%v", consec, openUntilZero, probeInFlight)
+	}
+}
+
+func TestCachedRangeReaderAt_BaseOnlyLargerThanRAMCacheRetainsBoundedSpoolAndCleansUpOnClose(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const numBlocks = 4
+	want := make([]byte, numBlocks*blockSize) // 256 KiB
+	for i := range want {
+		want[i] = byte((i*43 + 19) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	t.Run("larger_than_ram_cache_downloads_once_and_cleans_up_spool_on_close", func(t *testing.T) {
+		origMemCap := maxInMemoryVerifyBufferBytes
+		maxInMemoryVerifyBufferBytes = 64 << 10 // force disk temp spool for 256 KiB object
+		t.Cleanup(func() { maxInMemoryVerifyBufferBytes = origMemCap })
+
+		spoolDir := t.TempDir()
+		t.Setenv("TMPDIR", spoolDir)
+
+		usedBefore := baseVerifySpoolUsedBytes.Load()
+		primary := &countingGatedBaseBackend{data: want, etag: `"p-big"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"m-big"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		// RAMCache is strictly smaller (128 KiB) than the 256 KiB object.
+		ramCache := NewSharedRangeBlockCache(2 * blockSize)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+
+		// Read all 4 blocks sequentially twice (evicting earlier blocks from 2-block RAMCache).
+		for pass := 0; pass < 2; pass++ {
+			for blk := 0; blk < numBlocks; blk++ {
+				off := int64(blk) * blockSize
+				got := make([]byte, 32)
+				if _, err := r.ReadAt(got, off); err != nil {
+					_ = r.Close()
+					t.Fatalf("pass %d block %d ReadAt: %v", pass, blk, err)
+				}
+				if !bytes.Equal(got, want[off:off+32]) {
+					_ = r.Close()
+					t.Fatalf("pass %d block %d bytes mismatch", pass, blk)
+				}
+			}
+		}
+		if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+			_ = r.Close()
+			t.Fatalf("expected single download via retained spool: calls=%d bytes=%d, want (1, %d)", primary.rangeCalls.Load(), primary.bytesServed.Load(), len(want))
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != int64(len(want)) {
+			_ = r.Close()
+			t.Fatalf("reserved spool budget delta=%d, want %d", gotUsed, len(want))
+		}
+		entriesBefore, err := os.ReadDir(spoolDir)
+		if err != nil || len(entriesBefore) != 1 {
+			_ = r.Close()
+			t.Fatalf("expected 1 spool file before Close, got entries=%d err=%v", len(entriesBefore), err)
+		}
+
+		// Verify spool file is removed and budget released on Close.
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != 0 {
+			t.Fatalf("spool budget not released on Close: delta=%d, want 0", gotUsed)
+		}
+		entriesAfter, err := os.ReadDir(spoolDir)
+		if err != nil || len(entriesAfter) != 0 {
+			t.Fatalf("expected 0 spool files after Close, got entries=%d err=%v", len(entriesAfter), err)
+		}
+	})
+
+	t.Run("over_budget_object_does_not_exceed_spool_budget", func(t *testing.T) {
+		origObjCap := maxBaseVerifySpoolObjectBytes
+		maxBaseVerifySpoolObjectBytes = 64 << 10 // smaller than 256 KiB object
+		t.Cleanup(func() { maxBaseVerifySpoolObjectBytes = origObjCap })
+
+		usedBefore := baseVerifySpoolUsedBytes.Load()
+		primary := &countingGatedBaseBackend{data: want, etag: `"p-over"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"m-over"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		ramCache := NewSharedRangeBlockCache(2 * blockSize)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("over-budget ReadAt failed: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("over-budget bytes mismatch")
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != 0 {
+			t.Fatalf("over-budget object reserved spool bytes: delta=%d, want 0", gotUsed)
+		}
+	})
+}
+
+func TestCachedRangeReaderAt_DiskCacheSparseReadRemainsDemandDriven(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const numBlocks = 4
+	want := make([]byte, numBlocks*blockSize)
+	for i := range want {
+		want[i] = byte((i*59 + 29) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	primary := &countingGatedBaseBackend{data: want, etag: `"p-disk"`}
+	mirror := &countingGatedBaseBackend{data: want, etag: `"m-disk"`}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	diskCache, err := NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		DiskCache: diskCache,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Read ONLY block 2.
+	const blk2Off = 2 * blockSize
+	got2 := make([]byte, 32)
+	if _, err := r.ReadAt(got2, blk2Off); err != nil {
+		t.Fatalf("ReadAt block 2: %v", err)
+	}
+	if !bytes.Equal(got2, want[blk2Off:blk2Off+32]) {
+		t.Fatalf("block 2 bytes mismatch")
+	}
+
+	// Persistent DiskRangeBlockCache must contain ONLY block 2 (not blocks 0, 1, 3).
+	for blk := int64(0); blk < numBlocks; blk++ {
+		_, present := diskCache.Get(BlockKey{
+			SegmentSHA256: sha,
+			BlockSize:     blockSize,
+			BlockIdx:      blk,
+		})
+		wantPresent := blk == 2
+		if present != wantPresent {
+			t.Fatalf("diskCache block %d present=%v, want %v", blk, present, wantPresent)
+		}
+	}
+
+	// Reading block 0 next serves from the retained verified spool (no second backend download)
+	// and persists ONLY block 0 in DiskCache (blocks 1 and 3 remain absent).
+	got0 := make([]byte, 32)
+	if _, err := r.ReadAt(got0, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	if !bytes.Equal(got0, want[:32]) {
+		t.Fatalf("block 0 bytes mismatch")
+	}
+	if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+		t.Fatalf("expected single download for sparse reads: calls=%d bytes=%d", primary.rangeCalls.Load(), primary.bytesServed.Load())
+	}
+	for blk := int64(0); blk < numBlocks; blk++ {
+		_, present := diskCache.Get(BlockKey{
+			SegmentSHA256: sha,
+			BlockSize:     blockSize,
+			BlockIdx:      blk,
+		})
+		wantPresent := blk == 0 || blk == 2
+		if present != wantPresent {
+			t.Fatalf("after block 0 read, diskCache block %d present=%v, want %v", blk, present, wantPresent)
+		}
+	}
+}

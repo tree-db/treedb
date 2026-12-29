@@ -2136,6 +2136,75 @@ func (b *selfVerifyingStatNotFound) Stat(context.Context, string) (ObjectMeta, e
 	return ObjectMeta{}, ErrNotFound
 }
 
+type routedRangeOnlyBackend struct {
+	inner      *MemoryBackend
+	statNotFnd bool
+	rangeCalls int
+	rangeETag  string
+}
+
+func (b *routedRangeOnlyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *routedRangeOnlyBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *routedRangeOnlyBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *routedRangeOnlyBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	if b.statNotFnd {
+		return ObjectMeta{}, ErrNotFound
+	}
+	meta, err := b.inner.Stat(ctx, key)
+	meta.ETag = ""
+	return meta, err
+}
+func (b *routedRangeOnlyBackend) GetWithETagRouted(context.Context, string) ([]byte, string, error) {
+	return nil, "", errors.ErrUnsupported
+}
+func (b *routedRangeOnlyBackend) OpenGetWithETagRouted(context.Context, string) (io.ReadCloser, string, error) {
+	return nil, "", errors.ErrUnsupported
+}
+func (b *routedRangeOnlyBackend) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls++
+	rr, err := b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err == nil && b.rangeETag != "" {
+		rr.ETag = b.rangeETag
+	}
+	return rr, err
+}
+
+func TestVerifyExisting_RoutedVerifiedRangeFallbackWhenFullReadUnsupported(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J1Tpy: when full reads return ErrUnsupported on a
+	// RoutedVerifiedRangeBackend, both the normal path (Stat succeeds) and the
+	// Stat-error conflict fallback verify via GetRangeVerifiedRouted.
+	ctx := context.Background()
+	data := []byte("routed-range-only-fallback-payload")
+	sha := sha256HexBytes(data)
+
+	for _, stat404 := range []bool{false, true} {
+		name := "stat_ok"
+		if stat404 {
+			name = "stat_not_found"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := &routedRangeOnlyBackend{
+				inner:      NewMemoryBackend(),
+				statNotFnd: stat404,
+				rangeETag:  `"strong-routed-range"`,
+			}
+			if err := b.Put(ctx, "pfx/obj", data, ""); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			gotETag, err := verifyExistingObjectSHA256Mode(ctx, b, "pfx/obj", int64(len(data)), sha, ObjectMeta{}, false, true)
+			if err != nil || gotETag != `"strong-routed-range"` || b.rangeCalls != 1 {
+				t.Fatalf("got (%q, %v) rangeCalls=%d, want (\"strong-routed-range\", nil, 1)", gotETag, err, b.rangeCalls)
+			}
+		})
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

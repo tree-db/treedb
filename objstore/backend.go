@@ -411,6 +411,11 @@ func (b *HTTPBackend) GetRangeVerified(ctx context.Context, key string, offset, 
 // in-process-only serialization on other targets); it is not intended for
 // multi-client NFS or network mounts where kernel locks are local to a single
 // host.
+//
+// FSBackend publishes all writes via atomic os.Rename (new dev:ino per write).
+// Its identity-keyed ETag cache assumes exclusive atomic-rename publication and
+// does not defend against out-of-band same-size in-place mutations occurring
+// within a single coarse filesystem timestamp tick.
 type FSBackend struct {
 	publicFiles bool // Only for explicitly public static exports.
 	Root        string

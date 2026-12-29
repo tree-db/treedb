@@ -721,6 +721,51 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	return verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, true)
 }
 
+type routedRangeAdapter struct {
+	rvr RoutedVerifiedRangeBackend
+}
+
+func (a routedRangeAdapter) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (a routedRangeAdapter) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{}, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	return a.rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func tryRoutedVerifiedRangeFallback(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, bool, error) {
+	if expectedSize <= 0 {
+		return "", false, nil
+	}
+	rvr, ok := b.(RoutedVerifiedRangeBackend)
+	if !ok {
+		return "", false, nil
+	}
+	var (
+		etag string
+		err  error
+	)
+	if requireETag {
+		etag, err = verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return rvr.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
+		})
+	} else {
+		etag, err = verifyExistingObjectWithRangeSHA256(ctx, b, routedRangeAdapter{rvr: rvr}, fullKey, expectedSize, expectedSHA, meta, false)
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return "", false, nil
+	}
+	return etag, true, err
+}
+
 func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -778,6 +823,9 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 				if vr, hasVR := isVerifiedRangeBackendForVerify(b); hasVR {
 					return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag)
 				}
+				if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); handled {
+					return rETag, rErr
+				}
 			}
 			return etag, streamErr
 		}
@@ -801,7 +849,13 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	}
 	vr, hasVR := isVerifiedRangeBackendForVerify(b)
 	if expectedSize == 0 || !hasVR {
-		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+		etag, fullErr := verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+		if errors.Is(fullErr, errors.ErrUnsupported) && expectedSize > 0 {
+			if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
+				return rETag, rErr
+			}
+		}
+		return etag, fullErr
 	}
 	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag)
 }

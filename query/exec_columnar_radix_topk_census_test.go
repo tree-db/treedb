@@ -1067,7 +1067,9 @@ func TestRadixTopKCensus_MemoryBudgetReservationAndFallback(t *testing.T) {
 			// chunk (~2.4 KiB) fit well inside tightMaxMem (16 KiB) during legacy
 			// fallback, while census candidates (16*64*32 = 32 KiB) exceed tightMaxMem.
 			for c := 0; c < 4; c++ {
-				ch := makeCensusInlineStrChunk(uint64(p*100+c*16+1), 16, uint64(100-p), 128)
+				// Use a uniform score across all partitions so kth pruning does
+				// not drop partitions 1..15 before candidate retention exceeds tightMaxMem.
+				ch := makeCensusInlineStrChunk(uint64(p*100+c*16+1), 16, 100, 128)
 				if err := store.AppendChunk(p, ch, 16); err != nil {
 					t.Fatalf("AppendChunk(%d, %d): %v", p, c, err)
 				}

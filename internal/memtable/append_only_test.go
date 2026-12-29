@@ -1100,10 +1100,10 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 	m.DeleteWithRevisionHash(k05, 1001, xxhash.Sum64(k05))
 
 	m.mu.RLock()
-	if m.ordered || len(m.sortedRuns) != 0 || !m.latestDirty || m.latest.len() != 0 || m.hasPointReaders {
+	if m.ordered || len(m.sortedRuns) != 0 || !m.latestDirty || m.latest.len() != 0 || m.hasPointReaders.Load() {
 		m.mu.RUnlock()
 		t.Fatalf("expected deferred write-only state: ordered=%v runs=%d dirty=%v latest=%d readers=%v",
-			m.ordered, len(m.sortedRuns), m.latestDirty, m.latest.len(), m.hasPointReaders)
+			m.ordered, len(m.sortedRuns), m.latestDirty, m.latest.len(), m.hasPointReaders.Load())
 	}
 	m.mu.RUnlock()
 
@@ -1118,10 +1118,10 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 		t.Fatalf("Get(k05)=(deleted=%v, found=%v), want (true, true)", deleted, found)
 	}
 	m.mu.RLock()
-	if m.latestDirty || !m.hasPointReaders || m.latest.len() != runCapExceed {
+	if m.latestDirty || !m.hasPointReaders.Load() || m.latest.len() != runCapExceed {
 		m.mu.RUnlock()
 		t.Fatalf("expected reader promotion: dirty=%v readers=%v latest=%d want=%d",
-			m.latestDirty, m.hasPointReaders, m.latest.len(), runCapExceed)
+			m.latestDirty, m.hasPointReaders.Load(), m.latest.len(), runCapExceed)
 	}
 	m.mu.RUnlock()
 
@@ -1135,12 +1135,37 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 	}
 	m.mu.RUnlock()
 
+	// 3b. A mutable point read (even a miss) before crossing appendOnlySortedRunMaxCount
+	// marks hasPointReaders=true so the cap-crossing write builds m.latest immediately.
+	preCap := NewAppendOnlyWithCapacity(0)
+	preCap.SetLazyLatestIndex(true)
+	for i := 1; i <= 4; i++ {
+		preCap.Set([]byte(fmt.Sprintf("precap-key-%04d", i)), []byte("v1"))
+	}
+	if _, _, missFound := preCap.Get([]byte("precap-missing")); missFound {
+		t.Fatal("unexpected hit on missing key")
+	}
+	if !preCap.hasPointReaders.Load() {
+		t.Fatal("expected mutable Get miss on ordered lazy table to set hasPointReaders=true")
+	}
+	for i := runCapExceed; i >= 5; i-- {
+		preCap.Set([]byte(fmt.Sprintf("precap-key-%04d", i)), []byte("v1"))
+	}
+	preCap.mu.RLock()
+	if preCap.latestDirty || preCap.latest.len() != runCapExceed {
+		preCap.mu.RUnlock()
+		t.Fatalf("expected cap-crossing write to build m.latest after pre-cap read: dirty=%v len=%d want=%d",
+			preCap.latestDirty, preCap.latest.len(), runCapExceed)
+	}
+	preCap.mu.RUnlock()
+	preCap.ReleaseDropEntries()
+
 	// 4. ResetDropEntries() preserves lazyLatest=true while clearing hasPointReaders=false.
 	m.ResetDropEntries()
 	m.mu.RLock()
-	if !m.lazyLatest || m.hasPointReaders || m.latestDirty {
+	if !m.lazyLatest || m.hasPointReaders.Load() || m.latestDirty {
 		m.mu.RUnlock()
-		t.Fatalf("ResetDropEntries state: lazy=%v readers=%v dirty=%v", m.lazyLatest, m.hasPointReaders, m.latestDirty)
+		t.Fatalf("ResetDropEntries state: lazy=%v readers=%v dirty=%v", m.lazyLatest, m.hasPointReaders.Load(), m.latestDirty)
 	}
 	m.mu.RUnlock()
 
@@ -1227,9 +1252,9 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 	// 6. ReleaseDropEntries() clears lazyLatest=false.
 	m.ReleaseDropEntries()
 	m.mu.RLock()
-	if m.lazyLatest || m.hasPointReaders {
+	if m.lazyLatest || m.hasPointReaders.Load() {
 		m.mu.RUnlock()
-		t.Fatalf("ReleaseDropEntries should clear config: lazy=%v readers=%v", m.lazyLatest, m.hasPointReaders)
+		t.Fatalf("ReleaseDropEntries should clear config: lazy=%v readers=%v", m.lazyLatest, m.hasPointReaders.Load())
 	}
 	m.mu.RUnlock()
 }

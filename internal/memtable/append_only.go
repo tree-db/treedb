@@ -588,7 +588,7 @@ type AppendOnly struct {
 	ordered         bool
 	latestDirty     bool
 	lazyLatest      bool
-	hasPointReaders bool
+	hasPointReaders atomic.Bool
 	frozen          bool
 	frozenFast      atomic.Bool
 	hasPointers     atomic.Bool
@@ -643,6 +643,12 @@ type AppendOnlyValueArenaPoolStats struct {
 }
 
 func (*AppendOnly) StableUnsafeIteratorSlices() bool { return true }
+
+func (m *AppendOnly) noteMutablePointReaderRLocked() {
+	if m.lazyLatest && !m.frozen && !m.hasPointReaders.Load() {
+		m.hasPointReaders.Store(true)
+	}
+}
 
 // SetLazyLatestIndex controls whether unordered latest-key hash-index
 // construction is deferred until a point reader or sort/flush requires it.
@@ -2002,7 +2008,7 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 	m.latestDirty = false
 	m.clearSnapshotLocked()
 	if len(m.sortedRuns) > appendOnlySortedRunMaxCount {
-		if m.lazyLatest && !m.hasPointReaders {
+		if m.lazyLatest && !m.hasPointReaders.Load() {
 			m.clearSortedRunsLocked()
 			m.latest.clear()
 			if m.latest64 != nil {
@@ -2680,6 +2686,7 @@ func (m *AppendOnly) HasAnySortedLiveFunc(n int, keyAt func(int) []byte) bool {
 		return false
 	}
 	m.mu.RLock()
+	m.noteMutablePointReaderRLocked()
 	if m.count == 0 {
 		m.mu.RUnlock()
 		return false
@@ -3513,6 +3520,7 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if ent := m.orderedLookupEntryLocked(key); ent != nil {
 			deleted := ent.flags()&node.FlagTombstone != 0
 			val := m.entryValueLocked(ent)
@@ -3575,7 +3583,7 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
 			if !m.frozen {
-				m.hasPointReaders = true
+				m.hasPointReaders.Store(true)
 			}
 			m.rebuildLatestIndexLocked()
 		}
@@ -3666,6 +3674,7 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if ent := m.lookupEntryWithHashLocked(key, keyHash, hasHash); ent != nil {
 			val := m.entryValueLocked(ent)
 			ptr := ent.ptr
@@ -3684,7 +3693,7 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
 			if !m.frozen {
-				m.hasPointReaders = true
+				m.hasPointReaders.Store(true)
 			}
 			m.rebuildLatestIndexLocked()
 		}
@@ -3774,12 +3783,13 @@ func (m *AppendOnly) SeekGE(start, end []byte) ([]byte, []byte, page.ValuePtr, b
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if !m.ordered && len(m.sortedRuns) == 0 && m.latestDirty {
 			m.mu.RUnlock()
 			m.mu.Lock()
 			if !m.ordered && len(m.sortedRuns) == 0 && m.latestDirty {
 				if !m.frozen {
-					m.hasPointReaders = true
+					m.hasPointReaders.Store(true)
 				}
 				m.rebuildLatestIndexLocked()
 			}
@@ -4034,7 +4044,7 @@ func (m *AppendOnly) release(poolEntries, clearConfig bool) {
 	m.sizeBytes = 0
 	m.ordered = true
 	m.latestDirty = false
-	m.hasPointReaders = false
+	m.hasPointReaders.Store(false)
 	if clearConfig {
 		m.lazyLatest = false
 	}
@@ -4181,7 +4191,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.orderedKey64 = m.orderedKey64[:0]
 	m.ordered = true
 	m.latestDirty = false
-	m.hasPointReaders = false
+	m.hasPointReaders.Store(false)
 	m.frozen = false
 	m.frozenFast.Store(false)
 	m.hasPointers.Store(false)

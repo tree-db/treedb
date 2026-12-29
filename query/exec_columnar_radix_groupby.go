@@ -2954,8 +2954,9 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 				store.phase1BudgetMu.Unlock()
 				return err
 			}
+			liveNow := store.liveMemBytes.Load()
 			curExtra := store.phase1ExtraMem.Load()
-			if store.liveMemBytes.Load()+curExtra+delta <= store.phase1Cap {
+			if liveNow+curExtra+delta <= store.phase1Cap {
 				store.phase1ExtraMem.Add(delta)
 				store.phase1BudgetMu.Unlock()
 				recordCharge()
@@ -2963,7 +2964,7 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			}
 			peerExtra := curExtra - selfHeld
 			if peerExtra <= 0 {
-				needEvict := store.liveMemBytes.Load() > 0 && store.liveMemBytes.Load()+curExtra+delta > store.phase1Cap
+				needEvict := liveNow > 0
 				store.phase1BudgetMu.Unlock()
 				if needEvict {
 					continue

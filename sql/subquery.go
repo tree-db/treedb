@@ -8397,7 +8397,7 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 			markAsPGArrayCol(&tbl.asJSONBCols, i)
 		case mask == valuesColSerializedJSONB:
 			markAsPGArrayCol(&tbl.asJSONBCols, i)
-		case mask == (valuesColDecodedJSON | valuesColSerializedJSONB):
+		case mask&valuesColDecodedJSON != 0 && (mask&valuesColSerializedJSONB != 0 || allNonNullValidJSONStringsExcept(tbl.rows, i, decodedStringRowsForCol(decodedStringRows, i))):
 			if i < len(decodedStringRows) && len(decodedStringRows[i]) > 0 {
 				var nextRows [][]query.Value
 				for _, ri := range decodedStringRows[i] {

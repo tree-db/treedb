@@ -456,6 +456,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 		}
 		// Only a type shared by every branch is known without set-op coercion.
 		rhsRows := rhsTbl.rows
+		var keepJSONB []bool
 		for i := range res.columns {
 			lhsDec := res.isDecodedJSON(i)
 			rhsDec := rhsTbl.isDecodedJSON(i)
@@ -468,8 +469,11 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 				if allRowsNullOrMissing(rhsRows, i) {
 					continue
 				}
-				if rhsIsJSONB {
+				if rhsIsJSONB || allNonNullValidJSONStrings(rhsRows, i) {
 					rows = encodeDecodedJSONStringCol(rows, i)
+					if !rhsIsJSONB {
+						markAsPGArrayCol(&keepJSONB, i)
+					}
 				}
 				if i < len(res.decodedJSONCols) {
 					res.decodedJSONCols[i] = false
@@ -480,11 +484,18 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 				markAsPGArrayCol(&res.decodedJSONCols, i)
 				continue
 			}
-			if lhsIsJSONB {
+			if lhsIsJSONB || allNonNullValidJSONStrings(rows, i) {
 				rhsRows = encodeDecodedJSONStringCol(rhsRows, i)
+				if !lhsIsJSONB {
+					markAsPGArrayCol(&keepJSONB, i)
+				}
 			}
 		}
 		for i := range res.columns {
+			if i < len(keepJSONB) && keepJSONB[i] {
+				markAsPGArrayCol(&res.asJSONBCols, i)
+				continue
+			}
 			lhsJSONB := res.isJSONB(i)
 			rhsJSONB := rhsTbl.isJSONB(i)
 			if lhsJSONB && !rhsJSONB {
@@ -627,6 +638,43 @@ func allRowsNullOrMissing(rows [][]query.Value, colIdx int) bool {
 		}
 	}
 	return true
+}
+
+func decodedStringRowsForCol(decoded [][]int, colIdx int) []int {
+	if colIdx < 0 || colIdx >= len(decoded) {
+		return nil
+	}
+	return decoded[colIdx]
+}
+
+func allNonNullValidJSONStrings(rows [][]query.Value, colIdx int) bool {
+	return allNonNullValidJSONStringsExcept(rows, colIdx, nil)
+}
+
+func allNonNullValidJSONStringsExcept(rows [][]query.Value, colIdx int, skip []int) bool {
+	var skipSet map[int]struct{}
+	if len(skip) > 0 {
+		skipSet = make(map[int]struct{}, len(skip))
+		for _, ri := range skip {
+			skipSet[ri] = struct{}{}
+		}
+	}
+	sawAny := false
+	for ri, r := range rows {
+		if skipSet != nil {
+			if _, ignored := skipSet[ri]; ignored {
+				continue
+			}
+		}
+		if colIdx >= len(r) || r[colIdx].IsNullOrMissing() {
+			continue
+		}
+		if r[colIdx].Kind != query.KindString || !json.Valid(r[colIdx].Bytes) {
+			return false
+		}
+		sawAny = true
+	}
+	return sawAny
 }
 
 func encodeDecodedJSONStringCol(rows [][]query.Value, colIdx int) [][]query.Value {

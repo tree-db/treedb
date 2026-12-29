@@ -2824,6 +2824,35 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got, ok := readDstPayload(203); ok {
 				t.Fatalf("json_sel_dst(203).payload from VALUES rel = %q, want NULL", got)
 			}
+
+			// #55 (Codex P2 PRRT_kwDOWSOVKs7J4mRW): Normalize decoded JSON alongside ordinary JSON literals in VALUES and UNION ALL.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (210, JSON_EXTRACT('{"x":"123"}', '$.x')), (211, '{}')) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (212, JSON_EXTRACT('{"x":"hello"}', '$.x')), (213, '{}')) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 214, JSON_EXTRACT('{"x":"123"}', '$.x') UNION ALL SELECT 215, '{}'`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 216, JSON_EXTRACT('{"x":"hello"}', '$.x') UNION ALL SELECT 217, '{}'`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("mixed literal %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{210, `"123"`},
+				{211, `{}`},
+				{212, `"hello"`},
+				{213, `{}`},
+				{214, `"123"`},
+				{215, `{}`},
+				{216, `"hello"`},
+				{217, `{}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

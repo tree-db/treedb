@@ -1154,10 +1154,10 @@ func (cp *CompiledPlan) compareOrderKeys(aKeys, bKeys []Value) int {
 	return 0
 }
 
-func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderBy bool) int64 {
+func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderBy bool, mem *radixCensusMemTracker) (int64, bool) {
 	n := len(items)
 	if n <= 1 {
-		return 0
+		return 0, true
 	}
 	if singleOrderBy {
 		var stack [16]int64
@@ -1165,6 +1165,11 @@ func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderB
 		if n <= len(stack) {
 			cnts = stack[:n]
 		} else {
+			scratchBytes := int64(n) * 8
+			if !mem.tryReserve(scratchBytes) {
+				return 0, false
+			}
+			defer mem.release(scratchBytes)
 			cnts = make([]int64, n)
 		}
 		for i := range items {
@@ -1173,16 +1178,21 @@ func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderB
 		sort.Slice(cnts, func(i, j int) bool { return cnts[i] > cnts[j] })
 		for i := 1; i < n; i++ {
 			if cnts[i] == cnts[i-1] {
-				return cnts[i]
+				return cnts[i], true
 			}
 		}
-		return 0
+		return 0, true
 	}
 	var stackIdx [16]int
 	var idx []int
 	if n <= len(stackIdx) {
 		idx = stackIdx[:n]
 	} else {
+		scratchBytes := int64(n) * 8
+		if !mem.tryReserve(scratchBytes) {
+			return 0, false
+		}
+		defer mem.release(scratchBytes)
 		idx = make([]int, n)
 	}
 	for i := range idx {
@@ -1199,7 +1209,7 @@ func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderB
 			}
 		}
 	}
-	return maxTied
+	return maxTied, true
 }
 
 func (cp *CompiledPlan) verifyCensusKeysInPartition(
@@ -2719,49 +2729,72 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		partMaxTiedCount = make([]int64, activeParts)
 	}
 
-	stripPartitionsFromTopK := func(stripSet []bool) error {
-		kept := make([]radixTopKItem, 0, len(collector.topKHeap))
-		for _, it := range collector.topKHeap {
-			pIdx := int(it.partSeq >> uint(4*radixMaxRecursiveDepth))
-			if pIdx < 0 || pIdx >= len(stripSet) || !stripSet[pIdx] {
-				kept = append(kept, it)
+	stripTopKWhere := func(drop func(partIdx int) bool) {
+		h := collector.topKHeap
+		w := 0
+		var newMem int64
+		for i := range h {
+			pIdx := int(h[i].partSeq >> uint(4*radixMaxRecursiveDepth))
+			if drop(pIdx) {
+				continue
+			}
+			if w != i {
+				h[w] = h[i]
+			}
+			newMem += h[w].memBytes
+			w++
+		}
+		if w == len(h) {
+			return
+		}
+		for i := w; i < len(h); i++ {
+			h[i] = radixTopKItem{}
+		}
+		h = h[:w]
+		worse := func(i, j int) bool {
+			return collector.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
+		}
+		for start := w/2 - 1; start >= 0; start-- {
+			i := start
+			for {
+				l := 2*i + 1
+				if l >= w {
+					break
+				}
+				best := l
+				if r := l + 1; r < w && worse(r, l) {
+					best = r
+				}
+				if !worse(best, i) {
+					break
+				}
+				h[i], h[best] = h[best], h[i]
+				i = best
 			}
 		}
-		if len(kept) == len(collector.topKHeap) {
-			return nil
-		}
-		collector.topKHeap = collector.topKHeap[:0]
-		collector.topKMem = 0
-		collector.globalBound.Store(nil)
-		for _, it := range kept {
-			if err := collector.pushGlobalTopKLocked(it); err != nil {
-				return err
-			}
+		collector.topKHeap = h
+		collector.topKMem = newMem
+		if len(h) == collector.keep && len(h[0].orderKeys) > 0 {
+			collector.globalBound.Store(&radixGlobalTopKBound{
+				key0:    h[0].orderKeys[0],
+				partSeq: h[0].partSeq,
+			})
+		} else {
+			collector.globalBound.Store(nil)
 		}
 		mem.topKMem.Store(collector.topKMem)
-		return nil
 	}
 
-	stripSinglePartFromTopK := func(partIdx int) error {
-		kept := make([]radixTopKItem, 0, len(collector.topKHeap))
-		for _, it := range collector.topKHeap {
-			if int(it.partSeq>>uint(4*radixMaxRecursiveDepth)) != partIdx {
-				kept = append(kept, it)
-			}
-		}
-		if len(kept) == len(collector.topKHeap) {
-			return nil
-		}
-		collector.topKHeap = collector.topKHeap[:0]
-		collector.topKMem = 0
-		collector.globalBound.Store(nil)
-		for _, it := range kept {
-			if err := collector.pushGlobalTopKLocked(it); err != nil {
-				return err
-			}
-		}
-		mem.topKMem.Store(collector.topKMem)
-		return nil
+	stripPartitionsFromTopK := func(stripSet []bool) {
+		stripTopKWhere(func(pIdx int) bool {
+			return pIdx >= 0 && pIdx < len(stripSet) && stripSet[pIdx]
+		})
+	}
+
+	stripSinglePartFromTopK := func(partIdx int) {
+		stripTopKWhere(func(pIdx int) bool {
+			return pIdx == partIdx
+		})
 	}
 
 	partMaxUpper := func(p int) int64 {
@@ -2795,9 +2828,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 		}
 		if anyStrip {
-			if err := stripPartitionsFromTopK(stripSet); err != nil {
-				return err
-			}
+			stripPartitionsFromTopK(stripSet)
 		}
 		if reusableTbl != nil {
 			releaseRadixPartTable(reusableTbl)
@@ -2857,14 +2888,15 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				}
 				return fallbackRemainingParallel(includeAll, minUpper, false)
 			}
-			sentinelBudget := partBudget
+			// Preserve the exact legacy partBudget so aggregatePartition uses the
+			// same L2-split / recursive-repartition layout (and thus exact partSeq
+			// and entryIdx tie-break order) as census-disabled execution. When
+			// retained census metadata leaves insufficient room for partBudget,
+			// release census metadata and fall back cleanly with the original budget.
 			if collector.maxMem > 0 {
 				avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load() - collector.topKMem
-				if avail < 16*1024 {
+				if avail < 16*1024 || (partBudget > 0 && avail < partBudget) {
 					return fallbackRemainingParallel(true, 0, true)
-				}
-				if sentinelBudget <= 0 || avail < sentinelBudget {
-					sentinelBudget = avail
 				}
 			}
 			serialSentinels++
@@ -2876,12 +2908,10 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			// partition BEFORE running full exact harvest so duplicates from a
 			// 56-bit hash collision can never evict valid groups from topKHeap.
 			if verifiedPart[x.partIdx] {
-				if err := stripSinglePartFromTopK(x.partIdx); err != nil {
-					return err
-				}
+				stripSinglePartFromTopK(x.partIdx)
 			}
 			partSeq := int64(x.partIdx) << uint(4*radixMaxRecursiveDepth)
-			if err := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, sentinelBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
+			if err := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
 				return err
 			}
 			mem.topKMem.Store(collector.topKMem)
@@ -2926,7 +2956,12 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			return err
 		}
 		if !fullTieBreak {
-			partMaxTiedCount[x.partIdx] = cp.maxTiedOrderKeyCount(items, singleOrderBy)
+			maxTied, ok := cp.maxTiedOrderKeyCount(items, singleOrderBy, mem)
+			if !ok {
+				mem.release(itemsMem)
+				return fallbackRemainingParallel(true, 0, true)
+			}
+			partMaxTiedCount[x.partIdx] = maxTied
 		}
 		for _, it := range items {
 			if err := collector.pushGlobalTopKLocked(it); err != nil {
@@ -2967,9 +3002,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				stripSet[p] = true
 				collector.totalGroups.Add(-outs[p].distinct)
 			}
-			if err := stripPartitionsFromTopK(stripSet); err != nil {
-				return err
-			}
+			stripPartitionsFromTopK(stripSet)
 			if reusableTbl != nil {
 				releaseRadixPartTable(reusableTbl)
 				reusableTbl = nil

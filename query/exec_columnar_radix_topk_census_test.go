@@ -1273,7 +1273,7 @@ func TestRadixTopKCensus_MemoryBudgetReservationAndFallback(t *testing.T) {
 		opts := QueryOptions{
 			NullSemantics:  NullSemanticsSQL,
 			Workers:        2,
-			MaxMemoryBytes: 128 << 10,
+			MaxMemoryBytes: 48 << 10,
 		}
 		radixTopKCensusForceDisable.Store(true)
 		cpRef, err := Compile(col, mgr, plan, opts)
@@ -1287,6 +1287,8 @@ func TestRadixTopKCensus_MemoryBudgetReservationAndFallback(t *testing.T) {
 			t.Fatalf("exec ref: %v", err)
 		}
 
+		runsBefore := radixTopKCensusLastRuns.Load()
+		memFallbacksBefore := radixTopKCensusLastMemFallbacks.Load()
 		cpGot, err := Compile(col, mgr, plan, opts)
 		if err != nil {
 			t.Fatalf("compile got: %v", err)
@@ -1294,6 +1296,12 @@ func TestRadixTopKCensus_MemoryBudgetReservationAndFallback(t *testing.T) {
 		got, err := cpGot.Execute(ctx)
 		if err != nil {
 			t.Fatalf("exec got: %v", err)
+		}
+		if radixTopKCensusLastRuns.Load() <= runsBefore {
+			t.Fatalf("expected census path to activate under tight MaxMemoryBytes, runs before=%d after=%d", runsBefore, radixTopKCensusLastRuns.Load())
+		}
+		if radixTopKCensusLastMemFallbacks.Load() <= memFallbacksBefore {
+			t.Fatalf("expected census memory fallback to trigger under tight MaxMemoryBytes, fallbacks before=%d after=%d", memFallbacksBefore, radixTopKCensusLastMemFallbacks.Load())
 		}
 		assertRowsExactMatch(t, "tight_mem", got.Rows, ref.Rows, true)
 		if got.Stats.GroupsCreated != ref.Stats.GroupsCreated {

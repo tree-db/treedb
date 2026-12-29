@@ -3740,9 +3740,72 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("encode fixedItem: %v", err)
 		}
 		rawBytes := rawBuf.Bytes()
-		kMem := int64(binary.LittleEndian.Uint64(rawBytes[52+8 : 52+16]))
+		kMem := int64(binary.LittleEndian.Uint64(rawBytes[60+8 : 60+16]))
 		if kMem != valueElemSize {
 			t.Fatalf("fixed-width key header kMemBytes = %d, want %d", kMem, valueElemSize)
+		}
+
+		// 10c. Surviving spill record with 17 ORDER BY keys (growing the heap-backed
+		//      key slice twice: stack[8] -> 16 -> 17) must release BOTH activeHTMem
+		//      and memHolders cleanly back to 0, and Pass 2 must reserve rowMem
+		//      independently of key-slot estimates even under scalar expression keys.
+		orderBy17 := make([]compiledOrderBy, 17)
+		keys17Win := make([]Value, 17)
+		keys17Seed := make([]Value, 17)
+		for i := range orderBy17 {
+			orderBy17[i] = compiledOrderBy{desc: false, nullsLast: true}
+			keys17Win[i] = Int64Value(int64(i + 1))
+			keys17Seed[i] = Int64Value(int64(i + 100))
+		}
+		cp17 := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: orderBy17,
+		}
+		spill17 := filepath.Join(t.TempDir(), "keys17.spill")
+		f17, err := os.Create(spill17)
+		if err != nil {
+			t.Fatalf("create keys17.spill: %v", err)
+		}
+		it17 := radixTopKItem{
+			orderKeys: keys17Win,
+			row:       []Value{StringValue("row17")},
+			partSeq:   1,
+			entryIdx:  0,
+			// Intentionally charge keys only once (as expression sort keys do)
+			// so hdr.memBytes - tupleOwnedBytes(orderKeys) would have clamped <= 0.
+			memBytes: int64(len(keys17Win))*valueElemSize + tupleOwnedBytes([]Value{StringValue("row17")}),
+		}
+		if err := encodeRadixTopKItem(f17, it17); err != nil {
+			_ = f17.Close()
+			t.Fatalf("encode it17: %v", err)
+		}
+		if err := f17.Close(); err != nil {
+			t.Fatalf("close keys17.spill: %v", err)
+		}
+		seed17 := radixTopKItem{
+			orderKeys: keys17Seed,
+			row:       []Value{StringValue("seed17")},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		seed17.memBytes = int64(len(keys17Seed))*valueElemSize + tupleOwnedBytes(seed17.row)
+		c17 := &radixPhase2Collector{
+			cp:       cp17,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seed17},
+			topKMem:  seed17.memBytes,
+			maxMem:   seed17.memBytes + it17.memBytes + 4096,
+		}
+		c17.topKMemAtomic.Store(seed17.memBytes)
+		if err := c17.replaySpilledTopKWinners(context.Background(), spill17, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners 17 keys: %v", err)
+		}
+		if c17.activeHTMem.Load() != 0 || c17.memHolders.Load() != 0 {
+			t.Fatalf("17-key replay leaked budget: activeHTMem=%d memHolders=%d", c17.activeHTMem.Load(), c17.memHolders.Load())
+		}
+		if len(c17.topKHeap) != 1 || c17.topKHeap[0].row[0].AsString() != "row17" {
+			t.Fatalf("17-key replay unexpected heap: %+v", c17.topKHeap)
 		}
 
 		// Budget only allows seed + 16B slack: cannot allocate pass1Heap OR loserStr.

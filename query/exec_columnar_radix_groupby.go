@@ -12719,7 +12719,8 @@ func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 	if keyBytes > item.memBytes {
 		keyBytes = item.memBytes
 	}
-	var hdr [52]byte
+	rowMemBytes := tupleOwnedBytes(item.row)
+	var hdr [60]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(item.partSeq))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(item.entryIdx))
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(item.memBytes))
@@ -12727,6 +12728,7 @@ func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(item.orderKeys)))
 	binary.LittleEndian.PutUint64(hdr[36:44], uint64(keyEncodedBytes))
 	binary.LittleEndian.PutUint64(hdr[44:52], uint64(rowEncodedBytes))
+	binary.LittleEndian.PutUint64(hdr[52:60], uint64(rowMemBytes))
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -12764,10 +12766,11 @@ type radixTopKItemHeader struct {
 	nKeys           uint32
 	keyEncodedBytes int64
 	rowEncodedBytes int64
+	rowMemBytes     int64
 }
 
 func readRadixTopKItemHeader(r io.Reader) (radixTopKItemHeader, error) {
-	var hdr [52]byte
+	var hdr [60]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return radixTopKItemHeader{}, err
 	}
@@ -12779,6 +12782,7 @@ func readRadixTopKItemHeader(r io.Reader) (radixTopKItemHeader, error) {
 		nKeys:           binary.LittleEndian.Uint32(hdr[32:36]),
 		keyEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[36:44])),
 		rowEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[44:52])),
+		rowMemBytes:     int64(binary.LittleEndian.Uint64(hdr[52:60])),
 	}, nil
 }
 
@@ -13265,9 +13269,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	}
 	defer releasePass1()
 
-	ensurePass1HeapCap := func(wantLen int, extraHolders int32, extraHeld int64) error {
+	tryEnsurePass1HeapCap := func(wantLen int, extraHolders int32, extraHeld int64, allowMinimalFallback bool) (bool, error) {
 		if wantLen <= cap(pass1Heap) {
-			return nil
+			return true, nil
 		}
 		nextCap := cap(pass1Heap) * 2
 		if nextCap < 8 {
@@ -13284,9 +13288,21 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			pass1Holders+pass1CapHolders+extraHolders,
 			pass1HeldBytes+pass1CapMem+extraHeld) {
 			if err := ctx.Err(); err != nil {
-				return err
+				return false, err
 			}
-			return ErrMemoryLimitExceeded
+			if !allowMinimalFallback || nextCap == wantLen {
+				return false, nil
+			}
+			nextCap = wantLen
+			newCapBytes = int64(nextCap) * pass1CandidateStructBytes
+			if !acquireReplayMem(newCapBytes,
+				pass1Holders+pass1CapHolders+extraHolders,
+				pass1HeldBytes+pass1CapMem+extraHeld) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 		}
 		oldCapMem := pass1CapMem
 		oldCapHolders := pass1CapHolders
@@ -13297,6 +13313,16 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		pass1CapHolders = 1
 		if oldCapHolders > 0 {
 			c.releaseActiveMemHolders(oldCapMem, oldCapHolders)
+		}
+		return true, nil
+	}
+	ensurePass1HeapCap := func(wantLen int, extraHolders int32, extraHeld int64) error {
+		ok, err := tryEnsurePass1HeapCap(wantLen, extraHolders, extraHeld, true)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrMemoryLimitExceeded
 		}
 		return nil
 	}
@@ -13405,8 +13431,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				sliceCapBytes = newSliceMem
 				keyHeld += newSliceMem - oldSliceMem
 				if oldSliceMem > 0 {
-					c.releaseActiveMem(oldSliceMem)
-					c.broadcastMemReleased()
+					c.releaseActiveMemHolder(oldSliceMem)
 				}
 			}
 			return nil
@@ -13658,7 +13683,8 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 
 	// Lazily seed pass1Heap with pinned references to existing global heap
 	// candidates only once a spilled candidate actually survives the live
-	// global cutoff, so all-losing spill files never fail Pass 1 heap growth.
+	// global cutoff, and fall back to bounded unseeded spill selection if the
+	// O(K) global snapshot metadata does not fit in the remaining budget.
 	pass1Seeded := false
 	seedPass1FromGlobal := func(extraHolders int32, extraHeld int64) error {
 		if pass1Seeded || c.keep <= 0 {
@@ -13674,8 +13700,15 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if nGlobal == 0 {
 			return nil
 		}
-		if err := ensurePass1HeapCap(nGlobal, extraHolders, extraHeld); err != nil {
+		ok, err := tryEnsurePass1HeapCap(nGlobal, extraHolders, extraHeld, false)
+		if err != nil {
 			return err
+		}
+		if !ok {
+			// Bounded-memory fallback: keep pass1Heap unseeded so a small set of
+			// spilled replacements only reserves slots for surviving spill items
+			// while snapshotCutoff continues to filter against live c.topKHeap[0].
+			return nil
 		}
 		c.mu.Lock()
 		for i := 0; i < len(c.topKHeap) && len(pass1Heap) < cap(pass1Heap); i++ {
@@ -13880,7 +13913,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
-		rowMem := hdr.memBytes - hdr.keyBytes
+		rowMem := hdr.rowMemBytes
 		if rowMem < 0 {
 			rowMem = 0
 		}
@@ -13942,7 +13975,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			row:       rowVals,
 			partSeq:   hdr.partSeq,
 			entryIdx:  hdr.entryIdx,
-			memBytes:  hdr.memBytes,
+			memBytes:  keyHeld + rowMem,
 		}
 		held := keyHeld + extraHeld
 		var pErr error
@@ -14357,6 +14390,10 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				c.unpinTopKKey(gbPin)
 				gbPin = nil
 			}
+			if threshKind == KindString {
+				threshActive = false
+				threshKind = KindMissing
+			}
 			threshBytes = nil
 		}
 		defer unpinGlobalBound()
@@ -14674,6 +14711,10 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			lh = nil
 			releaseAllLH()
+			threshActive = false
+			threshKind = KindMissing
+			threshBytes = nil
+			hasIntCut = false
 			contendedSpill = true
 			return nil
 		}
@@ -14683,7 +14724,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if i&4095 == 0 && i > 0 && pruneKind != pruneNone {
+				if i&4095 == 0 && i > 0 && pruneKind != pruneNone && !contendedSpill {
 					refreshThresh(loadPinnedGlobalBound())
 				}
 			}

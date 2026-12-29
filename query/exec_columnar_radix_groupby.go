@@ -2953,7 +2953,11 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			}
 			peerExtra := curExtra - selfHeld
 			if peerExtra <= 0 {
+				needEvict := store.liveMemBytes.Load() > 0 && store.liveMemBytes.Load()+curExtra+delta > store.phase1Cap
 				store.phase1BudgetMu.Unlock()
+				if needEvict {
+					continue
+				}
 				return ErrMemoryLimitExceeded
 			}
 			if store.phase1BudgetCond == nil {
@@ -16493,6 +16497,11 @@ func (cp *CompiledPlan) emitRadixDictPreAggAggs(
 			writePreAggStrStates(b[n:], 1, h, aggs, nullAggs, nil, "", false)
 			bufs[partIdx] = b
 			counts[partIdx]++
+			if w.hasOversizePart(partIdx) {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

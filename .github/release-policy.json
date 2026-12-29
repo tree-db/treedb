@@ -1,13 +1,30 @@
 {
   "schema_version": 1,
-  "mcp_archive_targets": ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"],
+  "mcp_archive_targets": [
+    "darwin_amd64",
+    "darwin_arm64",
+    "linux_amd64",
+    "linux_arm64"
+  ],
   "phases": {
     "pre-tag": [
       "remote-snapshot",
+      "vet-and-wasm",
+      "guards-and-powerloss-smoke",
+      "dstlint",
       "vet-guards-and-wasm",
+      "pure-go-core-query-sql",
+      "pure-go-core-cli-storage",
       "pure-go-core",
       "race-smoke",
+      "lean-proofs-build",
+      "lean-proofs-db",
+      "lean-proofs-kv-rootpub",
+      "lean-proofs-powerloss",
       "lean-proofs",
+      "storage-maintenance-kv",
+      "storage-maintenance-db-valuelog",
+      "storage-maintenance-collections-certify",
       "storage-maintenance-and-budgets",
       "arm64-neon-parity",
       "formal-and-durability",
@@ -63,6 +80,55 @@
         "Verify native and Chromium remote reads on the same export"
       ]
     },
+    "vet-and-wasm": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Vet & Wasm"
+      ]
+    },
+    "guards-and-powerloss-smoke": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Repo Guards & Source Contracts",
+        "Continuous Power-Loss Smoke & Zero-Lean Golden Verification"
+      ]
+    },
+    "dstlint": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "dstlint (map-order)"
+      ]
+    },
     "vet-guards-and-wasm": {
       "repository": "engine",
       "workflow": "ci.yml",
@@ -76,8 +142,39 @@
       "api_only": true,
       "run_group": "ci",
       "steps": [
-        "Vet, Guards & Wasm",
-        "Continuous Power-Loss Smoke & Zero-Lean Golden Verification"
+        "Verify shard results"
+      ]
+    },
+    "pure-go-core-query-sql": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Test Query, SQL & PGWire"
+      ]
+    },
+    "pure-go-core-cli-storage": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Test Core, CLI & Objstore"
       ]
     },
     "pure-go-core": {
@@ -93,7 +190,7 @@
       "api_only": true,
       "run_group": "ci",
       "steps": [
-        "Test Core, CLI, Query, SQL, Objstore & PGWire"
+        "Verify shard results"
       ]
     },
     "race-smoke": {
@@ -112,7 +209,7 @@
         "Race Detector Smoke"
       ]
     },
-    "lean-proofs": {
+    "lean-proofs-build": {
       "repository": "engine",
       "workflow": "ci.yml",
       "branch": "main",
@@ -126,7 +223,119 @@
       "run_group": "ci",
       "steps": [
         "Verify Lean 4 Proofs",
-        "Verify Live Lean Differential Suites, Contracts & 14-Mutant Gate (-race)"
+        "Verify Live Lean Proof Contracts (-race)"
+      ]
+    },
+    "lean-proofs-db": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify Lean DB, Pager, Tree & Freelist (-race)"
+      ]
+    },
+    "lean-proofs-kv-rootpub": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify Lean KV & RootPublication (-race)"
+      ]
+    },
+    "lean-proofs-powerloss": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify Lean Power-Loss Oracle & 14-Mutant Gate (-race)"
+      ]
+    },
+    "lean-proofs": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify shard results"
+      ]
+    },
+    "storage-maintenance-kv": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Storage Maintenance KV (-race)"
+      ]
+    },
+    "storage-maintenance-db-valuelog": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Storage Maintenance DB & ValueLog (-race)"
+      ]
+    },
+    "storage-maintenance-collections-certify": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Storage Maintenance Collections & Compaction Certify (-race)"
       ]
     },
     "storage-maintenance-and-budgets": {
@@ -142,7 +351,7 @@
       "api_only": true,
       "run_group": "ci",
       "steps": [
-        "Storage Maintenance & Resource Budgets (-race)"
+        "Verify shard results"
       ]
     },
     "arm64-neon-parity": {

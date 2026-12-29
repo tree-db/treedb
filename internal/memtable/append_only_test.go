@@ -1656,4 +1656,72 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 			t.Fatalf("duplicate-heavy run overflow allocated %d slots, want <= %d", genCap, wantMaxCap)
 		}
 	})
+
+	t.Run("eager_table_honors_reserved_and_configured_capacity_on_sorted_run_overflow_without_rehashing", func(t *testing.T) {
+		const batchKeys = 16_384
+		val := []byte("v")
+
+		// 1. Explicit batch reservation (generic keys only): must pre-size generic
+		// index for the full batch when sorted runs overflow at entry 257, leave
+		// latest64 unallocated, and complete the rest of the batch with 0 rehashes.
+		mtGen := NewAppendOnlyWithEntryCapacity(16)
+		mtGen.ReserveAdditionalEntries(batchKeys)
+		t.Cleanup(func() { mtGen.ReleaseDropEntries() })
+
+		var genKey [12]byte
+		copy(genKey[:4], "eag:")
+		for i := batchKeys; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(i))
+			mtGen.Set(genKey[:], val)
+			if batchKeys-i+1 == appendOnlySortedRunMaxCount+1 {
+				genCapAtOverflow, u64CapAtOverflow := mtGen.LatestIndexCaps()
+				if want := appendOnlyHashCapForEntries(batchKeys); genCapAtOverflow != want {
+					t.Fatalf("generic cap at sorted-run overflow=%d, want %d", genCapAtOverflow, want)
+				}
+				if u64CapAtOverflow != 0 {
+					t.Fatalf("u64 cap on generic-only eager batch=%d, want 0", u64CapAtOverflow)
+				}
+			}
+		}
+		if got := mtGen.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("reserved generic eager batch relocated %d entries, want 0", got)
+		}
+
+		// 2. Explicit batch reservation (8-byte keys only): must pre-size latest64
+		// for the full batch, leave generic index unallocated, and do 0 rehashes.
+		mtU64 := NewAppendOnlyWithEntryCapacity(16)
+		mtU64.ReserveAdditionalEntries(batchKeys)
+		t.Cleanup(func() { mtU64.ReleaseDropEntries() })
+
+		var u64Key [8]byte
+		for i := batchKeys; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mtU64.Set(u64Key[:], val)
+			if batchKeys-i+1 == appendOnlySortedRunMaxCount+1 {
+				genCapAtOverflow, u64CapAtOverflow := mtU64.LatestIndexCaps()
+				if want := appendOnlyHashCapForEntries(batchKeys); u64CapAtOverflow != want {
+					t.Fatalf("u64 cap at sorted-run overflow=%d, want %d", u64CapAtOverflow, want)
+				}
+				if genCapAtOverflow != 0 {
+					t.Fatalf("generic cap on u64-only eager batch=%d, want 0", genCapAtOverflow)
+				}
+			}
+		}
+		if got := mtU64.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("reserved u64 eager batch relocated %d entries, want 0", got)
+		}
+
+		// 3. Configured entry capacity without ReserveAdditionalEntries: must honor
+		// baseEntriesLen (up to appendOnlyLatestIndexMaxReserve) on run overflow.
+		const configuredKeys = 4_096
+		mtCfg := NewAppendOnlyWithEntryCapacity(configuredKeys)
+		t.Cleanup(func() { mtCfg.ReleaseDropEntries() })
+		for i := configuredKeys; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(i))
+			mtCfg.Set(genKey[:], val)
+		}
+		if got := mtCfg.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("configured-capacity eager table relocated %d entries, want 0", got)
+		}
+	})
 }

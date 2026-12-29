@@ -2064,7 +2064,8 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 		// hash index immediately so the unindexed tail always stays strictly below
 		// AppendOnlyLazyLatestMaxDirtyEntries.
 		if !m.lazyLatest || m.hasPointReaders.Load() || m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
-			m.syncLatestIndexLocked()
+			eagerTransition := !m.frozen && (!m.lazyLatest || m.hasPointReaders.Load())
+			m.syncLatestIndexWithModeLocked(eagerTransition)
 		}
 	}
 }
@@ -2279,6 +2280,34 @@ func (m *AppendOnly) latestIndexReserveHintLocked(need int) int {
 	return reserve
 }
 
+func (m *AppendOnly) eagerLatestIndexBuildHintLocked() int {
+	reserve := m.latestIndexReserveHintLocked(m.count)
+	if m.reserveHint > reserve {
+		hint := m.reserveHint
+		if hint > appendOnlyEntryPoolRetainMaxCap {
+			hint = appendOnlyEntryPoolRetainMaxCap
+		}
+		if hint > reserve {
+			reserve = hint
+		}
+	}
+	return reserve
+}
+
+func appendOnlyScaleHintForWidth(totalHint, widthEntries, totalEntries int) int {
+	if widthEntries <= 0 || totalHint <= 0 || totalEntries <= 0 {
+		return 0
+	}
+	if widthEntries >= totalEntries {
+		return totalHint
+	}
+	scaled := int((uint64(totalHint)*uint64(widthEntries) + uint64(totalEntries) - 1) / uint64(totalEntries))
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
+}
+
 func (m *AppendOnly) rebuildLatestIndexLocked() {
 	m.latest.clear()
 	m.latest64.clear()
@@ -2302,6 +2331,10 @@ func (m *AppendOnly) reserveLazyLatestHeadroomLocked() {
 }
 
 func (m *AppendOnly) syncLatestIndexLocked() int {
+	return m.syncLatestIndexWithModeLocked(!m.frozen && !m.lazyLatest)
+}
+
+func (m *AppendOnly) syncLatestIndexWithModeLocked(eagerWriteTransition bool) int {
 	m.clearSortedRunsLocked()
 	if m.count == 0 {
 		m.latest.clear()
@@ -2329,21 +2362,38 @@ func (m *AppendOnly) syncLatestIndexLocked() int {
 	if built > 0 {
 		active := m.entries[:m.count]
 		var (
-			genericHint int
-			u64Hint     int
+			genericCount int
+			u64Count     int
+			genericHint  int
+			u64Hint      int
 		)
-		if start > 0 || built < AppendOnlyLazyLatestMaxDirtyEntries {
-			// Incremental or sub-batch sync: count how many entries in the
-			// unindexed slice actually target each index so a previously absent
-			// index is sized strictly from its own dirty entries rather than the
-			// table's overall entry-buffer reservation.
-			for i := start; i < m.count; i++ {
-				if active[i].keyLen == appendOnlyInlineKeyLen {
-					u64Hint++
-				} else {
-					genericHint++
-				}
+		for i := start; i < m.count; i++ {
+			if active[i].keyLen == appendOnlyInlineKeyLen {
+				u64Count++
+			} else {
+				genericCount++
 			}
+		}
+		if start == 0 && eagerWriteTransition {
+			// Eager first hash-index build (e.g., exhausting 256 sorted runs mid-batch
+			// before reaching 4,096 entries): honor configured entry capacity and
+			// explicit batch reservations, scaled strictly to key widths present so
+			// the rest of a reserved batch inserts without rehashing.
+			totalHint := m.eagerLatestIndexBuildHintLocked()
+			genericHint = appendOnlyScaleHintForWidth(totalHint, genericCount, built)
+			u64Hint = appendOnlyScaleHintForWidth(totalHint, u64Count, built)
+			if m.latest.len() == 0 && genericHint > 0 {
+				m.latest.reserve(genericHint)
+			}
+			if m.latest64.len() == 0 && u64Hint > 0 {
+				m.latest64.reserve(u64Hint)
+			}
+		} else if start > 0 || built < AppendOnlyLazyLatestMaxDirtyEntries {
+			// Lazy incremental or sub-batch sync: size any previously absent index
+			// strictly from its own dirty entries rather than the table's overall
+			// entry-buffer reservation.
+			genericHint = genericCount
+			u64Hint = u64Count
 			if m.latest.len() == 0 && genericHint > 0 {
 				m.latest.reserve(genericHint)
 			}
@@ -2351,14 +2401,15 @@ func (m *AppendOnly) syncLatestIndexLocked() int {
 				m.latest64.reserve(u64Hint)
 			}
 		} else {
-			// Full rebuild across >= AppendOnlyLazyLatestMaxDirtyEntries entries
-			// (e.g., crossing appendOnlySortedRunMaxCount after long sorted runs):
-			// keep initial allocation hints bounded by appendOnlyLatestIndexMaxReserve
-			// so duplicate-heavy histories do not over-allocate multi-MiB slot tables,
-			// letting each index grow organically with distinct keys.
+			// Lazy/frozen full rebuild across >= AppendOnlyLazyLatestMaxDirtyEntries
+			// entries (e.g., crossing appendOnlySortedRunMaxCount after long sorted
+			// runs): keep initial allocation hints bounded by
+			// appendOnlyLatestIndexMaxReserve so duplicate-heavy histories do not
+			// over-allocate multi-MiB slot tables, letting each index grow
+			// organically with distinct keys.
 			cappedHint := m.latestIndexReserveHintLocked(m.count)
-			genericHint = cappedHint
-			u64Hint = cappedHint
+			genericHint = appendOnlyScaleHintForWidth(cappedHint, genericCount, built)
+			u64Hint = appendOnlyScaleHintForWidth(cappedHint, u64Count, built)
 		}
 		keyChunks := m.keyArena.chunks
 		extKeys := m.extKeys

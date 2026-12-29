@@ -1936,6 +1936,11 @@ func writeRadixRec5U64Ptr(p unsafe.Pointer, w0, w1, w2, w3, w4 uint64) {
 	binary.LittleEndian.PutUint64(dst[32:40], w4)
 }
 
+func chunkIsZeroCopyUint64Words(chunk []byte) bool {
+	n := len(chunk)
+	return n >= 8 && radixNativeLE && n&7 == 0 && uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))&7 == 0
+}
+
 // chunkAsUint64Words returns a zero-copy []uint64 view over an 8-byte-aligned
 // little-endian chunk whose length is a multiple of 8 bytes. On big-endian
 // platforms or misaligned slices (e.g. synthetic test inputs), it decodes into
@@ -1946,7 +1951,7 @@ func chunkAsUint64Words(chunk []byte, scratch *[]uint64) []uint64 {
 		return nil
 	}
 	wn := n >> 3
-	if radixNativeLE && n&7 == 0 && uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))&7 == 0 {
+	if chunkIsZeroCopyUint64Words(chunk) {
 		return unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(chunk))), wn)
 	}
 	buf := *scratch
@@ -5810,7 +5815,8 @@ func releaseRadixPartTable(t *radixPartTable) {
 		int64(cap(t.entPair))*radixEntryPairBytes +
 		int64(cap(t.entStr))*radixEntryStrBytes +
 		int64(cap(t.entI64Str))*radixEntryI64StrBytes +
-		int64(cap(t.entI64I64Str))*radixEntryPairStrBytes
+		int64(cap(t.entI64I64Str))*radixEntryPairStrBytes +
+		int64(cap(t.wordsScratch))*8
 	if totalCap > radixMaxPooledPartTableBytes {
 		return
 	}
@@ -5946,7 +5952,8 @@ func (t *radixPartTable) memBytes() int64 {
 		int64(cap(t.flatI64))*radixFlatI64SlotBytes +
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
-		int64(cap(t.strArena))
+		int64(cap(t.strArena)) +
+		int64(cap(t.wordsScratch))*8
 	switch t.plan.shape {
 	case radixShapeInt64:
 		n += int64(cap(t.entI64)) * radixEntryI64Bytes
@@ -5960,6 +5967,41 @@ func (t *radixPartTable) memBytes() int64 {
 		n += int64(cap(t.entI64I64Str)) * radixEntryPairStrBytes
 	}
 	return n
+}
+
+func (t *radixPartTable) decodeChunkWords(chunk []byte) ([]uint64, error) {
+	n := len(chunk)
+	if n < 8 {
+		return nil, nil
+	}
+	wn := n >> 3
+	if chunkIsZeroCopyUint64Words(chunk) {
+		return unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(chunk))), wn), nil
+	}
+	if wn > cap(t.wordsScratch) {
+		oldBytes := int64(cap(t.wordsScratch)) * 8
+		newBytes := int64(wn) * 8
+		if t.budgetBytes > 0 {
+			otherMem := t.memBytes() - oldBytes
+			if otherMem+newBytes > t.budgetBytes {
+				return nil, errRadixPartitionTooLarge
+			}
+		}
+		// Reserve peak overlap (old + new wordsScratch coexisting until replaced)
+		// before allocating, then release oldBytes once replaced.
+		if err := t.ensureSharedBudget(t.memBytes() + newBytes); err != nil {
+			return nil, err
+		}
+		t.wordsScratch = make([]uint64, wn)
+		t.shrinkSharedBudget(t.memBytes())
+	} else {
+		t.wordsScratch = t.wordsScratch[:wn]
+	}
+	buf := t.wordsScratch
+	for i := 0; i < wn; i++ {
+		buf[i] = binary.LittleEndian.Uint64(chunk[i*8:])
+	}
+	return buf, nil
 }
 
 func (t *radixPartTable) growFlatI64() error {
@@ -7121,7 +7163,10 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 }
 
 func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte) error {
-	words := chunkAsUint64Words(chunk, &t.wordsScratch)
+	words, err := t.decodeChunkWords(chunk)
+	if err != nil {
+		return err
+	}
 	wn := len(words)
 	if wn == 0 {
 		return nil
@@ -7467,7 +7512,10 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 	if t.plan.useFlatI64Table() {
 		return t.consumeChunkInt64Flat(ctx, chunk)
 	}
-	words := chunkAsUint64Words(chunk, &t.wordsScratch)
+	words, err := t.decodeChunkWords(chunk)
+	if err != nil {
+		return err
+	}
 	wn := len(words)
 	if wn == 0 {
 		return nil
@@ -7960,7 +8008,10 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 }
 
 func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte) error {
-	words := chunkAsUint64Words(chunk, &t.wordsScratch)
+	words, err := t.decodeChunkWords(chunk)
+	if err != nil {
+		return err
+	}
 	wn := len(words)
 	if wn == 0 {
 		return nil
@@ -10736,6 +10787,7 @@ func (s *radixL2SubSplitter) prepareWithBudget(k, estPerSub int, budget *radixPh
 			need += int64(existingCap)
 		}
 	}
+	need += int64(cap(s.wordsSc)) * 8
 	if !s.reserve(need) {
 		s.budget = nil
 		s.budgetMax = 0
@@ -10833,7 +10885,41 @@ func (s *radixL2SubSplitter) totalCapBytes() int64 {
 	for _, b := range s.bufs[:cap(s.bufs)] {
 		total += int64(cap(b))
 	}
+	total += int64(cap(s.wordsSc)) * 8
 	return total
+}
+
+func (s *radixL2SubSplitter) decodeChunkWords(chunk []byte) ([]uint64, error) {
+	n := len(chunk)
+	if n < 8 {
+		return nil, nil
+	}
+	wn := n >> 3
+	if chunkIsZeroCopyUint64Words(chunk) {
+		return unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(chunk))), wn), nil
+	}
+	if wn > cap(s.wordsSc) {
+		oldBytes := int64(cap(s.wordsSc)) * 8
+		newBytes := int64(wn) * 8
+		if s.budget != nil || s.budgetMax > 0 {
+			// Reserve peak overlap (old + new wordsSc coexisting until replaced)
+			// before allocating, then refund oldBytes immediately after replace.
+			if !s.reserve(newBytes) {
+				return nil, errRadixL2BudgetExceeded
+			}
+		}
+		s.wordsSc = make([]uint64, wn)
+		if oldBytes > 0 && (s.budget != nil || s.budgetMax > 0) {
+			s.refund(oldBytes)
+		}
+	} else {
+		s.wordsSc = s.wordsSc[:wn]
+	}
+	buf := s.wordsSc
+	for i := 0; i < wn; i++ {
+		buf[i] = binary.LittleEndian.Uint64(chunk[i*8:])
+	}
+	return buf, nil
 }
 
 func (s *radixL2SubSplitter) shrinkIfOversized(maxRetain int64) {
@@ -10929,7 +11015,10 @@ func (s *radixL2SubSplitter) scatterChunk(
 	preFixed := plan.preAggFixedBytes
 
 	if !plan.hasStrKey {
-		words := chunkAsUint64Words(chunk, &s.wordsSc)
+		words, err := s.decodeChunkWords(chunk)
+		if err != nil {
+			return err
+		}
 		wn := len(words)
 		if wn == 0 {
 			return nil
@@ -12702,6 +12791,222 @@ func tupleOwnedBytes(row []Value) int64 {
 	return b
 }
 
+func (c *radixPhase2Collector) replaySpilledTopKWinners(
+	ctx context.Context,
+	path string,
+	curSelfHolders int32,
+	curSelfHeldBytes int64,
+) error {
+	rf, openErr := os.Open(path)
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { _ = rf.Close() }()
+	const spillWinnerReaderMaxBytes = 4096
+	spillWinnerReaderBytes := int64(spillWinnerReaderMaxBytes)
+	if c.maxMem > 0 && c.maxMem <= 256<<10 {
+		spillWinnerReaderBytes = 512
+	}
+	if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, curSelfHolders, curSelfHeldBytes) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrMemoryLimitExceeded
+	}
+	defer c.releaseActiveMemHolder(spillWinnerReaderBytes)
+	readerSelfHolders := curSelfHolders + 1
+	readerSelfHeldBytes := curSelfHeldBytes + spillWinnerReaderBytes
+	br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
+	skipSpillBytesCtx := func(n int64) error {
+		const maxStep = int64(64 << 10)
+		for n > 0 {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			step := n
+			if step > maxStep {
+				step = maxStep
+			}
+			discarded, err := br.Discard(int(step))
+			if err != nil {
+				return err
+			}
+			if int64(discarded) != step {
+				return io.ErrUnexpectedEOF
+			}
+			n -= step
+		}
+		return nil
+	}
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		hdr, hdrErr := readRadixTopKItemHeader(br)
+		if errors.Is(hdrErr, io.EOF) {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if hdrErr != nil {
+			return hdrErr
+		}
+		// 1. Reserve and decode ONLY ORDER BY keys first so losing
+		// spilled candidates skip their row payload without ever
+		// reserving payload or heap-growth memory.
+		var itemHolders int32
+		keyHeld := int64(0)
+		if hdr.keyBytes > 0 {
+			if !c.acquireActiveMemWait(ctx, hdr.keyBytes, readerSelfHolders, readerSelfHeldBytes) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return ErrMemoryLimitExceeded
+			}
+			keyHeld = hdr.keyBytes
+			itemHolders++
+		}
+		orderKeys, keyErr := decodeRadixTopKItemKeys(br, hdr.nKeys)
+		if keyErr != nil {
+			if itemHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld, itemHolders)
+			}
+			return keyErr
+		}
+		c.mu.Lock()
+		canWin := len(c.topKHeap) < c.keep ||
+			c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
+		_, growBytes := c.topKHeapGrowAllocBytesLocked()
+		c.mu.Unlock()
+		if !canWin {
+			if itemHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld, itemHolders)
+			}
+			if hdr.rowEncodedBytes > 0 {
+				if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
+					return skipErr
+				}
+			}
+			continue
+		}
+		// 2. Reserve row payload + heap growth. If reservation
+		// fails, recheck under c.mu whether another worker grew
+		// the heap (reducing growBytes) or tightened the bound.
+		rowMem := hdr.memBytes - hdr.keyBytes
+		if rowMem < 0 {
+			rowMem = 0
+		}
+		extraHeld := int64(0)
+		for {
+			needExtra := rowMem + growBytes
+			if needExtra <= 0 {
+				break
+			}
+			if c.acquireActiveMemWait(ctx, needExtra, readerSelfHolders+itemHolders, readerSelfHeldBytes+keyHeld) {
+				extraHeld = needExtra
+				itemHolders++
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				if itemHolders > 0 {
+					c.releaseActiveMemHolders(keyHeld, itemHolders)
+				}
+				return err
+			}
+			c.mu.Lock()
+			canWinNow := len(c.topKHeap) < c.keep ||
+				c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
+			_, newGrowBytes := c.topKHeapGrowAllocBytesLocked()
+			c.mu.Unlock()
+			if !canWinNow {
+				canWin = false
+				break
+			}
+			if newGrowBytes < growBytes {
+				growBytes = newGrowBytes
+				continue
+			}
+			if itemHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld, itemHolders)
+			}
+			return ErrMemoryLimitExceeded
+		}
+		if !canWin {
+			if itemHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld, itemHolders)
+			}
+			if hdr.rowEncodedBytes > 0 {
+				if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
+					return skipErr
+				}
+			}
+			continue
+		}
+		rowVals, rowErr := decodeRadixTopKItemRow(br)
+		if rowErr != nil {
+			if itemHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
+			}
+			return rowErr
+		}
+		rw := radixTopKItem{
+			orderKeys: orderKeys,
+			row:       rowVals,
+			partSeq:   hdr.partSeq,
+			entryIdx:  hdr.entryIdx,
+			memBytes:  hdr.memBytes,
+		}
+		held := keyHeld + extraHeld
+		var pErr error
+		for {
+			c.mu.Lock()
+			pErr = c.pushGlobalTopKFromReservedLocked(rw, &held)
+			if pErr == nil || !errors.Is(pErr, ErrMemoryLimitExceeded) {
+				c.mu.Unlock()
+				break
+			}
+			canWinNow := len(c.topKHeap) < c.keep ||
+				c.compareTopK(rw.orderKeys, rw.partSeq, rw.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
+			if !canWinNow {
+				c.mu.Unlock()
+				pErr = nil
+				break
+			}
+			_, needGrowNow := c.topKHeapGrowAllocBytesLocked()
+			c.mu.Unlock()
+			availForGrow := held - rw.memBytes
+			if availForGrow < 0 {
+				availForGrow = 0
+			}
+			missing := needGrowNow - availForGrow
+			if missing <= 0 {
+				break
+			}
+			if !c.acquireActiveMemWait(ctx, missing, readerSelfHolders+itemHolders, readerSelfHeldBytes+held) {
+				if err := ctx.Err(); err != nil {
+					pErr = err
+				}
+				break
+			}
+			held += missing
+			itemHolders++
+		}
+		if itemHolders > 0 {
+			c.releaseActiveMemHolders(held, itemHolders)
+		}
+		if pErr != nil {
+			return pErr
+		}
+	}
+}
+
 func (c *radixPhase2Collector) harvestTable(
 	ctx context.Context,
 	tbl *radixPartTable,
@@ -13223,6 +13528,157 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 		}
 
+		borrowOrderKeys := allDirectOrder && !tbl.plan.hasDerivedKeys && !tbl.plan.hasDateTruncKey
+		numGroupKeySlots := len(tbl.plan.origKeyRole)
+		// Only direct group-key slots are table-backed and zero-copy borrowed;
+		// aggregate slots (e.g. ExactIntSumString decimal strings) allocate
+		// owned payloads during readSlotValue and must be charged immediately
+		// while retained in lh.
+		orderKeyIsTableBacked := func(oi int) bool {
+			return borrowOrderKeys && cp.orderBy[oi].expr.slotIdx < numGroupKeySlots
+		}
+		orderKeyPayloadBytes := func(keys []Value) int64 {
+			var b int64
+			for oi := range keys {
+				if !orderKeyIsTableBacked(oi) {
+					if extra := ValueApproxBytes(keys[oi]) - valueElemSize; extra > 0 {
+						b += extra
+					}
+				}
+			}
+			return b
+		}
+		extraBorrowedKeyBytes := func(keys []Value) int64 {
+			if !borrowOrderKeys {
+				return 0
+			}
+			var extra int64
+			for oi := range keys {
+				if orderKeyIsTableBacked(oi) {
+					extra += ValueApproxBytes(keys[oi])
+				}
+			}
+			return extra
+		}
+		sliceHeaderBytes := int64(len(cp.orderBy)) * valueElemSize
+
+		// When workers contend on temporary memory during the local Top-K scan,
+		// spill already-collected local candidates + remaining surviving entries
+		// directly to disk, drop lh and tbl to unblock peers, and replay cleanly
+		// via replaySpilledTopKWinners instead of aborting Phase 2.
+		var (
+			contendedSpill       bool
+			contendedSpillPath   string
+			contendedSpillFile   *os.File
+			contendedSpillBuf    *bufio.Writer
+			contendedSpillWriter io.Writer
+			contendedSpillBufRes int64
+		)
+		releaseContendedSpillWriter := func() {
+			contendedSpillBuf = nil
+			contendedSpillWriter = nil
+			if contendedSpillBufRes > 0 {
+				c.releaseActiveMem(contendedSpillBufRes)
+				c.broadcastMemReleased()
+				contendedSpillBufRes = 0
+			}
+		}
+		defer func() {
+			releaseContendedSpillWriter()
+			if contendedSpillFile != nil {
+				_ = contendedSpillFile.Close()
+			}
+			if contendedSpillPath != "" {
+				_ = os.Remove(contendedSpillPath)
+			}
+		}()
+		enterContendedSpill := func(curEntryIdx int, curKeys []Value) error {
+			if c.store == nil {
+				return ErrMemoryLimitExceeded
+			}
+			c.store.spillMu.Lock()
+			spillDir, dirErr := c.store.ensureSpillDirLocked()
+			c.store.spillMu.Unlock()
+			if dirErr != nil {
+				return dirErr
+			}
+			f, createErr := os.CreateTemp(spillDir, "topk_contended_*.bin")
+			if createErr != nil {
+				return createErr
+			}
+			contendedSpillPath = f.Name()
+			contendedSpillFile = f
+			writerBufBytes := int64(4096)
+			if c.maxMem > 0 && c.maxMem <= 256<<10 {
+				writerBufBytes = 512
+			}
+			if c.maxMem <= 0 || c.tryReserveActiveMem(writerBufBytes) {
+				if c.maxMem > 0 {
+					contendedSpillBufRes = writerBufBytes
+				}
+				contendedSpillBuf = bufio.NewWriterSize(f, int(writerBufBytes))
+				contendedSpillWriter = contendedSpillBuf
+			} else {
+				contendedSpillWriter = f
+			}
+			// Spill the current candidate first while curKeys is still backed by
+			// scratch.RowArena (fillTuple appends without resetting RowArena).
+			gbNow := c.globalBound.Load()
+			curBeaten := false
+			if gbNow != nil && len(curKeys) > 0 {
+				cmp := CompareForSort(curKeys[0], gbNow.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+				if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbNow.partSeq) {
+					curBeaten = true
+				}
+			}
+			if !curBeaten {
+				if err := tbl.fillTuple(curEntryIdx, tupScratch, false, &scratch.RowArena); err != nil {
+					return err
+				}
+				kb := sliceHeaderBytes + orderKeyPayloadBytes(curKeys)
+				if err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
+					orderKeys: curKeys,
+					row:       tupScratch,
+					partSeq:   partSeq,
+					entryIdx:  curEntryIdx,
+					memBytes:  kb + extraBorrowedKeyBytes(curKeys) + tupleOwnedBytes(tupScratch),
+				}); err != nil {
+					return err
+				}
+			}
+			scratch.RowArena.Reset()
+			// Spill all previously retained local winners and release lh immediately.
+			for li, item := range lh {
+				if gbNow != nil && len(item.orderKeys) > 0 {
+					cmp := CompareForSort(item.orderKeys[0], gbNow.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+					if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbNow.partSeq) {
+						lh[li].orderKeys = nil
+						continue
+					}
+				}
+				if err := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
+				err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
+					orderKeys: item.orderKeys,
+					row:       tupScratch,
+					partSeq:   partSeq,
+					entryIdx:  item.entryIdx,
+					memBytes:  item.keyBytes + extraBorrowedKeyBytes(item.orderKeys) + tupleOwnedBytes(tupScratch),
+				})
+				scratch.RowArena.Reset()
+				if err != nil {
+					return err
+				}
+				lh[li].orderKeys = nil
+			}
+			lh = nil
+			releaseAllLH()
+			contendedSpill = true
+			return nil
+		}
+
 		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -13631,27 +14087,35 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					keyScratch[oi] = v
 				}
 			}
-			borrowOrderKeys := allDirectOrder && !tbl.plan.hasDerivedKeys && !tbl.plan.hasDateTruncKey
-			numGroupKeySlots := len(tbl.plan.origKeyRole)
-			// Only direct group-key slots are table-backed and zero-copy
-			// borrowed; aggregate slots (e.g. ExactIntSumString decimal strings)
-			// allocate owned payloads during readSlotValue and must be charged
-			// immediately while retained in lh.
-			orderKeyIsTableBacked := func(oi int) bool {
-				return borrowOrderKeys && cp.orderBy[oi].expr.slotIdx < numGroupKeySlots
-			}
-			orderKeyPayloadBytes := func(keys []Value) int64 {
-				var b int64
-				for oi := range keys {
-					if !orderKeyIsTableBacked(oi) {
-						if extra := ValueApproxBytes(keys[oi]) - valueElemSize; extra > 0 {
-							b += extra
-						}
+			if contendedSpill {
+				gbNow := c.globalBound.Load()
+				beaten := false
+				if gbNow != nil && len(keyScratch) > 0 {
+					cmp := CompareForSort(keyScratch[0], gbNow.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+					if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbNow.partSeq) {
+						beaten = true
 					}
 				}
-				return b
+				if !beaten {
+					if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					kb := sliceHeaderBytes + orderKeyPayloadBytes(keyScratch)
+					if err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
+						orderKeys: keyScratch,
+						row:       tupScratch,
+						partSeq:   partSeq,
+						entryIdx:  i,
+						memBytes:  kb + extraBorrowedKeyBytes(keyScratch) + tupleOwnedBytes(tupScratch),
+					}); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+				}
+				scratch.RowArena.Reset()
+				continue
 			}
-			sliceHeaderBytes := int64(len(cp.orderBy)) * valueElemSize
 			if len(lh) < keep {
 				kb := sliceHeaderBytes + orderKeyPayloadBytes(keyScratch)
 				if len(lh) == cap(lh) {
@@ -13671,11 +14135,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 					newSliceBytes := int64(nextCap) * localTopKStructBytes
 					if !reserveLH(newSliceBytes) {
-						scratch.RowArena.Reset()
 						if ctx != nil && ctx.Err() != nil {
+							scratch.RowArena.Reset()
 							return ctx.Err()
 						}
-						return ErrMemoryLimitExceeded
+						if err := enterContendedSpill(i, keyScratch); err != nil {
+							scratch.RowArena.Reset()
+							return err
+						}
+						continue
 					}
 					next := make([]localTopK, len(lh), nextCap)
 					copy(next, lh)
@@ -13687,11 +14155,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 				if !reserveLH(kb) {
-					scratch.RowArena.Reset()
 					if ctx != nil && ctx.Err() != nil {
+						scratch.RowArena.Reset()
 						return ctx.Err()
 					}
-					return ErrMemoryLimitExceeded
+					if err := enterContendedSpill(i, keyScratch); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					continue
 				}
 				owned := make([]Value, len(cp.orderBy))
 				if borrowOrderKeys {
@@ -13734,11 +14206,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				// the reused slice so peak concurrent live bytes stay within
 				// the shared budget, then refund the replaced payload after.
 				if newPayload > 0 && !reserveLH(newPayload) {
-					scratch.RowArena.Reset()
 					if ctx != nil && ctx.Err() != nil {
+						scratch.RowArena.Reset()
 						return ctx.Err()
 					}
-					return ErrMemoryLimitExceeded
+					if err := enterContendedSpill(i, keyScratch); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					continue
 				}
 				owned := lh[0].orderKeys
 				if borrowOrderKeys {
@@ -13783,25 +14259,25 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				scratch.RowArena.Reset()
 			}
 		}
-		if len(lh) == 0 {
-			return nil
-		}
-		borrowOrderKeys := allDirectOrder && !tbl.plan.hasDerivedKeys && !tbl.plan.hasDateTruncKey
-		numGroupKeySlots := len(tbl.plan.origKeyRole)
-		orderKeyIsTableBacked := func(oi int) bool {
-			return borrowOrderKeys && cp.orderBy[oi].expr.slotIdx < numGroupKeySlots
-		}
-		extraBorrowedKeyBytes := func(keys []Value) int64 {
-			if !borrowOrderKeys {
-				return 0
-			}
-			var extra int64
-			for oi := range keys {
-				if orderKeyIsTableBacked(oi) {
-					extra += ValueApproxBytes(keys[oi])
+		if contendedSpill {
+			if contendedSpillBuf != nil {
+				if err := contendedSpillBuf.Flush(); err != nil {
+					return err
 				}
 			}
-			return extra
+			releaseContendedSpillWriter()
+			if err := contendedSpillFile.Close(); err != nil {
+				contendedSpillFile = nil
+				return err
+			}
+			contendedSpillFile = nil
+			if onTableDone != nil {
+				selfHolders, selfHeldBytes = onTableDone()
+			}
+			return c.replaySpilledTopKWinners(ctx, contendedSpillPath, selfHolders, selfHeldBytes)
+		}
+		if len(lh) == 0 {
+			return nil
 		}
 		materializeOrderKeys := func(keys []Value) []Value {
 			if !borrowOrderKeys {
@@ -14127,217 +14603,6 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				lh = nil
 				releaseAllLH()
 
-				replaySpilledWinners := func(path string, curSelfHolders int32, curSelfHeldBytes int64) error {
-					rf, openErr := os.Open(path)
-					if openErr != nil {
-						return openErr
-					}
-					defer func() { _ = rf.Close() }()
-					const spillWinnerReaderMaxBytes = 4096
-					spillWinnerReaderBytes := int64(spillWinnerReaderMaxBytes)
-					if c.maxMem > 0 && c.maxMem <= 256<<10 {
-						spillWinnerReaderBytes = 512
-					}
-					if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, curSelfHolders, curSelfHeldBytes) {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						return ErrMemoryLimitExceeded
-					}
-					defer c.releaseActiveMemHolder(spillWinnerReaderBytes)
-					readerSelfHolders := curSelfHolders + 1
-					readerSelfHeldBytes := curSelfHeldBytes + spillWinnerReaderBytes
-					br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
-					skipSpillBytesCtx := func(n int64) error {
-						const maxStep = int64(64 << 10)
-						for n > 0 {
-							if ctx != nil {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-							step := n
-							if step > maxStep {
-								step = maxStep
-							}
-							discarded, err := br.Discard(int(step))
-							if err != nil {
-								return err
-							}
-							if int64(discarded) != step {
-								return io.ErrUnexpectedEOF
-							}
-							n -= step
-						}
-						return nil
-					}
-					for {
-						if ctx != nil {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-						hdr, hdrErr := readRadixTopKItemHeader(br)
-						if errors.Is(hdrErr, io.EOF) {
-							if ctx != nil {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-							return nil
-						}
-						if hdrErr != nil {
-							return hdrErr
-						}
-						// 1. Reserve and decode ONLY ORDER BY keys first so losing
-						// spilled candidates skip their row payload without ever
-						// reserving payload or heap-growth memory.
-						var itemHolders int32
-						keyHeld := int64(0)
-						if hdr.keyBytes > 0 {
-							if !c.acquireActiveMemWait(ctx, hdr.keyBytes, readerSelfHolders, readerSelfHeldBytes) {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-								return ErrMemoryLimitExceeded
-							}
-							keyHeld = hdr.keyBytes
-							itemHolders++
-						}
-						orderKeys, keyErr := decodeRadixTopKItemKeys(br, hdr.nKeys)
-						if keyErr != nil {
-							if itemHolders > 0 {
-								c.releaseActiveMemHolders(keyHeld, itemHolders)
-							}
-							return keyErr
-						}
-						c.mu.Lock()
-						canWin := len(c.topKHeap) < c.keep ||
-							c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
-						_, growBytes := c.topKHeapGrowAllocBytesLocked()
-						c.mu.Unlock()
-						if !canWin {
-							if itemHolders > 0 {
-								c.releaseActiveMemHolders(keyHeld, itemHolders)
-							}
-							if hdr.rowEncodedBytes > 0 {
-								if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
-									return skipErr
-								}
-							}
-							continue
-						}
-						// 2. Reserve row payload + heap growth. If reservation
-						// fails, recheck under c.mu whether another worker grew
-						// the heap (reducing growBytes) or tightened the bound.
-						rowMem := hdr.memBytes - hdr.keyBytes
-						if rowMem < 0 {
-							rowMem = 0
-						}
-						extraHeld := int64(0)
-						for {
-							needExtra := rowMem + growBytes
-							if needExtra <= 0 {
-								break
-							}
-							if c.acquireActiveMemWait(ctx, needExtra, readerSelfHolders+itemHolders, readerSelfHeldBytes+keyHeld) {
-								extraHeld = needExtra
-								itemHolders++
-								break
-							}
-							if err := ctx.Err(); err != nil {
-								if itemHolders > 0 {
-									c.releaseActiveMemHolders(keyHeld, itemHolders)
-								}
-								return err
-							}
-							c.mu.Lock()
-							canWinNow := len(c.topKHeap) < c.keep ||
-								c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
-							_, newGrowBytes := c.topKHeapGrowAllocBytesLocked()
-							c.mu.Unlock()
-							if !canWinNow {
-								canWin = false
-								break
-							}
-							if newGrowBytes < growBytes {
-								growBytes = newGrowBytes
-								continue
-							}
-							if itemHolders > 0 {
-								c.releaseActiveMemHolders(keyHeld, itemHolders)
-							}
-							return ErrMemoryLimitExceeded
-						}
-						if !canWin {
-							if itemHolders > 0 {
-								c.releaseActiveMemHolders(keyHeld, itemHolders)
-							}
-							if hdr.rowEncodedBytes > 0 {
-								if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
-									return skipErr
-								}
-							}
-							continue
-						}
-						rowVals, rowErr := decodeRadixTopKItemRow(br)
-						if rowErr != nil {
-							if itemHolders > 0 {
-								c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
-							}
-							return rowErr
-						}
-						rw := radixTopKItem{
-							orderKeys: orderKeys,
-							row:       rowVals,
-							partSeq:   hdr.partSeq,
-							entryIdx:  hdr.entryIdx,
-							memBytes:  hdr.memBytes,
-						}
-						held := keyHeld + extraHeld
-						var pErr error
-						for {
-							c.mu.Lock()
-							pErr = c.pushGlobalTopKFromReservedLocked(rw, &held)
-							if pErr == nil || !errors.Is(pErr, ErrMemoryLimitExceeded) {
-								c.mu.Unlock()
-								break
-							}
-							canWinNow := len(c.topKHeap) < c.keep ||
-								c.compareTopK(rw.orderKeys, rw.partSeq, rw.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
-							if !canWinNow {
-								c.mu.Unlock()
-								pErr = nil
-								break
-							}
-							_, needGrowNow := c.topKHeapGrowAllocBytesLocked()
-							c.mu.Unlock()
-							availForGrow := held - rw.memBytes
-							if availForGrow < 0 {
-								availForGrow = 0
-							}
-							missing := needGrowNow - availForGrow
-							if missing <= 0 {
-								break
-							}
-							if !c.acquireActiveMemWait(ctx, missing, readerSelfHolders+itemHolders, readerSelfHeldBytes+held) {
-								if err := ctx.Err(); err != nil {
-									pErr = err
-								}
-								break
-							}
-							held += missing
-							itemHolders++
-						}
-						if itemHolders > 0 {
-							c.releaseActiveMemHolders(held, itemHolders)
-						}
-						if pErr != nil {
-							return pErr
-						}
-					}
-				}
-
 				if spilledWinners {
 					if spillBuf != nil {
 						if err := spillBuf.Flush(); err != nil {
@@ -14353,7 +14618,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					// Release tbl and consumed partition chunks BEFORE streaming
 					// winners back, refreshing remaining selfHolders/selfHeldBytes.
 					selfHolders, selfHeldBytes = onTableDone()
-					return replaySpilledWinners(spillPath, selfHolders, selfHeldBytes)
+					return c.replaySpilledTopKWinners(ctx, spillPath, selfHolders, selfHeldBytes)
 				}
 
 				selfHolders, selfHeldBytes = onTableDone()
@@ -14390,7 +14655,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							return cErr
 						}
 						spillFile = nil
-						return replaySpilledWinners(spillPath, selfHolders, selfHeldBytes)
+						return c.replaySpilledTopKWinners(ctx, spillPath, selfHolders, selfHeldBytes)
 					}
 					remWinners[idx] = radixTopKItem{}
 					if itemRes > 0 {

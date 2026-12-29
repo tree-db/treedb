@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,14 +30,18 @@ import (
 
 const (
 	globalSortMaxSpillBuckets                         = 256
+	globalSortHighCoreMaxSpillBuckets                 = 512
+	globalSortHighCoreSpillMinProcs                   = 64
+	globalSortHighRAMAutoBudgetThresholdBytes  int64  = 8 << 30
 	globalSortMaxSamplesTotal                         = 262144
 	globalSortSpillBufBytes                           = 512 << 10
+	globalSortHighCoreSpillBufBytes                   = 256 << 10
 	globalSortSpillReadBufBytes                       = 1 << 20
 	globalSortSpillChunkCompressedFlag         uint32 = 1 << 31
 	globalSortSpillMaxFramePayloadBytes        int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
 	defaultGlobalSortSpillMaxFramePayloadBytes int64  = 64 << 20      // 64 MiB default target spill frame payload budget
-	globalSortMaxWorkers                              = 16
-	globalSortMergeMaxBucketWorkers                   = 16
+	globalSortMaxWorkers                              = 192
+	globalSortMergeMaxBucketWorkers                   = 192
 	defaultGlobalSortMergeMemoryBudgetBytes           = 512 << 20
 	globalSortMergeAutoPerWorkerTargetBytes           = 256 << 20
 	globalSortScatterAutoPerWorkerTargetBytes         = 256 << 20
@@ -45,15 +51,34 @@ const (
 )
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
-// scatter total budget when callers do not specify GlobalSortMergeMemoryBudgetBytes.
+// scatter total budget on <= 32 GiB hosts when callers do not specify
+// GlobalSortMergeMemoryBudgetBytes.
 const maxGlobalSortInMemAutoTotalBudgetBytes int64 = 4 << 30
 
+// maxGlobalSortInMemHighRAMAutoTotalBudgetBytes caps the automatic Phase 1
+// in-memory scatter total budget on > 32 GiB hosts.
+const maxGlobalSortInMemHighRAMAutoTotalBudgetBytes int64 = 48 << 30
+
 // maxGlobalSortPhase3AutoTotalBudgetBytes caps the automatic Phase 3 bucket
-// worker live-heap target when callers do not specify an explicit budget.
-// Wide schemas (e.g. 105-column ClickBench) still saturate all CPU cores via
-// inner per-column parallelism (ColumnPartBuilder.BuildWorkers) without holding
-// 10+ full decoded buckets and scratch slabs in RAM simultaneously.
+// worker live-heap target on <= 32 GiB hosts when callers do not specify an
+// explicit budget. Wide schemas (e.g. 105-column ClickBench) still saturate
+// all CPU cores via inner per-column parallelism (ColumnPartBuilder.BuildWorkers)
+// without holding 10+ full decoded buckets and scratch slabs in RAM simultaneously.
 const maxGlobalSortPhase3AutoTotalBudgetBytes int64 = 2560 << 20
+
+// maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes caps the automatic Phase 3
+// bucket worker live-heap target on > 32 GiB hosts.
+const maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes int64 = 32 << 30
+
+// maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes caps automatic per-worker
+// Phase 3 budgets when the resolved Phase 3 total budget exceeds
+// maxGlobalSortPhase3AutoTotalBudgetBytes so wide buckets stay in RAM on
+// high-memory hosts without spurious external spill runs.
+const maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes int64 = 2 << 30
+
+// globalSortCgroupUnlimitedBytes treats cgroup v1/v2 memory limits at or above
+// 1 EiB (e.g. Linux cgroup v1 unlimited sentinels near math.MaxInt64) as unbounded.
+const globalSortCgroupUnlimitedBytes int64 = 1 << 60
 
 // globalSortSpillStreamMaxRetainRawBufBytes caps per-worker spill read buffer
 // retention across buckets so occasional wide uncompressed chunks do not stay
@@ -138,10 +163,155 @@ func runGlobalSortMergeBucketEmitTestHook(bucketIdx int) error {
 	return hook(bucketIdx)
 }
 
+func parseGlobalSortCgroupMemoryLimitBytes(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v >= globalSortCgroupUnlimitedBytes {
+		return 0
+	}
+	return v
+}
+
+func readGlobalSortCgroupLimitFile(path string) int64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	return parseGlobalSortCgroupMemoryLimitBytes(string(data))
+}
+
+func clampMinPositiveInt64(cur, candidate int64) int64 {
+	if candidate <= 0 {
+		return cur
+	}
+	if cur <= 0 || candidate < cur {
+		return candidate
+	}
+	return cur
+}
+
+func detectGlobalSortCgroupMemoryLimitBytes() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	var limit int64
+	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory.max"))
+	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+
+	procData, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return limit
+	}
+	for _, line := range strings.Split(string(procData), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		subsys, rel := parts[1], strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
+		if rel == "" || rel == "." {
+			continue
+		}
+		if parts[0] == "0" && subsys == "" {
+			for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
+				limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup", cur, "memory.max")))
+				if filepath.Dir(cur) == cur {
+					break
+				}
+			}
+			continue
+		}
+		for _, ctrl := range strings.Split(subsys, ",") {
+			if ctrl == "memory" {
+				for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
+					limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes")))
+					if filepath.Dir(cur) == cur {
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	return limit
+}
+
+func resolveGlobalSortRawAutoTotalBudgetBytes() int64 {
+	return resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(
+		resolveInsertOnlyMergeWindowMemoryBudgetBytes(0),
+		detectGlobalSortCgroupMemoryLimitBytes(),
+	)
+}
+
+func resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(rawAutoTotalBudget, cgroupMemLimitBytes int64) int64 {
+	budget := rawAutoTotalBudget
+	if cgroupMemLimitBytes > 0 {
+		cgroupBudget := cgroupMemLimitBytes / 4
+		if cgroupBudget < 1 {
+			cgroupBudget = 1
+		}
+		if budget <= 0 || cgroupBudget < budget {
+			budget = cgroupBudget
+		}
+	}
+	return budget
+}
+
+func resolveGlobalSortMaxSpillBuckets(explicitMemBudget int64) int {
+	if runtime.GOOS != "linux" {
+		return globalSortMaxSpillBuckets
+	}
+	budget := explicitMemBudget
+	if budget <= 0 {
+		budget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortMaxSpillBucketsWithInputs(runtime.GOMAXPROCS(0), budget)
+}
+
+func resolveGlobalSortMaxSpillBucketsWithInputs(maxProcs int, rawAutoTotalBudget int64) int {
+	if maxProcs >= globalSortHighCoreSpillMinProcs && rawAutoTotalBudget > globalSortHighRAMAutoBudgetThresholdBytes {
+		return globalSortHighCoreMaxSpillBuckets
+	}
+	return globalSortMaxSpillBuckets
+}
+
+func resolveGlobalSortSpillWriterBufBytes(bucketCount int) int {
+	if bucketCount > globalSortMaxSpillBuckets {
+		return globalSortHighCoreSpillBufBytes
+	}
+	return globalSortSpillBufBytes
+}
+
+func resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget int64) int64 {
+	if rawAutoTotalBudget <= 0 {
+		return rawAutoTotalBudget
+	}
+	if rawAutoTotalBudget <= globalSortHighRAMAutoBudgetThresholdBytes {
+		if rawAutoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+			return maxGlobalSortPhase3AutoTotalBudgetBytes
+		}
+		return rawAutoTotalBudget
+	}
+	scaled := rawAutoTotalBudget / 2
+	if scaled > maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes {
+		scaled = maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes
+	}
+	if scaled < maxGlobalSortPhase3AutoTotalBudgetBytes {
+		scaled = maxGlobalSortPhase3AutoTotalBudgetBytes
+	}
+	return scaled
+}
+
 func resolveGlobalSortScatterWorkers(explicitMemBudget int64, numParts int) int {
 	var autoTotalBudget int64
 	if explicitMemBudget <= 0 {
-		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+		autoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
 	}
 	return resolveGlobalSortScatterWorkersWithInputs(
 		explicitMemBudget,
@@ -183,12 +353,12 @@ func resolveGlobalSortScatterWorkersWithInputs(
 		return workers
 	}
 	if explicitMemBudget > 0 {
-		maxByMem := int(explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes)
+		maxByMem := explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes
 		if maxByMem < 1 {
 			maxByMem = 1
 		}
-		if maxByMem < workers {
-			workers = maxByMem
+		if maxByMem < int64(workers) {
+			workers = int(maxByMem)
 		}
 		return workers
 	}
@@ -197,12 +367,12 @@ func resolveGlobalSortScatterWorkersWithInputs(
 	if totalBudget <= 0 {
 		totalBudget = defaultGlobalSortMergeMemoryBudgetBytes
 	}
-	maxByMem := int(totalBudget / globalSortScatterAutoPerWorkerTargetBytes)
+	maxByMem := totalBudget / globalSortScatterAutoPerWorkerTargetBytes
 	if maxByMem < 1 {
 		maxByMem = 1
 	}
-	if maxByMem < workers {
-		workers = maxByMem
+	if maxByMem < int64(workers) {
+		workers = int(maxByMem)
 	}
 	return workers
 }
@@ -255,7 +425,7 @@ func resolveGlobalSortMergeBucketWorkersAndBudget(explicitMemBudget int64, nonEm
 func resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget int64, nonEmptyBuckets int, cols []ColumnStoreColumn, targetRows int) (int, int64) {
 	var rawAutoTotalBudget int64
 	if explicitMemBudget <= 0 {
-		rawAutoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
 	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 		explicitMemBudget,
@@ -278,8 +448,8 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 	targetRows int,
 ) (int, int64) {
 	autoTotalBudget := rawAutoTotalBudget
-	if explicitMemBudget <= 0 && autoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
-		autoTotalBudget = maxGlobalSortPhase3AutoTotalBudgetBytes
+	if explicitMemBudget <= 0 {
+		autoTotalBudget = resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget)
 	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		explicitMemBudget,
@@ -338,12 +508,12 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 
 	if explicitMemBudget > 0 {
 		if workersOverride <= 0 {
-			maxByMem := int(explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes)
+			maxByMem := explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes
 			if maxByMem < 1 {
 				maxByMem = 1
 			}
-			if maxByMem < workers {
-				workers = maxByMem
+			if maxByMem < int64(workers) {
+				workers = int(maxByMem)
 			}
 		}
 		perWorkerBudget := explicitMemBudget / int64(workers)
@@ -361,17 +531,21 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		autoPerWorkerTargetBytes = globalSortMergeAutoPerWorkerTargetBytes
 	}
 	if workersOverride <= 0 {
-		maxByMem := int(totalBudget / autoPerWorkerTargetBytes)
+		maxByMem := totalBudget / autoPerWorkerTargetBytes
 		if maxByMem < 1 {
 			maxByMem = 1
 		}
-		if maxByMem < workers {
-			workers = maxByMem
+		if maxByMem < int64(workers) {
+			workers = int(maxByMem)
 		}
 	}
 	perWorkerBudget := totalBudget / int64(workers)
-	if perWorkerBudget > defaultGlobalSortMergeMemoryBudgetBytes {
-		perWorkerBudget = defaultGlobalSortMergeMemoryBudgetBytes
+	maxPerWorker := int64(defaultGlobalSortMergeMemoryBudgetBytes)
+	if totalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+		maxPerWorker = maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
+	}
+	if perWorkerBudget > maxPerWorker {
+		perWorkerBudget = maxPerWorker
 	}
 	if perWorkerBudget < 1 {
 		perWorkerBudget = 1
@@ -2649,14 +2823,31 @@ func inMemBucketsFitBudgetWithSortScratch(
 }
 
 func resolveGlobalSortInMemScatterTotalBudget(explicitMemBudget int64) int64 {
+	var rawAutoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitMemBudget, rawAutoTotalBudget)
+}
+
+func resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitMemBudget, rawAutoTotalBudget int64) int64 {
 	if explicitMemBudget > 0 {
 		return explicitMemBudget
 	}
-	budget := resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
-	if budget > maxGlobalSortInMemAutoTotalBudgetBytes {
-		budget = maxGlobalSortInMemAutoTotalBudgetBytes
+	if rawAutoTotalBudget <= globalSortHighRAMAutoBudgetThresholdBytes {
+		if rawAutoTotalBudget > maxGlobalSortInMemAutoTotalBudgetBytes {
+			return maxGlobalSortInMemAutoTotalBudgetBytes
+		}
+		return rawAutoTotalBudget
 	}
-	return budget
+	scaled := rawAutoTotalBudget / 2
+	if scaled > maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		scaled = maxGlobalSortInMemHighRAMAutoTotalBudgetBytes
+	}
+	if scaled < maxGlobalSortInMemAutoTotalBudgetBytes {
+		scaled = maxGlobalSortInMemAutoTotalBudgetBytes
+	}
+	return scaled
 }
 
 func estimateGlobalSortSpillChunkBytes(cols []ColumnStoreColumn, partIDs *globalSortPartIDs, n int) int {
@@ -7237,8 +7428,9 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if numBuckets < 1 {
 		numBuckets = 1
 	}
-	if numBuckets > globalSortMaxSpillBuckets {
-		numBuckets = globalSortMaxSpillBuckets
+	maxSpillBuckets := resolveGlobalSortMaxSpillBuckets(opts.GlobalSortMergeMemoryBudgetBytes)
+	if numBuckets > maxSpillBuckets {
+		numBuckets = maxSpillBuckets
 	}
 
 	view, err := c.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
@@ -7491,6 +7683,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 			}
 			defer closeAllWriters()
+			spillBufBytes := resolveGlobalSortSpillWriterBufBytes(bucketCount)
 			for b := 0; b < bucketCount; b++ {
 				p := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d.spill", b))
 				fh, err := os.Create(p)
@@ -7500,7 +7693,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				writers[b] = &globalSortSpillBucketWriter{
 					path: p,
 					file: fh,
-					bw:   bufio.NewWriterSize(fh, globalSortSpillBufBytes),
+					bw:   bufio.NewWriterSize(fh, spillBufBytes),
 				}
 			}
 

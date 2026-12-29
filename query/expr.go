@@ -3078,6 +3078,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			return res, nil
 		}
+		if !reparseStrings {
+			return NullValue(), nil
+		}
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}

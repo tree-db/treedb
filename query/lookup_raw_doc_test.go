@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -197,4 +198,174 @@ func TestLookupSpec_RawDocAsValidationAndIndexedForeignFields(t *testing.T) {
 		t.Fatalf("CreateIndex: %v", err)
 	}
 	checkPlan("indexed")
+}
+
+func TestLookupSpec_RawDocFieldsLiteralKeysDecimal128AndEscapedForeignFields(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	// 1. JSON lookup with both literal dotted key "a.b" and nested "a": {"b": ...},
+	// plus dollar-prefixed "$p" and whitespace-padded " w ":
+	// - RawDocFields must treat each entry as a literal top-level key.
+	// - ForeignFields with escaped `a\.b` alongside nested `a.b` must rebuild
+	//   distinct literal vs nested keys in the projected foreign object.
+	for _, name := range []string{"lit_left_json", "lit_right_json"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	lj, _ := mgr.OpenCollection("lit_left_json")
+	rj, _ := mgr.OpenCollection("lit_right_json")
+	if _, err := lj.Insert([]byte("l1"), []byte(`{"k":1}`)); err != nil {
+		t.Fatalf("insert left json: %v", err)
+	}
+	if _, err := rj.Insert([]byte("r1"), []byte(`{"k":1,"a.b":"lit_ab","a":{"b":"nested_ab"},"$p":"dollar_val"," w ":"space_val"}`)); err != nil {
+		t.Fatalf("insert right json: %v", err)
+	}
+
+	jsonPlan := query.QueryPlan{
+		CollectionName: "lit_left_json",
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "lit_right_json",
+			LocalField:        "k",
+			ForeignField:      "k",
+			As:                "r",
+			RawDocAs:          "raw",
+			ForeignFields:     []string{`a\.b`, `a.b`},
+			RawDocFields:      []string{"a.b", "$p", " w "},
+			JoinKind:          query.JoinInner,
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "raw_lit", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("a.b")))},
+			{Name: "raw_nested", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("a")), query.Lit(query.StringValue("b")))},
+			{Name: "raw_dollar", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("$p")))},
+			{Name: "raw_space", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue(" w ")))},
+			{Name: "r_lit", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("r"), query.Lit(query.StringValue("a.b")))},
+			{Name: "r_nested", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("r"), query.Lit(query.StringValue("a")), query.Lit(query.StringValue("b")))},
+		},
+	}
+	cp, err := query.Compile(lj, mgr, jsonPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile jsonPlan: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute jsonPlan: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("jsonPlan rows=%d want 1", len(res.Rows))
+	}
+	v := res.Rows[0].Values
+	if v[0].AsString() != "lit_ab" {
+		t.Fatalf("raw['a.b'] = %v, want lit_ab", v[0])
+	}
+	if !v[1].IsNullOrMissing() {
+		t.Fatalf("raw['a']['b'] = %v, want NULL/missing (RawDocFields must not split dotted keys into nested objects)", v[1])
+	}
+	if v[2].AsString() != "dollar_val" {
+		t.Fatalf("raw['$p'] = %v, want dollar_val", v[2])
+	}
+	if v[3].AsString() != "space_val" {
+		t.Fatalf("raw[' w '] = %v, want space_val", v[3])
+	}
+	if v[4].AsString() != "lit_ab" {
+		t.Fatalf("r['a.b'] = %v, want lit_ab", v[4])
+	}
+	if v[5].AsString() != "nested_ab" {
+		t.Fatalf("r['a']['b'] = %v, want nested_ab", v[5])
+	}
+
+	// 2. BSON lookup with uint64-range Decimal128 (9223372036854775808):
+	// RawDocFields restriction must decode identically to unrestricted RawDocAs.
+	for _, name := range []string{"lit_left_bson", "lit_right_bson"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	lb, _ := mgr.OpenCollection("lit_left_bson")
+	rb, _ := mgr.OpenCollection("lit_right_bson")
+	lbDoc, err := bson.Marshal(bson.D{{Key: "k", Value: int64(1)}})
+	if err != nil {
+		t.Fatalf("marshal left bson: %v", err)
+	}
+	decU64, err := bson.ParseDecimal128("9223372036854775808")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	rbDoc, err := bson.Marshal(bson.D{
+		{Key: "k", Value: int64(1)},
+		{Key: "big", Value: decU64},
+		{Key: "a.b", Value: "bson_lit_ab"},
+		{Key: "a", Value: bson.D{{Key: "b", Value: "bson_nested_ab"}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal right bson: %v", err)
+	}
+	if _, err := lb.Insert([]byte("lb1"), lbDoc); err != nil {
+		t.Fatalf("insert left bson: %v", err)
+	}
+	if _, err := rb.Insert([]byte("rb1"), rbDoc); err != nil {
+		t.Fatalf("insert right bson: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		rawDocFields []string
+	}{
+		{name: "full_RawDocAs", rawDocFields: nil},
+		{name: "restricted_RawDocFields", rawDocFields: []string{"big", "a.b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bPlan := query.QueryPlan{
+				CollectionName: "lit_left_bson",
+				Lookup: &query.LookupSpec{
+					ForeignCollection: "lit_right_bson",
+					LocalField:        "k",
+					ForeignField:      "k",
+					As:                "r",
+					RawDocAs:          "raw",
+					RawDocFields:      tc.rawDocFields,
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "big", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("big")))},
+					{Name: "lit", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("a.b")))},
+				},
+			}
+			bcp, err := query.Compile(lb, mgr, bPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			bres, err := bcp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(bres.Rows) != 1 {
+				t.Fatalf("rows=%d want 1", len(bres.Rows))
+			}
+			gotBig := bres.Rows[0].Values[0]
+			gotLit := bres.Rows[0].Values[1]
+			if gotBig.Kind != query.KindUint64 || gotBig.U64 != 9223372036854775808 {
+				t.Fatalf("big = %v (kind=%v), want uint64(9223372036854775808)", gotBig, gotBig.Kind)
+			}
+			if gotLit.Kind != query.KindString || gotLit.AsString() != "bson_lit_ab" {
+				t.Fatalf("a.b = %v, want bson_lit_ab", gotLit)
+			}
+		})
+	}
 }

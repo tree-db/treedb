@@ -1763,3 +1763,128 @@ func TestDocLiteralPath_BoundNULPathAndBSONLookupRawDocProjectionAndMemRawSlotIs
 	checkMemRawIso("tx_window", tx.Query)
 	_ = tx.Rollback()
 }
+
+func TestDocLiteralPath_EscapedStructuredProjectionsAndStrictSlotNoStringReparse(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Escaped structured values (objects & arrays) under literal dotted and
+	// backslash-containing columns in both SELECT (direct + memTable) and RETURNING.
+	declaredCols := []string{"id", "a.b", `a\b`}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "esc_struct_doc",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &declaredCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection esc_struct_doc: %v", err)
+	}
+	scol, _ := mgr.OpenCollection("esc_struct_doc")
+	if _, err := scol.Insert([]byte("s1"), []byte(`{"id":1,"a.b":{"nested":42},"a\\b":[10,20],"a":{"b":{"nested":999}}}`)); err != nil {
+		t.Fatalf("Insert s1: %v", err)
+	}
+
+	var gotDot, gotBS string
+	if err := db.QueryRow(`SELECT "a.b", "a\b" FROM esc_struct_doc WHERE id = 1`).Scan(&gotDot, &gotBS); err != nil {
+		t.Fatalf("SELECT escaped structured cols: %v", err)
+	}
+	if !strings.Contains(gotDot, "42") || strings.Contains(gotDot, "999") {
+		t.Fatalf("SELECT \"a.b\" = %q, want object containing 42 (not nested 999)", gotDot)
+	}
+	if !strings.Contains(gotBS, "10") || !strings.Contains(gotBS, "20") {
+		t.Fatalf("SELECT \"a\\b\" = %q, want array [10,20]", gotBS)
+	}
+
+	// Window / memTable declared-schema loader path.
+	var winDot, winBS string
+	var rn int64
+	if err := db.QueryRow(`SELECT "a.b", "a\b", ROW_NUMBER() OVER (ORDER BY id) FROM esc_struct_doc`).Scan(&winDot, &winBS, &rn); err != nil {
+		t.Fatalf("window SELECT escaped structured cols: %v", err)
+	}
+	if !strings.Contains(winDot, "42") || strings.Contains(winDot, "999") || !strings.Contains(winBS, "10") || rn != 1 {
+		t.Fatalf("window SELECT = (%q, %q, %d), want (42-obj, [10,20], 1)", winDot, winBS, rn)
+	}
+
+	// RETURNING path on DELETE.
+	var retDot, retBS string
+	if err := db.QueryRow(`DELETE FROM esc_struct_doc WHERE id = 1 RETURNING "a.b", "a\b"`).Scan(&retDot, &retBS); err != nil {
+		t.Fatalf("DELETE RETURNING escaped structured cols: %v", err)
+	}
+	if !strings.Contains(retDot, "42") || strings.Contains(retDot, "999") || !strings.Contains(retBS, "10") {
+		t.Fatalf("DELETE RETURNING = (%q, %q), want (42-obj, [10,20])", retDot, retBS)
+	}
+
+	// 2. Strict slot shortcut must NOT reparse a JSON string stored in column `a`
+	// as a JSON object when evaluating JSON_EXTRACT(d, '$.a.b') or JSON_EXTRACT(_doc, '$.a.b').
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "strict_slot_str",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection strict_slot_str: %v", err)
+	}
+	strCol, _ := mgr.OpenCollection("strict_slot_str")
+	// Row 1: `a` is a string whose content looks like JSON `{"b":1}` -> $.a.b MUST be NULL.
+	// Row 2: `a` is an actual JSON object `{"b":2}` -> $.a.b MUST be 2.
+	if _, err := strCol.Insert([]byte("r1"), []byte(`{"id":1,"a":"{\"b\":1}"}`)); err != nil {
+		t.Fatalf("Insert r1: %v", err)
+	}
+	if _, err := strCol.Insert([]byte("r2"), []byte(`{"id":2,"a":{"b":2}}`)); err != nil {
+		t.Fatalf("Insert r2: %v", err)
+	}
+
+	// Test both qualified-root (d) and _doc shortcut forms via window/memTable
+	// as well as a CTE that projects `a` without `_doc` (exercising the no-_doc
+	// JSON_EXTRACT_KEYS_STRICT fallback directly).
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "qualified_root_window",
+			sql:  `SELECT id, JSON_EXTRACT(d, '$.a.b'), ROW_NUMBER() OVER (ORDER BY id) FROM strict_slot_str AS d ORDER BY id`,
+		},
+		{
+			name: "doc_root_window",
+			sql:  `SELECT id, JSON_EXTRACT(_doc, '$.a.b'), ROW_NUMBER() OVER (ORDER BY id) FROM strict_slot_str ORDER BY id`,
+		},
+		{
+			name: "cte_without_doc_slot",
+			sql:  `WITH s AS (SELECT id, a FROM strict_slot_str) SELECT id, JSON_EXTRACT(s, '$.a.b'), ROW_NUMBER() OVER (ORDER BY id) FROM s ORDER BY id`,
+		},
+	}
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := db.Query(tc.sql)
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			defer func() { _ = rows.Close() }()
+			type rec struct {
+				id  int64
+				val stdsql.NullInt64
+				rn  int64
+			}
+			var got []rec
+			for rows.Next() {
+				var r rec
+				if err := rows.Scan(&r.id, &r.val, &r.rn); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
+				got = append(got, r)
+			}
+			if len(got) != 2 {
+				t.Fatalf("len=%d want 2", len(got))
+			}
+			if got[0].id != 1 || got[0].val.Valid {
+				t.Fatalf("row0 (string a) = %+v, want id=1 val=NULL", got[0])
+			}
+			if got[1].id != 2 || !got[1].val.Valid || got[1].val.Int64 != 2 {
+				t.Fatalf("row1 (object a) = %+v, want id=2 val=2", got[1])
+			}
+		})
+	}
+}

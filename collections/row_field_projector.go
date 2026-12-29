@@ -366,6 +366,13 @@ func (c *Collection) tryBuildRowSchemaFastPlanForRead(root *projectorPathNode, r
 	return rowTplID, plan, true
 }
 
+// SplitEscapedFieldPath decodes a RowFieldProjector escaped field path (where
+// `\.` represents a literal `.` and `\\` represents a literal `\`) into its
+// unescaped path segments.
+func SplitEscapedFieldPath(rawPath string) ([]string, error) {
+	return projSplitEscapedFieldPath(rawPath)
+}
+
 func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
 	if rawPath == "" {
 		return nil, errors.New("collections: invalid empty field path")

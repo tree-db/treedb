@@ -1609,6 +1609,30 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	return mergedMatches, true, nil
 }
 
+func decodeJSONBytesAsObjectSelected(jsonDoc []byte, fields []string, decodeExtJSON bool) (Value, error) {
+	wanted := make(map[string]struct{}, len(fields))
+	for _, fn := range fields {
+		wanted[fn] = struct{}{}
+	}
+	kv := make([]Value, 0, len(wanted)*2)
+	err := jsonparser.ObjectEach(jsonDoc, func(key, val []byte, dt jsonparser.ValueType, _ int) error {
+		k := string(key)
+		if _, ok := wanted[k]; !ok {
+			return nil
+		}
+		qv, err := parseJSONParserValueOpts(val, dt, nil, decodeExtJSON)
+		if err != nil {
+			return err
+		}
+		kv = append(kv, StringValue(k), CloneValueOwned(qv))
+		return nil
+	})
+	if err != nil {
+		return NullValue(), err
+	}
+	return ObjectValue(kv), nil
+}
+
 func decodeLookupRawDoc(
 	format collections.DocumentFormat,
 	rawDoc []byte,
@@ -1620,50 +1644,54 @@ func decodeLookupRawDoc(
 	if len(fields) == 0 {
 		return decodeDocumentAsObjectOpts(format, nil, rawDoc, mat, scratch, decodeExtJSON, false)
 	}
-	hasNested := false
-	for _, fn := range fields {
-		if strings.Contains(fn, ".") {
-			hasNested = true
-			break
-		}
+	if len(rawDoc) == 0 {
+		return ObjectValue(nil), nil
 	}
-	if !hasNested {
+	switch format {
+	case collections.DocumentFormatBSON:
+		seen := make(map[string]struct{}, len(fields))
 		kv := make([]Value, 0, len(fields)*2)
+		doc := bsoncore.Document(rawDoc)
 		for _, fn := range fields {
-			fv, err := extractStructuredFieldValue(format, rawDoc, fn, mat, scratch, decodeExtJSON)
+			if _, dup := seen[fn]; dup {
+				continue
+			}
+			seen[fn] = struct{}{}
+			rv, err := doc.LookupErr(fn)
+			if err != nil {
+				continue
+			}
+			qv, err := bsonCoreValueToQueryValueOpts(rv, nil, decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}
-			if fv.Kind == KindMissing {
-				continue
-			}
-			kv = append(kv, StringValue(fn), CloneValueOwned(fv))
+			kv = append(kv, StringValue(fn), qv)
 		}
 		return ObjectValue(kv), nil
-	}
-	var root []Value
-	for _, fn := range fields {
-		fv, err := extractStructuredFieldValue(format, rawDoc, fn, mat, scratch, decodeExtJSON)
+	case collections.DocumentFormatTemplateV1:
+		if mat == nil {
+			return NullValue(), fmt.Errorf("%w: template-v1 object decode requires JSON materializer", ErrUnsupportedPlan)
+		}
+		var err error
+		scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], rawDoc)
 		if err != nil {
-			return Value{}, err
+			return NullValue(), err
 		}
-		if fv.Kind == KindMissing {
-			continue
-		}
-		root = setNestedObjectField(root, strings.Split(fn, "."), CloneValueOwned(fv))
+		return decodeJSONBytesAsObjectSelected(scratch.JSONBuf, fields, decodeExtJSON)
+	default:
+		return decodeJSONBytesAsObjectSelected(rawDoc, fields, decodeExtJSON)
 	}
-	return ObjectValue(root), nil
 }
 
 func buildProjectedForeignObject(fields []string, vals []Value) Value {
-	hasNested := false
+	hasNestedOrEscaped := false
 	for _, fn := range fields {
-		if strings.Contains(fn, ".") {
-			hasNested = true
+		if strings.ContainsAny(fn, ".\\") {
+			hasNestedOrEscaped = true
 			break
 		}
 	}
-	if !hasNested {
+	if !hasNestedOrEscaped {
 		kv := make([]Value, 0, len(fields)*2)
 		for i, fn := range fields {
 			kv = append(kv, StringValue(fn), vals[i])
@@ -1672,7 +1700,10 @@ func buildProjectedForeignObject(fields []string, vals []Value) Value {
 	}
 	var root []Value
 	for i, fn := range fields {
-		parts := strings.Split(fn, ".")
+		parts, err := collections.SplitEscapedFieldPath(fn)
+		if err != nil {
+			parts = []string{fn}
+		}
 		root = setNestedObjectField(root, parts, vals[i])
 	}
 	return ObjectValue(root)
@@ -1746,7 +1777,10 @@ func extractStructuredFieldValue(
 	if len(rawDoc) == 0 {
 		return MissingValue(), nil
 	}
-	parts := splitUnnestPath(fieldPath)
+	parts, err := collections.SplitEscapedFieldPath(fieldPath)
+	if err != nil {
+		parts = splitUnnestPath(fieldPath)
+	}
 	if len(parts) == 0 {
 		return MissingValue(), nil
 	}
@@ -1783,12 +1817,63 @@ func extractStructuredFieldValue(
 		}
 		scratch.JSONBuf = jsonDoc[:0]
 	}
-	val, dt, _, err := jsonparser.Get(jsonDoc, parts...)
-	if err != nil {
-		if err == jsonparser.KeyPathNotFoundError {
+	needsObjectWalk := false
+	for _, seg := range parts {
+		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
+			needsObjectWalk = true
+			break
+		}
+	}
+	if !needsObjectWalk {
+		val, dt, _, err := jsonparser.Get(jsonDoc, parts...)
+		if err != nil {
+			if err == jsonparser.KeyPathNotFoundError {
+				return MissingValue(), nil
+			}
+			return Value{}, err
+		}
+		return parseJSONParserValueOpts(val, dt, &scratch.RowArena, decodeExtJSON)
+	}
+	cur := jsonDoc
+	dt := jsonparser.Object
+	for _, seg := range parts {
+		if dt != jsonparser.Object {
 			return MissingValue(), nil
 		}
-		return Value{}, err
+		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
+			var foundVal []byte
+			var foundType jsonparser.ValueType
+			found := false
+			err := jsonparser.ObjectEach(cur, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+				if found {
+					return nil
+				}
+				if string(key) == seg {
+					foundVal = value
+					foundType = dataType
+					found = true
+				}
+				return nil
+			})
+			if err != nil {
+				return Value{}, err
+			}
+			if !found {
+				return MissingValue(), nil
+			}
+			cur = foundVal
+			dt = foundType
+			continue
+		}
+		nextVal, nextType, _, err := jsonparser.Get(cur, seg)
+		if err != nil {
+			if err == jsonparser.KeyPathNotFoundError {
+				return MissingValue(), nil
+			}
+			return Value{}, err
+		}
+		cur = nextVal
+		dt = nextType
 	}
-	return parseJSONParserValueOpts(val, dt, &scratch.RowArena, decodeExtJSON)
+	return parseJSONParserValueOpts(cur, dt, &scratch.RowArena, decodeExtJSON)
 }

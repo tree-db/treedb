@@ -517,7 +517,7 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 }
 
 func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
-	const idf = 1.5
+	var idf float64 = 1.5
 	wantMax := idf * (textSearchBM25K1 + 1)
 	if got := textV2BM25FSaturate(idf, math.MaxFloat64); got != wantMax || math.IsNaN(got) || math.IsInf(got, 0) {
 		t.Fatalf("saturate(MaxFloat64) = %v, want %v", got, wantMax)

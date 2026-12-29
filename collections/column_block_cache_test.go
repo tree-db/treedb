@@ -3259,6 +3259,59 @@ func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCy
 		assertColumnBlockCacheInvariants(t, cache)
 	})
 
+	t.Run("overlapping_gc_inside_chunk_defers_without_double_trimming", func(t *testing.T) {
+		const (
+			maxBytes = int64(32 << 20)
+			simLimit = int64(20 << 20) // highWater = 15.6 MiB, targetUsed = 13 MiB, floor = 1.25 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+		populate720(t, cache)
+
+		var gcCycle atomic.Uint64
+		gcCycle.Store(1)
+		var chunks atomic.Int32
+		var bumped sync.Once
+		// Keep runtimeUsed well above highWater so foreground hits maxEvicts=512
+		// (incomplete=true), while advancing gcCycle 1 -> 2 *inside* chunk 0.
+		cache.testEvictColdPassHook = func(pass int) {
+			if pass == 0 {
+				bumped.Do(func() {
+					gcCycle.Store(2)
+				})
+			}
+		}
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			chunks.Add(1)
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return 25 << 20, gcCycle.Load(), true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		// Because GC cycle 2 overlapped chunk 0, chunk 0's unlinked victims may
+		// still be counted in runtimeUsed; trim must defer after chunk 0 instead
+		// of zeroing unlinkedInCycle and launching chunk 1 to double-trim.
+		if got := chunks.Load(); got != 1 {
+			t.Fatalf("expected trim to defer after overlapping-GC chunk 0 (1 chunk), got %d chunks", got)
+		}
+		if got := cache.lastTrimGCCycle.Load(); got != 2 {
+			t.Fatalf("lastTrimGCCycle=%d want 2", got)
+		}
+		after := cache.residentBytes.Load()
+		if active := cache.Stats().ActiveEntries; active < 150 {
+			t.Fatalf("overlapping-GC trim over-evicted: active=%d want >=150", active)
+		}
+		// Another call in cycle 2 must stay blocked until cycle > 2.
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+		if got := cache.residentBytes.Load(); got != after {
+			t.Fatalf("same-cycle call after overlapping-GC defer evicted more bytes: before=%d after=%d", after, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
 	t.Run("zero_limit_partial_target_preserves_cursor_across_chunks", func(t *testing.T) {
 		const (
 			maxBytes = int64(64 << 20)
@@ -3985,6 +4038,145 @@ func TestColumnBlockCache_512ShardsMultiChunkSweepReachesLateShards(t *testing.T
 		t.Fatal("512-shard multi-chunk sweep stopped before reaching cold victims in shards 400..511")
 	}
 	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_BackgroundRevisitsShardGainingEntriesDuringTrim(t *testing.T) {
+	smallVals := make([]int64, 512) // ~4 KiB shared read-only payload
+	smallVals[0] = int64(1) << 40
+
+	t.Run("empty_shard_gains_entry_during_trim", func(t *testing.T) {
+		const (
+			maxBytes = int64(64 << 20)
+			simLimit = int64(128 << 20)
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		cid := cache.internCol("revisit_empty")
+		pk := i5BlockCachePartKey("/tmp/revisit_empty", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		// Reserve two keys mapping to shard 0 (starts empty) and populate shard 1
+		// with 520 entries (> 512 foreground eviction cap).
+		var shard0Keys []columnBlockCompactKey
+		var entryBytes int64
+		placedS1 := 0
+		for gidx := int32(0); len(shard0Keys) < 2 || placedS1 < 520; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si == 0 && len(shard0Keys) < 2 {
+				shard0Keys = append(shard0Keys, ck)
+			} else if si == 1 && placedS1 < 520 {
+				g := newColumnBlockCachedInt64Granule(smallVals, nil, nil)
+				entryBytes = g.approxBytes
+				if !cache.putGranuleCompact(ck, g) {
+					t.Fatalf("put shard 1 entry %d failed", placedS1)
+				}
+				placedS1++
+			}
+		}
+
+		// Floor = 1 entry. Foreground evicts 512 from shard 1 (8 left), then
+		// 2 entries are admitted into empty shard 0 (10 total -> 9 above floor),
+		// so background trim must revisit shard 0 and evict shard0Keys[0].
+		cache.memTrimFloorCap = entryBytes
+		var inserted sync.Once
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			inserted.Do(func() {
+				for i, ck := range shard0Keys {
+					if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+						t.Errorf("concurrent insert %d into shard 0 failed", i)
+					}
+				}
+			})
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if _, ok := cache.getGranuleCompact(shard0Keys[0]); ok {
+			t.Fatal("background trim skipped shard 0 that started empty and gained entries during trim")
+		}
+		if _, ok := cache.getGranuleCompact(shard0Keys[1]); !ok {
+			t.Fatal("expected newest entry in shard 0 to survive at 1-entry floor")
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("done_shard_gains_entry_during_trim", func(t *testing.T) {
+		const (
+			maxBytes = int64(64 << 20)
+			simLimit = int64(256 << 20) // maxBytes/4 = 16 MiB, limit/16 = 16 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		bigVals := make([]int64, 768<<10) // ~6 MiB oversized entry
+		bigVals[0] = int64(1) << 40
+
+		cid := cache.internCol("revisit_done")
+		pk := i5BlockCachePartKey("/tmp/revisit_done", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		// Put 1 oversized 6 MiB entry in shard 0 (so chunk 0 marks shard 0 done
+		// with doneAdmitSeq[0]), reserve a second shard 0 key for concurrent
+		// admission, and put 550 small 4 KiB entries in shard 1.
+		var bigKey, newShard0Key columnBlockCompactKey
+		foundBig, foundNewS0 := false, false
+		placedS1 := 0
+		for gidx := int32(0); !foundBig || !foundNewS0 || placedS1 < 550; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si == 0 && !foundBig {
+				if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+					t.Fatal("put big shard 0 entry failed")
+				}
+				bigKey = ck
+				foundBig = true
+			} else if si == 0 && !foundNewS0 {
+				newShard0Key = ck
+				foundNewS0 = true
+			} else if si == 1 && placedS1 < 550 {
+				if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+					t.Fatalf("put shard 1 entry %d failed", placedS1)
+				}
+				placedS1++
+			}
+		}
+
+		// Initial resident ~8.4 MiB. Set floor = resident - 4 MiB so 6 MiB entry
+		// is oversized (shard 0 marked done), while the concurrently admitted 4 KiB
+		// entry in shard 0 fits comfortably and bumps shard 0's admitSeq.
+		before := cache.residentBytes.Load()
+		cache.memTrimFloorCap = before - (4 << 20)
+		if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
+			t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+		}
+
+		var inserted sync.Once
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			inserted.Do(func() {
+				if !cache.putGranuleCompact(newShard0Key, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+					t.Errorf("concurrent insert into done shard 0 failed")
+				}
+			})
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if _, ok := cache.getGranuleCompact(bigKey); !ok {
+			t.Fatal("oversized 6 MiB entry in shard 0 should remain resident")
+		}
+		if _, ok := cache.getGranuleCompact(newShard0Key); ok {
+			t.Fatal("background trim failed to reopen shard 0 via admitSeq and evict newly admitted fitting entry")
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
 }
 
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {

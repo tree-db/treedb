@@ -176,3 +176,135 @@ func TestRemoveCoveredCommandWALSegmentsParallelMultiSegmentAndPartialError(t *t
 		}
 	})
 }
+
+func TestRemoveCoveredCommandWALSegmentsDefersPerLaneAnchorUntilAfterDirSync(t *testing.T) {
+	t.Run("dir_sync_before_anchor_unlink", func(t *testing.T) {
+		dir := t.TempDir()
+		registry := rootpublication.NewIdentityPinRegistry()
+		const n = 3
+		decisions := make([]commandWALSegmentCleanupDecision, n)
+		for i := 0; i < n; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("commit-l0-%06d.log", i+1))
+			if err := os.WriteFile(p, []byte("closed-segment"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			f, err := os.Open(p)
+			if err != nil {
+				t.Fatalf("open %s: %v", p, err)
+			}
+			id, err := rootpublication.StableIdentityFromFile(f)
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("identity %s: %v", p, err)
+			}
+			decisions[i] = commandWALSegmentCleanupDecision{
+				Path:            p,
+				Covered:         true,
+				file:            f,
+				identity:        id,
+				lane:            0,
+				seq:             uint64(i + 1),
+				generationKnown: true,
+			}
+		}
+		anchorPath := decisions[n-1].Path
+
+		var dirSynced atomic.Bool
+		var anchorUnlinkedBeforeSync atomic.Bool
+		var earlierUnlinked atomic.Int32
+		origRemove := commandWALSegmentRemoveFn
+		origSyncDir := syncDirFn
+		commandWALSegmentRemoveFn = func(path string) error {
+			if path == anchorPath {
+				if !dirSynced.Load() {
+					anchorUnlinkedBeforeSync.Store(true)
+				}
+			} else {
+				earlierUnlinked.Add(1)
+			}
+			return os.Remove(path)
+		}
+		syncDirFn = func(syncPath string) error {
+			if syncPath == dir {
+				if earlierUnlinked.Load() != n-1 {
+					return fmt.Errorf("dir sync ran before all earlier segments unlinked: %d/%d", earlierUnlinked.Load(), n-1)
+				}
+				dirSynced.Store(true)
+			}
+			return nil
+		}
+		defer func() {
+			commandWALSegmentRemoveFn = origRemove
+			syncDirFn = origSyncDir
+		}()
+
+		got, err := removeCoveredCommandWALSegmentsWithRegistry(decisions, registry)
+		if err != nil {
+			t.Fatalf("removeCoveredCommandWALSegmentsWithRegistry: %v", err)
+		}
+		if !dirSynced.Load() {
+			t.Fatalf("expected WAL directory sync between Wave 1 (older segments) and Wave 2 (anchor)")
+		}
+		if anchorUnlinkedBeforeSync.Load() {
+			t.Fatalf("anchor segment %s was unlinked before WAL directory sync barrier", anchorPath)
+		}
+		for i, d := range got {
+			if !d.Removed || d.Error != "" {
+				t.Fatalf("decision[%d]: removed=%v err=%q", i, d.Removed, d.Error)
+			}
+		}
+	})
+
+	t.Run("wave1_failure_preserves_anchor", func(t *testing.T) {
+		dir := t.TempDir()
+		registry := rootpublication.NewIdentityPinRegistry()
+		const n = 3
+		decisions := make([]commandWALSegmentCleanupDecision, n)
+		for i := 0; i < n; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("commit-l0-%06d.log", i+1))
+			if err := os.WriteFile(p, []byte("closed-segment"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			f, err := os.Open(p)
+			if err != nil {
+				t.Fatalf("open %s: %v", p, err)
+			}
+			id, err := rootpublication.StableIdentityFromFile(f)
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("identity %s: %v", p, err)
+			}
+			decisions[i] = commandWALSegmentCleanupDecision{
+				Path:            p,
+				Covered:         true,
+				file:            f,
+				identity:        id,
+				lane:            0,
+				seq:             uint64(i + 1),
+				generationKnown: true,
+			}
+		}
+		failPath := decisions[0].Path
+		anchorPath := decisions[n-1].Path
+		injected := errors.New("injected wave1 unlink failure")
+		origRemove := commandWALSegmentRemoveFn
+		commandWALSegmentRemoveFn = func(path string) error {
+			if path == failPath {
+				return injected
+			}
+			return os.Remove(path)
+		}
+		defer func() { commandWALSegmentRemoveFn = origRemove }()
+
+		got, err := removeCoveredCommandWALSegmentsWithRegistry(decisions, registry)
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected wave1 error, got %v", err)
+		}
+		if got[n-1].Removed {
+			t.Fatalf("expected anchor %s to remain untouched on wave1 failure", anchorPath)
+		}
+		if _, statErr := os.Stat(anchorPath); statErr != nil {
+			t.Fatalf("expected anchor file %s to remain on disk after wave1 failure, statErr=%v", anchorPath, statErr)
+		}
+	})
+}

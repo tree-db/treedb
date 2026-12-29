@@ -6733,7 +6733,11 @@ func (db *DB) closeCommandWALCheckpointPrefix(sealed commitlog.SealedRotationDeb
 }
 
 func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync bool) (rotated, advanced bool, err error) {
-	return db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, deferCoveredRelaxedRotationSync, false)
+	// Immediate-cleanup checkpoints drop raw-publish before cleanup runs, so
+	// cleanup may decline (e.g. pinned segments) or crash before unlinking.
+	// Always keep one synced same-lane recovery anchor while still skipping
+	// earlier superseded relaxed rotation syncs on single-lane journals.
+	return db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, deferCoveredRelaxedRotationSync, true)
 }
 
 func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync, requireDurableAnchor bool) (rotated, advanced bool, err error) {

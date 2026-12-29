@@ -12034,12 +12034,14 @@ type DB struct {
 	// StartAutoCheckpoint notification reconfiguration.
 	autoCheckpointWorkerMaxWALBytes atomic.Int64
 	autoCheckpointWorkerInterval    atomic.Int64
-	commandWALCleanupPending        atomic.Bool
-	commandWALCleanupActive         atomic.Bool
-	commandWALCleanupRequests       atomic.Uint64
-	commandWALCleanupCoalesced      atomic.Uint64
-	commandWALCleanupCompletions    atomic.Uint64
-	commandWALCleanupRetries        atomic.Uint64
+	commandWALCleanupPending               atomic.Bool
+	commandWALCleanupActive                atomic.Bool
+	commandWALCleanupRequests              atomic.Uint64
+	commandWALCleanupCoalesced             atomic.Uint64
+	commandWALCleanupCompletions           atomic.Uint64
+	commandWALCleanupRetries               atomic.Uint64
+	commandWALCleanupDeferredSinceUnixNano atomic.Int64
+	commandWALCleanupDeferTimeoutNanos     atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
 
 	checkpointCutoverLastNanos    atomic.Int64
 	checkpointCutoverMaxNanos     atomic.Int64
@@ -31947,22 +31949,49 @@ func (db *DB) requestCommandWALCleanup() {
 	}
 }
 
+const defaultCommandWALCleanupMaxDeferAge = 5 * time.Second
+
 // runPendingCommandWALCleanup consumes at most one debt bit. It is called only
 // by the existing automatic-checkpoint worker after checkpointContext has
 // released flushMu and cache writer admission. A concurrent new request stays
 // latched for a later worker event rather than being cleared by this pass.
 // Returns true when pending cleanup was deferred because foreground iterators
-// are active (without consuming the pending bit).
+// are active (without consuming the pending bit). Deferral is bounded by age
+// (default 5s) and retained WAL bytes (maxWALBytes/2) so sustained overlapping
+// foreground iterators cannot starve covered WAL reclamation indefinitely.
 func (db *DB) runPendingCommandWALCleanup() bool {
 	if db == nil {
 		return false
 	}
+	if !db.commandWALCleanupPending.Load() {
+		db.commandWALCleanupDeferredSinceUnixNano.Store(0)
+		return false
+	}
 	if db.activeForegroundIterators.Load() > 0 {
-		return db.commandWALCleanupPending.Load()
+		now := time.Now().UnixNano()
+		since := db.commandWALCleanupDeferredSinceUnixNano.Load()
+		if since == 0 {
+			db.commandWALCleanupDeferredSinceUnixNano.CompareAndSwap(0, now)
+			since = db.commandWALCleanupDeferredSinceUnixNano.Load()
+		}
+		maxDefer := time.Duration(db.commandWALCleanupDeferTimeoutNanos.Load())
+		if maxDefer <= 0 {
+			maxDefer = defaultCommandWALCleanupMaxDeferAge
+		}
+		ageExceeded := since > 0 && time.Duration(now-since) >= maxDefer
+		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
+		if maxWAL <= 0 {
+			maxWAL = db.autoCheckpointMaxWALBytes.Load()
+		}
+		bytesExceeded := maxWAL > 0 && db.effectiveWALBytes() >= maxWAL/2
+		if !ageExceeded && !bytesExceeded {
+			return true
+		}
 	}
 	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
 		return false
 	}
+	db.commandWALCleanupDeferredSinceUnixNano.Store(0)
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
 		db.commandWALCleanupPending.Store(true)

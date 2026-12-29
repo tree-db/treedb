@@ -93,13 +93,31 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 		t.Fatalf("expected rotated WAL segments in commandWALDebt before Checkpoint")
 	}
 
+	// Count closed rotated segments before Checkpoint so we can verify that
+	// earlier superseded segments skip fsync while the final same-lane recovery
+	// anchor segment is still synced.
+	activeBefore, _ := d.commandWALActiveSegmentSnapshot()
+	segsBefore, err := listWALSegments(d.dir)
+	if err != nil {
+		t.Fatalf("listWALSegments: %v", err)
+	}
+	rotatedBefore := 0
+	for _, seg := range segsBefore {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && !samePath(seg.path, activeBefore) {
+			rotatedBefore++
+		}
+	}
+	if rotatedBefore < 2 {
+		t.Fatalf("expected >= 2 rotated WAL segments before Checkpoint, got %d", rotatedBefore)
+	}
+
 	syncsBefore := commandWALFileSyncCalls(t, d)
 	if err := d.CheckpointAndConvergeCommandWAL(); err != nil {
 		t.Fatalf("CheckpointAndConvergeCommandWAL: %v", err)
 	}
 	syncsAfter := commandWALFileSyncCalls(t, d)
-	if syncsAfter != syncsBefore {
-		t.Fatalf("expected covered relaxed CheckpointAndConvergeCommandWAL to skip WAL file syncs on superseded segments: before=%d after=%d", syncsBefore, syncsAfter)
+	if delta := syncsAfter - syncsBefore; delta != 1 {
+		t.Fatalf("expected covered relaxed CheckpointAndConvergeCommandWAL to skip N-1 superseded rotation syncs and keep exactly 1 durable anchor sync (rotatedBefore=%d): before=%d after=%d delta=%d", rotatedBefore, syncsBefore, syncsAfter, delta)
 	}
 
 	if err := d.Close(); err != nil {
@@ -212,5 +230,69 @@ func TestCloseCommandWALCheckpointPrefixStillSyncsUnderDurabilityCut(t *testing.
 	}
 	if !synced.Load() {
 		t.Fatalf("expected durabilitycut mode to preserve rotated WAL dependency file syncs, got 0")
+	}
+}
+
+func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                             dir,
+		Durability:                      DurabilityWALOnRelaxed,
+		CommandWAL:                      true,
+		WALMaxSegmentBytes:              64 << 10,
+		FreshRelaxedStandaloneWALStream: true,
+		IndexOuterLeavesInValueLog:      true,
+		DisableBackgroundPrune:          true,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1 << 20,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if d != nil {
+			_ = d.Close()
+		}
+	}()
+
+	const numBatches = 16
+	const keysPerBatch = 16
+	seedRelaxedRotatedCommandWAL(t, d, numBatches, keysPerBatch, 'a')
+
+	// Close the checkpoint prefix with immediate-cleanup options WITHOUT
+	// unlinking covered segments (simulating a pinned segment or crash before
+	// cleanup runs). The final segment containing frontier MUST be synced as a
+	// durable same-lane anchor so recovery succeeds cleanly.
+	syncsBefore := commandWALFileSyncCalls(t, d)
+	if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
+		t.Fatalf("CheckpointForImmediateCommandWALCleanup: %v", err)
+	}
+	syncsAfter := commandWALFileSyncCalls(t, d)
+	if syncsAfter <= syncsBefore {
+		t.Fatalf("expected CheckpointForImmediateCommandWALCleanup to sync durable recovery anchor: before=%d after=%d", syncsBefore, syncsAfter)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	d = nil
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen after immediate-cleanup checkpoint with retained covered segments: %v", err)
+	}
+	defer reopened.Close()
+	for idx := 0; idx < numBatches*keysPerBatch; idx++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(idx))
+		got, err := reopened.Get(k[:])
+		if err != nil {
+			t.Fatalf("Get(%d): %v", idx, err)
+		}
+		if !bytes.Equal(got, relaxedRotatedCommandWALTestValue('a', idx)) {
+			t.Fatalf("Get(%d) mismatch", idx)
+		}
 	}
 }

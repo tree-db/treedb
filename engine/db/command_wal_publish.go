@@ -1732,93 +1732,184 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 		}
 	}
 	allowRecycle := !durabilitycut.Enabled() && commitlog.FixedWALCreationSupported() && isDefaultCommandWALSegmentRemoveFn()
-	if len(leases) > 1 && !durabilitycut.Enabled() {
-		type unlinkResult struct {
-			err     error
-			removed bool
-			staged  *commitlog.RecycledFixedWALStage
+	unlinkWave := func(wave []cleanupLease) error {
+		if len(wave) == 0 {
+			return nil
 		}
-		results := make([]unlinkResult, len(leases))
-		wCount := min(len(leases), 4)
-		if allowRecycle {
-			// Preflight reopened one pathname while holding all the scan
-			// handles. Budget from that descriptor plus the handles just
-			// closed. A recycle worker can hold the parent, the child and
-			// a second child handle for exact-link validation at once.
-			const recycleWorkerDescriptors = 3
-			wCount = min(wCount, (len(leases)+1)/recycleWorkerDescriptors)
-		}
-		var nextIdx atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(wCount)
-		for w := 0; w < wCount; w++ {
-			go func() {
-				defer wg.Done()
-				for {
-					leaseIndex := int(nextIdx.Add(1) - 1)
-					if leaseIndex >= len(leases) {
-						return
-					}
-					decision := &decisions[leases[leaseIndex].decision]
-					current, openErr := os.Open(decision.Path)
-					if openErr != nil {
-						results[leaseIndex].err = errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
-						continue
-					}
-					currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
-					currentInfo, statErr := current.Stat()
-					closeErr := current.Close()
-					if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
-						revalidateErr := errors.Join(identityErr, closeErr)
-						if revalidateErr == nil {
-							revalidateErr = fmt.Errorf("command WAL cleanup target identity changed: %s", filepath.Base(decision.Path))
+		if len(wave) > 1 && !durabilitycut.Enabled() {
+			type unlinkResult struct {
+				err     error
+				removed bool
+				staged  *commitlog.RecycledFixedWALStage
+			}
+			results := make([]unlinkResult, len(wave))
+			wCount := min(len(wave), 4)
+			if allowRecycle {
+				// Preflight reopened one pathname while holding all the scan
+				// handles. Budget from that descriptor plus the handles just
+				// closed. A recycle worker can hold the parent, the child and
+				// a second child handle for exact-link validation at once.
+				const recycleWorkerDescriptors = 3
+				wCount = min(wCount, (len(leases)+1)/recycleWorkerDescriptors)
+			}
+			if wCount < 1 {
+				wCount = 1
+			}
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(wCount)
+			for w := 0; w < wCount; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						leaseIndex := int(nextIdx.Add(1) - 1)
+						if leaseIndex >= len(wave) {
+							return
 						}
-						results[leaseIndex].err = errors.Join(ErrRecoveryRequired, revalidateErr)
-						continue
-					}
-					if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
-						staged, ok, stageErr := commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
-						if stageErr != nil {
-							if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
-								results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
-							} else {
-								results[leaseIndex].err = stageErr
+						decision := &decisions[wave[leaseIndex].decision]
+						current, openErr := os.Open(decision.Path)
+						if openErr != nil {
+							results[leaseIndex].err = errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
+							continue
+						}
+						currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
+						currentInfo, statErr := current.Stat()
+						closeErr := current.Close()
+						if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
+							revalidateErr := errors.Join(identityErr, closeErr)
+							if revalidateErr == nil {
+								revalidateErr = fmt.Errorf("command WAL cleanup target identity changed: %s", filepath.Base(decision.Path))
 							}
+							results[leaseIndex].err = errors.Join(ErrRecoveryRequired, revalidateErr)
 							continue
 						}
-						if ok {
-							results[leaseIndex].staged = staged
-							results[leaseIndex].removed = true
+						if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
+							staged, ok, stageErr := commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+							if stageErr != nil {
+								if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
+									results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
+								} else {
+									results[leaseIndex].err = stageErr
+								}
+								continue
+							}
+							if ok {
+								results[leaseIndex].staged = staged
+								results[leaseIndex].removed = true
+								continue
+							}
+						}
+						removeErr := removeCommandWALSegmentWithRetry(decision.Path)
+						if removeErr != nil && !os.IsNotExist(removeErr) {
+							results[leaseIndex].err = removeErr
 							continue
 						}
+						results[leaseIndex].removed = true
 					}
-					removeErr := removeCommandWALSegmentWithRetry(decision.Path)
-					if removeErr != nil && !os.IsNotExist(removeErr) {
-						results[leaseIndex].err = removeErr
-						continue
+				}()
+			}
+			wg.Wait()
+			var firstErr error
+			var recoveryErr error
+			for leaseIndex := range wave {
+				entry := &wave[leaseIndex]
+				decision := &decisions[entry.decision]
+				res := results[leaseIndex]
+				if res.err != nil {
+					res.staged.Discard()
+					decision.Error = res.err.Error()
+					abortEntry(*entry)
+					entry.leases = nil
+					if firstErr == nil {
+						firstErr = res.err
+					} else if recoveryErr == nil && !errors.Is(firstErr, ErrRecoveryRequired) && errors.Is(res.err, ErrRecoveryRequired) {
+						recoveryErr = res.err
 					}
-					results[leaseIndex].removed = true
+					continue
 				}
-			}()
-		}
-		wg.Wait()
-		var firstErr error
-		var recoveryErr error
-		for leaseIndex := range leases {
-			entry := &leases[leaseIndex]
-			decision := &decisions[entry.decision]
-			res := results[leaseIndex]
-			if res.err != nil {
-				res.staged.Discard()
-				decision.Error = res.err.Error()
-				abortEntry(*entry)
+				for _, l := range entry.leases {
+					if l != nil {
+						l.CommitDeleted()
+					}
+				}
 				entry.leases = nil
-				if firstErr == nil {
-					firstErr = res.err
-				} else if recoveryErr == nil && !errors.Is(firstErr, ErrRecoveryRequired) && errors.Is(res.err, ErrRecoveryRequired) {
-					recoveryErr = res.err
+				if res.staged != nil {
+					if canPublishRecycledCommandWALIdentity(registries, decision.identity) {
+						res.staged.Publish()
+					} else {
+						res.staged.Discard()
+					}
 				}
-				continue
+				decision.Removed = res.removed
+			}
+			if recoveryErr != nil {
+				firstErr = errors.Join(firstErr, recoveryErr)
+			}
+			return firstErr
+		}
+		for leaseIndex := range wave {
+			entry := &wave[leaseIndex]
+			decision := &decisions[entry.decision]
+			if err := durabilitycut.EmitPath(durabilitycut.BeforeWALOrAssetUnlink, durabilitycut.ResourceCommandWAL, "", decision.Path); err != nil {
+				decision.Error = err.Error()
+				for i := leaseIndex; i < len(wave); i++ {
+					abortEntry(wave[i])
+					wave[i].leases = nil
+				}
+				return err
+			}
+			current, openErr := os.Open(decision.Path)
+			if openErr != nil {
+				decision.Error = openErr.Error()
+				for i := leaseIndex; i < len(wave); i++ {
+					abortEntry(wave[i])
+					wave[i].leases = nil
+				}
+				return errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
+			}
+			currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
+			currentInfo, statErr := current.Stat()
+			closeErr := current.Close()
+			if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
+				revalidateErr := errors.Join(identityErr, closeErr)
+				if revalidateErr == nil {
+					revalidateErr = fmt.Errorf("command WAL cleanup target identity changed: %s", filepath.Base(decision.Path))
+				}
+				decision.Error = revalidateErr.Error()
+				for i := leaseIndex; i < len(wave); i++ {
+					abortEntry(wave[i])
+					wave[i].leases = nil
+				}
+				return errors.Join(ErrRecoveryRequired, revalidateErr)
+			}
+			var staged *commitlog.RecycledFixedWALStage
+			var removeErr error
+			recycled := false
+			if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
+				var stageErr error
+				staged, recycled, stageErr = commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+				if stageErr != nil {
+					if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
+						stageErr = errors.Join(ErrRecoveryRequired, stageErr)
+					}
+					decision.Error = stageErr.Error()
+					for i := leaseIndex; i < len(wave); i++ {
+						abortEntry(wave[i])
+						wave[i].leases = nil
+					}
+					return stageErr
+				}
+			}
+			if !recycled {
+				removeErr = removeCommandWALSegmentWithRetry(decision.Path)
+				if removeErr != nil && !os.IsNotExist(removeErr) {
+					decision.Error = removeErr.Error()
+					for i := leaseIndex; i < len(wave); i++ {
+						abortEntry(wave[i])
+						wave[i].leases = nil
+					}
+					return removeErr
+				}
 			}
 			for _, l := range entry.leases {
 				if l != nil {
@@ -1826,116 +1917,120 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 				}
 			}
 			entry.leases = nil
-			if res.staged != nil {
+			if staged != nil {
 				if canPublishRecycledCommandWALIdentity(registries, decision.identity) {
-					res.staged.Publish()
+					staged.Publish()
 				} else {
-					res.staged.Discard()
+					staged.Discard()
 				}
 			}
-			decision.Removed = res.removed
-		}
-		if recoveryErr != nil {
-			firstErr = errors.Join(firstErr, recoveryErr)
-		}
-		return decisions, firstErr
-	}
-	for leaseIndex := range leases {
-		entry := &leases[leaseIndex]
-		decision := &decisions[entry.decision]
-		if err := durabilitycut.EmitPath(durabilitycut.BeforeWALOrAssetUnlink, durabilitycut.ResourceCommandWAL, "", decision.Path); err != nil {
-			decision.Error = err.Error()
-			for i := leaseIndex; i < len(leases); i++ {
-				abortEntry(leases[i])
-			}
-			return decisions, err
-		}
-		current, openErr := os.Open(decision.Path)
-		if openErr != nil {
-			decision.Error = openErr.Error()
-			for i := leaseIndex; i < len(leases); i++ {
-				abortEntry(leases[i])
-			}
-			return decisions, errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
-		}
-		currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
-		currentInfo, statErr := current.Stat()
-		closeErr := current.Close()
-		if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
-			revalidateErr := errors.Join(identityErr, closeErr)
-			if revalidateErr == nil {
-				revalidateErr = fmt.Errorf("command WAL cleanup target identity changed: %s", filepath.Base(decision.Path))
-			}
-			decision.Error = revalidateErr.Error()
-			for i := leaseIndex; i < len(leases); i++ {
-				abortEntry(leases[i])
-			}
-			return decisions, errors.Join(ErrRecoveryRequired, revalidateErr)
-		}
-		var staged *commitlog.RecycledFixedWALStage
-		var removeErr error
-		recycled := false
-		if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
-			var stageErr error
-			staged, recycled, stageErr = commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
-			if stageErr != nil {
-				if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
-					stageErr = errors.Join(ErrRecoveryRequired, stageErr)
-				}
-				decision.Error = stageErr.Error()
-				for i := leaseIndex; i < len(leases); i++ {
-					abortEntry(leases[i])
-				}
-				return decisions, stageErr
-			}
-		}
-		if !recycled {
-			removeErr = removeCommandWALSegmentWithRetry(decision.Path)
-			if removeErr != nil && !os.IsNotExist(removeErr) {
-				decision.Error = removeErr.Error()
-				for i := leaseIndex; i < len(leases); i++ {
-					abortEntry(leases[i])
-				}
-				return decisions, removeErr
-			}
-		}
-		for _, l := range entry.leases {
-			if l != nil {
-				l.CommitDeleted()
-			}
-		}
-		entry.leases = nil
-		if staged != nil {
-			if canPublishRecycledCommandWALIdentity(registries, decision.identity) {
-				staged.Publish()
-			} else {
-				staged.Discard()
-			}
-		}
-		after := durabilitycut.Event{
-			Point:    durabilitycut.AfterWALOrAssetUnlink,
-			Resource: durabilitycut.ResourceCommandWAL,
-			Path:     decision.Path,
-		}
-		if removeErr == nil {
-			after.Namespace = durabilitycut.NamespaceUnlink
-			after.OldPath = decision.Path
-		}
-		// Preserve the completed namespace mutation in the returned decisions
-		// even when the post-unlink observer reports a simulated crash cut.
-		decision.Removed = true
-		if err := durabilitycut.Emit(after); err != nil {
-			decision.Error = err.Error()
-			for i := leaseIndex + 1; i < len(leases); i++ {
-				abortEntry(leases[i])
+			after := durabilitycut.Event{
+				Point:    durabilitycut.AfterWALOrAssetUnlink,
+				Resource: durabilitycut.ResourceCommandWAL,
+				Path:     decision.Path,
 			}
 			if removeErr == nil {
-				return decisions, errors.Join(err, ErrRecoveryRequired)
+				after.Namespace = durabilitycut.NamespaceUnlink
+				after.OldPath = decision.Path
 			}
-			return decisions, err
+			// Preserve the completed namespace mutation in the returned decisions
+			// even when the post-unlink observer reports a simulated crash cut.
+			decision.Removed = true
+			if err := durabilitycut.Emit(after); err != nil {
+				decision.Error = err.Error()
+				for i := leaseIndex + 1; i < len(wave); i++ {
+					abortEntry(wave[i])
+					wave[i].leases = nil
+				}
+				if removeErr == nil {
+					return errors.Join(err, ErrRecoveryRequired)
+				}
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Partition per-lane removable segments so older covered segments are
+	// unlinked and their WAL directory synced BEFORE removing the newest
+	// covered segment (the synced same-lane recovery anchor) in that lane.
+	// This guarantees a crash mid-cleanup never leaves an unsynced older
+	// covered segment on disk without its later synced same-lane anchor.
+	type laneSpan struct {
+		maxSeq     uint64
+		maxLease   int
+		hasEarlier bool
+	}
+	lanes := make(map[int]laneSpan)
+	for idx, entry := range leases {
+		d := &decisions[entry.decision]
+		if !d.generationKnown || d.lane < 0 {
+			continue
+		}
+		span, ok := lanes[d.lane]
+		if !ok {
+			lanes[d.lane] = laneSpan{maxSeq: d.seq, maxLease: idx}
+			continue
+		}
+		if d.seq > span.maxSeq {
+			span.maxSeq = d.seq
+			span.maxLease = idx
+			span.hasEarlier = true
+			lanes[d.lane] = span
+		} else if d.seq < span.maxSeq {
+			span.hasEarlier = true
+			lanes[d.lane] = span
 		}
 	}
-	return decisions, nil
+	var earlierWave []cleanupLease
+	var anchorWave []cleanupLease
+	for idx, entry := range leases {
+		d := &decisions[entry.decision]
+		if d.generationKnown && d.lane >= 0 {
+			if span, ok := lanes[d.lane]; ok && span.hasEarlier && idx == span.maxLease {
+				anchorWave = append(anchorWave, entry)
+				continue
+			}
+		}
+		earlierWave = append(earlierWave, entry)
+	}
+
+	if len(anchorWave) == 0 {
+		return decisions, unlinkWave(earlierWave)
+	}
+	if err := unlinkWave(earlierWave); err != nil {
+		for i := range anchorWave {
+			abortEntry(anchorWave[i])
+			anchorWave[i].leases = nil
+		}
+		return decisions, err
+	}
+	// Sync every WAL directory mutated by Wave 1 before unlinking Wave 2
+	// per-lane recovery anchors.
+	dirSet := make(map[string]struct{}, 1)
+	for _, entry := range earlierWave {
+		d := &decisions[entry.decision]
+		if d.Removed {
+			dirSet[filepath.Dir(d.Path)] = struct{}{}
+		}
+	}
+	if len(dirSet) > 0 {
+		dirs := make([]string, 0, len(dirSet))
+		for dir := range dirSet {
+			dirs = append(dirs, dir)
+		}
+		sort.Strings(dirs)
+		for _, dir := range dirs {
+			if err := syncDeletionNamespaceDirectory(dir, durabilitycut.ResourceCommandWAL); err != nil {
+				for i := range anchorWave {
+					abortEntry(anchorWave[i])
+					anchorWave[i].leases = nil
+				}
+				return decisions, err
+			}
+		}
+	}
+	return decisions, unlinkWave(anchorWave)
 }
 
 func canPublishRecycledCommandWALIdentity(registries []*rootpublication.IdentityPinRegistry, identity rootpublication.StableIdentity) bool {

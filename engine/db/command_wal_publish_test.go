@@ -2654,10 +2654,11 @@ func TestCommandWALCleanupPartialUnlinkFailureRequiresRecoveryWithoutSync(t *tes
 	writeCommandWALFrame(t, dir, 1, 1)
 	writeCommandWALFrame(t, dir, 2, 2)
 	writeCommandWALFrame(t, dir, 3, 3)
+	writeCommandWALFrame(t, dir, 4, 4)
 
 	db := &DB{dir: dir, commandWAL: true, durability: DurabilityDurable}
-	db.state.Store(&DBState{AppliedCommandLSN: 2})
-	installCommandWALCleanupRootForTest(t, db, 1, 2)
+	db.state.Store(&DBState{AppliedCommandLSN: 3})
+	installCommandWALCleanupRootForTest(t, db, 1, 3)
 
 	wantErr := errors.New("injected second-unlink cut")
 	var unlinkAttempts int
@@ -2691,6 +2692,56 @@ func TestCommandWALCleanupPartialUnlinkFailureRequiresRecoveryWithoutSync(t *tes
 	}
 	if _, statErr := os.Stat(filepath.Join(WALDirPath(dir), "commit-l0-000002.log")); statErr != nil {
 		t.Fatalf("second covered segment stat=%v, want present", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(WALDirPath(dir), "commit-l0-000003.log")); statErr != nil {
+		t.Fatalf("anchor covered segment stat=%v, want present", statErr)
+	}
+}
+
+func TestCommandWALCleanupSyncsDirectoryBeforeUnlinkingPerLaneAnchor(t *testing.T) {
+	dir := t.TempDir()
+	writeCommandWALFrame(t, dir, 1, 1)
+	writeCommandWALFrame(t, dir, 2, 2)
+	writeCommandWALFrame(t, dir, 3, 3)
+
+	db := &DB{dir: dir, commandWAL: true, durability: DurabilityDurable}
+	db.state.Store(&DBState{AppliedCommandLSN: 2})
+	installCommandWALCleanupRootForTest(t, db, 1, 2)
+
+	anchorPath := filepath.Join(WALDirPath(dir), "commit-l0-000002.log")
+	var points []durabilitycut.Point
+	var dirSyncedBeforeAnchor bool
+	var anchorUnlinked bool
+	restoreObserver := durabilitycut.Install(func(event durabilitycut.Event) error {
+		points = append(points, event.Point)
+		if event.Point == durabilitycut.AfterDeletionDirectorySync && !anchorUnlinked {
+			dirSyncedBeforeAnchor = true
+		}
+		if event.Point == durabilitycut.BeforeWALOrAssetUnlink && event.Path == anchorPath {
+			anchorUnlinked = true
+		}
+		return nil
+	})
+	defer restoreObserver()
+
+	if err := db.CleanupCommandWALCoveredSegments(true); err != nil {
+		t.Fatalf("CleanupCommandWALCoveredSegments: %v", err)
+	}
+	if !anchorUnlinked || !dirSyncedBeforeAnchor {
+		t.Fatalf("anchorUnlinked=%v dirSyncedBeforeAnchor=%v, want both true (points=%v)", anchorUnlinked, dirSyncedBeforeAnchor, points)
+	}
+	wantPoints := []durabilitycut.Point{
+		durabilitycut.BeforeWALOrAssetUnlink,
+		durabilitycut.AfterWALOrAssetUnlink,
+		durabilitycut.BeforeDeletionDirectorySync,
+		durabilitycut.AfterDeletionDirectorySync,
+		durabilitycut.BeforeWALOrAssetUnlink,
+		durabilitycut.AfterWALOrAssetUnlink,
+		durabilitycut.BeforeDeletionDirectorySync,
+		durabilitycut.AfterDeletionDirectorySync,
+	}
+	if !reflect.DeepEqual(points, wantPoints) {
+		t.Fatalf("cut points=%v, want %v", points, wantPoints)
 	}
 }
 

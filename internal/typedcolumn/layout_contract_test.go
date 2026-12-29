@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -560,6 +561,14 @@ func encodeLayoutContractForTest(t *testing.T, contract ColumnPartLayoutContract
 	enc.u16(0)
 	enc.i64(int64(contract.ManifestBytes))
 	encodeColumnPartLayoutContractSection(&enc, contract.Descriptor)
+	if contract.Version >= ColumnPartLayoutContractVersion {
+		encodeColumnPartLayoutContractSection(&enc, contract.DictionaryIndexHeader)
+		enc.u32(uint32(len(contract.AuxDictionaries)))
+		for _, aux := range contract.AuxDictionaries {
+			enc.str(aux.Name)
+			encodeColumnPartLayoutContractSection(&enc, aux.Section)
+		}
+	}
 	enc.u32(uint32(len(contract.Columns)))
 	for _, column := range contract.Columns {
 		if err := encodeColumnPartLayoutContractColumn(&enc, column); err != nil {
@@ -569,10 +578,58 @@ func encodeLayoutContractForTest(t *testing.T, contract ColumnPartLayoutContract
 	return enc.bytes()
 }
 
+func dictContractV3RewriteLayoutContractInImage(t *testing.T, image *ColumnPartImage, contract ColumnPartLayoutContract) {
+	t.Helper()
+	section, err := image.LayoutContractSection()
+	if err != nil {
+		t.Fatalf("LayoutContractSection: %v", err)
+	}
+	encoded := encodeLayoutContractForTest(t, contract)
+	if len(encoded) > section.Length {
+		t.Fatalf("encoded contract bytes=%d exceed existing section length=%d", len(encoded), section.Length)
+	}
+	copy(image.Bytes[section.Offset:section.Offset+len(encoded)], encoded)
+	clear(image.Bytes[section.Offset+len(encoded) : section.Offset+section.Length])
+	if len(encoded) == section.Length {
+		return
+	}
+	// Update layout_contract length and rawBytes in the manifest and in-memory sections.
+	secCount := binary.LittleEndian.Uint32(image.Bytes[28:32])
+	off := 32
+	updated := false
+	for i := uint32(0); i < secCount; i++ {
+		entryStart := off
+		off += 56
+		nameLen := int(binary.LittleEndian.Uint32(image.Bytes[off : off+4]))
+		off += 4
+		name := string(image.Bytes[off : off+nameLen])
+		off += nameLen
+		colLen := int(binary.LittleEndian.Uint32(image.Bytes[off : off+4]))
+		off += 4 + colLen
+		if name == "writer_layout_contract" {
+			binary.LittleEndian.PutUint64(image.Bytes[entryStart+12:entryStart+20], uint64(len(encoded)))
+			binary.LittleEndian.PutUint64(image.Bytes[entryStart+48:entryStart+56], uint64(len(encoded)))
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		t.Fatalf("manifest missing writer_layout_contract section")
+	}
+	parsed, err := ParseColumnPartImage(image.Bytes)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage after rewrite: %v", err)
+	}
+	*image = parsed
+}
+
 func mustLayoutContractBlockStoredBytesOffset(t *testing.T, contractRaw []byte, columnName string, blockIndex int) int {
 	t.Helper()
 	dec := columnPartImageDecoder{data: contractRaw}
-	mustValidationSkipU16(t, &dec) // version
+	version, err := dec.u16() // version
+	if err != nil {
+		t.Fatalf("decode layout contract version: %v", err)
+	}
 	mustValidationSkipU16(t, &dec) // reserved
 	mustValidationSkipU64(t, &dec) // part_id
 	mustValidationSkipI64(t, &dec) // rows
@@ -582,6 +639,20 @@ func mustLayoutContractBlockStoredBytesOffset(t *testing.T, contractRaw []byte, 
 	mustValidationSkipI64(t, &dec) // descriptor offset
 	mustValidationSkipI64(t, &dec) // descriptor length
 	mustValidationReadU32(t, &dec) // descriptor checksum
+	if version >= ColumnPartLayoutContractVersion {
+		mustValidationSkipI64(t, &dec) // dict index header offset
+		mustValidationSkipI64(t, &dec) // dict index header length
+		mustValidationReadU32(t, &dec) // dict index header checksum
+		auxCount := mustValidationReadU32(t, &dec)
+		for i := uint32(0); i < auxCount; i++ {
+			if _, err := dec.str(); err != nil {
+				t.Fatalf("decode layout contract aux dict name: %v", err)
+			}
+			mustValidationSkipI64(t, &dec) // aux offset
+			mustValidationSkipI64(t, &dec) // aux length
+			mustValidationReadU32(t, &dec) // aux checksum
+		}
+	}
 	columnCount := mustValidationReadU32(t, &dec)
 	for columnIndex := 0; columnIndex < int(columnCount); columnIndex++ {
 		name, err := dec.str()
@@ -848,18 +919,34 @@ func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *
 			image := mustLayoutContractMixedInt64Image(t, tc.specs)
 			legacy := cloneColumnPartImageBytes(image)
 			contract := mustLayoutContractFromImage(t, legacy)
-			if contract.Version != 2 {
-				t.Fatalf("contract version=%d want 2", contract.Version)
+			if contract.Version != ColumnPartLayoutContractVersion {
+				t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersion)
 			}
 			col := mustLayoutContractColumnPtr(t, &contract, "v")
 			if col.DirectViewCertified || !col.StreamingCertified {
 				t.Fatalf("new writer flags direct=%v streaming=%v want (false,true)", col.DirectViewCertified, col.StreamingCertified)
 			}
-			col.StreamingCertified = false
-			replaceLayoutContract(t, &legacy, contract)
+			// A v3 contract with StreamingCertified=false MUST still fail closed.
+			v3Bad := cloneColumnPartImageBytes(image)
+			v3Contract := mustLayoutContractFromImage(t, v3Bad)
+			mustLayoutContractColumnPtr(t, &v3Contract, "v").StreamingCertified = false
+			replaceLayoutContract(t, &v3Bad, v3Contract)
+			if _, err := CertifyColumnPartLayoutContractFromImage(v3Bad); err == nil || !strings.Contains(err.Error(), "capability flags") {
+				t.Fatalf("v3 StreamingCertified=false err=%v want capability flags error", err)
+			}
 
-			// Verify persisted bytes actually carry StreamingCertified=false.
+			// Downgrade to legacy v2 contract with StreamingCertified=false.
+			contract.Version = legacyLayoutContractVersion
+			contract.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
+			contract.AuxDictionaries = nil
+			col.StreamingCertified = false
+			dictContractV3RewriteLayoutContractInImage(t, &legacy, contract)
+
+			// Verify persisted bytes actually carry Version=2 and StreamingCertified=false.
 			decodedBefore := mustLayoutContractFromImage(t, legacy)
+			if decodedBefore.Version != legacyLayoutContractVersion {
+				t.Fatalf("expected persisted legacy v2 contract version=%d want %d", decodedBefore.Version, legacyLayoutContractVersion)
+			}
 			rawCol, ok := decodedBefore.Column("v")
 			if !ok || rawCol.StreamingCertified {
 				t.Fatalf("expected persisted legacy v2 contract StreamingCertified=false, got ok=%v streaming=%v", ok, rawCol.StreamingCertified)
@@ -948,4 +1035,393 @@ func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *
 			}
 		})
 	}
+}
+
+func dictContractV3BuildIndexedMultiDictImage(t *testing.T, perColumn bool, includeAbsentDictCol bool) ColumnPartImage {
+	t.Helper()
+	const rows = 128
+	ids := make([]int64, rows)
+	smallCodes := make([]int64, rows)
+	largeCodes := make([]int64, rows)
+	emptyCodes := make([]int64, rows)
+	emptyNulls := make([]bool, rows)
+	absentCodes := make([]int64, rows)
+	absentNulls := make([]bool, rows)
+	tagOffsets := make([]uint64, rows+1)
+	tagValues := make([]uint32, 0, rows*2)
+
+	smallDict := make(map[string]int64, 4)
+	for i := 0; i < 4; i++ {
+		smallDict[fmt.Sprintf("s_%02d", i)] = int64(i)
+	}
+	largeDict := make(map[string]int64, rows)
+	for i := 0; i < rows; i++ {
+		largeDict[fmt.Sprintf("https://example.invalid/large_dict_entry_%04d/%s", i, strings.Repeat("payload_", 8))] = int64(i)
+	}
+	tagDict := map[string]int64{"alpha": 0, "beta": 1, "gamma": 2}
+	for r := 0; r < rows; r++ {
+		ids[r] = int64(r + 1)
+		smallCodes[r] = int64(r % 4)
+		largeCodes[r] = int64(r)
+		emptyNulls[r] = true
+		absentNulls[r] = true
+		tagOffsets[r] = uint64(len(tagValues))
+		tagValues = append(tagValues, uint32(r%3), uint32((r+1)%3))
+	}
+	tagOffsets[rows] = uint64(len(tagValues))
+
+	cols := []ColumnDefinition{
+		{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+		{Name: "small_s", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: uint32(len(smallDict))},
+		{Name: "large_s", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: uint32(len(largeDict))},
+		{Name: "empty_s", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingNullableInt64, Compression: CompressionNone, CompressionSet: true, Cardinality: 0},
+		{Name: "tags", Type: ColumnTypeStringList, Encoding: EncodingRawUint32OffsetsList, Compression: CompressionNone, CompressionSet: true, Cardinality: uint32(len(tagDict))},
+	}
+	batch := Batch{
+		Rows: rows,
+		Columns: map[string][]int64{
+			"id":      ids,
+			"small_s": smallCodes,
+			"large_s": largeCodes,
+			"empty_s": emptyCodes,
+		},
+		Nulls: map[string][]bool{
+			"empty_s": emptyNulls,
+		},
+		Uint32OffsetsLists: map[string]RawUint32OffsetsList{
+			"tags": {Rows: rows, Offsets: tagOffsets, Values: tagValues},
+		},
+	}
+	dicts := map[string]map[string]int64{
+		"small_s":                   smallDict,
+		"large_s":                   largeDict,
+		"empty_s":                   {},
+		"tags":                      tagDict,
+		"__treedb_adapter_metadata": {"value_type:small_s=string": 0, "value_type:large_s=string": 1},
+	}
+	logicalTypes := map[string]string{
+		"id":      "int64",
+		"small_s": "string",
+		"large_s": "string",
+		"empty_s": "string",
+		"tags":    "string_list",
+	}
+	if includeAbsentDictCol {
+		cols = append(cols, ColumnDefinition{
+			Name:           "absent_s",
+			Type:           ColumnTypeLowCardinalityCode,
+			Encoding:       EncodingNullableInt64,
+			Compression:    CompressionNone,
+			CompressionSet: true,
+			Cardinality:    0,
+		})
+		batch.Columns["absent_s"] = absentCodes
+		batch.Nulls["absent_s"] = absentNulls
+		logicalTypes["absent_s"] = "string"
+	}
+
+	part, err := BuildColumnPart(192901, Options{
+		SchemaVersion:     1,
+		SchemaMode:        ColumnSchemaFixed,
+		Columns:           cols,
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 64},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}, batch)
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		LayoutLogicalTypes:        logicalTypes,
+		Dictionaries:              dicts,
+		PerColumnDictionaryBlocks: perColumn,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage(perColumn=%v): %v", perColumn, err)
+	}
+	return img
+}
+
+func TestLayoutContractV3PerColumnDictionaryBlocksEncodeDecodeAndCertify(t *testing.T) {
+	image := dictContractV3BuildIndexedMultiDictImage(t, true, true)
+	cert, err := CertifyColumnPartLayoutContractFromImage(image)
+	if err != nil {
+		t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+	}
+	contract := cert.Contract
+	if contract.Version != ColumnPartLayoutContractVersion {
+		t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersion)
+	}
+	dictSec, err := image.singleSection(ColumnPartImageSectionDictionaries)
+	if err != nil {
+		t.Fatalf("singleSection(dictionaries): %v", err)
+	}
+	dictRaw := image.sectionBytes(dictSec)
+	info, err := inspectIndexedDictionaryV2(dictSec, dictRaw)
+	if err != nil || !info.isIndexedV2 {
+		t.Fatalf("inspectIndexedDictionaryV2: isIndexedV2=%v err=%v", info.isIndexedV2, err)
+	}
+	if contract.DictionaryIndexHeader.Offset != dictSec.Offset ||
+		contract.DictionaryIndexHeader.Length != info.tableEnd ||
+		contract.DictionaryIndexHeader.Checksum != crc.Checksum(dictRaw[:info.tableEnd]) {
+		t.Fatalf("DictionaryIndexHeader=%+v want offset=%d len=%d crc=%08x",
+			contract.DictionaryIndexHeader, dictSec.Offset, info.tableEnd, crc.Checksum(dictRaw[:info.tableEnd]))
+	}
+
+	// Verify per-column dictionary sub-ranges for small_s, large_s, empty_s, tags, and absent_s.
+	for _, colName := range []string{"small_s", "large_s", "empty_s", "tags"} {
+		colContract, ok := contract.Column(colName)
+		if !ok || !colContract.Dictionary {
+			t.Fatalf("column %q missing or not dictionary: %+v", colName, colContract)
+		}
+		entry, ok := info.entries[colName]
+		if !ok {
+			t.Fatalf("v2 dict table missing %q", colName)
+		}
+		wantOff := dictSec.Offset + entry.offset
+		wantLen := entry.compressedLen
+		var blockBytes []byte
+		if wantLen > 0 {
+			blockBytes = dictRaw[entry.offset : entry.offset+wantLen]
+		}
+		wantCRC := crc.Checksum(blockBytes)
+		if colContract.DictionarySection.Offset != wantOff || colContract.DictionarySection.Length != wantLen || colContract.DictionarySection.Checksum != wantCRC {
+			t.Fatalf("col %q DictionarySection=%+v want (%d,%d,%08x)", colName, colContract.DictionarySection, wantOff, wantLen, wantCRC)
+		}
+		if colContract.DictionarySection.Length >= dictSec.Length {
+			t.Fatalf("col %q DictionarySection len=%d should be strictly smaller than full dictSec len=%d", colName, colContract.DictionarySection.Length, dictSec.Length)
+		}
+	}
+	emptyCol, _ := contract.Column("empty_s")
+	if emptyCol.DictionarySection.Length != 0 || emptyCol.DictionarySection.Offset <= dictSec.Offset || emptyCol.DictionarySection.Checksum != crc.Checksum(nil) {
+		t.Fatalf("empty_s DictionarySection=%+v want zero-length non-zero offset with empty CRC", emptyCol.DictionarySection)
+	}
+	absentCol, ok := contract.Column("absent_s")
+	if !ok || !absentCol.Dictionary || absentCol.DictionarySection != (ColumnPartLayoutContractSection{}) || absentCol.StreamingCertified || absentCol.StatsCertified || absentCol.PruningCertified {
+		t.Fatalf("absent_s=%+v want zero DictionarySection and uncertified streaming/stats/pruning", absentCol)
+	}
+	// Verify auxiliary __treedb_adapter_metadata dictionary is persisted and CRC-covered.
+	metaAux, ok := contract.AuxDictionary("__treedb_adapter_metadata")
+	if !ok {
+		t.Fatalf("missing __treedb_adapter_metadata in AuxDictionaries=%+v", contract.AuxDictionaries)
+	}
+	metaEntry, ok := info.entries["__treedb_adapter_metadata"]
+	if !ok {
+		t.Fatalf("v2 dict table missing __treedb_adapter_metadata")
+	}
+	if metaAux.Section.Offset != dictSec.Offset+metaEntry.offset ||
+		metaAux.Section.Length != metaEntry.compressedLen ||
+		metaAux.Section.Checksum != crc.Checksum(dictRaw[metaEntry.offset:metaEntry.offset+metaEntry.compressedLen]) {
+		t.Fatalf("metaAux=%+v want offset=%d len=%d", metaAux, dictSec.Offset+metaEntry.offset, metaEntry.compressedLen)
+	}
+
+	// Manifest-only (partial image.Bytes) certification succeeds and checks bounds.
+	descSec := mustValidationSection(t, image, ColumnPartImageSectionDescriptor)
+	contractSec := mustValidationSection(t, image, ColumnPartImageSectionLayoutContract)
+	descRaw := image.sectionBytes(descSec)
+	contractRaw := image.sectionBytes(contractSec)
+	desc, decodedCols, err := DecodeColumnPartDescriptorSection(descRaw)
+	if err != nil {
+		t.Fatalf("DecodeColumnPartDescriptorSection: %v", err)
+	}
+	manifestOnlyImg := image
+	manifestOnlyImg.Bytes = image.Bytes[:image.ManifestBytes]
+	if _, err := CertifyColumnPartLayoutContract(manifestOnlyImg, desc, decodedCols, descRaw, contractRaw); err != nil {
+		t.Fatalf("manifest-only CertifyColumnPartLayoutContract: %v", err)
+	}
+
+	// Manifest-only certification fails closed if column DictionarySection or AuxDictionary falls inside index header.
+	badContract := contract
+	badContract.Columns = append([]ColumnPartLayoutContractColumn(nil), contract.Columns...)
+	mustLayoutContractColumnPtr(t, &badContract, "small_s").DictionarySection.Offset = dictSec.Offset
+	if _, err := CertifyColumnPartLayoutContract(manifestOnlyImg, desc, decodedCols, descRaw, encodeLayoutContractForTest(t, badContract)); err == nil || !strings.Contains(err.Error(), "outside indexed dictionaries payload") {
+		t.Fatalf("manifest-only out-of-payload dict err=%v want outside indexed dictionaries payload", err)
+	}
+	badAuxContract := contract
+	badAuxContract.AuxDictionaries = append([]ColumnPartLayoutContractAuxDictionary(nil), contract.AuxDictionaries...)
+	badAuxContract.AuxDictionaries[0].Section.Offset = dictSec.Offset
+	if _, err := CertifyColumnPartLayoutContract(manifestOnlyImg, desc, decodedCols, descRaw, encodeLayoutContractForTest(t, badAuxContract)); err == nil || !strings.Contains(err.Error(), "outside indexed dictionaries payload") {
+		t.Fatalf("manifest-only out-of-payload aux dict err=%v want outside indexed dictionaries payload", err)
+	}
+
+	// Corrupting the auxiliary __treedb_adapter_metadata dictionary block fails closed with checksum.
+	corruptMetaAux := cloneColumnPartImageBytes(image)
+	corruptMetaAux.Bytes[metaAux.Section.Offset+metaAux.Section.Length/2] ^= 0x55
+	if _, err := CertifyColumnPartLayoutContractFromImage(corruptMetaAux); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("corrupt aux __treedb_adapter_metadata block err=%v want checksum failure", err)
+	}
+
+	// Dropping AuxDictionaries from a v3 contract fails closed.
+	droppedAux := cloneColumnPartImageBytes(image)
+	cDrop := mustLayoutContractFromImage(t, droppedAux)
+	cDrop.AuxDictionaries = nil
+	dictContractV3RewriteLayoutContractInImage(t, &droppedAux, cDrop)
+	if _, err := CertifyColumnPartLayoutContractFromImage(droppedAux); err == nil || !strings.Contains(err.Error(), "aux dictionaries") {
+		t.Fatalf("dropped aux dictionaries err=%v want aux dictionaries mismatch", err)
+	}
+
+	// Corrupting the v2 index header payload fails closed with checksum.
+	corruptHeader := cloneColumnPartImageBytes(image)
+	corruptHeader.Bytes[dictSec.Offset+4] ^= 0xff
+	if _, err := CertifyColumnPartLayoutContractFromImage(corruptHeader); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("corrupt dict index header payload err=%v want checksum failure", err)
+	}
+
+	// Corrupting DictionaryIndexHeader.Length in the contract fails closed.
+	corruptHdrLen := cloneColumnPartImageBytes(image)
+	c := mustLayoutContractFromImage(t, corruptHdrLen)
+	c.DictionaryIndexHeader.Length--
+	replaceLayoutContract(t, &corruptHdrLen, c)
+	if _, err := CertifyColumnPartLayoutContractFromImage(corruptHdrLen); err == nil || !(strings.Contains(err.Error(), "checksum") || strings.Contains(err.Error(), "offset/length")) {
+		t.Fatalf("corrupt dict index header length err=%v", err)
+	}
+
+	// Zeroing DictionaryIndexHeader on a v2 indexed section fails closed.
+	zeroHdr := cloneColumnPartImageBytes(image)
+	c = mustLayoutContractFromImage(t, zeroHdr)
+	c.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
+	replaceLayoutContract(t, &zeroHdr, c)
+	if _, err := CertifyColumnPartLayoutContractFromImage(zeroHdr); err == nil || !strings.Contains(err.Error(), "offset/length") {
+		t.Fatalf("zero dict index header on v2 dict err=%v want offset/length error", err)
+	}
+
+	// Corrupting small_s, large_s, or string_list tags dict blocks fails closed with checksum.
+	for _, colName := range []string{"small_s", "large_s", "tags"} {
+		corruptBlock := cloneColumnPartImageBytes(image)
+		colC, _ := contract.Column(colName)
+		corruptBlock.Bytes[colC.DictionarySection.Offset+colC.DictionarySection.Length/2] ^= 0x55
+		if _, err := CertifyColumnPartLayoutContractFromImage(corruptBlock); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt %s dict block err=%v want checksum failure", colName, err)
+		}
+	}
+}
+
+func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
+	t.Run("v3_monolithic_v1_dict", func(t *testing.T) {
+		image := dictContractV3BuildIndexedMultiDictImage(t, false, false)
+		cert, err := CertifyColumnPartLayoutContractFromImage(image)
+		if err != nil {
+			t.Fatalf("CertifyColumnPartLayoutContractFromImage(v1 dict): %v", err)
+		}
+		if cert.Contract.Version != ColumnPartLayoutContractVersion {
+			t.Fatalf("version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersion)
+		}
+		if cert.Contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
+			t.Fatalf("expected zero DictionaryIndexHeader for v1 monolithic dict, got %+v", cert.Contract.DictionaryIndexHeader)
+		}
+		dictSec, err := image.singleSection(ColumnPartImageSectionDictionaries)
+		if err != nil {
+			t.Fatalf("singleSection(dictionaries): %v", err)
+		}
+		for _, colName := range []string{"small_s", "large_s", "tags"} {
+			colC, ok := cert.Column(colName)
+			if !ok || colC.DictionarySection.Offset != dictSec.Offset || colC.DictionarySection.Length != dictSec.Length {
+				t.Fatalf("v1 monolithic col %q DictionarySection=%+v want full (%d,%d)", colName, colC.DictionarySection, dictSec.Offset, dictSec.Length)
+			}
+		}
+		// Setting non-zero DictionaryIndexHeader on v1 monolithic dict fails closed.
+		corrupt := cloneColumnPartImageBytes(image)
+		c := mustLayoutContractFromImage(t, corrupt)
+		c.DictionaryIndexHeader = ColumnPartLayoutContractSection{Offset: dictSec.Offset, Length: 12, Checksum: crc.Checksum(image.sectionBytes(dictSec)[:12])}
+		replaceLayoutContract(t, &corrupt, c)
+		if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "non-indexed dictionaries section") {
+			t.Fatalf("non-zero DictionaryIndexHeader on v1 dict err=%v want non-indexed error", err)
+		}
+	})
+
+	t.Run("legacy_v2_with_v2_indexed_dict", func(t *testing.T) {
+		image := dictContractV3BuildIndexedMultiDictImage(t, true, false)
+		legacy := cloneColumnPartImageBytes(image)
+		dictSec, err := legacy.singleSection(ColumnPartImageSectionDictionaries)
+		if err != nil {
+			t.Fatalf("singleSection(dictionaries): %v", err)
+		}
+		fullDictContract := ColumnPartLayoutContractSection{
+			Offset:   dictSec.Offset,
+			Length:   dictSec.Length,
+			Checksum: crc.Checksum(legacy.sectionBytes(dictSec)),
+		}
+		c := mustLayoutContractFromImage(t, legacy)
+		c.Version = legacyLayoutContractVersion
+		c.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
+		c.AuxDictionaries = nil
+		for i := range c.Columns {
+			if c.Columns[i].Dictionary {
+				c.Columns[i].DictionarySection = fullDictContract
+			}
+		}
+		dictContractV3RewriteLayoutContractInImage(t, &legacy, c)
+
+		decoded := mustLayoutContractFromImage(t, legacy)
+		if decoded.Version != legacyLayoutContractVersion || decoded.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
+			t.Fatalf("decoded legacy v2 contract=%+v", decoded)
+		}
+		if _, err := CertifyColumnPartLayoutContractFromImage(legacy); err != nil {
+			t.Fatalf("CertifyColumnPartLayoutContractFromImage(legacy v2): %v", err)
+		}
+		corrupt := cloneColumnPartImageBytes(legacy)
+		corrupt.Bytes[dictSec.Offset+dictSec.Length-1] ^= 0xff
+		if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt legacy v2 dict err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("v3_empty_aux_dictionary_name_round_trip", func(t *testing.T) {
+		opts := Options{
+			SchemaVersion: 1,
+			SchemaMode:    ColumnSchemaFixed,
+			Columns: []ColumnDefinition{
+				{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+				{Name: "tag", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: 2},
+			},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id", Direction: SortKeyAsc}}},
+		}
+		part, err := BuildColumnPart(909, opts, Batch{
+			Rows: 4,
+			Columns: map[string][]int64{
+				"id":  {1, 2, 3, 4},
+				"tag": {0, 1, 0, 1},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart: %v", err)
+		}
+		image, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			SectionAlignment:          64,
+			PerColumnDictionaryBlocks: true,
+			Dictionaries: map[string]map[string]int64{
+				"tag": {"alpha": 0, "beta": 1},
+				"":    {"empty_aux_entry_0": 0, "empty_aux_entry_1": 1},
+			},
+			LayoutLogicalTypes: map[string]string{
+				"id":  "int64",
+				"tag": "string",
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage with empty aux dict name: %v", err)
+		}
+		contract := mustLayoutContractFromImage(t, image)
+		aux, ok := contract.AuxDictionary("")
+		if !ok || aux.Section.Length <= 0 {
+			t.Fatalf("expected non-empty aux dictionary entry for empty name, got ok=%v aux=%+v", ok, aux)
+		}
+		if _, err := CertifyColumnPartLayoutContractFromImage(image); err != nil {
+			t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+		}
+		// Corrupting the empty-named auxiliary dictionary payload must fail closed.
+		corrupt := cloneColumnPartImageBytes(image)
+		corrupt.Bytes[aux.Section.Offset] ^= 0xff
+		if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt empty-named aux dict err=%v want checksum failure", err)
+		}
+		// Duplicate empty-named aux dictionary entries must still fail closed on decode.
+		dupContract := contract
+		dupContract.AuxDictionaries = append(append([]ColumnPartLayoutContractAuxDictionary(nil), contract.AuxDictionaries...), aux)
+		if _, err := DecodeColumnPartLayoutContract(encodeLayoutContractForTest(t, dupContract)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("duplicate empty aux dict decode err=%v want duplicate error", err)
+		}
+	})
 }

@@ -718,4 +718,87 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("foreign_key_referencing_default_document_parent", func(t *testing.T) {
+		env := startNativeTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE fk_def_parent (id BIGINT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_def_parent: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE fk_def_child (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES fk_def_parent(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_def_child: %v", res.err)
+		}
+
+		parentCol, err := env.mgr.OpenCollection("fk_def_parent")
+		if err != nil {
+			t.Fatalf("OpenCollection(fk_def_parent): %v", err)
+		}
+		if opts := parentCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentConstraints == nil || !opts.DocumentConstraints.OrderedPrimaryKeyIDs {
+			t.Fatalf("fk_def_parent opts = %+v, want EngineDocument with OrderedPrimaryKeyIDs=true", opts)
+		}
+		childCol, err := env.mgr.OpenCollection("fk_def_child")
+		if err != nil {
+			t.Fatalf("OpenCollection(fk_def_child): %v", err)
+		}
+		if got := childCol.Meta().Options.Engine; got != collections.EngineRow {
+			t.Fatalf("fk_def_child Engine = %q, want %q", got, collections.EngineRow)
+		}
+
+		// Valid parent + child insert succeeds.
+		if res := c.simpleQuery(`INSERT INTO fk_def_parent (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT parent: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_child (id, pid) VALUES (10, 1)`); res.err != nil {
+			t.Fatalf("INSERT valid child: %v", res.err)
+		}
+
+		// Missing parent insert fails with SQLSTATE 23503.
+		if res := c.simpleQuery(`INSERT INTO fk_def_child (id, pid) VALUES (11, 999)`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 for missing parent INSERT, got %+v", res)
+		}
+
+		// DELETE parent while referenced fails with SQLSTATE 23503 (both plain and RETURNING).
+		if res := c.simpleQuery(`DELETE FROM fk_def_parent WHERE id = 1`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 for referenced parent DELETE, got %+v", res)
+		}
+		if res := c.simpleQuery(`DELETE FROM fk_def_parent WHERE id = 1 RETURNING id`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 for referenced parent DELETE RETURNING, got %+v", res)
+		}
+
+		// Non-PK UNIQUE column parent: UPDATE and ON CONFLICT DO UPDATE while referenced fail with 23503.
+		if res := c.simpleQuery(`CREATE TABLE fk_def_parent_u (id BIGINT PRIMARY KEY, code TEXT UNIQUE)`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_def_parent_u: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE fk_def_child_u (id BIGINT PRIMARY KEY, pcode TEXT REFERENCES fk_def_parent_u(code))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_def_child_u: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_parent_u (id, code) VALUES (1, 'a')`); res.err != nil {
+			t.Fatalf("INSERT fk_def_parent_u: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_child_u (id, pcode) VALUES (10, 'a')`); res.err != nil {
+			t.Fatalf("INSERT fk_def_child_u: %v", res.err)
+		}
+		if res := c.simpleQuery(`UPDATE fk_def_parent_u SET code = 'b' WHERE id = 1`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 for referenced parent UPDATE, got %+v", res)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_parent_u (id, code) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET code = 'c'`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 for referenced parent ON CONFLICT DO UPDATE, got %+v", res)
+		}
+
+		// ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY referencing document parent works.
+		if res := c.simpleQuery(`CREATE TABLE fk_def_late (id BIGINT PRIMARY KEY, pid BIGINT NOT NULL) ENGINE = row`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_def_late: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_late (id, pid) VALUES (1, 1)`); res.err != nil {
+			t.Fatalf("INSERT fk_def_late: %v", res.err)
+		}
+		if res := c.simpleQuery(`ALTER TABLE fk_def_late ADD CONSTRAINT fk_def_late_pid FOREIGN KEY (pid) REFERENCES fk_def_parent(id)`); res.err != nil {
+			t.Fatalf("ALTER TABLE ADD FOREIGN KEY: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO fk_def_late (id, pid) VALUES (2, 999)`); res.err == nil || res.err.Code != "23503" {
+			t.Fatalf("expected 23503 after ALTER TABLE ADD FOREIGN KEY, got %+v", res)
+		}
+	})
 }

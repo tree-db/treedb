@@ -216,10 +216,11 @@ func lookupRowSchemaForConstraint(
 			}
 			return nil, err
 		}
-		if meta.Options.RowSchema == nil {
+		refSchema := docConstraintsAsTempRowSchema(meta)
+		if refSchema == nil {
 			return nil, fmt.Errorf("treedb/sql: referenced table %q does not have a row schema", tableName)
 		}
-		return meta.Options.RowSchema, nil
+		return refSchema, nil
 	}
 	col, err := mgr.OpenCollectionShared(tableName)
 	if err != nil {
@@ -229,10 +230,11 @@ func lookupRowSchemaForConstraint(
 		return nil, err
 	}
 	meta := col.Meta()
-	if meta.Options.RowSchema == nil {
+	refSchema := docConstraintsAsTempRowSchema(meta)
+	if refSchema == nil {
 		return nil, fmt.Errorf("treedb/sql: referenced table %q does not have a row schema", tableName)
 	}
-	return meta.Options.RowSchema, nil
+	return refSchema, nil
 }
 
 func resolveForeignKeyDef(
@@ -761,7 +763,7 @@ func txParentRowExists(
 	if err != nil {
 		return false, err
 	}
-	refSchema := refMeta.Options.RowSchema
+	refSchema := docConstraintsAsTempRowSchema(refMeta)
 	if refSchema == nil {
 		return false, fmt.Errorf("treedb/sql: referenced table %q has no row schema", refTable)
 	}

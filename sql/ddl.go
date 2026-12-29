@@ -7500,7 +7500,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("treedb/sql: referenced table %q does not exist", fk.RefTable)
 			}
 			refMeta := refCol.Meta()
-			refSchema := refMeta.Options.RowSchema
+			refSchema := docConstraintsAsTempRowSchema(refMeta)
 			if refSchema == nil {
 				return fmt.Errorf("treedb/sql: referenced table %q does not have a row schema", fk.RefTable)
 			}

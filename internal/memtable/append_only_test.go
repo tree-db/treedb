@@ -1724,4 +1724,212 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 			t.Fatalf("configured-capacity eager table relocated %d entries, want 0", got)
 		}
 	})
+
+	t.Run("active_u64_index_reserves_second_batch_without_relocating_or_allocating_generic", func(t *testing.T) {
+		const (
+			seedKeys   = 512
+			secondKeys = 16_384
+		)
+		val := []byte("v")
+
+		mt := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var u64Key [8]byte
+		for i := seedKeys; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mt.Set(u64Key[:], val)
+		}
+		genCapSeed, u64CapSeed := mt.LatestIndexCaps()
+		if genCapSeed != 0 || u64CapSeed == 0 {
+			t.Fatalf("after 8-byte seed caps=(gen=%d, u64=%d), want (0, >0)", genCapSeed, u64CapSeed)
+		}
+
+		// Reserve capacity for a second large 8-byte batch on the already-active
+		// latest64 index: must pre-size latest64 once without allocating latest,
+		// and all subsequent writes in the second batch must do 0 relocations.
+		mt.ReserveAdditionalEntries(secondKeys)
+		genCapReserved, u64CapReserved := mt.LatestIndexCaps()
+		if genCapReserved != 0 {
+			t.Fatalf("ReserveAdditionalEntries on 8-byte-only table allocated generic cap=%d, want 0", genCapReserved)
+		}
+		if wantMin := appendOnlyHashCapForEntries(seedKeys + secondKeys); u64CapReserved < wantMin {
+			t.Fatalf("u64 cap after second-batch reservation=%d, want >= %d", u64CapReserved, wantMin)
+		}
+		relocAfterReserve := mt.LatestIndexRelocatedEntries()
+
+		for i := seedKeys + secondKeys; i > seedKeys; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mt.Set(u64Key[:], val)
+		}
+		if got := mt.LatestIndexRelocatedEntries() - relocAfterReserve; got != 0 {
+			t.Fatalf("second reserved 8-byte batch relocated %d entries during insertion, want 0", got)
+		}
+		if genCapFinal, _ := mt.LatestIndexCaps(); genCapFinal != 0 {
+			t.Fatalf("generic cap after 8-byte-only second batch=%d, want 0", genCapFinal)
+		}
+	})
+
+	t.Run("count_only_reservation_preserves_capacity_when_key_widths_shift_after_overflow", func(t *testing.T) {
+		const batchKeys = 16_384
+		val := []byte("v")
+		var genKey [12]byte
+		copy(genKey[:4], "shf:")
+		var u64Key [8]byte
+
+		// 1. 256 descending generic keys + 1 8-byte key trigger sorted-run overflow
+		// at entry 257 on a count-only 16,384-entry reservation, followed by 16,127
+		// distinct 8-byte keys: must complete with 0 relocations.
+		mtMixedOverflow := NewAppendOnlyWithEntryCapacity(16)
+		mtMixedOverflow.ReserveAdditionalEntries(batchKeys)
+		t.Cleanup(func() { mtMixedOverflow.ReleaseDropEntries() })
+
+		for i := appendOnlySortedRunMaxCount; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(1_000_000+i))
+			mtMixedOverflow.Set(genKey[:], val)
+		}
+		u64Total := batchKeys - appendOnlySortedRunMaxCount
+		for i := u64Total; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mtMixedOverflow.Set(u64Key[:], val)
+		}
+		if got := mtMixedOverflow.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("256-generic + 16128-u64 count-only reserved batch relocated %d entries, want 0", got)
+		}
+
+		// 2. 257 descending generic keys trigger sorted-run overflow with 0 8-byte
+		// keys present, and entry 258 shifts to 16,127 distinct 8-byte keys:
+		// latest64 stays unallocated at overflow and sizes to remaining reserved
+		// entries on first 8-byte write with 0 relocations.
+		mtPostOverflowShift := NewAppendOnlyWithEntryCapacity(16)
+		mtPostOverflowShift.ReserveAdditionalEntries(batchKeys)
+		t.Cleanup(func() { mtPostOverflowShift.ReleaseDropEntries() })
+
+		genericPrefix := appendOnlySortedRunMaxCount + 1
+		for i := genericPrefix; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(1_000_000+i))
+			mtPostOverflowShift.Set(genKey[:], val)
+		}
+		if _, u64CapAtOverflow := mtPostOverflowShift.LatestIndexCaps(); u64CapAtOverflow != 0 {
+			t.Fatalf("u64 cap before any 8-byte key=%d, want 0", u64CapAtOverflow)
+		}
+		for i := batchKeys - genericPrefix; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mtPostOverflowShift.Set(u64Key[:], val)
+		}
+		if got := mtPostOverflowShift.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("post-overflow width shift relocated %d entries, want 0", got)
+		}
+
+		// 3. Single trailing 8-byte key at the very end of a 16,384-entry generic
+		// reservation uses remaining reservation (1) rather than over-allocating.
+		mtSingleTail := NewAppendOnlyWithEntryCapacity(16)
+		mtSingleTail.ReserveAdditionalEntries(batchKeys)
+		t.Cleanup(func() { mtSingleTail.ReleaseDropEntries() })
+
+		for i := batchKeys - 1; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(1_000_000+i))
+			mtSingleTail.Set(genKey[:], val)
+		}
+		binary.BigEndian.PutUint64(u64Key[:], 42)
+		mtSingleTail.Set(u64Key[:], val)
+		if _, u64CapTail := mtSingleTail.LatestIndexCaps(); u64CapTail != appendOnlyHashMinCap {
+			t.Fatalf("single trailing 8-byte key allocated u64 cap=%d, want %d", u64CapTail, appendOnlyHashMinCap)
+		}
+		if got := mtSingleTail.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("single-tail reserved batch relocated %d entries, want 0", got)
+		}
+	})
+
+	t.Run("exact_batch_apply_uses_per_width_counts_on_width_shift_and_active_indexes", func(t *testing.T) {
+		const (
+			genericKeys = appendOnlySortedRunMaxCount // 256
+			u64Keys     = 16_128
+			totalKeys   = genericKeys + u64Keys
+		)
+		val := []byte("v")
+		entries := make([]batchpkg.Entry, 0, totalKeys)
+		idxs := make([]int, totalKeys)
+		for i := genericKeys; i >= 1; i-- {
+			k := make([]byte, 12)
+			copy(k[:4], "bat:")
+			binary.BigEndian.PutUint64(k[4:], uint64(i))
+			idxs[len(entries)] = len(entries)
+			entries = append(entries, batchpkg.Entry{Type: batchpkg.OpPut, Key: k, Value: val})
+		}
+		for i := u64Keys; i >= 1; i-- {
+			k := make([]byte, 8)
+			binary.BigEndian.PutUint64(k, uint64(i))
+			idxs[len(entries)] = len(entries)
+			entries = append(entries, batchpkg.Entry{Type: batchpkg.OpPut, Key: k, Value: val})
+		}
+
+		// ApplyStealSortedBatch (trustedOrder=false) and ApplyIndexedBatch
+		// (trustedSorted=false) have the full batch slice and must size each width
+		// from its exact batch count (512 generic slots for 256 generic keys,
+		// 32,768 u64 slots for 16,128 8-byte keys) with 0 relocations.
+		mtBatch := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mtBatch.ReleaseDropEntries() })
+		mtBatch.ApplyStealSortedBatch(entries, nil)
+		if got := mtBatch.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("ApplyStealSortedBatch width-shift relocated %d entries, want 0", got)
+		}
+		genCap, u64Cap := mtBatch.LatestIndexCaps()
+		if wantGen := appendOnlyHashCapForEntries(genericKeys); genCap != wantGen {
+			t.Fatalf("exact batch generic cap=%d, want %d", genCap, wantGen)
+		}
+		if wantU64 := appendOnlyHashCapForEntries(u64Keys); u64Cap != wantU64 {
+			t.Fatalf("exact batch u64 cap=%d, want %d", u64Cap, wantU64)
+		}
+
+		// Calling count-only ReserveAdditionalEntries(totalKeys) immediately before
+		// ApplyIndexedBatch (matching caching.Batch shard apply) must still use the
+		// batch's exact per-width counts rather than over-allocating generic slots.
+		mtPreReserved := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mtPreReserved.ReleaseDropEntries() })
+		mtPreReserved.ReserveAdditionalEntries(totalKeys)
+		mtPreReserved.ApplyIndexedBatch(entries, idxs, nil, false, false, false, nil, false)
+		if got := mtPreReserved.LatestIndexRelocatedEntries(); got != 0 {
+			t.Fatalf("pre-reserved ApplyIndexedBatch relocated %d entries, want 0", got)
+		}
+		genCapPre, u64CapPre := mtPreReserved.LatestIndexCaps()
+		if wantGen := appendOnlyHashCapForEntries(genericKeys); genCapPre != wantGen {
+			t.Fatalf("pre-reserved batch generic cap=%d, want %d", genCapPre, wantGen)
+		}
+		if wantU64 := appendOnlyHashCapForEntries(u64Keys); u64CapPre != wantU64 {
+			t.Fatalf("pre-reserved batch u64 cap=%d, want %d", u64CapPre, wantU64)
+		}
+
+		// Active mixed table receiving an 8-byte-only ApplyIndexedBatch must grow
+		// only latest64 before insertion (0 generic growth, 0 post-reserve relocations).
+		mtMixedActive := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mtMixedActive.ReleaseDropEntries() })
+		for i := 300; i >= 1; i-- {
+			var gk [12]byte
+			copy(gk[:4], "act:")
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			mtMixedActive.Set(gk[:], val)
+			var uk [8]byte
+			binary.BigEndian.PutUint64(uk[:], uint64(100_000+i))
+			mtMixedActive.Set(uk[:], val)
+		}
+		genCapBefore, _ := mtMixedActive.LatestIndexCaps()
+		genRelocBefore := mtMixedActive.latest.relocated.Load()
+
+		u64OnlyEntries := entries[genericKeys:]
+		u64OnlyIdxs := make([]int, len(u64OnlyEntries))
+		for i := range u64OnlyIdxs {
+			u64OnlyIdxs[i] = i
+		}
+		mtMixedActive.ApplyIndexedBatch(u64OnlyEntries, u64OnlyIdxs, nil, false, false, false, nil, false)
+		genCapAfter, _ := mtMixedActive.LatestIndexCaps()
+		if genCapAfter != genCapBefore || mtMixedActive.latest.relocated.Load() != genRelocBefore {
+			t.Fatalf("8-byte-only ApplyIndexedBatch grew active generic index: cap %d->%d", genCapBefore, genCapAfter)
+		}
+		// Only the single pre-insertion reserve relocation of the 300 seeded 8-byte
+		// entries may occur; inserting the 16,128 new 8-byte keys must not rehash.
+		if got := mtMixedActive.latest64.relocated.Load(); got > 300 {
+			t.Fatalf("8-byte-only ApplyIndexedBatch relocated %d u64 entries, want <= 300 (single pre-size)", got)
+		}
+	})
 }

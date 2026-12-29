@@ -589,6 +589,10 @@ type AppendOnly struct {
 	count                   int
 	latestIndexedCount      int
 	reserveHint             int
+	batchReserveStart       int
+	batchReserveEnd         int
+	batchReserveGeneric     int
+	batchReserveU64         int
 	snapCount               int
 	sizeBytes               int64
 	latestIndexBuiltEntries atomic.Uint64
@@ -1838,18 +1842,39 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 	return true
 }
 
+func (m *AppendOnly) clearBatchWidthReserveLocked() {
+	m.batchReserveStart = 0
+	m.batchReserveEnd = 0
+	m.batchReserveGeneric = 0
+	m.batchReserveU64 = 0
+}
+
 func (m *AppendOnly) reserveLatestHashLocked(additional int) {
-	if additional <= 0 || m.ordered || len(m.sortedRuns) > 0 || m.latestDirty || m.latest.len() == 0 {
+	m.reserveLatestHashByWidthLocked(additional, additional)
+}
+
+func (m *AppendOnly) reserveLatestHashByWidthLocked(genericAdd, u64Add int) {
+	if m.ordered || len(m.sortedRuns) > 0 || m.latestDirty {
 		return
 	}
-	hashNeed := m.latest.len() + additional
-	if hashNeed < m.latest.len() {
-		hashNeed = int(^uint(0) >> 1)
+	if genericAdd > 0 && m.latest.len() > 0 {
+		hashNeed := m.latest.len() + genericAdd
+		if hashNeed < m.latest.len() {
+			hashNeed = int(^uint(0) >> 1)
+		}
+		if m.latest.cap() == 0 || hashNeed > appendOnlyHashMaxLoad(m.latest.cap()) {
+			m.latest.reserve(hashNeed)
+		}
 	}
-	if m.latest.cap() > 0 && hashNeed <= appendOnlyHashMaxLoad(m.latest.cap()) {
-		return
+	if u64Add > 0 && m.latest64.len() > 0 {
+		hash64Need := m.latest64.len() + u64Add
+		if hash64Need < m.latest64.len() {
+			hash64Need = int(^uint(0) >> 1)
+		}
+		if m.latest64.cap() == 0 || hash64Need > appendOnlyHashMaxLoad(m.latest64.cap()) {
+			m.latest64.reserve(hash64Need)
+		}
 	}
-	m.latest.reserve(hashNeed)
 }
 
 func reserveByteSliceTable(dst [][]byte, additional int) [][]byte {
@@ -1870,6 +1895,10 @@ func reserveByteSliceTable(dst [][]byte, additional int) [][]byte {
 }
 
 func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
+	return m.reserveAdditionalEntriesWithWidthsLocked(additional, additional, additional, false)
+}
+
+func (m *AppendOnly) reserveAdditionalEntriesWithWidthsLocked(additional, genericAdd, u64Add int, hasExactWidths bool) bool {
 	if additional <= 0 {
 		return false
 	}
@@ -1880,15 +1909,23 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	if needed > m.reserveHint {
 		m.reserveHint = needed
 	}
+	if hasExactWidths {
+		m.batchReserveStart = m.count
+		m.batchReserveEnd = needed
+		m.batchReserveGeneric = genericAdd
+		m.batchReserveU64 = u64Add
+	} else {
+		m.clearBatchWidthReserveLocked()
+	}
 	m.extKeys = reserveByteSliceTable(m.extKeys, additional)
 	m.extVals = reserveByteSliceTable(m.extVals, additional)
 	if needed <= len(m.entries) {
-		m.reserveLatestHashLocked(additional)
+		m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
 		return false
 	}
 	if needed <= cap(m.entries) {
 		m.entries = m.entries[:cap(m.entries)]
-		m.reserveLatestHashLocked(additional)
+		m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
 		return false
 	}
 	current := len(m.entries)
@@ -1899,7 +1936,7 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	}
 	target, skippedGrowthAllocs, skippedGrowthBytes := appendOnlyReserveTargetCapacity(current, needed)
 	if target <= len(m.entries) {
-		m.reserveLatestHashLocked(additional)
+		m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
 		return false
 	}
 	appendOnlyEntryReserveCallsTotal.Add(1)
@@ -1912,8 +1949,90 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 		appendOnlyEntryReserveGrowCallsTotal.Add(1)
 		appendOnlyEntryReserveGrowBytesTotal.Add(appendOnlyEntryPoolBytes(target))
 	}
-	m.reserveLatestHashLocked(additional)
+	m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
 	return true
+}
+
+func (m *AppendOnly) needsLatestHashWidthHintsLocked(trustedOrdered bool) bool {
+	if trustedOrdered {
+		return false
+	}
+	return !m.lazyLatest || m.hasPointReaders.Load() || (!m.ordered && len(m.sortedRuns) == 0 && !m.latestDirty && (m.latest.len() > 0 || m.latest64.len() > 0))
+}
+
+func (m *AppendOnly) reserveBatchEntriesLocked(entries []batchpkg.Entry, trustedOrdered bool) {
+	n := len(entries)
+	if n == 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.reserveAdditionalEntriesLocked(n)
+		return
+	}
+	var genericAdd, u64Add int
+	for i := range entries {
+		if len(entries[i].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
+}
+
+func (m *AppendOnly) reserveIndexedBatchEntriesLocked(entries []batchpkg.Entry, idxs []int, trustedOrdered bool) {
+	n := len(idxs)
+	if n == 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.reserveAdditionalEntriesLocked(n)
+		return
+	}
+	var genericAdd, u64Add int
+	for _, idx := range idxs {
+		if len(entries[idx].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
+}
+
+func (m *AppendOnly) reserveSelectedBatchEntriesLocked(entries []batchpkg.Entry, selectors []int, selector int, count int, trustedOrdered bool) {
+	if count <= 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.reserveAdditionalEntriesLocked(count)
+		return
+	}
+	var genericAdd, u64Add int
+	for i := range entries {
+		if i >= len(selectors) || selectors[i] != selector {
+			continue
+		}
+		if len(entries[i].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	totalAdd := genericAdd + u64Add
+	reserveCount := count
+	if totalAdd > reserveCount {
+		reserveCount = totalAdd
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(reserveCount, genericAdd, u64Add, true)
+	if totalAdd != reserveCount {
+		maxInt := int(^uint(0) >> 1)
+		if totalAdd > maxInt-m.count {
+			m.batchReserveEnd = maxInt
+		} else {
+			m.batchReserveEnd = m.count + totalAdd
+		}
+	}
 }
 
 func (m *AppendOnly) ReserveAdditionalEntries(additional int) {
@@ -2294,6 +2413,45 @@ func (m *AppendOnly) eagerLatestIndexBuildHintLocked() int {
 	return reserve
 }
 
+func addClampedAppendOnlyEagerHint(a, b, c int) int {
+	sum := 0
+	for _, v := range [3]int{a, b, c} {
+		if v <= 0 {
+			continue
+		}
+		if v >= appendOnlyEntryPoolRetainMaxCap-sum {
+			return appendOnlyEntryPoolRetainMaxCap
+		}
+		sum += v
+	}
+	return sum
+}
+
+func (m *AppendOnly) eagerFirstWidthReserveHintLocked(idx int, isU64 bool) int {
+	totalHint := m.eagerLatestIndexBuildHintLocked()
+	if idx >= m.batchReserveStart && idx < m.batchReserveEnd {
+		// No entry of this width has been inserted yet (len == 0), so all entries
+		// of this width in the active batch lie in [idx, batchReserveEnd).
+		widthBatch := m.batchReserveGeneric
+		if isU64 {
+			widthBatch = m.batchReserveU64
+		}
+		outerRem := 0
+		if totalHint > m.batchReserveEnd {
+			outerRem = totalHint - m.batchReserveEnd
+		}
+		hint := addClampedAppendOnlyEagerHint(widthBatch, outerRem, 0)
+		if hint < 1 {
+			return 1
+		}
+		return hint
+	}
+	if totalHint > idx {
+		return totalHint - idx
+	}
+	return 1
+}
+
 func appendOnlyScaleHintForWidth(totalHint, widthEntries, totalEntries int) int {
 	if widthEntries <= 0 || totalHint <= 0 || totalEntries <= 0 {
 		return 0
@@ -2361,27 +2519,66 @@ func (m *AppendOnly) syncLatestIndexWithModeLocked(eagerWriteTransition bool) in
 	built := m.count - start
 	if built > 0 {
 		active := m.entries[:m.count]
+		hasBatchWidths := start == 0 && eagerWriteTransition && m.count > m.batchReserveStart && m.count <= m.batchReserveEnd
 		var (
-			genericCount int
-			u64Count     int
-			genericHint  int
-			u64Hint      int
+			genericCount     int
+			u64Count         int
+			batchGenericSeen int
+			batchU64Seen     int
+			genericHint      int
+			u64Hint          int
 		)
 		for i := start; i < m.count; i++ {
 			if active[i].keyLen == appendOnlyInlineKeyLen {
 				u64Count++
+				if hasBatchWidths && i >= m.batchReserveStart {
+					batchU64Seen++
+				}
 			} else {
 				genericCount++
+				if hasBatchWidths && i >= m.batchReserveStart {
+					batchGenericSeen++
+				}
 			}
 		}
 		if start == 0 && eagerWriteTransition {
 			// Eager first hash-index build (e.g., exhausting 256 sorted runs mid-batch
-			// before reaching 4,096 entries): honor configured entry capacity and
-			// explicit batch reservations, scaled strictly to key widths present so
-			// the rest of a reserved batch inserts without rehashing.
+			// before reaching 4,096 entries): use exact per-width counts when an active
+			// batch slice is available, and for count-only reservations or configured
+			// capacities size each present width using the remaining reserved entries
+			// rather than extrapolating from the sorted-run prefix.
 			totalHint := m.eagerLatestIndexBuildHintLocked()
-			genericHint = appendOnlyScaleHintForWidth(totalHint, genericCount, built)
-			u64Hint = appendOnlyScaleHintForWidth(totalHint, u64Count, built)
+			if hasBatchWidths {
+				remBatchGeneric := m.batchReserveGeneric - batchGenericSeen
+				if remBatchGeneric < 0 {
+					remBatchGeneric = 0
+				}
+				remBatchU64 := m.batchReserveU64 - batchU64Seen
+				if remBatchU64 < 0 {
+					remBatchU64 = 0
+				}
+				outerRem := 0
+				if totalHint > m.batchReserveEnd {
+					outerRem = totalHint - m.batchReserveEnd
+				}
+				if genericCount > 0 {
+					genericHint = addClampedAppendOnlyEagerHint(genericCount, remBatchGeneric, outerRem)
+				}
+				if u64Count > 0 {
+					u64Hint = addClampedAppendOnlyEagerHint(u64Count, remBatchU64, outerRem)
+				}
+			} else {
+				remHint := 0
+				if totalHint > built {
+					remHint = totalHint - built
+				}
+				if genericCount > 0 {
+					genericHint = addClampedAppendOnlyEagerHint(genericCount, remHint, 0)
+				}
+				if u64Count > 0 {
+					u64Hint = addClampedAppendOnlyEagerHint(u64Count, remHint, 0)
+				}
+			}
 			if m.latest.len() == 0 && genericHint > 0 {
 				m.latest.reserve(genericHint)
 			}
@@ -2447,14 +2644,22 @@ func (m *AppendOnly) updateLatestIndexWithHashLocked(key []byte, keyHash uint64,
 		m.latestIndexedCount = idx + 1
 	}
 	if k64, ok := appendOnlyKeyU64(key); ok {
-		m.latest64.set(k64, idx, m.latestIndexReserveHintLocked(idx+1))
+		hint := 0
+		if m.latest64.len() == 0 {
+			hint = m.eagerFirstWidthReserveHintLocked(idx, true)
+		}
+		m.latest64.set(k64, idx, hint)
 		return
+	}
+	hint := 0
+	if m.latest.len() == 0 {
+		hint = m.eagerFirstWidthReserveHintLocked(idx, false)
 	}
 	if hasHash {
-		m.latest.setWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash, idx, m.latestIndexReserveHintLocked(idx+1))
+		m.latest.setWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash, idx, hint)
 		return
 	}
-	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, m.latestIndexReserveHintLocked(idx+1))
+	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, hint)
 }
 
 func (m *AppendOnly) registerBorrowedValChunkLocked(chunk []byte, end uint64) (uint32, bool) {
@@ -3107,8 +3312,8 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -3125,6 +3330,7 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -3135,8 +3341,8 @@ func (m *AppendOnly) ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.En
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	var cached appendOnlyBorrowChunkMatch
 	for i := range entries {
 		op := entries[i]
@@ -3165,6 +3371,7 @@ func (m *AppendOnly) ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.En
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -3182,8 +3389,8 @@ func (m *AppendOnly) ApplyIndexedBatchFromChunks(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	var cached appendOnlyBorrowChunkMatch
 	if trustedOrdered {
 		for _, idx := range idxs {
@@ -3221,6 +3428,7 @@ func (m *AppendOnly) ApplyIndexedBatchFromChunks(
 			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, false, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowed
 }
@@ -3239,8 +3447,8 @@ func (m *AppendOnly) ApplyIndexedBatch(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	if trustedOrdered {
 		for _, idx := range idxs {
 			op := entries[idx]
@@ -3283,6 +3491,7 @@ func (m *AppendOnly) ApplyIndexedBatch(
 			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowed
 }
@@ -3300,8 +3509,8 @@ func (m *AppendOnly) ApplyIndexedBatchWithValueChunkCopier(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	if trustedOrdered {
 		for _, idx := range idxs {
 			op := entries[idx]
@@ -3344,6 +3553,7 @@ func (m *AppendOnly) ApplyIndexedBatchWithValueChunkCopier(
 			m.appendEntryBorrowedChunkWithHashLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3354,8 +3564,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entr
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3375,6 +3585,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entr
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -3385,8 +3596,8 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueCopierTrusted(entries []batchp
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -3407,6 +3618,7 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueCopierTrusted(entries []batchp
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3417,8 +3629,8 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []b
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -3443,6 +3655,7 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []b
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3453,8 +3666,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(ent
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3482,6 +3695,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(ent
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3492,8 +3706,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueCopierTrusted(entries 
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3517,6 +3731,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueCopierTrusted(entries 
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3563,8 +3778,8 @@ func (m *AppendOnly) ApplyStealEntryFuncWithRevision(count int, emit func(i int)
 
 func (m *AppendOnly) applyStealBatch(entries []batchpkg.Entry, onKey func(key []byte), trustedOrder bool) {
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := trustedOrder && m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		switch {
@@ -3591,6 +3806,7 @@ func (m *AppendOnly) applyStealBatch(entries []batchpkg.Entry, onKey func(key []
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 }
 
@@ -4211,6 +4427,7 @@ func (m *AppendOnly) release(poolEntries, clearConfig bool) {
 	m.count = 0
 	m.latestIndexedCount = 0
 	m.reserveHint = 0
+	m.clearBatchWidthReserveLocked()
 	m.snapCount = 0
 	m.sizeBytes = 0
 	m.latestIndexBuiltEntries.Store(0)
@@ -4362,6 +4579,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.count = 0
 	m.latestIndexedCount = 0
 	m.reserveHint = 0
+	m.clearBatchWidthReserveLocked()
 	m.sizeBytes = 0
 	m.latestIndexBuiltEntries.Store(0)
 	m.orderedKey64 = m.orderedKey64[:0]

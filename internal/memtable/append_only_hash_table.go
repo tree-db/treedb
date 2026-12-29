@@ -208,12 +208,12 @@ func (t *appendOnlyHashIndex) set(entries []appendOnlyEntry, keyChunks, extKeys 
 }
 
 func (t *appendOnlyHashIndex) setWithHash(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte, h uint64, idx int, reserveHint int) {
-	if len(t.slots) == 0 {
+	if t.count == 0 {
 		hint := reserveHint
 		if hint < 1 {
 			hint = 1
 		}
-		t.slots = getAppendOnlyHashSlots(appendOnlyHashCapForEntries(hint))
+		t.reserve(hint)
 	}
 	slots := t.slots
 	mask := uint64(len(slots) - 1)
@@ -363,12 +363,12 @@ func (t *appendOnlyHash64Index) get(k64 uint64) (int, bool) {
 }
 
 func (t *appendOnlyHash64Index) set(k64 uint64, idx int, reserveHint int) {
-	if len(t.slots) == 0 {
+	if t.count == 0 {
 		hint := reserveHint
 		if hint < 1 {
 			hint = 1
 		}
-		t.slots = getAppendOnlyHashSlots(appendOnlyHashCapForEntries(hint))
+		t.reserve(hint)
 	}
 	slots := t.slots
 	mask := uint64(len(slots) - 1)

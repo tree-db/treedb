@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -454,14 +455,38 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			return nil, fmt.Errorf("%w: each UNION query must have the same number of columns (expected %d, got %d)", ErrSyntax, len(res.columns), len(rhsTbl.columns))
 		}
 		// Only a type shared by every branch is known without set-op coercion.
+		rhsRows := rhsTbl.rows
+		for i := range res.columns {
+			lhsDec := res.isDecodedJSON(i)
+			rhsDec := rhsTbl.isDecodedJSON(i)
+			if lhsDec == rhsDec {
+				continue
+			}
+			lhsIsJSONB := res.isJSONB(i)
+			rhsIsJSONB := rhsTbl.isJSONB(i)
+			if lhsDec {
+				if allRowsNullOrMissing(rhsRows, i) {
+					continue
+				}
+				if rhsIsJSONB {
+					rows = encodeDecodedJSONStringCol(rows, i)
+				}
+				if i < len(res.decodedJSONCols) {
+					res.decodedJSONCols[i] = false
+				}
+				continue
+			}
+			if allRowsNullOrMissing(rows, i) {
+				markAsPGArrayCol(&res.decodedJSONCols, i)
+				continue
+			}
+			if lhsIsJSONB {
+				rhsRows = encodeDecodedJSONStringCol(rhsRows, i)
+			}
+		}
 		for i, isJSONB := range res.asJSONBCols {
 			if isJSONB && !rhsTbl.isJSONB(i) {
 				res.asJSONBCols[i] = false
-			}
-		}
-		for i, isDecJSON := range res.decodedJSONCols {
-			if isDecJSON && !rhsTbl.isDecodedJSON(i) {
-				res.decodedJSONCols[i] = false
 			}
 		}
 		for i, typ := range res.scalarTypes {
@@ -480,7 +505,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			}
 		}
 		if br.kind == valuesSetOpUnionAll {
-			for _, row := range rhsTbl.rows {
+			for _, row := range rhsRows {
 				if err := ec.budget.addValues(row); err != nil {
 					return nil, err
 				}
@@ -488,8 +513,8 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			}
 			continue
 		}
-		seen := make(map[uint64][][]query.Value, len(rows)+len(rhsTbl.rows))
-		dedup := make([][]query.Value, 0, len(rows)+len(rhsTbl.rows))
+		seen := make(map[uint64][][]query.Value, len(rows)+len(rhsRows))
+		dedup := make([][]query.Value, 0, len(rows)+len(rhsRows))
 		addUnique := func(r []query.Value, charge bool) error {
 			h := query.HashValueTuple(r)
 			for _, existing := range seen[h] {
@@ -509,7 +534,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 		for _, r := range rows {
 			_ = addUnique(r, false)
 		}
-		for _, r := range rhsTbl.rows {
+		for _, r := range rhsRows {
 			if err := addUnique(r, true); err != nil {
 				return nil, err
 			}
@@ -587,4 +612,37 @@ func expandValuesSetOpFuncs(snap *funcCatalogSnapshot, so *valuesSetOp) (*values
 		return so, false, nil
 	}
 	return &cp, true, nil
+}
+
+func allRowsNullOrMissing(rows [][]query.Value, colIdx int) bool {
+	for _, r := range rows {
+		if colIdx < len(r) && !r[colIdx].IsNullOrMissing() {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeDecodedJSONStringCol(rows [][]query.Value, colIdx int) [][]query.Value {
+	var out [][]query.Value
+	for ri, r := range rows {
+		if colIdx >= len(r) || r[colIdx].Kind != query.KindString {
+			continue
+		}
+		quoted, err := json.Marshal(r[colIdx].AsString())
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = make([][]query.Value, len(rows))
+			copy(out, rows)
+		}
+		rowCopy := slices.Clone(r)
+		rowCopy[colIdx] = query.StringValue(string(quoted))
+		out[ri] = rowCopy
+	}
+	if out != nil {
+		return out
+	}
+	return rows
 }

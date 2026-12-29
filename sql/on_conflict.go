@@ -2335,6 +2335,8 @@ func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
 		return e.Val.Kind == query.KindNull
 	case *FuncExpr:
 		switch e.Name {
+		case "JSON_EXTRACT":
+			return true
 		case "COALESCE":
 			sawJSON := false
 			for _, arg := range e.Args {

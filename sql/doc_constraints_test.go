@@ -2485,6 +2485,60 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if len(gotMulti) != 3 || gotMulti[10] != 4 || gotMulti[11] != 5 || gotMulti[12] != 6 {
 				t.Fatalf("multi-row UPDATE RETURNING got %v, want {10:4, 11:5, 12:6}", gotMulti)
 			}
+
+			// #48 (Codex P2 PRRT_kwDOWSOVKs7J2tXk + PRRT_kwDOWSOVKs7J2tXp):
+			// (a) JSON_EXTRACT returns decoded scalar values and preserves JSON string types.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 75, JSON_EXTRACT('{"x":"123"}', '$.x')`); err != nil {
+				t.Fatalf("INSERT ... SELECT JSON_EXTRACT 123: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 76, JSON_EXTRACT('{"x":"hello"}', '$.x')`); err != nil {
+				t.Fatalf("INSERT ... SELECT JSON_EXTRACT hello: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{75, `"123"`},
+				{76, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from JSON_EXTRACT = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			// (b) UNION ALL mixing decoded JSONB column and serialized CAST(... AS JSONB) normalizes both cleanly (both branch orders).
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 80, payload FROM json_sel_src WHERE id IN (1, 2) UNION ALL SELECT 83, CAST('{"x":1}' AS JSONB)`); err != nil {
+				t.Fatalf("INSERT ... SELECT UNION ALL decoded+CAST: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 84, CAST('{"x":1}' AS JSONB) UNION ALL SELECT id + 84, payload FROM json_sel_src WHERE id IN (1, 2)`); err != nil {
+				t.Fatalf("INSERT ... SELECT UNION ALL CAST+decoded: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 90, payload FROM json_sel_src WHERE id IN (1, 2) UNION ALL SELECT 93, NULL`); err != nil {
+				t.Fatalf("INSERT ... SELECT UNION ALL decoded+NULL: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{81, `"hello"`},
+				{82, `"123"`},
+				{83, `{"x":1}`},
+				{84, `{"x":1}`},
+				{85, `"hello"`},
+				{86, `"123"`},
+				{91, `"hello"`},
+				{92, `"123"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from UNION ALL = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			if got, ok := readDstPayload(93); ok {
+				t.Fatalf("json_sel_dst(93).payload from UNION ALL NULL = %q, want NULL", got)
+			}
+			var uCnt int64
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT payload FROM json_sel_src WHERE id = 2 UNION SELECT CAST('"123"' AS JSONB)) u`).Scan(&uCnt); err != nil || uCnt != 1 {
+				t.Fatalf("UNION distinct decoded+CAST \"123\" count = %d err=%v, want 1", uCnt, err)
+			}
 		})
 	}
 }

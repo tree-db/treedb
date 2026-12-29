@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/valuelog"
@@ -343,52 +345,95 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 
 	t.Run("profileless_backend_store_exercises_dict_callbacks", func(t *testing.T) {
 		dir := t.TempDir()
-		live := seedOuterLeafValueLogDB(t, dir, 32)
+		backendDir := resolveMainDBDir(dir)
 		ctx := context.Background()
 
-		// Seed an outer_leaf ZSTD dictionary via OpenBackendWithCachedLeafLog,
-		// then clear DurabilityProfile so openBackendForVlogGC takes the
-		// profile-less branch and must wire dictdb callbacks itself.
-		dictBytes := buildVlogGCTestDict(t, "vlog-gc-profileless-outer-leaf", 103)
-		seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir, ReadOnly: false})
-		if err != nil {
-			t.Fatalf("OpenBackendWithCachedLeafLog(seed dict): %v", err)
+		// Seed a genuinely profile-less store with outer leaves in leaf_vlog.
+		rawOpts := treedbdb.Options{
+			Dir:                        backendDir,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
 		}
-		store := dictdb.New(seedBackend)
+		raw, err := treedbdb.Open(rawOpts)
+		if err != nil {
+			t.Fatalf("treedbdb.Open(profile-less outer-leaf): %v", err)
+		}
+		leafDir := treedbdb.LeafLogDirPath(dir)
+		if err := os.MkdirAll(leafDir, 0o755); err != nil {
+			_ = raw.Close()
+			t.Fatalf("MkdirAll(%s): %v", leafDir, err)
+		}
+		leafFileID, err := valuelog.EncodeFileID(valuelog.ReservedLeafLogLaneID, 1)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		leafWriter, err := valuelog.NewWriter(valuelog.SegmentPath(leafDir, leafFileID), leafFileID)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("valuelog.NewWriter(leaf): %v", err)
+		}
+		if err := raw.RegisterValueLogSegment(valuelog.SegmentPath(leafDir, leafFileID), leafFileID); err != nil {
+			_ = leafWriter.Close()
+			_ = raw.Close()
+			t.Fatalf("RegisterValueLogSegment(leaf): %v", err)
+		}
+		leafLog := &testVlogGCLeafPageLog{w: leafWriter, fileID: leafFileID}
+		raw.SetLeafPageLog(leafLog)
+		live := make(map[string][]byte, 128)
+		for i := 0; i < 128; i++ {
+			k := fmt.Sprintf("prof-less-%04d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("vlog-gc-profileless-outer-leaf-sample-payload-prefix-0123456789-%04d-", i)), 4)
+			if err := raw.SetSync([]byte(k), v); err != nil {
+				_ = leafWriter.Close()
+				_ = raw.Close()
+				t.Fatalf("SetSync(%q): %v", k, err)
+			}
+			live[k] = v
+		}
+		// Store an outer_leaf ZSTD dictionary in dictdb metadata in the same
+		// session without emitting any source log frame referencing it.
+		dictBytes := buildVlogGCTestDict(t, "vlog-gc-profileless-outer-leaf", 103)
+		store := dictdb.New(raw)
 		dictID, err := store.PutDictBytes(ctx, dictBytes)
 		if err != nil {
-			_ = seedCleanup()
+			_ = leafWriter.Close()
+			_ = raw.Close()
 			t.Fatalf("PutDictBytes: %v", err)
 		}
 		if err := store.SetCurrentForClass(ctx, "outer_leaf", dictID); err != nil {
-			_ = seedCleanup()
+			_ = leafWriter.Close()
+			_ = raw.Close()
 			t.Fatalf("SetCurrentForClass: %v", err)
 		}
 		if err := store.SetLeafPayloadMode(ctx, dictID, false); err != nil {
-			_ = seedCleanup()
+			_ = leafWriter.Close()
+			_ = raw.Close()
 			t.Fatalf("SetLeafPayloadMode: %v", err)
 		}
-		if err := seedCleanup(); err != nil {
-			t.Fatalf("seedCleanup: %v", err)
+		if err := raw.Checkpoint(); err != nil {
+			_ = leafWriter.Close()
+			_ = raw.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if err := leafWriter.Close(); err != nil {
+			_ = raw.Close()
+			t.Fatalf("leafWriter.Close: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
 		}
 
-		// Append a dict-compressed value-log record referencing dictID so
-		// ValueLogGC / CompactStorage must resolve dictdb callbacks.
-		vlogDir := treedbdb.ValueLogDirPath(dir)
-		appendDictCompressedValueLogSegment(t, vlogDir, 1, 90, 900001, dictID, dictBytes, 4)
-
-		backendDir := resolveMainDBDir(dir)
+		// Assert the fixture is genuinely profile-less so openBackendForVlogGC
+		// takes the profile-less branch.
 		cfg, ok, err := treedbdb.LoadFormatConfig(backendDir)
 		if err != nil || !ok {
 			t.Fatalf("LoadFormatConfig: ok=%t err=%v", ok, err)
 		}
-		cfg.DurabilityProfile = ""
-		if err := treedbdb.SaveFormatConfig(backendDir, cfg); err != nil {
-			t.Fatalf("SaveFormatConfig(clear profile): %v", err)
+		if cfg.DurabilityProfile != "" {
+			t.Fatalf("DurabilityProfile = %q, want empty (profile-less fixture)", cfg.DurabilityProfile)
 		}
 
-		// First confirm openBackendForVlogGC + CompactStorage succeed on the
-		// profile-less store and exercise the wired dict callbacks.
 		backend, cleanup, err := openBackendForVlogGC(dir)
 		if err != nil {
 			t.Fatalf("openBackendForVlogGC(profile-less with dict): %v", err)
@@ -399,35 +444,25 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 			_ = cleanup()
 			t.Fatalf("CompactStorage(profile-less): %v", err)
 		}
-		if _, err := backend.ValueLogGC(ctx, treedbdb.ValueLogGCOptions{DryRun: false}); err != nil {
-			_ = cleanup()
-			t.Fatalf("ValueLogGC(profile-less): %v", err)
-		}
-		// Verify every seeded key still decodes intact through the wired
-		// lookup/class callbacks.
 		for k, want := range live {
 			got, err := backend.Get([]byte(k))
 			if err != nil {
 				_ = cleanup()
-				t.Fatalf("Get(%q) after CompactStorage/ValueLogGC: %v", k, err)
+				t.Fatalf("Get(%q) after CompactStorage: %v", k, err)
 			}
 			if !bytes.Equal(got, want) {
 				_ = cleanup()
 				t.Fatalf("Get(%q) mismatch: got=%dB want=%dB", k, len(got), len(want))
 			}
 		}
-		vStore := dictdb.New(backend)
-		gotClassDict, err := vStore.GetCurrentForClass(ctx, "outer_leaf")
-		if err != nil {
-			_ = cleanup()
-			t.Fatalf("GetCurrentForClass(outer_leaf): %v", err)
-		}
-		if gotClassDict == 0 {
-			_ = cleanup()
-			t.Fatal("GetCurrentForClass(outer_leaf)=0 after profile-less CompactStorage")
-		}
 		if err := cleanup(); err != nil {
 			t.Fatalf("cleanup(profile-less with dict): %v", err)
+		}
+
+		// Verify at least one compacted leaf_vlog frame carries dictID, which
+		// is only possible if openBackendForVlogGC wired the dictdb callbacks.
+		if !leafLogContainsDictID(t, treedbdb.LeafLogDirPath(dir), dictID) {
+			t.Fatalf("no leaf_vlog frame used class-selected dictID=%d after profile-less CompactStorage", dictID)
 		}
 	})
 }
@@ -604,3 +639,68 @@ func captureStderr(t *testing.T, fn func()) string {
 	}
 	return buf.String()
 }
+
+func leafLogContainsDictID(t *testing.T, leafDir string, wantDictID uint64) bool {
+	t.Helper()
+	entries, err := os.ReadDir(leafDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", leafDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		path := filepath.Join(leafDir, entry.Name())
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("open %s: %v", path, err)
+		}
+		for {
+			var header [valuelog.HeaderSize]byte
+			_, err := io.ReadFull(f, header[:])
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("read header %s: %v", path, err)
+			}
+			bodyLen := binary.LittleEndian.Uint32(header[16:20])
+			body := make([]byte, int(bodyLen))
+			if _, err := io.ReadFull(f, body); err != nil {
+				_ = f.Close()
+				t.Fatalf("read body %s: %v", path, err)
+			}
+			if len(body) >= valuelog.FrameHeaderSize && body[0] == valuelog.FrameVersion {
+				if frameHeader, _, _, _, err := valuelog.DecodeFrame(body); err == nil && frameHeader.DictID == wantDictID {
+					_ = f.Close()
+					return true
+				}
+			}
+		}
+		_ = f.Close()
+	}
+	return false
+}
+
+type testVlogGCLeafPageLog struct {
+	w       *valuelog.Writer
+	fileID  uint32
+	nextRID uint64
+}
+
+func (l *testVlogGCLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	l.nextRID++
+	ptr, err := l.w.Append(0, nil, l.nextRID, leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	return page.LeafLogPtr{
+		FileID:           l.fileID,
+		Offset:           ptr.Offset,
+		RecordLengthHint: ptr.Length,
+	}, nil
+}
+
+func (l *testVlogGCLeafPageLog) Flush() error { return l.w.Flush() }
+func (l *testVlogGCLeafPageLog) Sync() error  { return l.w.Sync() }

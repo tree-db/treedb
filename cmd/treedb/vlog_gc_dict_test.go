@@ -14,6 +14,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/valuelog"
@@ -275,6 +276,56 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("treedbdb.Open(profile-less): %v", err)
 		}
+		vlogDir := treedbdb.ValueLogDirPath(backendDir)
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			_ = raw.Close()
+			t.Fatalf("MkdirAll(vlogDir): %v", err)
+		}
+		segID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		segPath := filepath.Join(vlogDir, "value-l0-000001.log")
+		vw, err := valuelog.NewWriter(segPath, segID)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("valuelog.NewWriter: %v", err)
+		}
+		ptr, err := vw.Append(0, nil, 1, bytes.Repeat([]byte("alpha-beta-gamma-"), 32))
+		if err != nil {
+			_ = vw.Close()
+			_ = raw.Close()
+			t.Fatalf("vw.Append: %v", err)
+		}
+		if err := vw.Close(); err != nil {
+			_ = raw.Close()
+			t.Fatalf("vw.Close: %v", err)
+		}
+		if err := raw.RegisterValueLogSegment(segPath, segID); err != nil {
+			_ = raw.Close()
+			t.Fatalf("RegisterValueLogSegment: %v", err)
+		}
+		b := raw.NewBatch()
+		ptrBatch, ok := b.(interface {
+			SetPointer(key []byte, ptr page.ValuePtr) error
+		})
+		if !ok {
+			_ = b.Close()
+			_ = raw.Close()
+			t.Fatal("missing SetPointer on batch")
+		}
+		if err := ptrBatch.SetPointer([]byte("k-vlog"), ptr); err != nil {
+			_ = b.Close()
+			_ = raw.Close()
+			t.Fatalf("SetPointer: %v", err)
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			_ = raw.Close()
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = b.Close()
 		if err := raw.SetSync([]byte("k"), bytes.Repeat([]byte("p"), 64)); err != nil {
 			_ = raw.Close()
 			t.Fatalf("SetSync: %v", err)
@@ -337,6 +388,22 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 		defer func() { _ = cleanup() }()
 		if _, err := backend.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{DryRun: true}); err != nil {
 			t.Fatalf("ValueLogGC(dry-run) on profile-less: %v", err)
+		}
+
+		// Verify SetDictCallbacks is actually wired on the profile-less branch:
+		// writing a malformed dict/current/single_value record makes
+		// ValueLogRewriteOnline invoke dictdb.GetCurrentForClass and fail; if
+		// SetDictCallbacks were removed, valueLogDictCurrentForClass would be nil
+		// and this callback would never run.
+		if err := backend.ApplySystemOps([]treedbdb.SystemKVOp{{
+			Key:   []byte("dict/current/single_value"),
+			Value: []byte{0x01},
+		}}, true); err != nil {
+			t.Fatalf("ApplySystemOps(malformed single_value dict): %v", err)
+		}
+		_, rwErr := backend.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{})
+		if rwErr == nil || !strings.Contains(rwErr.Error(), "dict") {
+			t.Fatalf("ValueLogRewriteOnline err=%v, want dictdb GetCurrentForClass failure via wired SetDictCallbacks", rwErr)
 		}
 	})
 }

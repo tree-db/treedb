@@ -73,6 +73,10 @@ type nativePhysicalGroupedValueCursorOpener interface {
 }
 
 func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, resultErr error) {
+	return m.captureWithPrivateLease(name, nil)
+}
+
+func (m *NativeJSONManager) captureWithPrivateLease(name string, privateLease *PrivateStagingLease) (result *NativeJSONRead, resultErr error) {
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeJSONRead{})))
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
 		charge += memtable.COWAllocationCharge(bytes)
@@ -81,7 +85,7 @@ func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, result
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCapture(capture, leaseVal, leasePtr, useVal, false, false, name)
+	return m.newReadFromCaptureWithLease(capture, leaseVal, leasePtr, useVal, false, false, name, privateLease)
 }
 
 // captureFromSharedCapture derives a per-collection NativeJSONRead from an
@@ -131,6 +135,10 @@ func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.N
 }
 
 func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string) (result *NativeJSONRead, resultErr error) {
+	return m.newReadFromCaptureWithLease(capture, leaseVal, leasePtr, useVal, borrowedCapture, pooled, name, nil)
+}
+
+func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string, privateLease *PrivateStagingLease) (result *NativeJSONRead, resultErr error) {
 	var r *NativeJSONRead
 	if pooled {
 		r = nativeJSONReadPool.Get().(*NativeJSONRead)
@@ -159,6 +167,11 @@ func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticC
 		return nil, err
 	}
 	c := r.collection
+	if c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name) {
+		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
+			return nil, tree.ErrKeyNotFound
+		}
+	}
 	r.meta = *c.schema.meta
 	d, ok := c.domains.Get("primary")
 	if !ok {
@@ -197,6 +210,10 @@ func (m *NativeJSONManager) getInto(collection string, id, dst []byte) (value []
 // getIntoWithFormat performs a one-shot point lookup and also returns the
 // collection's DocumentFormat from the exact same pinned cut.
 func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte) (value []byte, format DocumentFormat, resultErr error) {
+	return m.getIntoWithFormatAndLease(collection, id, dst, nil)
+}
+
+func (m *NativeJSONManager) getIntoWithFormatAndLease(collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, resultErr error) {
 	if m == nil || m.db == nil {
 		if err := ValidateCollectionName(collection); err != nil {
 			return nil, "", err
@@ -204,7 +221,7 @@ func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte)
 		return nil, "", backenddb.ErrClosed
 	}
 	if cut, err := m.db.BorrowNativeSemanticCut(); err == nil {
-		val, fmtOut, handled, readErr := m.getIntoBorrowedCut(cut, collection, id, dst)
+		val, fmtOut, handled, readErr := m.getIntoBorrowedCut(cut, collection, id, dst, privateLease)
 		if handled {
 			return val, fmtOut, readErr
 		}
@@ -217,7 +234,7 @@ func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte)
 	if err := ValidateCollectionName(collection); err != nil {
 		return nil, "", err
 	}
-	return m.getIntoCapture(collection, id, dst)
+	return m.getIntoCapture(collection, id, dst, privateLease)
 }
 
 func joinReleaseErr(err, releaseErr error) error {
@@ -278,7 +295,7 @@ func (r *NativeJSONRead) reconstructColumnDocument(id, value []byte) ([]byte, er
 	return reconstructed, nil
 }
 
-func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorrowedCut, collection string, id, dst []byte) (value []byte, format DocumentFormat, handled bool, resultErr error) {
+func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorrowedCut, collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, handled bool, resultErr error) {
 	engine, ok := cut.State().(*nativeEngineVersion)
 	if !ok || engine == nil {
 		_ = cut.Release()
@@ -295,6 +312,11 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	meta := col.schema.meta
+	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, meta.Name) {
+		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
+			return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
+		}
+	}
 	format = meta.Options.DocumentFormat
 	var typed bool
 	if enabled, retainedFull := nativeTypedStorageFlags(meta); enabled {
@@ -387,7 +409,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	return out, format, true, cut.Release()
 }
 
-func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (value []byte, format DocumentFormat, resultErr error) {
+func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, resultErr error) {
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
 		return nil, "", err
@@ -403,6 +425,11 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 		return nil, "", err
 	}
 	meta := col.schema.meta
+	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, meta.Name) {
+		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
+			return nil, "", tree.ErrKeyNotFound
+		}
+	}
 	format = meta.Options.DocumentFormat
 	typed := nativeTypedMeta(*meta)
 	reconstruct := nativeColumnNeedsReconstruct(meta)

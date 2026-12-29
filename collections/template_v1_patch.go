@@ -3357,7 +3357,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 	}
 	defer lockVector.unlock()
 
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, false, err
 	}

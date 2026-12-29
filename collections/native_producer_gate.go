@@ -104,7 +104,7 @@ func (c *Collection) lockNativeProducerMutationLock() (nativeProducerLock, error
 			return nativeProducerLock{}, releaseErr
 		}
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
 	if err != nil {
 		coord.vectorDDLMutationMu.RUnlock()
 		return nativeProducerLock{}, err

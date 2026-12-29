@@ -44,7 +44,7 @@ func (c *Collection) prepareNativeInsertBatchOwned(ids, documents [][]byte, maxO
 	if owned > maxOwnedBytes || reserve > maxOwnedBytes-owned {
 		return nil, fmt.Errorf("%w: native prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, owned, reserve, maxOwnedBytes)
 	}
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, err
 	}

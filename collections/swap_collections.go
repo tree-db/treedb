@@ -99,6 +99,7 @@ type CollectionSwapSpec struct {
 	TargetWritesIncorporated       bool
 	ExpectedReplacementIncarnation uint64
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
+	ReplacementLease               *PrivateStagingLease
 	BackupRLSPolicy                *RLSPolicy
 	PreserveTargetRLSOnBackup      bool
 	ClearReplacementRLSIncarnation uint64
@@ -107,6 +108,10 @@ type CollectionSwapSpec struct {
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
 // capturing its incarnation, committed document state, and schema fingerprint.
 func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionFreshnessToken, error) {
+	return m.captureCollectionFreshnessWithPrivacy(name, nil)
+}
+
+func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, lease *PrivateStagingLease) (CollectionFreshnessToken, error) {
 	if m == nil {
 		return CollectionFreshnessToken{}, errCollectionManagerNil
 	}
@@ -116,9 +121,15 @@ func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionF
 	if strings.TrimSpace(name) == "" {
 		return CollectionFreshnessToken{}, ErrCollectionNotFound
 	}
+	if lease == nil && m.isPrivateStagingCollection(name) {
+		return CollectionFreshnessToken{}, ErrCollectionNotFound
+	}
 	if m.nativeJSON != nil {
-		read, err := m.nativeJSON.Capture(name)
+		read, err := m.nativeJSON.captureWithPrivateLease(name, lease)
 		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return CollectionFreshnessToken{}, ErrCollectionNotFound
+			}
 			return CollectionFreshnessToken{}, err
 		}
 		defer func() { _ = read.Close() }()
@@ -160,6 +171,11 @@ func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionF
 	if inc == 0 {
 		inc = 1
 	}
+	if cat.meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+		if lease == nil || !lease.matchesDB(m.db, name, inc) {
+			return CollectionFreshnessToken{}, ErrCollectionNotFound
+		}
+	}
 	catHash, err := legacyCatalogFingerprint(cat)
 	if err != nil {
 		return CollectionFreshnessToken{}, err
@@ -176,6 +192,10 @@ func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionF
 // CollectionIncarnation returns the persisted catalog incarnation for name,
 // or (0, ErrCollectionNotFound) when the collection does not exist.
 func (m *CollectionManager) CollectionIncarnation(name string) (uint64, error) {
+	return m.collectionIncarnationWithPrivacy(name, false)
+}
+
+func (m *CollectionManager) collectionIncarnationWithPrivacy(name string, allowPrivateStaging bool) (uint64, error) {
 	if m == nil {
 		return 0, errCollectionManagerNil
 	}
@@ -185,10 +205,16 @@ func (m *CollectionManager) CollectionIncarnation(name string) (uint64, error) {
 	if strings.TrimSpace(name) == "" {
 		return 0, ErrCollectionNotFound
 	}
+	if !allowPrivateStaging && m.isPrivateStagingCollection(name) {
+		return 0, ErrCollectionNotFound
+	}
 	if m.nativeJSON != nil {
 		col, err := m.openNativeCollection(name)
 		if err != nil {
 			return 0, err
+		}
+		if !allowPrivateStaging && (m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging) {
+			return 0, ErrCollectionNotFound
 		}
 		if col.nativeIncarnation == 0 {
 			return 0, ErrCollectionNotFound
@@ -1009,6 +1035,9 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			if spec.ClearReplacementRLSIncarnation != 0 {
 				m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 			}
+			if spec.ReplacementLease != nil {
+				spec.ReplacementLease.Release()
+			}
 		}
 	}
 	// Invalidate counts, retire cached domains, bump namespace epochs, and
@@ -1201,6 +1230,14 @@ func loadAndBuildLegacySwapEntries(
 		if err := validateRenameCollectionMeta(spec.Replacement, replCat.meta); err != nil {
 			return nil, nil, nil, false, err
 		}
+		if !isReplay {
+			if targetCat.meta.PrivateStaging || m.isPrivateStagingCollection(spec.Target) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			if spec.Backup != "" && m.isPrivateStagingCollection(spec.Backup) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+		}
 		if spec.Backup != "" {
 			bakCat, err := loadCollectionCatalog(snap, spec.Backup)
 			if err != nil {
@@ -1226,12 +1263,21 @@ func loadAndBuildLegacySwapEntries(
 			return nil, nil, nil, false, err
 		}
 		item.replIncarnation = bytes.Clone(item.replIncarnation)
-		if !isReplay && spec.ExpectedReplacementIncarnation != 0 {
-			if !item.hasReplInc {
+		var curReplInc uint64
+		if item.hasReplInc {
+			var incErr error
+			curReplInc, incErr = nativeCatalogIdentityValue(item.replIncarnation, false)
+			if incErr != nil {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
-			curReplInc, incErr := nativeCatalogIdentityValue(item.replIncarnation, false)
-			if incErr != nil || curReplInc != spec.ExpectedReplacementIncarnation {
+		}
+		if !isReplay && spec.ExpectedReplacementIncarnation != 0 {
+			if !item.hasReplInc || curReplInc != spec.ExpectedReplacementIncarnation {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+		}
+		if !isReplay && (replCat.meta.PrivateStaging || m.isPrivateStagingCollection(spec.Replacement)) {
+			if spec.ReplacementLease == nil || !spec.ReplacementLease.matchesDB(m.db, spec.Replacement, curReplInc) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 		}
@@ -1296,6 +1342,7 @@ func loadAndBuildLegacySwapEntries(
 
 		targetMetaCopy := *item.replCat.meta.copy()
 		targetMetaCopy.Name = spec.Target
+		targetMetaCopy.PrivateStaging = false
 		targetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -1587,7 +1634,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		if vr, ok := capture.(backenddb.NativePhysicalValueReader); ok {
 			valReader = vr
 		}
-		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations)
+		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(m.db, base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations, true)
 		if err != nil {
 			retry = needRetry
 			resultErr = err
@@ -1656,6 +1703,9 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 				if spec.ClearReplacementRLSIncarnation != 0 {
 					owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
+				if spec.ReplacementLease != nil {
+					spec.ReplacementLease.Release()
+				}
 			}
 			if csCaptured {
 				owner.emitSwapCollectionChangeEvents(swaps)
@@ -1715,6 +1765,7 @@ func (m *NativeJSONManager) invalidateNativeSwapCaches(inputs []nativeCatalogSwa
 }
 
 func prepareNativeSwapInputsAndEffects(
+	db *backenddb.DB,
 	base *nativeEngineVersion,
 	snap *backenddb.Snapshot,
 	valReader backenddb.NativePhysicalValueReader,
@@ -1722,6 +1773,7 @@ func prepareNativeSwapInputsAndEffects(
 	expectations []txnCollectionFreshnessExpectation,
 	replExpectations []txnCollectionFreshnessExpectation,
 	readExpectations []txnCollectionFreshnessExpectation,
+	validateLeases bool,
 ) ([]nativeCatalogSwapInput, []memtable.COWMutation, []CollectionSwapInstalledState, bool, error) {
 	for _, re := range readExpectations {
 		if !re.active {
@@ -1786,6 +1838,19 @@ func prepareNativeSwapInputsAndEffects(
 		if err := validateRenameCollectionMeta(spec.Replacement, *repl.schema.meta); err != nil {
 			return nil, nil, nil, false, err
 		}
+		if validateLeases {
+			if target.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, spec.Target) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			if spec.Backup != "" && isPrivateStagingCollectionOnDB(db, spec.Backup) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			if repl.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, spec.Replacement) {
+				if spec.ReplacementLease == nil || !spec.ReplacementLease.matchesDB(db, spec.Replacement, repl.incarnation) {
+					return nil, nil, nil, false, ErrTxnConflict
+				}
+			}
+		}
 
 		if spec.Backup != "" {
 			if bak, bakFound := base.names.Get(spec.Backup); bakFound && bak != nil {
@@ -1799,6 +1864,7 @@ func prepareNativeSwapInputsAndEffects(
 
 		targetMetaCopy := *repl.schema.meta.copy()
 		targetMetaCopy.Name = spec.Target
+		targetMetaCopy.PrivateStaging = false
 		newTargetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err

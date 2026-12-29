@@ -2469,12 +2469,21 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// published atomically alongside the DDL swaps inside ONE storage commit and
 	// ONE CommandWAL frame via tx.CommitWithCollectionSwaps.
 	var stagedSwaps []stagedTxTableSwap
-	cleanupStagedTemps := func() {
-		for _, s := range stagedSwaps {
-			if s.tempName != "" && s.tempIncarnation != 0 {
-				_, _ = mgr.DropCollectionIfIncarnation(s.tempName, s.tempIncarnation)
+	cleanupStagedTemps := func() error {
+		var dropErr error
+		for i := range stagedSwaps {
+			s := &stagedSwaps[i]
+			if s.tempLease != nil {
+				if _, err := s.tempLease.Drop(); err != nil && !errors.Is(err, collections.ErrTxnConflict) {
+					dropErr = errors.Join(dropErr, err)
+				}
+			} else if s.tempName != "" && s.tempIncarnation != 0 {
+				if _, err := mgr.DropCollectionIfIncarnation(s.tempName, s.tempIncarnation); err != nil {
+					dropErr = errors.Join(dropErr, err)
+				}
 			}
 		}
+		return dropErr
 	}
 	for _, st := range stagedList {
 		if st.StagedDropped {
@@ -2494,10 +2503,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				policy = origCol.RLSPolicy()
 			}
 		}
-		tempName, tempInc, tempFresh, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		tempName, tempInc, tempFresh, tempLease, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
 		if stageErr != nil {
-			cleanupStagedTemps()
-			return errors.Join(stageErr, runUndo())
+			cleanErr := cleanupStagedTemps()
+			return errors.Join(stageErr, cleanErr, runUndo())
 		}
 		backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
@@ -2505,6 +2514,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			tempName:             tempName,
 			tempIncarnation:      tempInc,
 			tempFreshness:        tempFresh,
+			tempLease:            tempLease,
 			backupName:           backupName,
 			policy:               policy,
 			requireSnapshotFresh: isSchemaAlter,
@@ -2555,6 +2565,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				TargetWritesIncorporated:       true,
 				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
 				ExpectedReplacementFreshness:   &freshCopy,
+				ReplacementLease:               stagedSwaps[i].tempLease,
 				PreserveTargetRLSOnBackup:      true,
 				ClearReplacementRLSIncarnation: stagedSwaps[i].tempIncarnation,
 			}
@@ -2601,15 +2612,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				return errors.Join(swapErr, finalizePossiblyPublishedMeta(swapRes.Published))
 			} else {
 				var recErr error
-				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
+				ambiguousSwap := swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)
+				if ambiguousSwap {
 					recErr = reconcileAbortedTxSwaps(mgr, stagedSwaps, swapRes.Installed, swapRes.Published)
 				}
-				cleanupStagedTemps()
+				var cleanErr error
+				// Only drop staged replacements when publication never happened
+				// or reverse-swap reconciliation succeeded cleanly; leave
+				// unresolved replacements fenced for reconciliation.
+				if !ambiguousSwap || recErr == nil {
+					cleanErr = cleanupStagedTemps()
+				}
 				undoErr := runUndo()
 				if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
-					return errors.Join(fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr), recErr, undoErr)
+					return errors.Join(fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr), recErr, cleanErr, undoErr)
 				}
-				return errors.Join(swapErr, recErr, undoErr)
+				return errors.Join(swapErr, recErr, cleanErr, undoErr)
 			}
 		}
 		for i, s := range stagedSwaps {
@@ -2823,6 +2841,7 @@ type stagedTxTableSwap struct {
 	tempName             string
 	tempIncarnation      uint64
 	tempFreshness        collections.CollectionFreshnessToken
+	tempLease            *collections.PrivateStagingLease
 	backupName           string
 	policy               collections.RLSPolicy
 	requireSnapshotFresh bool
@@ -2861,7 +2880,7 @@ func stageTxTableReplacement(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
-) (string, uint64, collections.CollectionFreshnessToken, error) {
+) (retName string, retInc uint64, retFresh collections.CollectionFreshnessToken, retLease *collections.PrivateStagingLease, retErr error) {
 	var (
 		tempName  string
 		tempCol   *collections.Collection
@@ -2874,7 +2893,7 @@ func stageTxTableReplacement(
 		tempMeta.Name = cand
 		col, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
-			return "", 0, collections.CollectionFreshnessToken{}, cErr
+			return "", 0, collections.CollectionFreshnessToken{}, nil, cErr
 		}
 		if !existed {
 			tempName = cand
@@ -2885,29 +2904,33 @@ func stageTxTableReplacement(
 		}
 	}
 	if tempName == "" || tempCol == nil || privLease == nil {
-		return "", 0, collections.CollectionFreshnessToken{}, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
+		return "", 0, collections.CollectionFreshnessToken{}, nil, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
 	}
 	stagedOK := false
 	defer func() {
 		if !stagedOK {
-			_, _ = privLease.Drop()
+			// Drop releases the lease only once the owned incarnation is
+			// confirmed gone; propagate any cleanup error and never unfence
+			// on a failed or ambiguous drop.
+			if _, dropErr := privLease.Drop(); dropErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup staged replacement %q: %w", tempName, dropErr))
+			}
 		}
-		privLease.Release()
 	}()
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
 		if err != nil {
-			return "", 0, collections.CollectionFreshnessToken{}, err
+			return "", 0, collections.CollectionFreshnessToken{}, nil, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(ids); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(ids))
 			if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
 	} else {
@@ -2917,7 +2940,7 @@ func stageTxTableReplacement(
 			var matErr error
 			mat, matErr = origCol.NewStoredDocumentJSONMaterializer()
 			if matErr != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, matErr
+				return "", 0, collections.CollectionFreshnessToken{}, nil, matErr
 			}
 			defer func() { _ = mat.Close() }()
 		}
@@ -2949,25 +2972,25 @@ func stageTxTableReplacement(
 			return true, nil
 		})
 		if err != nil {
-			return "", 0, collections.CollectionFreshnessToken{}, err
+			return "", 0, collections.CollectionFreshnessToken{}, nil, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(savedIDs))
 			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
 	}
 
 	// Flush any buffered replacement writes while the private staging lease is
-	// held so CaptureCollectionFreshness observes the exact committed primary
-	// root rather than conflicting against a deferred flush during commit.
+	// held so CaptureFreshness observes the exact committed primary root rather
+	// than conflicting against a deferred flush during commit.
 	if err := tempCol.Flush(); err != nil {
-		return "", 0, collections.CollectionFreshnessToken{}, err
+		return "", 0, collections.CollectionFreshnessToken{}, nil, err
 	}
 
 	// Attach the original RLS policy as a temporary incarnation-bound binding
@@ -2977,13 +3000,13 @@ func stageTxTableReplacement(
 		privLease.BindTemporaryRLSPolicy(policy)
 	}
 
-	tempFresh, fErr := mgr.CaptureCollectionFreshness(tempName)
+	tempFresh, fErr := privLease.CaptureFreshness()
 	if fErr != nil {
-		return "", 0, collections.CollectionFreshnessToken{}, fErr
+		return "", 0, collections.CollectionFreshnessToken{}, nil, fErr
 	}
 
 	stagedOK = true
-	return tempName, tempInc, tempFresh, nil
+	return tempName, tempInc, tempFresh, privLease, nil
 }
 
 // A view is a document, a table is a collection. Their normal MVCC checks

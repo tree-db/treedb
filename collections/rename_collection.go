@@ -192,6 +192,10 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		}
 		return ErrCollectionNotFound
 	}
+	if replay == nil && (preFromCatalog.meta.PrivateStaging || (preToCatalog != nil && preToCatalog.meta.PrivateStaging)) {
+		_ = snap.Close()
+		return ErrCollectionNotFound
+	}
 	if expected.active {
 		if err := expected.checkLegacyIncarnation(snap, from); err != nil {
 			_ = snap.Close()
@@ -626,6 +630,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		}
 		return false, nil, nil, ErrCollectionNotFound
 	}
+	if existing.schema.meta.PrivateStaging {
+		return false, nil, nil, fmt.Errorf("%w: collection %q is private staging", ErrCollectionNotFound, from)
+	}
 	if expected.active {
 		if err := expected.checkNativeCollection(existing); err != nil {
 			return false, nil, nil, err
@@ -635,6 +642,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		return false, nil, nil, err
 	}
 	target, targetFound := base.names.Get(to)
+	if targetFound && target != nil && target.schema.meta.PrivateStaging {
+		return false, nil, nil, fmt.Errorf("%w: collection %q is private staging", ErrCollectionNotFound, to)
+	}
 	if targetFound && target != nil && !dropTarget {
 		return false, nil, nil, ErrCollectionExists
 	}

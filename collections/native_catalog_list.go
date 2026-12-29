@@ -35,17 +35,24 @@ func (m *NativeJSONManager) listCollectionsBounded(maxCollections int) (out []Co
 			return nil, false, err
 		}
 	}
-	count := base.names.Len()
-	if maxCollections > 0 && count > maxCollections {
-		count, truncated = maxCollections, true
-	}
-	if count == 0 {
+	if base.names.Len() == 0 {
 		return nil, false, nil
 	}
-	out = make([]CollectionMeta, 0, count)
+	capHint := base.names.Len()
+	if maxCollections > 0 && capHint > maxCollections {
+		capHint = maxCollections
+	}
+	out = make([]CollectionMeta, 0, capHint)
 	base.names.Scan(func(_ string, collection *nativeCollectionState) bool {
+		if collection.schema.meta.PrivateStaging {
+			return true
+		}
+		if maxCollections > 0 && len(out) >= maxCollections {
+			truncated = true
+			return false
+		}
 		out = append(out, *collection.schema.meta.copy())
-		return len(out) < count
+		return true
 	})
 	return out, truncated, nil
 }

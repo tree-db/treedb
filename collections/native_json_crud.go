@@ -61,7 +61,7 @@ func (c *Collection) nativeUpdateBatchModeWithJournalDst(items []UpdateBatchItem
 		return nil, false, err
 	}
 	defer lockVector.unlock()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -606,7 +606,7 @@ func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutatio
 		return false, false, true, err
 	}
 	defer lockVector.unlock()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return false, false, true, err
 	}
@@ -715,7 +715,7 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		return nil, false, err
 	}
 	defer lockVector.unlock()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -881,7 +881,7 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return 0, err
 	}
@@ -953,7 +953,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		return 0, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return 0, err
 	}
@@ -2096,7 +2096,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return false, err
 	}
@@ -2188,7 +2188,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			}
 			return false, false, err
 		}
-		tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+		tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 		if err != nil {
 			unlockVector()
 			if nativeSingleMutationRetryable(err) {
@@ -2412,7 +2412,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 			clear(batch)
 			continue
 		}
-		btx, err := firstCol.nativeJSON.beginPreparedPooled(firstCol.name)
+		btx, err := firstCol.nativeJSON.beginPreparedPooledWithLease(firstCol.privateStagingLease, firstCol.name)
 		if err != nil {
 			retryable := nativeSingleMutationRetryable(err)
 			for _, it := range batch {
@@ -2477,7 +2477,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 					it.done <- struct{}{}
 					continue
 				}
-				itx, ierr := it.col.nativeJSON.beginPreparedPooled(it.col.name)
+				itx, ierr := it.col.nativeJSON.beginPreparedPooledWithLease(it.col.privateStagingLease, it.col.name)
 				if ierr != nil {
 					it.err = ierr
 					it.needRetry = nativeSingleMutationRetryable(ierr)
@@ -2580,7 +2580,7 @@ func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) (
 				if lockErr != nil {
 					err = lockErr
 				} else {
-					tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
+					tx, txErr := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 					if txErr != nil {
 						lockVector.unlock()
 						err = txErr

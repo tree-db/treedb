@@ -14,6 +14,7 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/tree"
 )
 
 func openSwapTestManager(t *testing.T, legacy bool) (*CollectionManager, string, func()) {
@@ -2916,9 +2917,19 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 				t.Fatalf("BindTemporaryRLSPolicy should enable temporary staging RLS")
 			}
 			// A second CollectionManager sharing the same backing DB must also
-			// observe the DB-scoped staging privacy fence.
+			// observe the DB-scoped staging privacy fence, including direct
+			// NativeJSONManager Begin / Get / Capture and ListCollections.
 			mgr2 := NewCollectionManager(m.backingDB())
 			defer func() { _ = mgr2.Close() }()
+			if listed, lErr := mgr2.ListCollections(); lErr != nil {
+				t.Fatalf("second-manager ListCollections: %v", lErr)
+			} else {
+				for _, cm := range listed {
+					if cm.Name == "priv_stage_col" {
+						t.Fatalf("ListCollections exposed private staging collection %q", cm.Name)
+					}
+				}
+			}
 			if _, openErr := mgr2.OpenCollection("priv_stage_col"); !errors.Is(openErr, ErrCollectionNotFound) {
 				t.Fatalf("second-manager OpenCollection on private staging = %v, want ErrCollectionNotFound", openErr)
 			}
@@ -2931,6 +2942,23 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if renameErr := mgr2.RenameCollection("priv_stage_col", "priv_stage_col_renamed", false); !errors.Is(renameErr, ErrCollectionNotFound) {
 				t.Fatalf("second-manager RenameCollection on private staging = %v, want ErrCollectionNotFound", renameErr)
 			}
+			if _, freshErr := mgr2.CaptureCollectionFreshness("priv_stage_col"); !errors.Is(freshErr, ErrCollectionNotFound) {
+				t.Fatalf("second-manager CaptureCollectionFreshness on private staging = %v, want ErrCollectionNotFound", freshErr)
+			}
+			if mgr2.nativeJSON != nil {
+				if _, getErr := mgr2.nativeJSON.Get("priv_stage_col", []byte("s1")); !errors.Is(getErr, tree.ErrKeyNotFound) {
+					t.Fatalf("second-manager direct NativeJSONManager.Get on private staging = %v, want ErrKeyNotFound", getErr)
+				}
+				if _, capErr := mgr2.nativeJSON.Capture("priv_stage_col"); !errors.Is(capErr, tree.ErrKeyNotFound) {
+					t.Fatalf("second-manager direct NativeJSONManager.Capture on private staging = %v, want ErrKeyNotFound", capErr)
+				}
+				if ntx, bErr := mgr2.nativeJSON.Begin("priv_stage_col"); !errors.Is(bErr, tree.ErrKeyNotFound) {
+					if ntx != nil {
+						_ = ntx.Close()
+					}
+					t.Fatalf("second-manager direct NativeJSONManager.Begin on private staging = %v, want ErrKeyNotFound", bErr)
+				}
+			}
 			if _, _, existed2, lease2, err2 := mgr2.CreatePrivateStagingCollection(CollectionMeta{
 				Name:    "priv_stage_col",
 				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
@@ -2940,8 +2968,21 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 				}
 				t.Fatalf("second-manager CreatePrivateStagingCollection on active private staging = (existed=%v, err=%v), want (true, nil)", existed2, err2)
 			}
+			// Colliding CreatePrivateStagingCollection on an existing public
+			// collection must report existed=true without suppressing public
+			// change-stream events.
+			if _, _, existedPub, leasePub, errPub := m.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "rls_t",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); errPub != nil || !existedPub {
+				if leasePub != nil {
+					leasePub.Release()
+				}
+				t.Fatalf("colliding CreatePrivateStagingCollection(rls_t) = (existed=%v, err=%v), want (true, nil)", existedPub, errPub)
+			}
 			// Dropping via owned lease removes collection, restores temporary RLS,
 			// releases the fence, and emits no change-stream events.
+			// (Also proves earlier rejected DropCollection did not leak schemaMu.)
 			if dropped, dErr := privLease.Drop(); dErr != nil || !dropped {
 				t.Fatalf("privLease.Drop() = (%v, %v), want (true, nil)", dropped, dErr)
 			}
@@ -2958,8 +2999,10 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 				t.Fatalf("private staging leaked change-stream event: %+v", ev)
 			}
 
-			// Also verify releasing a private staging lease allows public opens
-			// and ClearReplacementRLSIncarnation clears temporary staging RLS on swap.
+			// Verify persisted PrivateStaging stays private even if the in-memory
+			// fence is cleared (simulating crash recovery), rejects unowned
+			// SwapCollections without ReplacementLease, and becomes public
+			// atomically only when swapped with the owning ReplacementLease.
 			privCol2, privInc2, existed2, privLease2, err2 := m.CreatePrivateStagingCollection(CollectionMeta{
 				Name:    "priv_stage_col2",
 				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
@@ -2967,24 +3010,84 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if err2 != nil || existed2 || privCol2 == nil || privInc2 == 0 || privLease2 == nil {
 				t.Fatalf("CreatePrivateStagingCollection 2 = (%v, %d, %v, %v, %v)", privCol2, privInc2, existed2, privLease2, err2)
 			}
+			if _, insErr := privCol2.Insert([]byte("s2"), []byte(`{"v":2}`)); insErr != nil {
+				t.Fatalf("privCol2.Insert: %v", insErr)
+			}
+			if err := privCol2.Flush(); err != nil {
+				t.Fatalf("privCol2.Flush: %v", err)
+			}
 			privLease2.BindTemporaryRLSPolicy(pol)
-			privLease2.Release()
-			if _, openErr := m.OpenCollection("priv_stage_col2"); openErr != nil {
-				t.Fatalf("OpenCollection after privLease2.Release: %v", openErr)
+			if _, fErr := privLease2.CaptureFreshness(); fErr != nil {
+				t.Fatalf("privLease2.CaptureFreshness: %v", fErr)
 			}
-			if _, openErr2 := mgr2.OpenCollection("priv_stage_col2"); openErr2 != nil {
-				t.Fatalf("second-manager OpenCollection after privLease2.Release: %v", openErr2)
+			// Unowned SwapCollections without ReplacementLease must fail closed.
+			if _, unownedSwapErr := m.SwapCollections([]CollectionSwapSpec{{
+				Target:                         "rls_t",
+				Replacement:                    "priv_stage_col2",
+				Backup:                         "rls_bak4",
+				ClearReplacementRLSIncarnation: privInc2,
+			}}); !errors.Is(unownedSwapErr, ErrTxnConflict) {
+				t.Fatalf("unowned SwapCollections on private staging = %v, want ErrTxnConflict", unownedSwapErr)
 			}
+			// Owned SwapCollections with ReplacementLease succeeds, publishes
+			// rls_t as public (PrivateStaging=false), clears temporary staging
+			// RLS, and consumes the lease.
 			if swapRes, swapErr := m.SwapCollections([]CollectionSwapSpec{{
 				Target:                         "rls_t",
 				Replacement:                    "priv_stage_col2",
 				Backup:                         "rls_bak4",
+				ReplacementLease:               privLease2,
 				ClearReplacementRLSIncarnation: privInc2,
 			}}); swapErr != nil || !swapRes.Published {
 				t.Fatalf("SwapCollections consuming priv_stage_col2 = (res=%+v, err=%v)", swapRes, swapErr)
 			}
 			if m.CollectionRLSPolicy("priv_stage_col2").Enabled {
 				t.Fatalf("SwapCollections with ClearReplacementRLSIncarnation must clear consumed staging RLS policy")
+			}
+			pubTarget, openPubErr := mgr2.OpenCollection("rls_t")
+			if openPubErr != nil {
+				t.Fatalf("OpenCollection(rls_t) after owned swap: %v", openPubErr)
+			}
+			if pubTarget.currentMeta().PrivateStaging {
+				t.Fatalf("published target rls_t must clear PrivateStaging=false")
+			}
+			if gotDoc, gErr := pubTarget.Get([]byte("s2")); gErr != nil || string(gotDoc) != `{"v":2}` {
+				t.Fatalf("published rls_t Get(s2) = (%q, %v), want ({v:2}, nil)", string(gotDoc), gErr)
+			}
+
+			// Persisted crash-recovery fence: even if an in-memory reservation
+			// disappears (e.g. process crash before swap), PrivateStaging=true
+			// on disk keeps the uncommitted staging collection hidden from
+			// ListCollections and OpenCollection.
+			privCol3, _, existed3, privLease3, err3 := m.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "priv_stage_crash",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err3 != nil || existed3 || privCol3 == nil || privLease3 == nil {
+				t.Fatalf("CreatePrivateStagingCollection 3 = (%v, %v, %v, %v)", privCol3, existed3, privLease3, err3)
+			}
+			if _, insErr := privCol3.Insert([]byte("c1"), []byte(`{"uncommitted":true}`)); insErr != nil {
+				t.Fatalf("privCol3.Insert: %v", insErr)
+			}
+			if err := privCol3.Flush(); err != nil {
+				t.Fatalf("privCol3.Flush: %v", err)
+			}
+			// Simulate process crash losing in-memory lease map.
+			privLease3.Release()
+			if listed, lErr := mgr2.ListCollections(); lErr != nil {
+				t.Fatalf("ListCollections after simulated crash: %v", lErr)
+			} else {
+				for _, cm := range listed {
+					if cm.Name == "priv_stage_crash" {
+						t.Fatalf("persisted PrivateStaging collection leaked into ListCollections after crash")
+					}
+				}
+			}
+			if _, openErr := mgr2.OpenCollection("priv_stage_crash"); !errors.Is(openErr, ErrCollectionNotFound) {
+				t.Fatalf("OpenCollection on crashed PrivateStaging = %v, want ErrCollectionNotFound", openErr)
+			}
+			if _, dropErr := mgr2.DropCollection("priv_stage_crash"); !errors.Is(dropErr, ErrTxnConflict) {
+				t.Fatalf("public DropCollection on crashed PrivateStaging = %v, want ErrTxnConflict", dropErr)
 			}
 		})
 	}

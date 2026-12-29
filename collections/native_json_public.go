@@ -73,15 +73,23 @@ func (m *NativeJSONManager) CreateCollection(meta CollectionMeta) (*CollectionMe
 // CreateCollectionWithStatus uses the ordinary native create planner and reports
 // a compatible existing schema without assigning or publishing a command.
 func (m *NativeJSONManager) CreateCollectionWithStatus(meta CollectionMeta) (*CollectionMeta, bool, error) {
-	return m.createCollectionWithStatus(meta, nil)
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
+	return m.createCollectionWithStatus(meta, nil, false)
+}
+
+func (m *NativeJSONManager) createPrivateStagingCollection(meta CollectionMeta) (*CollectionMeta, bool, error) {
+	meta.PrivateStaging = true
+	return m.createCollectionWithStatus(meta, nil, true)
 }
 
 func (m *NativeJSONManager) createCollection(meta CollectionMeta, apply *nativeCommandWALApplyCommit) (*CollectionMeta, error) {
-	created, _, err := m.createCollectionWithStatus(meta, apply)
+	created, _, err := m.createCollectionWithStatus(meta, apply, meta.PrivateStaging)
 	return created, err
 }
 
-func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, apply *nativeCommandWALApplyCommit) (created *CollectionMeta, alreadyExisted bool, resultErr error) {
+func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, apply *nativeCommandWALApplyCommit, privateStaging bool) (created *CollectionMeta, alreadyExisted bool, resultErr error) {
 	if m == nil || m.db == nil {
 		return nil, false, backenddb.ErrClosed
 	}
@@ -141,6 +149,14 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 
 	var native *backenddb.NativePreparedPublication
 	if existing, found := base.names.Get(normalized.Name); found {
+		if privateStaging && apply == nil {
+			// A colliding private staging create must report existence without
+			// touching the existing collection or installing any visibility fence.
+			return nil, true, nil
+		}
+		if !privateStaging && existing.schema.meta.PrivateStaging && apply == nil {
+			return nil, false, ErrTxnConflict
+		}
 		if !sameCollectionMeta(*existing.schema.meta, normalized) {
 			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible: %w", ErrCollectionSchemaIncompatible, normalized.Name, backenddb.ErrNativeSemanticUnsupported)
 		}

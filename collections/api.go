@@ -586,6 +586,7 @@ type Collection struct {
 	name                                 string
 	openedNamespaceEpoch                 uint64
 	hasNamespaceEpoch                    bool
+	privateStagingLease                  *PrivateStagingLease
 	meta                                 atomic.Pointer[CollectionMeta]
 	catalogMu                            sync.RWMutex
 	catalogCommitSeq                     uint64
@@ -2639,20 +2640,22 @@ type QuantizedVectorIndexDefinition struct {
 }
 
 type CollectionMeta struct {
-	Name          string                  `json:"name"`
-	Options       CollectionOptions       `json:"options,omitempty"`
-	Indexes       []IndexDefinition       `json:"indexes,omitempty"`
-	VectorIndexes []VectorIndexDefinition `json:"vector_indexes,omitempty"`
-	TextIndexes   []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	Name           string                  `json:"name"`
+	Options        CollectionOptions       `json:"options,omitempty"`
+	Indexes        []IndexDefinition       `json:"indexes,omitempty"`
+	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
+	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	PrivateStaging bool                    `json:"private_staging,omitempty"`
 }
 
 type collectionMetaDisk struct {
-	Version       int                     `json:"version"`
-	Name          string                  `json:"name"`
-	Options       CollectionOptions       `json:"options,omitempty"`
-	Indexes       []IndexDefinition       `json:"indexes,omitempty"`
-	VectorIndexes []VectorIndexDefinition `json:"vector_indexes,omitempty"`
-	TextIndexes   []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	Version        int                     `json:"version"`
+	Name           string                  `json:"name"`
+	Options        CollectionOptions       `json:"options,omitempty"`
+	Indexes        []IndexDefinition       `json:"indexes,omitempty"`
+	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
+	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	PrivateStaging bool                    `json:"private_staging,omitempty"`
 }
 
 type collectionCatalog struct {
@@ -5275,6 +5278,9 @@ func (m *CollectionManager) CreateCollection(meta *CollectionMeta) (*CollectionM
 	if meta == nil {
 		return nil, errors.New("collections: nil collection metadata")
 	}
+	if meta.PrivateStaging {
+		return nil, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	normalized, err := normalizeCollectionMeta(*meta)
 	if err != nil {
 		return nil, err
@@ -5286,6 +5292,9 @@ func (m *CollectionManager) CreateCollection(meta *CollectionMeta) (*CollectionM
 // whether a compatible collection already existed under the catalog owner.
 // It does not accept an externally assigned intent or run a preflight callback.
 func (m *CollectionManager) CreateCollectionWithStatus(meta CollectionMeta) (*CollectionMeta, bool, error) {
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, false, backenddb.ErrClosed
@@ -5424,6 +5433,14 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		return nil, false, err
 	}
 	if existing != nil {
+		if normalized.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
+			// A colliding private staging create must report existence without
+			// touching the existing collection or installing any visibility fence.
+			return nil, true, nil
+		}
+		if !normalized.PrivateStaging && existing.meta.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
+			return nil, false, ErrTxnConflict
+		}
 		if !sameCollectionMeta(existing.meta, normalized) {
 			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 		}
@@ -5739,6 +5756,20 @@ func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
 	return active
 }
 
+func ownsPrivateStagingOnDB(db *backenddb.DB, name string, token, incarnation uint64) bool {
+	if db == nil || name == "" || token == 0 || incarnation == 0 {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	res, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active && res.token == token && res.incarnation == incarnation
+}
+
 func (m *CollectionManager) ownsPrivateStagingCollection(name string, token, incarnation uint64) bool {
 	if m == nil || name == "" || token == 0 || incarnation == 0 {
 		return false
@@ -5750,14 +5781,43 @@ func (m *CollectionManager) ownsPrivateStagingCollection(name string, token, inc
 	return active && res.token == token && res.incarnation == incarnation
 }
 
-// PrivateStagingLease binds cleanup and temporary RLS management to an active
-// CreatePrivateStagingCollection reservation and its nonzero catalog incarnation.
+// PrivateStagingLease binds cleanup, swap publication, and temporary RLS
+// management to an active CreatePrivateStagingCollection reservation and its
+// nonzero catalog incarnation.
 type PrivateStagingLease struct {
 	mgr         *CollectionManager
 	name        string
 	token       uint64
 	incarnation uint64
 	released    atomic.Bool
+}
+
+func (l *PrivateStagingLease) matchesDB(db *backenddb.DB, name string, incarnation uint64) bool {
+	if l == nil || l.mgr == nil || l.released.Load() || l.name != name || l.incarnation == 0 || l.incarnation != incarnation {
+		return false
+	}
+	if db != nil && l.mgr.backingDB() != db {
+		return false
+	}
+	return l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation)
+}
+
+// Matches reports whether l currently owns the active private staging
+// incarnation (name, incarnation) on m's backing database.
+func (l *PrivateStagingLease) Matches(m *CollectionManager, name string, incarnation uint64) bool {
+	if m == nil {
+		return false
+	}
+	return l.matchesDB(m.backingDB(), name, incarnation)
+}
+
+// CaptureFreshness captures a point-in-time freshness token for the owned
+// private staging collection while the lease is active.
+func (l *PrivateStagingLease) CaptureFreshness() (CollectionFreshnessToken, error) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 || !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+		return CollectionFreshnessToken{}, ErrTxnConflict
+	}
+	return l.mgr.captureCollectionFreshnessWithPrivacy(l.name, l)
 }
 
 // Release ends the private staging visibility fence for this reservation.
@@ -5785,7 +5845,9 @@ func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
 
 // Drop drops the owned private staging collection only while this reservation
 // is active and its persisted catalog incarnation matches the nonzero staged
-// incarnation, then releases the reservation.
+// incarnation. The reservation is released only once the owned incarnation is
+// confirmed gone so failed or ambiguous drops remain fenced for retry or
+// reconciliation.
 func (l *PrivateStagingLease) Drop() (bool, error) {
 	if l == nil || l.mgr == nil || l.incarnation == 0 {
 		return false, ErrTxnConflict
@@ -5794,16 +5856,19 @@ func (l *PrivateStagingLease) Drop() (bool, error) {
 		return false, ErrTxnConflict
 	}
 	dropped, err := l.mgr.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(l.name, nil, l.incarnation, true)
-	l.Release()
+	if err == nil || errors.Is(err, ErrCollectionNotFound) {
+		l.Release()
+	}
 	return dropped, err
 }
 
 // CreatePrivateStagingCollection creates a brand-new collection under meta.Name
-// that is hidden from external OpenCollection / OpenCollectionShared /
-// DropCollection / RenameCollection callers and change streams until the
-// returned PrivateStagingLease is released. While private, only the returned
-// *Collection handle may populate it, ensuring CaptureCollectionFreshness
-// certifies solely the staging writer's own mutations.
+// with a persisted PrivateStaging marker so it remains hidden from external
+// ListCollections / OpenCollection / OpenCollectionShared / DropCollection /
+// RenameCollection / direct NativeJSONManager reads/txns and change streams
+// across concurrent operations and crash recovery until published via
+// SwapCollections (with the returned PrivateStagingLease) or dropped via
+// lease.Drop().
 func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) (*Collection, uint64, bool, *PrivateStagingLease, error) {
 	if m == nil {
 		return nil, 0, false, nil, errCollectionManagerNil
@@ -5812,55 +5877,82 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 	if name == "" {
 		return nil, 0, false, nil, fmt.Errorf("collections: staging collection name must be non-empty")
 	}
+	// Persist the private staging marker atomically with the catalog create
+	// rather than pre-registering an in-memory fence by name, so a collision
+	// with an existing public collection never suppresses its change events
+	// and a crash or post-install error never exposes staged rows.
+	stagingMeta := meta
+	stagingMeta.PrivateStaging = true
+	var (
+		createdMeta *CollectionMeta
+		existed     bool
+		err         error
+	)
+	if m.nativeJSON != nil {
+		if m.isClosing() {
+			return nil, 0, false, nil, backenddb.ErrClosed
+		}
+		createdMeta, existed, err = m.nativeJSON.createPrivateStagingCollection(stagingMeta)
+	} else {
+		if m.initializationError != nil {
+			return nil, 0, false, nil, m.initializationError
+		}
+		if m.db == nil {
+			return nil, 0, false, nil, errCollectionDBNil
+		}
+		if m.isClosing() {
+			return nil, 0, false, nil, backenddb.ErrClosed
+		}
+		var normalized CollectionMeta
+		normalized, err = normalizeCollectionMeta(stagingMeta)
+		if err == nil {
+			createdMeta, existed, err = m.createCollectionWithPreparedCommandWALIntent(normalized, nil, nil, nil)
+		}
+	}
+	if err != nil {
+		// If a fresh incarnation was logically installed despite a post-install
+		// error, it already carries PrivateStaging=true on disk; attempt
+		// incarnation-scoped cleanup and keep it fenced if cleanup cannot be
+		// confirmed.
+		if createdMeta != nil && !existed {
+			if installedInc, incErr := m.collectionIncarnationWithPrivacy(name, true); incErr == nil && installedInc != 0 {
+				_, _ = m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, installedInc, true)
+			}
+		}
+		return nil, 0, false, nil, err
+	}
+	if existed {
+		return nil, 0, true, nil, nil
+	}
+	inc, incErr := m.collectionIncarnationWithPrivacy(name, true)
+	if incErr != nil || inc == 0 {
+		if incErr == nil {
+			incErr = fmt.Errorf("collections: staging collection %q has zero incarnation", name)
+		}
+		return nil, 0, false, nil, incErr
+	}
 	mu, priv, seq := m.stagingFence()
 	mu.Lock()
 	if *priv == nil {
 		*priv = make(map[string]privateStagingReservation)
 	}
-	if _, exists := (*priv)[name]; exists {
-		mu.Unlock()
-		return nil, 0, true, nil, nil
-	}
 	tok := seq.Add(1)
-	(*priv)[name] = privateStagingReservation{token: tok}
+	(*priv)[name] = privateStagingReservation{token: tok, incarnation: inc}
 	mu.Unlock()
 
 	lease := &PrivateStagingLease{
-		mgr:   m,
-		name:  name,
-		token: tok,
+		mgr:         m,
+		name:        name,
+		token:       tok,
+		incarnation: inc,
 	}
-
-	_, existed, err := m.CreateCollectionWithStatus(meta)
-	if err != nil {
-		lease.Release()
-		return nil, 0, false, nil, err
-	}
-	if existed {
-		lease.Release()
-		return nil, 0, true, nil, nil
-	}
-	inc, incErr := m.CollectionIncarnation(name)
-	if incErr != nil || inc == 0 {
-		if incErr == nil {
-			incErr = fmt.Errorf("collections: staging collection %q has zero incarnation", name)
-		}
-		lease.Release()
-		return nil, 0, false, nil, incErr
-	}
-	mu.Lock()
-	if cur, ok := (*priv)[name]; ok && cur.token == tok {
-		cur.incarnation = inc
-		(*priv)[name] = cur
-	}
-	mu.Unlock()
-	lease.incarnation = inc
 
 	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
 	if openErr != nil {
-		_, _ = lease.Drop()
-		return nil, 0, false, nil, openErr
+		_, dropErr := lease.Drop()
+		return nil, 0, false, nil, errors.Join(openErr, dropErr)
 	}
+	col.privateStagingLease = lease
 	col.ensureAutoCompactionStartedAndTrigger()
 	return col, inc, false, lease, nil
 }
@@ -5894,9 +5986,10 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 			return nil, err
 		}
 		// Revalidate after catalog lookup so an open that passed the pre-check
-		// before CreatePrivateStagingCollection installed the fence cannot return
-		// a handle to the newly created private staging incarnation.
-		if !allowPrivateStaging && m.isPrivateStagingCollection(name) {
+		// before CreatePrivateStagingCollection installed the fence — or opened
+		// a persisted PrivateStaging collection after crash recovery — cannot
+		// return a handle to a private staging incarnation.
+		if !allowPrivateStaging && (m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging) {
 			return nil, ErrCollectionNotFound
 		}
 		return col, nil
@@ -5921,7 +6014,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		if m.db.IsClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+		if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || collection.currentMeta().PrivateStaging) {
 			return nil, ErrCollectionNotFound
 		}
 		if !coveredCommandWALIntent {
@@ -5962,7 +6055,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 	if catalog == nil {
 		return nil, errCollectionNotFound
 	}
-	if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+	if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || catalog.meta.PrivateStaging) {
 		return nil, ErrCollectionNotFound
 	}
 	if !coveredCommandWALIntent {
@@ -6166,7 +6259,9 @@ func listCollectionMetasBounded(it collectionMetaIterator, prefix []byte, maxCol
 			if err != nil {
 				return nil, false, err
 			}
-			out = append(out, meta)
+			if !meta.PrivateStaging {
+				out = append(out, meta)
+			}
 		}
 		it.Next()
 	}
@@ -34299,12 +34394,13 @@ func encodedCollectionMetaVersion(meta CollectionMeta) int {
 // normalizeCollectionMeta so disk metadata preserves canonical defaults/order.
 func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	raw, err := json.Marshal(collectionMetaDisk{
-		Version:       encodedCollectionMetaVersion(meta),
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       meta.Indexes,
-		VectorIndexes: meta.VectorIndexes,
-		TextIndexes:   meta.TextIndexes,
+		Version:        encodedCollectionMetaVersion(meta),
+		Name:           meta.Name,
+		Options:        meta.Options,
+		Indexes:        meta.Indexes,
+		VectorIndexes:  meta.VectorIndexes,
+		TextIndexes:    meta.TextIndexes,
+		PrivateStaging: meta.PrivateStaging,
 	})
 	if err != nil {
 		return nil, err
@@ -34347,11 +34443,12 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 		}
 	}
 	meta := CollectionMeta{
-		Name:          disk.Name,
-		Options:       disk.Options,
-		Indexes:       disk.Indexes,
-		VectorIndexes: disk.VectorIndexes,
-		TextIndexes:   disk.TextIndexes,
+		Name:           disk.Name,
+		Options:        disk.Options,
+		Indexes:        disk.Indexes,
+		VectorIndexes:  disk.VectorIndexes,
+		TextIndexes:    disk.TextIndexes,
+		PrivateStaging: disk.PrivateStaging,
 	}
 	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&meta)
 	for _, def := range meta.TextIndexes {
@@ -34933,11 +35030,12 @@ func findQuantizedVectorIndex(def VectorIndexDefinition, name string) (Quantized
 
 func (m CollectionMeta) copyValue() CollectionMeta {
 	return CollectionMeta{
-		Name:          m.Name,
-		Options:       copyCollectionOptions(m.Options),
-		Indexes:       copyIndexDefinitions(m.Indexes),
-		VectorIndexes: copyVectorIndexDefinitions(m.VectorIndexes),
-		TextIndexes:   copyTextIndexDefinitions(m.TextIndexes),
+		Name:           m.Name,
+		Options:        copyCollectionOptions(m.Options),
+		Indexes:        copyIndexDefinitions(m.Indexes),
+		VectorIndexes:  copyVectorIndexDefinitions(m.VectorIndexes),
+		TextIndexes:    copyTextIndexDefinitions(m.TextIndexes),
+		PrivateStaging: m.PrivateStaging,
 	}
 }
 
@@ -35057,6 +35155,7 @@ func normalizedCollectionMetaDiff(expected, actual CollectionMeta) string {
 
 func collectionMetaValuesEqual(a, b CollectionMeta) bool {
 	if a.Name != b.Name ||
+		a.PrivateStaging != b.PrivateStaging ||
 		!collectionOptionsEqual(a.Options, b.Options) ||
 		len(a.Indexes) != len(b.Indexes) ||
 		len(a.VectorIndexes) != len(b.VectorIndexes) ||

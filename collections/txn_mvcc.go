@@ -11684,6 +11684,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if spec.ClearReplacementRLSIncarnation != 0 {
 					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
+				if spec.ReplacementLease != nil {
+					spec.ReplacementLease.Release()
+				}
 			}
 		}
 		if needDetachFence {
@@ -12664,6 +12667,9 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			for _, spec := range swapState.swaps {
 				if spec.ClearReplacementRLSIncarnation != 0 {
 					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+				}
+				if spec.ReplacementLease != nil {
+					spec.ReplacementLease.Release()
 				}
 			}
 		}

@@ -1199,32 +1199,48 @@ func newNativeJSONMultiBacking(count int) *nativeJSONMultiBacking {
 // Begin binds the collection's original logical incarnation and interpretation.
 // Close must be called on every outcome. Database.Close retains database ownership.
 func (m *NativeJSONManager) Begin(name string, additional ...string) (result *NativeJSONTxn, resultErr error) {
-	return m.begin(name, additional, false, false)
+	return m.begin(name, additional, false, false, nil, false)
+}
+
+func (m *NativeJSONManager) beginWithPrivateLease(lease *PrivateStagingLease, name string, additional ...string) (*NativeJSONTxn, error) {
+	return m.begin(name, additional, false, false, lease, false)
+}
+
+func (m *NativeJSONManager) beginAllowPrivate(name string, additional ...string) (*NativeJSONTxn, error) {
+	return m.begin(name, additional, false, false, nil, true)
 }
 
 // beginPooled opens a pooled transaction for internal callers (such as
 // Transaction.commitNativeLocked) that never expose the handle externally and
 // terminate with a single final releasePooled() call.
 func (m *NativeJSONManager) beginPooled(name string, additional ...string) (*NativeJSONTxn, error) {
-	return m.begin(name, additional, false, true)
+	return m.begin(name, additional, false, true, nil, false)
 }
 
 // beginPrepared shares the original opening and planner, but never checkpoints
 // below an outer collection mutation gate.
 func (m *NativeJSONManager) beginPrepared(name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, false)
+	return m.begin(name, nil, true, false, nil, false)
+}
+
+func (m *NativeJSONManager) beginPreparedWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
+	return m.begin(name, nil, true, false, lease, false)
 }
 
 // beginPreparedPooled opens a single-collection prepared transaction backed by
 // nativeJSONTxnPool for internal one-shot helpers that never expose the handle
 // externally and terminate with a single final releasePooled() call.
 func (m *NativeJSONManager) beginPreparedPooled(name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, true)
+	return m.begin(name, nil, true, true, nil, false)
 }
 
-func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool) (result *NativeJSONTxn, resultErr error) {
+func (m *NativeJSONManager) beginPreparedPooledWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
+	return m.begin(name, nil, true, true, lease, false)
+}
+
+func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate bool) (result *NativeJSONTxn, resultErr error) {
 	for {
-		tx, err := m.beginOnce(name, additional, prepared, pooled)
+		tx, err := m.beginOnce(name, additional, prepared, pooled, privateLease, allowPrivate)
 		if err != nil {
 			var waitErr errNativePendingTextBackfill
 			if !prepared && errors.As(err, &waitErr) {
@@ -1239,7 +1255,7 @@ func (m *NativeJSONManager) begin(name string, additional []string, prepared, po
 	}
 }
 
-func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared, pooled bool) (result *NativeJSONTxn, resultErr error) {
+func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate bool) (result *NativeJSONTxn, resultErr error) {
 	if len(additional) >= commitlog.MaxCompositeMutationMembersV1 {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1360,6 +1376,11 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 		c, ok := base.names.Get(nameKey)
 		if !ok {
 			return nil, tree.ErrKeyNotFound
+		}
+		if !allowPrivate && (c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name)) {
+			if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
+				return nil, tree.ErrKeyNotFound
+			}
 		}
 		if c.pendingTextBackfill != nil {
 			return nil, errNativePendingTextBackfill{pending: c.pendingTextBackfill}
@@ -2338,7 +2359,12 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 		if vr, ok := p.opening.(backenddb.NativePhysicalValueReader); ok {
 			valReader = vr
 		}
+		var swapDB *backenddb.DB
+		if p.swapPlan.owner != nil {
+			swapDB = p.swapPlan.owner.backingDB()
+		}
 		inputs, swapEffects, installed, needRetry, err := prepareNativeSwapInputsAndEffects(
+			swapDB,
 			base,
 			exact,
 			valReader,
@@ -2346,6 +2372,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			p.swapPlan.expectations,
 			nil,
 			p.swapPlan.readExpectations,
+			true,
 		)
 		if err != nil {
 			if needRetry {

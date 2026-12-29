@@ -2682,7 +2682,7 @@ func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinat
 			return false, isRetryableBulkCapacityRefusal(preErr, nil), preErr
 		}
 	}
-	_, retry, err = m.commitBulkInsertAttempt(coord, name, 0, ids, documents, pre, 0, nil, false, nil, nil, nil, false, &prepToken)
+	_, retry, err = m.commitBulkInsertAttempt(coord, name, 0, ids, documents, pre, 0, nil, false, nil, nil, nil, false, &prepToken, nil)
 	if err != nil && !retry && isRetryableBulkCapacityRefusal(err, nil) {
 		capacityRetry = true
 	}
@@ -2703,6 +2703,7 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 	journal *nativeOperationJournal,
 	trustedBSON bool,
 	prepToken *durableBulkPrepToken,
+	privateLease *PrivateStagingLease,
 ) (bool, bool, error) {
 	// Register pre.Close BEFORE acquiring coord.nativeBulkInsertMu so LIFO
 	// defer order releases nativeBulkInsertMu first, then releases pre's
@@ -2746,12 +2747,12 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 			releaseWaiterIfHeld()
 		}
 		defer unlockMu()
-		tx, err := m.beginPreparedPooled(name)
+		tx, err := m.beginPreparedPooledWithLease(privateLease, name)
 		if err == nil && tx != nil {
 			tx.beforeDurableWait = unlockMu
 		}
 		return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	}
-	tx, err := m.beginPreparedPooled(name)
+	tx, err := m.beginPreparedPooledWithLease(privateLease, name)
 	return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 }

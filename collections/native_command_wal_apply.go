@@ -159,7 +159,7 @@ func (m *CollectionManager) beginNativeCommandWALMutation(name string, format Do
 	if kind != commitlog.CommandKindCollectionDeleteBatchByID && len(ids) != len(documents) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	tx, err := m.nativeJSON.Begin(name)
+	tx, err := m.nativeJSON.beginAllowPrivate(name)
 	if err != nil {
 		return nil, err
 	}

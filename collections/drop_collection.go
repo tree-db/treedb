@@ -115,6 +115,15 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndP
 		}
 		domainMutationUnlocks = domainMutationUnlocks[:0]
 	}
+	defer func() {
+		releaseDomainMutationLocks()
+		if schemaLocked {
+			coord.schemaMu.Unlock()
+		}
+		if releaseAsyncHold != nil {
+			releaseAsyncHold()
+		}
+	}()
 	if replay == nil {
 		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
 		if coord != nil {
@@ -128,15 +137,6 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndP
 			return false, ErrTxnConflict
 		}
 	}
-	defer func() {
-		releaseDomainMutationLocks()
-		if schemaLocked {
-			coord.schemaMu.Unlock()
-		}
-		if releaseAsyncHold != nil {
-			releaseAsyncHold()
-		}
-	}()
 
 	var retiringDomains []*collectionWriteDomain
 	if replay == nil {
@@ -223,6 +223,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndP
 			}
 		}
 		return false, nil
+	}
+	if !allowPrivateStaging && replay == nil && catalog.meta.PrivateStaging {
+		return false, ErrTxnConflict
 	}
 	if expectedIncarnation != 0 && liveInc != expectedIncarnation {
 		return false, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, liveInc, expectedIncarnation)
@@ -636,6 +639,9 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
 		return false, false, false, nil, nil
+	}
+	if !allowPrivateStaging && existing.schema.meta.PrivateStaging {
+		return false, false, false, nil, ErrTxnConflict
 	}
 	if expectedIncarnation != 0 && existing.incarnation != expectedIncarnation {
 		return false, false, false, nil, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, existing.incarnation, expectedIncarnation)

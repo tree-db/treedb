@@ -33,9 +33,9 @@ const (
 	// TREEDB_COLUMN_BLOCK_CACHE_MB.
 	defaultColumnBlockCacheMaxBytes64     int64  = 1536 << 20 // 1.5 GiB on 64-bit
 	defaultColumnBlockCacheMaxBytes32     int64  = 64 << 20   // 64 MiB on 32-bit
-	defaultColumnBlockCacheScaledMaxBytes int64  = 16 << 30   // 16 GiB ceiling on large 64-bit hosts
-	defaultColumnBlockCacheScaleHostFloor int64  = 32 << 30   // 32 GiB host RAM threshold for scaling
-	defaultColumnBlockCacheMinBytes       int64  = 64 << 20   // 64 MiB floor when GOMEMLIMIT is tight
+	defaultColumnBlockCacheScaledMaxBytes int64  = 64 << 30   // 64 GiB ceiling on large 64-bit hosts
+	defaultColumnBlockCacheScaleHostFloor int64  = 8 << 30    // 8 GiB host RAM threshold for smooth scaling
+	defaultColumnBlockCacheMinBytes       int64  = 64 << 20   // 64 MiB floor when GOMEMLIMIT or host RAM is tight
 	columnBlockCacheMinShards                    = 64
 	columnBlockCacheMaxShards                    = 512
 	columnBlockCacheAccessClockSampleMask uint64 = 63
@@ -2703,8 +2703,8 @@ func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBy
 		return defaultColumnBlockCacheMaxBytes32
 	}
 	budget := defaultColumnBlockCacheMaxBytes64
-	if hostMemBytes > defaultColumnBlockCacheScaleHostFloor {
-		scaled := hostMemBytes / 8
+	if hostMemBytes >= defaultColumnBlockCacheScaleHostFloor {
+		scaled := hostMemBytes / 3
 		if scaled > defaultColumnBlockCacheScaledMaxBytes {
 			scaled = defaultColumnBlockCacheScaledMaxBytes
 		}
@@ -2723,7 +2723,11 @@ func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBy
 		}
 	}
 	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
-		memLimitCap := goMemLimitBytes / 4
+		// columnBlockCache stores pointer-free (noscan) buffers and enforces
+		// GOMEMLIMIT-aware cold shedding (78% -> 65%) via maybeTrimForMemoryLimit,
+		// so capping at GOMEMLIMIT/2 avoids trapping 32 GiB+ hosts below their
+		// hot dictionary working set while keeping headroom for query scratch.
+		memLimitCap := goMemLimitBytes / 2
 		if memLimitCap < defaultColumnBlockCacheMinBytes {
 			memLimitCap = defaultColumnBlockCacheMinBytes
 		}

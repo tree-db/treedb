@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1846,7 +1847,14 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 		return
 	}
 
-	const unset = math.MaxInt64
+	const (
+		unset          = math.MaxInt64
+		c8g4xlMemTotal = int64(32239168) << 10 // AWS c8g.4xlarge Linux MemTotal (~30.74 GiB)
+		c8g4xlLimit    = (184 * (1 << 30)) / 10
+		mem16GiBLimit  = (96 * (1 << 30)) / 10
+		mem4GiBLimit   = (24 * (1 << 30)) / 10
+		mem2GiBLimit   = (12 * (1 << 30)) / 10
+	)
 	cases := []struct {
 		name       string
 		hostMem    int64
@@ -1854,16 +1862,31 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 		want       int64
 	}{
 		{name: "unknown_host", hostMem: 0, goMemLimit: unset, want: 1536 << 20},
-		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: unset, want: 1536 << 20},
-		{name: "32GiB_host", hostMem: 32 << 30, goMemLimit: unset, want: 1536 << 20},
-		{name: "64GiB_host", hostMem: 64 << 30, goMemLimit: unset, want: 8 << 30},
-		{name: "128GiB_host", hostMem: 128 << 30, goMemLimit: unset, want: 16 << 30},
-		{name: "384GiB_host_capped_16GiB", hostMem: 384 << 30, goMemLimit: unset, want: 16 << 30},
-		{name: "384GiB_with_32GiB_memlimit", hostMem: 384 << 30, goMemLimit: 32 << 30, want: 8 << 30},
-		{name: "384GiB_with_4GiB_memlimit", hostMem: 384 << 30, goMemLimit: 4 << 30, want: 1 << 30},
-		{name: "16GiB_with_1GiB_memlimit", hostMem: 16 << 30, goMemLimit: 1 << 30, want: 256 << 20},
-		{name: "16GiB_with_tiny_memlimit_floor", hostMem: 16 << 30, goMemLimit: 128 << 20, want: 64 << 20},
-		{name: "16GiB_with_generous_memlimit", hostMem: 16 << 30, goMemLimit: 64 << 30, want: 1536 << 20},
+		{name: "negative_host", hostMem: -1, goMemLimit: unset, want: 1536 << 20},
+		{name: "tiny_128MiB_container_floor", hostMem: 128 << 20, goMemLimit: unset, want: 64 << 20},
+		{name: "2GiB_container", hostMem: 2 << 30, goMemLimit: unset, want: 512 << 20},
+		{name: "2GiB_container_with_1.2GiB_memlimit", hostMem: 2 << 30, goMemLimit: mem2GiBLimit, want: 512 << 20},
+		{name: "4GiB_container", hostMem: 4 << 30, goMemLimit: unset, want: 1 << 30},
+		{name: "4GiB_container_with_2.4GiB_memlimit", hostMem: 4 << 30, goMemLimit: mem4GiBLimit, want: 1 << 30},
+		{name: "6GiB_container_baseline_cap", hostMem: 6 << 30, goMemLimit: unset, want: 1536 << 20},
+		{name: "7GiB_container_baseline_cap", hostMem: 7 << 30, goMemLimit: unset, want: 1536 << 20},
+		{name: "8GiB_host_scaling_floor", hostMem: 8 << 30, goMemLimit: unset, want: (8 << 30) / 3},
+		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: unset, want: (16 << 30) / 3},
+		{name: "16GiB_host_with_9.6GiB_memlimit", hostMem: 16 << 30, goMemLimit: mem16GiBLimit, want: mem16GiBLimit / 2},
+		{name: "c8g_4xlarge_30.74GiB_host", hostMem: c8g4xlMemTotal, goMemLimit: unset, want: c8g4xlMemTotal / 3},
+		{name: "c8g_4xlarge_30.74GiB_with_18.4GiB_memlimit", hostMem: c8g4xlMemTotal, goMemLimit: c8g4xlLimit, want: c8g4xlLimit / 2},
+		{name: "c8g_4xlarge_30.74GiB_with_60pct_memlimit", hostMem: c8g4xlMemTotal, goMemLimit: (c8g4xlMemTotal * 60) / 100, want: ((c8g4xlMemTotal * 60) / 100) / 2},
+		{name: "32GiB_host", hostMem: 32 << 30, goMemLimit: unset, want: (32 << 30) / 3},
+		{name: "64GiB_host", hostMem: 64 << 30, goMemLimit: unset, want: (64 << 30) / 3},
+		{name: "128GiB_host", hostMem: 128 << 30, goMemLimit: unset, want: (128 << 30) / 3},
+		{name: "192GiB_host_reaches_64GiB_cap", hostMem: 192 << 30, goMemLimit: unset, want: 64 << 30},
+		{name: "384GiB_host_capped_64GiB", hostMem: 384 << 30, goMemLimit: unset, want: 64 << 30},
+		{name: "c8g_metal_48xl_384GiB_with_230GiB_memlimit", hostMem: 384 << 30, goMemLimit: 230 << 30, want: 64 << 30},
+		{name: "384GiB_with_32GiB_memlimit", hostMem: 384 << 30, goMemLimit: 32 << 30, want: 16 << 30},
+		{name: "384GiB_with_4GiB_memlimit", hostMem: 384 << 30, goMemLimit: 4 << 30, want: 2 << 30},
+		{name: "16GiB_with_1GiB_memlimit", hostMem: 16 << 30, goMemLimit: 1 << 30, want: 512 << 20},
+		{name: "16GiB_with_tiny_memlimit_floor", hostMem: 16 << 30, goMemLimit: 96 << 20, want: 64 << 20},
+		{name: "16GiB_with_generous_memlimit", hostMem: 16 << 30, goMemLimit: 64 << 30, want: (16 << 30) / 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1874,6 +1897,16 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 		})
 	}
 
+	// Verify c8g.4xlarge (30.74 GiB MemTotal, 18.4 GiB GOMEMLIMIT) yields ~9.2 GiB
+	// cache budget and ~6.9 GiB dictColSoftCap (eliminating the 1.5 GiB / 1.125 GiB cliff).
+	c8gBudget := resolveDefaultColumnBlockCacheMaxBytesWithInputs(c8g4xlMemTotal, c8g4xlLimit)
+	c8gCache := newColumnBlockCache(c8gBudget)
+	defer c8gCache.Close()
+	wantSoftCap := (c8gBudget * 3) / 4
+	if got := c8gCache.dictColSoftCap(); got != wantSoftCap || got < (69*(1<<30))/10 {
+		t.Fatalf("c8g.4xlarge dictColSoftCap=%d (%d MiB), want %d (~6.9 GiB)", got, got>>20, wantSoftCap)
+	}
+
 	// TREEDB_COLUMN_BLOCK_CACHE_MB override must take precedence over host scaling.
 	t.Setenv(columnBlockCacheEnvMB, "256")
 	if got := columnBlockCacheMaxBytesFromEnv(); got != 256<<20 {
@@ -1882,6 +1915,68 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 	t.Setenv(columnBlockCacheEnvMB, "0")
 	if got := columnBlockCacheMaxBytesFromEnv(); got != 0 {
 		t.Fatalf("env disable=%d want 0", got)
+	}
+}
+
+func TestRefreshMemoryLimitDefaults_BlockCacheScaling(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("64-bit RefreshMemoryLimitDefaults scaling test")
+	}
+	t.Setenv(columnBlockCacheEnvMB, "")
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevCache := globalColumnBlockCache.Load()
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(prevLimit)
+		globalColumnBlockCache.Store(prevCache)
+		RefreshMemoryLimitDefaults()
+	})
+
+	// Swap in an empty cache so refreshGlobalColumnBlockCacheForMemoryLimit can resize it.
+	globalColumnBlockCache.Store(newColumnBlockCache(defaultColumnBlockCacheMaxBytes64))
+
+	const tightLimit int64 = 512 << 20
+	debug.SetMemoryLimit(tightLimit)
+	RefreshMemoryLimitDefaults()
+
+	want := resolveDefaultColumnBlockCacheMaxBytesWithInputs(detectEffectiveHostMemoryBytes(), tightLimit)
+	if got := globalColumnBlockCache.Load().maxBytes; got != want {
+		t.Fatalf("after RefreshMemoryLimitDefaults(512 MiB): maxBytes=%d (%d MiB), want %d (%d MiB)",
+			got, got>>20, want, want>>20)
+	}
+
+	// Also verify GOMEMLIMIT-aware cold shedding with a GOMEMLIMIT/2 budget.
+	const simLimit int64 = 32 << 20
+	shedCache := newColumnBlockCache(simLimit / 2)
+	defer shedCache.Close()
+	var (
+		usedBytes atomic.Int64
+		gcCycle   atomic.Uint64
+	)
+	shedCache.memLimitFn = func() int64 { return simLimit }
+	shedCache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+	for i := 0; i < 80; i++ {
+		vals := make([]int64, 16384) // ~128 KiB
+		vals[0] = (int64(1) << 40) + int64(i)
+		pk := i5BlockCachePartKey("/tmp/memlimit_half_shed", "ns", uint32(i+1), 0)
+		if !shedCache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule %d failed", i)
+		}
+	}
+	before := shedCache.Stats().UsedBytes
+	if before < 9<<20 {
+		t.Fatalf("expected >= 9 MiB cached, got %d", before)
+	}
+	// Above 78% of 32 MiB (24.96 MiB): trigger cold shedding toward 65% (20.8 MiB).
+	usedBytes.Store(28 << 20)
+	gcCycle.Store(1)
+	shedCache.maybeTrimForMemoryLimit()
+	after := shedCache.Stats().UsedBytes
+	if after >= before-(5<<20) {
+		t.Fatalf("expected >= 5 MiB shed under GOMEMLIMIT/2 cache budget: before=%d after=%d", before, after)
+	}
+	if after < 0 || after > simLimit/2 {
+		t.Fatalf("invalid UsedBytes=%d after trim (max=%d)", after, simLimit/2)
 	}
 }
 
@@ -1941,8 +2036,8 @@ func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 		t.Fatalf("nested v2 cgLimit=%d want 16 GiB", cgNested)
 	}
 	effNested := resolveEffectiveHostMemoryBytes(384<<30, cgNested)
-	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effNested, math.MaxInt64); got != 1536<<20 {
-		t.Fatalf("16GiB container block cache default=%d want 1.5 GiB", got)
+	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effNested, math.MaxInt64); got != (16<<30)/3 {
+		t.Fatalf("16GiB container block cache default=%d want %d (~5.33 GiB)", got, int64((16<<30)/3))
 	}
 	if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(effNested, math.MaxInt64); got != 2<<30 {
 		t.Fatalf("16GiB container mmap pool default=%d want 2 GiB", got)
@@ -1962,8 +2057,8 @@ func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 		t.Fatalf("v1 cgLimit=%d want 64 GiB", cgV1)
 	}
 	effV1 := resolveEffectiveHostMemoryBytes(384<<30, cgV1)
-	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effV1, math.MaxInt64); got != 8<<30 {
-		t.Fatalf("64GiB container block cache default=%d want 8 GiB", got)
+	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effV1, math.MaxInt64); got != (64<<30)/3 {
+		t.Fatalf("64GiB container block cache default=%d want %d (~21.33 GiB)", got, int64((64<<30)/3))
 	}
 	if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(effV1, math.MaxInt64); got != 16<<30 {
 		t.Fatalf("64GiB container mmap pool default=%d want 16 GiB", got)

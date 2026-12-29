@@ -289,8 +289,9 @@ func TestW20_StrongSlicePools_SmallToLargeDisplacement(t *testing.T) {
 			t.Fatalf("displaced large slice was not returned by get(2048)")
 		}
 
-		// When filled with maxCap slices, putting a smaller or equal slice must
-		// reject without mutating p.free or p.bytes.
+		// When filled with maxCap slices, putting a smaller slice that exceeds
+		// the remaining byte slack (or an equal maxCap slice) must reject
+		// without mutating p.free or p.bytes.
 		var pFull txnAcquiredUndoSliceStrongPool
 		maxSliceBytes := int64(txnAcquiredUndoSlicePoolMaxCap) * elemSize
 		maxFit := int(txnAcquiredUndoSlicePoolMaxBytes / maxSliceBytes)
@@ -300,7 +301,14 @@ func TestW20_StrongSlicePools_SmallToLargeDisplacement(t *testing.T) {
 		pFull.mu.Lock()
 		wantLen, wantBytes := len(pFull.free), pFull.bytes
 		pFull.mu.Unlock()
-		pFull.put(make([]txnAcquiredUndo, 0, 512))
+		rejectSmallerCap := int((txnAcquiredUndoSlicePoolMaxBytes-wantBytes)/elemSize) + 1
+		if rejectSmallerCap < txnAcquiredUndoSlicePoolMinCap {
+			rejectSmallerCap = txnAcquiredUndoSlicePoolMinCap
+		}
+		if rejectSmallerCap >= txnAcquiredUndoSlicePoolMaxCap {
+			t.Fatalf("unexpected rejectSmallerCap=%d >= maxCap=%d", rejectSmallerCap, txnAcquiredUndoSlicePoolMaxCap)
+		}
+		pFull.put(make([]txnAcquiredUndo, 0, rejectSmallerCap))
 		pFull.put(make([]txnAcquiredUndo, 0, txnAcquiredUndoSlicePoolMaxCap))
 		pFull.mu.Lock()
 		if len(pFull.free) != wantLen || pFull.bytes != wantBytes {

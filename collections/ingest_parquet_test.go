@@ -5181,12 +5181,19 @@ func TestCompactParquetRowHintAndBucketPool(t *testing.T) {
 				b2.rows, len(b2.idArena), len(b2.cols[0].i64), b2.cols[1].strDict.count())
 		}
 
-		// Oversized bucket must be dropped instead of retained.
+		// Oversized bucket must be trimmed to within maxRetainBytes (or dropped
+		// when even the minimal structural capacity exceeds maxRetainBytes).
 		tinyPool := newCompactSortBucketPool(2, 128)
 		big := tinyPool.acquire(specs, 1024)
 		tinyPool.release(big)
-		reacq := tinyPool.acquire(specs, 16)
-		if reacq == big {
+		if gotCap := big.capacityBytes(); gotCap > 128 {
+			t.Fatalf("expected released bucket capacity <= 128 after trim, got %d", gotCap)
+		}
+		unpoolablePool := newCompactSortBucketPool(2, 1)
+		tooBig := unpoolablePool.acquire(specs, 1024)
+		unpoolablePool.release(tooBig)
+		reacq := unpoolablePool.acquire(specs, 16)
+		if reacq == tooBig {
 			t.Fatalf("expected oversized bucket to be dropped instead of pooled")
 		}
 

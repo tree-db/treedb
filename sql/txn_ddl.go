@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -3074,6 +3076,14 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 
 	goDefault := queryValueToGo(defaultVal)
+	var encodedJSONDefault []byte
+	if format != collections.DocumentFormatBSON {
+		var err error
+		encodedJSONDefault, err = marshalJSONValueRaw(goDefault)
+		if err != nil {
+			return err
+		}
+	}
 	var defCoreVal bsoncore.Value
 	if format == collections.DocumentFormatBSON {
 		defDocBytes, err := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
@@ -3158,17 +3168,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				} else {
 					jsonDoc = rec.Document
 				}
-				dec := json.NewDecoder(bytes.NewReader(jsonDoc))
-				dec.UseNumber()
-				var docMap map[string]any
-				if err := dec.Decode(&docMap); err != nil {
-					return false, err
-				}
-				if docMap == nil {
-					docMap = make(map[string]any)
-				}
-				setNestedMap(docMap, colName, goDefault)
-				newJSON, err := json.Marshal(docMap)
+				newJSON, err := patchJSONDocumentSetField(jsonDoc, colName, encodedJSONDefault)
 				if err != nil {
 					return false, err
 				}
@@ -3180,17 +3180,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				rawJSONs = append(rawJSONs, newJSON)
 			}
 		default:
-			dec := json.NewDecoder(bytes.NewReader(rec.Document))
-			dec.UseNumber()
-			var docMap map[string]any
-			if err := dec.Decode(&docMap); err != nil {
-				return false, err
-			}
-			if docMap == nil {
-				docMap = make(map[string]any)
-			}
-			setNestedMap(docMap, colName, goDefault)
-			newJSON, err := json.Marshal(docMap)
+			newJSON, err := patchJSONDocumentSetField(rec.Document, colName, encodedJSONDefault)
 			if err != nil {
 				return false, err
 			}
@@ -3213,4 +3203,461 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		}
 	}
 	return nil
+}
+
+func marshalJSONValueRaw(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	out := buf.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	return append([]byte(nil), out...), nil
+}
+
+// patchJSONDocumentSetField patches only the target member (or dot-separated
+// nested path) in a JSON object document while copying all untouched members'
+// raw bytes verbatim (preserving duplicate keys, unpaired Unicode escapes, and
+// exact numeric representations).
+func patchJSONDocumentSetField(raw []byte, path string, encodedVal []byte) ([]byte, error) {
+	parts := strings.Split(path, ".")
+	trimmed := trimJSONWhitespace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return buildJSONNestedObject(parts, encodedVal)
+	}
+	return patchJSONObjectPath(trimmed, parts, encodedVal, 0)
+}
+
+func buildJSONNestedObject(parts []string, encodedVal []byte) ([]byte, error) {
+	val := encodedVal
+	for i := len(parts) - 1; i >= 0; i-- {
+		kBytes, err := marshalJSONValueRaw(parts[i])
+		if err != nil {
+			return nil, err
+		}
+		next := make([]byte, 0, len(kBytes)+len(val)+3)
+		next = append(next, '{')
+		next = append(next, kBytes...)
+		next = append(next, ':')
+		next = append(next, val...)
+		next = append(next, '}')
+		val = next
+	}
+	return val, nil
+}
+
+type rawJSONMemberSpan struct {
+	start    int
+	end      int
+	valStart int
+	valEnd   int
+	matches  bool
+}
+
+const maxJSONPatchDepth = 1024
+
+func patchJSONObjectPath(raw []byte, parts []string, encodedVal []byte, depth int) ([]byte, error) {
+	if depth > maxJSONPatchDepth {
+		return nil, fmt.Errorf("treedb/sql: JSON nesting depth exceeded")
+	}
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil, fmt.Errorf("treedb/sql: expected JSON object document")
+	}
+	pos := skipJSONWhitespace(raw, 1)
+	var members []rawJSONMemberSpan
+	lastMatch := -1
+	if pos < len(raw) && raw[pos] == '}' {
+		pos++
+	} else {
+		for {
+			if pos >= len(raw) || raw[pos] != '"' {
+				return nil, fmt.Errorf("treedb/sql: invalid JSON object key")
+			}
+			mStart := pos
+			kEnd, err := scanJSONStringEnd(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+			keyMatches := jsonQuotedKeyMatches(raw[pos:kEnd], parts[0])
+			pos = skipJSONWhitespace(raw, kEnd)
+			if pos >= len(raw) || raw[pos] != ':' {
+				return nil, fmt.Errorf("treedb/sql: expected ':' after JSON object key")
+			}
+			pos = skipJSONWhitespace(raw, pos+1)
+			vStart := pos
+			vEnd, err := scanJSONValueEnd(raw, pos, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if keyMatches {
+				lastMatch = len(members)
+			}
+			members = append(members, rawJSONMemberSpan{
+				start:    mStart,
+				end:      vEnd,
+				valStart: vStart,
+				valEnd:   vEnd,
+				matches:  keyMatches,
+			})
+			pos = skipJSONWhitespace(raw, vEnd)
+			if pos >= len(raw) {
+				return nil, fmt.Errorf("treedb/sql: unterminated JSON object")
+			}
+			if raw[pos] == ',' {
+				pos = skipJSONWhitespace(raw, pos+1)
+				continue
+			}
+			if raw[pos] == '}' {
+				pos++
+				break
+			}
+			return nil, fmt.Errorf("treedb/sql: expected ',' or '}' in JSON object")
+		}
+	}
+	if skipJSONWhitespace(raw, pos) != len(raw) {
+		return nil, fmt.Errorf("treedb/sql: unexpected trailing JSON data")
+	}
+
+	var replacementVal []byte
+	var err error
+	if len(parts) == 1 {
+		replacementVal = encodedVal
+	} else if lastMatch >= 0 {
+		existingVal := trimJSONWhitespace(raw[members[lastMatch].valStart:members[lastMatch].valEnd])
+		if len(existingVal) > 0 && existingVal[0] == '{' {
+			replacementVal, err = patchJSONObjectPath(existingVal, parts[1:], encodedVal, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			replacementVal, err = buildJSONNestedObject(parts[1:], encodedVal)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		replacementVal, err = buildJSONNestedObject(parts[1:], encodedVal)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]byte, 0, len(raw)+len(parts[0])+len(replacementVal)+8)
+	out = append(out, '{')
+	emitted := false
+	for i, m := range members {
+		if m.matches && i != lastMatch {
+			continue
+		}
+		if emitted {
+			out = append(out, ',')
+		}
+		if i == lastMatch {
+			out = append(out, raw[m.start:m.valStart]...)
+			out = append(out, replacementVal...)
+		} else {
+			out = append(out, raw[m.start:m.end]...)
+		}
+		emitted = true
+	}
+	if lastMatch < 0 {
+		kBytes, err := marshalJSONValueRaw(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		if emitted {
+			out = append(out, ',')
+		}
+		out = append(out, kBytes...)
+		out = append(out, ':')
+		out = append(out, replacementVal...)
+	}
+	out = append(out, '}')
+	return out, nil
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func skipJSONWhitespace(b []byte, pos int) int {
+	for pos < len(b) && isJSONWhitespace(b[pos]) {
+		pos++
+	}
+	return pos
+}
+
+func trimJSONWhitespace(b []byte) []byte {
+	start := skipJSONWhitespace(b, 0)
+	end := len(b)
+	for end > start && isJSONWhitespace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func scanJSONStringEnd(b []byte, start int) (int, error) {
+	if start >= len(b) || b[start] != '"' {
+		return 0, fmt.Errorf("treedb/sql: expected JSON string")
+	}
+	i := start + 1
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i + 1, nil
+		}
+		if c < 0x20 {
+			return 0, fmt.Errorf("treedb/sql: unescaped control character in JSON string")
+		}
+		if c == '\\' {
+			i++
+			if i >= len(b) {
+				return 0, fmt.Errorf("treedb/sql: unterminated JSON escape")
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(b) {
+					return 0, fmt.Errorf("treedb/sql: truncated \\u escape in JSON string")
+				}
+				for j := 1; j <= 4; j++ {
+					if _, ok := hexNibble(b[i+j]); !ok {
+						return 0, fmt.Errorf("treedb/sql: invalid hex digit in \\u escape")
+					}
+				}
+				i += 5
+			default:
+				return 0, fmt.Errorf("treedb/sql: invalid JSON escape \\%c", b[i])
+			}
+			continue
+		}
+		i++
+	}
+	return 0, fmt.Errorf("treedb/sql: unterminated JSON string")
+}
+
+func scanJSONValueEnd(b []byte, start int, depth int) (int, error) {
+	if depth > maxJSONPatchDepth {
+		return 0, fmt.Errorf("treedb/sql: JSON nesting depth exceeded")
+	}
+	if start >= len(b) {
+		return 0, fmt.Errorf("treedb/sql: unexpected end of JSON value")
+	}
+	switch b[start] {
+	case '"':
+		return scanJSONStringEnd(b, start)
+	case '{':
+		pos := skipJSONWhitespace(b, start+1)
+		if pos < len(b) && b[pos] == '}' {
+			return pos + 1, nil
+		}
+		for {
+			kEnd, err := scanJSONStringEnd(b, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos = skipJSONWhitespace(b, kEnd)
+			if pos >= len(b) || b[pos] != ':' {
+				return 0, fmt.Errorf("treedb/sql: expected ':' in JSON object")
+			}
+			pos = skipJSONWhitespace(b, pos+1)
+			vEnd, err := scanJSONValueEnd(b, pos, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			pos = skipJSONWhitespace(b, vEnd)
+			if pos >= len(b) {
+				return 0, fmt.Errorf("treedb/sql: unterminated JSON object")
+			}
+			if b[pos] == ',' {
+				pos = skipJSONWhitespace(b, pos+1)
+				continue
+			}
+			if b[pos] == '}' {
+				return pos + 1, nil
+			}
+			return 0, fmt.Errorf("treedb/sql: invalid token in JSON object")
+		}
+	case '[':
+		pos := skipJSONWhitespace(b, start+1)
+		if pos < len(b) && b[pos] == ']' {
+			return pos + 1, nil
+		}
+		for {
+			vEnd, err := scanJSONValueEnd(b, pos, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			pos = skipJSONWhitespace(b, vEnd)
+			if pos >= len(b) {
+				return 0, fmt.Errorf("treedb/sql: unterminated JSON array")
+			}
+			if b[pos] == ',' {
+				pos = skipJSONWhitespace(b, pos+1)
+				continue
+			}
+			if b[pos] == ']' {
+				return pos + 1, nil
+			}
+			return 0, fmt.Errorf("treedb/sql: invalid token in JSON array")
+		}
+	case 't':
+		if start+4 <= len(b) && bytes.Equal(b[start:start+4], []byte("true")) {
+			return start + 4, nil
+		}
+		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+	case 'f':
+		if start+5 <= len(b) && bytes.Equal(b[start:start+5], []byte("false")) {
+			return start + 5, nil
+		}
+		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+	case 'n':
+		if start+4 <= len(b) && bytes.Equal(b[start:start+4], []byte("null")) {
+			return start + 4, nil
+		}
+		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+	default:
+		return scanJSONNumberEnd(b, start)
+	}
+}
+
+func scanJSONNumberEnd(b []byte, start int) (int, error) {
+	i := start
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	if i >= len(b) {
+		return 0, fmt.Errorf("treedb/sql: invalid JSON number")
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, fmt.Errorf("treedb/sql: invalid JSON number")
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, fmt.Errorf("treedb/sql: invalid JSON fraction")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, fmt.Errorf("treedb/sql: invalid JSON exponent")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, nil
+}
+
+func hexNibble(c byte) (uint16, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint16(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return uint16(c-'a') + 10, true
+	case c >= 'A' && c <= 'F':
+		return uint16(c-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	n0, ok0 := hexNibble(b[0])
+	n1, ok1 := hexNibble(b[1])
+	n2, ok2 := hexNibble(b[2])
+	n3, ok3 := hexNibble(b[3])
+	if !ok0 || !ok1 || !ok2 || !ok3 {
+		return 0, false
+	}
+	return (n0 << 12) | (n1 << 8) | (n2 << 4) | n3, true
+}
+
+func jsonQuotedKeyMatches(rawQuoted []byte, target string) bool {
+	if len(rawQuoted) < 2 || rawQuoted[0] != '"' || rawQuoted[len(rawQuoted)-1] != '"' {
+		return false
+	}
+	inner := rawQuoted[1 : len(rawQuoted)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner) == target
+	}
+	var sb strings.Builder
+	sb.Grow(len(inner))
+	for i := 0; i < len(inner); {
+		if inner[i] != '\\' {
+			sb.WriteByte(inner[i])
+			i++
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return false
+		}
+		switch inner[i] {
+		case '"', '\\', '/':
+			sb.WriteByte(inner[i])
+			i++
+		case 'b':
+			sb.WriteByte('\b')
+			i++
+		case 'f':
+			sb.WriteByte('\f')
+			i++
+		case 'n':
+			sb.WriteByte('\n')
+			i++
+		case 'r':
+			sb.WriteByte('\r')
+			i++
+		case 't':
+			sb.WriteByte('\t')
+			i++
+		case 'u':
+			u, ok := parseHex4(inner[i+1:])
+			if !ok {
+				return false
+			}
+			i += 5
+			if utf16.IsSurrogate(rune(u)) {
+				if u >= 0xD800 && u <= 0xDBFF && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+					u2, ok2 := parseHex4(inner[i+2:])
+					if ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+						sb.WriteRune(utf16.DecodeRune(rune(u), rune(u2)))
+						i += 6
+						continue
+					}
+				}
+				// Unpaired surrogate escape: never match a valid UTF-8 target key.
+				return false
+			}
+			var tmp [utf8.UTFMax]byte
+			n := utf8.EncodeRune(tmp[:], rune(u))
+			sb.Write(tmp[:n])
+		default:
+			return false
+		}
+	}
+	return sb.String() == target
 }

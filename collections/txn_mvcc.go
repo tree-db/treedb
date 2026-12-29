@@ -8910,6 +8910,10 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 		swapState     *txnSwapCommitState
 	)
 	if len(swaps) > 0 {
+		if tx.opts.ReadOnly {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, ErrTxnReadOnly
+		}
 		if tx.manager == nil || tx.manager.backingDB() == nil {
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
@@ -9028,6 +9032,13 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 			guards.unlockCommitMu()
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			return SwapCollectionsResult{}, backenddb.ErrClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				guards.unlockCommitMu()
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, err
+			}
 		}
 		swapRes, swapErr := m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replayIntent, swapState.expectations, nil, readExpectations)
 		if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
@@ -13545,6 +13556,13 @@ func loadLegacyCatalogIncarnation(snap *backenddb.Snapshot, name string) (uint64
 	return nativeCatalogIdentityValue(raw, false)
 }
 
+type txnPointReadExpectation struct {
+	docKey  string
+	baseSeq uint64
+	existed bool
+	doc     []byte
+}
+
 type txnCollectionFreshnessExpectation struct {
 	active                    bool
 	name                      string
@@ -13564,6 +13582,7 @@ type txnCollectionFreshnessExpectation struct {
 	legacyCatalogHash         [32]byte
 	legacyCatalogHashValid    bool
 	identityOnly              bool
+	pointReads                []txnPointReadExpectation
 }
 
 func collectionMetaSchemaFingerprint(meta CollectionMeta) ([32]byte, error) {
@@ -13763,6 +13782,60 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		}
 		viewSchemaHashValid = true
 	}
+	var pointReads []txnPointReadExpectation
+	if identityOnly && tx.shouldValidateReadsLocked() {
+		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+			// A serializable scan over the swap target requires whole-collection
+			// freshness even when RequireSnapshotFresh is unset.
+			identityOnly = false
+		} else {
+			var keys []string
+			var seen map[string]struct{}
+			if len(st.reads) > 0 {
+				keys = make([]string, 0, len(st.reads))
+				for docKey := range st.reads {
+					keys = append(keys, docKey)
+				}
+			}
+			if len(tx.rowLocks) > 0 {
+				for lk := range tx.rowLocks {
+					if lk.collection != name {
+						continue
+					}
+					if st.reads != nil {
+						if _, ok := st.reads[lk.docID]; ok {
+							continue
+						}
+					}
+					if seen == nil {
+						seen = make(map[string]struct{})
+					}
+					if _, dup := seen[lk.docID]; dup {
+						continue
+					}
+					seen[lk.docID] = struct{}{}
+					keys = append(keys, lk.docID)
+				}
+			}
+			if len(keys) > 0 {
+				sort.Strings(keys)
+				pointReads = make([]txnPointReadExpectation, 0, len(keys))
+				for _, docKey := range keys {
+					b := st.snapBaseline[docKey]
+					var docCopy []byte
+					if b.existed {
+						docCopy = append([]byte(nil), b.doc...)
+					}
+					pointReads = append(pointReads, txnPointReadExpectation{
+						docKey:  docKey,
+						baseSeq: tx.keyBaseSeqLocked(st, docKey),
+						existed: b.existed,
+						doc:     docCopy,
+					})
+				}
+			}
+		}
+	}
 	return txnCollectionFreshnessExpectation{
 		active:                    true,
 		name:                      name,
@@ -13781,7 +13854,122 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		legacyCatalogHash:         st.legacyCatalogHash,
 		legacyCatalogHashValid:    st.legacyCatalogHashValid,
 		identityOnly:              identityOnly,
+		pointReads:                pointReads,
 	}, st.col, nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkPointReadKeyVerConflicts() error {
+	if !e.active || len(e.pointReads) == 0 || e.commitState == nil {
+		return nil
+	}
+	cs := e.commitState
+	for _, pr := range e.pointReads {
+		s := &cs.shards[txnKeyShardIndex(e.name, pr.docKey)]
+		s.mu.Lock()
+		conflict := s.evictedSeq > pr.baseSeq
+		if !conflict {
+			if m := s.keyVerMapLocked(e.name); m != nil {
+				if slot, ok := m[pr.docKey]; ok && s.keyVers[slot] > pr.baseSeq {
+					conflict = true
+				}
+			}
+		}
+		s.mu.Unlock()
+		if conflict {
+			return ErrTxnConflict
+		}
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkNativePointReads(
+	live *nativeCollectionState,
+	snap *backenddb.Snapshot,
+	valReader backenddb.NativePhysicalValueReader,
+) (bool, error) {
+	if !e.active || !e.identityOnly || len(e.pointReads) == 0 {
+		return false, nil
+	}
+	if err := e.checkPointReadKeyVerConflicts(); err != nil {
+		return false, err
+	}
+	if live == nil {
+		return false, ErrTxnConflict
+	}
+	if live.documentGeneration == e.nativeDocGen {
+		return false, nil
+	}
+	if live.pending != nil && live.pending.Len() > 0 {
+		return true, backenddb.ErrRootPublicationBasisMismatch
+	}
+	if live.schema == nil || live.schema.meta == nil {
+		return false, ErrTxnConflict
+	}
+	if nativeColumnNeedsReconstruct(live.schema.meta) || nativeTypedMeta(*live.schema.meta) {
+		return false, ErrTxnConflict
+	}
+	d, hasPrimary := live.domains.Get("primary")
+	if !hasPrimary || d == nil {
+		for _, pr := range e.pointReads {
+			if pr.existed {
+				return false, ErrTxnConflict
+			}
+		}
+		return false, nil
+	}
+	if snap == nil {
+		return false, ErrTxnConflict
+	}
+	domRead, err := newNativeDomainRead(d, snap)
+	if err != nil {
+		return false, err
+	}
+	var docBuf []byte
+	for _, pr := range e.pointReads {
+		keyBytes := []byte(pr.docKey)
+		var (
+			liveDoc   []byte
+			liveFound bool
+		)
+		entry, resolved, memErr := domRead.memoryEntry(keyBytes)
+		if resolved {
+			if memErr != nil {
+				if !errors.Is(memErr, tree.ErrKeyNotFound) {
+					return false, memErr
+				}
+			} else if entry.Flags&node.FlagTombstone == 0 {
+				if entry.Flags&node.FlagPointer != 0 {
+					if valReader == nil {
+						return false, ErrTxnConflict
+					}
+					val, vErr := valReader.NativeValueAtPointer(entry.ValuePtr, nil)
+					if vErr != nil {
+						return false, vErr
+					}
+					liveDoc = val
+					liveFound = true
+				} else {
+					liveDoc = entry.Value
+					liveFound = true
+				}
+			}
+		} else if d.baseRoot != 0 {
+			out, gErr := snap.GetAppendAtRoot(d.baseRoot, keyBytes, docBuf[:0])
+			if gErr != nil {
+				if !errors.Is(gErr, tree.ErrKeyNotFound) {
+					return false, gErr
+				}
+			} else {
+				docBuf = out
+				liveDoc = out
+				liveFound = true
+			}
+		}
+		if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+			return false, ErrTxnConflict
+		}
+	}
+	return false, nil
 }
 
 func (e txnCollectionFreshnessExpectation) checkColVerConflict() error {
@@ -13883,6 +14071,28 @@ func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManag
 		return err
 	}
 	if e.identityOnly {
+		if len(e.pointReads) == 0 {
+			return nil
+		}
+		if err := e.checkPointReadKeyVerConflicts(); err != nil {
+			return err
+		}
+		if cat == nil {
+			return ErrTxnConflict
+		}
+		var docBuf []byte
+		for _, pr := range e.pointReads {
+			liveDoc, liveFound, err := collectionGetAppendAtCatalogRoot(snap, cat, cat.primaryRootName, []byte(pr.docKey), docBuf[:0])
+			if err != nil {
+				return err
+			}
+			if liveFound {
+				docBuf = liveDoc
+			}
+			if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+				return ErrTxnConflict
+			}
+		}
 		return nil
 	}
 	if err := e.checkColVerConflict(); err != nil {

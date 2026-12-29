@@ -2334,8 +2334,14 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
 	}
 	if p.swapPlan != nil {
+		var valReader backenddb.NativePhysicalValueReader
+		if vr, ok := p.opening.(backenddb.NativePhysicalValueReader); ok {
+			valReader = vr
+		}
 		inputs, swapEffects, installed, needRetry, err := prepareNativeSwapInputsAndEffects(
 			base,
+			exact,
+			valReader,
 			p.swapPlan.swaps,
 			p.swapPlan.expectations,
 			nil,

@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"errors"
@@ -740,5 +741,57 @@ func TestSQLTxnDDL_CreateUniqueIndexThenInsertDuplicateFailsAtomically(t *testin
 	}
 	if cnt != 1 {
 		t.Fatalf("post-failed-commit row count=%d, want 1", cnt)
+	}
+}
+
+func TestSQLTxnDDL_AlterAddColumnDefaultPreservesUntouchedJSONRawBytes(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE DOMAIN status_dom AS TEXT DEFAULT 'active'`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE raw_json_backfill (id BIGINT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	col, err := mgr.OpenCollection("raw_json_backfill")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Raw JSON with duplicate members in an untouched field, an unpaired
+	// surrogate escape, and a >2^53 integer that float64 would round.
+	origRaw := []byte(`{"id":1,"dup":1,"dup":2,"raw":"\uD800","big":9007199254740993}`)
+	if _, err := col.Insert([]byte("doc1"), origRaw); err != nil {
+		t.Fatalf("Insert raw JSON: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE raw_json_backfill ADD COLUMN status status_dom`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER TABLE ADD COLUMN domain default: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	liveCol, err := mgr.OpenCollection("raw_json_backfill")
+	if err != nil {
+		t.Fatalf("re-OpenCollection: %v", err)
+	}
+	gotRaw, err := liveCol.Get([]byte("doc1"))
+	if err != nil {
+		t.Fatalf("Get doc1: %v", err)
+	}
+	wantPrefix := []byte(`{"id":1,"dup":1,"dup":2,"raw":"\uD800","big":9007199254740993`)
+	if !bytes.Contains(gotRaw, wantPrefix) {
+		t.Fatalf("backfilled JSON lost untouched raw bytes: got=%s want prefix=%s", gotRaw, wantPrefix)
+	}
+	if !bytes.Contains(gotRaw, []byte(`"status":"active"`)) {
+		t.Fatalf("backfilled JSON missing default status: got=%s", gotRaw)
 	}
 }

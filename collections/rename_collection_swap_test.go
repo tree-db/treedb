@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -2263,5 +2264,253 @@ func TestCommitWithCollectionSwaps_NoopDMLPreservesTrackedReadDependencies(t *te
 	}})
 	if !errors.Is(err, ErrTxnConflict) || res.Published {
 		t.Fatalf("no-op DML fallback with stale read dep = (res=%+v, err=%v), want (Published=false, ErrTxnConflict)", res, err)
+	}
+}
+
+func TestCommitWithCollectionSwaps_RejectsReadOnlyTxn(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"ro_t", "ro_r"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	tCol, _ := mgr.OpenCollection("ro_t")
+	rCol, _ := mgr.OpenCollection("ro_r")
+	_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"orig"}`))
+	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"repl"}`))
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Get("ro_t", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get: %v", err)
+	}
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "ro_t",
+		Replacement: "ro_r",
+	}})
+	if !errors.Is(err, ErrTxnReadOnly) || res.Published {
+		t.Fatalf("read-only CommitWithCollectionSwaps = (res=%+v, err=%v), want (Published=false, ErrTxnReadOnly)", res, err)
+	}
+	// Pre-publication error contract: transaction is closed and catalog unchanged.
+	if _, err := tx.Get("ro_t", []byte("k1")); !errors.Is(err, ErrTxnClosed) {
+		t.Fatalf("post-reject tx.Get err = %v, want ErrTxnClosed", err)
+	}
+	got, err := tCol.Get([]byte("k1"))
+	if err != nil || !bytes.Contains(got, []byte(`"orig"`)) {
+		t.Fatalf("ro_t[k1] = (%q, %v), want orig", got, err)
+	}
+}
+
+func TestCommitWithCollectionSwaps_SwapOnlyCancelsWhileWaitingForCommitMu(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"cancel_t", "cancel_r"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	tCol, _ := mgr.OpenCollection("cancel_t")
+	rCol, _ := mgr.OpenCollection("cancel_r")
+	_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"orig"}`))
+	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"repl"}`))
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Get("cancel_t", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Hold txnCommitMu so swap-only CommitWithCollectionSwaps blocks waiting
+	// for the commit mutex, cancel ctx while blocked, then release the mutex.
+	mgr.txnCommitMu.Lock()
+	done := make(chan struct {
+		res SwapCollectionsResult
+		err error
+	}, 1)
+	go func() {
+		res, cErr := tx.CommitWithCollectionSwaps(ctx, []CollectionSwapSpec{{
+			Target:      "cancel_t",
+			Replacement: "cancel_r",
+		}})
+		done <- struct {
+			res SwapCollectionsResult
+			err error
+		}{res: res, err: cErr}
+	}()
+
+	// Wait until the commit goroutine has entered CommitWithCollectionSwaps and
+	// acquired tx.mu (so it is blocked on mgr.txnCommitMu.Lock()).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if tx.mu.TryLock() {
+			tx.mu.Unlock()
+			if time.Now().After(deadline) {
+				mgr.txnCommitMu.Unlock()
+				cancel()
+				t.Fatalf("timed out waiting for CommitWithCollectionSwaps to acquire tx.mu")
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		break
+	}
+	cancel()
+	mgr.txnCommitMu.Unlock()
+
+	out := <-done
+	if !errors.Is(out.err, context.Canceled) || out.res.Published {
+		t.Fatalf("canceled swap-only commit = (res=%+v, err=%v), want (Published=false, context.Canceled)", out.res, out.err)
+	}
+	if _, err := tx.Get("cancel_t", []byte("k1")); !errors.Is(err, ErrTxnClosed) {
+		t.Fatalf("post-cancel tx.Get err = %v, want ErrTxnClosed", err)
+	}
+	got, err := tCol.Get([]byte("k1"))
+	if err != nil || !bytes.Contains(got, []byte(`"orig"`)) {
+		t.Fatalf("cancel_t[k1] = (%q, %v), want orig", got, err)
+	}
+}
+
+func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializableScans(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			setupCols := func(prefix string) (*Collection, *Collection) {
+				for _, name := range []string{prefix + "_t", prefix + "_r", prefix + "_other"} {
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name:    name,
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+					}); err != nil {
+						t.Fatalf("CreateCollection %s: %v", name, err)
+					}
+				}
+				tCol, _ := mgr.OpenCollection(prefix + "_t")
+				rCol, _ := mgr.OpenCollection(prefix + "_r")
+				_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"t_k1_v1"}`))
+				_, _ = tCol.Insert([]byte("k2"), []byte(`{"v":"t_k2_v1"}`))
+				_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"r_k1"}`))
+				return tCol, rCol
+			}
+
+			// 1. TrackReadSet + identity-only swap + unrelated DML: concurrent
+			// modification of the tracked key k1 on swap target MUST conflict.
+			tCol1, _ := setupCols("id_read_conflict")
+			tx1, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction tx1: %v", err)
+			}
+			if _, err := tx1.Get("id_read_conflict_t", []byte("k1")); err != nil {
+				t.Fatalf("tx1.Get k1: %v", err)
+			}
+			if _, err := tx1.Insert("id_read_conflict_other", []byte("o1"), []byte(`{"v":"from_tx1"}`)); err != nil {
+				t.Fatalf("tx1.Insert other: %v", err)
+			}
+			if _, err := tCol1.Replace([]byte("k1"), []byte(`{"v":"t_k1_v2"}`)); err != nil {
+				t.Fatalf("concurrent Replace k1: %v", err)
+			}
+			res1, err1 := tx1.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:               "id_read_conflict_t",
+				Replacement:          "id_read_conflict_r",
+				RequireSnapshotFresh: false,
+			}})
+			_ = tx1.Abort()
+			if !errors.Is(err1, ErrTxnConflict) || res1.Published {
+				t.Fatalf("stale tracked read on identity-only swap target (combined) = (res=%+v, err=%v), want ErrTxnConflict", res1, err1)
+			}
+			otherCol1, _ := mgr.OpenCollection("id_read_conflict_other")
+			if got, err := otherCol1.Get([]byte("o1")); err != nil || got != nil {
+				t.Fatalf("aborted combined write leaked o1=(%q, %v)", got, err)
+			}
+
+			// 2. TrackReadSet + identity-only swap-only commit: concurrent write
+			// to tracked key k1 MUST conflict.
+			tCol2, _ := setupCols("id_read_swaponly")
+			tx2, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction tx2: %v", err)
+			}
+			if _, err := tx2.Get("id_read_swaponly_t", []byte("k1")); err != nil {
+				t.Fatalf("tx2.Get k1: %v", err)
+			}
+			if _, err := tCol2.Replace([]byte("k1"), []byte(`{"v":"t_k1_v2"}`)); err != nil {
+				t.Fatalf("concurrent Replace k1: %v", err)
+			}
+			res2, err2 := tx2.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:               "id_read_swaponly_t",
+				Replacement:          "id_read_swaponly_r",
+				RequireSnapshotFresh: false,
+			}})
+			_ = tx2.Abort()
+			if !errors.Is(err2, ErrTxnConflict) || res2.Published {
+				t.Fatalf("stale tracked read on identity-only swap target (swap-only) = (res=%+v, err=%v), want ErrTxnConflict", res2, err2)
+			}
+
+			// 3. TrackReadSet + identity-only swap: concurrent write to UNRELATED
+			// key k2 (not read by tx3) MUST still succeed because RequireSnapshotFresh=false.
+			tCol3, _ := setupCols("id_read_disjoint")
+			tx3, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction tx3: %v", err)
+			}
+			if _, err := tx3.Get("id_read_disjoint_t", []byte("k1")); err != nil {
+				t.Fatalf("tx3.Get k1: %v", err)
+			}
+			if _, err := tCol3.Replace([]byte("k2"), []byte(`{"v":"t_k2_v2"}`)); err != nil {
+				t.Fatalf("concurrent Replace k2: %v", err)
+			}
+			res3, err3 := tx3.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:               "id_read_disjoint_t",
+				Replacement:          "id_read_disjoint_r",
+				RequireSnapshotFresh: false,
+			}})
+			_ = tx3.Abort()
+			if err3 != nil || !res3.Published {
+				t.Fatalf("disjoint write on identity-only swap target = (res=%+v, err=%v), want Published=true", res3, err3)
+			}
+
+			// 4. IsolationSerializable scan on identity-only swap target: ANY
+			// concurrent write (even to k2) MUST conflict.
+			tCol4, _ := setupCols("id_ser_scan")
+			tx4, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction tx4: %v", err)
+			}
+			if _, err := tx4.Scan("id_ser_scan_t", 10, func(rec DocumentRecord) (bool, error) {
+				return true, nil
+			}); err != nil {
+				t.Fatalf("tx4.Scan: %v", err)
+			}
+			if _, err := tCol4.Replace([]byte("k2"), []byte(`{"v":"t_k2_v2"}`)); err != nil {
+				t.Fatalf("concurrent Replace k2: %v", err)
+			}
+			res4, err4 := tx4.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:               "id_ser_scan_t",
+				Replacement:          "id_ser_scan_r",
+				RequireSnapshotFresh: false,
+			}})
+			_ = tx4.Abort()
+			if !errors.Is(err4, ErrTxnConflict) || res4.Published {
+				t.Fatalf("serializable scan conflict on identity-only swap target = (res=%+v, err=%v), want ErrTxnConflict", res4, err4)
+			}
+		})
 	}
 }

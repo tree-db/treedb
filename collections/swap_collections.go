@@ -1376,7 +1376,11 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			installedStates []CollectionSwapInstalledState
 			needRetry       bool
 		)
-		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(base, swaps, expectations, replExpectations, readExpectations)
+		var valReader backenddb.NativePhysicalValueReader
+		if vr, ok := capture.(backenddb.NativePhysicalValueReader); ok {
+			valReader = vr
+		}
+		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations)
 		if err != nil {
 			retry = needRetry
 			resultErr = err
@@ -1497,6 +1501,8 @@ func (m *NativeJSONManager) invalidateNativeSwapCaches(inputs []nativeCatalogSwa
 
 func prepareNativeSwapInputsAndEffects(
 	base *nativeEngineVersion,
+	snap *backenddb.Snapshot,
+	valReader backenddb.NativePhysicalValueReader,
 	swaps []CollectionSwapSpec,
 	expectations []txnCollectionFreshnessExpectation,
 	replExpectations []txnCollectionFreshnessExpectation,
@@ -1530,6 +1536,9 @@ func prepareNativeSwapInputsAndEffects(
 		if i < len(expectations) && expectations[i].active {
 			if err := expectations[i].checkNativeCollection(target); err != nil {
 				return nil, nil, nil, false, err
+			}
+			if retryPointReads, err := expectations[i].checkNativePointReads(target, snap, valReader); err != nil {
+				return nil, nil, nil, retryPointReads, err
 			}
 		}
 		if err := validateRenameCollectionMeta(spec.Target, *target.schema.meta); err != nil {

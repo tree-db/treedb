@@ -1387,6 +1387,20 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(parts) == 1 && parts[0] == c.unnestAlias {
 			return query.Call("CAST", query.Field(parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
 		}
+		if c.unnestAlias != "" && len(n.Parts) >= 2 && n.Parts[0] == c.unnestAlias && !c.matchesPrimaryQualifier(n.Parts) {
+			uParts := n.Parts[1:]
+			needsLiteralExtract := false
+			for _, p := range uParts {
+				if strings.IndexByte(p, '.') >= 0 || strings.IndexByte(p, '\\') >= 0 {
+					needsLiteralExtract = true
+					break
+				}
+			}
+			if needsLiteralExtract {
+				return makeJSONExtractKeysStrictExpr(query.Field(c.unnestAlias), uParts), nil
+			}
+			return query.Field(c.unnestAlias + "." + strings.Join(uParts, ".")), nil
+		}
 		// If an explicitly primary-qualified path starts with the same name as
 		// a Lookup or Unnest virtual alias (e.g. `SELECT public.rhs."a.b" FROM
 		// lhs AS public JOIN rhs`), reading `query.Field("rhs.a\\.b")` would be
@@ -3700,10 +3714,27 @@ func encodeCanonicalIdentSegments(parts []string) string {
 	return b.String()
 }
 
+func (c *selectCompiler) canonicalIdentKey(id *IdentExpr) string {
+	if id == nil || len(id.Parts) == 0 {
+		return ""
+	}
+	if fParts, ok := c.matchJoinFieldSegments(id); ok {
+		segs := make([]string, 0, len(fParts)+1)
+		segs = append(segs, c.joinAlias)
+		segs = append(segs, fParts...)
+		return "join:" + encodeCanonicalIdentSegments(segs)
+	}
+	if len(id.Parts) == 1 && c.isBareForeignRef(id.Parts[0]) {
+		return "join:" + encodeCanonicalIdentSegments([]string{c.joinAlias})
+	}
+	if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias && !c.matchesPrimaryQualifier(id.Parts) {
+		return "unnest:" + encodeCanonicalIdentSegments(id.Parts)
+	}
+	return "primary:" + c.resolveIdentProjectorPath(id)
+}
+
 func (c *selectCompiler) canonicalKey(e Expr) string {
-	return exprCanonicalKeyWith(e, func(id *IdentExpr) string {
-		return encodeCanonicalIdentSegments(c.stripPrimaryParts(id.Parts))
-	})
+	return exprCanonicalKeyWith(e, c.canonicalIdentKey)
 }
 
 func exprCanonicalKey(e Expr) string {

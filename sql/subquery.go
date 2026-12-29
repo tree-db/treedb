@@ -6640,13 +6640,13 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	// Keep quote information until the group key has been bound. AMOUNT
 	// and "AMOUNT" can be different slots, including inside expressions.
 	normGroupIdent := func(id *IdentExpr) string {
-		if slot, subPath, ok := src.resolveIdent(id); ok {
-			if subPath == "" {
+		if slot, subParts, ok := src.resolveIdentParts(id); ok {
+			if len(subParts) == 0 {
 				return fmt.Sprintf("#slot:%d", slot)
 			}
-			return fmt.Sprintf("#slot:%d.%s", slot, subPath)
+			return fmt.Sprintf("#slot:%d:%s", slot, encodeCanonicalIdentSegments(subParts))
 		}
-		return id.Path()
+		return encodeCanonicalIdentSegments(id.Parts)
 	}
 	for i, ge := range groupBy {
 		origExpr := ge
@@ -6675,14 +6675,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpKeys[i] = groupKey{name: kName, expr: ge}
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
-			slot, subPath, resolved := src.resolveIdent(id)
-			if !resolved || !src.isPopulateCol(slot) {
-				grpCanon[id.Path()] = kName
+			slot, subParts, resolved := src.resolveIdentParts(id)
+			if !resolved {
+				grpCanon[encodeCanonicalIdentSegments(id.Parts)] = kName
 				if len(id.Parts) > 1 {
-					grpCanon[id.Parts[len(id.Parts)-1]] = kName
+					grpCanon[encodeCanonicalIdentSegments(id.Parts[len(id.Parts)-1:])] = kName
 				}
 			}
-			if resolved && subPath == "" {
+			if resolved && len(subParts) == 0 {
 				if _, exists := grpSlotToName[slot]; !exists {
 					grpSlotToName[slot] = kName
 				}
@@ -6690,7 +6690,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 		if origIdent, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
 			grpCanon[exprCanonicalKeyWith(origExpr, normGroupIdent)] = kName
-			grpCanon[origIdent.Path()] = kName
+			grpCanon[encodeCanonicalIdentSegments(origIdent.Parts)] = kName
 		}
 	}
 
@@ -6708,15 +6708,18 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return &IdentExpr{Parts: []string{kName}}, nil
 		}
 		if id, ok := e.(*IdentExpr); ok {
-			if kName, found := grpCanon[id.Path()]; found {
-				return &IdentExpr{Parts: []string{kName}}, nil
+			slot, subParts, resolved := src.resolveIdentParts(id)
+			if !resolved {
+				if kName, found := grpCanon[encodeCanonicalIdentSegments(id.Parts)]; found {
+					return &IdentExpr{Parts: []string{kName}}, nil
+				}
 			}
-			if slot, subPath, ok := src.resolveIdent(id); ok {
+			if resolved {
 				if kName, found := grpSlotToName[slot]; found {
-					if subPath == "" {
+					if len(subParts) == 0 {
 						return &IdentExpr{Parts: []string{kName}}, nil
 					}
-					return &IdentExpr{Parts: append([]string{kName}, strings.Split(subPath, ".")...)}, nil
+					return &IdentExpr{Parts: append([]string{kName}, subParts...)}, nil
 				}
 			}
 			if len(id.Parts) > 1 {

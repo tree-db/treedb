@@ -3358,4 +3358,144 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("DELETE RETURNING got %q, want src_row_city2", delRetCity)
 		}
 	})
+
+	// 12. Autoreview 6552138149 regressions:
+	//     - UNNEST array-index traversal (`groups."[0]".items`) alongside literal `"[0]"` key
+	//     - Native UNNEST alias projection with dotted key (`u."a.b"` vs `u.a.b`)
+	//     - Compiled GROUP BY canonical key: schemaless `"a.b"` == `a.b`, and `t.u.x` != `u.x`
+	//     - Extended GROUP BY canonical key: `r.payload."a.b"` != `r.payload.a.b`
+	t.Run("autoreview_6552138149_unnest_array_idx_and_groupby_canonical_keys", func(t *testing.T) {
+		// 12a. UNNEST array-index traversal + literal "[0]" object key.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_unnest_arr",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_unnest_arr: %v", err)
+		}
+		uaCol, _ := mgr.OpenCollection("ar6552_unnest_arr")
+		if _, err := uaCol.Insert([]byte("d1"), []byte(`{"id":1,"groups":[{"items":[{"a.b":11,"a":{"b":22}},{"a.b":33,"a":{"b":44}}]}],"[0]":[100,200]}`)); err != nil {
+			t.Fatalf("Insert ar6552_unnest_arr: %v", err)
+		}
+		rows, err := db.Query(`SELECT u."a.b", u.a.b FROM ar6552_unnest_arr, UNNEST(groups."[0]".items) AS u ORDER BY u."a.b"`)
+		if err != nil {
+			t.Fatalf("UNNEST(groups.\"[0]\".items) projection: %v", err)
+		}
+		type pair struct{ lit, nested int64 }
+		var gotPairs []pair
+		for rows.Next() {
+			var p pair
+			if err := rows.Scan(&p.lit, &p.nested); err != nil {
+				rows.Close()
+				t.Fatalf("scan unnest pair: %v", err)
+			}
+			gotPairs = append(gotPairs, p)
+		}
+		rows.Close()
+		if len(gotPairs) != 2 || gotPairs[0] != (pair{11, 22}) || gotPairs[1] != (pair{33, 44}) {
+			t.Fatalf("UNNEST(groups.\"[0]\".items) got %+v, want [{11 22} {33 44}]", gotPairs)
+		}
+
+		// Literal "[0]" object key on the same collection still works.
+		var litArrSum int64
+		if err := db.QueryRow(`SELECT SUM(v) FROM ar6552_unnest_arr, UNNEST("[0]") AS v`).Scan(&litArrSum); err != nil {
+			t.Fatalf("UNNEST(\"[0]\") literal key: %v", err)
+		}
+		if litArrSum != 300 {
+			t.Fatalf("UNNEST(\"[0]\") sum = %d, want 300", litArrSum)
+		}
+
+		// 12b. Schemaless GROUP BY "a.b" with SELECT a.b (equivalent nested path)
+		//      and primary t.u.x vs unnest u.x remaining distinct in GROUP BY.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_grp_schemaless",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_grp_schemaless: %v", err)
+		}
+		gsCol, _ := mgr.OpenCollection("ar6552_grp_schemaless")
+		if _, err := gsCol.Insert([]byte("g1"), []byte(`{"id":1,"a":{"b":"k1"},"u":{"x":10},"items":[{"x":1},{"x":2}]}`)); err != nil {
+			t.Fatalf("Insert g1: %v", err)
+		}
+		if _, err := gsCol.Insert([]byte("g2"), []byte(`{"id":2,"a":{"b":"k1"},"u":{"x":20},"items":[{"x":1}]}`)); err != nil {
+			t.Fatalf("Insert g2: %v", err)
+		}
+		var grpKey string
+		var grpCnt int64
+		if err := db.QueryRow(`SELECT a.b, COUNT(*) FROM ar6552_grp_schemaless GROUP BY "a.b"`).Scan(&grpKey, &grpCnt); err != nil {
+			t.Fatalf("schemaless GROUP BY \"a.b\" / SELECT a.b: %v", err)
+		}
+		if grpKey != "k1" || grpCnt != 2 {
+			t.Fatalf("schemaless GROUP BY got (%q, %d), want (k1, 2)", grpKey, grpCnt)
+		}
+
+		uRows, err := db.Query(`
+			SELECT t.u.x, u.x, COUNT(*)
+			FROM ar6552_grp_schemaless AS t, UNNEST(t.items) AS u
+			GROUP BY t.u.x, u.x
+			ORDER BY t.u.x, u.x
+		`)
+		if err != nil {
+			t.Fatalf("GROUP BY t.u.x, u.x: %v", err)
+		}
+		type triple struct{ primaryX, unnestX, cnt int64 }
+		var gotTriples []triple
+		for uRows.Next() {
+			var tr triple
+			if err := uRows.Scan(&tr.primaryX, &tr.unnestX, &tr.cnt); err != nil {
+				uRows.Close()
+				t.Fatalf("scan t.u.x, u.x: %v", err)
+			}
+			gotTriples = append(gotTriples, tr)
+		}
+		uRows.Close()
+		wantTriples := []triple{{10, 1, 1}, {10, 2, 1}, {20, 1, 1}}
+		if len(gotTriples) != len(wantTriples) || gotTriples[0] != wantTriples[0] || gotTriples[1] != wantTriples[1] || gotTriples[2] != wantTriples[2] {
+			t.Fatalf("GROUP BY t.u.x, u.x got %+v, want %+v", gotTriples, wantTriples)
+		}
+
+		// 12c. Extended GROUP BY (via STRING_AGG) distinguishes r.payload."a.b" vs r.payload.a.b.
+		if _, err := db.Exec(`CREATE TABLE ar6552_ext_l (id INT PRIMARY KEY, fk INT)`); err != nil {
+			t.Fatalf("CREATE ar6552_ext_l: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar6552_ext_r (id INT PRIMARY KEY, payload JSONB)`); err != nil {
+			t.Fatalf("CREATE ar6552_ext_r: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_ext_l VALUES (1, 10), (2, 20)`); err != nil {
+			t.Fatalf("INSERT ar6552_ext_l: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_ext_r VALUES (10, '{"a.b":"lit_same","a":{"b":"nest_1"}}'), (20, '{"a.b":"lit_same","a":{"b":"nest_2"}}')`); err != nil {
+			t.Fatalf("INSERT ar6552_ext_r: %v", err)
+		}
+		extRows, err := db.Query(`
+			SELECT r.payload."a.b", r.payload.a.b, STRING_AGG(CAST(l.id AS TEXT), ',' ORDER BY l.id)
+			FROM ar6552_ext_l AS l
+			JOIN ar6552_ext_r AS r ON l.fk = r.id
+			GROUP BY r.payload."a.b", r.payload.a.b
+			ORDER BY r.payload.a.b
+		`)
+		if err != nil {
+			t.Fatalf("extended GROUP BY r.payload.\"a.b\", r.payload.a.b: %v", err)
+		}
+		type extRow struct{ lit, nest, ids string }
+		var gotExt []extRow
+		for extRows.Next() {
+			var er extRow
+			if err := extRows.Scan(&er.lit, &er.nest, &er.ids); err != nil {
+				extRows.Close()
+				t.Fatalf("scan extRow: %v", err)
+			}
+			gotExt = append(gotExt, er)
+		}
+		extRows.Close()
+		wantExt := []extRow{{"lit_same", "nest_1", "1"}, {"lit_same", "nest_2", "2"}}
+		if len(gotExt) != len(wantExt) || gotExt[0] != wantExt[0] || gotExt[1] != wantExt[1] {
+			t.Fatalf("extended GROUP BY got %+v, want %+v", gotExt, wantExt)
+		}
+	})
 }

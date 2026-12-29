@@ -65,6 +65,24 @@ func lookupLiteralJSONObjectPath(doc []byte, keys []string) ([]byte, jsonparser.
 	}
 	dt := jsonparser.Object
 	for _, k := range keys {
+		if dt == jsonparser.Array {
+			isArrayIdx := len(k) >= 3 && k[0] == '[' && k[len(k)-1] == ']'
+			for i := 1; isArrayIdx && i < len(k)-1; i++ {
+				if k[i] < '0' || k[i] > '9' {
+					isArrayIdx = false
+				}
+			}
+			if !isArrayIdx {
+				return nil, jsonparser.NotExist, false
+			}
+			nextRaw, nextType, _, err := jsonparser.Get(cur, k)
+			if err != nil {
+				return nil, jsonparser.NotExist, false
+			}
+			cur = nextRaw
+			dt = nextType
+			continue
+		}
 		if dt != jsonparser.Object {
 			return nil, jsonparser.NotExist, false
 		}

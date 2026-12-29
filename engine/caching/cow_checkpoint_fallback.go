@@ -19,11 +19,24 @@ import (
 // same complete-cut physical build and exact Snapshot handoff as a checkpoint.
 // It never grants the ordinary backend publisher cache-owner authority.
 func (db *DB) RefreshCOWCommandWALCheckpointFallback() error {
+	return db.RefreshCOWCommandWALCheckpointFallbackContext(context.Background())
+}
+
+// RefreshCOWCommandWALCheckpointFallbackContext is RefreshCOWCommandWALCheckpointFallback
+// with cooperative cancellation while waiting for maintenance admission, flush
+// locks, and accepted prefix custody.
+func (db *DB) RefreshCOWCommandWALCheckpointFallbackContext(ctx context.Context) error {
 	if db == nil || db.cow == nil {
 		return ErrCOWUnsupported
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
-		skipCheckpoint: true, cowCheckpointFallback: true,
+		ctx: ctx, skipCheckpoint: true, cowCheckpointFallback: true,
 	}, nil)
 }
 
@@ -102,7 +115,17 @@ func (db *DB) refreshCOWAutomaticCheckpointFallback(ctx context.Context, through
 // Called only under maintenance admission and flushMu, after admitted writers
 // and the previous accepted handoff drain. No generic post-maintenance capture
 // follows: the build itself preadmits and binds its exact successor Snapshot.
-func (db *DB) refreshCOWCheckpointFallback() (retErr error) {
+func (db *DB) refreshCOWCheckpointFallback() error {
+	return db.refreshCOWCheckpointFallbackContext(context.Background())
+}
+
+func (db *DB) refreshCOWCheckpointFallbackContext(ctx context.Context) (retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c := db.cow
 	backend, ok := db.backend.(interface {
 		CommandWALCheckpointFallbackNeedsRefresh(backenddb.StateToken) (bool, error)
@@ -129,7 +152,7 @@ func (db *DB) refreshCOWCheckpointFallback() (retErr error) {
 	// original accepted custody before comparing the two completion frontiers.
 	// flushMu keeps direct Close from detaching the original prefix meanwhile.
 	through := rootpublication.SealedPrefix{LogicalSequence: cut.basis.logicalSeq, CanonicalLSN: basis.AppliedCommandLSN}
-	if err = c.prefix.WaitAccepted(context.Background(), through); err != nil {
+	if err = c.prefix.WaitAccepted(ctx, through); err != nil {
 		return err
 	}
 	frontiers := c.prefix.LogicalFrontiers()

@@ -6346,7 +6346,11 @@ func (db *DB) CheckpointAndConvergeCommandWALContext(ctx context.Context) error 
 		return err
 	}
 	preScan := db.StartCommandWALClosedSegmentPreScan()
-	if err := db.RefreshCommandWALCheckpointFallback(); err != nil {
+	if err := db.RefreshCommandWALCheckpointFallbackContext(ctx); err != nil {
+		preScan.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		preScan.Close()
 		return err
 	}
@@ -6357,7 +6361,20 @@ func (db *DB) CheckpointAndConvergeCommandWALContext(ctx context.Context) error 
 // Checkpoint while retaining covered command-WAL segments on disk (for example,
 // for PITR backup export). It preserves full rotated-segment sync barriers.
 func (db *DB) CheckpointWithoutCommandWALCleanup() error {
-	return db.checkpointWithCommandWALCleanupMode(false, false, false)
+	return db.CheckpointWithoutCommandWALCleanupContext(context.Background())
+}
+
+// CheckpointWithoutCommandWALCleanupContext is CheckpointWithoutCommandWALCleanup
+// with cooperative cancellation while waiting for checkpoint locks and durable
+// root publication.
+func (db *DB) CheckpointWithoutCommandWALCleanupContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return db.checkpointWithCommandWALCleanupModeContext(ctx, false, false, false)
 }
 
 // CheckpointForImmediateCommandWALCleanup establishes the durable checkpoint
@@ -6592,7 +6609,9 @@ func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, ma
 				return err
 			}
 		}
-		db.teardownMu.RLock()
+		if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
+			return err
+		}
 		err := db.checkpointTeardownPinnedContext(ctx, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
 		db.teardownMu.RUnlock()
 		drain := commandWALPendingDrain(err)
@@ -6630,9 +6649,15 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 	// Command publishers take raw-publish before writeMu. Checkpoint must use
 	// the same order so its command-WAL frontier cannot deadlock a writer that
 	// has appended a frame and is waiting to publish the matching root.
-	unlockCommandWALAdmission := db.lockCommandWALQuiescentAdmission()
+	unlockCommandWALAdmission, err := db.lockCommandWALQuiescentAdmissionContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer func() { unlockCommandWALAdmission() }()
-	unlockCommandWALPublish := db.lockCommandWALRawPublish()
+	unlockCommandWALPublish, err := db.lockCommandWALRawPublishContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer func() { unlockCommandWALPublish() }()
 	if db.commandWAL {
 		if err := db.runCommandWALRawPublishBarriers(); err != nil {
@@ -6640,7 +6665,9 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		}
 	}
 
-	db.writeMu.Lock()
+	if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
+		return err
+	}
 	if err := db.checkWriteAdmissionLocked(); err != nil {
 		db.writeMu.Unlock()
 		return err
@@ -6680,7 +6707,11 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		if err := db.syncPendingLeafLogDirIfNeeded(); err != nil {
 			return err
 		}
-		unlockCommandWALPublish = db.lockCommandWALRawPublish()
+		unlockCommandWALPublish, err = db.lockCommandWALRawPublishContext(ctx)
+		if err != nil {
+			unlockCommandWALPublish = func() {}
+			return err
+		}
 		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, visibleAppliedLSN, deferCoveredRelaxedRotationSync)
 		if err != nil {
 			return err

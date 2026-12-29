@@ -1,8 +1,10 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"time"
 	"unsafe"
 
 	"treedb.dev/internal/commandwalbarrier"
@@ -182,12 +184,66 @@ func (db *DB) drainNoWALSyncPublishBarriers() error {
 	return checkReady()
 }
 
+func lockRWMutexContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil || ctx.Done() == nil {
+		mu.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if mu.TryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func rlockRWMutexContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil || ctx.Done() == nil {
+		mu.RLock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if mu.TryRLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (db *DB) lockCommandWALRawPublish() func() {
 	if db == nil || !db.commandWAL {
 		return func() {}
 	}
 	db.commandWALRawPublishMu.Lock()
 	return db.commandWALRawPublishMu.Unlock
+}
+
+func (db *DB) lockCommandWALRawPublishContext(ctx context.Context) (func(), error) {
+	if db == nil || !db.commandWAL {
+		return func() {}, nil
+	}
+	if err := lockRWMutexContext(ctx, &db.commandWALRawPublishMu); err != nil {
+		return nil, err
+	}
+	return db.commandWALRawPublishMu.Unlock, nil
 }
 
 // TryLockCommandWALPreparedPublish claims shared pre-raw admission for a
@@ -234,6 +290,16 @@ func (db *DB) lockCommandWALQuiescentAdmission() func() {
 	return db.commandWALRawAdmissionMu.Unlock
 }
 
+func (db *DB) lockCommandWALQuiescentAdmissionContext(ctx context.Context) (func(), error) {
+	if db == nil || !db.commandWAL {
+		return func() {}, nil
+	}
+	if err := lockRWMutexContext(ctx, &db.commandWALRawAdmissionMu); err != nil {
+		return nil, err
+	}
+	return db.commandWALRawAdmissionMu.Unlock, nil
+}
+
 // lockCommandWALRawPublishWithTeardown preserves the global shutdown order:
 // root publishers and ordinary batches acquire teardown before raw publish, so
 // higher-level command-WAL guards must do the same. Release raw first so Close
@@ -246,6 +312,20 @@ func (db *DB) lockCommandWALRawPublishWithTeardown() func() {
 	db.teardownMu.RLock()
 	db.commandWALRawPublishMu.Lock()
 	return db.unlockCommandWALRawPublishWithTeardown
+}
+
+func (db *DB) lockCommandWALRawPublishWithTeardownContext(ctx context.Context) (func(), error) {
+	if db == nil || !db.commandWAL {
+		return func() {}, nil
+	}
+	if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
+		return nil, err
+	}
+	if err := lockRWMutexContext(ctx, &db.commandWALRawPublishMu); err != nil {
+		db.teardownMu.RUnlock()
+		return nil, err
+	}
+	return db.unlockCommandWALRawPublishWithTeardown, nil
 }
 
 func (db *DB) unlockCommandWALRawPublishWithTeardown() {

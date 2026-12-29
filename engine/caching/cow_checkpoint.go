@@ -656,17 +656,25 @@ func (db *DB) materializeCOWPrefixProjectedLockedWithOptions(ctx context.Context
 	deferCleanupToCaller := canDeferCleanup && deferCommandWALCleanup && !automatic && operation == nil && db.externalCommandWAL
 	cleanupAfterAccept := !deferCleanupToCaller && canDeferCleanup && !automatic && operation == nil && db.externalCommandWAL && cleanupNeeded && cleanupHook != nil
 	if deferCleanupToCaller {
-		if immediate, ok := db.backend.(interface {
+		if immediateCtx, ok := db.backend.(backendContextImmediateCheckpointer); ok {
+			err = immediateCtx.CheckpointForImmediateCommandWALCleanupContext(ctx)
+		} else if immediate, ok := db.backend.(interface {
 			CheckpointForImmediateCommandWALCleanup() error
 		}); ok {
 			err = immediate.CheckpointForImmediateCommandWALCleanup()
+		} else if withoutCtx, ok := db.backend.(backendContextWithoutCleanupCheckpointer); ok {
+			err = withoutCtx.CheckpointWithoutCommandWALCleanupContext(ctx)
 		} else {
 			err = checkpoint.CheckpointWithoutCommandWALCleanup()
 		}
 	} else if cleanupAfterAccept {
-		err = checkpoint.CheckpointWithoutCommandWALCleanup()
+		if withoutCtx, ok := db.backend.(backendContextWithoutCleanupCheckpointer); ok {
+			err = withoutCtx.CheckpointWithoutCommandWALCleanupContext(ctx)
+		} else {
+			err = checkpoint.CheckpointWithoutCommandWALCleanup()
+		}
 	} else {
-		err = db.backendCheckpointBoundary(automatic)
+		err = db.backendCheckpointBoundaryContext(ctx, automatic)
 	}
 	if err != nil {
 		return err

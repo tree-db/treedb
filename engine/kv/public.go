@@ -3029,7 +3029,7 @@ func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
 	if db.cached != nil {
 		return db.checkpointCachedForPublicCommandWALContextWithOptions(ctx, true)
 	}
-	return db.backend.CheckpointAndConvergeCommandWAL()
+	return db.backend.CheckpointAndConvergeCommandWALContext(ctx)
 }
 
 func (db *DB) checkpointCachedForPublicCommandWAL() error {
@@ -3065,10 +3065,14 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 		}
 		db.clearPublishedPublicCommandWALPending()
 		preScan := db.backend.StartCommandWALClosedSegmentPreScan()
-		refreshErr := db.refreshPublicCommandWALCheckpointFallback()
+		refreshErr := db.refreshPublicCommandWALCheckpointFallbackContext(ctx)
 		if refreshErr != nil {
 			preScan.Close()
 			return refreshErr
+		}
+		if err := ctx.Err(); err != nil {
+			preScan.Close()
+			return err
 		}
 		if err := db.cached.RunDeferredCommandWALCheckpointCleanup(true, func() error {
 			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)

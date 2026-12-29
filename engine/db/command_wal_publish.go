@@ -454,10 +454,23 @@ func (db *DB) commandWALCheckpointFallbackNeedsRefreshLocked(appliedLSN uint64, 
 // Checkpoints and root-changing maintenance share this seam. The backend
 // raw-publish lock excludes new command frames while it decides and refreshes.
 func (db *DB) RefreshCommandWALCheckpointFallback() error {
+	return db.RefreshCommandWALCheckpointFallbackContext(context.Background())
+}
+
+// RefreshCommandWALCheckpointFallbackContext is RefreshCommandWALCheckpointFallback
+// with cooperative cancellation while waiting for locks and durable root
+// publication.
+func (db *DB) RefreshCommandWALCheckpointFallbackContext(ctx context.Context) error {
 	if db == nil || !db.commandWAL {
 		return nil
 	}
-	return db.refreshDurableRootFallback()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return db.refreshDurableRootFallbackContext(ctx)
 }
 
 var (
@@ -656,11 +669,15 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 // index. Both slots then retain the already-durable current closure; independent
 // readers and prepared members keep their own old resources pinned through GC.
 func (db *DB) refreshDurableRootFallback() error {
-	return db.refreshDurableRootFallbackWithOwner(nil)
+	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), nil, nil)
+}
+
+func (db *DB) refreshDurableRootFallbackContext(ctx context.Context) error {
+	return db.refreshDurableRootFallbackWithOwnerAndHookContext(ctx, nil, nil)
 }
 
 func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner) error {
-	return db.refreshDurableRootFallbackWithOwnerAndHook(owner, nil)
+	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), owner, nil)
 }
 
 func durableRootFallbackForwardAdvanceAction(commandWAL, hasOwner bool, want uint64, selected, fallback rootpublication.DurableRootRecordV1, rootsEqual bool) (alreadyConverged, shouldRetry bool) {
@@ -674,8 +691,18 @@ func durableRootFallbackForwardAdvanceAction(commandWAL, hasOwner bool, want uin
 }
 
 func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner.Owner, afterPublish func()) error {
+	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), owner, afterPublish)
+}
+
+func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Context, owner *transactionowner.Owner, afterPublish func()) error {
 	if db == nil {
 		return ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if db.nativeSemanticActive.Load() && owner != db.privateCOWOwner {
 		return nil
@@ -688,21 +715,32 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 	// still publish a strictly forward AppliedCommandLSN across the inner
 	// durablePublishMu release window.
 	var unlockCommandWALPublish func()
+	var lockErr error
 	if db.commandWAL && owner == nil {
-		unlockCommandWALPublish = db.lockCommandWALRawPublishWithTeardown()
+		unlockCommandWALPublish, lockErr = db.lockCommandWALRawPublishWithTeardownContext(ctx)
+		if lockErr != nil {
+			return lockErr
+		}
 	} else {
 		// The command-WAL raw-publish guard is either inactive in this profile
 		// or the authenticated private COW owner already holds its writer fence.
 		// The inner current-root publisher still requires original teardown custody.
-		db.teardownMu.RLock()
+		if lockErr = rlockRWMutexContext(ctx, &db.teardownMu); lockErr != nil {
+			return lockErr
+		}
 		unlockCommandWALPublish = db.teardownMu.RUnlock
 	}
 	defer unlockCommandWALPublish()
 	const maxAttempts = 2
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Vacuum replaces the publication runtime while holding writeMu and db.mu.
 		// Keep its cutover out through the matching durable-slot sample.
-		db.writeMu.RLock()
+		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
+			return err
+		}
 		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime := db.rootPublication
@@ -713,8 +751,11 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 			return ErrClosed
 		}
 		if runtime != nil && runtime.coordinator != nil {
-			if err := runtime.coordinator.WaitThrough(context.Background(), visible.CommitSeq); err != nil {
+			if err := runtime.coordinator.WaitThrough(ctx, visible.CommitSeq); err != nil {
 				db.writeMu.RUnlock()
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				return publicRootPublicationErrorV1(err)
 			}
 		}
@@ -747,7 +788,9 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 		if afterPublish != nil {
 			afterPublish()
 		}
-		db.writeMu.RLock()
+		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
+			return err
+		}
 		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime = db.rootPublication
@@ -758,8 +801,11 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 			return ErrClosed
 		}
 		if runtime != nil && runtime.coordinator != nil {
-			if err := runtime.coordinator.WaitThrough(context.Background(), refreshed.CommitSeq); err != nil {
+			if err := runtime.coordinator.WaitThrough(ctx, refreshed.CommitSeq); err != nil {
 				db.writeMu.RUnlock()
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				return publicRootPublicationErrorV1(err)
 			}
 		}

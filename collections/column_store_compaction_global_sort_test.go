@@ -2437,3 +2437,102 @@ func TestGlobalSortMergeHighCore192Scaling(t *testing.T) {
 		t.Fatalf("unlimited cgroup on 384GiB host=%d want %d", got, int64(96<<30))
 	}
 }
+
+func TestGlobalSortMergeExternalFanInAndFDBudget(t *testing.T) {
+	workerCounts := []int{1, 8, 16, 64, 128, 192}
+	fdBudgets := []int{128, 256, 512, 1024}
+
+	for _, budget := range fdBudgets {
+		for _, workers := range workerCounts {
+			maxFanIn, concurrentMergers := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(workers, budget, 0)
+			if maxFanIn < 2 || maxFanIn > globalSortMergeMaxFanIn {
+				t.Fatalf("workers=%d budget=%d: maxFanIn=%d want in [2, %d]", workers, budget, maxFanIn, globalSortMergeMaxFanIn)
+			}
+			if got := resolveGlobalSortMergeMaxFanInWithInputs(workers, budget); got != maxFanIn {
+				t.Fatalf("workers=%d budget=%d: resolveGlobalSortMergeMaxFanInWithInputs=%d want %d", workers, budget, got, maxFanIn)
+			}
+			if concurrentMergers < 1 || concurrentMergers > workers {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers=%d want in [1, %d]", workers, budget, concurrentMergers, workers)
+			}
+			if concurrentMergers*maxFanIn > budget {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers(%d)*maxFanIn(%d)=%d exceeds budget",
+					workers, budget, concurrentMergers, maxFanIn, concurrentMergers*maxFanIn)
+			}
+			if concurrentMergers*(maxFanIn+1) > budget {
+				t.Fatalf("workers=%d budget=%d: concurrentMergers(%d)*(maxFanIn+1)(%d)=%d exceeds budget",
+					workers, budget, concurrentMergers, maxFanIn+1, concurrentMergers*(maxFanIn+1))
+			}
+		}
+	}
+
+	// Single worker keeps full 64-way fan-in under default 512 FD budget.
+	if got := resolveGlobalSortMergeMaxFanInWithInputs(1, defaultGlobalSortMergeMaxTotalFDs); got != globalSortMergeMaxFanIn {
+		t.Fatalf("1 worker default FD budget maxFanIn=%d want %d", got, globalSortMergeMaxFanIn)
+	}
+	// 128 workers under default 512 FD budget bounds fan-in so 128*(fanIn+1) <= 512.
+	fanIn128, conc128 := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(128, 512, 0)
+	if fanIn128 != 3 || conc128 != 128 {
+		t.Fatalf("128 workers 512 FDs: got (fanIn=%d, conc=%d) want (3, 128)", fanIn128, conc128)
+	}
+	// 192 workers under tight 128 FD budget clamps fan-in to 2 and gates concurrency.
+	fanIn192Tight, conc192Tight := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(192, 128, 0)
+	if fanIn192Tight != 2 || conc192Tight != 42 {
+		t.Fatalf("192 workers 128 FDs: got (fanIn=%d, conc=%d) want (2, 42)", fanIn192Tight, conc192Tight)
+	}
+	// Explicit test override is honored while still bounding concurrency.
+	fanInOvr, concOvr := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(128, 128, 15)
+	if fanInOvr != 15 || concOvr != 8 {
+		t.Fatalf("override fanIn=15 on 128 FDs: got (fanIn=%d, conc=%d) want (15, 8)", fanInOvr, concOvr)
+	}
+
+	// /proc/self/limits parser and OS/RLIMIT_NOFILE budget resolution.
+	const sampleProcLimits = "Limit                     Soft Limit           Hard Limit           Units\n" +
+		"Max cpu time              unlimited            unlimited            seconds\n" +
+		"Max open files            1024                 1048576              files\n"
+	if got := parseProcSelfLimitsMaxOpenFiles(sampleProcLimits); got != 1024 {
+		t.Fatalf("parseProcSelfLimitsMaxOpenFiles(1024)=%d want 1024", got)
+	}
+	if got := parseProcSelfLimitsMaxOpenFiles("Max open files            unlimited            unlimited            files\n"); got != 0 {
+		t.Fatalf("parseProcSelfLimitsMaxOpenFiles(unlimited)=%d want 0", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 1024); got != 512 {
+		t.Fatalf("linux softNoFile=1024 budget=%d want 512", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 256); got != 128 {
+		t.Fatalf("linux softNoFile=256 budget=%d want 128", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("linux", 65536); got != 512 {
+		t.Fatalf("linux softNoFile=65536 budget=%d want 512", got)
+	}
+	if got := resolveGlobalSortMergeMaxTotalFDsWithInputs("darwin", 0); got != 128 {
+		t.Fatalf("darwin budget=%d want 128", got)
+	}
+
+	// Verify mergeSortedExternalRunsToParts respects mergeLimiter context cancellation.
+	blockedLimiter := make(chan struct{}, 1)
+	blockedLimiter <- struct{}{}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var cleanupRuns []string
+	err := mergeSortedExternalRunsToParts(
+		cancelCtx,
+		nil,
+		&cleanupRuns,
+		t.TempDir(),
+		0,
+		nil,
+		nil,
+		nil,
+		nil,
+		100,
+		64,
+		1<<20,
+		2,
+		blockedLimiter,
+		nil,
+		func(*compactBucketRowView, *compactBucketBatchScratch) error { return nil },
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when mergeLimiter is full, got %v", err)
+	}
+}

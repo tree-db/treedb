@@ -48,6 +48,9 @@ const (
 	globalSortMergeMinPerWorkerBudgetBytes            = 64 << 20
 	globalSortExternalRunChunkRows                    = 2048
 	globalSortMergeMaxFanIn                           = 64
+	defaultGlobalSortMergeMaxTotalFDs                 = 512
+	defaultGlobalSortMergeDarwinMaxTotalFDs           = 128
+	minGlobalSortMergeMaxTotalFDs                     = 4
 )
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
@@ -263,8 +266,104 @@ func resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(rawAutoTotalBudget, cgro
 	return budget
 }
 
+func parseProcSelfLimitsMaxOpenFiles(raw string) int {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, "Max open files") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "Max open files"))
+		fields := strings.Fields(rest)
+		if len(fields) == 0 || fields[0] == "unlimited" {
+			return 0
+		}
+		v, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || v <= 0 {
+			return 0
+		}
+		if v > math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int(v)
+	}
+	return 0
+}
+
+func detectGlobalSortProcessSoftNoFileLimit() int {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	data, err := os.ReadFile("/proc/self/limits")
+	if err != nil {
+		return 0
+	}
+	return parseProcSelfLimitsMaxOpenFiles(string(data))
+}
+
+func resolveGlobalSortMergeMaxTotalFDs() int {
+	return resolveGlobalSortMergeMaxTotalFDsWithInputs(runtime.GOOS, detectGlobalSortProcessSoftNoFileLimit())
+}
+
+func resolveGlobalSortMergeMaxTotalFDsWithInputs(goos string, softNoFileLimit int) int {
+	budget := defaultGlobalSortMergeMaxTotalFDs
+	if goos == "darwin" {
+		budget = defaultGlobalSortMergeDarwinMaxTotalFDs
+	}
+	if softNoFileLimit > 0 {
+		half := softNoFileLimit / 2
+		if half < minGlobalSortMergeMaxTotalFDs {
+			half = minGlobalSortMergeMaxTotalFDs
+		}
+		if half < budget {
+			budget = half
+		}
+	}
+	return budget
+}
+
+func resolveGlobalSortMergeMaxFanInWithInputs(bucketWorkers int, maxTotalFDs int) int {
+	maxFanIn, _ := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(bucketWorkers, maxTotalFDs, 0)
+	return maxFanIn
+}
+
+func resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
+	bucketWorkers int,
+	maxTotalFDs int,
+	fanInOverride int,
+) (maxFanIn int, maxConcurrentMergers int) {
+	if bucketWorkers < 1 {
+		bucketWorkers = 1
+	}
+	if maxTotalFDs < 3 {
+		maxTotalFDs = 3
+	}
+	if fanInOverride >= 2 {
+		maxFanIn = fanInOverride
+	} else {
+		// Reserve 1 FD per concurrent merger for the intermediate-pass output run
+		// file so aggregate open input + output FDs stay <= maxTotalFDs.
+		maxFanIn = (maxTotalFDs / bucketWorkers) - 1
+		if maxFanIn > globalSortMergeMaxFanIn {
+			maxFanIn = globalSortMergeMaxFanIn
+		}
+		if maxFanIn < 2 {
+			maxFanIn = 2
+		}
+	}
+	maxConcurrentMergers = maxTotalFDs / (maxFanIn + 1)
+	if maxConcurrentMergers < 1 {
+		maxConcurrentMergers = 1
+	}
+	if maxConcurrentMergers > bucketWorkers {
+		maxConcurrentMergers = bucketWorkers
+	}
+	return maxFanIn, maxConcurrentMergers
+}
+
 func resolveGlobalSortMaxSpillBuckets(explicitMemBudget int64) int {
 	if runtime.GOOS != "linux" {
+		return globalSortMaxSpillBuckets
+	}
+	if softNoFile := detectGlobalSortProcessSoftNoFileLimit(); softNoFile > 0 && softNoFile < globalSortHighCoreMaxSpillBuckets*2 {
 		return globalSortMaxSpillBuckets
 	}
 	budget := explicitMemBudget
@@ -5748,6 +5847,8 @@ func processSpillBucketBounded(
 	splitThreshold int,
 	memBudget int64,
 	expectedRows int,
+	externalMergeMaxFanIn int,
+	externalMergeLimiter chan struct{},
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
@@ -5904,6 +6005,8 @@ func processSpillBucketBounded(
 		targetRows,
 		runChunkRows,
 		memBudget,
+		externalMergeMaxFanIn,
+		externalMergeLimiter,
 		workerState,
 		emitPart,
 	)
@@ -5922,14 +6025,29 @@ func mergeSortedExternalRunsToParts(
 	targetRows int,
 	runChunkRows int,
 	memBudget int64,
+	maxFanIn int,
+	mergeLimiter chan struct{},
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
+	// Gate concurrent external-run merges against the shared FD budget when
+	// bucket worker concurrency exceeds maxTotalFDs / (maxFanIn + 1). Acquire
+	// before opening cursors so LIFO defers close all run FDs before releasing.
+	if mergeLimiter != nil {
+		select {
+		case mergeLimiter <- struct{}{}:
+			defer func() { <-mergeLimiter }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	// Cap simultaneously open run files using multi-pass intermediate merges so
 	// heavily skewed collections stay well under ordinary file-descriptor limits.
-	maxFanIn := globalSortMergeMaxFanIn
 	if globalSortMergeMaxFanInOverride >= 2 {
 		maxFanIn = globalSortMergeMaxFanInOverride
+	} else if maxFanIn < 2 {
+		maxFanIn = globalSortMergeMaxFanIn
 	}
 	for mergePass := 1; len(runPaths) > maxFanIn; mergePass++ {
 		nextRuns := make([]string, 0, (len(runPaths)+maxFanIn-1)/maxFanIn)
@@ -7856,6 +7974,15 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+	externalMergeMaxFanIn, externalMergeMaxConcurrency := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
+		bucketWorkers,
+		resolveGlobalSortMergeMaxTotalFDs(),
+		globalSortMergeMaxFanInOverride,
+	)
+	var externalMergeLimiter chan struct{}
+	if externalMergeMaxConcurrency < bucketWorkers {
+		externalMergeLimiter = make(chan struct{}, externalMergeMaxConcurrency)
+	}
 	maxProcs := runtime.GOMAXPROCS(0)
 	if maxProcs < 1 {
 		maxProcs = 1
@@ -8229,6 +8356,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				targetRows,
 				runChunkRows,
 				perWorkerBudget,
+				externalMergeMaxFanIn,
+				externalMergeLimiter,
 				workerState,
 				emit,
 			)
@@ -8427,6 +8556,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				splitThreshold,
 				perWorkerBudget,
 				w.rows,
+				externalMergeMaxFanIn,
+				externalMergeLimiter,
 				workerState,
 				emitPartForBucket(workCtx, b),
 			); err != nil {
@@ -8468,6 +8599,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						splitThreshold,
 						perWorkerBudget,
 						bw.rows,
+						externalMergeMaxFanIn,
+						externalMergeLimiter,
 						workerState,
 						emitPartForBucket(workCtx, b),
 					); err != nil {

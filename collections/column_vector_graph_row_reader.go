@@ -94,6 +94,7 @@ type columnVectorGraphPhysicalRowReader struct {
 	sourceAccess                        *columnVectorGraphSourceAccess
 	sharedPreparedLegacyScalarU8Assets  []columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
 	zeroRowLegacyScalarU8Validation     *columnVectorGraphLegacyScalarU8ZeroRowValidationCache
+	validatedZeroRowCodePlanes          map[string]columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
 	cipher                              *crypto.FrameCipher
 	cipherBound                         bool
 	adjacencyLayerSources               *columnVectorGraphAdjacencyDirectSources
@@ -686,6 +687,7 @@ func (r *columnVectorGraphPhysicalRowReader) Close() error {
 		}
 		r.quantizedAssetStatus = nil
 	}
+	r.validatedZeroRowCodePlanes = nil
 	if len(r.legacyScalarU8Leases) > 0 {
 		for _, release := range r.legacyScalarU8Leases {
 			if release == nil {

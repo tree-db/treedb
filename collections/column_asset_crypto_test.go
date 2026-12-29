@@ -4055,4 +4055,98 @@ func TestHybridPreflightReusesLeasedCodePlaneAcrossCipherChange(t *testing.T) {
 	if got := owner.overlay.base.reader.quantizedAssetStatus["embedding.scalar_u8.legacy"].resource; got != preflightRes {
 		t.Fatalf("expected rerank to reuse preflight resource %p, got %p", preflightRes, got)
 	}
+
+	t.Run("zero_row_base_with_suffix", func(t *testing.T) {
+		dir2 := t.TempDir()
+		if err := backenddb.SaveFormatConfig(dir2, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			t.Fatalf("SaveFormatConfig: %v", err)
+		}
+		d2 := openCollectionCommandWALDB(t, dir2)
+		defer func() { _ = d2.Close() }()
+
+		fcZero := testTCAFrameCipher(t, 191, 0x93)
+		RegisterColumnAssetCipher(d2.ColumnAssetRootDir(), fcZero)
+		zeroRegistered := true
+		defer func() {
+			if zeroRegistered {
+				UnregisterColumnAssetCipher(d2.ColumnAssetRootDir())
+			}
+		}()
+
+		meta2 := typedMinimaCollectionMeta()
+		meta2.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+			Name:                "embedding.scalar_u8.legacy",
+			ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+		}}
+		mgr2 := NewCollectionManager(d2)
+		if _, err := mgr2.CreateCollection(&meta2); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col2, err := mgr2.OpenCollection(meta2.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col2.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex(zero-row): %v", err)
+		}
+		limits2 := typedGraphPublicTestOptions().Owners
+		installTypedGraphServingStateForInternalTest(t, col2, "embedding_graph", limits2)
+
+		// Append searchable suffix rows above the zero-row base.
+		if _, _, err := col2.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+			t.Fatalf("InsertTypedBatchWithStats(suffix): %v", err)
+		}
+
+		owner1, err := col2.openTypedGraphReadOwnerWithContext(context.Background(), limits2)
+		if err != nil {
+			t.Fatalf("openTypedGraphReadOwnerWithContext(1): %v", err)
+		}
+		defer func() { _ = owner1.Close() }()
+		if owner1.overlay.base.reader.RowCount() != 0 {
+			t.Fatalf("expected zero-row base reader, got RowCount=%d", owner1.overlay.base.reader.RowCount())
+		}
+
+		// Preflight validation succeeds under fcZero.
+		if err := owner1.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); err != nil {
+			t.Fatalf("zero-row preflight attach: %v", err)
+		}
+
+		// Unregister fcZero between preflight and reranking.
+		UnregisterColumnAssetCipher(d2.ColumnAssetRootDir())
+		zeroRegistered = false
+
+		// Same hybrid request reader MUST reuse its preflight zero-row validation.
+		var buf1 VectorIndexSearchBuffer
+		res1, _, _, err := owner1.searchScalarU8QuantizedRerankWithContext(context.Background(), VectorIndexSearchOptions{
+			IndexName:                 "embedding_graph",
+			Query:                     columns[0].Float32Vectors[0],
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        "embedding.scalar_u8.legacy",
+			QuantizedRerankCandidates: 3,
+			TopK:                      2,
+			EfSearch:                  3,
+		}, nil, 32, &buf1, false)
+		if err != nil {
+			t.Fatalf("zero-row rerank after cipher unregister should reuse preflight validation, got %v", err)
+		}
+		if len(res1) != 2 || string(res1[0].ID) != "a" || string(res1[1].ID) != "b" {
+			t.Fatalf("unexpected zero-row suffix rerank results=%+v want [a b]", res1)
+		}
+
+		// A new reader opened after unregister MUST fail closed (either when
+		// opening the encrypted zero-row base reader or during cipher-stamped validation).
+		owner2, err := col2.openTypedGraphReadOwnerWithContext(context.Background(), limits2)
+		if err != nil {
+			if !errors.Is(err, crypto.ErrMissingKeyRing) {
+				t.Fatalf("expected crypto.ErrMissingKeyRing opening new zero-row reader after unregister, got %v", err)
+			}
+			return
+		}
+		defer func() { _ = owner2.Close() }()
+		if err := owner2.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); err == nil {
+			t.Fatal("expected new zero-row reader after cipher unregister to fail closed")
+		}
+	})
 }

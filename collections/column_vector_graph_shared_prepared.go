@@ -975,6 +975,21 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 		if cache == nil {
 			return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no zero-row scalar-u8 validation metadata", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, reader.def.Name, name)
 		}
+		if validated, ok := reader.validatedZeroRowCodePlanes[name]; ok &&
+			validated.definition.Name == name &&
+			quantizedVectorIndexDefinitionValuesEqual(validated.definition, q) &&
+			validated.assets.HasCodes && validated.assets.Codes.AssetID == columnVectorGraphQuantizedCodesAssetID(q) {
+			return nil
+		}
+		var validatedDesc columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
+		foundDesc := false
+		for _, desc := range cache.descriptors {
+			if desc.definition.Name == name && quantizedVectorIndexDefinitionValuesEqual(desc.definition, q) {
+				validatedDesc = desc
+				foundDesc = true
+				break
+			}
+		}
 		cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 		err := cache.validateWithContextAndCipherStamp(ctx, name, q, cipherStamp, func(descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 			if !descriptor.assets.HasCodes || descriptor.assets.Codes.AssetID != columnVectorGraphQuantizedCodesAssetID(q) {
@@ -995,6 +1010,12 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 		})
 		if err != nil {
 			return fmt.Errorf("%w: column_graph %q quantized index %q zero-row scalar_u8 code plane: %w", ErrVectorIndexSearchUnavailable, reader.def.Name, name, err)
+		}
+		if foundDesc {
+			if reader.validatedZeroRowCodePlanes == nil {
+				reader.validatedZeroRowCodePlanes = make(map[string]columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, 1)
+			}
+			reader.validatedZeroRowCodePlanes[name] = validatedDesc
 		}
 		return nil
 	}

@@ -2770,9 +2770,10 @@ func (cp *CompiledPlan) finalizeTypedDistinctGroups(
 // ============================================================================
 
 const (
-	pairL2MaxParts     = 512
-	pairL2DefaultStage = 32  // 512 * 32 * 16B = 256 KiB per worker (L2-resident)
-	pairL2DefaultChunk = 512 // 512 * 16B = 8 KiB per chunk (pointer-free, L1-friendly)
+	pairL2DefaultParts = 512  // default L2-resident partitions for <= 128 workers
+	pairL2MaxParts     = 1024 // upper partition cap for > 128 workers (5.33 parts/worker at 192c)
+	pairL2DefaultStage = 32   // 512 * 32 * 16B = 256 KiB per worker (L2-resident)
+	pairL2DefaultChunk = 512  // 512 * 16B = 8 KiB per chunk (pointer-free, L1-friendly)
 	pairL2MaxInitTable = 65536
 	pairL2MaxPoolSlots = 131072 // <= 2.2 MiB pooled per Phase-2 worker
 
@@ -2887,6 +2888,12 @@ func (t *partPairDedupTable) seenOrInsert(k, v int64, h uint64) bool {
 
 var (
 	pairL2StagePool = sync.Pool{
+		New: func() any {
+			buf := make([]pairHashKV, pairL2DefaultParts*pairL2DefaultStage)
+			return &buf
+		},
+	}
+	pairL2StagePool1024 = sync.Pool{
 		New: func() any {
 			buf := make([]pairHashKV, pairL2MaxParts*pairL2DefaultStage)
 			return &buf
@@ -3039,10 +3046,10 @@ func pairHashChargeMem(usedMem, peakMem *atomic.Int64, maxMem, delta int64) bool
 	return tryReserveAtomicMem(usedMem, peakMem, delta, maxMem)
 }
 
-// pairFlatTag derives an 8-bit non-zero fingerprint tag from bits 47..54 of h,
-// disjoint from both the top-9 partition bits (55..63) and low bucket bits.
+// pairFlatTag derives an 8-bit non-zero fingerprint tag from bits 46..53 of h,
+// disjoint from both the top-10 partition bits (54..63) and low bucket bits.
 func pairFlatTag(h uint64) uint8 {
-	t := uint8(h >> 47)
+	t := uint8(h >> 46)
 	if t == 0 {
 		return 1
 	}
@@ -3209,25 +3216,25 @@ func choosePairL2Layout(workers int, maxMem int64) (numParts, stageCap, chunkCap
 	if workers < 1 {
 		workers = 1
 	}
-	numParts = pairL2MaxParts
+	numParts = phase2TargetParts(workers, pairL2DefaultParts, pairL2MaxParts)
 	stageCap = pairL2DefaultStage
 	chunkCap = pairL2DefaultChunk
 	if maxMem > 0 {
 		stageBudget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts)*8*16 > stageBudget {
+		for numParts > 16 && int64(workers)*int64(numParts) > stageBudget/(8*16) {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts)*8*16 > stageBudget {
+		if int64(workers)*int64(numParts) > stageBudget/(8*16) {
 			numParts = 16
-			if int64(workers)*16*4*16 > stageBudget {
+			if int64(workers)*16 > stageBudget/(4*16) {
 				numParts = 1
 			}
 		}
-		for stageCap > 4 && int64(workers)*int64(numParts)*int64(stageCap)*16 > stageBudget {
+		for stageCap > 4 && int64(workers)*int64(numParts)*int64(stageCap) > stageBudget/16 {
 			stageCap >>= 1
 		}
 		chunkBudget := maxMem / 2
-		for chunkCap > stageCap && int64(workers)*int64(numParts)*int64(chunkCap)*16 > chunkBudget {
+		for chunkCap > stageCap && int64(workers)*int64(numParts)*int64(chunkCap) > chunkBudget/16 {
 			chunkCap >>= 1
 		}
 		if chunkCap < stageCap {
@@ -3602,10 +3609,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		stage            []pairHashKV
 		stagePoolPtr     *[]pairHashKV
 		stageBytes       int64
-		stageLen         [pairL2MaxParts]uint16
-		heads            [pairL2MaxParts]*pairHashChunk
-		cur              [pairL2MaxParts]*pairHashChunk
-		partCounts       [pairL2MaxParts]int
+		stageLen         []uint16
+		heads            []*pairHashChunk
+		cur              []*pairHashChunk
+		partCounts       []int
 		uncompactedBytes int64
 		compactor        pairFlatSet
 		compactorMem     int64
@@ -3680,7 +3687,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			return
 		}
 		if ws.stagePoolPtr != nil {
-			pairL2StagePool.Put(ws.stagePoolPtr)
+			switch len(*ws.stagePoolPtr) {
+			case pairL2DefaultParts * pairL2DefaultStage:
+				pairL2StagePool.Put(ws.stagePoolPtr)
+			case pairL2MaxParts * pairL2DefaultStage:
+				pairL2StagePool1024.Put(ws.stagePoolPtr)
+			}
 			ws.stagePoolPtr = nil
 		}
 		ws.stage = nil
@@ -4124,7 +4136,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 
 		if ws == nil {
+			chunkPtrs := make([]*pairHashChunk, numParts*2)
 			ws = &workerDistinctState{
+				stageLen:    make([]uint16, numParts),
+				heads:       chunkPtrs[:numParts],
+				cur:         chunkPtrs[numParts:],
+				partCounts:  make([]int, numParts),
 				lutScratch:  lutScratch,
 				lutScratch2: lutScratch2,
 			}
@@ -4137,10 +4154,19 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if err := addMem(stageBytes); err != nil {
 				return err
 			}
-			if numParts == pairL2MaxParts && stageCap == pairL2DefaultStage {
-				ptr := pairL2StagePool.Get().(*[]pairHashKV)
-				ws.stagePoolPtr = ptr
-				ws.stage = *ptr
+			if stageCap == pairL2DefaultStage {
+				switch numParts {
+				case pairL2DefaultParts:
+					ptr := pairL2StagePool.Get().(*[]pairHashKV)
+					ws.stagePoolPtr = ptr
+					ws.stage = *ptr
+				case pairL2MaxParts:
+					ptr := pairL2StagePool1024.Get().(*[]pairHashKV)
+					ws.stagePoolPtr = ptr
+					ws.stage = *ptr
+				default:
+					ws.stage = make([]pairHashKV, numParts*stageCap)
+				}
 			} else {
 				ws.stage = make([]pairHashKV, numParts*stageCap)
 			}
@@ -4233,7 +4259,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				var lastK, lastV int64
 				hasLast := false
 				stage := ws.stage
-				stageLen := &ws.stageLen
+				stageLen := ws.stageLen
 				if batchHasFilter {
 					for i, r := range matched {
 						k := ks[r]
@@ -4465,7 +4491,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					s0Vals := hoisted[s0Slot].vals
 					s1Vals := hoisted[s1Slot].vals
 					stage := ws.stage
-					stageLen := &ws.stageLen
+					stageLen := ws.stageLen
 					for r := 0; r < n; r++ {
 						k := ks[r]
 						var gi int
@@ -4919,7 +4945,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 			keysTbl := ws.keys
 			stage := ws.stage
-			stageLen := &ws.stageLen
+			stageLen := ws.stageLen
 			dictBytes := keyCol0.DictBytes
 			dictOffsets := keyCol0.DictOffsets
 			dictArena := keyCol0.DictArena
@@ -5634,7 +5660,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		uDict := uint64(dictLen)
 		stageB := ws.stage
-		stageLenB := &ws.stageLen
+		stageLenB := ws.stageLen
 		processRowB := func(r int) error {
 			var gid int
 			var kh uint64
@@ -5956,9 +5982,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	// per-partition counts including tail entries still resident in ws.stage
 	// (read zero-copy by Phase 2 without allocating tail chunks).
 	var (
-		partTotals [pairL2MaxParts]int
-		totalPairs int64
+		partTotalsStack [pairL2DefaultParts]int
+		partTotals      = partTotalsStack[:]
+		totalPairs      int64
 	)
+	if numParts > pairL2DefaultParts {
+		partTotals = make([]int, numParts)
+	} else {
+		partTotals = partTotals[:numParts]
+	}
 	for _, ws := range workerStates {
 		if ws == nil {
 			continue

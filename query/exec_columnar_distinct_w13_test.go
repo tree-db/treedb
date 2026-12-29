@@ -599,7 +599,7 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 								// Seed 640 KiB of worker slabs per worker. Pool.New makes
 								// this independent of GC and the race runtime dropping entries.
 								dictDistinctWorkerPartsPool = &sync.Pool{New: func() any {
-									wp := &dictDistinctWorkerParts{}
+									wp := newDictDistinctWorkerParts(dictDistinctDefaultParts)
 									for i := 0; i < 40; i++ {
 										wp.parts[i].sealAndAllocSlab(dictSlabTier1Size)
 									}

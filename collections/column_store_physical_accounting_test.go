@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -278,7 +279,7 @@ func TestPhysicalAccountingRejectsTypedPartManifestMismatch2118(t *testing.T) {
 
 	rowsMismatch := base
 	rowsMismatch.Rows++
-	_, err = columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, rowsMismatch, ColumnStorePhysicalAccountingOptions{}, nil)
+	_, err = columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, rowsMismatch, ColumnStorePhysicalAccountingOptions{}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "image rows") {
 		t.Fatalf("rows mismatch error=%v, want image rows mismatch", err)
 	}
@@ -298,7 +299,7 @@ func TestPhysicalAccountingRejectsTypedPartManifestMismatch2118(t *testing.T) {
 	}
 	partIDMismatch := base
 	partIDMismatch.Ref = copiedRef
-	_, err = columnStoreTypedColumnPartAccountingFromRef(copyRoot, partIDMismatch, ColumnStorePhysicalAccountingOptions{}, nil)
+	_, err = columnStoreTypedColumnPartAccountingFromRef(copyRoot, partIDMismatch, ColumnStorePhysicalAccountingOptions{}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "image part_id") {
 		t.Fatalf("part_id mismatch error=%v, want image part_id mismatch", err)
 	}
@@ -608,5 +609,22 @@ func TestColumnStorePhysicalAccountingEncryptedConflictingSecondReader(t *testin
 	}
 	if got, want := accounting.TypedColumnParts[0].Image.SerializedImageBytes, int64(len(typedPlain)); got != want {
 		t.Fatalf("typed part SerializedImageBytes=%d want decrypted length %d", got, want)
+	}
+
+	// Unbound nil view resolves explicitly registered column-asset cipher,
+	// whereas bound-nil view fails closed with crypto.ErrMissingKeyRing.
+	RegisterColumnAssetCipher(ro1.ColumnAssetRootDir(), colAssetCipher)
+	defer UnregisterColumnAssetCipher(ro1.ColumnAssetRootDir())
+	unboundView := encView
+	unboundView.cipher = nil
+	unboundView.cipherBound = false
+	if _, err := physicalAccountingFromScanView(context.Background(), unboundView, opts); err != nil {
+		t.Fatalf("expected unbound nil view to resolve RegisterColumnAssetCipher, got %v", err)
+	}
+	boundNilView := encView
+	boundNilView.cipher = nil
+	boundNilView.cipherBound = true
+	if _, err := physicalAccountingFromScanView(context.Background(), boundNilView, opts); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil view to fail with ErrMissingKeyRing, got %v", err)
 	}
 }

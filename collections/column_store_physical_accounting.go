@@ -315,7 +315,7 @@ func physicalAccountingFromScanView(ctx context.Context, view columnPhysicalScan
 			return out, err
 		}
 		addKind(asset.Ref, asset.Rows, &out.Totals.RowAssetBytes)
-		rowAsset, err := columnStoreRowAssetAccountingFromRef(view.ColumnAssetRootDir, view.CollectionName, view.Config, asset, opts, view.cipher)
+		rowAsset, err := columnStoreRowAssetAccountingFromRef(view.ColumnAssetRootDir, view.CollectionName, view.Config, asset, opts, view.cipher, view.cipherBound)
 		if err != nil {
 			return out, err
 		}
@@ -327,7 +327,7 @@ func physicalAccountingFromScanView(ctx context.Context, view columnPhysicalScan
 			return out, err
 		}
 		addKind(asset.Ref, asset.Rows, &out.Totals.TypedColumnPartBytes)
-		part, err := columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, asset, opts, view.cipher)
+		part, err := columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, asset, opts, view.cipher, view.cipherBound)
 		if err != nil {
 			return out, err
 		}
@@ -376,8 +376,8 @@ func physicalAccountingFromScanView(ctx context.Context, view columnPhysicalScan
 	return out, nil
 }
 
-func columnStoreRowAssetAccountingFromRef(rootDir string, expectedCollection string, cfg ColumnStoreConfig, asset columnManifestAssetRefForScan, opts ColumnStorePhysicalAccountingOptions, cipher *crypto.FrameCipher) (ColumnStoreRowAssetAccounting, error) {
-	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir, asset.Ref, nil, opts.ReadIntegrity, cipher)
+func columnStoreRowAssetAccountingFromRef(rootDir string, expectedCollection string, cfg ColumnStoreConfig, asset columnManifestAssetRefForScan, opts ColumnStorePhysicalAccountingOptions, cipher *crypto.FrameCipher, cipherBound bool) (ColumnStoreRowAssetAccounting, error) {
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, asset.Ref, nil, opts.ReadIntegrity, cipher, cipherBound)
 	if err != nil {
 		return ColumnStoreRowAssetAccounting{}, err
 	}
@@ -773,8 +773,8 @@ func skipColumnStoreRowAssetValuePayload(cur *manifestCursor, col ColumnStoreCol
 	return cur.err
 }
 
-func columnStoreTypedColumnPartAccountingFromRef(rootDir string, asset columnManifestAssetRefForScan, opts ColumnStorePhysicalAccountingOptions, cipher *crypto.FrameCipher) (ColumnStoreTypedColumnPartAccounting, error) {
-	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir, asset.Ref, nil, opts.ReadIntegrity, cipher)
+func columnStoreTypedColumnPartAccountingFromRef(rootDir string, asset columnManifestAssetRefForScan, opts ColumnStorePhysicalAccountingOptions, cipher *crypto.FrameCipher, cipherBound bool) (ColumnStoreTypedColumnPartAccounting, error) {
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, asset.Ref, nil, opts.ReadIntegrity, cipher, cipherBound)
 	if err != nil {
 		return ColumnStoreTypedColumnPartAccounting{}, err
 	}

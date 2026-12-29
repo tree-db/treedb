@@ -286,7 +286,7 @@ func prepareTypedGraphMaterializerMetadata(view columnPhysicalScanSnapshotView, 
 	return columnPhysicalScanSnapshotView{
 		CollectionName: view.Catalog.meta.Name, Catalog: view.Catalog,
 		Config: rowConfig, FullConfig: cfg, ColumnStoreEnabled: true,
-		ColumnAssetRootDir: view.ColumnAssetRootDir, AssetNamespace: cfg.AssetManager.Namespace, cipher: view.cipher,
+		ColumnAssetRootDir: view.ColumnAssetRootDir, AssetNamespace: cfg.AssetManager.Namespace, cipher: view.cipher, cipherBound: view.cipherBound,
 		AssetRefs: refs, TypedColumnPartRefs: typedRefs, GraphAssetRefs: graphRefs,
 		SegmentOwnership: manifest.SegmentOwnership, AggregateMetadata: manifest.AggregateMetadata, DictionaryCodes: manifest.DictionaryCodes, Int64Values: manifest.Int64Values,
 		MutationParts: mutations, ManifestCatalogBytes: manifest.ManifestBytes,
@@ -506,7 +506,7 @@ func (s *typedGraphPublicationState) prepareServingRefs(records []columnManifest
 	materializer := b.materializerView
 	if !collectionMetaValuesEqual(b.view.Catalog.meta, meta) {
 		materializer, err = prepareTypedGraphMaterializerMetadata(columnPhysicalScanSnapshotView{
-			Catalog: &collectionCatalog{meta: meta}, ColumnAssetRootDir: b.view.ColumnAssetRootDir, graphOwnerRecords: records, cipher: b.view.cipher,
+			Catalog: &collectionCatalog{meta: meta}, ColumnAssetRootDir: b.view.ColumnAssetRootDir, graphOwnerRecords: records, cipher: b.view.cipher, cipherBound: b.view.cipherBound,
 		}, cold)
 		if err != nil {
 			return err

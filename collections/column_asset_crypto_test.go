@@ -2680,3 +2680,138 @@ func TestQueryReadyDecryptFileRangeBoundsAndMissingCipher(t *testing.T) {
 		t.Fatalf("second encrypted read=(enc=%t, err=%v), want cumulative bytes error", enc2, err2)
 	}
 }
+
+func TestQueryReadyEncryptedBuildRejectsOversizedRange(t *testing.T) {
+	d, col, identity, parts := queryReadyBuildFixture(t, 12)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 164, 0x74))
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner, err := typedcolumn.NewQueryReadyBaseStreamingPlanner(identity, len(parts))
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	for _, part := range parts {
+		if err := planner.Add(part); err != nil {
+			t.Fatalf("planner.Add: %v", err)
+		}
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: 64 << 20})
+	if err != nil {
+		t.Fatalf("newQueryReadyBuildCoordinator: %v", err)
+	}
+
+	oldRange := queryReadyMaxEncryptedOpenRangeBytes
+	defer func() { queryReadyMaxEncryptedOpenRangeBytes = oldRange }()
+	queryReadyMaxEncryptedOpenRangeBytes = plan.OutputBytes() + columnAssetEncryptedOverhead - 1
+
+	// Streaming base build MUST reject before invoking StreamingBaseLoad.
+	loadCalled := false
+	if _, err := coordinator.prepare(context.Background(), queryReadyBuildRequest{
+		Kind:              queryReadyBuildBase,
+		Identity:          identity,
+		Cipher:            fc,
+		CipherBound:       true,
+		StreamingBasePlan: plan,
+		StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
+			loadCalled = true
+			return parts[index], nil
+		},
+	}); err == nil || !strings.Contains(err.Error(), "per-range limit") {
+		t.Fatalf("streaming oversized encrypted build err=%v, want per-range limit error", err)
+	}
+	if loadCalled {
+		t.Fatal("expected StreamingBaseLoad not to be called when sealed output exceeds per-range limit")
+	}
+
+	// Non-streaming delta build MUST reject before writing any segment file.
+	ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), col.Meta().Options.ColumnStore.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+	}
+	beforeEntries, _ := os.ReadDir(ns.SegmentDir)
+	queryReadyMaxEncryptedOpenRangeBytes = 16
+	if _, err := coordinator.prepare(context.Background(), queryReadyBuildRequest{
+		Kind:        queryReadyBuildDelta,
+		Identity:    identity,
+		Parts:       parts,
+		Cipher:      fc,
+		CipherBound: true,
+	}); err == nil || !strings.Contains(err.Error(), "per-range limit") {
+		t.Fatalf("non-streaming oversized encrypted build err=%v, want per-range limit error", err)
+	}
+	afterEntries, _ := os.ReadDir(ns.SegmentDir)
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("expected no segment written for oversized encrypted delta build: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+}
+
+func TestQueryReadyNonStreamingEncryptedAdmissionIncludesCipherBuffer(t *testing.T) {
+	d, col, identity, parts := queryReadyBuildFixture(t, 12)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 165, 0x75))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := queryReadyBuildRequest{
+		Kind:        queryReadyBuildDelta,
+		Identity:    identity,
+		Parts:       parts,
+		Cipher:      fc,
+		CipherBound: true,
+	}
+	plainEst, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, nil)
+	if err != nil {
+		t.Fatalf("plain estimate: %v", err)
+	}
+	encEst, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, fc)
+	if err != nil {
+		t.Fatalf("encrypted estimate: %v", err)
+	}
+	if encEst < plainEst*2+columnAssetEncryptedOverhead {
+		t.Fatalf("expected encrypted estimate >= %d (2*plain+overhead), got %d", plainEst*2+columnAssetEncryptedOverhead, encEst)
+	}
+	// Budget fits plaintext estimate but NOT encrypted estimate.
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: plainEst})
+	if err != nil {
+		t.Fatalf("newQueryReadyBuildCoordinator: %v", err)
+	}
+	var boundErr *QueryReadyBuildBoundError
+	if _, err := coordinator.prepare(context.Background(), req); !errors.As(err, &boundErr) || boundErr.RequiredBytes != encEst {
+		t.Fatalf("expected QueryReadyBuildBoundError with RequiredBytes=%d, got %v", encEst, err)
+	}
+}
+
+func TestQueryReadyBuildChargesRetainedInputBytesWithWorkspace(t *testing.T) {
+	d, col, identity, parts := queryReadyBuildFixture(t, 12)
+	defer func() { _ = d.Close() }()
+	req := queryReadyBuildRequest{
+		Kind:        queryReadyBuildDelta,
+		Identity:    identity,
+		Parts:       parts,
+		CipherBound: true,
+	}
+	workspace, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, nil)
+	if err != nil {
+		t.Fatalf("workspace estimate: %v", err)
+	}
+	// Each fits individually inside budget=workspace, but combined exceeds budget.
+	retained := int64(1024)
+	if retained > workspace {
+		retained = workspace
+	}
+	req.RetainedInputBytes = retained
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: workspace})
+	if err != nil {
+		t.Fatalf("newQueryReadyBuildCoordinator: %v", err)
+	}
+	var boundErr *QueryReadyBuildBoundError
+	if _, err := coordinator.prepare(context.Background(), req); !errors.As(err, &boundErr) || boundErr.RequiredBytes != workspace+retained {
+		t.Fatalf("expected QueryReadyBuildBoundError with RequiredBytes=%d, got %v", workspace+retained, err)
+	}
+}

@@ -31,19 +31,20 @@ const (
 )
 
 type queryReadyBuildRequest struct {
-	Kind              queryReadyBuildKind
-	Identity          typedcolumn.QueryReadyBaseIdentity
-	Parts             []typedcolumn.QueryReadyBasePartInput
-	Tombstones        []typedcolumn.Tombstone
-	Base              *typedcolumn.QueryReadyBaseGeneration
-	ConsolidatedBase  *typedcolumn.QueryReadyDeltaGeneration
-	Deltas            []*typedcolumn.QueryReadyDeltaGeneration
-	ThroughGeneration uint64
-	Bound             typedcolumn.QueryReadyDeltaBoundPolicy
-	StreamingBasePlan *typedcolumn.QueryReadyBaseStreamingPlan
-	StreamingBaseLoad func(int) (typedcolumn.QueryReadyBasePartInput, error)
-	Cipher            *crypto.FrameCipher
-	CipherBound       bool
+	Kind               queryReadyBuildKind
+	Identity           typedcolumn.QueryReadyBaseIdentity
+	Parts              []typedcolumn.QueryReadyBasePartInput
+	Tombstones         []typedcolumn.Tombstone
+	Base               *typedcolumn.QueryReadyBaseGeneration
+	ConsolidatedBase   *typedcolumn.QueryReadyDeltaGeneration
+	Deltas             []*typedcolumn.QueryReadyDeltaGeneration
+	ThroughGeneration  uint64
+	Bound              typedcolumn.QueryReadyDeltaBoundPolicy
+	StreamingBasePlan  *typedcolumn.QueryReadyBaseStreamingPlan
+	StreamingBaseLoad  func(int) (typedcolumn.QueryReadyBasePartInput, error)
+	RetainedInputBytes int64
+	Cipher             *crypto.FrameCipher
+	CipherBound        bool
 }
 
 type queryReadyBuildLimits struct {
@@ -226,10 +227,22 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	if !writeCipherBound {
 		writeCipher, writeCipherBound = resolveHandleColumnAssetCipher(c.collection.db)
 	}
+	if request.RetainedInputBytes < 0 {
+		return nil, fmt.Errorf("collections: query-ready retained input bytes %d cannot be negative", request.RetainedInputBytes)
+	}
+	if writeCipher != nil && request.Kind == queryReadyBuildBase && request.StreamingBasePlan != nil {
+		if err := checkQueryReadyEncryptedRangeLimit(request.StreamingBasePlan.OutputBytes()); err != nil {
+			return nil, err
+		}
+	}
 	required, err := estimateQueryReadyBuildWorkingBytesWithCipher(request, writeCipher)
 	if err != nil {
 		return nil, err
 	}
+	if request.RetainedInputBytes > math.MaxInt64-required {
+		return nil, errors.New("collections: query-ready build size overflow")
+	}
+	required += request.RetainedInputBytes
 	if request.Kind == queryReadyBuildConsolidatedBase {
 		base, _, err := queryReadyConsolidationBase(request)
 		if err != nil {
@@ -330,6 +343,11 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 					if emitErr != nil {
 						return 0, emitErr
 					}
+					if writeCipher != nil {
+						if err := checkQueryReadyEncryptedRangeLimit(built.Stats.OutputBytes); err != nil {
+							return 0, err
+						}
+					}
 					return built.Stats.OutputBytes, nil
 				},
 			)
@@ -406,6 +424,11 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		ref = streamedRef
 		assetBytes = stats.OutputBytes
 	} else {
+		if writeCipher != nil {
+			if err := checkQueryReadyEncryptedRangeLimit(int64(len(payload))); err != nil {
+				return nil, err
+			}
+		}
 		meta := c.collection.Meta()
 		if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
 			return nil, errors.New("collections: query-ready build requires existing column asset manager")
@@ -456,6 +479,24 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 
 func estimateQueryReadyBuildWorkingBytes(request queryReadyBuildRequest) (int64, error) {
 	return estimateQueryReadyBuildWorkingBytesWithCipher(request, nil)
+}
+
+func checkQueryReadyEncryptedRangeLimit(plainBytes int64) error {
+	if plainBytes < 0 {
+		return errors.New("collections: query-ready encrypted output size is negative")
+	}
+	maxRange := queryReadyMaxEncryptedOpenRangeBytes
+	if maxRange <= 0 {
+		return nil
+	}
+	if plainBytes > math.MaxInt64-columnAssetEncryptedOverhead {
+		return errors.New("collections: query-ready encrypted output size overflow")
+	}
+	sealed := plainBytes + columnAssetEncryptedOverhead
+	if sealed > maxRange {
+		return fmt.Errorf("collections: encrypted query-ready generation sealed length=%d exceeds per-range limit=%d", sealed, maxRange)
+	}
+	return nil
 }
 
 func estimateQueryReadyStreamingEncryptionOverheadBytes(plainOutputBytes int64) (int64, error) {
@@ -588,6 +629,19 @@ func estimateQueryReadyBuildWorkingBytesWithCipher(request queryReadyBuildReques
 		total, err = add(total, fixedBuildBytes+tombstones*perTombstoneBytes)
 		if err != nil {
 			return 0, err
+		}
+	}
+	if writeCipher != nil {
+		// Non-streaming encrypted writes hold the encoded plaintext payload and
+		// allocate a ciphertext buffer (len(payload) + columnAssetEncryptedOverhead)
+		// simultaneously inside SealColumnAssetBlock.
+		extra, err := add(total, columnAssetEncryptedOverhead)
+		if err != nil {
+			return 0, errors.New("collections: query-ready encrypted build size overflow")
+		}
+		total, err = add(total, extra)
+		if err != nil {
+			return 0, errors.New("collections: query-ready encrypted build size overflow")
 		}
 	}
 	return total, nil

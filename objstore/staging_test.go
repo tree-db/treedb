@@ -16,6 +16,7 @@ import (
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/rootpublication"
 )
 
 type checkpointHookDB struct {
@@ -1755,5 +1756,49 @@ func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassificatio
 	}
 	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr != nil {
 		t.Fatalf("expected staged index.db to exist, got %v", statErr)
+	}
+}
+
+func TestStageSnapshot_ChecksRebindSupportBeforeCheckpointOrCopy(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(dbDir): %v", err)
+	}
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll(stagingRoot): %v", err)
+	}
+	origCheck := checkDurableRootSnapshotRebindSupported
+	checkDurableRootSnapshotRebindSupported = func() error {
+		return rootpublication.ErrNamespacePersistenceUnsupported
+	}
+	defer func() { checkDurableRootSnapshotRebindSupported = origCheck }()
+
+	checkpointCalled := false
+	_, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: dbDir,
+			checkpoint: func() error {
+				checkpointCalled = true
+				return errors.New("checkpoint must not run when rebind is unsupported")
+			},
+		},
+	})
+	if cleanup != nil {
+		cleanup()
+	}
+	if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+		t.Fatalf("expected ErrNamespacePersistenceUnsupported, got %v", err)
+	}
+	if checkpointCalled {
+		t.Fatal("expected StageSnapshotDir to reject before calling Checkpoint")
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatalf("ReadDir(stagingRoot): %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no staging dir entries created, got %d", len(entries))
 	}
 }

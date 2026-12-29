@@ -802,6 +802,8 @@ func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
 	return nil
 }
 
+var checkDurableRootSnapshotRebindSupported = db.CheckDurableRootSnapshotRebindSupported
+
 // StageSnapshotDir optionally checkpoints opts.LiveDB (after verifying its
 // directory matches dbDir) and materializes an isolated physical snapshot
 // physical snapshot directory (copying metadata files, .log segments, and .tca
@@ -835,6 +837,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	if opts.MaxBytes < 0 {
 		return "", nil, fmt.Errorf("objstore: MaxBytes must be >= 0, got %d", opts.MaxBytes)
+	}
+	if err := checkDurableRootSnapshotRebindSupported(); err != nil {
+		return "", nil, fmt.Errorf("objstore: snapshot staging unsupported: %w", err)
 	}
 	stagingRoot := strings.TrimSpace(opts.StagingRoot)
 	effectiveRoot := stagingRoot

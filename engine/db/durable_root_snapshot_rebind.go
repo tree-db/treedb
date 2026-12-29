@@ -89,6 +89,15 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 	return rebindDurableRootSnapshotLayoutWithOptionsV1(ctx, dir, sideRoot, remotePaths, ring, false, nil)
 }
 
+// CheckDurableRootSnapshotRebindSupported reports whether the current platform
+// supports durable-root snapshot private-stage rebinding.
+func CheckDurableRootSnapshotRebindSupported() error {
+	if !rootpublication.StableNamespaceCreationSupported() {
+		return fmt.Errorf("%w: durable-root snapshot rebind requires durable file persistence support", rootpublication.ErrNamespacePersistenceUnsupported)
+	}
+	return nil
+}
+
 func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, ring crypto.KeyRing, privateStage bool, charge func(int64) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -99,8 +108,8 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, dir, side
 	if dir == "" {
 		return errors.New("treedb: durable-root snapshot rebind directory is empty")
 	}
-	if !rootpublication.StableNamespaceCreationSupported() {
-		return fmt.Errorf("%w: durable-root snapshot rebind requires durable file persistence support", rootpublication.ErrNamespacePersistenceUnsupported)
+	if err := CheckDurableRootSnapshotRebindSupported(); err != nil {
+		return err
 	}
 	var fc *crypto.FrameCipher
 	if ring != nil {

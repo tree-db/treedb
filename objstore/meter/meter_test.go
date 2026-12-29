@@ -3513,3 +3513,46 @@ func TestStageIncrementalSnapshot_MeteredHTTPFullGETOmitsETagUsesRoutedRange(t *
 		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
 	}
 }
+
+func TestStageIncrementalSnapshot_MeteredFailoverNonVRPrimaryRejected(t *testing.T) {
+	// Cross-file check: meter.WrapBackend over a *FailoverBackend whose primary
+	// lacks VerifiedRangeBackend must still be rejected by inventory-backed
+	// staging because capVerifiedRange.ForwardsVerifiedRange() reports true.
+	segData := []byte("metered-fb-non-vr-segment")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-fb-non-vr")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	primary := &nonVRMeterPrimary{inner: objstore.NewMemoryBackend()}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-fb-nonvr",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
+	}
+}

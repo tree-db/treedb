@@ -330,6 +330,13 @@ func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullK
 		}
 		return rETag, rErr
 	default:
+		if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+			if vr, ok := b.(VerifiedRangeBackend); ok {
+				return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+					return vr.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+				})
+			}
+		}
 		return etag, nil
 	}
 }
@@ -441,10 +448,27 @@ type SelfVerifyingRangeBackend interface {
 }
 
 func embeddedFailoverBackend(b Backend) *FailoverBackend {
+	return embeddedFailoverBackendSeen(b, nil)
+}
+
+func embeddedFailoverBackendSeen(b Backend, seenPtrs map[uintptr]struct{}) *FailoverBackend {
+	if b == nil {
+		return nil
+	}
 	v := reflect.ValueOf(b)
 	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 		if v.IsNil() {
 			return nil
+		}
+		if v.Kind() == reflect.Pointer {
+			ptr := v.Pointer()
+			if seenPtrs == nil {
+				seenPtrs = make(map[uintptr]struct{})
+			}
+			if _, dup := seenPtrs[ptr]; dup {
+				return nil
+			}
+			seenPtrs[ptr] = struct{}{}
 		}
 		v = v.Elem()
 	}
@@ -469,13 +493,47 @@ func embeddedFailoverBackend(b Backend) *FailoverBackend {
 		}
 		if f.Type.Kind() == reflect.Struct || (f.Type.Kind() == reflect.Pointer && !fv.IsNil()) {
 			if inner, ok := fv.Interface().(Backend); ok {
-				if fb := embeddedFailoverBackend(inner); fb != nil {
+				if fb := embeddedFailoverBackendSeen(inner, seenPtrs); fb != nil {
 					return fb
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func isValueComparable(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.String, reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		return true
+	case reflect.Interface:
+		if v.IsNil() {
+			return true
+		}
+		return isValueComparable(v.Elem())
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if !isValueComparable(v.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !isValueComparable(v.Field(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
@@ -533,7 +591,7 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 		if fb := embeddedFailoverBackend(cur); fb != nil {
 			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
 		}
-		if rv := reflect.ValueOf(cur); rv.IsValid() && rv.Type().Comparable() {
+		if rv := reflect.ValueOf(cur); rv.IsValid() && isValueComparable(rv) {
 			if seenWrappers == nil {
 				seenWrappers = make(map[any]struct{})
 			}
@@ -571,6 +629,18 @@ func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
 // returned one) or reports HTTP 200 (ignored Range), partial verification is
 // discarded and the object is verified with verifyExistingFullRead instead.
 // Genuine validator mismatches are rejected with ErrPreconditionFailed.
+func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
+	if vr, ok := isKnownVerifiedRangeBackend(b); ok {
+		return vr, true
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		if vr, ok := b.(VerifiedRangeBackend); ok {
+			return vr, true
+		}
+	}
+	return nil, false
+}
+
 func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta) (string, error) {
 	verifiedETag := meta.ETag
 	h := sha256.New()
@@ -722,7 +792,7 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 			return "", streamErr
 		}
 	}
-	vr, hasVR := isKnownVerifiedRangeBackend(b)
+	vr, hasVR := isVerifiedRangeBackendForVerify(b)
 	if expectedSize == 0 || !hasVR {
 		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 	}

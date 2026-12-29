@@ -1932,6 +1932,120 @@ func TestVerifyExisting_WeakETagFallsBackToRoutedVerifiedRange(t *testing.T) {
 	}
 }
 
+type selfVerifyingNoRoutedFull struct {
+	inner      *MemoryBackend
+	rangeCalls int
+	rangeETag  string
+}
+
+func (b *selfVerifyingNoRoutedFull) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *selfVerifyingNoRoutedFull) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *selfVerifyingNoRoutedFull) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *selfVerifyingNoRoutedFull) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *selfVerifyingNoRoutedFull) SelfVerifiesRange() bool { return true }
+func (b *selfVerifyingNoRoutedFull) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls++
+	rr, err := b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err == nil && b.rangeETag != "" {
+		rr.ETag = b.rangeETag
+	}
+	return rr, err
+}
+
+type selfVerifyingWeakRoutedFull struct {
+	selfVerifyingNoRoutedFull
+}
+
+func (b *selfVerifyingWeakRoutedFull) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	data, _, err := b.inner.GetWithETag(ctx, key)
+	return data, `W/"weak"`, err
+}
+
+type selfRefEmbedBackend struct {
+	Backend
+}
+
+type nonCompSliceBackend struct {
+	inner *MemoryBackend
+	tags  []string
+}
+
+func (b nonCompSliceBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b nonCompSliceBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b nonCompSliceBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b nonCompSliceBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+type nonCompPVRValueWrapper struct {
+	Backend
+}
+
+func (nonCompPVRValueWrapper) PrimarySupportsVerifiedRange() bool { return false }
+
+func TestVerifiedRange_SelfVerifyingAndCycleGuards(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J0qDN / PRRT_kwDOWSOVKs7J0qDQ / PRRT_kwDOWSOVKs7J0qDT
+	ctx := context.Background()
+	data := []byte("self-verifying-shared-selector")
+	sha := sha256HexBytes(data)
+
+	// (a) Self-verifying wrapper with no routed full read uses GetRangeVerified.
+	svNoFull := &selfVerifyingNoRoutedFull{inner: NewMemoryBackend(), rangeETag: `"strong-sv-nofull"`}
+	if err := svNoFull.Put(ctx, "pfx/obj", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	meta, err := svNoFull.Stat(ctx, "pfx/obj")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	meta.ETag = ""
+	gotETag, err := verifyExistingObjectSHA256Mode(ctx, svNoFull, "pfx/obj", int64(len(data)), sha, meta, true, true)
+	if err != nil || gotETag != `"strong-sv-nofull"` || svNoFull.rangeCalls != 1 {
+		t.Fatalf("svNoFull = (%q, %v) rangeCalls=%d, want (\"strong-sv-nofull\", nil, 1)", gotETag, err, svNoFull.rangeCalls)
+	}
+
+	// (b) Self-verifying wrapper whose routed full read returns a weak ETag
+	// retries via GetRangeVerified through retryVerifiedRangeIfMissingStrongETag.
+	svWeakFull := &selfVerifyingWeakRoutedFull{
+		selfVerifyingNoRoutedFull: selfVerifyingNoRoutedFull{inner: NewMemoryBackend(), rangeETag: `"strong-sv-weak"`},
+	}
+	if err := svWeakFull.Put(ctx, "pfx/obj", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	gotETag, err = verifyExistingFullRead(ctx, svWeakFull, "pfx/obj", int64(len(data)), sha, true)
+	if err != nil || gotETag != `"strong-sv-weak"` || svWeakFull.rangeCalls != 1 {
+		t.Fatalf("svWeakFull = (%q, %v) rangeCalls=%d, want (\"strong-sv-weak\", nil, 1)", gotETag, err, svWeakFull.rangeCalls)
+	}
+
+	// (c) Self-referential embedded backend pointer must not overflow stack.
+	selfRef := &selfRefEmbedBackend{}
+	selfRef.Backend = selfRef
+	if fb := embeddedFailoverBackend(selfRef); fb != nil {
+		t.Fatalf("embeddedFailoverBackend(selfRef) = %v, want nil", fb)
+	}
+
+	// (d) Value wrapper struct whose Backend interface holds a non-comparable
+	// slice-backed implementation must not panic in seenWrappers lookup.
+	nonComp := nonCompPVRValueWrapper{Backend: nonCompSliceBackend{inner: NewMemoryBackend(), tags: []string{"x"}}}
+	if primarySupportsVerifiedRangeThroughTransparent(nonComp) {
+		t.Fatalf("expected false for nonCompPVRValueWrapper")
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

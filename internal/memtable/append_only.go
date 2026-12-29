@@ -589,7 +589,6 @@ type AppendOnly struct {
 	count                   int
 	latestIndexedCount      int
 	reserveHint             int
-	batchReserveBase        *batchpkg.Entry
 	batchReserveStart       int
 	batchReserveEnd         int
 	batchReserveGeneric     int
@@ -1844,7 +1843,6 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 }
 
 func (m *AppendOnly) clearBatchWidthReserveLocked() {
-	m.batchReserveBase = nil
 	m.batchReserveStart = 0
 	m.batchReserveEnd = 0
 	m.batchReserveGeneric = 0
@@ -1968,7 +1966,7 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	return grew
 }
 
-func (m *AppendOnly) reserveAdditionalEntriesWithWidthsLocked(entries []batchpkg.Entry, additional, genericAdd, u64Add int, hasExactWidths bool) bool {
+func (m *AppendOnly) reserveAdditionalEntriesWithWidthsLocked(additional, genericAdd, u64Add int, hasExactWidths bool) bool {
 	if additional <= 0 {
 		return false
 	}
@@ -1976,24 +1974,12 @@ func (m *AppendOnly) reserveAdditionalEntriesWithWidthsLocked(entries []batchpkg
 		return m.reserveAdditionalEntriesLocked(additional)
 	}
 	needed, grew := m.reserveEntryCapacityOnlyLocked(additional)
-	m.batchReserveBase = unsafe.SliceData(entries)
 	m.batchReserveStart = m.count
 	m.batchReserveEnd = needed
 	m.batchReserveGeneric = genericAdd
 	m.batchReserveU64 = u64Add
 	m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
 	return grew
-}
-
-func (m *AppendOnly) hasMatchingBatchWidthReserveLocked(entries []batchpkg.Entry, n int) bool {
-	if n <= 0 || len(entries) == 0 || m.batchReserveBase == nil || m.batchReserveBase != unsafe.SliceData(entries) || m.batchReserveStart != m.count {
-		return false
-	}
-	needed := m.count + n
-	if needed < m.count {
-		needed = int(^uint(0) >> 1)
-	}
-	return m.batchReserveEnd == needed && m.batchReserveGeneric+m.batchReserveU64 == n
 }
 
 func (m *AppendOnly) needsLatestHashWidthHintsLocked(trustedOrdered bool) bool {
@@ -2013,9 +1999,6 @@ func (m *AppendOnly) reserveBatchEntriesLocked(entries []batchpkg.Entry, trusted
 		m.reserveEntryCapacityOnlyLocked(n)
 		return
 	}
-	if m.hasMatchingBatchWidthReserveLocked(entries, n) {
-		return
-	}
 	var genericAdd, u64Add int
 	for i := range entries {
 		if len(entries[i].Key) == appendOnlyInlineKeyLen {
@@ -2024,7 +2007,7 @@ func (m *AppendOnly) reserveBatchEntriesLocked(entries []batchpkg.Entry, trusted
 			genericAdd++
 		}
 	}
-	m.reserveAdditionalEntriesWithWidthsLocked(entries, n, genericAdd, u64Add, true)
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
 }
 
 func (m *AppendOnly) reserveIndexedBatchEntriesLocked(entries []batchpkg.Entry, idxs []int, trustedOrdered bool) {
@@ -2037,9 +2020,6 @@ func (m *AppendOnly) reserveIndexedBatchEntriesLocked(entries []batchpkg.Entry, 
 		m.reserveEntryCapacityOnlyLocked(n)
 		return
 	}
-	if m.hasMatchingBatchWidthReserveLocked(entries, n) {
-		return
-	}
 	var genericAdd, u64Add int
 	for _, idx := range idxs {
 		if len(entries[idx].Key) == appendOnlyInlineKeyLen {
@@ -2048,7 +2028,7 @@ func (m *AppendOnly) reserveIndexedBatchEntriesLocked(entries []batchpkg.Entry, 
 			genericAdd++
 		}
 	}
-	m.reserveAdditionalEntriesWithWidthsLocked(entries, n, genericAdd, u64Add, true)
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
 }
 
 func (m *AppendOnly) reserveSelectedBatchEntriesLocked(entries []batchpkg.Entry, selectors []int, selector int, count int, trustedOrdered bool) {
@@ -2058,9 +2038,6 @@ func (m *AppendOnly) reserveSelectedBatchEntriesLocked(entries []batchpkg.Entry,
 	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
 		m.clearBatchWidthReserveLocked()
 		m.reserveEntryCapacityOnlyLocked(count)
-		return
-	}
-	if m.hasMatchingBatchWidthReserveLocked(entries, count) {
 		return
 	}
 	var genericAdd, u64Add int
@@ -2079,7 +2056,7 @@ func (m *AppendOnly) reserveSelectedBatchEntriesLocked(entries []batchpkg.Entry,
 	if totalAdd > reserveCount {
 		reserveCount = totalAdd
 	}
-	m.reserveAdditionalEntriesWithWidthsLocked(entries, reserveCount, genericAdd, u64Add, true)
+	m.reserveAdditionalEntriesWithWidthsLocked(reserveCount, genericAdd, u64Add, true)
 	if totalAdd != reserveCount {
 		maxInt := int(^uint(0) >> 1)
 		if totalAdd > maxInt-m.count {
@@ -2104,10 +2081,10 @@ func (m *AppendOnly) ReserveEntryCapacity(additional int) {
 	m.mu.Unlock()
 }
 
-// ReserveBatchEntries reserves entry capacity and exact per-width hash-index
-// capacity for entries, allowing subsequent batch appliers or per-entry loops
-// at the same write offset to reuse the width counts without rescanning.
-func (m *AppendOnly) ReserveBatchEntries(entries []batchpkg.Entry, trustedSorted bool) {
+// BeginPerEntryBatchWidths records numeric-only per-width hash-index hints (no
+// slice or batch backing references) before a caller applies entries one op at
+// a time. Callers must pair with EndPerEntryBatchWidths.
+func (m *AppendOnly) BeginPerEntryBatchWidths(entries []batchpkg.Entry, trustedSorted bool) {
 	if m == nil || len(entries) == 0 {
 		return
 	}
@@ -2117,15 +2094,27 @@ func (m *AppendOnly) ReserveBatchEntries(entries []batchpkg.Entry, trustedSorted
 	m.mu.Unlock()
 }
 
-// ReserveIndexedBatchEntries reserves entry capacity and exact per-width
-// hash-index capacity for entries[idxs...].
-func (m *AppendOnly) ReserveIndexedBatchEntries(entries []batchpkg.Entry, idxs []int, trustedSorted bool) {
+// BeginPerEntryIndexedBatchWidths records numeric-only per-width hash-index
+// hints (no slice or batch backing references) before a caller applies
+// entries[idxs...] one op at a time. Callers must pair with
+// EndPerEntryBatchWidths.
+func (m *AppendOnly) BeginPerEntryIndexedBatchWidths(entries []batchpkg.Entry, idxs []int, trustedSorted bool) {
 	if m == nil || len(idxs) == 0 {
 		return
 	}
 	m.mu.Lock()
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
 	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
+	m.mu.Unlock()
+}
+
+// EndPerEntryBatchWidths clears any active numeric per-entry width reservation.
+func (m *AppendOnly) EndPerEntryBatchWidths() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 }
 

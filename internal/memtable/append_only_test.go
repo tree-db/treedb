@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -1958,6 +1959,65 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 		if countGenCapAfter != countGenCapBefore || mtCountOnlyMixed.latest.relocated.Load() != countGenRelocBefore {
 			t.Fatalf("count-only ReserveAdditionalEntries on mixed table grew unused generic index: cap %d->%d",
 				countGenCapBefore, countGenCapAfter)
+		}
+	})
+
+	t.Run("per_entry_width_hints_have_no_batch_pointers_and_clear_on_end", func(t *testing.T) {
+		entryType := reflect.TypeFor[batchpkg.Entry]()
+		entryPtrType := reflect.PointerTo(entryType)
+		entrySliceType := reflect.SliceOf(entryType)
+		aoType := reflect.TypeFor[AppendOnly]()
+		for i := 0; i < aoType.NumField(); i++ {
+			ft := aoType.Field(i).Type
+			if ft == entryType || ft == entryPtrType || ft == entrySliceType {
+				t.Fatalf("AppendOnly field %s (%v) retains a GC-visible batch.Entry reference", aoType.Field(i).Name, ft)
+			}
+		}
+
+		val := []byte("v")
+		mt := NewAppendOnlyWithEntryCapacity(16)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+		for i := 350; i >= 1; i-- {
+			var gk [12]byte
+			copy(gk[:4], "per:")
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			mt.Set(gk[:], val)
+			var uk [8]byte
+			binary.BigEndian.PutUint64(uk[:], uint64(500_000+i))
+			mt.Set(uk[:], val)
+		}
+		genCapBefore, _ := mt.LatestIndexCaps()
+		genRelocBefore := mt.latest.relocated.Load()
+
+		const subsetDeletes = 1024
+		fullEntries := make([]batchpkg.Entry, subsetDeletes*2)
+		idxs := make([]int, 0, subsetDeletes)
+		for i := 0; i < subsetDeletes; i++ {
+			var gk [12]byte
+			copy(gk[:4], "oth:")
+			binary.BigEndian.PutUint64(gk[4:], uint64(i+1))
+			fullEntries[2*i] = batchpkg.Entry{Type: batchpkg.OpDelete, Key: append([]byte(nil), gk[:]...)}
+
+			var uk [8]byte
+			binary.BigEndian.PutUint64(uk[:], uint64(600_000+subsetDeletes-i))
+			fullEntries[2*i+1] = batchpkg.Entry{Type: batchpkg.OpDelete, Key: append([]byte(nil), uk[:]...)}
+			idxs = append(idxs, 2*i+1)
+		}
+
+		mt.ReserveEntryCapacity(len(idxs))
+		mt.BeginPerEntryIndexedBatchWidths(fullEntries, idxs, false)
+		for _, idx := range idxs {
+			mt.Delete(fullEntries[idx].Key)
+		}
+		mt.EndPerEntryBatchWidths()
+
+		genCapAfter, _ := mt.LatestIndexCaps()
+		if genCapAfter != genCapBefore || mt.latest.relocated.Load() != genRelocBefore {
+			t.Fatalf("8-byte per-entry delete subset grew unused generic index: cap %d->%d", genCapBefore, genCapAfter)
+		}
+		if mt.batchReserveStart != 0 || mt.batchReserveEnd != 0 || mt.batchReserveGeneric != 0 || mt.batchReserveU64 != 0 {
+			t.Fatalf("EndPerEntryBatchWidths left stale numeric width reservation: start=%d end=%d gen=%d u64=%d",
+				mt.batchReserveStart, mt.batchReserveEnd, mt.batchReserveGeneric, mt.batchReserveU64)
 		}
 	})
 }

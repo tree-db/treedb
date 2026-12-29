@@ -14361,6 +14361,52 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	workerID int,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyGranuleScanResult, error) {
+	return typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
+		part,
+		names,
+		fields,
+		skipCols,
+		zonePreds,
+		filterOnlyColZonePreds,
+		keepBlock,
+		partRowCount,
+		partVisible,
+		baseBatch,
+		zcBatch,
+		cache,
+		partKey,
+		cacheable,
+		scratch,
+		cancelFlag,
+		workerID,
+		0,
+		0,
+		fn,
+	)
+}
+
+func typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	zonePreds []ColumnZonePredicate,
+	filterOnlyColZonePreds [][]int,
+	keepBlock []bool,
+	partRowCount int,
+	partVisible []bool,
+	baseBatch ProjectedColumnBatch,
+	zcBatch *ProjectedColumnBatch,
+	cache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+	scratch *typedColumnProjectedBatchScratch,
+	cancelFlag *atomic.Bool,
+	workerID int,
+	blockStart int,
+	blockEnd int,
+	fn func(workerID int, batch *ProjectedColumnBatch) error,
+) (typedColumnZeroCopyGranuleScanResult, error) {
 	if !cacheable || cache == nil || !cache.enabled() || scratch == nil || part == nil || part.Part == nil || len(names) == 0 || zcBatch == nil {
 		return typedColumnZeroCopyGranuleScanResult{}, nil
 	}
@@ -14572,12 +14618,23 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	zcBatch.DocIDs = nil
 
 	res := typedColumnZeroCopyGranuleScanResult{used: true}
+	startBlock := blockStart
+	if startBlock < 0 {
+		startBlock = 0
+	}
+	endBlock := blockEnd
+	if endBlock <= 0 || endBlock > numBlocks {
+		endBlock = numBlocks
+	}
+	if startBlock >= endBlock {
+		return res, nil
+	}
 	granuleKey := columnBlockCompactKey{
 		part: compactPart,
 		kind: columnBlockCacheKindGranule,
 	}
 
-	for bi := 0; bi < numBlocks; bi++ {
+	for bi := startBlock; bi < endBlock; bi++ {
 		if cancelFlag != nil && cancelFlag.Load() {
 			return res, nil
 		}
@@ -14869,6 +14926,84 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	verifyPayloadData func() error,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
+	return typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
+		parsed,
+		payloadAdapterOpts,
+		preNames,
+		preFields,
+		skipPre,
+		preFilterOnlyZonePreds,
+		payloadNames,
+		payloadFields,
+		skipPayload,
+		zonePreds,
+		resolvedNames,
+		finalFromPre,
+		finalFromPayload,
+		keepBlock,
+		partRowCount,
+		partVisible,
+		baseBatch,
+		zcPreBatch,
+		zcBatch,
+		payloadColsBuf,
+		cache,
+		partKey,
+		cacheable,
+		preScratch,
+		payloadScratch,
+		cancelFlag,
+		workerID,
+		0,
+		0,
+		preFilterGranule,
+		partDictFilter,
+		granuleDictColFilterCols,
+		granuleDictColFilter,
+		verifyPayloadCol,
+		verifyPayloadData,
+		fn,
+	)
+}
+
+func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
+	parsed *typedColumnAdapterProjectedPart,
+	payloadAdapterOpts typedColumnAdapterOptions,
+	preNames []string,
+	preFields []TypedStorageField,
+	skipPre []bool,
+	preFilterOnlyZonePreds [][]int,
+	payloadNames []string,
+	payloadFields []TypedStorageField,
+	skipPayload []bool,
+	zonePreds []ColumnZonePredicate,
+	resolvedNames []string,
+	finalFromPre []int,
+	finalFromPayload []int,
+	keepBlock []bool,
+	partRowCount int,
+	partVisible []bool,
+	baseBatch ProjectedColumnBatch,
+	zcPreBatch *ProjectedColumnBatch,
+	zcBatch *ProjectedColumnBatch,
+	payloadColsBuf *[]ProjectedColumnSlice,
+	cache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+	preScratch *typedColumnProjectedBatchScratch,
+	payloadScratch *typedColumnProjectedBatchScratch,
+	cancelFlag *atomic.Bool,
+	workerID int,
+	blockStart int,
+	blockEnd int,
+	preFilterGranule func(workerID int, batch *ProjectedColumnBatch) (bool, error),
+	partDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
+	granuleDictColFilterCols []string,
+	granuleDictColFilter func(workerID int, generation, partID uint64, partIdx int, col *ProjectedColumnSlice, visible []bool) bool,
+	verifyPayloadCol func(idx int) error,
+	verifyPayloadData func() error,
+	fn func(workerID int, batch *ProjectedColumnBatch) error,
+) (typedColumnZeroCopyPreFilterScanResult, error) {
 	if parsed == nil || parsed.part == nil || parsed.part.Part == nil || !cacheable || cache == nil || !cache.enabled() ||
 		preScratch == nil || payloadScratch == nil || zcPreBatch == nil || zcBatch == nil || len(preNames) == 0 || preFilterGranule == nil {
 		return typedColumnZeroCopyPreFilterScanResult{}, nil
@@ -15114,6 +15249,17 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	zcBatch.DocIDs = nil
 
 	res := typedColumnZeroCopyPreFilterScanResult{used: true}
+	startBlock := blockStart
+	if startBlock < 0 {
+		startBlock = 0
+	}
+	endBlock := blockEnd
+	if endBlock <= 0 || endBlock > numBlocks {
+		endBlock = numBlocks
+	}
+	if startBlock >= endBlock {
+		return res, nil
+	}
 	granuleKey := columnBlockCompactKey{
 		part: compactPart,
 		kind: columnBlockCacheKindGranule,
@@ -15126,7 +15272,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		verifiedPayloadCols = make([]bool, nPayload)
 	}
 
-	for bi := 0; bi < numBlocks; bi++ {
+	for bi := startBlock; bi < endBlock; bi++ {
 		if cancelFlag != nil && cancelFlag.Load() {
 			return res, nil
 		}
@@ -15272,7 +15418,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					return res, err
 				}
 				if partDictFilter != nil && !runPartDictFilter(partDictFilter, workerID, baseBatch.Generation, baseBatch.PartID, baseBatch.PartIdx, part) {
-					for rbi := bi; rbi < numBlocks; rbi++ {
+					for rbi := bi; rbi < endBlock; rbi++ {
 						desc := firstColBlocks[rbi].Descriptor
 						rg := int64(desc.LastGranule - desc.FirstGranule + 1)
 						res.granulesPruned += rg

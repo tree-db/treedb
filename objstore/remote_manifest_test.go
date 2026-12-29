@@ -4639,3 +4639,288 @@ func TestCanUseUnroutedOptionalMethod_BaseBackendEmbedding(t *testing.T) {
 		t.Fatalf("expected fenced GC to invoke PutIfMatch")
 	}
 }
+
+type digestOnlyMissingETagVRBackend struct {
+	*MemoryBackend
+	data          []byte
+	errOnTagged   error
+	fullReadCalls int
+	rangeCalls    int
+	seenETags     []string
+}
+
+func (b *digestOnlyMissingETagVRBackend) Get(_ context.Context, _ string) ([]byte, error) {
+	b.fullReadCalls++
+	return append([]byte(nil), b.data...), nil
+}
+
+func (b *digestOnlyMissingETagVRBackend) GetWithETag(_ context.Context, _ string) ([]byte, string, error) {
+	b.fullReadCalls++
+	return append([]byte(nil), b.data...), `"full-strong"`, nil
+}
+
+func (b *digestOnlyMissingETagVRBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.GetWithETag(ctx, key)
+}
+
+func (b *digestOnlyMissingETagVRBackend) GetRangeVerified(_ context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls++
+	b.seenETags = append(b.seenETags, expectedETag)
+	if offset == 0 && expectedETag != "" && b.errOnTagged != nil {
+		return RangeResponse{}, b.errOnTagged
+	}
+	end := offset + length
+	if end > int64(len(b.data)) {
+		end = int64(len(b.data))
+	}
+	return RangeResponse{
+		Data:      append([]byte(nil), b.data[offset:end]...),
+		TotalSize: int64(len(b.data)),
+		ETag:      "",
+	}, nil
+}
+
+func TestVerifyExistingObjectWithRangeSHA256_DigestOnlyMissingETagRetry(t *testing.T) {
+	ctx := context.Background()
+	data := bytes.Repeat([]byte("m"), int(verifyObjectChunkBytes)+16)
+	sha := sha256HexBytes(data)
+
+	t.Run("digest_only_retries_untagged_and_unpins", func(t *testing.T) {
+		b := &digestOnlyMissingETagVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			data:          data,
+			errOnTagged:   rangehttp.ErrMissingETag,
+		}
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "meta.tar.zst", int64(len(data)), sha, ObjectMeta{
+			Size: int64(len(data)),
+			ETag: `"head-strong"`,
+		}, false)
+		if err != nil {
+			t.Fatalf("verify failed: %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty after untagged retry", gotETag)
+		}
+		if b.fullReadCalls != 0 {
+			t.Fatalf("fullReadCalls=%d, want 0", b.fullReadCalls)
+		}
+		wantSeen := []string{`"head-strong"`, "", ""}
+		if len(b.seenETags) != len(wantSeen) {
+			t.Fatalf("seenETags=%v, want %v", b.seenETags, wantSeen)
+		}
+		for i := range wantSeen {
+			if b.seenETags[i] != wantSeen[i] {
+				t.Fatalf("seenETags[%d]=%q, want %q (all=%v)", i, b.seenETags[i], wantSeen[i], b.seenETags)
+			}
+		}
+	})
+
+	t.Run("genuine_stale_mismatch_not_retried", func(t *testing.T) {
+		b := &digestOnlyMissingETagVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			data:          data,
+			errOnTagged:   ErrRemoteSnapshotStale,
+		}
+		if _, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "meta.tar.zst", int64(len(data)), sha, ObjectMeta{
+			Size: int64(len(data)),
+			ETag: `"head-strong"`,
+		}, false); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("err=%v, want ErrPreconditionFailed", err)
+		}
+		if b.rangeCalls != 1 {
+			t.Fatalf("rangeCalls=%d, want 1 (must not retry genuine validator mismatch)", b.rangeCalls)
+		}
+	})
+
+	t.Run("require_etag_falls_back_to_full_read", func(t *testing.T) {
+		b := &digestOnlyMissingETagVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			data:          data,
+			errOnTagged:   rangehttp.ErrMissingETag,
+		}
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "seg.log", int64(len(data)), sha, ObjectMeta{
+			Size: int64(len(data)),
+			ETag: `"head-strong"`,
+		}, true)
+		if err != nil {
+			t.Fatalf("verify requireETag failed: %v", err)
+		}
+		if gotETag != `"full-strong"` || b.fullReadCalls != 1 || b.rangeCalls != 1 {
+			t.Fatalf("gotETag=%q fullReadCalls=%d rangeCalls=%d, want (\"full-strong\", 1, 1)", gotETag, b.fullReadCalls, b.rangeCalls)
+		}
+	})
+}
+
+type krHTTPRoutedVRWrapper struct {
+	*HTTPBackend
+	prefix      string
+	routedCalls atomic.Int64
+	getRngCalls atomic.Int64
+}
+
+func (w *krHTTPRoutedVRWrapper) k(key string) string { return w.prefix + key }
+
+func (w *krHTTPRoutedVRWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.HTTPBackend.Get(ctx, w.k(key))
+}
+
+func (w *krHTTPRoutedVRWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	w.getRngCalls.Add(1)
+	return w.HTTPBackend.GetRange(ctx, w.k(key), offset, length)
+}
+
+func (w *krHTTPRoutedVRWrapper) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.HTTPBackend.Stat(ctx, w.k(key))
+}
+
+func (w *krHTTPRoutedVRWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.HTTPBackend.Put(ctx, w.k(key), data, contentType)
+}
+
+func (w *krHTTPRoutedVRWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.HTTPBackend.PutIfAbsent(ctx, w.k(key), data, contentType)
+}
+
+type krHTTPRoutedVROnly struct {
+	*krHTTPRoutedVRWrapper
+}
+
+func (w *krHTTPRoutedVROnly) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.routedCalls.Add(1)
+	return w.HTTPBackend.GetRangeVerified(ctx, w.k(key), offset, length, expectedSize, expectedETag)
+}
+
+func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu   sync.Mutex
+		objs = map[string][]byte{}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			objs[key] = b
+			mu.Unlock()
+			w.Header().Set("ETag", `"`+sha256HexBytes(b)+`"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodHead:
+			mu.Lock()
+			b, ok := objs[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"`+sha256HexBytes(b)+`"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			b, ok := objs[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"`+sha256HexBytes(b)+`"`)
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(b)) {
+					if end >= int64(len(b)) {
+						end = int64(len(b)) - 1
+					}
+					slice := b[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(b)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+	baseWrap := &krHTTPRoutedVRWrapper{HTTPBackend: hb, prefix: "ns/"}
+	routedWrap := &krHTTPRoutedVROnly{krHTTPRoutedVRWrapper: baseWrap}
+
+	segData := []byte("translated-routed-range-segment-data")
+	segSHA := sha256HexBytes(segData)
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-rr"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	m, err := StageIncrementalSnapshot(ctx, nil, localDir, routedWrap, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-rr-http",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	objKey := "pfx/" + m.RemoteSegments[0].ObjectKey
+	// Plant different data at the untranslated key so any routing bypass fails loudly.
+	mu.Lock()
+	objs[objKey] = bytes.Repeat([]byte("Z"), len(segData))
+	mu.Unlock()
+
+	reader, err := NewCachedRangeReaderAt(routedWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
+		ETag:    m.RemoteSegments[0].ETag,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt routed: %v", err)
+	}
+	got := make([]byte, len(segData))
+	if _, err := reader.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt routed: %v", err)
+	}
+	_ = reader.Close()
+	if !bytes.Equal(got, segData) {
+		t.Fatalf("routed ReadAt=%q, want %q", got, segData)
+	}
+	if routedWrap.routedCalls.Load() == 0 {
+		t.Fatalf("expected GetRangeVerifiedRouted to be invoked")
+	}
+
+	// Opaque wrapper embedding *HTTPBackend without GetRangeVerifiedRouted must
+	// fall back to overridden GetRange rather than promoted HTTPBackend.GetRangeVerified.
+	fallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
+		ETag:    m.RemoteSegments[0].ETag,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt fallback: %v", err)
+	}
+	gotFB := make([]byte, len(segData))
+	if _, err := fallbackReader.ReadAt(gotFB, 0); err != nil {
+		t.Fatalf("ReadAt fallback: %v", err)
+	}
+	_ = fallbackReader.Close()
+	if !bytes.Equal(gotFB, segData) {
+		t.Fatalf("fallback ReadAt=%q, want %q", gotFB, segData)
+	}
+	if baseWrap.getRngCalls.Load() == 0 {
+		t.Fatalf("expected overridden GetRange fallback to be invoked")
+	}
+}

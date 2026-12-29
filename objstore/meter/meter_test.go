@@ -4391,3 +4391,127 @@ func TestGarbageCollectRemote_MeteredCASOnlyAllowUnfenced(t *testing.T) {
 		t.Fatalf("AllowUnfenced=true err=%v, want nil", err)
 	}
 }
+
+type routedOnlyCSPBackend struct {
+	mu               sync.Mutex
+	data             map[string][]byte
+	routedStreamHits atomic.Int64
+	putIfAbsentHits  atomic.Int64
+}
+
+func (b *routedOnlyCSPBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (b *routedOnlyCSPBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (b *routedOnlyCSPBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+
+func (b *routedOnlyCSPBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	sum := sha256.Sum256(v)
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: `"` + hex.EncodeToString(sum[:]) + `"`}, nil
+}
+
+func (b *routedOnlyCSPBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.putIfAbsentHits.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func (b *routedOnlyCSPBackend) PutIfMatch(_ context.Context, key string, data []byte, _, expectedETag string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, exists := b.data[key]
+	if !exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	curSum := sha256.Sum256(cur)
+	if `"`+hex.EncodeToString(curSum[:])+`"` != expectedETag {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func (b *routedOnlyCSPBackend) PutReaderIfAbsentRouted(_ context.Context, key string, r io.Reader, _ int64, _ string) (string, error) {
+	b.routedStreamHits.Add(1)
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = raw
+	sum := sha256.Sum256(raw)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func TestStageIncrementalSnapshot_MeteredRoutedOnlyConditionalStreamingPut(t *testing.T) {
+	ctx := context.Background()
+	raw := &routedOnlyCSPBackend{data: map[string][]byte{}}
+	wrapped, mb := WrapBackend(raw, Meta{Provider: "custom"})
+
+	segData := []byte("routed-only-conditional-streaming-put-payload")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-rcsp"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-rcsp",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != int64(len(segData)) {
+		t.Fatalf("unexpected RemoteSegments=%+v", m.RemoteSegments)
+	}
+	if raw.routedStreamHits.Load() != 1 {
+		t.Fatalf("routedStreamHits=%d, want 1", raw.routedStreamHits.Load())
+	}
+	st := mb.Snapshot().Ops[OpPutReaderIfAbsent]
+	if st.Calls != 1 || st.BytesIn != uint64(len(segData)) || st.Errors != 0 {
+		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=1 BytesIn=%d Errors=0", st, len(segData))
+	}
+}

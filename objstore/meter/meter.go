@@ -1277,6 +1277,54 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 	return etag, err
 }
 
+// putReaderIfAbsentRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It forwards objstore.RoutedConditionalStreamingPutBackend
+// independently of ConditionalStreamingPutBackend, as well as built-in
+// *objstore.HTTPBackend, *objstore.FSBackend, and *objstore.MemoryBackend
+// conditional streaming creates.
+func (b *MeteredBackend) putReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	var fn func(context.Context, string, io.Reader, int64, string) (string, error)
+	if rcsp, ok := b.inner.(objstore.RoutedConditionalStreamingPutBackend); ok {
+		fn = rcsp.PutReaderIfAbsentRouted
+	} else {
+		switch v := b.inner.(type) {
+		case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+			if csp, ok := v.(objstore.ConditionalStreamingPutBackend); ok {
+				fn = csp.PutReaderIfAbsent
+			}
+		}
+	}
+	if fn == nil {
+		return "", errors.ErrUnsupported
+	}
+	start := time.Now()
+	var (
+		etag string
+		err  error
+		bc   byteCounter
+	)
+	if r != nil {
+		var wrapped io.Reader
+		wrapped, bc = wrapPutReader(r)
+		etag, err = fn(ctx, key, wrapped, size, contentType)
+	} else {
+		etag, err = fn(ctx, key, nil, size, contentType)
+	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		var bytesIn uint64
+		if err == nil || errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+			if size >= 0 {
+				bytesIn = uint64(size)
+			} else if bc != nil {
+				bytesIn = bc.bytesRead()
+			}
+		}
+		b.meter.record(opPutReaderIfAbsent, bytesIn, 0, time.Since(start), err)
+	}
+	return etag, err
+}
+
 type countingReadCloser struct {
 	rc          io.ReadCloser
 	meter       *Meter

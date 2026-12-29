@@ -74,8 +74,17 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	if size < 0 {
 		return nil, fmt.Errorf("objstore: negative remote object size %d", size)
 	}
-	vr, _ := backend.(VerifiedRangeBackend)
-	source := rangeSource{backend: backend, verified: vr, key: cleanedKey, size: size, etag: opts.ETag}
+	var (
+		rvr RoutedVerifiedRangeBackend
+		vr  VerifiedRangeBackend
+	)
+	if v, ok := backend.(RoutedVerifiedRangeBackend); ok {
+		rvr = v
+	}
+	if canUseUnroutedOptionalMethod(backend, verifiedRangeBackendType) {
+		vr, _ = backend.(VerifiedRangeBackend)
+	}
+	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
 		PrefetchBlocks:      opts.PrefetchBlocks,
@@ -144,10 +153,11 @@ func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length 
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
-	backend  Backend
-	verified VerifiedRangeBackend
-	key      string
-	size     int64
+	backend        Backend
+	routedVerified RoutedVerifiedRangeBackend
+	verified       VerifiedRangeBackend
+	key            string
+	size           int64
 
 	etagMu sync.Mutex
 	etag   string
@@ -162,8 +172,21 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		raw      []byte
 		respETag string
 		err      error
+		handled  bool
 	)
-	if r.verified != nil {
+	if r.routedVerified != nil {
+		res, verr := r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
+		if !errors.Is(verr, errors.ErrUnsupported) {
+			if verr != nil {
+				// Never populate RAM or Disk cache on verification failure.
+				return nil, verr
+			}
+			raw = res.Data
+			respETag = res.ETag
+			handled = true
+		}
+	}
+	if !handled && r.verified != nil {
 		res, verr := r.verified.GetRangeVerified(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if verr != nil {
 			// Never populate RAM or Disk cache on verification failure.
@@ -171,7 +194,9 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		}
 		raw = res.Data
 		respETag = res.ETag
-	} else {
+		handled = true
+	}
+	if !handled {
 		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {
 			return nil, err

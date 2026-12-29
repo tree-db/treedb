@@ -31,15 +31,16 @@ func (w *wrap000) UnwrapTransparentBackend() objstore.Backend {
 }
 
 var (
-	_ objstore.Backend                        = (*MeteredBackend)(nil)
-	_ objstore.Backend                        = (*fullMeteredBackend)(nil)
-	_ objstore.VerifiedRangeBackend           = (*fullMeteredBackend)(nil)
-	_ objstore.GetWithETagBackend             = (*fullMeteredBackend)(nil)
-	_ objstore.ListBackend                    = (*fullMeteredBackend)(nil)
-	_ objstore.DeleteBackend                  = (*fullMeteredBackend)(nil)
-	_ objstore.ConditionalBackend             = (*fullMeteredBackend)(nil)
-	_ objstore.StreamingPutBackend            = (*fullMeteredBackend)(nil)
-	_ objstore.ConditionalStreamingPutBackend = (*fullMeteredBackend)(nil)
+	_ objstore.Backend                              = (*MeteredBackend)(nil)
+	_ objstore.Backend                              = (*fullMeteredBackend)(nil)
+	_ objstore.VerifiedRangeBackend                 = (*fullMeteredBackend)(nil)
+	_ objstore.GetWithETagBackend                   = (*fullMeteredBackend)(nil)
+	_ objstore.ListBackend                          = (*fullMeteredBackend)(nil)
+	_ objstore.DeleteBackend                        = (*fullMeteredBackend)(nil)
+	_ objstore.ConditionalBackend                   = (*fullMeteredBackend)(nil)
+	_ objstore.StreamingPutBackend                  = (*fullMeteredBackend)(nil)
+	_ objstore.ConditionalStreamingPutBackend       = (*fullMeteredBackend)(nil)
+	_ objstore.RoutedConditionalStreamingPutBackend = (*fullMeteredBackend)(nil)
 )
 
 const (
@@ -2869,4 +2870,394 @@ func (w *wrap125) GetRangeVerifiedRouted(ctx context.Context, key string, offset
 }
 func (w *wrap126) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
 	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+// Routed conditional streaming put forwarding lives on each unexported
+// wrapper struct (never on exported *MeteredBackend) so embedding
+// *MeteredBackend cannot promote it while independent
+// RoutedConditionalStreamingPutBackend works even when inner omits
+// ConditionalStreamingPutBackend.
+func (w *fullMeteredBackend) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap000) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap001) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap002) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap003) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap004) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap005) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap006) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap007) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap008) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap009) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap010) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap011) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap012) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap013) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap014) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap015) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap016) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap017) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap018) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap019) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap020) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap021) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap022) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap023) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap024) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap025) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap026) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap027) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap028) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap029) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap030) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap031) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap032) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap033) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap034) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap035) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap036) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap037) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap038) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap039) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap040) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap041) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap042) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap043) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap044) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap045) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap046) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap047) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap048) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap049) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap050) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap051) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap052) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap053) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap054) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap055) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap056) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap057) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap058) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap059) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap060) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap061) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap062) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap063) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap064) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap065) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap066) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap067) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap068) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap069) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap070) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap071) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap072) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap073) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap074) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap075) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap076) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap077) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap078) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap079) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap080) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap081) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap082) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap083) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap084) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap085) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap086) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap087) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap088) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap089) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap090) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap091) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap092) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap093) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap094) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap095) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap096) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap097) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap098) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap099) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap100) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap101) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap102) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap103) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap104) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap105) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap106) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap107) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap108) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap109) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap110) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap111) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap112) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap113) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap114) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap115) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap116) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap117) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap118) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap119) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap120) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap121) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap122) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap123) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap124) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap125) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap126) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
 }

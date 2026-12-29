@@ -743,6 +743,14 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			chunkLen = rem
 		}
 		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
+		if !requireETag && verifiedETag != "" && errors.Is(vrErr, rangehttp.ErrMissingETag) {
+			// Digest-only verification: retry this chunk once without a
+			// validator and clear the pinned ETag for remaining chunks so
+			// untagged 206 responses still verify total size and SHA-256.
+			verifiedETag = ""
+			anyNonStrongETag = true
+			resp, vrErr = vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, "")
+		}
 		if vrErr != nil {
 			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
 				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
@@ -770,10 +778,12 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			// verified range bytes without requiring a strong ETag, keeping
 			// total-size, chunk-length, and final SHA-256 checks.
 			anyNonStrongETag = true
-		} else if verifiedETag == "" {
-			verifiedETag = respETag
-		} else if !etagsMatch(respETag, verifiedETag) {
-			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
+		} else if !anyNonStrongETag {
+			if verifiedETag == "" {
+				verifiedETag = respETag
+			} else if !etagsMatch(respETag, verifiedETag) {
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
+			}
 		}
 		if int64(len(resp.Data)) != chunkLen {
 			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
@@ -2157,27 +2167,41 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				uploadCtx := withPrecomputedSHA256(workCtx, f, 0, size, sha)
 
 				if hasAuthCond {
+					runCondStream := func(fn func(context.Context, string, io.Reader, int64, string) (string, error)) (string, error) {
+						var (
+							etag string
+							err  error
+						)
+						for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
+							if attempt > 0 {
+								if err := sleepConditionalConflictBackoff(workCtx, attempt-1); err != nil {
+									return "", err
+								}
+								if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+									return "", fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
+								}
+							}
+							etag, err = fn(uploadCtx, fullKey, f, size, "application/octet-stream")
+							if err == nil || !errors.Is(err, ErrConditionalRequestConflict) {
+								break
+							}
+						}
+						return etag, err
+					}
 					var (
 						putETag string
 						putErr  error
 					)
-					for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
-						if attempt > 0 {
-							if err := sleepConditionalConflictBackoff(workCtx, attempt-1); err != nil {
-								return RemoteObjectRef{}, err
-							}
+					if hasAuthCondStreamRouted {
+						putETag, putErr = runCondStream(authCondStreamRouted.PutReaderIfAbsentRouted)
+						if errors.Is(putErr, errors.ErrUnsupported) && hasAuthCondStream {
 							if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
 								return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
 							}
+							putETag, putErr = runCondStream(authCondStream.PutReaderIfAbsent)
 						}
-						if hasAuthCondStreamRouted {
-							putETag, putErr = authCondStreamRouted.PutReaderIfAbsentRouted(uploadCtx, fullKey, f, size, "application/octet-stream")
-						} else {
-							putETag, putErr = authCondStream.PutReaderIfAbsent(uploadCtx, fullKey, f, size, "application/octet-stream")
-						}
-						if putErr == nil || !errors.Is(putErr, ErrConditionalRequestConflict) {
-							break
-						}
+					} else {
+						putETag, putErr = runCondStream(authCondStream.PutReaderIfAbsent)
 					}
 					if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
 						putETag = normalizeETag(putETag)
@@ -3031,6 +3055,7 @@ var (
 	getWithETagBackendType   = reflect.TypeOf((*GetWithETagBackend)(nil)).Elem()
 	streamPutBackendType     = reflect.TypeOf((*StreamingPutBackend)(nil)).Elem()
 	condStreamPutBackendType = reflect.TypeOf((*ConditionalStreamingPutBackend)(nil)).Elem()
+	verifiedRangeBackendType = reflect.TypeOf((*VerifiedRangeBackend)(nil)).Elem()
 )
 
 // canUseUnroutedOptionalMethod reports whether the optional method set
@@ -3041,6 +3066,10 @@ var (
 // (directly or through nested anonymous structs) that implements ifaceType.
 // Embedding base Backend alone cannot promote optional methods, so wrappers
 // embedding base Backend and implementing ifaceType explicitly are allowed.
+// Wrappers that embed a backend implementing ifaceType must opt into the
+// corresponding explicit Routed* interface (or UnwrapTransparentBackend) even
+// if they override the unrouted method, because Go reflection provides no
+// spec-guaranteed way to distinguish explicit overrides from promoted methods.
 func canUseUnroutedOptionalMethod(b Backend, ifaceType reflect.Type) bool {
 	if b == nil {
 		return false

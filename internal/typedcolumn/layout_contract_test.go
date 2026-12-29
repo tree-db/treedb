@@ -1420,13 +1420,7 @@ func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
 		// Duplicate empty-named aux dictionary entries must still fail closed on decode.
 		dupContract := contract
 		dupContract.AuxDictionaries = append(append([]ColumnPartLayoutContractAuxDictionary(nil), contract.AuxDictionaries...), aux)
-		dupImg := cloneColumnPartImageBytes(image)
-		dictContractV3RewriteLayoutContractInImage(t, &dupImg, dupContract)
-		contractSec, err := dupImg.LayoutContractSection()
-		if err != nil {
-			t.Fatalf("LayoutContractSection: %v", err)
-		}
-		if _, err := DecodeColumnPartLayoutContract(dupImg.sectionBytes(contractSec)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		if _, err := DecodeColumnPartLayoutContract(encodeLayoutContractForTest(t, dupContract)); err == nil || !strings.Contains(err.Error(), "duplicate") {
 			t.Fatalf("duplicate empty aux dict decode err=%v want duplicate error", err)
 		}
 	})

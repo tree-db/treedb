@@ -142,20 +142,7 @@ func memTableColIsJSON(tbl *memTable, id *IdentExpr) bool {
 	if !ok || slot < 0 {
 		return false
 	}
-	if slot < len(tbl.asJSONBCols) && tbl.asJSONBCols[slot] {
-		return true
-	}
-	checkType := func(t string) bool {
-		u := strings.ToUpper(strings.TrimSpace(t))
-		return u == "JSON" || u == "JSONB"
-	}
-	if slot < len(tbl.dbTypes) && checkType(tbl.dbTypes[slot]) {
-		return true
-	}
-	if slot < len(tbl.scalarTypes) && checkType(tbl.scalarTypes[slot]) {
-		return true
-	}
-	return false
+	return tbl.isDecodedJSON(slot)
 }
 
 func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {

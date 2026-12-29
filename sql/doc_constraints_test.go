@@ -2398,6 +2398,49 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #46 (Codex P2 PRRT_kwDOWSOVKs7J2WXB + PRRT_kwDOWSOVKs7J2WXD):
+			// (a) UPDATE ... FROM derived CAST(... AS JSONB) must NOT double-encode serialized JSON text.
+			if _, err := db.ExecContext(ctx, `UPDATE json_sel_dst AS dst SET payload = s.payload FROM (SELECT CAST('{"x":1}' AS JSONB) AS payload) AS s WHERE dst.id = 50`); err != nil {
+				t.Fatalf("UPDATE FROM derived CAST JSONB: %v", err)
+			}
+			if got, ok := readDstPayload(50); !ok || got != `{"x":1}` {
+				t.Fatalf("json_sel_dst(50).payload after UPDATE FROM CAST = (%q, ok=%v), want {\"x\":1}", got, ok)
+			}
+			// (b) INSERT ... SELECT payload->'x' preserves JSON strings; payload->>'x' remains text extraction.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_src (id, payload) VALUES (60, '{"x":"123"}'), (61, '{"x":"hello"}')`); err != nil {
+				t.Fatalf("seed json_sel_src 60/61: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id, payload->'x' FROM json_sel_src WHERE id IN (60, 61)`); err != nil {
+				t.Fatalf("INSERT ... SELECT payload->'x': %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{60, `"123"`},
+				{61, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from ->'x' = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 62, payload->>'x' FROM json_sel_src WHERE id = 61`); err == nil {
+				t.Fatalf("expected payload->>'x' of \"hello\" to fail raw JSON validation")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 63, payload->>'x' FROM json_sel_src WHERE id = 60`); err != nil {
+				t.Fatalf("INSERT ... SELECT payload->>'x' of \"123\": %v", err)
+			}
+			if got, ok := readDstPayload(63); !ok || got != `123` {
+				t.Fatalf("json_sel_dst(63).payload from ->>'x' = (%q, ok=%v), want 123", got, ok)
+			}
+			// (c) Sibling UPDATE ... FROM src.payload->'x' preserves JSON string scalar.
+			if _, err := db.ExecContext(ctx, `UPDATE json_sel_dst AS dst SET payload = src.payload->'x' FROM json_sel_src AS src WHERE dst.id = 50 AND src.id = 60`); err != nil {
+				t.Fatalf("UPDATE FROM src.payload->'x': %v", err)
+			}
+			if got, ok := readDstPayload(50); !ok || got != `"123"` {
+				t.Fatalf("json_sel_dst(50).payload after UPDATE FROM ->'x' = (%q, ok=%v), want \"123\"", got, ok)
+			}
 		})
 	}
 }

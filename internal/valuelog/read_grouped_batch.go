@@ -128,7 +128,7 @@ func (f *File) readViaMmapAppendGroupedRecordBatchBounded(ptrs []page.ValuePtr, 
 		return false, nil
 	}
 
-	header := data[start : start+HeaderSize]
+	header := data[start : start+HeaderSize : start+HeaderSize]
 	valueLen := binary.LittleEndian.Uint32(header[16:20])
 	if recordSizeExceedsMax(valueLen) {
 		return true, ErrRecordTooLarge
@@ -141,13 +141,13 @@ func (f *File) readViaMmapAppendGroupedRecordBatchBounded(ptrs []page.ValuePtr, 
 	if !fullRangeReadable || end > int64(len(data)) {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
-			header = data[start : start+HeaderSize]
+			header = data[start : start+HeaderSize : start+HeaderSize]
 		} else {
 			f.mmapReadMissOutOfRange.Add(1)
 			return false, nil
 		}
 	}
-	payload := data[start+HeaderSize : end]
+	payload := data[start+HeaderSize : end : end]
 	return true, f.appendGroupedRecordBatchFromRecordBounded(header, payload, ptrs, verifyCRC, dst, budget)
 }
 

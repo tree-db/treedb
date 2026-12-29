@@ -2288,6 +2288,13 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 	return nil
 }
 
+func rowColumnNeedsQueryCoercion(col collections.RowColumnDef) bool {
+	return col.Type == collections.RowColBytes ||
+		col.Type == collections.RowColUint64 ||
+		col.Type == collections.RowColFloat64 ||
+		(col.Type == collections.RowColJSON && col.ArrayElementType != "")
+}
+
 func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v query.Value) query.Value {
 	if v.IsNullOrMissing() {
 		return v
@@ -8852,6 +8859,85 @@ func materializeDirectPKOutCols(
 	return cp
 }
 
+const docConstraintsTempRowSchemaCacheSlots = 64
+
+type docConstraintsTempRowSchemaEntry struct {
+	dc     collections.DocumentConstraints
+	schema *collections.RowSchema
+}
+
+var docConstraintsTempRowSchemaCache [docConstraintsTempRowSchemaCacheSlots]atomic.Pointer[docConstraintsTempRowSchemaEntry]
+
+func fnv64aAddByteSQL(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * 1099511628211
+}
+
+func fnv64aAddStringSQL(h uint64, s string) uint64 {
+	h = fnv64aAddByteSQL(h, 0xff)
+	for i := 0; i < len(s); i++ {
+		h = fnv64aAddByteSQL(h, s[i])
+	}
+	return fnv64aAddByteSQL(h, 0xfe)
+}
+
+func docConstraintsHashSQL(dc *collections.DocumentConstraints) uint64 {
+	var h uint64 = 14695981039346656037
+	if dc.OrderedPrimaryKeyIDs {
+		h = fnv64aAddByteSQL(h, 1)
+	} else {
+		h = fnv64aAddByteSQL(h, 0)
+	}
+	for i := range dc.Columns {
+		col := &dc.Columns[i]
+		h = fnv64aAddStringSQL(h, col.Name)
+		h = fnv64aAddStringSQL(h, string(col.Type))
+		h = fnv64aAddStringSQL(h, col.DeclaredType)
+		var flags byte
+		if col.FoldName {
+			flags |= 1 << 0
+		}
+		if col.NotNull {
+			flags |= 1 << 1
+		}
+		if col.PrimaryKey {
+			flags |= 1 << 2
+		}
+		if col.AutoIncrement {
+			flags |= 1 << 3
+		}
+		h = fnv64aAddByteSQL(h, flags)
+		if col.DefaultExpr != "" {
+			h = fnv64aAddStringSQL(h, col.DefaultExpr)
+		}
+	}
+	return h
+}
+
+func docConstraintsTempRowSchemaCached(dc *collections.DocumentConstraints) *collections.RowSchema {
+	if dc == nil || !dc.OrderedPrimaryKeyIDs || len(dc.Columns) == 0 {
+		return nil
+	}
+	slot := docConstraintsHashSQL(dc) & (docConstraintsTempRowSchemaCacheSlots - 1)
+	if cached := docConstraintsTempRowSchemaCache[slot].Load(); cached != nil && equalDocumentConstraints(&cached.dc, dc) {
+		return cached.schema
+	}
+	cols := make([]collections.RowColumnDef, len(dc.Columns))
+	for i := range dc.Columns {
+		cols[i] = dc.Columns[i].ToRowColumnDef()
+	}
+	schema := &collections.RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	}
+	entry := &docConstraintsTempRowSchemaEntry{
+		dc:     *cloneDocumentConstraints(dc),
+		schema: schema,
+	}
+	docConstraintsTempRowSchemaCache[slot].Store(entry)
+	return schema
+}
+
 // tryExecuteDirectPKPointSelectInTx handles simple single-table, single-PK
 // (or _id) equality point lookups directly via tx.GetInto + RowSchemaFastProjection
 // without running selectCompiler.buildPlan() or query.CompileExpr().
@@ -8877,9 +8963,18 @@ func tryExecuteDirectPKPointSelectInTx(
 		len(sel.Select) == 0 || sel.Where == nil {
 		return nil, nil, nil, false, nil
 	}
-	schema := txMeta.Options.RowSchema
-	if col == nil || schema == nil {
+	if col == nil {
 		return nil, nil, nil, false, nil
+	}
+	if tx != nil && !tx.CanDirectProjectCollection(sel.From.Name, col) {
+		return nil, nil, nil, false, nil
+	}
+	schema := txMeta.Options.RowSchema
+	if schema == nil {
+		schema = docConstraintsTempRowSchemaCached(txMeta.Options.DocumentConstraints)
+		if schema == nil {
+			return nil, nil, nil, false, nil
+		}
 	}
 	docFmt := docFormatForTx(col, txMeta)
 	if docFmt != collections.DocumentFormatTemplateV1 {
@@ -8975,11 +9070,14 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 	}
 	if shape != nil && shape.eligible && !shapeHasQualifiedUnaliased && len(shape.preds) == 1 && shape.preds[0].op == query.OpEq {
-		fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK(shape.colNames, slotStack[:0])
+		fp, pkCol, ok := col.BuildDirectPKFastProjectionWithPK(shape.colNames, slotStack[:0])
 		if ok && fp.MatchesSchema(schema) && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
 			hasFastProj = true
 			fastProj = fp
 		} else {
+			if ok && !fp.MatchesSchema(schema) {
+				return nil, nil, nil, false, nil
+			}
 			if !schema.OrderedPrimaryKeyIDs {
 				return nil, nil, nil, false, nil
 			}
@@ -9147,10 +9245,21 @@ func tryExecuteDirectPKPointSelectInTx(
 			}
 		}
 		if len(nonIDCols) > 0 {
-			fp, ok := col.BuildRowSchemaFastProjection(nonIDCols, slotStack[:0])
-			if ok && fp.MatchesSchema(schema) {
+			fp, ok := col.BuildDirectPKFastProjection(nonIDCols, slotStack[:0])
+			if ok {
+				if !fp.MatchesSchema(schema) {
+					return nil, nil, nil, false, nil
+				}
 				fastProj = fp
 				hasFastProj = true
+			}
+		}
+	}
+
+	if txMeta.Options.RowSchema == nil && !hasFastProj {
+		for _, cn := range nonIDCols {
+			if colDef, ok := rowSchemaColumnByName(schema, cn); ok && rowColumnNeedsQueryCoercion(colDef) {
+				return nil, nil, nil, false, nil
 			}
 		}
 	}
@@ -9303,7 +9412,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			stagedRaw, hasStaged = lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, pointID)
 		}
 		if hasStaged {
-			if err := extractJSONFieldsForTx(stagedRaw, escapeLiteralProjectorPaths(nonIDCols), schema, nonIDVals); err != nil {
+			if err := extractJSONFieldsForTx(stagedRaw, escapeLiteralProjectorPaths(nonIDCols), txMeta.Options.RowSchema, nonIDVals); err != nil {
 				releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 				return nil, nil, nil, true, err
 			}
@@ -9344,6 +9453,11 @@ func tryExecuteDirectPKPointSelectInTx(
 				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, projCols, scalars, nonIDVals); ferr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, ferr
+				}
+				if txMeta.Options.RowSchema != nil {
+					for j, path := range nonIDCols {
+						nonIDVals[j] = coerceRowSchemaQueryValue(txMeta.Options.RowSchema, path, nonIDVals[j])
+					}
 				}
 			}
 		}

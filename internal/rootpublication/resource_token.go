@@ -522,7 +522,11 @@ type StableResourceSpec struct {
 	// persisted before capture. A later coalesced frontier is not covered and
 	// must still execute SyncThrough on the pinned identity.
 	ContentSynced bool
-	OnRelease     func()
+	// AllRelaxedFrames records producer proof that every command-WAL frame in a
+	// sealed segment was written with CommandDurabilityRelaxed in this process.
+	// Mixed durable+relaxed or recovered segments leave this false.
+	AllRelaxedFrames bool
+	OnRelease        func()
 	// OriginalObservation transfers one already-observed producer edge on
 	// successful construction. Its typed cleanup stays at this exact registry;
 	// arbitrary legacy callbacks retain their existing void contract.
@@ -583,6 +587,7 @@ type StableResourceToken struct {
 	sync               resourceOperation
 	syncedFrontier     DurableFrontier
 	hasSyncedFrontier  bool
+	allRelaxedFrames   bool
 	writebackEligible  bool
 	onRelease          func()
 	releaseObservation *IdentityPinRegistry
@@ -773,7 +778,7 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 		identity: identity, frontier: cloneDurableFrontier(spec.Frontier), digest: spec.Digest,
 		reachability: spec.Reachability, logicalObligations: logicalObligations,
 		stability: stability, namespace: spec.Namespace, pinned: pinned, sharedPinnedFile: sharedFile, pinnedRefs: pinnedRefs,
-		flush: flush, sync: syncThrough, writebackEligible: writebackEligible, onRelease: spec.OnRelease, identityPin: identityPin,
+		flush: flush, sync: syncThrough, allRelaxedFrames: spec.AllRelaxedFrames, writebackEligible: writebackEligible, onRelease: spec.OnRelease, identityPin: identityPin,
 		releaseObservation: spec.releaseObservation, physicalBacking: spec.physicalBacking, ownedOperations: spec.OwnedOperations,
 	}
 	if spec.ContentSynced {
@@ -867,7 +872,7 @@ func (token *StableResourceToken) cloneSharedPinnedDirectory(logicalLane, resour
 		directory: directory,
 		stability: token.stability, namespace: token.namespace, pinned: token.pinned, sharedPinnedFile: token.sharedPinnedFile, pinnedRefs: token.pinnedRefs,
 		flush: token.flush, sync: token.sync,
-		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, writebackEligible: token.writebackEligible,
+		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, allRelaxedFrames: token.allRelaxedFrames, writebackEligible: token.writebackEligible,
 		onRelease: onRelease, identityPin: identityPin, physicalBacking: token.physicalBacking, observationCleanup: observation,
 	}
 	cloned.diagnostics = token.diagnostics
@@ -892,7 +897,10 @@ func validateDiagnosticPath(path string) error {
 	return nil
 }
 
-func (token *StableResourceToken) Kind() ResourceKind       { return token.kind }
+func (token *StableResourceToken) Kind() ResourceKind { return token.kind }
+func (token *StableResourceToken) AllRelaxedFrames() bool {
+	return token != nil && token.allRelaxedFrames
+}
 func (token *StableResourceToken) LogicalLane() string      { return token.logicalLane }
 func (token *StableResourceToken) ResourceID() string       { return token.resourceID }
 func (token *StableResourceToken) Generation() uint64       { return token.generation }

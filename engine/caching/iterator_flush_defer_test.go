@@ -13,7 +13,8 @@ import (
 
 type deferredCleanupTestBackend struct {
 	*MockBackend
-	cleanupCalls atomic.Int32
+	cleanupCalls     atomic.Int32
+	incompleteFirstN atomic.Int32
 }
 
 func (b *deferredCleanupTestBackend) PrepareCommandWALCoveredPrefixCleanup() (bool, error) {
@@ -21,7 +22,10 @@ func (b *deferredCleanupTestBackend) PrepareCommandWALCoveredPrefixCleanup() (bo
 }
 
 func (b *deferredCleanupTestBackend) CleanupCommandWALCoveredPrefix() (bool, error) {
-	b.cleanupCalls.Add(1)
+	n := b.cleanupCalls.Add(1)
+	if n <= b.incompleteFirstN.Load() {
+		return false, nil
+	}
 	return true, nil
 }
 
@@ -340,4 +344,350 @@ func TestAutoCheckpointLoop_DefersCommandWALCleanupForCOWIterators(t *testing.T)
 	if got := cache.activeForegroundIterators.Load(); got != 0 {
 		t.Fatalf("failed COW Iterator leaked activeForegroundIterators=%d want 0", got)
 	}
+}
+
+func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterators(t *testing.T) {
+	t.Run("age_bound", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		var currentWALBytes atomic.Int64
+		currentWALBytes.Store(4 << 20)
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(100 * time.Millisecond))
+		db.StartAutoCheckpoint(0, 64<<20, 10*time.Second)
+
+		// Hold overlapping foreground iterators continuously so activeForegroundIterators
+		// never drops to 0.
+		it1, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator 1: %v", err)
+		}
+		defer func() { _ = it1.Close() }()
+
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		db.requestCommandWALCleanup()
+
+		// Initially deferred while age < 100ms.
+		time.Sleep(30 * time.Millisecond)
+		if got := backend.cleanupCalls.Load(); got != 0 {
+			t.Fatalf("expected initial deferral while iterator active, got %d cleanup call(s)", got)
+		}
+
+		// Keep overlapping iterators alive past the deferral timeout; bounded retry must run cleanup.
+		it2, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator 2: %v", err)
+		}
+		defer func() { _ = it2.Close() }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		completed := false
+		for time.Now().Before(deadline) {
+			if db.commandWALCleanupCompletions.Load() > beforeCompletions {
+				completed = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !completed {
+			t.Fatalf("expected bounded deferral cleanup completion within deadline; calls=%d completions=%d pending=%v", backend.cleanupCalls.Load(), db.commandWALCleanupCompletions.Load(), db.commandWALCleanupPending.Load())
+		}
+		if got := backend.cleanupCalls.Load(); got == 0 {
+			t.Fatalf("expected bounded deferral to run command-WAL cleanup despite sustained active iterators")
+		}
+		if db.commandWALCleanupDeferredSince.Load() != nil {
+			t.Fatalf("expected deferral timestamp cleared after cleanup completed")
+		}
+	})
+
+	t.Run("incomplete_attempt_keeps_retry_armed_with_idle_timer_and_active_iterator", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		backend.incompleteFirstN.Store(1) // first attempt returns incomplete (retryable pin/stale proof)
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		var currentWALBytes atomic.Int64
+		currentWALBytes.Store(4 << 20)
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
+		it, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		// Use a long deferral timeout (2s) with an already-expired deferral start
+		// and latched pending cleanup debt BEFORE starting the worker so an early
+		// wake-up cannot observe empty debt and clear commandWALCleanupDeferredSince.
+		// Attempt 1 runs immediately; if an incomplete attempt wrongly cleared
+		// commandWALCleanupDeferredSince, attempt 2 would be delayed by a second
+		// full 2s deferral window instead of completing on the next 250ms retry tick.
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(2 * time.Second))
+		expired := time.Now().Add(-3 * time.Second)
+		db.commandWALCleanupDeferredSince.Store(&expired)
+		db.commandWALCleanupPending.Store(true)
+		db.autoCheckpointIdlePending.Store(true)
+
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		start := time.Now()
+		// Periodic checkpoints disabled (interval=0), idle timer active (50ms) so every
+		// idle tick re-arms while the foreground iterator stays open. Do NOT call
+		// wakeAutoCheckpointWorker(): worker startup runs attempt 1 and the retry
+		// timer itself must drive attempt 2.
+		db.StartAutoCheckpoint(0, 64<<20, 50*time.Millisecond)
+
+		// Must complete well inside the 2s deferral timeout (within ~1.2s, proving
+		// attempt 2 did NOT restart a fresh 2s deferral window after incomplete attempt 1).
+		deadline := start.Add(1200 * time.Millisecond)
+		completed := false
+		for time.Now().Before(deadline) {
+			if db.commandWALCleanupCompletions.Load() > beforeCompletions {
+				completed = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !completed {
+			t.Fatalf("expected incomplete cleanup attempt to complete within deadline despite armed idle timer and active iterator; calls=%d completions=%d pending=%v elapsed=%v", backend.cleanupCalls.Load(), db.commandWALCleanupCompletions.Load(), db.commandWALCleanupPending.Load(), time.Since(start))
+		}
+		if got := backend.cleanupCalls.Load(); got < 2 {
+			t.Fatalf("expected incomplete cleanup attempt to keep deferral deadline and retry immediately despite armed idle timer and active iterator; calls=%d pending=%v elapsed=%v", got, db.commandWALCleanupPending.Load(), time.Since(start))
+		}
+		if db.commandWALCleanupPending.Load() {
+			t.Fatalf("expected commandWALCleanupPending cleared after retry completed")
+		}
+		if db.commandWALCleanupDeferredSince.Load() != nil {
+			t.Fatalf("expected commandWALCleanupDeferredSince cleared after retry completed")
+		}
+	})
+
+	t.Run("disabled_size_threshold_not_overridden_by_second_start", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		// Large WAL bytes that would exceed a later positive maxWALBytes/2, but the
+		// worker is configured with maxWALBytes=0 (size threshold disabled).
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return 64 << 20 }, nil)
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(250 * time.Millisecond))
+
+		// First StartAutoCheckpoint configures the worker with maxWALBytes=0.
+		db.StartAutoCheckpoint(5*time.Second, 0, 0)
+		// Second StartAutoCheckpoint supplies a positive maxWALBytes, which must NOT
+		// override the already-configured worker's disabled size threshold.
+		db.StartAutoCheckpoint(5*time.Second, 8<<20, 0)
+
+		it, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		db.requestCommandWALCleanup()
+
+		// Must remain deferred while age < 250ms despite 64MiB WAL > (8MiB/2).
+		time.Sleep(80 * time.Millisecond)
+		if got := backend.cleanupCalls.Load(); got != 0 {
+			t.Fatalf("expected worker with disabled size threshold to keep deferring before age bound, got %d cleanup call(s)", got)
+		}
+
+		// Once the 250ms age bound expires, cleanup must run and complete.
+		deadline := time.Now().Add(2 * time.Second)
+		completed := false
+		for time.Now().Before(deadline) {
+			if db.commandWALCleanupCompletions.Load() > beforeCompletions {
+				completed = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !completed {
+			t.Fatalf("expected age-bound cleanup completion after deferral timeout; calls=%d completions=%d", backend.cleanupCalls.Load(), db.commandWALCleanupCompletions.Load())
+		}
+	})
+
+	t.Run("wal_bytes_bound", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		var currentWALBytes atomic.Int64
+		currentWALBytes.Store(4 << 20)
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(30 * time.Second))
+		db.StartAutoCheckpoint(0, 64<<20, 10*time.Second)
+
+		it, err := db.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		db.requestCommandWALCleanup()
+		time.Sleep(50 * time.Millisecond)
+		if got := backend.cleanupCalls.Load(); got != 0 {
+			t.Fatalf("expected deferral below maxWALBytes/2, got %d cleanup call(s)", got)
+		}
+
+		// Cross maxWALBytes/2 (32 MiB): cleanup must proceed even though age bound (30s) has not elapsed.
+		currentWALBytes.Store(32 << 20)
+		db.wakeAutoCheckpointWorker()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if backend.cleanupCalls.Load() > 0 && !db.commandWALCleanupPending.Load() {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if got := backend.cleanupCalls.Load(); got == 0 {
+			t.Fatalf("expected retained WAL bytes >= maxWALBytes/2 to override iterator deferral")
+		}
+	})
+
+	t.Run("incomplete_backend_applies_capped_backoff_and_resets_on_success", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		backend.incompleteFirstN.Store(1000) // persistently incomplete while pinned
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		// Drive backoff with a deterministic controllable monotonic clock so
+		// scheduler jitter never causes premature timer retries or missed backoff
+		// publication checks.
+		baseNow := time.Now()
+		var offsetNanos atomic.Int64
+		nowFn := func() time.Time {
+			return baseNow.Add(time.Duration(offsetNanos.Load()))
+		}
+		db.commandWALCleanupNow.Store(&nowFn)
+
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return 0 }, nil)
+		db.commandWALCleanupBackoffMinNanos.Store(int64(80 * time.Millisecond))
+		db.commandWALCleanupBackoffMaxNanos.Store(int64(320 * time.Millisecond))
+		db.StartAutoCheckpoint(0, 64<<20, 0)
+
+		waitUntil := func(cond func() bool, msg string) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if cond() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %s (calls=%d retries=%d skipped=%d backoff=%v)",
+				msg, backend.cleanupCalls.Load(), db.commandWALCleanupRetries.Load(),
+				db.commandWALCleanupSkippedDuringBackoff.Load(), time.Duration(db.commandWALCleanupBackoffNanos.Load()))
+		}
+
+		db.requestCommandWALCleanup()
+		// Wait for attempt 1 AND its backoff publication (retries is incremented
+		// strictly after noteCommandWALCleanupBackoff stores backoff + deadline).
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 1 }, "attempt 1 backoff publication")
+		if got := backend.cleanupCalls.Load(); got != 1 {
+			t.Fatalf("expected attempt 1 immediately, got %d", got)
+		}
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 80*time.Millisecond {
+			t.Fatalf("attempt 1 backoff = %v, want 80ms", got)
+		}
+
+		// Wake the worker before the deadline expires; verify the worker actually
+		// processed the wake and skipped backend cleanup during backoff.
+		beforeSkipped := db.commandWALCleanupSkippedDuringBackoff.Load()
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupSkippedDuringBackoff.Load() > beforeSkipped }, "worker backoff skip acknowledgement")
+		if got := backend.cleanupCalls.Load(); got != 1 {
+			t.Fatalf("expected wakeup during backoff to skip backend cleanup, got %d calls", got)
+		}
+
+		// Advance past 80ms -> attempt 2 publishes 160ms backoff.
+		offsetNanos.Add(int64(81 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 2 }, "attempt 2 backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 160*time.Millisecond {
+			t.Fatalf("attempt 2 backoff = %v, want 160ms", got)
+		}
+
+		// Advance past 160ms -> attempt 3 publishes 320ms backoff (at cap).
+		offsetNanos.Add(int64(161 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 3 }, "attempt 3 backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 320*time.Millisecond {
+			t.Fatalf("attempt 3 backoff = %v, want 320ms", got)
+		}
+
+		// Advance past 320ms -> attempt 4 remains capped at 320ms.
+		offsetNanos.Add(int64(321 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupRetries.Load() >= 4 }, "attempt 4 capped backoff publication")
+		if got := time.Duration(db.commandWALCleanupBackoffNanos.Load()); got != 320*time.Millisecond {
+			t.Fatalf("attempt 4 capped backoff = %v, want 320ms", got)
+		}
+
+		// Capture completion baseline BEFORE clearing the persistent blocker so
+		// the successful retry cannot race ahead of the baseline read.
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		backend.incompleteFirstN.Store(0)
+		offsetNanos.Add(int64(321 * time.Millisecond))
+		db.wakeAutoCheckpointWorker()
+		waitUntil(func() bool { return db.commandWALCleanupCompletions.Load() > beforeCompletions }, "cleanup completion after blocker cleared")
+		if got := db.commandWALCleanupBackoffNanos.Load(); got != 0 {
+			t.Fatalf("expected backoff reset to 0 after successful cleanup, got %v", time.Duration(got))
+		}
+		if got := db.commandWALCleanupBackoffUntil.Load(); got != nil {
+			t.Fatalf("expected backoff deadline reset to nil after successful cleanup, got %v", *got)
+		}
+	})
 }

@@ -12331,6 +12331,39 @@ func (tx *Transaction) IsStagedCreated(name string) bool {
 	return st != nil && st.stagedCreated
 }
 
+// CanDirectProjectCollection reports whether col matches the transaction's
+// pinned snapshot incarnation for name with no staged creation, drop, or schema
+// alteration. It inspects only name's entry without copying or sorting staged
+// DDL metadata.
+func (tx *Transaction) CanDirectProjectCollection(name string, col *Collection) bool {
+	if tx == nil || col == nil || name == "" {
+		return false
+	}
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		return false
+	}
+	st := tx.lookupColLocked(name)
+	if st == nil || st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		tx.mu.Unlock()
+		return false
+	}
+	stCol := st.col
+	stInc := st.nativeIncarnation
+	tx.mu.Unlock()
+
+	if stInc != 0 || col.nativeIncarnation != 0 {
+		if stInc == 0 || col.nativeIncarnation == 0 || stInc != col.nativeIncarnation {
+			return false
+		}
+	}
+	if stCol != nil && stCol != col && !stCol.SameCachedCatalog(col) {
+		return false
+	}
+	return true
+}
+
 // StagedDDLCollections returns a deterministic sorted snapshot of all
 // collections with staged DDL state in this transaction.
 func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {

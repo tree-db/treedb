@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1563,9 +1564,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 						return false, retainErr
 					}
 					var removeErr error
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistries(proof.segments, registries)
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty, db.syncCommandWALCleanupBarrierDir)
 					for i := range proof.segments {
-						if proof.segments[i].Removed {
+						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
 						}
 					}
@@ -1580,9 +1581,13 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 						return false, retainErr
 					}
 					var removeErr error
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistry(proof.segments, registry)
+					var registries []*rootpublication.IdentityPinRegistry
+					if registry != nil {
+						registries = []*rootpublication.IdentityPinRegistry{registry}
+					}
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty, db.syncCommandWALCleanupBarrierDir)
 					for i := range proof.segments {
-						if proof.segments[i].Removed {
+						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
 						}
 					}
@@ -1593,8 +1598,12 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		db.durablePublishMu.Unlock()
 	}
 	decisions = proof.segments
-	removed := uint64(0)
-	removedBytes := uint64(0)
+	removedSynced := uint64(0)
+	removedSyncedBytes := uint64(0)
+	removedUnsynced := uint64(0)
+	removedUnsyncedBytes := uint64(0)
+	namespaceMutated := false
+	unsyncedMutation := false
 	removedLogicalBytes := int64(0)
 	scannedBytes := uint64(0)
 	scannedFrames := uint64(0)
@@ -1619,6 +1628,26 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			}
 		}
 		if !decision.Removed {
+			if decision.namespaceMutated {
+				namespaceMutated = true
+				if !decision.deletionSynced {
+					unsyncedMutation = true
+				}
+			}
+			if decision.journalNameRemoved {
+				// The original journal filename was renamed out of the WAL
+				// namespace before directory sync failed; retire its logical
+				// closed-WAL bytes and cached summary once now because future
+				// cleanup retries will no longer see the original filename.
+				if decision.generationKnown {
+					if proof.journalPool != nil {
+						proof.journalPool.EvictSealedSegmentSummary(decision.lane, decision.seq)
+					} else if proof.journalOwner != nil {
+						proof.journalOwner.EvictSealedSegmentSummary(decision.seq)
+					}
+				}
+				removedLogicalBytes += decision.LogicalSize
+			}
 			retained++
 			if decision.Size > 0 {
 				retainedBytes += uint64(decision.Size)
@@ -1640,16 +1669,24 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			}
 			continue
 		}
-		removed++
+		if decision.deletionSynced {
+			removedSynced++
+			if decision.Size > 0 {
+				removedSyncedBytes += uint64(decision.Size)
+			}
+		} else {
+			unsyncedMutation = true
+			removedUnsynced++
+			if decision.Size > 0 {
+				removedUnsyncedBytes += uint64(decision.Size)
+			}
+		}
 		if decision.generationKnown {
 			if proof.journalPool != nil {
 				proof.journalPool.EvictSealedSegmentSummary(decision.lane, decision.seq)
 			} else if proof.journalOwner != nil {
 				proof.journalOwner.EvictSealedSegmentSummary(decision.seq)
 			}
-		}
-		if decision.Size > 0 {
-			removedBytes += uint64(decision.Size)
 		}
 		removedLogicalBytes += decision.LogicalSize
 	}
@@ -1672,17 +1709,25 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		db.commandWALCleanupRetainedError.Add(retainedError)
 	}
 	db.commandWALCleanupOldestPinnedLSN.Store(oldestPinnedLSN)
-	if removed > 0 {
-		db.commandWALCleanupUnlinkedPending.Add(removed)
-		db.commandWALCleanupBytesPending.Add(removedBytes)
-		db.commandWALCleanupNamespaceDirty.Store(true)
+	if removedSynced > 0 {
+		db.commandWALCleanupRemoved.Add(removedSynced)
+		db.commandWALCleanupBytes.Add(removedSyncedBytes)
+	}
+	if removedSynced > 0 || removedUnsynced > 0 || namespaceMutated {
+		if removedUnsynced > 0 {
+			db.commandWALCleanupUnlinkedPending.Add(removedUnsynced)
+			db.commandWALCleanupBytesPending.Add(removedUnsyncedBytes)
+		}
 		if removedLogicalBytes > 0 {
 			db.commandWALClosedBytes.Add(-removedLogicalBytes)
 		}
-		if err != nil {
-			// At least one unlink completed, but cleanup stopped before the
-			// deletion directory could be proven durable.
-			return errors.Join(err, ErrRecoveryRequired)
+		if unsyncedMutation {
+			db.commandWALCleanupNamespaceDirty.Store(true)
+			if err != nil {
+				// At least one unsynced namespace mutation completed, but cleanup
+				// stopped before the deletion directory could be proven durable.
+				return errors.Join(err, ErrRecoveryRequired)
+			}
 		}
 	}
 	if syncErr := db.syncCommandWALCleanupNamespaceIfDirty(); syncErr != nil {
@@ -1741,6 +1786,35 @@ func (db *DB) syncCommandWALCleanupNamespaceIfDirty() error {
 	}
 	if removedBytes := db.commandWALCleanupBytesPending.Swap(0); removedBytes > 0 {
 		db.commandWALCleanupBytes.Add(removedBytes)
+	}
+	return nil
+}
+
+// commandWALDeletionBarrierSupportedFn reports whether the current platform
+// provides a real directory-sync barrier for WAL segment deletion ordering.
+// On Windows, syncDirFn is a no-op, so relaxed checkpoints must not skip
+// syncing older covered WAL segments that would rely on a directory barrier
+// before removing a same-lane recovery anchor.
+var commandWALDeletionBarrierSupportedFn = func() bool {
+	return runtime.GOOS != "windows"
+}
+
+func (db *DB) syncCommandWALCleanupBarrierDir(dir string) error {
+	if db == nil {
+		return syncDeletionNamespaceDirectory(dir, durabilitycut.ResourceCommandWAL)
+	}
+	db.commandWALCleanupNamespaceSyncs.Add(1)
+	if err := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceCommandWAL, db.dir, dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	if err := syncDirFn(dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	if err := durabilitycut.EmitPath(durabilitycut.AfterDeletionDirectorySync, durabilitycut.ResourceCommandWAL, db.dir, dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
 	}
 	return nil
 }

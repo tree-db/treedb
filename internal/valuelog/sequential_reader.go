@@ -270,7 +270,7 @@ func (r *SequentialReader) readRecordViaMmap(f *File, ptr page.ValuePtr, start i
 	} else {
 		return nil, nil, false, nil
 	}
-	header = data[start : start+HeaderSize]
+	header = data[start : start+HeaderSize : start+HeaderSize]
 	if header[4] != Version {
 		return nil, nil, false, ErrCorrupt
 	}
@@ -286,12 +286,12 @@ func (r *SequentialReader) readRecordViaMmap(f *File, ptr page.ValuePtr, start i
 	if !fullRangeReadable || end > int64(len(data)) {
 		if refreshed, readable := f.ensureMmapRangeReadable(data, start, end); readable {
 			data = refreshed
-			header = data[start : start+HeaderSize]
+			header = data[start : start+HeaderSize : start+HeaderSize]
 		} else {
 			return nil, nil, false, nil
 		}
 	}
-	return header, data[start+HeaderSize : end], true, nil
+	return header, data[start+HeaderSize : end : end], true, nil
 }
 
 func (r *SequentialReader) decodeGroupedRecord(f *File, ptr page.ValuePtr, start int64, verifyCRC bool, header, payload []byte) (bool, error) {

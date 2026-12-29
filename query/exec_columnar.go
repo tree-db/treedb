@@ -3270,6 +3270,12 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	} else if cp.lateMatFilter != nil {
 		fastPreds, residualPreds = compileColumnarFastFilterSplit(cp.lateMatFilter)
 	}
+	if columnarMixedFilterHasFallibleResidual(fastPreds, residualPreds) {
+		// Preserve left-to-right filter evaluation order when any residual
+		// conjunct can return a runtime error (e.g., x * x > 0 AND tag = 'keep').
+		fastPreds = nil
+		residualPreds = nil
+	}
 	hasResidualFilter := len(residualPreds) > 0
 	infallibleFilter := isInfallibleTopNExpr(cp.lateMatFilter)
 	numFields := len(cp.lateMatScanFields)

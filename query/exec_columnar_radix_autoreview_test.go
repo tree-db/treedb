@@ -2781,3 +2781,129 @@ func TestResolveSameColDictFilter_DoesNotRetainBorrowedPreFilterLUT(t *testing.T
 		t.Fatalf("retry got (mode=%v, hits=%d, lut=%v), want (dictFilterLUTMode, 2, [1 0 1 0])", mode2, hits2, lut2)
 	}
 }
+
+func TestColumnarMixedFilter_UnaryNegPreservesPruningAndLateMatTopNPreservesOrder(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "tag", "path": "tag", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "x", "path": "x", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ord", "path": "ord", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "neg_latemat_guard",
+		Options: colOpts,
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("neg_latemat_guard")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Part 1: tag='skip' with x=MaxInt64 (overflows on x*x, infallible on -x).
+	var ids1, docs1 [][]byte
+	for i := 0; i < 64; i++ {
+		ids1 = append(ids1, []byte(fmt.Sprintf("p1_%03d", i)))
+		docs1 = append(docs1, []byte(fmt.Sprintf(`{"tag":"skip","x":%d,"ord":%d,"payload":"p1-%d"}`, int64(1<<63-1), i, i)))
+	}
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch p1: %v", err)
+	}
+
+	// Part 2: tag='keep' with small positive/negative x.
+	var ids2, docs2 [][]byte
+	for i := 0; i < 64; i++ {
+		xv := int64(10)
+		if i%2 == 1 {
+			xv = -5
+		}
+		ids2 = append(ids2, []byte(fmt.Sprintf("p2_%03d", i)))
+		docs2 = append(docs2, []byte(fmt.Sprintf(`{"tag":"keep","x":%d,"ord":%d,"payload":"p2-%d"}`, xv, 100+i, i)))
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch p2: %v", err)
+	}
+
+	opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}
+
+	// 1. Infallible unary negation (`tag = 'keep' AND -x < 0`) must keep
+	//    part-level zone pruning active (PartsPruned > 0) and return exact rows.
+	t.Run("unary_neg_preserves_part_pruning", func(t *testing.T) {
+		negX := &Expr{Kind: ExprUnary, UnOp: OpNeg, Child: Field("x")}
+		plan := QueryPlan{
+			Filter: And(
+				Eq(Field("tag"), Lit(StringValue("keep"))),
+				Lt(negX, Lit(Int64Value(0))),
+			),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "tag", Expr: Field("tag")}},
+				Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+			},
+		}
+		cp, err := Compile(col, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[1].I64 != 32 {
+			t.Fatalf("got rows=%+v, want [[keep 32]]", res.Rows)
+		}
+		if res.Stats.PartsPruned == 0 {
+			t.Fatalf("expected PartsPruned > 0 for tag='keep' AND -x < 0, got stats=%+v", res.Stats)
+		}
+	})
+
+	// 2. Late-materialized Top-N with `x * x > 0 AND tag = 'keep'` must NOT
+	//    discard Part 1's x=MaxInt64 rows via the batch fast path before
+	//    evaluating `x * x`; left-to-right SQL evaluation must return overflow.
+	t.Run("late_mat_topn_preserves_fallible_eval_order", func(t *testing.T) {
+		plan := QueryPlan{
+			Filter: And(
+				Gt(Bin(OpMul, Field("x"), Field("x")), Lit(Int64Value(0))),
+				Eq(Field("tag"), Lit(StringValue("keep"))),
+			),
+			PostProject: []NamedExpr{
+				{Name: "tag", Expr: Field("tag")},
+				{Name: "payload", Expr: Field("payload")},
+			},
+			OrderBy: []OrderBySpec{{Field: "ord", Desc: false}},
+			Limit:   5,
+		}
+		cp, err := Compile(col, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if cp.Explain().Route != RouteLateMaterializedTopN {
+			t.Fatalf("expected RouteLateMaterializedTopN, got route=%v", cp.Explain().Route)
+		}
+		if _, err := cp.Execute(ctx); err == nil {
+			t.Fatalf("expected arithmetic overflow error in late-materialized Top-N rather than skipping x=MaxInt64 via fastPreds")
+		}
+	})
+}

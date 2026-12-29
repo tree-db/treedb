@@ -11756,7 +11756,7 @@ func isInfallibleRadixExpr(e *CompiledExpr) bool {
 		return true
 	case ExprUnary:
 		switch e.unOp {
-		case OpNot, OpIsNull, OpIsNotNull:
+		case OpNot, OpNeg, OpIsNull, OpIsNotNull:
 			return isInfallibleRadixExpr(e.child)
 		default:
 			return false

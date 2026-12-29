@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/sourcepartition"
 	source "treedb.dev/internal/vectorpartition"
 )
@@ -18,6 +20,38 @@ import (
 // input and complete local scope from the applied BUILD record. Nodes hosting
 // ANN groups require the combined graph producer and cannot stage a partial
 // source-only projection through this method. No distributed activation occurs.
+func vectorPartitionStoredAssetChecksum(rootDir string, ref ColumnAssetRef, raw []byte) (uint64, string, error) {
+	if ref.Length < 0 {
+		return 0, "", fmt.Errorf("collections: vector partition asset negative ref length %d", ref.Length)
+	}
+	if int64(len(raw)) == ref.Length {
+		sum := sha256.Sum256(raw)
+		return uint64(ref.Length), hex.EncodeToString(sum[:]), nil
+	}
+	path, err := columnAssetSegmentPath(rootDir, ref)
+	if err != nil {
+		return 0, "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	sha := sha256.New()
+	crcHash := crc.NewIEEE()
+	written, err := io.CopyBuffer(io.MultiWriter(sha, crcHash), io.NewSectionReader(f, ref.Offset, ref.Length), make([]byte, 64<<10))
+	if err != nil {
+		return 0, "", err
+	}
+	if written != ref.Length {
+		return 0, "", fmt.Errorf("collections: vector partition stored asset short read %d != %d", written, ref.Length)
+	}
+	if crcHash.Sum32() != ref.Checksum {
+		return 0, "", fmt.Errorf("collections: vector partition stored asset CRC mismatch")
+	}
+	return uint64(ref.Length), hex.EncodeToString(sha.Sum(nil)), nil
+}
+
 func (c *Collection) BuildAndStageVectorPartitionSourceProjectionV2(ctx context.Context, input VectorPartitionPreparedInputV2, ownership sourcepartition.ResolvedSourceShardMapV2, walk func(context.Context, func(string, VectorPartitionSourceSnapshotV2) error) error) (VectorPartitionManifestV1, error) {
 	if len(input.LocalANNOwners) != 0 {
 		return VectorPartitionManifestV1{}, ErrVectorPartitionPagedRuntimeUnsupportedV2
@@ -173,8 +207,11 @@ func (c *Collection) buildAndStageVectorPartitionProjectionV2(ctx context.Contex
 			if err != nil {
 				return VectorPartitionAssetV1{}, err
 			}
-			sum := sha256.Sum256(raw)
-			return VectorPartitionAssetV1{Ref: ref, Bytes: uint64(len(raw)), Checksum: hex.EncodeToString(sum[:])}, nil
+			storedBytes, storedChecksum, err := vectorPartitionStoredAssetChecksum(c.db.ColumnAssetRootDir(), ref, raw)
+			if err != nil {
+				return VectorPartitionAssetV1{}, err
+			}
+			return VectorPartitionAssetV1{Ref: ref, Bytes: storedBytes, Checksum: storedChecksum}, nil
 		}
 		appendAsset := func(raw []byte, part uint64) (VectorPartitionAssetV1, error) {
 			return appendPrivate(&output, raw, part)

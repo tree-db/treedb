@@ -2519,10 +2519,14 @@ func (c *Collection) prepareColumnVectorGraphQuantizedAssetsForReader(graphReade
 }
 
 func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool) map[string]columnVectorGraphQuantizedAssetLoadStatus {
-	return loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(rootDir, collection, cfg, def, graph, state, useResourceScalarU8, nil)
+	return loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(rootDir, collection, cfg, def, graph, state, useResourceScalarU8, nil, false)
 }
 
 func loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool, cipher *crypto.FrameCipher) map[string]columnVectorGraphQuantizedAssetLoadStatus {
+	return loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(rootDir, collection, cfg, def, graph, state, useResourceScalarU8, cipher, true)
+}
+
+func loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool, cipher *crypto.FrameCipher, cipherBound bool) map[string]columnVectorGraphQuantizedAssetLoadStatus {
 	if len(def.QuantizedIndexes) == 0 {
 		return nil
 	}
@@ -2540,7 +2544,7 @@ func loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(rootDir, collection
 		status.Asset = assetSet.Codes
 		start := time.Now()
 		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3 || q.Codec == QuantizedVectorCodecSQ4 || q.Codec == rabitq.CodecName || q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan || q.Codec == brq.CodecName) && useResourceScalarU8 {
-			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(context.Background(), rootDir, collection, cfg, def, graph, q, assetSet, nil, cipher)
+			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(context.Background(), rootDir, collection, cfg, def, graph, q, assetSet, nil, cipher, cipherBound)
 			status = loaded
 			status.OpenNanos = uint64(time.Since(start).Nanoseconds())
 			if err != nil {
@@ -2548,7 +2552,7 @@ func loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(rootDir, collection
 				continue
 			}
 		} else {
-			prepared, err := loadColumnVectorGraphQuantizedAssetSetWithCipher(rootDir, collection, cfg, def, graph, q, assetSet, cipher)
+			prepared, err := loadColumnVectorGraphQuantizedAssetSetWithCipherBound(rootDir, collection, cfg, def, graph, q, assetSet, cipher, cipherBound)
 			status.OpenNanos = uint64(time.Since(start).Nanoseconds())
 			if err != nil {
 				status.Err = err
@@ -2773,14 +2777,18 @@ func loadColumnVectorGraphQuantizedAsset(rootDir, collection string, cfg ColumnS
 }
 
 func loadColumnVectorGraphQuantizedAssetSet(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet) (*quantizedasset.Prepared, error) {
-	return loadColumnVectorGraphQuantizedAssetSetWithCipher(rootDir, collection, cfg, def, graph, q, assets, nil)
+	return loadColumnVectorGraphQuantizedAssetSetWithCipherBound(rootDir, collection, cfg, def, graph, q, assets, nil, false)
 }
 
 func loadColumnVectorGraphQuantizedAssetSetWithCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, cipher *crypto.FrameCipher) (*quantizedasset.Prepared, error) {
+	return loadColumnVectorGraphQuantizedAssetSetWithCipherBound(rootDir, collection, cfg, def, graph, q, assets, cipher, true)
+}
+
+func loadColumnVectorGraphQuantizedAssetSetWithCipherBound(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, cipher *crypto.FrameCipher, cipherBound bool) (*quantizedasset.Prepared, error) {
 	if err := validateColumnVectorGraphQuantizedAssetSetLoadInputs(rootDir, collection, cfg, def, graph, q, assets, true); err != nil {
 		return nil, err
 	}
-	codeRaw, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, assets.Codes.Ref, cipher)
+	codeRaw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, assets.Codes.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 	if err != nil {
 		return nil, fmt.Errorf("%w: quantized asset %q read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
 	}
@@ -2790,7 +2798,7 @@ func loadColumnVectorGraphQuantizedAssetSetWithCipher(rootDir, collection string
 	}
 	var alphaImage typedcolumn.ColumnPartImage
 	if assets.HasAlpha {
-		alphaRaw, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, assets.Alpha.Ref, cipher)
+		alphaRaw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, assets.Alpha.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 		if err != nil {
 			return nil, fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
 		}
@@ -2868,10 +2876,14 @@ func loadColumnVectorGraphQuantizedAssetResourceStatus(rootDir, collection strin
 }
 
 func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx context.Context, rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, access *columnVectorGraphSourceAccess) (columnVectorGraphQuantizedAssetLoadStatus, error) {
-	return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(ctx, rootDir, collection, cfg, def, graph, q, assets, access, nil)
+	return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, rootDir, collection, cfg, def, graph, q, assets, access, nil, false)
 }
 
 func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(ctx context.Context, rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (columnVectorGraphQuantizedAssetLoadStatus, error) {
+	return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, rootDir, collection, cfg, def, graph, q, assets, access, cipher, true)
+}
+
+func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx context.Context, rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (columnVectorGraphQuantizedAssetLoadStatus, error) {
 	status := columnVectorGraphQuantizedAssetLoadStatus{Definition: q, Asset: assets.Codes}
 	if err := validateColumnVectorGraphQuantizedAssetSetLoadInputs(rootDir, collection, cfg, def, graph, q, assets, access == nil); err != nil {
 		status.Err = err
@@ -2883,7 +2895,7 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(
 		status.Health = columnVectorGraphQuantizedAssetHealthInvalid
 		return status, status.Err
 	}
-	raw, resource, source, err := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(ctx, rootDir, assets.Codes.Ref, access, cipher)
+	raw, resource, source, err := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipherBound(ctx, rootDir, assets.Codes.Ref, access, cipher, cipherBound)
 	if err != nil {
 		status.Err = fmt.Errorf("%w: quantized asset %q read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
 		status.Health = columnVectorGraphQuantizedAssetHealthInvalid
@@ -2915,7 +2927,7 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(
 	if assets.HasAlpha {
 		var alphaRaw []byte
 		if access != nil {
-			rawAlpha, alphaResource, _, alphaErr := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(ctx, rootDir, assets.Alpha.Ref, access, cipher)
+			rawAlpha, alphaResource, _, alphaErr := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipherBound(ctx, rootDir, assets.Alpha.Ref, access, cipher, cipherBound)
 			if alphaErr != nil {
 				status.Err = fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, alphaErr)
 				status.Health = columnVectorGraphQuantizedAssetHealthInvalid
@@ -2929,7 +2941,7 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(
 			}
 		} else {
 			var alphaErr error
-			alphaRaw, alphaErr = readColumnPhysicalAssetFromManagerWithCipher(rootDir, assets.Alpha.Ref, cipher)
+			alphaRaw, alphaErr = readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, assets.Alpha.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 			if alphaErr != nil {
 				status.Err = fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, alphaErr)
 				status.Health = columnVectorGraphQuantizedAssetHealthInvalid

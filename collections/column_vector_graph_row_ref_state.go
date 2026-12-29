@@ -496,10 +496,14 @@ func newColumnVectorGraphRowRefStateSourceFromRootWithPack(rootDir, collection s
 }
 
 func newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, records []columnManifestRecord, pack *columnHNSWSearchPackPreparedView, access *columnVectorGraphSourceAccess) (*columnVectorGraphRowRefStateSource, error) {
-	return newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, records, pack, access, nil)
+	return newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipherBound(rootDir, collection, cfg, def, graph, state, records, pack, access, nil, false)
 }
 
 func newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, records []columnManifestRecord, pack *columnHNSWSearchPackPreparedView, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphRowRefStateSource, error) {
+	return newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipherBound(rootDir, collection, cfg, def, graph, state, records, pack, access, cipher, true)
+}
+
+func newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipherBound(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, records []columnManifestRecord, pack *columnHNSWSearchPackPreparedView, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (*columnVectorGraphRowRefStateSource, error) {
 	assets, found, err := columnVectorGraphRowRefStateAssetsByField(state)
 	if err != nil || !found {
 		return nil, err
@@ -535,7 +539,7 @@ func newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCiph
 		if _, present := assets[field]; !present {
 			continue
 		}
-		view, mmapDirect, err := openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipher(rootDir, collection, cfg, def, state, assets[field], field, manager, access, cipher)
+		view, mmapDirect, err := openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipherBound(rootDir, collection, cfg, def, state, assets[field], field, manager, access, cipher, cipherBound)
 		if err != nil {
 			return nil, fmt.Errorf("collections: column_graph %q row-ref state %s: %w", def.Name, field, err)
 		}
@@ -631,10 +635,14 @@ func openColumnVectorGraphRowRefStateFieldDirectView(rootDir, collection string,
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (typeddecode.PreparedInt64DirectView, bool, error) {
-	return openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipher(rootDir, collection, cfg, def, state, asset, field, manager, access, nil)
+	return openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipherBound(rootDir, collection, cfg, def, state, asset, field, manager, access, nil, false)
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (typeddecode.PreparedInt64DirectView, bool, error) {
+	return openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipherBound(rootDir, collection, cfg, def, state, asset, field, manager, access, cipher, true)
+}
+
+func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipherBound(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (typeddecode.PreparedInt64DirectView, bool, error) {
 	sourceCfg, adapterColumn, err := columnVectorGraphRowRefStateColumnStoreConfig(collection, cfg, def, field)
 	if err != nil {
 		return typeddecode.PreparedInt64DirectView{}, false, err
@@ -649,9 +657,9 @@ func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipher(ro
 	}
 	var view typeddecode.PreparedInt64DirectView
 	var mmapDirect bool
-	err = withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, asset.Ref, "column_graph row-ref state "+string(field)+" setup", cipher, func(raw []byte) error {
+	err = withColumnVectorGraphSourceAssetWithCipherBound(access, nil, rootDir, asset.Ref, "column_graph row-ref state "+string(field)+" setup", cipher, cipherBound, func(raw []byte) error {
 		var buildErr error
-		view, mmapDirect, buildErr = openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipher(rootDir, collection, state, asset, field, manager, sourceCfg, adapterColumn, raw, access, cipher)
+		view, mmapDirect, buildErr = openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipherBound(rootDir, collection, state, asset, field, manager, sourceCfg, adapterColumn, raw, access, cipher, cipherBound)
 		return buildErr
 	})
 	if err != nil {
@@ -714,7 +722,7 @@ func openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipherBound(rootD
 	if err != nil {
 		return typeddecode.PreparedInt64DirectView{}, false, err
 	}
-	handle, key, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access, rootDir, collection, columnVectorGraphRowRefStateScopeID, "column_graph row-ref state", "column_graph row-ref state "+string(field), asset.Ref, image.Version, section, page.Checksum(sectionBytes), manager, cipher)
+	handle, key, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipherBound(access, rootDir, collection, columnVectorGraphRowRefStateScopeID, "column_graph row-ref state", "column_graph row-ref state "+string(field), asset.Ref, image.Version, section, page.Checksum(sectionBytes), manager, cipher, cipherBound)
 	if err != nil {
 		return typeddecode.PreparedInt64DirectView{}, false, err
 	}

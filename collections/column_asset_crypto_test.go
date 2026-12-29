@@ -3,6 +3,8 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -1449,5 +1451,115 @@ func TestColumnAssetEncryptionNativeTypedIgnoresSiblingDirCipher(t *testing.T) {
 	unregSibling()
 	if _, err := col.InspectTypedColumnPartMetadata(context.Background()); err != nil {
 		t.Fatalf("InspectTypedColumnPartMetadata(native) failed after unregistering sibling DirCipher: %v", err)
+	}
+}
+
+func TestColumnAssetEncryptionInsertOnlyMergePathsRejectSiblingKey(t *testing.T) {
+	dir := t.TempDir()
+	siblingRing := testTCAKeyRing(t, 81, 0x61)
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open(unkeyed): %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+	rootDir := rw.ColumnAssetRootDir()
+
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.Enabled = true
+	cfg.AssetManager = testTCAAssetManagerConfig("enc_merge_unkeyed_ns")
+	cfg.ActiveManifest = &ColumnManifestIdentity{Generation: 1}
+
+	// Write an encrypted asset block using siblingFC, leaving siblingFC registered
+	// only in crypto.DirCipher (NOT on rw or explicit RegisterColumnAssetCipher).
+	unregSibling := crypto.RegisterDirCipherHandle(rootDir, siblingFC)
+	defer unregSibling()
+
+	appender, err := newColumnPhysicalAssetSegmentAppender(rootDir, cfg, columnAssetM12ASegmentFileID)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender: %v", err)
+	}
+	refs, err := appender.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: []byte("encrypted-merge-input"), kind: ColumnAssetKindTCS1PartImage, generation: 1, partID: 1},
+	})
+	closeErr := appender.close()
+	if err != nil || closeErr != nil || len(refs) != 1 {
+		t.Fatalf("append encrypted asset: err=%v closeErr=%v refs=%d", err, closeErr, len(refs))
+	}
+	assetRef := columnManifestAssetRefForScan{Ref: refs[0], Rows: 1, Reason: ColumnPublishOperationInsert}
+
+	col := &Collection{db: rw, name: "docs"}
+	state := columnStoreCompactionState{cfg: cfg, meta: CollectionMeta{Name: "docs"}}
+	scanCtx := &insertOnlyMergeWaveScanContext{
+		baseView: columnPhysicalScanSnapshotView{
+			ColumnAssetRootDir: rootDir,
+			AssetNamespace:     cfg.AssetManager.Namespace,
+			ColumnStoreEnabled: true,
+			Config:             cfg,
+			cipher:             nil,
+			cipherBound:        true,
+		},
+		assetRefsByGen: map[uint64][]columnManifestAssetRefForScan{1: {assetRef}},
+		presentGens:    map[uint64]struct{}{1: {}},
+		genRows:        map[uint64]int{1: 1},
+	}
+
+	// Materialized-row path MUST reject with ErrMissingKeyRing instead of decrypting via DirCipher.
+	if _, _, _, err := col.materializeInsertOnlyWindowRowsWithSlabsForPreparedView(context.Background(), state, scanCtx, []uint64{1}, ColumnAssetReadIntegrityVerify, 1); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("materializeInsertOnlyWindowRowsWithSlabsForPreparedView err=%v, want ErrMissingKeyRing", err)
+	}
+	// Compact-bucket path MUST reject with ErrMissingKeyRing instead of decrypting via DirCipher.
+	var ws insertOnlyMergeWindowWorkerScratch
+	if _, err := col.materializeInsertOnlyWindowIntoCompactBucket(context.Background(), state, scanCtx, []uint64{1}, ColumnAssetReadIntegrityVerify, &ws); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("materializeInsertOnlyWindowIntoCompactBucket err=%v, want ErrMissingKeyRing", err)
+	}
+}
+
+func TestVectorPartitionStoredAssetChecksumEncrypted(t *testing.T) {
+	rootDir := t.TempDir()
+	ring := testTCAKeyRing(t, 82, 0x72)
+	fc, err := crypto.NewFrameCipher(ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.AssetManager = testTCAAssetManagerConfig("enc_vp_checksum_ns")
+
+	plain := []byte("vector-partition-router-page-payload")
+	appender, err := newColumnPhysicalAssetSegmentAppender(rootDir, cfg, columnAssetM12ASegmentFileID)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender: %v", err)
+	}
+	appender.setCipherBound(fc, true)
+	refs, err := appender.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: plain, kind: ColumnAssetKindTCS1HNSWSearchPack, generation: 1, partID: 1},
+	})
+	closeErr := appender.close()
+	if err != nil || closeErr != nil || len(refs) != 1 {
+		t.Fatalf("append encrypted asset: err=%v closeErr=%v refs=%d", err, closeErr, len(refs))
+	}
+	ref := refs[0]
+	if ref.Length <= int64(len(plain)) {
+		t.Fatalf("expected encrypted ref length > plaintext len %d, got %d", len(plain), ref.Length)
+	}
+
+	gotBytes, gotSum, err := vectorPartitionStoredAssetChecksum(rootDir, ref, plain)
+	if err != nil {
+		t.Fatalf("vectorPartitionStoredAssetChecksum: %v", err)
+	}
+	if gotBytes != uint64(ref.Length) {
+		t.Fatalf("stored bytes=%d, want %d", gotBytes, ref.Length)
+	}
+	plainSum := sha256.Sum256(plain)
+	if gotSum == hex.EncodeToString(plainSum[:]) {
+		t.Fatalf("expected stored checksum to differ from plaintext sha256")
+	}
+	// Descriptor must pass verifyVectorPartitionAssetsWithContextV1 against on-disk encrypted bytes.
+	asset := VectorPartitionAssetV1{ID: "page-1", Ref: ref, Bytes: gotBytes, Checksum: gotSum}
+	if err := verifyVectorPartitionAssetsWithContextV1(context.Background(), rootDir, cfg.AssetManager.Namespace, []VectorPartitionAssetV1{asset}); err != nil {
+		t.Fatalf("verifyVectorPartitionAssetsWithContextV1: %v", err)
 	}
 }

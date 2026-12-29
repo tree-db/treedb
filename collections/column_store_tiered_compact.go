@@ -306,6 +306,7 @@ func inspectTypedColumnPartMetadataFromRecords(
 				if err := readCache.close(); err != nil {
 					return nil, err
 				}
+				rawScratch = nil
 				activeFileID = 0
 			}
 			raw, err := readCache.read(ref, rawScratch)

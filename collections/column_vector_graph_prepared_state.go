@@ -31,10 +31,14 @@ func acquireColumnVectorGraphPreparedStateSection(rootDir, collection, scopeID, 
 }
 
 func acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access *columnVectorGraphSourceAccess, rootDir, collection, scopeID, scopeReason, acquireReason string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager) (*mappedresource.Handle, mappedresource.Key, error) {
-	return acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access, rootDir, collection, scopeID, scopeReason, acquireReason, ref, imageVersion, section, checksum, manager, nil)
+	return acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipherBound(access, rootDir, collection, scopeID, scopeReason, acquireReason, ref, imageVersion, section, checksum, manager, nil, false)
 }
 
 func acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access *columnVectorGraphSourceAccess, rootDir, collection, scopeID, scopeReason, acquireReason string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, cipher *crypto.FrameCipher) (*mappedresource.Handle, mappedresource.Key, error) {
+	return acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipherBound(access, rootDir, collection, scopeID, scopeReason, acquireReason, ref, imageVersion, section, checksum, manager, cipher, true)
+}
+
+func acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipherBound(access *columnVectorGraphSourceAccess, rootDir, collection, scopeID, scopeReason, acquireReason string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, cipher *crypto.FrameCipher, cipherBound bool) (*mappedresource.Handle, mappedresource.Key, error) {
 	if manager == nil {
 		return nil, mappedresource.Key{}, errors.New("collections: column_graph prepared state requires mappedresource manager")
 	}
@@ -69,7 +73,7 @@ func acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(acces
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	handle, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher)
+	handle, err := acquireColumnVectorGraphSectionHandleWithCipherBound(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher, cipherBound)
 	if err != nil {
 		return nil, key, err
 	}

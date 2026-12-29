@@ -3860,6 +3860,9 @@ func TestReview6546309586_RangeIgnoredTypedError(t *testing.T) {
 	if !errors.Is(rangehttp.ErrRangeIgnored, rangehttp.ErrStale) {
 		t.Fatalf("ErrRangeIgnored must match ErrStale")
 	}
+	if !strings.Contains(rangehttp.ErrRangeIgnored.Error(), "expected HTTP 206, got 200") {
+		t.Fatalf("ErrRangeIgnored=%q, want substring %q", rangehttp.ErrRangeIgnored.Error(), "expected HTTP 206, got 200")
+	}
 
 	ctx := context.Background()
 	data := []byte("review-6546309586-range-ignored")

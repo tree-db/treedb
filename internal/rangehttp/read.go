@@ -14,7 +14,7 @@ import (
 var (
 	ErrStale           = errors.New("objstore: remote snapshot stale")
 	ErrMissingETag     = fmt.Errorf("%w: missing ETag", ErrStale)
-	ErrRangeIgnored    = fmt.Errorf("%w: server ignored Range (HTTP 200)", ErrStale)
+	ErrRangeIgnored    = fmt.Errorf("%w: expected HTTP 206, got 200", ErrStale)
 	ErrContentEncoding = fmt.Errorf("%w: unexpected content encoding", ErrStale)
 	ErrUnavailable     = errors.New("remote range unavailable")
 )

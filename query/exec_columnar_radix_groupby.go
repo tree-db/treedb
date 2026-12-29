@@ -5969,6 +5969,13 @@ func (t *radixPartTable) memBytes() int64 {
 	return n
 }
 
+func radixSubTableDecodeScratchBytes(plan *radixGroupByPlan, buf []byte) int64 {
+	if plan == nil || plan.hasStrKey || len(buf) < 8 || chunkIsZeroCopyUint64Words(buf) {
+		return 0
+	}
+	return int64(len(buf)>>3) * 8
+}
+
 func (t *radixPartTable) decodeChunkWords(chunk []byte) ([]uint64, error) {
 	n := len(chunk)
 	if n < 8 {
@@ -12493,6 +12500,13 @@ func radixSpillValueEncodedLen(v Value) int64 {
 }
 
 func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
+	keyEncodedBytes := int64(0)
+	for _, k := range item.orderKeys {
+		// Each key is prefixed with (encLen uint64, memBytes uint64) so Pass 1
+		// replay can reserve/compare keys in ORDER BY order and skip trailing
+		// keys as soon as a leading key loses.
+		keyEncodedBytes += 16 + radixSpillValueEncodedLen(k)
+	}
 	rowEncodedBytes := int64(4)
 	for _, v := range item.row {
 		rowEncodedBytes += radixSpillValueEncodedLen(v)
@@ -12501,17 +12515,26 @@ func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 	if keyBytes > item.memBytes {
 		keyBytes = item.memBytes
 	}
-	var hdr [44]byte
+	var hdr [52]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(item.partSeq))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(item.entryIdx))
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(item.memBytes))
 	binary.LittleEndian.PutUint64(hdr[24:32], uint64(keyBytes))
 	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(item.orderKeys)))
-	binary.LittleEndian.PutUint64(hdr[36:44], uint64(rowEncodedBytes))
+	binary.LittleEndian.PutUint64(hdr[36:44], uint64(keyEncodedBytes))
+	binary.LittleEndian.PutUint64(hdr[44:52], uint64(rowEncodedBytes))
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
+	var keyHdr [16]byte
 	for _, k := range item.orderKeys {
+		kEncLen := radixSpillValueEncodedLen(k)
+		kMemBytes := ValueApproxBytes(k) + valueElemSize
+		binary.LittleEndian.PutUint64(keyHdr[0:8], uint64(kEncLen))
+		binary.LittleEndian.PutUint64(keyHdr[8:16], uint64(kMemBytes))
+		if _, err := w.Write(keyHdr[:]); err != nil {
+			return err
+		}
 		if err := encodeRadixSpillValue(w, k); err != nil {
 			return err
 		}
@@ -12535,11 +12558,12 @@ type radixTopKItemHeader struct {
 	memBytes        int64
 	keyBytes        int64
 	nKeys           uint32
+	keyEncodedBytes int64
 	rowEncodedBytes int64
 }
 
 func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
-	var hdr [44]byte
+	var hdr [52]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return radixTopKItemHeader{}, err
 	}
@@ -12549,8 +12573,17 @@ func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
 		memBytes:        int64(binary.LittleEndian.Uint64(hdr[16:24])),
 		keyBytes:        int64(binary.LittleEndian.Uint64(hdr[24:32])),
 		nKeys:           binary.LittleEndian.Uint32(hdr[32:36]),
-		rowEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[36:44])),
+		keyEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[36:44])),
+		rowEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[44:52])),
 	}, nil
+}
+
+func readRadixTopKKeyHeader(r *bufio.Reader) (encLen, memBytes int64, err error) {
+	var hdr [16]byte
+	if _, err = io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, err
+	}
+	return int64(binary.LittleEndian.Uint64(hdr[0:8])), int64(binary.LittleEndian.Uint64(hdr[8:16])), nil
 }
 
 func decodeRadixTopKItemKeys(r *bufio.Reader, nKeys uint32) ([]Value, error) {
@@ -12559,6 +12592,9 @@ func decodeRadixTopKItemKeys(r *bufio.Reader, nKeys uint32) ([]Value, error) {
 	}
 	keys := make([]Value, nKeys)
 	for i := range keys {
+		if _, _, err := readRadixTopKKeyHeader(r); err != nil {
+			return nil, err
+		}
 		v, err := decodeRadixSpillValue(r)
 		if err != nil {
 			return nil, err
@@ -12851,7 +12887,224 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		return nil
 	}
-	for {
+	// Pass 1: budgeted key-only selection pass. Keys are reserved and decoded
+	// individually in ORDER BY order against the tighter of the global heap root
+	// and the local pass-1 winner heap root so losing candidates are rejected
+	// before reserving later sort keys or row payloads, and wide early losers
+	// never fail payload reservation ahead of smaller later winners.
+	type pass1Candidate struct {
+		itemIdx   int
+		partSeq   int64
+		entryIdx  int
+		orderKeys []Value
+		keyMem    int64
+		holders   int32
+	}
+	var (
+		pass1Heap      []pass1Candidate
+		pass1HeldBytes int64
+		pass1Holders   int32
+	)
+	releasePass1 := func() {
+		if pass1Holders > 0 {
+			c.releaseActiveMemHolders(pass1HeldBytes, pass1Holders)
+			pass1HeldBytes = 0
+			pass1Holders = 0
+		}
+		pass1Heap = nil
+	}
+	defer releasePass1()
+
+	pass1Worse := func(i, j int) bool {
+		return c.compareTopK(pass1Heap[i].orderKeys, pass1Heap[i].partSeq, pass1Heap[i].entryIdx,
+			pass1Heap[j].orderKeys, pass1Heap[j].partSeq, pass1Heap[j].entryIdx) > 0
+	}
+	snapshotCutoff := func() (hasCutoff bool, keys []Value, partSeq int64, entryIdx int) {
+		if len(pass1Heap) >= c.keep && c.keep > 0 {
+			r := pass1Heap[0]
+			hasCutoff, keys, partSeq, entryIdx = true, r.orderKeys, r.partSeq, r.entryIdx
+		}
+		c.mu.Lock()
+		if len(c.topKHeap) >= c.keep && c.keep > 0 {
+			gr := c.topKHeap[0]
+			if !hasCutoff || c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, keys, partSeq, entryIdx) < 0 {
+				hasCutoff, keys, partSeq, entryIdx = true, gr.orderKeys, gr.partSeq, gr.entryIdx
+			}
+		}
+		c.mu.Unlock()
+		return hasCutoff, keys, partSeq, entryIdx
+	}
+
+	for itemIdx := 0; ; itemIdx++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		hdr, hdrErr := readRadixTopKItemHeader(br)
+		if errors.Is(hdrErr, io.EOF) {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			break
+		}
+		if hdrErr != nil {
+			return hdrErr
+		}
+		hasCutoff, cutKeys, cutPart, cutEntry := snapshotCutoff()
+		remKeyBytes := hdr.keyEncodedBytes
+		var (
+			candKeys    []Value
+			candKeyHeld int64
+			candHolders int32
+			cmpState    int // 0 = tied so far, -1 = strictly beats cutoff
+			lost        bool
+		)
+		if hdr.nKeys > 0 {
+			candKeys = make([]Value, 0, hdr.nKeys)
+		}
+		for ki := uint32(0); ki < hdr.nKeys; ki++ {
+			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(br)
+			if khErr != nil {
+				if candHolders > 0 {
+					c.releaseActiveMemHolders(candKeyHeld, candHolders)
+				}
+				return khErr
+			}
+			remKeyBytes -= 16
+			if kMemBytes > 0 {
+				if !c.acquireActiveMemWait(ctx, kMemBytes, readerSelfHolders+pass1Holders+candHolders, readerSelfHeldBytes+pass1HeldBytes+candKeyHeld) {
+					if candHolders > 0 {
+						c.releaseActiveMemHolders(candKeyHeld, candHolders)
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return ErrMemoryLimitExceeded
+				}
+				candKeyHeld += kMemBytes
+				candHolders++
+			}
+			kv, kvErr := decodeRadixSpillValue(br)
+			if kvErr != nil {
+				if candHolders > 0 {
+					c.releaseActiveMemHolders(candKeyHeld, candHolders)
+				}
+				return kvErr
+			}
+			remKeyBytes -= kEncLen
+			candKeys = append(candKeys, kv)
+			if hasCutoff && cmpState == 0 && int(ki) < len(c.cp.orderBy) && int(ki) < len(cutKeys) {
+				ob := c.cp.orderBy[ki]
+				cmp := CompareForSort(kv, cutKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+				if cmp > 0 {
+					lost = true
+					break
+				}
+				if cmp < 0 {
+					cmpState = -1
+				}
+			}
+		}
+		if !lost && hasCutoff && cmpState == 0 {
+			if hdr.partSeq > cutPart || (hdr.partSeq == cutPart && hdr.entryIdx >= cutEntry) {
+				lost = true
+			}
+		}
+		if lost || c.keep <= 0 {
+			if candHolders > 0 {
+				c.releaseActiveMemHolders(candKeyHeld, candHolders)
+			}
+			if skipBytes := remKeyBytes + hdr.rowEncodedBytes; skipBytes > 0 {
+				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
+					return skipErr
+				}
+			}
+			continue
+		}
+		// Skip the row payload during Pass 1; only final Pass 1 winners will
+		// decode their row payloads in Pass 2.
+		if hdr.rowEncodedBytes > 0 {
+			if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
+				if candHolders > 0 {
+					c.releaseActiveMemHolders(candKeyHeld, candHolders)
+				}
+				return skipErr
+			}
+		}
+		cand := pass1Candidate{
+			itemIdx:   itemIdx,
+			partSeq:   hdr.partSeq,
+			entryIdx:  hdr.entryIdx,
+			orderKeys: candKeys,
+			keyMem:    candKeyHeld,
+			holders:   candHolders,
+		}
+		if len(pass1Heap) < c.keep {
+			pass1Heap = append(pass1Heap, cand)
+			pass1HeldBytes += cand.keyMem
+			pass1Holders += cand.holders
+			i := len(pass1Heap) - 1
+			for i > 0 {
+				p := (i - 1) / 2
+				if !pass1Worse(i, p) {
+					break
+				}
+				pass1Heap[i], pass1Heap[p] = pass1Heap[p], pass1Heap[i]
+				i = p
+			}
+		} else if c.compareTopK(cand.orderKeys, cand.partSeq, cand.entryIdx,
+			pass1Heap[0].orderKeys, pass1Heap[0].partSeq, pass1Heap[0].entryIdx) < 0 {
+			evicted := pass1Heap[0]
+			pass1Heap[0] = cand
+			pass1HeldBytes += cand.keyMem - evicted.keyMem
+			pass1Holders += cand.holders - evicted.holders
+			if evicted.holders > 0 {
+				c.releaseActiveMemHolders(evicted.keyMem, evicted.holders)
+			}
+			hn := len(pass1Heap)
+			i := 0
+			for {
+				l := 2*i + 1
+				if l >= hn {
+					break
+				}
+				best := l
+				if r := l + 1; r < hn && pass1Worse(r, l) {
+					best = r
+				}
+				if !pass1Worse(best, i) {
+					break
+				}
+				pass1Heap[i], pass1Heap[best] = pass1Heap[best], pass1Heap[i]
+				i = best
+			}
+		} else if cand.holders > 0 {
+			c.releaseActiveMemHolders(cand.keyMem, cand.holders)
+		}
+	}
+
+	if len(pass1Heap) == 0 {
+		releasePass1()
+		return nil
+	}
+	selected := make(map[int]struct{}, len(pass1Heap))
+	for i := range pass1Heap {
+		selected[pass1Heap[i].itemIdx] = struct{}{}
+	}
+	// Release all Pass 1 key-only heap memory before Pass 2 reserves payloads.
+	releasePass1()
+
+	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
+	// skipping all non-selected items without reserving any key or row memory.
+	if _, err := rf.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	br.Reset(rf)
+	remaining := len(selected)
+	for itemIdx := 0; remaining > 0; itemIdx++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -12869,9 +13122,15 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
-		// 1. Reserve and decode ONLY ORDER BY keys first so losing
-		// spilled candidates skip their row payload without ever
-		// reserving payload or heap-growth memory.
+		if _, ok := selected[itemIdx]; !ok {
+			if skipBytes := hdr.keyEncodedBytes + hdr.rowEncodedBytes; skipBytes > 0 {
+				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
+					return skipErr
+				}
+			}
+			continue
+		}
+		remaining--
 		var itemHolders int32
 		keyHeld := int64(0)
 		if hdr.keyBytes > 0 {
@@ -12907,9 +13166,6 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
-		// 2. Reserve row payload + heap growth. If reservation
-		// fails, recheck under c.mu whether another worker grew
-		// the heap (reducing growBytes) or tightened the bound.
 		rowMem := hdr.memBytes - hdr.keyBytes
 		if rowMem < 0 {
 			rowMem = 0
@@ -13016,6 +13272,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			return pErr
 		}
 	}
+	return nil
 }
 
 func (c *radixPhase2Collector) harvestTable(
@@ -21925,7 +22182,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					canRunL2 = scatErr == nil
 				}
 
-				var subBufMem, maxSubCnt, maxSubTB, maxSubTblNeed int64
+				var subBufMem, maxSubCnt, maxSubTB, maxSubDecodeSc, maxSubTblNeed int64
 				if canRunL2 {
 					subBufMem = splitter.totalCapBytes()
 					for sp := 0; sp < l2SubParts; sp++ {
@@ -21941,7 +22198,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							maxSubTB = sbLen
 						}
 						canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
-						need := plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC)
+						decodeSc := radixSubTableDecodeScratchBytes(plan, splitter.bufs[sp])
+						if decodeSc > maxSubDecodeSc {
+							maxSubDecodeSc = decodeSc
+						}
+						need := plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) + decodeSc
 						if need > maxSubTblNeed {
 							maxSubTblNeed = need
 						}
@@ -22011,7 +22272,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						// incur zero slice reallocations.
 						initCnt := subCnt
 						initTB := subTB
-						if firstSub && (subBudget <= 0 || plan.worstCasePhase2TableBytes(maxSubCnt, maxSubTB, canSubZC) <= subBudget) {
+						if firstSub && (subBudget <= 0 || plan.worstCasePhase2TableBytes(maxSubCnt, maxSubTB, canSubZC)+maxSubDecodeSc <= subBudget) {
 							initCnt = maxSubCnt
 							initTB = maxSubTB
 						}
@@ -22020,7 +22281,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						// Re-reserve sub-table memory if a previous sub-partition's
 						// Top-K retry refunded it before replaying winners.
 						if collector.maxMem > 0 && !subTblHeld && maxSubTblNeed > 0 {
-							need := plan.worstCasePhase2TableBytes(initCnt, initTB, canSubZC)
+							need := plan.worstCasePhase2TableBytes(initCnt, initTB, canSubZC) + radixSubTableDecodeScratchBytes(plan, subBuf)
 							if need > maxSubTblNeed {
 								need = maxSubTblNeed
 							}

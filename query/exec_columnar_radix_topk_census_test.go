@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2957,4 +2958,158 @@ func TestRadixRepartition_StreamsWideRecordDirectWhenStagingDenied(t *testing.T)
 	if totalRows != 1 || gotKey != wideKey {
 		t.Fatalf("got (rows=%d, keyLen=%d), want (1, %d)", totalRows, len(gotKey), len(wideKey))
 	}
+}
+
+func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *testing.T) {
+	// 1. Wide losing row BEFORE a small winning row under a budget that fits
+	//    the winner + reader buffer + key-only selection, but NOT the wide loser's
+	//    row payload (LIMIT 1). Pass 1 selects only the winner by key; Pass 2
+	//    skips the wide loser's payload completely.
+	t.Run("wide_early_loser_before_small_winner", func(t *testing.T) {
+		spillPath := filepath.Join(t.TempDir(), "topk_wide_loser.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		wideLoser := radixTopKItem{
+			orderKeys: []Value{Int64Value(100)},
+			row:       []Value{StringValue(strings.Repeat("W", 16<<10)), Int64Value(100)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		wideLoser.memBytes = tupleOwnedBytes(wideLoser.orderKeys) + tupleOwnedBytes(wideLoser.row)
+		smallWinner := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{StringValue("ok"), Int64Value(1)},
+			partSeq:   0,
+			entryIdx:  1,
+		}
+		smallWinner.memBytes = tupleOwnedBytes(smallWinner.orderKeys) + tupleOwnedBytes(smallWinner.row)
+		if err := encodeRadixTopKItem(f, wideLoser); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode wideLoser: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, smallWinner); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode smallWinner: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{
+				{desc: false, nullsLast: true},
+			},
+		}
+		// Budget fits reader(512) + smallWinner(mem + 1-slot heap grow) + Pass 1 keys,
+		// but is far below wideLoser.memBytes (16 KiB+).
+		maxMem := int64(2048)
+		if maxMem >= wideLoser.memBytes {
+			t.Fatalf("test setup: maxMem=%d must be < wideLoser.memBytes=%d", maxMem, wideLoser.memBytes)
+		}
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: maxMem,
+		}
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners: %v", err)
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].orderKeys[0].I64 != 1 || c.topKHeap[0].row[0].AsString() != "ok" {
+			t.Fatalf("unexpected topKHeap=%+v", c.topKHeap)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d holders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+		if gotPeak := c.peakMem.Load(); gotPeak > maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", gotPeak, maxMem)
+		}
+	})
+
+	// 2. Spilled loser with a small leading sort key (loses to existing heap root)
+	//    and a huge trailing sort key (> maxMem): Pass 1 rejects it on key[0]
+	//    before ever reserving key[1].
+	t.Run("reject_loser_before_reserving_trailing_sort_key", func(t *testing.T) {
+		spillPath := filepath.Join(t.TempDir(), "topk_large_key2.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		loser := radixTopKItem{
+			orderKeys: []Value{Int64Value(50), StringValue(strings.Repeat("K", 16<<10))},
+			row:       []Value{StringValue("loser"), Int64Value(50)},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		loser.memBytes = tupleOwnedBytes(loser.orderKeys) + tupleOwnedBytes(loser.row)
+		better := radixTopKItem{
+			orderKeys: []Value{Int64Value(1), StringValue("s")},
+			row:       []Value{StringValue("best"), Int64Value(1)},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		better.memBytes = tupleOwnedBytes(better.orderKeys) + tupleOwnedBytes(better.row)
+		if err := encodeRadixTopKItem(f, loser); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode loser: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, better); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode better: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{
+				{desc: false, nullsLast: true},
+				{desc: false, nullsLast: true},
+			},
+		}
+		seedRoot := radixTopKItem{
+			orderKeys: []Value{Int64Value(10), StringValue("seed")},
+			row:       []Value{StringValue("seed"), Int64Value(10)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		seedRoot.memBytes = tupleOwnedBytes(seedRoot.orderKeys) + tupleOwnedBytes(seedRoot.row)
+		maxMem := int64(2048)
+		c := &radixPhase2Collector{
+			cp:       cp,
+			mode:     radixOutTopK,
+			keep:     1,
+			maxMem:   maxMem,
+			topKHeap: []radixTopKItem{seedRoot},
+			topKMem:  seedRoot.memBytes,
+		}
+		c.topKMemAtomic.Store(seedRoot.memBytes)
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners: %v", err)
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].orderKeys[0].I64 != 1 || c.topKHeap[0].row[0].AsString() != "best" {
+			t.Fatalf("unexpected topKHeap=%+v", c.topKHeap)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d holders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+	})
+
+	// 3. L2 decode scratch estimate: unaligned numeric buffer accounts for word copy.
+	t.Run("l2_decode_scratch_bytes", func(t *testing.T) {
+		numPlan := &radixGroupByPlan{hasStrKey: false}
+		strPlan := &radixGroupByPlan{hasStrKey: true}
+		backing := make([]byte, 72)
+		unaligned := backing[1:65] // 64 bytes, 1-byte misaligned -> cannot zero-copy
+		if got := radixSubTableDecodeScratchBytes(numPlan, unaligned); got != 64 {
+			t.Fatalf("unaligned numeric scratch = %d, want 64", got)
+		}
+		if got := radixSubTableDecodeScratchBytes(strPlan, unaligned); got != 0 {
+			t.Fatalf("string plan scratch = %d, want 0", got)
+		}
+	})
 }

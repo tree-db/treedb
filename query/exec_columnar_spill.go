@@ -1087,7 +1087,6 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	var freed int64
 	if p.memBytes > 0 {
 		freed += p.memBytes
-		s.liveMemBytes.Add(-p.memBytes)
 		p.memBytes = 0
 		p.memBytesAtomic.Store(0)
 	}
@@ -1102,7 +1101,6 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	p.spillPath = ""
 	if p.spillBufBytes > 0 {
 		freed += p.spillBufBytes
-		s.liveMemBytes.Add(-p.spillBufBytes)
 		p.spillBufBytes = 0
 	}
 	if p.spillFile != nil {
@@ -1111,7 +1109,15 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		p.spillBuf = nil
 	}
 	p.mu.Unlock()
+	// Recycle and clear detached chunks BEFORE publishing the lower live-byte
+	// count, refunding the shared memory charge, or waking Phase 2 waiters so
+	// concurrent workers cannot allocate against the refund while old chunks
+	// are still live.
+	if len(chunks) > 0 {
+		releaseRadixSpillChunks(chunks)
+	}
 	if freed > 0 {
+		s.liveMemBytes.Add(-freed)
 		if s.sharedLiveBudget != nil && s.sharedLiveBudget.maxMem > 0 {
 			s.refundSharedLive(freed)
 		} else if s.onLiveDrop != nil {
@@ -1119,9 +1125,6 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		} else if s.readBudget != nil {
 			s.readBudget.broadcastMemReleased()
 		}
-	}
-	if len(chunks) > 0 {
-		releaseRadixSpillChunks(chunks)
 	}
 	if spillPath != "" {
 		_ = os.Remove(spillPath)

@@ -152,12 +152,16 @@ func TestHelperPrepareCommandWALCoveredPrefixCrash7055(t *testing.T) {
 	if err != nil || !pending {
 		t.Fatalf("PrepareCommandWALCoveredPrefixCleanup pending=%v err=%v", pending, err)
 	}
+	wantCoveredSyncs := 0
+	if !commandWALDeletionBarrierSupportedFn() {
+		wantCoveredSyncs = 1
+	}
 	for _, tok := range tokens {
 		if isCoveredRotatedWALToken(tok, durableAppliedLSN) {
-			if syncedByResource[tok.ResourceID()] != 0 {
-				t.Fatalf("covered segment %s was unexpectedly synced", tok.ResourceID())
+			if syncedByResource[tok.ResourceID()] != wantCoveredSyncs {
+				t.Fatalf("covered segment %s was synced %d times, want %d", tok.ResourceID(), syncedByResource[tok.ResourceID()], wantCoveredSyncs)
 			}
-			if skippedSegBase == "" {
+			if wantCoveredSyncs == 0 && skippedSegBase == "" {
 				skippedSegBase = filepath.Base(tok.DiagnosticPath())
 			}
 		} else if tok.Reachability() == rootpublication.ReachabilityCommandWALRotated && tok.Frontier().MaxLSN > durableAppliedLSN {
@@ -169,8 +173,8 @@ func TestHelperPrepareCommandWALCoveredPrefixCrash7055(t *testing.T) {
 			}
 		}
 	}
-	if skippedSegBase == "" || uncoveredRotatedBase == "" {
-		t.Fatalf("expected both covered and uncovered rotated segments: skipped=%q uncovered=%q durableLSN=%d frontier=%d", skippedSegBase, uncoveredRotatedBase, durableAppliedLSN, frontier)
+	if (wantCoveredSyncs == 0 && skippedSegBase == "") || uncoveredRotatedBase == "" {
+		t.Fatalf("expected covered/uncovered rotated segments: wantCoveredSyncs=%d skipped=%q uncovered=%q durableLSN=%d frontier=%d", wantCoveredSyncs, skippedSegBase, uncoveredRotatedBase, durableAppliedLSN, frontier)
 	}
 	d.durablePublishMu.Lock()
 	finalDurableLSN := d.durableRoot.record.AppliedCommandLSN
@@ -282,14 +286,20 @@ func TestPrepareCommandWALCoveredPrefixCleanupSkipsCoveredRotatedSegmentsWhenFro
 		t.Fatalf("expected active WAL segment sync when frontier (%d) > durableAppliedLSN (%d): before=%d after=%d",
 			frontier, durableAppliedLSN, syncsBefore, syncsAfter)
 	}
-	// Every covered rotated segment <= durableAppliedLSN must skip fsync, while
-	// every uncovered segment (> durableAppliedLSN or active) must be synced.
+	// Every covered rotated segment <= durableAppliedLSN skips fsync when
+	// deletion dir-sync barriers are supported, and falls back to 1 sync
+	// otherwise; every uncovered segment (> durableAppliedLSN or active) must
+	// always be synced.
+	wantCoveredSyncs := 0
+	if !commandWALDeletionBarrierSupportedFn() {
+		wantCoveredSyncs = 1
+	}
 	for _, tok := range tokens {
 		got := syncedByResource[tok.ResourceID()]
 		if isCoveredRotatedWALToken(tok, durableAppliedLSN) {
-			if got != 0 {
-				t.Fatalf("covered rotated segment %s (MaxLSN=%d <= durableAppliedLSN=%d) was synced %d times, want 0",
-					tok.ResourceID(), tok.Frontier().MaxLSN, durableAppliedLSN, got)
+			if got != wantCoveredSyncs {
+				t.Fatalf("covered rotated segment %s (MaxLSN=%d <= durableAppliedLSN=%d) was synced %d times, want %d",
+					tok.ResourceID(), tok.Frontier().MaxLSN, durableAppliedLSN, got, wantCoveredSyncs)
 			}
 		} else if got != 1 {
 			t.Fatalf("uncovered WAL segment %s (reachability=%q MaxLSN=%d durableAppliedLSN=%d) synced %d times, want 1",
@@ -492,6 +502,9 @@ func TestCommandWALDebtCoveredRotationViewTieBreakAndFailClosed(t *testing.T) {
 }
 
 func TestPrepareCommandWALCoveredPrefixCleanupCrashRecoveryWithTornSkippedSegment(t *testing.T) {
+	if !commandWALDeletionBarrierSupportedFn() {
+		t.Skip("platform does not support deletion directory sync barriers; relaxed checkpoints preserve covered rotation syncs")
+	}
 	modes := []struct {
 		name   string
 		damage func(t *testing.T, segPath string)

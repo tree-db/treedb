@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
@@ -36,17 +37,51 @@ func (m *CollectionManager) RenameCollection(from, to string, dropTarget bool) e
 	return m.renameCollectionWithCommandWALIntentAndExpectation(from, to, dropTarget, nil, txnCollectionFreshnessExpectation{})
 }
 
+var testForceNativeCatalogReimport atomic.Bool
+
+func (m *CollectionManager) backingDB() *backenddb.DB {
+	if m == nil {
+		return nil
+	}
+	if m.nativeJSON != nil && m.nativeJSON.db != nil {
+		return m.nativeJSON.db
+	}
+	return m.db
+}
+
+func (m *CollectionManager) sameBackingDB(other *CollectionManager) bool {
+	if m == nil || other == nil {
+		return false
+	}
+	if (m.nativeJSON != nil) != (other.nativeJSON != nil) {
+		return false
+	}
+	db1 := m.backingDB()
+	db2 := other.backingDB()
+	return db1 != nil && db1 == db2
+}
+
 // RenameCollectionIfTxFresh atomically validates tx's captured state for from
 // inside the collection's storage publication boundary before renaming from to
 // to. When requireSnapshotFresh is true, both identity/incarnation and
 // committed document/schema state must still match tx's captured baseline;
-// otherwise only collection identity/incarnation is required. Any concurrent
-// direct or transactional mutation returns ErrTxnConflict without renaming
-// from.
+// otherwise only snapshot-captured collection identity/incarnation is required.
+// Rejects transactions belonging to another database, transactions without a
+// snapshot baseline for from, or any concurrent direct/transactional mutation
+// with ErrTxnConflict without renaming from.
 func (m *CollectionManager) RenameCollectionIfTxFresh(tx *Transaction, from, to string, dropTarget bool, requireSnapshotFresh bool) error {
-	exp, _, err := tx.captureFreshnessExpectation(from, !requireSnapshotFresh)
+	if m == nil || m.backingDB() == nil {
+		return fmt.Errorf("collections: nil manager")
+	}
+	if m.isClosing() {
+		return fmt.Errorf("collections: manager is closing")
+	}
+	exp, _, err := tx.captureFreshnessExpectationForManager(m, from, !requireSnapshotFresh)
 	if err != nil {
 		return err
+	}
+	if !exp.active {
+		return ErrTxnConflict
 	}
 	return m.renameCollectionWithCommandWALIntentAndExpectation(from, to, dropTarget, nil, exp)
 }
@@ -550,7 +585,7 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	if basis != nil && !ok {
 		return false, nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	if base == nil {
+	if base == nil || testForceNativeCatalogReimport.Load() {
 		base, err = importNativeJSONCatalog(capture)
 		if base != nil {
 			defer func() {

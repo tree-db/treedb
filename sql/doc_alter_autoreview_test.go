@@ -1130,3 +1130,436 @@ func TestDocAlter_AtomicBackupRenameRejectsLateDirectMutation(t *testing.T) {
 		})
 	}
 }
+
+// Finding #4 (SQL): A transaction whose snapshot predates a concurrently
+// created table must not be able to DROP + CREATE (or ALTER) that table using
+// live-handle fallback and overwrite/drop its rows.
+func TestDocAlter_SnapshotMembership_DropCreatePostSnapshotTableRejected(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			t.Run("drop_and_recreate_post_snapshot_table", func(t *testing.T) {
+				_, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				// Create an unrelated table so tx1 pins its snapshot before late_tbl exists.
+				if _, err := db.ExecContext(ctx, `CREATE TABLE anchor_tbl (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE anchor_tbl: %v", err)
+				}
+				tx1, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				defer func() { _ = tx1.Rollback() }()
+				var cnt int
+				if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM anchor_tbl`).Scan(&cnt); err != nil {
+					t.Fatalf("pin snapshot SELECT: %v", err)
+				}
+
+				// Another writer creates and populates late_tbl AFTER tx1's snapshot.
+				if _, err := db.ExecContext(ctx, `CREATE TABLE late_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("concurrent CREATE late_tbl: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO late_tbl (id, name) VALUES (1, 'concurrent_row')`); err != nil {
+					t.Fatalf("concurrent INSERT late_tbl: %v", err)
+				}
+
+				// Explicit DROP TABLE on a post-snapshot table must fail with ErrTxnConflict.
+				if _, err := tx1.ExecContext(ctx, `DROP TABLE late_tbl`); err == nil {
+					t.Fatalf("expected DROP TABLE on post-snapshot table to fail, got nil")
+				} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+					t.Fatalf("DROP TABLE post-snapshot err = %v, want ErrTxnConflict", err)
+				}
+
+				// DROP TABLE IF EXISTS is a no-op because late_tbl was not in tx1's snapshot;
+				// a subsequent CREATE TABLE must fail rather than swap over late_tbl.
+				if _, err := tx1.ExecContext(ctx, `DROP TABLE IF EXISTS late_tbl`); err != nil {
+					t.Fatalf("DROP TABLE IF EXISTS late_tbl: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `CREATE TABLE late_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err == nil {
+					// Even if staging succeeded, commit must fail without overwriting.
+					if cErr := tx1.Commit(); cErr == nil {
+						t.Fatalf("expected CREATE + COMMIT over post-snapshot late_tbl to fail, got nil")
+					}
+				} else {
+					_ = tx1.Rollback()
+				}
+
+				// Verify concurrently created table and its populated row remain intact.
+				var gotName string
+				if err := db.QueryRowContext(ctx, `SELECT name FROM late_tbl WHERE id = 1`).Scan(&gotName); err != nil {
+					t.Fatalf("late_tbl row missing/corrupted: %v", err)
+				}
+				if gotName != "concurrent_row" {
+					t.Fatalf("late_tbl name = %q, want concurrent_row", gotName)
+				}
+			})
+
+			t.Run("alter_post_snapshot_table_rejected", func(t *testing.T) {
+				_, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE anchor_tbl2 (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE anchor_tbl2: %v", err)
+				}
+				tx1, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				defer func() { _ = tx1.Rollback() }()
+				var cnt int
+				if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM anchor_tbl2`).Scan(&cnt); err != nil {
+					t.Fatalf("pin SELECT: %v", err)
+				}
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE late_alter_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("concurrent CREATE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO late_alter_tbl (id, name) VALUES (1, 'keep_me')`); err != nil {
+					t.Fatalf("concurrent INSERT: %v", err)
+				}
+
+				if _, err := tx1.ExecContext(ctx, `ALTER TABLE late_alter_tbl ADD COLUMN extra TEXT`); err == nil {
+					t.Fatalf("expected ALTER TABLE on post-snapshot table to fail, got nil")
+				} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+					t.Fatalf("ALTER TABLE post-snapshot err = %v, want ErrTxnConflict", err)
+				}
+
+				var gotName string
+				if err := db.QueryRowContext(ctx, `SELECT name FROM late_alter_tbl WHERE id = 1`).Scan(&gotName); err != nil {
+					t.Fatalf("late_alter_tbl row missing: %v", err)
+				}
+				if gotName != "keep_me" {
+					t.Fatalf("got name=%q, want keep_me", gotName)
+				}
+			})
+		})
+	}
+}
+
+// Finding #5 (SQL): Direct CollectionManager CreateCollection/Insert attempts
+// racing against transactional DDL swaps must never see a vacated public name
+// gap or get silently overwritten.
+func TestDocAlter_AtomicSwap_NoVacatedGapForDirectCreate(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE TABLE swap_gap_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO swap_gap_tbl (id, name) VALUES (1, 'seed')`); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+
+			stop := make(chan struct{})
+			var createdInGap atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_, existed, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+						Name:    "swap_gap_tbl",
+						Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+					})
+					if err == nil && !existed {
+						createdInGap.Add(1)
+					}
+				}
+			}()
+
+			for i := 0; i < 12; i++ {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx %d: %v", i, err)
+				}
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE swap_gap_tbl ADD COLUMN col_%d TEXT`, i)); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("ALTER %d: %v", i, err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("Commit %d: %v", i, err)
+				}
+			}
+			close(stop)
+			wg.Wait()
+
+			if got := createdInGap.Load(); got != 0 {
+				t.Fatalf("direct CreateCollectionWithStatus created collection in vacated swap gap %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// Finding #6 (SQL): In a 2-table transactional DDL swap, if Table 2 conflicts
+// at swap time, Table 1's replacement must NEVER be published beforehand so a
+// direct insert into Table 1 cannot be committed to the replacement and then
+// silently discarded on rollback.
+func TestDocAlter_TwoTableSwap_SecondConflictNeverPublishesOrDiscardsFirst(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE TABLE swap_t1 (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE swap_t1: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE swap_t2 (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE swap_t2: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO swap_t1 (id, name) VALUES (1, 't1_seed')`); err != nil {
+				t.Fatalf("seed t1: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO swap_t2 (id, name) VALUES (1, 't2_seed')`); err != nil {
+				t.Fatalf("seed t2: %v", err)
+			}
+
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE swap_t1 ADD COLUMN c1 TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER swap_t1: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE swap_t2 ADD COLUMN c2 TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER swap_t2: %v", err)
+			}
+
+			// Right before the atomic swap batch executes, inject a direct write
+			// into swap_t1 (which must NOT see a published replacement!) and a
+			// conflicting direct write into swap_t2.
+			var sawT1Altered atomic.Bool
+			var t1InsertErr, t2InsertErr error
+			var t1Fired, t2Fired atomic.Bool
+			restore := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+				switch table {
+				case "swap_t1":
+					if !t1Fired.CompareAndSwap(false, true) {
+						return
+					}
+					c1, oErr := mgr.OpenCollection("swap_t1")
+					if oErr != nil {
+						t1InsertErr = oErr
+						return
+					}
+					if c1.Meta().Options.DeclaredColumns != nil {
+						for _, colName := range *c1.Meta().Options.DeclaredColumns {
+							if colName == "c1" {
+								sawT1Altered.Store(true)
+							}
+						}
+					}
+					_, t1InsertErr = c1.Insert([]byte("direct_t1_99"), []byte(`{"id":99,"name":"direct_t1_keep"}`))
+				case "swap_t2":
+					if !t2Fired.CompareAndSwap(false, true) {
+						return
+					}
+					c2, oErr := mgr.OpenCollection("swap_t2")
+					if oErr != nil {
+						t2InsertErr = oErr
+						return
+					}
+					_, t2InsertErr = c2.Insert([]byte("direct_t2_99"), []byte(`{"id":99,"name":"direct_t2_conflict"}`))
+				}
+			})
+			defer restore()
+
+			commitErr := tx.Commit()
+			if !t1Fired.Load() || !t2Fired.Load() {
+				t.Fatalf("expected hooks for both swap_t1 and swap_t2 to fire (t1=%v t2=%v)", t1Fired.Load(), t2Fired.Load())
+			}
+			if sawT1Altered.Load() {
+				t.Fatalf("swap_t1 replacement was prematurely visible before swap_t2 validated")
+			}
+			if t1InsertErr != nil || t2InsertErr != nil {
+				t.Fatalf("injected direct inserts failed: t1=%v t2=%v", t1InsertErr, t2InsertErr)
+			}
+			if commitErr == nil {
+				t.Fatalf("expected 2-table swap commit to fail with ErrTxnConflict, got nil")
+			}
+			if !errors.Is(commitErr, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(commitErr.Error()), "conflict") {
+				t.Fatalf("commitErr = %v, want ErrTxnConflict", commitErr)
+			}
+
+			// Both direct writes AND original seed rows must remain intact.
+			var gotT1, gotT2 string
+			if err := db.QueryRowContext(ctx, `SELECT name FROM swap_t1 WHERE id = 99`).Scan(&gotT1); err != nil {
+				t.Fatalf("direct insert into swap_t1 was lost: %v", err)
+			}
+			if gotT1 != "direct_t1_keep" {
+				t.Fatalf("swap_t1 row 99 name = %q, want direct_t1_keep", gotT1)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT name FROM swap_t2 WHERE id = 99`).Scan(&gotT2); err != nil {
+				t.Fatalf("direct insert into swap_t2 was lost: %v", err)
+			}
+			if gotT2 != "direct_t2_conflict" {
+				t.Fatalf("swap_t2 row 99 name = %q, want direct_t2_conflict", gotT2)
+			}
+
+			// Neither table should have the rolled-back altered schema or leftover backups.
+			metas, err := mgr.ListCollections()
+			if err != nil {
+				t.Fatalf("ListCollections: %v", err)
+			}
+			for _, m := range metas {
+				if strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+					t.Fatalf("leaked internal swap/backup collection %q after conflict", m.Name)
+				}
+			}
+		})
+	}
+}
+
+// Finding #7 (SQL): When SwapCollectionsIfTxFresh returns a post-publication
+// (Published=true) or ambiguous (Ambiguous=true / ErrCommitAmbiguous) error
+// AFTER the catalog change became visible, commitActiveTxWithDDL must reconcile
+// the catalog so the original table is cleanly restored under its original name
+// and no internal backup or staging collections are left stranded.
+func TestDocAlter_PostPublicationSwapErrorReconcilesOriginalTable(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				injectRes collections.SwapCollectionsResult
+				injectErr error
+			}{
+				{
+					name:      "published_error_after_swap",
+					injectRes: collections.SwapCollectionsResult{Published: true},
+					injectErr: errors.New("simulated post-publication sync error"),
+				},
+				{
+					name:      "ambiguous_error_after_swap",
+					injectRes: collections.SwapCollectionsResult{Ambiguous: true},
+					injectErr: collections.ErrCommitAmbiguous,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+					defer cleanup()
+					ctx := context.Background()
+
+					if _, err := db.ExecContext(ctx, `CREATE TABLE post_pub_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+						t.Fatalf("CREATE TABLE: %v", err)
+					}
+					if _, err := db.ExecContext(ctx, `INSERT INTO post_pub_tbl (id, name) VALUES (1, 'orig_row')`); err != nil {
+						t.Fatalf("INSERT: %v", err)
+					}
+
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						t.Fatalf("BeginTx: %v", err)
+					}
+					if _, err := tx.ExecContext(ctx, `ALTER TABLE post_pub_tbl ADD COLUMN added_col TEXT`); err != nil {
+						_ = tx.Rollback()
+						t.Fatalf("ALTER TABLE: %v", err)
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO post_pub_tbl (id, name, added_col) VALUES (2, 'uncommitted', 'v')`); err != nil {
+						_ = tx.Rollback()
+						t.Fatalf("tx INSERT: %v", err)
+					}
+
+					var fired atomic.Bool
+					restore := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+						if fired.CompareAndSwap(false, true) {
+							return tc.injectRes, tc.injectErr
+						}
+						return collections.SwapCollectionsResult{Published: true}, nil
+					})
+					defer restore()
+
+					commitErr := tx.Commit()
+					if !fired.Load() {
+						t.Fatalf("expected post-publication error hook to fire")
+					}
+					if !errors.Is(commitErr, tc.injectErr) {
+						t.Fatalf("commitErr = %v, want %v", commitErr, tc.injectErr)
+					}
+
+					// Original table and row 1 must be cleanly restored; uncommitted row 2 must be absent.
+					var gotName string
+					if err := db.QueryRowContext(ctx, `SELECT name FROM post_pub_tbl WHERE id = 1`).Scan(&gotName); err != nil {
+						t.Fatalf("restored post_pub_tbl missing row 1: %v", err)
+					}
+					if gotName != "orig_row" {
+						t.Fatalf("row 1 name = %q, want orig_row", gotName)
+					}
+					var count int
+					if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM post_pub_tbl`).Scan(&count); err != nil {
+						t.Fatalf("COUNT post_pub_tbl: %v", err)
+					}
+					if count != 1 {
+						t.Fatalf("post_pub_tbl row count = %d, want 1 (uncommitted row leaked)", count)
+					}
+
+					// Zero stranded __treedb_sql_alter_bak_* or __treedb_sql_alter_* collections!
+					metas, err := mgr.ListCollections()
+					if err != nil {
+						t.Fatalf("ListCollections: %v", err)
+					}
+					for _, m := range metas {
+						if strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+							t.Fatalf("stranded internal backup/staging collection %q after post-publication error", m.Name)
+						}
+					}
+					// Original schema must not retain added_col.
+					liveCol, err := mgr.OpenCollection("post_pub_tbl")
+					if err != nil {
+						t.Fatalf("OpenCollection post_pub_tbl: %v", err)
+					}
+					if liveCol.Meta().Options.DeclaredColumns != nil {
+						for _, colName := range *liveCol.Meta().Options.DeclaredColumns {
+							if colName == "added_col" {
+								t.Fatalf("uncommitted column added_col remained after reconciliation")
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}

@@ -647,6 +647,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 		if stmt.IfExists {
 			return driver.RowsAffected(0), nil
 		}
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Name); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Name)
 	}
 	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
@@ -692,6 +695,15 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if stmt.Concurrently {
 		return nil, fmt.Errorf("%w: CREATE INDEX CONCURRENTLY cannot run inside a transaction block", ErrUnsupportedSQL)
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -803,6 +815,21 @@ func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (d
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			if stmt.IfExists {
+				return driver.RowsAffected(0), nil
+			}
+			return nil, collections.ErrTxnConflict
+		}
+		if stmt.IfExists {
+			return driver.RowsAffected(0), nil
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
@@ -871,6 +898,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		if !p.AllowBypass {
 			return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
 		}
+	}
+
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
 	meta, err := c.activeTx.Meta(stmt.Table)
@@ -1183,6 +1219,15 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
 		return nil, err
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		if errors.Is(err, collections.ErrTxnUnsupportedSchema) {
@@ -2273,8 +2318,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 
 	// Phase 2 & 3: Handle dropped-and-recreated tables (StagedCreated && ExistedInSnap)
 	// and schema-altered existing tables (SchemaAltered && ExistedInSnap && !StagedDropped).
-	// Stage final schema+rows into a temporary collection, move original to a backup
-	// name for atomic undo, and rename the replacement into place.
+	// Stage ALL final schemas+rows privately first, then atomically validate
+	// freshness and publish ALL swaps together in ONE storage-level catalog
+	// commit so no public table is ever vacated mid-swap and no earlier table's
+	// replacement is exposed to direct writers if a later table conflicts.
+	var stagedSwaps []stagedTxTableSwap
+	cleanupStagedTemps := func() {
+		for _, s := range stagedSwaps {
+			if s.tempName != "" {
+				_, _ = mgr.DropCollection(s.tempName)
+			}
+		}
+	}
 	for _, st := range stagedList {
 		if st.StagedDropped {
 			continue
@@ -2293,17 +2348,64 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				policy = origCol.RLSPolicy()
 			}
 		}
-		backupName, swapErr := stageAndSwapTxTable(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy, isSchemaAlter)
-		if swapErr != nil {
+		tempName, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		if stageErr != nil {
+			cleanupStagedTemps()
 			runUndo()
+			return stageErr
+		}
+		backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+		stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
+			table:                tblName,
+			tempName:             tempName,
+			backupName:           backupName,
+			policy:               policy,
+			requireSnapshotFresh: isSchemaAlter,
+		})
+	}
+	if len(stagedSwaps) > 0 {
+		swapSpecs := make([]collections.CollectionSwapSpec, len(stagedSwaps))
+		for i, s := range stagedSwaps {
+			runStageAndSwapBeforeBackupRenameHook(s.table)
+			swapSpecs[i] = collections.CollectionSwapSpec{
+				Target:               s.table,
+				Replacement:          s.tempName,
+				Backup:               s.backupName,
+				RequireSnapshotFresh: s.requireSnapshotFresh,
+			}
+		}
+		swapRes, swapErr := mgr.SwapCollectionsIfTxFresh(tx, swapSpecs)
+		if swapErr == nil {
+			if hookRes, hookErr, fired := runSwapCollectionsAfterPublishErrHook(swapSpecs); fired && hookErr != nil {
+				swapRes = hookRes
+				swapErr = hookErr
+			}
+		}
+		if swapErr != nil {
+			if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
+				reconcileAbortedTxSwaps(mgr, stagedSwaps)
+			}
+			cleanupStagedTemps()
+			runUndo()
+			if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+			}
 			return swapErr
 		}
-		cleanupBackups = append(cleanupBackups, backupName)
+		for _, s := range stagedSwaps {
+			if s.policy.Enabled {
+				if newCol, oErr := mgr.OpenCollection(s.table); oErr == nil {
+					newCol.SetRLSPolicy(s.policy)
+				}
+			}
+			cleanupBackups = append(cleanupBackups, s.backupName)
+			tx.ClearCollectionForCommit(s.table)
+			publishedInEarlyPhase[s.table] = true
+		}
+		swappedBatch := append([]stagedTxTableSwap(nil), stagedSwaps...)
 		undoFns = append(undoFns, func() {
-			_ = mgr.RenameCollection(backupName, tblName, true)
+			reconcileAbortedTxSwaps(mgr, swappedBatch)
 		})
-		tx.ClearCollectionForCommit(tblName)
-		publishedInEarlyPhase[tblName] = true
 	}
 
 	// Stage _treedb_sql_compression_profiles sidecar puts/deletes inside tx so
@@ -2588,11 +2690,75 @@ func runStageAndSwapBeforeBackupRenameHook(table string) {
 	}
 }
 
-// stageAndSwapTxTable stages the final schema + RYOW rows of table into a
-// temporary collection, moves the live table to a backup name, and renames the
-// temporary collection into place. Returns the backup collection name so the
-// caller can restore it on undo or drop it on final commit.
-func stageAndSwapTxTable(
+var swapCollectionsAfterPublishErrHook struct {
+	mu sync.RWMutex
+	fn func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error)
+}
+
+func runSwapCollectionsAfterPublishErrHook(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error, bool) {
+	swapCollectionsAfterPublishErrHook.mu.RLock()
+	fn := swapCollectionsAfterPublishErrHook.fn
+	swapCollectionsAfterPublishErrHook.mu.RUnlock()
+	if fn == nil {
+		return collections.SwapCollectionsResult{}, nil, false
+	}
+	res, err := fn(swaps)
+	return res, err, true
+}
+
+type stagedTxTableSwap struct {
+	table                string
+	tempName             string
+	backupName           string
+	policy               collections.RLSPolicy
+	requireSnapshotFresh bool
+}
+
+func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedTxTableSwap) {
+	if mgr == nil || len(swaps) == 0 {
+		return
+	}
+	var atomicRestores []collections.CollectionSwapSpec
+	var fallbackRenames []stagedTxTableSwap
+	for _, s := range swaps {
+		bakExists, err := tableExists(mgr, s.backupName)
+		if err != nil || !bakExists {
+			continue
+		}
+		targetExists, err := tableExists(mgr, s.table)
+		if err == nil && targetExists {
+			atomicRestores = append(atomicRestores, collections.CollectionSwapSpec{
+				Target:      s.table,
+				Replacement: s.backupName,
+			})
+		} else {
+			fallbackRenames = append(fallbackRenames, s)
+		}
+	}
+	if len(atomicRestores) > 0 {
+		if _, err := mgr.SwapCollections(atomicRestores); err != nil {
+			for _, spec := range atomicRestores {
+				_ = mgr.RenameCollection(spec.Replacement, spec.Target, true)
+			}
+		}
+	}
+	for _, s := range fallbackRenames {
+		_ = mgr.RenameCollection(s.backupName, s.table, true)
+	}
+	for _, s := range swaps {
+		if s.policy.Enabled {
+			if restoredCol, err := mgr.OpenCollection(s.table); err == nil {
+				restoredCol.SetRLSPolicy(s.policy)
+			}
+		}
+	}
+}
+
+// stageTxTableReplacement stages the final schema + RYOW rows of table into a
+// private temporary collection without touching the public table name. The
+// caller is responsible for either publishing the returned temporary collection
+// via SwapCollectionsIfTxFresh or dropping it on failure.
+func stageTxTableReplacement(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
@@ -2601,7 +2767,6 @@ func stageAndSwapTxTable(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
-	requireSnapshotFresh bool,
 ) (string, error) {
 	var tempName string
 	for attempt := 0; attempt < 32; attempt++ {
@@ -2620,9 +2785,9 @@ func stageAndSwapTxTable(
 	if tempName == "" {
 		return "", fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
 	}
-	swapped := false
+	stagedOK := false
 	defer func() {
-		if !swapped {
+		if !stagedOK {
 			_, _ = mgr.DropCollection(tempName)
 		}
 	}()
@@ -2702,28 +2867,8 @@ func stageAndSwapTxTable(
 		}
 	}
 
-	backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
-	runStageAndSwapBeforeBackupRenameHook(table)
-	if err := mgr.RenameCollectionIfTxFresh(tx, table, backupName, false, requireSnapshotFresh); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return "", fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
-		return "", err
-	}
-	if err := mgr.RenameCollection(tempName, table, true); err != nil {
-		_ = mgr.RenameCollection(backupName, table, true)
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return "", fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
-		return "", err
-	}
-	swapped = true
-	if policy.Enabled {
-		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
-			newCol.SetRLSPolicy(policy)
-		}
-	}
-	return backupName, nil
+	stagedOK = true
+	return tempName, nil
 }
 
 // A view is a document, a table is a collection. Their normal MVCC checks

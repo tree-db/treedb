@@ -11,19 +11,44 @@ import (
 	"treedb.dev/internal/memtable"
 )
 
-var nextNativeSchemaStateID atomic.Uint64
-
 // nativeSchemaState is shared until explicit schema/interpretation replacement.
 // Ordinary domain mutations retain one descriptor, never copy this metadata.
 type nativeSchemaState struct {
-	id            uint64
-	refs          atomic.Int64
-	meta          *CollectionMeta
-	cachedMeta    atomic.Pointer[CollectionMeta]
-	refund        *cowbtree.OwnedMapRefund
-	canonicalBSON bool
-	plannerOK     bool
-	planner       insertBatchPlanner
+	refs             atomic.Int64
+	meta             *CollectionMeta
+	cachedMeta       atomic.Pointer[CollectionMeta]
+	cachedSchemaHash atomic.Pointer[[32]byte]
+	refund           *cowbtree.OwnedMapRefund
+	canonicalBSON    bool
+	plannerOK        bool
+	planner          insertBatchPlanner
+}
+
+// schemaFingerprint returns a deterministic SHA-256 fingerprint of this
+// schema's normalized persisted CollectionMeta. Unlike a process-local
+// allocation counter, it remains identical across native catalog reimports
+// whenever the persisted schema, options, constraints, and indexes are unchanged.
+func (s *nativeSchemaState) schemaFingerprint() ([32]byte, error) {
+	var zero [32]byte
+	if s == nil || s.meta == nil {
+		return zero, ErrTxnConflict
+	}
+	if cached := s.cachedSchemaHash.Load(); cached != nil {
+		return *cached, nil
+	}
+	hash, err := collectionMetaSchemaFingerprint(*s.meta)
+	if err != nil {
+		return zero, err
+	}
+	p := new([32]byte)
+	*p = hash
+	if s.cachedSchemaHash.CompareAndSwap(nil, p) {
+		return hash, nil
+	}
+	if existing := s.cachedSchemaHash.Load(); existing != nil {
+		return *existing, nil
+	}
+	return hash, nil
 }
 
 // immutableMetaCopy returns a lazily initialized, Go-heap-owned immutable
@@ -183,7 +208,6 @@ func newNativeSchemaState(meta *CollectionMeta, admit cowbtree.OwnedMapAdmit) (*
 	copied := meta.copy()
 	nativeSchemaOwnStrings(reflect.ValueOf(copied))
 	s := &nativeSchemaState{
-		id:            nextNativeSchemaStateID.Add(1),
 		meta:          copied,
 		refund:        refund,
 		canonicalBSON: isCanonicalNativeBSONMeta(copied),
@@ -344,6 +368,7 @@ func (s *nativeSchemaState) release() cowbtree.OwnedMapCompletion {
 	}
 	s.meta = nil
 	s.cachedMeta.Store(nil)
+	s.cachedSchemaHash.Store(nil)
 	s.planner = insertBatchPlanner{}
 	s.plannerOK = false
 	refund := s.refund

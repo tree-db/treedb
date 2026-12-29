@@ -324,6 +324,7 @@ const (
 	CommandKindCatalogCollectionIndexMutation  CommandKind = 204
 	CommandKindCatalogCollectionBalanceProfile CommandKind = 205
 	CommandKindCatalogCollectionColumnSidecars CommandKind = 206
+	CommandKindCatalogSwapCollections          CommandKind = 207
 	CommandKindCatalogMutationPlaceholder      CommandKind = CommandKindCatalogCreateCollection
 	CommandKindDurablePrefixBarrier            CommandKind = 300
 )
@@ -365,6 +366,7 @@ const (
 	PayloadFormatCatalogCollectionIndexMutationV1  PayloadFormat = 21
 	PayloadFormatCatalogCollectionBalanceProfileV1 PayloadFormat = 22
 	PayloadFormatCatalogCollectionColumnSidecarsV1 PayloadFormat = 23
+	PayloadFormatCatalogSwapCollectionsV1          PayloadFormat = 24
 )
 
 // RawKVOp is a deterministic raw key/value mutation inside a RawKVBatch
@@ -2586,6 +2588,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogCollectionColumnSidecarsV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCatalogSwapCollections:
+		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogSwapCollectionsV1 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCommandWALUnsupportedKind
 	}
@@ -2662,6 +2668,9 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 		return err
 	case CommandKindCatalogCollectionColumnSidecars:
 		_, err := DecodeCatalogCollectionColumnSidecarsPayload(env.Payload)
+		return err
+	case CommandKindCatalogSwapCollections:
+		_, err := DecodeCatalogSwapCollectionsPayload(env.Payload)
 		return err
 	default:
 		return nil

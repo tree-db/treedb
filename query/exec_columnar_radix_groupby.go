@@ -12212,29 +12212,47 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 	}
 }
 
-func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
-	var rowBuf bytes.Buffer
-	var rowLen [4]byte
-	binary.LittleEndian.PutUint32(rowLen[:], uint32(len(item.row)))
-	if _, err := rowBuf.Write(rowLen[:]); err != nil {
-		return err
-	}
-	for _, v := range item.row {
-		if err := encodeRadixSpillValue(&rowBuf, v); err != nil {
-			return err
+func radixSpillValueEncodedLen(v Value) int64 {
+	switch v.Kind {
+	case KindNull, KindMissing:
+		return 1
+	case KindBool:
+		return 2
+	case KindInt64:
+		return 10
+	case KindDateTime, KindUint64, KindFloat64:
+		return 9
+	case KindString, KindObjectID:
+		return 5 + int64(len(v.Bytes))
+	case KindBytes:
+		return 6 + int64(len(v.Bytes))
+	case KindArray, KindObject:
+		total := int64(5)
+		for _, el := range v.Elems {
+			total += radixSpillValueEncodedLen(el)
 		}
+		return total
+	default:
+		return 1
+	}
+}
+
+func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
+	rowEncodedBytes := int64(4)
+	for _, v := range item.row {
+		rowEncodedBytes += radixSpillValueEncodedLen(v)
 	}
 	keyBytes := tupleOwnedBytes(item.orderKeys)
 	if keyBytes > item.memBytes {
 		keyBytes = item.memBytes
 	}
-	var hdr [40]byte
+	var hdr [44]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(item.partSeq))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(item.entryIdx))
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(item.memBytes))
 	binary.LittleEndian.PutUint64(hdr[24:32], uint64(keyBytes))
 	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(item.orderKeys)))
-	binary.LittleEndian.PutUint32(hdr[36:40], uint32(rowBuf.Len()))
+	binary.LittleEndian.PutUint64(hdr[36:44], uint64(rowEncodedBytes))
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -12243,8 +12261,17 @@ func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 			return err
 		}
 	}
-	_, err := w.Write(rowBuf.Bytes())
-	return err
+	var rowLen [4]byte
+	binary.LittleEndian.PutUint32(rowLen[:], uint32(len(item.row)))
+	if _, err := w.Write(rowLen[:]); err != nil {
+		return err
+	}
+	for _, v := range item.row {
+		if err := encodeRadixSpillValue(w, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type radixTopKItemHeader struct {
@@ -12253,11 +12280,11 @@ type radixTopKItemHeader struct {
 	memBytes        int64
 	keyBytes        int64
 	nKeys           uint32
-	rowEncodedBytes uint32
+	rowEncodedBytes int64
 }
 
 func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
-	var hdr [40]byte
+	var hdr [44]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return radixTopKItemHeader{}, err
 	}
@@ -12267,7 +12294,7 @@ func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
 		memBytes:        int64(binary.LittleEndian.Uint64(hdr[16:24])),
 		keyBytes:        int64(binary.LittleEndian.Uint64(hdr[24:32])),
 		nKeys:           binary.LittleEndian.Uint32(hdr[32:36]),
-		rowEncodedBytes: binary.LittleEndian.Uint32(hdr[36:40]),
+		rowEncodedBytes: int64(binary.LittleEndian.Uint64(hdr[36:44])),
 	}, nil
 }
 

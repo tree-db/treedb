@@ -1398,7 +1398,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 					} else {
 						curExpr = baseExpr
 						if baseExpr.Kind == query.ExprFieldRef && !c.isJoinAliasPath(baseExpr.Path) &&
-							!(len(links) > 1 && inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil)) {
+							!c.isUnnestAliasPath(baseExpr.Path) &&
+							!(inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil)) {
 							directPrefix = baseExpr.Path
 							directEligible = true
 						}
@@ -1773,7 +1774,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 							return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 						}
 						a0 := query.Field(key.Name)
-						return query.Call("COALESCE", query.Field(key.Name+"."+encodedChildPath), query.Call("JSON_EXTRACT", a0, a1)), nil
+						return query.Call("JSON_EXTRACT", a0, a1), nil
 					}
 				}
 				if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1786,9 +1787,6 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 							c.requireJoinRawDocField(segs[0])
 							c.joinGroupNeedsRawDoc = true
 							return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
-						}
-						if aliased.Kind == query.ExprFieldRef && !c.isJoinAliasPath(aliased.Path) {
-							return query.Call("COALESCE", query.Field(aliased.Path+"."+encodedChildPath), query.Call("JSON_EXTRACT", aliased, a1)), nil
 						}
 						return query.Call("JSON_EXTRACT", aliased, a1), nil
 					}
@@ -1815,7 +1813,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 					c.requireJoinRawDocField(segs[0])
 					return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 				}
-				if a0.Kind == query.ExprFieldRef && !c.isJoinAliasPath(a0.Path) {
+				if a0.Kind == query.ExprFieldRef && !c.isJoinAliasPath(a0.Path) && !c.isUnnestAliasPath(a0.Path) {
 					return query.Call("COALESCE", query.Field(a0.Path+"."+encodedChildPath), query.Call("JSON_EXTRACT", a0, a1)), nil
 				}
 				return query.Call("JSON_EXTRACT", a0, a1), nil
@@ -2657,6 +2655,13 @@ func (c *selectCompiler) isJoinAliasPath(path string) bool {
 		return false
 	}
 	return path == c.joinAlias || strings.HasPrefix(path, c.joinAlias+".")
+}
+
+func (c *selectCompiler) isUnnestAliasPath(path string) bool {
+	if c == nil || c.unnestAlias == "" || path == "" {
+		return false
+	}
+	return path == c.unnestAlias || strings.HasPrefix(path, c.unnestAlias+".")
 }
 
 func (c *selectCompiler) requireJoinRawDocField(field string) {

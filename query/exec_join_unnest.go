@@ -527,7 +527,11 @@ func (cp *CompiledPlan) applyLookup(
 				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj, raw: raw})
 			}
 		}
-		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + ValueApproxBytes(raw) + 32
+		rawBytes := int64(0)
+		if needRawDoc {
+			rawBytes = ValueApproxBytes(raw)
+		}
+		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + rawBytes + 32
 		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
@@ -1083,7 +1087,11 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					fkOwned := CloneValueOwned(fk)
 					idCopy := bytes.Clone(rec.ID)
-					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + ValueApproxBytes(rawObj) + int64(len(idCopy)) + 32
+					rawBytes := int64(0)
+					if needRawDoc {
+						rawBytes = ValueApproxBytes(rawObj)
+					}
+					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + rawBytes + int64(len(idCopy)) + 32
 					if maxMem > 0 && totalMem.Add(delta) > maxMem {
 						return ErrMemoryLimitExceeded
 					}

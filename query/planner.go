@@ -448,6 +448,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	if plan.Lookup != nil {
 		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
 		if plan.Lookup.RawDocAs != "" {
+			if _, exists := cp.slotIndex[plan.Lookup.RawDocAs]; exists {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs %q collides with existing tuple slot", ErrUnsupportedPlan, plan.Lookup.RawDocAs)
+			}
 			cp.lookupRawDocIdx = assignVirtualSlot(plan.Lookup.RawDocAs)
 		}
 	}

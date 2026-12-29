@@ -1934,3 +1934,42 @@ func TestDocLiteralPath_ForeignQualifierPrecedesLiteralPrimaryRowSchemaColumn(t 
 		t.Fatalf("got (foreign=%d, primaryLit=%d), want (42, 999)", foreignScore, primaryLitScore)
 	}
 }
+
+func TestDocLiteralPath_GroupedJSONAndUnnestDoNotProjectorEscapeBackslashKeys(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Object containing BOTH single-backslash key "a\b" AND double-backslash key
+	// "a\\b": projector-escaping on grouped JSON values or UNNEST elements would
+	// mistakenly match "a\\b" instead of "a\b".
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bs_grp_unnest",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection bs_grp_unnest: %v", err)
+	}
+	col, _ := mgr.OpenCollection("bs_grp_unnest")
+	if _, err := col.Insert([]byte("d1"), []byte(`{"id":1,"obj":{"a\\b":"one_bs","a\\\\b":"two_bs"},"arr":[{"a\\b":"u_one_bs","a\\\\b":"u_two_bs"}]}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+
+	// 1. Grouped JSON key: both JSON_EXTRACT and ->> must return "one_bs".
+	var grpExtract, grpArrow string
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(obj, '$.a\b'), obj->>'a\b' FROM bs_grp_unnest GROUP BY obj`).Scan(&grpExtract, &grpArrow); err != nil {
+		t.Fatalf("GROUP BY obj JSON extract/arrow: %v", err)
+	}
+	if grpExtract != "one_bs" || grpArrow != "one_bs" {
+		t.Fatalf("GROUP BY obj = (extract=%q, arrow=%q), want (one_bs, one_bs)", grpExtract, grpArrow)
+	}
+
+	// 2. UNNEST element: both JSON_EXTRACT and ->> must return "u_one_bs".
+	var unnestExtract, unnestArrow string
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(el, '$.a\b'), el->>'a\b' FROM bs_grp_unnest, UNNEST(arr) AS el`).Scan(&unnestExtract, &unnestArrow); err != nil {
+		t.Fatalf("UNNEST el JSON extract/arrow: %v", err)
+	}
+	if unnestExtract != "u_one_bs" || unnestArrow != "u_one_bs" {
+		t.Fatalf("UNNEST el = (extract=%q, arrow=%q), want (u_one_bs, u_one_bs)", unnestExtract, unnestArrow)
+	}
+}

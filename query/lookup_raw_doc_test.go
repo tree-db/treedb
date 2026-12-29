@@ -368,4 +368,85 @@ func TestLookupSpec_RawDocFieldsLiteralKeysDecimal128AndEscapedForeignFields(t *
 			}
 		})
 	}
+
+	// 3. Reject RawDocAs when it collides with an existing tuple slot (e.g. a
+	// PreProject output name).
+	collidePlan := query.QueryPlan{
+		CollectionName: "lit_left_json",
+		PreProject: []query.NamedExpr{
+			{Name: "k_alias", Expr: query.Field("k")},
+		},
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "lit_right_json",
+			LocalField:        "k_alias",
+			ForeignField:      "k",
+			As:                "r",
+			RawDocAs:          "k_alias",
+			JoinKind:          query.JoinInner,
+		},
+	}
+	if _, err := query.Compile(lj, mgr, collidePlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL}); !errors.Is(err, query.ErrUnsupportedPlan) {
+		t.Fatalf("Compile(RawDocAs collides with PreProject) err = %v, want ErrUnsupportedPlan", err)
+	}
+
+	// 4. Ordinary lookup without RawDocAs must not charge unused raw-doc Value
+	// slots under a tight MaxMemoryBytes budget: run unbounded to measure
+	// baseline memory, then verify tightPlan succeeds strictly below the budget
+	// that including RawDocAs would require.
+	tightPlan := query.QueryPlan{
+		CollectionName: "lit_left_json",
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "lit_right_json",
+			LocalField:        "k",
+			ForeignField:      "k",
+			As:                "r",
+			ForeignFields:     []string{"a.b"},
+			JoinKind:          query.JoinInner,
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "val", Expr: query.Field("r.a.b")},
+		},
+	}
+	baseCP, err := query.Compile(lj, mgr, tightPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile base tightPlan: %v", err)
+	}
+	baseRes, err := baseCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute base tightPlan: %v", err)
+	}
+	// Binary-search the minimal budget where tightPlan succeeds and verify it
+	// is strictly smaller than the budget needed when RawDocAs is enabled.
+	fitsBudget := func(plan query.QueryPlan, budget int64) bool {
+		c, err := query.Compile(lj, mgr, plan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: budget,
+		})
+		if err != nil {
+			return false
+		}
+		_, err = c.Execute(ctx)
+		return err == nil
+	}
+	lo, hi := int64(1), max(baseRes.Stats.MemoryBytesUsed*2, int64(4096))
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if fitsBudget(tightPlan, mid) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	minNoRaw := lo
+	if !fitsBudget(tightPlan, minNoRaw) {
+		t.Fatalf("tightPlan failed at computed min budget %d", minNoRaw)
+	}
+	withRawPlan := tightPlan
+	lCopy := *tightPlan.Lookup
+	lCopy.RawDocAs = "raw"
+	lCopy.RawDocFields = []string{"a.b"}
+	withRawPlan.Lookup = &lCopy
+	if fitsBudget(withRawPlan, minNoRaw) {
+		t.Fatalf("expected lookup with RawDocAs to exceed tight no-RawDocAs budget %d", minNoRaw)
+	}
 }

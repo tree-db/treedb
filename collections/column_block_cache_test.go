@@ -2265,6 +2265,124 @@ func TestColumnBlockCache_EmergencyTrimFloorIndependentOfLargerBudget(t *testing
 	})
 }
 
+func TestColumnBlockCache_PassLimitedTrimContinuesInSameGCCycleWithoutOverEvicting(t *testing.T) {
+	// Construct a 2-shard cache with 160 older 64 KiB granules in shard 0 and 1
+	// strictly newer granule in shard 1. With 2 nonempty shards, the lower-median
+	// watermark evicts 1 entry per pass from shard 0, so the 64-pass cap frees
+	// only ~4 MiB (< 7 MiB target). Subsequent checks in the same GC cycle with
+	// stale runtime metrics must continue shedding up to the 7 MiB target while
+	// crediting already-unlinked bytes, and must stop without over-evicting once
+	// the target is reached.
+	const (
+		maxBytes int64 = 64 << 20
+		simLimit int64 = 40 << 20 // highWater = 31.2 MiB, targetUsed = 26 MiB, floor = 2.5 MiB
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, 2)
+	defer cache.Close()
+
+	var (
+		usedBytes atomic.Int64
+		gcCycle   atomic.Uint64
+	)
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+	makeGran := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, 8192) // 64 KiB payload
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+
+	cidCold := cache.internCol("cold_shard0")
+	const coldCount = 160
+	var placedCold int
+	for id := uint32(1); placedCold < coldCount && id < 10000; id++ {
+		pk := i5BlockCachePartKey("/tmp/pass_limit_trim", "ns", id, 0)
+		cp := cache.internPartKey(pk)
+		ck := columnBlockCompactKey{part: cp, colID: cidCold, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, makeGran(int64(id))) {
+			t.Fatalf("put cold granule %d failed", id)
+		}
+		placedCold++
+	}
+	if placedCold != coldCount {
+		t.Fatalf("placed only %d/%d cold entries in shard 0", placedCold, coldCount)
+	}
+
+	cidHot := cache.internCol("hot_shard1")
+	var hotKey columnBlockCompactKey
+	foundHot := false
+	for id := uint32(1); id < 10000; id++ {
+		pk := i5BlockCachePartKey("/tmp/pass_limit_trim", "hot", id, 0)
+		cp := cache.internPartKey(pk)
+		ck := columnBlockCompactKey{part: cp, colID: cidHot, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+		if cache.shardIndexCompact(ck) != 1 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, makeGran(999999)) {
+			t.Fatalf("put hot granule failed")
+		}
+		hotKey = ck
+		foundHot = true
+		break
+	}
+	if !foundHot {
+		t.Fatal("failed to place hot entry in shard 1")
+	}
+
+	before := cache.Stats().UsedBytes
+	if before < 10<<20 {
+		t.Fatalf("expected >= 10 MiB populated, got %d", before)
+	}
+
+	// runtimeUsed = 33 MiB (> 31.2 MiB high-water) -> target excess = 33 - 26 = 7 MiB.
+	const wantExcess int64 = 7 << 20
+	usedBytes.Store(33 << 20)
+	gcCycle.Store(10)
+
+	// Call 1: hits the 64-pass cap at ~4 MiB (< 7 MiB target) and marks continuation.
+	cache.maybeTrimForMemoryLimit()
+	after1 := cache.Stats().UsedBytes
+	freed1 := before - after1
+	if freed1 <= 3<<20 || freed1 >= wantExcess {
+		t.Fatalf("call 1 expected pass-limited partial trim in (3 MiB, 7 MiB), got freed=%d (%d MiB)", freed1, freed1>>20)
+	}
+	if !cache.sameCyclePassLimited || cache.sameCycleFreed != freed1 {
+		t.Fatalf("call 1 expected sameCyclePassLimited=true sameCycleFreed=%d, got (%v, %d)",
+			freed1, cache.sameCyclePassLimited, cache.sameCycleFreed)
+	}
+
+	// Call 2 (same GC cycle, same stale runtimeUsed=33 MiB): effectiveUsed is
+	// ~29 MiB (< 31.2 MiB high-water, > 26 MiB target), so continuation must shed
+	// the remaining ~3 MiB to reach the 7 MiB target and clear sameCyclePassLimited.
+	cache.maybeTrimForMemoryLimit()
+	after2 := cache.Stats().UsedBytes
+	totalFreed := before - after2
+	if after2 >= after1 {
+		t.Fatalf("call 2 did not continue pass-limited trim in same GC cycle: after1=%d after2=%d", after1, after2)
+	}
+	if totalFreed < wantExcess || totalFreed > wantExcess+(256<<10) {
+		t.Fatalf("call 2 totalFreed=%d (%d MiB), want ~7 MiB without over-eviction", totalFreed, totalFreed>>20)
+	}
+	if cache.sameCyclePassLimited {
+		t.Fatalf("call 2 expected sameCyclePassLimited=false after reaching target")
+	}
+	if _, ok := cache.getGranuleCompact(hotKey); !ok {
+		t.Fatal("hot shard 1 entry was unexpectedly evicted")
+	}
+
+	// Call 3 (same GC cycle, same stale runtimeUsed=33 MiB): target already met,
+	// so further checks in this GC cycle must NOT over-evict.
+	cache.maybeTrimForMemoryLimit()
+	after3 := cache.Stats().UsedBytes
+	if after3 != after2 {
+		t.Fatalf("call 3 over-evicted in same GC cycle after target reached: after2=%d after3=%d", after2, after3)
+	}
+}
+
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit container memory limit test")

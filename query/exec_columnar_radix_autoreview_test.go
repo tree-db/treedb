@@ -3103,4 +3103,71 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 	if concMem.Load() != 0 {
 		t.Fatalf("concurrent oversize charge leaked: %d", concMem.Load())
 	}
+
+	// 10. Reclaiming open spill-writer buffers lets reserveOversizeBuf fit a
+	//     record equal to phase1Cap, keeping the spilled partition writable
+	//     unbuffered afterward.
+	var reclaimExtra atomic.Int64
+	reclaimStore := newRadixSpillStore(2, 16384, t.TempDir())
+	defer reclaimStore.Close()
+	reclaimStore.spillTrigger = 8192
+	reclaimStore.spillWriterBufBytes = 1024
+	reclaimStore.setPhase1SharedBudget(&reclaimExtra, 8192)
+	// Force partition 0 onto disk with a 1 KiB open spill-writer buffer.
+	if err := reclaimStore.spillAndWriteDirect(0, make([]byte, 512)); err != nil {
+		t.Fatalf("spillAndWriteDirect(0): %v", err)
+	}
+	if got := reclaimStore.LiveMemBytes(); got != 1024 {
+		t.Fatalf("expected 1024B spill-writer buffer charged, got %d", got)
+	}
+	stReclaim := acquireRadixPhase1StagingBounded(2, 256)
+	wReclaim := &radixPhase1Worker{
+		staging:     stReclaim,
+		bufs:        stReclaim.bufs,
+		counts:      stReclaim.counts,
+		oversizeMem: &reclaimExtra,
+		oversizeCap: 8192,
+	}
+	defer wReclaim.release()
+	if err := wReclaim.reserveOversizeBuf(1, 8192, reclaimStore); err != nil {
+		t.Fatalf("reserveOversizeBuf(8192) should reclaim 1024B spill-writer buffer: %v", err)
+	}
+	if got := reclaimStore.LiveMemBytes(); got != 0 {
+		t.Fatalf("expected spill-writer buffer reclaimed to 0, got %d", got)
+	}
+	wReclaim.releaseOversizePart(1)
+	// Appending another chunk to spilled partition 0 still succeeds (unbuffered).
+	if err := reclaimStore.AppendChunk(0, make([]byte, 256), 1); err != nil {
+		t.Fatalf("AppendChunk to spilled partition after writer buffer reclaim: %v", err)
+	}
+
+	// 11. AppendChunk spills directly without evicting unrelated resident
+	//     partitions when extra staging + incoming slabCap exceeds spillTrigger.
+	var directExtra atomic.Int64
+	directStore := newRadixSpillStore(2, 16384, t.TempDir())
+	defer directStore.Close()
+	directStore.spillTrigger = 8192
+	directStore.spillWriterBufBytes = 1024
+	directStore.setPhase1SharedBudget(&directExtra, 12288)
+	// Keep an unrelated 4 KiB slab resident in partition 1.
+	if err := directStore.AppendChunk(1, make([]byte, 4096), 1); err != nil {
+		t.Fatalf("AppendChunk(1, 4096): %v", err)
+	}
+	if directStore.parts[1].spilled {
+		t.Fatalf("expected partition 1 resident before direct spill")
+	}
+	// Caller holds a 5 KiB staging buffer and flushes a 5 KiB chunk to part 0
+	// (5K + 5K = 10K > 8K spillTrigger): must spill part 0 directly and leave
+	// unrelated partition 1 resident in memory!
+	directExtra.Store(5120)
+	if err := directStore.AppendChunk(0, make([]byte, 5120), 1); err != nil {
+		t.Fatalf("AppendChunk(0, 5120): %v", err)
+	}
+	if directStore.parts[1].spilled {
+		t.Fatalf("unrelated resident partition 1 was needlessly evicted on direct-spill chunk")
+	}
+	if !directStore.parts[0].spilled {
+		t.Fatalf("expected partition 0 spilled directly")
+	}
+	directExtra.Store(0)
 }

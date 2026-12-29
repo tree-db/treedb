@@ -598,7 +598,6 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		if s.spillTrigger > 0 || s.phase1Cap > 0 {
 			reservedSlab = s.tryReservePhase1Mem(int64(slabCap))
 			if !reservedSlab {
-				p.mu.Unlock()
 				capBytes := s.spillTrigger
 				if s.phase1Cap > 0 && (capBytes <= 0 || s.phase1Cap < capBytes) {
 					capBytes = s.phase1Cap
@@ -607,10 +606,15 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 				if s.phase1ExtraMem != nil {
 					extra = s.phase1ExtraMem.Load()
 				}
-				target := capBytes - extra - int64(slabCap)
-				if target < 0 {
-					target = 0
+				// If the incoming slab cannot fit under capBytes alongside
+				// staging memory that remains charged until AppendChunk returns,
+				// spill directly without evicting unrelated resident partitions.
+				if extra+int64(slabCap) > capBytes {
+					p.mu.Unlock()
+					return s.spillAndWriteDirect(partIdx, data)
 				}
+				p.mu.Unlock()
+				target := capBytes - extra - int64(slabCap)
 				if err := s.evictToTarget(target); err != nil {
 					return err
 				}
@@ -754,13 +758,44 @@ func (s *radixSpillStore) evictToTarget(targetBytes int64) error {
 			}
 		}
 		if bestIdx < 0 || bestBytes == 0 {
-			return nil
+			// No in-memory partition chunks remain, but liveMemBytes may still
+			// hold open spill-writer bufio buffers. Flush and drop writer
+			// buffers (keeping spillFile open for unbuffered appends) until
+			// liveMemBytes <= targetBytes or no writer buffers remain.
+			reclaimedAny := false
+			for i := range s.parts {
+				if s.liveMemBytes.Load() <= targetBytes {
+					return nil
+				}
+				p := &s.parts[i]
+				p.mu.Lock()
+				if p.spillBuf != nil {
+					err := p.spillBuf.Flush()
+					freedBuf := p.spillBufBytes
+					p.spillBuf = nil
+					p.spillBufBytes = 0
+					p.mu.Unlock()
+					if freedBuf > 0 {
+						s.liveMemBytes.Add(-freedBuf)
+					}
+					if err != nil {
+						return fmt.Errorf("query: flush spill partition %d writer buffer: %w", i, err)
+					}
+					reclaimedAny = true
+				} else {
+					p.mu.Unlock()
+				}
+			}
+			if !reclaimedAny {
+				return nil
+			}
+			continue
 		}
 		dir, err := s.ensureSpillDirLocked()
 		if err != nil {
 			return err
 		}
-		if err := s.spillPartitionLocked(bestIdx, dir); err != nil {
+		if err := s.spillPartitionLocked(bestIdx, dir, targetBytes); err != nil {
 			return err
 		}
 	}
@@ -835,7 +870,7 @@ func (s *radixSpillStore) spillAndWriteDirect(partIdx int, data []byte) error {
 	return wErr
 }
 
-func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
+func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string, targetBytes int64) error {
 	p := &s.parts[partIdx]
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -872,7 +907,9 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 	if freed > 0 {
 		s.liveMemBytes.Add(-freed)
 	}
-	if p.spillBuf == nil && s.spillWriterBufBytes > 0 && s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+	if p.spillBuf == nil && s.spillWriterBufBytes > 0 &&
+		s.liveMemBytes.Load()+int64(s.spillWriterBufBytes) <= targetBytes &&
+		s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
 		p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
 		p.spillBufBytes = int64(s.spillWriterBufBytes)
 	}

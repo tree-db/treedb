@@ -2498,7 +2498,7 @@ func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
 	case *JSONPathExpr:
 		return !e.AsText
 	case *LiteralExpr:
-		return e.Val.Kind == query.KindNull
+		return e.Val.Kind == query.KindNull || e.FromJSONCol
 	case *FuncExpr:
 		switch e.Name {
 		case "JSON_EXTRACT":

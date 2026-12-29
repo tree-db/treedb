@@ -2853,6 +2853,35 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #56 (Codex P2 PRRT_kwDOWSOVKs7J41Lg): Preserve decoded JSON provenance through scalar subqueries.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT 220, (SELECT JSON_EXTRACT('{"x":"123"}', '$.x'))`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 221, (SELECT JSON_EXTRACT('{"x":"hello"}', '$.x'))`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 222, COALESCE((SELECT JSON_EXTRACT('{"x":"123"}', '$.x')), CAST('{}' AS JSONB))`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 223, (SELECT payload FROM json_sel_src WHERE id = 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 224, (SELECT payload FROM json_sel_src WHERE id = 1)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 225, (SELECT CAST('{"a":1}' AS JSONB))`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("scalar subquery %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{220, `"123"`},
+				{221, `"hello"`},
+				{222, `"123"`},
+				{223, `"123"`},
+				{224, `"hello"`},
+				{225, `{"a":1}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from scalar subquery = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

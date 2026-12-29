@@ -5167,7 +5167,11 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.rows) > 1 {
 			return nil, fmt.Errorf("treedb/sql: scalar subquery returned more than one row (%d rows)", len(tbl.rows))
 		}
-		lit := &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}
+		lit := &LiteralExpr{
+			Val:         tbl.rows[0][0],
+			AsPGArray:   tbl.isPGArray(0),
+			FromJSONCol: tbl.isDecodedJSON(0) && tbl.rows[0][0].Kind == query.KindString,
+		}
 		if isUUID {
 			return &CastExpr{Expr: lit, TargetType: "UUID"}, nil
 		}

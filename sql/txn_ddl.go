@@ -2528,6 +2528,25 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				RequireSnapshotFresh: stagedSwaps[i].requireSnapshotFresh,
 			}
 		}
+		// Track whether this combined commit also includes co-committed DML on
+		// other collections or newly created tables in Phase 1. If a combined
+		// commit returns a published/ambiguous error without
+		// CommitPublicationAccepted, we must NOT reverse only the catalog swaps
+		// or drop newly created tables (which would leave other tables' DML
+		// half-committed).
+		swappedTargetNames := make(map[string]bool, len(stagedSwaps))
+		for _, s := range stagedSwaps {
+			swappedTargetNames[s.table] = true
+		}
+		hasOtherCommittedWork := len(undoFns) > 0
+		if !hasOtherCommittedWork {
+			for _, tblName := range tx.PendingWriteCollections() {
+				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
+					hasOtherCommittedWork = true
+					break
+				}
+			}
+		}
 		swapRes, swapErr := tx.CommitWithCollectionSwaps(ctx, swapSpecs)
 		if swapErr == nil {
 			if hookRes, hookErr, fired := runSwapCollectionsAfterPublishErrHook(swapSpecs); fired && hookErr != nil {
@@ -2542,6 +2561,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				// DDL/DML and continue post-commit cleanup rather than running
 				// destructive undo, while surfacing the durability error.
 				phase4FinalizationErr = swapErr
+			} else if hasOtherCommittedWork && (swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+				// Combined swap + DML/CREATE commit may already be logically
+				// installed atomically: preserve the entire possibly-published
+				// transaction rather than reversing only the swaps or running
+				// destructive undo against newly created tables.
+				return swapErr
 			} else {
 				var recErr error
 				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {

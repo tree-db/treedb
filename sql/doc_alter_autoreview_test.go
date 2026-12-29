@@ -2301,30 +2301,33 @@ func TestDocAlter_RowSchemaDMLOnlyTablePreservesOmittedNullableFields(t *testing
 	if _, err := db.ExecContext(ctx, `INSERT INTO rs_alter_a (id, name) VALUES (1, 'seed')`); err != nil {
 		t.Fatalf("INSERT rs_alter_a: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE rs_dml_b (id BIGINT PRIMARY KEY, val TEXT, opt TEXT) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE rs_dml_b (id BIGINT PRIMARY KEY, val TEXT, opt TEXT) WITH (document_format = 'template-v1')`); err != nil {
 		t.Fatalf("CREATE rs_dml_b: %v", err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO rs_dml_b (id, val, opt) VALUES (1, 'untouched', NULL), (2, 'target', 'before')`); err != nil {
+		t.Fatalf("seed rs_dml_b: %v", err)
+	}
+	// Replace row 1 under its actual ordered-PK doc ID with a template-v1
+	// document that genuinely OMITS the nullable "opt" field.
 	bCol, err := mgr.OpenCollection("rs_dml_b")
 	if err != nil {
 		t.Fatalf("OpenCollection rs_dml_b: %v", err)
 	}
-	// Insert row 1 with nullable field "opt" OMITTED (not explicit null),
-	// and row 2 with "opt" populated.
+	if bCol.Meta().Options.RowSchema == nil {
+		t.Fatalf("expected rs_dml_b to have RowSchema enabled")
+	}
+	var row1KeyStr string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM rs_dml_b WHERE id = 1`).Scan(&row1KeyStr); err != nil || len(row1KeyStr) == 0 {
+		t.Fatalf("SELECT _id for row 1 = (%q, %v)", row1KeyStr, err)
+	}
+	row1Key := []byte(row1KeyStr)
 	var enc collections.TemplateV1Encoder
 	doc1, err := enc.EncodeDocumentJSON([]byte(`{"id":1,"val":"untouched"}`))
 	if err != nil {
 		t.Fatalf("EncodeDocumentJSON doc1: %v", err)
 	}
-	doc2, err := enc.EncodeDocumentJSON([]byte(`{"id":2,"val":"target","opt":"before"}`))
-	if err != nil {
-		t.Fatalf("EncodeDocumentJSON doc2: %v", err)
-	}
-	if _, err := bCol.InsertBatchWithTemplateV1Encoder(
-		[][]byte{[]byte("r1"), []byte("r2")},
-		[][]byte{doc1, doc2},
-		&enc,
-	); err != nil {
-		t.Fatalf("InsertBatchWithTemplateV1Encoder: %v", err)
+	if _, err := bCol.Replace(row1Key, doc1); err != nil {
+		t.Fatalf("Replace row 1 with omitted opt: %v", err)
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -2349,24 +2352,120 @@ func TestDocAlter_RowSchemaDMLOnlyTablePreservesOmittedNullableFields(t *testing
 	if err != nil {
 		t.Fatalf("OpenCollection rs_dml_b post-commit: %v", err)
 	}
-	raw1, err := bLive.Get([]byte("r1"))
+	raw1, err := bLive.Get(row1Key)
 	if err != nil {
-		t.Fatalf("Get r1: %v", err)
+		t.Fatalf("Get row 1: %v", err)
 	}
 	json1, err := bLive.StoredDocumentJSON(raw1)
 	if err != nil {
-		t.Fatalf("StoredDocumentJSON r1: %v", err)
+		t.Fatalf("StoredDocumentJSON row 1: %v", err)
 	}
 	var m1 map[string]any
 	if err := json.Unmarshal(json1, &m1); err != nil {
-		t.Fatalf("Unmarshal r1 %q: %v", json1, err)
+		t.Fatalf("Unmarshal row 1 %q: %v", json1, err)
 	}
 	if _, hasOpt := m1["opt"]; hasOpt {
-		t.Fatalf("untouched row r1 gained explicit opt field after unrelated ALTER: %s", json1)
+		t.Fatalf("untouched row 1 gained explicit opt field after unrelated ALTER: %s", json1)
 	}
 	var gotOpt2 string
 	if err := db.QueryRowContext(ctx, `SELECT opt FROM rs_dml_b WHERE id = 2`).Scan(&gotOpt2); err != nil || gotOpt2 != "after" {
 		t.Fatalf("row 2 opt = (%q, %v), want after", gotOpt2, err)
+	}
+}
+
+func TestDocAlter_CombinedSwapAndDMLAmbiguousErrorPreservesWholeTransaction(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE TABLE amb_a (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE amb_a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE amb_b (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE amb_b: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO amb_a (id, name) VALUES (1, 'orig_a')`); err != nil {
+				t.Fatalf("seed amb_a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO amb_b (id, val) VALUES (1, 'orig_b')`); err != nil {
+				t.Fatalf("seed amb_b: %v", err)
+			}
+
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE amb_a ADD COLUMN extra TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER amb_a: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO amb_a (id, name, extra) VALUES (2, 'new_a', 'yes')`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT amb_a: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE amb_b SET val = 'updated_b' WHERE id = 1`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE amb_b: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `CREATE TABLE amb_new_c (id INT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("CREATE amb_new_c: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO amb_new_c (id, tag) VALUES (1, 'created_c')`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT amb_new_c: %v", err)
+			}
+
+			restore := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+				return collections.SwapCollectionsResult{Ambiguous: true}, collections.ErrCommitAmbiguous
+			})
+			defer restore()
+
+			commitErr := tx.Commit()
+			if !errors.Is(commitErr, collections.ErrCommitAmbiguous) {
+				t.Fatalf("commitErr = %v, want ErrCommitAmbiguous", commitErr)
+			}
+
+			// Because amb_a's swap, amb_b's DML, and amb_new_c's insert were
+			// published atomically in one commit, an ambiguous post-publish
+			// error must preserve ALL THREE rather than reverting only amb_a
+			// and dropping amb_new_c while leaving amb_b modified.
+			var gotExtra, gotB, gotC string
+			if err := db.QueryRowContext(ctx, `SELECT extra FROM amb_a WHERE id = 2`).Scan(&gotExtra); err != nil || gotExtra != "yes" {
+				t.Fatalf("amb_a row 2 extra = (%q, %v), want yes (swap must not be selectively reverted)", gotExtra, err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT val FROM amb_b WHERE id = 1`).Scan(&gotB); err != nil || gotB != "updated_b" {
+				t.Fatalf("amb_b row 1 val = (%q, %v), want updated_b", gotB, err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT tag FROM amb_new_c WHERE id = 1`).Scan(&gotC); err != nil || gotC != "created_c" {
+				t.Fatalf("amb_new_c row 1 tag = (%q, %v), want created_c (new table must not be dropped)", gotC, err)
+			}
+			// Ensure amb_a actually has the new schema column.
+			cA, err := mgr.OpenCollection("amb_a")
+			if err != nil {
+				t.Fatalf("OpenCollection amb_a: %v", err)
+			}
+			hasExtra := false
+			if cA.Meta().Options.DeclaredColumns != nil {
+				for _, cn := range *cA.Meta().Options.DeclaredColumns {
+					if cn == "extra" {
+						hasExtra = true
+					}
+				}
+			}
+			if !hasExtra {
+				t.Fatalf("amb_a lost extra column after ambiguous combined commit")
+			}
+		})
 	}
 }
 

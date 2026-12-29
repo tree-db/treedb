@@ -827,6 +827,19 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 			return "", spvErr
 		}
 	}
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
+		if streamErr == nil {
+			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			if err != nil {
+				return "", err
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return "", streamErr
+		}
+	}
 	if !hasMeta {
 		meta, err = b.Stat(ctx, fullKey)
 		if err != nil {
@@ -854,19 +867,6 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 		}
 	}
 
-	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
-		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
-		if streamErr == nil {
-			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
-			if err != nil {
-				return "", err
-			}
-			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
-		}
-		if !errors.Is(streamErr, errors.ErrUnsupported) {
-			return "", streamErr
-		}
-	}
 	vr, hasVR := isVerifiedRangeBackendForVerify(b)
 	if expectedSize == 0 || !hasVR {
 		etag, fullErr := verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
@@ -2019,10 +2019,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							break
 						}
 					}
-					if putErr == nil || (expected != nil && requireRangeETag && errors.Is(putErr, ErrConditionalPutMissingETag)) {
+					if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
 						putETag = normalizeETag(putETag)
-						if expected != nil && requireRangeETag && !isStrongETag(putETag) {
-							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+						needStrong := expected != nil && requireRangeETag
+						if (needStrong && !isStrongETag(putETag)) || errors.Is(putErr, ErrConditionalPutMissingETag) {
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, needStrong)
 							if verifyErr != nil {
 								return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 							}
@@ -2039,10 +2040,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							return RemoteObjectRef{}, fmt.Errorf("objstore: read staged object %q: %w", fullKey, readErr)
 						}
 						fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
-						if fbErr == nil || (expected != nil && requireRangeETag && errors.Is(fbErr, ErrConditionalPutMissingETag)) {
+						if fbErr == nil || errors.Is(fbErr, ErrConditionalPutMissingETag) {
 							fbETag = normalizeETag(fbETag)
-							if expected != nil && requireRangeETag && !isStrongETag(fbETag) {
-								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+							needStrong := expected != nil && requireRangeETag
+							if (needStrong && !isStrongETag(fbETag)) || errors.Is(fbErr, ErrConditionalPutMissingETag) {
+								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, needStrong)
 								if verifyErr != nil {
 									return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 								}
@@ -2152,10 +2154,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
 		} else if hasAuthCond {
 			putETag, putErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
-			if putErr == nil || (expected != nil && requireRangeETag && errors.Is(putErr, ErrConditionalPutMissingETag)) {
+			if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
 				putETag = normalizeETag(putETag)
-				if expected != nil && requireRangeETag && !isStrongETag(putETag) {
-					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, true)
+				needStrong := expected != nil && requireRangeETag
+				if (needStrong && !isStrongETag(putETag)) || errors.Is(putErr, ErrConditionalPutMissingETag) {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, needStrong)
 					if verifyErr != nil {
 						return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 					}
@@ -2605,18 +2608,22 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			}
 		}
 		if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
-			if !errors.Is(err, ErrPreconditionFailed) {
+			missingETag := errors.Is(err, ErrConditionalPutMissingETag)
+			if !errors.Is(err, ErrPreconditionFailed) && !missingETag {
 				return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 			}
 			if !hasGetter {
-				return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
-			}
-			existing, getErr := getter.Get(ctx, versionedKey)
-			if getErr != nil {
-				return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
-			}
-			if !bytes.Equal(existing, versionedJSON) {
-				return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+				if !missingETag {
+					return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
+				}
+			} else {
+				existing, getErr := getter.Get(ctx, versionedKey)
+				if getErr != nil {
+					return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
+				}
+				if !bytes.Equal(existing, versionedJSON) {
+					return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+				}
 			}
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
@@ -2758,7 +2765,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	putCtx, putCancel := context.WithDeadline(ctx, pubLeaseExpires)
 	defer putCancel()
 	if _, err := backend.PutIfAbsent(putCtx, versionedKey, versionedJSON, "application/json"); err != nil {
-		if !errors.Is(err, ErrPreconditionFailed) {
+		if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalPutMissingETag) {
 			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 		}
 		existing, getErr := getter.Get(putCtx, versionedKey)

@@ -2384,6 +2384,149 @@ func TestVerifyExisting_Review6539604026EdgeCases(t *testing.T) {
 	}
 }
 
+type staleStatRoutedStreamBackend struct {
+	inner     *MemoryBackend
+	statCalls int
+	data      []byte
+	etag      string
+}
+
+func (b *staleStatRoutedStreamBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *staleStatRoutedStreamBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *staleStatRoutedStreamBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *staleStatRoutedStreamBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	b.statCalls++
+	return ObjectMeta{Size: int64(len(b.data)) + 999, ETag: `"stale-head"`}, nil
+}
+func (b *staleStatRoutedStreamBackend) OpenGetWithETagRouted(context.Context, string) (io.ReadCloser, string, error) {
+	return io.NopCloser(bytes.NewReader(b.data)), b.etag, nil
+}
+
+type missingETagCondBackend struct {
+	inner           *MemoryBackend
+	missingKeyMatch func(key string) bool
+	putSeq          int
+}
+
+func (b *missingETagCondBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *missingETagCondBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *missingETagCondBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *missingETagCondBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *missingETagCondBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	etag, err := b.inner.PutIfAbsent(ctx, key, data, ct)
+	if err != nil {
+		return "", err
+	}
+	b.putSeq++
+	if b.missingKeyMatch != nil && b.missingKeyMatch(key) {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, nil
+}
+func (b *missingETagCondBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestVerifyExisting_RoutedStreamTriedBeforeStaleStat(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J3PSl: RoutedStreamGetWithETagBackend runs before Stat so
+	// stale HEAD metadata never aborts verification.
+	ctx := context.Background()
+	data := []byte("routed-stream-before-stale-stat")
+	sha := sha256HexBytes(data)
+	b := &staleStatRoutedStreamBackend{
+		inner: NewMemoryBackend(),
+		data:  data,
+		etag:  `"strong-stream"`,
+	}
+	got, err := verifyExistingObjectSHA256Mode(ctx, b, "k", int64(len(data)), sha, ObjectMeta{}, false, true)
+	if err != nil || got != `"strong-stream"` || b.statCalls != 0 {
+		t.Fatalf("got=(%q, %v) statCalls=%d, want (\"strong-stream\", nil, 0)", got, err, b.statCalls)
+	}
+}
+
+func TestPublishSnapshot_OrdinaryRecoversFromConditionalPutMissingETag(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J3PSq: ordinary StageIncrementalSnapshot (Inventory == nil)
+	// recovers when a segment PutIfAbsent commits without returning an ETag.
+	ctx := context.Background()
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-ordinary-missing-etag"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	segData := []byte("seg-ordinary-missing-etag")
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	b := &missingETagCondBackend{
+		inner: NewMemoryBackend(),
+		missingKeyMatch: func(key string) bool {
+			return strings.Contains(key, "value-l255-000001.log")
+		},
+	}
+	m, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-ord-missing-etag",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != int64(len(segData)) {
+		t.Fatalf("RemoteSegments=%+v, want 1 segment of %d bytes", m.RemoteSegments, len(segData))
+	}
+}
+
+func TestPublishManifestConditional_VersionedMissingETagRecovers(t *testing.T) {
+	// Cross-file manifest.go:2606-2620 & 2760-2771: immutable versioned manifest
+	// PUT returning ErrConditionalPutMissingETag recovers by verifying stored
+	// bytes while pointer/lease ETag checks stay strict.
+	ctx := context.Background()
+	b := &missingETagCondBackend{
+		inner: NewMemoryBackend(),
+		missingKeyMatch: func(key string) bool {
+			return strings.Contains(key, "/snapshots/")
+		},
+	}
+	m1 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-ver-missing-1",
+		MetaFile:      "snapshots/snap-ver-missing-1/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-1")),
+		MetaBytes:     int64(len("meta-1")),
+	}
+	etag1, err := PublishManifestConditional(ctx, b, "pfx", m1, "")
+	if err != nil || !isStrongETag(etag1) {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	m2 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-ver-missing-2",
+		MetaFile:      "snapshots/snap-ver-missing-2/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-2")),
+		MetaBytes:     int64(len("meta-2")),
+	}
+	etag2, err := PublishManifestConditional(ctx, b, "pfx", m2, etag1)
+	if err != nil || !isStrongETag(etag2) {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

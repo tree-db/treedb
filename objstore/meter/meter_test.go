@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3699,5 +3700,92 @@ func TestStageIncrementalSnapshot_MeteredRoutedRangeUnsupFallsBackToSV(t *testin
 	}
 	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
 		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredHTTPStaleHeadUsesStreamGET(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J3PSl: metered HTTP backend recovers when HEAD returns a
+	// stale size while streaming GET serves the exact committed object.
+	ctx := context.Background()
+	segData := []byte("metered-http-stale-head-payload")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-stale-head")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	var headCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			if strings.HasSuffix(r.URL.Path, segKey) && r.Header.Get("If-None-Match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", `"put-ok"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodHead:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				n := headCalls.Add(1)
+				if n == 1 {
+					// Pre-upload existence check misses so PutIfAbsent runs and hits 412.
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				// Any HEAD during post-conflict verify returns a stale mismatched size.
+				w.Header().Set("Content-Length", strconv.Itoa(len(segData)+123))
+				w.Header().Set("ETag", `"stale-head"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(segData)))
+				w.Header().Set("ETag", `"strong-stream-ok"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(segData)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, _ := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-stale-head",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-stream-ok"` {
+		t.Fatalf("RemoteSegments=%+v, want ETag \"strong-stream-ok\"", m.RemoteSegments)
+	}
+	if headCalls.Load() != 1 {
+		t.Fatalf("expected only pre-upload HEAD (1) and conflict recovery via streaming GET, got headCalls=%d", headCalls.Load())
 	}
 }

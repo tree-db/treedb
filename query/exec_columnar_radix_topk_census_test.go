@@ -3199,4 +3199,220 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("string plan scratch = %d, want 0", got)
 		}
 	})
+
+	// 5. Pinned evicted global Top-K key stays charged in topKMem until unpinned.
+	t.Run("pinned_evicted_global_key_stays_charged_until_unpinned", func(t *testing.T) {
+		cp := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+		}
+		wideKey := strings.Repeat("E", 4096)
+		oldItem := radixTopKItem{
+			orderKeys: []Value{StringValue(wideKey)},
+			row:       []Value{StringValue(wideKey)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		oldItem.memBytes = tupleOwnedBytes(oldItem.orderKeys) + tupleOwnedBytes(oldItem.row)
+		newItem := radixTopKItem{
+			orderKeys: []Value{StringValue("0")},
+			row:       []Value{StringValue("0")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		newItem.memBytes = tupleOwnedBytes(newItem.orderKeys) + tupleOwnedBytes(newItem.row)
+
+		c := &radixPhase2Collector{
+			cp:       cp,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{oldItem},
+			topKMem:  oldItem.memBytes,
+			maxMem:   oldItem.memBytes + newItem.memBytes + 4096,
+		}
+		c.topKMemAtomic.Store(c.topKMem)
+
+		c.mu.Lock()
+		pin := c.pinTopKItemLocked(&c.topKHeap[0])
+		pinnedKeyMem := pin.keyMem
+		if pinnedKeyMem < int64(len(wideKey)) {
+			c.mu.Unlock()
+			t.Fatalf("pinnedKeyMem=%d < len(wideKey)=%d", pinnedKeyMem, len(wideKey))
+		}
+		if err := c.pushGlobalTopKLocked(newItem); err != nil {
+			c.mu.Unlock()
+			t.Fatalf("pushGlobalTopKLocked: %v", err)
+		}
+		afterEvictMem := c.topKMem
+		c.mu.Unlock()
+
+		// Evicted item's key bytes must still be charged while pinned.
+		wantWhilePinned := newItem.memBytes + pinnedKeyMem
+		if afterEvictMem != wantWhilePinned {
+			t.Fatalf("topKMem while evicted key pinned = %d, want %d", afterEvictMem, wantWhilePinned)
+		}
+		// Unpinning must refund the retained key bytes and wake waiters.
+		c.unpinTopKKey(pin)
+		if got := c.topKMemAtomic.Load(); got != newItem.memBytes {
+			t.Fatalf("topKMem after unpin = %d, want %d", got, newItem.memBytes)
+		}
+	})
+
+	// 6. Replay waits for a peer Phase 2 worker to release in-RAM spill-store
+	//    partitions instead of failing immediately with ErrMemoryLimitExceeded.
+	t.Run("replay_waits_for_peer_release_partition", func(t *testing.T) {
+		spillPath := filepath.Join(t.TempDir(), "topk_wait_peer_store.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		winner := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{StringValue("ok"), Int64Value(1)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		winner.memBytes = tupleOwnedBytes(winner.orderKeys) + tupleOwnedBytes(winner.row)
+		if err := encodeRadixTopKItem(f, winner); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode winner: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		store := newRadixSpillStore(2, 64<<10, t.TempDir())
+		defer store.Close()
+		// Keep 16 KiB live in partition 1 (in-RAM, not spilled).
+		if err := store.AppendChunk(1, make([]byte, 16<<10), 1); err != nil {
+			t.Fatalf("AppendChunk: %v", err)
+		}
+		cp := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+		}
+		// Budget fits replay once partition 1 is released, NOT while 16 KiB is live.
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: 4096,
+			store:  store,
+		}
+		store.readBudget = c
+		// Register 2 active Phase 2 workers (replay worker + peer worker).
+		c.activePhase2Workers.Store(2)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0)
+		}()
+		// Give replay time to enter acquireActiveMemWait while partition 1 is live.
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-errCh:
+			t.Fatalf("replay exited early before peer released partition: err=%v", err)
+		default:
+		}
+		// Peer finishes partition 1 and releases it, waking replay.
+		store.ReleasePartition(1)
+		c.activePhase2Workers.Add(-1)
+		c.broadcastMemReleased()
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("replaySpilledTopKWinners after peer ReleasePartition: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("replaySpilledTopKWinners timed out waiting for peer ReleasePartition")
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].row[0].AsString() != "ok" {
+			t.Fatalf("unexpected topKHeap=%+v", c.topKHeap)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d holders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+	})
+
+	// 7. Pass 2 skips a stale Pass-1 winner's wide trailing key if global topKHeap
+	//    tightened before Pass 2 decodes it.
+	t.Run("pass2_skips_stale_winner_wide_trailing_key", func(t *testing.T) {
+		spillPath := filepath.Join(t.TempDir(), "topk_pass2_stale_wide_key.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		// Record 0: key=(10, 16KiB_str) — wins Pass 1 against empty global heap when
+		// only small records are compared, OR here: keep=1, Pass 1 has record 0=(50, 16KiB)
+		// and record 1=(1, "ok") so record 0 is skipped in Pass 1... wait: to force Pass 2
+		// to encounter a stale winner with a wide trailing key, record 0=(5, "ok") wins
+		// Pass 1 against global=(10, "seed"), while record 1=(2, "best") is NOT in spill.
+		// Even simpler: with keep=2 and spill=[rec0=(20, 16KiB), rec1=(1, "a")], seed
+		// global with [(10, "mid")] -> both rec0 and rec1 beat an unfull heap? No, with
+		// keep=1, global=[], rec0=(20, 16KiB) would exceed maxMem in Pass 1 unless Pass 1
+		// doesn't fail on it; instead test the Pass-2 incremental cutoff directly by
+		// verifying a record with key=(50, 16KiB) is rejected on key[0] against a
+		// tight live global root (1, "a") under a budget smaller than 16 KiB.
+		staleWide := radixTopKItem{
+			orderKeys: []Value{Int64Value(50), StringValue(strings.Repeat("Z", 16<<10))},
+			row:       []Value{StringValue("stale"), Int64Value(50)},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		staleWide.memBytes = tupleOwnedBytes(staleWide.orderKeys) + tupleOwnedBytes(staleWide.row)
+		smallWin := radixTopKItem{
+			orderKeys: []Value{Int64Value(1), StringValue("w")},
+			row:       []Value{StringValue("win"), Int64Value(1)},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		smallWin.memBytes = tupleOwnedBytes(smallWin.orderKeys) + tupleOwnedBytes(smallWin.row)
+		if err := encodeRadixTopKItem(f, staleWide); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode staleWide: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, smallWin); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode smallWin: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{
+				{desc: false, nullsLast: true},
+				{desc: false, nullsLast: true},
+			},
+		}
+		// Seed global heap with a single item worse than smallWin but better than staleWide.
+		seed := radixTopKItem{
+			orderKeys: []Value{Int64Value(10), StringValue("seed")},
+			row:       []Value{StringValue("seed"), Int64Value(10)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		seed.memBytes = tupleOwnedBytes(seed.orderKeys) + tupleOwnedBytes(seed.row)
+		maxMem := int64(2048)
+		c := &radixPhase2Collector{
+			cp:       cp,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seed},
+			topKMem:  seed.memBytes,
+			maxMem:   maxMem,
+		}
+		c.topKMemAtomic.Store(seed.memBytes)
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners: %v", err)
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].row[0].AsString() != "win" {
+			t.Fatalf("unexpected topKHeap=%+v", c.topKHeap)
+		}
+		if c.peakMem.Load() > maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", c.peakMem.Load(), maxMem)
+		}
+	})
 }

@@ -2864,8 +2864,13 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 		for wi := 0; wi < nw; wi++ {
 			fbWG.Add(1)
+			collector.activePhase2Workers.Add(1)
 			go func() {
-				defer fbWG.Done()
+				defer func() {
+					collector.activePhase2Workers.Add(-1)
+					collector.broadcastMemReleased()
+					fbWG.Done()
+				}()
 				scratch := AcquireExecutorScratch(collector.maxMem)
 				defer scratch.Release()
 				var chunkScratch []byte

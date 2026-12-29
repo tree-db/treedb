@@ -11952,12 +11952,19 @@ const (
 	radixOutTopK
 )
 
+type radixTopKKeyPin struct {
+	keyMem  int64
+	refs    int32
+	evicted bool
+}
+
 type radixTopKItem struct {
 	orderKeys []Value
 	row       []Value
 	partSeq   int64 // deterministic tie-break across partitions
 	entryIdx  int
 	memBytes  int64
+	keyPin    *radixTopKKeyPin
 }
 
 type radixPartChunkRows struct {
@@ -11989,16 +11996,18 @@ type radixPhase2Collector struct {
 	earlyStop          atomic.Bool
 	globalBound        atomic.Pointer[radixGlobalTopKBound]
 
-	memWaitMu       sync.Mutex
-	memWaitCond     *sync.Cond
-	waiterHeldCount int32
-	waiterHeldGen   uint64
-	mu              sync.Mutex
-	topKHeap        []radixTopKItem
-	topKMem         int64
-	topKHeapCapMem  int64
-	partRows        []radixPartChunkRows
-	collectedMem    int64
+	memWaitMu           sync.Mutex
+	memWaitCond         *sync.Cond
+	waiterHeldCount     int32
+	waiterWorkers       int32
+	waiterHeldGen       uint64
+	activePhase2Workers atomic.Int32
+	mu                  sync.Mutex
+	topKHeap            []radixTopKItem
+	topKMem             int64
+	topKHeapCapMem      int64
+	partRows            []radixPartChunkRows
+	collectedMem        int64
 }
 
 func (c *radixPhase2Collector) liveStoreBytes() int64 {
@@ -12013,11 +12022,12 @@ func (c *radixPhase2Collector) broadcastMemWaitersLocked() {
 		return
 	}
 	// All currently sleeping waiters are being woken and are no longer blocked
-	// on memory; clear waiterHeldCount and bump waiterHeldGen so a goroutine
-	// that immediately re-enters acquireActiveMemWait does not falsely see
-	// woken-but-not-yet-resumed peers as deadlocked, and woken peers do not
-	// double-subtract their old count.
+	// on memory; clear waiterHeldCount/waiterWorkers and bump waiterHeldGen so
+	// a goroutine that immediately re-enters acquireActiveMemWait does not
+	// falsely see woken-but-not-yet-resumed peers as deadlocked, and woken
+	// peers do not double-subtract their old count.
 	c.waiterHeldCount = 0
+	c.waiterWorkers = 0
 	c.waiterHeldGen++
 	c.memWaitCond.Broadcast()
 }
@@ -12073,11 +12083,19 @@ func (c *radixPhase2Collector) acquireActiveMemWait(ctx context.Context, delta i
 			}
 			return false
 		}
-		// Only wait when at least one OTHER active holder is NOT also blocked
-		// waiting here and releasing all other active holders' memory could
-		// leave enough headroom alongside our own retained reservations.
-		if c.memHolders.Load() <= c.waiterHeldCount+selfHolders ||
-			c.liveStoreBytes()+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
+		// Wait when at least one OTHER active holder or Phase 2 worker is NOT
+		// blocked waiting here (so it can release active memory or an in-memory
+		// spill partition via ReleasePartition), and the truly irreducible
+		// memory (excluding reclaimable live spill-store partitions while peers
+		// remain runnable) still leaves enough headroom for self + delta.
+		hasRunnablePeer := c.memHolders.Load() > c.waiterHeldCount+selfHolders ||
+			(c.store != nil && c.activePhase2Workers.Load() > c.waiterWorkers+1)
+		irreducibleStore := c.liveStoreBytes()
+		if hasRunnablePeer && c.store != nil {
+			irreducibleStore = 0
+		}
+		if !hasRunnablePeer ||
+			irreducibleStore+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
 			c.memWaitMu.Unlock()
 			if stopCancel != nil {
 				stopCancel()
@@ -12089,9 +12107,11 @@ func (c *radixPhase2Collector) acquireActiveMemWait(ctx context.Context, delta i
 		}
 		waitGen := c.waiterHeldGen
 		c.waiterHeldCount += selfHolders
+		c.waiterWorkers++
 		c.memWaitCond.Wait()
 		if c.waiterHeldGen == waitGen {
 			c.waiterHeldCount -= selfHolders
+			c.waiterWorkers--
 		}
 		if c.tryReserveActiveMemLocked(delta) {
 			c.memHolders.Add(1)
@@ -12134,8 +12154,14 @@ func (c *radixPhase2Collector) acquireActiveMemDeltaWait(ctx context.Context, de
 			}
 			return false
 		}
-		if c.memHolders.Load() <= c.waiterHeldCount+selfHolders ||
-			c.liveStoreBytes()+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
+		hasRunnablePeer := c.memHolders.Load() > c.waiterHeldCount+selfHolders ||
+			(c.store != nil && c.activePhase2Workers.Load() > c.waiterWorkers+1)
+		irreducibleStore := c.liveStoreBytes()
+		if hasRunnablePeer && c.store != nil {
+			irreducibleStore = 0
+		}
+		if !hasRunnablePeer ||
+			irreducibleStore+c.topKMem+c.collectedMem+selfHeldBytes+delta > c.maxMem {
 			c.memWaitMu.Unlock()
 			if stopCancel != nil {
 				stopCancel()
@@ -12147,9 +12173,11 @@ func (c *radixPhase2Collector) acquireActiveMemDeltaWait(ctx context.Context, de
 		}
 		waitGen := c.waiterHeldGen
 		c.waiterHeldCount += selfHolders
+		c.waiterWorkers++
 		c.memWaitCond.Wait()
 		if c.waiterHeldGen == waitGen {
 			c.waiterHeldCount -= selfHolders
+			c.waiterWorkers--
 		}
 		if c.tryReserveActiveMemLocked(delta) {
 			c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
@@ -12742,7 +12770,19 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		return nil
 	}
 	if c.compareTopK(item.orderKeys, item.partSeq, item.entryIdx, h[0].orderKeys, h[0].partSeq, h[0].entryIdx) < 0 {
-		delta := item.memBytes - h[0].memBytes
+		evicted := h[0]
+		// If a concurrent replay still holds a pinned snapshot of evicted's
+		// orderKeys, keep those key bytes charged in topKMem until the last
+		// replay unpins them.
+		evictedRetained := int64(0)
+		if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
+			evictedRetained = evicted.keyPin.keyMem
+			if evictedRetained > evicted.memBytes {
+				evictedRetained = evicted.memBytes
+			}
+			evicted.keyPin.keyMem = evictedRetained
+		}
+		delta := item.memBytes - (evicted.memBytes - evictedRetained)
 		netAdd := delta - transfer
 		c.memWaitMu.Lock()
 		if c.maxMem > 0 && netAdd > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+netAdd > c.maxMem {
@@ -12760,6 +12800,9 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			c.broadcastMemWaitersLocked()
 		}
 		c.memWaitMu.Unlock()
+		if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
+			evicted.keyPin.evicted = true
+		}
 		h[0] = item
 		hn := len(h)
 		i := 0
@@ -12838,6 +12881,39 @@ func tupleOwnedBytes(row []Value) int64 {
 	return b
 }
 
+func (c *radixPhase2Collector) pinTopKItemLocked(item *radixTopKItem) *radixTopKKeyPin {
+	if item.keyPin == nil {
+		km := tupleOwnedBytes(item.orderKeys)
+		if km > item.memBytes {
+			km = item.memBytes
+		}
+		item.keyPin = &radixTopKKeyPin{keyMem: km}
+	}
+	item.keyPin.refs++
+	return item.keyPin
+}
+
+func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
+	if pin == nil {
+		return
+	}
+	c.mu.Lock()
+	pin.refs--
+	releaseMem := int64(0)
+	if pin.refs == 0 && pin.evicted {
+		releaseMem = pin.keyMem
+		pin.keyMem = 0
+	}
+	c.mu.Unlock()
+	if releaseMem > 0 {
+		c.memWaitMu.Lock()
+		c.topKMem -= releaseMem
+		c.topKMemAtomic.Store(c.topKMem)
+		c.broadcastMemWaitersLocked()
+		c.memWaitMu.Unlock()
+	}
+}
+
 func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	ctx context.Context,
 	path string,
@@ -12887,15 +12963,13 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		return nil
 	}
-	// Pass 1: budgeted key-only selection pass seeded with the current global
-	// Top-K heap candidates (itemIdx == -1, keyMem == 0 because global keys are
-	// already charged in topKMem). Keys are reserved and decoded individually
-	// in ORDER BY order against the tighter of the combined pass-1 heap root
-	// and live global heap root so losing candidates are rejected before
-	// reserving trailing keys or row payloads, and provable losers against the
-	// combined global+spill set never fail payload reservation in Pass 2.
-	// Every container allocation (pass1Heap backing array + sorted selectedIdx
-	// slice) is reserved before allocation and held for its full lifetime.
+	// Pass 1: budgeted key-only selection pass seeded with pinned references to
+	// the current global Top-K heap candidates (itemIdx == -1, keyPin keeps
+	// evicted keys charged in topKMem until released). Keys are reserved and
+	// decoded individually in ORDER BY order (reserving the full key slice
+	// before heap allocation) against the tighter of pass1Heap[0] and the
+	// pinned live global heap root so losing candidates are rejected before
+	// reserving trailing keys or row payloads.
 	type pass1Candidate struct {
 		itemIdx   int // -1 for seeded global-heap entries
 		partSeq   int64
@@ -12903,6 +12977,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		orderKeys []Value
 		keyMem    int64
 		holders   int32
+		keyPin    *radixTopKKeyPin
 	}
 	const pass1CandidateStructBytes = int64(unsafe.Sizeof(pass1Candidate{}))
 	const selectedIdxElemBytes = int64(unsafe.Sizeof(int(0)))
@@ -12914,6 +12989,12 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		pass1CapHolders int32
 	)
 	releasePass1 := func() {
+		for i := range pass1Heap {
+			if pass1Heap[i].keyPin != nil {
+				c.unpinTopKKey(pass1Heap[i].keyPin)
+				pass1Heap[i].keyPin = nil
+			}
+		}
 		totalBytes := pass1HeldBytes + pass1CapMem
 		totalHolders := pass1Holders + pass1CapHolders
 		if totalHolders > 0 {
@@ -12986,6 +13067,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		pass1Heap[0] = cand
 		pass1HeldBytes += cand.keyMem - evicted.keyMem
 		pass1Holders += cand.holders - evicted.holders
+		if evicted.keyPin != nil {
+			c.unpinTopKKey(evicted.keyPin)
+		}
 		if evicted.holders > 0 {
 			c.releaseActiveMemHolders(evicted.keyMem, evicted.holders)
 		}
@@ -13008,9 +13092,128 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 	}
 
-	// Seed pass1Heap with the existing global heap candidates so combined
-	// global+spill selection discards already-provable losers before Pass 2.
-	// orderKeys slices inside c.topKHeap are immutable once inserted.
+	// Incremental budgeted key decoder shared by Pass 1 and Pass 2:
+	// reserves slice backing BEFORE allocation (using a stack array for <= 8
+	// keys until surviving), reserves each key's payload bytes individually
+	// before decoding, and skips remaining key+row bytes as soon as any
+	// leading key loses to the cutoff.
+	decodeKeysIncremental := func(
+		hdr radixTopKItemHeader,
+		hasCutoff bool,
+		cutKeys []Value,
+		cutPart int64,
+		cutEntry int,
+		baseHolders int32,
+		baseHeld int64,
+	) (keys []Value, keyHeld int64, keyHolders int32, lost bool, err error) {
+		remKeyBytes := hdr.keyEncodedBytes
+		var keyStack [8]Value
+		useStack := hdr.nKeys <= uint32(len(keyStack))
+		if hdr.nKeys > 0 {
+			if useStack {
+				keys = keyStack[:0]
+			} else {
+				sliceMem := int64(hdr.nKeys) * valueElemSize
+				if !c.acquireActiveMemWait(ctx, sliceMem, baseHolders, baseHeld) {
+					if cErr := ctx.Err(); cErr != nil {
+						return nil, 0, 0, false, cErr
+					}
+					return nil, 0, 0, false, ErrMemoryLimitExceeded
+				}
+				keyHeld += sliceMem
+				keyHolders++
+				keys = make([]Value, 0, hdr.nKeys)
+			}
+		}
+		cmpState := 0
+		for ki := uint32(0); ki < hdr.nKeys; ki++ {
+			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(br)
+			if khErr != nil {
+				if keyHolders > 0 {
+					c.releaseActiveMemHolders(keyHeld, keyHolders)
+				}
+				return nil, 0, 0, false, khErr
+			}
+			remKeyBytes -= 16
+			// Charge only payload bytes per key; slice element slots are
+			// reserved upfront (for >8 keys) or on clone (for <=8 keys).
+			kPayloadMem := kMemBytes - valueElemSize
+			if kPayloadMem < 0 {
+				kPayloadMem = 0
+			}
+			if kPayloadMem > 0 {
+				if !c.acquireActiveMemWait(ctx, kPayloadMem, baseHolders+keyHolders, baseHeld+keyHeld) {
+					if keyHolders > 0 {
+						c.releaseActiveMemHolders(keyHeld, keyHolders)
+					}
+					if cErr := ctx.Err(); cErr != nil {
+						return nil, 0, 0, false, cErr
+					}
+					return nil, 0, 0, false, ErrMemoryLimitExceeded
+				}
+				keyHeld += kPayloadMem
+				keyHolders++
+			}
+			kv, kvErr := decodeRadixSpillValue(br)
+			if kvErr != nil {
+				if keyHolders > 0 {
+					c.releaseActiveMemHolders(keyHeld, keyHolders)
+				}
+				return nil, 0, 0, false, kvErr
+			}
+			remKeyBytes -= kEncLen
+			keys = append(keys, kv)
+			if hasCutoff && cmpState == 0 && int(ki) < len(c.cp.orderBy) && int(ki) < len(cutKeys) {
+				ob := c.cp.orderBy[ki]
+				cmp := CompareForSort(kv, cutKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+				if cmp > 0 {
+					lost = true
+					break
+				}
+				if cmp < 0 {
+					cmpState = -1
+				}
+			}
+		}
+		if !lost && hasCutoff && cmpState == 0 {
+			if hdr.partSeq > cutPart || (hdr.partSeq == cutPart && hdr.entryIdx >= cutEntry) {
+				lost = true
+			}
+		}
+		if lost || c.keep <= 0 {
+			if keyHolders > 0 {
+				c.releaseActiveMemHolders(keyHeld, keyHolders)
+			}
+			if skipBytes := remKeyBytes + hdr.rowEncodedBytes; skipBytes > 0 {
+				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
+					return nil, 0, 0, true, skipErr
+				}
+			}
+			return nil, 0, 0, true, nil
+		}
+		if useStack && len(keys) > 0 {
+			sliceMem := int64(len(keys)) * valueElemSize
+			if !c.acquireActiveMemWait(ctx, sliceMem, baseHolders+keyHolders, baseHeld+keyHeld) {
+				if keyHolders > 0 {
+					c.releaseActiveMemHolders(keyHeld, keyHolders)
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					return nil, 0, 0, false, cErr
+				}
+				return nil, 0, 0, false, ErrMemoryLimitExceeded
+			}
+			keyHeld += sliceMem
+			keyHolders++
+			owned := make([]Value, len(keys))
+			copy(owned, keys)
+			keys = owned
+		}
+		return keys, keyHeld, keyHolders, false, nil
+	}
+
+	// Seed pass1Heap with pinned references to existing global heap candidates
+	// so combined global+spill selection discards already-provable losers
+	// before Pass 2 while keeping any evicted global keys charged in topKMem.
 	if c.keep > 0 {
 		c.mu.Lock()
 		nGlobal := len(c.topKHeap)
@@ -13024,32 +13227,35 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			c.mu.Lock()
 			for i := 0; i < len(c.topKHeap) && len(pass1Heap) < cap(pass1Heap); i++ {
-				gr := c.topKHeap[i]
+				gr := &c.topKHeap[i]
+				pin := c.pinTopKItemLocked(gr)
 				pass1Push(pass1Candidate{
 					itemIdx:   -1,
 					partSeq:   gr.partSeq,
 					entryIdx:  gr.entryIdx,
 					orderKeys: gr.orderKeys,
+					keyPin:    pin,
 				})
 			}
 			c.mu.Unlock()
 		}
 	}
 
-	snapshotCutoff := func() (hasCutoff bool, keys []Value, partSeq int64, entryIdx int) {
-		if len(pass1Heap) >= c.keep && c.keep > 0 {
+	snapshotCutoff := func(includePass1 bool) (hasCutoff bool, keys []Value, partSeq int64, entryIdx int, pin *radixTopKKeyPin) {
+		if includePass1 && len(pass1Heap) >= c.keep && c.keep > 0 {
 			r := pass1Heap[0]
 			hasCutoff, keys, partSeq, entryIdx = true, r.orderKeys, r.partSeq, r.entryIdx
 		}
 		c.mu.Lock()
 		if len(c.topKHeap) >= c.keep && c.keep > 0 {
-			gr := c.topKHeap[0]
+			gr := &c.topKHeap[0]
 			if !hasCutoff || c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, keys, partSeq, entryIdx) < 0 {
+				pin = c.pinTopKItemLocked(gr)
 				hasCutoff, keys, partSeq, entryIdx = true, gr.orderKeys, gr.partSeq, gr.entryIdx
 			}
 		}
 		c.mu.Unlock()
-		return hasCutoff, keys, partSeq, entryIdx
+		return hasCutoff, keys, partSeq, entryIdx, pin
 	}
 
 	for itemIdx := 0; ; itemIdx++ {
@@ -13070,77 +13276,17 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
-		hasCutoff, cutKeys, cutPart, cutEntry := snapshotCutoff()
-		remKeyBytes := hdr.keyEncodedBytes
-		var (
-			candKeys    []Value
-			candKeyHeld int64
-			candHolders int32
-			cmpState    int // 0 = tied so far, -1 = strictly beats cutoff
-			lost        bool
+		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(true)
+		candKeys, candKeyHeld, candHolders, lost, decErr := decodeKeysIncremental(
+			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
+			readerSelfHolders+pass1Holders+pass1CapHolders,
+			readerSelfHeldBytes+pass1HeldBytes+pass1CapMem,
 		)
-		if hdr.nKeys > 0 {
-			candKeys = make([]Value, 0, hdr.nKeys)
+		c.unpinTopKKey(cutPin)
+		if decErr != nil {
+			return decErr
 		}
-		for ki := uint32(0); ki < hdr.nKeys; ki++ {
-			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(br)
-			if khErr != nil {
-				if candHolders > 0 {
-					c.releaseActiveMemHolders(candKeyHeld, candHolders)
-				}
-				return khErr
-			}
-			remKeyBytes -= 16
-			if kMemBytes > 0 {
-				if !c.acquireActiveMemWait(ctx, kMemBytes,
-					readerSelfHolders+pass1Holders+pass1CapHolders+candHolders,
-					readerSelfHeldBytes+pass1HeldBytes+pass1CapMem+candKeyHeld) {
-					if candHolders > 0 {
-						c.releaseActiveMemHolders(candKeyHeld, candHolders)
-					}
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					return ErrMemoryLimitExceeded
-				}
-				candKeyHeld += kMemBytes
-				candHolders++
-			}
-			kv, kvErr := decodeRadixSpillValue(br)
-			if kvErr != nil {
-				if candHolders > 0 {
-					c.releaseActiveMemHolders(candKeyHeld, candHolders)
-				}
-				return kvErr
-			}
-			remKeyBytes -= kEncLen
-			candKeys = append(candKeys, kv)
-			if hasCutoff && cmpState == 0 && int(ki) < len(c.cp.orderBy) && int(ki) < len(cutKeys) {
-				ob := c.cp.orderBy[ki]
-				cmp := CompareForSort(kv, cutKeys[ki], c.cp.opts.NullSemantics, ob.desc, ob.nullsLast)
-				if cmp > 0 {
-					lost = true
-					break
-				}
-				if cmp < 0 {
-					cmpState = -1
-				}
-			}
-		}
-		if !lost && hasCutoff && cmpState == 0 {
-			if hdr.partSeq > cutPart || (hdr.partSeq == cutPart && hdr.entryIdx >= cutEntry) {
-				lost = true
-			}
-		}
-		if lost || c.keep <= 0 {
-			if candHolders > 0 {
-				c.releaseActiveMemHolders(candKeyHeld, candHolders)
-			}
-			if skipBytes := remKeyBytes + hdr.rowEncodedBytes; skipBytes > 0 {
-				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
-					return skipErr
-				}
-			}
+		if lost {
 			continue
 		}
 		// Skip the row payload during Pass 1; only final Pass 1 winners will
@@ -13203,15 +13349,17 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			selectedIdx = append(selectedIdx, pass1Heap[i].itemIdx)
 		}
 	}
-	// Release all Pass 1 key-only heap + backing-array memory before Pass 2
-	// reserves row payloads.
+	// Release all Pass 1 key-only heap + backing-array memory + pinned global
+	// key snapshots before Pass 2 reserves row payloads.
 	releasePass1()
 	sort.Ints(selectedIdx)
 	pass2SelfHolders := readerSelfHolders + 1
 	pass2SelfHeldBytes := readerSelfHeldBytes + selectedBytes
 
 	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
-	// skipping all non-selected items without reserving any key or row memory.
+	// reusing Pass 1's incremental key comparison against the pinned live
+	// global cutoff so stale Pass-1 winners with wide trailing keys are
+	// skipped before reserving trailing keys or row payloads.
 	if _, err := rf.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -13244,24 +13392,17 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			continue
 		}
 		selPos++
-		var itemHolders int32
-		keyHeld := int64(0)
-		if hdr.keyBytes > 0 {
-			if !c.acquireActiveMemWait(ctx, hdr.keyBytes, pass2SelfHolders, pass2SelfHeldBytes) {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				return ErrMemoryLimitExceeded
-			}
-			keyHeld = hdr.keyBytes
-			itemHolders++
-		}
-		orderKeys, keyErr := decodeRadixTopKItemKeys(br, hdr.nKeys)
+		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
+		orderKeys, keyHeld, itemHolders, lost, keyErr := decodeKeysIncremental(
+			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
+			pass2SelfHolders, pass2SelfHeldBytes,
+		)
+		c.unpinTopKKey(cutPin)
 		if keyErr != nil {
-			if itemHolders > 0 {
-				c.releaseActiveMemHolders(keyHeld, itemHolders)
-			}
 			return keyErr
+		}
+		if lost {
+			continue
 		}
 		c.mu.Lock()
 		canWin := len(c.topKHeap) < c.keep ||
@@ -22819,8 +22960,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	for wi := 0; wi < p2Workers; wi++ {
 		wg.Add(1)
+		collector.activePhase2Workers.Add(1)
 		go func() {
-			defer wg.Done()
+			defer func() {
+				collector.activePhase2Workers.Add(-1)
+				collector.broadcastMemReleased()
+				wg.Done()
+			}()
 			scratch := AcquireExecutorScratch(maxMem)
 			defer scratch.Release()
 			var chunkScratch []byte

@@ -3913,6 +3913,16 @@ type columnPartColumnLayoutChecksums struct {
 	hasDictionary bool
 }
 
+type columnPartV2DictIndexRange struct {
+	blockOff int
+	compLen  int
+}
+
+type columnPartV2DictIndexTable struct {
+	dictSecLen int
+	entries    map[string]columnPartV2DictIndexRange
+}
+
 type columnPartLayoutChecksums struct {
 	version            uint16
 	partID             uint64
@@ -3924,6 +3934,7 @@ type columnPartLayoutChecksums struct {
 	hasDictIndexHeader bool
 	auxDictionaries    map[string]typedcolumn.ColumnPartLayoutContractSection
 	columns            map[string]columnPartColumnLayoutChecksums
+	verifiedDictIndex  atomic.Pointer[columnPartV2DictIndexTable]
 }
 
 func (c *columnPartHeaderCache) getLayoutChecksums(key columnPartHeaderCacheKey) (*columnPartLayoutChecksums, bool) {
@@ -4399,42 +4410,155 @@ func verifyColumnPartProjectedColumnSections(
 	return nil
 }
 
+func parseVerifiedV2DictIndexEntries(headerBytes []byte, dictSecLen int) (*columnPartV2DictIndexTable, error) {
+	if len(headerBytes) < 12 {
+		return nil, fmt.Errorf("collections: column physical asset truncated v2 dictionary index header len=%d", len(headerBytes))
+	}
+	magic := binary.LittleEndian.Uint32(headerBytes[0:4])
+	if magic != columnMetaDictDenseMagic {
+		return nil, fmt.Errorf("collections: column physical asset invalid v2 dictionary magic=0x%x", magic)
+	}
+	version := binary.LittleEndian.Uint16(headerBytes[4:6])
+	if version != columnMetaDictIndexedVersion {
+		return nil, fmt.Errorf("collections: column physical asset unsupported v2 dictionary version=%d", version)
+	}
+	if reserved := binary.LittleEndian.Uint16(headerBytes[6:8]); reserved != 0 {
+		return nil, fmt.Errorf("collections: column physical asset v2 dictionary reserved=%d want 0", reserved)
+	}
+	count := binary.LittleEndian.Uint32(headerBytes[8:12])
+	off := 12
+	if uint64(count)*columnMetaDictIndexedMinEntryBytes > uint64(len(headerBytes)-off) {
+		return nil, fmt.Errorf("collections: column physical asset v2 dictionary count=%d exceeds index header bytes=%d", count, len(headerBytes)-off)
+	}
+	type orderedEntry struct {
+		name     string
+		blockOff int
+		compLen  int
+	}
+	ordered := make([]orderedEntry, 0, int(count))
+	entries := make(map[string]columnPartV2DictIndexRange, int(count))
+	for idx := uint32(0); idx < count; idx++ {
+		if len(headerBytes)-off < 4 {
+			return nil, fmt.Errorf("collections: column physical asset truncated v2 dictionary entry %d name len", idx)
+		}
+		nameLen := binary.LittleEndian.Uint32(headerBytes[off : off+4])
+		off += 4
+		if uint64(nameLen) > columnMetaMaxDictStringBytes || uint64(nameLen) > uint64(len(headerBytes)-off) {
+			return nil, fmt.Errorf("collections: column physical asset invalid v2 dictionary entry %d name len=%d", idx, nameLen)
+		}
+		name := string(headerBytes[off : off+int(nameLen)])
+		off += int(nameLen)
+		if _, dup := entries[name]; dup {
+			return nil, fmt.Errorf("collections: column physical asset duplicate v2 dictionary entry %q", name)
+		}
+		if len(headerBytes)-off < 32 {
+			return nil, fmt.Errorf("collections: column physical asset truncated v2 dictionary entry %q", name)
+		}
+		blockOffU64 := binary.LittleEndian.Uint64(headerBytes[off+8 : off+16])
+		compLenU64 := binary.LittleEndian.Uint64(headerBytes[off+16 : off+24])
+		off += 32
+		if blockOffU64 > uint64(math.MaxInt) || compLenU64 > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("collections: column physical asset v2 dictionary entry %q range exceeds host int", name)
+		}
+		blockOff := int(blockOffU64)
+		compLen := int(compLenU64)
+		ordered = append(ordered, orderedEntry{name: name, blockOff: blockOff, compLen: compLen})
+		entries[name] = columnPartV2DictIndexRange{blockOff: blockOff, compLen: compLen}
+	}
+	if off != len(headerBytes) {
+		return nil, fmt.Errorf("collections: column physical asset dictionaries index header len=%d does not match parsed table end=%d", len(headerBytes), off)
+	}
+	expectedOff := off
+	for _, e := range ordered {
+		if e.blockOff != expectedOff {
+			return nil, fmt.Errorf("collections: column physical asset v2 dictionary entry %q offset=%d want %d", e.name, e.blockOff, expectedOff)
+		}
+		if e.compLen < 0 || e.compLen > dictSecLen-expectedOff {
+			return nil, fmt.Errorf("collections: column physical asset v2 dictionary entry %q range=(%d,%d) exceeds section len=%d", e.name, e.blockOff, e.compLen, dictSecLen)
+		}
+		expectedOff += e.compLen
+	}
+	if expectedOff != dictSecLen {
+		return nil, fmt.Errorf("collections: column physical asset v2 dictionary payload end=%d want section len=%d", expectedOff, dictSecLen)
+	}
+	return &columnPartV2DictIndexTable{
+		dictSecLen: dictSecLen,
+		entries:    entries,
+	}, nil
+}
+
 func verifyColumnPartDictionaryIndexHeader(
 	rc *columnPhysicalAssetReadCache,
 	ref ColumnAssetRef,
 	pview columnPhysicalAssetProjectedView,
 	image typedcolumn.ColumnPartImage,
 	lc *columnPartLayoutChecksums,
-) (typedcolumn.ColumnPartImageSection, error) {
+) (typedcolumn.ColumnPartImageSection, *columnPartV2DictIndexTable, error) {
 	dictSec, ok := findColumnPartImageSection(image, typedcolumn.ColumnPartImageSectionDictionaries)
 	if !ok {
-		return typedcolumn.ColumnPartImageSection{}, fmt.Errorf("collections: column physical asset missing dictionaries section for layout contract index header")
+		return typedcolumn.ColumnPartImageSection{}, nil, fmt.Errorf("collections: column physical asset missing dictionaries section for layout contract index header")
+	}
+	if dictSec.Encoding != typedcolumn.EncodingDictionaryDense || dictSec.Compression != typedcolumn.CompressionNone {
+		return typedcolumn.ColumnPartImageSection{}, nil, fmt.Errorf("collections: column physical asset dictionaries index header requires uncompressed dense dictionaries section, got encoding=%s compression=%s",
+			dictSec.Encoding, dictSec.Compression)
 	}
 	hdr := lc.dictIndexHeader
 	if hdr.Offset != dictSec.Offset || hdr.Length <= 0 || hdr.Length > dictSec.Length {
-		return typedcolumn.ColumnPartImageSection{}, fmt.Errorf("collections: column physical asset dictionaries index header bounds=(%d,%d) invalid for section=(%d,%d)",
+		return typedcolumn.ColumnPartImageSection{}, nil, fmt.Errorf("collections: column physical asset dictionaries index header bounds=(%d,%d) invalid for section=(%d,%d)",
 			hdr.Offset, hdr.Length, dictSec.Offset, dictSec.Length)
 	}
 	if err := verifyColumnPartSectionChecksum(rc, ref, pview, "dictionaries_index", hdr); err != nil {
-		return typedcolumn.ColumnPartImageSection{}, err
+		return typedcolumn.ColumnPartImageSection{}, nil, err
 	}
-	return dictSec, nil
+	if tbl := lc.verifiedDictIndex.Load(); tbl != nil && tbl.dictSecLen == dictSec.Length {
+		return dictSec, tbl, nil
+	}
+	hdrBytes := pview.raw[hdr.Offset : hdr.Offset+hdr.Length]
+	tbl, err := parseVerifiedV2DictIndexEntries(hdrBytes, dictSec.Length)
+	if err != nil {
+		return typedcolumn.ColumnPartImageSection{}, nil, err
+	}
+	lc.verifiedDictIndex.Store(tbl)
+	return dictSec, tbl, nil
 }
 
-func verifyColumnPartPerColumnDictionaryBlock(
+func verifyColumnPartV2DictEntry(
 	rc *columnPhysicalAssetReadCache,
 	ref ColumnAssetRef,
 	pview columnPhysicalAssetProjectedView,
-	dataStart int,
-	dataEnd int,
+	dictSec typedcolumn.ColumnPartImageSection,
+	idxTable *columnPartV2DictIndexTable,
+	lc *columnPartLayoutChecksums,
 	physName string,
-	dictContract typedcolumn.ColumnPartLayoutContractSection,
 ) error {
-	if dictContract.Offset < dataStart || dictContract.Length < 0 || dictContract.Offset > dataEnd || dictContract.Length > dataEnd-dictContract.Offset {
-		return fmt.Errorf("collections: column physical asset dictionary %q bounds=(%d,%d) outside dictionaries payload=[%d:%d]",
-			physName, dictContract.Offset, dictContract.Length, dataStart, dataEnd)
+	idxRange, inIndex := idxTable.entries[physName]
+	var (
+		contractSec typedcolumn.ColumnPartLayoutContractSection
+		hasContract bool
+	)
+	if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
+		contractSec = colLC.dictionary
+		hasContract = true
+	} else if auxSec, ok := lc.auxDictionaries[physName]; ok {
+		contractSec = auxSec
+		hasContract = true
 	}
-	return verifyColumnPartSectionChecksum(rc, ref, pview, "dictionary "+physName, dictContract)
+	if !inIndex {
+		if hasContract {
+			return fmt.Errorf("collections: column physical asset dictionary %q present in layout contract but absent from verified v2 index", physName)
+		}
+		return nil
+	}
+	if !hasContract {
+		return fmt.Errorf("collections: column physical asset dictionary %q present in verified v2 index but missing from layout contract", physName)
+	}
+	wantOff := dictSec.Offset + idxRange.blockOff
+	wantLen := idxRange.compLen
+	if contractSec.Offset != wantOff || contractSec.Length != wantLen {
+		return fmt.Errorf("collections: column physical asset dictionary %q layout contract bounds=(%d,%d) do not match verified v2 index=(%d,%d)",
+			physName, contractSec.Offset, contractSec.Length, wantOff, wantLen)
+	}
+	return verifyColumnPartSectionChecksum(rc, ref, pview, "dictionary "+physName, contractSec)
 }
 
 func verifyColumnPartDictionarySectionForContract(
@@ -4447,13 +4571,21 @@ func verifyColumnPartDictionarySectionForContract(
 	dictContract typedcolumn.ColumnPartLayoutContractSection,
 ) error {
 	if lc != nil && lc.hasDictIndexHeader {
-		dictSec, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
+		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
 		}
-		dataStart := dictSec.Offset + lc.dictIndexHeader.Length
-		dataEnd := dictSec.Offset + dictSec.Length
-		return verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, physName, dictContract)
+		idxRange, inIndex := idxTable.entries[physName]
+		if !inIndex {
+			return fmt.Errorf("collections: column physical asset dictionary %q absent from verified v2 index", physName)
+		}
+		wantOff := dictSec.Offset + idxRange.blockOff
+		wantLen := idxRange.compLen
+		if dictContract.Offset != wantOff || dictContract.Length != wantLen {
+			return fmt.Errorf("collections: column physical asset dictionary %q layout contract bounds=(%d,%d) do not match verified v2 index=(%d,%d)",
+				physName, dictContract.Offset, dictContract.Length, wantOff, wantLen)
+		}
+		return verifyColumnPartSectionChecksum(rc, ref, pview, "dictionary "+physName, dictContract)
 	}
 	dictSec, ok := findColumnPartImageSection(image, typedcolumn.ColumnPartImageSectionDictionaries)
 	if !ok {
@@ -4479,12 +4611,10 @@ func verifyColumnPartDictionarySectionIfCompact(
 		return nil
 	}
 	if lc.hasDictIndexHeader {
-		dictSec, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
+		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
 		}
-		dataStart := dictSec.Offset + lc.dictIndexHeader.Length
-		dataEnd := dictSec.Offset + dictSec.Length
 		for _, name := range dictColNames {
 			physName := name
 			if part != nil {
@@ -4492,16 +4622,8 @@ func verifyColumnPartDictionarySectionIfCompact(
 					physName = col.Definition.Name
 				}
 			}
-			if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
-				if err := verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, physName, colLC.dictionary); err != nil {
-					return err
-				}
-				continue
-			}
-			if auxSec, ok := lc.auxDictionaries[physName]; ok {
-				if err := verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, physName, auxSec); err != nil {
-					return err
-				}
+			if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, physName); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -4533,18 +4655,14 @@ func verifyColumnPartDictionaryModesIfCompact(
 		return nil
 	}
 	if lc.hasDictIndexHeader {
-		dictSec, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
+		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
 		}
-		dataStart := dictSec.Offset + lc.dictIndexHeader.Length
-		dataEnd := dictSec.Offset + dictSec.Length
 		// Projected dictionary decode automatically reads __treedb_adapter_metadata
-		// alongside requested column dictionaries; verify it once (cached per part).
-		if metaSec, ok := lc.auxDictionaries[typedColumnAdapterMetadataDictionary]; ok {
-			if err := verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, typedColumnAdapterMetadataDictionary, metaSec); err != nil {
-				return err
-			}
+		// alongside requested column dictionaries; bind and verify it once (cached per part).
+		if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, typedColumnAdapterMetadataDictionary); err != nil {
+			return err
 		}
 		for name := range dictModes {
 			physName := name
@@ -4553,16 +4671,11 @@ func verifyColumnPartDictionaryModesIfCompact(
 					physName = col.Definition.Name
 				}
 			}
-			if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
-				if err := verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, physName, colLC.dictionary); err != nil {
-					return err
-				}
+			if physName == typedColumnAdapterMetadataDictionary {
 				continue
 			}
-			if auxSec, ok := lc.auxDictionaries[physName]; ok {
-				if err := verifyColumnPartPerColumnDictionaryBlock(rc, ref, pview, dataStart, dataEnd, physName, auxSec); err != nil {
-					return err
-				}
+			if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, physName); err != nil {
+				return err
 			}
 		}
 		return nil

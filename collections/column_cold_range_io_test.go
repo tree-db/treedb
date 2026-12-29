@@ -1333,6 +1333,98 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("contract_vs_v2_index_binding_mismatches_fail_closed", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 512)
+		defer cleanup()
+		ref, img, _ := dictContractV3InspectFirstPart(t, col, d)
+		contractSec, err := img.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
+		}
+		baseLC, err := parseColumnPartLayoutChecksumsFast(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		if err != nil {
+			t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
+		}
+		rc := columnPhysicalAssetReadCache{rootDir: d.ColumnAssetRootDir()}
+		pview := columnPhysicalAssetProjectedView{raw: img.Bytes, sectionScoped: true}
+
+		cloneLC := func() *columnPartLayoutChecksums {
+			cols := make(map[string]columnPartColumnLayoutChecksums, len(baseLC.columns))
+			for k, v := range baseLC.columns {
+				cols[k] = v
+			}
+			aux := make(map[string]typedcolumn.ColumnPartLayoutContractSection, len(baseLC.auxDictionaries))
+			for k, v := range baseLC.auxDictionaries {
+				aux[k] = v
+			}
+			return &columnPartLayoutChecksums{
+				version:            baseLC.version,
+				partID:             baseLC.partID,
+				rows:               baseLC.rows,
+				imageVersion:       baseLC.imageVersion,
+				manifestBytes:      baseLC.manifestBytes,
+				descriptor:         baseLC.descriptor,
+				dictIndexHeader:    baseLC.dictIndexHeader,
+				hasDictIndexHeader: baseLC.hasDictIndexHeader,
+				auxDictionaries:    aux,
+				columns:            cols,
+			}
+		}
+
+		// 1. Shortened dictIndexHeader.Length (with recomputed CRC matching the
+		// truncated prefix) MUST fail closed because it doesn't cover the full v2 index table.
+		shortHdrLC := cloneLC()
+		shortHdrLC.dictIndexHeader.Length -= 8
+		shortHdrLC.dictIndexHeader.Checksum = crc.Checksum(img.Bytes[shortHdrLC.dictIndexHeader.Offset : shortHdrLC.dictIndexHeader.Offset+shortHdrLC.dictIndexHeader.Length])
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, shortHdrLC, []string{"small_tag"}); err == nil {
+			t.Fatalf("expected error on shortened dictIndexHeader.Length")
+		}
+		// Lengthened dictIndexHeader.Length (with recomputed CRC over extra payload bytes) MUST also fail closed.
+		longHdrLC := cloneLC()
+		longHdrLC.dictIndexHeader.Length += 4
+		longHdrLC.dictIndexHeader.Checksum = crc.Checksum(img.Bytes[longHdrLC.dictIndexHeader.Offset : longHdrLC.dictIndexHeader.Offset+longHdrLC.dictIndexHeader.Length])
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, longHdrLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "does not match parsed table end") {
+			t.Fatalf("lengthened dictIndexHeader err=%v want table end mismatch", err)
+		}
+
+		// 2. Column contract DictionarySection redirected to a DIFFERENT payload sub-range
+		// (e.g., small_tag_2's valid block + valid CRC!) MUST fail closed because contract disagrees with v2 index!
+		wrongRangeLC := cloneLC()
+		smallTag := wrongRangeLC.columns["small_tag"]
+		smallTag2 := wrongRangeLC.columns["small_tag_2"]
+		smallTag.dictionary = smallTag2.dictionary
+		wrongRangeLC.columns["small_tag"] = smallTag
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, wrongRangeLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "do not match verified v2 index") {
+			t.Fatalf("contract/index range mismatch (section) err=%v want verified v2 index mismatch", err)
+		}
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, wrongRangeLC, map[string]typedColumnAdapterDictionaryMode{"small_tag": {Forward: true}}); err == nil || !strings.Contains(err.Error(), "do not match verified v2 index") {
+			t.Fatalf("contract/index range mismatch (modes) err=%v want verified v2 index mismatch", err)
+		}
+
+		// 3. Omitting a consumed physical column's dictionary contract record MUST fail closed!
+		missingColLC := cloneLC()
+		st := missingColLC.columns["small_tag"]
+		st.hasDictionary = false
+		st.dictionary = typedcolumn.ColumnPartLayoutContractSection{}
+		missingColLC.columns["small_tag"] = st
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, missingColLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "missing from layout contract") {
+			t.Fatalf("missing physical column dict contract err=%v want missing from layout contract", err)
+		}
+
+		// 4. Omitting __treedb_adapter_metadata from AuxDictionaries while present in v2 index MUST fail closed!
+		missingMetaLC := cloneLC()
+		delete(missingMetaLC.auxDictionaries, typedColumnAdapterMetadataDictionary)
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, missingMetaLC, map[string]typedColumnAdapterDictionaryMode{"small_tag": {Forward: true}}); err == nil || !strings.Contains(err.Error(), "missing from layout contract") {
+			t.Fatalf("missing adapter metadata aux dict contract err=%v want missing from layout contract", err)
+		}
+	})
+
 	t.Run("legacy_v2_monolithic_dict_verification_compat", func(t *testing.T) {
 		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 512)
 		defer cleanup()

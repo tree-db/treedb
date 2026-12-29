@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/bits"
 	"sync/atomic"
@@ -16,6 +17,7 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 	const (
 		unbounded int64 = 0
 		mem64GiB  int64 = 64 << 30
+		mem64MiB  int64 = DefaultMaxMemoryBytes
 		mem8MiB   int64 = 8 << 20
 		memTiny   int64 = 256
 	)
@@ -48,6 +50,11 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 						tc.workers, maxMem, np, sh, tc.parts, wantShift(tc.parts))
 				}
 			}
+		}
+
+		// Default 64 MiB budget at 192 workers must stay >= 64 (specifically 128).
+		if npDef, shDef := chooseDictEvalParts(192, mem64MiB); npDef != 128 || shDef != wantShift(128) {
+			t.Fatalf("default 64MiB chooseDictEvalParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -89,6 +96,10 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 						tc.workers, maxMem, np, sh, tc.parts, wantShift(tc.parts))
 				}
 			}
+		}
+
+		if npDef, shDef := chooseDictDistinctParts(192, mem64MiB); npDef != 128 || shDef != wantShift(128) {
+			t.Fatalf("default 64MiB chooseDictDistinctParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -133,6 +144,10 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			}
 		}
 
+		if npDef, scDef, ccDef := choosePairL2Layout(192, mem64MiB); npDef != 512 || ccDef < scDef {
+			t.Fatalf("default 64MiB choosePairL2Layout(w=192) = (%d, %d, %d), want numParts=512", npDef, scDef, ccDef)
+		}
+
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
 			np, sc, cc := choosePairL2Layout(w, mem8MiB)
 			if !isPow2(np) || np < 1 || np > pairL2MaxParts || cc < sc {
@@ -175,6 +190,12 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 						tc.workers, maxMem, np, sh, tc.parts, wantShift(tc.parts))
 				}
 			}
+		}
+
+		// Regression guard: with DefaultMaxMemoryBytes (64 MiB) and 192 workers,
+		// chooseMKParts must NOT regress below the historical 64-partition floor.
+		if npDef, shDef := chooseMKParts(192, mem64MiB); npDef < 64 || npDef != 128 || shDef != wantShift(128) {
+			t.Fatalf("default 64MiB chooseMKParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -245,8 +266,8 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 	})
 }
 
-func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) {
-	ctx := context.Background()
+func openPhase2PartitionTestCollection(t *testing.T, name string, numParts, rowsPerPart int) (*collections.CollectionManager, *collections.Collection, func()) {
+	t.Helper()
 	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
@@ -254,10 +275,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 	if err != nil {
 		t.Fatalf("open backend: %v", err)
 	}
-	defer func() { _ = cleanupDB() }()
-
 	mgr := collections.NewCollectionManager(d)
-	defer func() { _ = mgr.Close() }()
 
 	var colOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(`{
@@ -270,6 +288,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 			"columns": [
 				{"name": "Referer", "path": "Referer", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
 				{"name": "Host", "path": "Host", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "Src", "path": "Src", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
 				{"name": "IntKey", "path": "IntKey", "value_type": "int64", "owner": "typed_column_part"},
 				{"name": "UserID", "path": "UserID", "value_type": "int64", "owner": "typed_column_part"},
 				{"name": "Metric", "path": "Metric", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
@@ -277,23 +296,25 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 			]
 		}
 	}`), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
 		t.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
-		Name:    "p02_phase2_parts",
+		Name:    name,
 		Options: colOpts,
 	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
 		t.Fatalf("create collection: %v", err)
 	}
-	col, err := mgr.OpenCollection("p02_phase2_parts")
+	col, err := mgr.OpenCollection(name)
 	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
 		t.Fatalf("open collection: %v", err)
 	}
 
-	const (
-		numParts    = 5
-		rowsPerPart = 640
-	)
 	for part := 0; part < numParts; part++ {
 		ids := make([][]byte, rowsPerPart)
 		docs := make([][]byte, rowsPerPart)
@@ -315,6 +336,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 				host = fmt.Sprintf("site-%04d.example.org", h)
 				ref = fmt.Sprintf("http://%s/article/%05d", host, i)
 			}
+			src := fmt.Sprintf("src-%03d", (i*29)%211)
 			intKey := int64((i * 17) % 180)
 			if i%5 == 0 {
 				intKey = int64(i % 7) // hot skewed int keys
@@ -325,10 +347,11 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 
 			var raw []byte
 			if i%101 == 0 {
-				// Exercise NULL group key and NULL metric paths.
+				// Exercise NULL group key and NULL metric paths while keeping Src non-null.
 				raw, err = json.Marshal(map[string]any{
 					"Referer": nil,
 					"Host":    nil,
+					"Src":     src,
 					"IntKey":  intKey,
 					"UserID":  userID,
 					"Metric":  nil,
@@ -338,6 +361,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 				raw, err = json.Marshal(map[string]any{
 					"Referer": ref,
 					"Host":    host,
+					"Src":     src,
 					"IntKey":  intKey,
 					"UserID":  userID,
 					"Metric":  metric,
@@ -345,15 +369,30 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 				})
 			}
 			if err != nil {
+				_ = mgr.Close()
+				_ = cleanupDB()
 				t.Fatalf("marshal row %d: %v", i, err)
 			}
 			ids[j] = []byte(fmt.Sprintf("r-%06d", i))
 			docs[j] = raw
 		}
 		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = cleanupDB()
 			t.Fatalf("InsertBatch part %d: %v", part, err)
 		}
 	}
+
+	return mgr, col, func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}
+}
+
+func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) {
+	ctx := context.Background()
+	mgr, col, cleanup := openPhase2PartitionTestCollection(t, "p02_phase2_parts", 5, 640)
+	defer cleanup()
 
 	hostKeyExpr := Call("REGEXP_REPLACE",
 		Field("Referer"),
@@ -362,16 +401,26 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 	)
 	lenRefExpr := Call("LENGTH", Field("Referer"))
 
+	type execKind int
+	const (
+		execKindDictEval execKind = iota
+		execKindDictDistinct
+		execKindPairHash
+		execKindMKWordFast
+		execKindMKGeneral
+	)
+
 	type execCase struct {
 		name           string
+		kind           execKind
 		plan           QueryPlan
-		expectMKHit    bool
 		strictOrder    bool
 		tightMaxMemory int64
 	}
 	cases := []execCase{
 		{
 			name: "DictEval_TransformedRegexpHost",
+			kind: execKindDictEval,
 			plan: QueryPlan{
 				Filter: Neq(Field("Referer"), Lit(StringValue(""))),
 				GroupBy: &GroupBySpec{
@@ -391,6 +440,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 		},
 		{
 			name: "DictDistinct_StringKeyCountDistinctWithSiblings",
+			kind: execKindDictDistinct,
 			plan: QueryPlan{
 				Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
 				GroupBy: &GroupBySpec{
@@ -410,6 +460,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 		},
 		{
 			name: "PairHash_Int64KeyCountDistinctWithSiblings",
+			kind: execKindPairHash,
 			plan: QueryPlan{
 				Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
 				GroupBy: &GroupBySpec{
@@ -427,6 +478,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 		},
 		{
 			name: "MultiKey_WordFastCountStar",
+			kind: execKindMKWordFast,
 			plan: QueryPlan{
 				Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
 				GroupBy: &GroupBySpec{
@@ -434,21 +486,21 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 						{Name: "ik", Expr: Field("IntKey")},
 						{Name: "t", Expr: Field("Tag")},
 						{Name: "u", Expr: Field("UserID")},
-						{Name: "h", Expr: Field("Host")},
+						{Name: "src", Expr: Field("Src")},
 					},
 					Aggs: []AggSpec{
 						{Name: "c", Op: AggCountStar},
 					},
 				},
-				OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "ik", Desc: false}, {Field: "t", Desc: false}, {Field: "u", Desc: false}, {Field: "h", Desc: false}},
+				OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "ik", Desc: false}, {Field: "t", Desc: false}, {Field: "u", Desc: false}, {Field: "src", Desc: false}},
 				Limit:   80,
 			},
-			expectMKHit:    true,
 			strictOrder:    true,
 			tightMaxMemory: 8 << 20,
 		},
 		{
 			name: "MultiKey_GeneralNumericAndStringAggs",
+			kind: execKindMKGeneral,
 			plan: QueryPlan{
 				Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
 				GroupBy: &GroupBySpec{
@@ -466,10 +518,47 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 				OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "ik", Desc: false}, {Field: "h", Desc: false}},
 				Limit:   80,
 			},
-			expectMKHit:    true,
 			strictOrder:    true,
 			tightMaxMemory: 8 << 20,
 		},
+	}
+
+	wantPartsFor := func(kind execKind, workers int, maxMem int64) int {
+		effMem := maxMem
+		if effMem <= 0 {
+			effMem = DefaultMaxMemoryBytes
+		}
+		switch kind {
+		case execKindDictEval:
+			np, _ := chooseDictEvalParts(workers, effMem)
+			return np
+		case execKindDictDistinct:
+			np, _ := chooseDictDistinctParts(workers, effMem)
+			return np
+		case execKindPairHash:
+			np, _, _ := choosePairL2Layout(workers, effMem)
+			return np
+		case execKindMKWordFast, execKindMKGeneral:
+			np, _ := chooseMKParts(workers, effMem)
+			return np
+		default:
+			panic("unknown execKind")
+		}
+	}
+
+	readHooks := func(kind execKind) (hits, wordHits, lastParts int64) {
+		switch kind {
+		case execKindDictEval:
+			return dictEvalPartExecHits.Load(), 0, dictEvalPartLastNumParts.Load()
+		case execKindDictDistinct:
+			return dictDistinctPartExecHits.Load(), 0, dictDistinctPartLastNumParts.Load()
+		case execKindPairHash:
+			return pairHashL2ExecHits.Load(), 0, pairHashL2LastNumParts.Load()
+		case execKindMKWordFast, execKindMKGeneral:
+			return multiKeyFastExecHits.Load(), mkWordFastExecHits.Load(), mkFastLastNumParts.Load()
+		default:
+			panic("unknown execKind")
+		}
 	}
 
 	type runCfg struct {
@@ -482,6 +571,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Warm reference run also warms the block cache (DictImmutable=true).
 			refCP, err := Compile(col, mgr, tc.plan, QueryOptions{
 				NullSemantics:  NullSemanticsSQL,
 				Workers:        1,
@@ -502,7 +592,8 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 				{label: "w16_default_tier", workers: 16, maxMem: 64 << 30, iters: 2},
 				{label: "w128_512_parts", workers: 128, maxMem: 64 << 30, iters: 1},
 				{label: "w192_1024_parts", workers: 192, maxMem: 64 << 30, iters: 2},
-				{label: "w192_tight_8MiB", workers: 192, maxMem: tc.tightMaxMemory, iters: 1, checkBudget: true},
+				{label: "w192_default_64MiB", workers: 192, maxMem: 0, iters: 1, checkBudget: true},
+				{label: "w192_tight_8MiB_partitioned", workers: 192, maxMem: tc.tightMaxMemory, iters: 1, checkBudget: true},
 			}
 			for _, cfg := range configs {
 				t.Run(cfg.label, func(t *testing.T) {
@@ -514,22 +605,190 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 					if err != nil {
 						t.Fatalf("compile %s: %v", cfg.label, err)
 					}
+					wantParts := int64(wantPartsFor(tc.kind, cfg.workers, cfg.maxMem))
+					effMem := cfg.maxMem
+					if effMem <= 0 {
+						effMem = DefaultMaxMemoryBytes
+					}
 					for iter := 0; iter < cfg.iters; iter++ {
-						beforeMK := multiKeyFastExecHits.Load()
+						beforeHits, beforeWordHits, _ := readHooks(tc.kind)
 						gotRes, err := cp.Execute(ctx)
 						if err != nil {
 							t.Fatalf("exec %s iter=%d: %v", cfg.label, iter, err)
 						}
-						if tc.expectMKHit && !cfg.checkBudget && multiKeyFastExecHits.Load() <= beforeMK {
-							t.Fatalf("%s iter=%d: expected tryExecColumnarMultiKeyGroupBy hit", cfg.label, iter)
+						afterHits, afterWordHits, gotParts := readHooks(tc.kind)
+						if afterHits <= beforeHits {
+							t.Fatalf("%s iter=%d: expected partitioned executor hit (kind=%d, route=%v)", cfg.label, iter, tc.kind, gotRes.Stats.Route)
+						}
+						if tc.kind == execKindMKWordFast && !columnBlockCacheDisabledByEnv() && afterWordHits <= beforeWordHits {
+							t.Fatalf("%s iter=%d: expected word-mode Phase-2 hit (mkWordFastExecHits did not increment)", cfg.label, iter)
+						}
+						if gotParts != wantParts {
+							t.Fatalf("%s iter=%d: partition count=%d want=%d", cfg.label, iter, gotParts, wantParts)
 						}
 						assertRowsExactMatch(t, fmt.Sprintf("%s/%s/iter%d", tc.name, cfg.label, iter), gotRes.Rows, refRes.Rows, tc.strictOrder)
-						if cfg.checkBudget && gotRes.Stats.MemoryBytesUsed > cfg.maxMem {
-							t.Fatalf("%s: MemoryBytesUsed=%d exceeds MaxMemoryBytes=%d", cfg.label, gotRes.Stats.MemoryBytesUsed, cfg.maxMem)
+						if cfg.checkBudget && gotRes.Stats.MemoryBytesUsed > effMem {
+							t.Fatalf("%s: MemoryBytesUsed=%d exceeds MaxMemoryBytes=%d", cfg.label, gotRes.Stats.MemoryBytesUsed, effMem)
 						}
 					}
 				})
 			}
 		})
 	}
+
+	// Separate intentional ultra-tight budget boundary check for multi-key:
+	// when a budget is too tight for Phase-1/2 slabs at 192 workers, execution
+	// must either succeed with exact parity inside the budget (via 1-part or
+	// fallback) or fail cleanly with ErrMemoryLimitExceeded.
+	t.Run("MultiKey_UltraTightBudgetEnforcement", func(t *testing.T) {
+		mkPlan := cases[4].plan
+		refCP, err := Compile(col, mgr, mkPlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        1,
+			MaxMemoryBytes: 64 << 30,
+		})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+
+		// 128 KiB is smaller than the grouped output table -> must reject cleanly
+		// with ErrMemoryLimitExceeded (no panic, no silent OOM overrun).
+		impossibleCP, err := Compile(col, mgr, mkPlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        192,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile impossible: %v", err)
+		}
+		if _, err := impossibleCP.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("128 KiB budget err=%v want ErrMemoryLimitExceeded", err)
+		}
+
+		// 2 MiB forces 1-partition / tight-budget execution at 192 workers while
+		// still fitting the result set -> must produce exact parity within budget.
+		tightCP, err := Compile(col, mgr, mkPlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        192,
+			MaxMemoryBytes: 2 << 20,
+		})
+		if err != nil {
+			t.Fatalf("compile tight: %v", err)
+		}
+		gotRes, err := tightCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec 2MiB tight: %v", err)
+		}
+		assertRowsExactMatch(t, "MultiKey_UltraTightBudgetEnforcement", gotRes.Rows, refRes.Rows, true)
+		if gotRes.Stats.MemoryBytesUsed > 2<<20 {
+			t.Fatalf("MemoryBytesUsed=%d exceeds 2 MiB budget", gotRes.Stats.MemoryBytesUsed)
+		}
+	})
+}
+
+func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
+	ctx := context.Background()
+	// Single-part collection: even when 192 workers are requested, only 1 scan
+	// worker executes and only that worker should initialize workerParts.
+	mgr, col, cleanup := openPhase2PartitionTestCollection(t, "p02_lazy_1part", 1, 400)
+	defer cleanup()
+
+	hostKeyExpr := Call("REGEXP_REPLACE",
+		Field("Referer"),
+		Lit(StringValue(clickBenchURLHostPattern)),
+		Lit(StringValue(`\1`)),
+	)
+	lenRefExpr := Call("LENGTH", Field("Referer"))
+
+	t.Run("DictEval_192Workers_1Part", func(t *testing.T) {
+		plan := QueryPlan{
+			Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+				Aggs: []AggSpec{
+					{Name: "avg_l", Op: AggAvg, Expr: lenRefExpr},
+					{Name: "c", Op: AggCountStar},
+					{Name: "min_r", Op: AggMin, Expr: Field("Referer")},
+				},
+			},
+			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "k", Desc: false}},
+			Limit:   25,
+		}
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+
+		cp192, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 192, MaxMemoryBytes: 64 << 30})
+		if err != nil {
+			t.Fatalf("compile 192: %v", err)
+		}
+		beforeHits := dictEvalPartExecHits.Load()
+		gotRes, err := cp192.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec 192: %v", err)
+		}
+		if dictEvalPartExecHits.Load() <= beforeHits {
+			t.Fatalf("expected tryExecColumnarDictEvalPartitioned hit")
+		}
+		if gotParts := dictEvalPartLastNumParts.Load(); gotParts != 1024 {
+			t.Fatalf("dictEvalPartLastNumParts=%d want 1024", gotParts)
+		}
+		if initW := dictEvalPartLastInitWorkers.Load(); initW != 1 {
+			t.Fatalf("dictEvalPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 1024-part buffers)", initW)
+		}
+		assertRowsExactMatch(t, "DictEval_192Workers_1Part", gotRes.Rows, refRes.Rows, true)
+	})
+
+	t.Run("DictDistinct_192Workers_1Part", func(t *testing.T) {
+		plan := QueryPlan{
+			Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "h", Expr: Field("Host")}},
+				Aggs: []AggSpec{
+					{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+					{Name: "c", Op: AggCountStar},
+					{Name: "s", Op: AggSum, Expr: Field("Metric")},
+				},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "h", Desc: false}},
+			Limit:   25,
+		}
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+
+		cp192, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 192, MaxMemoryBytes: 64 << 30})
+		if err != nil {
+			t.Fatalf("compile 192: %v", err)
+		}
+		beforeHits := dictDistinctPartExecHits.Load()
+		gotRes, err := cp192.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec 192: %v", err)
+		}
+		if dictDistinctPartExecHits.Load() <= beforeHits {
+			t.Fatalf("expected execColumnarDictKeyPartitionedCountDistinct hit")
+		}
+		if gotParts := dictDistinctPartLastNumParts.Load(); gotParts != 1024 {
+			t.Fatalf("dictDistinctPartLastNumParts=%d want 1024", gotParts)
+		}
+		if initW := dictDistinctPartLastInitWorkers.Load(); initW != 1 {
+			t.Fatalf("dictDistinctPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 1024-part buffers)", initW)
+		}
+		assertRowsExactMatch(t, "DictDistinct_192Workers_1Part", gotRes.Rows, refRes.Rows, true)
+	})
 }

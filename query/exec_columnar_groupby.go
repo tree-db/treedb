@@ -2832,7 +2832,11 @@ const (
 // partPairDedupForceDisable is an internal test-only toggle used by A/B
 // benchmarks and parity tests to compare low-cardinality per-part pre-dedup
 // against direct scatter + pairSeenCache.
-var partPairDedupForceDisable atomic.Bool
+var (
+	partPairDedupForceDisable atomic.Bool
+	pairHashL2ExecHits        atomic.Int64
+	pairHashL2LastNumParts    atomic.Int64
+)
 
 // partPairDedupTable is a pooled, generation-stamped L2-resident open-addressed
 // hash set for exact per-part pre-deduplication of (k, v) pairs before global
@@ -5968,6 +5972,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		return nil, true, ErrScanLimitExceeded
 	}
 	if !schemaReady.Load() {
+		pairHashL2ExecHits.Add(1)
+		pairHashL2LastNumParts.Store(int64(numParts))
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -6438,6 +6444,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}
 
+		pairHashL2ExecHits.Add(1)
+		pairHashL2LastNumParts.Store(int64(numParts))
 		rows, err := cp.finalizeTypedDistinctGroups(
 			ctx,
 			totalGroups,
@@ -6464,6 +6472,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 	}
 	if len(activeWorkers) == 0 {
+		pairHashL2ExecHits.Add(1)
+		pairHashL2LastNumParts.Store(int64(numParts))
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -7112,6 +7122,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
 	notifyColumnarPreFilterStatsHook(scanStats)
+	pairHashL2ExecHits.Add(1)
+	pairHashL2LastNumParts.Store(int64(numParts))
 	stats.GroupsCreated = int64(totalGroups)
 	stats.MemoryBytesUsed = peakMem.Load()
 

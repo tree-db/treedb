@@ -72,9 +72,19 @@ func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	}
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
+		// Slabs are allocated lazily on demand and strictly guarded by runtime
+		// mkTryReserveMem checks; size partitions using conservative per-slot
+		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
+		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
 		budget := maxMem / 4
-		for numParts > 1 && int64(workers)*int64(numParts) > budget/mkSlabSmallCap {
+		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
 			numParts >>= 1
+		}
+		if int64(workers)*int64(numParts) > budget/512 {
+			numParts = 16
+			if int64(workers)*16 > budget/256 {
+				numParts = 1
+			}
 		}
 	}
 	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
@@ -87,6 +97,7 @@ var (
 	// Internal test/benchmark hooks (unexported).
 	multiKeyFastForceDisable     atomic.Bool
 	multiKeyFastExecHits         atomic.Int64
+	mkFastLastNumParts           atomic.Int64
 	mkDictRefForceDisable        atomic.Bool
 	mkDictRefLastPassRefs        atomic.Int64
 	mkDictRefLastPassPinnedBytes atomic.Int64
@@ -7668,6 +7679,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 
 		multiKeyFastExecHits.Add(1)
+		mkFastLastNumParts.Store(int64(numParts))
 		if wordModePhase2 {
 			mkWordFastExecHits.Add(1)
 		}
@@ -8453,6 +8465,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	multiKeyFastExecHits.Add(1)
+	mkFastLastNumParts.Store(int64(numParts))
 	if wordModePhase2 {
 		mkWordFastExecHits.Add(1)
 	}

@@ -1569,6 +1569,13 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 				if dLen == 0 {
 					return false, nil
 				}
+				if pf.disableLUT {
+					pf.releaseWorkerState(activeWS)
+					for g := range keepGranules {
+						keepGranules[g] = true
+					}
+					return true, nil
+				}
 				buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
 				if err != nil {
 					if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {

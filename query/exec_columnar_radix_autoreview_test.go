@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -3012,5 +3013,94 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 	lutCache.setDisableLUT(true)
 	if _, _, _, _, ok := lutCache.evalActiveLUTs(&collections.ProjectedColumnBatch{Rows: 1}, nil, NullSemanticsSQL); ok {
 		t.Fatalf("expected disabled LUT cache to bypass LUT evaluation")
+	}
+
+	// 8. Whole-part makePreFilterFn must also honor setDisableLUT(true) with
+	//    zero LUT allocations and keep all candidate granules.
+	var pfCur atomic.Int64
+	dictPreds := []columnarFastPred{{slotIdx: 0, kind: colPredDictEq, strVal: []byte("k0")}}
+	pfDis := &columnarPreFilterSpec{
+		preCols:   []string{"k"},
+		prePreds:  dictPreds,
+		fullPreds: dictPreds,
+		semantics: NullSemanticsSQL,
+		workers:   make([]columnarPreFilterWorkerState, 1),
+	}
+	pfDis.setMemoryBudget(&pfCur, 0)
+	pfDis.setDisableLUT(true)
+	defer pfDis.release()
+	preFn := pfDis.makePreFilterFn(context.Background(), nil, 0, nil)
+	keepGran := []bool{false, false}
+	dictBatch := &collections.ProjectedColumnBatch{
+		Rows:       2,
+		PartIdx:    1,
+		Generation: 1,
+		PartID:     1,
+		Columns: []collections.ProjectedColumnSlice{{
+			Name:         "k",
+			Kind:         collections.ProjectedColumnString,
+			DictArena:    []byte("k0k1"),
+			DictOffsets:  []uint32{0, 2, 4},
+			DictCodesU32: []uint32{0, 1},
+		}},
+	}
+	if keep, err := preFn(0, dictBatch, keepGran); err != nil || !keep || !keepGran[0] || !keepGran[1] {
+		t.Fatalf("disabled makePreFilterFn = (keep=%v, err=%v, keepGran=%v), want (true, nil, [true true])", keep, err, keepGran)
+	}
+	if pfCur.Load() != 0 {
+		t.Fatalf("disabled makePreFilterFn allocated LUT bytes: %d", pfCur.Load())
+	}
+
+	// 9. Shared Phase-1 budget between AppendChunk and oversize worker staging
+	//    never exceeds phase1Cap even with writer buffers enabled, and concurrent
+	//    workers reserving within capacity never fail spuriously on contention.
+	var sharedExtra atomic.Int64
+	sharedStore := newRadixSpillStore(4, 8192, t.TempDir())
+	defer sharedStore.Close()
+	sharedStore.spillTrigger = 2048
+	sharedStore.spillWriterBufBytes = 1024
+	sharedStore.setPhase1SharedBudget(&sharedExtra, 2048)
+
+	sharedExtra.Store(1536) // worker holds 1536B oversize buffer; only 512B left
+	if err := sharedStore.AppendChunk(0, make([]byte, 1024), 1); err != nil {
+		t.Fatalf("AppendChunk while oversize live: %v", err)
+	}
+	if got := sharedStore.LiveMemBytes() + sharedExtra.Load(); got > 2048 {
+		t.Fatalf("shared Phase-1 budget exceeded: live=%d + extra=%d = %d > 2048", sharedStore.LiveMemBytes(), sharedExtra.Load(), got)
+	}
+	sharedExtra.Store(0)
+
+	var concMem atomic.Int64
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			st := acquireRadixPhase1StagingBounded(4, 256)
+			w := &radixPhase1Worker{
+				staging:     st,
+				bufs:        st.bufs,
+				counts:      st.counts,
+				oversizeMem: &concMem,
+				oversizeCap: 8 * 512,
+			}
+			defer w.release()
+			for iter := 0; iter < 50; iter++ {
+				if err := w.reserveOversizeBuf(0, 512, nil); err != nil {
+					errs <- err
+					return
+				}
+				w.releaseOversizePart(0)
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent reserveOversizeBuf failed spuriously: %v", err)
+	}
+	if concMem.Load() != 0 {
+		t.Fatalf("concurrent oversize charge leaked: %d", concMem.Load())
 	}
 }

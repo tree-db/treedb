@@ -2832,14 +2832,44 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 	if partIdx < len(w.oversizeByPart) {
 		delta -= w.oversizeByPart[partIdx]
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	recordCharge := func() {
+		if len(w.oversizeByPart) <= partIdx {
+			next := make([]int64, len(w.bufs))
+			copy(next, w.oversizeByPart)
+			w.oversizeByPart = next
+		}
+		w.oversizeByPart[partIdx] += delta
+	}
+	if store != nil && store.phase1Cap > 0 {
+		if store.tryReserveExtraMem(delta) {
+			recordCharge()
+			return nil
+		}
+		if store.liveMemBytes.Load() > 0 {
+			target := store.phase1Cap - w.oversizeMem.Load() - delta
+			if target < 0 {
+				target = 0
+			}
+			if err := store.evictToTarget(target); err != nil {
+				return err
+			}
+			if store.tryReserveExtraMem(delta) {
+				recordCharge()
+				return nil
+			}
+		}
+		return ErrMemoryLimitExceeded
+	}
+	evicted := false
+	for {
 		live := int64(0)
 		if store != nil {
 			live = store.liveMemBytes.Load()
 		}
 		cur := w.oversizeMem.Load()
 		if live+cur+delta > w.oversizeCap {
-			if attempt == 0 && store != nil && live > 0 {
+			if !evicted && store != nil && live > 0 {
+				evicted = true
 				target := w.oversizeCap - cur - delta
 				if target < 0 {
 					target = 0
@@ -2851,31 +2881,29 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			}
 			return ErrMemoryLimitExceeded
 		}
-		if w.oversizeMem.CompareAndSwap(cur, cur+delta) {
-			if store != nil && store.liveMemBytes.Load()+cur+delta > w.oversizeCap {
-				w.oversizeMem.Add(-delta)
-				if attempt == 0 && store.liveMemBytes.Load() > 0 {
-					target := w.oversizeCap - cur - delta
-					if target < 0 {
-						target = 0
-					}
-					if err := store.evictToTarget(target); err != nil {
-						return err
-					}
-					continue
-				}
-				return ErrMemoryLimitExceeded
-			}
-			if len(w.oversizeByPart) <= partIdx {
-				next := make([]int64, len(w.bufs))
-				copy(next, w.oversizeByPart)
-				w.oversizeByPart = next
-			}
-			w.oversizeByPart[partIdx] += delta
-			return nil
+		if !w.oversizeMem.CompareAndSwap(cur, cur+delta) {
+			// CAS contention only: retry with fresh counters without consuming
+			// eviction retries or falsely returning ErrMemoryLimitExceeded.
+			continue
 		}
+		if store != nil && store.liveMemBytes.Load()+cur+delta > w.oversizeCap {
+			w.oversizeMem.Add(-delta)
+			if !evicted && store.liveMemBytes.Load() > 0 {
+				evicted = true
+				target := w.oversizeCap - cur - delta
+				if target < 0 {
+					target = 0
+				}
+				if err := store.evictToTarget(target); err != nil {
+					return err
+				}
+				continue
+			}
+			return ErrMemoryLimitExceeded
+		}
+		recordCharge()
+		return nil
 	}
-	return ErrMemoryLimitExceeded
 }
 
 func (w *radixPhase1Worker) releaseOversizePart(partIdx int) {
@@ -19789,6 +19817,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if oversizeCap < 1 {
 			oversizeCap = 1
 		}
+		store.setPhase1SharedBudget(&oversizeMem, oversizeCap)
 	}
 
 	var (

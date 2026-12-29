@@ -11172,6 +11172,10 @@ func (c *radixPhase2Collector) broadcastMemReleased() {
 }
 
 func (c *radixPhase2Collector) acquireSpillReadMem(delta int64) bool {
+	return c.acquireActiveMemWait(delta, 0)
+}
+
+func (c *radixPhase2Collector) acquireActiveMemWait(delta int64, selfHolders int32) bool {
 	if c == nil || delta <= 0 {
 		return true
 	}
@@ -11189,7 +11193,7 @@ func (c *radixPhase2Collector) acquireSpillReadMem(delta int64) bool {
 			c.memWaitMu.Unlock()
 			return true
 		}
-		if c.memHolders.Load() == 0 || c.liveStoreBytes()+c.topKMemAtomic.Load()+delta > c.maxMem {
+		if c.memHolders.Load() <= selfHolders || c.liveStoreBytes()+c.topKMemAtomic.Load()+delta > c.maxMem {
 			c.memWaitMu.Unlock()
 			return false
 		}
@@ -11444,6 +11448,17 @@ func (c *radixPhase2Collector) harvestTable(
 	tbl *radixPartTable,
 	partSeq int64,
 	scratch *ExecutorScratch,
+) error {
+	return c.harvestTableWithRelease(ctx, tbl, partSeq, scratch, nil, 0)
+}
+
+func (c *radixPhase2Collector) harvestTableWithRelease(
+	ctx context.Context,
+	tbl *radixPartTable,
+	partSeq int64,
+	scratch *ExecutorScratch,
+	onTableDone func(),
+	selfHolders int32,
 ) error {
 	n := tbl.count
 	if n == 0 {
@@ -12314,10 +12329,13 @@ func (c *radixPhase2Collector) harvestTable(
 		// tuples so entries already beaten by other partitions skip allocation.
 		gbFinal := c.globalBound.Load()
 		if c.maxMem > 0 {
-			// Stream one materialized winner at a time under a memory budget so
-			// harvestTable never double-buffers len(lh) owned tuples alongside
-			// the live hash table and global Top-K heap.
-			for _, item := range lh {
+			// Stream one materialized winner at a time first so full-heap
+			// replacements and small pushes never double-buffer len(lh) tuples
+			// alongside topKHeap. Only if pushing hits ErrMemoryLimitExceeded
+			// while tbl is still charged to activeHTMem do we materialize the
+			// remaining surviving entries, release tbl via onTableDone, and
+			// finish pushing without dead table memory overlapping heap growth.
+			for li, item := range lh {
 				if gbFinal != nil && len(item.orderKeys) > 0 {
 					cmp := CompareForSort(item.orderKeys[0], gbFinal.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
 					if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbFinal.partSeq) {
@@ -12338,10 +12356,71 @@ func (c *radixPhase2Collector) harvestTable(
 				c.mu.Lock()
 				pushErr := c.pushGlobalTopKLocked(w)
 				c.mu.Unlock()
-				if pushErr != nil {
+				if pushErr == nil {
+					gbFinal = c.globalBound.Load()
+					continue
+				}
+				if !errors.Is(pushErr, ErrMemoryLimitExceeded) || onTableDone == nil {
 					return pushErr
 				}
+				// Release tbl before pushing w and any remaining surviving
+				// entries so tbl's activeHTMem no longer overlaps topKHeap.
+				remWinners := make([]radixTopKItem, 1, len(lh)-li)
+				remWinners[0] = w
+				remPayloadMem := w.memBytes
 				gbFinal = c.globalBound.Load()
+				for _, remItem := range lh[li+1:] {
+					if gbFinal != nil && len(remItem.orderKeys) > 0 {
+						cmp := CompareForSort(remItem.orderKeys[0], gbFinal.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+						if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbFinal.partSeq) {
+							continue
+						}
+					}
+					remRow, matErr := tbl.materializeEntryOwned(remItem.entryIdx, &scratch.RowArena)
+					if matErr != nil {
+						return matErr
+					}
+					mb := remItem.keyBytes + tupleOwnedBytes(remRow)
+					remPayloadMem += mb
+					remWinners = append(remWinners, radixTopKItem{
+						orderKeys: remItem.orderKeys,
+						row:       remRow,
+						partSeq:   partSeq,
+						entryIdx:  remItem.entryIdx,
+						memBytes:  mb,
+					})
+				}
+				onTableDone()
+				winnersReserved := int64(cap(remWinners))*radixTopKItemStructBytes + remPayloadMem
+				if !c.acquireActiveMemWait(winnersReserved, selfHolders) {
+					return ErrMemoryLimitExceeded
+				}
+				winnersHeld := true
+				defer func() {
+					if winnersHeld {
+						if winnersReserved > 0 {
+							c.releaseActiveMem(winnersReserved)
+						}
+						c.memHolders.Add(-1)
+						c.broadcastMemReleased()
+					}
+				}()
+				c.mu.Lock()
+				for idx := range remWinners {
+					rw := remWinners[idx]
+					remWinners[idx] = radixTopKItem{}
+					if rw.memBytes > 0 {
+						rel := min(rw.memBytes, winnersReserved)
+						c.releaseActiveMem(rel)
+						winnersReserved -= rel
+					}
+					if err := c.pushGlobalTopKLocked(rw); err != nil {
+						c.mu.Unlock()
+						return err
+					}
+				}
+				c.mu.Unlock()
+				return nil
 			}
 			return nil
 		}
@@ -19384,6 +19463,22 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 		tb := st.PartitionTotalBytes(partIdx)
 
+		// Bound this partition's working table/L2/sub-store budget against the
+		// live remaining shared Phase-2 headroom (which shrinks as topKHeap
+		// fills) so subsequent partitions recursively sub-partition instead of
+		// exceeding maxMem. For radixOutTopK, onTableDone releases tbl before
+		// pushing winners into topKHeap, so no extra table cushion is needed.
+		effBudget := budget
+		if collector.maxMem > 0 && budget > 0 {
+			rem := collector.maxMem - store.LiveMemBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load()
+			if rem < effBudget {
+				effBudget = rem
+			}
+			if effBudget < 4096 {
+				effBudget = 4096
+			}
+		}
+
 		// Adaptive Phase-2 in-memory L2 sub-partitioning: when a depth-0
 		// partition's hash table would overflow L2 cache (> 512 KiB), scatter
 		// its tuples once into K L2-resident sub-buffers using the already-stored
@@ -19392,15 +19487,15 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		// fixed-width numeric partitions whenever sub-buffers + sub-table fit
 		// inside budget so tight-budget numeric queries retain L2 speed.
 		if depth == 0 && (!st.parts[partIdx].spilled || !plan.hasStrKey) && l2Split != nil {
-			if l2SubParts := chooseRadixL2SubPartitions(plan, rc, tb, budget); l2SubParts > 0 {
+			if l2SubParts := chooseRadixL2SubPartitions(plan, rc, tb, effBudget); l2SubParts > 0 {
 				splitter := *l2Split
 				if splitter == nil {
 					splitter = acquireRadixL2SubSplitter()
 					*l2Split = splitter
 				}
 				estPerSub := int(tb/int64(l2SubParts)) + int(tb/int64(l2SubParts*16)) + 1024
-				if budget > 0 {
-					maxPerSub := int(budget / int64(l2SubParts*2))
+				if effBudget > 0 {
+					maxPerSub := int(effBudget / int64(l2SubParts*2))
 					if maxPerSub < 4096 {
 						maxPerSub = 4096
 					}
@@ -19414,9 +19509,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					if err := splitter.scatterChunk(wCtx, plan, ch, subMask); err != nil {
 						return err
 					}
-					if budget > 0 {
+					if effBudget > 0 {
 						curBufMem := splitter.totalCapBytes()
-						if curBufMem > budget {
+						if curBufMem > effBudget {
 							return errRadixL2BudgetExceeded
 						}
 						var curMaxCnt, curMaxTB int64
@@ -19428,7 +19523,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						if curMaxCnt > 0 {
 							canSubZC := plan.hasStrKey && uint64(curMaxTB) <= math.MaxUint32
-							if curBufMem+plan.worstCasePhase2TableBytes(curMaxCnt, curMaxTB, canSubZC) > budget {
+							if curBufMem+plan.worstCasePhase2TableBytes(curMaxCnt, curMaxTB, canSubZC) > effBudget {
 								return errRadixL2BudgetExceeded
 							}
 						}
@@ -19457,9 +19552,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if sbLen > maxSubTB {
 							maxSubTB = sbLen
 						}
-						if budget > 0 {
+						if effBudget > 0 {
 							canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
-							if subBufMem+plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) > budget {
+							if subBufMem+plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) > effBudget {
 								canRunL2 = false
 								break
 							}
@@ -19476,8 +19571,8 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 
 					var subBudget int64
-					if budget > 0 {
-						subBudget = budget - subBufMem
+					if effBudget > 0 {
+						subBudget = effBudget - subBufMem
 						if subBudget < 1024 {
 							subBudget = 1024
 						}
@@ -19541,19 +19636,44 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						htMem := subTbl.memBytes()
 						collector.addHeldHTMem(htMem)
 						collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
-						harvestErr := collector.harvestTable(wCtx, subTbl, partSeq+int64(sp), scratch)
-						collector.releaseHeldHTMem(htMem)
-						// Drop chunk and dict references BEFORE advancing to the next sub-partition or resetting splitter.bufs.
-						if len(subTbl.chunkRefs) > 0 {
-							clear(subTbl.chunkRefs)
-							subTbl.chunkRefs = subTbl.chunkRefs[:0]
+						subTblReleased := false
+						var onSubTblDone func()
+						if collector.maxMem > 0 && mode == radixOutTopK {
+							onSubTblDone = func() {
+								if subTblReleased {
+									return
+								}
+								subTblReleased = true
+								if len(subTbl.chunkRefs) > 0 {
+									clear(subTbl.chunkRefs)
+									subTbl.chunkRefs = subTbl.chunkRefs[:0]
+								}
+								subTbl.dictRefs = nil
+								subTbl.zeroCopyChunks = false
+								releaseRadixPartTable(subTbl)
+								subTbl = nil
+								collector.releaseHeldHTMem(htMem)
+							}
 						}
-						subTbl.dictRefs = nil
-						subTbl.zeroCopyChunks = false
-						if harvestErr == nil && reusableTbl != nil && (subBudget <= 0 || htMem <= subBudget) {
-							*reusableTbl = subTbl
-						} else {
-							releaseRadixPartTable(subTbl)
+						l2SelfHolders := int32(0)
+						if subBufMem > 0 {
+							l2SelfHolders = 1
+						}
+						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders)
+						if !subTblReleased {
+							collector.releaseHeldHTMem(htMem)
+							// Drop chunk and dict references BEFORE advancing to the next sub-partition or resetting splitter.bufs.
+							if len(subTbl.chunkRefs) > 0 {
+								clear(subTbl.chunkRefs)
+								subTbl.chunkRefs = subTbl.chunkRefs[:0]
+							}
+							subTbl.dictRefs = nil
+							subTbl.zeroCopyChunks = false
+							if harvestErr == nil && reusableTbl != nil && (subBudget <= 0 || htMem <= subBudget) {
+								*reusableTbl = subTbl
+							} else {
+								releaseRadixPartTable(subTbl)
+							}
 						}
 						if harvestErr != nil {
 							firstErr = harvestErr
@@ -19584,16 +19704,16 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		var tbl *radixPartTable
 		var err error
-		if reusableTbl != nil && *reusableTbl != nil && (budget <= 0 || (*reusableTbl).memBytes() <= budget) {
+		if reusableTbl != nil && *reusableTbl != nil && (effBudget <= 0 || (*reusableTbl).memBytes() <= effBudget) {
 			tbl = *reusableTbl
 			*reusableTbl = nil
-			tbl.resetForNextPartitionWithOpts(seed, rc, tb, budget, canZeroCopyStr)
+			tbl.resetForNextPartitionWithOpts(seed, rc, tb, effBudget, canZeroCopyStr)
 		} else {
 			if reusableTbl != nil && *reusableTbl != nil {
 				releaseRadixPartTable(*reusableTbl)
 				*reusableTbl = nil
 			}
-			tbl, err = acquireRadixPartTableWithOpts(plan, seed, rc, tb, budget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr)
+			tbl, err = acquireRadixPartTableWithOpts(plan, seed, rc, tb, effBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr)
 		}
 		if err == nil {
 			tbl.dictRefs = dictRefs
@@ -19608,21 +19728,42 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			htMem := tbl.memBytes()
 			collector.addHeldHTMem(htMem)
 			collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
-			harvestErr := collector.harvestTable(wCtx, tbl, partSeq, scratch)
-			collector.releaseHeldHTMem(htMem)
-			// Drop chunk and dict references BEFORE st.ReleasePartition recycles partition slabs.
-			if len(tbl.chunkRefs) > 0 {
-				clear(tbl.chunkRefs)
-				tbl.chunkRefs = tbl.chunkRefs[:0]
+			tblReleased := false
+			var onTblDone func()
+			if collector.maxMem > 0 && mode == radixOutTopK {
+				onTblDone = func() {
+					if tblReleased {
+						return
+					}
+					tblReleased = true
+					if len(tbl.chunkRefs) > 0 {
+						clear(tbl.chunkRefs)
+						tbl.chunkRefs = tbl.chunkRefs[:0]
+					}
+					tbl.dictRefs = nil
+					tbl.zeroCopyChunks = false
+					releaseRadixPartTable(tbl)
+					tbl = nil
+					collector.releaseHeldHTMem(htMem)
+				}
 			}
-			tbl.dictRefs = nil
-			tbl.zeroCopyChunks = false
-			if harvestErr == nil && reusableTbl != nil && (budget <= 0 || htMem <= budget) {
-				*reusableTbl = tbl
-			} else {
-				releaseRadixPartTable(tbl)
+			harvestErr := collector.harvestTableWithRelease(wCtx, tbl, partSeq, scratch, onTblDone, 0)
+			if !tblReleased {
+				collector.releaseHeldHTMem(htMem)
+				// Drop chunk and dict references BEFORE st.ReleasePartition recycles partition slabs.
+				if len(tbl.chunkRefs) > 0 {
+					clear(tbl.chunkRefs)
+					tbl.chunkRefs = tbl.chunkRefs[:0]
+				}
+				tbl.dictRefs = nil
+				tbl.zeroCopyChunks = false
+				if harvestErr == nil && reusableTbl != nil && (effBudget <= 0 || htMem <= effBudget) {
+					*reusableTbl = tbl
+				} else {
+					releaseRadixPartTable(tbl)
+				}
+				tbl = nil
 			}
-			tbl = nil
 			st.ReleasePartition(partIdx)
 			return harvestErr
 		}
@@ -19637,7 +19778,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		// Partition hash table exceeded budget: recursively sub-partition on disk
 		// with a fresh hash seed so arbitrarily tight MaxMemoryBytes or skewed
 		// keys complete cleanly within RAM bounds.
-		if depth >= radixMaxRecursiveDepth || budget < 16*1024 {
+		if depth >= radixMaxRecursiveDepth || effBudget < 4096 {
 			st.ReleasePartition(partIdx)
 			return ErrMemoryLimitExceeded
 		}
@@ -19647,17 +19788,17 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		subShift := uint(64 - bits.TrailingZeros(uint(subParts)))
 		nextSeed := radixNextSeed(seed, depth)
 		subBufLimit := 2048
-		if budget/int64(subParts*4) < int64(subBufLimit) {
-			subBufLimit = max(int(budget/int64(subParts*4)), 256)
+		if effBudget/int64(subParts*4) < int64(subBufLimit) {
+			subBufLimit = max(int(effBudget/int64(subParts*4)), 256)
 		}
 
 		// Ensure parent store has a spill dir so sub-partitions nest cleanly under it.
-		subStore := newRadixSpillStore(subParts, budget, store.SpillDir())
+		subStore := newRadixSpillStore(subParts, effBudget, store.SpillDir())
 		subStore.readBudget = collector
 		defer subStore.Close()
 		// Force sub-partitions to spill aggressively so sub-partition RAM stays tiny.
-		if subStore.spillTrigger > budget/4 {
-			subStore.spillTrigger = max(budget/4, 4096)
+		if subStore.spillTrigger > effBudget/4 {
+			subStore.spillTrigger = max(effBudget/4, 4096)
 		}
 
 		subBufs := make([][]byte, subParts)
@@ -19681,22 +19822,31 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if err := subStore.SealForRead(); err != nil {
 			return err
 		}
-		if err := subStore.EnsureMaxLiveBytes(budget / 4); err != nil {
+		subLiveTarget := effBudget / 4
+		if collector.maxMem > 0 && effBudget <= 32*1024 {
+			subLiveTarget = 0
+		}
+		if err := subStore.EnsureMaxLiveBytes(subLiveTarget); err != nil {
 			return err
 		}
-		subLive := subStore.LiveMemBytes()
-		if subLive > 0 {
-			if !collector.tryReserveActiveMem(subLive) {
+		subLiveCharged := subStore.LiveMemBytes()
+		if subLiveCharged > 0 {
+			if !collector.tryReserveActiveMem(subLiveCharged) {
 				if err := subStore.EnsureMaxLiveBytes(0); err != nil {
 					return err
 				}
-				subLive = subStore.LiveMemBytes()
-				if subLive > 0 && !collector.tryReserveActiveMem(subLive) {
+				subLiveCharged = subStore.LiveMemBytes()
+				if subLiveCharged > 0 && !collector.tryReserveActiveMem(subLiveCharged) {
 					return ErrMemoryLimitExceeded
 				}
 			}
-			if subLive > 0 {
-				defer collector.releaseActiveMem(subLive)
+			if subLiveCharged > 0 {
+				defer func() {
+					if subLiveCharged > 0 {
+						collector.releaseActiveMem(subLiveCharged)
+						collector.broadcastMemReleased()
+					}
+				}()
 			}
 		}
 
@@ -19707,9 +19857,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			store.spilledBytes.Add(subStore.spilledBytes.Load())
 		}()
 
-		subBudget := budget - subStore.LiveMemBytes()
-		if subBudget < budget/2 {
-			subBudget = budget / 2
+		subBudget := effBudget - subStore.LiveMemBytes()
+		if subBudget < effBudget/2 {
+			subBudget = effBudget / 2
 		}
 		subShiftSeq := uint(4 * (radixMaxRecursiveDepth - (depth + 1)))
 		var subReusable *radixPartTable
@@ -19720,7 +19870,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}()
 		for sp := 0; sp < subParts; sp++ {
 			subSeq := partSeq + (int64(sp) << subShiftSeq)
-			if err := aggregatePartition(wCtx, subStore, sp, subSeq, depth+1, nextSeed, subBudget, &subReusable, nil, chunkScratch, scratch); err != nil {
+			err := aggregatePartition(wCtx, subStore, sp, subSeq, depth+1, nextSeed, subBudget, &subReusable, nil, chunkScratch, scratch)
+			if curSubLive := subStore.LiveMemBytes(); curSubLive < subLiveCharged {
+				collector.releaseActiveMem(subLiveCharged - curSubLive)
+				collector.broadcastMemReleased()
+				subLiveCharged = curSubLive
+			}
+			if err != nil {
 				return err
 			}
 		}

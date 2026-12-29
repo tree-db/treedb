@@ -329,6 +329,115 @@ func TestAddedOnMainAfterBranch(t *testing.T) {}
             self.assertFalse(os.path.exists(created_bins[0]))
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_preflight_passes_race_build_flag_for_race_tagged_packages(self) -> None:
+        list_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str, env: dict[str, str], **kwargs):
+            if cmd[:2] == ["go", "list"]:
+                list_cmds.append(list(cmd))
+                # Simulate a package whose only test files have `//go:build race`.
+                if "-race" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="1:0\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="0:0\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plans = [
+                run_touched_go_tests.PackagePlan(
+                    module_dir=".",
+                    package="./raceonly",
+                    touched_files=["raceonly/only_race_test.go"],
+                    tests=["TestRaceOnly"],
+                ),
+            ]
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                rc = run_touched_go_tests.execute_plans(tmp, plans, timeout="5m")
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(list_cmds), 1)
+            self.assertIn("-race", list_cmds[0])
+
+    def test_aliased_and_dot_testing_imports_recognized(self) -> None:
+        aliased_src = '''package sample
+
+import (
+\tgotest "testing"
+)
+
+func TestWithAlias(t *gotest.T) {
+\tt.Log("ok")
+}
+
+func TestWrongQualifierIgnored(t *testing.T) {}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(aliased_src)],
+            ["TestWithAlias"],
+        )
+
+        dot_src = '''package sample
+
+import . "testing"
+
+func TestDotImport(t *T) {}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(dot_src)],
+            ["TestDotImport"],
+        )
+
+    def test_unquoted_paths_literal_pathspec_and_head_mismatch_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/xa_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestAlpha(t *testing.T) {\n\ta := 1\n\t_ = a\n}\n',
+            )
+            _write(
+                tmp,
+                "pkg/x[ab]_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestGlobLiteral(t *testing.T) {\n\tb := 1\n\t_ = b\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            # Modify xa_test.go (lines 6) and add a non-ASCII quoted filename;
+            # modify x[ab]_test.go only in a helper outside TestGlobLiteral so
+            # glob expansion matching xa_test.go would falsely select TestGlobLiteral.
+            _git(tmp, "checkout", "-b", "feat/paths")
+            _write(
+                tmp,
+                "pkg/xa_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestAlpha(t *testing.T) {\n\ta := 2\n\t_ = a\n}\n',
+            )
+            _write(
+                tmp,
+                "pkg/x[ab]_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestGlobLiteral(t *testing.T) {\n\tb := 1\n\t_ = b\n}\n\nfunc helper() int { return 2 }\n',
+            )
+            _write(
+                tmp,
+                "pkg/café_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestUnicodeFile(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "update paths")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].tests, ["TestAlpha", "TestUnicodeFile"])
+
+            # Non-dry-run CLI must fail closed when --head differs from checked-out HEAD.
+            _git(tmp, "checkout", "main")
+            with mock.patch("sys.stderr"):
+                rc = run_touched_go_tests.main(
+                    ["--repo-root", tmp, "--base", base_sha, "--head", pr_head]
+                )
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

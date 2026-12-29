@@ -173,29 +173,110 @@ def tokenize_go(source: str) -> list[tuple[str, str, int, int]]:
     return tokens
 
 
-def _is_single_testing_t_param(param_tokens: list[tuple[str, str, int, int]]) -> bool:
-    """Return True iff parameter tokens represent a single `*testing.T` parameter."""
+def _unquote_go_import_path(token_text: str) -> str:
+    if len(token_text) >= 2 and token_text[0] == "`" and token_text[-1] == "`":
+        return token_text[1:-1]
+    if len(token_text) >= 2 and token_text[0] == '"' and token_text[-1] == '"':
+        return token_text[1:-1]
+    return ""
+
+
+def _find_testing_import_qualifiers(tokens: list[tuple[str, str, int, int]]) -> set[str]:
+    """Return all package qualifiers bound to standard package `"testing"` ("" means dot-import)."""
+    qualifiers: set[str] = set()
+    m = len(tokens)
+    idx = 0
+    brace_depth = 0
+
+    def record_spec(alias: str | None, path_tok: str) -> None:
+        if _unquote_go_import_path(path_tok) != "testing":
+            return
+        if alias is None:
+            qualifiers.add("testing")
+        elif alias == ".":
+            qualifiers.add("")
+        elif alias != "_":
+            qualifiers.add(alias)
+
+    while idx < m:
+        kind, text, _, _ = tokens[idx]
+        if kind == "PUNCT":
+            if text == "{":
+                brace_depth += 1
+            elif text == "}" and brace_depth > 0:
+                brace_depth -= 1
+            idx += 1
+            continue
+
+        if brace_depth == 0 and kind == "IDENT" and text == "import":
+            j = idx + 1
+            if j < m and tokens[j][:2] == ("PUNCT", "("):
+                j += 1
+                while j < m and tokens[j][:2] != ("PUNCT", ")"):
+                    if tokens[j][:2] == ("PUNCT", ";"):
+                        j += 1
+                        continue
+                    if tokens[j][0] == "STR":
+                        record_spec(None, tokens[j][1])
+                        j += 1
+                    elif (
+                        (tokens[j][0] == "IDENT" or tokens[j][:2] == ("PUNCT", "."))
+                        and j + 1 < m
+                        and tokens[j + 1][0] == "STR"
+                    ):
+                        record_spec(tokens[j][1], tokens[j + 1][1])
+                        j += 2
+                    else:
+                        j += 1
+                idx = j + 1
+                continue
+            if j < m and tokens[j][0] == "STR":
+                record_spec(None, tokens[j][1])
+                idx = j + 1
+                continue
+            if (
+                j + 1 < m
+                and (tokens[j][0] == "IDENT" or tokens[j][:2] == ("PUNCT", "."))
+                and tokens[j + 1][0] == "STR"
+            ):
+                record_spec(tokens[j][1], tokens[j + 1][1])
+                idx = j + 2
+                continue
+        idx += 1
+
+    return qualifiers
+
+
+def _is_single_testing_t_param(
+    param_tokens: list[tuple[str, str, int, int]],
+    testing_qualifiers: set[str],
+) -> bool:
+    """Return True iff parameter tokens represent a single `*<testing>.T` parameter."""
+    if not testing_qualifiers:
+        return False
     cleaned = [(k, t) for (k, t, _, _) in param_tokens]
     if cleaned and cleaned[-1] == ("PUNCT", ","):
         cleaned = cleaned[:-1]
     if any(tok == ("PUNCT", ",") for tok in cleaned):
         return False
-    star_testing_t = [
-        ("PUNCT", "*"),
-        ("IDENT", "testing"),
-        ("PUNCT", "."),
-        ("IDENT", "T"),
-    ]
-    if cleaned == star_testing_t:
-        return True
-    if len(cleaned) == 5 and cleaned[0][0] == "IDENT" and cleaned[1:] == star_testing_t:
-        return True
+    for qual in testing_qualifiers:
+        if qual == "":
+            star_t = [("PUNCT", "*"), ("IDENT", "T")]
+        else:
+            star_t = [("PUNCT", "*"), ("IDENT", qual), ("PUNCT", "."), ("IDENT", "T")]
+        if cleaned == star_t:
+            return True
+        if len(cleaned) == len(star_t) + 1 and cleaned[0][0] == "IDENT" and cleaned[1:] == star_t:
+            return True
     return False
 
 
 def parse_go_test_functions(source: str) -> list[FuncSpan]:
     """Extract top-level `func TestXxx(t *testing.T)` line spans from Go source."""
     tokens = tokenize_go(source)
+    testing_qualifiers = _find_testing_import_qualifiers(tokens)
+    if not testing_qualifiers:
+        return []
     m = len(tokens)
     idx = 0
     brace_depth = 0
@@ -258,7 +339,7 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
             # Runnable `func TestXxx(t *testing.T)` has no return signature; `{` follows immediately.
             if (
                 _is_go_test_name(fn_name)
-                and _is_single_testing_t_param(param_tokens)
+                and _is_single_testing_t_param(param_tokens, testing_qualifiers)
                 and j < m
                 and tokens[j][:2] == ("PUNCT", "{")
             ):
@@ -300,6 +381,16 @@ def _run_git(repo_root: str, args: list[str], check: bool = True) -> subprocess.
         ["git", *args],
         cwd=repo_root,
         text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def _run_git_bytes(repo_root: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        text=False,
         capture_output=True,
         check=check,
     )
@@ -347,21 +438,28 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
     base_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"]).stdout.strip()
     merge_base = _run_git(repo_root, ["merge-base", base_sha, head_sha]).stdout.strip()
 
-    names_out = _run_git(
+    names_bytes = _run_git_bytes(
         repo_root,
-        ["diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{merge_base}..{head_sha}"],
+        ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM", f"{merge_base}..{head_sha}"],
     ).stdout
     touched_test_files = sorted(
-        rel.strip()
-        for rel in names_out.splitlines()
-        if rel.strip() and not _is_excluded_test_path(rel.strip())
+        rel
+        for raw in names_bytes.split(b"\x00")
+        if raw and not _is_excluded_test_path(rel := os.fsdecode(raw))
     )
 
     grouped: dict[tuple[str, str], tuple[list[str], set[str]]] = {}
     for rel_posix in touched_test_files:
         diff_out = _run_git(
             repo_root,
-            ["diff", "-U0", "--no-renames", f"{merge_base}..{head_sha}", "--", rel_posix],
+            [
+                "diff",
+                "-U0",
+                "--no-renames",
+                f"{merge_base}..{head_sha}",
+                "--",
+                f":(literal){rel_posix}",
+            ],
         ).stdout
         hunks = parse_diff_hunks(diff_out)
         if not hunks:
@@ -398,6 +496,7 @@ def _package_has_active_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, st
         [
             "go",
             "list",
+            "-race",
             "-e",
             "-f",
             "{{if .Error}}ERR:{{.Error.Err}}{{else}}{{len .TestGoFiles}}:{{len .XTestGoFiles}}{{end}}",
@@ -519,6 +618,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(json.dumps(payload, indent=2), flush=True)
         return 0
+    checked_out_head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip()
+    if head_sha != checked_out_head:
+        print(
+            f"error: --head {head_sha} does not match checked-out HEAD {checked_out_head}; "
+            "checkout that commit before executing tests or pass --dry-run",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
     print(
         f"Touched Go test plan ({merge_base[:12]}..{head_sha[:12]}): {len(plans)} package(s)",
         flush=True,

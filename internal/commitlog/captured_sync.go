@@ -112,7 +112,7 @@ func (j *CommandJournal) CaptureSyncInto(target *CapturedSync, rotated []*rootpu
 		var pinned *rootpublication.StableResourceToken
 		err = original.WithPinnedFile(func(file *os.File) error {
 			var pinErr error
-			pinned, pinErr = j.stableSegmentToken(file, original.DiagnosticPath(), original.Generation(), original.Reachability(), original.Frontier(), original.Namespace(), false)
+			pinned, pinErr = j.stableSegmentTokenWithPreSync(file, original.DiagnosticPath(), original.Generation(), original.Reachability(), original.Frontier(), original.Namespace(), false, original.AllRelaxedFrames(), nil)
 			return pinErr
 		})
 		if err != nil {

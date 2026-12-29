@@ -1186,10 +1186,10 @@ func NewStableCommandWALResourceToken(spec rootpublication.StableResourceSpec) (
 }
 
 func (j *CommandJournal) stableSegmentToken(file *os.File, path string, seq uint64, field rootpublication.ReachabilityField, frontier rootpublication.DurableFrontier, namespace *rootpublication.StableNamespaceToken, contentSynced bool) (*rootpublication.StableResourceToken, error) {
-	return j.stableSegmentTokenWithPreSync(file, path, seq, field, frontier, namespace, contentSynced, nil)
+	return j.stableSegmentTokenWithPreSync(file, path, seq, field, frontier, namespace, contentSynced, false, nil)
 }
 
-func (j *CommandJournal) stableSegmentTokenWithPreSync(file *os.File, path string, seq uint64, field rootpublication.ReachabilityField, frontier rootpublication.DurableFrontier, namespace *rootpublication.StableNamespaceToken, contentSynced bool, beforeSync func() error) (*rootpublication.StableResourceToken, error) {
+func (j *CommandJournal) stableSegmentTokenWithPreSync(file *os.File, path string, seq uint64, field rootpublication.ReachabilityField, frontier rootpublication.DurableFrontier, namespace *rootpublication.StableNamespaceToken, contentSynced, allRelaxedFrames bool, beforeSync func() error) (*rootpublication.StableResourceToken, error) {
 	if j == nil || j.stableResourcePins == nil {
 		return nil, fmt.Errorf("%w: command-WAL identity registry unavailable", rootpublication.ErrUnresolvedResource)
 	}
@@ -1206,7 +1206,7 @@ func (j *CommandJournal) stableSegmentTokenWithPreSync(file *os.File, path strin
 		ResourceID: fmt.Sprintf("%d:%d", j.lane, seq), Generation: seq,
 		DiagnosticPath: commandWALDiagnosticPath(path), File: file, Frontier: frontier,
 		Digest: digest, Reachability: field, Namespace: namespace,
-		ContentSynced: contentSynced, PinRegistry: j.stableResourcePins,
+		ContentSynced: contentSynced, AllRelaxedFrames: allRelaxedFrames, PinRegistry: j.stableResourcePins,
 		SyncThrough: func(file *os.File, _ rootpublication.DurableFrontier) error {
 			if beforeSync != nil {
 				if err := beforeSync(); err != nil {
@@ -1227,11 +1227,11 @@ func (j *CommandJournal) stableSegmentTokenWithPreSync(file *os.File, path strin
 	return token, tokenErr
 }
 
-func (j *CommandJournal) recordAppendedLSNLocked(lsn uint64) {
+func (j *CommandJournal) recordAppendedLSNLocked(lsn uint64, relaxed bool) {
 	if lsn > j.activeSegmentMaxLSN {
 		j.activeSegmentMaxLSN = lsn
 	}
-	j.activeSummary.recordLSN(lsn)
+	j.activeSummary.recordLSN(lsn, relaxed)
 	j.cleanupEpoch++
 	j.syncAdvisoryActiveBytesLocked()
 }
@@ -1349,9 +1349,10 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	closedStableBytes := uint64(j.writer.StableBytes())
 	closedDirtyMmap := j.writer.fixed != nil && j.writer.fixed.mmapDirty && len(j.writer.fixed.mmap) > 0 && fixedWALNeedsMsyncBeforeBarrier()
 	closedSynced := syncCurrent || (!observe && !j.writer.dirSyncPending && !closedDirtyMmap && j.fileSync.alreadySynced(closedSeq, closedStableBytes))
+	closedAllRelaxed := j.activeSummary.inProcess && j.activeSummary.frames > 0 && j.activeSummary.allRelaxed
 	var closedPendingMmap *fixedWALPendingMmapSync
 	closedToken, err := j.stableSegmentTokenWithPreSync(j.writer.f, closedPath, closedSeq, rootpublication.ReachabilityCommandWALRotated,
-		rootpublication.DurableFrontier{Bytes: closedStableBytes, MaxLSN: j.activeSegmentMaxLSN}, nil, closedSynced,
+		rootpublication.DurableFrontier{Bytes: closedStableBytes, MaxLSN: j.activeSegmentMaxLSN}, nil, closedSynced, closedAllRelaxed,
 		func() error { return closedPendingMmap.wait() })
 	if err != nil {
 		return nil, err
@@ -2194,7 +2195,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 		}
 		return 0, false, false, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, relaxed)
 	fixedFlushDeferred := opts.DeferFixedFlush && !observe && j.writer.fixed != nil
 	if afterAppend != nil {
 		rotations, err := j.takePendingStableRotationsWithFlushModeLocked(fixedFlushDeferred)
@@ -2317,7 +2318,7 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 			return 0, false, err
 		}
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, class == CommandDurabilityRelaxed)
 	if afterAppend != nil {
 		rotations, err := j.takePendingStableRotationsLocked()
 		if err != nil {
@@ -2437,7 +2438,7 @@ func (j *CommandJournal) appendRawKVSingleCommandLocked(baseAppliedLSN uint64, o
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	return lsn, nil
 }
 
@@ -2579,7 +2580,7 @@ func (j *CommandJournal) appendRawKVPointCommandTrustedWithRevisionLocked(baseAp
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	return lsn, nil
 }
 
@@ -2638,7 +2639,7 @@ func (j *CommandJournal) AppendRawKVBatchPayloadCommandTrustedWithRotateSync(bas
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	return lsn, nil
 }
 
@@ -2690,7 +2691,7 @@ func (j *CommandJournal) appendRawKVBatchPayloadScanCommandTrusted(baseAppliedLS
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
 		return lsn, err
 	}
@@ -2750,7 +2751,7 @@ func (j *CommandJournal) appendCommandPayloadTrusted(kind CommandKind, scope Com
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
 		return lsn, err
 	}
@@ -2860,7 +2861,7 @@ func (j *CommandJournal) AppendRawKVBatchPayloadCommandTrustedAndFlushMeasured(b
 		timing.Append = time.Since(appendStart)
 		return 0, timing, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	timing.Append = time.Since(appendStart)
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
 		return lsn, timing, err
@@ -2909,7 +2910,7 @@ func (j *CommandJournal) AppendRawKVBatchPayloadScanCommandTrustedAndFlush(baseA
 		}
 		return 0, err
 	}
-	j.recordAppendedLSNLocked(lsn)
+	j.recordAppendedLSNLocked(lsn, false)
 	err = j.flushLocked(sync)
 	if err != nil {
 		return lsn, err

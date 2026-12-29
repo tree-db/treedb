@@ -233,6 +233,9 @@ func isCoveredRotatedWALToken(token *rootpublication.StableResourceToken, skipCo
 	if token.Reachability() != rootpublication.ReachabilityCommandWALRotated {
 		return false
 	}
+	if !token.AllRelaxedFrames() {
+		return false
+	}
 	maxLSN := token.Frontier().MaxLSN
 	return maxLSN > 0 && maxLSN <= skipCoveredThroughLSN
 }

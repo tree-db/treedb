@@ -373,24 +373,25 @@ func (ws *columnarPreFilterWorkerState) recordFallbackMask(partIdx int, gen, par
 // zero-copy granules when PREWHERE is not active (e.g. single-column dict
 // filters such as COUNT(*) WHERE URL LIKE '%google%').
 type columnarPartLUTCache struct {
-	lutBufs         [][]uint8
-	luts            [][]uint8
-	lutHits         []int
-	accounted       []int64
-	order           []int
-	partIdx         int
-	gen             uint64
-	partID          uint64
-	valid           bool
-	impossible      bool
-	noFitPartIdx    int
-	noFitGen        uint64
-	noFitPartID     uint64
-	noFitMasks      []uint64
-	lastFailedBytes int64
-	curMem          *atomic.Int64
-	maxMem          int64
-	budgetErr       error
+	lutBufs          [][]uint8
+	luts             [][]uint8
+	lutHits          []int
+	accounted        []int64
+	order            []int
+	partIdx          int
+	gen              uint64
+	partID           uint64
+	valid            bool
+	impossible       bool
+	noFitPartIdx     int
+	noFitGen         uint64
+	noFitPartID      uint64
+	noFitMasks       []uint64
+	lastFailedBytes  int64
+	curMem           *atomic.Int64
+	maxMem           int64
+	failOpenOnBudget bool
+	budgetErr        error
 }
 
 func (c *columnarPartLUTCache) hasNoFitMask(partIdx int, gen, partID uint64, mask uint64) bool {
@@ -456,6 +457,10 @@ func (c *columnarPartLUTCache) releaseSlot(i int) {
 func (c *columnarPartLUTCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
 	c.curMem = cur
 	c.maxMem = maxMem
+}
+
+func (c *columnarPartLUTCache) setFailOpenOnBudget(failOpen bool) {
+	c.failOpenOnBudget = failOpen
 }
 
 func (c *columnarPartLUTCache) takeBudgetErr() error {
@@ -716,7 +721,10 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		minActiveBytes += int64(dLen)
 	}
 	if c.maxMem > 0 && c.curMem != nil {
-		if minActiveBytes > c.maxMem || (canCachePart && trackMask && activeMask != 0 && c.hasNoFitMask(batch.PartIdx, batch.Generation, batch.PartID, activeMask)) {
+		if (c.failOpenOnBudget && minActiveBytes > c.maxMem) || (canCachePart && trackMask && activeMask != 0 && c.hasNoFitMask(batch.PartIdx, batch.Generation, batch.PartID, activeMask)) {
+			if !samePart {
+				c.releaseBuffers()
+			}
 			c.budgetErr = ErrMemoryLimitExceeded
 			return nil, nil, false, false, false
 		}
@@ -1686,6 +1694,9 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 		}
 		if pf.failOpenOnBudget && pf.maxMem > 0 && pf.curMem != nil {
 			if minActiveBytes > pf.maxMem || (canCachePart && trackMask && activeMask != 0 && ws.hasFallbackMask(batch.PartIdx, batch.Generation, batch.PartID, activeMask)) {
+				if !samePart && ws != nil {
+					pf.releaseWorkerState(ws)
+				}
 				return true, nil
 			}
 		}

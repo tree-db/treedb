@@ -671,6 +671,7 @@ func TestPreFilterReclaimLUTShrinkRespectsMaxMemAndGranuleFallbackCachesPerPart(
 		var curMem atomic.Int64
 		var cache columnarPartLUTCache
 		cache.setMemoryBudget(&curMem, 100)
+		cache.setFailOpenOnBudget(true)
 		defer cache.release()
 
 		bothActive := &collections.ProjectedColumnBatch{
@@ -751,6 +752,70 @@ func TestPreFilterReclaimLUTShrinkRespectsMaxMemAndGranuleFallbackCachesPerPart(
 		luts2, order2, allTrue2, impossible2, ok2 := transientCache.evalActiveLUTs(fittingBatch, preds, NullSemanticsSQL)
 		if !ok2 || allTrue2 || impossible2 || len(order2) != 2 || len(luts2[0]) != 32 || len(luts2[1]) != 32 {
 			t.Fatalf("expected recovery after transient contention cleared: ok=%v allTrue=%v impossible=%v order=%v", ok2, allTrue2, impossible2, order2)
+		}
+
+		// 3. Non-fail-open callers must preserve ordered zero-hit pruning when the
+		// first predicate fits and matches 0 entries, even if combined LUT sizes > cap.
+		var strictMem atomic.Int64
+		var strictCache columnarPartLUTCache
+		strictCache.setMemoryBudget(&strictMem, 100)
+		defer strictCache.release()
+		zeroHitPreds := []columnarFastPred{
+			{slotIdx: 0, kind: colPredDictEq, strVal: []byte("no-such-value")},
+			{slotIdx: 1, kind: colPredDictEq, strVal: []byte("v-0000")},
+		}
+		_, _, _, impossibleZero, okZero := strictCache.evalActiveLUTs(bothActive, zeroHitPreds, NullSemanticsSQL)
+		if !okZero || !impossibleZero {
+			t.Fatalf("expected non-fail-open zero-hit first predicate to prune as impossible, got ok=%v impossible=%v err=%v", okZero, impossibleZero, strictCache.takeBudgetErr())
+		}
+
+		// 4. Failing open on a NEW part must release prior-part retained LUT buffers
+		// so peer workers regain shared budget headroom immediately.
+		nextPartTooBig := &collections.ProjectedColumnBatch{
+			Rows:       2,
+			PartIdx:    2,
+			Generation: 13,
+			PartID:     99,
+			Columns: []collections.ProjectedColumnSlice{
+				makeDictCol("c0", 60),
+				makeDictCol("c1", 60),
+			},
+		}
+		if _, _, _, _, ok := cache.evalActiveLUTs(nextPartTooBig, preds, NullSemanticsSQL); ok {
+			t.Fatalf("expected new part (120B > 100B) to fail open")
+		}
+		if err := cache.takeBudgetErr(); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on oversized new part, got %v", err)
+		}
+		if curMem.Load() != 0 {
+			t.Fatalf("expected prior-part LUT buffers released on new-part budget fail-open, got curMem=%d", curMem.Load())
+		}
+
+		// 5. Same for makePreFilterGranuleFn: failing open on a new oversized part
+		// releases prior-part LUT buffers immediately.
+		var pfMem atomic.Int64
+		pf := &columnarPreFilterSpec{
+			preCols:   []string{"c0", "c1"},
+			prePreds:  preds,
+			fullPreds: preds,
+			semantics: NullSemanticsSQL,
+			workers:   make([]columnarPreFilterWorkerState, 1),
+		}
+		pf.setMemoryBudget(&pfMem, 100)
+		pf.setFailOpenOnBudget(true)
+		defer pf.release()
+		granuleFn := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+		if keep, err := granuleFn(0, &onlyC0Active); err != nil || !keep {
+			t.Fatalf("granuleFn(onlyC0Active): keep=%v err=%v", keep, err)
+		}
+		if pfMem.Load() != 60 {
+			t.Fatalf("expected pfMem=60 after caching part 1 subset, got %d", pfMem.Load())
+		}
+		if keep, err := granuleFn(0, nextPartTooBig); err != nil || !keep {
+			t.Fatalf("granuleFn(nextPartTooBig): keep=%v err=%v", keep, err)
+		}
+		if pfMem.Load() != 0 {
+			t.Fatalf("expected makePreFilterGranuleFn to release prior-part LUT buffers on new-part fail-open, got pfMem=%d", pfMem.Load())
 		}
 	})
 }

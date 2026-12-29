@@ -18748,6 +18748,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		ws.dictReg = dictReg
 		if hasDictFilterPred {
 			ws.partLUTs.setMemoryBudget(&lutMem, lutMemCap)
+			ws.partLUTs.setFailOpenOnBudget(lutMemCap > 0 && lutMemCap < maxMem)
 		}
 		wStates[workerID] = ws
 		return ws, nil

@@ -4185,10 +4185,7 @@ func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt str
 		if col.Name == "_id" || col.Name == "_doc" || col.Name == "_score" {
 			return false
 		}
-		if strings.EqualFold(strings.TrimSpace(col.TypeName), "UUID") {
-			return false
-		}
-		if strings.Contains(col.TypeName, "[]") {
+		if !isKnownDocDefaultColType(col) {
 			return false
 		}
 		if len(col.UniqueConstraints) > 0 && isDocUnsupportedUniqueCol(col, effDocFmt) {
@@ -4235,21 +4232,47 @@ func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt str
 	return hasDocConstraint
 }
 
-func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
-	if col.VectorDims > 0 {
-		return true
-	}
-	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
+func isDocDefaultScalarTypeName(tn string) bool {
+	switch tn {
 	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2",
 		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID",
 		"UBIGINT", "UINT64", "UINT", "UINT32",
 		"DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4",
 		"NUMERIC", "DECIMAL",
 		"BOOL", "BOOLEAN",
-		"TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "UUID",
+		"TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
 		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY",
 		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
+		return true
+	default:
 		return false
+	}
+}
+
+func isKnownDocDefaultColType(col tdbsql.ColumnDef) bool {
+	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
+	if isDocDefaultScalarTypeName(tn) {
+		return true
+	}
+	switch tn {
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY", "JSON", "JSONB", "VECTOR":
+		return true
+	default:
+		// Conservatively keep ENGINE = row for UUID, arrays, and any DOMAIN or
+		// user-defined type whose underlying storage type is unknown.
+		return false
+	}
+}
+
+func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
+	if col.VectorDims > 0 {
+		return true
+	}
+	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
+	if isDocDefaultScalarTypeName(tn) {
+		return false
+	}
+	switch tn {
 	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
 		return effDocFmt == "bson"
 	default:

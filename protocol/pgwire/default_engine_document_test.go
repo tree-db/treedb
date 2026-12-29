@@ -393,6 +393,21 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			in:      `CREATE TABLE uq_txt_t (id BIGINT PRIMARY KEY, email TEXT UNIQUE)`,
 			wantSub: "\n ENGINE = document WITH (document_format = 'json') ",
 		},
+		{
+			name:      "domain_array_col_stays_row",
+			in:        `CREATE TABLE dom_arr_t (id BIGINT PRIMARY KEY, tags tags_type)`,
+			wantExact: `CREATE TABLE dom_arr_t (id BIGINT PRIMARY KEY, tags tags_type)`,
+		},
+		{
+			name:      "domain_uuid_col_stays_row",
+			in:        `CREATE TABLE dom_uid_t (id BIGINT PRIMARY KEY, uid uid_type)`,
+			wantExact: `CREATE TABLE dom_uid_t (id BIGINT PRIMARY KEY, uid uid_type)`,
+		},
+		{
+			name:    "non_unique_jsonb_and_bytea_get_document",
+			in:      `CREATE TABLE doc_jb_t (id BIGINT PRIMARY KEY, doc JSONB, raw BYTEA)`,
+			wantSub: "\n ENGINE = document WITH (document_format = 'json') ",
+		},
 	}
 	for _, tc := range fmtCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -660,16 +675,47 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			}
 		}
 
-		// Scalar UNIQUE column still gets ENGINE = document.
+		// Domain-wrapped array and UUID columns must stay ENGINE = row.
+		if res := bc.simpleQuery(`CREATE DOMAIN tags_type AS TEXT[]`); res.err != nil {
+			t.Fatalf("CREATE DOMAIN tags_type: %v", res.err)
+		}
+		if res := bc.simpleQuery(`CREATE DOMAIN uid_type AS UUID`); res.err != nil {
+			t.Fatalf("CREATE DOMAIN uid_type: %v", res.err)
+		}
+		for _, tc := range []struct {
+			name string
+			ddl  string
+		}{
+			{"dom_tags_t", `CREATE TABLE dom_tags_t (id BIGINT PRIMARY KEY, tags tags_type)`},
+			{"dom_uid_t", `CREATE TABLE dom_uid_t (id BIGINT PRIMARY KEY, uid uid_type)`},
+		} {
+			if res := bc.simpleQuery(tc.ddl); res.err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.name, res.err)
+			}
+			col, err := bsonEnv.mgr.OpenCollection(tc.name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.name, err)
+			}
+			if got := col.Meta().Options.Engine; got != collections.EngineRow {
+				t.Fatalf("%s Engine = %q, want %q", tc.name, got, collections.EngineRow)
+			}
+		}
+
+		// Scalar UNIQUE column and non-UNIQUE JSONB/BYTEA columns still get ENGINE = document.
 		if res := bc.simpleQuery(`CREATE TABLE uq_email_doc_t (id BIGINT PRIMARY KEY, email TEXT UNIQUE)`); res.err != nil {
 			t.Fatalf("CREATE TABLE uq_email_doc_t: %v", res.err)
 		}
-		emailCol, err := bsonEnv.mgr.OpenCollection("uq_email_doc_t")
-		if err != nil {
-			t.Fatalf("OpenCollection(uq_email_doc_t): %v", err)
+		if res := bc.simpleQuery(`CREATE TABLE non_uq_jb_doc_t (id BIGINT PRIMARY KEY, doc JSONB, raw BYTEA)`); res.err != nil {
+			t.Fatalf("CREATE TABLE non_uq_jb_doc_t: %v", res.err)
 		}
-		if opts := emailCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentFormat != collections.DocumentFormatBSON {
-			t.Fatalf("uq_email_doc_t opts = %+v, want EngineDocument + DocumentFormatBSON", opts)
+		for _, name := range []string{"uq_email_doc_t", "non_uq_jb_doc_t"} {
+			col, err := bsonEnv.mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", name, err)
+			}
+			if opts := col.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentFormat != collections.DocumentFormatBSON {
+				t.Fatalf("%s opts = %+v, want EngineDocument + DocumentFormatBSON", name, opts)
+			}
 		}
 	})
 }

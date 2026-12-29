@@ -2662,6 +2662,55 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload from JOIN = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #52 (Codex P2 PRRT_kwDOWSOVKs7J30gh + PRRT_kwDOWSOVKs7J30gl):
+			// (a) Direct VALUES with JSON_EXTRACT / -> / mixed COALESCE preserves decoded strings while ordinary literals stay serialized JSON.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) VALUES (170, JSON_EXTRACT('{"x":"123"}', '$.x'))`,
+				`INSERT INTO json_sel_dst (id, payload) VALUES (171, JSON_EXTRACT('{"x":"hello"}', '$.x'))`,
+				`INSERT INTO json_sel_dst (id, payload) VALUES (172, COALESCE(JSON_EXTRACT('{"x":"hello"}', '$.x'), CAST('{}' AS JSONB)))`,
+				`INSERT INTO json_sel_dst (id, payload) VALUES (173, COALESCE(JSON_EXTRACT('{"x":"123"}', '$.x'), CAST('{}' AS JSONB)))`,
+				`INSERT INTO json_sel_dst (id, payload) VALUES (174, '{"a":1}')`,
+				`INSERT INTO json_sel_dst (id, payload) VALUES (175, '123')`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("direct VALUES %s: %v", ins, err)
+				}
+			}
+			// (b) Non-FROM UPDATE with JSON_EXTRACT preserves decoded string type.
+			if _, err := db.ExecContext(ctx, `UPDATE json_sel_dst SET payload = JSON_EXTRACT('{"x":"123"}', '$.x') WHERE id = 174`); err != nil {
+				t.Fatalf("non-FROM UPDATE JSON_EXTRACT: %v", err)
+			}
+			// (c) Schema-less source table with intrinsically decoded mixed JSON expression in SELECT.
+			if _, err := db.ExecContext(ctx, `CREATE TABLE src_noschema (id BIGINT) ENGINE = document`); err != nil {
+				t.Fatalf("CREATE src_noschema: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO src_noschema (id) VALUES (180)`); err != nil {
+				t.Fatalf("seed src_noschema: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id, COALESCE(JSON_EXTRACT('{"x":"123"}', '$.x'), CAST('{}' AS JSONB)) FROM src_noschema`); err != nil {
+				t.Fatalf("INSERT ... SELECT mixed JSON_EXTRACT from schema-less table 123: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 1, COALESCE(JSON_EXTRACT('{"x":"hello"}', '$.x'), CAST('{}' AS JSONB)) FROM src_noschema`); err != nil {
+				t.Fatalf("INSERT ... SELECT mixed JSON_EXTRACT from schema-less table hello: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{170, `"123"`},
+				{171, `"hello"`},
+				{172, `"hello"`},
+				{173, `"123"`},
+				{174, `"123"`},
+				{175, `123`},
+				{180, `"123"`},
+				{181, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

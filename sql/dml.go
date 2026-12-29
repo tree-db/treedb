@@ -834,6 +834,12 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 			} else {
 				op.Val = query.NullValue()
 			}
+		} else if dc != nil && op.RowCol != nil && op.RowCol.Type == collections.RowColJSON && op.RowCol.ArrayElementType == "" {
+			v, err := evalDMLExprForDocJSON(ctx, a.Value, params, mgr)
+			if err != nil {
+				return nil, err
+			}
+			op.Val = v
 		} else {
 			v, err := evalDMLExprContext(ctx, a.Value, params, mgr)
 			if err != nil {
@@ -2578,6 +2584,50 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 
 func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	return evalDMLExprContext(context.Background(), e, params, mgr)
+}
+
+func isFromJSONColLit(expr Expr) bool {
+	lit, ok := expr.(*LiteralExpr)
+	return ok && lit.FromJSONCol && lit.Val.Kind == query.KindString
+}
+
+func evalDMLExprForDocJSON(ctx context.Context, expr Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
+	if lit, ok := expr.(*LiteralExpr); ok && lit.FromJSONCol && lit.Val.Kind == query.KindString {
+		quoted, err := json.Marshal(lit.Val.AsString())
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringValue(string(quoted)), nil
+	}
+	evalSub := func(sub Expr) (query.Value, error) {
+		return evalDMLExprContext(ctx, sub, params, mgr)
+	}
+	if exprHasMixedJSON(expr, nil) {
+		v, isDec, err := evalExprWithJSONProvenance(expr, nil, evalSub)
+		if err != nil {
+			return query.Value{}, err
+		}
+		if v.Kind == query.KindString && isDec {
+			quoted, mErr := json.Marshal(v.AsString())
+			if mErr != nil {
+				return query.Value{}, mErr
+			}
+			return query.StringValue(string(quoted)), nil
+		}
+		return v, nil
+	}
+	v, err := evalDMLExprContext(ctx, expr, params, mgr)
+	if err != nil {
+		return query.Value{}, err
+	}
+	if v.Kind == query.KindString && exprIsJSON(expr, nil) {
+		quoted, mErr := json.Marshal(v.AsString())
+		if mErr != nil {
+			return query.Value{}, mErr
+		}
+		return query.StringValue(string(quoted)), nil
+	}
+	return v, nil
 }
 
 func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {

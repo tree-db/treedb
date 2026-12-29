@@ -673,16 +673,6 @@ func selectHasMixedJSONWithLookup(
 	for _, j := range sel.ExtraJoins {
 		addJoin(j)
 	}
-	anyRelevant := false
-	for _, s := range srcs {
-		if !s.resolved || s.meta.Options.RowSchema != nil || s.meta.Options.DocumentConstraints != nil {
-			anyRelevant = true
-			break
-		}
-	}
-	if !anyRelevant {
-		return false
-	}
 	identIsJSON := func(id *IdentExpr) bool {
 		if id == nil || len(id.Parts) == 0 {
 			return false

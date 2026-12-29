@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -105,19 +106,35 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		}
 		replicaPins = map[string]string{pinKey: opts.ETag}
 	}
+	blockSize := opts.BlockSize
+	if blockSize <= 0 {
+		blockSize = DefaultBlockSize
+	}
+	var (
+		ramCache  *SharedRangeBlockCache
+		diskCache *DiskRangeBlockCache
+	)
+	if !opts.DisableDataCache {
+		ramCache = opts.RAMCache
+		diskCache = opts.DiskCache
+	}
 	source := rangeSource{
-		backend:        backend,
-		failover:       fo,
-		failoverMeters: meters,
-		routedVerified: rvr,
-		verified:       vr,
-		hasVerifier:    hasVerifier,
-		isFailover:     isFailover,
-		initialPinned:  opts.ETag != "",
-		key:            cleanedKey,
-		sha:            sha,
-		size:           size,
-		replicaPins:    replicaPins,
+		backend:          backend,
+		failover:         fo,
+		failoverMeters:   meters,
+		routedVerified:   rvr,
+		verified:         vr,
+		hasVerifier:      hasVerifier,
+		isFailover:       isFailover,
+		initialPinned:    opts.ETag != "",
+		key:              cleanedKey,
+		sha:              sha,
+		size:             size,
+		blockSize:        blockSize,
+		ramCache:         ramCache,
+		diskCache:        diskCache,
+		disableDataCache: opts.DisableDataCache,
+		replicaPins:      replicaPins,
 	}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -243,6 +260,7 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 // when dispatching directly through an inner *FailoverBackend.
 type TransparentRangeMeter interface {
 	RecordTransparentRangeRead(verified bool, bytesOut uint64, elapsed time.Duration, err error)
+	RecordTransparentVerificationIO(statCalls, rangeCalls, bytesDown, creditedCalls, creditedBytes int64)
 }
 
 func transparentFailoverBackend(b Backend) *FailoverBackend {
@@ -337,21 +355,122 @@ const (
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
-	backend        Backend
-	failover       *FailoverBackend
-	failoverMeters []TransparentRangeMeter
-	routedVerified RoutedVerifiedRangeBackend
-	verified       VerifiedRangeBackend
-	hasVerifier    bool
-	isFailover     bool
-	initialPinned  bool
-	key            string
-	sha            string
-	size           int64
+	backend          Backend
+	failover         *FailoverBackend
+	failoverMeters   []TransparentRangeMeter
+	routedVerified   RoutedVerifiedRangeBackend
+	verified         VerifiedRangeBackend
+	hasVerifier      bool
+	isFailover       bool
+	initialPinned    bool
+	key              string
+	sha              string
+	size             int64
+	blockSize        int64
+	ramCache         *SharedRangeBlockCache
+	diskCache        *DiskRangeBlockCache
+	disableDataCache bool
 
 	etagMu      sync.Mutex
 	replicaPins map[string]string
 	mode        rangeReadMode
+
+	baseVerifyMu     sync.Mutex
+	baseVerifyFlight *baseVerifyFlight
+}
+
+func (r *rangeSource) canCacheVerifiedBlocks() bool {
+	return !r.disableDataCache && (r.ramCache != nil || r.diskCache != nil) && r.blockSize > 0
+}
+
+func (r *rangeSource) acquire() (*baseVerifyFlight, bool) {
+	r.baseVerifyMu.Lock()
+	defer r.baseVerifyMu.Unlock()
+	if r.baseVerifyFlight != nil {
+		return r.baseVerifyFlight, false
+	}
+	fl := &baseVerifyFlight{done: make(chan struct{})}
+	r.baseVerifyFlight = fl
+	return fl, true
+}
+
+func (r *rangeSource) finish(fl *baseVerifyFlight, err error) {
+	r.baseVerifyMu.Lock()
+	fl.err = err
+	if r.baseVerifyFlight == fl {
+		r.baseVerifyFlight = nil
+	}
+	close(fl.done)
+	r.baseVerifyMu.Unlock()
+}
+
+func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
+	if !r.canCacheVerifiedBlocks() || offset < 0 || length < 0 || offset > r.size {
+		return nil, false
+	}
+	wantEnd := min(offset+length, r.size)
+	if wantEnd == offset {
+		return []byte{}, true
+	}
+	out := make([]byte, wantEnd-offset)
+	firstBlk := offset / r.blockSize
+	lastBlk := (wantEnd - 1) / r.blockSize
+	for blkIdx := firstBlk; blkIdx <= lastBlk; blkIdx++ {
+		blkKey := remotereader.BlockKey{
+			SegmentSHA256: r.sha,
+			BlockSize:     r.blockSize,
+			BlockIdx:      blkIdx,
+		}
+		var (
+			blk []byte
+			ok  bool
+		)
+		if r.ramCache != nil {
+			blk, ok = r.ramCache.Get(blkKey)
+		}
+		if !ok && r.diskCache != nil {
+			blk, ok = r.diskCache.Get(blkKey)
+			if ok && r.ramCache != nil {
+				r.ramCache.Put(blkKey, blk)
+			}
+		}
+		if !ok {
+			return nil, false
+		}
+		blkStart := blkIdx * r.blockSize
+		blkEnd := min(blkStart+r.blockSize, r.size)
+		if int64(len(blk)) != blkEnd-blkStart {
+			return nil, false
+		}
+		ovStart := max(offset, blkStart)
+		ovEnd := min(wantEnd, blkEnd)
+		copy(out[ovStart-offset:ovEnd-offset], blk[ovStart-blkStart:ovEnd-blkStart])
+	}
+	return out, true
+}
+
+func (r *rangeSource) populateCache(src io.ReaderAt, totalSize int64) {
+	if !r.canCacheVerifiedBlocks() || src == nil || totalSize <= 0 {
+		return
+	}
+	for blkIdx, off := int64(0), int64(0); off < totalSize; blkIdx, off = blkIdx+1, off+r.blockSize {
+		blkLen := min(r.blockSize, totalSize-off)
+		buf := make([]byte, blkLen)
+		if _, err := src.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+			return
+		}
+		blkKey := remotereader.BlockKey{
+			SegmentSHA256: r.sha,
+			BlockSize:     r.blockSize,
+			BlockIdx:      blkIdx,
+		}
+		if r.diskCache != nil {
+			_ = r.diskCache.Put(blkKey, buf)
+		}
+		if r.ramCache != nil {
+			r.ramCache.Put(blkKey, buf)
+		}
+	}
 }
 
 func (r *rangeSource) pinForReplica(replicaPath string) string {
@@ -387,6 +506,16 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// Stat+GetRange on base-only candidates) strictly on the exact
 		// candidate backend that serves the range bytes. This also keeps a
 		// verified mirror available when a base-only primary's circuit opens.
+		var (
+			ioCounter *verifyIOCounter
+			coord     baseVerifyCoordinator
+		)
+		if len(r.failoverMeters) > 0 {
+			ioCounter = &verifyIOCounter{}
+		}
+		if r.canCacheVerifiedBlocks() {
+			coord = r
+		}
 		req := cachedFailoverReadReq{
 			key:                 r.key,
 			offset:              startOff,
@@ -396,12 +525,17 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			allowRaw:            allowRaw,
 			verifiedModeLatched: verifiedModeLatched,
 			pinLookup:           r.pinForReplica,
+			ioCounter:           ioCounter,
+			baseVerify:          coord,
 		}
 		start := time.Now()
 		data, etag, rp, verified, ferr := r.failover.readRangeForCachedReader(ctx, req)
 		elapsed := time.Since(start)
 		for _, m := range r.failoverMeters {
 			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
+			if ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0) {
+				m.RecordTransparentVerificationIO(ioCounter.statCalls, ioCounter.rangeCalls, ioCounter.bytesDown, 1, int64(len(data)))
+			}
 		}
 		if ferr != nil {
 			return nil, ferr

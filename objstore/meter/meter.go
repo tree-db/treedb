@@ -161,9 +161,14 @@ type Snapshot struct {
 	// HTTPBytesOutIncomplete counts responses whose wire egress could not be
 	// measured completely (e.g. resp.Uncompressed == true, body read error, or
 	// closed before EOF such as ignored Range responses).
-	HTTPBytesOutIncomplete   uint64  `json:"http_bytes_out_incomplete,omitempty"`
-	EgressEstimateIncomplete bool    `json:"egress_estimate_incomplete,omitempty"`
-	EstimatedCostUSD         float64 `json:"estimated_cost_usd"`
+	HTTPBytesOutIncomplete        uint64  `json:"http_bytes_out_incomplete,omitempty"`
+	EgressEstimateIncomplete      bool    `json:"egress_estimate_incomplete,omitempty"`
+	VerificationStatCalls         uint64  `json:"verification_stat_calls,omitempty"`
+	VerificationRangeCalls        uint64  `json:"verification_range_calls,omitempty"`
+	VerificationBytesDown         uint64  `json:"verification_bytes_down,omitempty"`
+	VerificationCreditedCalls     uint64  `json:"verification_credited_calls,omitempty"`
+	VerificationCreditedBytesDown uint64  `json:"verification_credited_bytes_down,omitempty"`
+	EstimatedCostUSD              float64 `json:"estimated_cost_usd"`
 }
 
 type opCounters struct {
@@ -184,6 +189,14 @@ type httpCounters struct {
 	bytesOutIncomplete uint64
 }
 
+type verifyCounters struct {
+	statCalls     uint64
+	rangeCalls    uint64
+	bytesDown     uint64
+	creditedCalls uint64
+	creditedBytes uint64
+}
+
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
@@ -193,6 +206,8 @@ type Meter struct {
 	ops         [opCount]opCounters
 	httpMu      sync.Mutex
 	http        httpCounters
+	verifyMu    sync.Mutex
+	verify      verifyCounters
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -306,6 +321,14 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.HTTPUnmeteredBodyBytesRead = hc.unmeteredBodyBytes
 	snap.HTTPBytesOutIncomplete = hc.bytesOutIncomplete
 	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0 || snap.HTTPUnmeteredBodyBytesRead > 0
+	m.verifyMu.Lock()
+	vc := m.verify
+	m.verifyMu.Unlock()
+	snap.VerificationStatCalls = vc.statCalls
+	snap.VerificationRangeCalls = vc.rangeCalls
+	snap.VerificationBytesDown = vc.bytesDown
+	snap.VerificationCreditedCalls = vc.creditedCalls
+	snap.VerificationCreditedBytesDown = vc.creditedBytes
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -368,6 +391,11 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.HTTPUnmeteredBodyBytesRead = subU64(cur.HTTPUnmeteredBodyBytesRead, prev.HTTPUnmeteredBodyBytesRead)
 	delta.HTTPBytesOutIncomplete = subU64(cur.HTTPBytesOutIncomplete, prev.HTTPBytesOutIncomplete)
 	delta.EgressEstimateIncomplete = delta.HTTPBytesOutIncomplete > 0 || delta.HTTPUnmeteredBodyBytesRead > 0
+	delta.VerificationStatCalls = subU64(cur.VerificationStatCalls, prev.VerificationStatCalls)
+	delta.VerificationRangeCalls = subU64(cur.VerificationRangeCalls, prev.VerificationRangeCalls)
+	delta.VerificationBytesDown = subU64(cur.VerificationBytesDown, prev.VerificationBytesDown)
+	delta.VerificationCreditedCalls = subU64(cur.VerificationCreditedCalls, prev.VerificationCreditedCalls)
+	delta.VerificationCreditedBytesDown = subU64(cur.VerificationCreditedBytesDown, prev.VerificationCreditedBytesDown)
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -384,7 +412,8 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	var putListCalls uint64
 	var getHeadCalls uint64
-	if snap.WireMetered || snap.HTTPPutListBillable > 0 || snap.HTTPGetHeadBillable > 0 {
+	wireActive := snap.WireMetered || snap.HTTPPutListBillable > 0 || snap.HTTPGetHeadBillable > 0
+	if wireActive {
 		putListCalls = snap.HTTPPutListBillable
 		getHeadCalls = snap.HTTPGetHeadBillable
 	} else {
@@ -398,6 +427,10 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 				// DELETE requests are free on S3.
 			}
 		}
+		verifyCalls := snap.VerificationStatCalls + snap.VerificationRangeCalls
+		if verifyCalls > snap.VerificationCreditedCalls {
+			getHeadCalls += verifyCalls - snap.VerificationCreditedCalls
+		}
 	}
 
 	putListUSD := (float64(putListCalls) / 1000.0) * S3StandardPutListUSDPer1000
@@ -405,6 +438,8 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 	egressBytes := snap.TotalBytesDown
 	if snap.WireMetered {
 		egressBytes = snap.HTTPBytesOut
+	} else if snap.VerificationBytesDown > snap.VerificationCreditedBytesDown {
+		egressBytes += snap.VerificationBytesDown - snap.VerificationCreditedBytesDown
 	}
 	egressUSD := (float64(egressBytes) / bytesPerGiB) * S3StandardEgressUSDPerGiB
 
@@ -1332,6 +1367,33 @@ func (b *MeteredBackend) RecordTransparentRangeRead(verified bool, bytesOut uint
 		op = opGetRangeVerified
 	}
 	b.meter.record(op, 0, bytesOut, elapsed, err)
+}
+
+// RecordTransparentVerificationIO implements objstore.TransparentRangeMeter so
+// non-wire cost estimates account for verification Stat/chunk calls and bytes
+// downloaded (including partial work before failure) without double-counting
+// logical range calls or overriding wire HTTP counters.
+func (b *MeteredBackend) RecordTransparentVerificationIO(statCalls, rangeCalls, bytesDown, creditedCalls, creditedBytes int64) {
+	if b == nil || b.meter == nil {
+		return
+	}
+	b.meter.verifyMu.Lock()
+	if statCalls > 0 {
+		b.meter.verify.statCalls += uint64(statCalls)
+	}
+	if rangeCalls > 0 {
+		b.meter.verify.rangeCalls += uint64(rangeCalls)
+	}
+	if bytesDown > 0 {
+		b.meter.verify.bytesDown += uint64(bytesDown)
+	}
+	if creditedCalls > 0 {
+		b.meter.verify.creditedCalls += uint64(creditedCalls)
+	}
+	if creditedBytes > 0 {
+		b.meter.verify.creditedBytes += uint64(creditedBytes)
+	}
+	b.meter.verifyMu.Unlock()
 }
 
 type countingReadCloser struct {

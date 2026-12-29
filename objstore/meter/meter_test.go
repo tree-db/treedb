@@ -4888,6 +4888,154 @@ func TestCachedRangeReaderAt_BaseOnlyPrimaryDefaultNoFallbackUsesPrimary(t *test
 	}
 }
 
+type multiChunkBaseMeterBackend struct {
+	data         []byte
+	etag         string
+	failAfterOff int64
+	failErr      error
+}
+
+func (b *multiChunkBaseMeterBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *multiChunkBaseMeterBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *multiChunkBaseMeterBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *multiChunkBaseMeterBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	if b.failErr != nil && offset >= b.failAfterOff {
+		return nil, b.failErr
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return append([]byte(nil), b.data[offset:end]...), nil
+}
+
+func TestMeteredFailover_VerificationIOCostAccounting(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize = 1 << 20
+	const blockSize = 64 << 10
+	const objSize = chunkSize + (512 << 10) // 1.5 MiB -> 2 verification chunks
+	data := make([]byte, objSize)
+	for i := range data {
+		data[i] = byte((i*19 + 3) & 0xff)
+	}
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	t.Run("non_wire_multi_chunk_success_counts_verification_io_without_double_counting", func(t *testing.T) {
+		primary := &multiChunkBaseMeterBackend{data: data, etag: `"base-1"`}
+		mirror := &multiChunkBaseMeterBackend{data: data, etag: `"mirror-1"`}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, blockSize)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt: %v", err)
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRange].Calls != 1 || snap.Ops[OpGetRange].BytesOut != blockSize {
+			t.Fatalf("logical OpGetRange = %+v, want Calls=1 BytesOut=%d", snap.Ops[OpGetRange], blockSize)
+		}
+		if snap.VerificationStatCalls != 1 || snap.VerificationRangeCalls != 2 || snap.VerificationBytesDown != objSize {
+			t.Fatalf("verification counters = (stat=%d range=%d bytes=%d), want (1, 2, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, objSize)
+		}
+		if snap.VerificationCreditedCalls != 1 || snap.VerificationCreditedBytesDown != blockSize {
+			t.Fatalf("verification credited = (calls=%d bytes=%d), want (1, %d)",
+				snap.VerificationCreditedCalls, snap.VerificationCreditedBytesDown, blockSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+
+	t.Run("non_wire_mid_stream_failure_counts_completed_verification_io", func(t *testing.T) {
+		primary := &multiChunkBaseMeterBackend{
+			data:         data,
+			etag:         `"base-fail"`,
+			failAfterOff: chunkSize,
+			failErr:      errors.New("transient mid-stream error"),
+		}
+		mirror := &multiChunkBaseMeterBackend{
+			data:         data,
+			etag:         `"mirror-fail"`,
+			failAfterOff: chunkSize,
+			failErr:      errors.New("mirror mid-stream error"),
+		}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		if _, err := r.ReadAt(make([]byte, blockSize), 0); err == nil {
+			t.Fatal("expected mid-stream verification error")
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRange].Calls != 1 || snap.Ops[OpGetRange].Errors != 1 || snap.Ops[OpGetRange].BytesOut != 0 {
+			t.Fatalf("logical OpGetRange = %+v, want Calls=1 Errors=1 BytesOut=0", snap.Ops[OpGetRange])
+		}
+		// Primary did 1 Stat + 2 GetRange (chunk 0 = 1 MiB, chunk 1 failed),
+		// then fallback did 1 Stat + 2 GetRange (chunk 0 = 1 MiB, chunk 1 failed).
+		if snap.VerificationStatCalls != 2 || snap.VerificationRangeCalls != 4 || snap.VerificationBytesDown != 2*chunkSize {
+			t.Fatalf("mid-stream verification counters = (stat=%d range=%d bytes=%d), want (2, 4, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, 2*chunkSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (6.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(2*chunkSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("mid-stream failure cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+
+	t.Run("wire_metered_cost_uses_http_counters_without_double_counting", func(t *testing.T) {
+		snap := Snapshot{
+			WireMetered:                   true,
+			HTTPGetHeadBillable:           3,
+			HTTPBytesOut:                  objSize,
+			TotalCalls:                    1,
+			TotalBytesDown:                blockSize,
+			Ops:                           map[string]OpStats{OpGetRange: {Calls: 1, BytesOut: blockSize}},
+			VerificationStatCalls:         1,
+			VerificationRangeCalls:        2,
+			VerificationBytesDown:         objSize,
+			VerificationCreditedCalls:     1,
+			VerificationCreditedBytesDown: blockSize,
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("wire-metered cost=%+v, want exact HTTP GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+}
+
 type selfVerifyingUnsupportedVR struct {
 	*minimalStubBackend
 }

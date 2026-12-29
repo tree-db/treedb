@@ -7037,3 +7037,325 @@ func TestOpenSplitSet_FailoverManifestReplicaScopesAssetETagPins(t *testing.T) {
 		t.Fatalf("expected recovered primary to serve block 1: before=%d after=%d", primaryRangesBefore, primary.inner.ranges.Load())
 	}
 }
+
+type delayedChunkVerifiedBackend struct {
+	data        []byte
+	etag        string
+	perOpDelay  time.Duration
+	rangeCalls  atomic.Int64
+	bytesServed atomic.Int64
+}
+
+func (b *delayedChunkVerifiedBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *delayedChunkVerifiedBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *delayedChunkVerifiedBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *delayedChunkVerifiedBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *delayedChunkVerifiedBackend) GetRangeVerified(ctx context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls.Add(1)
+	if b.perOpDelay > 0 {
+		select {
+		case <-time.After(b.perOpDelay):
+		case <-ctx.Done():
+			return RangeResponse{}, ctx.Err()
+		}
+	}
+	if expectedSize >= 0 && int64(len(b.data)) != expectedSize {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	if expectedETag != "" && !etagsMatch(normalizeETag(b.etag), expectedETag) {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(b.data)))
+	out := append([]byte(nil), b.data[offset:end]...)
+	b.bytesServed.Add(int64(len(out)))
+	return RangeResponse{Data: out, TotalSize: int64(len(b.data)), ETag: b.etag}, nil
+}
+
+func TestCachedRangeReaderAt_PrimaryTimeoutAppliedPerOpAcrossMultiChunkVerify(t *testing.T) {
+	ctx := context.Background()
+	// 2.5 MiB -> 3 verification chunks (1 MiB + 1 MiB + 0.5 MiB).
+	// Each chunk takes 25ms (< 60ms PrimaryTimeout), while total is ~75ms (> 60ms).
+	const objSize = 2*verifyObjectChunkBytes + (512 << 10)
+	want := make([]byte, objSize)
+	for i := range want {
+		want[i] = byte((i*17 + 5) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	primary := &delayedChunkVerifiedBackend{
+		data:       want,
+		etag:       `"primary-multichunk"`,
+		perOpDelay: 25 * time.Millisecond,
+	}
+	mirror := NewMemoryBackend()
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		PrimaryTimeout:   60 * time.Millisecond,
+		FailureThreshold: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "multichunk.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: 64 << 10,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	got := make([]byte, 4096)
+	const off = 2*verifyObjectChunkBytes + (64 << 10)
+	if _, err := r.ReadAt(got, off); err != nil {
+		t.Fatalf("multi-chunk ReadAt failed despite each op < PrimaryTimeout: %v", err)
+	}
+	if !bytes.Equal(got, want[off:off+int64(len(got))]) {
+		t.Fatalf("chunk 3 bytes mismatch")
+	}
+	st := fb.Stats()
+	if st.CircuitOpen || st.CircuitTrips != 0 || st.FallbackReads != 0 || st.PrimaryReads != 1 {
+		t.Fatalf("unexpected failover stats: %+v", st)
+	}
+	if primary.rangeCalls.Load() != 3 {
+		t.Fatalf("primary.rangeCalls=%d, want 3", primary.rangeCalls.Load())
+	}
+}
+
+func TestCachedRangeReaderAt_UnpinnedMultiChunkVerifiedReplicaWithoutETag(t *testing.T) {
+	ctx := context.Background()
+	const objSize = verifyObjectChunkBytes + (256 << 10) // 1.25 MiB -> 2 chunks
+	want := make([]byte, objSize)
+	for i := range want {
+		want[i] = byte((i*41 + 9) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	t.Run("valid_bytes_without_etag_succeeds_without_pin", func(t *testing.T) {
+		primary := &delayedChunkVerifiedBackend{data: want, etag: ""}
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "noetag.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: 64 << 10,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 4096)
+		const off = verifyObjectChunkBytes + (32 << 10)
+		if _, err := r.ReadAt(got, off); err != nil {
+			t.Fatalf("ReadAt unpinned multi-chunk verified replica without ETag failed: %v", err)
+		}
+		if !bytes.Equal(got, want[off:off+int64(len(got))]) {
+			t.Fatalf("bytes mismatch")
+		}
+		if fb.Stats().FallbackReads != 0 {
+			t.Fatalf("unexpected fallback reads: %+v", fb.Stats())
+		}
+	})
+
+	t.Run("corrupt_bytes_without_etag_rejected", func(t *testing.T) {
+		corrupt := append([]byte(nil), want...)
+		corrupt[len(corrupt)-1] ^= 0xff
+		primary := &delayedChunkVerifiedBackend{data: corrupt, etag: ""}
+		fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "noetag.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: 64 << 10,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		if _, err := r.ReadAt(make([]byte, 4096), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("corrupt multi-chunk without ETag err=%v, want ErrRemoteSnapshotStale", err)
+		}
+	})
+}
+
+type countingGatedBaseBackend struct {
+	data          []byte
+	etag          string
+	statCalls     atomic.Int64
+	rangeCalls    atomic.Int64
+	bytesServed   atomic.Int64
+	firstRangeHit chan struct{}
+	releaseRange  chan struct{}
+	once          sync.Once
+}
+
+func (b *countingGatedBaseBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *countingGatedBaseBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *countingGatedBaseBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	b.statCalls.Add(1)
+	return ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *countingGatedBaseBackend) GetRange(ctx context.Context, _ string, offset, length int64) ([]byte, error) {
+	b.rangeCalls.Add(1)
+	if b.firstRangeHit != nil {
+		b.once.Do(func() { close(b.firstRangeHit) })
+	}
+	if b.releaseRange != nil {
+		select {
+		case <-b.releaseRange:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	end := min(offset+length, int64(len(b.data)))
+	out := append([]byte(nil), b.data[offset:end]...)
+	b.bytesServed.Add(int64(len(out)))
+	return out, nil
+}
+
+func TestCachedRangeReaderAt_BaseOnlyFailoverCoalescingAndBlockCaching(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const numBlocks = 4
+	want := make([]byte, numBlocks*blockSize)
+	for i := range want {
+		want[i] = byte((i*53 + 11) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	t.Run("sequential_disjoint_blocks_download_once", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{data: want, etag: `"base-seq"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"mirror-seq"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		ramCache := NewSharedRangeBlockCache(4 << 20)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		for blk := 0; blk < numBlocks; blk++ {
+			off := int64(blk) * blockSize
+			got := make([]byte, 32)
+			if _, err := r.ReadAt(got, off); err != nil {
+				t.Fatalf("ReadAt block %d: %v", blk, err)
+			}
+			if !bytes.Equal(got, want[off:off+32]) {
+				t.Fatalf("block %d mismatch", blk)
+			}
+		}
+		if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+			t.Fatalf("sequential base-only downloads: calls=%d bytes=%d, want (1, %d)", primary.rangeCalls.Load(), primary.bytesServed.Load(), len(want))
+		}
+	})
+
+	t.Run("concurrent_disjoint_blocks_coalesce_to_single_download", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{
+			data:          want,
+			etag:          `"base-conc"`,
+			firstRangeHit: make(chan struct{}),
+			releaseRange:  make(chan struct{}),
+		}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"mirror-conc"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		ramCache := NewSharedRangeBlockCache(4 << 20)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		errs := make(chan error, numBlocks)
+		for blk := 0; blk < numBlocks; blk++ {
+			off := int64(blk) * blockSize
+			go func(off int64) {
+				got := make([]byte, 32)
+				if _, err := r.ReadAt(got, off); err != nil {
+					errs <- err
+					return
+				}
+				if !bytes.Equal(got, want[off:off+32]) {
+					errs <- fmt.Errorf("mismatch at off %d", off)
+					return
+				}
+				errs <- nil
+			}(off)
+		}
+		<-primary.firstRangeHit
+		// Give sibling goroutines time to queue on the in-flight verification pass.
+		time.Sleep(15 * time.Millisecond)
+		close(primary.releaseRange)
+
+		for i := 0; i < numBlocks; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("concurrent ReadAt err: %v", err)
+			}
+		}
+		if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+			t.Fatalf("concurrent base-only downloads: calls=%d bytes=%d, want (1, %d)", primary.rangeCalls.Load(), primary.bytesServed.Load(), len(want))
+		}
+	})
+
+	t.Run("disable_data_cache_does_not_populate_cache", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{data: want, etag: `"base-nocache"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"mirror-nocache"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		ramCache := NewSharedRangeBlockCache(4 << 20)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize:        blockSize,
+			RAMCache:         ramCache,
+			DisableDataCache: true,
+			Context:          ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		for blk := 0; blk < 2; blk++ {
+			off := int64(blk) * blockSize
+			got := make([]byte, 32)
+			if _, err := r.ReadAt(got, off); err != nil {
+				t.Fatalf("ReadAt block %d: %v", blk, err)
+			}
+		}
+		if ramCache.Len() != 0 {
+			t.Fatalf("expected RAMCache untouched with DisableDataCache=true, got %d entries", ramCache.Len())
+		}
+		if primary.rangeCalls.Load() != 2 {
+			t.Fatalf("DisableDataCache rangeCalls=%d, want 2", primary.rangeCalls.Load())
+		}
+	})
+}

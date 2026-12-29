@@ -347,28 +347,55 @@ func TestPGWire_CopyFromFile_CompactPreIngestRLSDeniedReturns42501(t *testing.T)
 		t.Fatal(err)
 	}
 
-	env := startTestServer(t, Config{AllowCopyFromFile: true, CopyFromRoots: []string{dataDir}})
-	conn := dialPG(t, "tcp", env.addr, false)
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		Durability: backenddb.DurabilityDurable,
+		CommandWAL: true,
+	})
+	if err != nil {
+		t.Fatalf("open durable command-wal backend db: %v", err)
+	}
+	mgr := collections.NewCollectionManager(db)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	})
+	srv := New(mgr, Config{AllowCopyFromFile: true, CopyFromRoots: []string{dataDir}})
+	ln, err := srv.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	conn := dialPG(t, "tcp", ln.Addr().String(), false)
 	defer conn.close()
 
-	_, _, code := ingestFilesPGSimpleQuery(t, conn, `CREATE TABLE rls_copy_wire (id INT PRIMARY KEY, tenant_id TEXT, val TEXT)`)
+	// Declare an ENGINE = column table so the pre-ingest COMPACT RLS gate runs
+	// (ColumnStore.Enabled == true) rather than row-store insert RLS.
+	_, _, code := ingestFilesPGSimpleQuery(t, conn, `CREATE TABLE rls_copy_wire (id BIGINT NOT NULL, tenant_id TEXT NOT NULL, val TEXT NOT NULL) ENGINE = column ORDER BY (id)`)
 	if code != "" {
 		t.Fatalf("CREATE TABLE failed: %s", code)
 	}
-	env.mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{
+	mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{
 		Enabled:     true,
 		TenantField: "tenant_id",
 	})
 
 	// Without an AllowBypass principal, COPY ... (COMPACT true) must fail
 	// pre-ingest with SQLSTATE 42501 and commit 0 rows.
-	_, _, code = ingestFilesPGSimpleQuery(t, conn, fmt.Sprintf(`COPY rls_copy_wire FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath))
+	_, _, code = ingestFilesPGSimpleQuery(t, conn, fmt.Sprintf(`COPY rls_copy_wire FROM '%s' (FORMAT ndjson, WORKERS 1, BATCH_SIZE 1, COMPACT true)`, ndjsonPath))
 	if code != SQLStateInsufficientPrivilege {
 		t.Fatalf("wire ErrorResponse code = %q, want %q", code, SQLStateInsufficientPrivilege)
 	}
 
 	// Verify zero rows were ingested before authorization failed.
-	env.mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{Enabled: false})
+	mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{Enabled: false})
 	_, rows, countCode := ingestFilesPGSimpleQuery(t, conn, `SELECT COUNT(*) FROM rls_copy_wire`)
 	if countCode != "" {
 		t.Fatalf("SELECT COUNT(*) failed: %s", countCode)

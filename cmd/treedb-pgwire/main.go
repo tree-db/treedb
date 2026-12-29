@@ -341,9 +341,9 @@ func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *tree
 	}
 	mgr := collections.NewCollectionManager(backend)
 	if _, _, err := mgr.ListCollectionsBounded(1); err != nil {
-		if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) && !strings.Contains(err.Error(), "retired or ambiguous") {
 			return nil, nil, errors.Join(
-				fmt.Errorf("preflight collections catalog: %w (native storage backend is not an in-place migration for existing column/hybrid schemas; retry with -storage-backend=auto or -storage-backend=backend-only)", err),
+				fmt.Errorf("preflight collections catalog: %w (if this directory contains column/hybrid schemas created under -storage-backend=auto or -storage-backend=backend-only, retry with that mode; native mode is not an in-place migration)", err),
 				mgr.Close(),
 				owner.Close(),
 			)

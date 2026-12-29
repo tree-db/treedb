@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -306,14 +307,19 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to sync recovery anchor %s", anchorToken.ResourceID())
 		}
 		skippedEarlier := 0
+		var skippedPath string
 		for _, tok := range earlierTokens {
 			if synced[tok.ResourceID()] == 0 {
 				skippedEarlier++
+				if skippedPath == "" {
+					skippedPath = tok.DiagnosticPath()
+				}
 			}
 		}
-		if skippedEarlier == 0 {
-			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to skip syncing at least one earlier covered segment (earlier=%d)", len(earlierTokens))
+		if skippedEarlier == 0 || skippedPath == "" {
+			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to skip syncing at least one earlier covered segment (earlier=%d, skippedPath=%q)", len(earlierTokens), skippedPath)
 		}
+		fmt.Printf("SKIPPED_SEG=%s\nANCHOR_SEG=%s\n", skippedPath, anchorToken.DiagnosticPath())
 		// Exit immediately WITHOUT calling d.Close() so Close cannot run
 		// covered-segment cleanup before the parent inspects the WAL namespace
 		// and reopens from the crashed post-checkpoint state.
@@ -323,8 +329,21 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines$")
 	cmd.Env = append(os.Environ(), envChildFlag+"=1", envChildDir+"="+dir)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("crash-exit child failed: %v\n%s", err, string(out))
+	}
+	var skippedPath, anchorPath string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if p, ok := strings.CutPrefix(line, "SKIPPED_SEG="); ok {
+			skippedPath = p
+		} else if p, ok := strings.CutPrefix(line, "ANCHOR_SEG="); ok {
+			anchorPath = p
+		}
+	}
+	if skippedPath == "" || anchorPath == "" || skippedPath == anchorPath {
+		t.Fatalf("expected distinct SKIPPED_SEG and ANCHOR_SEG from child, got skipped=%q anchor=%q\n%s", skippedPath, anchorPath, string(out))
 	}
 
 	// Verify covered rotated WAL segments remain on disk (Close did not clean them).
@@ -333,13 +352,35 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 		t.Fatalf("listWALSegments(%s): %v", dir, err)
 	}
 	cmdSegs := 0
+	var skippedDiskPath string
+	skippedBase := filepath.Base(skippedPath)
 	for _, seg := range segs {
 		if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
 			cmdSegs++
+			if filepath.Base(seg.path) == skippedBase {
+				skippedDiskPath = seg.path
+			}
 		}
 	}
 	if cmdSegs < 3 {
 		t.Fatalf("expected >= 3 command WAL segments retained on disk after crash-exit before cleanup, got %d", cmdSegs)
+	}
+	if skippedDiskPath == "" {
+		t.Fatalf("reported skipped segment %q (base %q) not found in retained WAL segments", skippedPath, skippedBase)
+	}
+
+	// Truncate the unsynced earlier segment inside its final frame while
+	// leaving the synced recovery anchor intact so reopen exercises the
+	// covered-tail torn-frame recovery path.
+	info, err := os.Stat(skippedDiskPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", skippedDiskPath, err)
+	}
+	if info.Size() <= 16 {
+		t.Fatalf("skipped segment %s unexpectedly small (%d bytes)", skippedDiskPath, info.Size())
+	}
+	if err := os.Truncate(skippedDiskPath, info.Size()-7); err != nil {
+		t.Fatalf("Truncate(%s): %v", skippedDiskPath, err)
 	}
 
 	reopened, err := Open(makeOpts(dir))

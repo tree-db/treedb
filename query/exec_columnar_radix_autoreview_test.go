@@ -1003,4 +1003,107 @@ func TestRadixGroupBy_ReusesFetchedPreFilterLUTsWhenCombinedLUTExceedsBudget(t *
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("evalColumnarDictFilterMaskWithLUTs = %v, want %v", got, want)
 	}
+
+	// Verify chunked LUT evaluator produces identical rows and never exceeds chunkCap.
+	chunkBuf := make([]int, 0, 2)
+	var chunkedGot []int
+	if err := evalColumnarDictFilterMaskWithLUTsChunked(context.Background(), batch, preds, fetchedLUTs, fetchedOrder, chunkBuf, 2, NullSemanticsSQL, func(ch []int) error {
+		if len(ch) == 0 || len(ch) > 2 || cap(ch) > 2 {
+			t.Fatalf("chunked LUT chunk len=%d cap=%d exceeded cap=2", len(ch), cap(ch))
+		}
+		chunkedGot = append(chunkedGot, ch...)
+		return nil
+	}); err != nil {
+		t.Fatalf("evalColumnarDictFilterMaskWithLUTsChunked: %v", err)
+	}
+	if len(chunkedGot) != len(want) || chunkedGot[0] != want[0] || chunkedGot[1] != want[1] || chunkedGot[2] != want[2] {
+		t.Fatalf("evalColumnarDictFilterMaskWithLUTsChunked = %v, want %v", chunkedGot, want)
+	}
+}
+
+func TestColumnarDictFilterMaskWithLUTsChunked_LargeBatchVisibilityAndZoneMask(t *testing.T) {
+	const nRows = 16384
+	const chunkCap = 128
+
+	var arena []byte
+	offs := make([]uint32, 4)
+	for i, s := range []string{"drop", "keep-a", "keep-b"} {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offs[3] = uint32(len(arena))
+
+	codes := make([]uint32, nRows)
+	ints := make([]int64, nRows)
+	vis := make([]bool, nRows)
+	for r := 0; r < nRows; r++ {
+		vis[r] = r%3 != 0
+		ints[r] = int64(r % 10) // matches first pred 100% if >= 0
+		if r%5 == 0 {
+			codes[r] = 1
+		} else if r%7 == 0 {
+			codes[r] = 2
+		} else {
+			codes[r] = 0
+		}
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows:               nRows,
+		Visible:            vis,
+		AlwaysTrueZoneMask: 1, // zonePredIdx=1 is proven always true
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "flag", Kind: collections.ProjectedColumnInt64}, // omitted by zone
+			{Name: "k", Kind: collections.ProjectedColumnInt64, Int64s: ints},
+			{Name: "URL", Kind: collections.ProjectedColumnString, DictArena: arena, DictOffsets: offs, DictCodesU32: codes},
+		},
+	}
+	preds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredIntEq, intVal: 1, zonePredIdx: 1},
+		{slotIdx: 1, kind: colPredIntGte, intVal: 0}, // matches 100% of rows
+		{slotIdx: 2, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("keep-")},
+	}
+	luts := [][]uint8{nil, nil, {0, 1, 1}}
+	order := []int{0, 1, 2}
+
+	want := evalColumnarDictFilterMaskWithLUTs(batch, preds, luts, order, nil)
+	buf := make([]int, 0, chunkCap)
+	var got []int
+	chunks := 0
+	if err := evalColumnarDictFilterMaskWithLUTsChunked(context.Background(), batch, preds, luts, order, buf, chunkCap, NullSemanticsSQL, func(ch []int) error {
+		chunks++
+		if len(ch) == 0 || len(ch) > chunkCap || cap(ch) > chunkCap {
+			t.Fatalf("chunk %d len=%d cap=%d exceeded %d", chunks, len(ch), cap(ch), chunkCap)
+		}
+		got = append(got, ch...)
+		return nil
+	}); err != nil {
+		t.Fatalf("evalColumnarDictFilterMaskWithLUTsChunked: %v", err)
+	}
+	if chunks < 2 {
+		t.Fatalf("expected multiple chunks, got %d", chunks)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got len=%d want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row[%d] = %d want %d", i, got[i], want[i])
+		}
+	}
+
+	// Verify emitVisibleRowChunks honors visibility mask and chunkCap.
+	var visGot []int
+	if err := emitVisibleRowChunks(context.Background(), batch, buf, chunkCap, func(ch []int) error {
+		if len(ch) == 0 || len(ch) > chunkCap || cap(ch) > chunkCap {
+			t.Fatalf("emitVisibleRowChunks len=%d cap=%d exceeded %d", len(ch), cap(ch), chunkCap)
+		}
+		visGot = append(visGot, ch...)
+		return nil
+	}); err != nil {
+		t.Fatalf("emitVisibleRowChunks: %v", err)
+	}
+	wantVis := fillAllVisibleRowIndices(batch, nil)
+	if len(visGot) != len(wantVis) {
+		t.Fatalf("emitVisibleRowChunks len=%d want %d", len(visGot), len(wantVis))
+	}
 }

@@ -892,7 +892,15 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 	}
 
 	if enc != nil {
-		if rec, hit := enc.shapeCache.lookup(enc, s, raw, entries, fp); hit {
+		rec, hit := enc.shapeCache.lookup(enc, s, raw, entries, fp)
+		if !hit {
+			// Skip backfilling enc.shapeCache on a pooled-stream hit: callers
+			// like sql/txn.go allocate a fresh TemplateV1Encoder per document,
+			// so creating enc.shapeCache on a warm s.shapeCache hit would
+			// reintroduce per-document map/slice allocations.
+			rec, hit = s.shapeCache.lookup(s, raw, entries, fp)
+		}
+		if hit {
 			var id uint64
 			if len(enc.ids) > 0 {
 				id = enc.ids[rec.hash]
@@ -917,6 +925,7 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 		return templateV1Record{}, 0, false, err
 	}
 
+	s.shapeCache.insert(fp, rec, fields)
 	var id uint64
 	if enc != nil {
 		if len(enc.ids) > 0 {
@@ -932,7 +941,6 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 		return rec, id, true, nil
 	}
 
-	s.shapeCache.insert(fp, rec, fields)
 	return rec, 0, true, nil
 }
 

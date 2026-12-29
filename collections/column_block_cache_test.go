@@ -2344,15 +2344,17 @@ func TestColumnBlockCache_SkewedTwoShardColdTrimReachesTargetInSingleCall(t *tes
 	usedBytes.Store(33 << 20)
 	gcCycle.Store(10)
 
-	// Single call reaches the full 7 MiB target in 1 pass while keeping shard 1 resident.
+	// Single call reaches the full 7 MiB target synchronously (2 bounded shard-lock
+	// passes at 64 evictions/lock) while keeping shard 1 resident.
 	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
 	after1 := cache.Stats().UsedBytes
 	freed1 := before - after1
 	if freed1 < wantExcess || freed1 > wantExcess+(256<<10) {
 		t.Fatalf("single call freed=%d (%d MiB), want ~7 MiB", freed1, freed1>>20)
 	}
-	if passes := passCount.Load(); passes != 1 {
-		t.Fatalf("expected single-pass cold drain, got %d passes", passes)
+	if passes := passCount.Load(); passes < 1 || passes > 2 {
+		t.Fatalf("expected 1..2 bounded shard-lock passes, got %d passes", passes)
 	}
 	if _, ok := cache.getGranuleCompact(hotKey); !ok {
 		t.Fatal("hot shard 1 entry was unexpectedly evicted")
@@ -2435,39 +2437,36 @@ func TestColumnBlockCache_FourShardInterleavedAgesRespectsColdOrder(t *testing.T
 }
 
 func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll(t *testing.T) {
-	// Insert 300 equal-sized granules round-robin across 3 distinct shards
-	// (100 entries per shard, strictly interleaved ages). Under the old 64-pass
-	// cap, the lower-median watermark admitted 2 entries/pass and stopped at
-	// 128 evicted entries (leaving 172 resident).
-	const (
-		totalEntries = 300
-		granInt64s   = 2048 // ~16 KiB payload per granule
-	)
+	// Insert equal-sized granules round-robin across 3 distinct shards (strictly
+	// interleaved ages). Foreground calls must remain strictly bounded (<= 64
+	// passes, <= 512 evictions, <= 64 evictions per shard-lock acquisition),
+	// while single-flight background continuation finishes shedding to target.
+	const granInt64s = 2048 // ~16 KiB payload per granule
 	makeGran := func(seed int64) *columnBlockCachedGranule {
 		vals := make([]int64, granInt64s)
 		vals[0] = (int64(1) << 40) + seed
 		return newColumnBlockCachedInt64Granule(vals, nil, nil)
 	}
-	populateThreeShardRoundRobin := func(t *testing.T, cache *columnBlockCache) ([]columnBlockCompactKey, int64) {
+	populateThreeShardRoundRobin := func(t *testing.T, cache *columnBlockCache, perShardCount int) ([]columnBlockCompactKey, int64) {
 		t.Helper()
 		cid := cache.internCol("rr3")
 		perShard := make([][]columnBlockCompactKey, 3)
-		for id := uint32(1); len(perShard[0]) < 100 || len(perShard[1]) < 100 || len(perShard[2]) < 100; id++ {
+		for id := uint32(1); len(perShard[0]) < perShardCount || len(perShard[1]) < perShardCount || len(perShard[2]) < perShardCount; id++ {
 			pk := i5BlockCachePartKey("/tmp/three_shard_rr", "ns", id, 0)
 			cp := cache.internPartKey(pk)
 			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
 			si := cache.shardIndexCompact(ck)
-			if si < 3 && len(perShard[si]) < 100 {
+			if si < 3 && len(perShard[si]) < perShardCount {
 				perShard[si] = append(perShard[si], ck)
 			}
-			if id > 200000 {
-				t.Fatalf("failed to gather 100 keys for each of 3 shards: counts=%d,%d,%d",
-					len(perShard[0]), len(perShard[1]), len(perShard[2]))
+			if id > 500000 {
+				t.Fatalf("failed to gather %d keys for each of 3 shards: counts=%d,%d,%d",
+					perShardCount, len(perShard[0]), len(perShard[1]), len(perShard[2]))
 			}
 		}
-		ordered := make([]columnBlockCompactKey, 0, totalEntries)
+		ordered := make([]columnBlockCompactKey, 0, perShardCount*3)
 		var entryBytes int64
-		for i := 0; i < 100; i++ {
+		for i := 0; i < perShardCount; i++ {
 			for s := 0; s < 3; s++ {
 				g := makeGran(int64(len(ordered) + 1))
 				entryBytes = g.approxBytes
@@ -2480,17 +2479,19 @@ func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll
 		return ordered, entryBytes
 	}
 
-	t.Run("positive_limit_reaches_target_past_64_passes", func(t *testing.T) {
+	t.Run("positive_limit_reaches_target_via_bounded_foreground_and_bg_continuation", func(t *testing.T) {
 		const (
-			maxBytes int64 = 16 << 20
-			simLimit int64 = 20 << 20 // highWater = 15.6 MiB, targetUsed = 13 MiB, floor = 1.25 MiB
+			perShardCount = 100
+			totalEntries  = perShardCount * 3
+			maxBytes      = int64(16 << 20)
+			simLimit      = int64(20 << 20) // highWater = 15.6 MiB, targetUsed = 13 MiB, floor = 1.25 MiB
 		)
 		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
 		defer cache.Close()
 
-		ordered, entryBytes := populateThreeShardRoundRobin(t, cache)
+		ordered, entryBytes := populateThreeShardRoundRobin(t, cache, perShardCount)
 		before := cache.Stats().UsedBytes
-		// Target ~200 entries (~3.25 MiB), well beyond 64 * 2 = 128 entries.
+		// Target 200 entries (~3.18 MiB), exceeding the 64-pass foreground cap (128 entries).
 		wantExcess := 200 * entryBytes
 		targetUsed := (simLimit / 100) * columnBlockCacheMemTargetPct
 
@@ -2498,10 +2499,12 @@ func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll
 		cache.memUsageFn = func() (int64, uint64, bool) { return targetUsed + wantExcess, 1, true }
 
 		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
 		st := cache.Stats()
 		freed := before - st.UsedBytes
 		if freed < wantExcess {
-			t.Fatalf("single trim fell short of target past 64 passes: freed=%d want>=%d active=%d",
+			t.Fatalf("trim fell short of target past 64 passes: freed=%d want>=%d active=%d",
 				freed, wantExcess, st.ActiveEntries)
 		}
 		if st.ActiveEntries > 100 {
@@ -2518,15 +2521,28 @@ func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll
 				t.Fatalf("expected hot entry %d to remain resident", i)
 			}
 		}
+		// Subsequent call in the same GC cycle must not over-evict.
+		afterFirst := st.UsedBytes
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+		if got := cache.Stats().UsedBytes; got != afterFirst {
+			t.Fatalf("same-GC-cycle call over-evicted: before=%d after=%d", afterFirst, got)
+		}
 		assertColumnBlockCacheInvariants(t, cache)
 	})
 
-	t.Run("zero_limit_direct_drains_all_300_in_single_pass", func(t *testing.T) {
-		const maxBytes int64 = 16 << 20
+	t.Run("zero_limit_drains_all_entries_in_bounded_chunks", func(t *testing.T) {
+		// 720 entries (240/shard) exceeds both the 64-evict per-shard lock cap
+		// and the 512-evict foreground chunk cap, exercising both bounds plus
+		// single-flight background completion under GOMEMLIMIT=0.
+		const (
+			perShardCount = 240
+			maxBytes      = int64(32 << 20)
+		)
 		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
 		defer cache.Close()
 
-		populateThreeShardRoundRobin(t, cache)
+		populateThreeShardRoundRobin(t, cache, perShardCount)
 		before := cache.Stats().UsedBytes
 		if before <= 0 {
 			t.Fatalf("expected populated cache, got UsedBytes=%d", before)
@@ -2538,14 +2554,52 @@ func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll
 		cache.testEvictColdPassHook = func(int) { passCount.Add(1) }
 
 		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
 		st := cache.Stats()
 		if st.UsedBytes != 0 || st.ActiveEntries != 0 {
-			t.Fatalf("GOMEMLIMIT=0 failed to drain all 300 entries: used=%d active=%d", st.UsedBytes, st.ActiveEntries)
+			t.Fatalf("GOMEMLIMIT=0 failed to drain all %d entries: used=%d active=%d",
+				perShardCount*3, st.UsedBytes, st.ActiveEntries)
 		}
-		if passes := passCount.Load(); passes != 1 {
-			t.Fatalf("expected direct 1-pass drain for GOMEMLIMIT=0, got %d passes", passes)
+		// 240 entries/shard with 64 evicts/shard-lock cap takes >= 4 passes total.
+		if passes := passCount.Load(); passes < 4 {
+			t.Fatalf("expected >= 4 bounded shard-lock passes for 240 entries/shard, got %d", passes)
 		}
 		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("concurrent_close_during_background_trim_race", func(t *testing.T) {
+		const (
+			perShardCount = 300
+			maxBytes      = int64(32 << 20)
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		populateThreeShardRoundRobin(t, cache, perShardCount)
+		before := cache.Stats().UsedBytes
+
+		cache.memLimitFn = func() int64 { return 0 }
+		cache.memUsageFn = func() (int64, uint64, bool) { return before + (4 << 20), 1, true }
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			cache.maybeTrimForMemoryLimit()
+		}()
+		go func() {
+			defer wg.Done()
+			cache.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			cache.Close()
+		}()
+		wg.Wait()
+
+		st := cache.Stats()
+		if st.UsedBytes != 0 || st.ActiveEntries != 0 {
+			t.Fatalf("expected closed cache to be empty: used=%d active=%d", st.UsedBytes, st.ActiveEntries)
+		}
 	})
 }
 

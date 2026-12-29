@@ -1708,6 +1708,31 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got := readPayload(1); got != `"hello"` {
 				t.Fatalf("COALESCE payload \"hello\" got %s, want \"hello\"", got)
 			}
+
+			// #16 (PRRT_kwDOWSOVKs7J0V37): UPDATE ... FROM COALESCE(src.payload, dst.payload) preserves JSON string scalars.
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (2, '"123"', 'x'), (3, '"hello"', 'x')`); err != nil {
+				t.Fatalf("seed oc_json 2/3: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE oc_json AS dst SET payload = COALESCE(src.payload, dst.payload) FROM oc_json AS src WHERE dst.id = 1 AND src.id = 2`); err != nil {
+				t.Fatalf("UPDATE FROM COALESCE 123: %v", err)
+			}
+			if got := readPayload(1); got != `"123"` {
+				t.Fatalf("UPDATE FROM COALESCE \"123\" got %s, want \"123\"", got)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE oc_json AS dst SET payload = COALESCE(src.payload, dst.payload) FROM oc_json AS src WHERE dst.id = 1 AND src.id = 3`); err != nil {
+				t.Fatalf("UPDATE FROM COALESCE hello: %v", err)
+			}
+			if got := readPayload(1); got != `"hello"` {
+				t.Fatalf("UPDATE FROM COALESCE \"hello\" got %s, want \"hello\"", got)
+			}
+
+			// #17 (PRRT_kwDOWSOVKs7J0V3-): UPDATE SET PAYLOAD."x" = 1 resolves top-level PAYLOAD -> payload.
+			if _, err := db.ExecContext(ctx, `UPDATE ins_fold SET PAYLOAD."x" = 9 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE PAYLOAD.\"x\" = 9: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT (payload->>'x')::bigint FROM ins_fold WHERE id = 1`).Scan(&gotPX); err != nil || gotPX != 9 {
+				t.Fatalf("ins_fold payload.x after PAYLOAD.\"x\"=9 = %d err=%v, want 9", gotPX, err)
+			}
 		})
 	}
 }

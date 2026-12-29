@@ -6955,7 +6955,7 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 					return nil, lease, err
 				}
 				if dc != nil && rowCols[i] != nil && rowCols[i].Type == collections.RowColJSON && rowCols[i].ArrayElementType == "" && v.Kind == query.KindString {
-					if idExpr, isIdent := a.Value.(*IdentExpr); isIdent && memTableColIsJSON(res.joinedTbl, idExpr) {
+					if exprIsJSON(a.Value, func(id *IdentExpr) bool { return memTableColIsJSON(res.joinedTbl, id) }) {
 						if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
 							v = query.StringValue(string(quoted))
 						}

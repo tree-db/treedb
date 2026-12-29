@@ -2264,23 +2264,32 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 // <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
 // memTable.resolvePath matches them regardless of SQL identifier casing.
 func onConflictExprIsJSON(dc *collections.DocumentConstraints, expr Expr) bool {
-	if dc == nil || expr == nil {
+	if dc == nil {
+		return false
+	}
+	return exprIsJSON(expr, func(id *IdentExpr) bool {
+		if len(id.Parts) == 0 {
+			return false
+		}
+		quoted := false
+		if len(id.Parts) >= 2 {
+			quoted = len(id.quotedParts) > 1 && id.quotedParts[1]
+		} else {
+			quoted = len(id.quotedParts) > 0 && id.quotedParts[0]
+		}
+		field := resolveDocAssignmentColumn(dc, id.Parts[len(id.Parts)-1], quoted)
+		col, _, ok := docConstraintsColumnByName(dc, field)
+		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+	})
+}
+
+func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
+	if expr == nil {
 		return false
 	}
 	switch e := expr.(type) {
 	case *IdentExpr:
-		if len(e.Parts) == 0 {
-			return false
-		}
-		quoted := false
-		if len(e.Parts) >= 2 {
-			quoted = len(e.quotedParts) > 1 && e.quotedParts[1]
-		} else {
-			quoted = len(e.quotedParts) > 0 && e.quotedParts[0]
-		}
-		field := resolveDocAssignmentColumn(dc, e.Parts[len(e.Parts)-1], quoted)
-		col, _, ok := docConstraintsColumnByName(dc, field)
-		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+		return identIsJSON != nil && identIsJSON(e)
 	case *LiteralExpr:
 		return e.Val.Kind == query.KindNull
 	case *CastExpr:
@@ -2293,14 +2302,14 @@ func onConflictExprIsJSON(dc *collections.DocumentConstraints, expr Expr) bool {
 				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
 					continue
 				}
-				if !onConflictExprIsJSON(dc, arg) {
+				if !exprIsJSON(arg, identIsJSON) {
 					return false
 				}
 				sawJSON = true
 			}
 			return sawJSON
 		case "NULLIF":
-			return len(e.Args) >= 1 && onConflictExprIsJSON(dc, e.Args[0])
+			return len(e.Args) >= 1 && exprIsJSON(e.Args[0], identIsJSON)
 		}
 		return false
 	case *CaseExpr:
@@ -2309,14 +2318,14 @@ func onConflictExprIsJSON(dc *collections.DocumentConstraints, expr Expr) bool {
 			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
 				continue
 			}
-			if !onConflictExprIsJSON(dc, w.Result) {
+			if !exprIsJSON(w.Result, identIsJSON) {
 				return false
 			}
 			sawJSON = true
 		}
 		if e.Else != nil {
 			if lit, ok := e.Else.(*LiteralExpr); !ok || lit.Val.Kind != query.KindNull {
-				if !onConflictExprIsJSON(dc, e.Else) {
+				if !exprIsJSON(e.Else, identIsJSON) {
 					return false
 				}
 				sawJSON = true

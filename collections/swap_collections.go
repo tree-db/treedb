@@ -26,6 +26,11 @@ type CollectionSwapSpec struct {
 	Replacement          string
 	Backup               string
 	RequireSnapshotFresh bool
+	// PreserveDMLChangeEvents suppresses rename/invalidate catalog events on
+	// Target and instead emits the transaction's logical document DML events
+	// (insert/update/replace/delete) for Target when an unaltered DML-only
+	// table is co-published inside a transactional DDL swap batch.
+	PreserveDMLChangeEvents bool
 }
 
 // CollectionSwapInstalledState captures the exact post-swap identity and
@@ -187,7 +192,7 @@ func swapSpecsToCommandWALEntries(swaps []CollectionSwapSpec) []commitlog.Catalo
 // catalog commit without releasing the namespace lock between moving Target to
 // Backup and installing Replacement under Target.
 func (m *CollectionManager) SwapCollections(swaps []CollectionSwapSpec) (SwapCollectionsResult, error) {
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, nil, nil)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, nil, nil, nil)
 }
 
 // SwapCollectionsIfTxFresh atomically validates tx's snapshot-captured
@@ -226,6 +231,7 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 		return SwapCollectionsResult{}, nil
 	}
 	expectations := make([]txnCollectionFreshnessExpectation, len(swaps))
+	var dmlEventsByTarget map[string][]changeEventDraft
 	for i, spec := range swaps {
 		exp, _, err := tx.captureFreshnessExpectationForManager(m, spec.Target, !spec.RequireSnapshotFresh)
 		if err != nil {
@@ -235,8 +241,16 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 			return SwapCollectionsResult{}, ErrTxnConflict
 		}
 		expectations[i] = exp
+		if spec.PreserveDMLChangeEvents {
+			if drafts := tx.captureChangeStreamDraftsForCollection(spec.Target); len(drafts) > 0 {
+				if dmlEventsByTarget == nil {
+					dmlEventsByTarget = make(map[string][]changeEventDraft)
+				}
+				dmlEventsByTarget[spec.Target] = drafts
+			}
+		}
 	}
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, expectations, nil)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, expectations, nil, dmlEventsByTarget)
 }
 
 func (m *CollectionManager) swapInstalledStateMatchesTarget(st CollectionSwapInstalledState) (bool, error) {
@@ -396,7 +410,7 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 			}
 		}
 	}
-	res, err := m.swapCollectionsWithCommandWALIntentAndExpectations(reverseSpecs, nil, targetExpectations, backupExpectations)
+	res, err := m.swapCollectionsWithCommandWALIntentAndExpectations(reverseSpecs, nil, targetExpectations, backupExpectations, nil)
 	if err != nil {
 		return res, err
 	}
@@ -406,8 +420,14 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 	return res, nil
 }
 
-func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
+func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec, dmlEventsByTarget map[string][]changeEventDraft) {
 	for _, spec := range swaps {
+		if spec.PreserveDMLChangeEvents {
+			if drafts := dmlEventsByTarget[spec.Target]; len(drafts) > 0 {
+				m.emitChangeEvents(drafts)
+			}
+			continue
+		}
 		if spec.Backup != "" {
 			m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
 			m.emitRenameCollectionChangeEvent(spec.Replacement, spec.Target, false)
@@ -418,7 +438,7 @@ func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwa
 }
 
 func (m *CollectionManager) swapCollectionsWithCommandWALIntent(swaps []CollectionSwapSpec, replay *backenddb.CommandWALIntent) (SwapCollectionsResult, error) {
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replay, nil, nil)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replay, nil, nil, nil)
 }
 
 func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
@@ -426,6 +446,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 	replay *backenddb.CommandWALIntent,
 	expectations []txnCollectionFreshnessExpectation,
 	replExpectations []txnCollectionFreshnessExpectation,
+	dmlEventsByTarget map[string][]changeEventDraft,
 ) (SwapCollectionsResult, error) {
 	if m == nil {
 		return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
@@ -454,7 +475,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		// subscribers that the swap happened when the original catalog may still
 		// be live.
 		if (err == nil || res.Published || backenddb.CommitPublicationAccepted(err)) && csCaptured {
-			m.emitSwapCollectionChangeEvents(swaps)
+			m.emitSwapCollectionChangeEvents(swaps, dmlEventsByTarget)
 		}
 		return res, err
 	}
@@ -998,7 +1019,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		}
 		outcome.Installed = installedStates
 		if replay == nil && (publishErr == nil || outcome.Published) && csCaptured {
-			m.emitSwapCollectionChangeEvents(swaps)
+			m.emitSwapCollectionChangeEvents(swaps, dmlEventsByTarget)
 		}
 	}()
 

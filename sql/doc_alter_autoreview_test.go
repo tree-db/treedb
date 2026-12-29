@@ -2004,3 +2004,98 @@ func TestDocAlter_BackupCleanupRetainsRLSPolicyOnReboundBackup(t *testing.T) {
 		t.Fatalf("RLS policy on %q was cleared despite failed DropCollectionIfIncarnation", capturedBackup)
 	}
 }
+
+func TestDocAlter_SweptDMLTablePreservesWatchChangeEventsWithoutInvalidation(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE TABLE watch_alter_a (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE watch_dml_b (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE b: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO watch_dml_b (id, val) VALUES (1, 'seed')`); err != nil {
+				t.Fatalf("seed b: %v", err)
+			}
+
+			watchCtx, cancelWatch := context.WithCancel(ctx)
+			defer cancelWatch()
+			cs, err := mgr.Watch(watchCtx, collections.WatchOptions{
+				Collection: "watch_dml_b",
+				BufferSize: 32,
+			})
+			if err != nil {
+				t.Fatalf("Watch(watch_dml_b): %v", err)
+			}
+			defer func() { _ = cs.Close() }()
+
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE watch_alter_a ADD COLUMN extra TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER a: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO watch_dml_b (id, val) VALUES (2, 'inserted')`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT b: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE watch_dml_b SET val = 'updated' WHERE id = 1`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE b: %v", err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+
+			// Collect events emitted on watch_dml_b during the commit.
+			var sawInsert, sawUpdateOrReplace bool
+			for {
+				ev, ok, evErr := cs.TryNext()
+				if evErr != nil {
+					t.Fatalf("TryNext: %v", evErr)
+				}
+				if !ok {
+					break
+				}
+				if ev.OperationType == collections.ChangeOpRename || ev.OperationType == collections.ChangeOpInvalidate {
+					t.Fatalf("swept DML table watch_dml_b received unexpected catalog event: %+v", ev)
+				}
+				if ev.Collection != "watch_dml_b" {
+					t.Fatalf("unexpected event collection %q: %+v", ev.Collection, ev)
+				}
+				switch ev.OperationType {
+				case collections.ChangeOpInsert:
+					sawInsert = true
+				case collections.ChangeOpUpdate, collections.ChangeOpReplace:
+					sawUpdateOrReplace = true
+				}
+			}
+			if !sawInsert || !sawUpdateOrReplace {
+				t.Fatalf("missing logical DML events on watch_dml_b: sawInsert=%v sawUpdateOrReplace=%v", sawInsert, sawUpdateOrReplace)
+			}
+
+			// Verify the watch stream is still live (not invalidated) for subsequent DML.
+			if _, err := db.ExecContext(ctx, `INSERT INTO watch_dml_b (id, val) VALUES (3, 'after')`); err != nil {
+				t.Fatalf("post-commit INSERT b: %v", err)
+			}
+			ev, ok, evErr := cs.TryNext()
+			if evErr != nil || !ok || ev.OperationType != collections.ChangeOpInsert {
+				t.Fatalf("expected post-commit insert event on still-active watch stream, got ev=%+v ok=%v err=%v", ev, ok, evErr)
+			}
+		})
+	}
+}

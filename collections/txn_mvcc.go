@@ -12119,6 +12119,82 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 	return err
 }
 
+func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutcomes map[txnKeyID]txnRebaseOutcome) []changeEventDraft {
+	st := tx.lookupColLocked(colName)
+	if st == nil || !st.hasWrites || len(st.writes) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(st.writes))
+	for k := range st.writes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	format := st.meta.Options.DocumentFormat
+	if format == "" {
+		format = DocumentFormatJSON
+	}
+	drafts := make([]changeEventDraft, 0, len(keys))
+	for _, k := range keys {
+		w := st.writes[k]
+		existed := st.snapBaseline[k].existed
+		if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
+			if !out.changed {
+				continue
+			}
+			w.document = out.doc
+			if len(out.oldDoc) > 0 {
+				w.priorDocument = out.oldDoc
+			}
+			existed = true
+		} else if w.noopRebase {
+			continue
+		}
+		switch w.op {
+		case txnOpPut:
+			op := ChangeOpInsert
+			var priorDoc []byte
+			if existed {
+				if w.changeOp == txnChangeOpUpdate {
+					op = ChangeOpUpdate
+					priorDoc = w.priorDocument
+				} else {
+					op = ChangeOpReplace
+				}
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             op,
+				collection:     colName,
+				docID:          w.docID,
+				fullDocument:   w.document,
+				priorDocument:  priorDoc,
+				documentFormat: format,
+			})
+		case txnOpDelete:
+			if existed {
+				drafts = append(drafts, changeEventDraft{
+					op:             ChangeOpDelete,
+					collection:     colName,
+					docID:          w.docID,
+					documentFormat: format,
+				})
+			}
+		}
+	}
+	return drafts
+}
+
+func (tx *Transaction) captureChangeStreamDraftsForCollection(colName string) []changeEventDraft {
+	if tx == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed || tx.manager == nil || !tx.manager.changeStreamEnabled() {
+		return nil
+	}
+	return tx.buildChangeStreamDraftsLocked(colName, nil)
+}
+
 func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
 	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || tx.colCountLocked() == 0 {
 		return
@@ -12136,62 +12212,7 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 	sort.Strings(colNames)
 	var drafts []changeEventDraft
 	for _, colName := range colNames {
-		st := tx.lookupColLocked(colName)
-		keys := make([]string, 0, len(st.writes))
-		for k := range st.writes {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		format := st.meta.Options.DocumentFormat
-		if format == "" {
-			format = DocumentFormatJSON
-		}
-		for _, k := range keys {
-			w := st.writes[k]
-			existed := st.snapBaseline[k].existed
-			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
-				if !out.changed {
-					continue
-				}
-				w.document = out.doc
-				if len(out.oldDoc) > 0 {
-					w.priorDocument = out.oldDoc
-				}
-				existed = true
-			} else if w.noopRebase {
-				continue
-			}
-			switch w.op {
-			case txnOpPut:
-				op := ChangeOpInsert
-				var priorDoc []byte
-				if existed {
-					if w.changeOp == txnChangeOpUpdate {
-						op = ChangeOpUpdate
-						priorDoc = w.priorDocument
-					} else {
-						op = ChangeOpReplace
-					}
-				}
-				drafts = append(drafts, changeEventDraft{
-					op:             op,
-					collection:     colName,
-					docID:          w.docID,
-					fullDocument:   w.document,
-					priorDocument:  priorDoc,
-					documentFormat: format,
-				})
-			case txnOpDelete:
-				if existed {
-					drafts = append(drafts, changeEventDraft{
-						op:             ChangeOpDelete,
-						collection:     colName,
-						docID:          w.docID,
-						documentFormat: format,
-					})
-				}
-			}
-		}
+		drafts = append(drafts, tx.buildChangeStreamDraftsLocked(colName, rebaseOutcomes)...)
 	}
 	if len(drafts) > 0 {
 		tx.manager.emitChangeEvents(drafts)

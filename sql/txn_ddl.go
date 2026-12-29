@@ -2529,11 +2529,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 			backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 			stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
-				table:                tblName,
-				tempName:             tempName,
-				backupName:           backupName,
-				policy:               policy,
-				requireSnapshotFresh: true,
+				table:                   tblName,
+				tempName:                tempName,
+				backupName:              backupName,
+				policy:                  policy,
+				requireSnapshotFresh:    true,
+				preserveDMLChangeEvents: true,
 			})
 			swappedSet[tblName] = true
 		}
@@ -2552,10 +2553,11 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				mgr.SetCollectionRLSPolicy(stagedSwaps[i].backupName, stagedSwaps[i].policy)
 			}
 			swapSpecs[i] = collections.CollectionSwapSpec{
-				Target:               stagedSwaps[i].table,
-				Replacement:          stagedSwaps[i].tempName,
-				Backup:               stagedSwaps[i].backupName,
-				RequireSnapshotFresh: stagedSwaps[i].requireSnapshotFresh,
+				Target:                  stagedSwaps[i].table,
+				Replacement:             stagedSwaps[i].tempName,
+				Backup:                  stagedSwaps[i].backupName,
+				RequireSnapshotFresh:    stagedSwaps[i].requireSnapshotFresh,
+				PreserveDMLChangeEvents: stagedSwaps[i].preserveDMLChangeEvents,
 			}
 		}
 		swapRes, swapErr := mgr.SwapCollectionsIfTxFresh(tx, swapSpecs)
@@ -2805,11 +2807,12 @@ func runPhase4CommitHook(ctx context.Context, tx *collections.Transaction) (erro
 }
 
 type stagedTxTableSwap struct {
-	table                string
-	tempName             string
-	backupName           string
-	policy               collections.RLSPolicy
-	requireSnapshotFresh bool
+	table                   string
+	tempName                string
+	backupName              string
+	policy                  collections.RLSPolicy
+	requireSnapshotFresh    bool
+	preserveDMLChangeEvents bool
 }
 
 func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedTxTableSwap, installed []collections.CollectionSwapInstalledState, forwardPublished bool) error {

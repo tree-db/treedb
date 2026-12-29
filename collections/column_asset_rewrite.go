@@ -549,7 +549,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 	if err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
-	appender.setCipherBound(resolveHandleColumnAssetCipher(c.db))
+	appender.setCipherBound(resolveHandleColumnAssetWriteCipher(c.db))
 	closed := false
 	defer func() {
 		if closed {

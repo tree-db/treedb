@@ -7536,7 +7536,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 	return (columnPhysicalAssetBuildContext{
 		rootDir:      c.db.ColumnAssetRootDir(),
 		registry:     c.db.StableResourceIdentityPinRegistry(),
-		cipher:       handleColumnAssetCipher(c.db),
+		cipher:       handleColumnAssetWriteCipher(c.db),
 		cipherBound:  true,
 		singleOutput: ordinaryColumnStableAuthorityEnabled(),
 	}).prepareRows(prepared, input, hookInput, nil, view, view, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)

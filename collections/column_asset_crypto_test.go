@@ -3262,9 +3262,13 @@ func TestRetireTypedGraphStaleCipherKeepersCancelableWhileLocked(t *testing.T) {
 		done <- col.retireTypedGraphStaleCipherKeepers(ctx2, newKey)
 	}()
 	// Wait until keeper has been detached from vectorBufferedSearch (confirming detach did not block on warmed.mu).
-	for col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
-		// yield briefly until the retirement goroutine detaches the entry
-		if ctx2.Err() != nil {
+	// Note: hasCollectionVectorIndexPreparedSearchCacheEntries() intentionally stays true
+	// while the detached keeper close is still in flight.
+	for {
+		col.vectorBufferedSearchMu.RLock()
+		n := len(col.vectorBufferedSearch)
+		col.vectorBufferedSearchMu.RUnlock()
+		if n == 0 || ctx2.Err() != nil {
 			break
 		}
 	}
@@ -3362,5 +3366,206 @@ func TestRetireTypedGraphStaleCipherKeepersAtomicUnderUnregisterRace(t *testing.
 	}
 	if !col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
 		t.Fatal("expected atomic stamp check to keep current s2 keeper intact")
+	}
+}
+
+func TestManagerShutdownWaitsForDetachedKeeperAndKeepsHandleRegistered(t *testing.T) {
+	requireTypedGraphPreparedHolderTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 16
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	limits := typedGraphOverlapLimits()
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+	warmed, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("warm keeper: %v", err)
+	}
+	// Ensure col is registered and simulate a detached keeper whose Close() is blocked.
+	if !mgr.registerCollectionHandleIfOpen(col) {
+		t.Fatal("expected manager to register col")
+	}
+	closeDone := col.registerCapturedBaseClosing(warmed)
+	// Remove cache slot entry so only the detached-closing record remains.
+	col.vectorBufferedSearchMu.Lock()
+	clear(col.vectorBufferedSearch)
+	col.vectorBufferedSearchMu.Unlock()
+
+	if !col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
+		col.finishCapturedBaseClosing(closeDone)
+		t.Fatal("expected hasCollectionVectorIndexPreparedSearchCacheEntries to report true while detached keeper is closing")
+	}
+	// Closing one-shot cache must NOT unregister col while detached keeper is closing.
+	col.closeCollectionTypedColumnOneShotCache()
+	mgr.collectionsMu.RLock()
+	_, stillRegistered := mgr.collections[col]
+	mgr.collectionsMu.RUnlock()
+	if !stillRegistered {
+		col.finishCapturedBaseClosing(closeDone)
+		t.Fatal("expected handle to remain registered while detached keeper close is active")
+	}
+
+	// Prepared cache shutdown must wait until detached close finishes.
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- mgr.closeCollectionVectorIndexPreparedSearchCaches()
+	}()
+	select {
+	case err := <-shutdownDone:
+		col.finishCapturedBaseClosing(closeDone)
+		t.Fatalf("expected manager shutdown to wait for detached keeper close, returned early with %v", err)
+	default:
+	}
+	_ = warmed.Close()
+	col.finishCapturedBaseClosing(closeDone)
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("closeCollectionVectorIndexPreparedSearchCaches: %v", err)
+	}
+}
+
+func TestColumnAssetWriteCipherPrefersExplicitRegistrationOverDBKey(t *testing.T) {
+	dir := t.TempDir()
+	dbRing := testTCAKeyRing(t, 171, 0x11)
+	explicitRing := testTCAKeyRing(t, 172, 0x22)
+	siblingRing := testTCAKeyRing(t, 173, 0x33)
+
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: dbRing,
+	})
+	if err != nil {
+		t.Fatalf("Open(keyed): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	explicitFC, err := crypto.NewFrameCipher(explicitRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sibling key in DirCipher only must never be picked up by write or read resolver.
+	unregSibling := crypto.RegisterDirCipherHandle(d.ColumnAssetRootDir(), siblingFC)
+	defer unregSibling()
+
+	writeFC, bound := resolveHandleColumnAssetWriteCipher(d)
+	if !bound || writeFC == nil {
+		t.Fatalf("expected bound non-nil writeFC, got bound=%t fc=%v", bound, writeFC)
+	}
+	sealedNoExplicit, err := SealColumnAssetBlock(writeFC, 1, 0, []byte("hello-db-key"))
+	if err != nil {
+		t.Fatalf("Seal(db key): %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(d.FrameCipher(), 1, 0, sealedNoExplicit); err != nil {
+		t.Fatalf("expected write without explicit registration to use DB key, got %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(siblingFC, 1, 0, sealedNoExplicit); err == nil {
+		t.Fatal("expected sibling key not to decrypt DB-key write")
+	}
+
+	// Register explicit key for asset root: write resolver MUST prefer explicit key over DB key.
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), explicitFC)
+	defer UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+
+	writeFC, bound = resolveHandleColumnAssetWriteCipher(d)
+	if !bound || writeFC == nil {
+		t.Fatalf("expected bound non-nil writeFC with explicit registration, got bound=%t fc=%v", bound, writeFC)
+	}
+	sealedExplicit, err := SealColumnAssetBlock(writeFC, 1, 0, []byte("hello-explicit-key"))
+	if err != nil {
+		t.Fatalf("Seal(explicit key): %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(explicitFC, 1, 0, sealedExplicit); err != nil {
+		t.Fatalf("expected explicit key to decrypt write when explicit registration is active, got %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(d.FrameCipher(), 1, 0, sealedExplicit); err == nil {
+		t.Fatal("expected DB key alone not to decrypt explicit-key write")
+	}
+	// Combined read resolver MUST decrypt both DB-written and explicit-written blocks.
+	readFC, readBound := resolveHandleColumnAssetCipher(d)
+	if !readBound || readFC == nil {
+		t.Fatalf("expected bound non-nil readFC, got bound=%t fc=%v", readBound, readFC)
+	}
+	if got, err := OpenColumnAssetBlock(readFC, 1, 0, sealedNoExplicit); err != nil || string(got) != "hello-db-key" {
+		t.Fatalf("readFC failed on DB-key block: got=%q err=%v", got, err)
+	}
+	if got, err := OpenColumnAssetBlock(readFC, 1, 0, sealedExplicit); err != nil || string(got) != "hello-explicit-key" {
+		t.Fatalf("readFC failed on explicit-key block: got=%q err=%v", got, err)
+	}
+}
+
+func TestLegacyGraphRebuildDoesNotInheritSiblingDirCipher(t *testing.T) {
+	dir := t.TempDir()
+	siblingFC, err := crypto.NewFrameCipher(testTCAKeyRing(t, 174, 0x44))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unregSibling := crypto.RegisterDirCipherHandle(dir, siblingFC)
+	defer unregSibling()
+
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.AssetManager = testTCAAssetManagerConfig("legacy_graph_no_sibling")
+	// Construct a cipherOnly legacy accumulator with bound nil cipher (simulating
+	// the legacy non-stable-authority path in prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound).
+	legacyAuthority := &columnVectorGraphStableResourceAccumulator{
+		cipher:      nil,
+		cipherBound: true,
+		cipherOnly:  true,
+	}
+	appender, err := newColumnVectorGraphAssetAppender(dir, cfg, legacyAuthority)
+	if err != nil {
+		t.Fatalf("newColumnVectorGraphAssetAppender: %v", err)
+	}
+	plain := []byte("legacy-graph-rebuild-must-stay-plaintext")
+	ref, err := appender.append(plain, 1, 1)
+	if err != nil {
+		_ = closeColumnVectorGraphAssetAppender(appender, legacyAuthority)
+		t.Fatalf("appender.append: %v", err)
+	}
+	if err := closeColumnVectorGraphAssetAppender(appender, legacyAuthority); err != nil {
+		t.Fatalf("closeColumnVectorGraphAssetAppender: %v", err)
+	}
+	if ref.Length != int64(len(plain)) {
+		t.Fatalf("expected plaintext length %d without sibling encryption, got %d", len(plain), ref.Length)
+	}
+	if columnAssetIsEncryptedOnDisk(dir, ref) {
+		t.Fatal("expected legacy graph rebuild appender with bound nil cipher not to inherit sibling DirCipher")
 	}
 }

@@ -213,6 +213,67 @@ func handleColumnAssetCipher(db *backenddb.DB) *crypto.FrameCipher {
 	return fc
 }
 
+// resolveHandleColumnAssetWriteCipher returns the bound cipher policy for
+// writes owned by db. Explicit RegisterColumnAssetCipher registrations matching
+// db's asset root (or its immediate parent) and exact db.Dir() take precedence
+// over db.FrameCipher() (newest-first), while sibling handles' DirCipher
+// registrations are never inherited. Reads continue to use
+// resolveHandleColumnAssetCipher (which decrypts across both handle and
+// explicit keys).
+func resolveHandleColumnAssetWriteCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
+	if db == nil {
+		return nil, true
+	}
+	return resolveHandleColumnAssetWriteCipherFromIdentity(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+}
+
+func resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
+	var ciphers []*crypto.FrameCipher
+	var seen [3]string
+	seenN := 0
+	explicitColumnAssetCiphersMu.RLock()
+	appendDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		for i := 0; i < seenN; i++ {
+			if seen[i] == clean {
+				return
+			}
+		}
+		if seenN < len(seen) {
+			seen[seenN] = clean
+			seenN++
+		}
+		if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
+			for i := len(stack) - 1; i >= 0; i-- {
+				ciphers = append(ciphers, stack[i].fc)
+			}
+		}
+	}
+	appendDir(assetRoot)
+	if assetRoot != "" {
+		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
+			appendDir(filepath.Dir(clean))
+		}
+	}
+	appendDir(dbDir)
+	explicitColumnAssetCiphersMu.RUnlock()
+	if frameCipher != nil {
+		ciphers = append(ciphers, frameCipher)
+	}
+	if len(ciphers) == 0 {
+		return nil, true
+	}
+	return crypto.NewCombinedFrameCipher(ciphers...), true
+}
+
+func handleColumnAssetWriteCipher(db *backenddb.DB) *crypto.FrameCipher {
+	fc, _ := resolveHandleColumnAssetWriteCipher(db)
+	return fc
+}
+
 func columnAssetCipherForRoot(rootDir string) *crypto.FrameCipher {
 	return crypto.DirCipher(rootDir)
 }

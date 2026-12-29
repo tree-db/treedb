@@ -651,7 +651,7 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 			var deltaRecords []columnManifestRecord
 			var nextIdentity ColumnManifestIdentity
 			prepareStarted := time.Now()
-			cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+			cipher, cipherBound := resolveHandleColumnAssetWriteCipher(c.db)
 			preparedAsset, preparedRecords, preparedIdentity, prepareErr := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(baseMeta.Name, *cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), typedSource, &timing, nil, capture, cipher, cipherBound)
 			timing.AssetPreparation = collectionObservedElapsedSince(prepareStarted)
 			if prepareErr != nil {
@@ -914,7 +914,7 @@ func (c *Collection) rebuildCosineNormalizedF32V1ColumnGraph(name string, snap *
 	var updatedMeta CollectionMeta
 	var captured *typedGraphBaseAlias
 	buildContextDeltas := func(ctx backenddb.CommandWALPublishContext) ([]backenddb.OrderedRootDeltaPublishInput, error) {
-		cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+		cipher, cipherBound := resolveHandleColumnAssetWriteCipher(c.db)
 		graph, finalRecords, finalIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, baseHeader, baseManifest.Records, ctx.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, true, cipher, cipherBound)
 		if err != nil {
 			return nil, err
@@ -1447,7 +1447,7 @@ func (c *Collection) rebuildEmptyColumnGraphVectorIndexWithoutBaseManifestRoot(n
 			return nil, err
 		}
 		prepareStarted := time.Now()
-		cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+		cipher, cipherBound := resolveHandleColumnAssetWriteCipher(c.db)
 		preparedAsset, deltaRecords, nextIdentity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(baseMeta.Name, cfg, baseMeta.VectorIndexes, def, manifest, records, ctx.AppliedCommandLSN, nil, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, nil, capture, cipher, cipherBound)
 		if timing != nil {
 			timing.AssetPreparation = collectionObservedElapsedSince(prepareStarted)
@@ -2549,7 +2549,12 @@ func prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAn
 	if admission != nil {
 		return columnVectorGraphPreparedPhysicalAsset{}, nil, ColumnManifestIdentity{}, ErrHybridSearchUnsupported
 	}
-	return prepareColumnVectorGraphRebuildManifestWithAuthorityTimed(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, nil, typedSource, timing, capture)
+	legacyAuthority := &columnVectorGraphStableResourceAccumulator{
+		cipher:      cipher,
+		cipherBound: cipherBound,
+		cipherOnly:  true,
+	}
+	return prepareColumnVectorGraphRebuildManifestWithAuthorityTimed(collection, cfg, activeVectorIndexes, def, manifest, records, appliedCommandLSN, rows, assetRootDir, legacyAuthority, typedSource, timing, capture)
 }
 
 func prepareColumnVectorGraphRebuildManifestWithAuthority(collection string, cfg ColumnStoreConfig, activeVectorIndexes []VectorIndexDefinition, def VectorIndexDefinition, manifest columnManifestSnapshot, records []columnManifestRecord, appliedCommandLSN uint64, rows []columnVectorGraphAssetRow, assetRootDir string, authority *columnVectorGraphStableResourceAccumulator) (columnVectorGraphPreparedPhysicalAsset, []columnManifestRecord, ColumnManifestIdentity, error) {
@@ -2611,7 +2616,7 @@ func prepareColumnVectorGraphRebuildManifestWithAuthorityTimed(collection string
 		}, manifest.Generation, nextRecords),
 	}
 	normalizeColumnManifestIdentityDefaults(&identity)
-	if authority != nil {
+	if authority != nil && !authority.cipherOnly {
 		producerAssets := state.Assets
 		if hasCanonical {
 			producerAssets = make([]columnVectorIndexStateAssetSnapshot, 0, len(state.Assets)-1)

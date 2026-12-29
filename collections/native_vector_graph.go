@@ -760,8 +760,7 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 	if err != nil {
 		return err
 	}
-	authority.cipher = assetCipher
-	authority.cipherBound = assetCipherBound
+	authority.cipher, authority.cipherBound = resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {
@@ -1305,8 +1304,7 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err != nil {
 		return err
 	}
-	authority.cipher = assetCipher
-	authority.cipherBound = assetCipherBound
+	authority.cipher, authority.cipherBound = resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {

@@ -225,7 +225,7 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	writeCipher := request.Cipher
 	writeCipherBound := request.CipherBound
 	if !writeCipherBound {
-		writeCipher, writeCipherBound = resolveHandleColumnAssetCipher(c.collection.db)
+		writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(c.collection.db)
 	}
 	if request.RetainedInputBytes < 0 {
 		return nil, fmt.Errorf("collections: query-ready retained input bytes %d cannot be negative", request.RetainedInputBytes)

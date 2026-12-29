@@ -877,7 +877,7 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
+	assetCipher, assetCipherBound := resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	if cfg := w.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 		if releaseBuild := enterActiveColumnAssetBuild(rootDir, cfg.AssetManager.Namespace); releaseBuild != nil {
 			defer releaseBuild()

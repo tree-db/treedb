@@ -1595,8 +1595,15 @@ func (c *Collection) hasCollectionVectorIndexPreparedSearchCacheEntries() bool {
 		return false
 	}
 	c.vectorBufferedSearchMu.RLock()
-	defer c.vectorBufferedSearchMu.RUnlock()
-	return len(c.vectorBufferedSearch) > 0
+	hasEntries := len(c.vectorBufferedSearch) > 0
+	c.vectorBufferedSearchMu.RUnlock()
+	if hasEntries {
+		return true
+	}
+	c.vectorBufferedCapturedBaseClosingMu.Lock()
+	hasClosing := len(c.vectorBufferedCapturedBaseClosing) > 0
+	c.vectorBufferedCapturedBaseClosingMu.Unlock()
+	return hasClosing
 }
 
 // CloseVectorIndexPreparedSearchCache releases prepared no-document vector-index
@@ -1646,6 +1653,7 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 					}
 				}
 			}
+			closeErr = errors.Join(closeErr, c.waitCapturedBaseClosingContext(context.Background(), columnVectorGraphSharedPreparedSearchKey{}))
 			closeErr = errors.Join(closeErr, c.closeOnlineBaseQuantizedViews())
 			if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
 				c.manager.unregisterCollectionHandle(c)

@@ -3523,7 +3523,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 		_ = h.Release()
 		return nil, err
 	}
-	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), DecryptCipher: c.db.FrameCipher(), ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
+	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), DecryptCipher: c.db.FrameCipher(), DecryptCipherBound: true, ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
 	var view *columnHNSWSearchPackPreparedView
 	if len(assetGroup) == 1 {
 		view, err = newColumnHNSWSearchPackPreparedViewFromHandle(manager, h, decodeOpts)

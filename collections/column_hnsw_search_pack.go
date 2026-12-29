@@ -270,10 +270,11 @@ type columnHNSWSearchPackDecodeOptions struct {
 	MaxDocumentIDBytes       uint64
 	DecryptRootDir           string
 	DecryptCipher            *crypto.FrameCipher
+	DecryptCipherBound       bool
 }
 
 func (opts columnHNSWSearchPackDecodeOptions) decryptCipher() *crypto.FrameCipher {
-	if opts.DecryptCipher != nil {
+	if opts.DecryptCipherBound || opts.DecryptCipher != nil {
 		return opts.DecryptCipher
 	}
 	return columnAssetCipherForRoot(opts.DecryptRootDir)

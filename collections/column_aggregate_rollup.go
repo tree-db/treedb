@@ -296,7 +296,7 @@ func (c *Collection) ConsolidateColumnAggregateMetadata(ctx context.Context) (Co
 	if err != nil {
 		return stats, err
 	}
-	readCache.cipher = c.db.FrameCipher()
+	readCache.setCipher(c.db.FrameCipher())
 	defer func() { _ = readCache.close() }()
 
 	pending := make([]pendingColumnAggregateRollup, 0, len(state.cfg.AggregateMetadata))

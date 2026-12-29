@@ -237,8 +237,9 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
 	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
-		DecryptRootDir: c.db.ColumnAssetRootDir(),
-		DecryptCipher:  c.db.FrameCipher(),
+		DecryptRootDir:     c.db.ColumnAssetRootDir(),
+		DecryptCipher:      c.db.FrameCipher(),
+		DecryptCipherBound: true,
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: graph.BaseManifestGeneration,
 			ManifestChecksum:   graph.BaseManifestChecksum,

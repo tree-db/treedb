@@ -820,6 +820,9 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 	if rmErr == nil || removed {
 		t.Fatalf("expected swap failure (false, non-nil), got (%t, %v)", removed, rmErr)
 	}
+	if !strings.Contains(rmErr.Error(), "quarantined at") {
+		t.Fatalf("expected swap error to report quarantine location, got %v", rmErr)
+	}
 	// The unrelated entry must be preserved (either in quarantine or at original path)
 	// and never deleted; the replacement must NOT be overwritten.
 	found := false

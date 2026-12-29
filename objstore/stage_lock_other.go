@@ -441,13 +441,20 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	}
 	movedInfo, statErr := os.Lstat(movedPath)
 	if statErr != nil {
-		removeQuarantineWrapperAndOwner(reapDir, reapDirInfo)
-		return stageCleanupResult{}, statErr
+		return stageCleanupResult{
+			reapDir:     reapDir,
+			reapEntry:   reapEntry,
+			reapDirInfo: reapDirInfo,
+		}, statErr
 	}
 	if !movedInfo.IsDir() || !os.SameFile(movedInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(movedInfo, expectedInfo)) {
 		// Leave the unrelated moved entry untouched inside quarantine; never
 		// plain-rename back over a possible replacement at stageDir.
-		return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
+		return stageCleanupResult{
+			reapDir:     reapDir,
+			reapEntry:   reapEntry,
+			reapDirInfo: reapDirInfo,
+		}, fmt.Errorf("objstore: stage directory %q changed before final removal (quarantined at %q)", stageDir, movedPath)
 	}
 	if err := os.Remove(movedPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {

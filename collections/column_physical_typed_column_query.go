@@ -982,7 +982,7 @@ func decodeColumnTypedColumnPhysicalQueryRunnerPartsParallel(view columnPhysical
 		}
 		workerCache.operationLocal = readCache.operationLocal
 		workerCache.closeError = readCache.closeError
-		workerCache.cipher = readCache.cipher
+		workerCache.copyCipherFrom(*readCache)
 		workerCache.returnViews = false
 		workerCache.forceReadAtFallback = readCache.forceReadAtFallback
 		workerCache.trustCachedVerifyFileIdentity = readCache.trustCachedVerifyFileIdentity

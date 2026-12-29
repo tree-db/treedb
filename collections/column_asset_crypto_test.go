@@ -869,3 +869,115 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 		t.Fatalf("validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher with ro1 failed auth while ro2 shadows keyID=2: %v", err)
 	}
 }
+
+func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.T) {
+	dir := t.TempDir()
+	ring := testTCAKeyRing(t, 7, 0x33)
+	fc, err := crypto.NewFrameCipher(ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: ring,
+	})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+	if err := rw.SetSync([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+	rootDir := rw.ColumnAssetRootDir()
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.AssetManager = testTCAAssetManagerConfig("enc_unkeyed_ns")
+
+	// Append an encrypted .tca block while rw's keyed cipher is registered in DirCipher(rootDir).
+	plain := []byte("secret-payload-must-not-leak-to-unkeyed-handle")
+	appender, err := newColumnPhysicalAssetSegmentAppender(rootDir, cfg, columnAssetM12ASegmentFileID)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender: %v", err)
+	}
+	refs, err := appender.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: plain, kind: ColumnAssetKindTCS1PartImage, generation: 1, partID: 1},
+	})
+	closeErr := appender.close()
+	if err != nil || closeErr != nil || len(refs) != 1 {
+		t.Fatalf("append encrypted asset: err=%v closeErr=%v refs=%d", err, closeErr, len(refs))
+	}
+	ref := refs[0]
+
+	// Confirm the directory-wide registry DOES hold rw's cipher.
+	if got := columnAssetCipherForRoot(rootDir); got == nil {
+		t.Fatal("expected DirCipher(rootDir) to contain rw's registered cipher")
+	}
+
+	// 1. Handle-bound direct read with explicit nil cipher MUST fail with ErrMissingKeyRing.
+	if _, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, ref, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("unkeyed direct read err=%v, want ErrMissingKeyRing", err)
+	}
+	if got, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, ref, rw.FrameCipher()); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("keyed direct read = (%q, %v), want %q", got, err, plain)
+	}
+
+	// 2. Handle-bound read cache (and shared row reader) with explicit nil cipher MUST fail with ErrMissingKeyRing.
+	rowCfg := cfg
+	rowCfg.Enabled = true
+	rowCfg.ActiveManifest = &ColumnManifestIdentity{Generation: 1}
+	unkeyedView := columnPhysicalScanSnapshotView{
+		ColumnAssetRootDir: rootDir,
+		AssetNamespace:     cfg.AssetManager.Namespace,
+		ColumnStoreEnabled: true,
+		Config:             rowCfg,
+		cipher:             nil,
+		cipherBound:        true,
+	}
+	unkeyedReader, err := newColumnPhysicalRowReaderFromSnapshotView(unkeyedView, columnPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
+	if err != nil {
+		t.Fatalf("newColumnPhysicalRowReaderFromSnapshotView(unkeyed): %v", err)
+	}
+	defer func() { _ = unkeyedReader.Close() }()
+	if _, err := unkeyedReader.readCache.read(ref, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("unkeyed row reader readCache.read err=%v, want ErrMissingKeyRing", err)
+	}
+
+	keyedView := unkeyedView
+	keyedView.cipher = rw.FrameCipher()
+	keyedReader, err := newColumnPhysicalRowReaderFromSnapshotView(keyedView, columnPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
+	if err != nil {
+		t.Fatalf("newColumnPhysicalRowReaderFromSnapshotView(keyed): %v", err)
+	}
+	defer func() { _ = keyedReader.Close() }()
+	if got, err := keyedReader.readCache.read(ref, nil); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("keyed row reader readCache.read = (%q, %v), want %q", got, err, plain)
+	}
+
+	// 3. Handle-bound prepared HNSW search pack decode options with explicit nil cipher
+	// MUST NOT fall back to DirCipher(rootDir), and opening an encrypted block returns ErrMissingKeyRing.
+	unkeyedPackOpts := columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir:     rootDir,
+		DecryptCipher:      nil,
+		DecryptCipherBound: true,
+	}
+	if got := unkeyedPackOpts.decryptCipher(); got != nil {
+		t.Fatalf("expected unkeyed HNSW decode options decryptCipher() == nil, got %v", got)
+	}
+	sealedRaw, err := SealColumnAssetBlock(fc, ref.FileID, ref.Offset, plain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock: %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(unkeyedPackOpts.decryptCipher(), ref.FileID, ref.Offset, sealedRaw); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("unkeyed HNSW OpenColumnAssetBlock err=%v, want ErrMissingKeyRing", err)
+	}
+	keyedPackOpts := columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir:     rootDir,
+		DecryptCipher:      rw.FrameCipher(),
+		DecryptCipherBound: true,
+	}
+	if got := keyedPackOpts.decryptCipher(); got != rw.FrameCipher() {
+		t.Fatalf("expected keyed HNSW decode options decryptCipher() == rw.FrameCipher(), got %v", got)
+	}
+	if got, err := OpenColumnAssetBlock(keyedPackOpts.decryptCipher(), ref.FileID, ref.Offset, sealedRaw); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("keyed HNSW OpenColumnAssetBlock = (%q, %v), want %q", got, err, plain)
+	}
+}

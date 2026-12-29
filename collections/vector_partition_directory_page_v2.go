@@ -317,7 +317,7 @@ func readVectorPartitionDirectoryAssetWithCipherV2(root string, ref VectorPartit
 	if err != nil {
 		return nil, err
 	}
-	cache.cipher = cipher
+	cache.setCipher(cipher)
 	raw, err := cache.read(ref.Ref, nil)
 	// cache.read can return a mapped view; detach before closing its handle.
 	if err == nil {

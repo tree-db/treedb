@@ -1040,14 +1040,22 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	var movedSt unix.Stat_t
 	if err := unix.Fstatat(reapFD, "stage", &movedSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		_ = unix.Close(reapFD)
-		return stageCleanupResult{}, err
+		return stageCleanupResult{
+			reapDir:     reapDirPath,
+			reapEntry:   "stage",
+			reapDirInfo: reapDirInfo,
+		}, err
 	}
 	if movedSt.Mode&unix.S_IFMT != unix.S_IFDIR || movedSt.Dev != st.Dev || movedSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&movedSt, expectedInfo)) {
 		// Concurrent rename moved an unrelated entry into our quarantine dir.
 		// Leave it untouched inside quarantine (never plain-rename back over
 		// a possible replacement at base, and never delete it) and fail closed.
 		_ = unix.Close(reapFD)
-		return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
+		return stageCleanupResult{
+			reapDir:     reapDirPath,
+			reapEntry:   "stage",
+			reapDirInfo: reapDirInfo,
+		}, fmt.Errorf("objstore: stage directory %q changed before final removal (quarantined at %q)", stageDir, filepath.Join(reapDirPath, "stage"))
 	}
 	if nonceEntry != "" {
 		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {

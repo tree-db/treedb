@@ -241,6 +241,7 @@ type columnPhysicalScanSnapshotView struct {
 	AssetNamespace        string
 	ManifestCatalogBytes  int64
 	cipher                *crypto.FrameCipher
+	cipherBound           bool
 	snapshot              *backenddb.Snapshot
 	nativePhysical        *nativeColumnPhysicalQuery
 	rlsEnforced           bool
@@ -489,6 +490,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     cfg.AssetManager.Namespace,
 		cipher:             c.db.FrameCipher(),
+		cipherBound:        true,
 	}
 
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {

@@ -280,7 +280,7 @@ func inspectTypedColumnPartMetadataFromRecords(
 	if err != nil {
 		return nil, err
 	}
-	readCache.cipher = handle.FrameCipher()
+	readCache.setCipher(handle.FrameCipher())
 	readCache.operationLocal = operationLocal
 	defer func() { _ = readCache.close() }()
 

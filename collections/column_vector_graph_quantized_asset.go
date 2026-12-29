@@ -3054,7 +3054,7 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(c
 	if err != nil {
 		return nil, nil, "", err
 	}
-	readCache.cipher = cipher
+	readCache.setCipher(cipher)
 	readCache.returnViews = true
 	readCache.forceReadAtFallback = columnVectorGraphQuantizedAssetForceReadAtFallbackForTest.Load()
 	reader, err := readCache.fileForRef(ref)

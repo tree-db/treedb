@@ -3434,13 +3434,14 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				rc := store.PartitionRowCount(x.partIdx)
 				tb := store.PartitionTotalBytes(x.partIdx)
 				canZC := (plan.hasStrKey || plan.dictPreAggStr) && !store.parts[x.partIdx].spilled && uint64(tb) <= math.MaxUint32
-				estAgg := plan.worstCasePhase2TableBytes(rc, tb, canZC)
+				worstAgg := plan.worstCasePhase2TableBytes(rc, tb, canZC)
 				if !plan.hasStrKey && plan.dictPreAggStr && !canZC {
-					estAgg += max(tb*2, 4096)
+					worstAgg += max(tb*2, 4096)
 				}
-				if estAgg < 4096 {
-					estAgg = 4096
+				if worstAgg < 4096 {
+					worstAgg = 4096
 				}
+				estAgg := worstAgg
 				if partBudget > 0 && estAgg > partBudget {
 					estAgg = partBudget
 				}
@@ -3457,9 +3458,45 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					}
 					needTopK = int64(remSlots)*avgRow + int64(keep)*radixTopKItemStructBytes
 				}
-				avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load() - collector.topKMem
+				remLegacy := collector.maxMem - store.LiveMemBytes() - collector.topKMem
+				avail := remLegacy - mem.reserved.Load()
 				if avail < estAgg+spillIOBytes+needTopK {
 					return fallbackRemainingParallel(true, 0, true)
+				}
+				// When ORDER BY does not break ties uniquely, keep census
+				// reservations from altering aggregatePartitionRec's L2 /
+				// recursive-split layout (which assigns different partSeq /
+				// entryIdx values). If the census charge shrinks effBudget
+				// enough to change the layout choice, release census state
+				// and take the fallback before aggregating the sentinel.
+				if !fullTieBreak && mem.reserved.Load() > 0 && partBudget > 0 {
+					legacyEff := partBudget
+					if remLegacy < legacyEff {
+						legacyEff = remLegacy
+					}
+					if legacyEff < 4096 {
+						legacyEff = 4096
+					}
+					withCensusEff := partBudget
+					if avail < withCensusEff {
+						withCensusEff = avail
+					}
+					if withCensusEff < 4096 {
+						withCensusEff = 4096
+					}
+					if withCensusEff < legacyEff {
+						layoutChanged := worstAgg > withCensusEff
+						if !layoutChanged && (!store.parts[x.partIdx].spilled || !plan.hasStrKey) {
+							l2Legacy := chooseRadixL2SubPartitions(plan, rc, tb, legacyEff)
+							l2Census := chooseRadixL2SubPartitions(plan, rc, tb, withCensusEff)
+							if l2Legacy != l2Census || l2Legacy > 0 {
+								layoutChanged = true
+							}
+						}
+						if layoutChanged {
+							return fallbackRemainingParallel(true, 0, true)
+						}
+					}
 				}
 			}
 			serialSentinels++

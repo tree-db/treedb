@@ -5272,7 +5272,10 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 	var initEnt int
 	if exactPreSize {
 		if estRows > 0 {
-			initEnt = int(estRows)
+			// Match worstCasePhase2TableBytes's entCap = max(64, rows+rows/8) so
+			// verified L2 sub-tables never trigger mid-chunk slice doubling under
+			// their exact pre-reserved budget.
+			initEnt = max(64, int(estRows+estRows/8))
 		}
 	} else {
 		initEnt = min(radixGrowAt(initBuckets), radixMaxPreSizeEntries)
@@ -6123,7 +6126,10 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 	if t.budgetBytes <= 0 && (t.sharedBudget == nil || t.sharedBudget.maxMem <= 0) {
 		return nil
 	}
-	var extra int64
+	// Grow any slice that would reallocate explicitly right here while
+	// reserving the FULL replacement backing array alongside the still-live
+	// old array, then drop the old array and reconcile sharedBudget down to
+	// the retained capacity. Subsequent appends are guaranteed zero-realloc.
 	if strAdd > 0 && len(t.strArena)+strAdd > cap(t.strArena) {
 		newCap := cap(t.strArena) * 2
 		if newCap < len(t.strArena)+strAdd {
@@ -6132,39 +6138,126 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 		if newCap < 4096 {
 			newCap = 4096
 		}
-		extra += int64(newCap - cap(t.strArena))
+		if len(t.strArena) == 0 && cap(t.strArena) > 0 {
+			t.strArena = nil
+			t.shrinkSharedBudget(t.memBytes())
+		}
+		if err := t.checkBudget(int64(newCap)); err != nil {
+			return err
+		}
+		next := make([]byte, len(t.strArena), newCap)
+		copy(next, t.strArena)
+		t.strArena = next
+		t.shrinkSharedBudget(t.memBytes())
 	}
 	if t.plan.countStarOnly {
 		if len(t.counts)+1 > cap(t.counts) {
 			newCap := max(cap(t.counts)*2, 64)
-			extra += int64(newCap-cap(t.counts)) * 8
+			if len(t.counts) == 0 && cap(t.counts) > 0 {
+				t.counts = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * 8); err != nil {
+				return err
+			}
+			next := make([]int64, len(t.counts), newCap)
+			copy(next, t.counts)
+			t.counts = next
+			t.shrinkSharedBudget(t.memBytes())
 		}
 	} else if len(t.plan.aggs) > 0 {
 		need := len(t.aggs) + len(t.plan.aggs)
 		if need > cap(t.aggs) {
 			newCap := t.nextAggCap(need)
-			extra += int64(newCap-cap(t.aggs)) * radixAggStateBytes
+			if len(t.aggs) == 0 && cap(t.aggs) > 0 {
+				t.aggs = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixAggStateBytes); err != nil {
+				return err
+			}
+			next := make([]radixAggState, len(t.aggs), newCap)
+			copy(next, t.aggs)
+			t.aggs = next
+			t.shrinkSharedBudget(t.memBytes())
 		}
 	}
-	var entLen, entCap int
 	switch t.plan.shape {
 	case radixShapeInt64:
-		entLen, entCap = len(t.entI64), cap(t.entI64)
+		if len(t.entI64)+1 > cap(t.entI64) {
+			newCap := max(cap(t.entI64)*2, 64)
+			if len(t.entI64) == 0 && cap(t.entI64) > 0 {
+				t.entI64 = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixEntryI64Bytes); err != nil {
+				return err
+			}
+			next := make([]radixEntryI64, len(t.entI64), newCap)
+			copy(next, t.entI64)
+			t.entI64 = next
+			t.shrinkSharedBudget(t.memBytes())
+		}
 	case radixShapeInt64Pair:
-		entLen, entCap = len(t.entPair), cap(t.entPair)
+		if len(t.entPair)+1 > cap(t.entPair) {
+			newCap := max(cap(t.entPair)*2, 64)
+			if len(t.entPair) == 0 && cap(t.entPair) > 0 {
+				t.entPair = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixEntryPairBytes); err != nil {
+				return err
+			}
+			next := make([]radixEntryI64Pair, len(t.entPair), newCap)
+			copy(next, t.entPair)
+			t.entPair = next
+			t.shrinkSharedBudget(t.memBytes())
+		}
 	case radixShapeString:
-		entLen, entCap = len(t.entStr), cap(t.entStr)
+		if len(t.entStr)+1 > cap(t.entStr) {
+			newCap := max(cap(t.entStr)*2, 64)
+			if len(t.entStr) == 0 && cap(t.entStr) > 0 {
+				t.entStr = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixEntryStrBytes); err != nil {
+				return err
+			}
+			next := make([]radixEntryStr, len(t.entStr), newCap)
+			copy(next, t.entStr)
+			t.entStr = next
+			t.shrinkSharedBudget(t.memBytes())
+		}
 	case radixShapeInt64String:
-		entLen, entCap = len(t.entI64Str), cap(t.entI64Str)
+		if len(t.entI64Str)+1 > cap(t.entI64Str) {
+			newCap := max(cap(t.entI64Str)*2, 64)
+			if len(t.entI64Str) == 0 && cap(t.entI64Str) > 0 {
+				t.entI64Str = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixEntryI64StrBytes); err != nil {
+				return err
+			}
+			next := make([]radixEntryI64Str, len(t.entI64Str), newCap)
+			copy(next, t.entI64Str)
+			t.entI64Str = next
+			t.shrinkSharedBudget(t.memBytes())
+		}
 	case radixShapeInt64Int64String:
-		entLen, entCap = len(t.entI64I64Str), cap(t.entI64I64Str)
-	}
-	if entLen+1 > entCap {
-		newCap := max(entCap*2, 64)
-		extra += int64(newCap-entCap) * t.plan.entryStructBytes()
-	}
-	if extra > 0 {
-		return t.checkBudget(extra)
+		if len(t.entI64I64Str)+1 > cap(t.entI64I64Str) {
+			newCap := max(cap(t.entI64I64Str)*2, 64)
+			if len(t.entI64I64Str) == 0 && cap(t.entI64I64Str) > 0 {
+				t.entI64I64Str = nil
+				t.shrinkSharedBudget(t.memBytes())
+			}
+			if err := t.checkBudget(int64(newCap) * radixEntryPairStrBytes); err != nil {
+				return err
+			}
+			next := make([]radixEntryI64I64Str, len(t.entI64I64Str), newCap)
+			copy(next, t.entI64I64Str)
+			t.entI64I64Str = next
+			t.shrinkSharedBudget(t.memBytes())
+		}
 	}
 	return nil
 }
@@ -13926,9 +14019,38 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					readerSelfHolders := selfHolders + 1
 					readerSelfHeldBytes := selfHeldBytes + spillWinnerReaderBytes
 					br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
+					skipSpillBytesCtx := func(n int64) error {
+						const maxStep = int64(64 << 10)
+						for n > 0 {
+							if ctx != nil {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							step := n
+							if step > maxStep {
+								step = maxStep
+							}
+							if _, err := io.CopyN(io.Discard, br, step); err != nil {
+								return err
+							}
+							n -= step
+						}
+						return nil
+					}
 					for {
+						if ctx != nil {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
 						hdr, hdrErr := readRadixTopKItemHeader(br)
 						if errors.Is(hdrErr, io.EOF) {
+							if ctx != nil {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
 							return nil
 						}
 						if hdrErr != nil {
@@ -13966,7 +14088,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 								c.releaseActiveMemHolders(keyHeld, itemHolders)
 							}
 							if hdr.rowEncodedBytes > 0 {
-								if _, skipErr := io.CopyN(io.Discard, br, int64(hdr.rowEncodedBytes)); skipErr != nil {
+								if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
 									return skipErr
 								}
 							}
@@ -14019,7 +14141,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 								c.releaseActiveMemHolders(keyHeld, itemHolders)
 							}
 							if hdr.rowEncodedBytes > 0 {
-								if _, skipErr := io.CopyN(io.Discard, br, int64(hdr.rowEncodedBytes)); skipErr != nil {
+								if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
 									return skipErr
 								}
 							}

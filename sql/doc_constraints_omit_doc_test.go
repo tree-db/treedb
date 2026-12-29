@@ -297,6 +297,74 @@ func TestDocConstraintsOmitDoc_NonPKScanFallbackAndTxDeleteBudget(t *testing.T) 
 	}
 }
 
+func TestDocConstraintsOmitDoc_TxCreatedTargetNonPKJoinTightBudget(t *testing.T) {
+	ctx := context.Background()
+	_, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	rawConn, err := conn.Connect(ctx)
+	if err != nil {
+		t.Fatalf("conn.Connect: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+	sc := rawConn.(*sqlConn)
+
+	// Create and populate the target table inside the same explicit transaction
+	// so mgr.OpenCollection returns ErrCollectionNotFound and loadTargetTableOmitDoc
+	// takes the nil-collection txLoader path.
+	tx, err := conn.mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+	sc.activeTx = tx
+	sc.stagedTemplateJSON = make(map[string]map[string][]byte)
+
+	createStmt, err := Parse(`CREATE TABLE tx_big_doc (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL) ENGINE = document WITH (document_format = 'json')`)
+	if err != nil {
+		t.Fatalf("Parse CREATE: %v", err)
+	}
+	if _, err := sc.execCreateTableInTx(ctx, createStmt.(*CreateTableStmt), nil); err != nil {
+		t.Fatalf("execCreateTableInTx: %v", err)
+	}
+	bigNote := string(make([]byte, 8192))
+	insStmt, err := Parse(`INSERT INTO tx_big_doc (id, balance, note) VALUES (1, 100, $1), (2, 200, $2)`)
+	if err != nil {
+		t.Fatalf("Parse INSERT: %v", err)
+	}
+	if _, err := execInsertInTx(ctx, sc, conn.mgr, tx, &sc.stagedTemplateJSON, insStmt.(*InsertStmt), []ParamValue{
+		{Val: query.StringValue(bigNote)},
+		{Val: query.StringValue(bigNote)},
+	}, -1); err != nil {
+		t.Fatalf("execInsertInTx: %v", err)
+	}
+
+	// Each declared row holds an 8 KiB note (~26 KiB total including the matched
+	// join output); materializing _doc adds ~16 KiB (>42 KiB total).
+	tightOpts := query.QueryOptions{MaxMemoryBytes: 32 << 10}
+	updStmt, err := Parse(`UPDATE tx_big_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE tx_big_doc.balance = v.bal`)
+	if err != nil {
+		t.Fatalf("Parse UPDATE: %v", err)
+	}
+	u := updStmt.(*UpdateStmt)
+	joinRes, _, _, err := evalMultiDMLJoinWithRCLock(withMultiDMLOmitDoc(ctx), conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil)
+	if err != nil {
+		t.Fatalf("expected tx-created target non-PK join with omitDoc to fit in 32 KiB budget, got: %v", err)
+	}
+	matched := len(joinRes.matchedIDs)
+	joinRes.releaseJoinedSlab()
+	joinRes.releaseMatchedIDs()
+	joinRes.releaseIDChunks()
+	if matched != 1 {
+		t.Fatalf("tx-created target non-PK join matched = %d, want 1", matched)
+	}
+
+	// Control: without omitDoc, materializing _doc pushes memory past 32 KiB.
+	if _, _, _, err := evalMultiDMLJoinWithRCLock(ctx, conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil); err == nil {
+		t.Fatal("expected control tx-created target non-PK join WITH _doc to exceed 32 KiB budget")
+	}
+}
+
 func BenchmarkDocConstraintsOmitDoc_BSONLoadRows(b *testing.B) {
 	ctx := context.Background()
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, b.TempDir())

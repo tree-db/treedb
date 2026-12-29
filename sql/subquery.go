@@ -2997,6 +2997,15 @@ func (ec *extendedExecCtx) loadTargetTableOmitDoc(name, alias string) (*memTable
 		}
 		return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, true)
 	}
+	if errors.Is(err, collections.ErrCollectionNotFound) && ec.loadTable != nil {
+		tbl, lErr := ec.loadTable(withMultiDMLScanOmitDoc(ec.ctx), nil, name, alias, ec.budget)
+		if lErr == nil {
+			return tbl, nil
+		}
+		if !errors.Is(lErr, collections.ErrCollectionNotFound) {
+			return nil, lErr
+		}
+	}
 	return ec.loadTableSourceWithWhere(name, alias, nil)
 }
 

@@ -1649,7 +1649,7 @@ func applyUpdateChunkReturningIDs(
 		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
-			return nil, stats, err
+			return nil, stats, wrapDocIntRangeErr(err)
 		}
 		for i, r := range results {
 			if r.Matched {

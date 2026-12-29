@@ -3,15 +3,145 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
+
+func wrapDocIntRangeErr(err error) error {
+	var sqlErr *SQLStateError
+	if err == nil || errors.As(err, &sqlErr) {
+		return err
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "out of range") || strings.Contains(lower, "int64 overflow") || strings.Contains(lower, "overflow") {
+		return schemaErr("22003", "%s", err.Error())
+	}
+	return err
+}
+
+func decodeSQLBytesString(colName, s string) ([]byte, error) {
+	if strings.HasPrefix(s, "\\x") || strings.HasPrefix(s, "\\X") {
+		decoded, err := hex.DecodeString(s[2:])
+		if err != nil {
+			return nil, fmt.Errorf("treedb/sql: column %q invalid hex bytea literal: %w", colName, err)
+		}
+		out := make([]byte, len(decoded))
+		copy(out, decoded)
+		return out, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("treedb/sql: column %q requires bytes, hex (\\x...), or valid base64 string: %w", colName, err)
+	}
+	out := make([]byte, len(decoded))
+	copy(out, decoded)
+	return out, nil
+}
+
+func docConstraintsAsTempRowSchema(meta collections.CollectionMeta) *collections.RowSchema {
+	if meta.Options.RowSchema != nil {
+		return meta.Options.RowSchema
+	}
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
+		return nil
+	}
+	cols := make([]collections.RowColumnDef, len(dc.Columns))
+	for i, c := range dc.Columns {
+		cols[i] = c.ToRowColumnDef()
+	}
+	return &collections.RowSchema{Columns: cols}
+}
+
+func extractRawJSONFieldBytes(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	doc []byte,
+	stagedRawJSON []byte,
+	hasStagedRaw bool,
+	fieldName string,
+) ([]byte, bool, error) {
+	var rawJSON []byte
+	switch format {
+	case collections.DocumentFormatBSON:
+		var m map[string]any
+		if err := bson.Unmarshal(doc, &m); err != nil {
+			return nil, false, err
+		}
+		v, ok := m[fieldName]
+		if !ok {
+			return nil, false, nil
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, false, err
+		}
+		return b, true, nil
+	case collections.DocumentFormatTemplateV1:
+		if hasStagedRaw && len(stagedRawJSON) > 0 {
+			rawJSON = stagedRawJSON
+		} else if col != nil {
+			mat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = mat.Close() }()
+			rawJSON, err = mat.MaterializeJSONInto(nil, doc)
+			if err != nil {
+				return nil, false, err
+			}
+		} else {
+			rawJSON = doc
+		}
+	default:
+		rawJSON = doc
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawJSON, &obj); err != nil {
+		return nil, false, err
+	}
+	raw, ok := obj[fieldName]
+	if !ok {
+		return nil, false, nil
+	}
+	return bytes.TrimSpace(raw), true, nil
+}
+
+func memTableColIsJSON(tbl *memTable, id *IdentExpr) bool {
+	if tbl == nil || id == nil {
+		return false
+	}
+	slot, ok := tbl.colIndex[id.Path()]
+	if !ok && len(id.Parts) == 1 {
+		slot, ok = tbl.colIndex[strings.ToLower(id.Parts[0])]
+	}
+	if !ok || slot < 0 {
+		return false
+	}
+	if slot < len(tbl.asJSONBCols) && tbl.asJSONBCols[slot] {
+		return true
+	}
+	checkType := func(t string) bool {
+		u := strings.ToUpper(strings.TrimSpace(t))
+		return u == "JSON" || u == "JSONB"
+	}
+	if slot < len(tbl.dbTypes) && checkType(tbl.dbTypes[slot]) {
+		return true
+	}
+	if slot < len(tbl.scalarTypes) && checkType(tbl.scalarTypes[slot]) {
+		return true
+	}
+	return false
+}
 
 func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
 	switch TypeFromRowColumn(col).Kind {
@@ -81,6 +211,9 @@ func resolveEffectiveColumnDefault(
 		*enumColsLoaded = true
 	}
 	ut, isUT := (*enumCols)[rowCol.Name]
+	if rowCol.AutoIncrement {
+		return rowCol, true, nil
+	}
 	if rowCol.DefaultExpr != "" {
 		if isUT {
 			return resolveColumnDefaultDomainType(rowCol, ut), true, nil
@@ -507,6 +640,9 @@ func prepareInsertDocsWithConstraints(
 					evalCtx = getStmtCtx()
 				}
 				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
+					if rc.Type == collections.RowColInt64 {
+						err = wrapDocIntRangeErr(err)
+					}
 					return nil, nil, wrapDocNotNullErr(err, rc.Name)
 				}
 				if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {

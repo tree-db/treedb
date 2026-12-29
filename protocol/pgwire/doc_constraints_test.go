@@ -135,7 +135,11 @@ func TestPGWire_DocConstraints(t *testing.T) {
 				t.Fatalf("SUM(balance): rows=%q err=%+v, want 2500", sumRes.rows, sumRes.err)
 			}
 			xferRes := c.simpleQuery(`SELECT id, source_id, dest_id, amount FROM transfers`)
-			if xferRes.err != nil || len(xferRes.rows) != 1 || string(xferRes.rows[0][0]) != "1" || string(xferRes.rows[0][3]) != "200" {
+			if xferRes.err != nil || len(xferRes.rows) != 1 ||
+				string(xferRes.rows[0][0]) != "1" ||
+				string(xferRes.rows[0][1]) != "2" ||
+				string(xferRes.rows[0][2]) != "3" ||
+				string(xferRes.rows[0][3]) != "200" {
 				t.Fatalf("transfers: rows=%q err=%+v, want [(1, 2, 3, 200)]", xferRes.rows, xferRes.err)
 			}
 

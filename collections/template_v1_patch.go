@@ -2936,6 +2936,78 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 	return results[0].Matched, results[0].Modified, stats, nil
 }
 
+func validatePatchedTemplateV1DocumentConstraints(dc *DocumentConstraints, patched []byte, patches []TemplateV1FieldPatch, resolver templateV1Resolver) error {
+	if dc == nil || len(patches) == 0 || len(patched) == 0 {
+		return nil
+	}
+	var incCols []DocumentColumnConstraint
+	for _, p := range patches {
+		if p.Op != TemplateV1PatchInc {
+			continue
+		}
+		for _, col := range dc.Columns {
+			if col.Name == p.Path && col.Type == RowColInt64 {
+				incCols = append(incCols, col)
+				break
+			}
+		}
+	}
+	if len(incCols) == 0 {
+		return nil
+	}
+	obj, err := decodeTemplateV1RetainedPayloadObject(patched, resolver)
+	if err != nil {
+		return err
+	}
+	for _, col := range incCols {
+		raw, exists := obj[col.Name]
+		if !exists || raw == nil {
+			continue
+		}
+		var (
+			val   int64
+			isInt bool
+		)
+		switch x := raw.(type) {
+		case int64:
+			val, isInt = x, true
+		case uint64:
+			if x > math.MaxInt64 {
+				return fmt.Errorf("collections: bigint out of range for column %q", col.Name)
+			}
+			val, isInt = int64(x), true
+		case json.Number:
+			if i, iErr := x.Int64(); iErr == nil {
+				val, isInt = i, true
+			} else if _, uErr := strconv.ParseUint(x.String(), 10, 64); uErr == nil {
+				return fmt.Errorf("collections: bigint out of range for column %q", col.Name)
+			} else {
+				return fmt.Errorf("collections: bigint out of range for column %q", col.Name)
+			}
+		case float64:
+			if math.IsNaN(x) || math.IsInf(x, 0) || x < float64(math.MinInt64) || x >= 9223372036854775808.0 {
+				return fmt.Errorf("collections: bigint out of range for column %q", col.Name)
+			}
+			val, isInt = int64(x), true
+		}
+		if !isInt {
+			continue
+		}
+		decl := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
+		switch decl {
+		case "SMALLINT", "INT2":
+			if val < math.MinInt16 || val > math.MaxInt16 {
+				return fmt.Errorf("collections: smallint out of range for column %q", col.Name)
+			}
+		case "INTEGER", "INT", "INT4", "SERIAL":
+			if val < math.MinInt32 || val > math.MaxInt32 {
+				return fmt.Errorf("collections: integer out of range for column %q", col.Name)
+			}
+		}
+	}
+	return nil
+}
+
 // UpdateTemplateV1PatchBatch applies value-typed field patches ($set/$inc/$unset)
 // atomically across a batch of documents in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
@@ -3694,6 +3766,11 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, updateBatchItemError(i, err)
 		}
+		if changed {
+			if dcErr := validatePatchedTemplateV1DocumentConstraints(g.probe.meta.Options.DocumentConstraints, patched, item.Patches, planner.options.templateResolver); dcErr != nil {
+				return nil, TemplateV1PatchStats{}, updateBatchItemError(i, dcErr)
+			}
+		}
 		stats.add(itemStats)
 		if !changed {
 			continue
@@ -3935,6 +4012,11 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 		if patchErr != nil {
 			return nil, false, patchErr
 		}
+		if changed {
+			if dcErr := validatePatchedTemplateV1DocumentConstraints(meta.Options.DocumentConstraints, patched, patches, curResolver); dcErr != nil {
+				return nil, false, dcErr
+			}
+		}
 		attemptStats = itemStats
 		if !changed {
 			return current, false, nil
@@ -4035,6 +4117,11 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 					patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(nil, cur, items[itemIdx].Patches, curResolver, &scratch)
 					if err != nil {
 						return nil, false, err
+					}
+					if changed {
+						if dcErr := validatePatchedTemplateV1DocumentConstraints(c.currentMeta().Options.DocumentConstraints, patched, items[itemIdx].Patches, curResolver); dcErr != nil {
+							return nil, false, dcErr
+						}
 					}
 					attemptStats.add(itemStats)
 					if changed {

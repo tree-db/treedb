@@ -5346,7 +5346,7 @@ func execUpdateInTx(
 							return nil, false, pErr
 						}
 						if chg {
-							if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+							if dErr := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
 								return nil, false, dErr
 							}
 							if partGuard != nil {

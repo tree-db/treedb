@@ -2710,6 +2710,14 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 				return nil, err
 			}
 			clause.TargetColumns = append(clause.TargetColumns, colIdent.Path())
+			quoted := false
+			for _, q := range colIdent.quotedParts {
+				if q {
+					quoted = true
+					break
+				}
+			}
+			clause.TargetColumnsQuoted = append(clause.TargetColumnsQuoted, quoted)
 			if p.cur.Kind != TokComma {
 				break
 			}

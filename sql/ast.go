@@ -256,12 +256,13 @@ const (
 //	ON CONFLICT [(target_col, ...) [WHERE index_predicate] | ON CONSTRAINT constraint_name]
 //	DO NOTHING | DO UPDATE SET ... [WHERE update_predicate]
 type OnConflictClause struct {
-	TargetColumns  []string
-	TargetWhere    Expr
-	ConstraintName string
-	Action         OnConflictAction
-	Assignments    []Assignment
-	Where          Expr
+	TargetColumns       []string
+	TargetColumnsQuoted []bool
+	TargetWhere         Expr
+	ConstraintName      string
+	Action              OnConflictAction
+	Assignments         []Assignment
+	Where               Expr
 }
 
 // InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [ON CONFLICT ...] [RETURNING ...].

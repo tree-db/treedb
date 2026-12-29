@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
@@ -1781,7 +1782,410 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
 }
 
+type flatJSONField struct {
+	ks, ke int
+	vs, ve int
+	kind   byte // 's' string, 'n' number, 't' true, 'f' false, 'z' null
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func isJSONSafePlainASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func scanFlatJSONString(b []byte, i int) (start, end, next int, ok bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, 0, 0, false
+	}
+	start = i + 1
+	hasNonASCII := false
+	for j := start; j < len(b); j++ {
+		c := b[j]
+		if c == '"' {
+			if hasNonASCII && !utf8.Valid(b[start:j]) {
+				return 0, 0, 0, false
+			}
+			return start, j, j + 1, true
+		}
+		if c < 0x20 || c == '\\' {
+			return 0, 0, 0, false
+		}
+		if c >= 0x80 {
+			hasNonASCII = true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func scanFlatJSONNumber(b []byte, i int) (int, bool) {
+	n := len(b)
+	if i < n && b[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return 0, false
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < n && b[i] == '.' {
+		i++
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func scanFlatJSONValue(b []byte, i int) (kind byte, start, end, next int, ok bool) {
+	if i >= len(b) {
+		return 0, 0, 0, 0, false
+	}
+	switch b[i] {
+	case '"':
+		s, e, nx, valid := scanFlatJSONString(b, i)
+		return 's', s, e, nx, valid
+	case 't':
+		if i+4 <= len(b) && string(b[i:i+4]) == "true" {
+			return 't', i, i + 4, i + 4, true
+		}
+	case 'f':
+		if i+5 <= len(b) && string(b[i:i+5]) == "false" {
+			return 'f', i, i + 5, i + 5, true
+		}
+	case 'n':
+		if i+4 <= len(b) && string(b[i:i+4]) == "null" {
+			return 'z', i, i + 4, i + 4, true
+		}
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		e, valid := scanFlatJSONNumber(b, i)
+		return 'n', i, e, e, valid
+	}
+	return 0, 0, 0, 0, false
+}
+
+// scanFlatJSONFields validates and indexes a flat JSON object (scalar values
+// only, unescaped strings, valid UTF-8, no duplicate keys, no trailing bytes)
+// into dst without allocating. Returns ok=false on any unsupported construct or
+// syntax error so callers fall back to json.NewDecoder with UseNumber().
+func scanFlatJSONFields(current []byte, dst []flatJSONField) ([]flatJSONField, bool) {
+	i := skipJSONWS(current, 0)
+	if i >= len(current) || current[i] != '{' {
+		return nil, false
+	}
+	i = skipJSONWS(current, i+1)
+	if i >= len(current) {
+		return nil, false
+	}
+	n := 0
+	if current[i] == '}' {
+		if skipJSONWS(current, i+1) != len(current) {
+			return nil, false
+		}
+		return dst[:0], true
+	}
+	for {
+		if n >= len(dst) {
+			return nil, false
+		}
+		ks, ke, next, ok := scanFlatJSONString(current, i)
+		if !ok {
+			return nil, false
+		}
+		keyBytes := current[ks:ke]
+		for j := 0; j < n; j++ {
+			prev := dst[j]
+			if bytes.Equal(current[prev.ks:prev.ke], keyBytes) {
+				return nil, false
+			}
+		}
+		i = skipJSONWS(current, next)
+		if i >= len(current) || current[i] != ':' {
+			return nil, false
+		}
+		i = skipJSONWS(current, i+1)
+		kind, vs, ve, vnext, ok := scanFlatJSONValue(current, i)
+		if !ok {
+			return nil, false
+		}
+		dst[n] = flatJSONField{ks: ks, ke: ke, vs: vs, ve: ve, kind: kind}
+		n++
+		i = skipJSONWS(current, vnext)
+		if i >= len(current) {
+			return nil, false
+		}
+		if current[i] == '}' {
+			if skipJSONWS(current, i+1) != len(current) {
+				return nil, false
+			}
+			return dst[:n], true
+		}
+		if current[i] != ',' {
+			return nil, false
+		}
+		i = skipJSONWS(current, i+1)
+	}
+}
+
+func canSpliceFlatJSONOps(ops []compiledUpdateOp) bool {
+	if len(ops) > 32 {
+		return false
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.IsVec || strings.IndexByte(op.Path, '.') >= 0 || !isJSONSafePlainASCII([]byte(op.Path)) {
+			return false
+		}
+		for j := i + 1; j < len(ops); j++ {
+			if ops[j].Path == op.Path {
+				return false
+			}
+		}
+		switch op.Kind {
+		case updateOpSet:
+			if op.RowCol != nil {
+				switch op.RowCol.Type {
+				case collections.RowColJSON, collections.RowColBytes, collections.RowColFloat32Vector, collections.RowColFloat64:
+					return false
+				}
+			}
+			switch op.Val.Kind {
+			case query.KindMissing, query.KindNull, query.KindBool, query.KindInt64, query.KindUint64:
+			case query.KindString:
+				if !isJSONSafePlainASCII(op.Val.Bytes) {
+					return false
+				}
+			default:
+				return false
+			}
+		case updateOpInc:
+			if op.IsFloat {
+				return false
+			}
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColFloat64 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func appendFlatJSONSetVal(dst []byte, op compiledUpdateOp) ([]byte, error) {
+	if op.Val.IsNullOrMissing() {
+		if op.RowCol != nil && !op.RowCol.Nullable {
+			return nil, errDocNotNullViolation(op.RowCol.Name)
+		}
+		return append(dst, "null"...), nil
+	}
+	switch op.Val.Kind {
+	case query.KindBool:
+		if op.Val.Bool {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
+	case query.KindInt64:
+		return strconv.AppendInt(dst, op.Val.I64, 10), nil
+	case query.KindUint64:
+		return strconv.AppendUint(dst, op.Val.U64, 10), nil
+	case query.KindString:
+		dst = append(dst, '"')
+		dst = append(dst, op.Val.Bytes...)
+		return append(dst, '"'), nil
+	default:
+		return dst, fmt.Errorf("unsupported flat JSON set value kind %d", op.Val.Kind)
+	}
+}
+
+func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, error) {
+	if !canSpliceFlatJSONOps(ops) {
+		return nil, false, false, nil
+	}
+	var matchedMask uint32
+	out := make([]byte, 0, len(current)+len(ops)*16+2)
+	out = append(out, '{')
+	for fi, f := range fields {
+		if fi > 0 {
+			out = append(out, ',')
+		}
+		keyBytes := current[f.ks:f.ke]
+		out = append(out, '"')
+		out = append(out, keyBytes...)
+		out = append(out, '"', ':')
+		opIdx := -1
+		for oi := range ops {
+			if len(ops[oi].Path) == len(keyBytes) && string(keyBytes) == ops[oi].Path {
+				opIdx = oi
+				break
+			}
+		}
+		if opIdx < 0 {
+			if f.kind == 's' {
+				out = append(out, current[f.vs-1:f.ve+1]...)
+			} else {
+				out = append(out, current[f.vs:f.ve]...)
+			}
+			continue
+		}
+		matchedMask |= 1 << uint(opIdx)
+		op := ops[opIdx]
+		if op.Kind == updateOpSet {
+			var err error
+			out, err = appendFlatJSONSetVal(out, op)
+			if err != nil {
+				return nil, false, true, err
+			}
+			continue
+		}
+		if f.kind == 'z' {
+			out = append(out, "null"...)
+			continue
+		}
+		if f.kind != 'n' {
+			return nil, false, false, nil
+		}
+		valBytes := current[f.vs:f.ve]
+		var (
+			next any
+			err  error
+		)
+		if i, iErr := strconv.ParseInt(string(valBytes), 10, 64); iErr == nil {
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
+				next, err = applyUint64Inc(uint64(i), op)
+			} else {
+				next, err = applyInt64Inc(i, op)
+			}
+			if err != nil {
+				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+					return nil, false, true, wrapDocIntRangeErr(err)
+				}
+				return nil, false, true, err
+			}
+		} else if u, uErr := strconv.ParseUint(string(valBytes), 10, 64); uErr == nil {
+			next, err = applyUint64Inc(u, op)
+			if err != nil {
+				return nil, false, true, err
+			}
+		} else {
+			return nil, false, false, nil
+		}
+		if err := checkDocSignedIncResult(op, next); err != nil {
+			return nil, false, true, err
+		}
+		switch nv := next.(type) {
+		case int64:
+			out = strconv.AppendInt(out, nv, 10)
+		case uint64:
+			out = strconv.AppendUint(out, nv, 10)
+		default:
+			return nil, false, false, nil
+		}
+	}
+	wrote := len(fields)
+	for oi := range ops {
+		if matchedMask&(1<<uint(oi)) != 0 || ops[oi].Kind != updateOpSet {
+			continue
+		}
+		if wrote > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, '"')
+		out = append(out, ops[oi].Path...)
+		out = append(out, '"', ':')
+		var err error
+		out, err = appendFlatJSONSetVal(out, ops[oi])
+		if err != nil {
+			return nil, false, true, err
+		}
+		wrote++
+	}
+	out = append(out, '}')
+	return out, !bytes.Equal(current, out), true, nil
+}
+
+func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
+	m := make(map[string]any, len(fields))
+	for _, f := range fields {
+		var val any
+		switch f.kind {
+		case 's':
+			val = string(current[f.vs:f.ve])
+		case 'n':
+			val = json.Number(string(current[f.vs:f.ve]))
+		case 't':
+			val = true
+		case 'f':
+			val = false
+		case 'z':
+			val = nil
+		}
+		m[string(current[f.ks:f.ke])] = val
+	}
+	return m
+}
+
 func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
+	var fieldBuf [32]flatJSONField
+	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
+		if len(domChecks) == 0 {
+			if out, changed, handled, err := trySpliceFlatJSONFields(current, fields, ops); handled {
+				return out, changed, err
+			}
+		}
+		m := buildFlatJSONMap(current, fields)
+		if err := applyOpsToMap(m, ops); err != nil {
+			return nil, false, err
+		}
+		if len(domChecks) > 0 {
+			if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+				return nil, false, err
+			}
+		}
+		out, err := json.Marshal(m)
+		if err != nil {
+			return nil, false, err
+		}
+		return out, !bytes.Equal(current, out), nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
@@ -2877,31 +3281,96 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []b
 	}
 }
 
+// sanitizeForBSON converts uint64 values to BSON-safe representations (int64,
+// bson.Decimal128, or float64) using copy-on-write so inputs with no uint64
+// anywhere allocate zero bytes.
+//
+// Ownership invariant: all 3 callers (buildBSONSetFields,
+// patchBSONDocumentWithDomainChecks, encodeMapForFormat) pass the returned
+// value straight to convertJSONNumbersForBSON, which mutates owned maps and
+// slices in place.
 func sanitizeForBSON(v any) any {
 	switch x := v.(type) {
 	case uint64:
-		if x <= math.MaxInt64 {
-			return int64(x)
-		}
-		if d, err := bson.ParseDecimal128(strconv.FormatUint(x, 10)); err == nil {
-			return d
-		}
-		return float64(x)
+		return sanitizeUint64ForBSON(x)
 	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			out[i] = sanitizeForBSON(elem)
+		if out, changed := sanitizeForBSONSlice(x); changed {
+			return out
 		}
-		return out
+		return v
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = sanitizeForBSON(val)
+		if out, changed := sanitizeForBSONMap(x); changed {
+			return out
 		}
-		return out
+		return v
 	default:
 		return v
 	}
+}
+
+func sanitizeUint64ForBSON(x uint64) any {
+	if x <= math.MaxInt64 {
+		return int64(x)
+	}
+	if d, err := bson.ParseDecimal128(strconv.FormatUint(x, 10)); err == nil {
+		return d
+	}
+	return float64(x)
+}
+
+func sanitizeForBSONElem(v any) (any, bool) {
+	switch x := v.(type) {
+	case uint64:
+		return sanitizeUint64ForBSON(x), true
+	case []any:
+		if out, changed := sanitizeForBSONSlice(x); changed {
+			return out, true
+		}
+		return nil, false
+	case map[string]any:
+		if out, changed := sanitizeForBSONMap(x); changed {
+			return out, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeForBSONSlice(x []any) ([]any, bool) {
+	var out []any
+	for i, elem := range x {
+		if se, changed := sanitizeForBSONElem(elem); changed {
+			if out == nil {
+				out = make([]any, len(x))
+				copy(out, x)
+			}
+			out[i] = se
+		}
+	}
+	if out != nil {
+		return out, true
+	}
+	return x, false
+}
+
+func sanitizeForBSONMap(x map[string]any) (map[string]any, bool) {
+	var out map[string]any
+	for k, val := range x {
+		if sv, changed := sanitizeForBSONElem(val); changed {
+			if out == nil {
+				out = make(map[string]any, len(x))
+				for k2, v2 := range x {
+					out[k2] = v2
+				}
+			}
+			out[k] = sv
+		}
+	}
+	if out != nil {
+		return out, true
+	}
+	return x, false
 }
 
 func sanitizeForJSON(v any) (any, bool) {

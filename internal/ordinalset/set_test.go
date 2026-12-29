@@ -1794,4 +1794,16 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 	if s.Count() != 1 || !s.Contains(uint64(1)<<32+7) {
 		t.Fatalf("unexpected set after Reset: count=%d", s.Count())
 	}
+
+	// Dense full-epoch run suffix clip must preserve run-level traversal.
+	dense, err := FromRange(1, uint64(1)<<32)
+	if err != nil {
+		t.Fatalf("FromRange dense: %v", err)
+	}
+	defer ReleaseSet(dense)
+	denseSuffix := AndNot(nil, dense, All(2))
+	defer ReleaseSet(denseSuffix)
+	if denseSuffix.Count() != (uint64(1)<<32)-2 || denseSuffix.Contains(1) || !denseSuffix.Contains(2) {
+		t.Fatalf("denseSuffix count=%d want %d", denseSuffix.Count(), (uint64(1)<<32)-2)
+	}
 }

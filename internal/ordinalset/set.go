@@ -1866,27 +1866,25 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 }
 
 // clipBitmapRange returns a newly pooled bitmap containing all values v in src
-// with lo <= v < hiExcl by seeking directly to lo via goaring.Cursor (never
-// scanning discarded prefix containers). Returns (nil, nil) if empty.
+// with lo <= v < hiExcl. It uses src.Ranges() for lo==0 (or when a dense suffix
+// run is detected) so compressed runs are never expanded element-by-element,
+// and seeks via goaring.Cursor when lo>0 so tiny suffixes never scan discarded
+// prefix runs. Returns (nil, nil) if empty.
 func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, error) {
 	if src == nil || src.IsEmpty() || lo >= hiExcl || lo > math.MaxUint32 {
 		return nil, nil
 	}
-	cur := src.Cursor()
-	cur.Seek(uint32(lo))
 	b := acquireBuilder()
-	var buf [256]uint32
 	var added uint64
 	var estBytes uint64
 	var lastContainer uint64 = math.MaxUint64
 	var firstErr error
-	var runLo, runHi uint64
-	flushRun := func() bool {
-		if runLo >= runHi {
+	addRange := func(rLo, rHi uint64) bool {
+		if rLo >= rHi {
 			return true
 		}
-		cStart := runLo >> 16
-		cEnd := (runHi - 1) >> 16
+		cStart := rLo >> 16
+		cEnd := (rHi - 1) >> 16
 		if cStart == lastContainer {
 			cStart++
 		}
@@ -1899,38 +1897,68 @@ func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, e
 			estBytes += containers * estBuilderBytesPerContainer
 			lastContainer = cEnd
 		}
-		b.AddRange(runLo, runHi)
-		added += runHi - runLo
-		runLo, runHi = 0, 0
+		b.AddRange(rLo, rHi)
+		added += rHi - rLo
 		return true
 	}
-	done := false
-	for !done {
-		n := cur.Fill(buf[:])
-		if n == 0 {
-			break
-		}
-		for i := 0; i < n; i++ {
-			v := uint64(buf[i])
-			if v >= hiExcl {
-				done = true
+	clipViaRanges := func(startLo uint64) {
+		for rLo, rHi := range src.Ranges() {
+			if rHi <= startLo {
+				continue
+			}
+			if rLo >= hiExcl {
 				break
 			}
-			if runHi == 0 {
-				runLo, runHi = v, v+1
-			} else if v == runHi {
-				runHi++
-			} else {
-				if !flushRun() {
-					done = true
-					break
-				}
-				runLo, runHi = v, v+1
+			if rLo < startLo {
+				rLo = startLo
+			}
+			if rHi > hiExcl {
+				rHi = hiExcl
+			}
+			if !addRange(rLo, rHi) {
+				break
 			}
 		}
 	}
-	if firstErr == nil {
-		_ = flushRun()
+
+	if lo == 0 {
+		clipViaRanges(0)
+	} else {
+		cur := src.Cursor()
+		cur.Seek(uint32(lo))
+		var buf [256]uint32
+		n := cur.Fill(buf[:])
+		if n == 0 {
+			releaseBuilder(b, 0, 0, false)
+			return nil, nil
+		}
+		if n == len(buf) {
+			// Large suffix (>= 256 values): preserve compressed run traversal
+			// via src.Ranges() rather than expanding billions of ordinals.
+			clipViaRanges(lo)
+		} else {
+			var runLo, runHi uint64
+			for i := 0; i < n; i++ {
+				v := uint64(buf[i])
+				if v >= hiExcl {
+					break
+				}
+				if runHi == 0 {
+					runLo, runHi = v, v+1
+				} else if v == runHi {
+					runHi++
+				} else {
+					if !addRange(runLo, runHi) {
+						runLo, runHi = 0, 0
+						break
+					}
+					runLo, runHi = v, v+1
+				}
+			}
+			if firstErr == nil && runLo < runHi {
+				_ = addRange(runLo, runHi)
+			}
+		}
 	}
 	if firstErr != nil {
 		releaseBuilder(b, 0, added, true)

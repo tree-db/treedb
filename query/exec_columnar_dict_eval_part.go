@@ -2069,8 +2069,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerCodeCountsZeroedCap = make([]int, workers)
 		workerActiveCodes         = make([][]uint32, workers)
 		workerSelRows             = make([][]int, workers)
-		workerLutScratch          = make([][]uint8, workers)
-		workerLutTmp              = make([][]uint8, workers)
+		workerPartLUTs            = make([]columnarPartLUTCache, workers)
 		workerRowArenas           = make([]ByteArena, workers)
 	)
 
@@ -2079,6 +2078,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
 	}
 	for w := 0; w < workers; w++ {
+		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
 		if tinyBudget {
 			workerParts[w] = &dictEvalWorkerParts{}
 			continue
@@ -2116,17 +2116,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				workerCodeCounts[w] = nil
 			}
 		}
-		for w := range workerLutScratch {
-			if workerLutScratch[w] != nil {
-				releaseUint8Slab(workerLutScratch[w])
-				workerLutScratch[w] = nil
-			}
-		}
-		for w := range workerLutTmp {
-			if workerLutTmp[w] != nil {
-				releaseUint8Slab(workerLutTmp[w])
-				workerLutTmp[w] = nil
-			}
+		for w := range workerPartLUTs {
+			workerPartLUTs[w].release()
 		}
 		for w := range workerParts {
 			releaseDictEvalWorkerParts(workerParts[w], &curMem)
@@ -2433,28 +2424,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if dictLen == 0 {
 					return nil
 				}
-				if cap(workerLutScratch[workerID]) < dictLen {
-					if workerLutScratch[workerID] != nil {
-						releaseUint8Slab(workerLutScratch[workerID])
-					}
-					workerLutScratch[workerID] = acquireUint8Slab(dictLen)
-				} else {
-					workerLutScratch[workerID] = workerLutScratch[workerID][:dictLen]
+				lut, lutErr := workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				if lutErr != nil {
+					return lutErr
 				}
-				lut := workerLutScratch[workerID]
 				if buildDictPredLUT(keyCol, &fastFilter[0], lut) == 0 {
 					return nil
 				}
 				if len(fastFilter) > 1 {
-					if cap(workerLutTmp[workerID]) < dictLen {
-						if workerLutTmp[workerID] != nil {
-							releaseUint8Slab(workerLutTmp[workerID])
-						}
-						workerLutTmp[workerID] = acquireUint8Slab(dictLen)
-					} else {
-						workerLutTmp[workerID] = workerLutTmp[workerID][:dictLen]
+					tmp, tmpErr := workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					if tmpErr != nil {
+						return tmpErr
 					}
-					tmp := workerLutTmp[workerID]
 					for pi := 1; pi < len(fastFilter); pi++ {
 						if buildDictPredLUT(keyCol, &fastFilter[pi], tmp) == 0 {
 							return nil
@@ -2482,12 +2463,21 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				{
-					var ok bool
-					matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, &workerLutScratch[workerID], cp.opts.NullSemantics)
+					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+						return budgetErr
+					}
 					if !ok {
 						fallbackNeeded.Store(true)
 						return collections.ErrColumnQueryPlanUnsupported
 					}
+					if impossible {
+						return nil
+					}
+					if allTrue || len(order) == 0 {
+						goto doneFilter
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
 				}
 			haveMatched:
 				workerSelRows[workerID] = matched[:0]
@@ -2495,6 +2485,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return nil
 				}
 				filtered = true
+			doneFilter:
 			}
 		}
 
@@ -3120,6 +3111,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		return nil
 	})
 	preFilter.release()
+	for w := range workerPartLUTs {
+		workerPartLUTs[w].release()
+	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
 			return nil, false, nil

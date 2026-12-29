@@ -6514,7 +6514,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workerPartTrack     = make([]globalStrDistinctPartTracker, workers)
 		workerRegSnap       = make([]globalStrDictRefView, workers)
 		workerSelRows       = make([][]int, workers)
-		workerLutScratch    = make([][]uint8, workers)
+		workerPartLUTs      = make([]columnarPartLUTCache, workers)
 		workerParts         = make([]*globalStrDistinctWorkerParts, workers)
 		workerCompSets      = make([]*globalStrDistinctPhase2Set, workers)
 		workerRefCompSets   = make([]*globalStrDictRefSet, workers)
@@ -6524,6 +6524,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
 	}
 	for w := 0; w < workers; w++ {
+		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
 		if tinyBudget {
 			workerParts[w] = &globalStrDistinctWorkerParts{}
 			continue
@@ -6642,6 +6643,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 
 	defer func() {
+		for w := range workerPartLUTs {
+			workerPartLUTs[w].release()
+		}
 		for w := range workerCompSets {
 			releaseCompSet(w)
 		}
@@ -7093,20 +7097,32 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			selIn := workerSelRows[workerID][:0]
 			if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+				workerSelRows[workerID] = matched[:0]
+				if len(matched) == 0 {
+					return nil
+				}
+				filtered = true
 			} else {
-				lutPtr := &workerLutScratch[workerID]
-				var ok bool
-				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, lutPtr, cp.opts.NullSemantics)
+				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+				if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+					return budgetErr
+				}
 				if !ok {
 					fallbackNeeded.Store(true)
 					return collections.ErrColumnQueryPlanUnsupported
 				}
+				if impossible {
+					return nil
+				}
+				if !allTrue && len(order) > 0 {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+					workerSelRows[workerID] = matched[:0]
+					if len(matched) == 0 {
+						return nil
+					}
+					filtered = true
+				}
 			}
-			workerSelRows[workerID] = matched[:0]
-			if len(matched) == 0 {
-				return nil
-			}
-			filtered = true
 		}
 
 		nullable := col.Valid != nil || col.Missing != nil
@@ -7717,6 +7733,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	})
 	preFilter.release()
+	for w := range workerPartLUTs {
+		workerPartLUTs[w].release()
+	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
 			return nil, false, nil

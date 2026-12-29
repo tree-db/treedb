@@ -1472,6 +1472,7 @@ func TestColumnarPreFilterAndDocIDRowsLUTBudget_1875(t *testing.T) {
 			"retained_payload": "non-column",
 			"profile_support": "benchmark-relaxed",
 			"columns": [
+				{"name": "RowNum", "path": "RowNum", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
 				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
 			]
 		}
@@ -1485,14 +1486,37 @@ func TestColumnarPreFilterAndDocIDRowsLUTBudget_1875(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open col: %v", err)
 	}
-	ids := make([][]byte, 512)
-	docs := make([][]byte, 512)
+	const numRows = 4096
+	ids := make([][]byte, numRows)
+	docs := make([][]byte, numRows)
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("id-%04d", i))
-		docs[i] = []byte(fmt.Sprintf(`{"Title":"unique-title-%04d"}`, i))
+		docs[i] = []byte(fmt.Sprintf(`{"RowNum":%d,"Title":"unique-title-%04d"}`, i, i))
 	}
 	if _, err := col.InsertBatch(ids, docs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Budget cap (2048 B) admits staging the single matching row + doc ID, but
+	// is strictly smaller than the 4096-entry dictionary LUT (4096 B).
+	const midCap = 2048
+	controlPlan := QueryPlan{
+		Filter: Eq(Field("RowNum"), Lit(Int64Value(0))),
+		PostProject: []NamedExpr{
+			{Name: "Title", Expr: Field("Title")},
+		},
+	}
+	cpControl, err := Compile(col, mgr, controlPlan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        1,
+		OmitRowID:      false,
+		MaxMemoryBytes: midCap,
+	})
+	if err != nil {
+		t.Fatalf("compile control: %v", err)
+	}
+	ctrlRes, err := cpControl.Execute(ctx)
+	if err != nil || len(ctrlRes.Rows) != 1 {
+		t.Fatalf("doc-ID execColumnarRows same-cap control: rows=%d err=%v, want (1, nil)", len(ctrlRes.Rows), err)
 	}
 	plan := QueryPlan{
 		Filter: Like(Field("Title"), "%unique-title-0000%"),
@@ -1504,7 +1528,7 @@ func TestColumnarPreFilterAndDocIDRowsLUTBudget_1875(t *testing.T) {
 		NullSemantics:  NullSemanticsSQL,
 		Workers:        1,
 		OmitRowID:      false,
-		MaxMemoryBytes: 64,
+		MaxMemoryBytes: midCap,
 	})
 	if err != nil {
 		t.Fatalf("compile tight: %v", err)

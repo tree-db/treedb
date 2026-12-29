@@ -364,6 +364,11 @@ func (c *columnarPartLUTCache) takeBudgetErr() error {
 }
 
 func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
+	if i >= len(c.lutBufs) {
+		next := make([][]uint8, i+1)
+		copy(next, c.lutBufs)
+		c.lutBufs = next
+	}
 	if len(c.accounted) < len(c.lutBufs) {
 		next := make([]int64, len(c.lutBufs))
 		copy(next, c.accounted)

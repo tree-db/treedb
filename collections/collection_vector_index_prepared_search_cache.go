@@ -339,7 +339,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 				return nil, response, acquireStats, err
 			}
 		}
-		cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(database)
+		cipherStamp := resolveHandleColumnAssetCipherStamp(database)
 		// Fast path: check for a valid, already-built cache entry under RLock
 		// so concurrent searches do not serialize on vectorBufferedSearchMu.
 		c.vectorBufferedSearchMu.RLock()
@@ -436,13 +436,17 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		var oldEntryCipherStamp columnAssetCipherStamp
 		var oldCloseDone chan struct{}
 		var oldCloseBase columnVectorGraphSharedPreparedSearchKey
+		var cipher *crypto.FrameCipher
+		cipherBound := true
 		if database != nil {
-			// Verify the sampled cipher stamp is still authoritative atomically
+			// Resolve the full cipher policy only on cache miss, atomically
 			// under vectorBufferedSearchMu -> explicitColumnAssetCiphersMu.RLock
-			// so a delayed caller cannot evict a keeper built for a newer stamp.
+			// so warm hits avoid cipher/ring allocations and a delayed caller
+			// cannot evict a keeper built for a newer stamp.
 			explicitColumnAssetCiphersMu.RLock()
-			currentStamp := resolveHandleColumnAssetCipherStampLocked(database)
-			if currentStamp != cipherStamp {
+			var buildStamp columnAssetCipherStamp
+			cipher, cipherBound, buildStamp = resolveHandleColumnAssetCipherWithStampLocked(database)
+			if buildStamp != cipherStamp {
 				explicitColumnAssetCiphersMu.RUnlock()
 				c.vectorBufferedSearchMu.Unlock()
 				continue

@@ -57,6 +57,7 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		return nil, errors.Join(ErrVectorIndexSnapshotMismatch, pin.Close())
 	}
 	def := b.view.Catalog.meta.VectorIndexes[0]
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      b.graph,
@@ -64,8 +65,11 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		quantizedAssetStatus:       make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		useResourceQuantizedAssets: opts.UseResourceQuantizedAssets,
 		skipQuantizedAssets:        opts.SkipQuantizedAssets,
+		cipher:                     cipher,
+		cipherBound:                cipherBound,
+		cipherStamp:                cipherStamp,
 	}
-	capability, err := b.acquireServingHolderWithOwnedPin(ctx, c, pin, limits)
+	capability, err := b.acquireServingHolderWithOwnedPinAndBuildModeAndCipher(ctx, c, pin, limits, false, nil, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		_ = reader.Close()
 		return nil, err
@@ -74,7 +78,11 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		return nil, errors.Join(err, capability.Close(), reader.Close())
 	}
 	if !reader.skipQuantizedAssets {
-		c.prepareColumnVectorGraphQuantizedAssetsForReader(reader, b.view)
+		view := b.view
+		view.cipher = cipher
+		view.cipherBound = cipherBound
+		view.cipherStamp = cipherStamp
+		c.prepareColumnVectorGraphQuantizedAssetsForReader(reader, view)
 	}
 	return reader, nil
 }

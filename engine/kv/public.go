@@ -653,10 +653,31 @@ func (db *DB) captureReadOwners() (*caching.DB, *db.DB, error) {
 }
 
 func (db *DB) beginPublicOperation() error {
+	return db.beginPublicOperationContext(context.Background())
+}
+
+func (db *DB) beginPublicOperationContext(ctx context.Context) error {
 	if db == nil {
 		return ErrClosed
 	}
-	db.lifecycleMu.RLock()
+	if ctx == nil || ctx.Done() == nil {
+		db.lifecycleMu.RLock()
+	} else {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !db.lifecycleMu.TryRLock() {
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for !db.lifecycleMu.TryRLock() {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+				}
+			}
+		}
+	}
 	if db.cached == nil && db.backend == nil {
 		db.lifecycleMu.RUnlock()
 		return ErrClosed
@@ -3001,7 +3022,7 @@ func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := db.beginPublicOperation(); err != nil {
+	if err := db.beginPublicOperationContext(ctx); err != nil {
 		return err
 	}
 	defer db.lifecycleMu.RUnlock()
@@ -3022,7 +3043,7 @@ func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := db.beginPublicOperation(); err != nil {
+	if err := db.beginPublicOperationContext(ctx); err != nil {
 		return err
 	}
 	defer db.lifecycleMu.RUnlock()
@@ -3067,15 +3088,19 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 		preScan := db.backend.StartCommandWALClosedSegmentPreScan()
 		refreshErr := db.refreshPublicCommandWALCheckpointFallbackContext(ctx)
 		if refreshErr != nil {
-			preScan.Close()
+			if errors.Is(refreshErr, context.Canceled) || errors.Is(refreshErr, context.DeadlineExceeded) || ctx.Err() != nil {
+				preScan.Abandon()
+			} else {
+				preScan.Close()
+			}
 			return refreshErr
 		}
 		if err := ctx.Err(); err != nil {
-			preScan.Close()
+			preScan.Abandon()
 			return err
 		}
 		if err := db.cached.RunDeferredCommandWALCheckpointCleanup(true, func() error {
-			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
+			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(ctx, true, preScan)
 		}, preScan.Close); err != nil {
 			return err
 		}

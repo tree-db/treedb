@@ -4150,3 +4150,226 @@ func TestHybridPreflightReusesLeasedCodePlaneAcrossCipherChange(t *testing.T) {
 		}
 	})
 }
+
+func TestTypedGraphReaderCapturesCipherForLazyCodePlaneLoad(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	fc := testTCAFrameCipher(t, 192, 0x94)
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+		Name:                "embedding.scalar_u8.legacy",
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+	}}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+	retained := [][]byte{[]byte(`{"id":"a"}`), []byte(`{"id":"b"}`), []byte(`{"id":"c"}`)}
+	columns := []TypedColumnBatch{
+		{Name: "embedding", Float32Vectors: [][]float32{{1, 0, 0, 0, 0, 0, 0, 0}, {0.9, 0.1, 0, 0, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}}},
+		{Name: "content", Strings: []string{"a", "b", "c"}},
+		{Name: "user", Strings: []string{"u", "u", "u"}},
+		{Name: "path", Strings: []string{"p", "p", "p"}},
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	serveOpts := typedGraphPublicTestOptions()
+	if err := col.EnsureColumnGraphServing(context.Background(), "embedding_graph", serveOpts); errors.Is(err, errColumnVectorGraphSharedPreparedSearchNotEligible) {
+		t.Skip("typed shared prepared holder is unavailable on this host")
+	} else if err != nil {
+		t.Fatalf("EnsureColumnGraphServing: %v", err)
+	}
+	limits := serveOpts.Owners
+
+	// Open reader while fc is registered, BEFORE lazy code-plane load.
+	owner1, err := col.openTypedGraphReadOwnerWithContext(context.Background(), limits)
+	if err != nil {
+		t.Fatalf("openTypedGraphReadOwnerWithContext(1): %v", err)
+	}
+	defer func() { _ = owner1.Close() }()
+
+	// Unregister fc mid-reader before lazy code-plane load runs.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	registered = false
+
+	// Existing reader MUST use its open-time captured cipher to load the lazy code plane.
+	if err := owner1.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); err != nil {
+		t.Fatalf("lazy code-plane load on existing reader after unregister failed: %v", err)
+	}
+
+	// A new reader opened after unregister MUST fail closed.
+	owner2, err := col.openTypedGraphReadOwnerWithContext(context.Background(), limits)
+	if err == nil {
+		defer func() { _ = owner2.Close() }()
+		if attachErr := owner2.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); attachErr == nil {
+			t.Fatal("expected new reader after cipher unregister to fail closed")
+		}
+	}
+
+	t.Run("zero_row_lazy_validation_uses_captured_cipher", func(t *testing.T) {
+		dir2 := t.TempDir()
+		if err := backenddb.SaveFormatConfig(dir2, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			t.Fatalf("SaveFormatConfig: %v", err)
+		}
+		d2 := openCollectionCommandWALDB(t, dir2)
+		defer func() { _ = d2.Close() }()
+
+		fcZero := testTCAFrameCipher(t, 193, 0x95)
+		RegisterColumnAssetCipher(d2.ColumnAssetRootDir(), fcZero)
+		zeroReg := true
+		defer func() {
+			if zeroReg {
+				UnregisterColumnAssetCipher(d2.ColumnAssetRootDir())
+			}
+		}()
+
+		meta2 := typedMinimaCollectionMeta()
+		meta2.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+			Name:                "embedding.scalar_u8.legacy",
+			ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+		}}
+		mgr2 := NewCollectionManager(d2)
+		if _, err := mgr2.CreateCollection(&meta2); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col2, err := mgr2.OpenCollection(meta2.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col2.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		limits2 := typedGraphPublicTestOptions().Owners
+		installTypedGraphServingStateForInternalTest(t, col2, "embedding_graph", limits2)
+
+		ownerZero, err := col2.openTypedGraphReadOwnerWithContext(context.Background(), limits2)
+		if err != nil {
+			t.Fatalf("openTypedGraphReadOwnerWithContext(zero): %v", err)
+		}
+		defer func() { _ = ownerZero.Close() }()
+
+		// Unregister before first zero-row validation call.
+		UnregisterColumnAssetCipher(d2.ColumnAssetRootDir())
+		zeroReg = false
+
+		if err := ownerZero.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); err != nil {
+			t.Fatalf("zero-row validation on already-open reader after unregister failed: %v", err)
+		}
+	})
+}
+
+func TestPreparedSearchCacheWarmHitUsesStampOnlyZeroAlloc(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	fc := testTCAFrameCipher(t, 194, 0x96)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+	_, _, fullStamp := resolveHandleColumnAssetCipherWithStamp(rw)
+	stampOnly := resolveHandleColumnAssetCipherStamp(rw)
+	if stampOnly != fullStamp {
+		t.Fatalf("resolveHandleColumnAssetCipherStamp=%+v != full=%+v", stampOnly, fullStamp)
+	}
+
+	col := &Collection{db: rw, name: "vec_stamp_cache"}
+	slot := collectionVectorIndexPreparedSearchCacheSlot{
+		indexName: "embedding_graph",
+		family:    collectionVectorIndexPreparedSearchFamilyQuantized,
+	}
+	commitSeq, systemRoot := dbCommitSeqAndSystemRoot(rw)
+	if commitSeq == 0 {
+		commitSeq = 1
+	}
+	if systemRoot == 0 {
+		systemRoot = 1
+	}
+	wantStamp := fullStamp
+	var builds int
+	buildFn := func(gotCipher *crypto.FrameCipher, gotBound bool, gotStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		builds++
+		if !gotBound || gotStamp != wantStamp {
+			return nil, VectorIndexSearchResponse{}, fmt.Errorf("unexpected build cipher policy: cipher=%v bound=%t stamp=%+v want=%+v", gotCipher, gotBound, gotStamp, wantStamp)
+		}
+		if wantStamp != (columnAssetCipherStamp{}) && gotCipher == nil {
+			return nil, VectorIndexSearchResponse{}, errors.New("expected non-nil cipher for registered explicit stamp")
+		}
+		return &collectionVectorIndexPreparedSearch{
+			family:                 collectionVectorIndexPreparedSearchFamilyQuantized,
+			commitSeq:              commitSeq,
+			systemRoot:             systemRoot,
+			searcher:               &VectorIndexSearcher{snapshot: rw.AcquireSnapshot()},
+			primaryQuantizedReader: &columnVectorGraphPhysicalRowReader{},
+		}, VectorIndexSearchResponse{}, nil
+	}
+	defer func() {
+		col.vectorBufferedSearchMu.Lock()
+		for k, entry := range col.vectorBufferedSearch {
+			if entry != nil && entry.prepared != nil {
+				_ = entry.prepared.Close()
+			}
+			delete(col.vectorBufferedSearch, k)
+		}
+		col.vectorBufferedSearchMu.Unlock()
+	}()
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(VectorIndexSearchOptions{IndexName: "embedding_graph"}, slot, buildFn, rw, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false); err != nil {
+		t.Fatalf("initial cache miss build: %v", err)
+	}
+	if builds != 1 {
+		t.Fatalf("expected 1 build, got %d", builds)
+	}
+	// Warm hit must not call buildFn.
+	_, _, stats, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(VectorIndexSearchOptions{IndexName: "embedding_graph"}, slot, buildFn, rw, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false)
+	if err != nil {
+		t.Fatalf("warm cache hit: %v", err)
+	}
+	if builds != 1 || stats.HNSWSearchPackCacheHits != 1 {
+		t.Fatalf("expected warm hit without rebuild: builds=%d hits=%d", builds, stats.HNSWSearchPackCacheHits)
+	}
+	// Rotating explicit cipher changes the stamp and triggers a fresh build with the new policy.
+	fc2 := testTCAFrameCipher(t, 195, 0x97)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc2)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	wantStamp = resolveHandleColumnAssetCipherStamp(rw)
+	if wantStamp == fullStamp {
+		t.Fatal("expected rotated explicit cipher to change cipher stamp")
+	}
+	_, _, stats2, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(VectorIndexSearchOptions{IndexName: "embedding_graph"}, slot, buildFn, rw, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false)
+	if err != nil {
+		t.Fatalf("post-rotation cache rebuild: %v", err)
+	}
+	if builds != 2 || stats2.HNSWSearchPackCacheBuilds != 1 {
+		t.Fatalf("expected rebuild on rotated stamp: builds=%d stats=%+v", builds, stats2)
+	}
+}

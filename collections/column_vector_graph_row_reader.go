@@ -97,6 +97,7 @@ type columnVectorGraphPhysicalRowReader struct {
 	validatedZeroRowCodePlanes          map[string]columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
 	cipher                              *crypto.FrameCipher
 	cipherBound                         bool
+	cipherStamp                         columnAssetCipherStamp
 	adjacencyLayerSources               *columnVectorGraphAdjacencyDirectSources
 	layer0AdjacencySource               *columnVectorGraphLayer0AdjacencyDirectSource
 	layer0AdjacencySourceUnavailable    bool
@@ -169,6 +170,9 @@ func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromView(snap *ba
 }
 
 func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromViewWithSourceAccess(snap *backenddb.Snapshot, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, view columnPhysicalScanSnapshotView, access *columnVectorGraphSourceAccess) (*columnVectorGraphSharedPreparedSearch, error) {
+	if !view.cipherBound {
+		view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
 	buildReader := &columnVectorGraphPhysicalRowReader{
 		def:                                def,
 		graph:                              graph,
@@ -177,6 +181,9 @@ func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromViewWithSourc
 		quantizedAssetStatus:               make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		skipQuantizedAssets:                true,
 		sharedPreparedLegacyScalarU8Assets: columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptors(def, view.VectorIndexState),
+		cipher:                             view.cipher,
+		cipherBound:                        view.cipherBound,
+		cipherStamp:                        view.cipherStamp,
 	}
 	success := false
 	defer func() {
@@ -234,6 +241,9 @@ func (c *Collection) openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap *ba
 			return nil, fmt.Errorf("collections: column_graph %q manifest row_count=%d physical_row_count=%d: %w", def.Name, want, got, errColumnVectorGraphManifestMismatch)
 		}
 	}
+	if !view.cipherBound {
+		view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
 	graphReader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,
@@ -242,11 +252,11 @@ func (c *Collection) openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap *ba
 		quantizedAssetStatus:       make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		useResourceQuantizedAssets: opts.UseResourceQuantizedAssets,
 		skipQuantizedAssets:        opts.SkipQuantizedAssets,
+		cipher:                     view.cipher,
+		cipherBound:                view.cipherBound,
+		cipherStamp:                view.cipherStamp,
 	}
 	if sharedEligible {
-		if !view.cipherBound {
-			view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
-		}
 		shared, err := c.acquireColumnVectorGraphSharedPreparedSearchWithCipherStamp(key, view.cipherStamp, func() (*columnVectorGraphSharedPreparedSearch, error) {
 			return c.buildColumnVectorGraphSharedPreparedSearchFromView(snap, def, graph, view)
 		})

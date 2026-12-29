@@ -741,7 +741,9 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
 			return err
 		}
-		db.waitForVacuumCutoverReadLocked()
+		if err := db.waitForVacuumCutoverReadLockedContext(ctx); err != nil {
+			return err
+		}
 		db.mu.RLock()
 		runtime := db.rootPublication
 		visible := db.state.Load()
@@ -791,7 +793,9 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
 			return err
 		}
-		db.waitForVacuumCutoverReadLocked()
+		if err := db.waitForVacuumCutoverReadLockedContext(ctx); err != nil {
+			return err
+		}
 		db.mu.RLock()
 		runtime = db.rootPublication
 		refreshed := db.state.Load()

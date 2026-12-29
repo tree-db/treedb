@@ -1765,6 +1765,20 @@ func (j *CommandJournal) CaptureCleanupSnapshot() (CommandJournalCleanupSnapshot
 	return j.cleanupSnapshotLocked()
 }
 
+// TryCaptureCleanupSnapshot opportunistically captures a cleanup snapshot
+// without blocking if the journal owner lock is contended.
+func (j *CommandJournal) TryCaptureCleanupSnapshot() (CommandJournalCleanupSnapshot, bool, error) {
+	if j == nil {
+		return CommandJournalCleanupSnapshot{}, false, errors.New("commitlog: command journal is closed")
+	}
+	if !j.mu.TryLock() {
+		return CommandJournalCleanupSnapshot{}, false, nil
+	}
+	defer j.mu.Unlock()
+	snap, err := j.cleanupSnapshotLocked()
+	return snap, true, err
+}
+
 // AppendLockAvailableForTesting probes journal exclusion without waiting. A
 // controlled caller with no other writers can sample it inside a scan hook.
 func (j *CommandJournal) AppendLockAvailableForTesting() bool {

@@ -30,6 +30,7 @@ var (
 	errSnapshotSymlink           = errors.New("objstore: symlink is not supported in snapshot staging")
 	errUnfinishedIndexSwap       = errors.New("objstore: unfinished index swap artifact present")
 	sameFileFunc                 = os.SameFile
+	stageDirLstatFunc            = os.Lstat
 	removeStageOwnerLockFunc     = removeStageOwnerLockBound
 	liveSnapshotStageAttemptHook func(attempt int) func()
 	maxValidityMarkerBytes       = int64(64 << 20)
@@ -975,11 +976,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	hasSiblingLock := useLocks
 	var (
-		stageRootDir string
-		stageDir     string
-		stageNonce   string
-		stageLockInf os.FileInfo
-		unlockStage  = func() {}
+		stageRootDir      string
+		stageDir          string
+		stageNonce        string
+		allocatedRootInfo os.FileInfo
+		stageLockInf      os.FileInfo
+		unlockStage       = func() {}
 	)
 	for allocAttempt := 0; allocAttempt < maxStageDirAllocAttempts; allocAttempt++ {
 		candRootDir, mkErr := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
@@ -988,11 +990,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", mkErr)
 		}
 		if !hasSiblingLock {
+			if rootInfo, infoErr := os.Lstat(candRootDir); infoErr == nil {
+				allocatedRootInfo = rootInfo
+			}
 			stageRootDir = candRootDir
 			stageDir = candRootDir
 			break
 		}
-		nonce, lockInfo, unlock, lockErr := acquireStageDirLock(candRootDir)
+		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockWithInfo(candRootDir)
 		if lockErr != nil {
 			_ = os.RemoveAll(candRootDir)
 			if errors.Is(lockErr, os.ErrExist) {
@@ -1004,15 +1009,22 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 		dataDir := filepath.Join(candRootDir, "data")
 		if mkDataErr := os.Mkdir(dataDir, 0o700); mkDataErr != nil {
+			lockPath := stageOwnerLockPath(candRootDir)
+			rmOwnerLock := func() error {
+				return removeStageOwnerLockFunc(lockPath, lockInfo)
+			}
+			res, rmErr := removeStageDirContentsThenDirState(candRootDir, dirInfo, nonce, "", "", nil, rmOwnerLock)
+			if rmErr == nil && res.absent && !res.lockRemoved {
+				_ = rmOwnerLock()
+			}
 			releaseRoot()
-			_ = os.RemoveAll(candRootDir)
-			_ = removeStageOwnerLockBound(stageOwnerLockPath(candRootDir), lockInfo)
 			unlock()
 			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", dataDir, mkDataErr)
 		}
 		stageRootDir = candRootDir
 		stageDir = dataDir
 		stageNonce = nonce
+		allocatedRootInfo = dirInfo
 		stageLockInf = lockInfo
 		unlockStage = unlock
 		break
@@ -1021,20 +1033,39 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		releaseRoot()
 		return "", nil, fmt.Errorf("objstore: failed to allocate unique snapshot stage dir and owner lock after %d attempts", maxStageDirAllocAttempts)
 	}
-	releaseRoot()
-	stageRootInfo, statErr := os.Lstat(stageRootDir)
-	if statErr != nil {
+	rollbackAllocatedStage := func() {
+		var rmOwnerLock func() error
+		if hasSiblingLock {
+			lockPath := stageOwnerLockPath(stageRootDir)
+			rmOwnerLock = func() error {
+				return removeStageOwnerLockFunc(lockPath, stageLockInf)
+			}
+		}
+		res, rmErr := removeStageDirContentsThenDirState(stageRootDir, allocatedRootInfo, stageNonce, "", "", nil, rmOwnerLock)
+		if rmErr == nil && hasSiblingLock && res.absent && !res.lockRemoved {
+			_ = rmOwnerLock()
+		}
+		releaseRoot()
 		unlockStage()
+	}
+	stageRootInfo, statErr := stageDirLstatFunc(stageRootDir)
+	if statErr != nil {
+		rollbackAllocatedStage()
 		return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageRootDir, statErr)
+	}
+	if allocatedRootInfo != nil && !sameFileFunc(stageRootInfo, allocatedRootInfo) {
+		rollbackAllocatedStage()
+		return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed during allocation", stageRootDir)
 	}
 	stageDirInfo := stageRootInfo
 	if stageDir != stageRootDir {
-		stageDirInfo, statErr = os.Lstat(stageDir)
+		stageDirInfo, statErr = stageDirLstatFunc(stageDir)
 		if statErr != nil {
-			unlockStage()
+			rollbackAllocatedStage()
 			return "", nil, fmt.Errorf("objstore: stat snapshot stage data dir %q: %w", stageDir, statErr)
 		}
 	}
+	releaseRoot()
 	var (
 		cleanupMu   sync.Mutex
 		dirRemoved  bool
@@ -1089,6 +1120,13 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				}
 			}
 			res, rmErr := removeStageDirContentsThenDirState(stageRootDir, stageRootInfo, stageNonce, reapDir, reapEntry, reapDirInfo, rmOwnerLock)
+			if rmErr == nil && hasSiblingLock && res.absent && !res.lockRemoved {
+				if rmLockErr := rmOwnerLock(); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+					rmErr = rmLockErr
+				} else {
+					res.lockRemoved = true
+				}
+			}
 			if releaseRootCleanup != nil {
 				releaseRootCleanup()
 			}
@@ -1096,15 +1134,15 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			reapEntry = res.reapEntry
 			reapDirInfo = res.reapDirInfo
 			if rmErr != nil {
-				if res.removed && hasSiblingLock && !res.lockRemoved {
+				if (res.removed || res.absent) && hasSiblingLock && !res.lockRemoved {
 					// Stage directory is gone, owner lock unlink failed; keep
-					// reapDir + .owner until lock removal succeeds.
+					// reapDir + .owner (if any) until lock removal succeeds.
 					dirRemoved = true
 				}
 				reportErr = rmErr
 			} else {
 				dirRemoved = true
-				if !hasSiblingLock || !res.removed || res.lockRemoved {
+				if !hasSiblingLock || (!res.removed && !res.absent) || res.lockRemoved {
 					lockRemoved = true
 				}
 			}

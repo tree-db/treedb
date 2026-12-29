@@ -6347,14 +6347,18 @@ func (db *DB) CheckpointAndConvergeCommandWALContext(ctx context.Context) error 
 	}
 	preScan := db.StartCommandWALClosedSegmentPreScan()
 	if err := db.RefreshCommandWALCheckpointFallbackContext(ctx); err != nil {
-		preScan.Close()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			preScan.Abandon()
+		} else {
+			preScan.Close()
+		}
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		preScan.Close()
+		preScan.Abandon()
 		return err
 	}
-	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
+	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(ctx, true, preScan)
 }
 
 // CheckpointWithoutCommandWALCleanup establishes the same durable boundary as
@@ -7340,21 +7344,43 @@ var testOnWaitForVacuumCutoverReadParked atomic.Pointer[func()]
 // maintenanceMu must call this first to avoid AB-BA lock inversion with
 // vacuum's writeMu.Lock reacquisition.
 func (db *DB) waitForVacuumCutoverReadLocked() {
+	_ = db.waitForVacuumCutoverReadLockedContext(context.Background())
+}
+
+// waitForVacuumCutoverReadLockedContext is waitForVacuumCutoverReadLocked with
+// cooperative cancellation. On success (nil error), db.writeMu remains
+// read-locked. On cancellation (non-nil error), db.writeMu has been released
+// and the caller must not unlock it.
+func (db *DB) waitForVacuumCutoverReadLockedContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for db != nil && db.vacuumCutoverInProgress.Load() {
 		db.vacuumCutoverGateMu.Lock()
 		done := db.vacuumCutoverDone
 		active := db.vacuumCutoverInProgress.Load() && done != nil
 		db.vacuumCutoverGateMu.Unlock()
 		if !active {
-			return
+			return nil
 		}
 		db.writeMu.RUnlock()
 		if hook := testOnWaitForVacuumCutoverReadParked.Load(); hook != nil && *hook != nil {
 			(*hook)()
 		}
-		<-done
-		db.writeMu.RLock()
+		if ctx.Done() == nil {
+			<-done
+		} else {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // checkWriteAdmissionLocked rejects writers that lost the race with Close and

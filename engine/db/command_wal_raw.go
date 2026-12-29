@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -1350,15 +1351,51 @@ func (db *DB) CleanupCommandWALCoveredSegmentsAtCheckpoint(sync bool) error {
 // CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan runs checkpoint
 // command-WAL cleanup while optionally consuming a closed-segment pre-scan
 // overlapped with fallback convergence. Always closes preScan before returning.
-func (db *DB) CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(_ bool, preScan *CommandWALClosedSegmentPreScan) error {
+func (db *DB) CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(sync bool, preScan *CommandWALClosedSegmentPreScan) error {
+	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(context.Background(), sync, preScan)
+}
+
+// CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext is
+// CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan with cooperative
+// cancellation while waiting for maintenanceMu before cleanup begins. Once
+// cleanup starts, in-flight unlink/sync work is not interrupted.
+func (db *DB) CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(ctx context.Context, _ bool, preScan *CommandWALClosedSegmentPreScan) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	abandoned := false
 	if preScan != nil {
-		defer preScan.Close()
+		defer func() {
+			if !abandoned {
+				preScan.Close()
+			}
+		}()
+	}
+	if err := ctx.Err(); err != nil {
+		if preScan != nil {
+			abandoned = true
+			preScan.Abandon()
+		}
+		return err
 	}
 	if db == nil || !db.commandWAL {
 		return nil
 	}
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		if preScan != nil {
+			abandoned = true
+			preScan.Abandon()
+		}
+		return err
+	}
 	defer db.maintenanceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		if preScan != nil {
+			abandoned = true
+			preScan.Abandon()
+		}
+		return err
+	}
 	if db.closing.Load() {
 		return ErrClosed
 	}

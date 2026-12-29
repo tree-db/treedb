@@ -166,11 +166,72 @@ func (db *DB) commandWALSealedSummaryLookup(proof *durableWALCleanupProofV1) fun
 type CommandWALClosedSegmentPreScan struct {
 	done         chan struct{}
 	closeOnce    sync.Once
+	mu           sync.Mutex
+	abandoned    bool
+	finished     bool
 	fixed        bool
 	pool         bool
 	seenLSNFloor uint64
 	entries      []preScannedClosedWALEntry
 	usable       bool
+}
+
+func closePreScannedEntries(entries []preScannedClosedWALEntry) {
+	for i := range entries {
+		if entries[i].file != nil {
+			_ = entries[i].file.Close()
+			entries[i].file = nil
+		}
+	}
+}
+
+func (p *CommandWALClosedSegmentPreScan) isAbandoned() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	abandoned := p.abandoned
+	p.mu.Unlock()
+	return abandoned
+}
+
+func (p *CommandWALClosedSegmentPreScan) finishWorker(staged []preScannedClosedWALEntry, usable bool) {
+	if p == nil {
+		closePreScannedEntries(staged)
+		return
+	}
+	p.mu.Lock()
+	p.finished = true
+	if p.abandoned || !usable {
+		p.entries = nil
+		p.usable = false
+		p.mu.Unlock()
+		closePreScannedEntries(staged)
+		return
+	}
+	p.entries = staged
+	p.usable = true
+	p.mu.Unlock()
+}
+
+// Abandon detaches the caller from an unconsumed background pre-scan without
+// waiting for the worker goroutine to finish. If the worker has already
+// finished, Abandon closes any remaining file descriptors immediately;
+// otherwise the worker closes them when it exits.
+func (p *CommandWALClosedSegmentPreScan) Abandon() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.abandoned = true
+	var toClose []preScannedClosedWALEntry
+	if p.finished {
+		toClose = p.entries
+		p.entries = nil
+		p.usable = false
+	}
+	p.mu.Unlock()
+	closePreScannedEntries(toClose)
 }
 
 // Close waits for the background pre-scan to finish and closes any unconsumed
@@ -181,12 +242,12 @@ func (p *CommandWALClosedSegmentPreScan) Close() {
 	}
 	p.closeOnce.Do(func() {
 		<-p.done
-		for i := range p.entries {
-			if p.entries[i].file != nil {
-				_ = p.entries[i].file.Close()
-				p.entries[i].file = nil
-			}
-		}
+		p.mu.Lock()
+		toClose := p.entries
+		p.entries = nil
+		p.usable = false
+		p.mu.Unlock()
+		closePreScannedEntries(toClose)
 	})
 }
 
@@ -320,7 +381,9 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 	if db == nil || !db.commandWAL || db.readOnly || runtime.GOOS == "windows" || durabilitycut.Enabled() || db.testCommandWALCleanupHooks != nil {
 		return nil
 	}
-	db.teardownMu.RLock()
+	if !db.teardownMu.TryRLock() {
+		return nil
+	}
 	if db.closing.Load() || db.commandJournal == nil || db.commandWALPoisonedError() != nil {
 		db.teardownMu.RUnlock()
 		return nil
@@ -329,12 +392,15 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		return db.startCommandWALClosedSegmentPoolPreScanLocked()
 	}
 	journal := db.commandJournal
-	snapshot, err := journal.CaptureCleanupSnapshot()
-	if err != nil || snapshot.SegmentSeq <= 1 || snapshot.PendingStableRotation != 0 || snapshot.PendingSuccessor {
+	snapshot, ok, err := journal.TryCaptureCleanupSnapshot()
+	if !ok || err != nil || snapshot.SegmentSeq <= 1 || snapshot.PendingStableRotation != 0 || snapshot.PendingSuccessor {
 		db.teardownMu.RUnlock()
 		return nil
 	}
-	db.durablePublishMu.Lock()
+	if !db.durablePublishMu.TryLock() {
+		db.teardownMu.RUnlock()
+		return nil
+	}
 	var seenLSNFloor uint64
 	if db.durableRoot.slot <= 1 {
 		seenLSNFloor = db.durableRoot.slotRecord[db.durableRoot.slot].AppliedCommandLSN
@@ -351,8 +417,15 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		defer db.teardownMu.RUnlock()
 		defer close(pre.done)
 		var staged []preScannedClosedWALEntry
+		usable := false
+		defer func() {
+			pre.finishWorker(staged, usable)
+		}()
+		if pre.isAbandoned() {
+			return
+		}
 		stageErr := journal.WithCleanupScanSnapshot(snapshot, func(current commitlog.CommandJournalCleanupSnapshot) error {
-			if current.SegmentSeq <= 1 {
+			if pre.isAbandoned() || current.SegmentSeq <= 1 {
 				return nil
 			}
 			segments, err := simpleCommandWALCleanupInventory(walDir, current)
@@ -365,6 +438,9 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			}
 			staged = make([]preScannedClosedWALEntry, 0, wanted)
 			for _, seg := range segments[:wanted] {
+				if pre.isAbandoned() {
+					return nil
+				}
 				file, err := os.Open(seg.path)
 				if err != nil {
 					return err
@@ -403,17 +479,14 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			}
 			return nil
 		})
-		if stageErr != nil || len(staged) == 0 {
-			for i := range staged {
-				if staged[i].file != nil {
-					_ = staged[i].file.Close()
-					staged[i].file = nil
-				}
-			}
+		if stageErr != nil || len(staged) == 0 || pre.isAbandoned() {
 			return
 		}
 		scanWorkers := max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged))
 		scanOne := func(entry *preScannedClosedWALEntry) {
+			if pre.isAbandoned() {
+				return
+			}
 			db.scanPreScannedClosedWALEntry(entry, maxSegmentBytes, pre.seenLSNFloor, scanWorkers)
 		}
 		if len(staged) == 1 {
@@ -429,32 +502,23 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			}
 			wg.Wait()
 		}
-		allOK := true
-		for i := range staged {
-			if staged[i].err != nil {
-				allOK = false
-				break
-			}
-		}
-		if !allOK {
-			for i := range staged {
-				if staged[i].file != nil {
-					_ = staged[i].file.Close()
-					staged[i].file = nil
-				}
-			}
+		if pre.isAbandoned() {
 			return
 		}
-		pre.entries = staged
-		pre.usable = true
+		for i := range staged {
+			if staged[i].err != nil {
+				return
+			}
+		}
+		usable = true
 	}()
 	return pre
 }
 
 func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedSegmentPreScan {
 	pool := db.commandJournalPool
-	snapshots, err := pool.CaptureCleanupSnapshots()
-	if err != nil || len(snapshots) == 0 {
+	snapshots, ok, err := pool.TryCaptureCleanupSnapshots()
+	if !ok || err != nil || len(snapshots) == 0 {
 		db.teardownMu.RUnlock()
 		return nil
 	}
@@ -472,7 +536,10 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 		db.teardownMu.RUnlock()
 		return nil
 	}
-	db.durablePublishMu.Lock()
+	if !db.durablePublishMu.TryLock() {
+		db.teardownMu.RUnlock()
+		return nil
+	}
 	var seenLSNFloor uint64
 	if db.durableRoot.slot <= 1 {
 		seenLSNFloor = db.durableRoot.slotRecord[db.durableRoot.slot].AppliedCommandLSN
@@ -489,7 +556,17 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 		defer db.teardownMu.RUnlock()
 		defer close(pre.done)
 		var staged []preScannedClosedWALEntry
+		usable := false
+		defer func() {
+			pre.finishWorker(staged, usable)
+		}()
+		if pre.isAbandoned() {
+			return
+		}
 		stageErr := pool.WithCleanupScanSnapshots(snapshots, func(current []commitlog.CommandJournalCleanupSnapshot) error {
+			if pre.isAbandoned() {
+				return nil
+			}
 			segments, err := listSegments(walDir, true)
 			if err != nil {
 				return err
@@ -515,6 +592,9 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			wanted := min(len(closed), maxOpenClosedWALCleanupSegments)
 			staged = make([]preScannedClosedWALEntry, 0, wanted)
 			for _, seg := range closed[:wanted] {
+				if pre.isAbandoned() {
+					return nil
+				}
 				file, err := os.Open(seg.path)
 				if err != nil {
 					return err
@@ -557,17 +637,14 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			}
 			return nil
 		})
-		if stageErr != nil || len(staged) == 0 {
-			for i := range staged {
-				if staged[i].file != nil {
-					_ = staged[i].file.Close()
-					staged[i].file = nil
-				}
-			}
+		if stageErr != nil || len(staged) == 0 || pre.isAbandoned() {
 			return
 		}
 		scanWorkers := max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged))
 		scanOne := func(entry *preScannedClosedWALEntry) {
+			if pre.isAbandoned() {
+				return
+			}
 			db.scanPreScannedClosedWALEntry(entry, maxSegmentBytes, pre.seenLSNFloor, scanWorkers)
 		}
 		if len(staged) == 1 {
@@ -583,19 +660,15 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			}
 			wg.Wait()
 		}
+		if pre.isAbandoned() {
+			return
+		}
 		for i := range staged {
 			if staged[i].err != nil {
-				for j := range staged {
-					if staged[j].file != nil {
-						_ = staged[j].file.Close()
-						staged[j].file = nil
-					}
-				}
 				return
 			}
 		}
-		pre.entries = staged
-		pre.usable = true
+		usable = true
 	}()
 	return pre
 }

@@ -117,6 +117,28 @@ func resolveHandleColumnAssetCipherWithStamp(db *backenddb.DB) (cipher *crypto.F
 	return resolveHandleColumnAssetCipherFromIdentityWithStamp(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
 }
 
+// resolveHandleColumnAssetCipherStamp returns the authoritative explicit
+// cipher stamp for db without allocating cipher slices or combined rings.
+func resolveHandleColumnAssetCipherStamp(db *backenddb.DB) columnAssetCipherStamp {
+	if db == nil {
+		return columnAssetCipherStamp{}
+	}
+	explicitColumnAssetCiphersMu.RLock()
+	stamp := resolveHandleColumnAssetCipherStampLocked(db)
+	explicitColumnAssetCiphersMu.RUnlock()
+	return stamp
+}
+
+// resolveHandleColumnAssetCipherWithStampLocked resolves db's full bound
+// cipher policy together with its authoritative explicit cipher stamp. Callers
+// MUST hold explicitColumnAssetCiphersMu.RLock().
+func resolveHandleColumnAssetCipherWithStampLocked(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
+	if db == nil {
+		return nil, true, columnAssetCipherStamp{}
+	}
+	return resolveHandleColumnAssetCipherFromIdentityWithStampLocked(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+}
+
 // resolveHandleColumnAssetCipherStampLocked returns the authoritative explicit
 // cipher stamp for db. Callers MUST hold explicitColumnAssetCiphersMu.RLock().
 // Lock ordering contract: callers that also hold vectorBufferedSearchMu acquire
@@ -166,13 +188,19 @@ func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher,
 }
 
 func resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
+	explicitColumnAssetCiphersMu.RLock()
+	cipher, bound, stamp = resolveHandleColumnAssetCipherFromIdentityWithStampLocked(frameCipher, assetRoot, dbDir)
+	explicitColumnAssetCiphersMu.RUnlock()
+	return cipher, bound, stamp
+}
+
+func resolveHandleColumnAssetCipherFromIdentityWithStampLocked(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
 	var ciphers []*crypto.FrameCipher
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
 	}
 	var seen [3]string
 	seenN := 0
-	explicitColumnAssetCiphersMu.RLock()
 	appendDir := func(dir string) {
 		if dir == "" {
 			return
@@ -201,7 +229,6 @@ func resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher *crypto.Fra
 		}
 	}
 	appendDir(dbDir)
-	explicitColumnAssetCiphersMu.RUnlock()
 	if len(ciphers) == 0 {
 		return nil, true, stamp
 	}

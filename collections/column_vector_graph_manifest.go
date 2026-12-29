@@ -726,7 +726,8 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires inv_norm state for metric %q: %v", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, invErr)
 		}
 	}
-	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, handleColumnAssetCipher(c.db))
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, cipher, cipherBound)
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,
@@ -741,6 +742,9 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		hnswSearchPack:             pack,
 		hnswSearchPackStatus:       packStatus,
 		hnswSearchPackOpenNanos:    packOpenNanos,
+		cipher:                     cipher,
+		cipherBound:                cipherBound,
+		cipherStamp:                cipherStamp,
 	}
 	routeStats := vectorIndexSearchRouteStatsForHNSWSearchPackRoute(pack.routeStats(packStatus, packOpenNanos))
 	closePinOnErr = false

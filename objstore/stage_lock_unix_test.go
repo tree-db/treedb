@@ -2258,3 +2258,156 @@ func TestStageSnapshot_CanceledContextSkipsCheckpoint(t *testing.T) {
 		t.Fatalf("expected isSameOrWithinDirCtx to abort with context.Canceled, got %v", err)
 	}
 }
+
+func TestStageSnapshot_InitialLstatFailureCleansUpAllocatedStage(t *testing.T) {
+	runCase := func(t *testing.T, mode string) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		origLstat := stageDirLstatFunc
+		injectedErr := errors.New("injected initial lstat error")
+		var replacedPath string
+		var renamedAside string
+		stageDirLstatFunc = func(path string) (os.FileInfo, error) {
+			switch mode {
+			case "wrapper_lstat_error":
+				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+					return nil, injectedErr
+				}
+			case "wrapper_already_absent":
+				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+					_ = os.RemoveAll(path)
+					return nil, os.ErrNotExist
+				}
+			case "wrapper_replaced_preserved":
+				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+					replacedPath = path
+					renamedAside = path + ".aside"
+					if err := os.Rename(path, renamedAside); err != nil {
+						return nil, err
+					}
+					if err := os.Mkdir(path, 0o700); err != nil {
+						return nil, err
+					}
+					if err := os.WriteFile(filepath.Join(path, "sentinel.txt"), []byte("keep-me"), 0o600); err != nil {
+						return nil, err
+					}
+					return nil, injectedErr
+				}
+			case "data_lstat_error":
+				if filepath.Base(path) == "data" && filepath.Dir(filepath.Dir(path)) == stagingRoot {
+					return nil, injectedErr
+				}
+			}
+			return origLstat(path)
+		}
+		t.Cleanup(func() {
+			stageDirLstatFunc = origLstat
+			if renamedAside != "" {
+				_ = os.RemoveAll(renamedAside)
+			}
+		})
+
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		})
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected StageSnapshotDir to fail in mode %q, got staged=%q", mode, staged)
+		}
+		if mode == "wrapper_replaced_preserved" {
+			got, readErr := os.ReadFile(filepath.Join(replacedPath, "sentinel.txt"))
+			if readErr != nil || string(got) != "keep-me" {
+				t.Fatalf("replacement directory was damaged during rollback: got=%q err=%v", got, readErr)
+			}
+			return
+		}
+		entries, readErr := os.ReadDir(stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasPrefix(name, stageReapDirPrefix) {
+				t.Fatalf("mode %q leaked staging artifact %q", mode, name)
+			}
+		}
+	}
+
+	for _, mode := range []string{
+		"wrapper_lstat_error",
+		"wrapper_already_absent",
+		"wrapper_replaced_preserved",
+		"data_lstat_error",
+	} {
+		t.Run(mode, func(t *testing.T) { runCase(t, mode) })
+	}
+}
+
+func TestStageSnapshot_CleanupRemovesOwnerLockWhenReturnedWrapperAlreadyGone(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		LiveDB:         d,
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	stageRootDir := filepath.Dir(staged)
+	lockPath := stageOwnerLockPath(stageRootDir)
+
+	// Externally remove the stage wrapper while leaving the sibling owner lock.
+	if err := os.RemoveAll(stageRootDir); err != nil {
+		t.Fatalf("RemoveAll(stageRootDir): %v", err)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("expected sibling owner lock still present before cleanup, statErr=%v", statErr)
+	}
+
+	// First cleanup fails to unlink the owner lock: must report error and stay retryable.
+	origRmLock := removeStageOwnerLockFunc
+	transientErr := errors.New("injected lock unlink error on absent wrapper")
+	failOnce := true
+	removeStageOwnerLockFunc = func(p string, info os.FileInfo) error {
+		if failOnce && p == lockPath {
+			failOnce = false
+			return transientErr
+		}
+		return origRmLock(p, info)
+	}
+	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
+
+	cleanup()
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], transientErr) {
+		t.Fatalf("expected 1 transientErr from first cleanup, got %v", cleanupErrs)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("expected owner lock still present after failed unlink, statErr=%v", statErr)
+	}
+
+	// Second cleanup retries owner lock removal and succeeds.
+	cleanup()
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner lock removed on retry after absent wrapper, statErr=%v", statErr)
+	}
+}

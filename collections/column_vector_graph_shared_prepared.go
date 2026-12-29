@@ -990,7 +990,10 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 				break
 			}
 		}
-		cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+		cipher, cipherBound, cipherStamp := reader.cipher, reader.cipherBound, reader.cipherStamp
+		if !cipherBound {
+			cipher, cipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+		}
 		err := cache.validateWithContextAndCipherStamp(ctx, name, q, cipherStamp, func(descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 			if !descriptor.assets.HasCodes || descriptor.assets.Codes.AssetID != columnVectorGraphQuantizedCodesAssetID(q) {
 				return fmt.Errorf("%w: quantized asset %q has no matching zero-row scalar_u8 code-plane identity", errColumnVectorGraphQuantizedAssetMissing, name)
@@ -1047,7 +1050,10 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 	if ref.key.family == columnVectorGraphSharedPreparedSearchKeyServing && (access == nil || access.pool != ref.holder.servingSegments) {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no serving source capability", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)
 	}
-	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	cipher, cipherBound, cipherStamp := reader.cipher, reader.cipherBound, reader.cipherStamp
+	if !cipherBound {
+		cipher, cipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
 	status, releaseLease, err := ref.holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(ctx, descriptor, cipherStamp, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
 		return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, access, cipher, cipherBound)
 	})

@@ -39,12 +39,47 @@ func mmapColumnPhysicalAssetFilePrefix(file *os.File, size int64) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	// Column-asset segments contain many independent sections/columns accessed
-	// selectively (e.g. cold section-scoped CachedVerify projected scans). Disable
-	// aggressive OS sequential readahead so faulting a narrow column range does
-	// not pull unrelated megabytes of the segment into the page cache.
-	_ = unix.Madvise(mapped, unix.MADV_RANDOM)
+	// Leave OS default MADV_NORMAL adaptive readahead enabled: Linux keeps
+	// small scattered header/metadata reads tight while ramping sequential
+	// multi-page section scans to 128-256 KiB instead of forcing 4 KiB
+	// single-page faults under blanket MADV_RANDOM.
 	return mapped, nil
+}
+
+const columnAssetMadviseWillNeedMinBytes int64 = 64 << 10
+
+func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (start, alignedEnd int64, ok bool) {
+	if mappedLen <= 0 || length < columnAssetMadviseWillNeedMinBytes || off < 0 || off >= mappedLen {
+		return 0, 0, false
+	}
+	end := off + length
+	if end < off || end > mappedLen {
+		end = mappedLen
+	}
+	if pageSize <= 0 || pageSize&(pageSize-1) != 0 {
+		pageSize = 4096
+	}
+	start = off &^ (pageSize - 1)
+	if end > mappedLen-(pageSize-1) {
+		alignedEnd = mappedLen
+	} else {
+		alignedEnd = (end + pageSize - 1) &^ (pageSize - 1)
+		if alignedEnd < end || alignedEnd > mappedLen {
+			alignedEnd = mappedLen
+		}
+	}
+	if start >= alignedEnd {
+		return 0, 0, false
+	}
+	return start, alignedEnd, true
+}
+
+func madviseColumnAssetWillNeed(mapped []byte, off, length int64) {
+	start, alignedEnd, ok := columnAssetMadviseWillNeedRange(int64(len(mapped)), off, length, int64(os.Getpagesize()))
+	if !ok {
+		return
+	}
+	_ = unix.Madvise(mapped[start:alignedEnd], unix.MADV_WILLNEED)
 }
 
 func columnAssetVerifiedChecksumFileIdentityFromFile(file *os.File) columnAssetVerifiedChecksumFileIdentity {

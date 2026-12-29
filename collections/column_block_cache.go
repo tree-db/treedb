@@ -2843,6 +2843,17 @@ func init() {
 	globalColumnBlockCache.Store(newColumnBlockCache(columnBlockCacheMaxBytesFromEnv()))
 }
 
+func refreshGlobalColumnBlockCacheForMemoryLimit() {
+	want := columnBlockCacheMaxBytesFromEnv()
+	cur := globalColumnBlockCache.Load()
+	if cur == nil || cur.closed.Load() || cur.maxBytes == want {
+		return
+	}
+	if cur.usedBytes.Load() == 0 {
+		globalColumnBlockCache.CompareAndSwap(cur, newColumnBlockCache(want))
+	}
+}
+
 func activeColumnBlockCache() *columnBlockCache {
 	c := globalColumnBlockCache.Load()
 	if c == nil || c.maxBytes <= 0 || c.closed.Load() {

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1090,7 +1092,7 @@ func TestColumnAssetMmapPool_PurgeRootNonBlockingSkipsActiveRefsAndContendedLock
 
 	// 1. Empty-rootDir guards must be strict no-ops and never clean "" -> ".".
 	pool.mu.Lock()
-	pool.entries["dot-sentinel"] = &columnAssetMmapPoolEntry{key: "dot-sentinel", rootDir: ".", namespace: namespace, refs: 0}
+	pool.entries["dot-sentinel"] = &columnAssetMmapPoolEntry{key: "dot-sentinel", rootDir: ".", namespace: namespace}
 	pool.mu.Unlock()
 	if pool.HasRetainedRootNonBlocking("") {
 		t.Fatal("HasRetainedRootNonBlocking(\"\") returned true")
@@ -1331,4 +1333,327 @@ func TestColumnAssetMmapPool_MissWindowUnlinkAndTruncateDoNotCacheStaleMapping(t
 	if st := pool.stats(); st.ActiveEntries != 1 || st.LiveMappings != 1 || st.MappedBytes != 4096 {
 		t.Fatalf("expected fresh 4096B mapping cached cleanly, got %+v", st)
 	}
+}
+
+func TestColumnAssetMmapPool_ResolveDefaultMaxBytesAndEntries(t *testing.T) {
+	if strconv.IntSize < 64 {
+		if defaultColumnAssetMmapPoolMaxEntries != 512 {
+			t.Fatalf("32-bit defaultColumnAssetMmapPoolMaxEntries=%d want 512", defaultColumnAssetMmapPoolMaxEntries)
+		}
+		if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(384<<30, math.MaxInt64); got != 128<<20 {
+			t.Fatalf("32-bit default maxBytes=%d want %d", got, int64(128<<20))
+		}
+		return
+	}
+
+	if defaultColumnAssetMmapPoolMaxEntries != 2048 {
+		t.Fatalf("64-bit defaultColumnAssetMmapPoolMaxEntries=%d want 2048", defaultColumnAssetMmapPoolMaxEntries)
+	}
+
+	const unset = math.MaxInt64
+	cases := []struct {
+		name       string
+		hostMem    int64
+		goMemLimit int64
+		want       int64
+	}{
+		{name: "unknown_host", hostMem: 0, goMemLimit: unset, want: 2 << 30},
+		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: unset, want: 2 << 30},
+		{name: "32GiB_host", hostMem: 32 << 30, goMemLimit: unset, want: 2 << 30},
+		{name: "64GiB_host", hostMem: 64 << 30, goMemLimit: unset, want: 16 << 30},
+		{name: "128GiB_host", hostMem: 128 << 30, goMemLimit: unset, want: 32 << 30},
+		{name: "384GiB_host_capped_32GiB", hostMem: 384 << 30, goMemLimit: unset, want: 32 << 30},
+		{name: "384GiB_with_32GiB_memlimit", hostMem: 384 << 30, goMemLimit: 32 << 30, want: 16 << 30},
+		{name: "384GiB_with_8GiB_memlimit", hostMem: 384 << 30, goMemLimit: 8 << 30, want: 4 << 30},
+		{name: "16GiB_with_1GiB_memlimit", hostMem: 16 << 30, goMemLimit: 1 << 30, want: 512 << 20},
+		{name: "16GiB_with_tiny_memlimit_floor", hostMem: 16 << 30, goMemLimit: 128 << 20, want: 128 << 20},
+		{name: "16GiB_with_generous_memlimit", hostMem: 16 << 30, goMemLimit: 64 << 30, want: 2 << 30},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(tc.hostMem, tc.goMemLimit); got != tc.want {
+				t.Fatalf("resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(%d, %d) = %d (%d MiB), want %d (%d MiB)",
+					tc.hostMem, tc.goMemLimit, got, got>>20, tc.want, tc.want>>20)
+			}
+		})
+	}
+}
+
+func TestColumnAssetMmapPool_HighConcurrencyRaceStress(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "p04_race_stress_ns"
+	const numSegments = 12
+
+	refs := make([]ColumnAssetRef, numSegments)
+	paths := make([]string, numSegments)
+	payloads := make([][]byte, numSegments)
+	for i := 0; i < numSegments; i++ {
+		p := bytes.Repeat([]byte{byte('a' + i)}, 4096+i*64)
+		payloads[i] = p
+		refs[i], paths[i] = i2MmapPoolCreateSegment(t, root, namespace, uint32(i+1), p)
+	}
+
+	// Tight maxEntries=4 forces continuous concurrent LRU eviction, retirement,
+	// RLock fast-path hits, near-capacity LRU upgrades, invalidations, and
+	// linearizable unmap handoffs across 64 goroutines.
+	pool := newColumnAssetMmapSegmentPool(4, 64<<20)
+
+	const workers = 64
+	const iters = 80
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				segIdx := (id*3 + i) % numSegments
+				switch {
+				case id%16 == 0 && i%10 == 0:
+					if err := pool.InvalidateSegment(paths[segIdx]); err != nil {
+						errCh <- err
+						return
+					}
+				case id%16 == 1 && i%20 == 0:
+					_ = pool.HasRetainedRootNonBlocking(root)
+					pool.PurgeRootNonBlocking(root)
+				case id%16 == 2 && i%15 == 0:
+					_ = pool.stats()
+				default:
+					lease, err := pool.acquire(root, namespace, refs[segIdx].FileID, paths[segIdx])
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d acquire seg %d: %w", id, i, segIdx, err)
+						return
+					}
+					if !bytes.Equal(lease.bytes(), payloads[segIdx]) {
+						_ = lease.Release()
+						errCh <- fmt.Errorf("worker %d iter %d payload mismatch seg %d", id, i, segIdx)
+						return
+					}
+					if err := lease.Release(); err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d release seg %d: %w", id, i, segIdx, err)
+						return
+					}
+					// Double-release must be a safe no-op.
+					if err := lease.Release(); err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d double-release: %w", id, i, err)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("high-concurrency stress failed: %v", err)
+	}
+
+	// Verify concurrent Close() while active leases are held and released concurrently.
+	held := make([]*columnAssetMmapPoolLease, 0, numSegments)
+	for i := 0; i < numSegments; i++ {
+		l, err := pool.acquire(root, namespace, refs[i].FileID, paths[i])
+		if err != nil {
+			t.Fatalf("acquire before close seg %d: %v", i, err)
+		}
+		held = append(held, l)
+	}
+
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	go func() {
+		defer closeWG.Done()
+		if err := pool.Close(); err != nil {
+			t.Errorf("concurrent Close: %v", err)
+		}
+	}()
+	go func() {
+		defer closeWG.Done()
+		for i, l := range held {
+			if !bytes.Equal(l.bytes(), payloads[i]) {
+				t.Errorf("payload mismatch during concurrent Close seg %d", i)
+			}
+			if err := l.Release(); err != nil {
+				t.Errorf("release during concurrent Close seg %d: %v", i, err)
+			}
+		}
+	}()
+	closeWG.Wait()
+
+	st := pool.stats()
+	if st.ActiveEntries != 0 || st.ActiveRefs != 0 || st.LiveMappings != 0 || st.MappedBytes != 0 {
+		t.Fatalf("pool not cleanly empty after stress + Close: %+v", st)
+	}
+	if st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+		t.Fatalf("resource leak after stress + Close: %+v", st)
+	}
+}
+
+func TestColumnAssetMmapPool_Below75PctHitPreservesRecencyOnLargeInsertEviction(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "p04_clock_recency_ns"
+
+	// Mirror the 100 MiB cap / 20 + 20 + 70 MiB scenario at 100 KiB scale:
+	// two 20 KiB mappings (40% < 75% threshold, so hits skip Lock/MoveToFront
+	// and only set the CLOCK second-chance referenced bit), followed by a 70 KiB
+	// mapping that jumps mappedBytes to 110 KiB > 100 KiB.
+	const (
+		capBytes   int64 = 100 << 10
+		smallBytes int   = 20 << 10
+		largeBytes int   = 70 << 10
+	)
+	pOlder := bytes.Repeat([]byte("A"), smallBytes)
+	pNewer := bytes.Repeat([]byte("B"), smallBytes)
+	pLarge := bytes.Repeat([]byte("C"), largeBytes)
+
+	refOlder, pathOlder := i2MmapPoolCreateSegment(t, root, namespace, 1, pOlder)
+	refNewer, pathNewer := i2MmapPoolCreateSegment(t, root, namespace, 2, pNewer)
+	refLarge, pathLarge := i2MmapPoolCreateSegment(t, root, namespace, 3, pLarge)
+
+	pool := newColumnAssetMmapSegmentPool(64, capBytes)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+		st := pool.stats()
+		if st.LiveMappings != 0 || st.ActiveRefs != 0 || st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+			t.Fatalf("resource leak after Close: %+v", st)
+		}
+	}()
+
+	// Load older (20 KiB) then newer (20 KiB): 40 KiB total (40% < 75%).
+	lOlder, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("acquire older: %v", err)
+	}
+	if err := lOlder.Release(); err != nil {
+		t.Fatalf("release older: %v", err)
+	}
+	lNewer, err := pool.acquire(root, namespace, refNewer.FileID, pathNewer)
+	if err != nil {
+		t.Fatalf("acquire newer: %v", err)
+	}
+	if err := lNewer.Release(); err != nil {
+		t.Fatalf("release newer: %v", err)
+	}
+
+	// Hit + release the older mapping while well below 75% capacity.
+	lOlderHit, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("hit acquire older: %v", err)
+	}
+	if err := lOlderHit.Release(); err != nil {
+		t.Fatalf("hit release older: %v", err)
+	}
+
+	// Insert 70 KiB mapping (40 + 70 = 110 KiB > 100 KiB): must evict the
+	// untouched newer mapping and keep the just-hit older mapping resident!
+	lLarge, err := pool.acquire(root, namespace, refLarge.FileID, pathLarge)
+	if err != nil {
+		t.Fatalf("acquire large: %v", err)
+	}
+	if err := lLarge.Release(); err != nil {
+		t.Fatalf("release large: %v", err)
+	}
+
+	st := pool.stats()
+	if st.Evictions != 1 || st.ActiveEntries != 2 || st.MappedBytes != int64(smallBytes+largeBytes) {
+		t.Fatalf("unexpected stats after large insert eviction: %+v", st)
+	}
+
+	// Re-acquiring the just-hit older mapping must be a cache HIT (no new mmap).
+	beforeOlder := pool.stats()
+	lOlderCheck, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("re-acquire older: %v", err)
+	}
+	if err := lOlderCheck.Release(); err != nil {
+		t.Fatalf("release older check: %v", err)
+	}
+	afterOlder := pool.stats()
+	if afterOlder.Hits != beforeOlder.Hits+1 || afterOlder.Mmaps != beforeOlder.Mmaps {
+		t.Fatalf("expected just-hit older mapping to survive eviction: before=%+v after=%+v", beforeOlder, afterOlder)
+	}
+
+	// Confirm the untouched newer mapping was the evicted victim (not in entries).
+	pool.mu.RLock()
+	_, newerResident := pool.entries[filepath.Clean(pathNewer)]
+	pool.mu.RUnlock()
+	if newerResident {
+		t.Fatal("expected untouched newer mapping to be evicted instead of just-hit older mapping")
+	}
+}
+
+func BenchmarkColumnAssetMmapPool_ParallelHits(b *testing.B) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		b.Skip("mmap pooling requires unix platform")
+	}
+
+	root := backenddb.ColumnAssetRootDirPath(b.TempDir())
+	const namespace = "bench_p04_mmap"
+	const numSegments = 16
+
+	ns, err := columnAssetManagerNamespaceForRoot(root, namespace)
+	if err != nil {
+		b.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+	}
+	if err := ensureColumnAssetManagerNamespace(ns); err != nil {
+		b.Fatalf("ensureColumnAssetManagerNamespace: %v", err)
+	}
+	paths := make([]string, numSegments)
+	for i := 0; i < numSegments; i++ {
+		p := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(uint32(i+1)))
+		if err := os.WriteFile(p, bytes.Repeat([]byte{byte('A' + i)}, 8192), 0o600); err != nil {
+			b.Fatalf("write segment %d: %v", i, err)
+		}
+		paths[i] = p
+	}
+
+	// Steady-state pool well below 75% capacity (zero write locks on hits).
+	pool := newColumnAssetMmapSegmentPool(2048, 2<<30)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			b.Fatalf("pool.Close: %v", err)
+		}
+	}()
+
+	// Warm all segments.
+	for i := 0; i < numSegments; i++ {
+		l, err := pool.acquire(root, namespace, uint32(i+1), paths[i])
+		if err != nil {
+			b.Fatalf("warm acquire %d: %v", i, err)
+		}
+		if err := l.Release(); err != nil {
+			b.Fatalf("warm release %d: %v", i, err)
+		}
+	}
+
+	var seed atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := int(seed.Add(1))
+		for pb.Next() {
+			slot := idx & (numSegments - 1)
+			idx++
+			l, err := pool.acquire(root, namespace, uint32(slot+1), paths[slot])
+			if err != nil {
+				b.Errorf("acquire %d: %v", slot, err)
+				return
+			}
+			if err := l.Release(); err != nil {
+				b.Errorf("release %d: %v", slot, err)
+				return
+			}
+		}
+	})
 }

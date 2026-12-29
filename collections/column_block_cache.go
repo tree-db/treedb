@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,8 +30,14 @@ const (
 	// across 79 parts) are scanned repeatedly. The cache is pointer-free (noscan),
 	// GOMEMLIMIT-trimmed via maybeTrimForMemoryLimit, and overridable via
 	// TREEDB_COLUMN_BLOCK_CACHE_MB.
-	defaultColumnBlockCacheMaxBytes64 int64 = 1536 << 20 // 1.5 GiB on 64-bit
-	defaultColumnBlockCacheMaxBytes32 int64 = 64 << 20   // 64 MiB on 32-bit
+	defaultColumnBlockCacheMaxBytes64     int64  = 1536 << 20 // 1.5 GiB on 64-bit
+	defaultColumnBlockCacheMaxBytes32     int64  = 64 << 20   // 64 MiB on 32-bit
+	defaultColumnBlockCacheScaledMaxBytes int64  = 16 << 30   // 16 GiB ceiling on large 64-bit hosts
+	defaultColumnBlockCacheScaleHostFloor int64  = 32 << 30   // 32 GiB host RAM threshold for scaling
+	defaultColumnBlockCacheMinBytes       int64  = 64 << 20   // 64 MiB floor when GOMEMLIMIT is tight
+	columnBlockCacheMinShards                    = 64
+	columnBlockCacheMaxShards                    = 512
+	columnBlockCacheAccessClockSampleMask uint64 = 63
 
 	columnBlockCacheEntryOverheadBytes   int64 = 128
 	columnBlockCacheGranuleOverheadBytes int64 = int64(unsafe.Sizeof(columnBlockCachedGranule{}))
@@ -2287,6 +2294,7 @@ type columnBlockCacheSlot struct {
 	key        columnBlockCompactKey
 	bytes      int64
 	lastAccess uint64
+	moveSeq    uint64
 	prev       int32 // -1 = none
 	next       int32 // -1 = none (also free-list next when !inUse)
 	inUse      bool
@@ -2310,9 +2318,10 @@ type columnBlockCacheShard struct {
 	dictMisses    uint64
 	granuleHits   uint64
 	granuleMisses uint64
+	lruMoveGen    uint64        // monotonic per-shard LRU reorder counter under mu
 	tailAccess    atomic.Uint64 // lastAccess of shard.tail (0 when empty)
 	dictEntries   atomic.Int32  // resident dictionary entries in this shard
-	_             [52]byte      // prevent false sharing between adjacent shards
+	_             [44]byte      // prevent false sharing between adjacent shards
 }
 
 func (s *columnBlockCacheShard) updateTailAccessLocked() {
@@ -2355,6 +2364,8 @@ func (s *columnBlockCacheShard) freeSlotLocked(idx int32) {
 }
 
 func (s *columnBlockCacheShard) pushFrontLocked(idx int32) {
+	s.lruMoveGen++
+	s.slots[idx].moveSeq = s.lruMoveGen
 	s.slots[idx].prev = columnBlockCacheNoIdx
 	s.slots[idx].next = s.head
 	if s.head != columnBlockCacheNoIdx {
@@ -2480,12 +2491,13 @@ type columnBlockCache struct {
 	thrashSkipped    atomic.Uint64
 
 	// GOMEMLIMIT-aware adaptive cold-entry shedding state.
-	memTrimMu       sync.Mutex
-	memSamples      [3]metrics.Sample
-	lastTrimGCCycle atomic.Uint64
-	hasTrimmed      atomic.Bool
-	memLimitFn      func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
-	memUsageFn      func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
+	memTrimMu             sync.Mutex
+	memSamples            [3]metrics.Sample
+	lastTrimGCCycle       atomic.Uint64
+	hasTrimmed            atomic.Bool
+	memLimitFn            func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
+	memUsageFn            func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
+	testEvictColdPassHook func(pass int)               // optional test hook called after each evictColdBytes pass
 }
 
 const (
@@ -2593,11 +2605,136 @@ func (c *columnBlockCache) pruneColDictStates(activeCols map[uint32]struct{}) {
 	c.colDictMap.Store(&next)
 }
 
-func defaultColumnBlockCacheMaxBytes() int64 {
-	if strconv.IntSize >= 64 {
-		return defaultColumnBlockCacheMaxBytes64
+const cgroupMemoryUnlimitedSentinel int64 = 1 << 60 // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
+
+func parseCgroupMemoryLimitBytes(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "max") {
+		return 0
 	}
-	return defaultColumnBlockCacheMaxBytes32
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v >= cgroupMemoryUnlimitedSentinel {
+		return 0
+	}
+	return v
+}
+
+func detectCgroupMemoryLimitBytesWithReader(readFile func(string) ([]byte, error)) int64 {
+	if readFile == nil {
+		return 0
+	}
+	var minLimit int64
+	consider := func(p string) {
+		data, err := readFile(p)
+		if err != nil {
+			return
+		}
+		if v := parseCgroupMemoryLimitBytes(string(data)); v > 0 {
+			if minLimit == 0 || v < minLimit {
+				minLimit = v
+			}
+		}
+	}
+
+	// Standard container root cgroup v2 and v1 paths.
+	consider("/sys/fs/cgroup/memory.max")
+	consider("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+
+	// Also inspect /proc/self/cgroup for nested cgroup v2 / v1 hierarchies
+	// (e.g., systemd slices or non-namespaced containers).
+	if raw, err := readFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			ctrl, rel := parts[1], strings.TrimSpace(parts[2])
+			if rel == "" || rel == "/" {
+				continue
+			}
+			if parts[0] == "0" && ctrl == "" {
+				// cgroup v2 unified hierarchy: walk up from rel to root.
+				cur := filepath.Clean("/" + rel)
+				for cur != "/" && cur != "." {
+					consider(filepath.Join("/sys/fs/cgroup", cur, "memory.max"))
+					next := filepath.Dir(cur)
+					if next == cur {
+						break
+					}
+					cur = next
+				}
+			} else if ctrl == "memory" || strings.Contains(","+ctrl+",", ",memory,") {
+				// cgroup v1 memory controller: walk up from rel to root.
+				cur := filepath.Clean("/" + rel)
+				for cur != "/" && cur != "." {
+					consider(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes"))
+					next := filepath.Dir(cur)
+					if next == cur {
+						break
+					}
+					cur = next
+				}
+			}
+		}
+	}
+	return minLimit
+}
+
+func detectCgroupMemoryLimitBytes() int64 {
+	return detectCgroupMemoryLimitBytesWithReader(os.ReadFile)
+}
+
+func resolveEffectiveHostMemoryBytes(hostMemBytes, cgroupLimitBytes int64) int64 {
+	if cgroupLimitBytes > 0 && cgroupLimitBytes < cgroupMemoryUnlimitedSentinel {
+		if hostMemBytes <= 0 || cgroupLimitBytes < hostMemBytes {
+			return cgroupLimitBytes
+		}
+	}
+	return hostMemBytes
+}
+
+func detectEffectiveHostMemoryBytes() int64 {
+	return resolveEffectiveHostMemoryBytes(detectHostMemoryBytes(), detectCgroupMemoryLimitBytes())
+}
+
+func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBytes int64) int64 {
+	if strconv.IntSize < 64 {
+		return defaultColumnBlockCacheMaxBytes32
+	}
+	budget := defaultColumnBlockCacheMaxBytes64
+	if hostMemBytes > defaultColumnBlockCacheScaleHostFloor {
+		scaled := hostMemBytes / 8
+		if scaled > defaultColumnBlockCacheScaledMaxBytes {
+			scaled = defaultColumnBlockCacheScaledMaxBytes
+		}
+		if scaled > budget {
+			budget = scaled
+		}
+	} else if hostMemBytes > 0 {
+		// Prevent small containers (e.g. 2-4 GiB cgroup limit) from inheriting
+		// the 1.5 GiB baseline without GOMEMLIMIT set.
+		hostCap := hostMemBytes / 4
+		if hostCap < defaultColumnBlockCacheMinBytes {
+			hostCap = defaultColumnBlockCacheMinBytes
+		}
+		if budget > hostCap {
+			budget = hostCap
+		}
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		memLimitCap := goMemLimitBytes / 4
+		if memLimitCap < defaultColumnBlockCacheMinBytes {
+			memLimitCap = defaultColumnBlockCacheMinBytes
+		}
+		if budget > memLimitCap {
+			budget = memLimitCap
+		}
+	}
+	return budget
+}
+
+func defaultColumnBlockCacheMaxBytes() int64 {
+	return resolveDefaultColumnBlockCacheMaxBytesWithInputs(detectEffectiveHostMemoryBytes(), debug.SetMemoryLimit(-1))
 }
 
 func columnBlockCacheMaxBytesFromEnv() int64 {
@@ -2619,8 +2756,28 @@ func columnBlockCacheMaxBytesFromEnv() int64 {
 	return mb << 20
 }
 
-func columnBlockCacheShardCount(maxBytes int64) int {
+func columnBlockCacheShardCountForProcs(maxBytes int64, procs int) int {
 	switch {
+	case maxBytes >= 128<<20:
+		if procs < 1 {
+			procs = 1
+		}
+		target := procs * 2
+		shards := columnBlockCacheMinShards
+		if target >= columnBlockCacheMaxShards {
+			shards = columnBlockCacheMaxShards
+		} else if target > shards {
+			shards = 1 << bits.Len(uint(target-1))
+		}
+		// Keep at least 1 MiB per shard so moderate budgets do not over-fragment.
+		maxForBudget := columnBlockCacheMaxShards
+		for maxForBudget > columnBlockCacheMinShards && int64(maxForBudget)<<20 > maxBytes {
+			maxForBudget >>= 1
+		}
+		if shards > maxForBudget {
+			shards = maxForBudget
+		}
+		return shards
 	case maxBytes >= 64<<20:
 		return 64
 	case maxBytes >= 16<<20:
@@ -2632,11 +2789,33 @@ func columnBlockCacheShardCount(maxBytes int64) int {
 	}
 }
 
+func columnBlockCacheShardCount(maxBytes int64) int {
+	return columnBlockCacheShardCountForProcs(maxBytes, runtime.GOMAXPROCS(0))
+}
+
 func newColumnBlockCache(maxBytes int64) *columnBlockCache {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	shardCount := columnBlockCacheShardCount(maxBytes)
+	return newColumnBlockCacheWithShardCount(maxBytes, columnBlockCacheShardCount(maxBytes))
+}
+
+func newColumnBlockCacheWithShardCount(maxBytes int64, shardCount int) *columnBlockCache {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	if shardCount < 1 {
+		shardCount = 1
+	}
+	if shardCount > columnBlockCacheMaxShards {
+		shardCount = columnBlockCacheMaxShards
+	}
+	if shardCount&(shardCount-1) != 0 {
+		shardCount = 1 << bits.Len(uint(shardCount-1))
+		if shardCount > columnBlockCacheMaxShards {
+			shardCount = columnBlockCacheMaxShards
+		}
+	}
 	shards := make([]columnBlockCacheShard, shardCount)
 	for i := range shards {
 		shards[i].entries = make(map[columnBlockCompactKey]int32)
@@ -2654,7 +2833,7 @@ func newColumnBlockCache(maxBytes int64) *columnBlockCache {
 			{Name: "/gc/cycles/total:gc-cycles"},
 		},
 	}
-	c.accessClock.Store(1)
+	c.accessClock.Store(2)
 	return c
 }
 
@@ -2724,6 +2903,21 @@ func (c *columnBlockCache) shardIndexCompact(key columnBlockCompactKey) int {
 	return int(hashColumnBlockCompactKey(key) & c.shardMask)
 }
 
+// nextInsertAccessSeq allocates a strictly increasing even timestamp (2k) for
+// insertions/updates. Bit 0 is reserved for hits so an unsampled hit stamped
+// with (accessClock.Load() | 1) is strictly newer than every prior insertion
+// across all shards without executing an atomic RMW on every hit.
+func (c *columnBlockCache) nextInsertAccessSeq() uint64 {
+	return c.accessClock.Add(2)
+}
+
+func (c *columnBlockCache) sampledHitAccessSeq(hits uint64) uint64 {
+	if hits&columnBlockCacheAccessClockSampleMask == 0 {
+		return c.accessClock.Add(2) | 1
+	}
+	return c.accessClock.Load() | 1
+}
+
 func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHit bool) (*columnBlockCachedDict, bool) {
 	if !c.enabled() {
 		return nil, false
@@ -2736,10 +2930,16 @@ func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHi
 	idx, ok := shard.entries[key]
 	var dict *columnBlockCachedDict
 	if ok {
-		shard.moveToFrontLocked(idx, c.accessClock.Add(1))
 		dict = shard.payloads[idx].dict
-		if dict != nil && recordHit {
-			shard.dictHits++
+		if dict != nil {
+			var seq uint64
+			if recordHit {
+				shard.dictHits++
+				seq = c.sampledHitAccessSeq(shard.dictHits)
+			} else {
+				seq = c.accessClock.Load() | 1
+			}
+			shard.moveToFrontLocked(idx, seq)
 		}
 	}
 	shard.mu.Unlock()
@@ -2769,13 +2969,7 @@ func (c *columnBlockCache) getGranuleCompactWithPartHash(partHash uint64, key co
 		granule := shard.payloads[idx].granule
 		if granule != nil {
 			shard.granuleHits++
-			var seq uint64
-			if shard.granuleHits&15 == 0 {
-				seq = c.accessClock.Add(1)
-			} else {
-				seq = c.accessClock.Load()
-			}
-			shard.moveToFrontLocked(idx, seq)
+			shard.moveToFrontLocked(idx, c.sampledHitAccessSeq(shard.granuleHits))
 			shard.mu.Unlock()
 			return granule, true
 		}
@@ -2811,7 +3005,7 @@ func (c *columnBlockCache) getPartColCompactWithPartHash(partHash uint64, key co
 		granule := shard.payloads[idx].granule
 		if granule != nil {
 			shard.granuleHits++
-			shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+			shard.moveToFrontLocked(idx, c.sampledHitAccessSeq(shard.granuleHits))
 			shard.mu.Unlock()
 			return granule, true
 		}
@@ -2829,7 +3023,7 @@ func (c *columnBlockCache) peekPartColCompactWithPartHash(partHash uint64, key c
 		granule := shard.payloads[idx].granule
 		if granule != nil {
 			shard.granuleHits++
-			shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+			shard.moveToFrontLocked(idx, c.sampledHitAccessSeq(shard.granuleHits))
 			shard.mu.Unlock()
 			return granule, true
 		}
@@ -2967,14 +3161,14 @@ func (c *columnBlockCache) promotePartColCompact(
 		target.slots[idx].bytes = entryBytes
 		target.usedBytes += entryBytes - oldBytes
 		c.usedBytes.Add(-oldBytes)
-		target.moveToFrontLocked(idx, c.accessClock.Add(1))
+		target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 		target.mu.Unlock()
 		return true
 	}
 	idx := target.allocSlotLocked()
 	target.slots[idx].key = partColKey
 	target.slots[idx].bytes = entryBytes
-	target.slots[idx].lastAccess = c.accessClock.Add(1)
+	target.slots[idx].lastAccess = c.nextInsertAccessSeq()
 	target.payloads[idx] = columnBlockCachePayload{granule: entry}
 	target.pushFrontLocked(idx)
 	target.entries[partColKey] = idx
@@ -3197,7 +3391,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 			if d.runeLens.CompareAndSwap(nil, &lens) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
-				shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+				shard.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
 				return lens
@@ -3337,7 +3531,7 @@ func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 			if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
-				shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+				shard.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
 				return hashes
@@ -3447,7 +3641,7 @@ func (c *columnBlockCache) putEntryCompact(
 			target.slots[idx].bytes = entryBytes
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
-			target.moveToFrontLocked(idx, c.accessClock.Add(1))
+			target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 			if isDict {
 				c.adjustColDictStateUsage(colState, delta, 0)
 			}
@@ -3531,7 +3725,7 @@ func (c *columnBlockCache) putEntryCompact(
 		target.usedBytes += entryBytes - oldBytes
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
-		target.moveToFrontLocked(idx, c.accessClock.Add(1))
+		target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 		if isDict {
 			c.adjustColDictStateUsage(colState, entryBytes-oldBytes, 0)
 		}
@@ -3541,7 +3735,7 @@ func (c *columnBlockCache) putEntryCompact(
 	idx := target.allocSlotLocked()
 	target.slots[idx].key = key
 	target.slots[idx].bytes = entryBytes
-	target.slots[idx].lastAccess = c.accessClock.Add(1)
+	target.slots[idx].lastAccess = c.nextInsertAccessSeq()
 	target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
@@ -3999,10 +4193,33 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 	}
 	n := len(c.shards)
 	var totalFreed int64
-	var tails [64]uint64
-	var resumeIdx [64]int32
-	var resumeKey [64]columnBlockCompactKey
-	var resumeAccess [64]uint64
+	var (
+		tailsStack         [columnBlockCacheMaxShards]uint64
+		resumeIdxStack     [columnBlockCacheMaxShards]int32
+		resumeKeyStack     [columnBlockCacheMaxShards]columnBlockCompactKey
+		resumeAccessStack  [columnBlockCacheMaxShards]uint64
+		resumeMoveSeqStack [columnBlockCacheMaxShards]uint64
+	)
+	var (
+		tails         []uint64
+		resumeIdx     []int32
+		resumeKey     []columnBlockCompactKey
+		resumeAccess  []uint64
+		resumeMoveSeq []uint64
+	)
+	if n <= len(tailsStack) {
+		tails = tailsStack[:n]
+		resumeIdx = resumeIdxStack[:n]
+		resumeKey = resumeKeyStack[:n]
+		resumeAccess = resumeAccessStack[:n]
+		resumeMoveSeq = resumeMoveSeqStack[:n]
+	} else {
+		tails = make([]uint64, n)
+		resumeIdx = make([]int32, n)
+		resumeKey = make([]columnBlockCompactKey, n)
+		resumeAccess = make([]uint64, n)
+		resumeMoveSeq = make([]uint64, n)
+	}
 	for i := range resumeIdx {
 		resumeIdx[i] = columnBlockCacheNoIdx
 	}
@@ -4019,7 +4236,7 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 			watermark = ^uint64(0)
 		} else {
 			nonEmpty := 0
-			for i := 0; i < n && i < len(tails); i++ {
+			for i := 0; i < n; i++ {
 				ta := c.shards[i].tailAccess.Load()
 				if ta == 0 {
 					continue
@@ -4038,20 +4255,12 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				// scan directly without wasting passes advancing watermark 1 entry at a time.
 				watermark = ^uint64(0)
 			} else {
-				// Insertion sort the <=64 non-empty tail timestamps on the stack (0 allocs).
-				for i := 1; i < nonEmpty; i++ {
-					v := tails[i]
-					j := i - 1
-					for j >= 0 && tails[j] > v {
-						tails[j+1] = tails[j]
-						j--
-					}
-					tails[j+1] = v
-				}
-				// Use the median tail timestamp as the watermark so at least half of
-				// non-empty shards can shed cold entries in one lock hold without
-				// touching newer working-set entries.
-				watermark = tails[nonEmpty/2]
+				// Sort non-empty tail timestamps in place (0 allocs).
+				slices.Sort(tails[:nonEmpty])
+				// Use the lower median tail timestamp as the watermark so the colder
+				// half of shards sheds cold entries first without touching a strictly
+				// hotter shard (e.g., when nonEmpty == 2, tails[0] protects tails[1]).
+				watermark = tails[(nonEmpty-1)/2]
 				if watermark < minWatermark {
 					watermark = minWatermark
 				}
@@ -4064,13 +4273,11 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 		for i := 0; i < n && totalFreed < targetBytes; i++ {
 			ta := c.shards[i].tailAccess.Load()
 			if ta == 0 {
-				if i < len(resumeIdx) {
-					resumeIdx[i] = columnBlockCacheNoIdx
-				}
+				resumeIdx[i] = columnBlockCacheNoIdx
 				continue
 			}
 			effectiveTA := ta
-			if i < len(resumeIdx) && resumeIdx[i] != columnBlockCacheNoIdx {
+			if resumeIdx[i] != columnBlockCacheNoIdx {
 				effectiveTA = resumeAccess[i]
 			}
 			if effectiveTA > watermark {
@@ -4083,12 +4290,13 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 			shard := &c.shards[i]
 			shard.mu.Lock()
 			victimIdx := shard.tail
-			if i < len(resumeIdx) && resumeIdx[i] != columnBlockCacheNoIdx {
+			if resumeIdx[i] != columnBlockCacheNoIdx {
 				ri := resumeIdx[i]
 				if ri >= 0 && int(ri) < len(shard.slots) &&
 					shard.slots[ri].inUse &&
 					shard.slots[ri].key == resumeKey[i] &&
-					shard.slots[ri].lastAccess == resumeAccess[i] {
+					shard.slots[ri].lastAccess == resumeAccess[i] &&
+					shard.slots[ri].moveSeq == resumeMoveSeq[i] {
 					victimIdx = ri
 				}
 				resumeIdx[i] = columnBlockCacheNoIdx
@@ -4110,10 +4318,11 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
 					oversizedSkips++
 					if oversizedSkips >= maxOversizedSkipsPerShard {
-						if prev != columnBlockCacheNoIdx && i < len(resumeIdx) {
+						if prev != columnBlockCacheNoIdx {
 							resumeIdx[i] = prev
 							resumeKey[i] = shard.slots[prev].key
 							resumeAccess[i] = shard.slots[prev].lastAccess
+							resumeMoveSeq[i] = shard.slots[prev].moveSeq
 							shardPaused = true
 						}
 						break
@@ -4147,6 +4356,9 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				totalFreed += shardFreed
 				passFreed += shardFreed
 			}
+		}
+		if c.testEvictColdPassHook != nil {
+			c.testEvictColdPassHook(pass)
 		}
 		if passFreed == 0 {
 			if shardPaused {

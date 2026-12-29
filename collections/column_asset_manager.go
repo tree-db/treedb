@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -4816,16 +4817,57 @@ func (s *columnPhysicalAssetAppendSession) existingOwnedAppender(marker columnMa
 var errColumnAssetMmapPoolClosed = errors.New("collections: column asset mmap segment pool is closed")
 
 const (
-	defaultColumnAssetMmapPoolMaxEntries = 512
-	defaultColumnPartHeaderCacheEntries  = 4096
+	defaultColumnAssetMmapPoolMaxEntries64 = 2048
+	defaultColumnAssetMmapPoolMaxEntries32 = 512
+	defaultColumnAssetMmapPoolMaxEntries   = defaultColumnAssetMmapPoolMaxEntries32 + int(^uint(0)>>63)*(defaultColumnAssetMmapPoolMaxEntries64-defaultColumnAssetMmapPoolMaxEntries32)
+	defaultColumnPartHeaderCacheEntries    = 4096
+
+	defaultColumnAssetMmapPoolMaxBytes64     int64 = 2 << 30   // 2 GiB on <= 32 GiB 64-bit hosts
+	defaultColumnAssetMmapPoolMaxBytes32     int64 = 128 << 20 // 128 MiB on 32-bit
+	defaultColumnAssetMmapPoolScaledMaxBytes int64 = 32 << 30  // 32 GiB ceiling on large 64-bit hosts
+	defaultColumnAssetMmapPoolScaleHostFloor int64 = 32 << 30  // 32 GiB host RAM threshold for scaling
+	defaultColumnAssetMmapPoolMinBytes       int64 = 128 << 20 // 128 MiB floor when GOMEMLIMIT is tight
 )
 
-func defaultColumnAssetMmapPoolMaxBytes() int64 {
+func resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(hostMemBytes, goMemLimitBytes int64) int64 {
 	if ^uint(0)>>32 == 0 {
 		// 32-bit address space cap.
-		return 128 << 20
+		return defaultColumnAssetMmapPoolMaxBytes32
 	}
-	return 2 << 30
+	budget := defaultColumnAssetMmapPoolMaxBytes64
+	if hostMemBytes > defaultColumnAssetMmapPoolScaleHostFloor {
+		scaled := hostMemBytes / 4
+		if scaled > defaultColumnAssetMmapPoolScaledMaxBytes {
+			scaled = defaultColumnAssetMmapPoolScaledMaxBytes
+		}
+		if scaled > budget {
+			budget = scaled
+		}
+	} else if hostMemBytes > 0 {
+		// Prevent small containers (e.g. 2-4 GiB cgroup limit) from inheriting
+		// the 2 GiB baseline without GOMEMLIMIT set.
+		hostCap := hostMemBytes / 4
+		if hostCap < defaultColumnAssetMmapPoolMinBytes {
+			hostCap = defaultColumnAssetMmapPoolMinBytes
+		}
+		if budget > hostCap {
+			budget = hostCap
+		}
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		memLimitCap := goMemLimitBytes / 2
+		if memLimitCap < defaultColumnAssetMmapPoolMinBytes {
+			memLimitCap = defaultColumnAssetMmapPoolMinBytes
+		}
+		if budget > memLimitCap {
+			budget = memLimitCap
+		}
+	}
+	return budget
+}
+
+func defaultColumnAssetMmapPoolMaxBytes() int64 {
+	return resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(detectEffectiveHostMemoryBytes(), debug.SetMemoryLimit(-1))
 }
 
 type columnAssetMmapPoolStats struct {
@@ -4853,9 +4895,13 @@ type columnAssetMmapPoolEntry struct {
 	fileInfo   os.FileInfo
 	identity   columnAssetVerifiedChecksumFileIdentity
 
-	// Protected by pool.mu:
-	refs    int32
-	retired bool
+	// Atomic refcount, retirement flag, and CLOCK second-chance bit allow
+	// lock-free hit tracking under pool.mu.RLock() and lock-free releaseEntry().
+	refs       atomic.Int32
+	retired    atomic.Bool
+	referenced atomic.Bool
+
+	// Protected by pool.mu exclusive Lock() for writes (read under RLock/Lock):
 	closed  bool
 	lruElem *list.Element
 }
@@ -4897,16 +4943,23 @@ func (l *columnAssetMmapPoolLease) Release() error {
 // closed immediately after mmap succeeds on Unix platforms (0 retained FDs),
 // and platforms without mmap support transparently fall back to ReadAt.
 type columnAssetMmapSegmentPool struct {
-	mu              sync.Mutex
+	mu              sync.RWMutex
 	maxEntries      int
 	maxBytes        int64
 	entries         map[string]*columnAssetMmapPoolEntry
 	lru             *list.List
 	mappedBytes     int64
 	invalidationSeq uint64
-	closed          bool
+	closed          atomic.Bool
 
-	hits          uint64
+	// Hot hit-path atomics isolated onto distinct cache lines to avoid false
+	// sharing with p.mu's internal reader count.
+	_          [56]byte
+	hits       atomic.Uint64
+	_          [56]byte
+	activeRefs atomic.Int64
+	_          [56]byte
+
 	misses        uint64
 	osOpens       uint64
 	osCloses      uint64
@@ -4914,7 +4967,6 @@ type columnAssetMmapSegmentPool struct {
 	munmaps       uint64
 	evictions     uint64
 	invalidations uint64
-	activeRefs    int64
 	liveMappings  int64
 
 	// Optional linked part-header cache invalidated whenever segments are
@@ -4969,8 +5021,10 @@ func (p *columnAssetMmapSegmentPool) detachLocked(entry *columnAssetMmapPoolEntr
 		delete(p.entries, entry.key)
 		p.mappedBytes -= entry.mappedSize
 	}
-	entry.retired = true
-	if entry.refs == 0 && !entry.closed {
+	// Publish retired BEFORE checking refs so any concurrent releaseEntry that
+	// transitions refs 1->0 after our Load is guaranteed to observe retired==true.
+	entry.retired.Store(true)
+	if entry.refs.Load() == 0 && !entry.closed {
 		entry.closed = true
 		p.liveMappings--
 		p.munmaps++
@@ -5011,20 +5065,57 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		return nil, statErr
 	}
 
+	// Hot hit fast path under shared RLock: increment refs while still holding
+	// RLock so no concurrent Lock() (detachLocked / evictLocked / Close) can
+	// observe refs == 0 while this lease is in flight. Only upgrade to Lock()
+	// for LRU promotion when the pool is near capacity (>= 75%).
+	p.mu.RLock()
+	if p.closed.Load() {
+		p.mu.RUnlock()
+		return nil, errColumnAssetMmapPoolClosed
+	}
+	if entry := p.entries[cleanPath]; entry != nil && !entry.retired.Load() && !entry.closed {
+		if columnAssetFileInfoMatches(entry.fileInfo, currentInfo) {
+			entry.refs.Add(1)
+			p.activeRefs.Add(1)
+			p.hits.Add(1)
+			// Mark CLOCK second-chance bit with zero writes once set so hits
+			// below the 75% promotion threshold still preserve recency during
+			// sudden large-segment evictions without cross-core write bouncing.
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
+			nearCapacity := (p.maxBytes > 0 && p.mappedBytes >= p.maxBytes-p.maxBytes/4) ||
+				(p.maxEntries > 0 && len(p.entries) >= p.maxEntries-p.maxEntries/4)
+			p.mu.RUnlock()
+			if nearCapacity {
+				p.mu.Lock()
+				if !p.closed.Load() && !entry.retired.Load() && entry.lruElem != nil {
+					p.lru.MoveToFront(entry.lruElem)
+					entry.referenced.Store(false)
+				}
+				p.mu.Unlock()
+			}
+			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
+		}
+	}
+	p.mu.RUnlock()
+
 	var staleUnmap []byte
 	var staleEntry *columnAssetMmapPoolEntry
 	p.mu.Lock()
-	if p.closed {
+	if p.closed.Load() {
 		p.mu.Unlock()
 		return nil, errColumnAssetMmapPoolClosed
 	}
 	if entry := p.entries[cleanPath]; entry != nil {
-		if columnAssetFileInfoMatches(entry.fileInfo, currentInfo) {
-			entry.refs++
-			p.activeRefs++
-			p.hits++
+		if !entry.retired.Load() && !entry.closed && columnAssetFileInfoMatches(entry.fileInfo, currentInfo) {
+			entry.refs.Add(1)
+			p.activeRefs.Add(1)
+			p.hits.Add(1)
 			if entry.lruElem != nil {
 				p.lru.MoveToFront(entry.lruElem)
+				entry.referenced.Store(false)
 			}
 			p.mu.Unlock()
 			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
@@ -5078,7 +5169,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		return nil, closeErr
 	}
 	p.mmaps++
-	if p.closed {
+	if p.closed.Load() {
 		p.munmaps++
 		p.mu.Unlock()
 		_ = munmapColumnPhysicalAssetFile(mapped)
@@ -5093,7 +5184,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		p.mu.Unlock()
 		postInfo, postStatErr := os.Stat(cleanPath)
 		p.mu.Lock()
-		if p.closed {
+		if p.closed.Load() {
 			p.munmaps++
 			p.mu.Unlock()
 			_ = munmapColumnPhysicalAssetFile(mapped)
@@ -5117,11 +5208,11 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 				mappedSize: int64(len(mapped)),
 				fileInfo:   openedInfo,
 				identity:   identity,
-				refs:       1,
-				retired:    true,
 			}
+			retiredEntry.refs.Store(1)
+			retiredEntry.retired.Store(true)
 			p.liveMappings++
-			p.activeRefs++
+			p.activeRefs.Add(1)
 			p.mu.Unlock()
 			if staleOverlappedUnmap != nil {
 				_ = munmapColumnPhysicalAssetFile(staleOverlappedUnmap)
@@ -5137,9 +5228,9 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	// Re-check for concurrent fill of the same segment while we were opening.
 	var toUnmap [][]byte
 	if existing := p.entries[cleanPath]; existing != nil {
-		if columnAssetFileInfoMatches(existing.fileInfo, openedInfo) {
-			existing.refs++
-			p.activeRefs++
+		if !existing.retired.Load() && !existing.closed && columnAssetFileInfoMatches(existing.fileInfo, openedInfo) {
+			existing.refs.Add(1)
+			p.activeRefs.Add(1)
 			if existing.lruElem != nil {
 				p.lru.MoveToFront(existing.lruElem)
 			}
@@ -5164,13 +5255,13 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		mappedSize: int64(len(mapped)),
 		fileInfo:   openedInfo,
 		identity:   identity,
-		refs:       1,
 	}
+	newEntry.refs.Store(1)
 	newEntry.lruElem = p.lru.PushFront(newEntry)
 	p.entries[cleanPath] = newEntry
 	p.mappedBytes += newEntry.mappedSize
 	p.liveMappings++
-	p.activeRefs++
+	p.activeRefs.Add(1)
 
 	// Enforce bounded pool size via LRU eviction (preferring unreferenced
 	// entries first so active readers are not unnecessarily retired).
@@ -5190,26 +5281,42 @@ func (p *columnAssetMmapSegmentPool) evictLocked(keep *columnAssetMmapPoolEntry)
 			break
 		}
 		var victim *columnAssetMmapPoolEntry
-		// First pass: prefer LRU entry with refs == 0.
-		for elem := p.lru.Back(); elem != nil; elem = elem.Prev() {
-			cand := elem.Value.(*columnAssetMmapPoolEntry)
-			if cand == keep {
-				continue
-			}
-			if cand.refs == 0 {
-				victim = cand
-				break
+		// First pass: prefer LRU entry with refs == 0, honoring CLOCK
+		// second-chance (referenced bit) for entries hit below the 75%
+		// near-capacity promotion threshold. Up to 2 sweeps ensure an
+		// unreferenced victim is still selected if every idle entry was marked.
+		for sweep := 0; sweep < 2 && victim == nil; sweep++ {
+			steps := p.lru.Len()
+			for elem := p.lru.Back(); elem != nil && steps > 0; steps-- {
+				prev := elem.Prev()
+				cand := elem.Value.(*columnAssetMmapPoolEntry)
+				if cand != keep && cand.refs.Load() == 0 {
+					if cand.referenced.Swap(false) {
+						p.lru.MoveToFront(elem)
+					} else {
+						victim = cand
+						break
+					}
+				}
+				elem = prev
 			}
 		}
-		// Second pass: if all other entries are actively referenced, retire the
-		// LRU entry (its mapping will unmap safely when its last lease releases).
-		if victim == nil {
-			for elem := p.lru.Back(); elem != nil; elem = elem.Prev() {
+		// Second pass: if all other entries are actively referenced, retire an
+		// LRU entry (honoring second-chance; its mapping unmaps on last Release).
+		for sweep := 0; sweep < 2 && victim == nil; sweep++ {
+			steps := p.lru.Len()
+			for elem := p.lru.Back(); elem != nil && steps > 0; steps-- {
+				prev := elem.Prev()
 				cand := elem.Value.(*columnAssetMmapPoolEntry)
 				if cand != keep {
-					victim = cand
-					break
+					if cand.referenced.Swap(false) {
+						p.lru.MoveToFront(elem)
+					} else {
+						victim = cand
+						break
+					}
 				}
+				elem = prev
 			}
 		}
 		if victim == nil {
@@ -5227,13 +5334,29 @@ func (p *columnAssetMmapSegmentPool) releaseEntry(entry *columnAssetMmapPoolEntr
 	if p == nil || entry == nil {
 		return nil
 	}
+	var newRefs int32
+	for {
+		cur := entry.refs.Load()
+		if cur <= 0 {
+			return nil
+		}
+		if entry.refs.CompareAndSwap(cur, cur-1) {
+			newRefs = cur - 1
+			break
+		}
+	}
+	p.activeRefs.Add(-1)
+
+	// Fast path: entry is still referenced or neither retired nor closed.
+	// Dekker handoff with detachLocked guarantees that if refs reached 0 after
+	// detachLocked checked refs, we observe entry.retired.Load() == true here.
+	if newRefs != 0 || (!entry.retired.Load() && !p.closed.Load()) {
+		return nil
+	}
+
 	var toUnmap []byte
 	p.mu.Lock()
-	if entry.refs > 0 {
-		entry.refs--
-		p.activeRefs--
-	}
-	if entry.refs == 0 && entry.retired && !entry.closed {
+	if entry.refs.Load() == 0 && entry.retired.Load() && !entry.closed {
 		entry.closed = true
 		p.liveMappings--
 		p.munmaps++
@@ -5330,17 +5453,17 @@ func (p *columnAssetMmapSegmentPool) HasRetainedRootNonBlocking(rootDir string) 
 		return false
 	}
 	cleanRoot := filepath.Clean(rootDir)
-	if !p.mu.TryLock() {
+	if !p.mu.TryRLock() {
 		return true
 	}
 	found := false
 	for _, entry := range p.entries {
-		if entry.rootDir == cleanRoot && entry.refs == 0 {
+		if entry.rootDir == cleanRoot && entry.refs.Load() == 0 {
 			found = true
 			break
 		}
 	}
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	return found || (p.partHeaderCache != nil && p.partHeaderCache.hasRootNonBlocking(cleanRoot))
 }
 
@@ -5353,7 +5476,7 @@ func (p *columnAssetMmapSegmentPool) PurgeRootNonBlocking(rootDir string) {
 	if p.mu.TryLock() {
 		p.invalidationSeq++
 		for _, entry := range p.entries {
-			if entry.rootDir == cleanRoot && entry.refs == 0 {
+			if entry.rootDir == cleanRoot && entry.refs.Load() == 0 {
 				p.invalidations++
 				if m := p.detachLocked(entry); m != nil {
 					toUnmap = append(toUnmap, m)
@@ -5376,7 +5499,7 @@ func (p *columnAssetMmapSegmentPool) Close() error {
 	}
 	var toUnmap [][]byte
 	p.mu.Lock()
-	p.closed = true
+	p.closed.Store(true)
 	for _, entry := range p.entries {
 		if m := p.detachLocked(entry); m != nil {
 			toUnmap = append(toUnmap, m)
@@ -5397,10 +5520,10 @@ func (p *columnAssetMmapSegmentPool) stats() columnAssetMmapPoolStats {
 	if p == nil {
 		return columnAssetMmapPoolStats{}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return columnAssetMmapPoolStats{
-		Hits:          p.hits,
+		Hits:          p.hits.Load(),
 		Misses:        p.misses,
 		OSOpens:       p.osOpens,
 		OSCloses:      p.osCloses,
@@ -5409,7 +5532,7 @@ func (p *columnAssetMmapSegmentPool) stats() columnAssetMmapPoolStats {
 		Evictions:     p.evictions,
 		Invalidations: p.invalidations,
 		ActiveEntries: len(p.entries),
-		ActiveRefs:    p.activeRefs,
+		ActiveRefs:    p.activeRefs.Load(),
 		LiveMappings:  p.liveMappings,
 		MappedBytes:   p.mappedBytes,
 	}

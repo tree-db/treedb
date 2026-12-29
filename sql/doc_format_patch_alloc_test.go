@@ -527,20 +527,133 @@ func TestSanitizeForBSON_ConversionsAndCOW(t *testing.T) {
 	})
 }
 
-func BenchmarkPatchJSONDocument(b *testing.B) {
-	current := []byte(`{"_id":"user:00000042","active":true,"balance":9007199254740993,"city":"nyc","counter":42,"email":"alice@example.com","name":"alice","tier":"gold"}`)
-	ops := []compiledUpdateOp{
-		{Path: "counter", Kind: updateOpInc, DeltaI64: 1},
-		{Path: "name", Kind: updateOpSet, Val: query.StringValue("bob")},
+func TestPatchJSONDocument_ExactSpliceAlloc(t *testing.T) {
+	longVal := string(bytes.Repeat([]byte("a"), 512))
+	shrinkDoc := []byte(`{"_id":"k1","counter":42,"payload":"` + longVal + `"}`)
+	shrinkOps := []compiledUpdateOp{{Path: "payload", Kind: updateOpSet, Val: query.StringValue("x")}}
+
+	growDoc := []byte(`{"_id":"k1","counter":42,"payload":"x"}`)
+	growOps := []compiledUpdateOp{{Path: "payload", Kind: updateOpSet, Val: query.StringValue(longVal)}}
+
+	for _, tc := range []struct {
+		name    string
+		current []byte
+		ops     []compiledUpdateOp
+		wantLen int
+	}{
+		{name: "shrink_string", current: shrinkDoc, ops: shrinkOps, wantLen: len(`{"_id":"k1","counter":42,"payload":"x"}`)},
+		{name: "grow_string", current: growDoc, ops: growOps, wantLen: len(`{"_id":"k1","counter":42,"payload":"` + longVal + `"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out []byte
+			allocs := testing.AllocsPerRun(200, func() {
+				var changed bool
+				var err error
+				out, changed, err = patchJSONDocument(tc.current, tc.ops)
+				if err != nil || !changed {
+					t.Fatalf("unexpected result: changed=%v err=%v", changed, err)
+				}
+			})
+			if allocs != 1 {
+				t.Fatalf("expected 1 alloc/run, got %v", allocs)
+			}
+			if len(out) != tc.wantLen {
+				t.Fatalf("len(out)=%d want=%d", len(out), tc.wantLen)
+			}
+			if cap(out) != len(out) {
+				t.Fatalf("expected exact capacity cap(out)=len(out), got cap=%d len=%d", cap(out), len(out))
+			}
+		})
 	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		out, changed, err := patchJSONDocument(current, ops)
-		if err != nil || !changed || len(out) == 0 {
-			b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+
+	t.Run("late_fallback_zero_alloc", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			doc  []byte
+			ops  []compiledUpdateOp
+		}{
+			{
+				name: "unmatched_insert_key",
+				doc:  []byte(`{"a":1,"b":2,"z":9223372036854775807}`),
+				ops:  []compiledUpdateOp{{Path: "new_key", Kind: updateOpSet, Val: query.Int64Value(1)}},
+			},
+			{
+				name: "late_unsorted_key",
+				doc:  []byte(`{"a":1,"c":2,"b":3}`),
+				ops:  []compiledUpdateOp{{Path: "a", Kind: updateOpInc, DeltaI64: 1}},
+			},
+			{
+				name: "late_escape_char",
+				doc:  []byte(`{"a":1,"z":"ok<bad"}`),
+				ops:  []compiledUpdateOp{{Path: "a", Kind: updateOpInc, DeltaI64: 1}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var fieldBuf [32]flatJSONField
+				fields, ok := scanFlatJSONFields(tc.doc, fieldBuf[:])
+				if !ok {
+					t.Fatalf("expected valid flat JSON")
+				}
+				allocs := testing.AllocsPerRun(200, func() {
+					if _, _, handled := trySpliceFlatJSONFields(tc.doc, fields, tc.ops); handled {
+						t.Fatalf("expected fallback (handled=false)")
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("expected 0 allocs/run on late fallback, got %v", allocs)
+				}
+			})
 		}
-	}
+	})
+}
+
+func BenchmarkPatchJSONDocument(b *testing.B) {
+	b.Run("default", func(b *testing.B) {
+		current := []byte(`{"_id":"user:00000042","active":true,"balance":9007199254740993,"city":"nyc","counter":42,"email":"alice@example.com","name":"alice","tier":"gold"}`)
+		ops := []compiledUpdateOp{
+			{Path: "counter", Kind: updateOpInc, DeltaI64: 1},
+			{Path: "name", Kind: updateOpSet, Val: query.StringValue("bob")},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, changed, err := patchJSONDocument(current, ops)
+			if err != nil || !changed || len(out) == 0 {
+				b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+			}
+		}
+	})
+
+	longVal := string(bytes.Repeat([]byte("a"), 512))
+	b.Run("shrink_string", func(b *testing.B) {
+		current := []byte(`{"_id":"user:00000042","counter":42,"payload":"` + longVal + `"}`)
+		ops := []compiledUpdateOp{
+			{Path: "payload", Kind: updateOpSet, Val: query.StringValue("x")},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, changed, err := patchJSONDocument(current, ops)
+			if err != nil || !changed || len(out) == 0 {
+				b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+			}
+		}
+	})
+
+	b.Run("grow_string", func(b *testing.B) {
+		current := []byte(`{"_id":"user:00000042","counter":42,"payload":"x"}`)
+		ops := []compiledUpdateOp{
+			{Path: "payload", Kind: updateOpSet, Val: query.StringValue(longVal)},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, changed, err := patchJSONDocument(current, ops)
+			if err != nil || !changed || len(out) == 0 {
+				b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+			}
+		}
+	})
 }
 
 func BenchmarkSanitizeForBSON(b *testing.B) {

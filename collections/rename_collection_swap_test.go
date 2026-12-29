@@ -3836,6 +3836,101 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			if exists {
 				t.Fatalf("CollectionExistsInTx reported private staging collection as existing in %s mode", mode)
 			}
+
+			// 2e. Autoreview 6552253920 regressions:
+			//     - Cross-DB freshness token rejected
+			//     - Cross-DB installed state rejected by RollbackSwappedCollections
+			//     - Unrelated ReplacementLease rejected on public replacement (without releasing it)
+			//     - Speculative backupLease released when ambiguous rollback finds no swap
+			//     - Legacy CollectionIncarnation hides persisted PrivateStaging without live fence
+			otherMgr, _, otherCleanup := openSwapTestManager(t, legacy)
+			defer otherCleanup()
+			if _, err := otherMgr.CreateCollection(&CollectionMeta{
+				Name:    "pub_repl_x",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("otherMgr CreateCollection pub_repl_x: %v", err)
+			}
+			otherTok, err := otherMgr.CaptureCollectionFreshness("pub_repl_x")
+			if err != nil {
+				t.Fatalf("otherMgr CaptureCollectionFreshness: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "pub_repl_x",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("mgr CreateCollection pub_repl_x: %v", err)
+			}
+			if _, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                       "pub_tgt",
+				Replacement:                  "pub_repl_x",
+				ExpectedReplacementFreshness: &otherTok,
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("cross-DB freshness token swap in %s = %v, want ErrTxnConflict", mode, err)
+			}
+
+			// Unrelated ReplacementLease on public replacement must fail without consuming lease.
+			if _, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:           "pub_tgt",
+				Replacement:      "pub_repl_x",
+				ReplacementLease: rLease,
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("unrelated ReplacementLease on public replacement in %s = %v, want ErrTxnConflict", mode, err)
+			}
+			if !mgr.ownsPrivateStagingCollection("stage_default_fresh", rLease.token, rLease.incarnation) {
+				t.Fatalf("rejected unrelated ReplacementLease was erroneously released in %s", mode)
+			}
+
+			// Cross-DB installed state rejected by RollbackSwappedCollections.
+			foreignState := []CollectionSwapInstalledState{{
+				Target: "pub_tgt",
+				Backup: "pub_tgt_bak_foreign",
+				native: !legacy,
+				db:     otherMgr.backingDB(),
+			}}
+			if _, err := mgr.RollbackSwappedCollections(foreignState, true); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("cross-DB RollbackSwappedCollections in %s = %v, want ErrTxnConflict", mode, err)
+			}
+
+			// Speculative backupLease released when ambiguous rollback definitively finds no swap.
+			specLease := mgr.registerPrivateStagingLease("spec_unused_bak", 777)
+			if !mgr.isPrivateStagingCollection("spec_unused_bak") {
+				t.Fatalf("expected spec_unused_bak fenced before reconciliation")
+			}
+			specState := []CollectionSwapInstalledState{{
+				Target:            "pub_tgt",
+				Backup:            "spec_unused_bak",
+				native:            !legacy,
+				db:                mgr.backingDB(),
+				nativeIncarnation: 999999,
+				legacyIncarnation: 999999,
+				backupLease:       specLease,
+			}}
+			if _, err := mgr.RollbackSwappedCollections(specState, false); err != nil {
+				t.Fatalf("ambiguous no-op RollbackSwappedCollections in %s: %v", mode, err)
+			}
+			if mgr.isPrivateStagingCollection("spec_unused_bak") {
+				t.Fatalf("speculative backupLease remained fenced after no-op rollback in %s", mode)
+			}
+
+			// Legacy persisted PrivateStaging must stay hidden from CollectionIncarnation
+			// even if the in-memory reservation fence is cleared (e.g. read-only reopen).
+			if legacy {
+				mu, priv, _ := mgr.stagingFence()
+				mu.Lock()
+				savedRes, hadRes := (*priv)["stage_default_fresh"]
+				delete(*priv, "stage_default_fresh")
+				mu.Unlock()
+				_, incErr := mgr.CollectionIncarnation("stage_default_fresh")
+				mu.Lock()
+				if hadRes {
+					(*priv)["stage_default_fresh"] = savedRes
+				}
+				mu.Unlock()
+				if !errors.Is(incErr, ErrCollectionNotFound) {
+					t.Fatalf("legacy CollectionIncarnation on persisted PrivateStaging without live fence = %v, want ErrCollectionNotFound", incErr)
+				}
+			}
 		})
 	}
 }

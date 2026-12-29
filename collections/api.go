@@ -6005,7 +6005,7 @@ func (l *PrivateStagingLease) Drop() (bool, error) {
 		return false, ErrTxnConflict
 	}
 	dropped, err := l.mgr.dropOwnedPrivateStagingIfIncarnation(l.name, l.incarnation)
-	if err == nil || errors.Is(err, ErrCollectionNotFound) {
+	if err == nil || dropped || errors.Is(err, ErrCollectionNotFound) || backenddb.CommitPublicationAccepted(err) {
 		l.Release()
 	}
 	return dropped, err

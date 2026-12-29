@@ -30,6 +30,7 @@ import (
 type CollectionFreshnessToken struct {
 	active            bool
 	native            bool
+	db                *backenddb.DB
 	incarnation       uint64
 	nativeDocGen      uint64
 	nativeSchemaHash  [32]byte
@@ -37,9 +38,12 @@ type CollectionFreshnessToken struct {
 	legacyCatalogHash [32]byte
 }
 
-func (tok *CollectionFreshnessToken) checkNativeCollection(live *nativeCollectionState) error {
+func (tok *CollectionFreshnessToken) checkNativeCollection(db *backenddb.DB, live *nativeCollectionState) error {
 	if tok == nil || !tok.active {
 		return nil
+	}
+	if tok.db != nil && tok.db != db {
+		return ErrTxnConflict
 	}
 	if !tok.native || live == nil || tok.incarnation == 0 || live.incarnation != tok.incarnation {
 		return ErrTxnConflict
@@ -60,9 +64,12 @@ func (tok *CollectionFreshnessToken) checkNativeCollection(live *nativeCollectio
 	return nil
 }
 
-func (tok *CollectionFreshnessToken) checkLegacyCatalog(snap *backenddb.Snapshot, name string, cat *collectionCatalog) error {
+func (tok *CollectionFreshnessToken) checkLegacyCatalog(db *backenddb.DB, snap *backenddb.Snapshot, name string, cat *collectionCatalog) error {
 	if tok == nil || !tok.active {
 		return nil
+	}
+	if tok.db != nil && tok.db != db {
+		return ErrTxnConflict
 	}
 	if tok.native || cat == nil || tok.incarnation == 0 {
 		return ErrTxnConflict
@@ -145,6 +152,7 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 		return CollectionFreshnessToken{
 			active:           true,
 			native:           true,
+			db:               m.backingDB(),
 			incarnation:      c.incarnation,
 			nativeDocGen:     c.documentGeneration,
 			nativeSchemaHash: schemaHash,
@@ -184,6 +192,7 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 	return CollectionFreshnessToken{
 		active:            true,
 		native:            false,
+		db:                m.backingDB(),
 		incarnation:       inc,
 		legacyPrimaryRoot: cat.rootID(cat.primaryRootName),
 		legacyCatalogHash: catHash,
@@ -230,18 +239,19 @@ func (m *CollectionManager) collectionIncarnationWithPrivacy(name string, allowP
 		return 0, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
+	cat, cErr := loadCollectionCatalog(snap, name)
+	if cErr != nil {
+		return 0, cErr
+	}
+	if cat == nil {
+		return 0, ErrCollectionNotFound
+	}
+	if !allowPrivateStaging && cat.meta.PrivateStaging {
+		return 0, ErrCollectionNotFound
+	}
 	inc, err := loadLegacyCatalogIncarnation(snap, name)
 	if err != nil {
 		return 0, err
-	}
-	if inc == 0 {
-		cat, cErr := loadCollectionCatalog(snap, name)
-		if cErr != nil {
-			return 0, cErr
-		}
-		if cat == nil {
-			return 0, ErrCollectionNotFound
-		}
 	}
 	return inc, nil
 }
@@ -336,6 +346,7 @@ type CollectionSwapInstalledState struct {
 	Target                       string
 	Backup                       string
 	native                       bool
+	db                           *backenddb.DB
 	nativeIncarnation            uint64
 	nativeDocGen                 uint64
 	nativeSchemaHash             [32]byte
@@ -633,6 +644,9 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 	}
 	bakPresent := 0
 	for _, st := range installed {
+		if st.db != nil && st.db != m.backingDB() {
+			return SwapCollectionsResult{}, fmt.Errorf("%w: rollback state for %q belongs to a different database", ErrTxnConflict, st.Target)
+		}
 		if st.Backup == "" {
 			return SwapCollectionsResult{}, fmt.Errorf("%w: rollback state for %q has no backup name", ErrTxnConflict, st.Target)
 		}
@@ -657,6 +671,11 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 			}
 			if matched {
 				return SwapCollectionsResult{}, fmt.Errorf("%w: swap installed on %q but 0/%d backups remain for rollback", ErrTxnConflict, st.Target, len(installed))
+			}
+		}
+		for _, st := range installed {
+			if st.backupLease != nil {
+				st.backupLease.Release()
 			}
 		}
 		return SwapCollectionsResult{}, nil
@@ -1244,7 +1263,7 @@ func loadAndBuildLegacySwapEntries(
 			}
 		}
 		if spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active {
-			if err := spec.ExpectedReplacementFreshness.checkLegacyCatalog(snap, spec.Replacement, replCat); err != nil {
+			if err := spec.ExpectedReplacementFreshness.checkLegacyCatalog(m.db, snap, spec.Replacement, replCat); err != nil {
 				return nil, nil, nil, false, err
 			}
 		}
@@ -1300,8 +1319,11 @@ func loadAndBuildLegacySwapEntries(
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 		}
-		if !isReplay && (replCat.meta.PrivateStaging || m.isPrivateStagingCollection(spec.Replacement)) {
-			if spec.ReplacementLease == nil || !spec.ReplacementLease.matchesDB(m.db, spec.Replacement, curReplInc) {
+		if !isReplay {
+			if spec.ReplacementLease != nil && !spec.ReplacementLease.matchesDB(m.db, spec.Replacement, curReplInc) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			if (replCat.meta.PrivateStaging || m.isPrivateStagingCollection(spec.Replacement)) && spec.ReplacementLease == nil {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 		}
@@ -1509,6 +1531,7 @@ func loadAndBuildLegacySwapEntries(
 			Target:                 spec.Target,
 			Backup:                 spec.Backup,
 			native:                 false,
+			db:                     m.backingDB(),
 			legacyIncarnation:      replInc,
 			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
 			legacyCatalogHash:      catHash,
@@ -1856,7 +1879,7 @@ func prepareNativeSwapInputsAndEffects(
 			return nil, nil, nil, false, ErrTxnConflict
 		}
 		if spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active {
-			if err := spec.ExpectedReplacementFreshness.checkNativeCollection(repl); err != nil {
+			if err := spec.ExpectedReplacementFreshness.checkNativeCollection(db, repl); err != nil {
 				return nil, nil, nil, false, err
 			}
 		}
@@ -1875,10 +1898,11 @@ func prepareNativeSwapInputsAndEffects(
 			if spec.Backup != "" && isPrivateStagingCollectionOnDB(db, spec.Backup) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
-			if repl.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, spec.Replacement) {
-				if spec.ReplacementLease == nil || !spec.ReplacementLease.matchesDB(db, spec.Replacement, repl.incarnation) {
-					return nil, nil, nil, false, ErrTxnConflict
-				}
+			if spec.ReplacementLease != nil && !spec.ReplacementLease.matchesDB(db, spec.Replacement, repl.incarnation) {
+				return nil, nil, nil, false, ErrTxnConflict
+			}
+			if (repl.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, spec.Replacement)) && spec.ReplacementLease == nil {
+				return nil, nil, nil, false, ErrTxnConflict
 			}
 		}
 
@@ -2048,6 +2072,7 @@ func prepareNativeSwapInputsAndEffects(
 			Target:                in.spec.Target,
 			Backup:                in.spec.Backup,
 			native:                true,
+			db:                    db,
 			nativeIncarnation:     in.replacement.incarnation,
 			nativeDocGen:          in.replacement.documentGeneration,
 			nativeSchemaHash:      schemaHash,

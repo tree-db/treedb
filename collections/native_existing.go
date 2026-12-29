@@ -119,7 +119,14 @@ func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, erro
 		if m.isClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		return m.openNativeCollectionWithShared(name, true)
+		col, err := m.openNativeCollectionWithShared(name, true)
+		if err != nil {
+			return nil, err
+		}
+		if m.isPrivateStagingCollection(name) {
+			return nil, ErrCollectionNotFound
+		}
+		return col, nil
 	}
 	return m.OpenCollection(name)
 }

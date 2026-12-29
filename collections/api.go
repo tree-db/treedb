@@ -552,7 +552,7 @@ type CollectionManager struct {
 	swapBackupRLS        map[string]swapBackupRLSBinding
 	swapBackupRLSSeq     uint64
 	stagingMu            sync.RWMutex
-	privateStaging       map[string]uint64
+	privateStaging       map[string]privateStagingReservation
 	privateStagingSeq    atomic.Uint64
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
@@ -5707,11 +5707,25 @@ func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error
 	return nil
 }
 
-func (m *CollectionManager) stagingFence() (*sync.RWMutex, *map[string]uint64, *atomic.Uint64) {
+func (m *CollectionManager) stagingFence() (*sync.RWMutex, *map[string]privateStagingReservation, *atomic.Uint64) {
 	if dbCoord := collectionDBSchemaCoordinatorForDB(m.backingDB()); dbCoord != nil {
 		return &dbCoord.stagingMu, &dbCoord.privateStaging, &dbCoord.privateStagingSeq
 	}
 	return &m.stagingMu, &m.privateStaging, &m.privateStagingSeq
+}
+
+func isPrivateStagingCollectionOnDB(db *backenddb.DB, name string) bool {
+	if db == nil || name == "" {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	_, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active
 }
 
 func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
@@ -5725,12 +5739,72 @@ func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
 	return active
 }
 
+func (m *CollectionManager) ownsPrivateStagingCollection(name string, token, incarnation uint64) bool {
+	if m == nil || name == "" || token == 0 || incarnation == 0 {
+		return false
+	}
+	mu, priv, _ := m.stagingFence()
+	mu.RLock()
+	res, active := (*priv)[name]
+	mu.RUnlock()
+	return active && res.token == token && res.incarnation == incarnation
+}
+
+// PrivateStagingLease binds cleanup and temporary RLS management to an active
+// CreatePrivateStagingCollection reservation and its nonzero catalog incarnation.
+type PrivateStagingLease struct {
+	mgr         *CollectionManager
+	name        string
+	token       uint64
+	incarnation uint64
+	released    atomic.Bool
+}
+
+// Release ends the private staging visibility fence for this reservation.
+func (l *PrivateStagingLease) Release() {
+	if l == nil || l.mgr == nil || !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
+		delete(*priv, l.name)
+	}
+	mu.Unlock()
+}
+
+// BindTemporaryRLSPolicy attaches a temporary incarnation-scoped RLS policy to
+// the private staging collection so it is restored automatically when the swap
+// consumes this incarnation or Drop() removes it.
+func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
+	if l == nil || l.mgr == nil || !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+		return
+	}
+	l.mgr.bindSwapBackupRLSPolicy(l.name, policy, l.incarnation)
+}
+
+// Drop drops the owned private staging collection only while this reservation
+// is active and its persisted catalog incarnation matches the nonzero staged
+// incarnation, then releases the reservation.
+func (l *PrivateStagingLease) Drop() (bool, error) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 {
+		return false, ErrTxnConflict
+	}
+	if !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+		return false, ErrTxnConflict
+	}
+	dropped, err := l.mgr.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(l.name, nil, l.incarnation, true)
+	l.Release()
+	return dropped, err
+}
+
 // CreatePrivateStagingCollection creates a brand-new collection under meta.Name
-// that is hidden from external OpenCollection / DropCollection callers until
-// the returned release closure is invoked. While private, only the returned
+// that is hidden from external OpenCollection / OpenCollectionShared /
+// DropCollection / RenameCollection callers and change streams until the
+// returned PrivateStagingLease is released. While private, only the returned
 // *Collection handle may populate it, ensuring CaptureCollectionFreshness
 // certifies solely the staging writer's own mutations.
-func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) (*Collection, uint64, bool, func(), error) {
+func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) (*Collection, uint64, bool, *PrivateStagingLease, error) {
 	if m == nil {
 		return nil, 0, false, nil, errCollectionManagerNil
 	}
@@ -5741,36 +5815,29 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 	mu, priv, seq := m.stagingFence()
 	mu.Lock()
 	if *priv == nil {
-		*priv = make(map[string]uint64)
+		*priv = make(map[string]privateStagingReservation)
 	}
 	if _, exists := (*priv)[name]; exists {
 		mu.Unlock()
 		return nil, 0, true, nil, nil
 	}
 	tok := seq.Add(1)
-	(*priv)[name] = tok
+	(*priv)[name] = privateStagingReservation{token: tok}
 	mu.Unlock()
 
-	released := false
-	release := func() {
-		if released {
-			return
-		}
-		released = true
-		mu.Lock()
-		if cur, ok := (*priv)[name]; ok && cur == tok {
-			delete(*priv, name)
-		}
-		mu.Unlock()
+	lease := &PrivateStagingLease{
+		mgr:   m,
+		name:  name,
+		token: tok,
 	}
 
 	_, existed, err := m.CreateCollectionWithStatus(meta)
 	if err != nil {
-		release()
+		lease.Release()
 		return nil, 0, false, nil, err
 	}
 	if existed {
-		release()
+		lease.Release()
 		return nil, 0, true, nil, nil
 	}
 	inc, incErr := m.CollectionIncarnation(name)
@@ -5778,23 +5845,24 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 		if incErr == nil {
 			incErr = fmt.Errorf("collections: staging collection %q has zero incarnation", name)
 		}
-		release()
+		lease.Release()
 		return nil, 0, false, nil, incErr
 	}
+	mu.Lock()
+	if cur, ok := (*priv)[name]; ok && cur.token == tok {
+		cur.incarnation = inc
+		(*priv)[name] = cur
+	}
+	mu.Unlock()
+	lease.incarnation = inc
+
 	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
 	if openErr != nil {
-		_, _ = m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, inc, true)
-		release()
+		_, _ = lease.Drop()
 		return nil, 0, false, nil, openErr
 	}
 	col.ensureAutoCompactionStartedAndTrigger()
-	return col, inc, false, release, nil
-}
-
-// DropPrivateStagingCollection drops an active private staging collection owned
-// by the caller when its persisted incarnation matches expectedIncarnation.
-func (m *CollectionManager) DropPrivateStagingCollection(name string, expectedIncarnation uint64) (bool, error) {
-	return m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, expectedIncarnation, true)
+	return col, inc, false, lease, nil
 }
 
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
@@ -5821,7 +5889,17 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		if commandWALIntent != nil {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
-		return m.openNativeCollection(name)
+		col, err := m.openNativeCollection(name)
+		if err != nil {
+			return nil, err
+		}
+		// Revalidate after catalog lookup so an open that passed the pre-check
+		// before CreatePrivateStagingCollection installed the fence cannot return
+		// a handle to the newly created private staging incarnation.
+		if !allowPrivateStaging && m.isPrivateStagingCollection(name) {
+			return nil, ErrCollectionNotFound
+		}
+		return col, nil
 	}
 	if m != nil && m.initializationError != nil {
 		return nil, m.initializationError
@@ -5842,6 +5920,9 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 	if collection, ok := m.openCollectionFromWriteDomainCache(name); ok {
 		if m.db.IsClosing() {
 			return nil, backenddb.ErrClosed
+		}
+		if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+			return nil, ErrCollectionNotFound
 		}
 		if !coveredCommandWALIntent {
 			if err := validateColumnStoreProfileSupportForDB(m.db, collection.currentMeta().Options.ColumnStore, "open"); err != nil {
@@ -5880,6 +5961,9 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 	}
 	if catalog == nil {
 		return nil, errCollectionNotFound
+	}
+	if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+		return nil, ErrCollectionNotFound
 	}
 	if !coveredCommandWALIntent {
 		if err := validateColumnStoreProfileSupportForDB(m.db, catalog.meta.Options.ColumnStore, "open"); err != nil {

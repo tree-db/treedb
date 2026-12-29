@@ -2556,6 +2556,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
 				ExpectedReplacementFreshness:   &freshCopy,
 				PreserveTargetRLSOnBackup:      true,
+				ClearReplacementRLSIncarnation: stagedSwaps[i].tempIncarnation,
 			}
 		}
 		// Track whether this combined commit also includes co-committed DML on
@@ -2862,16 +2863,16 @@ func stageTxTableReplacement(
 	policy collections.RLSPolicy,
 ) (string, uint64, collections.CollectionFreshnessToken, error) {
 	var (
-		tempName    string
-		tempCol     *collections.Collection
-		tempInc     uint64
-		releasePriv func()
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		privLease *collections.PrivateStagingLease
 	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := finalMeta
 		tempMeta.Name = cand
-		col, inc, existed, rel, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
+		col, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return "", 0, collections.CollectionFreshnessToken{}, cErr
 		}
@@ -2879,19 +2880,19 @@ func stageTxTableReplacement(
 			tempName = cand
 			tempCol = col
 			tempInc = inc
-			releasePriv = rel
+			privLease = lease
 			break
 		}
 	}
-	if tempName == "" || tempCol == nil || releasePriv == nil {
+	if tempName == "" || tempCol == nil || privLease == nil {
 		return "", 0, collections.CollectionFreshnessToken{}, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
 	}
 	stagedOK := false
 	defer func() {
 		if !stagedOK {
-			_, _ = mgr.DropPrivateStagingCollection(tempName, tempInc)
+			_, _ = privLease.Drop()
 		}
-		releasePriv()
+		privLease.Release()
 	}()
 
 	if finalMeta.Options.RowSchema != nil {
@@ -2962,11 +2963,18 @@ func stageTxTableReplacement(
 		}
 	}
 
-	// Attach the original RLS policy to the private staging collection before
-	// returning so it is protected prior to publication without reauthorizing
-	// untouched other-tenant rows during internal table-rebuild copy.
+	// Flush any buffered replacement writes while the private staging lease is
+	// held so CaptureCollectionFreshness observes the exact committed primary
+	// root rather than conflicting against a deferred flush during commit.
+	if err := tempCol.Flush(); err != nil {
+		return "", 0, collections.CollectionFreshnessToken{}, err
+	}
+
+	// Attach the original RLS policy as a temporary incarnation-bound binding
+	// on the private staging collection so it is protected prior to publication
+	// and automatically restored when the swap consumes tempInc or cleanup drops it.
 	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
+		privLease.BindTemporaryRLSPolicy(policy)
 	}
 
 	tempFresh, fErr := mgr.CaptureCollectionFreshness(tempName)

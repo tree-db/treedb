@@ -1321,7 +1321,7 @@ func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection s
 }
 
 func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, collection string, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
-	if !m.changeStreamEnabled() {
+	if !m.changeStreamEnabled() || m.isPrivateStagingCollection(collection) {
 		return
 	}
 	var single [1]changeEventDraft
@@ -1337,7 +1337,7 @@ func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, col
 }
 
 func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
-	if !m.changeStreamEnabled() {
+	if !m.changeStreamEnabled() || m.isPrivateStagingCollection(collection) {
 		return
 	}
 	var drafts [2]changeEventDraft
@@ -1551,6 +1551,25 @@ func (m *CollectionManager) materializeTemplateV1ChangeEventDrafts(drafts []chan
 func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if !m.changeStreamEnabled() || len(drafts) == 0 {
 		return
+	}
+	hasPrivate := false
+	for i := range drafts {
+		if m.isPrivateStagingCollection(drafts[i].collection) {
+			hasPrivate = true
+			break
+		}
+	}
+	if hasPrivate {
+		filtered := make([]changeEventDraft, 0, len(drafts))
+		for i := range drafts {
+			if !m.isPrivateStagingCollection(drafts[i].collection) {
+				filtered = append(filtered, drafts[i])
+			}
+		}
+		if len(filtered) == 0 {
+			return
+		}
+		drafts = filtered
 	}
 	m.materializeTemplateV1ChangeEventDrafts(drafts)
 	hub := m.getChangeStreamHub()

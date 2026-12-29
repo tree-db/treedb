@@ -560,6 +560,11 @@ func (coord *collectionSchemaCoordinator) unregisterPartitionLiveCarrier(name st
 	coord.partitionLiveMu.Unlock()
 }
 
+type privateStagingReservation struct {
+	token       uint64
+	incarnation uint64
+}
+
 type collectionDBSchemaCoordinators struct {
 	mu          sync.Mutex
 	collections map[string]*collectionSchemaCoordinator
@@ -567,7 +572,7 @@ type collectionDBSchemaCoordinators struct {
 	// coordinator for every fresh name refused before native admission.
 	nativeCreateMu    sync.Mutex
 	stagingMu         sync.RWMutex
-	privateStaging    map[string]uint64
+	privateStaging    map[string]privateStagingReservation
 	privateStagingSeq atomic.Uint64
 	sourceMu          sync.Mutex
 	sourceManager     *CollectionManager

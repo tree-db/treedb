@@ -142,6 +142,12 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 			lockedCoords[lockedCount] = secondCoord
 			lockedCount++
 		}
+		if m.isPrivateStagingCollection(from) || m.isPrivateStagingCollection(to) {
+			for i := lockedCount - 1; i >= 0; i-- {
+				lockedCoords[i].schemaMu.Unlock()
+			}
+			return fmt.Errorf("%w: collection %q is private staging", ErrCollectionNotFound, from)
+		}
 	}
 	unlockSchemas := func() {
 		for i := lockedCount - 1; i >= 0; i-- {
@@ -585,6 +591,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	defer coord.nativeCreateMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if isPrivateStagingCollectionOnDB(m.db, from) || isPrivateStagingCollectionOnDB(m.db, to) {
+		return false, nil, nil, fmt.Errorf("%w: collection %q is private staging", ErrCollectionNotFound, from)
+	}
 
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {

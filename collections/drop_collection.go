@@ -92,8 +92,8 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndP
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
-		dropped, err := m.nativeJSON.dropCollectionWithIncarnation(m, name, expectedIncarnation)
-		if err == nil && dropped && csCaptured {
+		dropped, err := m.nativeJSON.dropCollectionWithIncarnationAndPrivacy(m, name, expectedIncarnation, allowPrivateStaging)
+		if err == nil && dropped && csCaptured && !allowPrivateStaging {
 			m.emitDropCollectionChangeEvent(name)
 		}
 		return dropped, err
@@ -120,6 +120,12 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndP
 		if coord != nil {
 			coord.schemaMu.Lock()
 			schemaLocked = true
+		}
+		// Revalidate staging privacy under schemaMu so a DropCollection that
+		// passed the pre-check before CreatePrivateStagingCollection installed
+		// its fence cannot drop the newly created private staging incarnation.
+		if !allowPrivateStaging && m.isPrivateStagingCollection(name) {
+			return false, ErrTxnConflict
 		}
 	}
 	defer func() {
@@ -532,6 +538,10 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 }
 
 func (m *NativeJSONManager) dropCollectionWithIncarnation(owner *CollectionManager, name string, expectedIncarnation uint64) (dropped bool, resultErr error) {
+	return m.dropCollectionWithIncarnationAndPrivacy(owner, name, expectedIncarnation, false)
+}
+
+func (m *NativeJSONManager) dropCollectionWithIncarnationAndPrivacy(owner *CollectionManager, name string, expectedIncarnation uint64, allowPrivateStaging bool) (dropped bool, resultErr error) {
 	if m == nil || m.db == nil {
 		return false, backenddb.ErrClosed
 	}
@@ -555,7 +565,7 @@ func (m *NativeJSONManager) dropCollectionWithIncarnation(owner *CollectionManag
 			}
 			return false, err
 		}
-		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(owner, name, expectedIncarnation)
+		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(owner, name, expectedIncarnation, allowPrivateStaging)
 		detachedBgWorker.Stop()
 		if err == nil {
 			return dropped, nil
@@ -578,7 +588,7 @@ func (m *NativeJSONManager) dropCollectionWithIncarnation(owner *CollectionManag
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name string, expectedIncarnation uint64) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name string, expectedIncarnation uint64, allowPrivateStaging bool) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
 		return false, false, false, nil, backenddb.ErrClosed
@@ -587,6 +597,9 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 	defer coord.nativeCreateMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !allowPrivateStaging && isPrivateStagingCollectionOnDB(m.db, name) {
+		return false, false, false, nil, ErrTxnConflict
+	}
 
 	joinCleanup := func(cleanupErr error) {
 		if cleanupErr == nil {

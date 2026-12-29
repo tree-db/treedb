@@ -1733,6 +1733,59 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT (payload->>'x')::bigint FROM ins_fold WHERE id = 1`).Scan(&gotPX); err != nil || gotPX != 9 {
 				t.Fatalf("ins_fold payload.x after PAYLOAD.\"x\"=9 = %d err=%v, want 9", gotPX, err)
 			}
+
+			// #18 (PRRT_kwDOWSOVKs7J0gNw): Unquoted A folds to lowercase a even when quoted "A" also exists.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE fold_both (id BIGINT PRIMARY KEY, a BIGINT NOT NULL DEFAULT 1, "A" BIGINT NOT NULL DEFAULT 2) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE fold_both: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO fold_both (id, A) VALUES (1, 7)`); err != nil {
+				t.Fatalf("INSERT fold_both (id, A): %v", err)
+			}
+			var gotLowerA, gotUpperA int64
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM fold_both WHERE id = 1`).Scan(&gotLowerA, &gotUpperA); err != nil || gotLowerA != 7 || gotUpperA != 2 {
+				t.Fatalf("fold_both after INSERT A=7 = (a=%d, A=%d) err=%v, want (7, 2)", gotLowerA, gotUpperA, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE fold_both SET A = 9 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE fold_both SET A=9: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM fold_both WHERE id = 1`).Scan(&gotLowerA, &gotUpperA); err != nil || gotLowerA != 9 || gotUpperA != 2 {
+				t.Fatalf("fold_both after UPDATE A=9 = (a=%d, A=%d) err=%v, want (9, 2)", gotLowerA, gotUpperA, err)
+			}
+
+			// #19 (PRRT_kwDOWSOVKs7J0gN4): Concurrent UBIGINT increments across math.MaxInt64 lose zero updates.
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				if _, err := db.ExecContext(ctx, `UPDATE ub_mid SET v = 9223372036854775807 WHERE id = 1`); err != nil {
+					t.Fatalf("reset ub_mid: %v", err)
+				}
+				const nWorkers = 8
+				var wg sync.WaitGroup
+				errCh := make(chan error, nWorkers)
+				for g := 0; g < nWorkers; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						var uErr error
+						for retry := 0; retry < 64; retry++ {
+							_, uErr = db.ExecContext(ctx, `UPDATE ub_mid SET v = v + 1 WHERE id = 1`)
+							if uErr == nil || !strings.Contains(strings.ToLower(uErr.Error()), "concurrent modification") {
+								break
+							}
+						}
+						if uErr != nil {
+							errCh <- uErr
+						}
+					}()
+				}
+				wg.Wait()
+				close(errCh)
+				for wErr := range errCh {
+					t.Fatalf("concurrent UBIGINT inc worker error: %v", wErr)
+				}
+				wantU := uint64(math.MaxInt64) + nWorkers
+				if err := db.QueryRowContext(ctx, `SELECT v FROM ub_mid WHERE id = 1`).Scan(&gotU); err != nil || gotU != wantU {
+					t.Fatalf("ub_mid after %d concurrent +1 = %d err=%v, want %d", nWorkers, gotU, err, wantU)
+				}
+			}
 		})
 	}
 }

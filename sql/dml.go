@@ -1178,6 +1178,17 @@ func applyUpdateSingle(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
+		if hasUint64DocIncOp(ops) {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, [][]byte{id}, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed++
+			if len(results) > 0 && results[0].Matched {
+				return 1, stats, nil
+			}
+			return 0, stats, nil
+		}
 		hasNotNullSet := false
 		for _, op := range ops {
 			if op.Kind == updateOpSet && op.RowCol != nil && !op.RowCol.Nullable && op.DefaultCol == nil {
@@ -1509,6 +1520,20 @@ func applyUpdateChunk(
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
+		}
+		if hasUint64DocIncOp(ops) {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			var matched int64
+			for _, r := range results {
+				if r.Matched {
+					matched++
+				}
+			}
+			return matched, stats, nil
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64

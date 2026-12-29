@@ -374,28 +374,120 @@ func isSameDocUpdateTarget(dc *collections.DocumentConstraints, target string, i
 }
 
 func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName string, quoted bool) string {
-	if dc == nil || colName == "" {
+	if dc == nil || colName == "" || quoted {
 		return colName
 	}
 	if dot := strings.IndexByte(colName, '.'); dot >= 0 {
 		top := colName[:dot]
-		if docConstraintsColumnIndexByName(dc, top) >= 0 || quoted {
-			return colName
-		}
 		lower := strings.ToLower(top)
 		if docConstraintsColumnIndexByName(dc, lower) >= 0 {
 			return lower + colName[dot:]
 		}
-		return colName
-	}
-	if docConstraintsColumnIndexByName(dc, colName) >= 0 || quoted {
+		if docConstraintsColumnIndexByName(dc, top) >= 0 {
+			return colName
+		}
 		return colName
 	}
 	lower := strings.ToLower(colName)
 	if docConstraintsColumnIndexByName(dc, lower) >= 0 {
 		return lower
 	}
+	if docConstraintsColumnIndexByName(dc, colName) >= 0 {
+		return colName
+	}
 	return colName
+}
+
+func hasUint64DocIncOp(ops []compiledUpdateOp) bool {
+	for _, op := range ops {
+		if op.Kind == updateOpInc && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+			return true
+		}
+	}
+	return false
+}
+
+func applyTemplateV1JSONUpdateBatch(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+) ([]collections.UpdateBatchResult, error) {
+	colName := col.Meta().Name
+	volatile := hasVolatileDefaultOps(ops)
+	if !volatile && hasDeferredDefaultOps(ops) {
+		var err error
+		ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+		if err != nil {
+			return nil, err
+		}
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = mat.Close() }()
+	items := make([]collections.UpdateBatchItem, len(ids))
+	for i, id := range ids {
+		items[i] = collections.UpdateBatchItem{
+			DocumentID: id,
+			Update: func(current []byte) ([]byte, bool, error) {
+				rawJSON, mErr := mat.MaterializeJSONInto(nil, current)
+				if mErr != nil {
+					return nil, false, mErr
+				}
+				rowOps := ops
+				if volatile {
+					var vErr error
+					rowOps, vErr = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+					if vErr != nil {
+						return nil, false, vErr
+					}
+				}
+				dec := json.NewDecoder(bytes.NewReader(rawJSON))
+				dec.UseNumber()
+				var m map[string]any
+				if dErr := dec.Decode(&m); dErr != nil {
+					return nil, false, dErr
+				}
+				if m == nil {
+					m = make(map[string]any)
+				}
+				if aErr := applyOpsToMap(m, rowOps); aErr != nil {
+					return nil, false, aErr
+				}
+				patches := make([]collections.TemplateV1FieldPatch, 0, len(rowOps))
+				for _, op := range rowOps {
+					if op.Kind == updateOpInc && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+						val, found := getNestedMap(m, op.Path)
+						if !found {
+							continue
+						}
+						switch v := val.(type) {
+						case uint64:
+							patches = append(patches, collections.PatchSetUint64(op.Path, v))
+						case int64:
+							patches = append(patches, collections.PatchSetUint64(op.Path, uint64(v)))
+						case float64:
+							patches = append(patches, collections.PatchSetFloat64(op.Path, v))
+						}
+						continue
+					}
+					pList, pErr := buildTemplateV1Patches([]compiledUpdateOp{op})
+					if pErr != nil {
+						return nil, false, pErr
+					}
+					patches = append(patches, pList...)
+				}
+				if len(patches) == 0 {
+					return current, false, nil
+				}
+				return mat.PatchTemplateV1Document(current, patches)
+			},
+		}
+	}
+	return col.UpdateBatch(items)
 }
 
 func marshalBSONJSONPreserveFloats(buf *bytes.Buffer, v any) error {

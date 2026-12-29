@@ -1598,6 +1598,20 @@ func applyUpdateChunkReturningIDs(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkReturningIDsWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		}
+		if hasUint64DocIncOp(ops) {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops)
+			if err != nil {
+				return nil, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			matchedIDs := make([][]byte, 0, len(results))
+			for i, r := range results {
+				if r.Matched {
+					matchedIDs = append(matchedIDs, ids[i])
+				}
+			}
+			return matchedIDs, stats, nil
+		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
 		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {

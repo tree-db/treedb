@@ -306,7 +306,10 @@ func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKe
 // retryVerifiedRangeIfMissingStrongETag keeps full GET as the fast path. Only
 // when requireETag is true for a nonempty object and the full GET verified the
 // exact bytes without returning a strong ETag, it retries with bounded verified
-// ranges through the same authoritative backend and key routing.
+// ranges through the same authoritative backend and key routing. Strong-ETag
+// responses intentionally skip a per-object Range probe to avoid an extra
+// billable GET and RTT on S3/R2/GCS; remote-mount range support is verified at
+// mount time (or belongs in an explicit opt-in option if ever needed).
 func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA, etag string, requireETag bool) (string, error) {
 	etag = normalizeETag(etag)
 	if !requireETag || expectedSize <= 0 || isStrongETag(etag) {

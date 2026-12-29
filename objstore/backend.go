@@ -697,6 +697,7 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 var (
 	testFSGetRangeHashHook    func()
 	testFSAfterETagHashHook   func()
+	testFSAfterVerifyHashHook func()
 	testFSAfterRangeHashHook  func(pass int)
 	testDisableFSFileIdentity bool
 	testFSGetRangeSpoolErr    error
@@ -1044,14 +1045,25 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA) {
 		return "", n, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
 	}
+	if testFSAfterVerifyHashHook != nil {
+		testFSAfterVerifyHashHook()
+	}
+	postInfo, statErr := f.Stat()
+	if statErr != nil {
+		return "", n, statErr
+	}
+	if postInfo.Size() != expectedSize {
+		return "", n, fmt.Errorf("objstore: immutable object %q size changed during verification (%d -> %d): %w", key, expectedSize, postInfo.Size(), ErrPreconditionFailed)
+	}
 	etag := formatSHA256ETag(sum)
 	if okPre && (!hasPreSize || n == preSize) {
-		if postInfo, statErr := f.Stat(); statErr == nil {
-			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && preID == postID {
-				b.mu.Lock()
-				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
-				b.mu.Unlock()
+		if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
+			if postID != preID {
+				return "", n, fmt.Errorf("objstore: immutable object %q changed during verification: %w", key, ErrPreconditionFailed)
 			}
+			b.mu.Lock()
+			b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+			b.mu.Unlock()
 		}
 	}
 	return etag, n, nil

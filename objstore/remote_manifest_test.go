@@ -2144,4 +2144,41 @@ func TestFSBackend_SameSizeIdentityChangeRejected(t *testing.T) {
 			t.Fatalf("stale identity change must not populate etagCache")
 		}
 	})
+
+	t.Run("VerifyObjectSHA256_same_size_and_growth", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "verify.bin")
+		if err := os.WriteFile(path, orig, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		b, err := NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		prevHook := testFSAfterVerifyHashHook
+		testFSAfterVerifyHashHook = func() { overwriteSameSize(path) }
+		t.Cleanup(func() { testFSAfterVerifyHashHook = prevHook })
+		if _, _, err := b.VerifyObjectSHA256(context.Background(), "verify.bin", int64(len(orig)), origSHA); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("VerifyObjectSHA256(same-size overwrite) err=%v, want ErrPreconditionFailed", err)
+		}
+		b.mu.Lock()
+		_, cached := b.etagCache["verify.bin"]
+		b.mu.Unlock()
+		if cached {
+			t.Fatalf("stale identity change must not populate etagCache")
+		}
+
+		if err := os.WriteFile(path, orig, 0o644); err != nil {
+			t.Fatalf("WriteFile(grow): %v", err)
+		}
+		testFSAfterVerifyHashHook = func() {
+			if fGrow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+				_, _ = fGrow.Write([]byte("TAIL"))
+				_ = fGrow.Close()
+			}
+		}
+		if _, _, err := b.VerifyObjectSHA256(context.Background(), "verify.bin", int64(len(orig)), origSHA); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("VerifyObjectSHA256(growth) err=%v, want ErrPreconditionFailed", err)
+		}
+	})
 }

@@ -1926,3 +1926,87 @@ func TestRadixGroupBy_FallibleMixedFilterPreservesEvalOrderAndZoneParity(t *test
 		t.Fatalf("generic shortCircuit rows = %d, want 2", len(resGeneric.Rows))
 	}
 }
+
+func TestRadixGroupBy_LeadingKeySampleRespectsSelChunkCap(t *testing.T) {
+	ctx := context.Background()
+	const (
+		totalRows   = 4096
+		selChunkCap = 256
+		leadShift   = uint(62) // 4 buckets; limit=1 selects 25% of hash space
+		leadLimit   = uint64(1)
+	)
+	// Find a deterministic int64 key that hashes into the leading-key sample,
+	// and one that does not.
+	var sampledKey, excludedKey int64
+	foundSampled, foundExcluded := false, false
+	for k := int64(1); !foundSampled || !foundExcluded; k++ {
+		if fmix64(uint64(k))>>leadShift < leadLimit {
+			if !foundSampled {
+				sampledKey = k
+				foundSampled = true
+			}
+		} else if !foundExcluded {
+			excludedKey = k
+			foundExcluded = true
+		}
+	}
+
+	vals := make([]int64, totalRows)
+	vis := make([]bool, totalRows)
+	valid := make([]bool, totalRows)
+	missing := make([]bool, totalRows)
+	for i := 0; i < totalRows; i++ {
+		vals[i] = sampledKey
+		vis[i] = i%17 != 0
+		valid[i] = i%29 != 0
+		missing[i] = i%43 == 0
+		if i%11 == 0 {
+			vals[i] = excludedKey
+		}
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows:    totalRows,
+		Visible: vis,
+		Columns: []collections.ProjectedColumnSlice{{
+			Name:    "k",
+			Kind:    collections.ProjectedColumnInt64,
+			Int64s:  vals,
+			Valid:   valid,
+			Missing: missing,
+		}},
+	}
+
+	want := filterRowsByLeadingKeySample(batch, 0, leadShift, leadLimit, false, nil, nil)
+	if len(want) <= selChunkCap*4 {
+		t.Fatalf("expected > %d sampled rows to exercise multi-chunk streaming, got %d", selChunkCap*4, len(want))
+	}
+
+	selBuf := make([]int, 0, selChunkCap)
+	var got []int
+	chunks := 0
+	err := emitLeadingKeySampleRowChunks(ctx, batch, 0, leadShift, leadLimit, selBuf, selChunkCap, func(chunk []int) error {
+		chunks++
+		if len(chunk) == 0 || len(chunk) > selChunkCap {
+			t.Fatalf("chunk len = %d, want in [1, %d]", len(chunk), selChunkCap)
+		}
+		if cap(chunk) > selChunkCap {
+			t.Fatalf("chunk cap = %d exceeded selChunkCap = %d", cap(chunk), selChunkCap)
+		}
+		got = append(got, chunk...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("emitLeadingKeySampleRowChunks: %v", err)
+	}
+	if chunks < 5 {
+		t.Fatalf("expected >= 5 bounded chunks, got %d", chunks)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d sampled rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sampled row[%d] = %d, want %d", i, got[i], want[i])
+		}
+	}
+}

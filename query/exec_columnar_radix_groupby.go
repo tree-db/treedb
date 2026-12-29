@@ -19225,6 +19225,82 @@ func filterRowsByLeadingKeySample(
 	return out
 }
 
+// emitLeadingKeySampleRowChunks streams leading-key sampled row indices from an
+// unfiltered batch in bounded chunks of at most chunkCap using selBuf without
+// allocating an unbounded batch-wide selection slice.
+func emitLeadingKeySampleRowChunks(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	colSlot int,
+	leadShift uint,
+	leadSampleLimit uint64,
+	selBuf []int,
+	chunkCap int,
+	fn func([]int) error,
+) error {
+	c := &batch.Columns[colSlot]
+	vals := c.Int64s
+	valid := c.Valid
+	missing := c.Missing
+	vis := batch.Visible
+	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	chunk := selBuf[:0]
+	if vis == nil && valid == nil && missing == nil {
+		for r, k0 := range vals {
+			if r&1023 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+				chunk = append(chunk, r)
+				if len(chunk) >= chunkCap {
+					if err := fn(chunk); err != nil {
+						return err
+					}
+					chunk = chunk[:0]
+				}
+			}
+		}
+	} else {
+		for r, k0 := range vals {
+			if r&1023 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+				if nullInSample {
+					chunk = append(chunk, r)
+					if len(chunk) >= chunkCap {
+						if err := fn(chunk); err != nil {
+							return err
+						}
+						chunk = chunk[:0]
+					}
+				}
+				continue
+			}
+			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+				chunk = append(chunk, r)
+				if len(chunk) >= chunkCap {
+					if err := fn(chunk); err != nil {
+						return err
+					}
+					chunk = chunk[:0]
+				}
+			}
+		}
+	}
+	if len(chunk) > 0 {
+		return fn(chunk)
+	}
+	return nil
+}
+
 // radixLUTSubBudget returns a monotonically non-decreasing per-query Phase-1
 // dictionary-LUT sub-budget for maxMem > 0. Keeping a 2 KiB floor (capped at
 // maxMem) eliminates non-monotonic cliffs across the 4 KiB and 8 KiB
@@ -19963,6 +20039,28 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 
 		if useLeadingKeySample {
+			if selChunkCap > 0 && !filtered {
+				if cap(ws.selRows) < selChunkCap || cap(ws.selRows) > selChunkCap {
+					ws.selRows = make([]int, 0, selChunkCap)
+				}
+				selBuf := ws.selRows[:0:selChunkCap]
+				isCompositeDictPreAgg := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
+				batchComputedLUTs := radixBatchComputedLUTs{deferDictFlush: true}
+				chunkErr := emitLeadingKeySampleRowChunks(ctx, batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, selBuf, selChunkCap, func(chunk []int) error {
+					return cp.partitionBatchRadixWithLUTs(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, dictFilterLUT, &batchComputedLUTs)
+				})
+				if chunkErr != nil {
+					if isCompositeDictPreAgg && ws.localPreAgg != nil {
+						ws.localPreAgg.resetWindow()
+					}
+					return chunkErr
+				}
+				if isCompositeDictPreAgg && ws.localPreAgg != nil &&
+					(ws.localPreAgg.count > 0 || ws.localPreAgg.windowRows > 0) {
+					return ws.finishLocalPreAggDictBatch(ctx, &batch.Columns[plan.strKeySlot], store, scatterShift, perWorkerPreAggBudget)
+				}
+				return nil
+			}
 			matched = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, filtered, matched, ws.selRows[:0])
 			ws.selRows = matched[:0]
 			filtered = true

@@ -829,15 +829,10 @@ func runVlogGC(dir string, args []string) {
 }
 
 func openBackendForVlogGC(dir string) (*treedbdb.DB, func() error, error) {
-	backendDir := resolveMainDBDir(dir)
-	opts := treedbdb.Options{Dir: backendDir, ReadOnly: false}
-	applyPersistedFormatConfig(dir, &opts)
-
-	backend, err := treedbdb.Open(opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	return backend, backend.Close, nil
+	return treedb.OpenBackend(treedb.Options{
+		Dir:      resolveTreeDBRootDir(dir),
+		ReadOnly: false,
+	})
 }
 
 func resolveMainDBDir(dir string) string {

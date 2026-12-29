@@ -389,6 +389,7 @@ type NativeJSONTxn struct {
 	commitAfterCommit                 func()
 	commitHooks                       nativeCommitLifecycleHooks
 	commitAfterCommitHooks            nativeCommitLifecycleHooks
+	swapPlan                          *nativeCatalogSwapPlan
 	commitCountCoords                 []*collectionSchemaCoordinator
 	commitCountCoordBuf               [4]*collectionSchemaCoordinator
 	commitCountAppliedEarly           bool
@@ -2215,6 +2216,16 @@ type nativeJSONLogicalInsert struct {
 	knownBrandNewKeys bool
 }
 
+type nativeCatalogSwapPlan struct {
+	swaps            []CollectionSwapSpec
+	expectations     []txnCollectionFreshnessExpectation
+	readExpectations []txnCollectionFreshnessExpectation
+	txnBatches       []commitlog.CollectionTxnBatch
+	installed        *[]CollectionSwapInstalledState
+	inputs           *[]nativeCatalogSwapInput
+	pubResult        *backenddb.NativePublicationResult
+}
+
 type nativeJSONLogicalGroup struct {
 	bindings                  []nativeJSONTxnBinding
 	changes                   []nativeJSONPrimaryChange
@@ -2229,12 +2240,13 @@ type nativeJSONLogicalGroup struct {
 	returnCustodyOnInstall    bool
 	reportProjectedGeneration bool
 	participants              []*backenddb.CommandWALIntent
+	swapPlan                  *nativeCatalogSwapPlan
 }
 
 var _ backenddb.NativePrimaryBatchCombinable = (*nativeJSONLogicalGroup)(nil)
 
 func (p *nativeJSONLogicalGroup) CanCombineNativePrimaryBatch() bool {
-	if p == nil || p.raw || p.count <= 0 || p.count > nativeMultiPrimaryFastMax || p.custody == nil || p.reimported != nil || len(p.participants) != 0 {
+	if p == nil || p.raw || p.swapPlan != nil || p.count <= 0 || p.count > nativeMultiPrimaryFastMax || p.custody == nil || p.reimported != nil || len(p.participants) != 0 {
 		return false
 	}
 	for i := 0; i < p.count; i++ {
@@ -2318,6 +2330,87 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 	}
 	if base == nil || base.inventory != nil {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	if p.swapPlan != nil {
+		inputs, swapEffects, installed, needRetry, err := prepareNativeSwapInputsAndEffects(
+			base,
+			p.swapPlan.swaps,
+			p.swapPlan.expectations,
+			nil,
+			p.swapPlan.readExpectations,
+		)
+		if err != nil {
+			if needRetry {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrRootPublicationBasisMismatch
+			}
+			return backenddb.NativeFinalizedPublication{}, err
+		}
+		swapNames := make(map[string]struct{}, 3*len(p.swapPlan.swaps))
+		for _, spec := range p.swapPlan.swaps {
+			swapNames[spec.Target] = struct{}{}
+			swapNames[spec.Replacement] = struct{}{}
+			if spec.Backup != "" {
+				swapNames[spec.Backup] = struct{}{}
+			}
+		}
+		changes := p.changes
+		count := 0
+		for i := 0; i < p.count; i++ {
+			g := &p.bindings[i]
+			if g.plan == nil {
+				continue
+			}
+			if _, clash := swapNames[g.name]; clash {
+				return backenddb.NativeFinalizedPublication{}, ErrTxnConflict
+			}
+			c, ok := base.collections.Get(g.incarnation)
+			named, nok := base.names.Get(g.name)
+			if !ok || !nok || named.incarnation != g.incarnation {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+			}
+			if err := validateNativeGraphPreparation(c, g.plan.typed); err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
+			}
+			changes[count] = nativeJSONPrimaryChange{collection: c, entries: g.plan.mutations, prebuiltPrimary: g.plan.prebuiltPrimary, additional: g.plan.additional, primaryPolicy: g.plan.primaryPolicy, typed: g.plan.typed, knownBrandNewKeys: g.plan.knownBrandNewKeys}
+			count++
+		}
+		mid, err := prepareNativeCatalogSwap(base, inputs, swapEffects)
+		if err != nil {
+			if mid != nil {
+				err = joinErrors(err, finishPrivateNative(mid.Release()))
+			}
+			return backenddb.NativeFinalizedPublication{}, err
+		}
+		var next *nativeEngineVersion
+		if count == 0 {
+			next = mid
+		} else {
+			next, err = prepareNativeCollectionChanges(mid, changes[:count], nil, p.reportProjectedGeneration)
+			midRelErr := finishPrivateNative(mid.Release())
+			if err != nil || midRelErr != nil {
+				return backenddb.NativeFinalizedPublication{State: next}, joinErrors(err, midRelErr)
+			}
+		}
+		if !next.noPendingTyped {
+			if err = nativeTypedEnsureConstructible(next, exact); err != nil {
+				return backenddb.NativeFinalizedPublication{State: next}, err
+			}
+		}
+		for i := 0; i < count; i++ {
+			replacement, _ := next.collections.Get(changes[i].collection.incarnation)
+			if replacement != nil {
+				(nativeCollectionLifetime{}).Retain(replacement)
+				custody.adoptCollection(replacement)
+			}
+		}
+		if p.swapPlan.installed != nil {
+			*p.swapPlan.installed = installed
+		}
+		if p.swapPlan.inputs != nil {
+			*p.swapPlan.inputs = inputs
+		}
+		p.prepared = next
+		return backenddb.NativeFinalizedPublication{State: next}, nil
 	}
 	if p.count == 1 {
 		g := &p.bindings[0]
@@ -2713,6 +2806,8 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJournalState, sealed bool, apply *nativeCommandWALApplyCommit, typedGroup bool, stats *CollectionInsertStats, expired *bool, retry *nativeBSONSetRetry, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) error {
 	hooks := t.commitHooks
 	t.commitHooks = nil
+	swapPlan := t.swapPlan
+	t.swapPlan = nil
 	t.commitAfterCommit = t.beforeDurableWait
 	t.beforeDurableWait = nil
 	if hooks != nil && hooks.wantsBeforeDurableWait() {
@@ -2766,7 +2861,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		return backenddb.ErrNativeSemanticUnsupported
 	}
 	rawEntries := t.core.NativeRawEntries()
-	returnCustodyOnInstall := !sealed && apply == nil && !typedGroup && len(rawEntries) == 0 && t.rootCoveredBSONUpdate()
+	returnCustodyOnInstall := !sealed && apply == nil && !typedGroup && swapPlan == nil && len(rawEntries) == 0 && t.rootCoveredBSONUpdate()
 	var commitCharge uint64
 	for _, bytes := range [...]uint64{
 		uint64(unsafe.Sizeof(nativeJSONLogicalGroup{})),
@@ -2857,9 +2952,22 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		typedMember = typedMember || nativeTypedMeta(t.bindings[i].probe.meta)
 	}
 	var pooledCompositeWALBuf []byte
-	// The fixed zero-row graph recipe carries its original singleton103 frame;
-	// it has no fabricated CRUD member or composite transport representation.
-	if !typedGroup && (memberCount > 1 || typedMember) && !graphSingleton {
+	if swapPlan != nil {
+		var encErr error
+		payload, encErr = commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+			swapSpecsToCommandWALEntries(swapPlan.swaps),
+			swapPlan.txnBatches,
+		)
+		if encErr != nil {
+			return encErr
+		}
+		if err := t.admitCommit(uint64(len(payload))); err != nil {
+			return err
+		}
+		kind = commitlog.CommandKindCatalogSwapCollections
+		scope = commitlog.CommandScopeCatalog
+		format = commitlog.PayloadFormatCatalogSwapCollectionsV1
+	} else if !typedGroup && (memberCount > 1 || typedMember) && !graphSingleton {
 		kind, scope, format = commitlog.CommandKindCompositeMutation, commitlog.CommandScopeSystem, commitlog.PayloadFormatCompositeMutationV1
 		var err error
 		planned, planErr := commitlog.PlanCompositeMutationPayload(members[:memberCount])
@@ -2898,7 +3006,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 			}
 		}
 	}
-	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil}
+	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil, swapPlan: swapPlan}
 	plan := &t.logicalGroup
 	if t.count <= len(plan.singleChange) {
 		plan.changes = plan.singleChange[:t.count]
@@ -2966,7 +3074,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	} else {
 		intent, err = t.db.NewPooledTrustedCommandWALIntent(kind, scope, format, payload)
 		pooledIntent = err == nil && intent != nil
-		if pooledIntent && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil {
+		if pooledIntent && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil && swapPlan == nil {
 			intent.SetPrecomputedPayloadCRC(t.precomputedPayloadCRC)
 		}
 	}
@@ -3057,6 +3165,9 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	st.commitNativeAttempted = true
 	st.commitNativeLogicalInstalled = false
 	result, err := t.core.CommitNative(native, intent, sync)
+	if swapPlan != nil && swapPlan.pubResult != nil {
+		*swapPlan.pubResult = result
+	}
 	st.committing = nil
 	st.commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if !t.beforeDurableWaitInstalled {
@@ -3685,6 +3796,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.commitAfterCommit = nil
 	t.commitHooks = nil
 	t.commitAfterCommitHooks = nil
+	t.swapPlan = nil
 	clear(t.commitCountCoords)
 	t.commitCountCoords = nil
 	clear(t.commitCountCoordBuf[:])

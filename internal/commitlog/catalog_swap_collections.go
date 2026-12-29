@@ -7,6 +7,7 @@ import (
 
 const (
 	catalogSwapCollectionsPayloadVersion    = uint16(1)
+	catalogSwapCollectionsPayloadVersionV2  = uint16(2)
 	catalogSwapCollectionsPayloadHeaderSize = 2 + 4
 	catalogSwapCollectionEntryHeaderSize    = 4 + 4 + 4
 )
@@ -23,8 +24,11 @@ type CatalogSwapCollectionEntry struct {
 
 // CatalogSwapCollectionsPayload is the deterministic payload for
 // CommandKindCatalogSwapCollections (PayloadFormatCatalogSwapCollectionsV1).
+// Version 1 encodes Swaps only; Version 2 atomically co-encodes optional
+// non-overlapping TxnBatches published in the same storage commit.
 type CatalogSwapCollectionsPayload struct {
-	Swaps []CatalogSwapCollectionEntry
+	Swaps      []CatalogSwapCollectionEntry
+	TxnBatches []CollectionTxnBatch
 }
 
 func validateCatalogSwapEntries(swaps []CatalogSwapCollectionEntry) error {
@@ -53,14 +57,56 @@ func validateCatalogSwapEntries(swaps []CatalogSwapCollectionEntry) error {
 	return nil
 }
 
+func validateCatalogSwapTxnBatchesDisjoint(swaps []CatalogSwapCollectionEntry, batches []CollectionTxnBatch) error {
+	if len(batches) == 0 {
+		return nil
+	}
+	swapNames := make(map[string]struct{}, 3*len(swaps))
+	for _, s := range swaps {
+		swapNames[s.Target] = struct{}{}
+		swapNames[s.Replacement] = struct{}{}
+		if s.Backup != "" {
+			swapNames[s.Backup] = struct{}{}
+		}
+	}
+	for _, b := range batches {
+		if _, clash := swapNames[b.Collection]; clash {
+			return ErrCorrupt
+		}
+	}
+	return nil
+}
+
 // EncodeCatalogSwapCollectionsPayload encodes a deterministic
-// PayloadFormatCatalogSwapCollectionsV1 command-WAL payload.
+// PayloadFormatCatalogSwapCollectionsV1 (version 1, swaps only) command-WAL payload.
 func EncodeCatalogSwapCollectionsPayload(swaps []CatalogSwapCollectionEntry) ([]byte, error) {
+	return EncodeCatalogSwapCollectionsWithTxnPayload(swaps, nil)
+}
+
+// EncodeCatalogSwapCollectionsWithTxnPayload encodes a deterministic
+// PayloadFormatCatalogSwapCollectionsV1 command-WAL payload. When txnBatches
+// is empty it emits version 1 (swaps only); otherwise it emits version 2
+// atomically bundling non-overlapping per-collection DML batches with the swaps.
+func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEntry, txnBatches []CollectionTxnBatch) ([]byte, error) {
 	if err := validateCatalogSwapEntries(swaps); err != nil {
+		return nil, err
+	}
+	if err := validateCatalogSwapTxnBatchesDisjoint(swaps, txnBatches); err != nil {
 		return nil, err
 	}
 	if commandFrameIntExceedsUint32(len(swaps)) {
 		return nil, ErrRecordTooLarge
+	}
+	var txnPayload []byte
+	if len(txnBatches) > 0 {
+		var err error
+		txnPayload, err = EncodeCollectionTxnBatchPayload(txnBatches)
+		if err != nil {
+			return nil, err
+		}
+		if commandFrameIntExceedsUint32(len(txnPayload)) {
+			return nil, ErrRecordTooLarge
+		}
 	}
 	total := uint64(catalogSwapCollectionsPayloadHeaderSize)
 	for _, s := range swaps {
@@ -76,11 +122,20 @@ func EncodeCatalogSwapCollectionsPayload(swaps []CatalogSwapCollectionEntry) ([]
 		}
 		total += entryLen
 	}
+	version := catalogSwapCollectionsPayloadVersion
+	if len(txnPayload) > 0 {
+		version = catalogSwapCollectionsPayloadVersionV2
+		extra := uint64(4) + uint64(len(txnPayload))
+		if extra > maxCommandFrameUint32 || total > maxCommandFrameUint32-extra {
+			return nil, ErrRecordTooLarge
+		}
+		total += extra
+	}
 	if total > uint64(int(^uint(0)>>1)) {
 		return nil, ErrRecordTooLarge
 	}
 	out := make([]byte, int(total))
-	binary.LittleEndian.PutUint16(out[0:2], catalogSwapCollectionsPayloadVersion)
+	binary.LittleEndian.PutUint16(out[0:2], version)
 	binary.LittleEndian.PutUint32(out[2:6], uint32(len(swaps)))
 	off := catalogSwapCollectionsPayloadHeaderSize
 	for _, s := range swaps {
@@ -95,17 +150,23 @@ func EncodeCatalogSwapCollectionsPayload(swaps []CatalogSwapCollectionEntry) ([]
 		copy(out[off:off+len(s.Backup)], s.Backup)
 		off += len(s.Backup)
 	}
+	if len(txnPayload) > 0 {
+		binary.LittleEndian.PutUint32(out[off:off+4], uint32(len(txnPayload)))
+		off += 4
+		copy(out[off:off+len(txnPayload)], txnPayload)
+	}
 	return out, nil
 }
 
 // DecodeCatalogSwapCollectionsPayload decodes and validates a
-// PayloadFormatCatalogSwapCollectionsV1 command-WAL payload.
+// PayloadFormatCatalogSwapCollectionsV1 command-WAL payload (v1 swaps-only or
+// v2 swaps + co-committed DML batches).
 func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollectionsPayload, error) {
 	if len(payload) < catalogSwapCollectionsPayloadHeaderSize {
 		return CatalogSwapCollectionsPayload{}, ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
-	if version != catalogSwapCollectionsPayloadVersion {
+	if version != catalogSwapCollectionsPayloadVersion && version != catalogSwapCollectionsPayloadVersionV2 {
 		return CatalogSwapCollectionsPayload{}, ErrCommandWALUnsupportedVersion
 	}
 	count := binary.LittleEndian.Uint32(payload[2:6])
@@ -142,11 +203,29 @@ func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollections
 			Backup:      backup,
 		})
 	}
-	if off != len(payload) {
-		return CatalogSwapCollectionsPayload{}, ErrCorrupt
-	}
 	if err := validateCatalogSwapEntries(swaps); err != nil {
 		return CatalogSwapCollectionsPayload{}, err
 	}
-	return CatalogSwapCollectionsPayload{Swaps: swaps}, nil
+	if version == catalogSwapCollectionsPayloadVersion {
+		if off != len(payload) {
+			return CatalogSwapCollectionsPayload{}, ErrCorrupt
+		}
+		return CatalogSwapCollectionsPayload{Swaps: swaps}, nil
+	}
+	if len(payload)-off < 4 {
+		return CatalogSwapCollectionsPayload{}, ErrCorrupt
+	}
+	txnLen := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	if txnLen == 0 || uint64(txnLen) != uint64(len(payload)-off) {
+		return CatalogSwapCollectionsPayload{}, ErrCorrupt
+	}
+	batches, err := DecodeCollectionTxnBatchPayload(payload[off : off+int(txnLen)])
+	if err != nil {
+		return CatalogSwapCollectionsPayload{}, err
+	}
+	if err := validateCatalogSwapTxnBatchesDisjoint(swaps, batches); err != nil {
+		return CatalogSwapCollectionsPayload{}, err
+	}
+	return CatalogSwapCollectionsPayload{Swaps: swaps, TxnBatches: batches}, nil
 }

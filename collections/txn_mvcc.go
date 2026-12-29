@@ -3605,6 +3605,7 @@ type nativeCutInPlaceRefresher interface {
 type txnColdState struct {
 	savepoints              []txnSavepoint
 	noopRebaseKeys          map[txnKeyID]struct{}
+	swapExcludeTargets      map[string]struct{}
 	closeCh                 chan struct{}
 	beforeNativeBegin       func()
 	beforeNativeCommit      func()
@@ -3612,6 +3613,24 @@ type txnColdState struct {
 	testWrapNativeCore      func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
 	testCommitWriteErr      error
 	testBeforeELRWait       func()
+}
+
+func (tx *Transaction) isColSkippedForDMLCommitLocked(name string, st *txnCollectionState) bool {
+	if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		return true
+	}
+	if tx.cold != nil && len(tx.cold.swapExcludeTargets) > 0 {
+		_, excluded := tx.cold.swapExcludeTargets[name]
+		return excluded
+	}
+	return false
+}
+
+type txnSwapCommitState struct {
+	swaps        []CollectionSwapSpec
+	expectations []txnCollectionFreshnessExpectation
+	result       SwapCollectionsResult
+	retrySync    bool
 }
 
 // txnRowLockKeyScratch holds the small inline buffer backing short row-lock
@@ -8002,6 +8021,17 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 	return tx.commitWithCommandWALIntent(ctx, nil)
 }
 
+// CommitWithCollectionSwaps atomically validates tx's snapshot-captured
+// freshness expectations for every swap Target alongside key-level MVCC
+// conflict checks for all remaining buffered DML writes in tx, and publishes
+// both the catalog swaps and all remaining DML mutations inside a single
+// storage-level commit and a single CommandWAL frame. On ErrTxnConflict or any
+// pre-publication error, zero catalog swaps or DML mutations are published and
+// tx is closed.
+func (tx *Transaction) CommitWithCollectionSwaps(ctx context.Context, swaps []CollectionSwapSpec) (SwapCollectionsResult, error) {
+	return tx.commitWithCollectionSwapsAndCommandWALIntent(ctx, swaps, nil)
+}
+
 // Validate performs a side-effect-free dry-run of the transaction's conflict
 // checks and secondary unique-index validations against live database state
 // without publishing any mutations, writing to the WAL, or closing tx.
@@ -8073,9 +8103,9 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}()
 	var err error
 	if m.nativeJSON != nil {
-		_, err = tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil, false, nil)
+		_, err = tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil, false, nil, nil)
 	} else {
-		_, err = tx.commitLegacyLocked(ctx, nil, true)
+		_, err = tx.commitLegacyLocked(ctx, nil, true, nil)
 	}
 	return err
 }
@@ -8838,13 +8868,24 @@ func (g *txnCommitGuards) reconcileAfterTxUnlock(ctx context.Context, pendingCle
 }
 
 func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
+	_, err := tx.commitWithCollectionSwapsAndCommandWALIntent(ctx, nil, replayIntent)
+	return err
+}
+
+func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.Context, swaps []CollectionSwapSpec, replayIntent *backenddb.CommandWALIntent) (SwapCollectionsResult, error) {
 	if tx == nil {
-		return ErrTxnClosed
+		return SwapCollectionsResult{}, ErrTxnClosed
+	}
+	if len(swaps) > 0 {
+		if err := validateCollectionSwapSpecs(swaps); err != nil {
+			_ = tx.closeWithoutELRWait()
+			return SwapCollectionsResult{}, err
+		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			_ = tx.closeWithoutELRWait()
-			return err
+			return SwapCollectionsResult{}, err
 		}
 	}
 
@@ -8860,11 +8901,83 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	tx.mu.Lock()
 	guards.txMuLocked = true
 	if tx.closed {
-		return ErrTxnClosed
+		return SwapCollectionsResult{}, ErrTxnClosed
 	}
+
+	var (
+		swapTargetSet map[string]struct{}
+		swapState     *txnSwapCommitState
+	)
+	if len(swaps) > 0 {
+		if tx.manager == nil || tx.manager.backingDB() == nil {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
+		}
+		if tx.manager.isClosing() {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, backenddb.ErrClosed
+		}
+		swapTargetSet = make(map[string]struct{}, len(swaps))
+		swapNonTargetSet := make(map[string]struct{}, 2*len(swaps))
+		for _, spec := range swaps {
+			swapTargetSet[spec.Target] = struct{}{}
+			swapNonTargetSet[spec.Replacement] = struct{}{}
+			if spec.Backup != "" {
+				swapNonTargetSet[spec.Backup] = struct{}{}
+			}
+		}
+		var swapOverlapErr error
+		tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+			if st == nil || st.stagedCreated || st.stagedDropped || st.schemaAltered {
+				return true
+			}
+			if _, isTarget := swapTargetSet[name]; isTarget {
+				return true
+			}
+			if _, clash := swapNonTargetSet[name]; clash && st.hasWrites && len(st.writes) > 0 {
+				swapOverlapErr = fmt.Errorf("%w: buffered DML on swap collection %q overlaps swap batch", ErrTxnConflict, name)
+				return false
+			}
+			return true
+		})
+		if swapOverlapErr != nil {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, swapOverlapErr
+		}
+		var expectations []txnCollectionFreshnessExpectation
+		if replayIntent == nil {
+			expectations = make([]txnCollectionFreshnessExpectation, len(swaps))
+			for i, spec := range swaps {
+				exp, _, expErr := tx.captureFreshnessExpectationLocked(tx.manager, spec.Target, !spec.RequireSnapshotFresh)
+				if expErr != nil {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, expErr
+				}
+				if !exp.active {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, ErrTxnConflict
+				}
+				expectations[i] = exp
+			}
+		}
+		tx.ensureColdLocked().swapExcludeTargets = swapTargetSet
+		defer func() {
+			if tx.cold != nil {
+				tx.cold.swapExcludeTargets = nil
+			}
+		}()
+		swapState = &txnSwapCommitState{
+			swaps:        swaps,
+			expectations: expectations,
+		}
+	}
+
 	if replayIntent == nil && tx.manager != nil {
 		rlsMissing := false
 		tx.forEachColLocked(func(name string, _ *txnCollectionState) bool {
+			if _, isSwapTarget := swapTargetSet[name]; isSwapTarget {
+				return true
+			}
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
 				rlsMissing = true
 				return false
@@ -8873,13 +8986,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		})
 		if rlsMissing {
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return ErrRLSMissingPrincipal
+			return SwapCollectionsResult{}, ErrRLSMissingPrincipal
 		}
 	}
 
 	hasAnyWrites := false
-	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
 		}
 		if st.hasWrites && len(st.writes) > 0 {
@@ -8888,6 +9001,66 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 		return true
 	})
+
+	// Swap-only commit (no remaining non-swapped DML writes): validate any
+	// read dependencies and publish the swaps under txnCommitMu.
+	if !hasAnyWrites && swapState != nil {
+		m := tx.manager
+		var readExpectations []txnCollectionFreshnessExpectation
+		if replayIntent == nil {
+			var reErr error
+			readExpectations, reErr = tx.captureReadDependencyFreshnessExpectationsLocked(m, swapTargetSet)
+			if reErr != nil {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, reErr
+			}
+		}
+		m.txnCommitMu.Lock()
+		guards.manager = m
+		guards.cs = tx.getCommitState()
+		guards.cs.commitSerialized.Store(true)
+		guards.commitMuLocked = true
+		guards.commitMuRead = false
+		if m.isClosing() {
+			guards.unlockCommitMu()
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, backenddb.ErrClosed
+		}
+		swapRes, swapErr := m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replayIntent, swapState.expectations, nil, readExpectations)
+		if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
+			newSeq := m.txnSeq.Add(1)
+			tx.recordCommittedKeysLocked(newSeq)
+		}
+		depTicket := tx.elrDepTicket
+		if errors.Is(swapErr, ErrTxnConflict) {
+			if cur := m.currentELRTicket(); cur > depTicket {
+				depTicket = cur
+			}
+		}
+		guards.unlockCommitMu()
+		var closeErr error
+		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
+		guards.unlockTxMu()
+		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
+		if depTicket != 0 && m != nil {
+			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+				if swapErr != nil {
+					return swapRes, resolveELRWaitError(swapErr, depErr, canceled)
+				}
+				if canceled {
+					return swapRes, depErr
+				}
+				return swapRes, errors.Join(closeErr, depErr)
+			}
+		}
+		if swapErr != nil {
+			return swapRes, swapErr
+		}
+		if closeErr != nil {
+			return swapRes, &txnCommittedCleanupError{err: closeErr}
+		}
+		return swapRes, nil
+	}
 
 	// Read-only or no-write transaction: check read-set if TrackReadSet, then
 	// close and wait for any observed ELR commit-dependency ticket outside all
@@ -8898,11 +9071,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				return tx.manager.db.PublishStagedCommandWALNoop(replayIntent, false)
 			}); err != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return err
+				return SwapCollectionsResult{}, err
 			}
 			var closeErr error
 			pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return closeErr
+			return SwapCollectionsResult{}, closeErr
 		}
 		var err error
 		depTicket := tx.elrDepTicket
@@ -8925,22 +9098,22 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if depTicket != 0 && m != nil {
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				if canceled {
-					return depErr
+					return SwapCollectionsResult{}, depErr
 				}
-				return errors.Join(err, depErr)
+				return SwapCollectionsResult{}, errors.Join(err, depErr)
 			}
 		}
 		if err != nil {
-			return err
+			return SwapCollectionsResult{}, err
 		}
-		return closeErr
+		return SwapCollectionsResult{}, closeErr
 	}
 
 	m := tx.manager
 	guards.manager = m
 	if m.isClosing() {
 		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-		return backenddb.ErrClosed
+		return SwapCollectionsResult{}, backenddb.ErrClosed
 	}
 
 	guards.hasRebases = tx.hasRebasesLocked()
@@ -8952,19 +9125,25 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				guards.unlockTxMu()
 				pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 				if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-					return resolveELRWaitError(err, depErr, canceled)
+					return SwapCollectionsResult{}, resolveELRWaitError(err, depErr, canceled)
 				}
 			}
-			return err
+			return SwapCollectionsResult{}, err
 		}
 		if m.isClosing() {
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return backenddb.ErrClosed
+			return SwapCollectionsResult{}, backenddb.ErrClosed
 		}
 	}
 
 	guards.prepRebaseSetSeq = tx.rebaseSetSeq
 	if m.nativeJSON != nil && replayIntent == nil {
+		if swapState != nil {
+			if err := m.nativeJSON.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, err
+			}
+		}
 		guards.nativePrep = tx.prepareNativeCommitLocked()
 	}
 
@@ -8978,14 +9157,18 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	recorded := false
 	published := true
 	forceKeepOldDoc := false
+	swapSyncAttempts := 0
 	var err error
 	for attempt := 0; ; attempt++ {
 		var testCommitWriteErr error
 		if tx.cold != nil {
 			testCommitWriteErr = tx.cold.testCommitWriteErr
 		}
+		if swapState != nil {
+			swapState.retrySync = false
+		}
 		concurrentNative := false
-		if testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
+		if swapState == nil && testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
 			if guards.nativePrep == nil {
 				guards.nativePrep = tx.prepareNativeCommitLocked()
 			}
@@ -9007,7 +9190,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if m.isClosing() {
 			guards.unlockCommitMu()
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return backenddb.ErrClosed
+			return SwapCollectionsResult{}, backenddb.ErrClosed
 		}
 
 		recorded = false
@@ -9021,10 +9204,43 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
-				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, &retryForOldDoc)
+				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, &retryForOldDoc, swapState)
 			}
 		} else {
-			published, err = tx.commitLegacyLocked(ctx, replayIntent, false)
+			published, err = tx.commitLegacyLocked(ctx, replayIntent, false, swapState)
+		}
+		if swapState != nil && swapState.retrySync && swapSyncAttempts < 8 && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+			swapSyncAttempts++
+			var attemptCleanupBuf [4]func()
+			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
+			guards.unlockCommitMu()
+			if len(attemptCleanups) > 0 {
+				guards.unlockTxMu()
+				attemptCleanups = runAndClearCleanupsSlice(attemptCleanups)
+				tx.mu.Lock()
+				guards.txMuLocked = true
+				if tx.closed {
+					return SwapCollectionsResult{}, ErrTxnClosed
+				}
+				if m.isClosing() {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, backenddb.ErrClosed
+				}
+				var recErr error
+				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
+					return SwapCollectionsResult{}, recErr
+				}
+			}
+			if m.isClosing() {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, backenddb.ErrClosed
+			}
+			if syncErr := m.nativeJSON.db.SyncNativeSemanticPrefix(); syncErr != nil && !errors.Is(syncErr, backenddb.ErrNativeSemanticUnsupported) {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, syncErr
+			}
+			attempt--
+			continue
 		}
 		if retryForOldDoc {
 			var attemptCleanupBuf [4]func()
@@ -9036,20 +9252,20 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.mu.Lock()
 				guards.txMuLocked = true
 				if tx.closed {
-					return ErrTxnClosed
+					return SwapCollectionsResult{}, ErrTxnClosed
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 				var recErr error
 				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-					return recErr
+					return SwapCollectionsResult{}, recErr
 				}
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			forceKeepOldDoc = true
 			attempt--
@@ -9076,19 +9292,19 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			tx.mu.Lock()
 			guards.txMuLocked = true
 			if tx.closed || aborted {
-				return ErrTxnClosed
+				return SwapCollectionsResult{}, ErrTxnClosed
 			}
 			if ctxErr != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return ctxErr
+				return SwapCollectionsResult{}, ctxErr
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			var recErr error
 			if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-				return recErr
+				return SwapCollectionsResult{}, recErr
 			}
 			attempt--
 			continue
@@ -9103,28 +9319,33 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.mu.Lock()
 				guards.txMuLocked = true
 				if tx.closed {
-					return ErrTxnClosed
+					return SwapCollectionsResult{}, ErrTxnClosed
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 				var recErr error
 				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-					return recErr
+					return SwapCollectionsResult{}, recErr
 				}
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			if reliefErr := m.nativeJSON.db.PrepareNativeProjectedGeneration(refusal.pressure); reliefErr != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return joinErrors(err, reliefErr)
+				return SwapCollectionsResult{}, joinErrors(err, reliefErr)
 			}
 			continue
 		}
 		break
+	}
+
+	var swapRes SwapCollectionsResult
+	if swapState != nil {
+		swapRes = swapState.result
 	}
 
 	if err != nil {
@@ -9148,10 +9369,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				beforeELRWait()
 			}
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-				return resolveELRWaitError(err, depErr, canceled)
+				return swapRes, resolveELRWaitError(err, depErr, canceled)
 			}
 		}
-		return err
+		return swapRes, err
 	}
 
 	if !published {
@@ -9169,10 +9390,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 		if depTicket != 0 {
 			if depErr, _ := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-				return depErr
+				return swapRes, depErr
 			}
 		}
-		return closeErr
+		return swapRes, closeErr
 	}
 
 	if !recorded {
@@ -9184,9 +9405,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
 	guards.unlockTxMu()
 	if closeErr != nil {
-		return &txnCommittedCleanupError{err: closeErr}
+		return swapRes, &txnCommittedCleanupError{err: closeErr}
 	}
-	return nil
+	return swapRes, nil
 }
 
 type txnCommittedCleanupError struct {
@@ -9898,7 +10119,7 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 	// once rather than O(keys * shards).
 	var crossScannedMask uint64
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		if !st.hasWrites || len(st.writes) == 0 {
@@ -10023,7 +10244,7 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 	}
 	wroteCol := false
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			if newSeq > cs.collectionVer[colName] {
 				cs.collectionVer[colName] = newSeq
 			}
@@ -10063,7 +10284,7 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	cs := tx.getCommitState()
 	var writeShardMask uint64
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		if !st.hasWrites || len(st.writes) == 0 {
@@ -10610,7 +10831,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 
 	validateReads := tx.shouldValidateReadsLocked()
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
 		}
 		hasWrites := st.hasWrites && len(st.writes) > 0
@@ -10774,7 +10995,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	return prep
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc bool, retryForOldDoc *bool) (bool, error) {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc bool, retryForOldDoc *bool, swapState *txnSwapCommitState) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 		defer releaseNativeCommitPrep(prep)
@@ -10797,7 +11018,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 	var shardMask uint64
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		for docKey := range st.writes {
@@ -10818,7 +11039,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			conflictErr error
 		)
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			if tx.isColSkippedForDMLCommitLocked(colName, st) {
 				return true
 			}
 			for docKey, w := range st.writes {
@@ -10919,7 +11140,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	} else if tx.opts.Isolation == IsolationSerializable {
 		var scanConflict error
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.scanned {
+			if tx.isColSkippedForDMLCommitLocked(colName, st) || !st.scanned {
 				return true
 			}
 			if tx.checkCollectionVersionConflictLocked(colName) {
@@ -10968,7 +11189,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if concurrentNative && validateReads {
 		var recheckMask uint64
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			if tx.isColSkippedForDMLCommitLocked(colName, st) {
 				return true
 			}
 			for docKey := range st.reads {
@@ -10987,7 +11208,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			cs.lockShardMask(recheckMask)
 			var recheckErr error
 			tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+				if tx.isColSkippedForDMLCommitLocked(colName, st) {
 					return true
 				}
 				for docKey := range st.reads {
@@ -11055,7 +11276,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	tx.clearNoopRebaseKeysLocked()
 	var liveCheckErr error
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		bound := prep.hasBoundCol(colName)
@@ -11192,6 +11413,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// 4. Replay pre-sorted net staged writes into NativeJSONTxn without mutating
 	// prep.batches or st.writes across projectedRefusal retries.
 	anyPhysicalMutation := false
+	var swapTxnBatches []commitlog.CollectionTxnBatch
 	for i := range prep.batches {
 		b := &prep.batches[i]
 		if len(b.insertIDs) > 0 {
@@ -11250,6 +11472,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return false, err
 			}
 		}
+		if swapState != nil && (len(b.insertIDs) > 0 || len(replaceIDs) > 0 || len(b.deleteIDs) > 0) {
+			puts := make([]commitlog.CollectionDocument, 0, len(b.insertIDs)+len(replaceIDs))
+			for j := range b.insertIDs {
+				puts = append(puts, commitlog.CollectionDocument{ID: b.insertIDs[j], Document: b.insertDocs[j]})
+			}
+			for j := range replaceIDs {
+				puts = append(puts, commitlog.CollectionDocument{ID: replaceIDs[j], Document: replaceDocs[j]})
+			}
+			if len(puts) > 1 {
+				sort.Slice(puts, func(a, c int) bool { return bytes.Compare(puts[a].ID, puts[c].ID) < 0 })
+			}
+			swapTxnBatches = append(swapTxnBatches, commitlog.CollectionTxnBatch{
+				Collection: b.colName,
+				Puts:       puts,
+				Deletes:    b.deleteIDs,
+			})
+		}
 	}
 
 	if ctx != nil {
@@ -11258,6 +11497,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	if !anyPhysicalMutation {
+		if swapState != nil {
+			swapRes, swapErr := tx.manager.swapCollectionsWithCommandWALIntentAndExpectations(swapState.swaps, nil, swapState.expectations, nil, nil)
+			swapState.result = swapRes
+			if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
+				tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+				if guards != nil && recorded != nil && !prep.hookRecorded {
+					prep.hookRecorded = true
+					newSeq := tx.manager.txnSeq.Add(1)
+					tx.recordCommittedKeysLocked(newSeq)
+					*recorded = true
+				}
+			}
+			return swapErr == nil, swapErr
+		}
 		if !validateOnly {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		}
@@ -11275,6 +11528,32 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if tx.cold != nil && tx.cold.beforeNativeCommit != nil {
 		tx.cold.beforeNativeCommit()
 	}
+
+	var (
+		nativeSwapCoord  *collectionDBSchemaCoordinators
+		nativeSwapLocked bool
+		swapInstalled    []CollectionSwapInstalledState
+		swapInputs       []nativeCatalogSwapInput
+		swapPubResult    backenddb.NativePublicationResult
+	)
+	unlockNativeSwap := func() {
+		if nativeSwapLocked {
+			nativeSwapLocked = false
+			m.nativeJSON.mu.Unlock()
+			nativeSwapCoord.nativeCreateMu.Unlock()
+		}
+	}
+	defer unlockNativeSwap()
+	if swapState != nil {
+		nativeSwapCoord = collectionDBSchemaCoordinatorForDB(m.nativeJSON.db)
+		if nativeSwapCoord == nil {
+			return false, backenddb.ErrClosed
+		}
+		nativeSwapCoord.nativeCreateMu.Lock()
+		m.nativeJSON.mu.Lock()
+		nativeSwapLocked = true
+	}
+
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
 	prep.hookCSActive = true
 	prep.hookCSCaptured = csCaptured
@@ -11290,7 +11569,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		return false, nil
 	}
 	defer prep.unlockSeqFence()
-	if concurrentNative {
+	if swapState != nil {
+		prep.hookWantBeforeDur = false
+		ntx.commitHooks = prep
+		ntx.swapPlan = &nativeCatalogSwapPlan{
+			swaps:        swapState.swaps,
+			expectations: swapState.expectations,
+			txnBatches:   swapTxnBatches,
+			installed:    &swapInstalled,
+			inputs:       &swapInputs,
+			pubResult:    &swapPubResult,
+		}
+	} else if concurrentNative {
 		if prep.beforeLogicalInstallFn == nil {
 			prep.beforeLogicalInstallFn = prep.beforeLogicalInstallHook
 			prep.afterLogicalInstallFn = prep.afterLogicalInstallHook
@@ -11323,6 +11613,66 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	prep.unlockSeqFence()
 	guards.syncCommitMuFromPrep(prep)
+	if swapState != nil {
+		outcome := classifyNativeSwapWriteOutcome(swapPubResult, err)
+		if err == nil {
+			if hookRes, hookErr, fired := runTestSwapAfterPublishErrHook(true, swapState.swaps); fired && hookErr != nil {
+				outcome = hookRes
+				err = hookErr
+			}
+		}
+		outcome.Installed = swapInstalled
+		swapState.result = outcome
+		mustRecord := err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
+		if mustRecord {
+			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+			if csCaptured && (err == nil || outcome.Published) {
+				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps)
+				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
+			}
+		}
+		// Release changeStreamCommitMu before applyNativeSwapPostPublish takes schemaMu.
+		prep.exitCS()
+		var detachedWorkers []*BackgroundColumnCompactionController
+		if err == nil || outcome.Published || outcome.Ambiguous {
+			allSwapNames := swapCollectionAllNames(swapState.swaps)
+			detachedWorkers = m.nativeJSON.applyNativeSwapPostPublish(swapInputs, allSwapNames)
+		}
+		unlockNativeSwap()
+		for _, w := range detachedWorkers {
+			w.Stop()
+		}
+		if guards != nil && recorded != nil {
+			if mustRecord && !prep.hookRecorded {
+				prep.hookRecorded = true
+				newSeq := tx.manager.txnSeq.Add(1)
+				tx.recordCommittedKeysLocked(newSeq)
+			}
+			if err == nil {
+				guards.unlockCommitMu()
+			}
+		}
+		if recorded != nil && prep.hookRecorded {
+			*recorded = true
+		}
+		if err != nil {
+			if outcome.Published || outcome.Ambiguous || errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || prep.hookLogicalInstalled {
+				return false, err
+			}
+			if !swapPubResult.Assigned && !swapPubResult.LogicalInstalled && !swapPubResult.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+				swapState.retrySync = true
+				return false, err
+			}
+			if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, ErrCollectionNotFound) {
+				return false, ErrTxnConflict
+			}
+			if projected != nil && projectedRefusal != nil {
+				*projected = projectedRefusal
+			}
+			return false, err
+		}
+		return true, nil
+	}
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
@@ -11372,19 +11722,19 @@ type txnLegacyCollectionCommit struct {
 	endIndex      int
 }
 
-func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) (bool, error) {
+func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, swapState *txnSwapCommitState) (bool, error) {
 	tx.clearNoopRebaseKeysLocked()
 	var published bool
-	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published)
+	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published, swapState)
 	return published, err
 }
 
-func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool) error {
+func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool, swapState *txnSwapCommitState) error {
 	m := tx.manager
 	// Collect touched collections in deterministic sorted order.
 	allNames := make([]string, 0, tx.colCountLocked())
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
 		}
 		allNames = append(allNames, name)
@@ -11392,23 +11742,166 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	})
 	sort.Strings(allNames)
 
-	// Acquire per-collection schema read locks and mutation locks in
-	// deterministic sorted order (matching createIndexOnce's schemaMu ->
-	// mutationMu -> domain.mu hierarchy) so concurrent schema mutations such
-	// as CreateIndex cannot race with catalog capture and root publication.
-	schemaUnlocks := make([]func(), 0, len(allNames))
+	var (
+		swapAllNames        []string
+		swapAllSet          map[string]struct{}
+		swapCoordsByName    map[string]*collectionSchemaCoordinator
+		swapDomainsByName   map[string][]*collectionWriteDomain
+		swapDetachedBufs    []legacyDetachedSwapBuf
+		swapDetachedWorkers []*BackgroundColumnCompactionController
+		swapRetirePending   bool
+	)
+	if swapState != nil {
+		swapAllNames = swapCollectionAllNames(swapState.swaps)
+		swapAllSet = make(map[string]struct{}, len(swapAllNames))
+		for _, name := range swapAllNames {
+			swapAllSet[name] = struct{}{}
+		}
+		for _, name := range allNames {
+			if _, clash := swapAllSet[name]; clash {
+				return ErrTxnConflict
+			}
+		}
+		swapCoordsByName = make(map[string]*collectionSchemaCoordinator, len(swapAllNames))
+		swapDomainsByName = make(map[string][]*collectionWriteDomain, len(swapAllNames))
+	}
+	// Deferred BEFORE schemaUnlocks/mutationUnlocks/unlockDomains so LIFO
+	// executes finishRetireLegacySwappedCollections strictly AFTER every lock
+	// is released.
+	defer func() {
+		if swapRetirePending {
+			m.finishRetireLegacySwappedCollections(swapAllNames, swapDomainsByName, swapDetachedBufs, swapDetachedWorkers)
+		}
+	}()
+
+	// Acquire per-collection schema locks in deterministic sorted order across
+	// both swap names (exclusive Lock) and DML-only collections (shared RLock),
+	// matching createIndexOnce's schemaMu -> mutationMu -> domain.mu hierarchy.
+	schemaUnlocks := make([]func(), 0, len(allNames)+len(swapAllNames))
 	defer func() {
 		for i := len(schemaUnlocks) - 1; i >= 0; i-- {
 			schemaUnlocks[i]()
 		}
 	}()
-	for _, name := range allNames {
-		st := tx.lookupColLocked(name)
-		domain := st.legacyDomain
-		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
-			return ErrTxnConflict
+	if swapState == nil {
+		for _, name := range allNames {
+			st := tx.lookupColLocked(name)
+			domain := st.legacyDomain
+			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
 		}
-		schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+	} else {
+		lockNames := make([]string, 0, len(allNames)+len(swapAllNames))
+		lockNames = append(lockNames, allNames...)
+		lockNames = append(lockNames, swapAllNames...)
+		sort.Strings(lockNames)
+		seenWriteCoords := make(map[*collectionSchemaCoordinator]struct{}, len(swapAllNames))
+		for _, name := range lockNames {
+			if _, isSwap := swapAllSet[name]; isSwap {
+				coord := collectionSchemaCoordinatorForDBCollection(m.db, name)
+				swapCoordsByName[name] = coord
+				if replayIntent == nil && coord != nil {
+					if _, dup := seenWriteCoords[coord]; !dup {
+						seenWriteCoords[coord] = struct{}{}
+						c := coord
+						c.schemaMu.Lock()
+						schemaUnlocks = append(schemaUnlocks, func() { c.schemaMu.Unlock() })
+					}
+				}
+				continue
+			}
+			st := tx.lookupColLocked(name)
+			domain := st.legacyDomain
+			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+		}
+		// Pre-flight swap freshness & catalog validation before flushing domains.
+		for i, spec := range swapState.swaps {
+			if i < len(swapState.expectations) && swapState.expectations[i].active {
+				if err := swapState.expectations[i].checkLegacyDomain(m, spec.Target); err != nil {
+					return err
+				}
+				if err := swapState.expectations[i].checkColVerConflict(); err != nil {
+					return err
+				}
+			}
+		}
+		preSnap := m.db.AcquireSnapshot()
+		if preSnap == nil {
+			return backenddb.ErrClosed
+		}
+		for i, spec := range swapState.swaps {
+			preTarget, err := loadCollectionCatalog(preSnap, spec.Target)
+			if err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			preRepl, err := loadCollectionCatalog(preSnap, spec.Replacement)
+			if err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			var preBak *collectionCatalog
+			if spec.Backup != "" {
+				preBak, err = loadCollectionCatalog(preSnap, spec.Backup)
+				if err != nil {
+					_ = preSnap.Close()
+					return err
+				}
+			}
+			if preTarget == nil || preRepl == nil {
+				_ = preSnap.Close()
+				if replayIntent != nil {
+					if err := m.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+						return m.db.PublishStagedCommandWALNoop(replayIntent, false)
+					}); err != nil {
+						return err
+					}
+					swapState.result = SwapCollectionsResult{Published: true}
+					*legacyPublished = true
+					return nil
+				}
+				if preTarget == nil && i < len(swapState.expectations) && swapState.expectations[i].active {
+					return ErrTxnConflict
+				}
+				return ErrCollectionNotFound
+			}
+			if i < len(swapState.expectations) && swapState.expectations[i].active {
+				if err := swapState.expectations[i].checkLegacyIncarnation(preSnap, spec.Target); err != nil {
+					_ = preSnap.Close()
+					return err
+				}
+			}
+			if err := validateRenameCollectionMeta(spec.Target, preTarget.meta); err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			if err := validateRenameCollectionMeta(spec.Replacement, preRepl.meta); err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			if preBak != nil {
+				_ = preSnap.Close()
+				return ErrCollectionExists
+			}
+		}
+		_ = preSnap.Close()
+
+		if replayIntent == nil {
+			for _, name := range swapAllNames {
+				domains := collectRetiringDomainsForCollection(m, swapCoordsByName[name], name)
+				swapDomainsByName[name] = domains
+				for _, domain := range domains {
+					if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 
 	mutationUnlocks := make([]collectionMutationUnlock, 0, len(allNames))
@@ -11836,7 +12329,39 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		return nil
 	}
 
-	if len(allOrdered) == 0 {
+	var (
+		swapEntryMap  map[string]systemTargetEntry
+		swapLoaded    []legacySwapLoaded
+		swapInstalled []CollectionSwapInstalledState
+	)
+	if swapState != nil {
+		var swapNoop bool
+		var swapErr error
+		swapEntryMap, swapLoaded, swapInstalled, swapNoop, swapErr = loadAndBuildLegacySwapEntries(
+			m,
+			liveSnap,
+			swapState.swaps,
+			swapState.expectations,
+			nil,
+			nil,
+			replayIntent != nil,
+		)
+		if swapErr != nil {
+			return swapErr
+		}
+		if swapNoop {
+			if err := m.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+				return m.db.PublishStagedCommandWALNoop(replayIntent, false)
+			}); err != nil {
+				return err
+			}
+			swapState.result = SwapCollectionsResult{Published: true}
+			*legacyPublished = true
+			return nil
+		}
+	}
+
+	if len(allOrdered) == 0 && swapState == nil {
 		*legacyPublished = false
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if replayIntent != nil {
@@ -11869,6 +12394,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		newRootIDs    []uint64
 		publishErr    error
 		published     bool
+		swapOutcome   SwapCollectionsResult
 	)
 	defer func() {
 		for i, coord := range countCoords {
@@ -11909,23 +12435,63 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				preCommitSeq = state.CommitSeq
 			}
 		}
-		return buildSystemDeltaIterator(updates)
+		if swapState == nil {
+			return buildSystemDeltaIterator(updates)
+		}
+		merged := make(map[string]systemTargetEntry, len(swapEntryMap)+len(updates))
+		for k, entry := range swapEntryMap {
+			merged[k] = entry
+		}
+		for k, v := range updates {
+			merged[k] = systemTargetEntry{
+				key:   []byte(k),
+				value: v,
+				flags: node.FlagInline,
+			}
+		}
+		entries := make([]systemTargetEntry, 0, len(merged))
+		for _, entry := range merged {
+			entries = append(entries, entry)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		return &systemTargetIterator{entries: entries}, nil
 	}
 	if m.db.CommandWALEnabled() || replayIntent != nil {
 		intent = replayIntent
 		if intent == nil {
-			payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
-			if err != nil {
-				return err
-			}
-			intent, err = m.db.NewTrustedCommandWALIntent(
-				commitlog.CommandKindCollectionTxnBatch,
-				commitlog.CommandScopeCollection,
-				commitlog.PayloadFormatCollectionTxnBatchV1,
-				payload,
-			)
-			if err != nil {
-				return err
+			if swapState != nil {
+				payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+					swapSpecsToCommandWALEntries(swapState.swaps),
+					txnBatches,
+				)
+				if err != nil {
+					return err
+				}
+				intent, err = m.db.NewTrustedCommandWALIntent(
+					commitlog.CommandKindCatalogSwapCollections,
+					commitlog.CommandScopeCatalog,
+					commitlog.PayloadFormatCatalogSwapCollectionsV1,
+					payload,
+				)
+				if err != nil {
+					return err
+				}
+			} else {
+				payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
+				if err != nil {
+					return err
+				}
+				intent, err = m.db.NewTrustedCommandWALIntent(
+					commitlog.CommandKindCollectionTxnBatch,
+					commitlog.CommandScopeCollection,
+					commitlog.PayloadFormatCollectionTxnBatchV1,
+					payload,
+				)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -11936,7 +12502,27 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			csCaptured, csExclusive = m.enterChangeStreamCommit()
 			defer m.exitChangeStreamCommit(csExclusive)
 		}
-		if intent != nil {
+		if len(allOrdered) == 0 && swapState != nil {
+			if intent != nil {
+				publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+					var pubErr error
+					newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+						nil,
+						nil,
+						intent,
+						func(_ backenddb.CommandWALPublishContext, rIDs []uint64) (iterator.UnsafeIterator, error) {
+							return buildSystemDelta(rIDs)
+						},
+					)
+					return pubErr
+				})
+			} else {
+				newSystemRoot, newRootIDs, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
+					nil,
+					buildSystemDelta,
+				)
+			}
+		} else if intent != nil {
 			publishErr = retryOrderedRootPublishConflict(func() error {
 				return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 					var pubErr error
@@ -11958,10 +12544,34 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				return pubErr
 			})
 		}
-		if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		if swapState != nil {
+			if publishErr == nil {
+				swapOutcome.Published = true
+				if replayIntent == nil {
+					if hookRes, hookErr, fired := runTestSwapAfterPublishErrHook(false, swapState.swaps); fired && hookErr != nil {
+						swapOutcome = hookRes
+						publishErr = hookErr
+					}
+				}
+			} else if backenddb.CommitPublicationAccepted(publishErr) {
+				swapOutcome.Published = true
+			} else if errors.Is(publishErr, ErrCommitAmbiguous) {
+				swapOutcome.Ambiguous = true
+			}
+			swapOutcome.Installed = swapInstalled
+			swapState.result = swapOutcome
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) && csCaptured {
+				m.emitSwapCollectionChangeEvents(swapState.swaps)
+				tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
+			}
+		} else if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
 		}
 	}()
+	if swapState != nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
+		swapDetachedBufs, swapDetachedWorkers = m.retireLegacySwappedCollectionsLocked(swapAllNames, swapLoaded, swapCoordsByName, swapDomainsByName)
+		swapRetirePending = true
+	}
 	if publishErr != nil {
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
@@ -12184,25 +12794,13 @@ func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutco
 	return drafts
 }
 
-func (tx *Transaction) captureChangeStreamDraftsForCollection(colName string) []changeEventDraft {
-	if tx == nil {
-		return nil
-	}
-	tx.mu.Lock()
-	defer tx.mu.Unlock()
-	if tx.closed || tx.manager == nil || !tx.manager.changeStreamEnabled() {
-		return nil
-	}
-	return tx.buildChangeStreamDraftsLocked(colName, nil)
-}
-
 func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
 	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || tx.colCountLocked() == 0 {
 		return
 	}
 	colNames := make([]string, 0, tx.colCountLocked())
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st != nil && st.hasWrites && len(st.writes) > 0 {
+		if st != nil && !tx.isColSkippedForDMLCommitLocked(name, st) && st.hasWrites && len(st.writes) > 0 {
 			colNames = append(colNames, name)
 		}
 		return true
@@ -13033,6 +13631,10 @@ func (tx *Transaction) captureReadDependencyFreshnessExpectationsForManager(expe
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	return tx.captureReadDependencyFreshnessExpectationsLocked(expectedMgr, excludeTargets)
+}
+
+func (tx *Transaction) captureReadDependencyFreshnessExpectationsLocked(expectedMgr *CollectionManager, excludeTargets map[string]struct{}) ([]txnCollectionFreshnessExpectation, error) {
 	if tx.closed {
 		return nil, ErrTxnClosed
 	}

@@ -1607,26 +1607,29 @@ func TestDropCollectionIfIncarnation_RefusesReboundCollection(t *testing.T) {
 	}
 }
 
-func TestSwapCollectionsIfTxFresh_TemplateV1PreserveDMLChangeEvents(t *testing.T) {
+func TestCommitWithCollectionSwaps_TemplateV1DMLChangeEventsAndLateWatcher(t *testing.T) {
 	mgr, _, cleanup := openSwapTestManager(t, false)
 	defer cleanup()
 
-	for _, name := range []string{"tv1_dml", "tv1_dml_repl"} {
+	for _, name := range []string{"ddl_target", "ddl_repl"} {
 		if _, err := mgr.CreateCollection(&CollectionMeta{
 			Name:    name,
-			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
 		}); err != nil {
 			t.Fatalf("CreateCollection %s: %v", name, err)
 		}
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "tv1_dml",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection tv1_dml: %v", err)
 	}
 
 	origCol, err := mgr.OpenCollection("tv1_dml")
 	if err != nil {
 		t.Fatalf("OpenCollection tv1_dml: %v", err)
 	}
-	// Seed original collection with a pre-update document whose template
-	// schema will NOT exist in the rebuilt replacement collection (and
-	// whose template ID will be reused for a different schema there).
 	var origEnc TemplateV1Encoder
 	oldDoc, err := origEnc.EncodeDocument([]string{"old_only_a", "old_only_b"}, []any{int64(1), "before"})
 	if err != nil {
@@ -1636,32 +1639,20 @@ func TestSwapCollectionsIfTxFresh_TemplateV1PreserveDMLChangeEvents(t *testing.T
 		t.Fatalf("InsertBatchWithTemplateV1Encoder orig: %v", err)
 	}
 
-	watchCtx, cancelWatch := context.WithCancel(context.Background())
-	defer cancelWatch()
-	csDefault, err := mgr.Watch(watchCtx, WatchOptions{
-		Collection: "tv1_dml",
-		BufferSize: 16,
-	})
-	if err != nil {
-		t.Fatalf("Watch default: %v", err)
-	}
-	defer func() { _ = csDefault.Close() }()
-	csLookup, err := mgr.Watch(watchCtx, WatchOptions{
-		Collection:   "tv1_dml",
-		FullDocument: "updateLookup",
-		BufferSize:   16,
-	})
-	if err != nil {
-		t.Fatalf("Watch updateLookup: %v", err)
-	}
-	defer func() { _ = csLookup.Close() }()
-
+	// Start with ZERO active watchers so change-stream capture is inactive
+	// before commit begins, then register the first watchers inside
+	// beforeNativeCommit (immediately before enterChangeStreamCommit and
+	// atomic publication). Both watchers must receive the DML update event
+	// without losing it or emitting an invalidation/rename on tv1_dml.
 	tx, err := mgr.BeginTransaction()
 	if err != nil {
 		t.Fatalf("BeginTransaction: %v", err)
 	}
 	defer func() { _ = tx.Abort() }()
 
+	if _, err := tx.Get("ddl_target", []byte("probe")); err != nil {
+		t.Fatalf("tx.Get ddl_target: %v", err)
+	}
 	var newEnc TemplateV1Encoder
 	newDoc, err := newEnc.EncodeDocument([]string{"new_only_x", "new_only_y"}, []any{"after", int64(2)})
 	if err != nil {
@@ -1673,64 +1664,71 @@ func TestSwapCollectionsIfTxFresh_TemplateV1PreserveDMLChangeEvents(t *testing.T
 		t.Fatalf("tx.Update: matched=%v modified=%v err=%v", matched, modified, err)
 	}
 
-	// Rebuild replacement with only the final post-update document, so
-	// the pre-update template ID disappears from tv1_dml's new catalog.
-	replCol, err := mgr.OpenCollection("tv1_dml_repl")
-	if err != nil {
-		t.Fatalf("OpenCollection tv1_dml_repl: %v", err)
-	}
-	var replEnc TemplateV1Encoder
-	replDoc, err := replEnc.EncodeDocument([]string{"new_only_x", "new_only_y"}, []any{"after", int64(2)})
-	if err != nil {
-		t.Fatalf("EncodeDocument replDoc: %v", err)
-	}
-	if _, err := replCol.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1")}, [][]byte{replDoc}, &replEnc); err != nil {
-		t.Fatalf("InsertBatchWithTemplateV1Encoder repl: %v", err)
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	defer cancelWatch()
+	var (
+		csDefault *ChangeStream
+		csLookup  *ChangeStream
+		watchErr  error
+	)
+	tx.ensureColdLocked().beforeNativeCommit = func() {
+		csDefault, watchErr = mgr.Watch(watchCtx, WatchOptions{
+			Collection: "tv1_dml",
+			BufferSize: 16,
+		})
+		if watchErr != nil {
+			return
+		}
+		csLookup, watchErr = mgr.Watch(watchCtx, WatchOptions{
+			Collection:   "tv1_dml",
+			FullDocument: "updateLookup",
+			BufferSize:   16,
+		})
 	}
 
-	res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-		Target:                  "tv1_dml",
-		Replacement:             "tv1_dml_repl",
-		Backup:                  "tv1_dml_bak",
-		RequireSnapshotFresh:    true,
-		PreserveDMLChangeEvents: true,
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:               "ddl_target",
+		Replacement:          "ddl_repl",
+		Backup:               "ddl_bak",
+		RequireSnapshotFresh: true,
 	}})
+	if watchErr != nil {
+		t.Fatalf("late Watch registration: %v", watchErr)
+	}
+	if csDefault != nil {
+		defer func() { _ = csDefault.Close() }()
+	}
+	if csLookup != nil {
+		defer func() { _ = csLookup.Close() }()
+	}
 	if err != nil || !res.Published {
-		t.Fatalf("SwapCollectionsIfTxFresh: res=%+v err=%v", res, err)
+		t.Fatalf("CommitWithCollectionSwaps: res=%+v err=%v", res, err)
 	}
 
-	// Default watcher receives pre-materialized JSON draft (PriorDocument
-	// resolved against the original catalog before the swap replaced it).
 	evDef, ok, err := csDefault.TryNext()
 	if err != nil || !ok {
-		t.Fatalf("expected default logical DML Watch event, got ok=%v err=%v", ok, err)
+		t.Fatalf("expected default logical DML Watch event from late watcher, got ok=%v err=%v", ok, err)
 	}
 	if evDef.OperationType != ChangeOpUpdate {
 		t.Fatalf("default op = %q, want %q", evDef.OperationType, ChangeOpUpdate)
 	}
-	if evDef.DocumentFormat != DocumentFormatJSON {
-		t.Fatalf("default DocumentFormat = %q, want %q", evDef.DocumentFormat, DocumentFormatJSON)
-	}
 	if !bytes.Contains(evDef.PriorDocument, []byte(`"old_only_b"`)) || !bytes.Contains(evDef.PriorDocument, []byte(`"before"`)) {
-		t.Fatalf("default PriorDocument not materialized from original template-v1 catalog: %q", evDef.PriorDocument)
+		t.Fatalf("default PriorDocument not materialized: %q", evDef.PriorDocument)
 	}
 
-	// updateLookup watcher receives PriorDocument materialized from the
-	// original catalog and FullDocument looked up from the newly swapped live
-	// collection (decodable via liveCol.StoredDocumentJSON).
 	ev, ok, err := csLookup.TryNext()
 	if err != nil || !ok {
-		t.Fatalf("expected updateLookup logical DML Watch event, got ok=%v err=%v", ok, err)
+		t.Fatalf("expected updateLookup logical DML Watch event from late watcher, got ok=%v err=%v", ok, err)
 	}
 	if ev.OperationType != ChangeOpUpdate {
 		t.Fatalf("lookup op = %q, want %q", ev.OperationType, ChangeOpUpdate)
 	}
 	if !bytes.Contains(ev.PriorDocument, []byte(`"old_only_b"`)) || !bytes.Contains(ev.PriorDocument, []byte(`"before"`)) {
-		t.Fatalf("lookup PriorDocument not materialized from original template-v1 catalog: %q", ev.PriorDocument)
+		t.Fatalf("lookup PriorDocument not materialized: %q", ev.PriorDocument)
 	}
 	liveCol, err := mgr.OpenCollection("tv1_dml")
 	if err != nil {
-		t.Fatalf("OpenCollection swapped tv1_dml: %v", err)
+		t.Fatalf("OpenCollection tv1_dml: %v", err)
 	}
 	fullJSON, err := liveCol.StoredDocumentJSON(ev.FullDocument)
 	if err != nil {
@@ -1738,5 +1736,167 @@ func TestSwapCollectionsIfTxFresh_TemplateV1PreserveDMLChangeEvents(t *testing.T
 	}
 	if !bytes.Contains(fullJSON, []byte(`"new_only_x"`)) || !bytes.Contains(fullJSON, []byte(`"after"`)) {
 		t.Fatalf("FullDocument JSON = %q, want new_only_x/after", fullJSON)
+	}
+}
+
+func TestCommitWithCollectionSwaps_DisjointConcurrentDMLSucceeds(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, bk.legacy)
+			defer cleanup()
+
+			for _, name := range []string{"swap_a", "swap_a_repl", "dml_b"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			aCol, _ := mgr.OpenCollection("swap_a")
+			_, _ = aCol.Insert([]byte("a1"), []byte(`{"v":"old_a"}`))
+			replCol, _ := mgr.OpenCollection("swap_a_repl")
+			_, _ = replCol.Insert([]byte("a1"), []byte(`{"v":"new_a"}`))
+			bCol, _ := mgr.OpenCollection("dml_b")
+			_, _ = bCol.Insert([]byte("k1"), []byte(`{"v":"orig1"}`))
+			_, _ = bCol.Insert([]byte("k2"), []byte(`{"v":"orig2"}`))
+
+			tx, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			defer func() { _ = tx.Abort() }()
+			if _, err := tx.Get("swap_a", []byte("a1")); err != nil {
+				t.Fatalf("tx.Get swap_a: %v", err)
+			}
+			if _, err := tx.Replace("dml_b", []byte("k1"), []byte(`{"v":"tx1"}`)); err != nil {
+				t.Fatalf("tx.Replace k1: %v", err)
+			}
+
+			// Concurrent disjoint write on dml_b (k2) must NOT conflict with
+			// CommitWithCollectionSwaps (swap_a + dml_b k1).
+			if _, err := bCol.Replace([]byte("k2"), []byte(`{"v":"concurrent2"}`)); err != nil {
+				t.Fatalf("direct Replace k2: %v", err)
+			}
+
+			res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:               "swap_a",
+				Replacement:          "swap_a_repl",
+				Backup:               "swap_a_bak",
+				RequireSnapshotFresh: true,
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("CommitWithCollectionSwaps with disjoint concurrent DML: res=%+v err=%v", res, err)
+			}
+
+			aLive, err := mgr.OpenCollection("swap_a")
+			if err != nil {
+				t.Fatalf("OpenCollection swap_a: %v", err)
+			}
+			gotA, err := aLive.Get([]byte("a1"))
+			if err != nil || !bytes.Contains(gotA, []byte(`"new_a"`)) {
+				t.Fatalf("swap_a[a1] = (%q, %v), want new_a", gotA, err)
+			}
+			gotK1, err := bCol.Get([]byte("k1"))
+			if err != nil || !bytes.Contains(gotK1, []byte(`"tx1"`)) {
+				t.Fatalf("dml_b[k1] = (%q, %v), want tx1", gotK1, err)
+			}
+			gotK2, err := bCol.Get([]byte("k2"))
+			if err != nil || !bytes.Contains(gotK2, []byte(`"concurrent2"`)) {
+				t.Fatalf("dml_b[k2] = (%q, %v), want concurrent2", gotK2, err)
+			}
+		})
+	}
+}
+
+func TestCommitWithCollectionSwaps_CommandWALV2ReplayAtomicity(t *testing.T) {
+	dir := t.TempDir()
+	if err := saveCollectionCommandWALFormat(dir); err != nil {
+		t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+	}
+	tMeta := CollectionMeta{Name: "cw_t", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	rMeta := CollectionMeta{Name: "cw_repl", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	dMeta := CollectionMeta{Name: "cw_dml", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+
+	makeInsert := func(name string, docs []commitlog.CollectionDocument) []byte {
+		p, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload(%s): %v", name, err)
+		}
+		return p
+	}
+	writeCollectionCommandWALFrame(t, dir, 1, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, tMeta))
+	writeCollectionCommandWALFrame(t, dir, 2, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_t", []commitlog.CollectionDocument{
+		{ID: []byte("id1"), Document: []byte(`{"v":"before_swap"}`)},
+	}))
+	writeCollectionCommandWALFrame(t, dir, 3, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, rMeta))
+	writeCollectionCommandWALFrame(t, dir, 4, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_repl", []commitlog.CollectionDocument{
+		{ID: []byte("id1"), Document: []byte(`{"v":"after_swap"}`)},
+	}))
+	writeCollectionCommandWALFrame(t, dir, 5, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, dMeta))
+	writeCollectionCommandWALFrame(t, dir, 6, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_dml", []commitlog.CollectionDocument{
+		{ID: []byte("k1"), Document: []byte(`{"v":"orig_dml"}`)},
+		{ID: []byte("k_del"), Document: []byte(`{"v":"to_delete"}`)},
+	}))
+
+	payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+		[]commitlog.CatalogSwapCollectionEntry{{
+			Target:      "cw_t",
+			Replacement: "cw_repl",
+			Backup:      "cw_bak",
+		}},
+		[]commitlog.CollectionTxnBatch{{
+			Collection: "cw_dml",
+			Puts: []commitlog.CollectionDocument{
+				{ID: []byte("k1"), Document: []byte(`{"v":"replayed_dml"}`)},
+				{ID: []byte("k2"), Document: []byte(`{"v":"inserted_dml"}`)},
+			},
+			Deletes: [][]byte{[]byte("k_del")},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsWithTxnPayload: %v", err)
+	}
+	// Write the combined v2 frame plus an idempotent duplicate frame.
+	writeCollectionCommandWALFrame(t, dir, 7, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+	writeCollectionCommandWALFrame(t, dir, 8, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+
+	db2 := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db2.Close() }()
+	if got := db2.State().AppliedCommandLSN; got != 8 {
+		t.Fatalf("AppliedCommandLSN=%d, want 8", got)
+	}
+	mgr2 := NewCollectionManager(db2)
+	defer func() { _ = mgr2.Close() }()
+
+	tLive, err := mgr2.OpenCollection("cw_t")
+	if err != nil {
+		t.Fatalf("OpenCollection cw_t: %v", err)
+	}
+	gotT, err := tLive.Get([]byte("id1"))
+	if err != nil || !bytes.Contains(gotT, []byte(`"after_swap"`)) {
+		t.Fatalf("cw_t[id1] = (%q, %v), want after_swap", gotT, err)
+	}
+	dLive, err := mgr2.OpenCollection("cw_dml")
+	if err != nil {
+		t.Fatalf("OpenCollection cw_dml: %v", err)
+	}
+	gotK1, err := dLive.Get([]byte("k1"))
+	if err != nil || !bytes.Contains(gotK1, []byte(`"replayed_dml"`)) {
+		t.Fatalf("cw_dml[k1] = (%q, %v), want replayed_dml", gotK1, err)
+	}
+	gotK2, err := dLive.Get([]byte("k2"))
+	if err != nil || !bytes.Contains(gotK2, []byte(`"inserted_dml"`)) {
+		t.Fatalf("cw_dml[k2] = (%q, %v), want inserted_dml", gotK2, err)
+	}
+	if gotDel, err := dLive.Get([]byte("k_del")); err != nil || gotDel != nil {
+		t.Fatalf("cw_dml[k_del] = (%q, %v), want (nil, nil)", gotDel, err)
 	}
 }

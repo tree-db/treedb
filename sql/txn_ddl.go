@@ -2459,15 +2459,14 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		unlockProf()
 	}
 
-	// Phase 2 & 3: Handle dropped-and-recreated tables (StagedCreated && ExistedInSnap)
-	// and schema-altered existing tables (SchemaAltered && ExistedInSnap && !StagedDropped).
-	// Stage ALL final schemas+rows privately first, then when any swap is
-	// required also sweep remaining swap-eligible collections with pending DML
-	// writes into the SAME SwapCollectionsIfTxFresh batch so DDL swaps and
-	// remaining DML publish atomically in ONE storage commit and ONE CommandWAL
-	// frame with no partial-commit window.
+	// Phase 2 & 3+4: Stage replacements privately ONLY for dropped-and-recreated
+	// tables (StagedCreated && ExistedInSnap) and schema-altered existing tables
+	// (SchemaAltered && ExistedInSnap && !StagedDropped). All DML-only tables
+	// (including newly created tables, RLS-protected tables, row-schema tables,
+	// and non-swappable tables) stay on the normal MVCC write path and are
+	// published atomically alongside the DDL swaps inside ONE storage commit and
+	// ONE CommandWAL frame via tx.CommitWithCollectionSwaps.
 	var stagedSwaps []stagedTxTableSwap
-	swappedSet := make(map[string]bool)
 	cleanupStagedTemps := func() {
 		for _, s := range stagedSwaps {
 			if s.tempName != "" {
@@ -2506,39 +2505,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			policy:               policy,
 			requireSnapshotFresh: isSchemaAlter,
 		})
-		swappedSet[tblName] = true
 	}
+	var phase4FinalizationErr error
 	if len(stagedSwaps) > 0 {
-		for _, tblName := range tx.PendingWriteCollections() {
-			if droppedSet[tblName] || swappedSet[tblName] {
-				continue
-			}
-			effMeta, mErr := tx.Meta(tblName)
-			if mErr != nil || !collections.CanSwapCollectionMeta(effMeta) {
-				continue
-			}
-			origCol := openCollectionOptionalInTx(mgr, tx, tblName)
-			if origCol == nil {
-				continue
-			}
-			policy := origCol.RLSPolicy()
-			tempName, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, effMeta, policy)
-			if stageErr != nil {
-				cleanupStagedTemps()
-				return errors.Join(stageErr, runUndo())
-			}
-			backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
-			stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
-				table:                   tblName,
-				tempName:                tempName,
-				backupName:              backupName,
-				policy:                  policy,
-				requireSnapshotFresh:    true,
-				preserveDMLChangeEvents: true,
-			})
-			swappedSet[tblName] = true
-		}
-
 		swapSpecs := make([]collections.CollectionSwapSpec, len(stagedSwaps))
 		for i := range stagedSwaps {
 			runStageAndSwapBeforeBackupRenameHook(stagedSwaps[i].table)
@@ -2553,14 +2522,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				mgr.SetCollectionRLSPolicy(stagedSwaps[i].backupName, stagedSwaps[i].policy)
 			}
 			swapSpecs[i] = collections.CollectionSwapSpec{
-				Target:                  stagedSwaps[i].table,
-				Replacement:             stagedSwaps[i].tempName,
-				Backup:                  stagedSwaps[i].backupName,
-				RequireSnapshotFresh:    stagedSwaps[i].requireSnapshotFresh,
-				PreserveDMLChangeEvents: stagedSwaps[i].preserveDMLChangeEvents,
+				Target:               stagedSwaps[i].table,
+				Replacement:          stagedSwaps[i].tempName,
+				Backup:               stagedSwaps[i].backupName,
+				RequireSnapshotFresh: stagedSwaps[i].requireSnapshotFresh,
 			}
 		}
-		swapRes, swapErr := mgr.SwapCollectionsIfTxFresh(tx, swapSpecs)
+		swapRes, swapErr := tx.CommitWithCollectionSwaps(ctx, swapSpecs)
 		if swapErr == nil {
 			if hookRes, hookErr, fired := runSwapCollectionsAfterPublishErrHook(swapSpecs); fired && hookErr != nil {
 				hookRes.Installed = swapRes.Installed
@@ -2569,22 +2537,29 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		}
 		if swapErr != nil {
-			var recErr error
-			if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
-				recErr = reconcileAbortedTxSwaps(mgr, stagedSwaps, swapRes.Installed, swapRes.Published)
+			if backenddb.CommitPublicationAccepted(swapErr) {
+				// Storage publication already succeeded; preserve committed
+				// DDL/DML and continue post-commit cleanup rather than running
+				// destructive undo, while surfacing the durability error.
+				phase4FinalizationErr = swapErr
 			} else {
-				for _, s := range stagedSwaps {
-					if s.policy.Enabled {
-						mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
+				var recErr error
+				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
+					recErr = reconcileAbortedTxSwaps(mgr, stagedSwaps, swapRes.Installed, swapRes.Published)
+				} else {
+					for _, s := range stagedSwaps {
+						if s.policy.Enabled {
+							mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
+						}
 					}
 				}
+				cleanupStagedTemps()
+				undoErr := runUndo()
+				if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+					return errors.Join(fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr), recErr, undoErr)
+				}
+				return errors.Join(swapErr, recErr, undoErr)
 			}
-			cleanupStagedTemps()
-			undoErr := runUndo()
-			if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
-				return errors.Join(fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr), recErr, undoErr)
-			}
-			return errors.Join(swapErr, recErr, undoErr)
 		}
 		for i, s := range stagedSwaps {
 			if s.policy.Enabled {
@@ -2601,36 +2576,28 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				incarnation uint64
 				hasPolicy   bool
 			}{name: s.backupName, incarnation: bakInc, hasPolicy: s.policy.Enabled})
-			tx.ClearCollectionForCommit(s.table)
 			publishedInEarlyPhase[s.table] = true
 		}
-		swappedBatch := append([]stagedTxTableSwap(nil), stagedSwaps...)
-		installedBatch := append([]collections.CollectionSwapInstalledState(nil), swapRes.Installed...)
-		undoFns = append(undoFns, func() error {
-			return reconcileAbortedTxSwaps(mgr, swappedBatch, installedBatch, true)
-		})
-	}
-
-	// Phase 4: Commit all remaining DML writes (newly created tables + untouched
-	// existing tables + index-only-altered tables + non-swappable tables)
-	// via standard MVCC tx.Commit.
-	var phase4FinalizationErr error
-	phase4Err, phase4HookFired := runPhase4CommitHook(ctx, tx)
-	if !phase4HookFired {
-		phase4Err = tx.Commit(ctx)
-	}
-	if phase4Err != nil {
-		if backenddb.CommitPublicationAccepted(phase4Err) {
-			// Storage publication already succeeded; preserve committed DDL/DML
-			// and continue post-commit cleanup rather than running destructive
-			// undo, while still surfacing the post-publication durability error.
-			phase4FinalizationErr = phase4Err
-		} else if errors.Is(phase4Err, collections.ErrCommitAmbiguous) {
-			// Commit outcome is ambiguous after submission; do not run
-			// destructive undo against potentially published DDL/DML state.
-			return phase4Err
-		} else {
-			return errors.Join(phase4Err, runUndo())
+	} else {
+		// Phase 4 (no catalog swaps): Commit all staged DML writes via standard
+		// MVCC tx.Commit.
+		phase4Err, phase4HookFired := runPhase4CommitHook(ctx, tx)
+		if !phase4HookFired {
+			phase4Err = tx.Commit(ctx)
+		}
+		if phase4Err != nil {
+			if backenddb.CommitPublicationAccepted(phase4Err) {
+				// Storage publication already succeeded; preserve committed DDL/DML
+				// and continue post-commit cleanup rather than running destructive
+				// undo, while still surfacing the post-publication durability error.
+				phase4FinalizationErr = phase4Err
+			} else if errors.Is(phase4Err, collections.ErrCommitAmbiguous) {
+				// Commit outcome is ambiguous after submission; do not run
+				// destructive undo against potentially published DDL/DML state.
+				return phase4Err
+			} else {
+				return errors.Join(phase4Err, runUndo())
+			}
 		}
 	}
 
@@ -2807,12 +2774,11 @@ func runPhase4CommitHook(ctx context.Context, tx *collections.Transaction) (erro
 }
 
 type stagedTxTableSwap struct {
-	table                   string
-	tempName                string
-	backupName              string
-	policy                  collections.RLSPolicy
-	requireSnapshotFresh    bool
-	preserveDMLChangeEvents bool
+	table                string
+	tempName             string
+	backupName           string
+	policy               collections.RLSPolicy
+	requireSnapshotFresh bool
 }
 
 func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedTxTableSwap, installed []collections.CollectionSwapInstalledState, forwardPublished bool) error {
@@ -2893,9 +2859,6 @@ func stageTxTableReplacement(
 	if err != nil {
 		return "", err
 	}
-	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
-	}
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
@@ -2962,6 +2925,13 @@ func stageTxTableReplacement(
 				return "", err
 			}
 		}
+	}
+
+	// Attach the original RLS policy to the private staging collection before
+	// returning so it is protected prior to publication without reauthorizing
+	// untouched other-tenant rows during internal table-rebuild copy.
+	if policy.Enabled {
+		tempCol.SetRLSPolicy(policy)
 	}
 
 	stagedOK = true

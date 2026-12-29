@@ -2,6 +2,7 @@ package query
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -173,6 +174,7 @@ type radixSpillStore struct {
 	preAggLowHit      atomic.Int32
 	preAggGoodWindows atomic.Int32
 	readBudget        *radixPhase2Collector
+	onLiveDrop        func(freed int64)
 	preAggDisabled    atomic.Bool
 }
 
@@ -786,6 +788,10 @@ func (s *radixSpillStore) PartitionSpillReadMemBytes(partIdx int) int64 {
 // time if recursive sub-partitioning is triggered, and then call
 // ReleasePartition(partIdx) once the partition is fully consumed.
 func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(chunk []byte) error) error {
+	return s.ForEachChunkWithHeld(context.Background(), partIdx, scratchBuf, 0, 0, fn)
+}
+
+func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, fn func(chunk []byte) error) error {
 	p := &s.parts[partIdx]
 	if p.rowCount == 0 {
 		return nil
@@ -807,7 +813,10 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 		// fallback workers and recursive substores never hold uncharged buffers.
 		*scratchBuf = nil
 		needRead := s.PartitionSpillReadMemBytes(partIdx)
-		if !s.readBudget.acquireSpillReadMem(needRead) {
+		if !s.readBudget.acquireActiveMemWait(ctx, needRead, selfHolders, selfHeldBytes) {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return ErrMemoryLimitExceeded
 		}
 		defer func() {
@@ -862,7 +871,9 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	p := &s.parts[partIdx]
 	p.mu.Lock()
+	var freed int64
 	if p.memBytes > 0 {
+		freed += p.memBytes
 		s.liveMemBytes.Add(-p.memBytes)
 		p.memBytes = 0
 		p.memBytesAtomic.Store(0)
@@ -877,6 +888,7 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	spillPath := p.spillPath
 	p.spillPath = ""
 	if p.spillBufBytes > 0 {
+		freed += p.spillBufBytes
 		s.liveMemBytes.Add(-p.spillBufBytes)
 		p.spillBufBytes = 0
 	}
@@ -886,6 +898,9 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		p.spillBuf = nil
 	}
 	p.mu.Unlock()
+	if freed > 0 && s.onLiveDrop != nil {
+		s.onLiveDrop(freed)
+	}
 	if len(chunks) > 0 {
 		releaseRadixSpillChunks(chunks)
 	}

@@ -2477,6 +2477,86 @@ func TestRadixCollector_SharedBudgetAtomicityAndParallelWaitNoDeadlock(t *testin
 			t.Fatalf("acquireActiveMemWait hung after context cancellation")
 		}
 	})
+
+	t.Run("saturating_topk_reserve_no_overflow", func(t *testing.T) {
+		const maxMem = int64(2 << 30)
+		if got := estimateCappedTopKReserve(math.MaxInt, 512, maxMem/2); got != maxMem/2 {
+			t.Fatalf("estimateCappedTopKReserve(MaxInt) = %d, want %d", got, maxMem/2)
+		}
+		if got := estimateCappedTopKReserve(10, 512, maxMem/2); got != 5120 {
+			t.Fatalf("estimateCappedTopKReserve(10, 512) = %d, want 5120", got)
+		}
+		if got := estimateCappedTopKReserve(0, 512, maxMem/2); got != 0 {
+			t.Fatalf("estimateCappedTopKReserve(0) = %d, want 0", got)
+		}
+	})
+
+	t.Run("atomic_reserved_topk_transfer_no_spurious_oom", func(t *testing.T) {
+		// Exact budget fits 1 heap backing array (8 slots) + 1 winner (256B), with
+		// zero slack. Pre-reserving 256B in activeHTMem and atomically transferring
+		// it via pushGlobalTopKFromReservedLocked must succeed with zero window for
+		// a concurrent spill-read reservation to steal the 256B.
+		const itemBytes = int64(256)
+		const growBytes = int64(4) * radixTopKItemStructBytes
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   4,
+			maxMem: growBytes + itemBytes,
+		}
+		if !c.tryReserveActiveMemHeld(itemBytes) {
+			t.Fatalf("expected initial reservation of %dB to succeed", itemBytes)
+		}
+		held := itemBytes
+		c.mu.Lock()
+		err := c.pushGlobalTopKFromReservedLocked(radixTopKItem{
+			orderKeys: []Value{Int64Value(10)},
+			partSeq:   1,
+			entryIdx:  0,
+			memBytes:  itemBytes,
+		}, &held)
+		c.mu.Unlock()
+		c.releaseActiveMemHolder(held)
+		if err != nil {
+			t.Fatalf("pushGlobalTopKFromReservedLocked failed: %v", err)
+		}
+		if held != 0 {
+			t.Fatalf("expected pre-reserved bytes fully transferred, remaining=%d", held)
+		}
+		if got := c.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem=%d, want 0", got)
+		}
+		if got := c.topKMem; got != growBytes+itemBytes {
+			t.Fatalf("topKMem=%d, want %d", got, growBytes+itemBytes)
+		}
+	})
+
+	t.Run("part_table_reserves_shared_budget_upfront", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeInt64,
+			countStarOnly: true,
+			packHashMask:  true,
+			keyOffset:     8,
+			fixedBytes:    16,
+		}
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   4,
+			maxMem: 512,
+		}
+		// Fill 400B of 512B so a 16-bucket flatI64 table (16*16=256B) cannot fit.
+		c.addHeldHTMem(400)
+		defer c.releaseHeldHTMem(400)
+		tbl, err := acquireRadixPartTableWithSharedBudget(plan, 1, 16, 256, 512, NullSemanticsSQL, false, false, false, c)
+		if !errors.Is(err, errRadixPartitionTooLarge) || tbl != nil {
+			releaseRadixPartTable(tbl)
+			t.Fatalf("expected upfront shared-budget rejection, got tbl=%v err=%v", tbl, err)
+		}
+		if got := c.activeHTMem.Load(); got != 400 {
+			t.Fatalf("failed upfront reservation mutated activeHTMem: got %d want 400", got)
+		}
+	})
 }
 
 func TestRadixTopKCensus_SingleWorkerInMemorySentinelDoesNotAbandonCensus(t *testing.T) {

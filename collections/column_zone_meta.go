@@ -4062,7 +4062,7 @@ func parseColumnPartLayoutChecksumsFast(data []byte) (*columnPartLayoutChecksums
 				}
 				nameLen := binary.LittleEndian.Uint32(data[off : off+4])
 				off += 4
-				if nameLen == 0 || nameLen > columnPartLayoutContractMaxStringBytes || uint64(nameLen) > uint64(len(data)-off) {
+				if nameLen > columnPartLayoutContractMaxStringBytes || uint64(nameLen) > uint64(len(data)-off) {
 					return nil, fmt.Errorf("collections: invalid layout contract aux dictionary %d name len=%d", i, nameLen)
 				}
 				auxName := string(data[off : off+int(nameLen)])

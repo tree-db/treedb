@@ -238,11 +238,8 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 				if err != nil {
 					return ColumnPartLayoutContract{}, err
 				}
-				if auxName == "" {
-					return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: layout contract aux dictionary %d has empty name", i)
-				}
 				if _, exists := seenAux[auxName]; exists {
-					return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: duplicate layout contract aux dictionary %s", auxName)
+					return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: duplicate layout contract aux dictionary %q", auxName)
 				}
 				seenAux[auxName] = struct{}{}
 				auxSec, err := decodeColumnPartLayoutContractSection(&dec)

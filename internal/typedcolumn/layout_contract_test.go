@@ -1366,4 +1366,68 @@ func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
 			t.Fatalf("corrupt legacy v2 dict err=%v want checksum failure", err)
 		}
 	})
+
+	t.Run("v3_empty_aux_dictionary_name_round_trip", func(t *testing.T) {
+		opts := Options{
+			SchemaVersion: 1,
+			SchemaMode:    ColumnSchemaFixed,
+			Columns: []ColumnDefinition{
+				{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+				{Name: "tag", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: 2},
+			},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id", Direction: SortKeyAsc}}},
+		}
+		part, err := BuildColumnPart(909, opts, Batch{
+			Rows: 4,
+			Columns: map[string][]int64{
+				"id":  {1, 2, 3, 4},
+				"tag": {0, 1, 0, 1},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart: %v", err)
+		}
+		image, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			SectionAlignment:          64,
+			PerColumnDictionaryBlocks: true,
+			Dictionaries: map[string]map[string]int64{
+				"tag": {"alpha": 0, "beta": 1},
+				"":    {"empty_aux_entry_0": 0, "empty_aux_entry_1": 1},
+			},
+			LayoutLogicalTypes: map[string]string{
+				"id":  "int64",
+				"tag": "string",
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage with empty aux dict name: %v", err)
+		}
+		contract := mustLayoutContractFromImage(t, image)
+		aux, ok := contract.AuxDictionary("")
+		if !ok || aux.Section.Length <= 0 {
+			t.Fatalf("expected non-empty aux dictionary entry for empty name, got ok=%v aux=%+v", ok, aux)
+		}
+		if _, err := CertifyColumnPartLayoutContractFromImage(image); err != nil {
+			t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+		}
+		// Corrupting the empty-named auxiliary dictionary payload must fail closed.
+		corrupt := cloneColumnPartImageBytes(image)
+		corrupt.Bytes[aux.Section.Offset] ^= 0xff
+		if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt empty-named aux dict err=%v want checksum failure", err)
+		}
+		// Duplicate empty-named aux dictionary entries must still fail closed on decode.
+		dupContract := contract
+		dupContract.AuxDictionaries = append(append([]ColumnPartLayoutContractAuxDictionary(nil), contract.AuxDictionaries...), aux)
+		dupImg := cloneColumnPartImageBytes(image)
+		dictContractV3RewriteLayoutContractInImage(t, &dupImg, dupContract)
+		contractSec, err := dupImg.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
+		}
+		if _, err := DecodeColumnPartLayoutContract(dupImg.sectionBytes(contractSec)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("duplicate empty aux dict decode err=%v want duplicate error", err)
+		}
+	})
 }

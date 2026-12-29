@@ -1471,4 +1471,80 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 			t.Fatalf("legacy v2 corrupt monolithic dict err=%v want checksum failure", err)
 		}
 	})
+
+	t.Run("empty_aux_dictionary_name_cold_round_trip_and_fail_closed", func(t *testing.T) {
+		opts := typedcolumn.Options{
+			SchemaVersion: 1,
+			SchemaMode:    typedcolumn.ColumnSchemaFixed,
+			Columns: []typedcolumn.ColumnDefinition{
+				{Name: "id", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingRawInt64, Compression: typedcolumn.CompressionNone, CompressionSet: true},
+				{Name: "tag", Type: typedcolumn.ColumnTypeLowCardinalityCode, Encoding: typedcolumn.EncodingLowCardinalityUint32, Compression: typedcolumn.CompressionNone, CompressionSet: true, Cardinality: 2},
+			},
+			LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{Columns: []string{"id"}},
+			SortKey:           typedcolumn.SortKey{Columns: []typedcolumn.SortKeyColumn{{Column: "id", Direction: typedcolumn.SortKeyAsc}}},
+		}
+		part, err := typedcolumn.BuildColumnPart(910, opts, typedcolumn.Batch{
+			Rows: 4,
+			Columns: map[string][]int64{
+				"id":  {1, 2, 3, 4},
+				"tag": {0, 1, 0, 1},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart: %v", err)
+		}
+		img, err := typedcolumn.BuildColumnPartImage(part, typedcolumn.ColumnPartImageOptions{
+			SectionAlignment:          64,
+			PerColumnDictionaryBlocks: true,
+			Dictionaries: map[string]map[string]int64{
+				"tag": {"alpha": 0, "beta": 1},
+				"":    {"empty_aux_0": 0, "empty_aux_1": 1},
+			},
+			LayoutLogicalTypes: map[string]string{
+				"id":  "int64",
+				"tag": "string",
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage: %v", err)
+		}
+		contractSec, err := img.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
+		}
+		lc, err := parseColumnPartLayoutChecksumsFast(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		if err != nil {
+			t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
+		}
+		auxSec, ok := lc.auxDictionaries[""]
+		if !ok || auxSec.Length <= 0 {
+			t.Fatalf("expected fast-parsed aux dictionary entry for empty name, got ok=%v sec=%+v", ok, auxSec)
+		}
+		rootDir := t.TempDir()
+		ref := ColumnAssetRef{FileID: 910, Offset: 0, Length: int64(len(img.Bytes))}
+		rc := columnPhysicalAssetReadCache{rootDir: rootDir}
+		pview := columnPhysicalAssetProjectedView{raw: img.Bytes, sectionScoped: true}
+
+		resetAllColdColumnCachesForRoot(rootDir)
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, lc, []string{"", "tag"}); err != nil {
+			t.Fatalf("verifyColumnPartDictionarySectionIfCompact with empty aux name: %v", err)
+		}
+		resetAllColdColumnCachesForRoot(rootDir)
+		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, lc, map[string]typedColumnAdapterDictionaryMode{"": {Forward: true}, "tag": {Forward: true}}); err != nil {
+			t.Fatalf("verifyColumnPartDictionaryModesIfCompact with empty aux name: %v", err)
+		}
+
+		// Corrupting the empty-named aux dictionary block must fail closed on cold verification.
+		corruptRaw := bytes.Clone(img.Bytes)
+		corruptRaw[auxSec.Offset] ^= 0xff
+		corruptPview := columnPhysicalAssetProjectedView{raw: corruptRaw, sectionScoped: true}
+		resetAllColdColumnCachesForRoot(rootDir)
+		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, corruptPview, img, nil, lc, []string{""}); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt empty-named aux dict (section) err=%v want checksum failure", err)
+		}
+		resetAllColdColumnCachesForRoot(rootDir)
+		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, corruptPview, img, nil, lc, map[string]typedColumnAdapterDictionaryMode{"": {Forward: true}}); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt empty-named aux dict (modes) err=%v want checksum failure", err)
+		}
+	})
 }

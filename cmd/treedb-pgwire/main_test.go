@@ -194,14 +194,14 @@ func startTestPGWireServer(tb testing.TB, opts treedb.Options, defaultEngine str
 
 func startTestPGWireServerWithConfig(tb testing.TB, opts treedb.Options, srvCfg pgwire.Config) (string, func() error) {
 	tb.Helper()
-	return startTestPGWireServerWithMode(tb, false, opts, srvCfg)
+	return startTestPGWireServerWithBackend(tb, "auto", opts, srvCfg)
 }
 
-func startTestPGWireServerWithMode(tb testing.TB, backendOnly bool, opts treedb.Options, srvCfg pgwire.Config) (string, func() error) {
+func startTestPGWireServerWithBackend(tb testing.TB, storageBackend string, opts treedb.Options, srvCfg pgwire.Config) (string, func() error) {
 	tb.Helper()
-	mgr, owner, err := openPGWireStoreWithMode(backendOnly, opts)
+	mgr, owner, err := openPGWireStoreForMode(srvCfg.DefaultEngine, storageBackend, opts)
 	if err != nil {
-		tb.Fatalf("openPGWireStoreWithMode(backendOnly=%v): %v", backendOnly, err)
+		tb.Fatalf("openPGWireStoreForMode(%q, %q): %v", srvCfg.DefaultEngine, storageBackend, err)
 	}
 	srv := pgwire.New(mgr, srvCfg)
 	ln, err := srv.Listen("tcp", "127.0.0.1:0")
@@ -1151,19 +1151,18 @@ func TestPGWireLiveCopyFromFileAndMaxMemoryBytes(t *testing.T) {
 		t.Fatalf("expected SQLSTATE 42501 for ../ traversal, got: %v", err)
 	}
 
-	// 3. -default-engine column with explicit -backend-only and -allow-copy-from-file supports CREATE TABLE + COPY ... (COMPACT true).
+	// 3. -default-engine column with default -storage-backend=auto and -allow-copy-from-file supports CREATE TABLE + COPY ... (COMPACT true).
 	colCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
 		"-durability", "durable",
 		"-default-engine", "column",
-		"-backend-only",
 		"-allow-copy-from-file",
 		"-copy-from-roots", allowedDir,
 	})
 	if err != nil {
 		t.Fatalf("parsePGWireArgs(column): %v", err)
 	}
-	colAddr, _ := startTestPGWireServerWithMode(t, colCfg.backendOnly, colCfg.storeOpts, colCfg.serverConfig())
+	colAddr, _ := startTestPGWireServerWithBackend(t, colCfg.storageBackend, colCfg.storeOpts, colCfg.serverConfig())
 	colCli := dialMinimalPG(t, colAddr)
 	defer colCli.close()
 	if _, err := colCli.query(`CREATE TABLE col_items (id BIGINT NOT NULL, name TEXT NOT NULL) ORDER BY (id)`); err != nil {
@@ -1218,7 +1217,7 @@ func TestPGWireVerifyColumnAssetsOnOpenFlagAndDefault(t *testing.T) {
 	}
 }
 
-func TestPGWireDefaultEngineColumnAndHybridSupportCreateTextIndex(t *testing.T) {
+func TestPGWireDefaultEngineColumnAndHybridPreserveColumnSchemas(t *testing.T) {
 	for _, eng := range []string{"column", "hybrid"} {
 		eng := eng
 		t.Run(eng, func(t *testing.T) {
@@ -1230,10 +1229,48 @@ func TestPGWireDefaultEngineColumnAndHybridSupportCreateTextIndex(t *testing.T) 
 			if err != nil {
 				t.Fatalf("parsePGWireArgs(%s): %v", eng, err)
 			}
-			if cfg.backendOnly {
-				t.Fatalf("expected default backendOnly=false for -default-engine=%s", eng)
+			if cfg.storageBackend != "auto" {
+				t.Fatalf("expected default storageBackend=auto for -default-engine=%s, got %q", eng, cfg.storageBackend)
 			}
-			addr, _ := startTestPGWireServerWithMode(t, cfg.backendOnly, cfg.storeOpts, cfg.serverConfig())
+			addr, _ := startTestPGWireServerWithBackend(t, cfg.storageBackend, cfg.storeOpts, cfg.serverConfig())
+			cli := dialMinimalPG(t, addr)
+			defer cli.close()
+
+			// Existing column/hybrid schemas with DOUBLE PRECISION must continue to work without extra flags.
+			if _, err := cli.query(`CREATE TABLE metrics (id BIGINT NOT NULL, score DOUBLE PRECISION) ORDER BY (id)`); err != nil {
+				t.Fatalf("CREATE TABLE metrics (%s): %v", eng, err)
+			}
+			if _, err := cli.query(`INSERT INTO metrics (id, score) VALUES (1, 3.5)`); err != nil {
+				t.Fatalf("INSERT metrics (%s): %v", eng, err)
+			}
+			rows, err := cli.query(`SELECT id, score FROM metrics`)
+			if err != nil {
+				t.Fatalf("SELECT metrics (%s): %v", eng, err)
+			}
+			if len(rows) != 1 || len(rows[0]) != 2 || rows[0][0] != "1" {
+				t.Fatalf("SELECT metrics (%s) = %v, want [[1 3.5]]", eng, rows)
+			}
+		})
+	}
+}
+
+func TestPGWireStorageBackendNativeSupportsCreateTextIndexWithColumnAndHybridDefault(t *testing.T) {
+	for _, eng := range []string{"column", "hybrid"} {
+		eng := eng
+		t.Run(eng, func(t *testing.T) {
+			cfg, err := parsePGWireArgs([]string{
+				"-dir", t.TempDir(),
+				"-durability", "durable",
+				"-default-engine", eng,
+				"-storage-backend", "native",
+			})
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(%s, native): %v", eng, err)
+			}
+			if cfg.storageBackend != "native" {
+				t.Fatalf("expected storageBackend=native for -default-engine=%s, got %q", eng, cfg.storageBackend)
+			}
+			addr, _ := startTestPGWireServerWithBackend(t, cfg.storageBackend, cfg.storeOpts, cfg.serverConfig())
 			cli := dialMinimalPG(t, addr)
 			defer cli.close()
 
@@ -1241,7 +1278,7 @@ func TestPGWireDefaultEngineColumnAndHybridSupportCreateTextIndex(t *testing.T) 
 				t.Fatalf("CREATE TABLE docs (%s): %v", eng, err)
 			}
 			if _, err := cli.query(`CREATE TEXT INDEX docs_fts ON docs (body)`); err != nil {
-				t.Fatalf("CREATE TEXT INDEX on explicit ENGINE = document table with -default-engine=%s failed: %v", eng, err)
+				t.Fatalf("CREATE TEXT INDEX on explicit ENGINE = document table with -default-engine=%s -storage-backend=native failed: %v", eng, err)
 			}
 			if _, err := cli.query(`INSERT INTO docs (id, body) VALUES ('d1', 'searchable needle token')`); err != nil {
 				t.Fatalf("INSERT docs (%s): %v", eng, err)
@@ -1257,73 +1294,83 @@ func TestPGWireDefaultEngineColumnAndHybridSupportCreateTextIndex(t *testing.T) 
 	}
 }
 
-func TestPGWireBackendOnlyFlagOptIn(t *testing.T) {
-	// 1. Default -backend-only is false and opens the native semantic owner even for column/hybrid.
-	defCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-durability", "durable", "-default-engine", "column"})
-	if err != nil {
-		t.Fatalf("parsePGWireArgs(default): %v", err)
+func TestPGWireStorageBackendSelection(t *testing.T) {
+	if _, err := parsePGWireArgs([]string{"-storage-backend", "bogus"}); err == nil {
+		t.Fatalf("expected invalid -storage-backend to fail")
 	}
-	if defCfg.backendOnly {
-		t.Fatalf("expected default backendOnly=false")
-	}
-	nativeMgr, nativeOwner, err := openPGWireStoreWithMode(defCfg.backendOnly, defCfg.storeOpts)
+
+	// 1. Default -storage-backend=auto selects native for document/row and backend-only for column/hybrid.
+	docCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-durability", "durable", "-default-engine", "document"})
 	if err != nil {
-		t.Fatalf("openPGWireStoreWithMode(false): %v", err)
+		t.Fatalf("parsePGWireArgs(document): %v", err)
+	}
+	docMgr, docOwner, err := openPGWireStoreForMode(docCfg.defaultEngine, docCfg.storageBackend, docCfg.storeOpts)
+	if err != nil {
+		t.Fatalf("openPGWireStoreForMode(document, auto): %v", err)
+	}
+	if !docMgr.UsesNativeCommandWALApply() {
+		_ = closePGWireStack(nil, docMgr, docOwner)
+		t.Fatalf("expected native semantic backend for document/auto")
+	}
+	if err := closePGWireStack(nil, docMgr, docOwner); err != nil {
+		t.Fatalf("close document stack: %v", err)
+	}
+
+	colAutoCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-durability", "durable", "-default-engine", "column"})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(column, auto): %v", err)
+	}
+	colAutoMgr, colAutoOwner, err := openPGWireStoreForMode(colAutoCfg.defaultEngine, colAutoCfg.storageBackend, colAutoCfg.storeOpts)
+	if err != nil {
+		t.Fatalf("openPGWireStoreForMode(column, auto): %v", err)
+	}
+	if colAutoMgr.UsesNativeCommandWALApply() {
+		_ = closePGWireStack(nil, colAutoMgr, colAutoOwner)
+		t.Fatalf("expected backend-only mode for column/auto")
+	}
+	if err := closePGWireStack(nil, colAutoMgr, colAutoOwner); err != nil {
+		t.Fatalf("close column/auto stack: %v", err)
+	}
+
+	// 2. Explicit -storage-backend=native forces native owner even for -default-engine=column.
+	nativeCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-durability", "durable", "-default-engine", "column", "-storage-backend", "native"})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(column, native): %v", err)
+	}
+	nativeMgr, nativeOwner, err := openPGWireStoreForMode(nativeCfg.defaultEngine, nativeCfg.storageBackend, nativeCfg.storeOpts)
+	if err != nil {
+		t.Fatalf("openPGWireStoreForMode(column, native): %v", err)
 	}
 	if !nativeMgr.UsesNativeCommandWALApply() {
 		_ = closePGWireStack(nil, nativeMgr, nativeOwner)
-		t.Fatalf("expected native semantic backend (UsesNativeCommandWALApply=true) when -backend-only=false")
+		t.Fatalf("expected native semantic backend for column/native")
 	}
 	if err := closePGWireStack(nil, nativeMgr, nativeOwner); err != nil {
 		t.Fatalf("close native stack: %v", err)
 	}
 
-	// 2. Explicit -backend-only=true opts into OpenBackendWithCachedLeafLog (non-native backend).
+	// 3. Explicit -storage-backend=backend-only allows full column schemas even with -default-engine=document,
+	// while rejecting WAL-mode CREATE TEXT INDEX as documented.
 	boCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
 		"-durability", "durable",
-		"-default-engine", "column",
-		"-backend-only",
+		"-default-engine", "document",
+		"-storage-backend", "backend-only",
 	})
 	if err != nil {
-		t.Fatalf("parsePGWireArgs(-backend-only): %v", err)
+		t.Fatalf("parsePGWireArgs(document, backend-only): %v", err)
 	}
-	if !boCfg.backendOnly {
-		t.Fatalf("expected backendOnly=true when -backend-only is set")
-	}
-	boMgr, boOwner, err := openPGWireStoreWithMode(boCfg.backendOnly, boCfg.storeOpts)
-	if err != nil {
-		t.Fatalf("openPGWireStoreWithMode(true): %v", err)
-	}
-	if boMgr.UsesNativeCommandWALApply() {
-		_ = closePGWireStack(nil, boMgr, boOwner)
-		t.Fatalf("expected backend-only mode (UsesNativeCommandWALApply=false) when -backend-only=true")
-	}
-	if err := closePGWireStack(nil, boMgr, boOwner); err != nil {
-		t.Fatalf("close backend-only stack: %v", err)
-	}
-
-	// 3. Verify live server under -backend-only=true still serves column tables and rejects WAL CREATE TEXT INDEX as documented.
-	liveCfg, err := parsePGWireArgs([]string{
-		"-dir", t.TempDir(),
-		"-durability", "durable",
-		"-default-engine", "column",
-		"-backend-only",
-	})
-	if err != nil {
-		t.Fatalf("parsePGWireArgs(live -backend-only): %v", err)
-	}
-	addr, _ := startTestPGWireServerWithMode(t, liveCfg.backendOnly, liveCfg.storeOpts, liveCfg.serverConfig())
+	addr, _ := startTestPGWireServerWithBackend(t, boCfg.storageBackend, boCfg.storeOpts, boCfg.serverConfig())
 	cli := dialMinimalPG(t, addr)
 	defer cli.close()
 
-	if _, err := cli.query(`CREATE TABLE col_bo (id BIGINT NOT NULL, name TEXT NOT NULL) ORDER BY (id)`); err != nil {
-		t.Fatalf("CREATE TABLE col_bo (-backend-only): %v", err)
+	if _, err := cli.query(`CREATE TABLE col_bo (id BIGINT NOT NULL, score DOUBLE PRECISION) ENGINE = column ORDER BY (id)`); err != nil {
+		t.Fatalf("CREATE TABLE col_bo (-storage-backend=backend-only): %v", err)
 	}
 	if _, err := cli.query(`CREATE TABLE docs_bo (id TEXT PRIMARY KEY, body TEXT) ENGINE = document`); err != nil {
-		t.Fatalf("CREATE TABLE docs_bo (-backend-only): %v", err)
+		t.Fatalf("CREATE TABLE docs_bo (-storage-backend=backend-only): %v", err)
 	}
 	if _, err := cli.query(`CREATE TEXT INDEX docs_bo_fts ON docs_bo (body)`); err == nil || !strings.Contains(err.Error(), "command_wal_v2") {
-		t.Fatalf("expected command_wal_v2 rejection for CREATE TEXT INDEX under -backend-only durable mode, got: %v", err)
+		t.Fatalf("expected command_wal_v2 rejection for CREATE TEXT INDEX under -storage-backend=backend-only durable mode, got: %v", err)
 	}
 }

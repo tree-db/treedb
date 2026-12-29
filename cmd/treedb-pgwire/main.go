@@ -35,7 +35,7 @@ type pgwireCLIOptions struct {
 	storeOpts                 treedb.Options
 	docFormat                 collections.DocumentFormat
 	defaultEngine             string
-	backendOnly               bool
+	storageBackend            string
 	defaultCompressionProfile treedb.CompressionBalanceProfile
 	maxFrameBytes             int
 	maxMemoryBytes            int64
@@ -82,7 +82,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
-	backendOnly := fs.Bool("backend-only", false, "open treedb via backend-only cached-leaf-log mode instead of the native semantic owner (opt-in; skips native semantic owner and does not support CREATE TEXT INDEX in WAL mode)")
+	storageBackend := fs.String("storage-backend", "auto", "storage backend mode: auto (native for document/row/vector; backend-only cached-leaf-log for column/hybrid to preserve full column schemas, which does not support CREATE TEXT INDEX in WAL mode), native (always use native semantic owner, supporting CREATE TEXT INDEX in WAL mode), or backend-only (always use cached-leaf-log backend)")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
@@ -139,6 +139,10 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	if err != nil {
 		return pgwireCLIOptions{}, err
 	}
+	backendMode, err := parseStorageBackend(*storageBackend)
+	if err != nil {
+		return pgwireCLIOptions{}, err
+	}
 	if err := validateEngineDurability(eng, opts); err != nil {
 		return pgwireCLIOptions{}, err
 	}
@@ -148,7 +152,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		storeOpts:                 opts,
 		docFormat:                 docFormat,
 		defaultEngine:             eng,
-		backendOnly:               *backendOnly,
+		storageBackend:            backendMode,
 		defaultCompressionProfile: compProfile,
 		maxFrameBytes:             *maxFrameBytes,
 		maxMemoryBytes:            *maxMemoryBytes,
@@ -194,7 +198,7 @@ func run(args []string) (retErr error) {
 		return err
 	}
 
-	mgr, owner, err := openPGWireStoreWithMode(cfg.backendOnly, cfg.storeOpts)
+	mgr, owner, err := openPGWireStoreForMode(cfg.defaultEngine, cfg.storageBackend, cfg.storeOpts)
 	if err != nil {
 		return err
 	}
@@ -279,7 +283,32 @@ func (f closerFunc) Close() error {
 	return f()
 }
 
-func openPGWireStoreWithMode(backendOnly bool, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+func resolvePGWireBackendOnly(defaultEngine, storageBackend string) (bool, error) {
+	mode, err := parseStorageBackend(storageBackend)
+	if err != nil {
+		return false, err
+	}
+	switch mode {
+	case "native":
+		return false, nil
+	case "backend-only":
+		return true, nil
+	case "auto":
+		return defaultEngine == "column" || defaultEngine == "hybrid", nil
+	default:
+		return false, fmt.Errorf("unsupported -storage-backend %q (expected auto, native, or backend-only)", storageBackend)
+	}
+}
+
+func openPGWireStoreForEngine(defaultEngine string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+	return openPGWireStoreForMode(defaultEngine, "auto", opts)
+}
+
+func openPGWireStoreForMode(defaultEngine, storageBackend string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+	backendOnly, err := resolvePGWireBackendOnly(defaultEngine, storageBackend)
+	if err != nil {
+		return nil, nil, err
+	}
 	if backendOnly {
 		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
@@ -357,6 +386,19 @@ func parseDefaultEngine(raw string) (string, error) {
 		return strings.ToLower(strings.TrimSpace(raw)), nil
 	default:
 		return "", fmt.Errorf("unsupported -default-engine %q (expected document, row, column, hybrid, or vector)", raw)
+	}
+}
+
+func parseStorageBackend(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "native":
+		return "native", nil
+	case "backend-only", "backend_only":
+		return "backend-only", nil
+	default:
+		return "", fmt.Errorf("unsupported -storage-backend %q (expected auto, native, or backend-only)", raw)
 	}
 }
 

@@ -2010,44 +2010,74 @@ func canSpliceFlatJSONOps(ops []compiledUpdateOp) bool {
 	return true
 }
 
-func appendFlatJSONSetVal(dst []byte, op compiledUpdateOp) ([]byte, error) {
+func needsJSONMarshalEscape(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c == '<' || c == '>' || c == '&' {
+			return true
+		}
+		if c == 0xe2 && i+2 < len(b) && b[i+1] == 0x80 && (b[i+2] == 0xa8 || b[i+2] == 0xa9) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendFlatJSONSetVal(dst []byte, op compiledUpdateOp) ([]byte, bool) {
 	if op.Val.IsNullOrMissing() {
 		if op.RowCol != nil && !op.RowCol.Nullable {
-			return nil, errDocNotNullViolation(op.RowCol.Name)
+			return dst, false
 		}
-		return append(dst, "null"...), nil
+		return append(dst, "null"...), true
 	}
 	switch op.Val.Kind {
 	case query.KindBool:
 		if op.Val.Bool {
-			return append(dst, "true"...), nil
+			return append(dst, "true"...), true
 		}
-		return append(dst, "false"...), nil
+		return append(dst, "false"...), true
 	case query.KindInt64:
-		return strconv.AppendInt(dst, op.Val.I64, 10), nil
+		return strconv.AppendInt(dst, op.Val.I64, 10), true
 	case query.KindUint64:
-		return strconv.AppendUint(dst, op.Val.U64, 10), nil
+		return strconv.AppendUint(dst, op.Val.U64, 10), true
 	case query.KindString:
 		dst = append(dst, '"')
 		dst = append(dst, op.Val.Bytes...)
-		return append(dst, '"'), nil
+		return append(dst, '"'), true
 	default:
-		return dst, fmt.Errorf("unsupported flat JSON set value kind %d", op.Val.Kind)
+		return dst, false
 	}
 }
 
-func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, error) {
+// trySpliceFlatJSONFields emits canonical compact JSON matching json.Marshal
+// byte-for-byte on already-sorted, escape-free flat objects when every op
+// targets an existing field without errors. Returns handled=false on any
+// mismatch, new-key insertion, unsorted key, escape-sensitive byte, or
+// evaluation error so the caller falls back to buildFlatJSONMap +
+// applyOpsToMap + json.Marshal (preserving SQL assignment error order and
+// canonical output / changed semantics).
+func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) {
-		return nil, false, false, nil
+		return nil, false, false
 	}
-	var matchedMask uint32
+	var (
+		matchedMask uint32
+		prevKey     []byte
+	)
 	out := make([]byte, 0, len(current)+len(ops)*16+2)
 	out = append(out, '{')
 	for fi, f := range fields {
+		keyBytes := current[f.ks:f.ke]
+		if fi > 0 && bytes.Compare(prevKey, keyBytes) >= 0 {
+			return nil, false, false
+		}
+		if needsJSONMarshalEscape(keyBytes) {
+			return nil, false, false
+		}
+		prevKey = keyBytes
 		if fi > 0 {
 			out = append(out, ',')
 		}
-		keyBytes := current[f.ks:f.ke]
 		out = append(out, '"')
 		out = append(out, keyBytes...)
 		out = append(out, '"', ':')
@@ -2060,6 +2090,9 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		}
 		if opIdx < 0 {
 			if f.kind == 's' {
+				if needsJSONMarshalEscape(current[f.vs:f.ve]) {
+					return nil, false, false
+				}
 				out = append(out, current[f.vs-1:f.ve+1]...)
 			} else {
 				out = append(out, current[f.vs:f.ve]...)
@@ -2069,10 +2102,10 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		matchedMask |= 1 << uint(opIdx)
 		op := ops[opIdx]
 		if op.Kind == updateOpSet {
-			var err error
-			out, err = appendFlatJSONSetVal(out, op)
-			if err != nil {
-				return nil, false, true, err
+			var ok bool
+			out, ok = appendFlatJSONSetVal(out, op)
+			if !ok {
+				return nil, false, false
 			}
 			continue
 		}
@@ -2081,7 +2114,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 			continue
 		}
 		if f.kind != 'n' {
-			return nil, false, false, nil
+			return nil, false, false
 		}
 		valBytes := current[f.vs:f.ve]
 		var (
@@ -2095,21 +2128,18 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 				next, err = applyInt64Inc(i, op)
 			}
 			if err != nil {
-				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
-					return nil, false, true, wrapDocIntRangeErr(err)
-				}
-				return nil, false, true, err
+				return nil, false, false
 			}
 		} else if u, uErr := strconv.ParseUint(string(valBytes), 10, 64); uErr == nil {
 			next, err = applyUint64Inc(u, op)
 			if err != nil {
-				return nil, false, true, err
+				return nil, false, false
 			}
 		} else {
-			return nil, false, false, nil
+			return nil, false, false
 		}
 		if err := checkDocSignedIncResult(op, next); err != nil {
-			return nil, false, true, err
+			return nil, false, false
 		}
 		switch nv := next.(type) {
 		case int64:
@@ -2117,29 +2147,17 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		case uint64:
 			out = strconv.AppendUint(out, nv, 10)
 		default:
-			return nil, false, false, nil
+			return nil, false, false
 		}
 	}
-	wrote := len(fields)
 	for oi := range ops {
-		if matchedMask&(1<<uint(oi)) != 0 || ops[oi].Kind != updateOpSet {
-			continue
+		if matchedMask&(1<<uint(oi)) == 0 && ops[oi].Kind == updateOpSet {
+			// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
+			return nil, false, false
 		}
-		if wrote > 0 {
-			out = append(out, ',')
-		}
-		out = append(out, '"')
-		out = append(out, ops[oi].Path...)
-		out = append(out, '"', ':')
-		var err error
-		out, err = appendFlatJSONSetVal(out, ops[oi])
-		if err != nil {
-			return nil, false, true, err
-		}
-		wrote++
 	}
 	out = append(out, '}')
-	return out, !bytes.Equal(current, out), true, nil
+	return out, !bytes.Equal(current, out), true
 }
 
 func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
@@ -2167,8 +2185,8 @@ func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops 
 	var fieldBuf [32]flatJSONField
 	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
 		if len(domChecks) == 0 {
-			if out, changed, handled, err := trySpliceFlatJSONFields(current, fields, ops); handled {
-				return out, changed, err
+			if out, changed, handled := trySpliceFlatJSONFields(current, fields, ops); handled {
+				return out, changed, nil
 			}
 		}
 		m := buildFlatJSONMap(current, fields)

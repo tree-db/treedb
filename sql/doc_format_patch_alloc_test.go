@@ -177,6 +177,107 @@ func TestPatchJSONDocument_Int64PrecisionAndFlatOps(t *testing.T) {
 			t.Fatalf("expected u=9223372036854775810, got %#v", got["u"])
 		}
 	})
+
+	t.Run("assignment_order_error_parity", func(t *testing.T) {
+		legacyPatch := func(current []byte, ops []compiledUpdateOp) error {
+			dec := json.NewDecoder(bytes.NewReader(current))
+			dec.UseNumber()
+			var m map[string]any
+			if err := dec.Decode(&m); err != nil {
+				return err
+			}
+			return applyOpsToMap(m, ops)
+		}
+		for _, tc := range []struct {
+			name    string
+			current string
+			ops     []compiledUpdateOp
+		}{
+			{
+				name:    "unsorted_doc_a_before_b",
+				current: `{"b":9223372036854775807,"a":9223372036854775807}`,
+				ops: []compiledUpdateOp{
+					{Path: "a", Kind: updateOpInc, DeltaI64: 1},
+					{Path: "b", Kind: updateOpInc, DeltaI64: 1},
+				},
+			},
+			{
+				name:    "sorted_doc_b_before_a",
+				current: `{"a":9223372036854775807,"b":9223372036854775807}`,
+				ops: []compiledUpdateOp{
+					{Path: "b", Kind: updateOpInc, DeltaI64: 1},
+					{Path: "a", Kind: updateOpInc, DeltaI64: 1},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, gotErr := patchJSONDocument([]byte(tc.current), tc.ops)
+				wantErr := legacyPatch([]byte(tc.current), tc.ops)
+				if gotErr == nil || wantErr == nil {
+					t.Fatalf("expected errors: got=%v want=%v", gotErr, wantErr)
+				}
+				if gotErr.Error() != wantErr.Error() {
+					t.Fatalf("error mismatch: got %q want %q", gotErr.Error(), wantErr.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("canonical_marshal_output_and_changed_parity", func(t *testing.T) {
+		legacyPatch := func(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+			dec := json.NewDecoder(bytes.NewReader(current))
+			dec.UseNumber()
+			var m map[string]any
+			if err := dec.Decode(&m); err != nil {
+				return nil, false, err
+			}
+			if err := applyOpsToMap(m, ops); err != nil {
+				return nil, false, err
+			}
+			out, err := json.Marshal(m)
+			if err != nil {
+				return nil, false, err
+			}
+			return out, !bytes.Equal(current, out), nil
+		}
+		for _, tc := range []struct {
+			name    string
+			current string
+			ops     []compiledUpdateOp
+		}{
+			{
+				name:    "unsorted_keys_noop_still_canonicalizes",
+				current: `{"z":1,"a":2}`,
+				ops:     []compiledUpdateOp{{Path: "a", Kind: updateOpSet, Val: query.Int64Value(2)}},
+			},
+			{
+				name:    "untouched_html_chars",
+				current: `{"a":1,"s":"x<y>z&w"}`,
+				ops:     []compiledUpdateOp{{Path: "a", Kind: updateOpSet, Val: query.Int64Value(1)}},
+			},
+			{
+				name:    "untouched_line_separators",
+				current: "{\"a\":1,\"s\":\"x\u2028y\u2029z\"}",
+				ops:     []compiledUpdateOp{{Path: "a", Kind: updateOpSet, Val: query.Int64Value(1)}},
+			},
+			{
+				name:    "inserted_new_key_sorted",
+				current: `{"c":1}`,
+				ops:     []compiledUpdateOp{{Path: "a", Kind: updateOpSet, Val: query.Int64Value(2)}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotOut, gotChanged, gotErr := patchJSONDocument([]byte(tc.current), tc.ops)
+				wantOut, wantChanged, wantErr := legacyPatch([]byte(tc.current), tc.ops)
+				if gotErr != nil || wantErr != nil {
+					t.Fatalf("unexpected error: got=%v want=%v", gotErr, wantErr)
+				}
+				if gotChanged != wantChanged || !bytes.Equal(gotOut, wantOut) {
+					t.Fatalf("parity mismatch: got (%q, %v) want (%q, %v)", string(gotOut), gotChanged, string(wantOut), wantChanged)
+				}
+			})
+		}
+	})
 }
 
 func TestPatchJSONDocument_FallbackCases(t *testing.T) {

@@ -3099,7 +3099,94 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		}
 	})
 
-	// 3. L2 decode scratch estimate: unaligned numeric buffer accounts for word copy.
+	// 3. Combined global+spill selection: with keep=2, global=[1,100], and
+	//    spill=[50(wide), 2(small)], seeding pass1Heap with global candidates
+	//    eliminates 50 in Pass 1 so Pass 2 never reserves 50's wide payload.
+	t.Run("combined_global_and_spill_skips_provable_loser_payload", func(t *testing.T) {
+		spillPath := filepath.Join(t.TempDir(), "topk_combined_global.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		wideMid := radixTopKItem{
+			orderKeys: []Value{Int64Value(50)},
+			row:       []Value{StringValue(strings.Repeat("M", 16<<10)), Int64Value(50)},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		wideMid.memBytes = tupleOwnedBytes(wideMid.orderKeys) + tupleOwnedBytes(wideMid.row)
+		smallTwo := radixTopKItem{
+			orderKeys: []Value{Int64Value(2)},
+			row:       []Value{StringValue("two"), Int64Value(2)},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		smallTwo.memBytes = tupleOwnedBytes(smallTwo.orderKeys) + tupleOwnedBytes(smallTwo.row)
+		if err := encodeRadixTopKItem(f, wideMid); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode wideMid: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, smallTwo); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode smallTwo: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{
+				{desc: false, nullsLast: true},
+			},
+		}
+		g1 := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{StringValue("one"), Int64Value(1)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		g1.memBytes = tupleOwnedBytes(g1.orderKeys) + tupleOwnedBytes(g1.row)
+		g100 := radixTopKItem{
+			orderKeys: []Value{Int64Value(100)},
+			row:       []Value{StringValue("hundred"), Int64Value(100)},
+			partSeq:   0,
+			entryIdx:  1,
+		}
+		g100.memBytes = tupleOwnedBytes(g100.orderKeys) + tupleOwnedBytes(g100.row)
+		maxMem := int64(4096)
+		if maxMem >= wideMid.memBytes {
+			t.Fatalf("test setup: maxMem=%d must be < wideMid.memBytes=%d", maxMem, wideMid.memBytes)
+		}
+		c := &radixPhase2Collector{
+			cp:   cp,
+			mode: radixOutTopK,
+			keep: 2,
+			// Max-heap root is 100 (worse), child is 1.
+			topKHeap: []radixTopKItem{g100, g1},
+			topKMem:  g100.memBytes + g1.memBytes,
+			maxMem:   maxMem,
+		}
+		c.topKMemAtomic.Store(c.topKMem)
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners(combined): %v", err)
+		}
+		if len(c.topKHeap) != 2 {
+			t.Fatalf("len(topKHeap)=%d want 2", len(c.topKHeap))
+		}
+		keys := []int64{c.topKHeap[0].orderKeys[0].I64, c.topKHeap[1].orderKeys[0].I64}
+		if !((keys[0] == 2 && keys[1] == 1) || (keys[0] == 1 && keys[1] == 2)) {
+			t.Fatalf("combined topKHeap keys=%v, want [2, 1]", keys)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d holders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+		if gotPeak := c.peakMem.Load(); gotPeak > maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", gotPeak, maxMem)
+		}
+	})
+
+	// 4. L2 decode scratch estimate: unaligned numeric buffer accounts for word copy.
 	t.Run("l2_decode_scratch_bytes", func(t *testing.T) {
 		numPlan := &radixGroupByPlan{hasStrKey: false}
 		strPlan := &radixGroupByPlan{hasStrKey: true}

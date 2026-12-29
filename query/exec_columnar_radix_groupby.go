@@ -12887,38 +12887,155 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		return nil
 	}
-	// Pass 1: budgeted key-only selection pass. Keys are reserved and decoded
-	// individually in ORDER BY order against the tighter of the global heap root
-	// and the local pass-1 winner heap root so losing candidates are rejected
-	// before reserving later sort keys or row payloads, and wide early losers
-	// never fail payload reservation ahead of smaller later winners.
+	// Pass 1: budgeted key-only selection pass seeded with the current global
+	// Top-K heap candidates (itemIdx == -1, keyMem == 0 because global keys are
+	// already charged in topKMem). Keys are reserved and decoded individually
+	// in ORDER BY order against the tighter of the combined pass-1 heap root
+	// and live global heap root so losing candidates are rejected before
+	// reserving trailing keys or row payloads, and provable losers against the
+	// combined global+spill set never fail payload reservation in Pass 2.
+	// Every container allocation (pass1Heap backing array + sorted selectedIdx
+	// slice) is reserved before allocation and held for its full lifetime.
 	type pass1Candidate struct {
-		itemIdx   int
+		itemIdx   int // -1 for seeded global-heap entries
 		partSeq   int64
 		entryIdx  int
 		orderKeys []Value
 		keyMem    int64
 		holders   int32
 	}
+	const pass1CandidateStructBytes = int64(unsafe.Sizeof(pass1Candidate{}))
+	const selectedIdxElemBytes = int64(unsafe.Sizeof(int(0)))
 	var (
-		pass1Heap      []pass1Candidate
-		pass1HeldBytes int64
-		pass1Holders   int32
+		pass1Heap       []pass1Candidate
+		pass1HeldBytes  int64
+		pass1Holders    int32
+		pass1CapMem     int64
+		pass1CapHolders int32
 	)
 	releasePass1 := func() {
-		if pass1Holders > 0 {
-			c.releaseActiveMemHolders(pass1HeldBytes, pass1Holders)
+		totalBytes := pass1HeldBytes + pass1CapMem
+		totalHolders := pass1Holders + pass1CapHolders
+		if totalHolders > 0 {
+			c.releaseActiveMemHolders(totalBytes, totalHolders)
 			pass1HeldBytes = 0
 			pass1Holders = 0
+			pass1CapMem = 0
+			pass1CapHolders = 0
 		}
 		pass1Heap = nil
 	}
 	defer releasePass1()
 
+	ensurePass1HeapCap := func(wantLen int, extraHolders int32, extraHeld int64) error {
+		if wantLen <= cap(pass1Heap) {
+			return nil
+		}
+		nextCap := cap(pass1Heap) * 2
+		if nextCap < 8 {
+			nextCap = 8
+		}
+		if nextCap > c.keep && c.keep > 0 {
+			nextCap = c.keep
+		}
+		if nextCap < wantLen {
+			nextCap = wantLen
+		}
+		newCapBytes := int64(nextCap) * pass1CandidateStructBytes
+		if !c.acquireActiveMemWait(ctx, newCapBytes,
+			readerSelfHolders+pass1Holders+pass1CapHolders+extraHolders,
+			readerSelfHeldBytes+pass1HeldBytes+pass1CapMem+extraHeld) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return ErrMemoryLimitExceeded
+		}
+		oldCapMem := pass1CapMem
+		oldCapHolders := pass1CapHolders
+		next := make([]pass1Candidate, len(pass1Heap), nextCap)
+		copy(next, pass1Heap)
+		pass1Heap = next
+		pass1CapMem = newCapBytes
+		pass1CapHolders = 1
+		if oldCapHolders > 0 {
+			c.releaseActiveMemHolders(oldCapMem, oldCapHolders)
+		}
+		return nil
+	}
+
 	pass1Worse := func(i, j int) bool {
 		return c.compareTopK(pass1Heap[i].orderKeys, pass1Heap[i].partSeq, pass1Heap[i].entryIdx,
 			pass1Heap[j].orderKeys, pass1Heap[j].partSeq, pass1Heap[j].entryIdx) > 0
 	}
+	pass1Push := func(cand pass1Candidate) {
+		pass1Heap = append(pass1Heap, cand)
+		pass1HeldBytes += cand.keyMem
+		pass1Holders += cand.holders
+		i := len(pass1Heap) - 1
+		for i > 0 {
+			p := (i - 1) / 2
+			if !pass1Worse(i, p) {
+				break
+			}
+			pass1Heap[i], pass1Heap[p] = pass1Heap[p], pass1Heap[i]
+			i = p
+		}
+	}
+	pass1ReplaceRoot := func(cand pass1Candidate) {
+		evicted := pass1Heap[0]
+		pass1Heap[0] = cand
+		pass1HeldBytes += cand.keyMem - evicted.keyMem
+		pass1Holders += cand.holders - evicted.holders
+		if evicted.holders > 0 {
+			c.releaseActiveMemHolders(evicted.keyMem, evicted.holders)
+		}
+		hn := len(pass1Heap)
+		i := 0
+		for {
+			l := 2*i + 1
+			if l >= hn {
+				break
+			}
+			best := l
+			if r := l + 1; r < hn && pass1Worse(r, l) {
+				best = r
+			}
+			if !pass1Worse(best, i) {
+				break
+			}
+			pass1Heap[i], pass1Heap[best] = pass1Heap[best], pass1Heap[i]
+			i = best
+		}
+	}
+
+	// Seed pass1Heap with the existing global heap candidates so combined
+	// global+spill selection discards already-provable losers before Pass 2.
+	// orderKeys slices inside c.topKHeap are immutable once inserted.
+	if c.keep > 0 {
+		c.mu.Lock()
+		nGlobal := len(c.topKHeap)
+		if nGlobal > c.keep {
+			nGlobal = c.keep
+		}
+		c.mu.Unlock()
+		if nGlobal > 0 {
+			if err := ensurePass1HeapCap(nGlobal, 0, 0); err != nil {
+				return err
+			}
+			c.mu.Lock()
+			for i := 0; i < len(c.topKHeap) && len(pass1Heap) < cap(pass1Heap); i++ {
+				gr := c.topKHeap[i]
+				pass1Push(pass1Candidate{
+					itemIdx:   -1,
+					partSeq:   gr.partSeq,
+					entryIdx:  gr.entryIdx,
+					orderKeys: gr.orderKeys,
+				})
+			}
+			c.mu.Unlock()
+		}
+	}
+
 	snapshotCutoff := func() (hasCutoff bool, keys []Value, partSeq int64, entryIdx int) {
 		if len(pass1Heap) >= c.keep && c.keep > 0 {
 			r := pass1Heap[0]
@@ -12975,7 +13092,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			remKeyBytes -= 16
 			if kMemBytes > 0 {
-				if !c.acquireActiveMemWait(ctx, kMemBytes, readerSelfHolders+pass1Holders+candHolders, readerSelfHeldBytes+pass1HeldBytes+candKeyHeld) {
+				if !c.acquireActiveMemWait(ctx, kMemBytes,
+					readerSelfHolders+pass1Holders+pass1CapHolders+candHolders,
+					readerSelfHeldBytes+pass1HeldBytes+pass1CapMem+candKeyHeld) {
 					if candHolders > 0 {
 						c.releaseActiveMemHolders(candKeyHeld, candHolders)
 					}
@@ -13043,59 +13162,53 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			holders:   candHolders,
 		}
 		if len(pass1Heap) < c.keep {
-			pass1Heap = append(pass1Heap, cand)
-			pass1HeldBytes += cand.keyMem
-			pass1Holders += cand.holders
-			i := len(pass1Heap) - 1
-			for i > 0 {
-				p := (i - 1) / 2
-				if !pass1Worse(i, p) {
-					break
+			if err := ensurePass1HeapCap(len(pass1Heap)+1, cand.holders, cand.keyMem); err != nil {
+				if cand.holders > 0 {
+					c.releaseActiveMemHolders(cand.keyMem, cand.holders)
 				}
-				pass1Heap[i], pass1Heap[p] = pass1Heap[p], pass1Heap[i]
-				i = p
+				return err
 			}
+			pass1Push(cand)
 		} else if c.compareTopK(cand.orderKeys, cand.partSeq, cand.entryIdx,
 			pass1Heap[0].orderKeys, pass1Heap[0].partSeq, pass1Heap[0].entryIdx) < 0 {
-			evicted := pass1Heap[0]
-			pass1Heap[0] = cand
-			pass1HeldBytes += cand.keyMem - evicted.keyMem
-			pass1Holders += cand.holders - evicted.holders
-			if evicted.holders > 0 {
-				c.releaseActiveMemHolders(evicted.keyMem, evicted.holders)
-			}
-			hn := len(pass1Heap)
-			i := 0
-			for {
-				l := 2*i + 1
-				if l >= hn {
-					break
-				}
-				best := l
-				if r := l + 1; r < hn && pass1Worse(r, l) {
-					best = r
-				}
-				if !pass1Worse(best, i) {
-					break
-				}
-				pass1Heap[i], pass1Heap[best] = pass1Heap[best], pass1Heap[i]
-				i = best
-			}
+			pass1ReplaceRoot(cand)
 		} else if cand.holders > 0 {
 			c.releaseActiveMemHolders(cand.keyMem, cand.holders)
 		}
 	}
 
-	if len(pass1Heap) == 0 {
+	nSelected := 0
+	for i := range pass1Heap {
+		if pass1Heap[i].itemIdx >= 0 {
+			nSelected++
+		}
+	}
+	if nSelected == 0 {
 		releasePass1()
 		return nil
 	}
-	selected := make(map[int]struct{}, len(pass1Heap))
-	for i := range pass1Heap {
-		selected[pass1Heap[i].itemIdx] = struct{}{}
+	selectedBytes := int64(nSelected) * selectedIdxElemBytes
+	if !c.acquireActiveMemWait(ctx, selectedBytes,
+		readerSelfHolders+pass1Holders+pass1CapHolders,
+		readerSelfHeldBytes+pass1HeldBytes+pass1CapMem) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrMemoryLimitExceeded
 	}
-	// Release all Pass 1 key-only heap memory before Pass 2 reserves payloads.
+	defer c.releaseActiveMemHolder(selectedBytes)
+	selectedIdx := make([]int, 0, nSelected)
+	for i := range pass1Heap {
+		if pass1Heap[i].itemIdx >= 0 {
+			selectedIdx = append(selectedIdx, pass1Heap[i].itemIdx)
+		}
+	}
+	// Release all Pass 1 key-only heap + backing-array memory before Pass 2
+	// reserves row payloads.
 	releasePass1()
+	sort.Ints(selectedIdx)
+	pass2SelfHolders := readerSelfHolders + 1
+	pass2SelfHeldBytes := readerSelfHeldBytes + selectedBytes
 
 	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
 	// skipping all non-selected items without reserving any key or row memory.
@@ -13103,8 +13216,8 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return err
 	}
 	br.Reset(rf)
-	remaining := len(selected)
-	for itemIdx := 0; remaining > 0; itemIdx++ {
+	selPos := 0
+	for itemIdx := 0; selPos < len(selectedIdx); itemIdx++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -13122,7 +13235,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
-		if _, ok := selected[itemIdx]; !ok {
+		if itemIdx != selectedIdx[selPos] {
 			if skipBytes := hdr.keyEncodedBytes + hdr.rowEncodedBytes; skipBytes > 0 {
 				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
 					return skipErr
@@ -13130,11 +13243,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
-		remaining--
+		selPos++
 		var itemHolders int32
 		keyHeld := int64(0)
 		if hdr.keyBytes > 0 {
-			if !c.acquireActiveMemWait(ctx, hdr.keyBytes, readerSelfHolders, readerSelfHeldBytes) {
+			if !c.acquireActiveMemWait(ctx, hdr.keyBytes, pass2SelfHolders, pass2SelfHeldBytes) {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -13176,7 +13289,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if needExtra <= 0 {
 				break
 			}
-			if c.acquireActiveMemWait(ctx, needExtra, readerSelfHolders+itemHolders, readerSelfHeldBytes+keyHeld) {
+			if c.acquireActiveMemWait(ctx, needExtra, pass2SelfHolders+itemHolders, pass2SelfHeldBytes+keyHeld) {
 				extraHeld = needExtra
 				itemHolders++
 				break
@@ -13256,7 +13369,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if missing <= 0 {
 				break
 			}
-			if !c.acquireActiveMemWait(ctx, missing, readerSelfHolders+itemHolders, readerSelfHeldBytes+held) {
+			if !c.acquireActiveMemWait(ctx, missing, pass2SelfHolders+itemHolders, pass2SelfHeldBytes+held) {
 				if err := ctx.Err(); err != nil {
 					pErr = err
 				}

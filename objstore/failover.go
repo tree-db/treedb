@@ -487,6 +487,11 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 		}
 	}()
 	resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
+	if errors.Is(err, errors.ErrUnsupported) {
+		f.releaseProbe(isProbe)
+		probeHandled = true
+		return RangeResponse{}, false, err
+	}
 	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
 	probeHandled = true
 	return resp, useFallback, retErr
@@ -502,31 +507,7 @@ func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset
 	if vb, ok := unroutedVerifiedRangeBackend(b); ok {
 		return vb.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
 	}
-	if offset < 0 || length <= 0 {
-		return RangeResponse{}, fmt.Errorf("%w: invalid range [%d,+%d)", ErrRemoteSnapshotStale, offset, length)
-	}
-	meta, err := b.Stat(ctx, key)
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	if expectedSize > 0 && meta.Size != expectedSize {
-		return RangeResponse{}, fmt.Errorf("%w: size=%d want %d", ErrRemoteSnapshotStale, meta.Size, expectedSize)
-	}
-	if expectedETag != "" && meta.ETag != "" && meta.ETag != expectedETag {
-		return RangeResponse{}, fmt.Errorf("%w: etag=%q want %q", ErrRemoteSnapshotStale, meta.ETag, expectedETag)
-	}
-	data, err := b.GetRange(ctx, key, offset, length)
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	if int64(len(data)) != length {
-		return RangeResponse{}, fmt.Errorf("%w: short range read got %d bytes, want %d", ErrRemoteSnapshotStale, len(data), length)
-	}
-	return RangeResponse{
-		Data:      data,
-		TotalSize: meta.Size,
-		ETag:      meta.ETag,
-	}, nil
+	return RangeResponse{}, errors.ErrUnsupported
 }
 
 // Stat retrieves object metadata from primary, failing over to fallback on

@@ -4904,9 +4904,25 @@ func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
 	}
 
 	// Opaque wrapper embedding *HTTPBackend without GetRangeVerifiedRouted must
-	// fall back to overridden GetRange rather than promoted HTTPBackend.GetRangeVerified.
-	fallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
+	// NOT downgrade to raw GetRange when the snapshot is pinned by an ETag.
+	pinnedFallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
 		ETag:    m.RemoteSegments[0].ETag,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt pinned fallback: %v", err)
+	}
+	if _, err := pinnedFallbackReader.ReadAt(make([]byte, len(segData)), 0); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("pinned fallback ReadAt err=%v, want ErrUnsupported", err)
+	}
+	_ = pinnedFallbackReader.Close()
+	if baseWrap.getRngCalls.Load() != 0 {
+		t.Fatalf("pinned fallback getRngCalls=%d, want 0", baseWrap.getRngCalls.Load())
+	}
+
+	// Without a pinned ETag, an unverified wrapper still falls back to
+	// overridden GetRange (never promoted HTTPBackend.GetRangeVerified).
+	fallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
 		Context: ctx,
 	})
 	if err != nil {
@@ -5102,19 +5118,18 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 		}
 	})
 
-	t.Run("opaque_wrapper_falls_back_to_routed_stat_getrange", func(t *testing.T) {
+	t.Run("opaque_wrapper_returns_unsupported_no_stat_getrange_downgrade", func(t *testing.T) {
 		mem, mirror := seed(t)
 		primary := &foKeyRewriteMem{MemoryBackend: mem, prefix: "ns/"}
 		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
 		if err != nil {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
-		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(want)), int64(len(want)), "")
-		if err != nil {
-			t.Fatalf("GetRangeVerified: %v", err)
+		if _, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(want)), int64(len(want)), `"v1"`); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("GetRangeVerified err=%v, want ErrUnsupported", err)
 		}
-		if !bytes.Equal(resp.Data, want) || primary.statCalls.Load() != 1 || primary.getRngCalls.Load() != 1 {
-			t.Fatalf("data=%q statCalls=%d getRngCalls=%d, want (%q, 1, 1)", resp.Data, primary.statCalls.Load(), primary.getRngCalls.Load(), want)
+		if primary.statCalls.Load() != 0 || primary.getRngCalls.Load() != 0 {
+			t.Fatalf("statCalls=%d getRngCalls=%d, want (0, 0)", primary.statCalls.Load(), primary.getRngCalls.Load())
 		}
 	})
 
@@ -5133,4 +5148,112 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 			t.Fatalf("data=%q gvCalls=%d, want (%q, 1)", resp.Data, primary.gvCalls.Load(), want)
 		}
 	})
+}
+
+func TestCachedRangeReaderAt_PinnedETagRejectsRawFallback(t *testing.T) {
+	ctx := context.Background()
+	data := bytes.Repeat([]byte("P"), 64<<10)
+	b := &routedVerifiedThenUnsupportedBackend{data: data, failOffset: 0}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		ETag:    `"pinned-v1"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if _, err := r.ReadAt(make([]byte, 16), 0); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadAt err=%v, want ErrUnsupported", err)
+	}
+	if b.getRangeCalls.Load() != 0 {
+		t.Fatalf("getRangeCalls=%d, want 0 for pinned snapshot", b.getRangeCalls.Load())
+	}
+}
+
+type racingRawVerifiedBackend struct {
+	data         []byte
+	rawEntered   chan struct{}
+	releaseRaw   chan struct{}
+	rawOnce      sync.Once
+	getRangeHits atomic.Int64
+}
+
+func (b *racingRawVerifiedBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *racingRawVerifiedBackend) Get(_ context.Context, _ string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *racingRawVerifiedBackend) Stat(_ context.Context, _ string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data))}, nil
+}
+func (b *racingRawVerifiedBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	b.getRangeHits.Add(1)
+	b.rawOnce.Do(func() { close(b.rawEntered) })
+	<-b.releaseRaw
+	// Return poisoned bytes that must never reach the cache or caller buffer.
+	return bytes.Repeat([]byte("Z"), int(length)), nil
+}
+func (b *racingRawVerifiedBackend) GetRangeVerifiedRouted(_ context.Context, _ string, offset, length, expectedSize int64, _ string) (RangeResponse, error) {
+	if offset > 0 {
+		return RangeResponse{}, errors.ErrUnsupported
+	}
+	// Wait until the raw span is already in flight before establishing verification.
+	<-b.rawEntered
+	return RangeResponse{
+		Data:      append([]byte(nil), b.data[offset:offset+length]...),
+		TotalSize: expectedSize,
+		ETag:      `"v1"`,
+	}, nil
+}
+
+func TestCachedRangeReaderAt_ConcurrentRawBlockedByVerifiedRead(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	data := make([]byte, 2*blockSize)
+	copy(data[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(data[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+
+	b := &racingRawVerifiedBackend{
+		data:       data,
+		rawEntered: make(chan struct{}),
+		releaseRaw: make(chan struct{}),
+	}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		BlockSize:           blockSize,
+		PrefetchConcurrency: 2,
+		Context:             ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	dst0 := make([]byte, 16)
+	dst1 := make([]byte, 16)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.ReadRanges(ctx, []int64{0, blockSize}, []int64{16, 16}, [][]byte{dst0, dst1})
+	}()
+
+	// Wait until span 1 is inside raw GetRange, let span 0 return verified
+	// bytes and latch hasVerifiedRead/etag, then release span 1.
+	<-b.rawEntered
+	time.Sleep(50 * time.Millisecond)
+	close(b.releaseRaw)
+
+	if err := <-errCh; !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadRanges err=%v, want ErrUnsupported", err)
+	}
+	if bytes.Contains(dst1, []byte("Z")) {
+		t.Fatalf("poisoned unverified bytes leaked into caller buffer: %q", dst1)
+	}
+	// Repeating ReadAt on block 1 must also fail (no poisoned block cached).
+	retry := make([]byte, 16)
+	if _, err := r.ReadAt(retry, blockSize); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("repeat ReadAt block 1 err=%v, want ErrUnsupported", err)
+	}
+	if bytes.Contains(retry, []byte("Z")) {
+		t.Fatalf("poisoned unverified bytes leaked into cache: %q", retry)
+	}
 }

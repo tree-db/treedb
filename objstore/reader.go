@@ -165,7 +165,6 @@ type rangeSource struct {
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
-	alreadyVerified := r.hasVerifiedRead
 	r.etagMu.Unlock()
 
 	var (
@@ -203,10 +202,12 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		verifiedOK = true
 	}
 	if !handled {
+		// Never downgrade to raw GetRange when the snapshot is pinned by an
+		// ETag or after any verified read has succeeded on this reader.
 		r.etagMu.Lock()
-		alreadyVerified = r.hasVerifiedRead
+		disallowRaw := r.hasVerifiedRead || r.etag != "" || expectedETag != ""
 		r.etagMu.Unlock()
-		if alreadyVerified {
+		if disallowRaw {
 			if routedErr != nil {
 				return nil, routedErr
 			}
@@ -215,6 +216,18 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {
 			return nil, err
+		}
+		// Re-check after the in-flight raw read returns so a concurrent span
+		// that established verification cannot mix verified and unverified
+		// bytes in the cache or caller buffer.
+		r.etagMu.Lock()
+		disallowRaw = r.hasVerifiedRead || r.etag != ""
+		r.etagMu.Unlock()
+		if disallowRaw {
+			if routedErr != nil {
+				return nil, routedErr
+			}
+			return nil, errors.ErrUnsupported
 		}
 	}
 

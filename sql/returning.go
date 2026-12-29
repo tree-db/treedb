@@ -1594,13 +1594,17 @@ func applyUpdateChunkReturningIDs(
 	ops []compiledUpdateOp,
 ) ([][]byte, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return nil, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkReturningIDsWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		}
-		if hasUint64DocIncOp(ops) {
-			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops)
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -1723,7 +1727,7 @@ func applyUpdateChunkReturningIDs(
 							return nil, false, err
 						}
 					}
-					return patchBSONDocument(current, rowOps)
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1762,7 +1766,7 @@ func applyUpdateChunkReturningIDs(
 							return nil, false, err
 						}
 					}
-					return patchJSONDocument(current, rowOps)
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}

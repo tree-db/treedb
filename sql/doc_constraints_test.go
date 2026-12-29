@@ -1998,6 +1998,65 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM doc_ab WHERE id = 2`).Scan(&va, &vA); err != nil || va != 1 || vA != 8 {
 				t.Fatalf("doc_ab(2) after view INSERT = (a=%d, A=%d) err=%v, want (1, 8)", va, vA, err)
 			}
+
+			// #31 (PRRT_kwDOWSOVKs7J1Imk [P1]): Concurrent autocommit domain increments never violate CHECK (VALUE >= 0).
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN nonneg_d AS BIGINT CHECK (VALUE >= 0)`); err != nil {
+				t.Fatalf("CREATE DOMAIN nonneg_d: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dom_conc (id BIGINT PRIMARY KEY, v nonneg_d NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dom_conc: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_conc (id, v) VALUES (1, 1)`); err != nil {
+				t.Fatalf("seed dom_conc: %v", err)
+			}
+			{
+				const nWorkers = 8
+				var wg sync.WaitGroup
+				for g := 0; g < nWorkers; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						var ret int64
+						for retry := 0; retry < 32; retry++ {
+							rErr := db.QueryRowContext(ctx, `UPDATE dom_conc SET v = v - 1 WHERE id = 1 RETURNING v`).Scan(&ret)
+							if rErr == nil || !strings.Contains(strings.ToLower(rErr.Error()), "concurrent modification") {
+								break
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				var finalV int64
+				if err := db.QueryRowContext(ctx, `SELECT v FROM dom_conc WHERE id = 1`).Scan(&finalV); err != nil || finalV < 0 {
+					t.Fatalf("dom_conc.v after concurrent RETURNING decrements = %d err=%v, want >= 0", finalV, err)
+				}
+			}
+
+			// #32 (PRRT_kwDOWSOVKs7J1Imm [P2]): SELECT * view preserves unquoted identifier folding (A -> a).
+			if _, err := db.ExecContext(ctx, `CREATE VIEW v_star AS SELECT * FROM doc_ab`); err != nil {
+				t.Fatalf("CREATE VIEW v_star: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE v_star SET A = 77 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE v_star SET A = 77: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM doc_ab WHERE id = 1`).Scan(&va, &vA); err != nil || va != 77 || vA != 7 {
+				t.Fatalf("doc_ab(1) after v_star UPDATE A=77 = (a=%d, A=%d) err=%v, want (77, 7)", va, vA, err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE doc_star_u (id BIGINT PRIMARY KEY, a BIGINT UNIQUE, "A" BIGINT NOT NULL DEFAULT 5) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE doc_star_u: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE VIEW v_star_u AS SELECT * FROM doc_star_u`); err != nil {
+				t.Fatalf("CREATE VIEW v_star_u: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO doc_star_u (id, a, "A") VALUES (1, 100, 200)`); err != nil {
+				t.Fatalf("seed doc_star_u: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO v_star_u (id, a, "A") VALUES (2, 100, 300) ON CONFLICT (A) DO NOTHING`); err != nil {
+				t.Fatalf("v_star_u ON CONFLICT (A) DO NOTHING: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_star_u`).Scan(&cnt); err != nil || cnt != 1 {
+				t.Fatalf("doc_star_u count after v_star_u ON CONFLICT (A) = %d err=%v, want 1", cnt, err)
+			}
 		})
 	}
 }

@@ -419,8 +419,17 @@ func (o viewExprRewriteOpts) matchesTargetQualifier(q string) bool {
 }
 
 func (o viewExprRewriteOpts) mapColumn(col string) (string, bool) {
+	return o.mapColumnQuoted(col, true)
+}
+
+func (o viewExprRewriteOpts) mapColumnQuoted(col string, quoted bool) (string, bool) {
 	if o.spec == nil || o.spec.selectAll {
 		return col, true
+	}
+	if !quoted {
+		if base, ok := o.spec.viewToBase[strings.ToLower(col)]; ok {
+			return base, true
+		}
 	}
 	base, ok := o.spec.viewToBase[col]
 	return base, ok
@@ -941,7 +950,12 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 			q := i < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[i]
 			if !spec.selectAll {
 				var ok bool
-				bc, ok = spec.viewToBase[col]
+				if !q {
+					bc, ok = spec.viewToBase[strings.ToLower(col)]
+				}
+				if !ok {
+					bc, ok = spec.viewToBase[col]
+				}
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 				}
@@ -963,15 +977,22 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 		ocOpts := viewExprRewriteOpts{mgr: mgr, spec: spec, origTable: stmt.Table, allowExcluded: true, op: "INSERT", viewName: spec.viewName}
 		if len(oc.TargetColumns) > 0 {
 			tc := make([]string, len(oc.TargetColumns))
+			tcQuoted := make([]bool, len(oc.TargetColumns))
 			for i, col := range oc.TargetColumns {
-				bc, ok := ocOpts.mapColumn(col)
+				origQ := i < len(oc.TargetColumnsQuoted) && oc.TargetColumnsQuoted[i]
+				bc, ok := ocOpts.mapColumnQuoted(col, origQ)
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("ON CONFLICT column %q is not exposed by view", col))
 				}
 				tc[i] = bc
+				if spec.selectAll {
+					tcQuoted[i] = origQ
+				} else {
+					tcQuoted[i] = true
+				}
 			}
 			oc.TargetColumns = tc
-			oc.TargetColumnsQuoted = allTrueSlice(len(tc))
+			oc.TargetColumnsQuoted = tcQuoted
 		}
 		if oc.TargetWhere, err = rewriteViewExpr(oc.TargetWhere, ocOpts); err != nil {
 			return nil, err
@@ -979,7 +1000,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 		if len(oc.Assignments) > 0 {
 			asgns := make([]Assignment, len(oc.Assignments))
 			for i, a := range oc.Assignments {
-				bc, ok := ocOpts.mapColumn(a.Column)
+				bc, ok := ocOpts.mapColumnQuoted(a.Column, a.ColumnQuoted)
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("ON CONFLICT SET column %q is not exposed by view", a.Column))
 				}
@@ -987,7 +1008,8 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 				if err != nil {
 					return nil, err
 				}
-				asgns[i] = Assignment{Column: bc, ColumnQuoted: true, Value: val}
+				q := !spec.selectAll || a.ColumnQuoted
+				asgns[i] = Assignment{Column: bc, ColumnQuoted: q, Value: val}
 			}
 			oc.Assignments = asgns
 		}
@@ -1033,7 +1055,7 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 	asgns := make([]Assignment, len(stmt.Assignments))
 	seenBase := make(map[string]bool, len(stmt.Assignments))
 	for i, a := range stmt.Assignments {
-		bc, ok := exprOpts.mapColumn(a.Column)
+		bc, ok := exprOpts.mapColumnQuoted(a.Column, a.ColumnQuoted)
 		if !ok {
 			return nil, viewDMLError("UPDATE", spec.viewName, fmt.Sprintf("column %q is not exposed by view", a.Column))
 		}
@@ -1045,7 +1067,8 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 		if err != nil {
 			return nil, err
 		}
-		asgns[i] = Assignment{Column: bc, ColumnQuoted: true, Value: val}
+		q := !spec.selectAll || a.ColumnQuoted
+		asgns[i] = Assignment{Column: bc, ColumnQuoted: q, Value: val}
 	}
 	cp.Assignments = asgns
 

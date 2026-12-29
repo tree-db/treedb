@@ -1174,13 +1174,17 @@ func applyUpdateSingle(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
-		if hasUint64DocIncOp(ops) {
-			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, [][]byte{id}, ops)
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, [][]byte{id}, ops, domChecks)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -1263,7 +1267,7 @@ func applyUpdateSingle(
 			return 0, stats, nil
 		}
 		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
-			return patchBSONDocument(current, ops)
+			return patchBSONDocumentWithDomainChecks(ctx, current, ops, domChecks)
 		})
 		if err != nil {
 			return 0, stats, err
@@ -1287,7 +1291,7 @@ func applyUpdateSingle(
 			}
 		}
 		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
-			return patchJSONDocument(current, ops)
+			return patchJSONDocumentWithDomainChecks(ctx, current, ops, domChecks)
 		})
 		if err != nil {
 			return 0, stats, err
@@ -1517,13 +1521,17 @@ func applyUpdateChunk(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		}
-		if hasUint64DocIncOp(ops) {
-			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops)
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -1624,7 +1632,7 @@ func applyUpdateChunk(
 							return nil, false, err
 						}
 					}
-					return patchBSONDocument(current, rowOps)
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1663,7 +1671,7 @@ func applyUpdateChunk(
 							return nil, false, err
 						}
 					}
-					return patchJSONDocument(current, rowOps)
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1683,6 +1691,10 @@ func applyUpdateChunk(
 }
 
 func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
+}
+
+func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
@@ -1694,6 +1706,11 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
+	}
+	if len(domChecks) > 0 {
+		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+			return nil, false, err
+		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
@@ -1754,12 +1771,21 @@ func normalizeBSONValue(v any) any {
 }
 
 func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	return patchBSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
+}
+
+func patchBSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
 	m, err := unmarshalBSONToMap(current)
 	if err != nil {
 		return nil, false, err
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
+	}
+	if len(domChecks) > 0 {
+		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+			return nil, false, err
+		}
 	}
 	converted, err := convertJSONNumbersForBSON(sanitizeForBSON(m))
 	if err != nil {

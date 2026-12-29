@@ -410,12 +410,61 @@ func hasUint64DocIncOp(ops []compiledUpdateOp) bool {
 	return false
 }
 
+type docDomainIncCheck struct {
+	op compiledUpdateOp
+	ut *persistedUserType
+}
+
+func loadDocDomainIncChecks(ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection, ops []compiledUpdateOp) ([]docDomainIncCheck, error) {
+	if mgr == nil || col == nil || !hasIncOp(ops) {
+		return nil, nil
+	}
+	meta := col.Meta()
+	if meta.Options.DocumentConstraints == nil {
+		return nil, nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, meta.Name)
+	if err != nil || len(enumCols) == 0 {
+		return nil, err
+	}
+	var out []docDomainIncCheck
+	for _, op := range ops {
+		if op.Kind != updateOpInc {
+			continue
+		}
+		if ut, ok := enumCols[op.Path]; ok && ut.Kind == UserTypeDomain {
+			out = append(out, docDomainIncCheck{op: op, ut: ut})
+		}
+	}
+	return out, nil
+}
+
+func validateDocDomainIncChecksOnMap(ctx context.Context, m map[string]any, checks []docDomainIncCheck) error {
+	for _, ck := range checks {
+		raw, found := getNestedMap(m, ck.op.Path)
+		if !found || raw == nil {
+			continue
+		}
+		var qv query.Value
+		if u, ok := raw.(uint64); ok {
+			qv = query.Uint64Value(u)
+		} else {
+			qv = goAnyToQueryValue(raw)
+		}
+		if _, err := evalUserTypeCastValueContext(ctx, qv, ck.ut); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyTemplateV1JSONUpdateBatch(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	ids [][]byte,
 	ops []compiledUpdateOp,
+	domChecks []docDomainIncCheck,
 ) ([]collections.UpdateBatchResult, error) {
 	colName := col.Meta().Name
 	volatile := hasVolatileDefaultOps(ops)
@@ -469,6 +518,11 @@ func applyTemplateV1JSONUpdateBatch(
 				}
 				if aErr := applyOpsToMap(m, rowOps); aErr != nil {
 					return nil, false, aErr
+				}
+				if len(domChecks) > 0 {
+					if dErr := validateDocDomainIncChecksOnMap(ctx, m, domChecks); dErr != nil {
+						return nil, false, dErr
+					}
 				}
 				patches := make([]collections.TemplateV1FieldPatch, 0, len(rowOps))
 				for i, op := range rowOps {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/rootpublication"
@@ -1329,8 +1330,16 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 			if !found {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild missing typed_column_part generation=%d", location.generation)
 			}
+			var (
+				handleCipher *crypto.FrameCipher
+				cipherBound  bool
+			)
+			if c != nil && c.db != nil {
+				handleCipher = c.db.FrameCipher()
+				cipherBound = true
+			}
 			var loadErr error
-			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, c.db.FrameCipher())
+			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, handleCipher, cipherBound)
 			if loadErr != nil {
 				return nil, nil, false, loadErr
 			}

@@ -269,8 +269,28 @@ func TestDeferColumnAssetOpenChecksumVerify_ReopenAndTamper(t *testing.T) {
 				if closeFn != nil {
 					_ = closeFn()
 				}
-				if openErr == nil || (!errors.Is(openErr, os.ErrNotExist) && !strings.Contains(strings.ToLower(openErr.Error()), "no such file")) {
-					t.Fatalf("missing .tca open (Defer=true) err=%v want file-not-exist failure", openErr)
+				foundNotExist := errors.Is(openErr, os.ErrNotExist)
+				if !foundNotExist {
+					var metaErr *backenddb.NoRecoverableMetaError
+					if errors.As(openErr, &metaErr) && metaErr != nil {
+						allNonNilMatch := true
+						for _, reason := range metaErr.SlotReasons {
+							if reason == nil {
+								continue
+							}
+							if !errors.Is(reason, os.ErrNotExist) {
+								allNonNilMatch = false
+								break
+							}
+							foundNotExist = true
+						}
+						if !allNonNilMatch {
+							foundNotExist = false
+						}
+					}
+				}
+				if openErr == nil || !foundNotExist {
+					t.Fatalf("missing .tca open (Defer=true) err=%v want os.ErrNotExist", openErr)
 				}
 			})
 		})

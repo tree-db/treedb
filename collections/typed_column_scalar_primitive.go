@@ -122,9 +122,13 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 		if block.Descriptor.FirstRow < 0 || block.Descriptor.RowCount < 0 || block.Descriptor.FirstRow > len(out)-block.Descriptor.RowCount {
 			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", column.Definition.Name, blockIdx, block.Descriptor.FirstRow, block.Descriptor.FirstRow+block.Descriptor.RowCount, len(out))
 		}
+		granule, err := p.resolveBlockGranule(column.Definition.Name, blockIdx, &block)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
+		}
 		switch column.Field.ValueType {
 		case ColumnStoreValueInt8:
-			values, err := reader.DecodeInt8(block.Granule)
+			values, err := reader.DecodeInt8(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -135,7 +139,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Int8: v}
 			}
 		case ColumnStoreValueUint8:
-			values, err := reader.DecodeUint8(block.Granule)
+			values, err := reader.DecodeUint8(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -146,7 +150,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Uint8: v}
 			}
 		case ColumnStoreValueInt16:
-			values, err := reader.DecodeInt16(block.Granule)
+			values, err := reader.DecodeInt16(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -157,7 +161,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Int16: v}
 			}
 		case ColumnStoreValueUint16:
-			values, err := reader.DecodeUint16(block.Granule)
+			values, err := reader.DecodeUint16(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -168,7 +172,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Uint16: v}
 			}
 		case ColumnStoreValueInt32:
-			values, err := reader.DecodeInt32(block.Granule)
+			values, err := reader.DecodeInt32(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -179,7 +183,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Int32: v}
 			}
 		case ColumnStoreValueUint32:
-			values, err := reader.DecodeUint32(block.Granule)
+			values, err := reader.DecodeUint32(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -190,7 +194,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Uint32: v}
 			}
 		case ColumnStoreValueUint64:
-			values, err := reader.DecodeUint64(block.Granule)
+			values, err := reader.DecodeUint64(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -201,7 +205,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Uint64: v}
 			}
 		case ColumnStoreValueFloat16:
-			values, err := reader.DecodeFloat16Bits(block.Granule)
+			values, err := reader.DecodeFloat16Bits(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}
@@ -212,7 +216,7 @@ func (p *typedColumnAdapterPart) scanPrimitiveScalarColumnValues(column typedCol
 				out[block.Descriptor.FirstRow+i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, Float16: v}
 			}
 		case ColumnStoreValueBFloat16:
-			values, err := reader.DecodeBFloat16Bits(block.Granule)
+			values, err := reader.DecodeBFloat16Bits(granule)
 			if err != nil {
 				return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", column.Definition.Name, blockIdx, err)
 			}

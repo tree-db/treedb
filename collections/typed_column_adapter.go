@@ -7405,6 +7405,9 @@ func (p *typedColumnAdapterPart) scanColumnValues(columnName string) ([]columnDe
 		return nil, errors.New("collections: nil typed-column adapter part")
 	}
 	if p.detachedPayloads {
+		if column, ok := p.columnByName(columnName); ok && !column.Field.Nullable && typedColumnAdapterPrimitiveScalarColumnType(column.Definition.Type) {
+			return p.scanPrimitiveScalarColumnValues(column)
+		}
 		if err := p.ensureAttachedColumnPart(); err != nil {
 			return nil, err
 		}
@@ -16412,8 +16415,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 
 		// Non-granule-cached paths (raw bytes offsets, bytes, narrow integer types, etc.):
 		// always use worker scratch buffers, never aliasing cached slices.
-		if err := part.ensureAttachedColumnPart(); err != nil {
-			return 0, false, err
+		// Non-nullable primitive scalars resolve only their own block payloads
+		// lazily via scanPrimitiveScalarColumnValues, avoiding full-part
+		// payload-shape validation of unprojected columns.
+		if part.detachedPayloads && (field.Nullable || !typedColumnAdapterPrimitiveScalarColumnType(col.Definition.Type)) {
+			if err := part.ensureAttachedColumnPart(); err != nil {
+				return 0, false, err
+			}
 		}
 		if !field.Nullable && field.ValueType == ColumnStoreValueString && col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
 			bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)

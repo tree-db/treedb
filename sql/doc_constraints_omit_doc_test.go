@@ -475,6 +475,88 @@ func TestDocConstraintsOmitDoc_MultiDMLReturningTightBudget(t *testing.T) {
 	}
 }
 
+func TestDocConstraintsOmitDoc_TxReturningPreservesSourceUndeclaredDoc(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ret_tgt (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE ret_tgt: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ret_src (id BIGINT PRIMARY KEY, delta BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE ret_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ret_tgt (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+		t.Fatalf("INSERT ret_tgt: %v", err)
+	}
+	// Seed ret_src directly with an undeclared non-null "extra" field on id=1.
+	srcCol, err := conn.mgr.OpenCollection("ret_src")
+	if err != nil {
+		t.Fatalf("OpenCollection ret_src: %v", err)
+	}
+	pk1, err := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}, collections.RowInt64(1))
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID 1: %v", err)
+	}
+	if _, err := srcCol.Insert(pk1, []byte(`{"id":1,"delta":10,"extra":99}`)); err != nil {
+		t.Fatalf("Insert ret_src 1: %v", err)
+	}
+	pk2, err := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}, collections.RowInt64(2))
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID 2: %v", err)
+	}
+	if _, err := srcCol.Insert(pk2, []byte(`{"id":2,"delta":20}`)); err != nil {
+		t.Fatalf("Insert ret_src 2: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// s.extra IS NULL must NOT match id=1 (undeclared non-null extra=99), only id=2.
+	rows, err := tx.QueryContext(ctx, `UPDATE ret_tgt AS a SET balance = a.balance + s.delta FROM ret_src AS s WHERE a.id = s.id AND s.extra IS NULL RETURNING a.id, a.balance`)
+	if err != nil {
+		t.Fatalf("tx UPDATE FROM RETURNING source extra: %v", err)
+	}
+	var updated []int64
+	for rows.Next() {
+		var id, bal int64
+		if err := rows.Scan(&id, &bal); err != nil {
+			_ = rows.Close()
+			t.Fatalf("Scan UPDATE RETURNING: %v", err)
+		}
+		updated = append(updated, id)
+	}
+	_ = rows.Close()
+	if len(updated) != 1 || updated[0] != 2 {
+		t.Fatalf("tx UPDATE RETURNING matched IDs = %v, want [2] (id=1 has non-null source extra)", updated)
+	}
+
+	drows, err := tx.QueryContext(ctx, `DELETE FROM ret_tgt AS a USING ret_src AS s WHERE a.id = s.id AND s.extra IS NULL RETURNING a.id`)
+	if err != nil {
+		t.Fatalf("tx DELETE USING RETURNING source extra: %v", err)
+	}
+	var deleted []int64
+	for drows.Next() {
+		var id int64
+		if err := drows.Scan(&id); err != nil {
+			_ = drows.Close()
+			t.Fatalf("Scan DELETE RETURNING: %v", err)
+		}
+		deleted = append(deleted, id)
+	}
+	_ = drows.Close()
+	if len(deleted) != 1 || deleted[0] != 2 {
+		t.Fatalf("tx DELETE RETURNING matched IDs = %v, want [2] (id=1 has non-null source extra)", deleted)
+	}
+	var bal1 int64
+	if err := tx.QueryRowContext(ctx, `SELECT balance FROM ret_tgt WHERE id = 1`).Scan(&bal1); err != nil || bal1 != 100 {
+		t.Fatalf("ret_tgt id=1 after tx RETURNING = (%d, err=%v), want (100, nil)", bal1, err)
+	}
+}
+
 func BenchmarkDocConstraintsOmitDoc_BSONLoadRows(b *testing.B) {
 	ctx := context.Background()
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, b.TempDir())

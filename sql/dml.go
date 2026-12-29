@@ -6369,6 +6369,10 @@ func dmlTargetAlias(table, alias string) string {
 
 type multiDMLScanOmitDocKey struct{}
 
+// withMultiDMLScanOmitDoc marks ctx strictly for an individual target scan
+// call inside loadTargetTableOmitDoc. Never attach this key to ec.ctx or
+// multi-table join contexts, because FROM/USING source loaders forward ec.ctx
+// to loadCollectionToMemTableInTx.
 func withMultiDMLScanOmitDoc(ctx context.Context) context.Context {
 	return context.WithValue(ctx, multiDMLScanOmitDocKey{}, true)
 }
@@ -6378,12 +6382,26 @@ func multiDMLScanOmitDocFromCtx(ctx context.Context) bool {
 	return v
 }
 
+type multiDMLTargetOmitDocOnlyKey struct{}
+
+// withMultiDMLTargetOmitDocOnly marks a multi-table DML context (such as
+// RETURNING) so target loaders omit _doc without enabling slab/buffer pooling
+// and without omitting _doc from FROM/USING source table loads.
+func withMultiDMLTargetOmitDocOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLTargetOmitDocOnlyKey{}, true)
+}
+
+func multiDMLTargetOmitDocOnlyFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLTargetOmitDocOnlyKey{}).(bool)
+	return v
+}
+
 // multiDMLShouldOmitTargetDoc reports whether target loaders may omit the
 // synthetic hidden _doc JSON column (either with pooling via
 // withMultiDMLOmitDoc, or scan-only without pooling via
-// withMultiDMLScanOmitDoc for RETURNING paths).
+// withMultiDMLTargetOmitDocOnly for RETURNING paths).
 func multiDMLShouldOmitTargetDoc(ctx context.Context) bool {
-	return multiDMLOmitDocFromCtx(ctx) || multiDMLScanOmitDocFromCtx(ctx)
+	return multiDMLOmitDocFromCtx(ctx) || multiDMLTargetOmitDocOnlyFromCtx(ctx)
 }
 
 func buildDMLFromQuals(from *TableRef) map[string]struct{} {

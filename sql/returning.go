@@ -1852,7 +1852,7 @@ func execUpdateReturning(
 			rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 			joinCtx := ctx
 			if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
-				joinCtx = withMultiDMLScanOmitDoc(ctx)
+				joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
 			}
 			joinRes, err = evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
 			if err != nil {
@@ -2189,7 +2189,7 @@ func execDeleteReturning(
 		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 		joinCtx := ctx
 		if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
-			joinCtx = withMultiDMLScanOmitDoc(ctx)
+			joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
 		}
 		joinRes, err := evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
 		if err != nil {

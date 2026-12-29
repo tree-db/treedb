@@ -7506,6 +7506,7 @@ func loadCollectionToMemTableInTx(
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
+				tbl.markSyntheticDocSlot(docColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -7674,6 +7675,7 @@ func loadCollectionToMemTableInTx(
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
+		tbl.markSyntheticDocSlot(docColIdx)
 	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))

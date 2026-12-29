@@ -542,6 +542,7 @@ func buildEmptyPartitionParentMemTable(meta collections.CollectionMeta, name, al
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
+		tbl.markSyntheticDocSlot(docColIdx)
 	}
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	return tbl.cloneWithAlias(alias, name)

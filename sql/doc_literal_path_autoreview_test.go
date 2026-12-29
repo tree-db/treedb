@@ -1412,4 +1412,24 @@ func TestDocLiteralPath_ReturningDerivedRealDocColumnAndLiteralDocMember(t *test
 	if litID.Valid || !litDoc.Valid || litDoc.String != "inner_val" {
 		t.Fatalf("got (_doc->>'_id'=%v, _doc->>'_doc'=%v), want (NULL, inner_val)", litID, litDoc)
 	}
+
+	// 3. Transactional mem-table window query over a schemaless document with
+	// a literal "_doc" member must mark its raw _doc slot synthetic so
+	// _doc->>'_doc' extracts "inner_val" instead of returning the whole doc.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var txLitDoc, txLitID stdsql.NullString
+	var rn int
+	if err := tx.QueryRow(`
+		SELECT _doc->>'_doc', _doc->>'_id', ROW_NUMBER() OVER ()
+		FROM sl_lit_doc_ret
+	`).Scan(&txLitDoc, &txLitID, &rn); err != nil {
+		t.Fatalf("tx window query on schemaless literal _doc: %v", err)
+	}
+	if !txLitDoc.Valid || txLitDoc.String != "inner_val" || txLitID.Valid || rn != 1 {
+		t.Fatalf("tx window query got (_doc->>'_doc'=%v, _doc->>'_id'=%v, rn=%d), want (inner_val, NULL, 1)", txLitDoc, txLitID, rn)
+	}
 }

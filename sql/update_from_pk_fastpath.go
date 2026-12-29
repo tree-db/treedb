@@ -1526,6 +1526,7 @@ func loadCollectionRowsByIDsWithOptions(
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
+		tbl.markSyntheticDocSlot(docColIdx)
 	}
 	tempSchema := docConstraintsAsTempRowSchema(meta)
 	markMemTablePGArrayCols(tbl, tempSchema)

@@ -1,0 +1,471 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	treedb "treedb.dev"
+)
+
+func seedBenchTextV2Collection(b *testing.B, docCount int) *Collection {
+	b.Helper()
+	dir := b.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		b.Fatalf("treedb.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = owner.Close() })
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		b.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	b.Cleanup(func() { _ = mgr.Close() })
+
+	meta := &CollectionMeta{
+		Name: "articles_50k",
+		TextIndexes: []TextIndexDefinition{{
+			Name:           "fts",
+			Version:        TextIndexVersionV2,
+			Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+			Analyzer:       TextAnalyzerSimple,
+			StorePositions: true,
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("articles_50k")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	const batchSize = 500
+	for start := 0; start < docCount; start += batchSize {
+		end := start + batchSize
+		if end > docCount {
+			end = docCount
+		}
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			id := fmt.Sprintf("doc-%06d", i)
+			extra := ""
+			if i%3 == 0 {
+				extra = " search"
+			}
+			if i%5 == 0 {
+				extra += " quantum computing"
+			}
+			if i%20 == 0 {
+				extra += " distributed"
+			}
+			repeats := 1 + (i % 5)
+			body := strings.Repeat("the ", repeats) + "fast engine for modern data"
+			if i%2 == 0 {
+				body = strings.Repeat("the ", repeats) + "storage engine for modern data"
+			}
+			if i%4 == 0 {
+				body += " index query latency"
+			}
+			doc := fmt.Sprintf(`{"title":"article %d the%s","body":"%s"}`, i, extra, body)
+			ids = append(ids, []byte(id))
+			docs = append(docs, []byte(doc))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		b.Fatalf("Checkpoint: %v", err)
+	}
+	return col
+}
+
+func TestCollectionsBudget_TextV2TopKMinHeapTieBreakParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(1958))
+	const totalCandidates = 10000
+
+	type dataset struct {
+		name   string
+		inputs []textV2SearchTopCandidate
+	}
+	makeInputs := func(mode string) []textV2SearchTopCandidate {
+		perm := rng.Perm(totalCandidates)
+		out := make([]textV2SearchTopCandidate, totalCandidates)
+		for i := 0; i < totalCandidates; i++ {
+			var score float64
+			switch mode {
+			case "distinct":
+				score = rng.Float64() * 1000.0
+			case "heavy_ties":
+				score = float64(rng.Intn(5)) * 1.5
+			case "all_equal":
+				score = 42.0
+			}
+			out[i] = textV2SearchTopCandidate{
+				ordinal:    uint64(i + 1),
+				generation: 1,
+				documentID: []byte(fmt.Sprintf("doc-%06d", perm[i])),
+				score:      score,
+			}
+		}
+		return out
+	}
+	datasets := []dataset{
+		{name: "distinct", inputs: makeInputs("distinct")},
+		{name: "heavy_ties", inputs: makeInputs("heavy_ties")},
+		{name: "all_equal", inputs: makeInputs("all_equal")},
+	}
+
+	for _, ds := range datasets {
+		for _, k := range []int{1, 10, 100, 5000} {
+			oracle := textV2SearchTopK{
+				limit:      k,
+				useHeap:    false,
+				candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(k)),
+			}
+			heapEager := textV2SearchTopK{
+				limit:      k,
+				useHeap:    true,
+				candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(k)),
+			}
+			heapDeferred := textV2SearchTopK{
+				limit:      k,
+				useHeap:    true,
+				candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(k)),
+			}
+			idByOrdinal := make(map[uint64][]byte, len(ds.inputs))
+			for _, in := range ds.inputs {
+				idByOrdinal[in.ordinal] = in.documentID
+			}
+			var resolveCount int
+			resolveByOrd := func(c *textV2SearchTopCandidate) error {
+				resolveCount++
+				c.documentID = append([]byte(nil), idByOrdinal[c.ordinal]...)
+				c.docIDResolved = true
+				return nil
+			}
+			for _, in := range ds.inputs {
+				if oracle.needsDocumentIDForScore(in.score) {
+					oracle.addCandidate(in)
+				}
+				if heapEager.needsDocumentIDForScore(in.score) {
+					heapEager.addCandidate(in)
+				}
+				if heapDeferred.needsDocumentIDForScore(in.score) {
+					incoming := textV2SearchTopCandidate{
+						ordinal:    in.ordinal,
+						generation: in.generation,
+						score:      in.score,
+					}
+					incomingIdent := textV2SearchIdentity{inverse: in.documentID}
+					resolver := &textV2TopCandidateResolver{
+						incomingOrdinal: in.ordinal,
+						incomingDocMap:  incomingIdent,
+						hasIncoming:     true,
+						custom:          resolveByOrd,
+					}
+					if _, _, _, err := heapDeferred.addCandidateHeap(incoming, incomingIdent, true, resolver); err != nil {
+						t.Fatalf("%s K=%d addCandidateHeap: %v", ds.name, k, err)
+					}
+				}
+				ot, oOK := oracle.threshold()
+				ht, hOK := heapEager.threshold()
+				dt, dOK := heapDeferred.threshold()
+				if oOK != hOK || ot != ht || oOK != dOK || ot != dt {
+					t.Fatalf("%s K=%d threshold mismatch: oracle=(%v,%v) eager=(%v,%v) deferred=(%v,%v)",
+						ds.name, k, ot, oOK, ht, hOK, dt, dOK)
+				}
+			}
+			if err := heapEager.finalizeSorted(nil, nil, nil, nil); err != nil {
+				t.Fatalf("%s K=%d eager finalize: %v", ds.name, k, err)
+			}
+			for i := range heapDeferred.candidates {
+				if !heapDeferred.candidates[i].hasID() {
+					if err := resolveByOrd(&heapDeferred.candidates[i]); err != nil {
+						t.Fatalf("%s K=%d deferred resolve: %v", ds.name, k, err)
+					}
+				}
+			}
+			slices.SortFunc(heapDeferred.candidates, textV2TopCandidateCompare)
+
+			if len(oracle.candidates) != len(heapEager.candidates) || len(oracle.candidates) != len(heapDeferred.candidates) {
+				t.Fatalf("%s K=%d len mismatch: oracle=%d eager=%d deferred=%d",
+					ds.name, k, len(oracle.candidates), len(heapEager.candidates), len(heapDeferred.candidates))
+			}
+			for i := range oracle.candidates {
+				want := oracle.candidates[i]
+				gotE := heapEager.candidates[i]
+				gotD := heapDeferred.candidates[i]
+				if want.score != gotE.score || !bytes.Equal(want.documentID, gotE.documentID) || want.ordinal != gotE.ordinal {
+					t.Fatalf("%s K=%d eager[%d] mismatch: got=(ord=%d,score=%g,id=%q) want=(ord=%d,score=%g,id=%q)",
+						ds.name, k, i, gotE.ordinal, gotE.score, gotE.documentID, want.ordinal, want.score, want.documentID)
+				}
+				if want.score != gotD.score || !bytes.Equal(want.documentID, gotD.documentID) || want.ordinal != gotD.ordinal {
+					t.Fatalf("%s K=%d deferred[%d] mismatch: got=(ord=%d,score=%g,id=%q) want=(ord=%d,score=%g,id=%q)",
+						ds.name, k, i, gotD.ordinal, gotD.score, gotD.documentID, want.ordinal, want.score, want.documentID)
+				}
+			}
+		}
+	}
+
+	// Verify flat 128-ordinal norm block cache parity & reuse across sparse/tombstoned blocks.
+	var reuse textV2SearchNormBlock
+	for _, blockStart := range []uint64{1, 129, 257} {
+		src := textV2NormBlockValue{
+			BlockStart: blockStart,
+			BlockSize:  textV2DefaultNormBlockSize,
+			FieldCount: 2,
+		}
+		for off := uint64(0); off < uint64(textV2DefaultNormBlockSize); off++ {
+			if off%3 == 0 {
+				continue // sparse gap
+			}
+			flags := byte(0)
+			if off%7 == 0 {
+				flags = textV2DocFlagTombstone
+			}
+			src.Entries = append(src.Entries, textV2NormBlockEntry{
+				Ordinal:      blockStart + off,
+				Generation:   1 + off,
+				Flags:        flags,
+				FieldLengths: []uint32{uint32(off + 1), uint32(off*2 + 3)},
+			})
+		}
+		raw := encodeTextV2NormBlockValue(src)
+		wantBlock, err := decodeTextV2SearchNormBlockSelected(raw, nil)
+		if err != nil {
+			t.Fatalf("decode selected block %d: %v", blockStart, err)
+		}
+		flatBlock, err := decodeTextV2SearchNormBlockFlatInto(reuse, raw, nil)
+		if err != nil {
+			t.Fatalf("decode flat block %d: %v", blockStart, err)
+		}
+		if flatBlock.flat == nil {
+			t.Fatalf("block %d did not populate flat cache", blockStart)
+		}
+		reuse = flatBlock
+		for ord := blockStart - 1; ord <= blockStart+uint64(textV2DefaultNormBlockSize)+1; ord++ {
+			wantEntry, wantOK := wantBlock.find(ord)
+			gotEntry, gotOK := flatBlock.find(ord)
+			if wantOK != gotOK {
+				t.Fatalf("block %d ord %d presence mismatch: got=%v want=%v", blockStart, ord, gotOK, wantOK)
+			}
+			if wantOK && (gotEntry.Ordinal != wantEntry.Ordinal || gotEntry.Generation != wantEntry.Generation || gotEntry.Flags != wantEntry.Flags || !slices.Equal(gotEntry.FieldLengths, wantEntry.FieldLengths)) {
+				t.Fatalf("block %d ord %d entry mismatch: got=%+v want=%+v", blockStart, ord, gotEntry, wantEntry)
+			}
+		}
+	}
+
+	// Verify malformed trailing bytes produce identical error string.
+	badRaw := append(encodeTextV2NormBlockValue(textV2NormBlockValue{
+		BlockStart: 1, BlockSize: textV2DefaultNormBlockSize, FieldCount: 1,
+		Entries: []textV2NormBlockEntry{{Ordinal: 1, Generation: 1, FieldLengths: []uint32{2}}},
+	}), 0)
+	_, wantErr := decodeTextV2SearchNormBlock(badRaw)
+	_, gotErr := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, badRaw, nil)
+	if wantErr == nil || gotErr == nil || wantErr.Error() != gotErr.Error() {
+		t.Fatalf("malformed error mismatch: got=%v want=%v", gotErr, wantErr)
+	}
+
+	// Verify end-to-end heavy-tie parity & fail-closed docmap corruption detection.
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	meta := &CollectionMeta{
+		Name: "tie_parity",
+		TextIndexes: []TextIndexDefinition{{
+			Name:           "fts",
+			Version:        TextIndexVersionV2,
+			Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+			Analyzer:       TextAnalyzerSimple,
+			StorePositions: true,
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tie_parity")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const nDocs = 400
+	ids := make([][]byte, nDocs)
+	docs := make([][]byte, nDocs)
+	for i := 0; i < nDocs; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", nDocs-1-i))
+		docs[i] = []byte(`{"title":"alpha beta","body":"common tie document"}`)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Delete a few docs to mix tombstones in.
+	for i := 0; i < 10; i++ {
+		if err := col.Delete([]byte(fmt.Sprintf("doc-%04d", i*17))); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	for _, q := range []TextSearchOptions{
+		{IndexName: "fts", Query: "alpha", Operator: TextSearchOperatorOR, TopK: 25, ResultMode: TextSearchResultModeScoreOnly},
+		{IndexName: "fts", Query: "alpha beta", Operator: TextSearchOperatorOR, TopK: 25, ResultMode: TextSearchResultModeScoreOnly},
+		{IndexName: "fts", Query: "alpha beta", Operator: TextSearchOperatorAND, TopK: 25, ResultMode: TextSearchResultModeScoreOnly},
+	} {
+		bmResp, err := col.SearchTextContext(context.Background(), q)
+		if err != nil {
+			t.Fatalf("BlockMax %+v: %v", q, err)
+		}
+		exOpts := q
+		exOpts.textV2DisableBlockMax = true
+		exResp, err := col.SearchTextContext(context.Background(), exOpts)
+		if err != nil {
+			t.Fatalf("Exact %+v: %v", q, err)
+		}
+		if len(bmResp.Results) != len(exResp.Results) || len(bmResp.Results) != 25 {
+			t.Fatalf("query %+v len mismatch: blockmax=%d exact=%d", q, len(bmResp.Results), len(exResp.Results))
+		}
+		for i := range bmResp.Results {
+			if !bytes.Equal(bmResp.Results[i].DocumentID, exResp.Results[i].DocumentID) || bmResp.Results[i].Score != exResp.Results[i].Score {
+				t.Fatalf("query %+v result[%d] mismatch: bm=(%q,%g) exact=(%q,%g)",
+					q, i, bmResp.Results[i].DocumentID, bmResp.Results[i].Score, exResp.Results[i].DocumentID, exResp.Results[i].Score)
+			}
+		}
+	}
+
+	// Corrupt docmap generation for block 1 ordinal 1 and verify fail-closed.
+	docMapRoot := collectionTextV2DocMapRootName("tie_parity", "fts")
+	badDocMap := encodeTextV2DocMapBlockValue(textV2DocMapBlockValue{
+		BlockStart: 1,
+		BlockSize:  textV2DefaultDocMapBlockSize,
+		Entries:    []textV2DocMapEntry{{Ordinal: 1, Generation: 99999, DocumentID: []byte("doc-0399")}},
+	})
+	textV2ForwardPublishRecord(t, col, docMapRoot, encodeTextV2BlockKey(1), badDocMap)
+	_, err = col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName:  "fts",
+		Query:      "alpha",
+		Operator:   TextSearchOperatorOR,
+		TopK:       5,
+		ResultMode: TextSearchResultModeScoreOnly,
+	})
+	if !errors.Is(err, ErrTextIndexStorageCorrupt) {
+		t.Fatalf("expected ErrTextIndexStorageCorrupt for docmap mismatch, got %v", err)
+	}
+}
+
+func BenchmarkTextV2SearchTopK_LargeLimit(b *testing.B) {
+	const (
+		totalCandidates = 50000
+		limit           = 10000
+	)
+	rng := rand.New(rand.NewSource(42))
+	inputs := make([]textV2SearchTopCandidate, totalCandidates)
+	for i := 0; i < totalCandidates; i++ {
+		inputs[i] = textV2SearchTopCandidate{
+			ordinal:    uint64(i + 1),
+			generation: 1,
+			documentID: []byte(fmt.Sprintf("doc-%06d", i)),
+			score:      rng.Float64() * 100.0,
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		top := textV2SearchTopK{
+			limit:      limit,
+			useHeap:    true,
+			candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(limit)),
+		}
+		for i := 0; i < totalCandidates; i++ {
+			cand := inputs[i]
+			if !top.needsDocumentIDForScore(cand.score) {
+				continue
+			}
+			top.addCandidate(cand)
+		}
+		if err := top.finalizeSorted(nil, nil, nil, nil); err != nil {
+			b.Fatalf("finalizeSorted: %v", err)
+		}
+		if len(top.candidates) != limit {
+			b.Fatalf("len=%d want %d", len(top.candidates), limit)
+		}
+	}
+}
+
+func BenchmarkTextV2Search_50kCorpus(b *testing.B) {
+	col := seedBenchTextV2Collection(b, 50000)
+	cases := []struct {
+		name string
+		opts TextSearchOptions
+	}{
+		{
+			name: "common_topk10",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "common_topk1000",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 1000, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "common_topk10000",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 10000, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "or_topk10",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the engine storage", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "or_topk1000",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the engine storage", Operator: TextSearchOperatorOR, TopK: 1000, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "and_topk10",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the storage engine", Operator: TextSearchOperatorAND, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			resp, err := col.SearchTextContext(context.Background(), tc.opts)
+			if err != nil {
+				b.Fatalf("warmup: %v", err)
+			}
+			if len(resp.Results) == 0 {
+				b.Fatalf("warmup returned 0 results")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				resp, err := col.SearchTextContext(context.Background(), tc.opts)
+				if err != nil {
+					b.Fatalf("SearchTextContext: %v", err)
+				}
+				if len(resp.Results) == 0 {
+					b.Fatalf("returned 0 results")
+				}
+			}
+		})
+	}
+}

@@ -3498,4 +3498,140 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("extended GROUP BY got %+v, want %+v", gotExt, wantExt)
 		}
 	})
+
+	// 13. Autoreview 6552299686 regressions:
+	//     - Extended UNNEST array-index traversal via window function (`ROW_NUMBER() OVER ()`)
+	//     - Physical table qualification in UNNEST after aliasing (`FROM docs AS d, UNNEST(docs.items)`)
+	//     - Primary raw-doc reads stay distinct from a JOIN aliased `AS _doc`
+	//     - Qualified primary `t.e` is not decoded as UNNEST element `e` (BYTEA[])
+	//     - Primary-qualified JOIN ON key `t.e = r.id` after `UNNEST(...) AS e`
+	t.Run("autoreview_6552299686_unnest_extended_and_alias_collisions", func(t *testing.T) {
+		// 13a. Extended UNNEST array-index traversal (window forces applyMemUnnest).
+		wRows, err := db.Query(`
+			SELECT ROW_NUMBER() OVER (ORDER BY u."a.b"), u."a.b", u.a.b
+			FROM ar6552_unnest_arr, UNNEST(groups."[0]".items) AS u
+			ORDER BY u."a.b"
+		`)
+		if err != nil {
+			t.Fatalf("extended window UNNEST(groups.\"[0]\".items): %v", err)
+		}
+		type winRow struct{ rn, lit, nested int64 }
+		var gotWin []winRow
+		for wRows.Next() {
+			var wr winRow
+			if err := wRows.Scan(&wr.rn, &wr.lit, &wr.nested); err != nil {
+				wRows.Close()
+				t.Fatalf("scan winRow: %v", err)
+			}
+			gotWin = append(gotWin, wr)
+		}
+		wRows.Close()
+		if len(gotWin) != 2 || gotWin[0] != (winRow{1, 11, 22}) || gotWin[1] != (winRow{2, 33, 44}) {
+			t.Fatalf("extended window UNNEST got %+v, want [{1 11 22} {2 33 44}]", gotWin)
+		}
+
+		// 13b. Physical table name qualification in UNNEST after aliasing.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_phys_docs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_phys_docs: %v", err)
+		}
+		pdCol, _ := mgr.OpenCollection("ar6552_phys_docs")
+		if _, err := pdCol.Insert([]byte("p1"), []byte(`{"id":1,"items":[7,8],"ar6552_phys_docs":{"items":[99]}}`)); err != nil {
+			t.Fatalf("Insert ar6552_phys_docs: %v", err)
+		}
+		var physSum int64
+		if err := db.QueryRow(`SELECT SUM(e) FROM ar6552_phys_docs AS d CROSS JOIN UNNEST(ar6552_phys_docs.items) AS e`).Scan(&physSum); err != nil {
+			t.Fatalf("UNNEST physical table qualifier after alias: %v", err)
+		}
+		if physSum != 15 {
+			t.Fatalf("UNNEST physical qualifier sum = %d, want 15", physSum)
+		}
+
+		// 13c. JOIN aliased `AS _doc` must not hijack primary raw-doc reads (`l->>'_id'`, `JSON_EXTRACT(l, '$._id')`).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_doc_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_doc_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_doc_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_doc_rhs: %v", err)
+		}
+		dlCol, _ := mgr.OpenCollection("ar6552_doc_lhs")
+		drCol, _ := mgr.OpenCollection("ar6552_doc_rhs")
+		if _, err := dlCol.Insert([]byte("lhs_storage_id"), []byte(`{"id":1,"_id":"lhs_json_id","fk":10}`)); err != nil {
+			t.Fatalf("Insert dlCol: %v", err)
+		}
+		if _, err := drCol.Insert([]byte("rhs_storage_id"), []byte(`{"id":10,"_id":"rhs_json_id"}`)); err != nil {
+			t.Fatalf("Insert drCol: %v", err)
+		}
+		var lhsArrow, rhsArrow, lhsExt, rhsExt string
+		if err := db.QueryRow(`
+			SELECT l->>'_id', _doc->>'_id', JSON_EXTRACT(l, '$._id'), JSON_EXTRACT(_doc, '$._id')
+			FROM ar6552_doc_lhs AS l
+			JOIN ar6552_doc_rhs AS _doc ON l.fk = _doc.id
+		`).Scan(&lhsArrow, &rhsArrow, &lhsExt, &rhsExt); err != nil {
+			t.Fatalf("JOIN AS _doc primary vs foreign raw-doc reads: %v", err)
+		}
+		if lhsArrow != "lhs_json_id" || rhsArrow != "rhs_json_id" || lhsExt != "lhs_json_id" || rhsExt != "rhs_json_id" {
+			t.Fatalf("JOIN AS _doc got (%q, %q, %q, %q), want (lhs_json_id, rhs_json_id, lhs_json_id, rhs_json_id)",
+				lhsArrow, rhsArrow, lhsExt, rhsExt)
+		}
+
+		// 13d. Qualified primary `t.e` vs BYTEA[] UNNEST element `e` stay distinct,
+		//      and primary-qualified JOIN ON `t.e = r.id` after UNNEST matches primary `t.e`.
+		if _, err := db.Exec(`CREATE TABLE ar6552_ue_docs (id INT PRIMARY KEY, e INT, items BYTEA[])`); err != nil {
+			t.Fatalf("CREATE ar6552_ue_docs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_ue_docs VALUES (1, 42, ARRAY['\x6162'::bytea])`); err != nil {
+			t.Fatalf("INSERT ar6552_ue_docs: %v", err)
+		}
+		var gotPrimE int64
+		var gotElem []byte
+		if err := db.QueryRow(`SELECT t.e, e FROM ar6552_ue_docs AS t CROSS JOIN UNNEST(t.items) AS e`).Scan(&gotPrimE, &gotElem); err != nil {
+			t.Fatalf("SELECT t.e, e with BYTEA[] UNNEST: %v", err)
+		}
+		if gotPrimE != 42 || string(gotElem) != "ab" {
+			t.Fatalf("SELECT t.e, e got (%d, %q), want (42, \"ab\")", gotPrimE, string(gotElem))
+		}
+
+		if _, err := db.Exec(`CREATE TABLE ar6552_uj_docs (id INT PRIMARY KEY, e INT, items INT[])`); err != nil {
+			t.Fatalf("CREATE ar6552_uj_docs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar6552_uj_rhs (id INT PRIMARY KEY, label TEXT)`); err != nil {
+			t.Fatalf("CREATE ar6552_uj_rhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_uj_docs VALUES (1, 100, ARRAY[200])`); err != nil {
+			t.Fatalf("INSERT ar6552_uj_docs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_uj_rhs VALUES (100, 'matched_primary'), (200, 'wrong_unnest_elem')`); err != nil {
+			t.Fatalf("INSERT ar6552_uj_rhs: %v", err)
+		}
+		var gotLabel string
+		if err := db.QueryRow(`
+			SELECT r.label
+			FROM ar6552_uj_docs AS t
+			CROSS JOIN UNNEST(t.items) AS e
+			JOIN ar6552_uj_rhs AS r ON t.e = r.id
+		`).Scan(&gotLabel); err != nil {
+			t.Fatalf("JOIN ON t.e = r.id after UNNEST AS e: %v", err)
+		}
+		if gotLabel != "matched_primary" {
+			t.Fatalf("JOIN ON t.e = r.id got %q, want matched_primary", gotLabel)
+		}
+	})
 }

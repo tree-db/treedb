@@ -748,6 +748,11 @@ type CompiledExpr struct {
 	mongoElemKeyTree    *elemMatchKeyNode // referenced $elem path tree for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
+// PrimaryRawDocField is an internal metadata field reference that always binds
+// to the primary collection's raw document (specialSlotDoc), even when a JOIN
+// or UNNEST introduces a virtual alias named "_doc".
+const PrimaryRawDocField = "\x00_primary_doc"
+
 const (
 	specialSlotID    = -1
 	specialSlotScore = -2
@@ -776,7 +781,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if e.Path == "_score" {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotScore}, nil
 		}
-		if e.Path == "_doc" {
+		if e.Path == "_doc" || e.Path == PrimaryRawDocField {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotDoc}, nil
 		}
 		if idx < 0 {

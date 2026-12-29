@@ -1071,16 +1071,22 @@ func (c *selectCompiler) resolveJoinOnIdents(leftID, rightID *IdentExpr) (localF
 	if leftIsForeign && rightIsForeign {
 		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, leftID.Path(), rightID.Path())
 	}
+	var localID *IdentExpr
 	var localSegs, foreignSegs []string
 	switch {
 	case rightIsForeign:
+		localID = leftID
 		localSegs = c.stripPrimaryParts(leftID.Parts)
 		foreignSegs = rightFF
 	case leftIsForeign:
+		localID = rightID
 		localSegs = c.stripPrimaryParts(rightID.Parts)
 		foreignSegs = leftFF
 	default:
 		return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, leftID.Path(), rightID.Path())
+	}
+	if c.unnestAlias != "" && c.matchesPrimaryQualifier(localID.Parts) && len(localSegs) > 0 && localSegs[0] == c.unnestAlias {
+		return "", "", fmt.Errorf("%w: primary-qualified JOIN ON key %s collides with UNNEST alias %q and requires execution via database/sql rather than CompileSelect", ErrUnsupportedSQL, localID.Path(), c.unnestAlias)
 	}
 	if segmentsHavePathSeparator(localSegs) || segmentsHavePathSeparator(foreignSegs) {
 		return "", "", fmt.Errorf("%w: JOIN ON keys with literal path separators require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
@@ -1384,8 +1390,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			return baseExpr, nil
 		}
 		parts := c.stripPrimaryParts(n.Parts)
-		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(parts) == 1 && parts[0] == c.unnestAlias {
-			return query.Call("CAST", query.Field(parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(n.Parts) == 1 && n.Parts[0] == c.unnestAlias {
+			return query.Call("CAST", query.Field(n.Parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
 		}
 		if c.unnestAlias != "" && len(n.Parts) >= 2 && n.Parts[0] == c.unnestAlias && !c.matchesPrimaryQualifier(n.Parts) {
 			uParts := n.Parts[1:]
@@ -1408,7 +1414,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// from the primary document "_doc" with literal key segments instead.
 		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
 			((c.joinAlias != "" && parts[0] == c.joinAlias) || (c.unnestAlias != "" && parts[0] == c.unnestAlias)) {
-			baseExpr := makeJSONExtractKeysStrictExpr(query.Field("_doc"), parts)
+			baseExpr := makeJSONExtractKeysStrictExpr(query.Field(query.PrimaryRawDocField), parts)
 			if len(parts) == 1 {
 				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
 					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
@@ -1528,7 +1534,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if curExpr == nil {
 				if c.isWholeDocumentIdent(id.Path()) {
 					if len(firstLink.Path) > 0 && c.mustExtractPrimaryJSONFromRawDoc(firstLink.Path[0]) {
-						curExpr = makeJSONExtractKeysExpr(query.Field("_doc"), firstLink.Path)
+						curExpr = makeJSONExtractKeysExpr(query.Field(query.PrimaryRawDocField), firstLink.Path)
 					} else {
 						curExpr = query.Field(firstEnc)
 						directPrefix = firstEnc
@@ -1945,7 +1951,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						if err != nil {
 							return nil, err
 						}
-						return query.Call("JSON_EXTRACT", query.Field("_doc"), a1), nil
+						return query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), a1), nil
 					}
 					return query.Field(encodedChildPath), nil
 				}
@@ -1992,7 +1998,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				}
 			}
 			if a0 == nil && c.isWholeDocumentIdent(id.Path()) {
-				a0 = query.Field("_doc")
+				a0 = query.Field(query.PrimaryRawDocField)
 			}
 		}
 		if a0 == nil {
@@ -3514,7 +3520,7 @@ func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []strin
 	}
 	if id := c.stmt.Unnest.PathIdent; id != nil && len(id.Parts) > 0 {
 		if len(id.Parts) >= 2 {
-			if primParts, ok := identSplitSourceQualifier(id, c.primaryAlias, c.primaryTable); ok {
+			if primParts, ok := splitPrimarySourceQualifier(id, c.primaryAlias, c.primaryTable, c.joinAlias, c.unnestAlias); ok {
 				return false, primParts, true
 			}
 			if c.stmt.Join != nil {

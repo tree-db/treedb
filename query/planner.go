@@ -284,7 +284,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		}
 		switch e.Kind {
 		case ExprFieldRef:
-			if e.Path == "_doc" {
+			if e.Path == "_doc" || e.Path == PrimaryRawDocField {
 				if retainFullDoc {
 					cp.needsFullDoc = true
 				} else {
@@ -414,7 +414,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		for _, o := range plan.OrderBy {
 			if o.Expr != nil {
 				discoverFields(o.Expr, true)
-			} else if o.Field == "_doc" {
+			} else if o.Field == "_doc" || o.Field == PrimaryRawDocField {
 				cp.needsFullDoc = true
 			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
 				addRowSlot(o.Field)
@@ -458,6 +458,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
+			if path == PrimaryRawDocField {
+				return -100
+			}
 			if isMetadataField(path) && !(path == "_id" && opts.NullSemantics == NullSemanticsMongo) {
 				if _, exact := active[path]; !exact {
 					return -100
@@ -1059,7 +1062,7 @@ func flipComparisonOp(op BinaryOp) BinaryOp {
 }
 
 func isMetadataField(path string) bool {
-	return path == "_id" || path == "_score" || path == "_doc"
+	return path == "_id" || path == "_score" || path == "_doc" || path == PrimaryRawDocField
 }
 
 func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
@@ -1146,7 +1149,7 @@ func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value
 	}
 	switch e.Kind {
 	case ExprFieldRef:
-		return e.Path == "_doc"
+		return e.Path == "_doc" || e.Path == PrimaryRawDocField
 	case ExprBinary:
 		return exprNeedsFullDoc(e.Left, docFmt, params) || exprNeedsFullDoc(e.Right, docFmt, params)
 	case ExprUnary, ExprInList, ExprLike:
@@ -2985,7 +2988,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 		} else if ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
 			field = ob.Expr.Path
 		}
-		if field == "" || field == "_id" || field == "_score" || field == "_doc" {
+		if field == "" || field == "_id" || field == "_score" || field == "_doc" || field == PrimaryRawDocField {
 			return false
 		}
 		orderExprs[i] = Field(field)

@@ -7077,6 +7077,37 @@ func identSplitSourceQualifier(id *IdentExpr, alias, table string) ([]string, bo
 	return nil, false
 }
 
+// splitPrimarySourceQualifier matches an explicit primary-table qualifier
+// (primary alias, physical table name, or schema-qualified table name) while
+// respecting prefixes shadowed by a JOIN or UNNEST alias.
+func splitPrimarySourceQualifier(id *IdentExpr, primaryAlias, primaryTable, joinAlias, unnestAlias string) ([]string, bool) {
+	if id == nil || len(id.Parts) < 2 {
+		return nil, false
+	}
+	if primaryAlias != "" && id.Parts[0] == primaryAlias {
+		return id.Parts[1:], true
+	}
+	if joinAlias != "" && id.Parts[0] == joinAlias {
+		return nil, false
+	}
+	if unnestAlias != "" && id.Parts[0] == unnestAlias {
+		return nil, false
+	}
+	if primaryTable != "" {
+		if id.Parts[0] == primaryTable {
+			return id.Parts[1:], true
+		}
+		if strings.Contains(primaryTable, ".") {
+			if len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == primaryTable {
+				return id.Parts[2:], true
+			}
+		} else if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == primaryTable {
+			return id.Parts[2:], true
+		}
+	}
+	return nil, false
+}
+
 func identMatchesSourceQualifier(id *IdentExpr, alias, table string) bool {
 	_, ok := identSplitSourceQualifier(id, alias, table)
 	return ok
@@ -7090,7 +7121,7 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 		if len(u.PathIdent.Parts) < 2 {
 			return false
 		}
-		if identMatchesSourceQualifier(u.PathIdent, stmt.From.Alias, stmt.From.Name) {
+		if _, ok := splitPrimarySourceQualifier(u.PathIdent, stmt.From.Alias, stmt.From.Name, stmt.Join.Alias, u.Alias); ok {
 			return false
 		}
 		if identMatchesSourceQualifier(u.PathIdent, stmt.Join.Alias, stmt.Join.Table) {
@@ -7128,10 +7159,30 @@ func joinHasLiteralPathSeparatorKey(j *JoinClause) bool {
 	return false
 }
 
+// joinOnCollidesPrimaryKeyWithUnnest reports whether a JOIN ON equality key
+// explicitly qualifies a primary column whose leading segment collides with
+// stmt.Unnest.Alias (e.g. `FROM t CROSS JOIN UNNEST(t.items) AS e JOIN r ON t.e = r.id`),
+// which requires the extended join executor to keep primary and UNNEST slots distinct.
+func joinOnCollidesPrimaryKeyWithUnnest(stmt *SelectStmt, j *JoinClause) bool {
+	if stmt == nil || stmt.Unnest == nil || stmt.Unnest.Alias == "" || j == nil {
+		return false
+	}
+	l, r := j.equalityKeys()
+	for _, id := range []*IdentExpr{l, r} {
+		if id == nil {
+			continue
+		}
+		if primParts, ok := splitPrimarySourceQualifier(id, stmt.From.Alias, stmt.From.Name, j.Alias, stmt.Unnest.Alias); ok && len(primParts) > 0 && primParts[0] == stmt.Unnest.Alias {
+			return true
+		}
+	}
+	return false
+}
+
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil || j.Lateral || joinHasLiteralPathSeparatorKey(j) {
+	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil || j.Lateral || joinHasLiteralPathSeparatorKey(j) || joinOnCollidesPrimaryKeyWithUnnest(stmt, j) {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {

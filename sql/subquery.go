@@ -3497,7 +3497,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		}
 		val := row[slot]
 		if len(subParts) > 0 {
-			val = navigateNestedValueParts(val, subParts)
+			val = navigateUnnestValueParts(val, subParts)
 		}
 		if val.Kind != query.KindArray {
 			continue
@@ -3577,6 +3577,45 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 
 func navigateNestedValue(v query.Value, subPath string) query.Value {
 	return navigateNestedValueParts(v, strings.Split(subPath, "."))
+}
+
+func navigateUnnestValueParts(v query.Value, parts []string) query.Value {
+	cur := v
+	for _, part := range parts {
+		if cur.Kind == query.KindArray {
+			if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
+				return query.NullValue()
+			}
+			idx := 0
+			for i := 1; i < len(part)-1; i++ {
+				ch := part[i]
+				if ch < '0' || ch > '9' {
+					return query.NullValue()
+				}
+				idx = idx*10 + int(ch-'0')
+				if idx >= len(cur.Elems) {
+					return query.NullValue()
+				}
+			}
+			cur = cur.Elems[idx]
+			continue
+		}
+		if cur.Kind != query.KindObject {
+			return query.NullValue()
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == part {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return query.NullValue()
+		}
+	}
+	return cur
 }
 
 func navigateNestedValueParts(v query.Value, parts []string) query.Value {

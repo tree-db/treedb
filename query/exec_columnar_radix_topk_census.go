@@ -4,8 +4,10 @@ import (
 	"container/heap"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"math/big"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -20,8 +22,24 @@ const (
 	radixTopKCensusMaxKeep = 1024
 )
 
-// Test/benchmark kill-switch (unexported).
-var radixTopKCensusForceDisable atomic.Bool
+var (
+	// errCensusOverflow is a nonfatal sentinel returned by consumeChunk* to stop
+	// ForEachChunk immediately when a partition's census table exceeds its budget.
+	errCensusOverflow = errors.New("query: radix topk census table overflow")
+
+	// errCensusMemExceeded is an internal sentinel returned when census metadata
+	// or verification allocations cannot fit in the query memory budget and must
+	// cleanly fall back to legacy parallel partition aggregation.
+	errCensusMemExceeded = errors.New("query: radix topk census memory budget exceeded")
+)
+
+// Test/benchmark kill-switch and observability counters (unexported).
+var (
+	radixTopKCensusForceDisable         atomic.Bool
+	radixTopKCensusLastRuns             atomic.Int64
+	radixTopKCensusLastMemFallbacks     atomic.Int64
+	radixTopKCensusLastParallelFallback atomic.Int64
+)
 
 // radixFlatK64Slot is a 16-byte direct-addressed hash slot for Phase-2a
 // pure-integer key census. count == 0 marks an empty slot.
@@ -80,6 +98,12 @@ func (t *radixPartCensusTable) reset(estRows int, budget int64) {
 		}
 	}
 	if budget > 0 {
+		if int64(cap(t.slots))*16 > budget {
+			t.slots = nil
+		}
+		if int64(cap(t.wordsScratch))*8 > budget/4 {
+			t.wordsScratch = nil
+		}
 		maxSlots := int(budget / 16)
 		if maxSlots < 64 {
 			t.overflow = true
@@ -158,7 +182,10 @@ func (t *radixPartCensusTable) add(key uint64, cnt uint64, budget int64) bool {
 }
 
 func (t *radixPartCensusTable) consumeChunk(ctx context.Context, chunk []byte, budget int64) error {
-	if t.overflow || len(chunk) == 0 {
+	if t.overflow {
+		return errCensusOverflow
+	}
+	if len(chunk) == 0 {
 		return nil
 	}
 	pos := 0
@@ -242,7 +269,7 @@ func (t *radixPartCensusTable) consumeChunk(ctx context.Context, chunk []byte, b
 		}
 		if rowCnt > 0 {
 			if !t.add(hdr&radixCensusKeyMask, uint64(rowCnt), budget) {
-				return nil
+				return errCensusOverflow
 			}
 		}
 	}
@@ -250,7 +277,10 @@ func (t *radixPartCensusTable) consumeChunk(ctx context.Context, chunk []byte, b
 }
 
 func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []byte, preFlag byte, allowDictRef bool, budget int64) error {
-	if t.overflow || len(chunk) == 0 {
+	if t.overflow {
+		return errCensusOverflow
+	}
+	if len(chunk) == 0 {
 		return nil
 	}
 	pos := 0
@@ -398,7 +428,7 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 		}
 		if rowCnt > 0 {
 			if !t.add(hdr&keyMaskBits, uint64(rowCnt), budget) {
-				return nil
+				return errCensusOverflow
 			}
 		}
 	}
@@ -406,7 +436,10 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 }
 
 func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte, preFlag byte, allowDictRef bool, budget int64) error {
-	if t.overflow || len(chunk) == 0 {
+	if t.overflow {
+		return errCensusOverflow
+	}
+	if len(chunk) == 0 {
 		return nil
 	}
 	pos := 0
@@ -554,7 +587,7 @@ func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk 
 		}
 		if rowCnt > 0 {
 			if !t.add(hdr&keyMaskBits, uint64(rowCnt), budget) {
-				return nil
+				return errCensusOverflow
 			}
 		}
 	}
@@ -570,7 +603,10 @@ func (t *radixPartCensusTable) consumeChunkInt64Pair(
 	allowPackedI32 bool,
 	budget int64,
 ) error {
-	if t.overflow || len(chunk) == 0 {
+	if t.overflow {
+		return errCensusOverflow
+	}
+	if len(chunk) == 0 {
 		return nil
 	}
 	words := chunkAsUint64Words(chunk, &t.wordsScratch)
@@ -688,7 +724,7 @@ func (t *radixPartCensusTable) consumeChunkInt64Pair(
 			_ = words[wi+3]
 			wi += 4
 			if !t.add(hdr&radixHashPayloadMask, 1, budget) {
-				return nil
+				return errCensusOverflow
 			}
 			continue
 		}
@@ -702,7 +738,7 @@ func (t *radixPartCensusTable) consumeChunkInt64Pair(
 		}
 		if rowCnt > 0 {
 			if !t.add(hdr&keyMaskBits, uint64(rowCnt), budget) {
-				return nil
+				return errCensusOverflow
 			}
 		}
 	}
@@ -1041,6 +1077,131 @@ func mergeRadixCensusAggSlices(dsts, src []radixAggState, specs []radixAggSpec, 
 	}
 }
 
+type radixCensusMemTracker struct {
+	collector     *radixPhase2Collector
+	store         *radixSpillStore
+	pinnedDictMem int64
+	reserved      atomic.Int64
+	topKMem       atomic.Int64
+}
+
+func (m *radixCensusMemTracker) tryReserve(delta int64) bool {
+	if m == nil || delta <= 0 {
+		return true
+	}
+	if m.collector.maxMem > 0 {
+		for {
+			prevHT := m.collector.activeHTMem.Load()
+			nextHT := prevHT + delta
+			cur := m.store.LiveMemBytes() + nextHT + m.topKMem.Load()
+			if cur > m.collector.maxMem {
+				return false
+			}
+			if m.collector.activeHTMem.CompareAndSwap(prevHT, nextHT) {
+				break
+			}
+		}
+	} else {
+		m.collector.activeHTMem.Add(delta)
+	}
+	m.reserved.Add(delta)
+	m.collector.observePeakMem(m.store.LiveMemBytes() + m.pinnedDictMem)
+	return true
+}
+
+func (m *radixCensusMemTracker) release(delta int64) {
+	if m == nil || delta <= 0 {
+		return
+	}
+	m.reserved.Add(-delta)
+	m.collector.activeHTMem.Add(-delta)
+}
+
+func (m *radixCensusMemTracker) releaseAll() {
+	if m == nil {
+		return
+	}
+	if rem := m.reserved.Swap(0); rem != 0 {
+		m.collector.activeHTMem.Add(-rem)
+	}
+}
+
+func (cp *CompiledPlan) orderByCoversAllGroupKeys(plan *radixGroupByPlan) bool {
+	numKeys := len(plan.origKeyRole)
+	if numKeys == 0 {
+		return true
+	}
+	if numKeys > 64 {
+		return false
+	}
+	var seen uint64
+	for _, ob := range cp.orderBy {
+		e := ob.expr
+		if e != nil && e.kind == ExprFieldRef && len(e.subPath) == 0 && e.slotIdx >= 0 && e.slotIdx < numKeys {
+			seen |= 1 << uint(e.slotIdx)
+		}
+	}
+	return seen == (uint64(1)<<uint(numKeys))-1
+}
+
+func (cp *CompiledPlan) compareOrderKeys(aKeys, bKeys []Value) int {
+	for oi, ob := range cp.orderBy {
+		cmp := CompareForSort(aKeys[oi], bKeys[oi], cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+		if cmp != 0 {
+			return cmp
+		}
+	}
+	return 0
+}
+
+func (cp *CompiledPlan) maxTiedOrderKeyCount(items []radixTopKItem, singleOrderBy bool) int64 {
+	n := len(items)
+	if n <= 1 {
+		return 0
+	}
+	if singleOrderBy {
+		var stack [16]int64
+		var cnts []int64
+		if n <= len(stack) {
+			cnts = stack[:n]
+		} else {
+			cnts = make([]int64, n)
+		}
+		for i := range items {
+			cnts[i] = items[i].orderKeys[0].I64
+		}
+		sort.Slice(cnts, func(i, j int) bool { return cnts[i] > cnts[j] })
+		for i := 1; i < n; i++ {
+			if cnts[i] == cnts[i-1] {
+				return cnts[i]
+			}
+		}
+		return 0
+	}
+	var stackIdx [16]int
+	var idx []int
+	if n <= len(stackIdx) {
+		idx = stackIdx[:n]
+	} else {
+		idx = make([]int, n)
+	}
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(i, j int) bool {
+		return cp.compareOrderKeys(items[idx[i]].orderKeys, items[idx[j]].orderKeys) < 0
+	})
+	var maxTied int64
+	for i := 1; i < n; i++ {
+		if cp.compareOrderKeys(items[idx[i-1]].orderKeys, items[idx[i]].orderKeys) == 0 {
+			if c := items[idx[i]].orderKeys[0].I64; c > maxTied {
+				maxTied = c
+			}
+		}
+	}
+	return maxTied
+}
+
 func (cp *CompiledPlan) verifyCensusKeysInPartition(
 	ctx context.Context,
 	store *radixSpillStore,
@@ -1049,9 +1210,29 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 	wantKeys []uint64,
 	chunkScratch *[]byte,
 	scratch *ExecutorScratch,
-) ([]radixTopKItem, error) {
+	mem *radixCensusMemTracker,
+) ([]radixTopKItem, int64, error) {
 	if len(wantKeys) == 0 {
-		return nil, nil
+		return nil, 0, nil
+	}
+	var localReserved int64
+	reserve := func(delta int64) error {
+		if mem == nil || delta <= 0 {
+			return nil
+		}
+		if !mem.tryReserve(delta) {
+			return errCensusMemExceeded
+		}
+		localReserved += delta
+		return nil
+	}
+	defer func() {
+		if localReserved > 0 {
+			mem.release(localReserved)
+		}
+	}()
+	if err := reserve(int64(len(wantKeys)) * 56); err != nil {
+		return nil, 0, err
 	}
 	wantSet := make(map[uint64]struct{}, len(wantKeys))
 	for _, k := range wantKeys {
@@ -1090,7 +1271,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 				}
 				refCode := binary.LittleEndian.Uint64(rec[8:16])
 				raw := resolveRadixDictRef(dictRefs, refCode)
-				exact[radixCensusExactKey{s: string(raw)}] += rowCnt
+				k := radixCensusExactKey{s: string(raw)}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(k.s)) + 64); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
+				}
 			} else {
 				_ = chunk[pos+19]
 				rec := (*[20]byte)(unsafe.Add(chunkBase, uintptr(pos)))
@@ -1105,23 +1294,52 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 				if rowCnt <= 0 {
 					continue
 				}
+				var k radixCensusExactKey
 				if hdrFlags&1 != 0 {
-					exact[radixCensusExactKey{isNull: true}] += rowCnt
+					k = radixCensusExactKey{isNull: true}
 				} else {
-					exact[radixCensusExactKey{s: string(chunk[sStart:sEnd])}] += rowCnt
+					k = radixCensusExactKey{s: string(chunk[sStart:sEnd])}
+				}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(k.s)) + 64); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
 				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	if err := reserve(int64(len(exact)) * int64(unsafe.Sizeof(radixCensusExactKey{}))); err != nil {
+		return nil, 0, err
+	}
+	keys := make([]radixCensusExactKey, 0, len(exact))
+	for k := range exact {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].isNull != keys[j].isNull {
+			return !keys[i].isNull
+		}
+		return keys[i].s < keys[j].s
+	})
+
+	itemsBaseMem := int64(len(keys)) * int64(unsafe.Sizeof(radixTopKItem{}))
+	if err := reserve(itemsBaseMem); err != nil {
+		return nil, 0, err
+	}
+	itemsMem := itemsBaseMem
+
 	partSeq := int64(partIdx) << uint(4*radixMaxRecursiveDepth)
 	emptyMeta := RowMeta{}
-	items := make([]radixTopKItem, 0, len(exact))
-	entryIdx := 0
-	for k, cnt := range exact {
+	items := make([]radixTopKItem, 0, len(keys))
+	for entryIdx, k := range keys {
+		cnt := exact[k]
 		var keyVal Value
 		if k.isNull {
 			keyVal = NullValue()
@@ -1133,11 +1351,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 		for oi, ob := range cp.orderBy {
 			v, evalErr := ob.expr.Eval(row, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 			if evalErr != nil {
-				return nil, evalErr
+				return nil, 0, evalErr
 			}
 			orderKeys[oi] = v
 		}
 		memBytes := tupleOwnedBytes(row) + tupleOwnedBytes(orderKeys)
+		if err := reserve(memBytes); err != nil {
+			return nil, 0, err
+		}
+		itemsMem += memBytes
 		items = append(items, radixTopKItem{
 			orderKeys: orderKeys,
 			row:       row,
@@ -1145,9 +1367,12 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 			entryIdx:  entryIdx,
 			memBytes:  memBytes,
 		})
-		entryIdx++
 	}
-	return items, nil
+	if mem != nil {
+		localReserved -= itemsMem
+		return items, itemsMem, nil
+	}
+	return items, 0, nil
 }
 
 func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
@@ -1159,9 +1384,29 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 	wantKeys []uint64,
 	chunkScratch *[]byte,
 	scratch *ExecutorScratch,
-) ([]radixTopKItem, error) {
+	mem *radixCensusMemTracker,
+) ([]radixTopKItem, int64, error) {
 	if len(wantKeys) == 0 {
-		return nil, nil
+		return nil, 0, nil
+	}
+	var localReserved int64
+	reserve := func(delta int64) error {
+		if mem == nil || delta <= 0 {
+			return nil
+		}
+		if !mem.tryReserve(delta) {
+			return errCensusMemExceeded
+		}
+		localReserved += delta
+		return nil
+	}
+	defer func() {
+		if localReserved > 0 {
+			mem.release(localReserved)
+		}
+	}()
+	if err := reserve(int64(len(wantKeys)) * 64); err != nil {
+		return nil, 0, err
 	}
 	wantSet := make(map[uint64]struct{}, len(wantKeys))
 	for _, k := range wantKeys {
@@ -1220,7 +1465,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 				if km&2 == 0 {
 					s = string(resolveRadixDictRef(dictRefs, refCode))
 				}
-				exact[radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}] += rowCnt
+				k := radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(s)) + 80); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
+				}
 			} else if isPre {
 				_ = chunk[pos+27]
 				rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
@@ -1241,7 +1494,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 				if km&2 == 0 {
 					s = string(chunk[sStart:sEnd])
 				}
-				exact[radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}] += rowCnt
+				k := radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(s)) + 80); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
+				}
 			} else {
 				_ = chunk[pos+19]
 				rec := (*[20]byte)(unsafe.Add(chunkBase, uintptr(pos)))
@@ -1261,19 +1522,50 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 				if km&2 == 0 {
 					s = string(chunk[sStart:sEnd])
 				}
-				exact[radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}]++
+				k := radixCensusExactI64StrKey{k0: k0, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + 1
+				} else {
+					if err := reserve(int64(len(s)) + 80); err != nil {
+						return err
+					}
+					exact[k] = 1
+				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	if err := reserve(int64(len(exact)) * int64(unsafe.Sizeof(radixCensusExactI64StrKey{}))); err != nil {
+		return nil, 0, err
+	}
+	keys := make([]radixCensusExactI64StrKey, 0, len(exact))
+	for k := range exact {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].nullMask != keys[j].nullMask {
+			return keys[i].nullMask < keys[j].nullMask
+		}
+		if keys[i].k0 != keys[j].k0 {
+			return keys[i].k0 < keys[j].k0
+		}
+		return keys[i].s < keys[j].s
+	})
+
+	itemsBaseMem := int64(len(keys)) * int64(unsafe.Sizeof(radixTopKItem{}))
+	if err := reserve(itemsBaseMem); err != nil {
+		return nil, 0, err
+	}
+	itemsMem := itemsBaseMem
+
 	partSeq := int64(partIdx) << uint(4*radixMaxRecursiveDepth)
 	emptyMeta := RowMeta{}
-	items := make([]radixTopKItem, 0, len(exact))
-	entryIdx := 0
-	for k, cnt := range exact {
+	items := make([]radixTopKItem, 0, len(keys))
+	for entryIdx, k := range keys {
+		cnt := exact[k]
 		k0Val := NullValue()
 		if k.nullMask&1 == 0 {
 			k0Val = Int64Value(k.k0)
@@ -1289,11 +1581,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 		for oi, ob := range cp.orderBy {
 			v, evalErr := ob.expr.Eval(row, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 			if evalErr != nil {
-				return nil, evalErr
+				return nil, 0, evalErr
 			}
 			orderKeys[oi] = v
 		}
 		memBytes := tupleOwnedBytes(row) + tupleOwnedBytes(orderKeys)
+		if err := reserve(memBytes); err != nil {
+			return nil, 0, err
+		}
+		itemsMem += memBytes
 		items = append(items, radixTopKItem{
 			orderKeys: orderKeys,
 			row:       row,
@@ -1301,9 +1597,12 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64Str(
 			entryIdx:  entryIdx,
 			memBytes:  memBytes,
 		})
-		entryIdx++
 	}
-	return items, nil
+	if mem != nil {
+		localReserved -= itemsMem
+		return items, itemsMem, nil
+	}
+	return items, 0, nil
 }
 
 func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
@@ -1315,9 +1614,29 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 	wantKeys []uint64,
 	chunkScratch *[]byte,
 	scratch *ExecutorScratch,
-) ([]radixTopKItem, error) {
+	mem *radixCensusMemTracker,
+) ([]radixTopKItem, int64, error) {
 	if len(wantKeys) == 0 {
-		return nil, nil
+		return nil, 0, nil
+	}
+	var localReserved int64
+	reserve := func(delta int64) error {
+		if mem == nil || delta <= 0 {
+			return nil
+		}
+		if !mem.tryReserve(delta) {
+			return errCensusMemExceeded
+		}
+		localReserved += delta
+		return nil
+	}
+	defer func() {
+		if localReserved > 0 {
+			mem.release(localReserved)
+		}
+	}()
+	if err := reserve(int64(len(wantKeys)) * 72); err != nil {
+		return nil, 0, err
 	}
 	wantSet := make(map[uint64]struct{}, len(wantKeys))
 	for _, k := range wantKeys {
@@ -1381,7 +1700,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 				if km&4 == 0 {
 					s = string(resolveRadixDictRef(dictRefs, refCode))
 				}
-				exact[radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}] += rowCnt
+				k := radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(s)) + 96); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
+				}
 			} else if isPre {
 				_ = chunk[pos+35]
 				rec := (*[36]byte)(unsafe.Add(chunkBase, uintptr(pos)))
@@ -1406,7 +1733,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 				if km&4 == 0 {
 					s = string(chunk[sStart:sEnd])
 				}
-				exact[radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}] += rowCnt
+				k := radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + rowCnt
+				} else {
+					if err := reserve(int64(len(s)) + 96); err != nil {
+						return err
+					}
+					exact[k] = rowCnt
+				}
 			} else {
 				_ = chunk[pos+27]
 				rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
@@ -1430,19 +1765,53 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 				if km&4 == 0 {
 					s = string(chunk[sStart:sEnd])
 				}
-				exact[radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}]++
+				k := radixCensusExactI64I64StrKey{k0: k0, k1: k1, nullMask: km, s: s}
+				if cur, exists := exact[k]; exists {
+					exact[k] = cur + 1
+				} else {
+					if err := reserve(int64(len(s)) + 96); err != nil {
+						return err
+					}
+					exact[k] = 1
+				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	if err := reserve(int64(len(exact)) * int64(unsafe.Sizeof(radixCensusExactI64I64StrKey{}))); err != nil {
+		return nil, 0, err
+	}
+	keys := make([]radixCensusExactI64I64StrKey, 0, len(exact))
+	for k := range exact {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].nullMask != keys[j].nullMask {
+			return keys[i].nullMask < keys[j].nullMask
+		}
+		if keys[i].k0 != keys[j].k0 {
+			return keys[i].k0 < keys[j].k0
+		}
+		if keys[i].k1 != keys[j].k1 {
+			return keys[i].k1 < keys[j].k1
+		}
+		return keys[i].s < keys[j].s
+	})
+
+	itemsBaseMem := int64(len(keys)) * int64(unsafe.Sizeof(radixTopKItem{}))
+	if err := reserve(itemsBaseMem); err != nil {
+		return nil, 0, err
+	}
+	itemsMem := itemsBaseMem
+
 	partSeq := int64(partIdx) << uint(4*radixMaxRecursiveDepth)
 	emptyMeta := RowMeta{}
-	items := make([]radixTopKItem, 0, len(exact))
-	entryIdx := 0
-	for k, cnt := range exact {
+	items := make([]radixTopKItem, 0, len(keys))
+	for entryIdx, k := range keys {
+		cnt := exact[k]
 		k0Val := NullValue()
 		if k.nullMask&1 == 0 {
 			k0Val = Int64Value(k.k0)
@@ -1462,11 +1831,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 		for oi, ob := range cp.orderBy {
 			v, evalErr := ob.expr.Eval(row, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 			if evalErr != nil {
-				return nil, evalErr
+				return nil, 0, evalErr
 			}
 			orderKeys[oi] = v
 		}
 		memBytes := tupleOwnedBytes(row) + tupleOwnedBytes(orderKeys)
+		if err := reserve(memBytes); err != nil {
+			return nil, 0, err
+		}
+		itemsMem += memBytes
 		items = append(items, radixTopKItem{
 			orderKeys: orderKeys,
 			row:       row,
@@ -1474,9 +1847,12 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionI64I64Str(
 			entryIdx:  entryIdx,
 			memBytes:  memBytes,
 		})
-		entryIdx++
 	}
-	return items, nil
+	if mem != nil {
+		localReserved -= itemsMem
+		return items, itemsMem, nil
+	}
+	return items, 0, nil
 }
 
 func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
@@ -1487,9 +1863,29 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 	wantKeys []uint64,
 	chunkScratch *[]byte,
 	scratch *ExecutorScratch,
-) ([]radixTopKItem, error) {
+	mem *radixCensusMemTracker,
+) ([]radixTopKItem, int64, error) {
 	if len(wantKeys) == 0 {
-		return nil, nil
+		return nil, 0, nil
+	}
+	var localReserved int64
+	reserve := func(delta int64) error {
+		if mem == nil || delta <= 0 {
+			return nil
+		}
+		if !mem.tryReserve(delta) {
+			return errCensusMemExceeded
+		}
+		localReserved += delta
+		return nil
+	}
+	defer func() {
+		if localReserved > 0 {
+			mem.release(localReserved)
+		}
+	}()
+	if err := reserve(int64(len(wantKeys)) * 64); err != nil {
+		return nil, 0, err
 	}
 	wantSet := make(map[uint64]struct{}, len(wantKeys))
 	for _, k := range wantKeys {
@@ -1505,6 +1901,7 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
 
 	var wordsScratch []uint64
+	var wordsCap int
 	var valBuf [4]uint64
 	var preStates [4]radixAggState
 	var states []radixAggState
@@ -1517,9 +1914,16 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 	}
 	exactCounts := make(map[radixCensusExactI64PairKey]int64, len(wantKeys))
 	exactAggs := make(map[radixCensusExactI64PairKey][]radixAggState, len(wantKeys))
+	aggEntryBytes := int64(64) + int64(numAggs)*int64(unsafe.Sizeof(radixAggState{}))
 
 	err := store.ForEachChunk(partIdx, chunkScratch, func(chunk []byte) error {
 		words := chunkAsUint64Words(chunk, &wordsScratch)
+		if cap(wordsScratch) > wordsCap {
+			if err := reserve(int64(cap(wordsScratch)-wordsCap) * 8); err != nil {
+				return err
+			}
+			wordsCap = cap(wordsScratch)
+		}
 		wn := len(words)
 		wi := 0
 		rowIter := 0
@@ -1545,6 +1949,9 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 					if ag, exists := exactAggs[key]; exists {
 						updateAggsSlice(ag, specs, 0, valBuf[:2], sem)
 					} else {
+						if err := reserve(aggEntryBytes); err != nil {
+							return err
+						}
 						ag = make([]radixAggState, numAggs)
 						initAggsSlice(ag, specs, 0, valBuf[:2], sem)
 						exactAggs[key] = ag
@@ -1569,12 +1976,22 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 					}
 					key := radixCensusExactI64PairKey{k0: k0, k1: k1, nullMask: km}
 					if plan.countStarOnly {
-						exactCounts[key] += int64(words[wi+3])
+						if cur, exists := exactCounts[key]; exists {
+							exactCounts[key] = cur + int64(words[wi+3])
+						} else {
+							if err := reserve(64); err != nil {
+								return err
+							}
+							exactCounts[key] = int64(words[wi+3])
+						}
 					} else {
 						readPreAggStatesWords(words[wi+3:], specs, states)
 						if ag, exists := exactAggs[key]; exists {
 							mergeRadixCensusAggSlices(ag, states, specs, sem)
 						} else {
+							if err := reserve(aggEntryBytes); err != nil {
+								return err
+							}
 							ag = make([]radixAggState, numAggs)
 							copy(ag, states)
 							exactAggs[key] = ag
@@ -1597,7 +2014,14 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 				}
 				key := radixCensusExactI64PairKey{k0: k0, k1: k1, nullMask: km}
 				if plan.countStarOnly {
-					exactCounts[key]++
+					if cur, exists := exactCounts[key]; exists {
+						exactCounts[key] = cur + 1
+					} else {
+						if err := reserve(64); err != nil {
+							return err
+						}
+						exactCounts[key] = 1
+					}
 				} else {
 					for vi := 0; vi < plan.valInputCount; vi++ {
 						valBuf[vi] = words[wi+3+vi]
@@ -1606,6 +2030,9 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 					if ag, exists := exactAggs[key]; exists {
 						updateAggsSlice(ag, specs, recMask, valBuf[:plan.valInputCount], sem)
 					} else {
+						if err := reserve(aggEntryBytes); err != nil {
+							return err
+						}
 						ag = make([]radixAggState, numAggs)
 						initAggsSlice(ag, specs, recMask, valBuf[:plan.valInputCount], sem)
 						exactAggs[key] = ag
@@ -1617,16 +2044,43 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+
+	sortPairKeys := func(keys []radixCensusExactI64PairKey) {
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].nullMask != keys[j].nullMask {
+				return keys[i].nullMask < keys[j].nullMask
+			}
+			if keys[i].k0 != keys[j].k0 {
+				return keys[i].k0 < keys[j].k0
+			}
+			return keys[i].k1 < keys[j].k1
+		})
 	}
 
 	partSeq := int64(partIdx) << uint(4*radixMaxRecursiveDepth)
 	emptyMeta := RowMeta{}
 	numCols := 2 + numAggs
 	if plan.countStarOnly {
-		items := make([]radixTopKItem, 0, len(exactCounts))
-		entryIdx := 0
-		for k, cnt := range exactCounts {
+		if err := reserve(int64(len(exactCounts)) * int64(unsafe.Sizeof(radixCensusExactI64PairKey{}))); err != nil {
+			return nil, 0, err
+		}
+		keys := make([]radixCensusExactI64PairKey, 0, len(exactCounts))
+		for k := range exactCounts {
+			keys = append(keys, k)
+		}
+		sortPairKeys(keys)
+
+		itemsBaseMem := int64(len(keys)) * int64(unsafe.Sizeof(radixTopKItem{}))
+		if err := reserve(itemsBaseMem); err != nil {
+			return nil, 0, err
+		}
+		itemsMem := itemsBaseMem
+
+		items := make([]radixTopKItem, 0, len(keys))
+		for entryIdx, k := range keys {
+			cnt := exactCounts[k]
 			k0Val := NullValue()
 			if k.nullMask&1 == 0 {
 				k0Val = Int64Value(k.k0)
@@ -1642,11 +2096,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 			for oi, ob := range cp.orderBy {
 				v, evalErr := ob.expr.Eval(row, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 				if evalErr != nil {
-					return nil, evalErr
+					return nil, 0, evalErr
 				}
 				orderKeys[oi] = v
 			}
 			memBytes := tupleOwnedBytes(row) + tupleOwnedBytes(orderKeys)
+			if err := reserve(memBytes); err != nil {
+				return nil, 0, err
+			}
+			itemsMem += memBytes
 			items = append(items, radixTopKItem{
 				orderKeys: orderKeys,
 				row:       row,
@@ -1654,14 +2112,32 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 				entryIdx:  entryIdx,
 				memBytes:  memBytes,
 			})
-			entryIdx++
 		}
-		return items, nil
+		if mem != nil {
+			localReserved -= itemsMem
+			return items, itemsMem, nil
+		}
+		return items, 0, nil
 	}
 
-	items := make([]radixTopKItem, 0, len(exactAggs))
-	entryIdx := 0
-	for k, ag := range exactAggs {
+	if err := reserve(int64(len(exactAggs)) * int64(unsafe.Sizeof(radixCensusExactI64PairKey{}))); err != nil {
+		return nil, 0, err
+	}
+	keys := make([]radixCensusExactI64PairKey, 0, len(exactAggs))
+	for k := range exactAggs {
+		keys = append(keys, k)
+	}
+	sortPairKeys(keys)
+
+	itemsBaseMem := int64(len(keys)) * int64(unsafe.Sizeof(radixTopKItem{}))
+	if err := reserve(itemsBaseMem); err != nil {
+		return nil, 0, err
+	}
+	itemsMem := itemsBaseMem
+
+	items := make([]radixTopKItem, 0, len(keys))
+	for entryIdx, k := range keys {
+		ag := exactAggs[k]
 		k0Val := NullValue()
 		if k.nullMask&1 == 0 {
 			k0Val = Int64Value(k.k0)
@@ -1679,11 +2155,15 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 		for oi, ob := range cp.orderBy {
 			v, evalErr := ob.expr.Eval(row, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 			if evalErr != nil {
-				return nil, evalErr
+				return nil, 0, evalErr
 			}
 			orderKeys[oi] = v
 		}
 		memBytes := tupleOwnedBytes(row) + tupleOwnedBytes(orderKeys)
+		if err := reserve(memBytes); err != nil {
+			return nil, 0, err
+		}
+		itemsMem += memBytes
 		items = append(items, radixTopKItem{
 			orderKeys: orderKeys,
 			row:       row,
@@ -1691,9 +2171,12 @@ func (cp *CompiledPlan) verifyCensusKeysInPartitionInt64Pair(
 			entryIdx:  entryIdx,
 			memBytes:  memBytes,
 		})
-		entryIdx++
 	}
-	return items, nil
+	if mem != nil {
+		localReserved -= itemsMem
+		return items, itemsMem, nil
+	}
+	return items, 0, nil
 }
 
 // execDictPreAggTopKCensus executes exact Phase-2a (pure-integer 8-byte key
@@ -1703,7 +2186,7 @@ func (t *radixPartCensusTable) memBytes() int64 {
 	if t == nil {
 		return 0
 	}
-	return int64(cap(t.slots)) * 16
+	return int64(cap(t.slots))*16 + int64(cap(t.wordsScratch))*8
 }
 
 func (cp *CompiledPlan) execDictPreAggTopKCensus(
@@ -1731,6 +2214,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		scratch *ExecutorScratch,
 	) error,
 ) error {
+	radixTopKCensusLastRuns.Add(1)
 	defer func() {
 		if p2Workers > 1 && activeParts >= 64 {
 			var relIdx atomic.Int64
@@ -1757,20 +2241,144 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if p2Workers < 1 {
+		p2Workers = 1
+	}
+
+	mem := &radixCensusMemTracker{
+		collector:     collector,
+		store:         store,
+		pinnedDictMem: pinnedDictMem,
+	}
+	defer mem.releaseAll()
+
+	allNonEmptyParts := func() []int {
+		parts := make([]int, 0, activeParts)
+		for p := 0; p < activeParts; p++ {
+			if store.PartitionRowCount(p) > 0 {
+				parts = append(parts, p)
+			}
+		}
+		return parts
+	}
+
+	runParallelPartitions := func(parts []int) error {
+		if len(parts) == 0 {
+			return nil
+		}
+		if p2Workers <= 1 || len(parts) == 1 {
+			scratch := AcquireExecutorScratch(collector.maxMem)
+			defer scratch.Release()
+			var chunkScratch []byte
+			var reusableTbl *radixPartTable
+			var l2Split *radixL2SubSplitter
+			defer func() {
+				if reusableTbl != nil {
+					releaseRadixPartTable(reusableTbl)
+				}
+				if l2Split != nil {
+					releaseRadixL2SubSplitter(l2Split)
+				}
+			}()
+			for _, p := range parts {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if store.PartitionRowCount(p) == 0 {
+					continue
+				}
+				partSeq := int64(p) << uint(4*radixMaxRecursiveDepth)
+				if err := aggregatePartition(ctx, store, p, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		fbCtx, cancelFB := context.WithCancel(ctx)
+		defer cancelFB()
+		var (
+			nextIdx atomic.Int64
+			fbErr   error
+			fbOnce  sync.Once
+			fbWG    sync.WaitGroup
+		)
+		setFBErr := func(e error) {
+			if e != nil {
+				fbOnce.Do(func() {
+					fbErr = e
+					cancelFB()
+				})
+			}
+		}
+		nw := min(p2Workers, len(parts))
+		for wi := 0; wi < nw; wi++ {
+			fbWG.Add(1)
+			go func() {
+				defer fbWG.Done()
+				scratch := AcquireExecutorScratch(collector.maxMem)
+				defer scratch.Release()
+				var chunkScratch []byte
+				var reusableTbl *radixPartTable
+				var l2Split *radixL2SubSplitter
+				defer func() {
+					if reusableTbl != nil {
+						releaseRadixPartTable(reusableTbl)
+					}
+					if l2Split != nil {
+						releaseRadixL2SubSplitter(l2Split)
+					}
+				}()
+				for {
+					if err := fbCtx.Err(); err != nil {
+						setFBErr(err)
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(parts) {
+						return
+					}
+					p := parts[idx]
+					if store.PartitionRowCount(p) == 0 {
+						continue
+					}
+					partSeq := int64(p) << uint(4*radixMaxRecursiveDepth)
+					if err := aggregatePartition(fbCtx, store, p, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
+						setFBErr(err)
+						return
+					}
+				}
+			}()
+		}
+		fbWG.Wait()
+		return fbErr
+	}
+
 	type partCensusOut struct {
 		cands     []radixCensusCand
 		nextUpper int64
 		distinct  int64
+	}
+	outsBytes := int64(activeParts) * int64(unsafe.Sizeof(partCensusOut{}))
+	if !mem.tryReserve(outsBytes) {
+		radixTopKCensusLastMemFallbacks.Add(1)
+		mem.releaseAll()
+		return runParallelPartitions(allNonEmptyParts())
 	}
 	outs := make([]partCensusOut, activeParts)
 
 	p2Ctx, cancelP2 := context.WithCancel(ctx)
 	defer cancelP2()
 	var (
-		nextPart atomic.Int64
-		p2Err    error
-		errOnce  sync.Once
-		wg       sync.WaitGroup
+		nextPart          atomic.Int64
+		p2Err             error
+		errOnce           sync.Once
+		censusMemExceeded atomic.Bool
+		wg                sync.WaitGroup
 	)
 	setErr := func(e error) {
 		if e != nil {
@@ -1779,6 +2387,10 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				cancelP2()
 			})
 		}
+	}
+	triggerMemFallback := func() {
+		censusMemExceeded.Store(true)
+		cancelP2()
 	}
 
 	preFlag := byte(plan.preAggBit)
@@ -1794,14 +2406,32 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			var chunkScratch []byte
 			var tbl *radixPartCensusTable
 			var accountedHT int64
-			updateHTMem := func(next int64) {
-				if delta := next - accountedHT; delta != 0 {
-					collector.activeHTMem.Add(delta)
-					accountedHT = next
-					if delta > 0 {
-						collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
-					}
+			updateHTMem := func(next int64) bool {
+				delta := next - accountedHT
+				if delta == 0 {
+					return true
 				}
+				if delta > 0 && collector.maxMem > 0 {
+					for {
+						prevHT := collector.activeHTMem.Load()
+						nextHT := prevHT + delta
+						if store.LiveMemBytes()+nextHT > collector.maxMem {
+							return false
+						}
+						if collector.activeHTMem.CompareAndSwap(prevHT, nextHT) {
+							break
+						}
+					}
+					accountedHT = next
+					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
+					return true
+				}
+				collector.activeHTMem.Add(delta)
+				accountedHT = next
+				if delta > 0 {
+					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
+				}
+				return true
 			}
 			defer func() {
 				updateHTMem(0)
@@ -1810,6 +2440,12 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				}
 			}()
 			for {
+				if err := p2Ctx.Err(); err != nil {
+					if !censusMemExceeded.Load() {
+						setErr(err)
+					}
+					return
+				}
 				p := int(nextPart.Add(1) - 1)
 				if p >= activeParts {
 					return
@@ -1818,34 +2454,68 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				if rc == 0 {
 					continue
 				}
-				if tbl == nil {
-					tbl = acquireRadixPartCensusTable(int(rc), partBudget)
-				} else {
-					tbl.reset(int(rc), partBudget)
-				}
-				updateHTMem(tbl.memBytes())
-				err := store.ForEachChunk(p, &chunkScratch, func(ch []byte) error {
-					switch {
-					case plan.dictPreAggStr:
-						return tbl.consumeChunk(p2Ctx, ch, partBudget)
-					case plan.shape == radixShapeInt64String:
-						return tbl.consumeChunkI64Str(p2Ctx, ch, preFlag, allowDictRef, partBudget)
-					case plan.shape == radixShapeInt64Int64String:
-						return tbl.consumeChunkI64I64Str(p2Ctx, ch, preFlag, allowDictRef, partBudget)
-					default:
-						return tbl.consumeChunkInt64Pair(p2Ctx, ch, fixedW, preFlag, preFixedW, allowPackedI32, partBudget)
+				censusPartBudget := partBudget
+				if collector.maxMem > 0 {
+					avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load()
+					if avail < 1024 {
+						triggerMemFallback()
+						return
 					}
-				})
-				updateHTMem(tbl.memBytes())
-				if err != nil {
-					setErr(err)
+					perW := avail / int64(p2Workers)
+					if perW < 1024 {
+						perW = 1024
+					}
+					if censusPartBudget <= 0 || perW < censusPartBudget {
+						censusPartBudget = perW
+					}
+				}
+				if tbl == nil {
+					tbl = acquireRadixPartCensusTable(int(rc), censusPartBudget)
+				} else {
+					tbl.reset(int(rc), censusPartBudget)
+				}
+				if !updateHTMem(tbl.memBytes()) {
+					triggerMemFallback()
 					return
 				}
+				if !tbl.overflow {
+					err := store.ForEachChunk(p, &chunkScratch, func(ch []byte) error {
+						switch {
+						case plan.dictPreAggStr:
+							return tbl.consumeChunk(p2Ctx, ch, censusPartBudget)
+						case plan.shape == radixShapeInt64String:
+							return tbl.consumeChunkI64Str(p2Ctx, ch, preFlag, allowDictRef, censusPartBudget)
+						case plan.shape == radixShapeInt64Int64String:
+							return tbl.consumeChunkI64I64Str(p2Ctx, ch, preFlag, allowDictRef, censusPartBudget)
+						default:
+							return tbl.consumeChunkInt64Pair(p2Ctx, ch, fixedW, preFlag, preFixedW, allowPackedI32, censusPartBudget)
+						}
+					})
+					if !updateHTMem(tbl.memBytes()) {
+						triggerMemFallback()
+						return
+					}
+					if err != nil && !errors.Is(err, errCensusOverflow) {
+						if !censusMemExceeded.Load() {
+							setErr(err)
+						}
+						return
+					}
+				}
 				cands, nextUpper := tbl.extractTopK(p, keep)
+				candBytes := int64(cap(cands)) * int64(unsafe.Sizeof(radixCensusCand{}))
+				if !mem.tryReserve(candBytes) {
+					triggerMemFallback()
+					return
+				}
+				distinct := int64(tbl.count)
+				if tbl.overflow {
+					distinct = 0
+				}
 				outs[p] = partCensusOut{
 					cands:     cands,
 					nextUpper: nextUpper,
-					distinct:  int64(tbl.count),
+					distinct:  distinct,
 				}
 			}
 		}()
@@ -1854,10 +2524,163 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	if p2Err != nil {
 		return p2Err
 	}
+	if censusMemExceeded.Load() {
+		radixTopKCensusLastMemFallbacks.Add(1)
+		outs = nil
+		mem.releaseAll()
+		return runParallelPartitions(allNonEmptyParts())
+	}
+
+	// Upfront check: when census results show that a large fraction of
+	// non-empty partitions require full aggregation (e.g. sentinel-dominated
+	// all-equal-count or overflow-heavy workloads), route all partitions
+	// through the parallel legacy worker loop instead of aggregating them
+	// serially on one goroutine in Phase 2b.
+	singleOrderBy := len(cp.orderBy) == 1
+	fullTieBreak := cp.orderByCoversAllGroupKeys(plan)
+
+	var nonEmptyParts int
+	var totalCandCount int
+	var kthStack [16]int64
+	var kthHeap []int64
+	if keep <= len(kthStack) {
+		kthHeap = kthStack[:0]
+	} else {
+		kthHeap = make([]int64, 0, keep)
+	}
+	pushKth := func(v int64) {
+		if len(kthHeap) < keep {
+			kthHeap = append(kthHeap, v)
+			i := len(kthHeap) - 1
+			for i > 0 {
+				parent := (i - 1) >> 1
+				if kthHeap[i] >= kthHeap[parent] {
+					break
+				}
+				kthHeap[i], kthHeap[parent] = kthHeap[parent], kthHeap[i]
+				i = parent
+			}
+			return
+		}
+		if v <= kthHeap[0] {
+			return
+		}
+		kthHeap[0] = v
+		n := len(kthHeap)
+		i := 0
+		for {
+			l := (i << 1) + 1
+			if l >= n {
+				break
+			}
+			best := l
+			if r := l + 1; r < n && kthHeap[r] < kthHeap[l] {
+				best = r
+			}
+			if kthHeap[i] <= kthHeap[best] {
+				break
+			}
+			kthHeap[i], kthHeap[best] = kthHeap[best], kthHeap[i]
+			i = best
+		}
+	}
+
+	for p := 0; p < activeParts; p++ {
+		if store.PartitionRowCount(p) == 0 {
+			continue
+		}
+		nonEmptyParts++
+		o := outs[p]
+		totalCandCount += len(o.cands)
+		if o.nextUpper > 0 && (len(o.cands) == 0 || !o.cands[0].isSentinel) {
+			totalCandCount++
+		}
+		for _, c := range o.cands {
+			if !c.isSentinel {
+				pushKth(c.upper)
+			}
+		}
+	}
+
+	var kthCandUpper int64
+	hasKeepCands := len(kthHeap) >= keep
+	if hasKeepCands && len(kthHeap) > 0 {
+		kthCandUpper = kthHeap[0]
+	}
+
+	var fullAggParts int
+	if p2Workers > 1 && nonEmptyParts >= 2 {
+		if !singleOrderBy {
+			for p := 0; p < activeParts; p++ {
+				if store.PartitionRowCount(p) == 0 {
+					continue
+				}
+				o := outs[p]
+				isOverflow := len(o.cands) == 1 && o.cands[0].isSentinel
+				if isOverflow || (o.nextUpper > 0 && (!hasKeepCands || o.nextUpper >= kthCandUpper)) {
+					fullAggParts++
+				}
+			}
+		} else {
+			aboveKth := 0
+			for p := 0; p < activeParts; p++ {
+				for _, c := range outs[p].cands {
+					if !c.isSentinel && c.upper > kthCandUpper {
+						aboveKth++
+					}
+				}
+			}
+			needAtKth := keep - aboveKth
+			for p := 0; p < activeParts; p++ {
+				if store.PartitionRowCount(p) == 0 {
+					continue
+				}
+				o := outs[p]
+				isOverflow := len(o.cands) == 1 && o.cands[0].isSentinel
+				if isOverflow {
+					fullAggParts++
+					continue
+				}
+				if needAtKth > 0 {
+					atKth := 0
+					for _, c := range o.cands {
+						if !c.isSentinel && c.upper == kthCandUpper {
+							atKth++
+						}
+					}
+					if (o.nextUpper > 0 && (!hasKeepCands || o.nextUpper >= kthCandUpper)) || atKth >= 2 {
+						fullAggParts++
+					}
+					needAtKth -= atKth
+					if o.nextUpper == kthCandUpper {
+						needAtKth--
+					}
+				}
+			}
+		}
+		if fullAggParts >= max(2, nonEmptyParts/2) {
+			radixTopKCensusLastParallelFallback.Add(1)
+			outs = nil
+			mem.releaseAll()
+			return runParallelPartitions(allNonEmptyParts())
+		}
+	}
 
 	// Phase 2b: Certified max-heap verification.
+	heapBytes := int64(totalCandCount) * int64(unsafe.Sizeof(radixCensusCand{}))
+	trackBytes := int64(activeParts) * 2
+	if !fullTieBreak {
+		trackBytes += int64(activeParts) * 8
+	}
+	if !mem.tryReserve(heapBytes + trackBytes) {
+		radixTopKCensusLastMemFallbacks.Add(1)
+		outs = nil
+		mem.releaseAll()
+		return runParallelPartitions(allNonEmptyParts())
+	}
+
 	var totalDistinct int64
-	candHeap := make(radixCensusMaxHeap, 0, activeParts*min(keep, 4))
+	candHeap := make(radixCensusMaxHeap, 0, totalCandCount)
 	for p := 0; p < activeParts; p++ {
 		o := outs[p]
 		totalDistinct += o.distinct
@@ -1889,32 +2712,162 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 	}()
 
-	singleOrderBy := len(cp.orderBy) == 1
 	sentineled := make([]bool, activeParts)
 	verifiedPart := make([]bool, activeParts)
+	var partMaxTiedCount []int64
+	if !fullTieBreak {
+		partMaxTiedCount = make([]int64, activeParts)
+	}
+
+	stripPartitionsFromTopK := func(stripSet []bool) error {
+		kept := make([]radixTopKItem, 0, len(collector.topKHeap))
+		for _, it := range collector.topKHeap {
+			pIdx := int(it.partSeq >> uint(4*radixMaxRecursiveDepth))
+			if pIdx < 0 || pIdx >= len(stripSet) || !stripSet[pIdx] {
+				kept = append(kept, it)
+			}
+		}
+		if len(kept) == len(collector.topKHeap) {
+			return nil
+		}
+		collector.topKHeap = collector.topKHeap[:0]
+		collector.topKMem = 0
+		collector.globalBound.Store(nil)
+		for _, it := range kept {
+			if err := collector.pushGlobalTopKLocked(it); err != nil {
+				return err
+			}
+		}
+		mem.topKMem.Store(collector.topKMem)
+		return nil
+	}
+
+	stripSinglePartFromTopK := func(partIdx int) error {
+		kept := make([]radixTopKItem, 0, len(collector.topKHeap))
+		for _, it := range collector.topKHeap {
+			if int(it.partSeq>>uint(4*radixMaxRecursiveDepth)) != partIdx {
+				kept = append(kept, it)
+			}
+		}
+		if len(kept) == len(collector.topKHeap) {
+			return nil
+		}
+		collector.topKHeap = collector.topKHeap[:0]
+		collector.topKMem = 0
+		collector.globalBound.Store(nil)
+		for _, it := range kept {
+			if err := collector.pushGlobalTopKLocked(it); err != nil {
+				return err
+			}
+		}
+		mem.topKMem.Store(collector.topKMem)
+		return nil
+	}
+
+	partMaxUpper := func(p int) int64 {
+		o := outs[p]
+		m := o.nextUpper
+		for _, c := range o.cands {
+			if c.upper > m {
+				m = c.upper
+			}
+		}
+		return m
+	}
+
+	fallbackRemainingParallel := func(includeAll bool, minUpper int64, isMemFallback bool) error {
+		parts := make([]int, 0, activeParts)
+		stripSet := make([]bool, activeParts)
+		anyStrip := false
+		for p := 0; p < activeParts; p++ {
+			if sentineled[p] || store.PartitionRowCount(p) == 0 {
+				continue
+			}
+			if !includeAll && partMaxUpper(p) < minUpper {
+				continue
+			}
+			parts = append(parts, p)
+			sentineled[p] = true
+			collector.totalGroups.Add(-outs[p].distinct)
+			if verifiedPart[p] {
+				stripSet[p] = true
+				anyStrip = true
+			}
+		}
+		if anyStrip {
+			if err := stripPartitionsFromTopK(stripSet); err != nil {
+				return err
+			}
+		}
+		if reusableTbl != nil {
+			releaseRadixPartTable(reusableTbl)
+			reusableTbl = nil
+		}
+		if l2Split != nil {
+			releaseRadixL2SubSplitter(l2Split)
+			l2Split = nil
+		}
+		outs = nil
+		candHeap = nil
+		mem.releaseAll()
+		if isMemFallback {
+			radixTopKCensusLastMemFallbacks.Add(1)
+		} else {
+			radixTopKCensusLastParallelFallback.Add(1)
+		}
+		return runParallelPartitions(parts)
+	}
+
+	serialSentinels := 0
 	for len(candHeap) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		x := heap.Pop(&candHeap).(radixCensusCand)
-		// When ORDER BY has only COUNT(*) DESC (no tie-breaking secondary keys),
-		// any candidate with upper <= exactMin cannot strictly beat the Kth
-		// verified winner. When secondary ORDER BY keys exist, strict `<`
-		// guarantees every tied candidate is verified and passed to compareTopK.
+		// Keep equal-count candidates eligible so tie-breakers (secondary
+		// ORDER BY keys or radix collector partSeq/entryIdx) match
+		// aggregatePartition exactly. For single COUNT(*) DESC ORDER BY, a
+		// candidate at upper == exactMin from a strictly higher partIdx can
+		// never beat topKHeap[0] in compareTopK.
 		if len(collector.topKHeap) >= keep && len(collector.topKHeap[0].orderKeys) > 0 {
 			exactMin := collector.topKHeap[0].orderKeys[0].I64
-			if singleOrderBy {
-				if x.upper <= exactMin {
-					break
-				}
-			} else if x.upper < exactMin {
+			if x.upper < exactMin {
 				break
+			}
+			if singleOrderBy && x.upper == exactMin {
+				worstPartIdx := int(collector.topKHeap[0].partSeq >> uint(4*radixMaxRecursiveDepth))
+				if x.partIdx > worstPartIdx {
+					if x.isSentinel {
+						break
+					}
+					continue
+				}
 			}
 		}
 		if sentineled[x.partIdx] {
 			continue
 		}
-		if x.isSentinel {
+		treatAsSentinel := x.isSentinel || (outs[x.partIdx].nextUpper > 0 && outs[x.partIdx].nextUpper >= x.upper)
+		if treatAsSentinel {
+			if p2Workers > 1 && serialSentinels >= p2Workers {
+				var minUpper int64
+				includeAll := len(collector.topKHeap) < keep
+				if !includeAll && len(collector.topKHeap[0].orderKeys) > 0 {
+					minUpper = collector.topKHeap[0].orderKeys[0].I64
+				}
+				return fallbackRemainingParallel(includeAll, minUpper, false)
+			}
+			sentinelBudget := partBudget
+			if collector.maxMem > 0 {
+				avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load() - collector.topKMem
+				if avail < 16*1024 {
+					return fallbackRemainingParallel(true, 0, true)
+				}
+				if sentinelBudget <= 0 || avail < sentinelBudget {
+					sentinelBudget = avail
+				}
+			}
+			serialSentinels++
 			sentineled[x.partIdx] = true
 			// Replace this partition's census group count with the exact count
 			// harvested by aggregatePartition below.
@@ -1922,26 +2875,16 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			// Strip any earlier individually verified candidates from this
 			// partition BEFORE running full exact harvest so duplicates from a
 			// 56-bit hash collision can never evict valid groups from topKHeap.
+			if verifiedPart[x.partIdx] {
+				if err := stripSinglePartFromTopK(x.partIdx); err != nil {
+					return err
+				}
+			}
 			partSeq := int64(x.partIdx) << uint(4*radixMaxRecursiveDepth)
-			kept := make([]radixTopKItem, 0, len(collector.topKHeap))
-			for _, it := range collector.topKHeap {
-				if it.partSeq != partSeq {
-					kept = append(kept, it)
-				}
-			}
-			if len(kept) != len(collector.topKHeap) {
-				collector.topKHeap = collector.topKHeap[:0]
-				collector.topKMem = 0
-				collector.globalBound.Store(nil)
-				for _, it := range kept {
-					if err := collector.pushGlobalTopKLocked(it); err != nil {
-						return err
-					}
-				}
-			}
-			if err := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
+			if err := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, sentinelBudget, &reusableTbl, &l2Split, &chunkScratch, scratch); err != nil {
 				return err
 			}
+			mem.topKMem.Store(collector.topKMem)
 			continue
 		}
 		if verifiedPart[x.partIdx] {
@@ -1950,6 +2893,10 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		verifiedPart[x.partIdx] = true
 		// Batch every non-sentinel candidate in this partition into one scan
 		// so a partition supplying many winners is never rescanned up to K times.
+		wantKeysBytes := int64(len(outs[x.partIdx].cands)) * 8
+		if !mem.tryReserve(wantKeysBytes) {
+			return fallbackRemainingParallel(true, 0, true)
+		}
 		wantKeys := make([]uint64, 0, len(outs[x.partIdx].cands))
 		for _, c := range outs[x.partIdx].cands {
 			if !c.isSentinel {
@@ -1957,27 +2904,86 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 		}
 		var (
-			items []radixTopKItem
-			err   error
+			items    []radixTopKItem
+			itemsMem int64
+			err      error
 		)
 		switch {
 		case plan.dictPreAggStr:
-			items, err = cp.verifyCensusKeysInPartition(ctx, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch)
+			items, itemsMem, err = cp.verifyCensusKeysInPartition(ctx, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch, mem)
 		case plan.shape == radixShapeInt64String:
-			items, err = cp.verifyCensusKeysInPartitionI64Str(ctx, plan, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch)
+			items, itemsMem, err = cp.verifyCensusKeysInPartitionI64Str(ctx, plan, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch, mem)
 		case plan.shape == radixShapeInt64Int64String:
-			items, err = cp.verifyCensusKeysInPartitionI64I64Str(ctx, plan, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch)
+			items, itemsMem, err = cp.verifyCensusKeysInPartitionI64I64Str(ctx, plan, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch, mem)
 		default:
-			items, err = cp.verifyCensusKeysInPartitionInt64Pair(ctx, plan, store, x.partIdx, wantKeys, &chunkScratch, scratch)
+			items, itemsMem, err = cp.verifyCensusKeysInPartitionInt64Pair(ctx, plan, store, x.partIdx, wantKeys, &chunkScratch, scratch, mem)
+		}
+		mem.release(wantKeysBytes)
+		if errors.Is(err, errCensusMemExceeded) {
+			return fallbackRemainingParallel(true, 0, true)
 		}
 		if err != nil {
 			return err
 		}
+		if !fullTieBreak {
+			partMaxTiedCount[x.partIdx] = cp.maxTiedOrderKeyCount(items, singleOrderBy)
+		}
 		for _, it := range items {
 			if err := collector.pushGlobalTopKLocked(it); err != nil {
+				mem.release(itemsMem)
 				return err
 			}
 		}
+		mem.topKMem.Store(collector.topKMem)
+		mem.release(itemsMem)
 	}
+
+	// If ORDER BY does not uniquely identify every group key, any verified
+	// partition with equal-orderKey items at or above the final Top-K cutoff
+	// must fall back to aggregatePartition so exact (subPartSeq, entryIdx)
+	// tie-break order matches census-disabled execution across LIMIT/OFFSET.
+	if !fullTieBreak {
+		var tieParts []int
+		fullHeap := len(collector.topKHeap) >= keep && len(collector.topKHeap[0].orderKeys) > 0
+		var finalExactMin int64
+		var worstPartIdx int
+		if fullHeap {
+			finalExactMin = collector.topKHeap[0].orderKeys[0].I64
+			worstPartIdx = int(collector.topKHeap[0].partSeq >> uint(4*radixMaxRecursiveDepth))
+		}
+		for p := 0; p < activeParts; p++ {
+			if !verifiedPart[p] || sentineled[p] || partMaxTiedCount[p] <= 0 {
+				continue
+			}
+			if !fullHeap || partMaxTiedCount[p] > finalExactMin ||
+				(partMaxTiedCount[p] == finalExactMin && (!singleOrderBy || p <= worstPartIdx)) {
+				tieParts = append(tieParts, p)
+			}
+		}
+		if len(tieParts) > 0 {
+			stripSet := make([]bool, activeParts)
+			for _, p := range tieParts {
+				sentineled[p] = true
+				stripSet[p] = true
+				collector.totalGroups.Add(-outs[p].distinct)
+			}
+			if err := stripPartitionsFromTopK(stripSet); err != nil {
+				return err
+			}
+			if reusableTbl != nil {
+				releaseRadixPartTable(reusableTbl)
+				reusableTbl = nil
+			}
+			if l2Split != nil {
+				releaseRadixL2SubSplitter(l2Split)
+				l2Split = nil
+			}
+			outs = nil
+			candHeap = nil
+			mem.releaseAll()
+			return runParallelPartitions(tieParts)
+		}
+	}
+
 	return nil
 }

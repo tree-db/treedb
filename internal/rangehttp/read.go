@@ -14,6 +14,7 @@ import (
 var (
 	ErrStale           = errors.New("objstore: remote snapshot stale")
 	ErrMissingETag     = fmt.Errorf("%w: missing ETag", ErrStale)
+	ErrRangeIgnored    = fmt.Errorf("%w: server ignored Range (HTTP 200)", ErrStale)
 	ErrContentEncoding = fmt.Errorf("%w: unexpected content encoding", ErrStale)
 	ErrUnavailable     = errors.New("remote range unavailable")
 )
@@ -59,7 +60,10 @@ func Read(ctx context.Context, offset, length, size int64, etag string, fetch Fe
 		if server {
 			return Result{}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
 		}
-		if status != 206 {
+		if status == http.StatusOK {
+			return Result{}, ErrRangeIgnored
+		}
+		if status != http.StatusPartialContent {
 			return Result{}, fmt.Errorf("%w: expected HTTP 206, got %d", ErrStale, status)
 		}
 		return validate(resp, offset, end, size, etag)

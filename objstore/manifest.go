@@ -251,11 +251,6 @@ type RoutedStreamGetWithETagBackend interface {
 	OpenGetWithETagRouted(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
 }
 
-// maxBufferedInventoryVerifyBytes caps buffered full-read fallback during
-// inventory-backed verification when no bounded streaming or range verifier is
-// usable.
-var maxBufferedInventoryVerifyBytes int64 = 64 << 20
-
 type (
 	inventoryBoundedVerifyKey struct{}
 	skipRangeRetryKey         struct{}
@@ -292,9 +287,9 @@ func shouldSkipRangeRetry(ctx context.Context) bool {
 }
 
 // errRangeValidatorUnavailable marks a strict strong-ETag range verification
-// failure caused solely by an unavailable validator (ErrMissingETag, empty, or
-// weak response ETag), as distinct from a genuine validator, size, or digest
-// mismatch.
+// failure caused solely by an unavailable validator (ErrMissingETag,
+// ErrRangeIgnored, empty, or weak response ETag), as distinct from a genuine
+// validator, size, or digest mismatch.
 var errRangeValidatorUnavailable = errors.New("objstore: range response missing strong ETag")
 
 // RoutedVerifiedRangeBackend is optionally implemented by wrapper backends
@@ -321,7 +316,7 @@ func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKe
 		}
 		resp, vrErr := rangeFn(ctx, off, chunkLen, expectedSize, verifiedETag)
 		if vrErr != nil {
-			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) || errors.Is(vrErr, rangehttp.ErrRangeIgnored) {
 				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w: %w", fullKey, vrErr, errRangeValidatorUnavailable, ErrPreconditionFailed)
 			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
@@ -458,8 +453,8 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 
 func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
-	if isInventoryBoundedVerify(ctx) && maxBufferedInventoryVerifyBytes >= 0 && expectedSize > maxBufferedInventoryVerifyBytes {
-		return "", fmt.Errorf("objstore: inventory verification for %q (%d bytes) exceeds buffered fallback limit (%d bytes); backend must implement a bounded streaming or verified range verifier: %w", fullKey, expectedSize, maxBufferedInventoryVerifyBytes, errors.ErrUnsupported)
+	if isInventoryBoundedVerify(ctx) {
+		return "", fmt.Errorf("objstore: inventory verification for %q requires a bounded streaming or verified range verifier (buffered full reads cannot bound response allocation): %w", fullKey, errors.ErrUnsupported)
 	}
 	_, isBuiltin := isKnownGetWithETagBackend(b)
 	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
@@ -739,8 +734,8 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, false)
 			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
-				if strings.Contains(vrErr.Error(), "got 200") {
-					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+				if errors.Is(vrErr, rangehttp.ErrRangeIgnored) {
+					return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
 				}
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
 			}

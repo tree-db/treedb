@@ -2875,23 +2875,37 @@ func TestMeteredCustomVR_IndependentRoutedETagInterfaces(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// (a) Inner implements only RoutedGetWithETagBackend (no GetWithETagBackend).
+	// (a) Inner implements only RoutedGetWithETagBackend (no GetWithETagBackend
+	// or streaming/range verifier): inventory-backed staging must reject
+	// buffered-only verification with ErrUnsupported without calling
+	// GetWithETagRouted, while meter still independently forwards
+	// RoutedGetWithETagBackend for non-inventory callers.
 	innerGWE := &vrOnlyRoutedGWE{inner: objstore.NewMemoryBackend()}
 	wantETag, err := innerGWE.inner.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
 	if err != nil {
 		t.Fatalf("seed innerGWE: %v", err)
 	}
 	wGWE, mbGWE := WrapBackend(innerGWE, Meta{Provider: "custom"})
-	mGWE, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wGWE, "pfx", nil, objstore.PublishOptions{
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wGWE, "pfx", nil, objstore.PublishOptions{
 		SnapshotID:  "snap-routed-gwe-only",
 		Inventory:   inv,
 		Concurrency: 1,
-	})
-	if err != nil {
-		t.Fatalf("StageIncrementalSnapshot(vrOnlyRoutedGWE): %v", err)
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(vrOnlyRoutedGWE) err=%v, want ErrUnsupported", err)
 	}
-	if innerGWE.calls != 1 || len(mGWE.RemoteSegments) != 1 || mGWE.RemoteSegments[0].ETag != wantETag {
-		t.Fatalf("vrOnlyRoutedGWE calls=%d segs=%+v wantETag=%q", innerGWE.calls, mGWE.RemoteSegments, wantETag)
+	if innerGWE.calls != 0 {
+		t.Fatalf("vrOnlyRoutedGWE buffered calls=%d during inventory verify, want 0", innerGWE.calls)
+	}
+	rgwe, ok := wGWE.(objstore.RoutedGetWithETagBackend)
+	if !ok {
+		t.Fatalf("wrapped vrOnlyRoutedGWE does not expose RoutedGetWithETagBackend")
+	}
+	gotData, gotETag, err := rgwe.GetWithETagRouted(ctx, segKey)
+	if err != nil || !bytes.Equal(gotData, segData) || gotETag != wantETag {
+		t.Fatalf("GetWithETagRouted got=(len=%d, %q, %v), want (len=%d, %q, nil)", len(gotData), gotETag, err, len(segData), wantETag)
+	}
+	if innerGWE.calls != 1 {
+		t.Fatalf("vrOnlyRoutedGWE calls=%d, want 1", innerGWE.calls)
 	}
 	if st := mbGWE.Snapshot().Ops[OpGetWithETag]; st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
 		t.Fatalf("vrOnlyRoutedGWE OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
@@ -3104,6 +3118,9 @@ func (w keyRewriteFSMeterWrapper) Get(ctx context.Context, key string) ([]byte, 
 }
 func (w keyRewriteFSMeterWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	return w.FSBackend.GetWithETag(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.FSBackend.OpenGetWithETag(ctx, w.prefix+key)
 }
 
 func TestMeteredKeyRewriteFSWrapper_DoesNotPromoteSinglePass(t *testing.T) {

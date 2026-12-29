@@ -3759,14 +3759,10 @@ func TestReview6545460978_EdgeCases(t *testing.T) {
 	data := []byte("review-6545460978-payload-bytes")
 	sha := sha256HexBytes(data)
 
-	// 1. PRRT_kwDOWSOVKs7KBz4D: inventory verification exceeding buffered cap
-	// rejects without calling Get or GetWithETagRouted; non-inventory callers
-	// stay allowed.
+	// 1. PRRT_kwDOWSOVKs7KBz4D / PRRT_kwDOWSOVKs7KDY--: inventory verification
+	// rejects buffered-only backends even for small expectedSize without calling
+	// Get or GetWithETagRouted; non-inventory callers stay allowed.
 	t.Run("inventory_buffered_cap_rejects_without_full_read", func(t *testing.T) {
-		origCap := maxBufferedInventoryVerifyBytes
-		maxBufferedInventoryVerifyBytes = int64(len(data)) - 1
-		t.Cleanup(func() { maxBufferedInventoryVerifyBytes = origCap })
-
 		mem := NewMemoryBackend()
 		if err := mem.Put(ctx, "seg", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put: %v", err)
@@ -3854,4 +3850,70 @@ func TestReview6545460978_EdgeCases(t *testing.T) {
 			t.Fatalf("sv=%d routedRange=%d routedFull=%d, want (1, 1, 0)", b.svRangeCalls, b.routedRangeCalls, b.routedFullCalls)
 		}
 	})
+}
+
+func TestReview6546309586_RangeIgnoredTypedError(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KDY-2: rangehttp.ErrRangeIgnored matches ErrStale and
+	// drives routed full-read fallback in both strict and non-strict modes,
+	// while a genuine ErrStale whose message happens to contain "got 200"
+	// fails closed without calling GetWithETagRouted.
+	if !errors.Is(rangehttp.ErrRangeIgnored, rangehttp.ErrStale) {
+		t.Fatalf("ErrRangeIgnored must match ErrStale")
+	}
+
+	ctx := context.Background()
+	data := []byte("review-6546309586-range-ignored")
+	sha := sha256HexBytes(data)
+
+	t.Run("http_backend_returns_ErrRangeIgnored_on_200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("ETag", `"ignored-range"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		}))
+		defer srv.Close()
+		hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		_, err := hb.GetRangeVerified(ctx, "seg", 0, int64(len(data)), int64(len(data)), `"ignored-range"`)
+		if !errors.Is(err, rangehttp.ErrRangeIgnored) || !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("err=%v, want both ErrRangeIgnored and ErrRemoteSnapshotStale", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		requireETag bool
+		rangeErr    error
+		fullETag    string
+		wantSuccess bool
+		wantFull    int
+	}{
+		{name: "strict_range_ignored_falls_back_once", requireETag: true, rangeErr: rangehttp.ErrRangeIgnored, fullETag: `"strong-full"`, wantSuccess: true, wantFull: 1},
+		{name: "nonstrict_range_ignored_falls_back_once", requireETag: false, rangeErr: rangehttp.ErrRangeIgnored, fullETag: `"strong-full"`, wantSuccess: true, wantFull: 1},
+		{name: "strict_stale_text_got200_does_not_fall_back", requireETag: true, rangeErr: fmt.Errorf("%w: header value got 200", ErrRemoteSnapshotStale), fullETag: `"strong-full"`, wantFull: 0},
+		{name: "nonstrict_stale_text_got200_does_not_fall_back", requireETag: false, rangeErr: fmt.Errorf("%w: header value got 200", ErrRemoteSnapshotStale), fullETag: `"strong-full"`, wantFull: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := NewMemoryBackend()
+			if err := mem.Put(ctx, "seg", data, "application/octet-stream"); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			b := &review6545460978Backend{
+				inner:          mem,
+				routedRangeErr: tc.rangeErr,
+				routedFullETag: tc.fullETag,
+			}
+			got, err := verifyExistingObjectSHA256Mode(ctx, b, "seg", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, true, tc.requireETag)
+			if tc.wantSuccess {
+				if err != nil || got != tc.fullETag {
+					t.Fatalf("got=(%q, %v), want (%q, nil)", got, err, tc.fullETag)
+				}
+			} else if !errors.Is(err, ErrPreconditionFailed) {
+				t.Fatalf("err=%v, want ErrPreconditionFailed", err)
+			}
+			if b.routedFullCalls != tc.wantFull {
+				t.Fatalf("routedFullCalls=%d, want %d", b.routedFullCalls, tc.wantFull)
+			}
+		})
+	}
 }

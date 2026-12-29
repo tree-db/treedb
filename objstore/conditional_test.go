@@ -2880,6 +2880,9 @@ type wrappedHTTPBackend struct {
 func (w *wrappedHTTPBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	return w.HTTPBackend.GetWithETag(ctx, key)
 }
+func (w *wrappedHTTPBackend) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.HTTPBackend.OpenGetWithETag(ctx, key)
+}
 
 func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
 	// Item 2 / #5074529100: a wrapped *HTTPBackend (not matching direct
@@ -2964,7 +2967,7 @@ func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
 		t.Fatalf("StageIncrementalSnapshot: %v", err)
 	}
 	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].ETag != segETag {
-		t.Fatalf("RemoteSegments=%+v, want ETag %q from GetWithETagRouted", manifest.RemoteSegments, segETag)
+		t.Fatalf("RemoteSegments=%+v, want ETag %q from OpenGetWithETagRouted", manifest.RemoteSegments, segETag)
 	}
 }
 
@@ -3616,6 +3619,9 @@ func (w noStreamHTTPWrapper) PutReaderIfAbsent(context.Context, string, io.Reade
 func (w noStreamHTTPWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	return w.HTTPBackend.GetWithETag(ctx, key)
 }
+func (w noStreamHTTPWrapper) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.HTTPBackend.OpenGetWithETag(ctx, key)
+}
 
 func TestStageIncrementalSnapshot_ConditionalPutMissingETagVerifiesViaGET(t *testing.T) {
 	// PRRT_kwDOWSOVKs7JrurZ: HTTP 2xx conditional PUT committing without ETag
@@ -3834,6 +3840,9 @@ func (w keyRewriteFSWrapper) Get(ctx context.Context, key string) ([]byte, error
 }
 func (w keyRewriteFSWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	return w.FSBackend.GetWithETag(ctx, w.prefix+key)
+}
+func (w keyRewriteFSWrapper) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.FSBackend.OpenGetWithETag(ctx, w.prefix+key)
 }
 
 func TestStageIncrementalSnapshot_KeyRewriteFSWrapperDoesNotPromoteSinglePass(t *testing.T) {

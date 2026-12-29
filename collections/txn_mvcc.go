@@ -3678,6 +3678,7 @@ type Transaction struct {
 	opts                   TransactionOptions
 	colInlineCount         uint8
 	hasRowLocks            bool
+	publishedEarlyWrites   bool
 	rowLocksPoolTier       uint8
 	rowLockCountsOversized bool
 	borrowedMatClosed      bool
@@ -7921,7 +7922,7 @@ func (tx *Transaction) HasRowLocks() bool {
 }
 
 func (tx *Transaction) shouldValidateReadOnlyCommitLocked() bool {
-	return tx.opts.TrackReadSet || tx.hasRowLocks
+	return tx.opts.TrackReadSet || tx.hasRowLocks || (tx.publishedEarlyWrites && tx.opts.Isolation == IsolationSerializable)
 }
 
 // Abort releases all pinned read views and staged buffers with zero side
@@ -12816,6 +12817,9 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if st := tx.lookupColLocked(name); st != nil {
+		if st.hasWrites || st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			tx.publishedEarlyWrites = true
+		}
 		if st.view != nil {
 			_ = st.view.releasePooled()
 			st.view = nil
@@ -13020,6 +13024,59 @@ func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *Collec
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	return tx.captureFreshnessExpectationLocked(expectedMgr, name, identityOnly)
+}
+
+func (tx *Transaction) captureReadDependencyFreshnessExpectationsForManager(expectedMgr *CollectionManager, excludeTargets map[string]struct{}) ([]txnCollectionFreshnessExpectation, error) {
+	if tx == nil {
+		return nil, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil, ErrTxnClosed
+	}
+	if tx.manager == nil || tx.manager.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	if expectedMgr != nil && !expectedMgr.sameBackingDB(tx.manager) {
+		return nil, fmt.Errorf("%w: transaction belongs to a different database", ErrTxnConflict)
+	}
+	if !tx.shouldValidateReadsLocked() {
+		return nil, nil
+	}
+	var names []string
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if st == nil || st.stagedCreated || st.stagedDropped {
+			return true
+		}
+		if _, excluded := excludeTargets[name]; excluded {
+			return true
+		}
+		if len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned) {
+			names = append(names, name)
+		}
+		return true
+	})
+	if len(names) == 0 {
+		return nil, nil
+	}
+	sort.Strings(names)
+	out := make([]txnCollectionFreshnessExpectation, 0, len(names))
+	for _, name := range names {
+		exp, _, err := tx.captureFreshnessExpectationLocked(expectedMgr, name, false)
+		if err != nil {
+			return nil, err
+		}
+		if !exp.active {
+			return nil, ErrTxnConflict
+		}
+		out = append(out, exp)
+	}
+	return out, nil
+}
+
+func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *CollectionManager, name string, identityOnly bool) (txnCollectionFreshnessExpectation, *Collection, error) {
 	if tx.closed {
 		return txnCollectionFreshnessExpectation{}, nil, ErrTxnClosed
 	}

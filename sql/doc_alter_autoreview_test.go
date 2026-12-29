@@ -2099,3 +2099,118 @@ func TestDocAlter_SweptDMLTablePreservesWatchChangeEventsWithoutInvalidation(t *
 		})
 	}
 }
+
+func TestDocAlter_SerializableSweptSwapDetectsConcurrentWriteOnReadOnlyTable(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			defer cleanup()
+			ctx := context.Background()
+
+			for _, ddl := range []string{
+				`CREATE TABLE ser_a (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`,
+				`CREATE TABLE ser_b (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`,
+				`CREATE TABLE ser_c (id INT, v INT) ENGINE = document WITH (document_format = 'json')`,
+			} {
+				if _, err := db.ExecContext(ctx, ddl); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ser_a (id, name) VALUES (1, 'a1')`); err != nil {
+				t.Fatalf("seed a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ser_b (id, val) VALUES (1, 'b1')`); err != nil {
+				t.Fatalf("seed b: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ser_c (id, v) VALUES (1, 10)`); err != nil {
+				t.Fatalf("seed c: %v", err)
+			}
+
+			tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+			if err != nil {
+				t.Fatalf("BeginTx SERIALIZABLE: %v", err)
+			}
+			// Read ser_c without row locks, ALTER ser_a, and INSERT into ser_b
+			// (which gets swept into the swap batch, leaving 0 remaining DML writes for Phase 4).
+			var cVal int
+			if err := tx.QueryRowContext(ctx, `SELECT v FROM ser_c WHERE id = 1`).Scan(&cVal); err != nil || cVal != 10 {
+				_ = tx.Rollback()
+				t.Fatalf("SELECT ser_c = (%d, %v), want 10", cVal, err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE ser_a ADD COLUMN extra TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER ser_a: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO ser_b (id, val) VALUES (2, 'from_ser_tx')`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT ser_b: %v", err)
+			}
+
+			// After tx.Validate(ctx) has already run and right before
+			// SwapCollectionsIfTxFresh publishes, run a direct collections API
+			// transaction that reads old ser_b and mutates ser_c (creating a
+			// serializable dependency cycle).
+			var directErr error
+			var fired atomic.Bool
+			restore := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+				if table == "ser_a" && fired.CompareAndSwap(false, true) {
+					dtx, bErr := mgr.BeginTransaction(collections.TransactionOptions{
+						Isolation: collections.IsolationSerializable,
+					})
+					if bErr != nil {
+						directErr = bErr
+						return
+					}
+					if _, sErr := dtx.Scan("ser_b", 10, func(collections.DocumentRecord) (bool, error) { return true, nil }); sErr != nil {
+						_ = dtx.Abort()
+						directErr = sErr
+						return
+					}
+					if _, iErr := dtx.Insert("ser_c", []byte("direct_c2"), []byte(`{"id":2,"v":20}`)); iErr != nil {
+						_ = dtx.Abort()
+						directErr = iErr
+						return
+					}
+					directErr = dtx.Commit(ctx)
+				}
+			})
+			defer restore()
+
+			commitErr := tx.Commit()
+			if !fired.Load() {
+				t.Fatalf("expected hook to fire before SwapCollectionsIfTxFresh")
+			}
+			if directErr != nil {
+				t.Fatalf("direct collections tx failed: %v", directErr)
+			}
+			if !errors.Is(commitErr, collections.ErrTxnConflict) {
+				t.Fatalf("SERIALIZABLE commitErr = %v, want ErrTxnConflict", commitErr)
+			}
+
+			// Neither ser_a nor ser_b should reflect the aborted transaction.
+			colA, err := mgr.OpenCollection("ser_a")
+			if err != nil {
+				t.Fatalf("OpenCollection ser_a: %v", err)
+			}
+			if colA.Meta().Options.DeclaredColumns != nil {
+				for _, colName := range *colA.Meta().Options.DeclaredColumns {
+					if colName == "extra" {
+						t.Fatalf("ser_a was altered despite SERIALIZABLE conflict on ser_c")
+					}
+				}
+			}
+			var bCount int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ser_b WHERE id = 2`).Scan(&bCount); err != nil || bCount != 0 {
+				t.Fatalf("ser_b row 2 count = (%d, %v), want 0", bCount, err)
+			}
+		})
+	}
+}

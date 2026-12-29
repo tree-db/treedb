@@ -680,6 +680,14 @@ func (t *textV2SearchTopK) heapWorse(a, b *textV2SearchTopCandidate, r *textV2To
 		return a.score < b.score, nil
 	}
 	if r != nil {
+		// Resolve the incoming candidate before any other candidate because
+		// resolving a sibling can evict and overwrite the recyclable docmap
+		// arena backing r.incomingDocMap.inverse.
+		if r.hasIncoming && !b.hasID() && b.ordinal == r.incomingOrdinal {
+			if err := r.resolve(b); err != nil {
+				return false, err
+			}
+		}
 		if !a.hasID() {
 			if err := r.resolve(a); err != nil {
 				return false, err

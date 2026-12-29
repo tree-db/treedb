@@ -543,3 +543,47 @@ func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
 		t.Fatalf("expected NaN upper bound never to skip range via tiebreak, skip=%v err=%v", skip, err)
 	}
 }
+
+func TestTextV2HeapSiftDownResolvesIncomingBeforeTiedChild(t *testing.T) {
+	// Simulate a recyclable docmap arena shared with incomingDocMap.inverse:
+	// resolving the tied child overwrites arena in place.
+	arena := []byte("doc-b")
+	top := textV2SearchTopK{
+		limit:   2,
+		useHeap: true,
+		candidates: []textV2SearchTopCandidate{
+			{ordinal: 1, score: 1.0, documentID: []byte("doc-z"), docIDResolved: true},
+			{ordinal: 2, score: 5.0}, // unresolved child tied with incoming score 5.0
+		},
+	}
+	resolver := &textV2TopCandidateResolver{
+		incomingOrdinal: 3,
+		incomingDocMap:  textV2SearchIdentity{inverse: arena},
+		hasIncoming:     true,
+		custom: func(c *textV2SearchTopCandidate) error {
+			switch c.ordinal {
+			case 2:
+				copy(arena, "CLOBB")
+				c.documentID = []byte("doc-c")
+				c.docIDResolved = true
+			case 3:
+				c.documentID = append([]byte(nil), arena...)
+				c.docIDResolved = true
+			}
+			return nil
+		},
+	}
+	incoming := textV2SearchTopCandidate{ordinal: 3, score: 5.0}
+	if _, admitted, _, err := top.addCandidateHeap(incoming, resolver.incomingDocMap, true, resolver); err != nil || !admitted {
+		t.Fatalf("addCandidateHeap: admitted=%v err=%v", admitted, err)
+	}
+	var gotOrd3 []byte
+	for _, c := range top.candidates {
+		if c.ordinal == 3 {
+			gotOrd3 = c.documentID
+		}
+	}
+	if string(gotOrd3) != "doc-b" {
+		t.Fatalf("ordinal 3 documentID=%q, want %q (arena was clobbered before resolve)", gotOrd3, "doc-b")
+	}
+}

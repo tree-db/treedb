@@ -18502,7 +18502,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}()
 
-	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlab(workers, activeParts, maxMem, store.spillTrigger)
+	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, dictPinCap+lutMemCap)
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
 		// zero-copy staging cap on very high worker counts); reserve actual

@@ -289,6 +289,12 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			}
 			return SwapCollectionsResult{}, ErrCollectionNotFound
 		}
+		if i < len(expectations) && expectations[i].active {
+			if err := expectations[i].checkLegacyIncarnation(snap, spec.Target); err != nil {
+				_ = snap.Close()
+				return SwapCollectionsResult{}, err
+			}
+		}
 		if err := validateRenameCollectionMeta(spec.Target, preTarget.meta); err != nil {
 			_ = snap.Close()
 			return SwapCollectionsResult{}, err
@@ -370,7 +376,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			return SwapCollectionsResult{}, ErrCollectionNotFound
 		}
 		if i < len(expectations) && expectations[i].active {
-			if err := expectations[i].checkLegacyCatalog(m, spec.Target, targetCat); err != nil {
+			if err := expectations[i].checkLegacyCatalog(m, spec.Target, snap, targetCat); err != nil {
 				_ = snap.Close()
 				return SwapCollectionsResult{}, err
 			}

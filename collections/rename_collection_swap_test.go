@@ -889,3 +889,225 @@ func TestSwapCollections_CommandWALEncodeDecodeAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyIdentityOnlyFreshness_RejectsDropAndRecreateBeforeFirstTouch(t *testing.T) {
+	// Also verify checkLegacyDomain fails closed when legacyDomain is nil even
+	// under identityOnly=true.
+	mgrNilCheck, _, cleanupNilCheck := openSwapTestManager(t, true)
+	defer cleanupNilCheck()
+	if err := (txnCollectionFreshnessExpectation{
+		active:            true,
+		name:              "missing_domain",
+		legacyIncarnation: 1,
+		identityOnly:      true,
+	}).checkLegacyDomain(mgrNilCheck, "missing_domain"); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("checkLegacyDomain(nil, identityOnly=true) = %v, want ErrTxnConflict", err)
+	}
+
+	t.Run("rename_identity_only_rejects_recreated", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "items",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection orig: %v", err)
+		}
+		origCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection orig: %v", err)
+		}
+		if _, err := origCol.Insert([]byte("k1"), []byte(`{"gen":"orig"}`)); err != nil {
+			t.Fatalf("Insert orig: %v", err)
+		}
+
+		// Begin tx BEFORE concurrent drop+recreate, and do NOT touch "items" yet.
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+
+		// Concurrent session drops and recreates "items" with the same name.
+		if dropped, err := mgr.DropCollection("items"); err != nil || !dropped {
+			t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "items",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection recreated: %v", err)
+		}
+		newCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection recreated: %v", err)
+		}
+		if _, err := newCol.Insert([]byte("k1"), []byte(`{"gen":"recreated"}`)); err != nil {
+			t.Fatalf("Insert recreated: %v", err)
+		}
+
+		// Now tx first touches "items" (captures old snapshot catalog + incarnation
+		// alongside the recreated live write domain).
+		got, err := tx.Get("items", []byte("k1"))
+		if err != nil {
+			t.Fatalf("tx.Get snapshot: %v", err)
+		}
+		if !bytes.Contains(got, []byte(`"orig"`)) {
+			t.Fatalf("tx.Get = %q, want orig", got)
+		}
+
+		if err := tx.CheckCollectionUnchanged("items"); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("CheckCollectionUnchanged after drop+recreate = %v, want ErrTxnConflict", err)
+		}
+		if err := mgr.RenameCollectionIfTxFresh(tx, "items", "items_bak", false, false); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("RenameCollectionIfTxFresh(identityOnly) after drop+recreate = %v, want ErrTxnConflict", err)
+		}
+
+		// Recreated collection must remain untouched at "items".
+		liveCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection items after rejected rename: %v", err)
+		}
+		liveDoc, err := liveCol.Get([]byte("k1"))
+		if err != nil || !bytes.Contains(liveDoc, []byte(`"recreated"`)) {
+			t.Fatalf("live items doc = (%q, %v), want recreated", liveDoc, err)
+		}
+		if _, err := mgr.OpenCollection("items_bak"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("items_bak should not exist after rejected rename, err=%v", err)
+		}
+	})
+
+	t.Run("swap_identity_only_rejects_recreated", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		for _, name := range []string{"items", "items_repl"} {
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    name,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		origCol, _ := mgr.OpenCollection("items")
+		replCol, _ := mgr.OpenCollection("items_repl")
+		if _, err := origCol.Insert([]byte("k1"), []byte(`{"gen":"orig"}`)); err != nil {
+			t.Fatalf("Insert orig: %v", err)
+		}
+		if _, err := replCol.Insert([]byte("k1"), []byte(`{"gen":"repl"}`)); err != nil {
+			t.Fatalf("Insert repl: %v", err)
+		}
+
+		// Begin tx BEFORE concurrent drop+recreate, without touching "items".
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+
+		if dropped, err := mgr.DropCollection("items"); err != nil || !dropped {
+			t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "items",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection recreated: %v", err)
+		}
+		newCol, _ := mgr.OpenCollection("items")
+		if _, err := newCol.Insert([]byte("k1"), []byte(`{"gen":"recreated"}`)); err != nil {
+			t.Fatalf("Insert recreated: %v", err)
+		}
+
+		// Touch "items" for the first time via StageDropCollection.
+		if err := tx.StageDropCollection("items"); err != nil {
+			t.Fatalf("StageDropCollection: %v", err)
+		}
+
+		res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+			Target:               "items",
+			Replacement:          "items_repl",
+			Backup:               "items_bak",
+			RequireSnapshotFresh: false,
+		}})
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("SwapCollectionsIfTxFresh(identityOnly) = (%+v, %v), want ErrTxnConflict", res, err)
+		}
+		if res.Published || res.Ambiguous {
+			t.Fatalf("unexpected swap result on conflict: %+v", res)
+		}
+
+		// Recreated "items" and staged "items_repl" must remain untouched; no backup created.
+		liveCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection items after rejected swap: %v", err)
+		}
+		liveDoc, err := liveCol.Get([]byte("k1"))
+		if err != nil || !bytes.Contains(liveDoc, []byte(`"recreated"`)) {
+			t.Fatalf("live items doc = (%q, %v), want recreated", liveDoc, err)
+		}
+		if _, err := mgr.OpenCollection("items_repl"); err != nil {
+			t.Fatalf("items_repl should still exist after rejected swap: %v", err)
+		}
+		if _, err := mgr.OpenCollection("items_bak"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("items_bak should not exist after rejected swap, err=%v", err)
+		}
+	})
+
+	t.Run("identity_only_allows_concurrent_dml_same_incarnation", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		for _, name := range []string{"items", "items_repl"} {
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    name,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		origCol, _ := mgr.OpenCollection("items")
+		replCol, _ := mgr.OpenCollection("items_repl")
+		if _, err := origCol.Insert([]byte("k1"), []byte(`{"gen":"v1"}`)); err != nil {
+			t.Fatalf("Insert orig: %v", err)
+		}
+		if _, err := replCol.Insert([]byte("k1"), []byte(`{"gen":"repl"}`)); err != nil {
+			t.Fatalf("Insert repl: %v", err)
+		}
+
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+
+		// Concurrent DML write on the SAME incarnation before first touch.
+		if _, err := origCol.Insert([]byte("k2"), []byte(`{"gen":"v2"}`)); err != nil {
+			t.Fatalf("Insert concurrent k2: %v", err)
+		}
+		if _, err := tx.Get("items", []byte("k1")); err != nil {
+			t.Fatalf("tx.Get: %v", err)
+		}
+
+		// RequireSnapshotFresh=false (identity-only) must still succeed when
+		// the incarnation did not change.
+		res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+			Target:               "items",
+			Replacement:          "items_repl",
+			Backup:               "items_bak",
+			RequireSnapshotFresh: false,
+		}})
+		if err != nil || !res.Published {
+			t.Fatalf("SwapCollectionsIfTxFresh(identityOnly, same incarnation) = (%+v, %v), want published", res, err)
+		}
+		liveCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection swapped items: %v", err)
+		}
+		got, err := liveCol.Get([]byte("k1"))
+		if err != nil || !bytes.Contains(got, []byte(`"repl"`)) {
+			t.Fatalf("swapped items k1 = (%q, %v), want repl", got, err)
+		}
+	})
+}

@@ -169,11 +169,12 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		return err
 	}
 	preToCatalog, err := loadCollectionCatalog(snap, to)
-	_ = snap.Close()
 	if err != nil {
+		_ = snap.Close()
 		return err
 	}
 	if preFromCatalog == nil {
+		_ = snap.Close()
 		if replay != nil {
 			return m.db.PublishStagedCommandWALNoop(replay, false)
 		}
@@ -182,6 +183,13 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		}
 		return ErrCollectionNotFound
 	}
+	if expected.active {
+		if err := expected.checkLegacyIncarnation(snap, from); err != nil {
+			_ = snap.Close()
+			return err
+		}
+	}
+	_ = snap.Close()
 	if err := validateRenameCollectionMeta(from, preFromCatalog.meta); err != nil {
 		return err
 	}
@@ -233,7 +241,7 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		return ErrCollectionNotFound
 	}
 	if expected.active {
-		if err := expected.checkLegacyCatalog(m, from, fromCatalog); err != nil {
+		if err := expected.checkLegacyCatalog(m, from, snap, fromCatalog); err != nil {
 			_ = snap.Close()
 			return err
 		}

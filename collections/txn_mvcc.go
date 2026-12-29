@@ -3067,6 +3067,7 @@ type txnCollectionState struct {
 	legacyPrimaryRoot      uint64
 	legacyCatalogHash      [32]byte
 	legacyCatalogHashValid bool
+	snapLegacyIncarnation  uint64
 	legacyDomain           *collectionWriteDomain
 	writes                 map[string]txnStagedWrite
 	rebases                map[string]TxnReadCommittedRebaseFunc
@@ -3561,6 +3562,7 @@ type txnSavepointCollection struct {
 	legacyPrimaryRoot      uint64
 	legacyCatalogHash      [32]byte
 	legacyCatalogHashValid bool
+	snapLegacyIncarnation  uint64
 	stagedCreated          bool
 	stagedDropped          bool
 	schemaAltered          bool
@@ -4793,6 +4795,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		legacyPrimaryRoot      uint64
 		legacyCatalogHash      [32]byte
 		legacyCatalogHashValid bool
+		snapLegacyIncarnation  uint64
 		existedInSnap          bool
 	}
 	var rebuiltBuf [4]refreshedView
@@ -4838,6 +4841,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			legacyPrimaryRoot      = st.legacyPrimaryRoot
 			legacyCatalogHash      = st.legacyCatalogHash
 			legacyCatalogHashValid = st.legacyCatalogHashValid
+			snapLegacyIncarnation  = st.snapLegacyIncarnation
 			existedInSnap          = st.existedInSnap
 			err                    error
 		)
@@ -4890,6 +4894,15 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
 				if catalog != nil {
 					existedInSnap = true
+					inc, incErr := loadLegacyCatalogIncarnation(newSnap, name)
+					if incErr != nil {
+						if view != nil {
+							_ = view.releasePooled()
+						}
+						rebuildErr = incErr
+						return false
+					}
+					snapLegacyIncarnation = inc
 					legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
 					var fpErr error
 					legacyCatalogHash, fpErr = legacyCatalogFingerprint(catalog)
@@ -4903,6 +4916,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					legacyCatalogHashValid = true
 				} else {
 					existedInSnap = false
+					snapLegacyIncarnation = 0
 					legacyPrimaryRoot = 0
 					legacyCatalogHash = [32]byte{}
 					legacyCatalogHashValid = false
@@ -4930,6 +4944,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			legacyPrimaryRoot:      legacyPrimaryRoot,
 			legacyCatalogHash:      legacyCatalogHash,
 			legacyCatalogHashValid: legacyCatalogHashValid,
+			snapLegacyIncarnation:  snapLegacyIncarnation,
 			existedInSnap:          existedInSnap,
 		})
 		return true
@@ -4966,6 +4981,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		st.legacyPrimaryRoot = rv.legacyPrimaryRoot
 		st.legacyCatalogHash = rv.legacyCatalogHash
 		st.legacyCatalogHashValid = rv.legacyCatalogHashValid
+		st.snapLegacyIncarnation = rv.snapLegacyIncarnation
 		st.existedInSnap = rv.existedInSnap
 
 		// Prune cached baselines for keys that are neither currently staged for
@@ -8514,6 +8530,7 @@ func (tx *Transaction) Savepoint(name string) error {
 			legacyPrimaryRoot:      st.legacyPrimaryRoot,
 			legacyCatalogHash:      st.legacyCatalogHash,
 			legacyCatalogHashValid: st.legacyCatalogHashValid,
+			snapLegacyIncarnation:  st.snapLegacyIncarnation,
 			stagedCreated:          st.stagedCreated,
 			stagedDropped:          st.stagedDropped,
 			schemaAltered:          st.schemaAltered,
@@ -8643,6 +8660,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				st.legacyPrimaryRoot = saved.legacyPrimaryRoot
 				st.legacyCatalogHash = saved.legacyCatalogHash
 				st.legacyCatalogHashValid = saved.legacyCatalogHashValid
+				st.snapLegacyIncarnation = saved.snapLegacyIncarnation
 			} else {
 				st.snapNativeIncarnation = 0
 				st.nativeSchemaHash = [32]byte{}
@@ -8650,6 +8668,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				st.legacyPrimaryRoot = 0
 				st.legacyCatalogHash = [32]byte{}
 				st.legacyCatalogHashValid = false
+				st.snapLegacyIncarnation = 0
 			}
 			st.stagedCreated = saved.stagedCreated
 			st.stagedDropped = saved.stagedDropped
@@ -9374,6 +9393,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		legacyPrimaryRoot      uint64
 		legacyCatalogHash      [32]byte
 		legacyCatalogHashValid bool
+		snapLegacyIncarnation  uint64
 		legacyDomain           *collectionWriteDomain
 		existedInSnap          bool
 	)
@@ -9435,6 +9455,10 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		}
 		if catalog != nil {
 			existedInSnap = true
+			snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
+			if err != nil {
+				return nil, err
+			}
 			legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
 			legacyCatalogHash, err = legacyCatalogFingerprint(catalog)
 			if err != nil {
@@ -9489,6 +9513,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	st.legacyPrimaryRoot = legacyPrimaryRoot
 	st.legacyCatalogHash = legacyCatalogHash
 	st.legacyCatalogHashValid = legacyCatalogHashValid
+	st.snapLegacyIncarnation = snapLegacyIncarnation
 	st.legacyDomain = legacyDomain
 	st.existedInSnap = existedInSnap
 	tx.setColLocked(name, st)
@@ -12342,6 +12367,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				legacyPrimaryRoot      uint64
 				legacyCatalogHash      [32]byte
 				legacyCatalogHashValid bool
+				snapLegacyInc          uint64
 			)
 			if tx.manager.nativeJSON != nil {
 				if tx.nativeCapture == nil {
@@ -12390,6 +12416,14 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				if cat == nil {
 					return ErrTxnConflict
 				}
+				var incErr error
+				snapLegacyInc, incErr = loadLegacyCatalogIncarnation(tx.snap, name)
+				if incErr != nil {
+					return incErr
+				}
+				if snapLegacyInc == 0 {
+					return ErrTxnConflict
+				}
 				legacyPrimaryRoot = cat.rootID(cat.primaryRootName)
 				var fpErr error
 				legacyCatalogHash, fpErr = legacyCatalogFingerprint(cat)
@@ -12413,6 +12447,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 			st.legacyPrimaryRoot = legacyPrimaryRoot
 			st.legacyCatalogHash = legacyCatalogHash
 			st.legacyCatalogHashValid = legacyCatalogHashValid
+			st.snapLegacyIncarnation = snapLegacyInc
 			st.existedInSnap = true
 			st.stagedDropped = true
 			tx.setColLocked(name, st)
@@ -12760,10 +12795,36 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 		}
 		return nil
 	}
-	if st.legacyDomain == nil || st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+	if st.legacyDomain == nil || st.snapLegacyIncarnation == 0 || st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+		return ErrTxnConflict
+	}
+	liveSnap := tx.manager.db.AcquireSnapshot()
+	if liveSnap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = liveSnap.Close() }()
+	liveInc, err := loadLegacyCatalogIncarnation(liveSnap, name)
+	if err != nil {
+		return err
+	}
+	if liveInc == 0 || liveInc != st.snapLegacyIncarnation {
 		return ErrTxnConflict
 	}
 	return nil
+}
+
+func loadLegacyCatalogIncarnation(snap *backenddb.Snapshot, name string) (uint64, error) {
+	if snap == nil || name == "" {
+		return 0, nil
+	}
+	raw, ok, err := getSystemValue(snap, nativeCatalogIncarnationPrefix+name)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	return nativeCatalogIdentityValue(raw, false)
 }
 
 type txnCollectionFreshnessExpectation struct {
@@ -12778,6 +12839,7 @@ type txnCollectionFreshnessExpectation struct {
 	viewNativeSchemaHash      [32]byte
 	viewNativeSchemaHashValid bool
 	legacyDomain              *collectionWriteDomain
+	legacyIncarnation         uint64
 	legacyPrimaryRoot         uint64
 	legacyCatalogHash         [32]byte
 	legacyCatalogHashValid    bool
@@ -12908,7 +12970,7 @@ func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *Collec
 			return txnCollectionFreshnessExpectation{}, nil, nil
 		}
 	} else {
-		if st.legacyDomain == nil {
+		if st.legacyDomain == nil || st.snapLegacyIncarnation == 0 {
 			return txnCollectionFreshnessExpectation{}, nil, nil
 		}
 	}
@@ -12936,6 +12998,7 @@ func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *Collec
 		viewNativeSchemaHash:      viewSchemaHash,
 		viewNativeSchemaHashValid: viewSchemaHashValid,
 		legacyDomain:              st.legacyDomain,
+		legacyIncarnation:         st.snapLegacyIncarnation,
 		legacyPrimaryRoot:         st.legacyPrimaryRoot,
 		legacyCatalogHash:         st.legacyCatalogHash,
 		legacyCatalogHashValid:    st.legacyCatalogHashValid,
@@ -13001,10 +13064,7 @@ func (e txnCollectionFreshnessExpectation) checkLegacyDomain(m *CollectionManage
 	if !e.active {
 		return nil
 	}
-	if e.legacyDomain == nil {
-		if e.identityOnly {
-			return nil
-		}
+	if e.legacyDomain == nil || e.legacyIncarnation == 0 {
 		return ErrTxnConflict
 	}
 	if e.legacyDomain.dropped.Load() || m.existingWriteDomainForCollection(name) != e.legacyDomain {
@@ -13013,11 +13073,31 @@ func (e txnCollectionFreshnessExpectation) checkLegacyDomain(m *CollectionManage
 	return nil
 }
 
-func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManager, name string, cat *collectionCatalog) error {
+func (e txnCollectionFreshnessExpectation) checkLegacyIncarnation(snap *backenddb.Snapshot, name string) error {
+	if !e.active {
+		return nil
+	}
+	if e.legacyIncarnation == 0 {
+		return ErrTxnConflict
+	}
+	liveInc, err := loadLegacyCatalogIncarnation(snap, name)
+	if err != nil {
+		return err
+	}
+	if liveInc == 0 || liveInc != e.legacyIncarnation {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManager, name string, snap *backenddb.Snapshot, cat *collectionCatalog) error {
 	if !e.active {
 		return nil
 	}
 	if err := e.checkLegacyDomain(m, name); err != nil {
+		return err
+	}
+	if err := e.checkLegacyIncarnation(snap, name); err != nil {
 		return err
 	}
 	if e.identityOnly {
@@ -13098,5 +13178,5 @@ func (tx *Transaction) CheckCollectionSnapshotFresh(name string) error {
 	if err != nil {
 		return err
 	}
-	return exp.checkLegacyCatalog(tx.manager, name, cat)
+	return exp.checkLegacyCatalog(tx.manager, name, liveSnap, cat)
 }

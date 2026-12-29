@@ -9,6 +9,9 @@ var benchmarkCRCSink uint32
 
 func BenchmarkCRCChecksumSizes(b *testing.B) {
 	for _, size := range []int{
+		8,
+		32,
+		56,
 		64,
 		256,
 		4 << 10,

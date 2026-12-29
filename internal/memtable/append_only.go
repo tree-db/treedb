@@ -51,6 +51,12 @@ const (
 	appendOnlyValueArenaRetainMaxCap = 4 << 20
 	appendOnlyValueArenaRetainChunks = 128
 	appendOnlySortedRunMaxCount      = 256
+	// AppendOnlyLazyLatestMaxDirtyEntries bounds how many unordered entries can
+	// remain unindexed on a write-only lazy table before an incremental batch
+	// flush advances latestIndexedCount. Keeping the unindexed suffix bounded
+	// ensures neither Freeze() nor the first synchronous point read after a
+	// multi-generation write burst can trigger an unbounded full-table rebuild.
+	AppendOnlyLazyLatestMaxDirtyEntries = 4 << 10
 	// When random writes break append-only ordering, the table falls back to a
 	// latest-key map. Pre-size that map from the table's steady-state entry hint
 	// (bounded above) so hot random-write ingestion does not repeatedly grow maps
@@ -565,34 +571,42 @@ func DropAppendOnlyKeyArenaPools() {
 type AppendOnly struct {
 	mu sync.RWMutex
 
-	entries           []appendOnlyEntry
-	baseEntriesLen    int
-	orderedKey64      []uint64
-	latest            appendOnlyHashIndex
-	latest64          map[uint64]int
-	sortedRuns        []appendOnlySortedRun
-	runCursorBuf      []appendOnlySortedRunCursor
-	runMergeBuf       []appendOnlySortedRunCursor
-	snapshot          []*appendOnlyEntry
-	indexBuf          []int
-	keyArena          appendOnlyKeyArena
-	valueArena        appendOnlyValueArena
-	borrowedValChunks [][]byte
-	extKeys           [][]byte
-	extVals           [][]byte
-	count             int
-	reserveHint       int
-	snapCount         int
-	sizeBytes         int64
+	entries                 []appendOnlyEntry
+	baseEntriesLen          int
+	orderedKey64            []uint64
+	latest                  appendOnlyHashIndex
+	latest64                appendOnlyHash64Index
+	sortedRuns              []appendOnlySortedRun
+	runCursorBuf            []appendOnlySortedRunCursor
+	runMergeBuf             []appendOnlySortedRunCursor
+	snapshot                []*appendOnlyEntry
+	indexBuf                []int
+	keyArena                appendOnlyKeyArena
+	valueArena              appendOnlyValueArena
+	borrowedValChunks       [][]byte
+	extKeys                 [][]byte
+	extVals                 [][]byte
+	count                   int
+	latestIndexedCount      int
+	reserveHint             int
+	batchReserveStart       int
+	batchReserveEnd         int
+	batchReserveGeneric     int
+	batchReserveU64         int
+	snapCount               int
+	sizeBytes               int64
+	latestIndexBuiltEntries atomic.Uint64
 
-	ordered     bool
-	latestDirty bool
-	frozen      bool
-	frozenFast  atomic.Bool
-	hasPointers atomic.Bool
-	hasLast     bool
-	lastIdx     int
-	lastKey     []byte
+	ordered         bool
+	latestDirty     bool
+	lazyLatest      bool
+	hasPointReaders atomic.Bool
+	frozen          bool
+	frozenFast      atomic.Bool
+	hasPointers     atomic.Bool
+	hasLast         bool
+	lastIdx         int
+	lastKey         []byte
 
 	_                    cpu.CacheLinePad
 	iteratorLeases       atomic.Int64
@@ -641,6 +655,62 @@ type AppendOnlyValueArenaPoolStats struct {
 }
 
 func (*AppendOnly) StableUnsafeIteratorSlices() bool { return true }
+
+func (m *AppendOnly) noteMutablePointReaderRLocked() {
+	if m.lazyLatest && !m.frozen && !m.hasPointReaders.Load() {
+		m.hasPointReaders.Store(true)
+	}
+}
+
+// SetLazyLatestIndex controls whether unordered latest-key hash-index
+// construction is deferred in bounded chunks until a point reader, Freeze(),
+// or sort/flush requires it. Standalone NewAppendOnly* constructors keep
+// lazyLatest disabled by default.
+func (m *AppendOnly) SetLazyLatestIndex(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.lazyLatest = enabled
+	if !enabled && !m.ordered && m.latestDirty {
+		m.syncLatestIndexLocked()
+	} else if enabled && !m.frozen && !m.ordered && len(m.sortedRuns) == 0 && !m.hasPointReaders.Load() {
+		m.reserveLazyLatestHeadroomLocked()
+	}
+	m.mu.Unlock()
+}
+
+// LatestIndexEntriesBuilt returns the number of entries indexed by batch
+// latest-index sync/rebuild passes in the table's current generation.
+func (m *AppendOnly) LatestIndexEntriesBuilt() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.latestIndexBuiltEntries.Load()
+}
+
+// LatestIndexRelocatedEntries returns the number of existing hash-index entries
+// rehashed across appendOnlyHashIndex.grow and appendOnlyHash64Index.grow calls
+// in the table's current generation.
+func (m *AppendOnly) LatestIndexRelocatedEntries() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.latest.relocated.Load() + m.latest64.relocated.Load()
+}
+
+// LatestIndexCaps returns the current slot capacities of the generic and 8-byte
+// latest-key hash indexes.
+func (m *AppendOnly) LatestIndexCaps() (genericCap, u64Cap int) {
+	if m == nil {
+		return 0, 0
+	}
+	m.mu.RLock()
+	genericCap = m.latest.cap()
+	u64Cap = m.latest64.cap()
+	m.mu.RUnlock()
+	return genericCap, u64Cap
+}
 
 // PreferSortedPointProbes reports whether a sorted batch of point probes should
 // use individual GetEntry lookups instead of one iterator scan. Frozen
@@ -1772,18 +1842,58 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 	return true
 }
 
+func (m *AppendOnly) clearBatchWidthReserveLocked() {
+	m.batchReserveStart = 0
+	m.batchReserveEnd = 0
+	m.batchReserveGeneric = 0
+	m.batchReserveU64 = 0
+}
+
 func (m *AppendOnly) reserveLatestHashLocked(additional int) {
-	if additional <= 0 || m.ordered || len(m.sortedRuns) > 0 || m.latestDirty || m.latest.len() == 0 {
+	m.reserveLatestHashCountOnlyLocked(additional)
+}
+
+func (m *AppendOnly) reserveLatestHashCountOnlyLocked(additional int) {
+	if additional <= 0 || m.ordered || len(m.sortedRuns) > 0 || m.latestDirty {
 		return
 	}
-	hashNeed := m.latest.len() + additional
-	if hashNeed < m.latest.len() {
-		hashNeed = int(^uint(0) >> 1)
-	}
-	if m.latest.cap() > 0 && hashNeed <= appendOnlyHashMaxLoad(m.latest.cap()) {
+	hasGeneric := m.latest.len() > 0
+	hasU64 := m.latest64.len() > 0
+	if hasGeneric == hasU64 {
+		// Either neither index is populated yet, or both widths are populated and a
+		// count-only reservation lacks per-width counts (speculatively growing both
+		// would rehash an index that a single-width batch never uses).
 		return
 	}
-	m.latest.reserve(hashNeed)
+	if hasGeneric {
+		m.reserveLatestHashByWidthLocked(additional, 0)
+		return
+	}
+	m.reserveLatestHashByWidthLocked(0, additional)
+}
+
+func (m *AppendOnly) reserveLatestHashByWidthLocked(genericAdd, u64Add int) {
+	if m.ordered || len(m.sortedRuns) > 0 || m.latestDirty {
+		return
+	}
+	if genericAdd > 0 && m.latest.len() > 0 {
+		hashNeed := m.latest.len() + genericAdd
+		if hashNeed < m.latest.len() {
+			hashNeed = int(^uint(0) >> 1)
+		}
+		if m.latest.cap() == 0 || hashNeed > appendOnlyHashMaxLoad(m.latest.cap()) {
+			m.latest.reserve(hashNeed)
+		}
+	}
+	if u64Add > 0 && m.latest64.len() > 0 {
+		hash64Need := m.latest64.len() + u64Add
+		if hash64Need < m.latest64.len() {
+			hash64Need = int(^uint(0) >> 1)
+		}
+		if m.latest64.cap() == 0 || hash64Need > appendOnlyHashMaxLoad(m.latest64.cap()) {
+			m.latest64.reserve(hash64Need)
+		}
+	}
 }
 
 func reserveByteSliceTable(dst [][]byte, additional int) [][]byte {
@@ -1803,11 +1913,11 @@ func reserveByteSliceTable(dst [][]byte, additional int) [][]byte {
 	return grown
 }
 
-func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
+func (m *AppendOnly) reserveEntryCapacityOnlyLocked(additional int) (needed int, grew bool) {
 	if additional <= 0 {
-		return false
+		return m.count, false
 	}
-	needed := m.count + additional
+	needed = m.count + additional
 	if needed < m.count {
 		needed = int(^uint(0) >> 1)
 	}
@@ -1817,13 +1927,11 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	m.extKeys = reserveByteSliceTable(m.extKeys, additional)
 	m.extVals = reserveByteSliceTable(m.extVals, additional)
 	if needed <= len(m.entries) {
-		m.reserveLatestHashLocked(additional)
-		return false
+		return needed, false
 	}
 	if needed <= cap(m.entries) {
 		m.entries = m.entries[:cap(m.entries)]
-		m.reserveLatestHashLocked(additional)
-		return false
+		return needed, false
 	}
 	current := len(m.entries)
 	if m.baseEntriesLen > current {
@@ -1833,8 +1941,7 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	}
 	target, skippedGrowthAllocs, skippedGrowthBytes := appendOnlyReserveTargetCapacity(current, needed)
 	if target <= len(m.entries) {
-		m.reserveLatestHashLocked(additional)
-		return false
+		return needed, false
 	}
 	appendOnlyEntryReserveCallsTotal.Add(1)
 	appendOnlyEntryReserveEntriesTotal.Add(uint64(additional))
@@ -1846,8 +1953,169 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 		appendOnlyEntryReserveGrowCallsTotal.Add(1)
 		appendOnlyEntryReserveGrowBytesTotal.Add(appendOnlyEntryPoolBytes(target))
 	}
-	m.reserveLatestHashLocked(additional)
-	return true
+	return needed, true
+}
+
+func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
+	if additional <= 0 {
+		return false
+	}
+	m.clearBatchWidthReserveLocked()
+	_, grew := m.reserveEntryCapacityOnlyLocked(additional)
+	m.reserveLatestHashCountOnlyLocked(additional)
+	return grew
+}
+
+func (m *AppendOnly) reserveAdditionalEntriesWithWidthsLocked(additional, genericAdd, u64Add int, hasExactWidths bool) bool {
+	if additional <= 0 {
+		return false
+	}
+	if !hasExactWidths {
+		return m.reserveAdditionalEntriesLocked(additional)
+	}
+	needed, grew := m.reserveEntryCapacityOnlyLocked(additional)
+	m.batchReserveStart = m.count
+	m.batchReserveEnd = needed
+	m.batchReserveGeneric = genericAdd
+	m.batchReserveU64 = u64Add
+	m.reserveLatestHashByWidthLocked(genericAdd, u64Add)
+	return grew
+}
+
+func (m *AppendOnly) needsLatestHashWidthHintsLocked(trustedOrdered bool) bool {
+	if trustedOrdered {
+		return false
+	}
+	return !m.lazyLatest || m.hasPointReaders.Load() || (!m.ordered && len(m.sortedRuns) == 0 && !m.latestDirty && (m.latest.len() > 0 || m.latest64.len() > 0))
+}
+
+func (m *AppendOnly) reserveBatchEntriesLocked(entries []batchpkg.Entry, trustedOrdered bool) {
+	n := len(entries)
+	if n == 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.clearBatchWidthReserveLocked()
+		m.reserveEntryCapacityOnlyLocked(n)
+		return
+	}
+	var genericAdd, u64Add int
+	for i := range entries {
+		if len(entries[i].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
+}
+
+func (m *AppendOnly) reserveIndexedBatchEntriesLocked(entries []batchpkg.Entry, idxs []int, trustedOrdered bool) {
+	n := len(idxs)
+	if n == 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.clearBatchWidthReserveLocked()
+		m.reserveEntryCapacityOnlyLocked(n)
+		return
+	}
+	var genericAdd, u64Add int
+	for _, idx := range idxs {
+		if len(entries[idx].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(n, genericAdd, u64Add, true)
+}
+
+func (m *AppendOnly) reserveSelectedBatchEntriesLocked(entries []batchpkg.Entry, selectors []int, selector int, count int, trustedOrdered bool) {
+	if count <= 0 {
+		return
+	}
+	if !m.needsLatestHashWidthHintsLocked(trustedOrdered) {
+		m.clearBatchWidthReserveLocked()
+		m.reserveEntryCapacityOnlyLocked(count)
+		return
+	}
+	var genericAdd, u64Add int
+	for i := range entries {
+		if i >= len(selectors) || selectors[i] != selector {
+			continue
+		}
+		if len(entries[i].Key) == appendOnlyInlineKeyLen {
+			u64Add++
+		} else {
+			genericAdd++
+		}
+	}
+	totalAdd := genericAdd + u64Add
+	reserveCount := count
+	if totalAdd > reserveCount {
+		reserveCount = totalAdd
+	}
+	m.reserveAdditionalEntriesWithWidthsLocked(reserveCount, genericAdd, u64Add, true)
+	if totalAdd != reserveCount {
+		maxInt := int(^uint(0) >> 1)
+		if totalAdd > maxInt-m.count {
+			m.batchReserveEnd = maxInt
+		} else {
+			m.batchReserveEnd = m.count + totalAdd
+		}
+	}
+}
+
+// ReserveEntryCapacity pre-sizes entry/external-slice backing and records the
+// target entry hint without growing either latest-key hash index. Callers that
+// subsequently invoke a width-aware batch applier avoid speculatively rehashing
+// an unused key-width index on mixed-width tables.
+func (m *AppendOnly) ReserveEntryCapacity(additional int) {
+	if m == nil || additional <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.clearBatchWidthReserveLocked()
+	m.reserveEntryCapacityOnlyLocked(additional)
+	m.mu.Unlock()
+}
+
+// BeginPerEntryBatchWidths records numeric-only per-width hash-index hints (no
+// slice or batch backing references) before a caller applies entries one op at
+// a time. Callers must pair with EndPerEntryBatchWidths.
+func (m *AppendOnly) BeginPerEntryBatchWidths(entries []batchpkg.Entry, trustedSorted bool) {
+	if m == nil || len(entries) == 0 {
+		return
+	}
+	m.mu.Lock()
+	trustedOrdered := trustedSorted && m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
+	m.mu.Unlock()
+}
+
+// BeginPerEntryIndexedBatchWidths records numeric-only per-width hash-index
+// hints (no slice or batch backing references) before a caller applies
+// entries[idxs...] one op at a time. Callers must pair with
+// EndPerEntryBatchWidths.
+func (m *AppendOnly) BeginPerEntryIndexedBatchWidths(entries []batchpkg.Entry, idxs []int, trustedSorted bool) {
+	if m == nil || len(idxs) == 0 {
+		return
+	}
+	m.mu.Lock()
+	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
+	m.mu.Unlock()
+}
+
+// EndPerEntryBatchWidths clears any active numeric per-entry width reservation.
+func (m *AppendOnly) EndPerEntryBatchWidths() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clearBatchWidthReserveLocked()
+	m.mu.Unlock()
 }
 
 func (m *AppendOnly) ReserveAdditionalEntries(additional int) {
@@ -1963,6 +2231,7 @@ func (m *AppendOnly) initSortedRunsAfterOrderBreakLocked(idx int) {
 		m.sortedRuns = append(m.sortedRuns, appendOnlySortedRun{start: 0, end: idx})
 	}
 	m.sortedRuns = append(m.sortedRuns, appendOnlySortedRun{start: idx, end: idx + 1})
+	m.latestIndexedCount = 0
 	m.latestDirty = false
 	m.clearSnapshotLocked()
 }
@@ -1985,11 +2254,21 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 	m.latestDirty = false
 	m.clearSnapshotLocked()
 	if len(m.sortedRuns) > appendOnlySortedRunMaxCount {
-		// Arbitrary point-write streams can create one run per write. Fall back to
-		// the hash latest-index once the run table stops being a compact sorted-run
-		// description; sorted batch workloads normally stay at one or two runs and
-		// avoid this rebuild on the ingest path.
-		m.rebuildLatestIndexLocked()
+		m.clearSortedRunsLocked()
+		m.latest.clear()
+		m.latest64.clear()
+		m.latestIndexedCount = 0
+		m.latestDirty = m.count > 0
+		m.clearSnapshotLocked()
+		// Arbitrary point-write streams can create one run per write. When lazy
+		// indexing is inactive, a point reader has already observed the table, or
+		// the accumulated run entries already reach the dirty-tail cap, sync the
+		// hash index immediately so the unindexed tail always stays strictly below
+		// AppendOnlyLazyLatestMaxDirtyEntries.
+		if !m.lazyLatest || m.hasPointReaders.Load() || m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
+			eagerTransition := !m.frozen && (!m.lazyLatest || m.hasPointReaders.Load())
+			m.syncLatestIndexWithModeLocked(eagerTransition)
+		}
 	}
 }
 
@@ -2114,15 +2393,16 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 	}
 	if len(m.sortedRuns) > 0 {
 		m.rebuildLatestIndexLocked()
-	}
-	if m.latestDirty || (m.latest.len() == 0 && len(m.latest64) == 0) {
+	} else if m.latestDirty {
+		m.syncLatestIndexLocked()
+	} else if m.latest.len() == 0 && m.latest64.len() == 0 {
 		m.rebuildLatestIndexLocked()
 	}
 	// The returned slice aliases m.indexBuf scratch storage. It is only valid
 	// while m.mu is held and may be overwritten by the next call. When
 	// m.count == 0 or m.ordered is true, this helper returns nil, which callers
 	// may treat as "no indices" (equivalent to an empty result).
-	need := m.latest.len() + len(m.latest64)
+	need := m.latest.len() + m.latest64.len()
 	if cap(m.indexBuf) < need {
 		m.indexBuf = make([]int, 0, need)
 	} else {
@@ -2132,11 +2412,14 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 	// Fast path: all keys are 8-byte big-endian uint64s in m.latest64.
 	// Sort directly on the pointer-free (key uint64, idx int) pairs using
 	// byte-skipping LSD radix sort without dereferencing active[idx].
-	if m.latest.len() == 0 && len(m.latest64) > 0 {
+	if m.latest.len() == 0 && m.latest64.len() > 0 {
 		itemsPtr, items := getAppendOnlySortItems64(need)
-		for k64, idx := range m.latest64 {
-			if idx >= 0 && idx < len(active) {
-				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+		for _, slot := range m.latest64.slots {
+			if slot.entryPlus1 != 0 {
+				idx := slot.entryPlus1 - 1
+				if idx >= 0 && idx < len(active) {
+					items = append(items, appendOnlySortItem64{key: slot.hash, idx: idx})
+				}
 			}
 		}
 		sortAppendOnlySortItems64(items)
@@ -2162,12 +2445,15 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 			}
 		}
 	}
-	for _, idx := range m.latest64 {
-		if idx >= 0 && idx < len(active) {
-			items = append(items, appendOnlySortItem{
-				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
-				idx: idx,
-			})
+	for _, slot := range m.latest64.slots {
+		if slot.entryPlus1 != 0 {
+			idx := slot.entryPlus1 - 1
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem{
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+					idx: idx,
+				})
+			}
 		}
 	}
 	sortAppendOnlySortItems(items)
@@ -2196,21 +2482,7 @@ func (m *AppendOnly) latestIndexReserveHintLocked(need int) int {
 	return reserve
 }
 
-func (m *AppendOnly) rebuildLatestIndexLocked() {
-	m.clearSortedRunsLocked()
-	if m.count == 0 {
-		m.latest.clear()
-		if m.latest64 != nil {
-			clear(m.latest64)
-		}
-		m.latestDirty = false
-		m.clearSnapshotLocked()
-		return
-	}
-	m.latest.clear()
-	if m.latest64 != nil {
-		clear(m.latest64)
-	}
+func (m *AppendOnly) eagerLatestIndexBuildHintLocked() int {
 	reserve := m.latestIndexReserveHintLocked(m.count)
 	if m.reserveHint > reserve {
 		hint := m.reserveHint
@@ -2221,22 +2493,226 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 			reserve = hint
 		}
 	}
-	active := m.entries[:m.count]
-	keyChunks := m.keyArena.chunks
-	extKeys := m.extKeys
-	for i := range active {
-		k := appendOnlyEntryKeyFrom(&active[i], keyChunks, extKeys)
-		if k64, ok := appendOnlyKeyU64(k); ok {
-			if m.latest64 == nil {
-				m.latest64 = make(map[uint64]int, reserve)
-			}
-			m.latest64[k64] = i
+	return reserve
+}
+
+func addClampedAppendOnlyEagerHint(a, b, c int) int {
+	sum := 0
+	for _, v := range [3]int{a, b, c} {
+		if v <= 0 {
 			continue
 		}
-		m.latest.set(active, keyChunks, extKeys, k, i, reserve)
+		if v >= appendOnlyEntryPoolRetainMaxCap-sum {
+			return appendOnlyEntryPoolRetainMaxCap
+		}
+		sum += v
 	}
+	return sum
+}
+
+func (m *AppendOnly) eagerFirstWidthReserveHintLocked(idx int, isU64 bool) int {
+	totalHint := m.eagerLatestIndexBuildHintLocked()
+	if idx >= m.batchReserveStart && idx < m.batchReserveEnd {
+		// No entry of this width has been inserted yet (len == 0), so all entries
+		// of this width in the active batch lie in [idx, batchReserveEnd).
+		widthBatch := m.batchReserveGeneric
+		if isU64 {
+			widthBatch = m.batchReserveU64
+		}
+		outerRem := 0
+		if totalHint > m.batchReserveEnd {
+			outerRem = totalHint - m.batchReserveEnd
+		}
+		hint := addClampedAppendOnlyEagerHint(widthBatch, outerRem, 0)
+		if hint < 1 {
+			return 1
+		}
+		return hint
+	}
+	if totalHint > idx {
+		return totalHint - idx
+	}
+	return 1
+}
+
+func appendOnlyScaleHintForWidth(totalHint, widthEntries, totalEntries int) int {
+	if widthEntries <= 0 || totalHint <= 0 || totalEntries <= 0 {
+		return 0
+	}
+	if widthEntries >= totalEntries {
+		return totalHint
+	}
+	scaled := int((uint64(totalHint)*uint64(widthEntries) + uint64(totalEntries) - 1) / uint64(totalEntries))
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
+}
+
+func (m *AppendOnly) rebuildLatestIndexLocked() {
+	m.latest.clear()
+	m.latest64.clear()
+	m.latestIndexedCount = 0
+	m.syncLatestIndexLocked()
+}
+
+func (m *AppendOnly) reserveLazyLatestHeadroomLocked() {
+	if cur := m.latest.len(); cur > 0 {
+		need := cur + AppendOnlyLazyLatestMaxDirtyEntries
+		if need > cur {
+			m.latest.reserve(need)
+		}
+	}
+	if cur64 := m.latest64.len(); cur64 > 0 {
+		need64 := cur64 + AppendOnlyLazyLatestMaxDirtyEntries
+		if need64 > cur64 {
+			m.latest64.reserve(need64)
+		}
+	}
+}
+
+func (m *AppendOnly) syncLatestIndexLocked() int {
+	return m.syncLatestIndexWithModeLocked(!m.frozen && !m.lazyLatest)
+}
+
+func (m *AppendOnly) syncLatestIndexWithModeLocked(eagerWriteTransition bool) int {
+	m.clearSortedRunsLocked()
+	if m.count == 0 {
+		m.latest.clear()
+		m.latest64.clear()
+		m.latestIndexedCount = 0
+		m.latestDirty = false
+		m.clearSnapshotLocked()
+		if m.frozen {
+			m.frozenFast.Store(true)
+		}
+		return 0
+	}
+	// Any sync that leaves the table in the mutable write-only lazy state
+	// (write-batch syncs as well as mutable unordered iteration/sort syncs) must
+	// exit with headroom for the next dirty tail so a subsequent point read or
+	// Freeze() never resizes/rehashes either hash table.
+	reserveNextDirtyBatch := !m.frozen && m.lazyLatest && !m.hasPointReaders.Load()
+	start := m.latestIndexedCount
+	if start <= 0 || start > m.count {
+		m.latest.clear()
+		m.latest64.clear()
+		start = 0
+	}
+	built := m.count - start
+	if built > 0 {
+		active := m.entries[:m.count]
+		hasBatchWidths := start == 0 && eagerWriteTransition && m.count > m.batchReserveStart && m.count <= m.batchReserveEnd
+		var (
+			genericCount     int
+			u64Count         int
+			batchGenericSeen int
+			batchU64Seen     int
+			genericHint      int
+			u64Hint          int
+		)
+		for i := start; i < m.count; i++ {
+			if active[i].keyLen == appendOnlyInlineKeyLen {
+				u64Count++
+				if hasBatchWidths && i >= m.batchReserveStart {
+					batchU64Seen++
+				}
+			} else {
+				genericCount++
+				if hasBatchWidths && i >= m.batchReserveStart {
+					batchGenericSeen++
+				}
+			}
+		}
+		if start == 0 && eagerWriteTransition {
+			// Eager first hash-index build (e.g., exhausting 256 sorted runs mid-batch
+			// before reaching 4,096 entries): use exact per-width counts when an active
+			// batch slice is available, and for count-only reservations or configured
+			// capacities size each present width using the remaining reserved entries
+			// rather than extrapolating from the sorted-run prefix.
+			totalHint := m.eagerLatestIndexBuildHintLocked()
+			if hasBatchWidths {
+				remBatchGeneric := m.batchReserveGeneric - batchGenericSeen
+				if remBatchGeneric < 0 {
+					remBatchGeneric = 0
+				}
+				remBatchU64 := m.batchReserveU64 - batchU64Seen
+				if remBatchU64 < 0 {
+					remBatchU64 = 0
+				}
+				outerRem := 0
+				if totalHint > m.batchReserveEnd {
+					outerRem = totalHint - m.batchReserveEnd
+				}
+				if genericCount > 0 {
+					genericHint = addClampedAppendOnlyEagerHint(genericCount, remBatchGeneric, outerRem)
+				}
+				if u64Count > 0 {
+					u64Hint = addClampedAppendOnlyEagerHint(u64Count, remBatchU64, outerRem)
+				}
+			} else {
+				remHint := 0
+				if totalHint > built {
+					remHint = totalHint - built
+				}
+				if genericCount > 0 {
+					genericHint = addClampedAppendOnlyEagerHint(genericCount, remHint, 0)
+				}
+				if u64Count > 0 {
+					u64Hint = addClampedAppendOnlyEagerHint(u64Count, remHint, 0)
+				}
+			}
+			if m.latest.len() == 0 && genericHint > 0 {
+				m.latest.reserve(genericHint)
+			}
+			if m.latest64.len() == 0 && u64Hint > 0 {
+				m.latest64.reserve(u64Hint)
+			}
+		} else if start > 0 || built < AppendOnlyLazyLatestMaxDirtyEntries {
+			// Lazy incremental or sub-batch sync: size any previously absent index
+			// strictly from its own dirty entries rather than the table's overall
+			// entry-buffer reservation.
+			genericHint = genericCount
+			u64Hint = u64Count
+			if m.latest.len() == 0 && genericHint > 0 {
+				m.latest.reserve(genericHint)
+			}
+			if m.latest64.len() == 0 && u64Hint > 0 {
+				m.latest64.reserve(u64Hint)
+			}
+		} else {
+			// Lazy/frozen full rebuild across >= AppendOnlyLazyLatestMaxDirtyEntries
+			// entries (e.g., crossing appendOnlySortedRunMaxCount after long sorted
+			// runs): keep initial allocation hints bounded by
+			// appendOnlyLatestIndexMaxReserve so duplicate-heavy histories do not
+			// over-allocate multi-MiB slot tables, letting each index grow
+			// organically with distinct keys.
+			cappedHint := m.latestIndexReserveHintLocked(m.count)
+			genericHint = appendOnlyScaleHintForWidth(cappedHint, genericCount, built)
+			u64Hint = appendOnlyScaleHintForWidth(cappedHint, u64Count, built)
+		}
+		keyChunks := m.keyArena.chunks
+		extKeys := m.extKeys
+		for i := start; i < m.count; i++ {
+			k := appendOnlyEntryKeyFrom(&active[i], keyChunks, extKeys)
+			if k64, ok := appendOnlyKeyU64(k); ok {
+				m.latest64.set(k64, i, u64Hint)
+				continue
+			}
+			m.latest.set(active, keyChunks, extKeys, k, i, genericHint)
+		}
+		m.latestIndexBuiltEntries.Add(uint64(built))
+	}
+	if reserveNextDirtyBatch {
+		m.reserveLazyLatestHeadroomLocked()
+	}
+	m.latestIndexedCount = m.count
 	m.latestDirty = false
 	m.clearSnapshotLocked()
+	if m.frozen {
+		m.frozenFast.Store(true)
+	}
+	return built
 }
 
 func (m *AppendOnly) updateLatestIndexLocked(key []byte, idx int) {
@@ -2247,18 +2723,26 @@ func (m *AppendOnly) updateLatestIndexWithHashLocked(key []byte, keyHash uint64,
 	if idx < 0 || idx >= m.count {
 		return
 	}
+	if !m.latestDirty && idx == m.latestIndexedCount {
+		m.latestIndexedCount = idx + 1
+	}
 	if k64, ok := appendOnlyKeyU64(key); ok {
-		if m.latest64 == nil {
-			m.latest64 = make(map[uint64]int, m.latestIndexReserveHintLocked(idx+1))
+		hint := 0
+		if m.latest64.len() == 0 {
+			hint = m.eagerFirstWidthReserveHintLocked(idx, true)
 		}
-		m.latest64[k64] = idx
+		m.latest64.set(k64, idx, hint)
 		return
+	}
+	hint := 0
+	if m.latest.len() == 0 {
+		hint = m.eagerFirstWidthReserveHintLocked(idx, false)
 	}
 	if hasHash {
-		m.latest.setWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash, idx, m.latestIndexReserveHintLocked(idx+1))
+		m.latest.setWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash, idx, hint)
 		return
 	}
-	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, m.latestIndexReserveHintLocked(idx+1))
+	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, hint)
 }
 
 func (m *AppendOnly) registerBorrowedValChunkLocked(chunk []byte, end uint64) (uint32, bool) {
@@ -2527,7 +3011,17 @@ func (m *AppendOnly) finalizeAppendedEntryLocked(idx int, ent *appendOnlyEntry, 
 		m.extendSortedRunsLocked(idx, k)
 		return ent
 	}
-	if !m.latestDirty {
+	if m.lazyLatest && !m.hasPointReaders.Load() {
+		m.latestDirty = m.latestIndexedCount < m.count
+		if m.count-m.latestIndexedCount >= AppendOnlyLazyLatestMaxDirtyEntries {
+			m.syncLatestIndexLocked()
+		}
+		m.clearSnapshotLocked()
+		return ent
+	}
+	if m.latestDirty {
+		m.syncLatestIndexLocked()
+	} else {
 		m.updateLatestIndexWithHashLocked(k, keyHash, hasHash, idx)
 	}
 	m.clearSnapshotLocked()
@@ -2647,6 +3141,7 @@ func (m *AppendOnly) HasAnySortedLiveFunc(n int, keyAt func(int) []byte) bool {
 		return false
 	}
 	m.mu.RLock()
+	m.noteMutablePointReaderRLocked()
 	if m.count == 0 {
 		m.mu.RUnlock()
 		return false
@@ -2900,8 +3395,8 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -2918,6 +3413,7 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -2928,8 +3424,8 @@ func (m *AppendOnly) ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.En
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	var cached appendOnlyBorrowChunkMatch
 	for i := range entries {
 		op := entries[i]
@@ -2958,6 +3454,7 @@ func (m *AppendOnly) ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.En
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -2975,8 +3472,8 @@ func (m *AppendOnly) ApplyIndexedBatchFromChunks(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	var cached appendOnlyBorrowChunkMatch
 	if trustedOrdered {
 		for _, idx := range idxs {
@@ -3014,6 +3511,7 @@ func (m *AppendOnly) ApplyIndexedBatchFromChunks(
 			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, false, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowed
 }
@@ -3032,8 +3530,8 @@ func (m *AppendOnly) ApplyIndexedBatch(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	if trustedOrdered {
 		for _, idx := range idxs {
 			op := entries[idx]
@@ -3076,6 +3574,7 @@ func (m *AppendOnly) ApplyIndexedBatch(
 			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowed
 }
@@ -3093,8 +3592,8 @@ func (m *AppendOnly) ApplyIndexedBatchWithValueChunkCopier(
 		return false
 	}
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(idxs))
 	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	m.reserveIndexedBatchEntriesLocked(entries, idxs, trustedOrdered)
 	if trustedOrdered {
 		for _, idx := range idxs {
 			op := entries[idx]
@@ -3137,6 +3636,7 @@ func (m *AppendOnly) ApplyIndexedBatchWithValueChunkCopier(
 			m.appendEntryBorrowedChunkWithHashLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision, keyHash, useHash)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3147,8 +3647,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entr
 	}
 	borrowedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3168,6 +3668,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entr
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return borrowedValues
 }
@@ -3178,8 +3679,8 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueCopierTrusted(entries []batchp
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -3200,6 +3701,7 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueCopierTrusted(entries []batchp
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3210,8 +3712,8 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []b
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
@@ -3236,6 +3738,7 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []b
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3246,8 +3749,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(ent
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3275,6 +3778,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(ent
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3285,8 +3789,8 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueCopierTrusted(entries 
 	}
 	copiedValues := false
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(count)
 	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	m.reserveSelectedBatchEntriesLocked(entries, selectors, selector, count, trustedOrdered)
 	for i := range entries {
 		if i >= len(selectors) || selectors[i] != selector {
 			continue
@@ -3310,6 +3814,7 @@ func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueCopierTrusted(entries 
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 	return copiedValues
 }
@@ -3356,8 +3861,8 @@ func (m *AppendOnly) ApplyStealEntryFuncWithRevision(count int, emit func(i int)
 
 func (m *AppendOnly) applyStealBatch(entries []batchpkg.Entry, onKey func(key []byte), trustedOrder bool) {
 	m.mu.Lock()
-	m.reserveAdditionalEntriesLocked(len(entries))
 	trustedOrdered := trustedOrder && m.canAppendTrustedSortedBatchLocked(entries)
+	m.reserveBatchEntriesLocked(entries, trustedOrdered)
 	for i := range entries {
 		op := entries[i]
 		switch {
@@ -3384,6 +3889,7 @@ func (m *AppendOnly) applyStealBatch(entries []batchpkg.Entry, onKey func(key []
 			onKey(op.Key)
 		}
 	}
+	m.clearBatchWidthReserveLocked()
 	m.mu.Unlock()
 }
 
@@ -3441,8 +3947,8 @@ func (m *AppendOnly) getEntryFrozenWithHash(key []byte, keyHash uint64, hasHash 
 	if m.latestDirty {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, false
 	}
-	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
-		if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
+	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64.len() > 0 {
+		if idx, ok := m.latest64.get(k64); ok && idx >= 0 && idx < m.count {
 			ent := &m.entries[idx]
 			if bytes.Equal(m.entryKeyLocked(ent), key) {
 				return m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision, true, true
@@ -3480,6 +3986,7 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if ent := m.orderedLookupEntryLocked(key); ent != nil {
 			deleted := ent.flags()&node.FlagTombstone != 0
 			val := m.entryValueLocked(ent)
@@ -3509,8 +4016,8 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 		}
 
 		if !m.latestDirty {
-			if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
-				if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
+			if k64, ok := appendOnlyKeyU64(key); ok && m.latest64.len() > 0 {
+				if idx, ok := m.latest64.get(k64); ok && idx >= 0 && idx < m.count {
 					ent := &m.entries[idx]
 					if bytes.Equal(m.entryKeyLocked(ent), key) {
 						deleted := ent.flags()&node.FlagTombstone != 0
@@ -3538,10 +4045,13 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 		}
 		m.mu.RUnlock()
 
-		// Unordered but dirty: rebuild the latest-key index to avoid linear scans.
+		// Unordered but dirty: sync only the bounded unindexed tail.
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
-			m.rebuildLatestIndexLocked()
+			if !m.frozen {
+				m.hasPointReaders.Store(true)
+			}
+			m.syncLatestIndexLocked()
 		}
 		m.mu.Unlock()
 	}
@@ -3587,8 +4097,8 @@ func (m *AppendOnly) lookupEntryWithHashLocked(key []byte, keyHash uint64, hasHa
 	if m.latestDirty {
 		return nil
 	}
-	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
-		if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
+	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64.len() > 0 {
+		if idx, ok := m.latest64.get(k64); ok && idx >= 0 && idx < m.count {
 			ent := &m.entries[idx]
 			if bytes.Equal(m.entryKeyLocked(ent), key) {
 				return ent
@@ -3630,6 +4140,7 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if ent := m.lookupEntryWithHashLocked(key, keyHash, hasHash); ent != nil {
 			val := m.entryValueLocked(ent)
 			ptr := ent.ptr
@@ -3644,10 +4155,13 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 		}
 		m.mu.RUnlock()
 
-		// Unordered but dirty: rebuild the latest-key index to avoid linear scans.
+		// Unordered but dirty: sync only the bounded unindexed tail.
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
-			m.rebuildLatestIndexLocked()
+			if !m.frozen {
+				m.hasPointReaders.Store(true)
+			}
+			m.syncLatestIndexLocked()
 		}
 		m.mu.Unlock()
 	}
@@ -3718,9 +4232,9 @@ func (m *AppendOnly) seekGEEntryLocked(start, end []byte) *appendOnlyEntry {
 		}
 	}
 	m.latest.forEach(consider)
-	for _, idx := range m.latest64 {
+	m.latest64.forEach(func(_ uint64, idx int) {
 		consider(idx)
-	}
+	})
 	return best
 }
 
@@ -3735,11 +4249,15 @@ func (m *AppendOnly) SeekGE(start, end []byte) ([]byte, []byte, page.ValuePtr, b
 	}
 	for {
 		m.mu.RLock()
+		m.noteMutablePointReaderRLocked()
 		if !m.ordered && len(m.sortedRuns) == 0 && m.latestDirty {
 			m.mu.RUnlock()
 			m.mu.Lock()
 			if !m.ordered && len(m.sortedRuns) == 0 && m.latestDirty {
-				m.rebuildLatestIndexLocked()
+				if !m.frozen {
+					m.hasPointReaders.Store(true)
+				}
+				m.syncLatestIndexLocked()
 			}
 			m.mu.Unlock()
 			continue
@@ -3875,8 +4393,11 @@ func (m *AppendOnly) Freeze() {
 		m.mu.Unlock()
 		return
 	}
-	m.buildOrderedKey64Locked()
 	m.frozen = true
+	if !m.ordered && m.latestDirty {
+		m.syncLatestIndexLocked()
+	}
+	m.buildOrderedKey64Locked()
 	m.frozenFast.Store(true)
 	m.mu.Unlock()
 }
@@ -3945,17 +4466,17 @@ func (m *AppendOnly) Reset() {
 // longer needed. Unlike Reset, it does not retain warm capacity on the table
 // itself, so callers should only use it for short-lived tables they will drop.
 func (m *AppendOnly) Release() {
-	m.release(true)
+	m.release(true, true)
 }
 
 // ReleaseDropEntries releases the table without returning its entry backing
 // slice to the package pool. Use this for cold paths where the caller does not
 // expect near-term append-only reuse and wants to shed post-spike heap.
 func (m *AppendOnly) ReleaseDropEntries() {
-	m.release(false)
+	m.release(false, true)
 }
 
-func (m *AppendOnly) release(poolEntries bool) {
+func (m *AppendOnly) release(poolEntries, clearConfig bool) {
 	if m == nil {
 		return
 	}
@@ -3968,7 +4489,9 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.baseEntriesLen = 0
 	m.orderedKey64 = nil
 	m.latest.drop()
-	m.latest64 = nil
+	m.latest.relocated.Store(0)
+	m.latest64.drop()
+	m.latest64.relocated.Store(0)
 	m.sortedRuns = nil
 	m.runCursorBuf = nil
 	m.runMergeBuf = nil
@@ -3985,11 +4508,18 @@ func (m *AppendOnly) release(poolEntries bool) {
 	clear(m.extVals)
 	m.extVals = nil
 	m.count = 0
+	m.latestIndexedCount = 0
 	m.reserveHint = 0
+	m.clearBatchWidthReserveLocked()
 	m.snapCount = 0
 	m.sizeBytes = 0
+	m.latestIndexBuiltEntries.Store(0)
 	m.ordered = true
 	m.latestDirty = false
+	m.hasPointReaders.Store(false)
+	if clearConfig {
+		m.lazyLatest = false
+	}
 	m.frozen = false
 	m.frozenFast.Store(false)
 	m.hasPointers.Store(false)
@@ -4037,7 +4567,7 @@ func (m *AppendOnly) ResetWithCapacityLimit(capacity, estimatedBytesPerEntry int
 // ResetDropEntries resets the table for reuse without retaining entry backing.
 // The next write will allocate from the normal minimum append-only capacity.
 func (m *AppendOnly) ResetDropEntries() {
-	m.release(false)
+	m.release(false, false)
 }
 
 type appendOnlyResetPolicy uint8
@@ -4106,13 +4636,15 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	}
 	// Clear small hash tables in-place; drop large ones so they don't pin hash
 	// tables after one-off spikes.
-	if !retainObserved || (oldCount > 0 && oldCount >= appendOnlyResetDropThresholdEntries) || m.latest.cap() >= appendOnlyResetDropThresholdEntries*2 {
+	if !retainObserved || (oldCount > 0 && oldCount >= appendOnlyResetDropThresholdEntries) || m.latest.cap() >= appendOnlyResetDropThresholdEntries*2 || m.latest64.cap() >= appendOnlyResetDropThresholdEntries*2 {
 		m.latest.drop()
-		m.latest64 = nil
+		m.latest64.drop()
 	} else {
 		m.latest.clear()
-		clear(m.latest64)
+		m.latest64.clear()
 	}
+	m.latest.relocated.Store(0)
+	m.latest64.relocated.Store(0)
 	m.clearSortedRunsLocked()
 	// Snapshot/index buffers are only needed for unordered memtables; drop large
 	// ones on reset to keep post-spike memory bounded.
@@ -4128,11 +4660,15 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 		m.indexBuf = m.indexBuf[:0]
 	}
 	m.count = 0
+	m.latestIndexedCount = 0
 	m.reserveHint = 0
+	m.clearBatchWidthReserveLocked()
 	m.sizeBytes = 0
+	m.latestIndexBuiltEntries.Store(0)
 	m.orderedKey64 = m.orderedKey64[:0]
 	m.ordered = true
 	m.latestDirty = false
+	m.hasPointReaders.Store(false)
 	m.frozen = false
 	m.frozenFast.Store(false)
 	m.hasPointers.Store(false)
@@ -4201,11 +4737,12 @@ func (m *AppendOnly) replaceEntriesSliceWithPolicy(length int, poolPrev bool) {
 func (m *AppendOnly) prepareLatestIndexForSortLocked() int {
 	if len(m.sortedRuns) > 0 {
 		m.rebuildLatestIndexLocked()
-	}
-	if m.latestDirty || (m.latest.len() == 0 && len(m.latest64) == 0) {
+	} else if m.latestDirty {
+		m.syncLatestIndexLocked()
+	} else if m.latest.len() == 0 && m.latest64.len() == 0 {
 		m.rebuildLatestIndexLocked()
 	}
-	return m.latest.len() + len(m.latest64)
+	return m.latest.len() + m.latest64.len()
 }
 
 func (m *AppendOnly) buildSortedLatestSnapshotLocked() []*appendOnlyEntry {
@@ -4224,11 +4761,14 @@ func (m *AppendOnly) buildSortedLatestSnapshotLocked() []*appendOnlyEntry {
 	need := m.prepareLatestIndexForSortLocked()
 	active := m.entries[:m.count]
 	snapshot := m.snapshot
-	if m.latest.len() == 0 && len(m.latest64) > 0 {
+	if m.latest.len() == 0 && m.latest64.len() > 0 {
 		itemsPtr, items := getAppendOnlySortItems64(need)
-		for k64, idx := range m.latest64 {
-			if idx >= 0 && idx < len(active) {
-				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+		for _, slot := range m.latest64.slots {
+			if slot.entryPlus1 != 0 {
+				idx := slot.entryPlus1 - 1
+				if idx >= 0 && idx < len(active) {
+					items = append(items, appendOnlySortItem64{key: slot.hash, idx: idx})
+				}
 			}
 		}
 		sortAppendOnlySortItems64(items)
@@ -4260,12 +4800,15 @@ func (m *AppendOnly) buildSortedLatestSnapshotLocked() []*appendOnlyEntry {
 			}
 		}
 	}
-	for _, idx := range m.latest64 {
-		if idx >= 0 && idx < len(active) {
-			items = append(items, appendOnlySortItem{
-				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
-				idx: idx,
-			})
+	for _, slot := range m.latest64.slots {
+		if slot.entryPlus1 != 0 {
+			idx := slot.entryPlus1 - 1
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem{
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+					idx: idx,
+				})
+			}
 		}
 	}
 	sortAppendOnlySortItems(items)
@@ -4295,11 +4838,14 @@ func (m *AppendOnly) buildMutableSortedIteratorEntriesLocked() []appendOnlyEntry
 	}
 	need := m.prepareLatestIndexForSortLocked()
 	active := m.entries[:m.count]
-	if m.latest.len() == 0 && len(m.latest64) > 0 {
+	if m.latest.len() == 0 && m.latest64.len() > 0 {
 		itemsPtr, items := getAppendOnlySortItems64(need)
-		for k64, idx := range m.latest64 {
-			if idx >= 0 && idx < len(active) {
-				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+		for _, slot := range m.latest64.slots {
+			if slot.entryPlus1 != 0 {
+				idx := slot.entryPlus1 - 1
+				if idx >= 0 && idx < len(active) {
+					items = append(items, appendOnlySortItem64{key: slot.hash, idx: idx})
+				}
 			}
 		}
 		sortAppendOnlySortItems64(items)
@@ -4326,12 +4872,15 @@ func (m *AppendOnly) buildMutableSortedIteratorEntriesLocked() []appendOnlyEntry
 			}
 		}
 	}
-	for _, idx := range m.latest64 {
-		if idx >= 0 && idx < len(active) {
-			items = append(items, appendOnlySortItem{
-				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
-				idx: idx,
-			})
+	for _, slot := range m.latest64.slots {
+		if slot.entryPlus1 != 0 {
+			idx := slot.entryPlus1 - 1
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem{
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+					idx: idx,
+				})
+			}
 		}
 	}
 	sortAppendOnlySortItems(items)

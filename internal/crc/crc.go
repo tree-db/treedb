@@ -47,6 +47,9 @@ func NewCastagnoli() hash.Hash32 {
 
 // Checksum returns the CRC-32/IEEE checksum of data.
 func Checksum(data []byte) uint32 {
+	if len(data) < crcSlicing8MaxLen {
+		return updateIEEESlicing8(0, data)
+	}
 	if runtime.GOARCH == "amd64" && len(data) > 256 && len(data)&511 >= 128 {
 		return updateAMD64Stepped(0, data)
 	}
@@ -69,6 +72,9 @@ func ChecksumParts(parts ...[]byte) uint32 {
 func Update(sum uint32, data []byte) uint32 {
 	if len(data) == 0 {
 		return sum
+	}
+	if len(data) < crcSlicing8MaxLen {
+		return updateIEEESlicing8(sum, data)
 	}
 	if runtime.GOARCH == "arm64" && sum != 0 && len(data) >= 576 {
 		return Combine(sum, crc32.Checksum(data, table), len(data))
@@ -96,7 +102,11 @@ func updateAMD64Stepped(sum uint32, data []byte) uint32 {
 		data = data[128:]
 	}
 	if len(data) > 0 {
-		sum = crc32.Update(sum, table, data)
+		if len(data) < crcSlicing8MaxLen {
+			sum = updateIEEESlicing8(sum, data)
+		} else {
+			sum = crc32.Update(sum, table, data)
+		}
 	}
 	return sum
 }

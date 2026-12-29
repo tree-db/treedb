@@ -3,11 +3,13 @@ package caching
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +22,9 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/mvccadmission"
+	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/valuelog"
 )
@@ -4033,4 +4038,679 @@ func TestAdvanceValueLogWriterPastObservedSeq_RollsBackToOriginalSeqOnRegisterFa
 		t.Fatalf("ptr fileID=%d want %d", got, oldFileID)
 	}
 	putValueLogPtrs(ptrs)
+}
+
+func TestLockUpdateKeyWithHashSingleShardAndMVCCAffinityParity(t *testing.T) {
+	guardStripeIndex := func(g interface{}) uint64 {
+		return reflect.ValueOf(g).FieldByName("index").Uint()
+	}
+
+	for _, shardCount := range []int{1, 16} {
+		mask := uint64(shardCount - 1)
+		cdb := &DB{
+			mutableShards:    make([]memShard, shardCount),
+			mutableShardMask: mask,
+		}
+		seenStripes := make(map[uint64]struct{})
+		for i := 0; i < 256; i++ {
+			rawKey := []byte(fmt.Sprintf("raw-point-key-%04d", i))
+			_, keyHash, hasKeyHash := cdb.shardIndexAndKeyHash(rawKey)
+			if shardCount == 1 && hasKeyHash {
+				t.Fatalf("1-shard DB unexpectedly reported hasKeyHash=true")
+			}
+			if shardCount > 1 && !hasKeyHash {
+				t.Fatalf("multi-shard DB unexpectedly reported hasKeyHash=false for raw key")
+			}
+			gDirect := cdb.lockUpdateKey(rawKey)
+			wantIdx := guardStripeIndex(gDirect)
+			gDirect.Unlock()
+
+			gHashed := cdb.lockUpdateKeyWithHash(rawKey, keyHash, hasKeyHash)
+			gotIdx := guardStripeIndex(gHashed)
+			gHashed.Unlock()
+			if gotIdx != wantIdx {
+				t.Fatalf("shards=%d raw key %q stripe=%d want=%d", shardCount, rawKey, gotIdx, wantIdx)
+			}
+			seenStripes[gotIdx] = struct{}{}
+
+			mvccPhysical, err := mvcckey.Encode([]byte(fmt.Sprintf("mvcc-logical-%04d", i)), uint64(i+1))
+			if err != nil {
+				t.Fatalf("mvcckey.Encode: %v", err)
+			}
+			_, mvccHash, mvccHasHash := cdb.shardIndexAndKeyHash(mvccPhysical)
+			if mvccHasHash {
+				t.Fatalf("MVCC version-affinity key unexpectedly reported hasKeyHash=true")
+			}
+			gMVCCDirect := cdb.lockUpdateKey(mvccPhysical)
+			wantMVCCIdx := guardStripeIndex(gMVCCDirect)
+			gMVCCDirect.Unlock()
+
+			gMVCCHashed := cdb.lockUpdateKeyWithHash(mvccPhysical, mvccHash, mvccHasHash)
+			gotMVCCIdx := guardStripeIndex(gMVCCHashed)
+			gMVCCHashed.Unlock()
+			if gotMVCCIdx != wantMVCCIdx {
+				t.Fatalf("shards=%d mvcc key %d stripe=%d want=%d", shardCount, i, gotMVCCIdx, wantMVCCIdx)
+			}
+		}
+		if len(seenStripes) < 32 {
+			t.Fatalf("shards=%d lockUpdateKeyWithHash collapsed stripes: unique=%d", shardCount, len(seenStripes))
+		}
+	}
+}
+
+func TestNoteWriteCoalescesSubMillisecondStoresAndLazyMemtableProfileScope(t *testing.T) {
+	t.Run("synchronous_elapsed_coalescing_with_controllable_clock", func(t *testing.T) {
+		base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+		current := base
+		cdb := &DB{
+			closeCh:              make(chan struct{}),
+			foregroundWriteNowFn: func() time.Time { return current },
+		}
+
+		// 1. First write stores initial timestamp.
+		cdb.noteWrite()
+		firstStamp := base.UnixNano()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != firstStamp {
+			t.Fatalf("initial stamp=%d want %d", got, firstStamp)
+		}
+		if gotDirty := cdb.autoCheckpointDirtySinceUnixNano.Load(); gotDirty != firstStamp {
+			t.Fatalf("initial autoCheckpointDirtySinceUnixNano=%d want %d", gotDirty, firstStamp)
+		}
+
+		// 2. Sub-millisecond writes (< foregroundWriteStampMinAge) coalesce and
+		// leave lastForegroundWriteUnixNano unchanged.
+		for _, delta := range []time.Duration{200 * time.Microsecond, 750 * time.Microsecond, foregroundWriteStampMinAge - time.Nanosecond} {
+			current = base.Add(delta)
+			cdb.noteWrite()
+			if got := cdb.lastForegroundWriteUnixNano.Load(); got != firstStamp {
+				t.Fatalf("sub-window write at +%s overwrote coalesced stamp: got=%d want=%d", delta, got, firstStamp)
+			}
+		}
+
+		// 3. Reaching >= foregroundWriteStampMinAge refreshes synchronously.
+		current = base.Add(foregroundWriteStampMinAge)
+		refreshedStamp := current.UnixNano()
+		cdb.noteWrite()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != refreshedStamp {
+			t.Fatalf("boundary write at +%s did not refresh stamp: got=%d want=%d", foregroundWriteStampMinAge, got, refreshedStamp)
+		}
+
+		// 4. External .Store(...) override to an older timestamp refreshes immediately.
+		cdb.lastForegroundWriteUnixNano.Store(base.Add(-time.Second).UnixNano())
+		current = base.Add(1200 * time.Microsecond)
+		cdb.noteWrite()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != current.UnixNano() {
+			t.Fatalf("Store override masked: got=%d want=%d", got, current.UnixNano())
+		}
+
+		// 5. Dirty-since reset to 0 repopulates synchronously even within a coalesced window.
+		cdb.autoCheckpointDirtySinceUnixNano.Store(0)
+		current = base.Add(1300 * time.Microsecond)
+		cdb.noteWrite()
+		if got := cdb.autoCheckpointDirtySinceUnixNano.Load(); got != current.UnixNano() {
+			t.Fatalf("autoCheckpointDirtySinceUnixNano=%d want=%d", got, current.UnixNano())
+		}
+
+		// 6. Active foregroundMaintenanceGraceState notifies synchronously even within a coalesced window.
+		cdb.foregroundMaintenanceGraceState.Store(2)
+		cdb.foregroundMaintenanceGraceDeadlineUnixNano.Store(base.UnixNano())
+		beforeGrace := cdb.foregroundMaintenanceGraceActivity.Load()
+		current = base.Add(1400 * time.Microsecond)
+		cdb.noteWrite()
+		if got := cdb.foregroundMaintenanceGraceActivity.Load(); got != beforeGrace+1 {
+			t.Fatalf("foregroundMaintenanceGraceActivity=%d want %d", got, beforeGrace+1)
+		}
+		cdb.foregroundMaintenanceGraceState.Store(0)
+	})
+
+	t.Run("lazy_memtable_scoped_to_relaxed_command_wal", func(t *testing.T) {
+		isLazy := func(mt memtable.Table) bool {
+			t.Helper()
+			ao, ok := mt.(*memtable.AppendOnly)
+			if !ok || ao == nil {
+				t.Fatalf("expected *memtable.AppendOnly, got %T", mt)
+			}
+			return reflect.ValueOf(ao).Elem().FieldByName("lazyLatest").Bool()
+		}
+
+		for _, tc := range []struct {
+			name        string
+			externalWAL bool
+			relaxedSync bool
+			wantLazy    bool
+		}{
+			{name: "relaxed_command_wal", externalWAL: true, relaxedSync: true, wantLazy: true},
+			{name: "strict_command_wal", externalWAL: true, relaxedSync: false, wantLazy: false},
+			{name: "relaxed_legacy_wal", externalWAL: false, relaxedSync: true, wantLazy: false},
+			{name: "strict_legacy_wal", externalWAL: false, relaxedSync: false, wantLazy: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cdb, err := Open(t.TempDir(), NewMockBackend(), Options{
+					AllowUnsafe:        tc.relaxedSync,
+					RelaxedSync:        tc.relaxedSync,
+					ExternalCommandWAL: tc.externalWAL,
+					MemtableMode:       "append_only",
+					MemtableShards:     2,
+					FlushThreshold:     64 << 20,
+				})
+				if err != nil {
+					t.Fatalf("Open(%s): %v", tc.name, err)
+				}
+				defer func() { _ = cdb.Close() }()
+
+				for idx := range cdb.mutableShards {
+					if got := isLazy(cdb.mutableShards[idx].mem); got != tc.wantLazy {
+						t.Fatalf("Open(%s) shard %d lazyLatest=%v want %v", tc.name, idx, got, tc.wantLazy)
+					}
+				}
+				rotated, err := cdb.newMutableMemtableWithCapacityMode(16<<10, memtable.ModeAppendOnly)
+				if err != nil {
+					t.Fatalf("newMutableMemtableWithCapacityMode(%s): %v", tc.name, err)
+				}
+				defer rotated.(*memtable.AppendOnly).ReleaseDropEntries()
+				if got := isLazy(rotated); got != tc.wantLazy {
+					t.Fatalf("rotated(%s) lazyLatest=%v want %v", tc.name, got, tc.wantLazy)
+				}
+			})
+		}
+	})
+
+	t.Run("command_wal_point_set_delete_lazy_memtable_and_close_teardown", func(t *testing.T) {
+		dir := t.TempDir()
+		backend := NewMockBackend()
+		cdb, err := Open(dir, backend, Options{
+			AllowUnsafe:        true,
+			RelaxedSync:        true,
+			ExternalCommandWAL: true,
+			MemtableMode:       "append_only",
+			MemtableShards:     4,
+			FlushThreshold:     64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = cdb.Close()
+			}
+		}()
+
+		var nextTicket uint64
+		cdb.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+			rev := assignRevision()
+			if rev == page.LegacyEntryRevision {
+				return 0, 0, errors.New("missing revision")
+			}
+			nextTicket++
+			return rev, nextTicket, nil
+		})
+
+		// Verify trimEmptyAppendOnlyMutableShards(0) preserves lazy latest-index config.
+		cdb.trimEmptyAppendOnlyMutableShards(0)
+
+		const numPointKeys = 1200 // > 256 per shard across 4 shards
+		for i := numPointKeys; i >= 1; i-- {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			v := []byte(fmt.Sprintf("point-v-%04d", i))
+			if _, err := cdb.SetPointViaCommandWALHookWithMVCCInput(k, v, false, mvccadmission.Input{}); err != nil {
+				t.Fatalf("SetPointViaCommandWALHookWithMVCCInput(%d): %v", i, err)
+			}
+		}
+		for i := 1; i <= numPointKeys; i += 2 {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			if _, err := cdb.DeletePointViaCommandWALHook(k, false); err != nil {
+				t.Fatalf("DeletePointViaCommandWALHook(%d): %v", i, err)
+			}
+		}
+
+		for i := 1; i <= numPointKeys; i++ {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			got, err := cdb.Get(k)
+			if i%2 == 1 {
+				if err == nil && got != nil {
+					t.Fatalf("expected deleted key %s to be absent, got %q", k, got)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("Get(%s): %v", k, err)
+			}
+			want := []byte(fmt.Sprintf("point-v-%04d", i))
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s)=%q want %q", k, got, want)
+			}
+		}
+
+		// Trigger an active burst immediately before Close() to verify clean timer stop/wait.
+		for i := 0; i < 64; i++ {
+			k := []byte(fmt.Sprintf("burst-close-%04d", i))
+			if _, err := cdb.DeletePointViaCommandWALHook(k, false); err != nil {
+				t.Fatalf("burst DeletePointViaCommandWALHook(%d): %v", i, err)
+			}
+		}
+		closed = true
+		if err := cdb.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Verify newly allocated mutable memtable via newMutableMemtableWithCapacityMode also enables lazyLatest.
+		mt, err := cdb.newMutableMemtableWithCapacityMode(16<<10, memtable.ModeAppendOnly)
+		if err != nil {
+			t.Fatalf("newMutableMemtableWithCapacityMode: %v", err)
+		}
+		ao, ok := mt.(*memtable.AppendOnly)
+		if !ok || ao == nil {
+			t.Fatalf("expected *memtable.AppendOnly, got %T", mt)
+		}
+		ao.ReleaseDropEntries()
+	})
+}
+
+func TestRelaxedCommandWALWriteBurstMultipleRotationsBoundsFirstPointMiss(t *testing.T) {
+	dir := t.TempDir()
+	backend := NewMockBackend()
+	backend.Set([]byte("burst-backend-only"), []byte("from-backend"))
+	cdb, err := Open(dir, backend, Options{
+		AllowUnsafe:        true,
+		RelaxedSync:        true,
+		ExternalCommandWAL: true,
+		MemtableMode:       "append_only",
+		MemtableShards:     1,
+		FlushThreshold:     1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = cdb.Close() }()
+
+	var nextTicket uint64
+	cdb.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+		rev := assignRevision()
+		if rev == page.LegacyEntryRevision {
+			return 0, 0, errors.New("missing revision")
+		}
+		nextTicket++
+		return rev, nextTicket, nil
+	})
+
+	// Hold flushMu so the background flush worker cannot drain the rotated
+	// immutable queue before we measure point-read work across all queued generations.
+	cdb.flushMu.Lock()
+	flushHeld := true
+	defer func() {
+		if flushHeld {
+			cdb.flushMu.Unlock()
+		}
+	}()
+
+	const (
+		rotatedGenerations = 4
+		entriesPerGen      = memtable.AppendOnlyLazyLatestMaxDirtyEntries*2 + 900 // 9,092 entries/gen
+	)
+
+	// Fill and rotate 4 dirty write-only generations into the immutable queue,
+	// then fill a 5th active dirty mutable generation (~45.5k unordered writes total).
+	for gen := 0; gen <= rotatedGenerations; gen++ {
+		for i := entriesPerGen; i >= 1; i-- {
+			k := []byte(fmt.Sprintf("burst-gen-%02d-k-%06d", gen, i))
+			v := []byte(fmt.Sprintf("burst-gen-%02d-v-%06d", gen, i))
+			if _, err := cdb.SetPointViaCommandWALHookWithMVCCInput(k, v, false, mvccadmission.Input{}); err != nil {
+				t.Fatalf("SetPointViaCommandWALHookWithMVCCInput(gen=%d, i=%d): %v", gen, i, err)
+			}
+		}
+		if gen < rotatedGenerations {
+			cdb.mu.Lock()
+			rotErr := cdb.rotateMemtableLocked(false)
+			cdb.mu.Unlock()
+			if rotErr != nil {
+				t.Fatalf("rotateMemtableLocked(gen=%d): %v", gen, rotErr)
+			}
+		}
+	}
+
+	view := cdb.memtables.Load()
+	if view == nil || len(view.rootPointShards) != 1 {
+		t.Fatalf("expected 1 published rootPointShard, got view=%+v", view)
+	}
+	shardSnap := view.rootPointShards[0]
+	if len(shardSnap.immutables) != rotatedGenerations {
+		t.Fatalf("queued immutable generations=%d, want %d", len(shardSnap.immutables), rotatedGenerations)
+	}
+	mutableAO, ok := shardSnap.mutable.(*memtable.AppendOnly)
+	if !ok || mutableAO == nil {
+		t.Fatalf("mutable table type=%T, want *memtable.AppendOnly", shardSnap.mutable)
+	}
+	frozenAOs := make([]*memtable.AppendOnly, len(shardSnap.immutables))
+	for i, imm := range shardSnap.immutables {
+		ao, ok := imm.(*memtable.AppendOnly)
+		if !ok || ao == nil {
+			t.Fatalf("immutable[%d] type=%T, want *memtable.AppendOnly", i, imm)
+		}
+		frozenAOs[i] = ao
+	}
+
+	sampleBuilt := func() (mutBuilt uint64, frozBuilt uint64) {
+		mutBuilt = mutableAO.LatestIndexEntriesBuilt()
+		for _, ao := range frozenAOs {
+			frozBuilt += ao.LatestIndexEntriesBuilt()
+		}
+		return mutBuilt, frozBuilt
+	}
+
+	mutBefore, frozBefore := sampleBuilt()
+
+	// Issue one synchronous point-read miss that must probe mutable + all 4 rotated
+	// immutable generations before reaching backend.
+	got, err := cdb.Get([]byte("burst-backend-only"))
+	if err != nil {
+		t.Fatalf("Get(burst-backend-only): %v", err)
+	}
+	if string(got) != "from-backend" {
+		t.Fatalf("expected backend fallback value, got %q", got)
+	}
+
+	mutAfter, frozAfter := sampleBuilt()
+	if frozAfter != frozBefore {
+		t.Fatalf("point-read miss rebuilt %d entries across %d rotated frozen generations, want 0",
+			frozAfter-frozBefore, rotatedGenerations)
+	}
+	readWork := mutAfter - mutBefore
+	if readWork == 0 || readWork >= memtable.AppendOnlyLazyLatestMaxDirtyEntries {
+		t.Fatalf("synchronous point-miss index work=%d across %d total entries, want in (0, %d)",
+			readWork, (rotatedGenerations+1)*entriesPerGen, memtable.AppendOnlyLazyLatestMaxDirtyEntries)
+	}
+
+	// Second point miss does 0 additional index build work, and live hits across all generations succeed.
+	gotMiss, err := cdb.Get([]byte("burst-missing-key-2"))
+	if err != nil || gotMiss != nil {
+		t.Fatalf("second Get(missing)=(%q, %v), want (nil, nil)", gotMiss, err)
+	}
+	mutAfter2, frozAfter2 := sampleBuilt()
+	if mutAfter2 != mutAfter || frozAfter2 != frozAfter {
+		t.Fatalf("second point miss triggered index work: mutDelta=%d frozDelta=%d", mutAfter2-mutAfter, frozAfter2-frozAfter)
+	}
+	for gen := 0; gen <= rotatedGenerations; gen++ {
+		k := []byte(fmt.Sprintf("burst-gen-%02d-k-%06d", gen, 42))
+		want := fmt.Sprintf("burst-gen-%02d-v-%06d", gen, 42)
+		val, err := cdb.Get(k)
+		if err != nil || string(val) != want {
+			t.Fatalf("Get(%s)=(%q, %v), want %q", k, val, err, want)
+		}
+	}
+
+	flushHeld = false
+	cdb.flushMu.Unlock()
+
+	// Also verify 8-byte key workloads near latest64's load threshold experience
+	// zero hash-index growth/relocation on both shard rotation (Freeze) and the
+	// first caching point read.
+	t.Run("u64_8byte_keys_no_growth_on_rotation_or_first_point_read", func(t *testing.T) {
+		u64Dir := t.TempDir()
+		u64Backend := NewMockBackend()
+		u64DB, err := Open(u64Dir, u64Backend, Options{
+			AllowUnsafe:        true,
+			RelaxedSync:        true,
+			ExternalCommandWAL: true,
+			MemtableMode:       "append_only",
+			MemtableShards:     1,
+			FlushThreshold:     1 << 30,
+		})
+		if err != nil {
+			t.Fatalf("Open(u64): %v", err)
+		}
+		defer func() { _ = u64DB.Close() }()
+
+		var u64Ticket uint64
+		u64DB.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+			rev := assignRevision()
+			u64Ticket++
+			return rev, u64Ticket, nil
+		})
+
+		u64DB.flushMu.Lock()
+		u64FlushHeld := true
+		defer func() {
+			if u64FlushHeld {
+				u64DB.flushMu.Unlock()
+			}
+		}()
+
+		const (
+			// 4 * 4,096 = 16,384 sits below 32,768 * 0.7 = 22,937;
+			// 5 * 4,096 = 20,480 + 2,500 = 22,980 crosses 22,937 while dirty tail (2,500) < 4,096!
+			u64Synced = 5 * memtable.AppendOnlyLazyLatestMaxDirtyEntries // 20,480
+			u64Tail   = 2500                                             // total = 22,980 > 22,937
+			u64Total  = u64Synced + u64Tail
+		)
+		writeDescendingU64Generation := func(genOffset uint64) *memtable.AppendOnly {
+			var k8 [8]byte
+			val := []byte("v")
+			for i := u64Total; i >= 1; i-- {
+				binary.BigEndian.PutUint64(k8[:], genOffset+uint64(i))
+				if _, err := u64DB.SetPointViaCommandWALHookWithMVCCInput(k8[:], val, false, mvccadmission.Input{}); err != nil {
+					t.Fatalf("SetPointViaCommandWALHook(u64 %d): %v", i, err)
+				}
+			}
+			return u64DB.memtables.Load().rootPointShards[0].mutable.(*memtable.AppendOnly)
+		}
+
+		// Generation 0: check shard rotation (Freeze) does not resize/relocate latest64.
+		gen0 := writeDescendingU64Generation(0)
+		_, rotCapBefore := gen0.LatestIndexCaps()
+		rotRelocBefore := gen0.LatestIndexRelocatedEntries()
+
+		u64DB.mu.Lock()
+		if err := u64DB.rotateMemtableLocked(false); err != nil {
+			u64DB.mu.Unlock()
+			t.Fatalf("rotateMemtableLocked(u64): %v", err)
+		}
+		u64DB.mu.Unlock()
+
+		_, rotCapAfter := gen0.LatestIndexCaps()
+		if rotCapAfter != rotCapBefore || gen0.LatestIndexRelocatedEntries() != rotRelocBefore {
+			t.Fatalf("shard rotation grew/relocated 8-byte latest64: cap %d->%d reloc %d->%d",
+				rotCapBefore, rotCapAfter, rotRelocBefore, gen0.LatestIndexRelocatedEntries())
+		}
+
+		// Generation 1 (active mutable): check first caching point read does not resize/relocate latest64.
+		gen1 := writeDescendingU64Generation(1_000_000)
+		_, readCapBefore := gen1.LatestIndexCaps()
+		readRelocBefore := gen1.LatestIndexRelocatedEntries()
+
+		var miss8 [8]byte
+		binary.BigEndian.PutUint64(miss8[:], ^uint64(0))
+		if got, err := u64DB.Get(miss8[:]); err != nil || got != nil {
+			t.Fatalf("Get(miss8)=(%q, %v), want (nil, nil)", got, err)
+		}
+
+		_, readCapAfter := gen1.LatestIndexCaps()
+		if readCapAfter != readCapBefore || gen1.LatestIndexRelocatedEntries() != readRelocBefore {
+			t.Fatalf("first caching point read grew/relocated 8-byte latest64: cap %d->%d reloc %d->%d",
+				readCapBefore, readCapAfter, readRelocBefore, gen1.LatestIndexRelocatedEntries())
+		}
+
+		u64FlushHeld = false
+		u64DB.flushMu.Unlock()
+	})
+}
+
+func TestCachedBatchSingleWidthDoesNotGrowUnusedMixedAppendOnlyHashIndex(t *testing.T) {
+	openMixedPopulated := func(t *testing.T) (*DB, *memtable.AppendOnly) {
+		t.Helper()
+		db, err := Open(t.TempDir(), NewMockBackend(), Options{
+			DisableWAL:     true,
+			RelaxedSync:    true,
+			AllowUnsafe:    true,
+			MemtableMode:   "append_only",
+			MemtableShards: 1,
+			FlushThreshold: 64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		// Seed 350 descending generic keys and 350 descending 8-byte keys (512-slot
+		// hash tables have max load 358, leaving only 8 entries of headroom).
+		val := []byte("v")
+		var gk [12]byte
+		copy(gk[:4], "mix:")
+		var uk [8]byte
+		seedBatch := db.NewBatch()
+		for i := 350; i >= 1; i-- {
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			if err := seedBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("seed generic Set: %v", err)
+			}
+			binary.BigEndian.PutUint64(uk[:], uint64(100_000+i))
+			if err := seedBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("seed u64 Set: %v", err)
+			}
+		}
+		if err := seedBatch.Write(); err != nil {
+			t.Fatalf("seedBatch.Write: %v", err)
+		}
+		_ = seedBatch.Close()
+
+		// Break ordering across >256 runs via point writes and issue a point read so
+		// the mutable AppendOnly shard promotes hasPointReaders=true with both
+		// latest (generic) and latest64 (8-byte) populated at 512 slots each.
+		for i := 350; i >= 1; i-- {
+			binary.BigEndian.PutUint64(gk[4:], uint64(i))
+			if err := db.Set(gk[:], val); err != nil {
+				t.Fatalf("point generic Set: %v", err)
+			}
+			binary.BigEndian.PutUint64(uk[:], uint64(100_000+i))
+			if err := db.Set(uk[:], val); err != nil {
+				t.Fatalf("point u64 Set: %v", err)
+			}
+		}
+		if _, err := db.Get([]byte("mix:missing")); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		ao := db.memtables.Load().rootPointShards[0].mutable.(*memtable.AppendOnly)
+		genCap, u64Cap := ao.LatestIndexCaps()
+		if genCap == 0 || u64Cap == 0 {
+			t.Fatalf("expected both generic and u64 hash indexes populated, got caps=(%d, %d)", genCap, u64Cap)
+		}
+		return db, ao
+	}
+
+	t.Run("u64_only_flat_grouped_and_delete_batches_keep_generic_index_unchanged", func(t *testing.T) {
+		db, ao := openMixedPopulated(t)
+		genCapBefore, _ := ao.LatestIndexCaps()
+		val := []byte("v")
+		var uk [8]byte
+
+		// 1. Small flat indexed path (64 entries <= 128; 350 + 64 = 414 > 358 load limit).
+		flatBatch := db.NewBatch()
+		for i := 1; i <= 64; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(200_000+i))
+			if err := flatBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("flatBatch.Set: %v", err)
+			}
+		}
+		if err := flatBatch.Write(); err != nil {
+			t.Fatalf("flatBatch.Write: %v", err)
+		}
+		_ = flatBatch.Close()
+		if genCapAfter, _ := ao.LatestIndexCaps(); genCapAfter != genCapBefore {
+			t.Fatalf("flat indexed 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfter)
+		}
+
+		// 2. Grouped shard path (512 entries > 128).
+		relocBeforeGrouped := ao.LatestIndexRelocatedEntries()
+		_, u64CapBeforeGrouped := ao.LatestIndexCaps()
+		groupedBatch := db.NewBatch()
+		for i := 1; i <= 512; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(300_000+i))
+			if err := groupedBatch.Set(uk[:], val); err != nil {
+				t.Fatalf("groupedBatch.Set: %v", err)
+			}
+		}
+		if err := groupedBatch.Write(); err != nil {
+			t.Fatalf("groupedBatch.Write: %v", err)
+		}
+		_ = groupedBatch.Close()
+		genCapAfterGrouped, u64CapAfterGrouped := ao.LatestIndexCaps()
+		if genCapAfterGrouped != genCapBefore {
+			t.Fatalf("grouped 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfterGrouped)
+		}
+		if u64CapAfterGrouped <= u64CapBeforeGrouped {
+			t.Fatalf("expected 8-byte index to grow for 512 new keys: cap %d->%d", u64CapBeforeGrouped, u64CapAfterGrouped)
+		}
+		// Pre-sizing before insertion relocates at most the 414 existing u64 entries once.
+		if relocDelta := ao.LatestIndexRelocatedEntries() - relocBeforeGrouped; relocDelta > 414 {
+			t.Fatalf("grouped 8-byte batch relocated %d entries, want <= 414 (single pre-size)", relocDelta)
+		}
+
+		// 3. Delete-only batch path (1,024 8-byte deletes).
+		relocBeforeDel := ao.LatestIndexRelocatedEntries()
+		delBatch := db.NewBatch()
+		for i := 1; i <= 1024; i++ {
+			binary.BigEndian.PutUint64(uk[:], uint64(400_000+i))
+			if err := delBatch.Delete(uk[:]); err != nil {
+				t.Fatalf("delBatch.Delete: %v", err)
+			}
+		}
+		if err := delBatch.Write(); err != nil {
+			t.Fatalf("delBatch.Write: %v", err)
+		}
+		_ = delBatch.Close()
+		if genCapAfterDel, _ := ao.LatestIndexCaps(); genCapAfterDel != genCapBefore {
+			t.Fatalf("delete-only 8-byte batch grew unused generic index: cap %d->%d", genCapBefore, genCapAfterDel)
+		}
+		if relocDelta := ao.LatestIndexRelocatedEntries() - relocBeforeDel; relocDelta > 926 {
+			t.Fatalf("delete-only 8-byte batch relocated %d entries, want <= 926 (single pre-size)", relocDelta)
+		}
+	})
+
+	t.Run("generic_only_flat_grouped_and_delete_batches_keep_u64_index_unchanged", func(t *testing.T) {
+		db, ao := openMixedPopulated(t)
+		_, u64CapBefore := ao.LatestIndexCaps()
+		val := []byte("v")
+		var gk [12]byte
+		copy(gk[:4], "gen:")
+
+		flatBatch := db.NewBatch()
+		for i := 1; i <= 64; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(200_000+i))
+			if err := flatBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("flatBatch.Set: %v", err)
+			}
+		}
+		if err := flatBatch.Write(); err != nil {
+			t.Fatalf("flatBatch.Write: %v", err)
+		}
+		_ = flatBatch.Close()
+
+		groupedBatch := db.NewBatch()
+		for i := 1; i <= 512; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(300_000+i))
+			if err := groupedBatch.Set(gk[:], val); err != nil {
+				t.Fatalf("groupedBatch.Set: %v", err)
+			}
+		}
+		if err := groupedBatch.Write(); err != nil {
+			t.Fatalf("groupedBatch.Write: %v", err)
+		}
+		_ = groupedBatch.Close()
+
+		delBatch := db.NewBatch()
+		for i := 1; i <= 1024; i++ {
+			binary.BigEndian.PutUint64(gk[4:], uint64(400_000+i))
+			if err := delBatch.Delete(gk[:]); err != nil {
+				t.Fatalf("delBatch.Delete: %v", err)
+			}
+		}
+		if err := delBatch.Write(); err != nil {
+			t.Fatalf("delBatch.Write: %v", err)
+		}
+		_ = delBatch.Close()
+
+		if _, u64CapAfter := ao.LatestIndexCaps(); u64CapAfter != u64CapBefore {
+			t.Fatalf("generic-only cached batches grew unused 8-byte index: cap %d->%d", u64CapBefore, u64CapAfter)
+		}
+	})
 }

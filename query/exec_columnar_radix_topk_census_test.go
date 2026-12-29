@@ -3390,7 +3390,11 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		c.topKMemAtomic.Store(c.topKMem)
 
 		c.mu.Lock()
-		pin := c.pinTopKItemLocked(&c.topKHeap[0])
+		pin, ok := c.tryPinTopKItemLocked(&c.topKHeap[0])
+		if !ok || pin == nil {
+			c.mu.Unlock()
+			t.Fatalf("tryPinTopKItemLocked failed")
+		}
 		pinnedKeyMem := pin.keyMem
 		if pinnedKeyMem < int64(len(wideKey)) {
 			c.mu.Unlock()
@@ -3403,8 +3407,8 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		afterEvictMem := c.topKMem
 		c.mu.Unlock()
 
-		// Evicted item's key bytes must still be charged while pinned.
-		wantWhilePinned := newItem.memBytes + pinnedKeyMem
+		// Evicted item's key bytes + pin struct bytes must still be charged while pinned.
+		wantWhilePinned := newItem.memBytes + pinnedKeyMem + radixTopKKeyPinStructBytes
 		if afterEvictMem != wantWhilePinned {
 			t.Fatalf("topKMem while evicted key pinned = %d, want %d", afterEvictMem, wantWhilePinned)
 		}
@@ -3808,14 +3812,61 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("17-key replay unexpected heap: %+v", c17.topKHeap)
 		}
 
-		// Budget only allows seed + 16B slack: cannot allocate pass1Heap OR loserStr.
+		// 10d. Array-valued global Top-K bound must use pinned path under finite
+		//      maxMem, charge radixTopKKeyPinStructBytes while pinned, detach the
+		//      pin object when refs drop to 0, and refund pinBytes cleanly.
+		arrKey := ArrayValue([]Value{Int64Value(1), StringValue(strings.Repeat("x", 512))})
+		itArr := radixTopKItem{
+			orderKeys: []Value{arrKey},
+			row:       []Value{arrKey},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		itArr.memBytes = tupleOwnedBytes(itArr.orderKeys) + tupleOwnedBytes(itArr.row)
+		cpArr := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+		}
+		cArr := &radixPhase2Collector{
+			cp:     cpArr,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: itArr.memBytes + radixTopKItemStructBytes*8 + radixTopKKeyPinStructBytes + 128,
+		}
+		cArr.mu.Lock()
+		if err := cArr.pushGlobalTopKLocked(itArr); err != nil {
+			cArr.mu.Unlock()
+			t.Fatalf("push itArr: %v", err)
+		}
+		cArr.mu.Unlock()
+		if cArr.globalBound.Load() != nil {
+			t.Fatalf("expected array globalBound nil under finite maxMem")
+		}
+		baseTopKMem := cArr.topKMemAtomic.Load()
+		gbArr, pinArr := cArr.pinGlobalBound()
+		if gbArr == nil || pinArr == nil {
+			t.Fatalf("expected pinned array globalBound, got (%v, %v)", gbArr, pinArr)
+		}
+		if got := cArr.topKMemAtomic.Load(); got != baseTopKMem+radixTopKKeyPinStructBytes {
+			t.Fatalf("topKMem while array bound pinned = %d, want %d", got, baseTopKMem+radixTopKKeyPinStructBytes)
+		}
+		cArr.unpinTopKKey(pinArr)
+		if got := cArr.topKMemAtomic.Load(); got != baseTopKMem {
+			t.Fatalf("topKMem after unpin = %d, want %d", got, baseTopKMem)
+		}
+		if cArr.topKHeap[0].keyPin != nil {
+			t.Fatalf("expected keyPin detached from topKHeap[0] after refs reached 0")
+		}
+
+		// Budget only allows seed + pin struct slack (24B): cannot allocate
+		// pass1Heap (64B+), 10-key slice (320B), OR loserStr (33 KiB).
 		cLoser := &radixPhase2Collector{
 			cp:       cp,
 			mode:     radixOutTopK,
 			keep:     1,
 			topKHeap: []radixTopKItem{seed},
 			topKMem:  seed.memBytes,
-			maxMem:   seed.memBytes + 16,
+			maxMem:   seed.memBytes + radixTopKKeyPinStructBytes,
 		}
 		cLoser.topKMemAtomic.Store(seed.memBytes)
 		if err := cLoser.replaySpilledTopKWinners(context.Background(), spillLoser, 0, 0); err != nil {

@@ -12104,10 +12104,13 @@ const (
 )
 
 type radixTopKKeyPin struct {
-	keyMem  int64
-	refs    int32
-	evicted bool
+	keyMem   int64
+	pinBytes int64
+	refs     int32
+	evicted  bool
 }
+
+const radixTopKKeyPinStructBytes = int64(unsafe.Sizeof(radixTopKKeyPin{}))
 
 type radixTopKItem struct {
 	orderKeys []Value
@@ -13055,10 +13058,20 @@ func tupleOwnedBytes(row []Value) int64 {
 	return b
 }
 
+func valueHasHeapRef(v Value) bool {
+	switch v.Kind {
+	case KindNull, KindMissing, KindBool, KindInt64, KindUint64, KindFloat64, KindDateTime:
+		return false
+	default:
+		return true
+	}
+}
+
 func (c *radixPhase2Collector) setGlobalBoundLocked(key0 Value, partSeq int64) {
-	if c.maxMem > 0 && (key0.Kind == KindString || key0.Kind == KindBytes) {
-		// Never retain unpinned heap-backed string/bytes keys in globalBound
-		// under a finite memory budget; workers pin topKHeap[0] via pinGlobalBound.
+	if c.maxMem > 0 && valueHasHeapRef(key0) {
+		// Never retain unpinned reference-backed keys (strings, bytes, arrays,
+		// objects, etc.) in globalBound under a finite memory budget; workers
+		// pin topKHeap[0] via pinGlobalBound.
 		c.globalBound.Store(nil)
 		c.hasHeapGlobalBound.Store(true)
 		return
@@ -13079,7 +13092,10 @@ func (c *radixPhase2Collector) pinGlobalBound() (*radixGlobalTopKBound, *radixTo
 	if len(c.topKHeap) < c.keep || len(c.topKHeap[0].orderKeys) == 0 {
 		return nil, nil
 	}
-	pin := c.pinTopKItemLocked(&c.topKHeap[0])
+	pin, ok := c.tryPinTopKItemLocked(&c.topKHeap[0])
+	if !ok {
+		return nil, nil
+	}
 	return &radixGlobalTopKBound{
 		key0:    c.topKHeap[0].orderKeys[0],
 		partSeq: c.topKHeap[0].partSeq,
@@ -13090,16 +13106,34 @@ func valueZeroCopyBytes(v Value) []byte {
 	return v.Bytes
 }
 
-func (c *radixPhase2Collector) pinTopKItemLocked(item *radixTopKItem) *radixTopKKeyPin {
-	if item.keyPin == nil {
-		km := tupleOwnedBytes(item.orderKeys)
-		if km > item.memBytes {
-			km = item.memBytes
-		}
-		item.keyPin = &radixTopKKeyPin{keyMem: km}
+func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radixTopKKeyPin, bool) {
+	if item.keyPin != nil {
+		item.keyPin.refs++
+		return item.keyPin, true
 	}
-	item.keyPin.refs++
-	return item.keyPin
+	var pinCharge int64
+	if c.maxMem > 0 {
+		pinCharge = radixTopKKeyPinStructBytes
+		c.memWaitMu.Lock()
+		if c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+pinCharge > c.maxMem {
+			c.memWaitMu.Unlock()
+			return nil, false
+		}
+		c.topKMem += pinCharge
+		c.topKMemAtomic.Store(c.topKMem)
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+		c.memWaitMu.Unlock()
+	}
+	km := tupleOwnedBytes(item.orderKeys)
+	if km > item.memBytes {
+		km = item.memBytes
+	}
+	item.keyPin = &radixTopKKeyPin{
+		keyMem:   km,
+		pinBytes: pinCharge,
+		refs:     1,
+	}
+	return item.keyPin, true
 }
 
 func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
@@ -13109,9 +13143,21 @@ func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
 	c.mu.Lock()
 	pin.refs--
 	releaseMem := int64(0)
-	if pin.refs == 0 && pin.evicted {
-		releaseMem = pin.keyMem
-		pin.keyMem = 0
+	if pin.refs == 0 {
+		if pin.evicted {
+			releaseMem = pin.keyMem + pin.pinBytes
+			pin.keyMem = 0
+			pin.pinBytes = 0
+		} else {
+			for i := range c.topKHeap {
+				if c.topKHeap[i].keyPin == pin {
+					c.topKHeap[i].keyPin = nil
+					break
+				}
+			}
+			releaseMem = pin.pinBytes
+			pin.pinBytes = 0
+		}
 	}
 	c.mu.Unlock()
 	if releaseMem > 0 {
@@ -13710,10 +13756,15 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			// while snapshotCutoff continues to filter against live c.topKHeap[0].
 			return nil
 		}
+		pinFailed := false
 		c.mu.Lock()
 		for i := 0; i < len(c.topKHeap) && len(pass1Heap) < cap(pass1Heap); i++ {
 			gr := &c.topKHeap[i]
-			pin := c.pinTopKItemLocked(gr)
+			pin, ok := c.tryPinTopKItemLocked(gr)
+			if !ok {
+				pinFailed = true
+				break
+			}
 			pass1Push(pass1Candidate{
 				itemIdx:   -1,
 				partSeq:   gr.partSeq,
@@ -13723,6 +13774,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			})
 		}
 		c.mu.Unlock()
+		if pinFailed {
+			releasePass1()
+		}
 		return nil
 	}
 
@@ -13731,15 +13785,25 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			r := pass1Heap[0]
 			hasCutoff, keys, partSeq, entryIdx = true, r.orderKeys, r.partSeq, r.entryIdx
 		}
-		c.mu.Lock()
-		if len(c.topKHeap) >= c.keep && c.keep > 0 {
-			gr := &c.topKHeap[0]
-			if !hasCutoff || c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, keys, partSeq, entryIdx) < 0 {
-				pin = c.pinTopKItemLocked(gr)
-				hasCutoff, keys, partSeq, entryIdx = true, gr.orderKeys, gr.partSeq, gr.entryIdx
+		for attempt := 0; attempt < 2; attempt++ {
+			needShed := false
+			c.mu.Lock()
+			if len(c.topKHeap) >= c.keep && c.keep > 0 {
+				gr := &c.topKHeap[0]
+				if !hasCutoff || c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, keys, partSeq, entryIdx) < 0 {
+					if p, ok := c.tryPinTopKItemLocked(gr); ok {
+						pin = p
+						hasCutoff, keys, partSeq, entryIdx = true, gr.orderKeys, gr.partSeq, gr.entryIdx
+					} else if attempt == 0 {
+						needShed = true
+					}
+				}
+			}
+			c.mu.Unlock()
+			if !needShed || !shedReaderBuf() {
+				break
 			}
 		}
-		c.mu.Unlock()
 		return hasCutoff, keys, partSeq, entryIdx, pin
 	}
 
@@ -13816,36 +13880,42 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 	}
 
+	// Release all Pass 1 decoded keys and global pins IN PLACE while keeping
+	// only the selected spill item indices inside the existing pass1Heap
+	// backing array so transitioning to Pass 2 never requires a second
+	// allocation at peak memory.
 	nSelected := 0
 	for i := range pass1Heap {
+		if pass1Heap[i].keyPin != nil {
+			c.unpinTopKKey(pass1Heap[i].keyPin)
+			pass1Heap[i].keyPin = nil
+		}
+		pass1Heap[i].orderKeys = nil
+		pass1Heap[i].keyMem = 0
+		pass1Heap[i].holders = 0
 		if pass1Heap[i].itemIdx >= 0 {
+			if nSelected != i {
+				pass1Heap[nSelected] = pass1Heap[i]
+			}
 			nSelected++
 		}
+	}
+	for i := nSelected; i < len(pass1Heap); i++ {
+		pass1Heap[i] = pass1Candidate{}
+	}
+	if pass1Holders > 0 {
+		c.releaseActiveMemHolders(pass1HeldBytes, pass1Holders)
+		pass1HeldBytes = 0
+		pass1Holders = 0
 	}
 	if nSelected == 0 {
 		releasePass1()
 		return nil
 	}
-	selectedBytes := int64(nSelected) * selectedIdxElemBytes
-	if !acquireReplayMem(selectedBytes,
-		pass1Holders+pass1CapHolders,
-		pass1HeldBytes+pass1CapMem) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return ErrMemoryLimitExceeded
-	}
-	defer c.releaseActiveMemHolder(selectedBytes)
-	selectedIdx := make([]int, 0, nSelected)
-	for i := range pass1Heap {
-		if pass1Heap[i].itemIdx >= 0 {
-			selectedIdx = append(selectedIdx, pass1Heap[i].itemIdx)
-		}
-	}
-	// Release all Pass 1 key-only heap + backing-array memory + pinned global
-	// key snapshots before Pass 2 reserves row payloads.
-	releasePass1()
-	sort.Ints(selectedIdx)
+	pass1Heap = pass1Heap[:nSelected]
+	sort.Slice(pass1Heap, func(i, j int) bool {
+		return pass1Heap[i].itemIdx < pass1Heap[j].itemIdx
+	})
 
 	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
 	// reusing Pass 1's incremental key comparison against the pinned live
@@ -13858,7 +13928,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		br.Reset(rf)
 	}
 	selPos := 0
-	for itemIdx := 0; selPos < len(selectedIdx); itemIdx++ {
+	for itemIdx := 0; selPos < len(pass1Heap); itemIdx++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -13876,7 +13946,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
-		if itemIdx != selectedIdx[selPos] {
+		if itemIdx != pass1Heap[selPos].itemIdx {
 			if skipBytes := hdr.keyEncodedBytes + hdr.rowEncodedBytes; skipBytes > 0 {
 				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
 					return skipErr
@@ -13888,7 +13958,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
 		orderKeys, keyHeld, itemHolders, lost, keyErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
-			1, selectedBytes,
+			pass1CapHolders, pass1CapMem,
 		)
 		c.unpinTopKKey(cutPin)
 		if keyErr != nil {
@@ -13923,7 +13993,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if needExtra <= 0 {
 				break
 			}
-			if acquireReplayMem(needExtra, 1+itemHolders, selectedBytes+keyHeld) {
+			if acquireReplayMem(needExtra, pass1CapHolders+itemHolders, pass1CapMem+keyHeld) {
 				extraHeld = needExtra
 				itemHolders++
 				break
@@ -14003,7 +14073,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if missing <= 0 {
 				break
 			}
-			if !acquireReplayMem(missing, 1+itemHolders, selectedBytes+held) {
+			if !acquireReplayMem(missing, pass1CapHolders+itemHolders, pass1CapMem+held) {
 				if err := ctx.Err(); err != nil {
 					pErr = err
 				}

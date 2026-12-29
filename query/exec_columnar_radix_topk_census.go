@@ -3507,18 +3507,28 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				if partBudget > 0 && estAgg > partBudget {
 					estAgg = partBudget
 				}
-				// Also account for Top-K heap growth that harvestTable may perform
-				// while the sentinel's hash table and retained census metadata are
+				// Also account for Top-K heap growth or wider replacement-row
+				// materialization that harvestTable/replay may perform while
+				// the sentinel's hash table and retained census metadata are
 				// simultaneously charged to activeHTMem.
 				var needTopK int64
-				if remSlots := keep - len(collector.topKHeap); remSlots > 0 {
-					avgRow := plan.entryBytesEstimate() + 256
-					if rc > 0 && tb > 0 {
-						if est := (tb / rc) * 3; est > avgRow {
-							avgRow = est
-						}
+				avgRow := plan.entryBytesEstimate() + 256
+				if rc > 0 && tb > 0 {
+					if est := (tb / rc) * 3; est > avgRow {
+						avgRow = est
 					}
+				}
+				if remSlots := keep - len(collector.topKHeap); remSlots > 0 {
 					needTopK = int64(remSlots)*avgRow + int64(keep)*radixTopKItemStructBytes
+				} else if keep > 0 {
+					replBound := tb + 256
+					if partBudget > 0 && replBound > partBudget {
+						replBound = partBudget
+					}
+					if replBound < avgRow {
+						replBound = avgRow
+					}
+					needTopK = replBound + int64(keep)*radixTopKItemStructBytes
 				}
 				remLegacy := collector.maxMem - store.LiveMemBytes() - collector.topKMem
 				avail := remLegacy - mem.reserved.Load()

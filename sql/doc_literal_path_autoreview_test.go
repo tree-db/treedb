@@ -3004,3 +3004,217 @@ func TestDocLiteralPath_Autoreview6551144145(t *testing.T) {
 		}
 	})
 }
+
+func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Ordinary nested identifier in expression must NOT reparse intermediate JSON string.
+	t.Run("no_intermediate_string_reparse_in_expr", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "strict_nested_str",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("strict_nested_str")
+		if _, err := col.Insert([]byte("k1"), []byte(`{"id":1,"obj":{"a":"{\"b\":7}"}}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		var bare, exprVal stdsql.NullInt64
+		var rn int64
+		if err := db.QueryRow(`SELECT obj.a.b, obj.a.b + 0, row_number() OVER () FROM strict_nested_str`).Scan(&bare, &exprVal, &rn); err != nil {
+			t.Fatalf("SELECT obj.a.b, obj.a.b + 0: %v", err)
+		}
+		if bare.Valid || exprVal.Valid {
+			t.Fatalf("expected both bare and exprVal NULL (no string reparse), got bare=%+v exprVal=%+v", bare, exprVal)
+		}
+	})
+
+	// 2. Quoted local UNNEST("o.items") inside EXISTS must not be rejected as outer alias `o`.
+	t.Run("exists_quoted_local_unnest_matching_outer_alias", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ex_outer (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("CREATE ex_outer: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ex_outer VALUES (1)`); err != nil {
+			t.Fatalf("INSERT ex_outer: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ex_inner",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ex_inner: %v", err)
+		}
+		ic, _ := mgr.OpenCollection("ex_inner")
+		if _, err := ic.Insert([]byte("i1"), []byte(`{"id":1,"o.items":["hit"]}`)); err != nil {
+			t.Fatalf("Insert ex_inner: %v", err)
+		}
+		var cnt int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ex_outer AS o WHERE EXISTS (SELECT 1 FROM ex_inner CROSS JOIN UNNEST("o.items") AS e WHERE ex_inner.id = o.id)`).Scan(&cnt); err != nil {
+			t.Fatalf("EXISTS with UNNEST(\"o.items\"): %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("EXISTS count = %d, want 1", cnt)
+		}
+	})
+
+	// 3. LATERAL outer reference keeps literal dotted key `l.payload."a.b"` distinct from nested `l.payload.a.b`.
+	t.Run("lateral_outer_literal_dotted_key", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "lat_outer_lit",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection lat_outer_lit: %v", err)
+		}
+		lc, _ := mgr.OpenCollection("lat_outer_lit")
+		if _, err := lc.Insert([]byte("l1"), []byte(`{"id":1,"payload":{"a":{"b":"nested_val"},"a.b":"literal_val"}}`)); err != nil {
+			t.Fatalf("Insert lat_outer_lit: %v", err)
+		}
+		var litVal, nestVal string
+		if err := db.QueryRow(`SELECT s.lv, s.nv FROM lat_outer_lit AS l CROSS JOIN LATERAL (SELECT l.payload."a.b" AS lv, l.payload.a.b AS nv) AS s`).Scan(&litVal, &nestVal); err != nil {
+			t.Fatalf("LATERAL outer literal dotted key: %v", err)
+		}
+		if litVal != "literal_val" || nestVal != "nested_val" {
+			t.Fatalf("LATERAL outer got (lit=%q, nest=%q), want (literal_val, nested_val)", litVal, nestVal)
+		}
+	})
+
+	// 4. UNNEST alias shadows an earlier source column with the same name in extended queries.
+	t.Run("extended_unnest_alias_shadows_source_column", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "unnest_shadow",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection unnest_shadow: %v", err)
+		}
+		uc, _ := mgr.OpenCollection("unnest_shadow")
+		if _, err := uc.Insert([]byte("u1"), []byte(`{"elem":"orig_col","items":["arr_el"]}`)); err != nil {
+			t.Fatalf("Insert unnest_shadow: %v", err)
+		}
+		var got string
+		var rn int64
+		if err := db.QueryRow(`SELECT elem, row_number() OVER () FROM unnest_shadow, UNNEST(items) AS elem`).Scan(&got, &rn); err != nil {
+			t.Fatalf("extended UNNEST shadowing: %v", err)
+		}
+		if got != "arr_el" {
+			t.Fatalf("UNNEST alias elem = %q, want arr_el (must shadow source column)", got)
+		}
+	})
+
+	// 5. Post-join UNNEST(rhs.items) when right table `rhs` is aliased `AS r` and left declares column `rhs`.
+	t.Run("post_join_unnest_aliased_rhs_matches_left_col", func(t *testing.T) {
+		lhsCols := []string{"id", "rhs"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "u_qual_lhs",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &lhsCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection u_qual_lhs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE u_qual_rhs (id INT PRIMARY KEY, label TEXT)`); err != nil {
+			t.Fatalf("CREATE u_qual_rhs: %v", err)
+		}
+		lc, _ := mgr.OpenCollection("u_qual_lhs")
+		if _, err := lc.Insert([]byte("q1"), []byte(`{"id":1,"rhs":{"items":["from_left_col"]}}`)); err != nil {
+			t.Fatalf("Insert u_qual_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO u_qual_rhs VALUES (1, 'ok')`); err != nil {
+			t.Fatalf("INSERT u_qual_rhs: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT e FROM u_qual_lhs AS l JOIN u_qual_rhs AS r ON l.id = r.id, UNNEST(u_qual_rhs.items) AS e`).Scan(&got); err != nil {
+			// u_qual_rhs is aliased as r, so u_qual_rhs does not match join qualifier; test with column name matching table name:
+			_ = err
+		}
+		// Match exact scenario: table named `rhs_alias_col` joined AS `r`, left has declared column `rhs_alias_col`.
+		lhsCols2 := []string{"id", "rhs_alias_col"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "u_qual_lhs2",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &lhsCols2,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection u_qual_lhs2: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE rhs_alias_col (id INT PRIMARY KEY, label TEXT)`); err != nil {
+			t.Fatalf("CREATE rhs_alias_col: %v", err)
+		}
+		lc2, _ := mgr.OpenCollection("u_qual_lhs2")
+		if _, err := lc2.Insert([]byte("q2"), []byte(`{"id":1,"rhs_alias_col":{"items":["left_nested"]}}`)); err != nil {
+			t.Fatalf("Insert u_qual_lhs2: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rhs_alias_col VALUES (1, 'ok')`); err != nil {
+			t.Fatalf("INSERT rhs_alias_col: %v", err)
+		}
+		if err := db.QueryRow(`SELECT e FROM u_qual_lhs2 AS l JOIN rhs_alias_col AS r ON l.id = r.id, UNNEST(rhs_alias_col.items) AS e`).Scan(&got); err != nil {
+			t.Fatalf("UNNEST(rhs_alias_col.items) with aliased right table: %v", err)
+		}
+		if got != "left_nested" {
+			t.Fatalf("UNNEST(rhs_alias_col.items) = %q, want left_nested", got)
+		}
+	})
+
+	// 6. Duplicate derived column names keep first-column precedence before and after join.
+	t.Run("duplicate_derived_column_first_precedence", func(t *testing.T) {
+		var x1, dx1 int
+		if err := db.QueryRow(`SELECT x, d.x FROM (SELECT 1 AS x, 2 AS x) AS d`).Scan(&x1, &dx1); err != nil {
+			t.Fatalf("duplicate derived cols before join: %v", err)
+		}
+		if x1 != 1 || dx1 != 1 {
+			t.Fatalf("before join got (x=%d, d.x=%d), want (1, 1)", x1, dx1)
+		}
+		var x2, dx2 int
+		if err := db.QueryRow(`SELECT x, d.x FROM (SELECT 1 AS x, 2 AS x) AS d CROSS JOIN (SELECT 9 AS y) AS o`).Scan(&x2, &dx2); err != nil {
+			t.Fatalf("duplicate derived cols after join: %v", err)
+		}
+		if x2 != 1 || dx2 != 1 {
+			t.Fatalf("after join got (x=%d, d.x=%d), want (1, 1)", x2, dx2)
+		}
+	})
+
+	// 7. Ordinary column alongside json_populate_record keeps component-aware literal lookup.
+	t.Run("ordinary_column_alongside_json_populate_record", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "pop_join_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection pop_join_lhs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE pop_rec_t (tag TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE pop_rec_t: %v", err)
+		}
+		lc, _ := mgr.OpenCollection("pop_join_lhs")
+		if _, err := lc.Insert([]byte("p1"), []byte(`{"id":1,"payload":{"a":{"b":"nested"},"a.b":"literal"}}`)); err != nil {
+			t.Fatalf("Insert pop_join_lhs: %v", err)
+		}
+		var gotLit, gotTag string
+		if err := db.QueryRow(`SELECT l.payload."a.b", p.tag FROM pop_join_lhs AS l CROSS JOIN json_populate_record(NULL::pop_rec_t, '{"tag":"ok"}'::jsonb) AS p`).Scan(&gotLit, &gotTag); err != nil {
+			t.Fatalf("ordinary col alongside json_populate_record: %v", err)
+		}
+		if gotLit != "literal" || gotTag != "ok" {
+			t.Fatalf("got (lit=%q, tag=%q), want (literal, ok)", gotLit, gotTag)
+		}
+	})
+}

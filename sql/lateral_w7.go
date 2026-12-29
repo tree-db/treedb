@@ -305,14 +305,14 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		return id
 	}
 	var slot int
-	var subPath string
+	var subParts []string
 	var ok bool
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
 		if localAliases[col] || innerCols[col] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolveIdent(id)
+		slot, subParts, ok = b.left.resolveIdentParts(id)
 	} else {
 		root := id.Parts[0]
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
@@ -321,7 +321,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolveIdent(id)
+		slot, subParts, ok = b.left.resolveIdentParts(id)
 	}
 	if !ok {
 		return id
@@ -330,8 +330,8 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	if b.row != nil && slot >= 0 && slot < len(b.row) {
 		val = b.row[slot]
 	}
-	if subPath != "" {
-		return &JSONPathExpr{Target: &LiteralExpr{Val: val}, Path: strings.Split(subPath, ".")}
+	if len(subParts) > 0 {
+		val = lookupOrderedJSONPathParts(val, subParts)
 	}
 	return &LiteralExpr{Val: val}
 }
@@ -764,10 +764,12 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			colIdx[k] = idx
 		}
 	}
+	seenLeftCols := make(map[string]bool, len(left.columns))
 	for i, c := range left.columns {
-		if left.isSyntheticRawDocCol(i) {
+		if left.isSyntheticRawDocCol(i) || seenLeftCols[c] {
 			continue
 		}
+		seenLeftCols[c] = true
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
 			qualIdx[recordColumn{source: leftAlias, field: c}] = i
@@ -777,10 +779,12 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			qualIdx[recordColumn{source: leftTable, field: c}] = i
 		}
 	}
+	seenRightCols := make(map[string]bool, len(right.columns))
 	for i, c := range right.columns {
-		if right.isSyntheticRawDocCol(i) {
+		if right.isSyntheticRawDocCol(i) || seenRightCols[c] {
 			continue
 		}
+		seenRightCols[c] = true
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
 			qualIdx[recordColumn{source: rightAlias, field: c}] = nLeft + i

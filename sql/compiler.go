@@ -154,21 +154,16 @@ func compileSelectWithContext(
 	}
 	if stmt.Unnest != nil && (stmt.Unnest.Path != "" || (stmt.Unnest.PathIdent != nil && len(stmt.Unnest.PathIdent.Parts) > 0)) {
 		isJoin, fieldParts, _ := c.resolveUnnestBinding()
-		var fieldName string
-		if len(fieldParts) == 1 {
-			fieldName = fieldParts[0]
-		} else if len(fieldParts) > 1 {
-			fieldName = strings.Join(fieldParts, ".")
-		} else {
-			fieldName = c.stripPrimaryPrefix(stmt.Unnest.Path)
-		}
 		var decodeTarget string
-		if isJoin {
-			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, fieldName); ok {
+		if len(fieldParts) == 1 {
+			fieldName := fieldParts[0]
+			if isJoin {
+				if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, fieldName); ok {
+					decodeTarget = strings.TrimSuffix(t, "[]")
+				}
+			} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, fieldName); ok {
 				decodeTarget = strings.TrimSuffix(t, "[]")
 			}
-		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, fieldName); ok {
-			decodeTarget = strings.TrimSuffix(t, "[]")
 		}
 		c.unnestDecodeTarget = decodeTarget
 	}
@@ -3503,18 +3498,24 @@ func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []strin
 		return false, nil, false
 	}
 	if id := c.stmt.Unnest.PathIdent; id != nil && len(id.Parts) > 0 {
-		if c.stmt.Join != nil && len(id.Parts) >= 2 {
-			if joinParts, ok := c.matchJoinFieldSegments(id); ok {
-				return true, joinParts, true
+		if len(id.Parts) >= 2 {
+			if primParts, ok := identSplitSourceQualifier(id, c.primaryAlias, c.primaryTable); ok {
+				return false, primParts, true
+			}
+			if c.stmt.Join != nil {
+				if joinParts, ok := identSplitSourceQualifier(id, c.joinAlias, c.stmt.Join.Table); ok {
+					return true, joinParts, true
+				}
 			}
 		}
-		return false, c.stripPrimaryParts(id.Parts), true
+		return false, id.Parts, true
 	}
 	uPath := c.stmt.Unnest.Path
 	if c.stmt.Join != nil {
 		if dot := strings.IndexByte(uPath, '.'); dot >= 0 {
 			first := uPath[:dot]
-			if c.isForeignPrefix(first) {
+			if first != c.primaryAlias && first != c.primaryTable &&
+				((c.joinAlias != "" && first == c.joinAlias) || (c.joinAlias == "" && c.joinTable != "" && first == c.joinTable)) {
 				return true, []string{uPath[dot+1:]}, false
 			}
 		}

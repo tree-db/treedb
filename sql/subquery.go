@@ -496,6 +496,7 @@ type memTable struct {
 	asJSONBCols          []bool               // optional per-column flag; columns backed by JSONB expressions/columns
 	decodedJSONCols      []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
 	colIndex             map[string]int       // maps column names and alias.col names -> slot index
+	unnestAliasSlots     map[string]int       // explicit UNNEST output aliases that shadow earlier source columns
 	qualIndex            map[recordColumn]int // exact (source, field) -> slot index so x."a.b" and "x.a".b never collide
 	schemaQualSources    map[string]bool      // schema-qualified relation names (e.g. "s.t") distinct from quoted aliases like "l.payload"
 	rootAliases          map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
@@ -764,73 +765,8 @@ func (t *memTable) resolveIdentParts(id *IdentExpr) (int, []string, bool) {
 	if id == nil || len(id.Parts) == 0 {
 		return -1, nil, false
 	}
-	if len(t.populateCols) == 0 {
-		if len(id.Parts) == 1 {
-			name := id.Parts[0]
-			colIdxSlot, hasColIdx := t.colIndex[name]
-			for i, c := range t.columns {
-				if c == name && !t.isSyntheticRawDocCol(i) {
-					if !hasColIdx || i < colIdxSlot {
-						return i, nil, true
-					}
-					break
-				}
-			}
-			if hasColIdx {
-				return colIdxSlot, nil, true
-			}
-			return -1, nil, false
-		}
-		if len(t.qualIndex) > 0 {
-			if len(id.Parts) == 2 {
-				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
-					return slot, nil, true
-				}
-			} else {
-				if t.schemaQualSources[id.Parts[0]+"."+id.Parts[1]] {
-					if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0] + "." + id.Parts[1], field: id.Parts[2]}]; exists {
-						if len(id.Parts) == 3 {
-							return slot, nil, true
-						}
-						return slot, id.Parts[3:], true
-					}
-				}
-				if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
-					if slot, subParts, ok := t.resolveIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
-						return slot, subParts, true
-					}
-				}
-				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
-					return slot, id.Parts[2:], true
-				}
-			}
-		} else {
-			if slot, exists := t.colIndex[id.Path()]; exists {
-				return slot, nil, true
-			}
-			if len(id.Parts) > 2 {
-				if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
-					if slot, subParts, ok := t.resolveIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
-						return slot, subParts, true
-					}
-				}
-				if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
-					return slot, id.Parts[2:], true
-				}
-			}
-		}
-		if t.rootAliases[id.Parts[0]] {
-			if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
-				return docSlot, id.Parts[1:], true
-			}
-			if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
-				return docSlot, id.Parts[1:], true
-			}
-			return -1, nil, false
-		}
-		if slot, exists := t.colIndex[id.Parts[0]]; exists {
-			return slot, id.Parts[1:], true
-		}
+	if slot, subParts, ok := t.resolveIdentPartsExact(id); ok && !t.isPopulateCol(slot) {
+		return slot, subParts, true
 	}
 	slot, subPath, ok := t.resolveIdent(id)
 	if !ok {
@@ -842,10 +778,89 @@ func (t *memTable) resolveIdentParts(id *IdentExpr) (int, []string, bool) {
 	return slot, strings.Split(subPath, "."), true
 }
 
+func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
+	if id == nil || len(id.Parts) == 0 {
+		return -1, nil, false
+	}
+	if len(id.Parts) == 1 {
+		name := id.Parts[0]
+		if slot, ok := t.unnestAliasSlots[name]; ok {
+			return slot, nil, true
+		}
+		colIdxSlot, hasColIdx := t.colIndex[name]
+		for i, c := range t.columns {
+			if c == name && !t.isSyntheticRawDocCol(i) {
+				if !hasColIdx || i < colIdxSlot {
+					return i, nil, true
+				}
+				break
+			}
+		}
+		if hasColIdx {
+			return colIdxSlot, nil, true
+		}
+		return -1, nil, false
+	}
+	if len(t.qualIndex) > 0 {
+		if len(id.Parts) == 2 {
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, nil, true
+			}
+		} else {
+			if t.schemaQualSources[id.Parts[0]+"."+id.Parts[1]] {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0] + "." + id.Parts[1], field: id.Parts[2]}]; exists {
+					if len(id.Parts) == 3 {
+						return slot, nil, true
+					}
+					return slot, id.Parts[3:], true
+				}
+			}
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+				if slot, subParts, ok := t.resolveIdentPartsExact(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, id.Parts[2:], true
+			}
+		}
+	} else {
+		if slot, exists := t.colIndex[id.Path()]; exists {
+			return slot, nil, true
+		}
+		if len(id.Parts) > 2 {
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+				if slot, subParts, ok := t.resolveIdentPartsExact(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
+				return slot, id.Parts[2:], true
+			}
+		}
+	}
+	if t.rootAliases[id.Parts[0]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
+			return docSlot, id.Parts[1:], true
+		}
+		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
+			return docSlot, id.Parts[1:], true
+		}
+		return -1, nil, false
+	}
+	if slot, exists := t.colIndex[id.Parts[0]]; exists {
+		return slot, id.Parts[1:], true
+	}
+	return -1, nil, false
+}
+
 func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
 	if len(t.populateCols) == 0 {
 		if len(id.Parts) == 1 {
 			name := id.Parts[0]
+			if slot, ok := t.unnestAliasSlots[name]; ok {
+				return slot, "", true
+			}
 			colIdxSlot, hasColIdx := t.colIndex[name]
 			for i, c := range t.columns {
 				if c == name && !t.isSyntheticRawDocCol(i) {
@@ -1239,7 +1254,9 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 				continue
 			}
 			if alias != "" {
-				qualIdx[recordColumn{source: alias, field: c}] = i
+				if _, exists := qualIdx[recordColumn{source: alias, field: c}]; !exists {
+					qualIdx[recordColumn{source: alias, field: c}] = i
+				}
 			}
 			if tableName != "" && tableName != alias {
 				if _, exists := qualIdx[recordColumn{source: tableName, field: c}]; !exists {
@@ -3529,6 +3546,11 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outSyntheticDocCols = make([]bool, len(outCols))
 		copy(outSyntheticDocCols, src.syntheticDocCols)
 	}
+	outUnnestAliases := make(map[string]int, len(src.unnestAliasSlots)+1)
+	for k, v := range src.unnestAliasSlots {
+		outUnnestAliases[k] = v
+	}
+	outUnnestAliases[alias] = len(src.columns)
 	return &memTable{
 		columns:              outCols,
 		populateCols:         src.populateCols,
@@ -3542,6 +3564,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		scalarTypes:          src.scalarTypes,
 		dbTypes:              src.dbTypes,
 		colIndex:             outIdx,
+		unnestAliasSlots:     outUnnestAliases,
 		qualIndex:            src.qualIndex,
 		schemaQualSources:    src.schemaQualSources,
 		rootAliases:          outRoots,
@@ -3892,11 +3915,14 @@ func (ec *extendedExecCtx) execMemJoin(
 			qualIdx[k] = nLeft + idx
 		}
 	}
-	// Register qualified names for current left/right sources so they never collide.
+	// Register qualified names for current left/right sources so they never collide,
+	// preserving first-column precedence for duplicate column names within each source.
+	seenLeftCols := make(map[string]bool, len(left.columns))
 	for i, c := range left.columns {
-		if left.isSyntheticRawDocCol(i) {
+		if left.isSyntheticRawDocCol(i) || seenLeftCols[c] {
 			continue
 		}
+		seenLeftCols[c] = true
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
 			qualIdx[recordColumn{source: leftAlias, field: c}] = i
@@ -3906,10 +3932,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			qualIdx[recordColumn{source: leftTable, field: c}] = i
 		}
 	}
+	seenRightCols := make(map[string]bool, len(right.columns))
 	for i, c := range right.columns {
-		if right.isSyntheticRawDocCol(i) {
+		if right.isSyntheticRawDocCol(i) || seenRightCols[c] {
 			continue
 		}
+		seenRightCols[c] = true
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
 			qualIdx[recordColumn{source: rightAlias, field: c}] = nLeft + i
@@ -5037,7 +5065,7 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 				}
 			}
 		}
-		if exprRefsOuter(&IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}, outer, uAliases, uCols, mgr, scopeCTEs) {
+		if exprRefsOuter(unnestPathIdent(sub.Unnest), outer, uAliases, uCols, mgr, scopeCTEs) {
 			return true
 		}
 	}
@@ -6019,8 +6047,8 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 		}
 	}
-	if sub.Unnest != nil && sub.Unnest.Path != "" {
-		unnestExpr := &IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}
+	if sub.Unnest != nil && (sub.Unnest.Path != "" || (sub.Unnest.PathIdent != nil && len(sub.Unnest.PathIdent.Parts) > 0)) {
+		unnestExpr := unnestPathIdent(sub.Unnest)
 		preAliases, preCols, err := ec.resolveInnerScopeWithUnnest(sub, outer, scopeCTEs, false, unnestExpr)
 		if err != nil {
 			return nil, err
@@ -8225,7 +8253,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil {
 			if slot, subParts, ok := tbl.resolveIdentParts(n); ok {
 				if len(subParts) > 0 {
-					return makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
+					return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
 				}
 				return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 			}
@@ -9129,4 +9157,14 @@ func memDerivedSourceJSONExpr(tbl *memTable, source string) (*query.Expr, bool) 
 	return query.CallCustom("__MEM_ROW_JSON", func(v []query.Value) (query.Value, error) {
 		return evalJSONBBuildObjectShaped(v, shapes, query.DefaultMaxMemoryBytes)
 	}, args...), true
+}
+
+func unnestPathIdent(u *UnnestClause) *IdentExpr {
+	if u == nil {
+		return nil
+	}
+	if u.PathIdent != nil && len(u.PathIdent.Parts) > 0 {
+		return u.PathIdent
+	}
+	return &IdentExpr{Parts: strings.Split(u.Path, ".")}
 }

@@ -7040,41 +7040,46 @@ func splitSQLStatements(src string) ([]string, error) {
 	return stmts, nil
 }
 
-func identMatchesSourceQualifier(id *IdentExpr, alias, table string) bool {
+func identSplitSourceQualifier(id *IdentExpr, alias, table string) ([]string, bool) {
 	if id == nil || len(id.Parts) < 2 {
-		return false
+		return nil, false
 	}
 	if alias != "" {
 		if id.Parts[0] == alias {
-			return true
+			return id.Parts[1:], true
 		}
 		if alias == table || (strings.Contains(table, ".") && alias == bareTableQualifier(table)) {
 			if table != "" {
 				if id.Parts[0] == table {
-					return true
+					return id.Parts[1:], true
 				}
 				if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
-					return true
+					return id.Parts[2:], true
 				}
 				if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
-					return true
+					return id.Parts[2:], true
 				}
 			}
 		}
-		return false
+		return nil, false
 	}
 	if table != "" {
 		if id.Parts[0] == table {
-			return true
+			return id.Parts[1:], true
 		}
 		if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
-			return true
+			return id.Parts[2:], true
 		}
 		if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
-			return true
+			return id.Parts[2:], true
 		}
 	}
-	return false
+	return nil, false
+}
+
+func identMatchesSourceQualifier(id *IdentExpr, alias, table string) bool {
+	_, ok := identSplitSourceQualifier(id, alias, table)
+	return ok
 }
 
 func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {

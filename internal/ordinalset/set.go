@@ -2376,36 +2376,125 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		}
 	}
 	if hasAll {
-		// Jump across verified contiguous runs with a bounded pass count so
-		// large dense runs resolve in O(runs) while interleaved sparse tails
-		// fall through immediately to the standard union.
-		const maxOrAllPrefixPasses = 8
-		for pass := 0; pass < maxOrAllPrefixPasses; pass++ {
-			extended := false
-			allCovered := true
-			for _, s := range nonEmpty {
-				if s.kind == KindAll {
+		// Exact, order-independent min-heap over non-All tails reaching at or
+		// above maxAll. Singletons and alternating sparse tails advance in
+		// O(N log K) with zero binary searches; contiguous dense runs jump
+		// straight to contiguousPrefixEnd in O(runs).
+		type tailEntry struct {
+			cur  uint64
+			maxS uint64
+			s    *Set
+			it   Iterator
+		}
+		var heapBuf [16]tailEntry
+		h := heapBuf[:0]
+		siftDown := func(i int) {
+			n := len(h)
+			for {
+				l := 2*i + 1
+				if l >= n {
+					return
+				}
+				minC := l
+				if r := l + 1; r < n && h[r].cur < h[l].cur {
+					minC = r
+				}
+				if h[i].cur <= h[minC].cur {
+					return
+				}
+				h[i], h[minC] = h[minC], h[i]
+				i = minC
+			}
+		}
+		for _, s := range nonEmpty {
+			if s.kind == KindAll {
+				continue
+			}
+			maxS, ok := s.Max()
+			if !ok || maxS < maxAll {
+				continue
+			}
+			it := s.Iterator()
+			if v, okAdv := it.Advance(maxAll); okAdv {
+				h = append(h, tailEntry{cur: v, maxS: maxS, s: s, it: it})
+			}
+		}
+		for i := len(h)/2 - 1; i >= 0; i-- {
+			siftDown(i)
+		}
+		allCovered := true
+		for len(h) > 0 {
+			top := &h[0]
+			if top.cur < maxAll {
+				v, okAdv := top.it.Advance(maxAll)
+				if !okAdv {
+					last := len(h) - 1
+					h[0] = h[last]
+					h = h[:last]
+					if len(h) > 0 {
+						siftDown(0)
+					}
 					continue
 				}
-				maxS, ok := s.Max()
-				if !ok || maxS < maxAll {
-					continue
+				top.cur = v
+				siftDown(0)
+				continue
+			}
+			if top.cur > maxAll {
+				allCovered = false
+				break
+			}
+			if maxAll == math.MaxUint64 {
+				// Cannot represent All(2^64).
+				allCovered = false
+				break
+			}
+			maxAll++
+			v, okNext := top.it.Next()
+			if !okNext {
+				last := len(h) - 1
+				h[0] = h[last]
+				h = h[:last]
+				if len(h) > 0 {
+					siftDown(0)
 				}
-				if nextAll, okExt := contiguousPrefixEnd(s, maxAll, maxS); okExt {
+				continue
+			}
+			if v == maxAll {
+				if top.maxS == math.MaxUint64 && maxAll > 0 && top.s.RangeCount(maxAll, math.MaxUint64) == math.MaxUint64-maxAll+1 {
+					// Cannot represent All(2^64); exit without stepping to MaxUint64.
+					allCovered = false
+					break
+				}
+				// Genuine contiguous run of >= 2 elements: jump to run end in O(log len).
+				if nextAll, okExt := contiguousPrefixEnd(top.s, maxAll, top.maxS); okExt {
 					maxAll = nextAll
-					extended = true
-					if maxS < maxAll {
+					if maxAll > top.maxS {
+						last := len(h) - 1
+						h[0] = h[last]
+						h = h[:last]
+						if len(h) > 0 {
+							siftDown(0)
+						}
+						continue
+					}
+					v, okNext = top.it.Advance(maxAll)
+					if !okNext {
+						last := len(h) - 1
+						h[0] = h[last]
+						h = h[:last]
+						if len(h) > 0 {
+							siftDown(0)
+						}
 						continue
 					}
 				}
-				allCovered = false
 			}
-			if allCovered {
-				return dst.setAll(maxAll)
-			}
-			if !extended {
-				break
-			}
+			top.cur = v
+			siftDown(0)
+		}
+		if allCovered {
+			return dst.setAll(maxAll)
 		}
 	}
 

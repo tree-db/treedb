@@ -1630,6 +1630,28 @@ func TestReviewFix_OrAllContiguousRuns(t *testing.T) {
 	if uSparse.Count() != 401 || !uSparse.Contains(400) || uSparse.Contains(401) {
 		t.Fatalf("OrAll sparse tails count=%d contains(400)=%t contains(401)=%t", uSparse.Count(), uSparse.Contains(400), uSparse.Contains(401))
 	}
+
+	// Ten descending singletons past a huge All(L) must collapse to All(L+10)
+	// regardless of operand order (regression for Codex P2).
+	const L = uint64(maxEpochsDefault+10) << 32
+	ops := make([]*Set, 0, 11)
+	ops = append(ops, All(L))
+	for i := uint64(9); ; i-- {
+		s, err := FromSorted([]uint64{L + i})
+		if err != nil {
+			t.Fatalf("FromSorted singleton: %v", err)
+		}
+		defer ReleaseSet(s)
+		ops = append(ops, s)
+		if i == 0 {
+			break
+		}
+	}
+	uDesc := OrAll(nil, ops...)
+	defer ReleaseSet(uDesc)
+	if uDesc.Kind() != KindAll || uDesc.Count() != L+10 {
+		t.Fatalf("OrAll descending singletons = kind %v count %d, want KindAll count %d", uDesc.Kind(), uDesc.Count(), L+10)
+	}
 }
 
 func TestReviewFix_SymmetricCodec32BitLimit(t *testing.T) {

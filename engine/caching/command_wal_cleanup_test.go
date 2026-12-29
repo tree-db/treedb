@@ -298,8 +298,48 @@ func TestAutoCheckpointCoveredPrefixCleanupCoalescesAndRetries(t *testing.T) {
 	if database.commandWALCleanupPending.Load() {
 		t.Fatal("cleanup debt remained after retry succeeded")
 	}
-	if got := database.commandWALCleanupCompletions.Load(); got != 1 {
-		t.Fatalf("cleanup completions=%d want 1", got)
+
+	// Rising WAL pressure (>= maxWAL/2) during backoff allows ONE early retry,
+	// while a second wake under sustained pressure still respects backoff.
+	backend.cleanupComplete = false
+	database.autoCheckpointWorkerMaxWALBytes.Store(1000)
+	var walBytes atomic.Int64
+	walBytes.Store(100)
+	database.SetAutoCheckpointWALBytesHook(func() int64 { return walBytes.Load() })
+	database.requestCommandWALCleanup()
+	database.runPendingCommandWALCleanup() // fails, enters backoff
+	if got := backend.cleanupCalls; got != 3 {
+		t.Fatalf("cleanup calls after failure=%d want 3", got)
+	}
+	// Still below half-budget during backoff -> skipped.
+	database.runPendingCommandWALCleanup()
+	if got := backend.cleanupCalls; got != 3 {
+		t.Fatalf("cleanup calls below half-budget during backoff=%d want 3", got)
+	}
+	// Cross half-budget -> triggers ONE early retry.
+	walBytes.Store(600)
+	database.runPendingCommandWALCleanup()
+	if got := backend.cleanupCalls; got != 4 {
+		t.Fatalf("cleanup calls after crossing half-budget during backoff=%d want 4", got)
+	}
+	// Subsequent wake while still in backoff and under sustained pressure must
+	// respect backoff rather than busy-spinning on every write wake.
+	database.runPendingCommandWALCleanup()
+	if got := backend.cleanupCalls; got != 4 {
+		t.Fatalf("cleanup calls on second sustained-pressure wake during backoff=%d want 4", got)
+	}
+	// Once backoff expires and blocker clears, retry succeeds and resets pressure gate.
+	backend.cleanupComplete = true
+	offsetNanos.Add(int64(defaultCommandWALCleanupBackoffMax + time.Millisecond))
+	database.runPendingCommandWALCleanup()
+	if got := backend.cleanupCalls; got != 5 {
+		t.Fatalf("cleanup calls after sustained-pressure backoff expiry=%d want 5", got)
+	}
+	if database.commandWALCleanupPending.Load() {
+		t.Fatal("cleanup debt remained after final retry succeeded")
+	}
+	if got := database.commandWALCleanupCompletions.Load(); got != 2 {
+		t.Fatalf("cleanup completions=%d want 2", got)
 	}
 	if got := database.commandWALCleanupBackoffUntil.Load(); got != nil {
 		t.Fatalf("backoff deadline=%v want nil after success", *got)

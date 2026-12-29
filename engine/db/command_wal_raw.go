@@ -1600,6 +1600,7 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 	decisions = proof.segments
 	removed := uint64(0)
 	namespaceMutated := false
+	unsyncedMutation := false
 	removedBytes := uint64(0)
 	removedLogicalBytes := int64(0)
 	scannedBytes := uint64(0)
@@ -1627,6 +1628,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		if !decision.Removed {
 			if decision.namespaceMutated {
 				namespaceMutated = true
+				if !decision.deletionSynced {
+					unsyncedMutation = true
+				}
 			}
 			if decision.journalNameRemoved {
 				// The original journal filename was renamed out of the WAL
@@ -1664,6 +1668,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			continue
 		}
 		removed++
+		if !decision.deletionSynced {
+			unsyncedMutation = true
+		}
 		if decision.generationKnown {
 			if proof.journalPool != nil {
 				proof.journalPool.EvictSealedSegmentSummary(decision.lane, decision.seq)
@@ -1703,11 +1710,13 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		if removedLogicalBytes > 0 {
 			db.commandWALClosedBytes.Add(-removedLogicalBytes)
 		}
-		db.commandWALCleanupNamespaceDirty.Store(true)
-		if err != nil {
-			// At least one namespace mutation completed, but cleanup stopped
-			// before the deletion directory could be proven durable.
-			return errors.Join(err, ErrRecoveryRequired)
+		if unsyncedMutation {
+			db.commandWALCleanupNamespaceDirty.Store(true)
+			if err != nil {
+				// At least one unsynced namespace mutation completed, but cleanup
+				// stopped before the deletion directory could be proven durable.
+				return errors.Join(err, ErrRecoveryRequired)
+			}
 		}
 	}
 	if syncErr := db.syncCommandWALCleanupNamespaceIfDirty(); syncErr != nil {

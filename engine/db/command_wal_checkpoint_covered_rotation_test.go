@@ -608,3 +608,89 @@ func TestCheckpointForImmediateCommandWALCleanupBoundsSkipByOlderRecoverableRoot
 		}
 	}
 }
+
+func TestCommandWALCleanupWave2AnchorUnlinkFailureAfterSyncedWave1NotRecoveryRequired(t *testing.T) {
+	dir := t.TempDir()
+	d, _ := openRelaxedCommandWAL7055DB(t, dir)
+	defer d.Close()
+
+	// Seed enough frames to produce multiple rotated covered segments plus a
+	// per-lane recovery anchor, then converge both durable root slots.
+	seedRelaxedCommandWALRange7055(t, d, 0, 12, 16, 'w')
+	frontier := d.CommandWALNextLSN() - 1
+	if got := waitForDurableRootThroughVisible7055(t, d); got < frontier {
+		t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, frontier)
+	}
+	if pending, err := d.PrepareCommandWALCoveredPrefixCleanup(); err != nil || !pending {
+		t.Fatalf("PrepareCommandWALCoveredPrefixCleanup pending=%v err=%v", pending, err)
+	}
+
+	segs, err := listWALSegments(dir)
+	if err != nil {
+		t.Fatalf("listWALSegments: %v", err)
+	}
+	var maxSeq uint64
+	var anchorBase string
+	var cmdCount int
+	for _, seg := range segs {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
+			cmdCount++
+			if seg.seq > maxSeq {
+				maxSeq = seg.seq
+				anchorBase = filepath.Base(seg.path)
+			}
+		}
+	}
+	if cmdCount < 3 || anchorBase == "" {
+		t.Fatalf("expected >= 3 command WAL segments, got %d (anchorBase=%q)", cmdCount, anchorBase)
+	}
+	// Find the highest non-empty closed segment (the Wave 2 anchor). The active
+	// rotated segment is empty (highest seq), so target the second-highest seq.
+	var secondSeq uint64
+	var wave2AnchorBase string
+	for _, seg := range segs {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
+			if seg.seq < maxSeq && seg.seq > secondSeq {
+				secondSeq = seg.seq
+				wave2AnchorBase = filepath.Base(seg.path)
+			}
+		}
+	}
+	if wave2AnchorBase == "" {
+		t.Fatalf("failed to identify Wave 2 anchor segment")
+	}
+
+	// Inject a non-mutating unlink error ONLY on the Wave 2 anchor segment so
+	// Wave 1 deletions succeed and cross the inter-wave directory sync barrier,
+	// while Wave 2 fails without mutating the namespace.
+	injectedErr := fmt.Errorf("simulated transient anchor unlink failure")
+	origRemove := commandWALSegmentRemoveFn
+	var removedWave1 atomic.Int32
+	commandWALSegmentRemoveFn = func(path string) error {
+		if filepath.Base(path) == wave2AnchorBase {
+			return injectedErr
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		removedWave1.Add(1)
+		return nil
+	}
+	defer func() {
+		commandWALSegmentRemoveFn = origRemove
+	}()
+
+	_, cleanErr := d.CleanupCommandWALCoveredPrefix()
+	if cleanErr == nil || !strings.Contains(cleanErr.Error(), injectedErr.Error()) {
+		t.Fatalf("CleanupCommandWALCoveredPrefix err = %v, want %v", cleanErr, injectedErr)
+	}
+	if removedWave1.Load() == 0 {
+		t.Fatalf("expected Wave 1 to unlink at least one earlier covered segment before Wave 2 failed")
+	}
+	if strings.Contains(cleanErr.Error(), ErrRecoveryRequired.Error()) {
+		t.Fatalf("Wave 2 non-mutating anchor unlink failure after synced Wave 1 escalated to ErrRecoveryRequired: %v", cleanErr)
+	}
+	if d.commandWALCleanupNamespaceDirty.Load() {
+		t.Fatalf("commandWALCleanupNamespaceDirty should remain false when all Wave 1 deletions crossed the inter-wave barrier and Wave 2 made no mutation")
+	}
+}

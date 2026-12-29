@@ -12048,6 +12048,7 @@ type DB struct {
 	commandWALCleanupBackoffMaxNanos      atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxBackoff
 	commandWALCleanupNow                  atomic.Pointer[func() time.Time]
 	commandWALCleanupSkippedDuringBackoff atomic.Int64
+	commandWALCleanupPressureRetryUsed    atomic.Bool
 
 	checkpointCutoverLastNanos    atomic.Int64
 	checkpointCutoverMaxNanos     atomic.Int64
@@ -32019,6 +32020,7 @@ func (db *DB) noteCommandWALCleanupBackoff() {
 func (db *DB) resetCommandWALCleanupBackoff() {
 	db.commandWALCleanupBackoffNanos.Store(0)
 	db.commandWALCleanupBackoffUntil.Store(nil)
+	db.commandWALCleanupPressureRetryUsed.Store(false)
 }
 
 func (db *DB) runPendingCommandWALCleanup() bool {
@@ -32030,9 +32032,18 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		db.resetCommandWALCleanupBackoff()
 		return false
 	}
+	inBackoff := false
 	if until := db.commandWALCleanupBackoffUntil.Load(); until != nil && db.commandWALCleanupNowTime().Before(*until) {
-		db.commandWALCleanupSkippedDuringBackoff.Add(1)
-		return false
+		inBackoff = true
+		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
+		bytesExceeded := maxWAL > 0 && db.effectiveWALBytes() >= maxWAL/2
+		if !bytesExceeded || !db.commandWALCleanupPressureRetryUsed.CompareAndSwap(false, true) {
+			db.commandWALCleanupSkippedDuringBackoff.Add(1)
+			return false
+		}
+	}
+	if !inBackoff {
+		db.commandWALCleanupPressureRetryUsed.Store(false)
 	}
 	if db.activeForegroundIterators.Load() > 0 {
 		since := db.commandWALCleanupDeferredSince.Load()

@@ -1021,6 +1021,7 @@ type commandWALSegmentCleanupDecision struct {
 	Removed            bool
 	namespaceMutated   bool
 	journalNameRemoved bool
+	deletionSynced     bool
 	Pinned             bool
 	Error              string
 	identity           rootpublication.StableIdentity
@@ -2079,6 +2080,15 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 					anchorWave[i].leases = nil
 				}
 				return decisions, syncErr
+			}
+		}
+		// Every Wave 1 mutation has now crossed the inter-wave directory sync
+		// barrier; mark them synced so a Wave 2 failure that does not mutate
+		// the namespace does not escalate to ErrRecoveryRequired.
+		for _, entry := range earlierWave {
+			d := &decisions[entry.decision]
+			if d.Removed || d.namespaceMutated {
+				d.deletionSynced = true
 			}
 		}
 	}

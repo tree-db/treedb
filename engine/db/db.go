@@ -6773,7 +6773,12 @@ func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRot
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
-	skipActiveSync := coveredByDurableRoot && !requireDurableAnchor && (db.durability != DurabilityWALOnRelaxed || deletionBarrierSupported)
+	durableActiveAlreadyProven := db.durability == DurabilityDurable &&
+		durableWALLSN >= frontier &&
+		durableWALLSN >= db.commandWALSessionAppliedLSN
+	skipActiveSync := coveredByDurableRoot &&
+		(!requireDurableAnchor || durableActiveAlreadyProven) &&
+		(db.durability != DurabilityWALOnRelaxed || deletionBarrierSupported)
 	var skipCoveredRotationThroughLSN uint64
 	if deferCoveredRelaxedRotationSync &&
 		deletionBarrierSupported &&

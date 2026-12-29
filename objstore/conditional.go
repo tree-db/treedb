@@ -319,8 +319,8 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
-		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag: %w", key, condHeader, condValue, resp.StatusCode, ErrConditionalPutMissingETag)
+		if condHeader != "" && !isStrongETag(etag) {
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
 		}
 		return etag, nil
 	case http.StatusPreconditionFailed:
@@ -523,8 +523,8 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
-		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag: %w", key, condHeader, condValue, resp.StatusCode, ErrConditionalPutMissingETag)
+		if condHeader != "" && !isStrongETag(etag) {
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
 		}
 		if advanceSeeker != nil {
 			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {

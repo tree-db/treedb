@@ -1898,7 +1898,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
 				meta, statErr := authBackend.Stat(workCtx, fullPrevKey)
 				if statErr == nil && meta.Size == prevRef.Bytes {
-					prevRef.ETag = meta.ETag
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, verifyErr
+						}
+						prevRef.ETag = verifiedETag
+					} else {
+						prevRef.ETag = meta.ETag
+					}
 				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
 				} else {
@@ -1980,7 +1988,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					etag = verifiedETag
 					alreadyVerified = true
 				} else if statErr == nil && meta.Size == size {
-					etag = meta.ETag
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, true)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, verifyErr
+						}
+						etag = verifiedETag
+					} else {
+						etag = meta.ETag
+					}
 					alreadyVerified = true
 				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
@@ -2149,7 +2165,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			}
 			etag = verifiedETag
 		} else if statErr == nil && meta.Size == int64(len(raw)) {
-			etag = meta.ETag
+			if conflictRequireETag && !isStrongETag(meta.ETag) {
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, true)
+				if verifyErr != nil {
+					return RemoteObjectRef{}, verifyErr
+				}
+				etag = verifiedETag
+			} else {
+				etag = meta.ETag
+			}
 		} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
 		} else if hasAuthCond {
@@ -2342,7 +2366,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					if meta.Size != prevRef.Bytes {
 						return nil, fmt.Errorf("objstore: hybrid remote %s %q size mismatch: got %d want %d", kind, fullPrevKey, meta.Size, prevRef.Bytes)
 					}
-					prevRef.ETag = meta.ETag
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(ctx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
+						if verifyErr != nil {
+							return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, verifyErr)
+						}
+						prevRef.ETag = verifiedETag
+					} else {
+						prevRef.ETag = meta.ETag
+					}
 				}
 				localRefs = append(localRefs, prevRef)
 			}
@@ -2609,9 +2641,9 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 				return "", fmt.Errorf("objstore: check existing pointer manifest %q: %w", pointerKey, getErr)
 			}
 		}
-		if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
+		if _, err := putIfAbsentWithConflictRetry(ctx, backend, versionedKey, versionedJSON, "application/json"); err != nil {
 			missingETag := errors.Is(err, ErrConditionalPutMissingETag)
-			if !errors.Is(err, ErrPreconditionFailed) && !missingETag {
+			if (!errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionalRequestConflict)) && !missingETag {
 				return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 			}
 			if !hasGetter {
@@ -2749,6 +2781,11 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
 		pubFenceETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, fencedCurJSON)
+		if err != nil && ctx != nil && ctx.Err() != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			cleanupCommittedLease(cleanupCtx, backend, authBackend, authGWE, pointerKey, fencedCurJSON, unfencedCurJSON)
+			cancel()
+		}
 	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
@@ -2775,8 +2812,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	}
 	putCtx, putCancel := context.WithDeadline(ctx, pubLeaseExpires)
 	defer putCancel()
-	if _, err := backend.PutIfAbsent(putCtx, versionedKey, versionedJSON, "application/json"); err != nil {
-		if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalPutMissingETag) {
+	if _, err := putIfAbsentWithConflictRetry(putCtx, backend, versionedKey, versionedJSON, "application/json"); err != nil {
+		if (!errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionalRequestConflict)) && !errors.Is(err, ErrConditionalPutMissingETag) {
 			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 		}
 		existing, getErr := getter.Get(putCtx, versionedKey)
@@ -2807,6 +2844,18 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	return newETag, nil
 }
 
+// cleanupCommittedLease performs a bounded detached release of a lease whose
+// acquiring CAS committed without returning an ETag when caller cancellation
+// interrupted ETag recovery. It verifies exact fenced bytes and a strong ETag
+// before issuing the unfenced CAS write.
+func cleanupCommittedLease(cleanupCtx context.Context, cb ConditionalBackend, authBackend Backend, authGWE GetWithETagBackend, key string, fencedJSON, unfencedJSON []byte) {
+	fenceETag, recErr := recoverCommittedPointerETagWithGetter(cleanupCtx, authBackend, authGWE, key, fencedJSON)
+	if recErr != nil {
+		return
+	}
+	_, _ = cb.PutIfMatch(cleanupCtx, key, unfencedJSON, "application/json", fenceETag)
+}
+
 // recoverCommittedPointerETagWithGetter recovers a strong ETag after a
 // conditional PUT committed (2xx) without returning an ETag header. It always
 // reads from the authoritative primary backend (never a failover mirror),
@@ -2819,35 +2868,42 @@ func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallb
 			return "", err
 		}
 	}
-	if b == nil {
-		return "", fmt.Errorf("objstore: recover ETag for %q: nil backend: %w", key, ErrConditionalPutMissingETag)
-	}
 	ctx = withPrimaryOnlyReads(ctx)
-	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
-	if err != nil {
-		return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, err)
-	}
-	if didUnwrap {
-		b = primary
-	}
 	var (
-		got     []byte
-		etag    string
-		readErr error
+		got      []byte
+		etag     string
+		readErr  error
+		resolved bool
 	)
+	if b == nil {
+		if fallbackGetter == nil {
+			return "", fmt.Errorf("objstore: recover ETag for %q: nil backend: %w", key, ErrConditionalPutMissingETag)
+		}
+		got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
+		resolved = true
+	} else {
+		primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+		if err != nil {
+			return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, err)
+		}
+		if didUnwrap {
+			b = primary
+		}
+	}
 	wantLen := int64(len(expectedBytes))
 	readBounded := func(rc io.ReadCloser) ([]byte, error) {
 		defer func() { _ = rc.Close() }()
 		return readAllWithSizeHint(io.LimitReader(newCtxReader(ctx, rc), wantLen+1), wantLen)
 	}
-	resolved := false
-	if hb, ok := b.(*HTTPBackend); ok {
-		var rc io.ReadCloser
-		rc, etag, readErr = hb.OpenGetWithETag(ctx, key)
-		if readErr == nil {
-			got, readErr = readBounded(rc)
+	if !resolved {
+		if hb, ok := b.(*HTTPBackend); ok {
+			var rc io.ReadCloser
+			rc, etag, readErr = hb.OpenGetWithETag(ctx, key)
+			if readErr == nil {
+				got, readErr = readBounded(rc)
+			}
+			resolved = true
 		}
-		resolved = true
 	}
 	if !resolved {
 		if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -3065,4 +3067,226 @@ func TestGarbageCollectRemote_CustomGetWithETagNoRoutedMissingETagRecovers(t *te
 	if b.putIfMatchCount != 4 {
 		t.Fatalf("putIfMatchCount=%d, want 4", b.putIfMatchCount)
 	}
+}
+
+type cancelOnLeaseRecoverBackend struct {
+	*gcGetWithETagOnlyMissingETagBackend
+	cancel        context.CancelFunc
+	canceledOnce  bool
+	onLeaseCommit func()
+}
+
+func (b *cancelOnLeaseRecoverBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
+		return "", err
+	}
+	b.putIfMatchCount++
+	if !b.canceledOnce {
+		b.canceledOnce = true
+		if b.onLeaseCommit != nil {
+			b.onLeaseCommit()
+		}
+		if b.cancel != nil {
+			b.cancel()
+		}
+		return "", ErrConditionalPutMissingETag
+	}
+	return `"released-after-cancel"`, nil
+}
+
+type versionedConflictBackend struct {
+	*MemoryBackend
+	conflictBudget int
+	versionedPuts  int
+}
+
+func (b *versionedConflictBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	if strings.Contains(key, "/snapshots/") {
+		b.versionedPuts++
+		if b.conflictBudget > 0 {
+			b.conflictBudget--
+			return "", ErrConditionalRequestConflict
+		}
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, ct)
+}
+
+func TestReview6541938893_EdgeCases(t *testing.T) {
+	// 1. PRRT_kwDOWSOVKs7J7Qhj: recoverCommittedPointerETagWithGetter accepts b==nil with fallbackGetter.
+	t.Run("nil_backend_uses_fallback_getter", func(t *testing.T) {
+		ctx := context.Background()
+		mem := NewMemoryBackend()
+		want := []byte("fallback-getter-payload")
+		wantETag, err := mem.PutIfAbsent(ctx, "ptr.json", want, "application/json")
+		if err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		got, err := recoverCommittedPointerETagWithGetter(ctx, nil, mem, "ptr.json", want)
+		if err != nil || got != wantETag {
+			t.Fatalf("got=(%q, %v), want (%q, nil)", got, err, wantETag)
+		}
+	})
+
+	// 2. Cross-file conditional.go: weak response ETag on HTTP conditional PUT returns ErrConditionalPutMissingETag (no replay).
+	t.Run("http_weak_etag_returns_missing_etag", func(t *testing.T) {
+		ctx := context.Background()
+		var puts int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				puts++
+				w.Header().Set("ETag", `W/"weak-put"`)
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+		hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		if _, err := hb.PutIfAbsent(ctx, "a", []byte("x"), "application/octet-stream"); !errors.Is(err, ErrConditionalPutMissingETag) {
+			t.Fatalf("PutIfAbsent weak ETag err=%v, want ErrConditionalPutMissingETag", err)
+		}
+		if _, err := hb.PutReaderIfAbsent(ctx, "b", strings.NewReader("y"), 1, "application/octet-stream"); !errors.Is(err, ErrConditionalPutMissingETag) {
+			t.Fatalf("PutReaderIfAbsent weak ETag err=%v, want ErrConditionalPutMissingETag", err)
+		}
+		if _, err := hb.PutIfMatch(ctx, "c", []byte("z"), "application/octet-stream", `"prev"`); !errors.Is(err, ErrConditionalPutMissingETag) {
+			t.Fatalf("PutIfMatch weak ETag err=%v, want ErrConditionalPutMissingETag", err)
+		}
+		if puts != 3 {
+			t.Fatalf("puts=%d, want 3 (no replay)", puts)
+		}
+	})
+
+	// 3. PRRT_kwDOWSOVKs7J7Qhe: range-backed ordinary dedup hit with weak Stat ETag recovers strong ETag.
+	t.Run("vr_dedup_weak_stat_recovers_strong_etag", func(t *testing.T) {
+		ctx := context.Background()
+		localDir := t.TempDir()
+		vlogDir := filepath.Join(localDir, "value_vlog")
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-dedup-weak"), 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		segData := []byte("seg-dedup-weak-stat-payload")
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		segSHA := sha256HexBytes(segData)
+		segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+		mem := NewMemoryBackend()
+		strongETag, err := mem.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+		if err != nil {
+			t.Fatalf("seed seg: %v", err)
+		}
+		b := &missingETagVRBackend{inner: mem}
+		// Override Stat to return weak ETag while GetRangeVerified returns strong ETag.
+		weakStat := &weakStatVRBackend{missingETagVRBackend: b}
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, weakStat, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-dedup-weak-stat",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != strongETag {
+			t.Fatalf("RemoteSegments=%+v, want strong ETag %q", m.RemoteSegments, strongETag)
+		}
+	})
+
+	// 4. Cross-file gc.go + manifest.go: canceled lease ETag recovery triggers detached cleanup.
+	t.Run("canceled_lease_recovery_cleans_up_publish_and_gc", func(t *testing.T) {
+		seed := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-cancel-seed",
+			MetaFile:      "snapshots/snap-cancel-seed/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("seed")),
+			MetaBytes:     int64(len("seed")),
+		}
+		for _, mode := range []string{"publish", "gc"} {
+			t.Run(mode, func(t *testing.T) {
+				bg := context.Background()
+				base := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+				etag, err := PublishManifestConditional(bg, base, "pfx", seed, "")
+				if err != nil {
+					t.Fatalf("seed PublishManifestConditional: %v", err)
+				}
+				ctx, cancel := context.WithCancel(bg)
+				defer cancel()
+				cb := &cancelOnLeaseRecoverBackend{gcGetWithETagOnlyMissingETagBackend: base, cancel: cancel}
+				if mode == "publish" {
+					m2 := &SnapshotManifest{
+						SchemaVersion: SnapshotManifestSchemaVersion,
+						SnapshotID:    "snap-cancel-2",
+						MetaFile:      "snapshots/snap-cancel-2/meta.tar.zst",
+						MetaSHA256:    sha256HexBytes([]byte("m2")),
+						MetaBytes:     int64(len("m2")),
+					}
+					if _, err := PublishManifestConditional(ctx, cb, "pfx", m2, etag); err == nil {
+						t.Fatalf("expected cancellation error")
+					}
+				} else {
+					if _, err := GarbageCollectRemote(ctx, cb, "pfx", GCOptions{KeepRecentSnapshots: 1}); err == nil {
+						t.Fatalf("expected cancellation error")
+					}
+				}
+				raw, err := base.inner.Get(bg, "pfx/"+DefaultManifestFileName)
+				if err != nil {
+					t.Fatalf("Get pointer: %v", err)
+				}
+				var got SnapshotManifest
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatalf("Unmarshal pointer: %v", err)
+				}
+				if got.GCLeaseID != "" {
+					t.Fatalf("expected detached cleanup to release lease, got GCLeaseID=%q", got.GCLeaseID)
+				}
+				if cb.putIfMatchCount != 2 {
+					t.Fatalf("putIfMatchCount=%d, want 2 (acquire + detached cleanup)", cb.putIfMatchCount)
+				}
+			})
+		}
+	})
+
+	// 5. Cross-file manifest.go: transient 409 retries on versioned manifest PUT; exhausted preserves ErrConditionalRequestConflict.
+	t.Run("versioned_manifest_transient_409_retry_and_exhaust", func(t *testing.T) {
+		ctx := context.Background()
+		b := &versionedConflictBackend{MemoryBackend: NewMemoryBackend(), conflictBudget: 1}
+		m1 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-409-1",
+			MetaFile:      "snapshots/snap-409-1/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("409-1")),
+			MetaBytes:     int64(len("409-1")),
+		}
+		etag1, err := PublishManifestConditional(ctx, b, "pfx", m1, "")
+		if err != nil {
+			t.Fatalf("initial transient 409 should retry and succeed: %v", err)
+		}
+		if b.versionedPuts != 2 {
+			t.Fatalf("versionedPuts=%d, want 2", b.versionedPuts)
+		}
+		b.conflictBudget = maxConditionalConflictRetries + 5
+		m2 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-409-2",
+			MetaFile:      "snapshots/snap-409-2/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("409-2")),
+			MetaBytes:     int64(len("409-2")),
+		}
+		if _, err := PublishManifestConditional(ctx, b, "pfx", m2, etag1); !errors.Is(err, ErrConditionalRequestConflict) {
+			t.Fatalf("exhausted 409 err=%v, want ErrConditionalRequestConflict", err)
+		}
+	})
+}
+
+type weakStatVRBackend struct {
+	*missingETagVRBackend
+}
+
+func (b *weakStatVRBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	if err == nil {
+		meta.ETag = `W/"weak-stat"`
+	}
+	return meta, err
 }

@@ -20093,7 +20093,10 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		oversizeCap     int64
 	)
 	phase1Reserved := dictPinCap + lutMemCap + selMemCap
-	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
+	var zeroCopyMaxSlab int
+	if allowOptionalDictReserve {
+		zeroCopyMaxSlab = chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
+	}
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Fit compact staging + Phase-1 reserves + spill trigger strictly within
 		// maxMem. Before failing closed, retry with optional dictionary reserves

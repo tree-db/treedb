@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3349,4 +3350,109 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 	if reclaimStore.parts[0].spillBuf == nil {
 		t.Fatalf("expected AppendOwnedChunk to restore spillBuf when headroom returned")
 	}
+
+	// 15. Oversize-admission retry must stay in compact mode even when dropping
+	//     optional dictionary/LUT reservations would otherwise enable zero-copy,
+	//     so records still exceeding the revised Phase-1 budget fail closed with
+	//     ErrMemoryLimitExceeded while records fitting the reclaimed budget pass.
+	t.Run("OversizeRetryStaysCompactWhenZeroCopyWouldBecomeEligible", func(t *testing.T) {
+		const (
+			retryMaxMem    = int64(40 << 10)
+			retryWorkers   = 1
+			retryParts     = 2
+			retryWorkerBuf = 4096
+		)
+		// Verify exact transition precondition: with dictPinCap (10 KiB) deducted
+		// from spillTrigger (20 KiB -> 10 KiB), zero-copy is ineligible (0);
+		// without dictPinCap, zero-copy WOULD become eligible (> 0).
+		initStore := newRadixSpillStore(retryParts, retryMaxMem, "")
+		initTrigger := initStore.spillTrigger
+		initStore.Close()
+		dictCap := retryMaxMem / 4
+		withReserveTrigger := initTrigger - dictCap
+		if slab := chooseRadixZeroCopyMaxSlabWithReserved(retryWorkers, retryParts, retryMaxMem, withReserveTrigger, dictCap); slab != 0 {
+			t.Fatalf("precondition failed: expected compact mode (slab=0) with dict reserve, got slab=%d", slab)
+		}
+		if slab := chooseRadixZeroCopyMaxSlabWithReserved(retryWorkers, retryParts, retryMaxMem, initTrigger, 0); slab == 0 {
+			t.Fatalf("precondition failed: expected zero-copy eligible (slab>0) without dict reserve, got 0")
+		}
+
+		runCase := func(name string, payloadLen int) error {
+			d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("%s: open treedb: %v", name, err)
+			}
+			defer func() {
+				_ = d.Close()
+				cleanup()
+			}()
+			mgr := collections.NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
+			var colOpts collections.CollectionOptions
+			if err := json.Unmarshal([]byte(`{
+				"document_format": "json",
+				"primary_layout": "row",
+				"column_sidecars": {
+					"profile_support": "benchmark-relaxed",
+					"columns": [
+						{"name": "k", "path": "k", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+						{"name": "v", "path": "v", "value_type": "int64", "nullable": true, "owner": "typed_column_part"}
+					]
+				}
+			}`), &colOpts); err != nil {
+				t.Fatalf("%s: unmarshal colOpts: %v", name, err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    name,
+				Options: colOpts,
+			}); err != nil {
+				t.Fatalf("%s: CreateCollection: %v", name, err)
+			}
+			col, err := mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("%s: OpenCollection: %v", name, err)
+			}
+			bigKey := strings.Repeat("x", payloadLen)
+			if _, err := col.Insert([]byte("r1"), []byte(fmt.Sprintf(`{"k":%q,"v":1}`, bigKey))); err != nil {
+				t.Fatalf("%s: Insert: %v", name, err)
+			}
+			if err := col.Flush(); err != nil {
+				t.Fatalf("%s: Flush: %v", name, err)
+			}
+			qPlan := QueryPlan{
+				CollectionName: name,
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+					Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+				},
+			}
+			cp, err := Compile(col, mgr, qPlan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				MaxMemoryBytes: retryMaxMem,
+			})
+			if err != nil {
+				t.Fatalf("%s: Compile: %v", name, err)
+			}
+			rgPlan, ok := cp.compileRadixGroupByPlan()
+			if !ok {
+				t.Fatalf("%s: expected radix group-by plan", name)
+			}
+			var stats ExecutionStats
+			_, _, _, execErr := cp.execRadixGroupByPass(
+				context.Background(), rgPlan, retryWorkers, retryMaxMem, 0, retryParts, retryWorkerBuf,
+				0, radixOutAll, 0, 0, false, &stats,
+			)
+			return execErr
+		}
+
+		// Record > revised compact oversizeCap (~32 KiB) must still fail closed
+		// even though dropping dictPinCap would otherwise make zero-copy eligible.
+		if err := runCase("retry_oversize_fail", 36<<10); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("oversize record exceeding revised compact cap: err=%v, want ErrMemoryLimitExceeded", err)
+		}
+		// Control case within budget succeeds cleanly in compact mode.
+		if err := runCase("retry_within_budget_ok", 8<<10); err != nil {
+			t.Fatalf("control record within compact budget failed: %v", err)
+		}
+	})
 }

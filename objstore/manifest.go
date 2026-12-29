@@ -1672,11 +1672,24 @@ func verifyDBDirMatches(d *treedb.DB, localDir string) error {
 //
 // Pass *FailoverBackend directly for authoritative primary-only verification;
 // custom structs embedding *FailoverBackend cannot safely be unwrapped without
-// risking bypassing overridden key-routing methods. Key-rewriting
-// VerifiedRangeBackend wrappers performing inventory-backed staging or
-// conditional-create conflict verification on segments/column assets must opt
-// into RoutedGetWithETagBackend, RoutedStreamGetWithETagBackend, or
-// RoutedSinglePassVerifier so verified object references preserve strong ETags.
+// risking bypassing overridden key-routing methods.
+//
+// Inventory-backed retries (opts.Inventory != nil) never fall back to
+// buffered full reads (Get or GetWithETagRouted) for segments, column assets,
+// or meta.tar.zst because buffered reads cannot bound response allocation
+// before length checking. Custom wrappers used with inventory-backed retries
+// must provide one of:
+//   - RoutedStreamGetWithETagBackend (streaming bounded GET),
+//   - RoutedSinglePassVerifier (single-pass bounded SHA-256 verification), or
+//   - RoutedVerifiedRangeBackend / SelfVerifyingRangeBackend (with
+//     VerifiedRangeBackend) for nonempty objects.
+//
+// Built-in *HTTPBackend, *FSBackend, *MemoryBackend, and meter.WrapBackend
+// around them satisfy these bounded paths natively. A buffered ETag-aware read
+// (RoutedGetWithETagBackend) alone is insufficient for inventory-backed
+// retries, though it remains supported for non-inventory conditional-create
+// conflict verification on key-rewriting VerifiedRangeBackend wrappers so
+// strong ETags are preserved.
 func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2493,20 +2506,24 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
+	metaVerifyCtx := ctx
+	if expected != nil {
+		metaVerifyCtx = withInventoryBoundedVerify(ctx, true)
+	}
 	if hasAuthCond {
 		if _, putErr := putIfAbsentWithConflictRetry(ctx, authCond, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
 			isConflict := errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict)
 			if !isConflict && !errors.Is(putErr, ErrConditionalPutMissingETag) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			if _, verifyErr := verifyExistingObjectSHA256Mode(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false, false); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256Mode(metaVerifyCtx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, verifyErr)
 			}
 		}
 	} else {
 		meta, statErr := authBackend.Stat(ctx, metaFullKey)
 		if statErr == nil {
-			if _, verifyErr := verifyExistingObjectSHA256Mode(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true, false); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256Mode(metaVerifyCtx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, verifyErr)
 			}
 		} else if !errors.Is(statErr, ErrNotFound) {

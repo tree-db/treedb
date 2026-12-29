@@ -3966,3 +3966,68 @@ func TestStageIncrementalSnapshot_MemoryBackendExistingEmptyObject(t *testing.T)
 		t.Fatalf("RemoteSegments=%+v, want 0-byte segment with ETag %q", m.RemoteSegments, wantETag)
 	}
 }
+
+type plainUnboundedCondBackend struct {
+	*plainUnboundedBackend
+}
+
+func (b *plainUnboundedCondBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *plainUnboundedCondBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestStageIncrementalSnapshot_InventoryMetaArchiveRejectsBufferedOnly(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KFb1H: inventory-backed retries reject buffered-only
+	// backends on meta.tar.zst verification (both conditional-create conflict
+	// and non-conditional Stat hit) without calling Get or GetWithETagRouted.
+	ctx := context.Background()
+	idxData := []byte("idx-meta-inv-bounded")
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+		},
+	}
+
+	// Seed meta.tar.zst using a plain MemoryBackend first.
+	mem := NewMemoryBackend()
+	if _, err := StageIncrementalSnapshot(ctx, nil, localDir, mem, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-meta-inv-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("seed StageIncrementalSnapshot: %v", err)
+	}
+
+	// (a) Conditional conflict path.
+	condB := &plainUnboundedCondBackend{plainUnboundedBackend: &plainUnboundedBackend{inner: mem}}
+	if _, err := StageIncrementalSnapshot(ctx, nil, localDir, condB, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-meta-inv-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("conditional retry err=%v, want ErrUnsupported", err)
+	}
+	if condB.getCalls != 0 || condB.routedFullCalls != 0 {
+		t.Fatalf("conditional retry buffered calls get=%d routed=%d, want (0, 0)", condB.getCalls, condB.routedFullCalls)
+	}
+
+	// (b) Non-conditional Stat hit path.
+	nonCondB := &plainUnboundedBackend{inner: mem}
+	if _, err := StageIncrementalSnapshot(ctx, nil, localDir, nonCondB, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-meta-inv-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("non-conditional retry err=%v, want ErrUnsupported", err)
+	}
+	if nonCondB.getCalls != 0 || nonCondB.routedFullCalls != 0 {
+		t.Fatalf("non-conditional retry buffered calls get=%d routed=%d, want (0, 0)", nonCondB.getCalls, nonCondB.routedFullCalls)
+	}
+}

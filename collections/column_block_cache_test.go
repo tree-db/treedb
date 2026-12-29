@@ -4313,37 +4313,42 @@ func TestColumnBlockCache_BackgroundRevisitsShardGainingEntriesDuringTrim(t *tes
 	})
 }
 
-func TestColumnBlockCache_BackgroundZeroEvictChunksBoundedUnderReplacementChurn(t *testing.T) {
-	// Shard 0 holds 5,000 oversized entries (> avail headroom). On every chunk
-	// completion, an equal-size replacement in shard 0 bumps shard.admitSeq
-	// without changing residentBytes. Background trimming must still terminate
-	// within columnBlockCacheMaxBackgroundZeroEvictChunks rather than looping.
+func TestColumnBlockCache_BackgroundCursorAdvancesPast64ZeroEvictChunks(t *testing.T) {
+	// Place 270,000 oversized entries (> 64 * 4,096 = 262,144) ahead of 1 fitting
+	// small entry in shard 0. Validated forward cursor progress must NOT be
+	// abandoned at 64 zero-eviction chunks; background trimming must advance
+	// across >= 66 chunks and evict the fitting entry.
 	const (
-		oversizedCount = 5000
-		maxBytes       = int64(128 << 20)
-		simLimit       = int64(512 << 20)
+		oversizedCount = 270000
+		maxBytes       = int64(2 << 30) // maxBytes/4 = 512 MiB > ~140 MiB resident
+		simLimit       = int64(8 << 30) // limit/16 = 512 MiB > ~140 MiB resident
 	)
 	cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
 	defer cache.Close()
 
-	bigVals := make([]int64, 512) // ~4 KiB shared read-only payload
+	// Share one small read-only slice across all oversized granules so real heap
+	// stays modest (~25 MiB) while each entry's approxBytes exceeds avail.
+	bigVals := make([]int64, 32)
 	bigVals[0] = int64(1) << 40
-	cid := cache.internCol("replace_churn")
-	pk := i5BlockCachePartKey("/tmp/replace_churn", "ns", 1, 0)
+	smallVals := []int64{int64(1) << 40}
+
+	cid := cache.internCol("past_64_bg_chunks")
+	pk := i5BlockCachePartKey("/tmp/past_64_bg_chunks", "ns", 1, 0)
 	cp := cache.internPartKey(pk)
 
-	var replaceKey columnBlockCompactKey
+	var bigBytes int64
 	placed := 0
-	for gidx := int32(0); placed < oversizedCount && gidx < 200000; gidx++ {
+	var gidx int32
+	for placed < oversizedCount && gidx < 2000000 {
 		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
 		if cache.shardIndexCompact(ck) != 0 {
 			continue
 		}
-		if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+		g := newColumnBlockCachedInt64Granule(bigVals, nil, nil)
+		bigBytes = g.approxBytes
+		if !cache.putGranuleCompact(ck, g) {
 			t.Fatalf("put oversized entry %d failed", placed)
-		}
-		if placed == 0 {
-			replaceKey = ck
 		}
 		placed++
 	}
@@ -4351,20 +4356,39 @@ func TestColumnBlockCache_BackgroundZeroEvictChunksBoundedUnderReplacementChurn(
 		t.Fatalf("placed only %d/%d oversized entries", placed, oversizedCount)
 	}
 
-	// Headroom = 256 B (< ~4 KiB entries), so every entry is oversized.
-	before := cache.residentBytes.Load()
-	cache.memTrimFloorCap = before - 256
-	if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
-		t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+	smallGran := newColumnBlockCachedInt64Granule(smallVals, nil, nil)
+	smallBytes := smallGran.approxBytes
+	if smallBytes+16 >= bigBytes {
+		t.Fatalf("expected smallBytes (%d) + 16 < bigBytes (%d)", smallBytes, bigBytes)
+	}
+	var smallKey columnBlockCompactKey
+	foundSmall := false
+	for gidx < 2100000 {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, smallGran) {
+			t.Fatal("put small fitting entry failed")
+		}
+		smallKey = ck
+		foundSmall = true
+		break
+	}
+	if !foundSmall {
+		t.Fatal("failed to place small fitting entry in shard 0")
 	}
 
-	var chunks atomic.Int32
+	before := cache.residentBytes.Load()
+	cache.memTrimFloorCap = before - (smallBytes + 16)
+	if gotFloor := cache.memTrimFloorBytes(simLimit); gotFloor != cache.memTrimFloorCap {
+		t.Fatalf("memTrimFloorBytes=%d want %d", gotFloor, cache.memTrimFloorCap)
+	}
+
+	var chunkCount atomic.Int32
 	cache.testEvictColdChunkFn = func(int64, int, int, bool) {
-		chunks.Add(1)
-		// Equal-size replacement bumps shard 0's admitSeq with zero byte change.
-		if !cache.putGranuleCompact(replaceKey, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
-			t.Errorf("equal-size replacement failed")
-		}
+		chunkCount.Add(1)
 	}
 	cache.memLimitFn = func() int64 { return simLimit }
 	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
@@ -4372,15 +4396,130 @@ func TestColumnBlockCache_BackgroundZeroEvictChunksBoundedUnderReplacementChurn(
 	cache.maybeTrimForMemoryLimit()
 	cache.trimWG.Wait()
 
-	// 1 foreground chunk + at most columnBlockCacheMaxBackgroundZeroEvictChunks background chunks.
-	if got := chunks.Load(); got == 0 || got > columnBlockCacheMaxBackgroundZeroEvictChunks+1 {
-		t.Fatalf("expected bounded termination in 1..%d chunks under equal-size replacement churn, got %d",
-			columnBlockCacheMaxBackgroundZeroEvictChunks+1, got)
+	if got := chunkCount.Load(); got < 66 {
+		t.Fatalf("expected >=66 chunks to traverse %d oversized entries past 64-chunk mark, got %d", oversizedCount, got)
 	}
-	if got := cache.residentBytes.Load(); got != before {
-		t.Fatalf("expected 0 bytes evicted when all entries are oversized: before=%d after=%d", before, got)
+	if _, ok := cache.getGranuleCompact(smallKey); ok {
+		t.Fatal("background trim abandoned advancing cursor before reaching fitting entry past 64 zero-eviction chunks")
+	}
+	if st := cache.Stats(); st.ActiveEntries != oversizedCount {
+		t.Fatalf("expected %d oversized entries retained, got %d", oversizedCount, st.ActiveEntries)
 	}
 	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_BackgroundZeroEvictChunksBoundedUnderReplacementChurn(t *testing.T) {
+	setupOversizedShard0 := func(t *testing.T, oversizedCount int, tag string) (
+		cache *columnBlockCache,
+		keys []columnBlockCompactKey,
+		bigVals []int64,
+		before int64,
+		simLimit int64,
+	) {
+		t.Helper()
+		const maxBytes = int64(128 << 20)
+		simLimit = int64(512 << 20)
+		cache = newColumnBlockCacheWithShardCount(maxBytes, 4)
+
+		bigVals = make([]int64, 512) // ~4 KiB shared read-only payload
+		bigVals[0] = int64(1) << 40
+		cid := cache.internCol(tag)
+		pk := i5BlockCachePartKey("/tmp/"+tag, "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		keys = make([]columnBlockCompactKey, 0, oversizedCount)
+		for gidx := int32(0); len(keys) < oversizedCount && gidx < 200000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) != 0 {
+				continue
+			}
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+				t.Fatalf("put oversized entry %d failed", len(keys))
+			}
+			keys = append(keys, ck)
+		}
+		if len(keys) != oversizedCount {
+			t.Fatalf("placed only %d/%d oversized entries", len(keys), oversizedCount)
+		}
+		// Headroom = 256 B (< ~4 KiB entries), so every entry is oversized.
+		before = cache.residentBytes.Load()
+		cache.memTrimFloorCap = before - 256
+		if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
+			t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+		}
+		return cache, keys, bigVals, before, simLimit
+	}
+
+	t.Run("equal_size_replacement_churn_bounded_by_scan_restarts", func(t *testing.T) {
+		// Shard 0 holds 5,000 oversized entries (> avail headroom). On every chunk
+		// completion, an equal-size replacement in shard 0 bumps shard.admitSeq
+		// without changing residentBytes. Background trimming must terminate
+		// once scanRestarts reaches columnBlockCacheMaxScanRestartsNoFree.
+		cache, keys, bigVals, before, simLimit := setupOversizedShard0(t, 5000, "replace_churn")
+		defer cache.Close()
+
+		var chunks atomic.Int32
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			chunks.Add(1)
+			if !cache.putGranuleCompact(keys[0], newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+				t.Errorf("equal-size replacement failed")
+			}
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		// Each full scan of 5,000 entries takes <=2 background chunks; with at most
+		// columnBlockCacheMaxScanRestartsNoFree (16) restarts, total chunks stay bounded.
+		maxExpectedChunks := int32((columnBlockCacheMaxScanRestartsNoFree + 2) * 3)
+		if got := chunks.Load(); got == 0 || got > maxExpectedChunks {
+			t.Fatalf("expected bounded termination in 1..%d chunks under equal-size replacement churn, got %d",
+				maxExpectedChunks, got)
+		}
+		if got := cache.residentBytes.Load(); got != before {
+			t.Fatalf("expected 0 bytes evicted when all entries are oversized: before=%d after=%d", before, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("hit_promotion_churn_bounded_by_move_seq_ceiling", func(t *testing.T) {
+		// Pure read-hit promotions (getGranuleCompact -> moveToFrontLocked, 0
+		// admissions) continuously promote cold oversized entries behind the cursor
+		// to shard.head. The per-shard moveSeq snapshot ceiling must stop the walk
+		// in a single finite pass without looping or restarting.
+		cache, keys, _, before, simLimit := setupOversizedShard0(t, 5000, "hit_promo_churn")
+		defer cache.Close()
+
+		var chunks atomic.Int32
+		var nextPromote atomic.Int32
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			chunks.Add(1)
+			// Promote a batch of cold entries behind the cursor to shard.head on every chunk.
+			start := int(nextPromote.Add(256) - 256)
+			for j := 0; j < 256; j++ {
+				idx := (start + j) % len(keys)
+				// Force sampled access hit -> moveToFrontLocked (bumping moveSeq, not admitSeq).
+				cache.accessClock.Store(columnBlockCacheAccessClockSampleMask)
+				cache.getGranuleCompact(keys[idx])
+			}
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		// 5,000 entries at 512 fg + 4,096 bg inspections -> 1 fg + <=2 bg chunks (<= 4 total).
+		if got := chunks.Load(); got == 0 || got > 6 {
+			t.Fatalf("hit-promotion churn bypassed moveSeq ceiling: chunks=%d want <=6", got)
+		}
+		if got := cache.residentBytes.Load(); got != before {
+			t.Fatalf("expected 0 bytes evicted when all entries are oversized: before=%d after=%d", before, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
 }
 
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {

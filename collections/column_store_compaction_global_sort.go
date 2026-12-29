@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
@@ -29,28 +30,30 @@ import (
 )
 
 const (
-	globalSortMaxSpillBuckets                         = 256
-	globalSortHighCoreMaxSpillBuckets                 = 512
-	globalSortHighCoreSpillMinProcs                   = 64
-	globalSortHighRAMAutoBudgetThresholdBytes  int64  = 8 << 30
-	globalSortMaxSamplesTotal                         = 262144
-	globalSortSpillBufBytes                           = 512 << 10
-	globalSortHighCoreSpillBufBytes                   = 256 << 10
-	globalSortSpillReadBufBytes                       = 1 << 20
-	globalSortSpillChunkCompressedFlag         uint32 = 1 << 31
-	globalSortSpillMaxFramePayloadBytes        int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
-	defaultGlobalSortSpillMaxFramePayloadBytes int64  = 64 << 20      // 64 MiB default target spill frame payload budget
-	globalSortMaxWorkers                              = 192
-	globalSortMergeMaxBucketWorkers                   = 192
-	defaultGlobalSortMergeMemoryBudgetBytes           = 512 << 20
-	globalSortMergeAutoPerWorkerTargetBytes           = 256 << 20
-	globalSortScatterAutoPerWorkerTargetBytes         = 256 << 20
-	globalSortMergeMinPerWorkerBudgetBytes            = 64 << 20
-	globalSortExternalRunChunkRows                    = 2048
-	globalSortMergeMaxFanIn                           = 64
-	defaultGlobalSortMergeMaxTotalFDs                 = 512
-	defaultGlobalSortMergeDarwinMaxTotalFDs           = 128
-	minGlobalSortMergeMaxTotalFDs                     = 4
+	globalSortMaxSpillBuckets                            = 256
+	globalSortHighCoreMaxSpillBuckets                    = 512
+	globalSortHighCoreSpillMinProcs                      = 64
+	globalSortHighRAMAutoBudgetThresholdBytes     int64  = 8 << 30
+	globalSortVeryHighRAMAutoBudgetThresholdBytes int64  = 32 << 30
+	globalSortMaxSamplesTotal                            = 262144
+	globalSortSpillBufBytes                              = 512 << 10
+	globalSortHighCoreSpillBufBytes                      = 256 << 10
+	globalSortSpillReadBufBytes                          = 1 << 20
+	globalSortSpillMinCompressBytes                      = 1024
+	globalSortSpillChunkCompressedFlag            uint32 = 1 << 31
+	globalSortSpillMaxFramePayloadBytes           int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
+	defaultGlobalSortSpillMaxFramePayloadBytes    int64  = 64 << 20      // 64 MiB default target spill frame payload budget
+	globalSortMaxWorkers                                 = 192
+	globalSortMergeMaxBucketWorkers                      = 192
+	defaultGlobalSortMergeMemoryBudgetBytes              = 512 << 20
+	globalSortMergeAutoPerWorkerTargetBytes              = 256 << 20
+	globalSortScatterAutoPerWorkerTargetBytes            = 256 << 20
+	globalSortMergeMinPerWorkerBudgetBytes               = 64 << 20
+	globalSortExternalRunChunkRows                       = 2048
+	globalSortMergeMaxFanIn                              = 64
+	defaultGlobalSortMergeMaxTotalFDs                    = 512
+	defaultGlobalSortMergeDarwinMaxTotalFDs              = 128
+	minGlobalSortMergeMaxTotalFDs                        = 4
 )
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
@@ -59,8 +62,9 @@ const (
 const maxGlobalSortInMemAutoTotalBudgetBytes int64 = 4 << 30
 
 // maxGlobalSortInMemHighRAMAutoTotalBudgetBytes caps the automatic Phase 1
-// in-memory scatter total budget on > 32 GiB hosts.
-const maxGlobalSortInMemHighRAMAutoTotalBudgetBytes int64 = 48 << 30
+// in-memory scatter total budget on > 32 GiB hosts (e.g. 96 GiB = 25% of a
+// 384 GiB c8g.metal-48xl host).
+const maxGlobalSortInMemHighRAMAutoTotalBudgetBytes int64 = 96 << 30
 
 // maxGlobalSortPhase3AutoTotalBudgetBytes caps the automatic Phase 3 bucket
 // worker live-heap target on <= 32 GiB hosts when callers do not specify an
@@ -2742,6 +2746,7 @@ type globalSortSpillEncodeScratch struct {
 	preflightGen     []uint32
 	preflightEpoch   uint32
 	preflightStrMaps []map[string]uint32
+	compBuf          []byte
 }
 
 func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) uint32 {
@@ -2940,6 +2945,9 @@ func resolveGlobalSortInMemScatterTotalBudgetWithInputs(explicitMemBudget, rawAu
 		return rawAutoTotalBudget
 	}
 	scaled := rawAutoTotalBudget / 2
+	if rawAutoTotalBudget >= globalSortVeryHighRAMAutoBudgetThresholdBytes {
+		scaled = rawAutoTotalBudget
+	}
 	if scaled > maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
 		scaled = maxGlobalSortInMemHighRAMAutoTotalBudgetBytes
 	}
@@ -4241,18 +4249,35 @@ func encodeGlobalSortSpillFrameHeader(payloadLen int64, compressed bool) (uint32
 // uncompressed spill chunk buffer has a 4-byte header matching its payload
 // length and fitting strictly within the 31-bit length limit without bit 31 set.
 func validateGlobalSortSpillFramedChunkHeader(framedLen int64, rawHdr uint32) error {
+	return validateGlobalSortSpillPreFramedHeader(framedLen, rawHdr, false)
+}
+
+// validateGlobalSortSpillPreFramedHeader verifies that a pre-framed spill chunk
+// buffer has a 4-byte header matching its payload length and compression flag,
+// fitting strictly within the 31-bit length limit (and non-empty when compressed).
+func validateGlobalSortSpillPreFramedHeader(framedLen int64, rawHdr uint32, compressed bool) error {
 	if framedLen < 4 {
 		return fmt.Errorf("collections: global sort-merge framed spill chunk too short (%d bytes)", framedLen)
 	}
 	payloadLen := framedLen - 4
-	wantHdr, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
+	if compressed && payloadLen == 0 {
+		return fmt.Errorf("collections: global sort-merge compressed spill chunk cannot be empty")
+	}
+	wantHdr, err := encodeGlobalSortSpillFrameHeader(payloadLen, compressed)
 	if err != nil {
 		return err
 	}
 	if rawHdr != wantHdr {
-		return fmt.Errorf("collections: global sort-merge framed spill chunk header 0x%08x does not match payload length %d (want 0x%08x)", rawHdr, payloadLen, wantHdr)
+		return fmt.Errorf("collections: global sort-merge framed spill chunk header 0x%08x does not match payload length %d (compressed=%v, want 0x%08x)", rawHdr, payloadLen, compressed, wantHdr)
 	}
 	return nil
+}
+
+// shouldAcceptGlobalSortSpillCompressed reports whether an S2-compressed spill
+// frame achieves at least a 6.25% size reduction over rawLen, guaranteeing
+// 0 < compLen < rawLen <= globalSortSpillMaxFramePayloadBytes.
+func shouldAcceptGlobalSortSpillCompressed(rawLen, compLen int) bool {
+	return compLen > 0 && compLen < rawLen-(rawLen>>4)
 }
 
 func shrinkGlobalSortSpillBatchCount(curCount int, payloadLen, maxFramePayload int64) int {
@@ -4293,25 +4318,60 @@ func maybeReleaseOversizedSpillBuf(buf []byte, maxFramePayload int64) []byte {
 	return buf
 }
 
-func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
+func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, compBuf *[]byte) error {
 	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(raw)), false)
 	if err != nil {
 		return err
 	}
+	payload := raw
+	usedCompBuf := false
+	if len(raw) >= globalSortSpillMinCompressBytes {
+		if maxEnc := s2.MaxEncodedLen(len(raw)); maxEnc > 0 {
+			var localBuf []byte
+			bufPtr := compBuf
+			if bufPtr == nil {
+				bufPtr = &localBuf
+			}
+			*bufPtr = growGlobalSortByteBuf(*bufPtr, maxEnc)
+			usedCompBuf = compBuf != nil
+			comp := s2.Encode((*bufPtr)[:maxEnc], raw)
+			if shouldAcceptGlobalSortSpillCompressed(len(raw), len(comp)) {
+				compHdr, err := encodeGlobalSortSpillFrameHeader(int64(len(comp)), true)
+				if err != nil {
+					if usedCompBuf {
+						*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+					}
+					return err
+				}
+				hdrVal = compHdr
+				payload = comp
+			}
+		}
+	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], hdrVal)
 	if _, err := bw.Write(hdr[:]); err != nil {
+		if usedCompBuf {
+			*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+		}
 		return err
 	}
-	_, err = bw.Write(raw)
+	_, err = bw.Write(payload)
+	if usedCompBuf {
+		*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, resolveGlobalSortSpillMaxFramePayloadBytes())
+	}
 	return err
 }
 
 func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount int) error {
+	return w.appendPreFramedChunk(framed, false, rowCount)
+}
+
+func (w *globalSortSpillBucketWriter) appendPreFramedChunk(framed []byte, compressed bool, rowCount int) error {
 	if len(framed) < 4 {
-		return validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), 0)
+		return validateGlobalSortSpillPreFramedHeader(int64(len(framed)), 0, compressed)
 	}
-	if err := validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), binary.LittleEndian.Uint32(framed[:4])); err != nil {
+	if err := validateGlobalSortSpillPreFramedHeader(int64(len(framed)), binary.LittleEndian.Uint32(framed[:4]), compressed); err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -4336,6 +4396,9 @@ func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount 
 }
 
 func (w *globalSortSpillBucketWriter) appendChunk(payload []byte, compressed bool, rowCount int) error {
+	if compressed && len(payload) == 0 {
+		return fmt.Errorf("collections: global sort-merge compressed spill chunk cannot be empty")
+	}
 	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(payload)), compressed)
 	if err != nil {
 		return err
@@ -5591,7 +5654,29 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	compressed := (rawHdr & globalSortSpillChunkCompressedFlag) != 0
 	payloadLen := int(rawHdr &^ globalSortSpillChunkCompressedFlag)
 	if compressed {
-		return nil, false, fmt.Errorf("collections: global sort-merge unexpected compressed spill chunk (len=%d)", payloadLen)
+		if payloadLen == 0 {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt empty compressed spill chunk")
+		}
+		s.compBuf = growGlobalSortByteBuf(s.compBuf, payloadLen)
+		if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
+			return nil, false, err
+		}
+		decLen, err := s2.DecodedLen(s.compBuf)
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt compressed spill chunk header: %w", err)
+		}
+		if decLen < 0 || int64(decLen) > globalSortSpillMaxFramePayloadBytes {
+			return nil, false, fmt.Errorf("collections: global sort-merge compressed spill chunk decoded length %d exceeds limit %d", decLen, globalSortSpillMaxFramePayloadBytes)
+		}
+		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, decLen)
+		out, err := s2.Decode(s.rawBuf, s.compBuf)
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: global sort-merge corrupt compressed spill chunk: %w", err)
+		}
+		if len(out) != decLen {
+			return nil, false, fmt.Errorf("collections: global sort-merge compressed spill chunk decoded length mismatch: got %d want %d", len(out), decLen)
+		}
+		return out, true, nil
 	}
 	s.rawBuf = growGlobalSortByteBuf(s.rawBuf, payloadLen)
 	if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
@@ -5606,6 +5691,9 @@ func (s *globalSortSpillStream) close() error {
 	}
 	if cap(s.rawBuf) > globalSortSpillStreamMaxRetainRawBufBytes {
 		s.rawBuf = nil
+	}
+	if cap(s.compBuf) > globalSortSpillStreamMaxRetainRawBufBytes {
+		s.compBuf = nil
 	}
 	if s.file == nil {
 		return nil
@@ -9838,11 +9926,32 @@ func writeGlobalSortScatterBucketSpillChunks(
 				return chunkRaw, chunksWritten, err
 			}
 			framed := chunkRaw
+			compressed := false
+			if len(rawPayload) >= globalSortSpillMinCompressBytes {
+				if maxEnc := s2.MaxEncodedLen(len(rawPayload)); maxEnc > 0 && int64(maxEnc) <= math.MaxInt-4 {
+					encodeScratch.compBuf = growGlobalSortByteBuf(encodeScratch.compBuf, 4+maxEnc)
+					comp := s2.Encode(encodeScratch.compBuf[4:4+maxEnc], rawPayload)
+					if shouldAcceptGlobalSortSpillCompressed(len(rawPayload), len(comp)) {
+						compHdr, err := encodeGlobalSortSpillFrameHeader(int64(len(comp)), true)
+						if err != nil {
+							return chunkRaw, chunksWritten, err
+						}
+						if &comp[0] != &encodeScratch.compBuf[4] {
+							encodeScratch.compBuf = growGlobalSortByteBuf(encodeScratch.compBuf, 4+len(comp))
+							copy(encodeScratch.compBuf[4:], comp)
+						}
+						framed = encodeScratch.compBuf[:4+len(comp)]
+						hdrVal = compHdr
+						compressed = true
+					}
+				}
+			}
 			binary.LittleEndian.PutUint32(framed[:4], hdrVal)
-			if err := writer.appendFramedChunk(framed, len(subRefs)); err != nil {
+			if err := writer.appendPreFramedChunk(framed, compressed, len(subRefs)); err != nil {
 				return chunkRaw, chunksWritten, err
 			}
 			chunkRaw = maybeReleaseOversizedSpillBuf(chunkRaw, maxFramePayload)
+			encodeScratch.compBuf = maybeReleaseOversizedSpillBuf(encodeScratch.compBuf, maxFramePayload)
 			chunksWritten++
 			start = end
 			break

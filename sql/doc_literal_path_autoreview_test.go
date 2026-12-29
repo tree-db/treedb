@@ -620,6 +620,21 @@ func TestDocLiteralColumn_RightJoinDocAliasNotShadowedByOtherSourceDocColumn(t *
 	if arrowText != "right_alias_city" || jsonExtract != "right_alias_city" || arrowVal != "right_alias_city" {
 		t.Fatalf("RIGHT JOIN AS doc = (arrowText=%q, jsonExtract=%q, arrowVal=%q), want all right_alias_city", arrowText, jsonExtract, arrowVal)
 	}
+
+	// Single-table explicit alias `AS doc` on a table that ALSO declares a `doc`
+	// JSONB column must resolve `doc->>'id'` via the table alias consistently on
+	// both direct compiler and extended mem-table (window) paths.
+	var directID, winID string
+	var rn int64
+	if err := db.QueryRow(`SELECT doc->>'id' FROM left_has_doc_col AS doc`).Scan(&directID); err != nil {
+		t.Fatalf("direct SELECT FROM left_has_doc_col AS doc: %v", err)
+	}
+	if err := db.QueryRow(`SELECT doc->>'id', row_number() OVER () FROM left_has_doc_col AS doc`).Scan(&winID, &rn); err != nil {
+		t.Fatalf("window SELECT FROM left_has_doc_col AS doc: %v", err)
+	}
+	if directID != "1" || winID != "1" || rn != 1 {
+		t.Fatalf("AS doc parity = (direct=%q, window=%q, rn=%d), want (\"1\", \"1\", 1)", directID, winID, rn)
+	}
 }
 
 func TestDocLiteralColumn_DeleteUsingPreservesDeclaredDocMetadataWhenAbsent(t *testing.T) {

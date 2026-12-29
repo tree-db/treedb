@@ -2331,13 +2331,13 @@ func (c *selectCompiler) isWholeDocumentIdent(base string) bool {
 	if c.isForeignPrefix(base) || (c.unnestAlias != "" && base == c.unnestAlias) {
 		return false
 	}
-	if base == "_doc" {
+	if base == "_doc" || base == c.primaryAlias || base == c.primaryTable {
 		return true
 	}
 	if base == "doc" {
 		return !c.hasDeclaredColumn("doc")
 	}
-	return base == c.primaryAlias || base == c.primaryTable
+	return false
 }
 
 func (c *selectCompiler) stripPrimaryParts(parts []string) []string {

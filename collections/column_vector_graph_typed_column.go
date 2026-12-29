@@ -372,7 +372,7 @@ func (c *Collection) columnVectorGraphTypedColumnPhysicalLocations(collection st
 	if err != nil {
 		return nil, nil, err
 	}
-	readCache.setCipher(c.db.FrameCipher())
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	// The scan only retains row locations.  View each physical image directly so
 	// a large insert part is never copied into the rebuild heap.
 	readCache.returnViews = true

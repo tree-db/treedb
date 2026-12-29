@@ -236,10 +236,11 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
 	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
 		DecryptRootDir:     c.db.ColumnAssetRootDir(),
-		DecryptCipher:      c.db.FrameCipher(),
-		DecryptCipherBound: true,
+		DecryptCipher:      packCipher,
+		DecryptCipherBound: packCipherBound,
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: graph.BaseManifestGeneration,
 			ManifestChecksum:   graph.BaseManifestChecksum,

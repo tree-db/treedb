@@ -347,7 +347,7 @@ func (c *Collection) typedColumnPartValuesForMonotonicWindow(snap *backenddb.Sna
 		if err != nil {
 			return nil, err
 		}
-		rc.setCipher(c.db.FrameCipher())
+		rc.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 		cache.ReadCache = &rc
 		defer func() { _ = cache.ReadCache.close() }()
 	}

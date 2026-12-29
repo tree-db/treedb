@@ -1335,8 +1335,7 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 				cipherBound  bool
 			)
 			if c != nil && c.db != nil {
-				handleCipher = c.db.FrameCipher()
-				cipherBound = true
+				handleCipher, cipherBound = resolveHandleColumnAssetCipher(c.db)
 			}
 			var loadErr error
 			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, handleCipher, cipherBound)

@@ -1110,4 +1110,71 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); bound || gotCipher != nil {
 		t.Fatalf("expected unkeyed handle with explicit RegisterColumnAssetCipher to return (nil, false), got (%v, %t)", gotCipher, bound)
 	}
+
+	// Verify InspectTypedColumnPartMetadata on an unkeyed DB with explicit
+	// RegisterColumnAssetCipher resolves the registered cipher instead of
+	// returning crypto.ErrMissingKeyRing.
+	_, srcCol, closeSrc, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+	defer closeSrc()
+	srcView, closeSrcView, err := srcCol.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanAllSidecars())
+	if err != nil {
+		t.Fatalf("prepare source view: %v", err)
+	}
+	if len(srcView.AssetRefs) != 1 || len(srcView.TypedColumnPartRefs) != 1 {
+		closeSrcView()
+		t.Fatalf("source fixture refs row=%d typed=%d want 1/1", len(srcView.AssetRefs), len(srcView.TypedColumnPartRefs))
+	}
+	srcRow := srcView.AssetRefs[0]
+	srcTyped := srcView.TypedColumnPartRefs[0]
+	typedPlain, err := readColumnPhysicalAssetFromManager(srcView.ColumnAssetRootDir, srcTyped.Ref)
+	if err != nil {
+		closeSrcView()
+		t.Fatalf("read source typed part: %v", err)
+	}
+	typedCfg := srcView.FullConfig
+	closeSrcView()
+
+	unkeyedRoot := unkeyedDB.ColumnAssetRootDir()
+	typedApp, appErr := newColumnPhysicalAssetSegmentAppender(unkeyedRoot, typedCfg, columnAssetM12ASegmentFileID+2)
+	if appErr != nil {
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender(unkeyed explicit): %v", appErr)
+	}
+	encTypedRefs, err := typedApp.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: typedPlain, kind: srcTyped.Ref.Kind, generation: srcTyped.Ref.Generation, partID: srcTyped.Ref.PartID},
+	})
+	closeErr = typedApp.close()
+	if err != nil || closeErr != nil || len(encTypedRefs) != 1 {
+		t.Fatalf("append encrypted typed part (unkeyed explicit): err=%v closeErr=%v refs=%d", err, closeErr, len(encTypedRefs))
+	}
+	rowVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		Ref:      srcRow.Ref,
+		Rows:     srcRow.Rows,
+		Bytes:    srcRow.Ref.Length,
+		PartRole: srcRow.Role,
+		Reason:   string(srcRow.Reason),
+	})
+	if err != nil {
+		t.Fatalf("encode row manifest record: %v", err)
+	}
+	typedVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		Ref:      encTypedRefs[0],
+		Rows:     srcTyped.Rows,
+		Bytes:    encTypedRefs[0].Length,
+		PartRole: srcTyped.Role,
+		Reason:   string(srcTyped.Reason),
+	})
+	if err != nil {
+		t.Fatalf("encode typed manifest record: %v", err)
+	}
+	recs := []columnManifestRecord{
+		{key: columnManifestPartRecordKey(srcRow.Ref.Generation, srcRow.Ref.PartID), value: rowVal},
+		{key: columnManifestPartRecordKey(encTypedRefs[0].Generation, encTypedRefs[0].PartID), value: typedVal},
+	}
+	summaries, err := inspectTypedColumnPartMetadataFromRecords(context.Background(), unkeyedDB, typedCfg, recs, false)
+	if err != nil {
+		t.Fatalf("inspectTypedColumnPartMetadataFromRecords(unkeyed explicit RegisterColumnAssetCipher): %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Generation != srcRow.Ref.Generation || summaries[0].Rows != srcRow.Rows || summaries[0].TypedPartBytes != encTypedRefs[0].Length {
+		t.Fatalf("unexpected summaries: %+v", summaries)
+	}
 }

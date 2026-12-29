@@ -4126,26 +4126,26 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	if ct.HasEngine || ct.PartitionBy != nil || ct.PartitionOf != nil {
 		return sqlStr
 	}
-	if eng == "document" && !shouldInjectDocumentDefaultEngine(ct) {
+	hasDocFormat := false
+	effDocFmt := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat)))
+	for _, opt := range ct.Options {
+		if opt.Key == "document_format" {
+			hasDocFormat = true
+			effDocFmt = strings.ToLower(strings.TrimSpace(opt.Value))
+			break
+		}
+	}
+	if eng == "document" && !shouldInjectDocumentDefaultEngine(ct, effDocFmt) {
 		return sqlStr
 	}
 
 	// Do not pin document_format on CTAS: sql/ddl.go honors WithDefaultFormat
 	// and auto-selects bson when the query produces BYTEA or native BSON values.
 	var docFmt string
-	if eng == "document" && ct.AsSelect == nil {
-		hasDocFormat := false
-		for _, opt := range ct.Options {
-			if opt.Key == "document_format" {
-				hasDocFormat = true
-				break
-			}
-		}
-		if !hasDocFormat {
-			switch f := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat))); f {
-			case "template-v1", "template_v1", "json", "bson":
-				docFmt = f
-			}
+	if eng == "document" && ct.AsSelect == nil && !hasDocFormat {
+		switch effDocFmt {
+		case "template-v1", "template_v1", "json", "bson":
+			docFmt = effDocFmt
 		}
 	}
 
@@ -4167,8 +4167,8 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
 }
 
-func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt) bool {
-	if len(ct.Likes) > 0 || len(ct.Checks) > 0 || len(ct.ForeignKeys) > 0 {
+func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt string) bool {
+	if len(ct.Likes) > 0 || len(ct.Checks) > 0 || len(ct.ForeignKeys) > 0 || len(ct.OrderBy) > 0 {
 		return false
 	}
 	if len(ct.Columns) == 0 {
@@ -4191,11 +4191,38 @@ func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt) bool {
 		if strings.Contains(col.TypeName, "[]") {
 			return false
 		}
+		if len(col.UniqueConstraints) > 0 && isDocUnsupportedUniqueCol(col, effDocFmt) {
+			return false
+		}
 		if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
 			hasDocConstraint = true
 		}
 	}
+	if len(ct.UniqueConstraints) > 0 {
+		colByName := make(map[string]tdbsql.ColumnDef, len(ct.Columns))
+		for _, col := range ct.Columns {
+			colByName[col.Name] = col
+		}
+		for _, uq := range ct.UniqueConstraints {
+			for _, colName := range uq.Columns {
+				if col, ok := colByName[colName]; ok && isDocUnsupportedUniqueCol(col, effDocFmt) {
+					return false
+				}
+			}
+		}
+	}
 	return hasDocConstraint
+}
+
+func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
+	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
+	if col.VectorDims > 0 || tn == "VECTOR" || tn == "JSON" || tn == "JSONB" {
+		return true
+	}
+	if effDocFmt == "bson" && (tn == "BYTEA" || tn == "BLOB") {
+		return true
+	}
+	return false
 }
 
 func findCreateTableEngineInsertPos(sqlStr string, lex *tdbsql.Lexer) (insertPos, withLParenPos int) {

@@ -343,6 +343,26 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			in:        `CREATE TABLE t (_id TEXT PRIMARY KEY, value BIGINT)`,
 			wantExact: `CREATE TABLE t (_id TEXT PRIMARY KEY, value BIGINT)`,
 		},
+		{
+			name:      "order_by_stays_row",
+			in:        `CREATE TABLE order_t (id BIGINT PRIMARY KEY, score DOUBLE) ORDER BY (score, id)`,
+			wantExact: `CREATE TABLE order_t (id BIGINT PRIMARY KEY, score DOUBLE) ORDER BY (score, id)`,
+		},
+		{
+			name:      "unique_jsonb_stays_row",
+			in:        `CREATE TABLE uq_json_t (id BIGINT PRIMARY KEY, doc JSONB UNIQUE)`,
+			wantExact: `CREATE TABLE uq_json_t (id BIGINT PRIMARY KEY, doc JSONB UNIQUE)`,
+		},
+		{
+			name:      "table_unique_vector_stays_row",
+			in:        `CREATE TABLE uq_vec_t (id BIGINT PRIMARY KEY, emb VECTOR, UNIQUE (emb))`,
+			wantExact: `CREATE TABLE uq_vec_t (id BIGINT PRIMARY KEY, emb VECTOR, UNIQUE (emb))`,
+		},
+		{
+			name:      "unique_bytea_bson_stays_row",
+			in:        `CREATE TABLE uq_b_t (id BIGINT PRIMARY KEY, raw BYTEA UNIQUE) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_b_t (id BIGINT PRIMARY KEY, raw BYTEA UNIQUE) WITH (document_format = 'bson')`,
+		},
 	}
 	for _, tc := range fmtCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -563,8 +583,14 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 		if res := c.simpleQuery(`CREATE TABLE declared_id_t (_id TEXT PRIMARY KEY, value BIGINT)`); res.err != nil {
 			t.Fatalf("CREATE TABLE declared_id_t: %v", res.err)
 		}
+		if res := c.simpleQuery(`CREATE TABLE order_t (id BIGINT PRIMARY KEY, score DOUBLE) ORDER BY (score, id)`); res.err != nil {
+			t.Fatalf("CREATE TABLE order_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE uq_json_t (id BIGINT PRIMARY KEY, doc JSONB UNIQUE)`); res.err != nil {
+			t.Fatalf("CREATE TABLE uq_json_t: %v", res.err)
+		}
 
-		for _, name := range []string{"chk_inline_t", "chk_table_t", "fk_inline_t", "fk_table_t", "like_copy", "declared_id_t"} {
+		for _, name := range []string{"chk_inline_t", "chk_table_t", "fk_inline_t", "fk_table_t", "like_copy", "declared_id_t", "order_t", "uq_json_t"} {
 			col, err := env.mgr.OpenCollection(name)
 			if err != nil {
 				t.Fatalf("OpenCollection(%s): %v", name, err)

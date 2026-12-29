@@ -1,0 +1,591 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"encoding/json"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	tdbsql "treedb.dev/sql"
+)
+
+func TestDocLiteralPath_TxScalarObjectAndDoubleEscapeCollision(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	_, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_tx_lit",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "grp", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+					{Name: `a\b`, Type: collections.RowColJSON, DeclaredType: "JSON", NotNull: true},
+					{Name: `a\\b`, Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_tx_lit): %v", err)
+	}
+	col, err := mgr.OpenCollection("doc_tx_lit")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_tx_lit): %v", err)
+	}
+	// Row 1 has an object under literal "a\b" (triggers ProjectedScalarOther).
+	if _, err := col.Insert([]byte("r1"), []byte(`{"id":1,"grp":"g1","a\\b":{"city":"Paris"},"a\\\\b":"double_bslash_1"}`)); err != nil {
+		t.Fatalf("Insert r1: %v", err)
+	}
+	// Row 2 has a scalar under literal "a\b".
+	if _, err := col.Insert([]byte("r2"), []byte(`{"id":2,"grp":"g2","a\\b":"scalar_val","a\\\\b":"double_bslash_2"}`)); err != nil {
+		t.Fatalf("Insert r2: %v", err)
+	}
+
+	assertJSONCity := func(t *testing.T, label, raw, wantCity string) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			t.Fatalf("%s: json.Unmarshal(%q): %v", label, raw, err)
+		}
+		if got, _ := obj["city"].(string); got != wantCity {
+			t.Fatalf("%s: city = %q (raw=%q), want %q", label, got, raw, wantCity)
+		}
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Plain SELECT on committed object row + double-encoding collision columns.
+	var objRaw, dblBS string
+	if err := tx.QueryRow(`SELECT "a\b", "a\\b" FROM doc_tx_lit WHERE id = 1 AND "a\\b" = 'double_bslash_1'`).Scan(&objRaw, &dblBS); err != nil {
+		t.Fatalf("tx plain SELECT object row: %v", err)
+	}
+	assertJSONCity(t, "tx plain SELECT a\\b object", objRaw, "Paris")
+	if dblBS != "double_bslash_1" {
+		t.Fatalf("tx plain SELECT collision col a\\\\b = %q, want double_bslash_1", dblBS)
+	}
+
+	// 2. Plain SELECT on committed scalar row.
+	var scalarRaw string
+	if err := tx.QueryRow(`SELECT "a\b", "a\\b" FROM doc_tx_lit WHERE id = 2`).Scan(&scalarRaw, &dblBS); err != nil {
+		t.Fatalf("tx plain SELECT scalar row: %v", err)
+	}
+	if scalarRaw != `"scalar_val"` && scalarRaw != "scalar_val" {
+		t.Fatalf("tx plain SELECT scalar a\\b = %q, want scalar_val", scalarRaw)
+	}
+	if dblBS != "double_bslash_2" {
+		t.Fatalf("tx plain SELECT scalar collision col a\\\\b = %q, want double_bslash_2", dblBS)
+	}
+
+	// 3. Grouped SELECT on committed object row.
+	var grp string
+	if err := tx.QueryRow(`SELECT grp, MIN("a\b"), MIN("a\\b") FROM doc_tx_lit WHERE id = 1 GROUP BY grp`).Scan(&grp, &objRaw, &dblBS); err != nil {
+		t.Fatalf("tx grouped SELECT object row: %v", err)
+	}
+	if grp != "g1" {
+		t.Fatalf("tx grouped grp = %q, want g1", grp)
+	}
+	assertJSONCity(t, "tx grouped MIN(a\\b)", objRaw, "Paris")
+	if dblBS != "double_bslash_1" {
+		t.Fatalf("tx grouped collision col a\\\\b = %q, want double_bslash_1", dblBS)
+	}
+
+	// 4. Extended SELECT (window + subquery via loadCollectionToMemTableInTx) on committed rows.
+	var rn int64
+	if err := tx.QueryRow(`SELECT "a\b", "a\\b", row_number() OVER (ORDER BY id) FROM doc_tx_lit WHERE id = 1`).Scan(&objRaw, &dblBS, &rn); err != nil {
+		t.Fatalf("tx extended window SELECT object row: %v", err)
+	}
+	assertJSONCity(t, "tx extended window a\\b", objRaw, "Paris")
+	if dblBS != "double_bslash_1" || rn != 1 {
+		t.Fatalf("tx extended window cols = (a\\\\b=%q, rn=%d), want (double_bslash_1, 1)", dblBS, rn)
+	}
+
+	var subCity string
+	if err := tx.QueryRow(`SELECT "a\b"->>'city' FROM (SELECT * FROM doc_tx_lit WHERE id = 1) sub`).Scan(&subCity); err != nil {
+		t.Fatalf("tx extended subquery SELECT a\\b->>city: %v", err)
+	}
+	if subCity != "Paris" {
+		t.Fatalf("tx extended subquery city = %q, want Paris", subCity)
+	}
+
+	// 5. BSON committed object read under literal "a\b" and "a.b" in tx.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_tx_lit_bson",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatBSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: `a\b`, Type: collections.RowColJSON, DeclaredType: "JSON", NotNull: true},
+					{Name: `a\\b`, Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_tx_lit_bson): %v", err)
+	}
+	bsonCol, err := mgr.OpenCollection("doc_tx_lit_bson")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_tx_lit_bson): %v", err)
+	}
+	rawBSON, err := bson.Marshal(bson.D{
+		{Key: "id", Value: int64(1)},
+		{Key: `a\b`, Value: bson.D{{Key: "city", Value: "Berlin"}}},
+		{Key: `a\\b`, Value: "bson_dbl"},
+	})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := bsonCol.Insert([]byte("b1"), rawBSON); err != nil {
+		t.Fatalf("bsonCol.Insert: %v", err)
+	}
+	txB, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txB): %v", err)
+	}
+	defer func() { _ = txB.Rollback() }()
+	var bsonObj, bsonDbl string
+	if err := txB.QueryRow(`SELECT "a\b", "a\\b" FROM doc_tx_lit_bson WHERE id = 1`).Scan(&bsonObj, &bsonDbl); err != nil {
+		t.Fatalf("txB SELECT BSON object row: %v", err)
+	}
+	assertJSONCity(t, "txB BSON a\\b", bsonObj, "Berlin")
+	if bsonDbl != "bson_dbl" {
+		t.Fatalf("txB BSON a\\\\b = %q, want bson_dbl", bsonDbl)
+	}
+
+	// 6. Standalone literal "a\b" (no "a\\b" collision column) holding a committed
+	//    object across plain, grouped, and extended SELECT inside a transaction.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_tx_obj_only",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "grp", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+					{Name: `a\b`, Type: collections.RowColJSON, DeclaredType: "JSON", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_tx_obj_only): %v", err)
+	}
+	objOnlyCol, err := mgr.OpenCollection("doc_tx_obj_only")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_tx_obj_only): %v", err)
+	}
+	if _, err := objOnlyCol.Insert([]byte("o1"), []byte(`{"id":1,"grp":"g1","a\\b":{"city":"Tokyo"}}`)); err != nil {
+		t.Fatalf("objOnlyCol.Insert: %v", err)
+	}
+	txO, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txO): %v", err)
+	}
+	defer func() { _ = txO.Rollback() }()
+	var gotPlainObj, gotGroupedObj, gotExtObj string
+	if err := txO.QueryRow(`SELECT "a\b" FROM doc_tx_obj_only WHERE id = 1`).Scan(&gotPlainObj); err != nil {
+		t.Fatalf("txO plain SELECT a\\b: %v", err)
+	}
+	assertJSONCity(t, "txO plain a\\b", gotPlainObj, "Tokyo")
+	if err := txO.QueryRow(`SELECT MIN("a\b") FROM doc_tx_obj_only GROUP BY grp`).Scan(&gotGroupedObj); err != nil {
+		t.Fatalf("txO grouped SELECT MIN(a\\b): %v", err)
+	}
+	assertJSONCity(t, "txO grouped MIN(a\\b)", gotGroupedObj, "Tokyo")
+	var gotRN int64
+	if err := txO.QueryRow(`SELECT "a\b", row_number() OVER (ORDER BY id) FROM doc_tx_obj_only`).Scan(&gotExtObj, &gotRN); err != nil {
+		t.Fatalf("txO extended window SELECT a\\b: %v", err)
+	}
+	assertJSONCity(t, "txO extended window a\\b", gotExtObj, "Tokyo")
+	if gotRN != 1 {
+		t.Fatalf("txO extended rn = %d, want 1", gotRN)
+	}
+}
+
+func TestDocLiteralPath_DeclaredDocColumnJSONOperators(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = -1
+	opts.DisableBackgroundPrune = true
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// (a) DocumentConstraints with declared `doc` column (DeclaredColumns == nil).
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_col_dc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "doc", Type: collections.RowColJSON, DeclaredType: "JSON", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_col_dc): %v", err)
+	}
+	dcCol, err := mgr.OpenCollection("doc_col_dc")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_col_dc): %v", err)
+	}
+	if _, err := dcCol.Insert([]byte("d1"), []byte(`{"id":1,"city":"top_city","doc":{"city":"doc_city"}}`)); err != nil {
+		t.Fatalf("dcCol.Insert: %v", err)
+	}
+
+	// (b) Pre-D3 DeclaredColumns-only table with `doc` column and DocumentConstraints == nil.
+	declaredCols := []string{"id", "doc"}
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_col_decl",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &declaredCols,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_col_decl): %v", err)
+	}
+	declCol, err := mgr.OpenCollection("doc_col_decl")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_col_decl): %v", err)
+	}
+	if _, err := declCol.Insert([]byte("d1"), []byte(`{"id":1,"city":"top_city","doc":{"city":"doc_city"}}`)); err != nil {
+		t.Fatalf("declCol.Insert: %v", err)
+	}
+
+	// (b2) DeclaredColumns-only table where row omits `doc` key completely (only top-level city).
+	declaredColsEmpty := []string{"id", "doc"}
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_col_decl_absent",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &declaredColsEmpty,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_col_decl_absent): %v", err)
+	}
+	declAbsentCol, err := mgr.OpenCollection("doc_col_decl_absent")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_col_decl_absent): %v", err)
+	}
+	if _, err := declAbsentCol.Insert([]byte("d1"), []byte(`{"id":1,"city":"top_city"}`)); err != nil {
+		t.Fatalf("declAbsentCol.Insert: %v", err)
+	}
+
+	// (c) RowSchema table with declared `doc` JSON column.
+	if _, err := db.Exec(`CREATE TABLE doc_col_row (id BIGINT PRIMARY KEY, city TEXT, doc JSON) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE doc_col_row: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_col_row (id, city, doc) VALUES (1, 'top_city', '{"city":"doc_city"}')`); err != nil {
+		t.Fatalf("INSERT doc_col_row: %v", err)
+	}
+
+	// (d) Schemaless collection without a declared `doc` column (legacy whole-doc alias).
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_schemaless",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_schemaless): %v", err)
+	}
+	slCol, err := mgr.OpenCollection("doc_schemaless")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_schemaless): %v", err)
+	}
+	if _, err := slCol.Insert([]byte("s1"), []byte(`{"id":1,"city":"top_city"}`)); err != nil {
+		t.Fatalf("slCol.Insert: %v", err)
+	}
+
+	type queryRunner interface {
+		QueryRow(query string, args ...any) *stdsql.Row
+	}
+	checkDeclaredDocTable := func(t *testing.T, tbl string, runner queryRunner, mode string) {
+		t.Helper()
+		var arrowDoc, jeStaticDoc, jeDynDoc, arrowWhole, jeStaticWhole, jeDynWhole string
+		if err := runner.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city', JSON_EXTRACT(_doc, '$.city'), JSON_EXTRACT(_doc, $1) FROM `+tbl, "$.city").Scan(
+			&arrowDoc, &jeStaticDoc, &jeDynDoc, &arrowWhole, &jeStaticWhole, &jeDynWhole,
+		); err != nil {
+			t.Fatalf("%s %s direct SELECT: %v", tbl, mode, err)
+		}
+		if arrowDoc != "doc_city" || jeStaticDoc != "doc_city" || jeDynDoc != "doc_city" {
+			t.Fatalf("%s %s doc col = (arrow=%q, static=%q, dyn=%q), want all doc_city", tbl, mode, arrowDoc, jeStaticDoc, jeDynDoc)
+		}
+		if arrowWhole != "top_city" || jeStaticWhole != "top_city" || jeDynWhole != "top_city" {
+			t.Fatalf("%s %s _doc = (arrow=%q, static=%q, dyn=%q), want all top_city", tbl, mode, arrowWhole, jeStaticWhole, jeDynWhole)
+		}
+
+		// Extended SQL / mem-table (lowerExprForMem) via window function.
+		var rn int64
+		if err := runner.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city', JSON_EXTRACT(_doc, '$.city'), JSON_EXTRACT(_doc, $1), row_number() OVER () FROM `+tbl, "$.city").Scan(
+			&arrowDoc, &jeStaticDoc, &jeDynDoc, &arrowWhole, &jeStaticWhole, &jeDynWhole, &rn,
+		); err != nil {
+			t.Fatalf("%s %s window SELECT: %v", tbl, mode, err)
+		}
+		if arrowDoc != "doc_city" || jeStaticDoc != "doc_city" || jeDynDoc != "doc_city" {
+			t.Fatalf("%s %s window doc col = (arrow=%q, static=%q, dyn=%q), want all doc_city", tbl, mode, arrowDoc, jeStaticDoc, jeDynDoc)
+		}
+		if arrowWhole != "top_city" || jeStaticWhole != "top_city" || jeDynWhole != "top_city" || rn != 1 {
+			t.Fatalf("%s %s window _doc = (arrow=%q, static=%q, dyn=%q, rn=%d), want all top_city", tbl, mode, arrowWhole, jeStaticWhole, jeDynWhole, rn)
+		}
+	}
+
+	for _, tbl := range []string{"doc_col_dc", "doc_col_decl", "doc_col_row"} {
+		checkDeclaredDocTable(t, tbl, db, "autocommit")
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin(%s): %v", tbl, err)
+		}
+		checkDeclaredDocTable(t, tbl, tx, "tx")
+		_ = tx.Rollback()
+	}
+
+	// DeclaredColumns-only table with absent `doc` field must NOT fall back to top-level `_doc`.
+	checkAbsentDeclaredDoc := func(t *testing.T, runner queryRunner, mode string) {
+		t.Helper()
+		var arrowDoc, jeStaticDoc, jeDynDoc stdsql.NullString
+		var arrowWhole, jeStaticWhole string
+		if err := runner.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city', JSON_EXTRACT(_doc, '$.city') FROM doc_col_decl_absent`, "$.city").Scan(
+			&arrowDoc, &jeStaticDoc, &jeDynDoc, &arrowWhole, &jeStaticWhole,
+		); err != nil {
+			t.Fatalf("doc_col_decl_absent %s direct: %v", mode, err)
+		}
+		if arrowDoc.Valid || jeStaticDoc.Valid || jeDynDoc.Valid {
+			t.Fatalf("doc_col_decl_absent %s direct expected NULLs for absent declared doc col, got (%v, %v, %v)", mode, arrowDoc, jeStaticDoc, jeDynDoc)
+		}
+		if arrowWhole != "top_city" || jeStaticWhole != "top_city" {
+			t.Fatalf("doc_col_decl_absent %s direct _doc = (%q, %q), want top_city", mode, arrowWhole, jeStaticWhole)
+		}
+
+		var rn int64
+		if err := runner.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city', JSON_EXTRACT(_doc, '$.city'), row_number() OVER () FROM doc_col_decl_absent`, "$.city").Scan(
+			&arrowDoc, &jeStaticDoc, &jeDynDoc, &arrowWhole, &jeStaticWhole, &rn,
+		); err != nil {
+			t.Fatalf("doc_col_decl_absent %s window: %v", mode, err)
+		}
+		if arrowDoc.Valid || jeStaticDoc.Valid || jeDynDoc.Valid {
+			t.Fatalf("doc_col_decl_absent %s window expected NULLs for absent declared doc col, got (%v, %v, %v)", mode, arrowDoc, jeStaticDoc, jeDynDoc)
+		}
+		if arrowWhole != "top_city" || jeStaticWhole != "top_city" || rn != 1 {
+			t.Fatalf("doc_col_decl_absent %s window _doc = (%q, %q, rn=%d), want top_city", mode, arrowWhole, jeStaticWhole, rn)
+		}
+	}
+	checkAbsentDeclaredDoc(t, db, "autocommit")
+	txAbs, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txAbs): %v", err)
+	}
+	checkAbsentDeclaredDoc(t, txAbs, "tx")
+	_ = txAbs.Rollback()
+
+	// Legacy schemaless table without declared `doc` column keeps bare `doc` alias working.
+	var slArrow, slStatic, slDyn string
+	var slRN int64
+	if err := db.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1) FROM doc_schemaless`, "$.city").Scan(&slArrow, &slStatic, &slDyn); err != nil {
+		t.Fatalf("doc_schemaless direct: %v", err)
+	}
+	if slArrow != "top_city" || slStatic != "top_city" || slDyn != "top_city" {
+		t.Fatalf("doc_schemaless direct = (%q, %q, %q), want top_city", slArrow, slStatic, slDyn)
+	}
+	if err := db.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), row_number() OVER () FROM doc_schemaless`, "$.city").Scan(&slArrow, &slStatic, &slDyn, &slRN); err != nil {
+		t.Fatalf("doc_schemaless window: %v", err)
+	}
+	if slArrow != "top_city" || slStatic != "top_city" || slDyn != "top_city" || slRN != 1 {
+		t.Fatalf("doc_schemaless window = (%q, %q, %q, rn=%d), want top_city", slArrow, slStatic, slDyn, slRN)
+	}
+}
+
+func TestDocLiteralPath_JSONOperatorsOnEscapedColumnName(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	_, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_json_bslash",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: `a\b`, Type: collections.RowColJSON, DeclaredType: "JSON", NotNull: true},
+					{Name: `str\json`, Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_json_bslash): %v", err)
+	}
+	col, err := mgr.OpenCollection("doc_json_bslash")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_json_bslash): %v", err)
+	}
+	if _, err := col.Insert([]byte("j1"), []byte(`{"id":1,"a\\b":{"city":"Paris","nested":{"zip":"75001"}},"str\\json":"{\"city\":\"Lyon\"}"}`)); err != nil {
+		t.Fatalf("Insert j1: %v", err)
+	}
+
+	// Autocommit: arrow (->, ->>), static JSON_EXTRACT, qualified alias, and fallback JSON_EXTRACT on JSON string.
+	var city, zip, jeCity, jeZip, strArrow, strStatic, strDyn string
+	if err := db.QueryRow(
+		`SELECT "a\b"->>'city', "a\b"->'nested'->>'zip', JSON_EXTRACT("a\b", '$.city'), JSON_EXTRACT("a\b", '$.nested.zip'), "str\json"->>'city', JSON_EXTRACT("str\json", '$.city'), JSON_EXTRACT("str\json", $1) FROM doc_json_bslash`,
+		"$.city",
+	).Scan(&city, &zip, &jeCity, &jeZip, &strArrow, &strStatic, &strDyn); err != nil {
+		t.Fatalf("autocommit JSON ops on escaped column: %v", err)
+	}
+	if city != "Paris" || zip != "75001" || jeCity != "Paris" || jeZip != "75001" || strArrow != "Lyon" || strStatic != "Lyon" || strDyn != "Lyon" {
+		t.Fatalf("autocommit JSON ops got (%q, %q, %q, %q, %q, %q, %q)", city, zip, jeCity, jeZip, strArrow, strStatic, strDyn)
+	}
+
+	// Qualified table alias in autocommit.
+	if err := db.QueryRow(`SELECT t."a\b"->>'city', JSON_EXTRACT(t."a\b", '$.city') FROM doc_json_bslash AS t`).Scan(&city, &jeCity); err != nil {
+		t.Fatalf("autocommit qualified alias JSON ops: %v", err)
+	}
+	if city != "Paris" || jeCity != "Paris" {
+		t.Fatalf("autocommit qualified alias = (%q, %q), want (Paris, Paris)", city, jeCity)
+	}
+
+	// Transactional: arrow, static JSON_EXTRACT, AND dynamic JSON_EXTRACT on JSON object column `a\b`.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var dynCity string
+	if err := tx.QueryRow(
+		`SELECT "a\b"->>'city', "a\b"->'nested'->>'zip', JSON_EXTRACT("a\b", '$.city'), JSON_EXTRACT("a\b", $1) FROM doc_json_bslash`,
+		"$.city",
+	).Scan(&city, &zip, &jeCity, &dynCity); err != nil {
+		t.Fatalf("tx JSON ops on escaped column: %v", err)
+	}
+	if city != "Paris" || zip != "75001" || jeCity != "Paris" || dynCity != "Paris" {
+		t.Fatalf("tx JSON ops got (%q, %q, %q, %q)", city, zip, jeCity, dynCity)
+	}
+
+	// Extended SQL / mem-table (lowerExprForMem) in tx.
+	var rn int64
+	if err := tx.QueryRow(
+		`SELECT "a\b"->>'city', JSON_EXTRACT("a\b", '$.city'), JSON_EXTRACT("a\b", $1), row_number() OVER () FROM doc_json_bslash`,
+		"$.city",
+	).Scan(&city, &jeCity, &dynCity, &rn); err != nil {
+		t.Fatalf("tx window JSON ops on escaped column: %v", err)
+	}
+	if city != "Paris" || jeCity != "Paris" || dynCity != "Paris" || rn != 1 {
+		t.Fatalf("tx window JSON ops got (%q, %q, %q, rn=%d)", city, jeCity, dynCity, rn)
+	}
+}
+
+func TestDocLiteralPath_DeleteReturningConstrainedColumn(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	_, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_del_ret",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: `a\b`, Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_del_ret): %v", err)
+	}
+	col, err := mgr.OpenCollection("doc_del_ret")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_del_ret): %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"id":1,"a\\b":"val1"}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.Insert([]byte("d2"), []byte(`{"id":2,"a\\b":"val2"}`)); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+	if _, err := col.Insert([]byte("d3"), []byte(`{"id":3,"a\\b":"val3"}`)); err != nil {
+		t.Fatalf("Insert d3: %v", err)
+	}
+
+	// 1. Autocommit DELETE ... RETURNING _id (previously failed before delete ran).
+	var gotID string
+	if err := db.QueryRow(`DELETE FROM doc_del_ret WHERE id = 1 RETURNING _id`).Scan(&gotID); err != nil {
+		t.Fatalf("autocommit DELETE RETURNING _id: %v", err)
+	}
+	if gotID != "d1" {
+		t.Fatalf("autocommit DELETE RETURNING _id = %q, want d1", gotID)
+	}
+
+	// 2. Autocommit DELETE ... RETURNING _id, "a\b".
+	var gotBS string
+	if err := db.QueryRow(`DELETE FROM doc_del_ret WHERE id = 2 RETURNING _id, "a\b"`).Scan(&gotID, &gotBS); err != nil {
+		t.Fatalf("autocommit DELETE RETURNING _id, a\\b: %v", err)
+	}
+	if gotID != "d2" || gotBS != "val2" {
+		t.Fatalf("autocommit DELETE RETURNING cols = (%q, %q), want (d2, val2)", gotID, gotBS)
+	}
+
+	// 3. Tx DELETE ... RETURNING _id, "a\b".
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := tx.QueryRow(`DELETE FROM doc_del_ret WHERE id = 3 RETURNING _id, "a\b"`).Scan(&gotID, &gotBS); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RETURNING _id, a\\b: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if gotID != "d3" || gotBS != "val3" {
+		t.Fatalf("tx DELETE RETURNING cols = (%q, %q), want (d3, val3)", gotID, gotBS)
+	}
+
+	var rem int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM doc_del_ret`).Scan(&rem); err != nil {
+		t.Fatalf("COUNT remaining: %v", err)
+	}
+	if rem != 0 {
+		t.Fatalf("remaining rows = %d, want 0", rem)
+	}
+}

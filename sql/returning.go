@@ -240,15 +240,16 @@ func attachFromColsForReturning(
 	}
 
 	return &memTable{
-		columns:       outCols,
-		hidden:        outHidden,
-		asPGArrayCols: outAsPGArrayCols,
-		colIndex:      colIdx,
-		rootAliases:   outRoots,
-		databaseName:  targetTbl.databaseName,
-		sessionLookup: targetTbl.sessionLookup,
-		catalogCtx:    targetTbl.catalogCtx,
-		rows:          outRows,
+		columns:           outCols,
+		hidden:            outHidden,
+		asPGArrayCols:     outAsPGArrayCols,
+		colIndex:          colIdx,
+		rootAliases:       outRoots,
+		hasDeclaredDocCol: targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		databaseName:      targetTbl.databaseName,
+		sessionLookup:     targetTbl.sessionLookup,
+		catalogCtx:        targetTbl.catalogCtx,
+		rows:              outRows,
 	}
 }
 
@@ -280,6 +281,7 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 		}
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		registerReturningTableAliases(tbl, tableName)
@@ -287,6 +289,7 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 	}
 	cols := []string{"_id", "_doc"}
 	tbl := newMemTable(cols)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	registerReturningTableAliases(tbl, tableName)
@@ -441,7 +444,7 @@ func loadReturningMemTableByIDs(
 			}
 			cols = append(cols, cn)
 			hidden = append(hidden, false)
-			expr := query.Field(cn)
+			expr := query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
@@ -455,6 +458,7 @@ func loadReturningMemTableByIDs(
 
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
@@ -653,6 +657,7 @@ func loadReturningMemTableByIDs(
 	}
 
 	tbl := newMemTable(cols)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
@@ -972,6 +977,7 @@ func buildReturningMemTableFromDocs(
 	}
 
 	tbl := newMemTable(cols)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.hidden = make([]bool, len(cols))

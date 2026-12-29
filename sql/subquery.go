@@ -486,15 +486,16 @@ func putPooledIDChunks(chunks []*[]byte) {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns         []string
-	populateCols    []bool               // fields with PostgreSQL identifier folding
-	recordSlots     map[recordColumn]int // source and field are distinct, even when either contains dots
-	hidden          []bool               // optional per-column flag; hidden columns are omitted from SELECT *
-	asPGArrayCols   []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
-	asJSONBCols     []bool               // optional per-column flag; columns backed by JSONB expressions/columns
-	decodedJSONCols []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
-	colIndex        map[string]int       // maps column names and alias.col names -> slot index
-	rootAliases     map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
+	columns           []string
+	populateCols      []bool               // fields with PostgreSQL identifier folding
+	recordSlots       map[recordColumn]int // source and field are distinct, even when either contains dots
+	hidden            []bool               // optional per-column flag; hidden columns are omitted from SELECT *
+	asPGArrayCols     []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
+	asJSONBCols       []bool               // optional per-column flag; columns backed by JSONB expressions/columns
+	decodedJSONCols   []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
+	colIndex          map[string]int       // maps column names and alias.col names -> slot index
+	rootAliases       map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
+	hasDeclaredDocCol bool                 // true when a source collection declares a column literally named "doc"
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
 	dbTypes           []string // Exact canonical SQL type names (e.g. "UBIGINT") where scalarTypes is lossy.
@@ -1042,21 +1043,22 @@ func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	idx, roots := buildAliasedColIndex(t.columns, alias, tableName)
 	return &memTable{
-		columns:         t.columns,
-		populateCols:    t.populateCols,
-		recordSlots:     t.recordIndex(alias, tableName),
-		hidden:          t.hidden,
-		asPGArrayCols:   t.asPGArrayCols,
-		asJSONBCols:     t.asJSONBCols,
-		decodedJSONCols: t.decodedJSONCols,
-		scalarTypes:     t.scalarTypes,
-		dbTypes:         t.dbTypes,
-		colIndex:        idx,
-		rootAliases:     roots,
-		databaseName:    t.databaseName,
-		sessionLookup:   t.sessionLookup,
-		catalogCtx:      t.catalogCtx,
-		rows:            t.rows,
+		columns:           t.columns,
+		populateCols:      t.populateCols,
+		recordSlots:       t.recordIndex(alias, tableName),
+		hidden:            t.hidden,
+		asPGArrayCols:     t.asPGArrayCols,
+		asJSONBCols:       t.asJSONBCols,
+		decodedJSONCols:   t.decodedJSONCols,
+		scalarTypes:       t.scalarTypes,
+		dbTypes:           t.dbTypes,
+		colIndex:          idx,
+		rootAliases:       roots,
+		hasDeclaredDocCol: t.hasDeclaredDocCol,
+		databaseName:      t.databaseName,
+		sessionLookup:     t.sessionLookup,
+		catalogCtx:        t.catalogCtx,
+		rows:              t.rows,
 	}
 }
 
@@ -1115,6 +1117,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	out.hidden = tbl.hidden
 	out.inheritColumnMetadata(tbl)
 	out.rootAliases = tbl.rootAliases
+	out.hasDeclaredDocCol = tbl.hasDeclaredDocCol
 	out.rows = tbl.rows
 	return out
 }
@@ -1158,6 +1161,10 @@ func (t *memTable) resolveSlot(path string) int {
 		return slot
 	}
 	return -1
+}
+
+func (t *memTable) isDeclaredDocColumn() bool {
+	return t != nil && (t.hasDeclaredDocCol || t.resolveSlot("doc") >= 0)
 }
 
 type memTableRows struct {
@@ -2219,7 +2226,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
 			if isDecJSON {
 				if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
-					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] {
+					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] && !(id.Parts[0] == "doc" && src.isDeclaredDocColumn()) {
 						if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
 							isDecJSON = false
 						}
@@ -3123,18 +3130,19 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		copy(outDecodedJSONCols, src.decodedJSONCols)
 	}
 	return &memTable{
-		columns:         outCols,
-		populateCols:    src.populateCols,
-		recordSlots:     src.recordSlots,
-		hidden:          outHidden,
-		asPGArrayCols:   outAsPGArrayCols,
-		asJSONBCols:     outAsJSONBCols,
-		decodedJSONCols: outDecodedJSONCols,
-		scalarTypes:     src.scalarTypes,
-		dbTypes:         src.dbTypes,
-		colIndex:        outIdx,
-		rootAliases:     outRoots,
-		rows:            outRows,
+		columns:           outCols,
+		populateCols:      src.populateCols,
+		recordSlots:       src.recordSlots,
+		hidden:            outHidden,
+		asPGArrayCols:     outAsPGArrayCols,
+		asJSONBCols:       outAsJSONBCols,
+		decodedJSONCols:   outDecodedJSONCols,
+		scalarTypes:       src.scalarTypes,
+		dbTypes:           src.dbTypes,
+		colIndex:          outIdx,
+		rootAliases:       outRoots,
+		hasDeclaredDocCol: src.hasDeclaredDocCol,
+		rows:              outRows,
 	}, nil
 }
 
@@ -3256,6 +3264,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			return nil, err
 		}
 		tbl := newMemTable(cols)
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
@@ -3411,6 +3420,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		cols = append(cols, "_doc")
 	}
 	tbl := newMemTable(cols)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
@@ -3512,18 +3522,19 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[j.Table] = true
 		}
 		return &memTable{
-			columns:         outCols,
-			populateCols:    joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
-			recordSlots:     joinRecordIndexes(left, right),
-			hidden:          joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
-			asPGArrayCols:   joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
-			asJSONBCols:     joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
-			decodedJSONCols: joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
-			scalarTypes:     joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
-			dbTypes:         joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
-			colIndex:        colIdx,
-			rootAliases:     outRoots,
-			rows:            outRows,
+			columns:           outCols,
+			populateCols:      joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+			recordSlots:       joinRecordIndexes(left, right),
+			hidden:            joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+			asPGArrayCols:     joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+			asJSONBCols:       joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+			decodedJSONCols:   joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
+			scalarTypes:       joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+			dbTypes:           joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
+			colIndex:          colIdx,
+			rootAliases:       outRoots,
+			hasDeclaredDocCol: left.hasDeclaredDocCol || right.hasDeclaredDocCol,
+			rows:              outRows,
 		}
 	}
 
@@ -7891,7 +7902,8 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil && len(n.Path) > 0 {
 			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
 				base := id.Parts[0]
-				if tbl.rootAliases[base] {
+				isDeclaredDoc := base == "doc" && tbl.isDeclaredDocColumn()
+				if !isDeclaredDoc && tbl.rootAliases[base] {
 					if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
 						if len(n.Path) == 1 {
 							out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -7903,7 +7915,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 					} else {
 						out = query.Lit(query.NullValue())
 					}
-				} else if base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0) {
+				} else if base == "_doc" || (base == "doc" && !isDeclaredDoc) {
 					if slot, exists := tbl.colIndex[n.Path[0]]; exists {
 						if len(n.Path) == 1 {
 							out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -8073,13 +8085,14 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if tbl != nil {
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
 					base := id.Parts[0]
-					isRoot := tbl.rootAliases[base]
-					isDoc := !isRoot && (base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0))
+					isDeclaredDoc := base == "doc" && tbl.isDeclaredDocColumn()
+					isRoot := !isDeclaredDoc && tbl.rootAliases[base]
+					isDoc := !isRoot && (base == "_doc" || (base == "doc" && !isDeclaredDoc))
 					if isRoot || isDoc {
 						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {
 							p := strings.TrimPrefix(pv.AsString(), "$.")
 							p = strings.TrimPrefix(p, "$")
-							if p != "" && !strings.ContainsAny(p, "[]*") {
+							if p != "" && !strings.ContainsAny(p, "[]*") && !strings.HasPrefix(p, ".") && !strings.HasSuffix(p, ".") && !strings.Contains(p, "..") {
 								segs := strings.Split(p, ".")
 								if isRoot {
 									if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
@@ -8107,6 +8120,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 						}
 						if isRoot {
 							if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+						}
+						if isDoc {
+							if docSlot, exists := tbl.colIndex["_doc"]; exists {
 								a1, err := lowerExprForMem(n.Args[1], tbl, params)
 								if err != nil {
 									return nil, err

@@ -2275,9 +2275,13 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 		return err
 	}
 	for i, path := range paths {
-		v := lookupOrderedJSONPathValue(root, path)
-		if rowSchema != nil {
-			v = coerceRowSchemaQueryValue(rowSchema, path, v)
+		parts, err := splitRowFieldProjectorPath(path)
+		if err != nil {
+			return err
+		}
+		v := lookupOrderedJSONPathParts(root, parts)
+		if rowSchema != nil && len(parts) == 1 {
+			v = coerceRowSchemaQueryValue(rowSchema, parts[0], v)
 		}
 		out[i] = v
 	}
@@ -2401,9 +2405,55 @@ func decodeOrderedJSONToken(dec *json.Decoder, tok json.Token) (query.Value, err
 	}
 }
 
-func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
+func splitRowFieldProjectorPath(rawPath string) ([]string, error) {
+	if rawPath == "" {
+		return nil, errors.New("sql: invalid empty field path")
+	}
+	if strings.IndexByte(rawPath, '\\') < 0 {
+		segs := strings.Split(rawPath, ".")
+		for _, seg := range segs {
+			if seg == "" {
+				return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+			}
+		}
+		return segs, nil
+	}
+	var segs []string
+	var buf strings.Builder
+	buf.Grow(len(rawPath))
+	for i := 0; i < len(rawPath); i++ {
+		c := rawPath[i]
+		switch c {
+		case '.':
+			if buf.Len() == 0 {
+				return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+			}
+			segs = append(segs, buf.String())
+			buf.Reset()
+		case '\\':
+			i++
+			if i >= len(rawPath) {
+				return nil, fmt.Errorf("sql: invalid field path %q: trailing escape", rawPath)
+			}
+			switch rawPath[i] {
+			case '.', '\\':
+				buf.WriteByte(rawPath[i])
+			default:
+				return nil, fmt.Errorf("sql: invalid field path %q: unknown escape \\%c", rawPath, rawPath[i])
+			}
+		default:
+			buf.WriteByte(c)
+		}
+	}
+	if buf.Len() == 0 {
+		return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+	}
+	segs = append(segs, buf.String())
+	return segs, nil
+}
+
+func lookupOrderedJSONPathParts(root query.Value, parts []string) query.Value {
 	cur := root
-	parts := strings.Split(path, ".")
 	for _, p := range parts {
 		if cur.Kind != query.KindObject {
 			return query.MissingValue()
@@ -2422,6 +2472,18 @@ func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
 		cur = next
 	}
 	return cur
+}
+
+func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
+	return lookupOrderedJSONPathParts(root, strings.Split(path, "."))
+}
+
+func lookupOrderedJSONProjectorPathValue(root query.Value, path string) (query.Value, error) {
+	parts, err := splitRowFieldProjectorPath(path)
+	if err != nil {
+		return query.Value{}, err
+	}
+	return lookupOrderedJSONPathParts(root, parts), nil
 }
 
 func anyToQueryValue(v any) query.Value {
@@ -2527,15 +2589,22 @@ func fillTupleFromScalarsForTx(
 	}
 	for i, s := range scalars {
 		if s.Kind == collections.ProjectedScalarOther {
-			tuple[i] = lookupOrderedJSONPathValue(root, paths[i])
+			v, err := lookupOrderedJSONProjectorPathValue(root, paths[i])
+			if err != nil {
+				return err
+			}
+			tuple[i] = v
 		}
 	}
 	return nil
 }
 
 func lookupBSONPathValue(root any, path string) (query.Value, error) {
+	parts, err := splitRowFieldProjectorPath(path)
+	if err != nil {
+		return query.Value{}, err
+	}
 	var cur any = root
-	parts := strings.Split(path, ".")
 	for _, p := range parts {
 		switch m := cur.(type) {
 		case bson.M:
@@ -6544,7 +6613,7 @@ func newTxWhereEvaluator(
 	docFmt := docFormatForTx(col, txMeta)
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -7215,37 +7284,65 @@ func escapeRowFieldProjectorPath(name string) string {
 	return b.String()
 }
 
-func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
-	dc := meta.Options.DocumentConstraints
-	if dc == nil || len(dc.Columns) == 0 {
-		return path
+func metaHasDeclaredColumn(meta collections.CollectionMeta, colName string) bool {
+	if colName == "" {
+		return false
 	}
-	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
-		return path
+	if rs := meta.Options.RowSchema; rs != nil {
+		for _, col := range rs.Columns {
+			if col.Name == colName {
+				return true
+			}
+		}
 	}
-	for _, col := range dc.Columns {
-		if col.Name == path {
-			return escapeRowFieldProjectorPath(path)
+	if dc := meta.Options.DocumentConstraints; dc != nil {
+		for _, col := range dc.Columns {
+			if col.Name == colName {
+				return true
+			}
 		}
 	}
 	if meta.Options.DeclaredColumns != nil {
-		for _, colName := range *meta.Options.DeclaredColumns {
-			if colName == path {
-				return escapeRowFieldProjectorPath(path)
+		for _, declared := range *meta.Options.DeclaredColumns {
+			if declared == colName {
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
+	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
+		return path
+	}
+	if metaHasDeclaredColumn(meta, path) {
+		return escapeRowFieldProjectorPath(path)
 	}
 	return path
 }
 
-func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
-	dc := meta.Options.DocumentConstraints
-	if dc == nil || len(dc.Columns) == 0 {
-		return paths
+func encodeProjectorSegments(segs []string) string {
+	if len(segs) == 0 {
+		return ""
 	}
+	if len(segs) == 1 {
+		return escapeRowFieldProjectorPath(segs[0])
+	}
+	var b strings.Builder
+	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(escapeRowFieldProjectorPath(seg))
+	}
+	return b.String()
+}
+
+func escapeLiteralProjectorPaths(paths []string) []string {
 	var escaped []string
 	for i, p := range paths {
-		e := escapeRowFieldProjectorPathForMeta(meta, p)
+		e := escapeRowFieldProjectorPath(p)
 		if e == p {
 			continue
 		}
@@ -7387,11 +7484,7 @@ func loadCollectionToMemTableInTx(
 			}
 			colToProj[i] = len(projPaths)
 			projPaths = append(projPaths, cn)
-			if escapeLiteralNames {
-				projectorPaths = append(projectorPaths, escapeRowFieldProjectorPath(cn))
-			} else {
-				projectorPaths = append(projectorPaths, cn)
-			}
+			projectorPaths = append(projectorPaths, escapeRowFieldProjectorPathForMeta(meta, cn))
 		}
 
 		var proj *collections.RowFieldProjector
@@ -7407,6 +7500,7 @@ func loadCollectionToMemTableInTx(
 		tuple := make([]query.Value, len(projPaths))
 
 		tbl := newMemTable(cols)
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
 		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
@@ -7434,14 +7528,14 @@ func loadCollectionToMemTableInTx(
 			}
 			if len(projPaths) > 0 {
 				if isStaged {
-					if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractJSONFieldsForTx(rawJSON, projectorPaths, meta.Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				} else if proj != nil {
 					if _, err := proj.Extract(rec.Document, scalars); err != nil {
 						return false, err
 					}
-					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
+					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projectorPaths, scalars, tuple); err != nil {
 						return false, err
 					}
 					if meta.Options.RowSchema != nil {
@@ -7450,7 +7544,7 @@ func loadCollectionToMemTableInTx(
 						}
 					}
 				} else {
-					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projectorPaths, meta.Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -7571,6 +7665,7 @@ func loadCollectionToMemTableInTx(
 		cols = append(cols, "_doc")
 	}
 	tbl := newMemTable(cols)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
@@ -9205,7 +9300,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			stagedRaw, hasStaged = lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, pointID)
 		}
 		if hasStaged {
-			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, schema, nonIDVals); err != nil {
+			if err := extractJSONFieldsForTx(stagedRaw, escapeLiteralProjectorPaths(nonIDCols), schema, nonIDVals); err != nil {
 				releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 				return nil, nil, nil, true, err
 			}
@@ -9231,7 +9326,8 @@ func tryExecuteDirectPKPointSelectInTx(
 					nonIDVals[j] = query.ValueFromProjectedScalar(scalars[j])
 				}
 			} else {
-				proj, perr := col.NewRowFieldProjector(nonIDCols, collections.RowFieldProjectorOptions{})
+				projCols := escapeLiteralProjectorPaths(nonIDCols)
+				proj, perr := col.NewRowFieldProjector(projCols, collections.RowFieldProjectorOptions{})
 				if perr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, perr
@@ -9242,7 +9338,7 @@ func tryExecuteDirectPKPointSelectInTx(
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, xerr
 				}
-				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, nonIDCols, scalars, nonIDVals); ferr != nil {
+				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, projCols, scalars, nonIDVals); ferr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, ferr
 				}
@@ -9595,7 +9691,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -10898,7 +10994,7 @@ func executeGroupedSelectInTx(
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
 		var err error
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

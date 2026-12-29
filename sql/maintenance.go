@@ -420,6 +420,20 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 	return driver.RowsAffected(0), nil
 }
 
+func checkCompactAuthorization(ctx context.Context, table string, policy collections.RLSPolicy) error {
+	if !policy.Enabled {
+		return nil
+	}
+	p, ok := collections.PrincipalFromContext(ctx)
+	if !ok {
+		return collections.ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return fmt.Errorf("%w: COMPACT on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
+	}
+	return nil
+}
+
 func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (driver.Result, error) {
 	if len(stmt.Targets) != 1 {
 		return nil, fmt.Errorf("%w: COMPACT requires exactly one table target", ErrSyntax)
@@ -435,15 +449,8 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 		}
 		return nil, err
 	}
-	policy := col.RLSPolicy()
-	if policy.Enabled {
-		p, ok := collections.PrincipalFromContext(ctx)
-		if !ok {
-			return nil, collections.ErrRLSMissingPrincipal
-		}
-		if !p.AllowBypass {
-			return nil, fmt.Errorf("%w: COMPACT on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
-		}
+	if err := checkCompactAuthorization(ctx, table, col.RLSPolicy()); err != nil {
+		return nil, err
 	}
 	meta := col.Meta()
 	targetProfile := stmt.CompactBalanceProfile

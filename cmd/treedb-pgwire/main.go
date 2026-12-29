@@ -35,6 +35,7 @@ type pgwireCLIOptions struct {
 	storeOpts                 treedb.Options
 	docFormat                 collections.DocumentFormat
 	defaultEngine             string
+	backendOnly               bool
 	defaultCompressionProfile treedb.CompressionBalanceProfile
 	maxFrameBytes             int
 	maxMemoryBytes            int64
@@ -81,6 +82,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
+	backendOnly := fs.Bool("backend-only", false, "open treedb via backend-only cached-leaf-log mode instead of the native semantic owner (opt-in; skips native semantic owner and does not support CREATE TEXT INDEX in WAL mode)")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
@@ -146,6 +148,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		storeOpts:                 opts,
 		docFormat:                 docFormat,
 		defaultEngine:             eng,
+		backendOnly:               *backendOnly,
 		defaultCompressionProfile: compProfile,
 		maxFrameBytes:             *maxFrameBytes,
 		maxMemoryBytes:            *maxMemoryBytes,
@@ -191,7 +194,7 @@ func run(args []string) (retErr error) {
 		return err
 	}
 
-	mgr, owner, err := openPGWireStoreForEngine(cfg.defaultEngine, cfg.storeOpts)
+	mgr, owner, err := openPGWireStoreWithMode(cfg.backendOnly, cfg.storeOpts)
 	if err != nil {
 		return err
 	}
@@ -276,8 +279,8 @@ func (f closerFunc) Close() error {
 	return f()
 }
 
-func openPGWireStoreForEngine(defaultEngine string, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
-	if defaultEngine == "column" || defaultEngine == "hybrid" {
+func openPGWireStoreWithMode(backendOnly bool, opts treedb.Options) (*collections.CollectionManager, io.Closer, error) {
+	if backendOnly {
 		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			if strings.Contains(err.Error(), "has no persisted durability_profile") {

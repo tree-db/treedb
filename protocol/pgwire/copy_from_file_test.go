@@ -2,6 +2,8 @@ package pgwire
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/gzip"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	tdbsql "treedb.dev/sql"
 )
 
 func ingestFilesWriteGzipPG(t *testing.T, path, content string) {
@@ -154,5 +159,169 @@ func TestPGWire_CopyFromFile_SecurityAndCommandTag(t *testing.T) {
 	_, _, code = ingestFilesPGSimpleQuery(t, cOpen, fmt.Sprintf(`COPY events FROM '%s' (FORMAT json)`, traversal))
 	if code != SQLStateInsufficientPrivilege {
 		t.Fatalf("expected SQLSTATE %s for ../ traversal, got %q", SQLStateInsufficientPrivilege, code)
+	}
+}
+
+func TestMapError_CopyPostCompactErrorPreservesCommittedRows(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantCode    string
+		wantSubstrs []string
+	}{
+		{
+			name: "generic_error",
+			err: &tdbsql.CopyPostCompactError{
+				Table:         "hits",
+				RowsCommitted: 42,
+				Err:           errors.New("disk full"),
+			},
+			wantCode:    SQLStateInternalError,
+			wantSubstrs: []string{"committed 42 rows", "hits", "disk full"},
+		},
+		{
+			name: "context_canceled",
+			err: &tdbsql.CopyPostCompactError{
+				Table:         "hits",
+				RowsCommitted: 42,
+				Err:           context.Canceled,
+			},
+			wantCode:    SQLStateQueryCanceled,
+			wantSubstrs: []string{"committed 42 rows", "hits", "context canceled"},
+		},
+		{
+			name: "context_deadline_exceeded",
+			err: &tdbsql.CopyPostCompactError{
+				Table:         "hits",
+				RowsCommitted: 42,
+				Err:           context.DeadlineExceeded,
+			},
+			wantCode:    SQLStateQueryCanceled,
+			wantSubstrs: []string{"committed 42 rows", "hits", "context deadline exceeded"},
+		},
+		{
+			name: "wrapped_sqlstate_error",
+			err: &tdbsql.CopyPostCompactError{
+				Table:         "hits",
+				RowsCommitted: 42,
+				Err:           &tdbsql.SQLStateError{Code: SQLStateFeatureNotSupported, Message: "compaction unsupported"},
+			},
+			wantCode:    SQLStateFeatureNotSupported,
+			wantSubstrs: []string{"committed 42 rows", "hits", "compaction unsupported"},
+		},
+		{
+			name: "joined_with_commit_ambiguous_seal_error",
+			err: errors.Join(
+				&tdbsql.CopyPostCompactError{
+					Table:         "hits",
+					RowsCommitted: 42,
+					Err:           context.Canceled,
+				},
+				&collections.CommitAmbiguousError{
+					Operation: "COPY",
+					Err:       errors.New("fsync failed"),
+				},
+			),
+			wantCode:    SQLStateInternalError,
+			wantSubstrs: []string{"committed 42 rows", "context canceled", "fsync failed"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pgErr := MapError(tc.err)
+			if pgErr == nil {
+				t.Fatalf("MapError returned nil")
+			}
+			if pgErr.Code != tc.wantCode {
+				t.Fatalf("MapError().Code = %q, want %q (msg=%q)", pgErr.Code, tc.wantCode, pgErr.Message)
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(pgErr.Message, sub) {
+					t.Fatalf("MapError().Message = %q, want substring %q", pgErr.Message, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestPGWire_CopyFromFile_PostCompactErrorSealsLegacyDurableWrite(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open legacy durable backend db: %v", err)
+	}
+	mgr := collections.NewCollectionManager(db)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	})
+	srv := New(mgr, Config{AllowCopyFromFile: true})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 1. CopyPostCompactError with RowsCommitted > 0 invokes SealLegacyDurableWrite
+	//    and preserves the committed row count + 57014 SQLSTATE on cancellation.
+	var sealCalls int
+	origSeal := sealLegacyDurableWriteForCopyFn
+	sealLegacyDurableWriteForCopyFn = func(m *collections.CollectionManager) error {
+		sealCalls++
+		return origSeal(m)
+	}
+	t.Cleanup(func() { sealLegacyDurableWriteForCopyFn = origSeal })
+
+	ch := &connHandler{srv: srv}
+	mapped := ch.mapCopyFromFileError(&tdbsql.CopyPostCompactError{
+		Table:         "hits",
+		RowsCommitted: 17,
+		Err:           context.Canceled,
+	})
+	if sealCalls != 1 {
+		t.Fatalf("SealLegacyDurableWrite calls = %d, want 1", sealCalls)
+	}
+	var pgErr *PGError
+	if !errors.As(mapped, &pgErr) {
+		t.Fatalf("expected *PGError, got %T (%v)", mapped, mapped)
+	}
+	if pgErr.Code != SQLStateQueryCanceled {
+		t.Fatalf("pgErr.Code = %q, want %q", pgErr.Code, SQLStateQueryCanceled)
+	}
+	if !strings.Contains(pgErr.Message, "committed 17 rows") {
+		t.Fatalf("pgErr.Message = %q, want committed row count", pgErr.Message)
+	}
+
+	// 2. When SealLegacyDurableWrite fails on a post-COPY compaction error,
+	//    the returned error reports SQLSTATE XX000 and preserves BOTH committed rows and seal error.
+	sealLegacyDurableWriteForCopyFn = func(m *collections.CollectionManager) error {
+		sealCalls++
+		return errors.New("injected seal failure")
+	}
+	mappedSealFail := ch.mapCopyFromFileError(&tdbsql.CopyPostCompactError{
+		Table:         "hits",
+		RowsCommitted: 17,
+		Err:           context.DeadlineExceeded,
+	})
+	if sealCalls != 2 {
+		t.Fatalf("SealLegacyDurableWrite calls = %d, want 2", sealCalls)
+	}
+	var pgSealErr *PGError
+	if !errors.As(mappedSealFail, &pgSealErr) {
+		t.Fatalf("expected *PGError, got %T (%v)", mappedSealFail, mappedSealFail)
+	}
+	if pgSealErr.Code != SQLStateInternalError {
+		t.Fatalf("pgSealErr.Code = %q, want %q", pgSealErr.Code, SQLStateInternalError)
+	}
+	if !strings.Contains(pgSealErr.Message, "committed 17 rows") || !strings.Contains(pgSealErr.Message, "injected seal failure") {
+		t.Fatalf("pgSealErr.Message = %q, want both committed count and seal failure", pgSealErr.Message)
+	}
+
+	// 3. Zero committed rows or non-CopyPostCompactError must NOT invoke SealLegacyDurableWrite.
+	_ = ch.mapCopyFromFileError(&tdbsql.CopyPostCompactError{
+		Table:         "hits",
+		RowsCommitted: 0,
+		Err:           context.Canceled,
+	})
+	_ = ch.mapCopyFromFileError(collections.ErrRLSDenied)
+	if sealCalls != 2 {
+		t.Fatalf("unexpected SealLegacyDurableWrite call on 0-row / non-post-compact error: calls=%d want 2", sealCalls)
 	}
 }

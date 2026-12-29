@@ -857,3 +857,164 @@ func TestCopyFromFile_CompactParquetAndNoOpCases(t *testing.T) {
 		t.Fatalf("expected failed COPY COMPACT true NOT to compact existing L0 parts, got %d parts (%+v)", len(partErrParts), partErrParts)
 	}
 }
+
+func TestCopyFromFile_CompactRLSEnforcedBeforeIngest(t *testing.T) {
+	dataDir := t.TempDir()
+	ndPath := filepath.Join(dataDir, "rls_rows.ndjson")
+	if err := os.WriteFile(ndPath, []byte(
+		`{"tenant_id":"acme","id":1,"val":10}`+"\n"+
+			`{"tenant_id":"acme","id":2,"val":20}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, mgr := openColumnSQLDBForCopyTest(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	ctx := context.Background()
+	bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+	tenantCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "acme"})
+
+	if _, err := db.Exec(`CREATE TABLE rls_col (tenant_id TEXT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL) ENGINE = column ORDER BY (id)`); err != nil {
+		t.Fatalf("create rls_col: %v", err)
+	}
+	mgr.SetCollectionRLSPolicy("rls_col", collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	countRows := func() int64 {
+		t.Helper()
+		var cnt int64
+		if err := db.QueryRowContext(bypassCtx, `SELECT COUNT(*) FROM rls_col`).Scan(&cnt); err != nil {
+			t.Fatalf("SELECT COUNT(*) FROM rls_col: %v", err)
+		}
+		return cnt
+	}
+
+	copySQL := fmt.Sprintf(`COPY rls_col FROM '%s' (FORMAT ndjson, WORKERS 1, BATCH_SIZE 1, COMPACT true)`, ndPath)
+
+	// 1. Missing principal must fail fast BEFORE IngestFiles with ErrRLSMissingPrincipal and 0 rows committed.
+	if _, err := db.ExecContext(ctx, copySQL); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+		t.Fatalf("COPY COMPACT without principal: err = %v, want ErrRLSMissingPrincipal", err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("rows committed after missing-principal COPY COMPACT = %d, want 0", got)
+	}
+
+	// 2. Non-bypass tenant principal must fail fast BEFORE IngestFiles with ErrRLSDenied and 0 rows committed.
+	if _, err := db.ExecContext(tenantCtx, copySQL); !errors.Is(err, collections.ErrRLSDenied) {
+		t.Fatalf("COPY COMPACT with non-bypass tenant principal: err = %v, want ErrRLSDenied", err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("rows committed after non-bypass tenant COPY COMPACT = %d, want 0", got)
+	}
+
+	// 3. AllowBypass principal succeeds, commits rows, and compacts into 1 L1 part.
+	res, err := db.ExecContext(bypassCtx, copySQL)
+	if err != nil {
+		t.Fatalf("COPY COMPACT with AllowBypass principal failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 2 {
+		t.Fatalf("AllowBypass COPY COMPACT RowsAffected = %d, want 2", n)
+	}
+	if got := countRows(); got != 2 {
+		t.Fatalf("rows committed after AllowBypass COPY COMPACT = %d, want 2", got)
+	}
+	col, err := mgr.OpenCollection("rls_col")
+	if err != nil {
+		t.Fatalf("OpenCollection(rls_col): %v", err)
+	}
+	parts, err := col.InspectTypedColumnPartMetadata(bypassCtx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
+	}
+	if len(parts) != 1 || parts[0].Rows != 2 {
+		t.Fatalf("expected 1 compacted part with 2 rows after AllowBypass COPY COMPACT, got %+v", parts)
+	}
+}
+
+func TestCopyFromFile_PostCompactErrorPreservesCommittedRowsAndSQLState(t *testing.T) {
+	dataDir := t.TempDir()
+	ndPath := filepath.Join(dataDir, "rows.ndjson")
+	if err := os.WriteFile(ndPath, []byte(
+		`{"grp":1,"id":1,"val":10}`+"\n"+
+			`{"grp":2,"id":2,"val":20}`+"\n"+
+			`{"grp":1,"id":3,"val":30}`+"\n"+
+			`{"grp":2,"id":4,"val":40}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	genericErr := errors.New("injected compaction IO failure")
+	cases := []struct {
+		name      string
+		compactEr error
+		wantState string
+	}{
+		{
+			name:      "generic_error",
+			compactEr: genericErr,
+			wantState: "XX000",
+		},
+		{
+			name:      "context_canceled",
+			compactEr: context.Canceled,
+			wantState: "57014",
+		},
+		{
+			name:      "context_deadline_exceeded",
+			compactEr: context.DeadlineExceeded,
+			wantState: "57014",
+		},
+		{
+			name:      "delegated_sqlstate_error",
+			compactEr: &SQLStateError{Code: "55P03", Message: "lock not available"},
+			wantState: "55P03",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openColumnSQLDBForCopyTest(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+			if _, err := db.Exec(`CREATE TABLE compact_fail (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+				t.Fatalf("create compact_fail: %v", err)
+			}
+
+			orig := copyFromFileCompactFn
+			copyFromFileCompactFn = func(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+				return collections.ColumnStoreCompactStats{}, tc.compactEr
+			}
+			t.Cleanup(func() { copyFromFileCompactFn = orig })
+
+			_, err := db.Exec(fmt.Sprintf(`COPY compact_fail FROM '%s' (FORMAT ndjson, WORKERS 1, BATCH_SIZE 2, COMPACT true)`, ndPath))
+			if err == nil {
+				t.Fatalf("expected post-COPY compaction error, got nil")
+			}
+
+			var postErr *CopyPostCompactError
+			if !errors.As(err, &postErr) {
+				t.Fatalf("expected *CopyPostCompactError, got %T (%v)", err, err)
+			}
+			if postErr.Table != "compact_fail" {
+				t.Fatalf("postErr.Table = %q, want %q", postErr.Table, "compact_fail")
+			}
+			if postErr.RowsCommitted != 4 {
+				t.Fatalf("postErr.RowsCommitted = %d, want 4", postErr.RowsCommitted)
+			}
+			if !errors.Is(err, tc.compactEr) {
+				t.Fatalf("errors.Is(err, %v) = false; err=%v", tc.compactEr, err)
+			}
+			if gotState := postErr.SQLState(); gotState != tc.wantState {
+				t.Fatalf("postErr.SQLState() = %q, want %q", gotState, tc.wantState)
+			}
+			if !strings.Contains(err.Error(), "committed 4 rows") {
+				t.Fatalf("error message %q does not include committed row count", err.Error())
+			}
+
+			// Verify all 4 ingested rows remain durably visible despite compaction failure.
+			var cnt int64
+			if err := db.QueryRow(`SELECT COUNT(*) FROM compact_fail`).Scan(&cnt); err != nil {
+				t.Fatalf("SELECT COUNT(*) after failed compact: %v", err)
+			}
+			if cnt != 4 {
+				t.Fatalf("SELECT COUNT(*) = %d, want 4", cnt)
+			}
+		})
+	}
+}

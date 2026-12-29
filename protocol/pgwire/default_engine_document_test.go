@@ -801,4 +801,48 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			t.Fatalf("expected 23503 after ALTER TABLE ADD FOREIGN KEY, got %+v", res)
 		}
 	})
+
+	t.Run("like_source_default_document_table", func(t *testing.T) {
+		env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE like_def_src (id BIGINT PRIMARY KEY, val BIGINT NOT NULL DEFAULT 7)`); res.err != nil {
+			t.Fatalf("CREATE TABLE like_def_src: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE like_def_copy (LIKE like_def_src INCLUDING ALL)`); res.err != nil {
+			t.Fatalf("CREATE TABLE like_def_copy: %v", res.err)
+		}
+
+		srcCol, err := env.mgr.OpenCollection("like_def_src")
+		if err != nil {
+			t.Fatalf("OpenCollection(like_def_src): %v", err)
+		}
+		if opts := srcCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentConstraints == nil || !opts.DocumentConstraints.OrderedPrimaryKeyIDs {
+			t.Fatalf("like_def_src opts = %+v, want EngineDocument with OrderedPrimaryKeyIDs=true", opts)
+		}
+
+		copyCol, err := env.mgr.OpenCollection("like_def_copy")
+		if err != nil {
+			t.Fatalf("OpenCollection(like_def_copy): %v", err)
+		}
+		copyOpts := copyCol.Meta().Options
+		if copyOpts.Engine != collections.EngineRow {
+			t.Fatalf("like_def_copy Engine = %q, want %q", copyOpts.Engine, collections.EngineRow)
+		}
+		if copyOpts.RowSchema == nil || !copyOpts.RowSchema.OrderedPrimaryKeyIDs || len(copyOpts.RowSchema.Columns) != 2 {
+			t.Fatalf("like_def_copy RowSchema = %+v, want 2 columns with OrderedPrimaryKeyIDs=true", copyOpts.RowSchema)
+		}
+
+		// Verify copied DEFAULT (7) and PRIMARY KEY work.
+		if res := c.simpleQuery(`INSERT INTO like_def_copy (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT like_def_copy: %v", res.err)
+		}
+		if res := c.simpleQuery(`SELECT id, val FROM like_def_copy WHERE id = 1`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "7" {
+			t.Fatalf("SELECT like_def_copy: got %+v, want (1, 7)", res)
+		}
+		if res := c.simpleQuery(`INSERT INTO like_def_copy (id) VALUES (1)`); res.err == nil {
+			t.Fatalf("expected duplicate PK insert into like_def_copy to fail, got nil error")
+		}
+	})
 }

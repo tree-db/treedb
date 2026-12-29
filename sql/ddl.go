@@ -2625,7 +2625,7 @@ func lookupLikeSourceMeta(
 
 func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
-	if meta.Options.RowSchema != nil {
+	if rowSchema := docConstraintsAsTempRowSchema(meta); rowSchema != nil {
 		vecDims := make(map[string]int)
 		if meta.Options.ColumnSidecars != nil {
 			for _, c := range meta.Options.ColumnSidecars.Columns {
@@ -2641,8 +2641,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				}
 			}
 		}
-		cols := make([]ColumnDef, 0, len(meta.Options.RowSchema.Columns))
-		for _, rc := range meta.Options.RowSchema.Columns {
+		cols := make([]ColumnDef, 0, len(rowSchema.Columns))
+		for _, rc := range rowSchema.Columns {
 			typeName, err := rowColumnTypeToSQLType(rc.Type)
 			if err != nil {
 				return nil, err

@@ -479,6 +479,110 @@ func writeFramedChunkLocked(p *radixPartition, data []byte) error {
 	return nil
 }
 
+func writeFramedHeaderPayloadLocked(p *radixPartition, recHdr, payload []byte) error {
+	total := uint64(len(recHdr)) + uint64(len(payload))
+	if total == 0 {
+		return nil
+	}
+	if total > math.MaxUint32 {
+		return ErrMemoryLimitExceeded
+	}
+	var frameHdr [4]byte
+	binary.LittleEndian.PutUint32(frameHdr[:], uint32(total))
+	if int64(total) > p.maxSpillChunkBytes {
+		p.maxSpillChunkBytes = int64(total)
+	}
+	if p.spillBuf != nil {
+		if _, err := p.spillBuf.Write(frameHdr[:]); err != nil {
+			return err
+		}
+		if len(recHdr) > 0 {
+			if _, err := p.spillBuf.Write(recHdr); err != nil {
+				return err
+			}
+		}
+		if len(payload) > 0 {
+			if _, err := p.spillBuf.Write(payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if _, err := p.spillFile.Write(frameHdr[:]); err != nil {
+		return err
+	}
+	if len(recHdr) > 0 {
+		if _, err := p.spillFile.Write(recHdr); err != nil {
+			return err
+		}
+	}
+	if len(payload) > 0 {
+		if _, err := p.spillFile.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AppendFramedRecordDirect writes a single record composed of recHdr+payload
+// directly to the partition's spill file (spilling any in-memory chunks first)
+// without allocating a second copy of the record on the heap.
+func (s *radixSpillStore) AppendFramedRecordDirect(partIdx int, recHdr, payload []byte, rows int64) error {
+	n := int64(len(recHdr)) + int64(len(payload))
+	if n == 0 || rows <= 0 {
+		return nil
+	}
+	if s.closed.Load() {
+		return errors.New("query: radix spill store closed")
+	}
+	p := &s.parts[partIdx]
+	p.mu.Lock()
+	if !p.spilled {
+		p.mu.Unlock()
+		s.spillMu.Lock()
+		dir, err := s.ensureSpillDirLocked()
+		if err != nil {
+			s.spillMu.Unlock()
+			return err
+		}
+		if err := s.spillPartitionLocked(partIdx, dir); err != nil {
+			s.spillMu.Unlock()
+			return err
+		}
+		s.spillMu.Unlock()
+		p.mu.Lock()
+		// spillPartitionLocked returns early without opening a file when the
+		// partition had no prior in-memory chunks; create the spill file now.
+		if !p.spilled {
+			path := filepath.Join(dir, fmt.Sprintf("part_%04d.bin", partIdx))
+			f, err := os.Create(path)
+			if err != nil {
+				p.mu.Unlock()
+				return fmt.Errorf("query: create spill partition file: %w", err)
+			}
+			p.spillPath = path
+			p.spillFile = f
+			if s.spillWriterBufBytes > 0 && s.chargeSharedLive(int64(s.spillWriterBufBytes)) {
+				p.spillBuf = bufio.NewWriterSize(f, s.spillWriterBufBytes)
+				p.spillBufBytes = int64(s.spillWriterBufBytes)
+				s.liveMemBytes.Add(p.spillBufBytes)
+			}
+			p.spilled = true
+			s.spilledParts.Add(1)
+		}
+	}
+	p.rowCount += rows
+	p.totalBytes += n
+	err := writeFramedHeaderPayloadLocked(p, recHdr, payload)
+	if err == nil {
+		p.diskBytes += n
+		s.spilledBytes.Add(n)
+		s.spillCount.Add(1)
+	}
+	p.mu.Unlock()
+	return err
+}
+
 func (p *radixPartition) appendChunkLocked(chunk []byte) {
 	if p.chunks == nil {
 		p.chunks = p.chunksInline[:0]

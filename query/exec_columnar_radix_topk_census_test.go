@@ -2898,3 +2898,63 @@ func TestRadixNonTopK_ReservesRowAndSlabBeforeMaterializing(t *testing.T) {
 		})
 	}
 }
+
+func TestRadixRepartition_StreamsWideRecordDirectWhenStagingDenied(t *testing.T) {
+	// Verify that repartitionRadixChunkWithBudget streams wide (>256 B) records
+	// directly to the child spill file via AppendFramedRecordDirect when the
+	// shared budget cannot hold a second staging copy in RAM.
+	plan := &radixGroupByPlan{
+		shape:         radixShapeString,
+		hasStrKey:     true,
+		origKeyRole:   []uint8{radixKeyRoleStr},
+		aggs:          []radixAggSpec{{op: AggCountStar}},
+		countStarOnly: true,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    12, // 8B packed header + 4B strLen
+	}
+	wideKey := strings.Repeat("W", 2048)
+	chunk := make([]byte, 12+len(wideKey))
+	h0 := radixHashString([]byte(wideKey), false, 0)
+	binary.LittleEndian.PutUint64(chunk[0:8], packRadixHdr(h0, 0))
+	binary.LittleEndian.PutUint32(chunk[8:12], uint32(len(wideKey)))
+	copy(chunk[12:], wideKey)
+
+	subStore := newRadixSpillStore(4, 1024, t.TempDir())
+	defer subStore.Close()
+	// Exhaust the collector budget so ensureSubBufCap denies any staging buffer
+	// allocation, forcing the zero-copy AppendFramedRecordDirect fallback.
+	budget := &radixPhase2Collector{maxMem: 512}
+	budget.activeHTMem.Store(512)
+	subBufs := make([][]byte, 4)
+	subCounts := make([]int64, 4)
+	var charged int64
+	if err := repartitionRadixChunkWithBudget(context.Background(), plan, chunk, 12345, 62, subBufs, subCounts, 256, subStore, nil, budget, &charged); err != nil {
+		t.Fatalf("repartitionRadixChunkWithBudget(wide record): %v", err)
+	}
+	totalRows := int64(0)
+	var gotKey string
+	for sp := 0; sp < 4; sp++ {
+		if subStore.PartitionRowCount(sp) == 0 {
+			continue
+		}
+		totalRows += subStore.PartitionRowCount(sp)
+		var scratch []byte
+		if err := subStore.ForEachChunk(sp, &scratch, func(ch []byte) error {
+			if len(ch) != len(chunk) {
+				return fmt.Errorf("re-read len=%d want %d", len(ch), len(chunk))
+			}
+			gotLen := binary.LittleEndian.Uint32(ch[8:12])
+			if int(gotLen) != len(wideKey) {
+				return fmt.Errorf("re-read strLen=%d want %d", gotLen, len(wideKey))
+			}
+			gotKey = string(ch[12:])
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachChunk(%d): %v", sp, err)
+		}
+	}
+	if totalRows != 1 || gotKey != wideKey {
+		t.Fatalf("got (rows=%d, keyLen=%d), want (1, %d)", totalRows, len(gotKey), len(wideKey))
+	}
+}

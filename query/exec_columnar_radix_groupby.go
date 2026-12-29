@@ -11781,16 +11781,19 @@ func repartitionRadixChunkWithBudget(
 				return err2
 			}
 			if !ok2 {
-				if recLen <= 256 {
-					var stackRec [256]byte
-					copy(stackRec[:recLen], chunk[start:pos])
-					writeRadixRecordHeader(stackRec[:recLen], packHdr, mask, h)
-					if aErr := subStore.AppendChunk(sp, stackRec[:recLen], 1); aErr != nil {
-						return aErr
-					}
-					continue
+				// Stream the rewritten record directly to the child spill file
+				// using only a 16-byte stack header + the existing payload slice
+				// from the parent chunk, regardless of record width.
+				hdrLen := 16
+				if packHdr {
+					hdrLen = 8
 				}
-				return ErrMemoryLimitExceeded
+				var recHdr [16]byte
+				writeRadixRecordHeader(recHdr[:hdrLen], packHdr, mask, h)
+				if aErr := subStore.AppendFramedRecordDirect(sp, recHdr[:hdrLen], chunk[start+hdrLen:pos], 1); aErr != nil {
+					return aErr
+				}
+				continue
 			}
 		}
 		dstOff := len(subBufs[sp])
@@ -11839,23 +11842,23 @@ type radixGlobalTopKBound struct {
 }
 
 type radixPhase2Collector struct {
-	cp            *CompiledPlan
-	mode          radixOutputMode
-	keep          int
-	maxMem        int64
-	store         *radixSpillStore
-	pinnedDictMem int64
-	foundGroups   atomic.Int64
-	totalGroups   atomic.Int64
+	cp                 *CompiledPlan
+	mode               radixOutputMode
+	keep               int
+	maxMem             int64
+	store              *radixSpillStore
+	pinnedDictMem      int64
+	foundGroups        atomic.Int64
+	totalGroups        atomic.Int64
 	activeHTMem        atomic.Int64
 	topKMemAtomic      atomic.Int64
 	collectedMemAtomic atomic.Int64
 	memHolders         atomic.Int32
-	peakMem       atomic.Int64
-	recSplits     atomic.Int64
-	l2SubSplits   atomic.Int64
-	earlyStop     atomic.Bool
-	globalBound   atomic.Pointer[radixGlobalTopKBound]
+	peakMem            atomic.Int64
+	recSplits          atomic.Int64
+	l2SubSplits        atomic.Int64
+	earlyStop          atomic.Bool
+	globalBound        atomic.Pointer[radixGlobalTopKBound]
 
 	memWaitMu       sync.Mutex
 	memWaitCond     *sync.Cond
@@ -14082,23 +14085,8 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				lh = nil
 				releaseAllLH()
 
-				if spilledWinners {
-					if spillBuf != nil {
-						if err := spillBuf.Flush(); err != nil {
-							return err
-						}
-					}
-					releaseSpillWriter()
-					if err := spillFile.Close(); err != nil {
-						spillFile = nil
-						return err
-					}
-					spillFile = nil
-					// Release tbl and consumed partition chunks BEFORE streaming
-					// winners back, refreshing remaining selfHolders/selfHeldBytes.
-					selfHolders, selfHeldBytes = onTableDone()
-
-					rf, openErr := os.Open(spillPath)
+				replaySpilledWinners := func(path string, curSelfHolders int32, curSelfHeldBytes int64) error {
+					rf, openErr := os.Open(path)
 					if openErr != nil {
 						return openErr
 					}
@@ -14108,15 +14096,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if c.maxMem > 0 && c.maxMem <= 256<<10 {
 						spillWinnerReaderBytes = 512
 					}
-					if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, selfHolders, selfHeldBytes) {
+					if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, curSelfHolders, curSelfHeldBytes) {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 						return ErrMemoryLimitExceeded
 					}
 					defer c.releaseActiveMemHolder(spillWinnerReaderBytes)
-					readerSelfHolders := selfHolders + 1
-					readerSelfHeldBytes := selfHeldBytes + spillWinnerReaderBytes
+					readerSelfHolders := curSelfHolders + 1
+					readerSelfHeldBytes := curSelfHeldBytes + spillWinnerReaderBytes
 					br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
 					skipSpillBytesCtx := func(n int64) error {
 						const maxStep = int64(64 << 10)
@@ -14261,9 +14249,40 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							memBytes:  hdr.memBytes,
 						}
 						held := keyHeld + extraHeld
-						c.mu.Lock()
-						pErr := c.pushGlobalTopKFromReservedLocked(rw, &held)
-						c.mu.Unlock()
+						var pErr error
+						for {
+							c.mu.Lock()
+							pErr = c.pushGlobalTopKFromReservedLocked(rw, &held)
+							if pErr == nil || !errors.Is(pErr, ErrMemoryLimitExceeded) {
+								c.mu.Unlock()
+								break
+							}
+							canWinNow := len(c.topKHeap) < c.keep ||
+								c.compareTopK(rw.orderKeys, rw.partSeq, rw.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
+							if !canWinNow {
+								c.mu.Unlock()
+								pErr = nil
+								break
+							}
+							_, needGrowNow := c.topKHeapGrowAllocBytesLocked()
+							c.mu.Unlock()
+							availForGrow := held - rw.memBytes
+							if availForGrow < 0 {
+								availForGrow = 0
+							}
+							missing := needGrowNow - availForGrow
+							if missing <= 0 {
+								break
+							}
+							if !c.acquireActiveMemWait(ctx, missing, readerSelfHolders+itemHolders, readerSelfHeldBytes+held) {
+								if err := ctx.Err(); err != nil {
+									pErr = err
+								}
+								break
+							}
+							held += missing
+							itemHolders++
+						}
 						if itemHolders > 0 {
 							c.releaseActiveMemHolders(held, itemHolders)
 						}
@@ -14273,11 +14292,28 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 
+				if spilledWinners {
+					if spillBuf != nil {
+						if err := spillBuf.Flush(); err != nil {
+							return err
+						}
+					}
+					releaseSpillWriter()
+					if err := spillFile.Close(); err != nil {
+						spillFile = nil
+						return err
+					}
+					spillFile = nil
+					// Release tbl and consumed partition chunks BEFORE streaming
+					// winners back, refreshing remaining selfHolders/selfHeldBytes.
+					selfHolders, selfHeldBytes = onTableDone()
+					return replaySpilledWinners(spillPath, selfHolders, selfHeldBytes)
+				}
+
 				selfHolders, selfHeldBytes = onTableDone()
 				c.mu.Lock()
 				for idx := range remWinners {
 					rw := remWinners[idx]
-					remWinners[idx] = radixTopKItem{}
 					// Transfer ONLY this winner's payload reservation so global
 					// Top-K heap growth is checked separately against the shared
 					// budget while remWinners and later winners remain live.
@@ -14286,8 +14322,31 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if err := c.pushGlobalTopKFromReservedLocked(rw, &itemRes); err != nil {
 						winnersReserved += itemRes
 						c.mu.Unlock()
-						return err
+						if !errors.Is(err, ErrMemoryLimitExceeded) || c.store == nil {
+							return err
+						}
+						// Global heap growth could not fit while remWinners and
+						// remaining buffered winners stayed in RAM: spill only
+						// the failed winner and unprocessed suffix, release all
+						// buffered reservations, and stream them back from disk.
+						remWinners = remWinners[idx:]
+						if sErr := startSpillWinners(); sErr != nil {
+							return sErr
+						}
+						if spillBuf != nil {
+							if fErr := spillBuf.Flush(); fErr != nil {
+								return fErr
+							}
+						}
+						releaseSpillWriter()
+						if cErr := spillFile.Close(); cErr != nil {
+							spillFile = nil
+							return cErr
+						}
+						spillFile = nil
+						return replaySpilledWinners(spillPath, selfHolders, selfHeldBytes)
 					}
+					remWinners[idx] = radixTopKItem{}
 					if itemRes > 0 {
 						c.releaseActiveMem(itemRes)
 						c.broadcastMemReleased()
@@ -21892,7 +21951,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		releaseRadixPartTable(tbl)
 		tbl = nil
-		if !errors.Is(err, errRadixPartitionTooLarge) {
+		if !errors.Is(err, errRadixPartitionTooLarge) && !errors.Is(err, errRadixSpillReadBudgetDenied) {
 			st.ReleasePartition(partIdx)
 			return err
 		}

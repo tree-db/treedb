@@ -387,6 +387,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 			addRowSlot(plan.Lookup.LocalField)
 		}
 		virtualSlots[plan.Lookup.As] = struct{}{}
+		if plan.Lookup.RawDocAs != "" {
+			virtualSlots[plan.Lookup.RawDocAs] = struct{}{}
+		}
 	}
 	if plan.GroupBy != nil {
 		for _, k := range plan.GroupBy.Keys {
@@ -538,6 +541,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 			cp.lookupLocalIdx = idx
 		}
 		activeVirtual[plan.Lookup.As] = struct{}{}
+		if plan.Lookup.RawDocAs != "" {
+			activeVirtual[plan.Lookup.RawDocAs] = struct{}{}
+		}
 	}
 
 	resolveRowSlot := makeStageResolver(activeVirtual)

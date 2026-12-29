@@ -252,6 +252,7 @@ type selectCompiler struct {
 	postOffset           int
 	joinNeedsFullObj     bool
 	joinNeedsRawDoc      bool
+	joinRawDocName       string
 	joinFieldsNeeded     []string
 	joinFieldsSeen       map[string]struct{}
 	joinExtracts         []joinFieldExtract
@@ -1287,13 +1288,14 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						base := key.Name
+						// Post-group slots hold decoded group values rather than
+						// document projector paths, so traverse any remaining
+						// identifier suffix and JSON arrow segments with literal
+						// keys (avoiding projector backslash double-escaping).
+						curExpr = query.Field(key.Name)
 						if k < len(id.Parts) {
-							base += "." + encodeProjectorSegments(id.Parts[k:])
+							curExpr = makeJSONExtractKeysExpr(curExpr, id.Parts[k:])
 						}
-						curExpr = query.Field(base)
-						directPrefix = base
-						directEligible = len(links) == 1
 						break
 					}
 				}
@@ -1301,11 +1303,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if curExpr == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
 					suffix := append(append([]string(nil), id.Parts[1:]...), firstLink.Path...)
-					if aliased.Kind == query.ExprFieldRef && !c.isJoinAliasPath(aliased.Path) {
-						curExpr = query.Call("COALESCE", query.Field(aliased.Path+"."+encodeProjectorSegments(suffix)), makeJSONExtractKeysExpr(query.Field(aliased.Path), suffix))
-					} else {
-						curExpr = makeJSONExtractKeysExpr(aliased, suffix)
-					}
+					curExpr = makeJSONExtractKeysExpr(aliased, suffix)
 					startLink = 1
 				}
 			}
@@ -2447,8 +2445,105 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	return escapeRowFieldProjectorPathForMeta(c.meta, path)
 }
 
+func collectExprIdentNames(e Expr, taken map[string]struct{}) {
+	if e == nil {
+		return
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) > 0 {
+			taken[n.Path()] = struct{}{}
+			for _, p := range n.Parts {
+				taken[p] = struct{}{}
+			}
+		}
+	case *JSONPathExpr:
+		collectExprIdentNames(n.Target, taken)
+	case *BinaryExpr:
+		collectExprIdentNames(n.Left, taken)
+		collectExprIdentNames(n.Right, taken)
+	case *UnaryExpr:
+		collectExprIdentNames(n.Child, taken)
+	case *InExpr:
+		collectExprIdentNames(n.Child, taken)
+		for _, item := range n.List {
+			collectExprIdentNames(item, taken)
+		}
+	case *BetweenExpr:
+		collectExprIdentNames(n.Child, taken)
+		collectExprIdentNames(n.Low, taken)
+		collectExprIdentNames(n.High, taken)
+	case *LikeExpr:
+		collectExprIdentNames(n.Child, taken)
+		collectExprIdentNames(n.Pattern, taken)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			collectExprIdentNames(a, taken)
+		}
+	case *CastExpr:
+		collectExprIdentNames(n.Expr, taken)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			collectExprIdentNames(el, taken)
+		}
+	case *SubscriptExpr:
+		collectExprIdentNames(n.Target, taken)
+		collectExprIdentNames(n.Index, taken)
+	case *CaseExpr:
+		collectExprIdentNames(n.Operand, taken)
+		for _, w := range n.Whens {
+			collectExprIdentNames(w.Cond, taken)
+			collectExprIdentNames(w.Result, taken)
+		}
+		collectExprIdentNames(n.Else, taken)
+	}
+}
+
 func (c *selectCompiler) joinRawDocAlias() string {
-	return "__join_raw_doc_" + c.joinAlias
+	if c.joinRawDocName != "" {
+		return c.joinRawDocName
+	}
+	taken := make(map[string]struct{})
+	for _, s := range []string{c.primaryTable, c.primaryAlias, c.joinTable, c.joinAlias, c.unnestAlias} {
+		if s != "" {
+			taken[s] = struct{}{}
+		}
+	}
+	if c.meta.Options.RowSchema != nil {
+		for _, col := range c.meta.Options.RowSchema.Columns {
+			taken[col.Name] = struct{}{}
+		}
+	}
+	if c.meta.Options.DeclaredColumns != nil {
+		for _, col := range *c.meta.Options.DeclaredColumns {
+			taken[col] = struct{}{}
+		}
+	}
+	if c.stmt != nil {
+		for _, item := range c.stmt.Select {
+			if item.Alias != "" {
+				taken[item.Alias] = struct{}{}
+			}
+			collectExprIdentNames(item.Expr, taken)
+		}
+		collectExprIdentNames(c.stmt.Where, taken)
+		for _, ge := range c.stmt.GroupBy {
+			collectExprIdentNames(ge, taken)
+		}
+		collectExprIdentNames(c.stmt.Having, taken)
+		for _, ob := range c.stmt.OrderBy {
+			collectExprIdentNames(ob.Expr, taken)
+		}
+	}
+	base := "__join_raw_doc_" + c.joinAlias
+	cand := base
+	for suffix := 1; ; suffix++ {
+		if _, exists := taken[cand]; !exists {
+			c.joinRawDocName = cand
+			return cand
+		}
+		cand = fmt.Sprintf("%s_%d", base, suffix)
+	}
 }
 
 func (c *selectCompiler) isJoinAliasPath(path string) bool {

@@ -1425,17 +1425,9 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value,
 				if found {
 					return nil
 				}
-				var keyStr string
-				if bytes.IndexByte(key, '\\') >= 0 {
-					u, uErr := jsonparser.Unescape(key, nil)
-					if uErr != nil {
-						return uErr
-					}
-					keyStr = string(u)
-				} else {
-					keyStr = string(key)
-				}
-				if keyStr == k {
+				// jsonparser.ObjectEach already unescapes keys before invoking
+				// the callback; do not unescape a second time.
+				if string(key) == k {
 					foundRaw = value
 					foundType = dataType
 					found = true

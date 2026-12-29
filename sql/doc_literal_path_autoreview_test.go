@@ -1032,3 +1032,125 @@ func TestDocLiteralPath_LookupJoinReservedArrowDoesNotLeakSyntheticID(t *testing
 		) sub ORDER BY id
 	`)
 }
+
+func TestDocLiteralPath_BackslashArrowKeysNoDoubleUnescape(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bslash_arrow_tbl (id INT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	// Row 1: single backslash key a\b only.
+	// Row 2: colliding single backslash key a\b AND double backslash key a\\b.
+	if _, err := db.Exec(`INSERT INTO bslash_arrow_tbl (id, payload) VALUES (1, '{"a\\b":"one"}'), (2, '{"a\\b":"one","a\\\\b":"two"}')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT id, payload->>'a\b', payload->>'a\\b' FROM bslash_arrow_tbl ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT backslash arrow: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int
+		var single, double stdsql.NullString
+		if err := rows.Scan(&id, &single, &double); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if id == 1 {
+			if !single.Valid || single.String != "one" || double.Valid {
+				t.Fatalf("row 1 got single=%v double=%v, want (one, NULL)", single, double)
+			}
+		} else if id == 2 {
+			if !single.Valid || single.String != "one" || !double.Valid || double.String != "two" {
+				t.Fatalf("row 2 got single=%v double=%v, want (one, two)", single, double)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+}
+
+func TestDocLiteralPath_GroupedSlotBackslashTraversal(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE grp_bslash_tbl (id INT PRIMARY KEY, payload JSONB)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO grp_bslash_tbl (id, payload)
+		VALUES (1, '{"a\\b":{"x":"single_ok"},"a\\\\b":{"x":"double_ok"}}'),
+		       (2, '{"a\\b":{"x":"single_ok"},"a\\\\b":{"x":"double_ok"}}')
+	`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var singleVal, doubleVal string
+	var cnt int64
+	if err := db.QueryRow(`
+		SELECT payload."a\b"->>'x', payload."a\\b"->>'x', COUNT(*)
+		FROM grp_bslash_tbl
+		GROUP BY payload
+	`).Scan(&singleVal, &doubleVal, &cnt); err != nil {
+		t.Fatalf("GROUP BY payload backslash traversal: %v", err)
+	}
+	if singleVal != "single_ok" || doubleVal != "double_ok" || cnt != 2 {
+		t.Fatalf("got (%q, %q, cnt=%d), want (single_ok, double_ok, 2)", singleVal, doubleVal, cnt)
+	}
+}
+
+func TestDocLiteralPath_LookupJoinRawDocAliasCollisionFree(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE join_col_left (id INT PRIMARY KEY, __join_raw_doc_r TEXT)`); err != nil {
+		t.Fatalf("CREATE left: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO join_col_left (id, __join_raw_doc_r) VALUES (1, 'primary_col_value')`); err != nil {
+		t.Fatalf("INSERT left: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "join_col_right",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection right: %v", err)
+	}
+	rCol, err := mgr.OpenCollection("join_col_right")
+	if err != nil {
+		t.Fatalf("OpenCollection right: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("store_r1"), []byte(`{"id":1,"name":"foreign_row"}`)); err != nil {
+		t.Fatalf("Insert right: %v", err)
+	}
+
+	var leftCol string
+	var rightArrowID stdsql.NullString
+	var rightStorageID string
+	if err := db.QueryRow(`
+		SELECT l.__join_raw_doc_r, r->>'_id', r._id
+		FROM join_col_left AS l
+		JOIN join_col_right AS r ON l.id = r.id
+	`).Scan(&leftCol, &rightArrowID, &rightStorageID); err != nil {
+		t.Fatalf("SELECT collision-free raw join alias: %v", err)
+	}
+	if leftCol != "primary_col_value" {
+		t.Fatalf("l.__join_raw_doc_r = %q, want primary_col_value (overwritten by raw join slot!)", leftCol)
+	}
+	if rightArrowID.Valid {
+		t.Fatalf("r->>'_id' = %v, want NULL", rightArrowID)
+	}
+	if rightStorageID != "store_r1" {
+		t.Fatalf("r._id = %q, want store_r1", rightStorageID)
+	}
+}

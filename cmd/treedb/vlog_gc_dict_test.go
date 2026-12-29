@@ -298,20 +298,22 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 
 		// Verify external-recovery marker (including dangling symlink) still blocks profile-less stores.
 		markerPath := filepath.Join(dir, "external-recovery.json")
-		if err := os.Symlink(filepath.Join(dir, "nonexistent-target.json"), markerPath); err != nil {
-			t.Fatalf("symlink dangling external-recovery.json: %v", err)
-		}
-		if b, cl, err := openBackendForVlogGC(dir); err == nil {
-			if cl != nil {
-				_ = cl()
-			} else if b != nil {
-				_ = b.Close()
+		t.Run("dangling_symlink", func(t *testing.T) {
+			if err := os.Symlink(filepath.Join(dir, "nonexistent-target.json"), markerPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
 			}
-			t.Fatal("openBackendForVlogGC succeeded on profile-less store with dangling external-recovery.json symlink")
-		} else if !errors.Is(err, treedb.ErrExternalRecovery) {
-			t.Fatalf("dangling symlink err=%v, want treedb.ErrExternalRecovery", err)
-		}
-		_ = os.Remove(markerPath)
+			defer func() { _ = os.Remove(markerPath) }()
+			if b, cl, err := openBackendForVlogGC(dir); err == nil {
+				if cl != nil {
+					_ = cl()
+				} else if b != nil {
+					_ = b.Close()
+				}
+				t.Fatal("openBackendForVlogGC succeeded on profile-less store with dangling external-recovery.json symlink")
+			} else if !errors.Is(err, treedb.ErrExternalRecovery) {
+				t.Fatalf("dangling symlink err=%v, want treedb.ErrExternalRecovery", err)
+			}
+		})
 
 		if err := os.WriteFile(markerPath, []byte("{}\n"), 0o600); err != nil {
 			t.Fatalf("write external-recovery.json: %v", err)

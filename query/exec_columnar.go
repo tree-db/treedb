@@ -853,6 +853,7 @@ type columnarPreFilterSpec struct {
 	workers           []columnarPreFilterWorkerState
 	curMem            *atomic.Int64
 	maxMem            int64
+	failOpenOnBudget  bool
 }
 
 func (pf *columnarPreFilterSpec) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
@@ -861,6 +862,16 @@ func (pf *columnarPreFilterSpec) setMemoryBudget(cur *atomic.Int64, maxMem int64
 	}
 	pf.curMem = cur
 	pf.maxMem = maxMem
+}
+
+// setFailOpenOnBudget configures PREWHERE to fail open (keeping all granules
+// for downstream row-wise evaluation without allocating an oversized LUT) when
+// a dictionary LUT exceeds a fixed sub-budget smaller than the query's maxMem.
+func (pf *columnarPreFilterSpec) setFailOpenOnBudget(failOpen bool) {
+	if pf == nil {
+		return
+	}
+	pf.failOpenOnBudget = failOpen
 }
 
 func (pf *columnarPreFilterSpec) release() {
@@ -890,6 +901,57 @@ func (pf *columnarPreFilterSpec) release() {
 	}
 }
 
+// reclaimWorkerLUTBufs frees unused prior-part LUT buffers and shrinks
+// oversized active LUT buffers on ws (excluding excludeIdx) so swapped
+// per-predicate dictionary sizes across parts do not spuriously fail under a
+// tight memory budget. Returns true if any charged bytes were reclaimed.
+func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorkerState, excludeIdx int) bool {
+	if pf == nil || ws == nil || pf.curMem == nil {
+		return false
+	}
+	reclaimed := false
+	// Pass 1: free any buffer not referenced by the current part (ws.luts[j] == nil).
+	for j := range ws.lutBufs {
+		if j == excludeIdx {
+			continue
+		}
+		if j < len(ws.luts) && ws.luts[j] != nil {
+			continue
+		}
+		if ws.lutBufs[j] != nil {
+			ws.lutBufs[j] = nil
+		}
+		if j < len(ws.lutBufAcc) && ws.lutBufAcc[j] > 0 {
+			pf.curMem.Add(-ws.lutBufAcc[j])
+			ws.lutBufAcc[j] = 0
+			reclaimed = true
+		}
+	}
+	// Pass 2: shrink oversized active buffers retained from a larger prior part.
+	for j := range ws.lutBufs {
+		if j == excludeIdx || j >= len(ws.luts) || ws.luts[j] == nil || j >= len(ws.lutBufAcc) {
+			continue
+		}
+		active := ws.luts[j]
+		oldAcc := ws.lutBufAcc[j]
+		if oldAcc <= int64(len(active)) {
+			continue
+		}
+		shrunk := make([]uint8, len(active))
+		newAcc := int64(cap(shrunk))
+		if newAcc >= oldAcc {
+			continue
+		}
+		copy(shrunk, active)
+		ws.luts[j] = shrunk
+		ws.lutBufs[j] = shrunk
+		pf.curMem.Add(newAcc - oldAcc)
+		ws.lutBufAcc[j] = newAcc
+		reclaimed = true
+	}
+	return reclaimed
+}
+
 func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerState, i, dLen int) ([]uint8, error) {
 	if len(ws.lutBufAcc) < len(ws.lutBufs) {
 		next := make([]int64, len(ws.lutBufs))
@@ -909,15 +971,23 @@ func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerS
 		ws.lutBufAcc[i] = 0
 	}
 	need := int64(dLen)
+	reclaimed := false
 	if pf.maxMem > 0 && pf.curMem != nil && !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
-		return nil, ErrMemoryLimitExceeded
+		reclaimed = pf.reclaimWorkerLUTBufs(ws, i)
+		if !reclaimed || !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
+			return nil, ErrMemoryLimitExceeded
+		}
 	}
 	buf := make([]uint8, dLen)
 	if pf.maxMem > 0 && pf.curMem != nil {
 		if extra := int64(cap(buf)) - need; extra > 0 {
 			if !tryReserveAtomicMem(pf.curMem, nil, extra, pf.maxMem) {
-				pf.curMem.Add(-need)
-				return nil, ErrMemoryLimitExceeded
+				if !reclaimed && pf.reclaimWorkerLUTBufs(ws, i) && tryReserveAtomicMem(pf.curMem, nil, extra, pf.maxMem) {
+					// Reclaiming oversized buffers freed enough headroom for slice cap rounding.
+				} else {
+					pf.curMem.Add(-need)
+					return nil, ErrMemoryLimitExceeded
+				}
 			}
 		}
 		ws.lutBufAcc[i] = int64(cap(buf))
@@ -1206,6 +1276,12 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 			}
 			buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
 			if err != nil {
+				if pf.failOpenOnBudget && errors.Is(err, ErrMemoryLimitExceeded) {
+					for g := range keepGranules {
+						keepGranules[g] = true
+					}
+					return true, nil
+				}
 				if onErr != nil {
 					return false, onErr(err)
 				}
@@ -1369,6 +1445,10 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			if lut == nil || len(lut) != dLen {
 				buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
 				if err != nil {
+					if pf.failOpenOnBudget && errors.Is(err, ErrMemoryLimitExceeded) {
+						activeWS.valid = false
+						return true, nil
+					}
 					if onErr != nil {
 						return false, onErr(err)
 					}

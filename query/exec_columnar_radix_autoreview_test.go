@@ -1,0 +1,325 @@
+package query
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"treedb.dev/collections"
+)
+
+// Regression test (#1904 / #1879): verify radixLUTSubBudget is monotonically
+// non-decreasing across all maxMem values including the 4 KiB and 8 KiB
+// boundaries, and verify computeRadixLUTMemCap returns 0 for integer-only
+// filters so store.spillTrigger is left unchanged.
+func TestRadixLUTSubBudget_MonotonicAndDictPredGated(t *testing.T) {
+	if got := radixLUTSubBudget(0); got != 0 {
+		t.Fatalf("radixLUTSubBudget(0) = %d, want 0", got)
+	}
+	prev := int64(0)
+	checkPoints := []int64{1, 512, 1024, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 16383, 16384, 16385, 65536, 64 << 20}
+	for _, mm := range checkPoints {
+		got := radixLUTSubBudget(mm)
+		if got < prev {
+			t.Fatalf("radixLUTSubBudget not monotonic: maxMem=%d gave %d < prev %d", mm, got, prev)
+		}
+		if got > mm {
+			t.Fatalf("radixLUTSubBudget(%d) = %d exceeds maxMem", mm, got)
+		}
+		prev = got
+	}
+	if radixLUTSubBudget(8191) < 1536 || radixLUTSubBudget(8192) < 1536 {
+		t.Fatalf("expected >=1536B LUT allowance across 8191/8192 boundary, got %d / %d",
+			radixLUTSubBudget(8191), radixLUTSubBudget(8192))
+	}
+
+	// Integer-only pushed filter must NOT reserve LUT memory (leaves spillTrigger intact).
+	intOnlyFilter := []columnarFastPred{{kind: colPredIntEq, slotIdx: 0, intVal: 42}}
+	if got := computeRadixLUTMemCap(true, intOnlyFilter, 64<<20); got != 0 {
+		t.Fatalf("expected 0 LUT reservation for integer-only filter, got %d", got)
+	}
+	// Dictionary pushed filter reserves monotonic sub-budget.
+	dictFilter := []columnarFastPred{{kind: colPredDictLike, slotIdx: 0, likeFast: likeFastContains, likeNeedle: []byte("abc")}}
+	if got := computeRadixLUTMemCap(true, dictFilter, 64<<20); got != (64<<20)/8 {
+		t.Fatalf("expected 8 MiB LUT reservation for dict filter on 64 MiB budget, got %d", got)
+	}
+}
+
+// Regression test (#1904 / #1879): single-worker PREWHERE scanning two parts
+// whose dictionary sizes swap between predicates (9 KiB + 1 KiB, then 1 KiB +
+// 9 KiB) must reclaim oversized prior-part LUT buffers before failing under a
+// 12 KiB budget. Also verifies failOpenOnBudget keeps all granules when a LUT
+// exceeds a fixed sub-budget smaller than maxMem.
+func TestPreFilter_ReclaimsOversizedLUTBuffersAcrossSwappedParts(t *testing.T) {
+	ctx := context.Background()
+	makeDict := func(prefix string, n int) []string {
+		d := make([]string, n)
+		for i := range d {
+			d[i] = fmt.Sprintf("%s-%05d", prefix, i)
+		}
+		return d
+	}
+	dict9K_A := makeDict("a", 9*1024)
+	dict1K_B := makeDict("b", 1024)
+	dict1K_A := makeDict("a", 1024)
+	dict9K_B := makeDict("b", 9*1024)
+
+	filterExpr := And(
+		Like(Field("ColA"), "%00001%"),
+		Like(Field("ColB"), "%00001%"),
+	)
+	slotByName := map[string]int{"ColA": 0, "ColB": 1, "Payload": 2}
+	compiled, err := CompileExpr(filterExpr, func(p string) int { return slotByName[p] }, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr: %v", err)
+	}
+	fastFilter, ok := compileColumnarFastFilter(compiled)
+	if !ok || len(fastFilter) != 2 {
+		t.Fatalf("expected 2 pushed dict LIKE predicates, got ok=%v len=%d", ok, len(fastFilter))
+	}
+
+	const budget = int64(12 * 1024)
+	part1 := &collections.ProjectedColumnBatch{
+		Rows:       2,
+		Generation: 1,
+		PartID:     1,
+		PartIdx:    0,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "ColA", Kind: collections.ProjectedColumnString, Dict: dict9K_A, DictCodesU32: []uint32{0, 1}},
+			{Name: "ColB", Kind: collections.ProjectedColumnString, Dict: dict1K_B, DictCodesU32: []uint32{0, 1}},
+		},
+	}
+	part2 := &collections.ProjectedColumnBatch{
+		Rows:       2,
+		Generation: 1,
+		PartID:     2,
+		PartIdx:    1,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "ColA", Kind: collections.ProjectedColumnString, Dict: dict1K_A, DictCodesU32: []uint32{0, 1}},
+			{Name: "ColB", Kind: collections.ProjectedColumnString, Dict: dict9K_B, DictCodesU32: []uint32{0, 1}},
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		granule bool
+	}{
+		{name: "part_prefilter", granule: false},
+		{name: "granule_prefilter", granule: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := buildColumnarPreFilterSpec([]string{"ColA", "ColB", "Payload"}, compiled, fastFilter, NullSemanticsSQL, 1, false)
+			if pf == nil {
+				t.Fatal("expected non-nil columnarPreFilterSpec")
+			}
+			var cur atomic.Int64
+			pf.setMemoryBudget(&cur, budget)
+			defer pf.release()
+
+			var scanCount atomic.Int64
+			if tc.granule {
+				fn := pf.makePreFilterGranuleFn(ctx, &scanCount, 0, nil)
+				keep1, err := fn(0, part1)
+				if err != nil || !keep1 {
+					t.Fatalf("part1 failed: keep=%v err=%v cur=%d", keep1, err, cur.Load())
+				}
+				keep2, err := fn(0, part2)
+				if err != nil || !keep2 {
+					t.Fatalf("part2 failed after swapped dict sizes: keep=%v err=%v cur=%d", keep2, err, cur.Load())
+				}
+			} else {
+				fn := pf.makePreFilterFn(ctx, &scanCount, 0, nil)
+				keep1, err := fn(0, part1, nil)
+				if err != nil || !keep1 {
+					t.Fatalf("part1 failed: keep=%v err=%v cur=%d", keep1, err, cur.Load())
+				}
+				keep2, err := fn(0, part2, nil)
+				if err != nil || !keep2 {
+					t.Fatalf("part2 failed after swapped dict sizes: keep=%v err=%v cur=%d", keep2, err, cur.Load())
+				}
+			}
+			if cur.Load() > budget {
+				t.Fatalf("charged bytes %d exceeded budget %d", cur.Load(), budget)
+			}
+			pf.release()
+			if cur.Load() != 0 {
+				t.Fatalf("expected 0 bytes after release, got %d", cur.Load())
+			}
+
+			// Verify failOpenOnBudget fails open without returning ErrMemoryLimitExceeded.
+			pf.setMemoryBudget(&cur, 2048)
+			pf.setFailOpenOnBudget(true)
+			if tc.granule {
+				fn := pf.makePreFilterGranuleFn(ctx, &scanCount, 0, nil)
+				keep, err := fn(0, part1)
+				if err != nil || !keep {
+					t.Fatalf("expected granule failOpenOnBudget to return (true, nil), got (%v, %v)", keep, err)
+				}
+			} else {
+				fn := pf.makePreFilterFn(ctx, &scanCount, 0, nil)
+				keepGran := []bool{false}
+				keep, err := fn(0, part1, keepGran)
+				if err != nil || !keep || !keepGran[0] {
+					t.Fatalf("expected part failOpenOnBudget to return (true, nil) with keepGran=[true], got (%v, %v, %v)", keep, err, keepGran)
+				}
+			}
+		})
+	}
+}
+
+// Regression test (#1904 / #1886): verify two-pass scatter does not allocate
+// w.l1Rec4Stage when the 64-row sample finds no consecutive duplicates.
+func TestRadixTwoPassScatter_LazyL1Rec4StageNoConsecutiveDup(t *testing.T) {
+	ctx := context.Background()
+	const rows = 512
+	k0s := make([]int64, rows)
+	k1s := make([]int64, rows)
+	v0s := make([]int64, rows)
+	v1s := make([]int64, rows)
+	for i := 0; i < rows; i++ {
+		k0s[i] = int64(i * 7)
+		k1s[i] = int64(i * 13)
+		v0s[i] = 1
+		v1s[i] = 2
+	}
+	const numParts = 256
+	store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+	defer store.Close()
+
+	staging := acquireRadixPhase1Staging(numParts, 4096)
+	w := &radixPhase1Worker{
+		staging: staging,
+		bufs:    staging.bufs,
+		counts:  staging.counts,
+	}
+	defer w.release()
+
+	err := w.scatterDenseInt64Pair5U64RLE(ctx, k0s, k1s, v0s, v1s, 0, rows, 56, numParts, byte(0x80), store)
+	if err != nil {
+		t.Fatalf("scatterDenseInt64Pair5U64RLE: %v", err)
+	}
+	if len(w.l1Rec4Stage) != 0 {
+		t.Fatalf("expected l1Rec4Stage to remain unallocated on no-consecutive-dup batch, got len=%d", len(w.l1Rec4Stage))
+	}
+	if len(w.l1PairStage) == 0 {
+		t.Fatalf("expected l1PairStage to be used on no-consecutive-dup batch")
+	}
+}
+
+// Regression test (#1904 / #1886): verify mixed 36-byte inline NULL records and
+// 32-byte compact dictionary records flushed via flushSuper4 encode valid
+// little-endian bytes even at 4-byte-aligned (non-8-byte-aligned) offsets.
+func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) {
+	ctx := context.Background()
+	const numParts = 256
+	const shift = 56
+	store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+	defer store.Close()
+
+	dictReg := newRadixDictRefRegistry(64 << 20)
+	staging := acquireRadixPhase1Staging(numParts, 8192)
+	w := &radixPhase1Worker{
+		staging: staging,
+		bufs:    staging.bufs,
+		counts:  staging.counts,
+		dictReg: dictReg,
+	}
+	defer w.release()
+
+	dictVals := []string{"alpha", "beta", "gamma", "delta"}
+	dictBytes := make([]byte, 0, 64)
+	dictOffsets := make([]uint32, len(dictVals)+1)
+	dictHashes := make([]uint64, len(dictVals))
+	for i, s := range dictVals {
+		dictOffsets[i] = uint32(len(dictBytes))
+		dictBytes = append(dictBytes, s...)
+		dictHashes[i] = radixHashString([]byte(s), false, 0)
+	}
+	dictOffsets[len(dictVals)] = uint32(len(dictBytes))
+	sc := &collections.ProjectedColumnSlice{
+		Name:          "URL",
+		Kind:          collections.ProjectedColumnString,
+		Dict:          dictVals,
+		DictArena:     dictBytes,
+		DictOffsets:   dictOffsets,
+		DictHashes:    dictHashes,
+		DictImmutable: true,
+	}
+
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Int64String,
+		countStarOnly: true,
+		packHashMask:  true,
+		preAggBit:     0x80,
+		keyOffset:     8,
+	}
+	lp := &radixLocalPreAgg{plan: plan}
+	const totalEntries = 400
+	lp.entI64I64Dict = make([]radixLocalEntryI64I64Dict, totalEntries)
+	lp.counts = make([]int64, totalEntries)
+	for i := 0; i < totalEntries; i++ {
+		if i%3 == 0 {
+			lp.entI64I64Dict[i] = radixLocalEntryI64I64Dict{k0: int64(i), k1: int64(i * 2), nullMask: 4}
+			lp.counts[i] = 2
+		} else {
+			lp.entI64I64Dict[i] = radixLocalEntryI64I64Dict{k0: int64(i), k1: int64(i * 2), code: uint32(i % len(dictVals)), nullMask: 0}
+			lp.counts[i] = 1
+		}
+	}
+	lp.count = totalEntries
+	w.localPreAgg = lp
+
+	if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, 0); err != nil {
+		t.Fatalf("flushLocalPreAggDictPart: %v", err)
+	}
+	if err := w.flushAll(store); err != nil {
+		t.Fatalf("flushAll: %v", err)
+	}
+
+	seenNull := 0
+	seenDict := 0
+	var scratchBuf []byte
+	for p := 0; p < numParts; p++ {
+		if err := store.ForEachChunk(p, &scratchBuf, func(chunk []byte) error {
+			pos := 0
+			for pos < len(chunk) {
+				hdr := binary.LittleEndian.Uint64(chunk[pos : pos+8])
+				hf := uint8(hdr >> 56)
+				if hf&radixDictRefFlag != 0 {
+					if pos+32 > len(chunk) {
+						return fmt.Errorf("truncated compact dict record at part=%d pos=%d len=%d", p, pos, len(chunk))
+					}
+					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+8 : pos+16]))
+					k1 := int64(binary.LittleEndian.Uint64(chunk[pos+16 : pos+24]))
+					refCode := binary.LittleEndian.Uint64(chunk[pos+24 : pos+32])
+					if k1 != k0*2 {
+						return fmt.Errorf("corrupted compact record k0=%d k1=%d at pos=%d", k0, k1, pos)
+					}
+					if uint32(refCode) >= uint32(len(dictVals)) {
+						return fmt.Errorf("corrupted compact refCode=%#x at pos=%d", refCode, pos)
+					}
+					seenDict++
+					pos += 32
+				} else {
+					if pos+36 > len(chunk) {
+						return fmt.Errorf("truncated inline record at part=%d pos=%d len=%d", p, pos, len(chunk))
+					}
+					strLen := int(binary.LittleEndian.Uint32(chunk[pos+32 : pos+36]))
+					if strLen != 0 {
+						return fmt.Errorf("expected empty NULL inline strLen=0, got %d", strLen)
+					}
+					seenNull++
+					pos += 36
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("decode partition %d: %v", p, err)
+		}
+	}
+	if seenNull+seenDict != totalEntries || seenNull == 0 || seenDict == 0 {
+		t.Fatalf("record count mismatch: seenNull=%d seenDict=%d want total=%d", seenNull, seenDict, totalEntries)
+	}
+}

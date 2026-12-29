@@ -3163,60 +3163,12 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 	if useTwoPass {
 		subShift := (64 - shift) - 5
 		const totalStage = l1SuperBuckets * l1SuperBucketCap
-		if len(w.l1Rec4Stage) < totalStage {
-			w.l1Rec4Stage = make([]radixRec4U64, totalStage)
-		}
-		stage := w.l1Rec4Stage[:totalStage]
 		var stagePart [totalStage]uint16
 		var stageLen [l1SuperBuckets]uint16
-		flushSuper := func(sb int) error {
-			cnt := int(stageLen[sb])
-			if cnt == 0 {
-				return nil
-			}
-			stageLen[sb] = 0
-			baseOff := sb * l1SuperBucketCap
-			recs := stage[baseOff : baseOff+cnt]
-			parts := stagePart[baseOff : baseOff+cnt]
-			for i := range recs {
-				partIdx := int(parts[i])
-				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-				off := c.off
-				if uint64(32) > uint64(c.cap-off) {
-					if err := w.refillVarCursor(partIdx, c, 32, store); err != nil {
-						return err
-					}
-					off = c.off
-				}
-				*(*radixRec4U64)(unsafe.Add(c.base, uintptr(off))) = recs[i]
-				c.off = off + 32
-				c.count++
-			}
-			return nil
-		}
-		emitWide5 := func(partIdx int, h uint64, k0, k1, v0, v1 int64) error {
-			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
-			off := c.off
-			if uint64(40) > uint64(c.cap-off) {
-				if err := w.refillVarCursor(partIdx, c, 40, store); err != nil {
-					return err
-				}
-				off = c.off
-			}
-			dst := (*radixRec5U64)(unsafe.Add(c.base, uintptr(off)))
-			dst.w0 = h & radixHashPayloadMask
-			dst.w1 = uint64(k0)
-			dst.w2 = uint64(k1)
-			dst.w3 = uint64(v0)
-			dst.w4 = uint64(v1)
-			c.off = off + 40
-			c.count++
-			return nil
-		}
 
 		// Dynamic run-observability sample on the first 64 rows: when consecutive
 		// duplicate hits == 0 (e.g. Q32 WatchID), take a tight non-RLE 32-way
-		// super-bucket loop emitting 32-byte cache-line-aligned packed records.
+		// super-bucket loop emitting 40-byte records without allocating l1Rec4Stage.
 		rleSampleEnd := min(startRow+65, endRow)
 		hasConsecutiveDup := false
 		for sr := startRow + 1; sr < rleSampleEnd; sr++ {
@@ -3249,7 +3201,8 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 						}
 						off = c.off
 					}
-					*(*radixRec5U64)(unsafe.Add(c.base, uintptr(off))) = recs[i]
+					r := recs[i]
+					writeRadixRec5U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3, r.w4)
 					c.off = off + 40
 					c.count++
 				}
@@ -3296,6 +3249,50 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 				}
 			}
 			w.syncVarCursors(cursors)
+			return nil
+		}
+		if len(w.l1Rec4Stage) < totalStage {
+			w.l1Rec4Stage = make([]radixRec4U64, totalStage)
+		}
+		stage := w.l1Rec4Stage[:totalStage]
+		flushSuper := func(sb int) error {
+			cnt := int(stageLen[sb])
+			if cnt == 0 {
+				return nil
+			}
+			stageLen[sb] = 0
+			baseOff := sb * l1SuperBucketCap
+			recs := stage[baseOff : baseOff+cnt]
+			parts := stagePart[baseOff : baseOff+cnt]
+			for i := range recs {
+				partIdx := int(parts[i])
+				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+				off := c.off
+				if uint64(32) > uint64(c.cap-off) {
+					if err := w.refillVarCursor(partIdx, c, 32, store); err != nil {
+						return err
+					}
+					off = c.off
+				}
+				r := recs[i]
+				writeRadixRec4U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3)
+				c.off = off + 32
+				c.count++
+			}
+			return nil
+		}
+		emitWide5 := func(partIdx int, h uint64, k0, k1, v0, v1 int64) error {
+			c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+			off := c.off
+			if uint64(40) > uint64(c.cap-off) {
+				if err := w.refillVarCursor(partIdx, c, 40, store); err != nil {
+					return err
+				}
+				off = c.off
+			}
+			writeRadixRec5U64Ptr(unsafe.Add(c.base, uintptr(off)), h&radixHashPayloadMask, uint64(k0), uint64(k1), uint64(v0), uint64(v1))
+			c.off = off + 40
+			c.count++
 			return nil
 		}
 		for blk := startRow + 1; blk < endRow; blk += 4096 {
@@ -3627,7 +3624,8 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 					}
 					off = c.off
 				}
-				*(*radixRec4U64)(unsafe.Add(c.base, uintptr(off))) = recs[i]
+				r := recs[i]
+				writeRadixRec4U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3)
 				c.off = off + 32
 				c.count++
 			}
@@ -3642,12 +3640,7 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 				}
 				off = c.off
 			}
-			dst := (*radixRec5U64)(unsafe.Add(c.base, uintptr(off)))
-			dst.w0 = h & radixHashPayloadMask
-			dst.w1 = uint64(k0)
-			dst.w2 = uint64(k1)
-			dst.w3 = uint64(v0)
-			dst.w4 = uint64(v1)
+			writeRadixRec5U64Ptr(unsafe.Add(c.base, uintptr(off)), h&radixHashPayloadMask, uint64(k0), uint64(k1), uint64(v0), uint64(v1))
 			c.off = off + 40
 			c.count++
 			return nil
@@ -4752,7 +4745,8 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 								}
 								off = c.off
 							}
-							*(*radixRec4U64)(unsafe.Add(c.base, uintptr(off))) = recs[j]
+							r := recs[j]
+							writeRadixRec4U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3)
 							c.off = off + 32
 							c.count++
 						}
@@ -18374,6 +18368,31 @@ func filterRowsByLeadingKeySample(
 	return out
 }
 
+// radixLUTSubBudget returns a monotonically non-decreasing per-query Phase-1
+// dictionary-LUT sub-budget for maxMem > 0. Keeping a 2 KiB floor (capped at
+// maxMem) eliminates non-monotonic cliffs across the 4 KiB and 8 KiB
+// boundaries while converging to maxMem/8 for larger query budgets.
+func radixLUTSubBudget(maxMem int64) int64 {
+	if maxMem <= 0 {
+		return 0
+	}
+	capBytes := maxMem / 8
+	if floor := min(maxMem, int64(2048)); capBytes < floor {
+		capBytes = floor
+	}
+	return capBytes
+}
+
+// computeRadixLUTMemCap returns the Phase-1 LUT sub-budget only when the
+// pushed fast filter actually contains a dictionary predicate. Integer-only
+// filters never allocate dictionary LUTs and leave store.spillTrigger intact.
+func computeRadixLUTMemCap(hasPushedFilter bool, fastFilter []columnarFastPred, maxMem int64) int64 {
+	if !hasPushedFilter || maxMem <= 0 || !fastFilterHasDictPred(fastFilter) {
+		return 0
+	}
+	return radixLUTSubBudget(maxMem)
+}
+
 func (cp *CompiledPlan) execRadixGroupByPass(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -18465,18 +18484,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	var lutMem atomic.Int64
-	var lutMemCap int64
-	if hasPushedFilter && maxMem > 0 {
-		// Reserve a bounded slice of the Phase-1 budget for PREWHERE and
-		// worker dictionary-filter LUTs and deduct it from store.spillTrigger
+	lutMemCap := computeRadixLUTMemCap(hasPushedFilter, fastFilter, maxMem)
+	hasDictFilterPred := hasPushedFilter && fastFilterHasDictPred(fastFilter)
+	if lutMemCap > 0 {
+		// Reserve a monotonic bounded slice of the Phase-1 budget for PREWHERE
+		// and worker dictionary-filter LUTs and deduct it from store.spillTrigger
 		// so live spill chunks, pinned dictionaries, and LUTs stay within maxMem.
-		if maxMem >= 8192 {
-			lutMemCap = maxMem / 8
-		} else if maxMem >= 4096 {
-			lutMemCap = maxMem / 4
-		} else {
-			lutMemCap = maxMem
-		}
+		// Non-dictionary (e.g. integer-only) filters never allocate LUTs and
+		// leave store.spillTrigger unchanged.
 		if store.spillTrigger > 0 {
 			if reduced := store.spillTrigger - lutMemCap; reduced >= 4096 {
 				store.spillTrigger = reduced
@@ -18555,7 +18570,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 		ws.dictReg = dictReg
-		if hasPushedFilter {
+		if hasDictFilterPred {
 			ws.partLUTs.setMemoryBudget(&lutMem, lutMemCap)
 		}
 		wStates[workerID] = ws
@@ -18591,7 +18606,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	var preFilter *columnarPreFilterSpec
 	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-		preFilter.setMemoryBudget(&lutMem, lutMemCap)
+		if hasDictFilterPred && lutMemCap > 0 {
+			preFilter.setMemoryBudget(&lutMem, lutMemCap)
+			if lutMemCap < maxMem {
+				preFilter.setFailOpenOnBudget(true)
+			}
+		}
 		defer preFilter.release()
 	}
 	sameColDictFilter := false
@@ -18759,7 +18779,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						var ok bool
 						luts, order, allTrue, impossible, ok = ws.partLUTs.evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if err := ws.partLUTs.takeBudgetErr(); err != nil {
-							return err
+							if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
+								return err
+							}
+							ok = false
 						}
 						if impossible {
 							return nil
@@ -18776,25 +18799,33 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							src0 := luts[order[0]]
 							lut, lutErr := ws.partLUTs.ensureLUTBuf(len(fastFilter), len(src0))
 							if lutErr != nil {
-								return lutErr
-							}
-							copy(lut, src0)
-							for oi := 1; oi < len(order); oi++ {
-								other := luts[order[oi]]
-								anyHit := false
-								for ci := range lut {
-									if lut[ci] != 0 && other[ci] != 0 {
-										anyHit = true
-									} else {
-										lut[ci] = 0
+								if !(errors.Is(lutErr, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
+									return lutErr
+								}
+							} else {
+								copy(lut, src0)
+								anyCombined := true
+								for oi := 1; oi < len(order); oi++ {
+									other := luts[order[oi]]
+									anyHit := false
+									for ci := range lut {
+										if lut[ci] != 0 && other[ci] != 0 {
+											anyHit = true
+										} else {
+											lut[ci] = 0
+										}
+									}
+									if !anyHit {
+										anyCombined = false
+										break
 									}
 								}
-								if !anyHit {
+								if !anyCombined {
 									return nil
 								}
+								dictFilterLUT = lut
+								pushedDictFilter = true
 							}
-							dictFilterLUT = lut
-							pushedDictFilter = true
 						}
 					}
 				}
@@ -18824,7 +18855,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						fastMatched = true
 					} else if err := ws.partLUTs.takeBudgetErr(); err != nil {
-						return err
+						if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
+							return err
+						}
 					}
 				}
 				if fastMatched && hasResidualFilter && len(matched) > 0 {

@@ -182,7 +182,8 @@ func stripFrameSummaryTrailerBytes(afterPrefix []byte, flags byte) (framePayload
 		return nil, nil, ErrCorrupt
 	}
 	payloadEnd := len(afterPrefix) - valuePtrSummaryLenSize - int(trailerLen)
-	return afterPrefix[:payloadEnd], afterPrefix[payloadEnd : len(afterPrefix)-valuePtrSummaryLenSize], nil
+	envEnd := len(afterPrefix) - valuePtrSummaryLenSize
+	return afterPrefix[:payloadEnd:payloadEnd], afterPrefix[payloadEnd:envEnd:envEnd], nil
 }
 
 // splitFrameSummaryTrailer splits a grouped frame body (starting at
@@ -506,7 +507,7 @@ func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, d
 	if data, _ := f.mmapData.Load().([]byte); data != nil {
 		if refreshed, readable, full := f.ensureMmapRecordInitialRange(data, ptr, start); readable {
 			data = refreshed
-			header := data[start : start+HeaderSize]
+			header := data[start : start+HeaderSize : start+HeaderSize]
 			if header[4] != Version {
 				return false, ErrCorrupt
 			}
@@ -532,7 +533,7 @@ func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, d
 					goto readAtPath
 				}
 			}
-			body := data[start+HeaderSize : end]
+			body := data[start+HeaderSize : end : end]
 			if body[0] != FrameVersion {
 				return false, ErrCorrupt
 			}

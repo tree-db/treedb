@@ -1959,14 +1959,22 @@ func TestRefreshMemoryLimitDefaults_BlockCacheScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit RefreshMemoryLimitDefaults scaling test")
 	}
-	t.Setenv(columnBlockCacheEnvMB, "")
 	prevLimit := debug.SetMemoryLimit(-1)
 	prevCache := globalColumnBlockCache.Load()
 	t.Cleanup(func() {
+		// Restore GOMEMLIMIT and refresh defaults (including the global mmap pool)
+		// while the temporary test cache is still installed, then reinstall the
+		// saved global block cache pointer last so RefreshMemoryLimitDefaults
+		// cannot replace a saved cache (e.g. TREEDB_COLUMN_BLOCK_CACHE_MB=0).
 		debug.SetMemoryLimit(prevLimit)
-		globalColumnBlockCache.Store(prevCache)
 		RefreshMemoryLimitDefaults()
+		if cur := globalColumnBlockCache.Swap(prevCache); cur != nil && cur != prevCache {
+			cur.Close()
+		}
 	})
+	// Register t.Setenv after t.Cleanup so LIFO teardown restores the original
+	// environment variable before RefreshMemoryLimitDefaults runs.
+	t.Setenv(columnBlockCacheEnvMB, "")
 
 	// Swap in an empty cache so refreshGlobalColumnBlockCacheForMemoryLimit can resize it.
 	globalColumnBlockCache.Store(newColumnBlockCache(defaultColumnBlockCacheMaxBytes64))

@@ -4031,3 +4031,251 @@ func TestStageIncrementalSnapshot_InventoryMetaArchiveRejectsBufferedOnly(t *tes
 		t.Fatalf("non-conditional retry buffered calls get=%d routed=%d, want (0, 0)", nonCondB.getCalls, nonCondB.routedFullCalls)
 	}
 }
+
+type krFailover6547792485 struct {
+	*FailoverBackend
+	prefix          string
+	putIfAbsentHits int
+	routedGWEHits   int
+}
+
+func (w *krFailover6547792485) List(ctx context.Context, prefix, cursor string, limit int) (ListPage, error) {
+	page, err := w.FailoverBackend.List(ctx, w.prefix+prefix, cursor, limit)
+	if err != nil {
+		return ListPage{}, err
+	}
+	for i := range page.Objects {
+		page.Objects[i].Key = strings.TrimPrefix(page.Objects[i].Key, w.prefix)
+	}
+	return page, nil
+}
+func (w *krFailover6547792485) Delete(ctx context.Context, key string) error {
+	return w.FailoverBackend.Delete(ctx, w.prefix+key)
+}
+
+func (w *krFailover6547792485) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	w.putIfAbsentHits++
+	return w.FailoverBackend.PutIfAbsent(ctx, w.prefix+key, data, ct)
+}
+func (w *krFailover6547792485) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return w.FailoverBackend.PutIfMatch(ctx, w.prefix+key, data, ct, expectedETag)
+}
+func (w *krFailover6547792485) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return w.FailoverBackend.Put(ctx, w.prefix+key, data, ct)
+}
+func (w *krFailover6547792485) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FailoverBackend.Get(ctx, w.prefix+key)
+}
+func (w *krFailover6547792485) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.FailoverBackend.Stat(ctx, w.prefix+key)
+}
+
+type krFailoverRoutedGWE6547792485 struct {
+	*krFailover6547792485
+}
+
+func (w *krFailoverRoutedGWE6547792485) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	w.routedGWEHits++
+	return w.FailoverBackend.GetWithETag(ctx, w.prefix+key)
+}
+
+type errOnGetPrimaryBackend struct {
+	*MemoryBackend
+	failKey string
+	failErr error
+}
+
+func (b *errOnGetPrimaryBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == b.failKey && b.failErr != nil {
+		return nil, b.failErr
+	}
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func TestReview6547792485_EmbeddedFailoverAndPrimaryOnly(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. PRRT_kwDOWSOVKs7KGIwq: key-rewriting wrapper embedding *FailoverBackend
+	// over a streaming-capable primary must NOT stream through promoted
+	// PutReaderIfAbsent; it must use its overridden PutIfAbsent.
+	t.Run("no_promoted_failover_streaming_put", func(t *testing.T) {
+		primary := NewMemoryBackend()
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w := &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}
+
+		segData := []byte("seg-no-promoted-stream")
+		idxData := []byte("idx-no-promoted-stream")
+		localDir := t.TempDir()
+		vlogDir := filepath.Join(localDir, "value_vlog")
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, w, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-no-promoted-stream",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if w.putIfAbsentHits == 0 {
+			t.Fatalf("expected overridden PutIfAbsent to be called instead of promoted PutReaderIfAbsent")
+		}
+		segKey := "ns/pfx/" + m.RemoteSegments[0].ObjectKey
+		if _, err := primary.Get(ctx, segKey); err != nil {
+			t.Fatalf("expected segment at translated key %q: %v", segKey, err)
+		}
+		untranslated := "pfx/" + m.RemoteSegments[0].ObjectKey
+		if _, err := primary.Get(ctx, untranslated); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected untranslated key %q to be absent, got err=%v", untranslated, err)
+		}
+	})
+
+	// 2 & 3. PRRT_kwDOWSOVKs7KGIwz + PRRT_kwDOWSOVKs7KGIw4:
+	// - Without GetWithETagRouted, recoverCommittedPointerETagWithGetter rejects
+	//   promoted FailoverBackend.GetWithETag.
+	// - With GetWithETagRouted, both lease preflight and ETag recovery route
+	//   through GetWithETagRouted instead of promoted FailoverBackend.GetWithETag.
+	t.Run("routed_pointer_etag_and_lease_preflight", func(t *testing.T) {
+		primary := NewMemoryBackend()
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wNoRouted := &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}
+		seedBytes := []byte("pointer-bytes-ns")
+		// Seed at translated key ONLY; leave untranslated key absent/different.
+		wantETag, err := primary.PutIfAbsent(ctx, "ns/pfx/"+DefaultManifestFileName, seedBytes, "application/json")
+		if err != nil {
+			t.Fatalf("seed translated: %v", err)
+		}
+		if err := primary.Put(ctx, "pfx/"+DefaultManifestFileName, []byte("wrong-untranslated"), "application/json"); err != nil {
+			t.Fatalf("seed untranslated: %v", err)
+		}
+		if _, err := recoverCommittedPointerETagWithGetter(ctx, wNoRouted, wNoRouted, "pfx/"+DefaultManifestFileName, seedBytes); !errors.Is(err, ErrConditionalPutMissingETag) {
+			t.Fatalf("no-routed wrapper err=%v, want ErrConditionalPutMissingETag (must not call promoted GetWithETag)", err)
+		}
+
+		wRouted := &krFailoverRoutedGWE6547792485{krFailover6547792485: &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}}
+		gotETag, err := recoverCommittedPointerETagWithGetter(ctx, wRouted, wRouted, "pfx/"+DefaultManifestFileName, seedBytes)
+		if err != nil || gotETag != wantETag || wRouted.routedGWEHits != 1 {
+			t.Fatalf("routed recovery got=(%q, %v) hits=%d, want (%q, nil, 1)", gotETag, err, wRouted.routedGWEHits, wantETag)
+		}
+
+		// Lease preflight in PublishManifestConditional uses GetWithETagRouted.
+		m1 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-routed-lease-1",
+			MetaFile:      "snapshots/snap-routed-lease-1/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("rl1")),
+			MetaBytes:     int64(len("rl1")),
+		}
+		p2 := NewMemoryBackend()
+		fb2, err := NewFailoverBackend(p2, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w2 := &krFailoverRoutedGWE6547792485{krFailover6547792485: &krFailover6547792485{FailoverBackend: fb2, prefix: "ns/"}}
+		e1, err := PublishManifestConditional(ctx, w2, "pfx", m1, "")
+		if err != nil {
+			t.Fatalf("initial PublishManifestConditional: %v", err)
+		}
+		m2 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-routed-lease-2",
+			MetaFile:      "snapshots/snap-routed-lease-2/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("rl2")),
+			MetaBytes:     int64(len("rl2")),
+		}
+		before := w2.routedGWEHits
+		if _, err := PublishManifestConditional(ctx, w2, "pfx", m2, e1); err != nil {
+			t.Fatalf("fenced PublishManifestConditional: %v", err)
+		}
+		if w2.routedGWEHits <= before {
+			t.Fatalf("expected lease preflight to call GetWithETagRouted (before=%d after=%d)", before, w2.routedGWEHits)
+		}
+	})
+
+	// 4. Cross-file manifest.go: opaque wrapper embedding *FailoverBackend must
+	// not treat a mirror-only versioned manifest as existing on the primary.
+	t.Run("publish_rejects_mirror_only_versioned_manifest", func(t *testing.T) {
+		primaryErr := errors.New("primary unavailable")
+		primary := &errOnGetPrimaryBackend{MemoryBackend: NewMemoryBackend(), failKey: "ns/pfx/snapshots/snap-mirror-only/manifest.json", failErr: primaryErr}
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w := &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}
+		m1 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-base",
+			MetaFile:      "snapshots/snap-base/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("base")),
+			MetaBytes:     int64(len("base")),
+		}
+		e1, err := PublishManifestConditional(ctx, w, "pfx", m1, "")
+		if err != nil {
+			t.Fatalf("seed m1: %v", err)
+		}
+		mMirror := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-mirror-only",
+			MetaFile:      "snapshots/snap-mirror-only/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("mirror")),
+			MetaBytes:     int64(len("mirror")),
+		}
+		verJSON, err := marshalManifestJSON(mMirror)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := mirror.Put(ctx, "ns/pfx/snapshots/snap-mirror-only/manifest.json", verJSON, "application/json"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		if _, err := PublishManifestConditional(ctx, w, "pfx", mMirror, e1); !errors.Is(err, primaryErr) {
+			t.Fatalf("err=%v, want primary error %v (must not read versioned manifest from mirror)", err, primaryErr)
+		}
+	})
+
+	// 5. Cross-file gc.go: rollback-pointer reads require primary-only reads
+	// even through an opaque wrapper embedding *FailoverBackend, failing closed
+	// on primary error instead of falling over to mirror.
+	t.Run("gc_rollback_pointer_primary_only_fails_closed", func(t *testing.T) {
+		rbErr := errors.New("primary rollback read failed")
+		primary := &errOnGetPrimaryBackend{MemoryBackend: NewMemoryBackend(), failKey: "ns/pfx/rollback.json", failErr: rbErr}
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w := &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}
+		m1 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-gc-rb-1",
+			MetaFile:      "snapshots/snap-gc-rb-1/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("rb1")),
+			MetaBytes:     int64(len("rb1")),
+		}
+		if _, err := PublishManifestConditional(ctx, w, "pfx", m1, ""); err != nil {
+			t.Fatalf("seed manifest: %v", err)
+		}
+		// Even though mirror lacks rollback.json (returns ErrNotFound), GC must fail closed on primary error.
+		if _, err := GarbageCollectRemote(ctx, w, "pfx", GCOptions{
+			KeepRecentSnapshots: 1,
+			RollbackPointerKey:  "rollback.json",
+			DryRun:              true,
+		}); !errors.Is(err, rbErr) {
+			t.Fatalf("GC err=%v, want primary rollback error %v", err, rbErr)
+		}
+	})
+}

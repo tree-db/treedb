@@ -292,6 +292,7 @@ func newPublishLeaseID(now time.Time) string {
 }
 
 func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend, key string, needETag bool) ([]byte, string, error) {
+	ctx = withPrimaryOnlyReads(ctx)
 	if !needETag {
 		raw, err := authBackend.Get(ctx, key)
 		return raw, "", err
@@ -659,7 +660,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		rollbackRaw     []byte
 	)
 	if rollbackKey != "" {
-		rawRollback, getErr := authBackend.Get(ctx, rollbackKey)
+		rawRollback, getErr := authBackend.Get(withPrimaryOnlyReads(ctx), rollbackKey)
 		if getErr != nil && !errors.Is(getErr, ErrNotFound) {
 			return GCStats{}, fmt.Errorf("objstore: gc fetch rollback pointer %q: %w", rollbackKey, getErr)
 		}
@@ -936,7 +937,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	// deletion and fail closed if it appeared, disappeared, or changed since
 	// the initial read.
 	if rollbackKey != "" && (len(expiredManifestCandidates) > 0 || len(unreferencedKeys) > 0) {
-		recheckRaw, recheckErr := authBackend.Get(ctx, rollbackKey)
+		recheckRaw, recheckErr := authBackend.Get(withPrimaryOnlyReads(ctx), rollbackKey)
 		if !rollbackPresent {
 			if recheckErr == nil {
 				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q appeared during sweep: %w", rollbackKey, ErrPreconditionFailed)

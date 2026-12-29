@@ -1733,6 +1733,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
+	if embeddedFailoverBackend(authBackend) != nil {
+		// An opaque wrapper embedding *FailoverBackend can inherit
+		// PutReaderIfAbsent / PutReader while overriding PutIfAbsent / Put for
+		// key routing; never stream through a promoted failover method.
+		authCondStream = nil
+		hasAuthCondStream = false
+		authStream = nil
+		hasAuthStream = false
+	}
 	useStream := (hasAuthCond && hasAuthCondStream) || (!hasAuthCond && hasAuthStream)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
 	if err != nil {
@@ -2712,6 +2721,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	if backend == nil {
 		return "", errors.New("objstore: backend is nil")
 	}
+	ctx = withPrimaryOnlyReads(ctx)
 	if err := validateManifest(manifest); err != nil {
 		return "", err
 	}
@@ -2733,7 +2743,14 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		authAny = unwrapped
 	}
 	authBackend, _ := authAny.(Backend)
+	authRGWE, hasAuthRGWE := authAny.(RoutedGetWithETagBackend)
 	authGWE, hasAuthGWE := authAny.(GetWithETagBackend)
+	if hasAuthGWE && authBackend != nil && embeddedFailoverBackend(authBackend) != nil {
+		// Never call a GetWithETag method promoted from an embedded
+		// *FailoverBackend, which may bypass an opaque wrapper's key routing.
+		authGWE = nil
+		hasAuthGWE = false
+	}
 	if _, ok := authAny.(ConditionalBackend); !ok {
 		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
@@ -2800,7 +2817,16 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		curETag string
 		getErr  error
 	)
-	if hasAuthGWE {
+	if hasAuthRGWE {
+		curRaw, curETag, getErr = authRGWE.GetWithETagRouted(ctx, pointerKey)
+		if errors.Is(getErr, errors.ErrUnsupported) {
+			if hasAuthGWE {
+				curRaw, curETag, getErr = authGWE.GetWithETag(ctx, pointerKey)
+			} else {
+				curRaw, getErr = getter.Get(ctx, pointerKey)
+			}
+		}
+	} else if hasAuthGWE {
 		curRaw, curETag, getErr = authGWE.GetWithETag(ctx, pointerKey)
 	} else {
 		curRaw, getErr = getter.Get(ctx, pointerKey)
@@ -3060,8 +3086,16 @@ func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallb
 		}
 	}
 	if !resolved && fallbackGetter != nil {
-		got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
-		resolved = true
+		fallbackSafe := embeddedFailoverBackend(b) == nil
+		if fallbackSafe {
+			if fb, ok := fallbackGetter.(Backend); ok && embeddedFailoverBackend(fb) != nil {
+				fallbackSafe = false
+			}
+		}
+		if fallbackSafe {
+			got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
+			resolved = true
+		}
 	}
 	if !resolved {
 		return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)

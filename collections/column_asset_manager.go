@@ -4843,6 +4843,16 @@ func resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(hostMemBytes, goMemLimi
 		if scaled > budget {
 			budget = scaled
 		}
+	} else if hostMemBytes > 0 {
+		// Prevent small containers (e.g. 2-4 GiB cgroup limit) from inheriting
+		// the 2 GiB baseline without GOMEMLIMIT set.
+		hostCap := hostMemBytes / 4
+		if hostCap < defaultColumnAssetMmapPoolMinBytes {
+			hostCap = defaultColumnAssetMmapPoolMinBytes
+		}
+		if budget > hostCap {
+			budget = hostCap
+		}
 	}
 	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
 		memLimitCap := goMemLimitBytes / 2
@@ -4857,7 +4867,7 @@ func resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(hostMemBytes, goMemLimi
 }
 
 func defaultColumnAssetMmapPoolMaxBytes() int64 {
-	return resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(detectHostMemoryBytes(), debug.SetMemoryLimit(-1))
+	return resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(detectEffectiveHostMemoryBytes(), debug.SetMemoryLimit(-1))
 }
 
 type columnAssetMmapPoolStats struct {
@@ -4885,10 +4895,11 @@ type columnAssetMmapPoolEntry struct {
 	fileInfo   os.FileInfo
 	identity   columnAssetVerifiedChecksumFileIdentity
 
-	// Atomic refcount & retirement flag allow lock-free hit refcounting under
-	// pool.mu.RLock() and lock-free fast-path releaseEntry().
-	refs    atomic.Int32
-	retired atomic.Bool
+	// Atomic refcount, retirement flag, and CLOCK second-chance bit allow
+	// lock-free hit tracking under pool.mu.RLock() and lock-free releaseEntry().
+	refs       atomic.Int32
+	retired    atomic.Bool
+	referenced atomic.Bool
 
 	// Protected by pool.mu exclusive Lock() for writes (read under RLock/Lock):
 	closed  bool
@@ -5068,6 +5079,12 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			entry.refs.Add(1)
 			p.activeRefs.Add(1)
 			p.hits.Add(1)
+			// Mark CLOCK second-chance bit with zero writes once set so hits
+			// below the 75% promotion threshold still preserve recency during
+			// sudden large-segment evictions without cross-core write bouncing.
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
 			nearCapacity := (p.maxBytes > 0 && p.mappedBytes >= p.maxBytes-p.maxBytes/4) ||
 				(p.maxEntries > 0 && len(p.entries) >= p.maxEntries-p.maxEntries/4)
 			p.mu.RUnlock()
@@ -5075,6 +5092,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 				p.mu.Lock()
 				if !p.closed.Load() && !entry.retired.Load() && entry.lruElem != nil {
 					p.lru.MoveToFront(entry.lruElem)
+					entry.referenced.Store(false)
 				}
 				p.mu.Unlock()
 			}
@@ -5097,6 +5115,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			p.hits.Add(1)
 			if entry.lruElem != nil {
 				p.lru.MoveToFront(entry.lruElem)
+				entry.referenced.Store(false)
 			}
 			p.mu.Unlock()
 			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
@@ -5262,26 +5281,42 @@ func (p *columnAssetMmapSegmentPool) evictLocked(keep *columnAssetMmapPoolEntry)
 			break
 		}
 		var victim *columnAssetMmapPoolEntry
-		// First pass: prefer LRU entry with refs == 0.
-		for elem := p.lru.Back(); elem != nil; elem = elem.Prev() {
-			cand := elem.Value.(*columnAssetMmapPoolEntry)
-			if cand == keep {
-				continue
-			}
-			if cand.refs.Load() == 0 {
-				victim = cand
-				break
+		// First pass: prefer LRU entry with refs == 0, honoring CLOCK
+		// second-chance (referenced bit) for entries hit below the 75%
+		// near-capacity promotion threshold. Up to 2 sweeps ensure an
+		// unreferenced victim is still selected if every idle entry was marked.
+		for sweep := 0; sweep < 2 && victim == nil; sweep++ {
+			steps := p.lru.Len()
+			for elem := p.lru.Back(); elem != nil && steps > 0; steps-- {
+				prev := elem.Prev()
+				cand := elem.Value.(*columnAssetMmapPoolEntry)
+				if cand != keep && cand.refs.Load() == 0 {
+					if cand.referenced.Swap(false) {
+						p.lru.MoveToFront(elem)
+					} else {
+						victim = cand
+						break
+					}
+				}
+				elem = prev
 			}
 		}
-		// Second pass: if all other entries are actively referenced, retire the
-		// LRU entry (its mapping will unmap safely when its last lease releases).
-		if victim == nil {
-			for elem := p.lru.Back(); elem != nil; elem = elem.Prev() {
+		// Second pass: if all other entries are actively referenced, retire an
+		// LRU entry (honoring second-chance; its mapping unmaps on last Release).
+		for sweep := 0; sweep < 2 && victim == nil; sweep++ {
+			steps := p.lru.Len()
+			for elem := p.lru.Back(); elem != nil && steps > 0; steps-- {
+				prev := elem.Prev()
 				cand := elem.Value.(*columnAssetMmapPoolEntry)
 				if cand != keep {
-					victim = cand
-					break
+					if cand.referenced.Swap(false) {
+						p.lru.MoveToFront(elem)
+					} else {
+						victim = cand
+						break
+					}
 				}
+				elem = prev
 			}
 		}
 		if victim == nil {

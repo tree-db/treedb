@@ -138,10 +138,7 @@ func i5BlockCachePartKey(root, ns string, fileID uint32, offset int64) columnBlo
 
 func TestColumnBlockCache_EnvParsingAndDisabled(t *testing.T) {
 	t.Setenv(columnBlockCacheEnvMB, "")
-	wantDefault := defaultColumnBlockCacheMaxBytes64
-	if strconv.IntSize < 64 {
-		wantDefault = defaultColumnBlockCacheMaxBytes32
-	}
+	wantDefault := defaultColumnBlockCacheMaxBytes()
 	if got := columnBlockCacheMaxBytesFromEnv(); got != wantDefault {
 		t.Fatalf("default maxBytes=%d want %d", got, wantDefault)
 	}
@@ -1886,6 +1883,229 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 	if got := columnBlockCacheMaxBytesFromEnv(); got != 0 {
 		t.Fatalf("env disable=%d want 0", got)
 	}
+}
+
+func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("64-bit container memory limit test")
+	}
+
+	// Verify parser handles cgroup v2 "max", valid integers, and cgroup v1 unlimited sentinels.
+	if got := parseCgroupMemoryLimitBytes("max\n"); got != 0 {
+		t.Fatalf("parseCgroupMemoryLimitBytes(max)=%d want 0", got)
+	}
+	if got := parseCgroupMemoryLimitBytes("9223372036854771712\n"); got != 0 {
+		t.Fatalf("parseCgroupMemoryLimitBytes(v1 sentinel)=%d want 0", got)
+	}
+	if got := parseCgroupMemoryLimitBytes("4294967296\n"); got != 4<<30 {
+		t.Fatalf("parseCgroupMemoryLimitBytes(4GiB)=%d want %d", got, int64(4<<30))
+	}
+
+	// Simulate a 384 GiB host running a small 4 GiB cgroup v2 container without GOMEMLIMIT.
+	v2Files := map[string]string{
+		"/sys/fs/cgroup/memory.max": "4294967296\n",
+	}
+	cgLimit := detectCgroupMemoryLimitBytesWithReader(func(p string) ([]byte, error) {
+		if v, ok := v2Files[p]; ok {
+			return []byte(v), nil
+		}
+		return nil, fmt.Errorf("not found: %s", p)
+	})
+	if cgLimit != 4<<30 {
+		t.Fatalf("v2 cgLimit=%d want 4 GiB", cgLimit)
+	}
+	effHost := resolveEffectiveHostMemoryBytes(384<<30, cgLimit)
+	if effHost != 4<<30 {
+		t.Fatalf("effectiveHostMem=%d want 4 GiB", effHost)
+	}
+	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effHost, math.MaxInt64); got != 1<<30 {
+		t.Fatalf("4GiB container block cache default=%d (%d MiB) want 1 GiB", got, got>>20)
+	}
+	if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(effHost, math.MaxInt64); got != 1<<30 {
+		t.Fatalf("4GiB container mmap pool default=%d (%d MiB) want 1 GiB", got, got>>20)
+	}
+
+	// Simulate a 384 GiB host running a 16 GiB nested cgroup v2 slice (with root "max").
+	nestedV2 := map[string]string{
+		"/sys/fs/cgroup/memory.max":                       "max\n",
+		"/proc/self/cgroup":                               "0::/kubepods.slice/pod123\n",
+		"/sys/fs/cgroup/kubepods.slice/pod123/memory.max": "17179869184\n",
+	}
+	cgNested := detectCgroupMemoryLimitBytesWithReader(func(p string) ([]byte, error) {
+		if v, ok := nestedV2[p]; ok {
+			return []byte(v), nil
+		}
+		return nil, fmt.Errorf("not found: %s", p)
+	})
+	if cgNested != 16<<30 {
+		t.Fatalf("nested v2 cgLimit=%d want 16 GiB", cgNested)
+	}
+	effNested := resolveEffectiveHostMemoryBytes(384<<30, cgNested)
+	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effNested, math.MaxInt64); got != 1536<<20 {
+		t.Fatalf("16GiB container block cache default=%d want 1.5 GiB", got)
+	}
+	if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(effNested, math.MaxInt64); got != 2<<30 {
+		t.Fatalf("16GiB container mmap pool default=%d want 2 GiB", got)
+	}
+
+	// Simulate cgroup v1 64 GiB container on a 384 GiB host.
+	v1Files := map[string]string{
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes": "68719476736\n",
+	}
+	cgV1 := detectCgroupMemoryLimitBytesWithReader(func(p string) ([]byte, error) {
+		if v, ok := v1Files[p]; ok {
+			return []byte(v), nil
+		}
+		return nil, fmt.Errorf("not found: %s", p)
+	})
+	if cgV1 != 64<<30 {
+		t.Fatalf("v1 cgLimit=%d want 64 GiB", cgV1)
+	}
+	effV1 := resolveEffectiveHostMemoryBytes(384<<30, cgV1)
+	if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(effV1, math.MaxInt64); got != 8<<30 {
+		t.Fatalf("64GiB container block cache default=%d want 8 GiB", got)
+	}
+	if got := resolveDefaultColumnAssetMmapPoolMaxBytesWithInputs(effV1, math.MaxInt64); got != 16<<30 {
+		t.Fatalf("64GiB container mmap pool default=%d want 16 GiB", got)
+	}
+}
+
+func TestColumnBlockCache_UnsampledHitStrictlyNewerAcrossShards(t *testing.T) {
+	cache := newColumnBlockCacheWithShardCount(16<<20, 64)
+	defer cache.Close()
+
+	makeGran := func() *columnBlockCachedGranule {
+		vals := make([]int64, 2048) // ~16 KiB
+		vals[0] = int64(1) << 40
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	g := makeGran()
+	cid := cache.internCol("c")
+
+	// Pick two keys in DISTINCT shards where shard(keyA) < shard(keyB) to also
+	// exercise scan-order bias (keyA is visited before keyB in shard index order).
+	var keyA, keyB columnBlockCompactKey
+	var hashA uint64
+	found := false
+	for idA := uint32(1); idA < 500 && !found; idA++ {
+		cpA := cache.internPartKey(i5BlockCachePartKey("/tmp/p04_2shard_order", "ns", idA, 0))
+		kA := columnBlockCompactKey{part: cpA, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+		sA := cache.shardIndexCompact(kA)
+		for idB := idA + 1; idB < 500; idB++ {
+			cpB := cache.internPartKey(i5BlockCachePartKey("/tmp/p04_2shard_order", "ns", idB, 0))
+			kB := columnBlockCompactKey{part: cpB, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+			sB := cache.shardIndexCompact(kB)
+			if sA < sB {
+				keyA, keyB = kA, kB
+				hashA = hashColumnBlockPartPrefix(cpA)
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatal("failed to find distinct shards with sA < sB")
+	}
+
+	// Insert A first (even seq 2k), then insert B (even seq 2k+2).
+	if !cache.putGranuleCompact(keyA, g) {
+		t.Fatal("put keyA failed")
+	}
+	if !cache.putGranuleCompact(keyB, g) {
+		t.Fatal("put keyB failed")
+	}
+
+	// One unsampled hit on A (hit #1 -> accessClock.Load() | 1 = 2k+3 > 2k+2)
+	// with zero global atomic RMW must make A strictly newer than untouched B.
+	clockBefore := cache.accessClock.Load()
+	if _, ok := cache.getGranuleCompactWithPartHash(hashA, keyA); !ok {
+		t.Fatal("expected hit on keyA")
+	}
+	if cache.accessClock.Load() != clockBefore {
+		t.Fatalf("expected unsampled hit not to advance accessClock: before=%d after=%d", clockBefore, cache.accessClock.Load())
+	}
+
+	// Trim exactly one entry: untouched B must be evicted and touched A must survive!
+	freed := cache.evictColdBytes(g.approxBytes, 0)
+	if freed != g.approxBytes {
+		t.Fatalf("evictColdBytes freed=%d want %d", freed, g.approxBytes)
+	}
+	if _, ok := cache.getGranuleCompact(keyA); !ok {
+		t.Fatal("touched keyA was evicted instead of untouched keyB")
+	}
+	if _, ok := cache.getGranuleCompact(keyB); ok {
+		t.Fatal("untouched keyB survived instead of being evicted")
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_EvictColdBytesInvalidatesResumeCursorOnHitMove(t *testing.T) {
+	// 960 KiB -> 1 shard. Insert 65 oversized granules (big[0..64]) and 1 small
+	// fitting granule (small), then touch big[64] and small via unsampled hits so
+	// both share the exact same odd lastAccess (2k|1) with order tail -> big[0..63]
+	// -> big[64] -> small (head). Between Pass 0 (which pauses with resumeIdx=big[64])
+	// and Pass 1, an unsampled hit moves big[64] to head with the SAME lastAccess.
+	// moveSeq validation must detect the move, restart from tail, and evict small!
+	cache := newColumnBlockCache(960 << 10)
+	defer cache.Close()
+	if len(cache.shards) != 1 {
+		t.Fatalf("expected 1 shard, got %d", len(cache.shards))
+	}
+
+	makeGran := func(numInt64s int) *columnBlockCachedGranule {
+		vals := make([]int64, numInt64s)
+		vals[0] = int64(1) << 40
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	gBig := makeGran((10 << 10) / 8)
+	gSmall := makeGran((4 << 10) / 8)
+	cid := cache.internCol("resume_move")
+
+	const numBig = 65
+	bigKeys := make([]columnBlockCompactKey, numBig)
+	for i := 0; i < numBig; i++ {
+		cp := cache.internPartKey(i5BlockCachePartKey("/tmp/p04_resume_move", "ns", uint32(1+i), 0))
+		bigKeys[i] = columnBlockCompactKey{part: cp, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+		if !cache.putGranuleCompact(bigKeys[i], gBig) {
+			t.Fatalf("put big[%d] failed", i)
+		}
+	}
+	smallCP := cache.internPartKey(i5BlockCachePartKey("/tmp/p04_resume_move", "ns", 1000, 0))
+	smallKey := columnBlockCompactKey{part: smallCP, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+	if !cache.putGranuleCompact(smallKey, gSmall) {
+		t.Fatal("put small failed")
+	}
+
+	// Give big[64] and small identical odd lastAccess while keeping big[64] older than small.
+	if _, ok := cache.getGranuleCompact(bigKeys[64]); !ok {
+		t.Fatal("initial touch big[64] missed")
+	}
+	if _, ok := cache.getGranuleCompact(smallKey); !ok {
+		t.Fatal("initial touch small missed")
+	}
+
+	var movedOnce atomic.Bool
+	cache.testEvictColdPassHook = func(pass int) {
+		if pass == 0 && movedOnce.CompareAndSwap(false, true) {
+			// Unsampled hit keeps big[64].lastAccess identical (same accessClock | 1)
+			// while moving big[64] to shard.head and bumping moveSeq.
+			if _, ok := cache.getGranuleCompact(bigKeys[64]); !ok {
+				t.Errorf("pass-0 hook hit on big[64] missed")
+			}
+		}
+	}
+
+	freed := cache.evictColdBytes(gSmall.approxBytes, gSmall.approxBytes+1024)
+	if !movedOnce.Load() {
+		t.Fatal("expected pass-0 hook to fire")
+	}
+	if freed != gSmall.approxBytes {
+		t.Fatalf("evictColdBytes freed=%d want %d (stale resume cursor skipped eligible small entry)", freed, gSmall.approxBytes)
+	}
+	if _, ok := cache.getGranuleCompact(smallKey); ok {
+		t.Fatal("expected eligible small entry to be evicted after resume cursor invalidation")
+	}
+	assertColumnBlockCacheInvariants(t, cache)
 }
 
 func TestColumnBlockCache_ShardCountScaling(t *testing.T) {

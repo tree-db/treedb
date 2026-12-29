@@ -1494,6 +1494,105 @@ func TestColumnAssetMmapPool_HighConcurrencyRaceStress(t *testing.T) {
 	}
 }
 
+func TestColumnAssetMmapPool_Below75PctHitPreservesRecencyOnLargeInsertEviction(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "p04_clock_recency_ns"
+
+	// Mirror the 100 MiB cap / 20 + 20 + 70 MiB scenario at 100 KiB scale:
+	// two 20 KiB mappings (40% < 75% threshold, so hits skip Lock/MoveToFront
+	// and only set the CLOCK second-chance referenced bit), followed by a 70 KiB
+	// mapping that jumps mappedBytes to 110 KiB > 100 KiB.
+	const (
+		capBytes   int64 = 100 << 10
+		smallBytes int   = 20 << 10
+		largeBytes int   = 70 << 10
+	)
+	pOlder := bytes.Repeat([]byte("A"), smallBytes)
+	pNewer := bytes.Repeat([]byte("B"), smallBytes)
+	pLarge := bytes.Repeat([]byte("C"), largeBytes)
+
+	refOlder, pathOlder := i2MmapPoolCreateSegment(t, root, namespace, 1, pOlder)
+	refNewer, pathNewer := i2MmapPoolCreateSegment(t, root, namespace, 2, pNewer)
+	refLarge, pathLarge := i2MmapPoolCreateSegment(t, root, namespace, 3, pLarge)
+
+	pool := newColumnAssetMmapSegmentPool(64, capBytes)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+		st := pool.stats()
+		if st.LiveMappings != 0 || st.ActiveRefs != 0 || st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+			t.Fatalf("resource leak after Close: %+v", st)
+		}
+	}()
+
+	// Load older (20 KiB) then newer (20 KiB): 40 KiB total (40% < 75%).
+	lOlder, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("acquire older: %v", err)
+	}
+	if err := lOlder.Release(); err != nil {
+		t.Fatalf("release older: %v", err)
+	}
+	lNewer, err := pool.acquire(root, namespace, refNewer.FileID, pathNewer)
+	if err != nil {
+		t.Fatalf("acquire newer: %v", err)
+	}
+	if err := lNewer.Release(); err != nil {
+		t.Fatalf("release newer: %v", err)
+	}
+
+	// Hit + release the older mapping while well below 75% capacity.
+	lOlderHit, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("hit acquire older: %v", err)
+	}
+	if err := lOlderHit.Release(); err != nil {
+		t.Fatalf("hit release older: %v", err)
+	}
+
+	// Insert 70 KiB mapping (40 + 70 = 110 KiB > 100 KiB): must evict the
+	// untouched newer mapping and keep the just-hit older mapping resident!
+	lLarge, err := pool.acquire(root, namespace, refLarge.FileID, pathLarge)
+	if err != nil {
+		t.Fatalf("acquire large: %v", err)
+	}
+	if err := lLarge.Release(); err != nil {
+		t.Fatalf("release large: %v", err)
+	}
+
+	st := pool.stats()
+	if st.Evictions != 1 || st.ActiveEntries != 2 || st.MappedBytes != int64(smallBytes+largeBytes) {
+		t.Fatalf("unexpected stats after large insert eviction: %+v", st)
+	}
+
+	// Re-acquiring the just-hit older mapping must be a cache HIT (no new mmap).
+	beforeOlder := pool.stats()
+	lOlderCheck, err := pool.acquire(root, namespace, refOlder.FileID, pathOlder)
+	if err != nil {
+		t.Fatalf("re-acquire older: %v", err)
+	}
+	if err := lOlderCheck.Release(); err != nil {
+		t.Fatalf("release older check: %v", err)
+	}
+	afterOlder := pool.stats()
+	if afterOlder.Hits != beforeOlder.Hits+1 || afterOlder.Mmaps != beforeOlder.Mmaps {
+		t.Fatalf("expected just-hit older mapping to survive eviction: before=%+v after=%+v", beforeOlder, afterOlder)
+	}
+
+	// Confirm the untouched newer mapping was the evicted victim (not in entries).
+	pool.mu.RLock()
+	_, newerResident := pool.entries[filepath.Clean(pathNewer)]
+	pool.mu.RUnlock()
+	if newerResident {
+		t.Fatal("expected untouched newer mapping to be evicted instead of just-hit older mapping")
+	}
+}
+
 func BenchmarkColumnAssetMmapPool_ParallelHits(b *testing.B) {
 	if !i2MmapPoolPlatformSupportsMmap() {
 		b.Skip("mmap pooling requires unix platform")

@@ -2287,6 +2287,103 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnReadBackAtomicPut(t *testing.T)
 	}
 }
 
+type weakHeadRangeBackend struct {
+	inner     *MemoryBackend
+	seenWant  string
+	rangeETag string
+	rangeErr  error
+}
+
+func (b *weakHeadRangeBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *weakHeadRangeBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *weakHeadRangeBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *weakHeadRangeBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *weakHeadRangeBackend) SelfVerifiesRange() bool { return true }
+func (b *weakHeadRangeBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.seenWant = expectedETag
+	if b.rangeErr != nil {
+		return RangeResponse{}, b.rangeErr
+	}
+	rr, err := b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err == nil {
+		rr.ETag = b.rangeETag
+	}
+	return rr, err
+}
+
+type anonIfaceEmbedWrapper struct {
+	Backend
+}
+
+func TestVerifyExisting_Review6539604026EdgeCases(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J2w23 / w25 / w29 / w3D / w3K
+	ctx := context.Background()
+	data := []byte("review-6539604026-payload")
+	sha := sha256HexBytes(data)
+
+	// (a) Weak HEAD ETag must not pin range verification; binds first strong range ETag.
+	bWeakHead := &weakHeadRangeBackend{inner: NewMemoryBackend(), rangeETag: `"strong-from-range"`}
+	if err := bWeakHead.Put(ctx, "k", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	got, err := verifyExistingObjectWithRangeSHA256(ctx, bWeakHead, bWeakHead, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data)), ETag: `W/"weak-head"`}, true)
+	if err != nil || got != `"strong-from-range"` || bWeakHead.seenWant != "" {
+		t.Fatalf("weak HEAD got=(%q, %v) seenWant=%q, want (\"strong-from-range\", nil, \"\")", got, err, bWeakHead.seenWant)
+	}
+
+	// (b) !requireETag + range ErrUnsupported falls back to plain Get.
+	bUnsup := &weakHeadRangeBackend{inner: NewMemoryBackend(), rangeErr: errors.ErrUnsupported}
+	if err := bUnsup.Put(ctx, "k", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := verifyExistingObjectWithRangeSHA256(ctx, bUnsup, bUnsup, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, false); err != nil || got != "" {
+		t.Fatalf("range ErrUnsupported metadata got=(%q, %v), want (\"\", nil)", got, err)
+	}
+
+	// (c) Weak range response ETag discards partial verification and falls back to full read.
+	bWeakResp := &weakHeadRangeBackend{inner: NewMemoryBackend(), rangeETag: `W/"weak-range"`}
+	if err := bWeakResp.Put(ctx, "k", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := verifyExistingObjectWithRangeSHA256(ctx, bWeakResp, bWeakResp, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, false); err != nil || got != "" {
+		t.Fatalf("weak range ETag metadata got=(%q, %v), want (\"\", nil)", got, err)
+	}
+
+	// (d) Encoded 206 falls back to full read for !requireETag, rejected for requireETag.
+	bEnc := &weakHeadRangeBackend{inner: NewMemoryBackend(), rangeErr: fmt.Errorf("%w: \"zstd\"", rangehttp.ErrContentEncoding)}
+	if err := bEnc.Put(ctx, "k", data, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := verifyExistingObjectWithRangeSHA256(ctx, bEnc, bEnc, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, false); err != nil || got != "" {
+		t.Fatalf("encoded 206 metadata got=(%q, %v), want (\"\", nil)", got, err)
+	}
+	if _, err := verifyExistingObjectWithRangeSHA256(ctx, bEnc, bEnc, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, true); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("encoded 206 requireETag err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// (e) Anonymous interface field wrapping a cyclic *FailoverBackend is inspected safely.
+	cyc := anonIfaceEmbedWrapper{}
+	cycFB, err := NewFailoverBackend(&cyc, NewMemoryBackend(), FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	cyc.Backend = cycFB
+	if fb := embeddedFailoverBackend(&cyc); fb != cycFB {
+		t.Fatalf("embeddedFailoverBackend(anonIface) = %v, want %v", fb, cycFB)
+	}
+	if cycFB.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == false on anonymous interface cycle")
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

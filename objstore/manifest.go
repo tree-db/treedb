@@ -491,6 +491,19 @@ func embeddedFailoverBackendSeen(b Backend, seenPtrs map[uintptr]struct{}) *Fail
 				return fb
 			}
 		}
+		if f.Type.Kind() == reflect.Interface && !fv.IsNil() {
+			elem := fv.Elem()
+			if elem.IsValid() && elem.Type() == fbType && !elem.IsNil() {
+				if fb, ok := elem.Interface().(*FailoverBackend); ok {
+					return fb
+				}
+			}
+			if inner, ok := fv.Interface().(Backend); ok {
+				if fb := embeddedFailoverBackendSeen(inner, seenPtrs); fb != nil {
+					return fb
+				}
+			}
+		}
 		if f.Type.Kind() == reflect.Struct || (f.Type.Kind() == reflect.Pointer && !fv.IsNil()) {
 			if inner, ok := fv.Interface().(Backend); ok {
 				if fb := embeddedFailoverBackendSeen(inner, seenPtrs); fb != nil {
@@ -642,7 +655,10 @@ func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
 }
 
 func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, error) {
-	verifiedETag := meta.ETag
+	var verifiedETag string
+	if isStrongETag(meta.ETag) {
+		verifiedETag = normalizeETag(meta.ETag)
+	}
 	h := sha256.New()
 	for off := int64(0); off < expectedSize; {
 		if ctx != nil {
@@ -659,6 +675,9 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
 				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 			}
+			if !requireETag && (errors.Is(vrErr, errors.ErrUnsupported) || errors.Is(vrErr, rangehttp.ErrContentEncoding)) {
+				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, false)
+			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
 				if strings.Contains(vrErr.Error(), "got 200") {
 					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
@@ -670,12 +689,13 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		if resp.TotalSize != expectedSize {
 			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 		}
-		if resp.ETag == "" {
+		respETag := normalizeETag(resp.ETag)
+		if !isStrongETag(respETag) {
 			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 		}
 		if verifiedETag == "" {
-			verifiedETag = resp.ETag
-		} else if !etagsMatch(resp.ETag, verifiedETag) {
+			verifiedETag = respETag
+		} else if !etagsMatch(respETag, verifiedETag) {
 			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
 		}
 		if int64(len(resp.Data)) != chunkLen {

@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	ErrStale       = errors.New("objstore: remote snapshot stale")
-	ErrMissingETag = fmt.Errorf("%w: missing ETag", ErrStale)
-	ErrUnavailable = errors.New("remote range unavailable")
+	ErrStale           = errors.New("objstore: remote snapshot stale")
+	ErrMissingETag     = fmt.Errorf("%w: missing ETag", ErrStale)
+	ErrContentEncoding = fmt.Errorf("%w: unexpected content encoding", ErrStale)
+	ErrUnavailable     = errors.New("remote range unavailable")
 )
 
 type Result struct {
@@ -67,7 +68,7 @@ func Read(ctx context.Context, offset, length, size int64, etag string, fetch Fe
 
 func validate(resp *http.Response, offset, end, size int64, etag string) (Result, error) {
 	if enc := resp.Header.Get("Content-Encoding"); resp.Uncompressed || enc != "" && !strings.EqualFold(enc, "identity") {
-		return Result{}, fmt.Errorf("%w: unexpected encoding %q", ErrStale, enc)
+		return Result{}, fmt.Errorf("%w: %q", ErrContentEncoding, enc)
 	}
 	start, last, total, err := parseContentRange(resp.Header.Get("Content-Range"))
 	if err != nil {

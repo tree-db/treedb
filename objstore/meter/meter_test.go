@@ -3640,3 +3640,64 @@ func TestStageIncrementalSnapshot_MeteredSelfVerifyingWeakFullUsesRange(t *testi
 		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
 	}
 }
+
+type routedUnsupSVFallbackInner struct {
+	selfVerifyingWeakFullMeterInner
+}
+
+func (b *routedUnsupSVFallbackInner) GetRangeVerifiedRouted(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, errors.ErrUnsupported
+}
+
+func TestStageIncrementalSnapshot_MeteredRoutedRangeUnsupFallsBackToSV(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J2w3G: when GetRangeVerifiedRouted returns ErrUnsupported,
+	// MeteredBackend.getRangeVerifiedRouted falls through to
+	// SelfVerifyingRangeBackend.GetRangeVerified.
+	ctx := context.Background()
+	segData := []byte("metered-routed-unsup-sv-fallback")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-routed-unsup-sv")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inner := &routedUnsupSVFallbackInner{
+		selfVerifyingWeakFullMeterInner: selfVerifyingWeakFullMeterInner{inner: objstore.NewMemoryBackend()},
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := inner.Put(ctx, segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	wrapped, mb := WrapBackend(inner, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-routed-unsup-sv",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-metered-sv"` || inner.rangeCalls != 1 {
+		t.Fatalf("RemoteSegments=%+v rangeCalls=%d, want ETag \"strong-metered-sv\" and rangeCalls=1", m.RemoteSegments, inner.rangeCalls)
+	}
+	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}

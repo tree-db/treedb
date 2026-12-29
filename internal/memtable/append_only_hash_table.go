@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -71,8 +72,9 @@ type appendOnlyHashSlot struct {
 // removing keys from the latest index, slots are never deleted individually;
 // overwrites update entryPlus1 in place.
 type appendOnlyHashIndex struct {
-	slots []appendOnlyHashSlot
-	count int
+	slots     []appendOnlyHashSlot
+	count     int
+	relocated atomic.Uint64
 }
 
 func appendOnlyHashMaxLoad(capacity int) int {
@@ -149,6 +151,7 @@ func (t *appendOnlyHashIndex) grow(newCap int) {
 	if newCap < appendOnlyHashMinCap {
 		newCap = appendOnlyHashMinCap
 	}
+	relocated := uint64(t.count)
 	newSlots := getAppendOnlyHashSlots(newCap)
 	mask := uint64(newCap - 1)
 	for _, slot := range t.slots {
@@ -163,6 +166,7 @@ func (t *appendOnlyHashIndex) grow(newCap int) {
 	}
 	oldSlots := t.slots
 	t.slots = newSlots
+	t.relocated.Add(relocated)
 	putAppendOnlyHashSlots(oldSlots)
 }
 

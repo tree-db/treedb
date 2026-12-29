@@ -670,6 +670,8 @@ func (m *AppendOnly) SetLazyLatestIndex(enabled bool) {
 	m.lazyLatest = enabled
 	if !enabled && !m.ordered && m.latestDirty {
 		m.syncLatestIndexLocked()
+	} else if enabled && !m.frozen && !m.ordered && len(m.sortedRuns) == 0 && !m.hasPointReaders.Load() {
+		m.reserveLazyLatestHeadroomLocked()
 	}
 	m.mu.Unlock()
 }
@@ -681,6 +683,15 @@ func (m *AppendOnly) LatestIndexEntriesBuilt() uint64 {
 		return 0
 	}
 	return m.latestIndexBuiltEntries.Load()
+}
+
+// LatestIndexRelocatedEntries returns the number of existing hash-index entries
+// rehashed across appendOnlyHashIndex.grow calls in the table's current generation.
+func (m *AppendOnly) LatestIndexRelocatedEntries() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.latest.relocated.Load()
 }
 
 // PreferSortedPointProbes reports whether a sorted batch of point probes should
@@ -2040,8 +2051,10 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 		// the accumulated run entries already reach the dirty-tail cap, sync the
 		// hash index immediately so the unindexed tail always stays strictly below
 		// AppendOnlyLazyLatestMaxDirtyEntries.
-		if !m.lazyLatest || m.hasPointReaders.Load() || m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
+		if !m.lazyLatest || m.hasPointReaders.Load() {
 			m.syncLatestIndexLocked()
+		} else if m.count >= AppendOnlyLazyLatestMaxDirtyEntries {
+			m.syncLatestIndexWithHeadroomLocked(true)
 		}
 	}
 }
@@ -2259,7 +2272,22 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 	m.syncLatestIndexLocked()
 }
 
+func (m *AppendOnly) reserveLazyLatestHeadroomLocked() {
+	if cur := m.latest.len(); cur > 0 {
+		need := cur + AppendOnlyLazyLatestMaxDirtyEntries
+		if need > cur {
+			m.latest.reserve(need)
+		}
+	} else if m.latest.cap() > 0 {
+		m.latest.reserve(AppendOnlyLazyLatestMaxDirtyEntries)
+	}
+}
+
 func (m *AppendOnly) syncLatestIndexLocked() int {
+	return m.syncLatestIndexWithHeadroomLocked(false)
+}
+
+func (m *AppendOnly) syncLatestIndexWithHeadroomLocked(reserveNextDirtyBatch bool) int {
 	m.clearSortedRunsLocked()
 	if m.count == 0 {
 		m.latest.clear()
@@ -2294,11 +2322,25 @@ func (m *AppendOnly) syncLatestIndexLocked() int {
 				reserve = hint
 			}
 		}
+		if reserve < built {
+			reserve = built
+		}
 		if existing := m.latest.len(); existing > 0 {
-			need := existing + built
-			if need > existing {
-				m.latest.reserve(need)
+			if reserveNextDirtyBatch {
+				need := existing + built
+				if need+AppendOnlyLazyLatestMaxDirtyEntries > need {
+					need += AppendOnlyLazyLatestMaxDirtyEntries
+				}
+				if need > existing {
+					m.latest.reserve(need)
+				}
 			}
+		} else if m.latest.cap() > 0 {
+			initNeed := reserve
+			if reserveNextDirtyBatch && initNeed < built+AppendOnlyLazyLatestMaxDirtyEntries {
+				initNeed = built + AppendOnlyLazyLatestMaxDirtyEntries
+			}
+			m.latest.reserve(initNeed)
 		}
 		active := m.entries[:m.count]
 		keyChunks := m.keyArena.chunks
@@ -2315,6 +2357,9 @@ func (m *AppendOnly) syncLatestIndexLocked() int {
 			m.latest.set(active, keyChunks, extKeys, k, i, reserve)
 		}
 		m.latestIndexBuiltEntries.Add(uint64(built))
+	}
+	if reserveNextDirtyBatch {
+		m.reserveLazyLatestHeadroomLocked()
 	}
 	m.latestIndexedCount = m.count
 	m.latestDirty = false
@@ -2619,7 +2664,7 @@ func (m *AppendOnly) finalizeAppendedEntryLocked(idx int, ent *appendOnlyEntry, 
 	if m.lazyLatest && !m.hasPointReaders.Load() {
 		m.latestDirty = m.latestIndexedCount < m.count
 		if m.count-m.latestIndexedCount >= AppendOnlyLazyLatestMaxDirtyEntries {
-			m.syncLatestIndexLocked()
+			m.syncLatestIndexWithHeadroomLocked(true)
 		}
 		m.clearSnapshotLocked()
 		return ent
@@ -4083,6 +4128,7 @@ func (m *AppendOnly) release(poolEntries, clearConfig bool) {
 	m.baseEntriesLen = 0
 	m.orderedKey64 = nil
 	m.latest.drop()
+	m.latest.relocated.Store(0)
 	m.latest64 = nil
 	m.sortedRuns = nil
 	m.runCursorBuf = nil
@@ -4229,11 +4275,13 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	// tables after one-off spikes.
 	if !retainObserved || (oldCount > 0 && oldCount >= appendOnlyResetDropThresholdEntries) || m.latest.cap() >= appendOnlyResetDropThresholdEntries*2 {
 		m.latest.drop()
+		m.latest.relocated.Store(0)
 		m.latest64 = nil
 	} else {
 		m.latest.clear()
 		clear(m.latest64)
 	}
+	m.latest.relocated.Store(0)
 	m.clearSortedRunsLocked()
 	// Snapshot/index buffers are only needed for unordered memtables; drop large
 	// ones on reset to keep post-spike memory bounded.

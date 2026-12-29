@@ -1349,3 +1349,93 @@ func TestAppendOnlyLazyLatestBoundsSynchronousReadWorkAcrossRotatedGenerations(t
 		t.Fatalf("second point miss triggered unexpected index work: mutDelta=%d frozDelta=%d", mutAfter2-mutAfter, frozAfter2-frozAfter)
 	}
 }
+
+func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *testing.T) {
+	// 44 * 4096 = 180,224 distinct non-8-byte keys sits just below 262,144 * 0.7 = 183,500.
+	// Appending another 3,277 keys (< 4,096 dirty tail) crosses 183,500 (to 183,501).
+	// Write-path sync at 180,224 must pre-reserve headroom for the upcoming dirty batch so
+	// neither revision-aware point lookups nor Freeze() resize/rehash the hash index.
+	const (
+		writeSyncedEntries = 44 * AppendOnlyLazyLatestMaxDirtyEntries // 180,224
+		dirtyTailEntries   = 3277                                     // total = 183,501 > 183,500
+		totalEntries       = writeSyncedEntries + dirtyTailEntries
+	)
+
+	populateNearLoadLimit := func(t *testing.T) *AppendOnly {
+		t.Helper()
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var keyBuf [12]byte
+		copy(keyBuf[:4], "k12:")
+		val := []byte("v")
+		for i := totalEntries; i >= 1; i-- {
+			binary.BigEndian.PutUint64(keyBuf[4:], uint64(i))
+			k := keyBuf[:]
+			mt.SetEntryWithRevisionHash(k, val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(k))
+		}
+		return mt
+	}
+
+	t.Run("revision_aware_point_lookup_does_not_resize", func(t *testing.T) {
+		mt := populateNearLoadLimit(t)
+		mt.mu.RLock()
+		capBefore := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtBefore := mt.LatestIndexEntriesBuilt()
+		relocBefore := mt.LatestIndexRelocatedEntries()
+
+		missKey := []byte("k12:missing!")
+		if _, _, _, _, found := mt.GetEntryWithRevisionHash(missKey, xxhash.Sum64(missKey)); found {
+			t.Fatal("unexpected hit on missing key")
+		}
+		if _, _, _, _, found := mt.GetEntryWithRevision(missKey); found {
+			t.Fatal("unexpected hit on GetEntryWithRevision")
+		}
+
+		mt.mu.RLock()
+		capAfter := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtDelta := mt.LatestIndexEntriesBuilt() - builtBefore
+		relocDelta := mt.LatestIndexRelocatedEntries() - relocBefore
+		if capAfter != capBefore {
+			t.Fatalf("point lookup resized latest hash index: capBefore=%d capAfter=%d", capBefore, capAfter)
+		}
+		if builtDelta != dirtyTailEntries {
+			t.Fatalf("read-path builtDelta=%d, want %d", builtDelta, dirtyTailEntries)
+		}
+		if relocDelta != 0 {
+			t.Fatalf("first lazy point read triggered whole-index grow relocations: relocDelta=%d, want 0", relocDelta)
+		}
+	})
+
+	t.Run("freeze_does_not_resize", func(t *testing.T) {
+		mt := populateNearLoadLimit(t)
+		mt.mu.RLock()
+		capBefore := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtBefore := mt.LatestIndexEntriesBuilt()
+		relocBefore := mt.LatestIndexRelocatedEntries()
+
+		mt.Freeze()
+		if !mt.frozenFast.Load() {
+			t.Fatal("expected frozenFast=true after Freeze()")
+		}
+
+		mt.mu.RLock()
+		capAfter := mt.latest.cap()
+		mt.mu.RUnlock()
+		builtDelta := mt.LatestIndexEntriesBuilt() - builtBefore
+		relocDelta := mt.LatestIndexRelocatedEntries() - relocBefore
+		if capAfter != capBefore {
+			t.Fatalf("Freeze() resized latest hash index: capBefore=%d capAfter=%d", capBefore, capAfter)
+		}
+		if builtDelta != dirtyTailEntries {
+			t.Fatalf("Freeze() builtDelta=%d, want %d", builtDelta, dirtyTailEntries)
+		}
+		if relocDelta != 0 {
+			t.Fatalf("Freeze() triggered whole-index grow relocations: relocDelta=%d, want 0", relocDelta)
+		}
+	})
+}

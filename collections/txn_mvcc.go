@@ -11664,16 +11664,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				err = hookErr
 			}
 		}
+		if err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) {
+			m.attachSwapBackupPrivateStagingLeases(swapState.swaps, swapInstalled)
+		}
 		outcome.Installed = swapInstalled
 		swapState.result = outcome
-		mustRecord := err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
-		if mustRecord {
-			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
-			if csCaptured && (err == nil || outcome.Published) {
-				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps)
-				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
-			}
-		}
 		allSwapNames := swapCollectionAllNames(swapState.swaps)
 		needDetachFence := err == nil || outcome.Published || outcome.Ambiguous
 		if !needDetachFence && rollbackBackupRLS != nil {
@@ -11687,6 +11682,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.Release()
 				}
+			}
+		}
+		mustRecord := err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
+		if mustRecord {
+			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+			if csCaptured && (err == nil || outcome.Published) {
+				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps)
+				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
 			}
 		}
 		if needDetachFence {
@@ -12652,8 +12655,21 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			} else if errors.Is(publishErr, ErrCommitAmbiguous) {
 				swapOutcome.Ambiguous = true
 			}
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
+				m.attachSwapBackupPrivateStagingLeases(swapState.swaps, swapInstalled)
+			}
 			swapOutcome.Installed = swapInstalled
 			swapState.result = swapOutcome
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) {
+				for _, spec := range swapState.swaps {
+					if spec.ClearReplacementRLSIncarnation != 0 {
+						m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+					}
+					if spec.ReplacementLease != nil {
+						spec.ReplacementLease.Release()
+					}
+				}
+			}
 			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) && csCaptured {
 				m.emitSwapCollectionChangeEvents(swapState.swaps)
 				tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
@@ -12663,16 +12679,6 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 	}()
 	if swapState != nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
-		if replayIntent == nil && (publishErr == nil || swapOutcome.Published) {
-			for _, spec := range swapState.swaps {
-				if spec.ClearReplacementRLSIncarnation != 0 {
-					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
-				}
-				if spec.ReplacementLease != nil {
-					spec.ReplacementLease.Release()
-				}
-			}
-		}
 		swapDetachedBufs, swapDetachedWorkers = m.retireLegacySwappedCollectionsLocked(swapAllNames, swapLoaded, swapCoordsByName, swapDomainsByName)
 		swapRetirePending = true
 	}
@@ -13940,7 +13946,7 @@ func (e txnCollectionFreshnessExpectation) checkNativePointReads(
 	snap *backenddb.Snapshot,
 	valReader backenddb.NativePhysicalValueReader,
 ) (bool, error) {
-	if !e.active || !e.identityOnly || len(e.pointReads) == 0 {
+	if !e.active || len(e.pointReads) == 0 {
 		return false, nil
 	}
 	if err := e.checkPointReadKeyVerConflicts(); err != nil {

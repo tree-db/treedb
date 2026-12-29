@@ -56,3 +56,52 @@ func (m *NativeJSONManager) listCollectionsBounded(maxCollections int) (out []Co
 	})
 	return out, truncated, nil
 }
+
+type privateStagingCatalogEntry struct {
+	name        string
+	incarnation uint64
+}
+
+func (m *NativeJSONManager) listPrivateStagingCatalogEntries() (out []privateStagingCatalogEntry, resultErr error) {
+	if m == nil || m.db == nil {
+		return nil, backenddb.ErrClosed
+	}
+	capture, err := m.db.CaptureNativeSemanticState()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { resultErr = joinErrors(resultErr, capture.Close()) }()
+	base, ok := capture.State().(*nativeEngineVersion)
+	if capture.State() != nil && !ok {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if base == nil {
+		base, err = importNativeJSONCatalog(capture)
+		if base != nil {
+			defer func() {
+				record := base.Release()
+				base = nil
+				resultErr = joinErrors(resultErr, finishPrivateNative(record))
+			}()
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if base.names.Len() == 0 {
+		return nil, nil
+	}
+	base.names.Scan(func(_ string, collection *nativeCollectionState) bool {
+		if collection == nil || collection.schema == nil || collection.schema.meta == nil {
+			return true
+		}
+		if collection.schema.meta.PrivateStaging && collection.incarnation != 0 {
+			out = append(out, privateStagingCatalogEntry{
+				name:        collection.schema.meta.Name,
+				incarnation: collection.incarnation,
+			})
+		}
+		return true
+	})
+	return out, nil
+}

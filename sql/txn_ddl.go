@@ -2252,6 +2252,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	var cleanupBackups []struct {
 		name        string
 		incarnation uint64
+		lease       *collections.PrivateStagingLease
 		hasPolicy   bool
 	}
 	var newTempOwners []struct {
@@ -2566,6 +2567,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
 				ExpectedReplacementFreshness:   &freshCopy,
 				ReplacementLease:               stagedSwaps[i].tempLease,
+				FenceBackupPrivateStaging:      true,
 				PreserveTargetRLSOnBackup:      true,
 				ClearReplacementRLSIncarnation: stagedSwaps[i].tempIncarnation,
 			}
@@ -2631,14 +2633,17 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		for i, s := range stagedSwaps {
 			var bakInc uint64
+			var bakLease *collections.PrivateStagingLease
 			if i < len(swapRes.Installed) {
 				bakInc = swapRes.Installed[i].BackupIncarnation()
+				bakLease = swapRes.Installed[i].BackupLease()
 			}
 			cleanupBackups = append(cleanupBackups, struct {
 				name        string
 				incarnation uint64
+				lease       *collections.PrivateStagingLease
 				hasPolicy   bool
-			}{name: s.backupName, incarnation: bakInc})
+			}{name: s.backupName, incarnation: bakInc, lease: bakLease})
 			publishedInEarlyPhase[s.table] = true
 		}
 	} else {
@@ -2670,10 +2675,15 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// ownership even if sequence persistence or Phase 5/6 fails.
 	defer func() {
 		for _, bak := range cleanupBackups {
-			// DropCollectionIfIncarnation clears the backup's RLS policy
-			// atomically under its namespace lock when the matching incarnation
-			// is dropped; never clear by name after namespace locks are released.
-			_, dropErr := mgr.DropCollectionIfIncarnation(bak.name, bak.incarnation)
+			// Owned fenced backup leases drop atomically by incarnation (clearing
+			// backup RLS under namespace locks) and release the fence only once
+			// deletion is confirmed.
+			var dropErr error
+			if bak.lease != nil {
+				_, dropErr = bak.lease.Drop()
+			} else {
+				_, dropErr = mgr.DropCollectionIfIncarnation(bak.name, bak.incarnation)
+			}
 			if dropErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup backup %q: %w", bak.name, dropErr))
 			}

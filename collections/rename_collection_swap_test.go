@@ -3092,3 +3092,343 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 		})
 	}
 }
+
+func TestNativeSwap_RequireSnapshotFreshValidatesRetainedPointReads(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "rc_swap_target",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection target: %v", err)
+	}
+	targetCol, err := mgr.OpenCollection("rc_swap_target")
+	if err != nil {
+		t.Fatalf("OpenCollection target: %v", err)
+	}
+	if _, err := targetCol.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationReadCommitted,
+		TrackReadSet: true,
+	})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Track point read on k1 under READ COMMITTED.
+	if got, err := tx.Get("rc_swap_target", []byte("k1")); err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("tx.Get(k1) = (%q, %v), want ({v:1}, nil)", string(got), err)
+	}
+	// Direct write mutates k1 concurrently.
+	if matched, err := targetCol.Replace([]byte("k1"), []byte(`{"v":2}`)); err != nil || !matched {
+		t.Fatalf("direct Replace(k1) = (%v, %v)", matched, err)
+	}
+	// Refresh snapshot: whole-collection freshness advances to current state,
+	// while the retained point-read baseline for k1 remains stale.
+	if err := tx.RefreshSnapshot(); err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	if _, err := tx.Get("rc_swap_target", []byte("k2")); err != nil {
+		t.Fatalf("tx.Get(k2) after refresh: %v", err)
+	}
+
+	replCol, replInc, existed, replLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+		Name:    "rc_swap_repl",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil || existed || replCol == nil || replInc == 0 || replLease == nil {
+		t.Fatalf("CreatePrivateStagingCollection = (%v, %d, %v, %v, %v)", replCol, replInc, existed, replLease, err)
+	}
+	defer func() { _, _ = replLease.Drop() }()
+	if _, err := replCol.Insert([]byte("k1"), []byte(`{"v":999}`)); err != nil {
+		t.Fatalf("replCol.Insert: %v", err)
+	}
+
+	res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+		Target:                         "rc_swap_target",
+		Replacement:                    "rc_swap_repl",
+		Backup:                         "rc_swap_bak",
+		RequireSnapshotFresh:           true,
+		ExpectedReplacementIncarnation: replInc,
+		ReplacementLease:               replLease,
+	}})
+	if !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("SwapCollectionsIfTxFresh with stale retained point read = (res=%+v, err=%v), want ErrTxnConflict", res, err)
+	}
+	if res.Published {
+		t.Fatalf("conflicting swap must not publish: res=%+v", res)
+	}
+	gotAfter, err := targetCol.Get([]byte("k1"))
+	if err != nil || string(gotAfter) != `{"v":2}` {
+		t.Fatalf("target k1 after rejected swap = (%q, %v), want ({v:2}, nil)", string(gotAfter), err)
+	}
+}
+
+func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		for _, transactional := range []bool{false, true} {
+			kind := "standalone"
+			if transactional {
+				kind = "transactional"
+			}
+			t.Run(mode+"_"+kind, func(t *testing.T) {
+				m, _, cleanup := openSwapTestManager(t, legacy)
+				defer cleanup()
+				if _, err := m.CreateCollection(&CollectionMeta{
+					Name:    "cs_target",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				tCol, err := m.OpenCollection("cs_target")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := tCol.Insert([]byte("a"), []byte(`{"v":1}`)); err != nil {
+					t.Fatalf("Insert target: %v", err)
+				}
+				if err := tCol.Flush(); err != nil {
+					t.Fatalf("Flush target: %v", err)
+				}
+
+				watchCtx := WithPrincipal(context.Background(), Principal{TenantID: "t1", AllowBypass: true})
+				watch, err := m.Watch(watchCtx, WatchOptions{})
+				if err != nil {
+					t.Fatalf("Watch: %v", err)
+				}
+				defer func() { _ = watch.Close() }()
+
+				replCol, replInc, existed, replLease, err := m.CreatePrivateStagingCollection(CollectionMeta{
+					Name:    "cs_repl_stage",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				})
+				if err != nil || existed || replCol == nil || replInc == 0 || replLease == nil {
+					t.Fatalf("CreatePrivateStagingCollection = (%v, %d, %v, %v, %v)", replCol, replInc, existed, replLease, err)
+				}
+				if _, err := replCol.Insert([]byte("b"), []byte(`{"v":2}`)); err != nil {
+					t.Fatalf("Insert staging: %v", err)
+				}
+				if err := replCol.Flush(); err != nil {
+					t.Fatalf("Flush staging: %v", err)
+				}
+
+				spec := CollectionSwapSpec{
+					Target:                         "cs_target",
+					Replacement:                    "cs_repl_stage",
+					Backup:                         "cs_bak",
+					ExpectedReplacementIncarnation: replInc,
+					ReplacementLease:               replLease,
+					FenceBackupPrivateStaging:      true,
+				}
+				var res SwapCollectionsResult
+				if transactional {
+					tx, err := m.BeginTransaction()
+					if err != nil {
+						t.Fatalf("BeginTransaction: %v", err)
+					}
+					if _, err := tx.Get("cs_target", []byte("a")); err != nil {
+						_ = tx.Abort()
+						t.Fatalf("tx.Get: %v", err)
+					}
+					res, err = tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{spec})
+					if err != nil || !res.Published {
+						t.Fatalf("CommitWithCollectionSwaps = (res=%+v, err=%v)", res, err)
+					}
+				} else {
+					res, err = m.SwapCollections([]CollectionSwapSpec{spec})
+					if err != nil || !res.Published {
+						t.Fatalf("SwapCollections = (res=%+v, err=%v)", res, err)
+					}
+				}
+				if len(res.Installed) == 1 && res.Installed[0].BackupLease() != nil {
+					if dropped, dErr := res.Installed[0].BackupLease().Drop(); dErr != nil || !dropped {
+						t.Fatalf("BackupLease.Drop = (%v, %v)", dropped, dErr)
+					}
+				}
+
+				var sawOut, sawIn bool
+				pollCtx, pollCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer pollCancel()
+				for !sawOut || !sawIn {
+					ev, nextErr := watch.Next(pollCtx)
+					if nextErr != nil {
+						break
+					}
+					if ev.Collection == "cs_repl_stage" && ev.OperationType == ChangeOpInsert {
+						t.Fatalf("pre-publication staging insert leaked into change stream: %+v", ev)
+					}
+					if ev.OperationType == ChangeOpRename && ev.Collection == "cs_target" && ev.ToCollection == "cs_bak" {
+						sawOut = true
+					}
+					if ev.OperationType == ChangeOpRename && ev.Collection == "cs_repl_stage" && ev.ToCollection == "cs_target" {
+						sawIn = true
+					}
+				}
+				if !sawOut || !sawIn {
+					t.Fatalf("missing swap rename events: sawOut=%v sawIn=%v", sawOut, sawIn)
+				}
+			})
+		}
+	}
+}
+
+func TestPrivateStagingAndFencedBackup_CrashReopenIsolationAndReclamation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			openDB := func() (*backenddb.DB, func()) {
+				if legacy {
+					d, err := backenddb.Open(backenddb.Options{
+						Dir:                    dir,
+						Durability:             backenddb.DurabilityDurable,
+						DisableBackgroundPrune: true,
+					})
+					if err != nil {
+						t.Fatalf("backenddb.Open: %v", err)
+					}
+					return d, func() { _ = d.Close() }
+				}
+				d, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir))
+				if err != nil {
+					t.Fatalf("treedb.Open: %v", err)
+				}
+				backend, err := d.NativeSemanticBackend()
+				if err != nil {
+					_ = d.Close()
+					t.Fatalf("NativeSemanticBackend: %v", err)
+				}
+				return backend, func() { _ = d.Close() }
+			}
+
+			// Phase 1: create public RLS-protected table, leave behind BOTH an
+			// abandoned private staging collection AND a fenced post-swap backup,
+			// then close without dropping either (simulating crash).
+			db1, closeDB1 := openDB()
+			m1 := NewCollectionManager(db1)
+			if _, err := m1.CreateCollection(&CollectionMeta{
+				Name:    "tenant_tbl",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection tenant_tbl: %v", err)
+			}
+			origCol, err := m1.OpenCollection("tenant_tbl")
+			if err != nil {
+				t.Fatalf("OpenCollection tenant_tbl: %v", err)
+			}
+			if _, err := origCol.Insert([]byte("t1"), []byte(`{"tenant":"secret_a","v":1}`)); err != nil {
+				t.Fatalf("Insert tenant_tbl: %v", err)
+			}
+			if err := origCol.Flush(); err != nil {
+				t.Fatalf("Flush tenant_tbl: %v", err)
+			}
+			m1.SetCollectionRLSPolicy("tenant_tbl", RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant",
+			})
+
+			// 1a. Abandoned private staging collection (simulating crash mid-ALTER).
+			abandonedCol, _, existed, _, err := m1.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "__treedb_sql_alter_abandoned",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil || existed || abandonedCol == nil {
+				t.Fatalf("CreatePrivateStagingCollection abandoned: (%v, %v, %v)", abandonedCol, existed, err)
+			}
+			if _, err := abandonedCol.Insert([]byte("s1"), []byte(`{"staged":true}`)); err != nil {
+				t.Fatalf("Insert abandoned: %v", err)
+			}
+			if err := abandonedCol.Flush(); err != nil {
+				t.Fatalf("Flush abandoned: %v", err)
+			}
+
+			// 1b. Published swap with FenceBackupPrivateStaging=true, crashing
+			//     before dropping the fenced backup.
+			replCol, replInc, existed, replLease, err := m1.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "__treedb_sql_alter_repl",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil || existed || replCol == nil || replInc == 0 || replLease == nil {
+				t.Fatalf("CreatePrivateStagingCollection repl: (%v, %d, %v, %v, %v)", replCol, replInc, existed, replLease, err)
+			}
+			if _, err := replCol.Insert([]byte("t2"), []byte(`{"tenant":"secret_a","v":2}`)); err != nil {
+				t.Fatalf("Insert repl: %v", err)
+			}
+			if err := replCol.Flush(); err != nil {
+				t.Fatalf("Flush repl: %v", err)
+			}
+			swapRes, err := m1.SwapCollections([]CollectionSwapSpec{{
+				Target:                         "tenant_tbl",
+				Replacement:                    "__treedb_sql_alter_repl",
+				Backup:                         "__treedb_sql_alter_bak",
+				ExpectedReplacementIncarnation: replInc,
+				ReplacementLease:               replLease,
+				FenceBackupPrivateStaging:      true,
+				PreserveTargetRLSOnBackup:      true,
+			}})
+			if err != nil || !swapRes.Published {
+				t.Fatalf("SwapCollections fenced backup = (res=%+v, err=%v)", swapRes, err)
+			}
+			// Simulate process crash: close manager & DB without dropping
+			// __treedb_sql_alter_abandoned or __treedb_sql_alter_bak.
+			_ = m1.Close()
+			closeDB1()
+
+			// Phase 2: Reopen non-mutating manager (before writable reclamation)
+			// and verify BOTH abandoned staging and fenced RLS backup are hidden
+			// from public reads/listings even without restoring RLS policies.
+			db2, closeDB2 := openDB()
+			defer closeDB2()
+			roMgr := newCollectionManager(db2, collectionManagerOptions{registerBackendHooks: false, skipChangeStreamRestore: true})
+			entriesBefore, err := roMgr.listPrivateStagingCatalogEntries()
+			if err != nil {
+				t.Fatalf("listPrivateStagingCatalogEntries before recovery: %v", err)
+			}
+			if len(entriesBefore) != 2 {
+				t.Fatalf("persisted private staging entries before recovery = %+v, want 2", entriesBefore)
+			}
+			for _, hiddenName := range []string{"__treedb_sql_alter_abandoned", "__treedb_sql_alter_bak"} {
+				if _, openErr := roMgr.OpenCollection(hiddenName); !errors.Is(openErr, ErrCollectionNotFound) {
+					t.Fatalf("pre-recovery OpenCollection(%q) = %v, want ErrCollectionNotFound", hiddenName, openErr)
+				}
+				if roMgr.nativeJSON != nil {
+					if _, getErr := roMgr.nativeJSON.Get(hiddenName, []byte("t1")); !errors.Is(getErr, tree.ErrKeyNotFound) {
+						t.Fatalf("pre-recovery NativeJSONManager.Get(%q) = %v, want ErrKeyNotFound", hiddenName, getErr)
+					}
+				}
+			}
+			_ = roMgr.Close()
+
+			// Phase 3: Writable manager open reclaims both abandoned staging and
+			// fenced backup while preserving tenant_tbl and its published data.
+			m2 := NewCollectionManager(db2)
+			defer func() { _ = m2.Close() }()
+			entriesAfter, err := m2.listPrivateStagingCatalogEntries()
+			if err != nil {
+				t.Fatalf("listPrivateStagingCatalogEntries after recovery: %v", err)
+			}
+			if len(entriesAfter) != 0 {
+				t.Fatalf("expected all abandoned private staging/backup entries reclaimed on writable open, remaining=%+v", entriesAfter)
+			}
+			pubCol, err := m2.OpenCollection("tenant_tbl")
+			if err != nil {
+				t.Fatalf("OpenCollection(tenant_tbl) after recovery: %v", err)
+			}
+			if got, err := pubCol.Get([]byte("t2")); err != nil || string(got) != `{"tenant":"secret_a","v":2}` {
+				t.Fatalf("tenant_tbl Get(t2) after recovery = (%q, %v), want ({tenant:secret_a,v:2}, nil)", string(got), err)
+			}
+		})
+	}
+}

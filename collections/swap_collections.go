@@ -100,6 +100,7 @@ type CollectionSwapSpec struct {
 	ExpectedReplacementIncarnation uint64
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
 	ReplacementLease               *PrivateStagingLease
+	FenceBackupPrivateStaging      bool
 	BackupRLSPolicy                *RLSPolicy
 	PreserveTargetRLSOnBackup      bool
 	ClearReplacementRLSIncarnation uint64
@@ -351,6 +352,14 @@ type CollectionSwapInstalledState struct {
 	legacyBackupPrimaryRoot      uint64
 	legacyBackupCatalogHash      [32]byte
 	legacyBackupCatalogHashValid bool
+	backupLease                  *PrivateStagingLease
+}
+
+// BackupLease returns the private staging lease attached to the backup
+// collection when CollectionSwapSpec.FenceBackupPrivateStaging was set (or nil
+// when the backup was not fenced as private staging).
+func (s CollectionSwapInstalledState) BackupLease() *PrivateStagingLease {
+	return s.backupLease
 }
 
 // BackupIncarnation returns the persisted catalog incarnation of the backup
@@ -626,7 +635,7 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 		if st.Backup == "" {
 			return SwapCollectionsResult{}, fmt.Errorf("%w: rollback state for %q has no backup name", ErrTxnConflict, st.Target)
 		}
-		_, err := m.OpenCollection(st.Backup)
+		_, err := m.openCollectionWithCommandWALIntentAndPrivacy(st.Backup, nil, st.backupLease != nil)
 		if err == nil {
 			bakPresent++
 		} else if !errors.Is(err, ErrCollectionNotFound) {
@@ -662,6 +671,7 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 		reverseSpecs[i] = CollectionSwapSpec{
 			Target:                         st.Target,
 			Replacement:                    st.Backup,
+			ReplacementLease:               st.backupLease,
 			ClearReplacementRLSIncarnation: st.BackupIncarnation(),
 		}
 		if st.native {
@@ -710,6 +720,20 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 		return res, fmt.Errorf("%w: conditional rollback swap was not confirmed published", ErrCommitAmbiguous)
 	}
 	return res, nil
+}
+
+func (m *CollectionManager) attachSwapBackupPrivateStagingLeases(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) {
+	if m == nil {
+		return
+	}
+	for i, spec := range swaps {
+		if spec.Backup == "" || !spec.FenceBackupPrivateStaging || i >= len(installed) {
+			continue
+		}
+		if bakInc := installed[i].BackupIncarnation(); bakInc != 0 {
+			installed[i].backupLease = m.registerPrivateStagingLease(spec.Backup, bakInc)
+		}
+	}
 }
 
 func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
@@ -1015,7 +1039,20 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		} else if errors.Is(publishErr, ErrCommitAmbiguous) {
 			outcome.Ambiguous = true
 		}
+		if replay == nil && (publishErr == nil || outcome.Published || outcome.Ambiguous) {
+			m.attachSwapBackupPrivateStagingLeases(swaps, installedStates)
+		}
 		outcome.Installed = installedStates
+		if replay == nil && (publishErr == nil || outcome.Published) {
+			for _, spec := range swaps {
+				if spec.ClearReplacementRLSIncarnation != 0 {
+					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+				}
+				if spec.ReplacementLease != nil {
+					spec.ReplacementLease.Release()
+				}
+			}
+		}
 		if replay == nil && (publishErr == nil || outcome.Published) && csCaptured {
 			m.emitSwapCollectionChangeEvents(swaps)
 		}
@@ -1026,20 +1063,6 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		return outcome, publishErr
 	}
 
-	// Publication succeeded or became visible/ambiguous. Restore any consumed
-	// replacement swap-backup RLS bindings (e.g., reverse-swap backups) while
-	// still holding schemaMu so a concurrently recreated or updated policy is
-	// never clobbered.
-	if replay == nil && (publishErr == nil || outcome.Published) {
-		for _, spec := range swaps {
-			if spec.ClearReplacementRLSIncarnation != 0 {
-				m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
-			}
-			if spec.ReplacementLease != nil {
-				spec.ReplacementLease.Release()
-			}
-		}
-	}
 	// Invalidate counts, retire cached domains, bump namespace epochs, and
 	// detach workers under schemaMu so subsequent opens/reconciliations observe
 	// the new catalog.
@@ -1365,6 +1388,9 @@ func loadAndBuildLegacySwapEntries(
 		if spec.Backup != "" {
 			backupMetaCopy := *item.targetCat.meta.copy()
 			backupMetaCopy.Name = spec.Backup
+			if spec.FenceBackupPrivateStaging {
+				backupMetaCopy.PrivateStaging = true
+			}
 			backupMeta, err := normalizeCollectionMeta(backupMetaCopy)
 			if err != nil {
 				return nil, nil, nil, false, err
@@ -1694,6 +1720,9 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 				err = hookErr
 			}
 		}
+		if owner != nil && (err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err)) {
+			owner.attachSwapBackupPrivateStagingLeases(swaps, installedStates)
+		}
 		outcome.Installed = installedStates
 		if err != nil && !outcome.Published && !outcome.Ambiguous {
 			rollbackBackupRLS()
@@ -1884,6 +1913,9 @@ func prepareNativeSwapInputsAndEffects(
 		if spec.Backup != "" {
 			backupMetaCopy := *target.schema.meta.copy()
 			backupMetaCopy.Name = spec.Backup
+			if spec.FenceBackupPrivateStaging {
+				backupMetaCopy.PrivateStaging = true
+			}
 			newBackupMeta, err := normalizeCollectionMeta(backupMetaCopy)
 			if err != nil {
 				return nil, nil, nil, false, err

@@ -3149,6 +3149,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				}
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+					manager.reclaimAbandonedPrivateStagingCollections()
 				}
 				return manager
 			}
@@ -3189,6 +3190,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				RunCollectionMaintenance:  manager.runCollectionStorageMaintenance,
 			})
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+			manager.reclaimAbandonedPrivateStagingCollections()
 		}
 	}
 	return manager
@@ -5841,6 +5843,107 @@ func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
 		return
 	}
 	l.mgr.bindSwapBackupRLSPolicy(l.name, policy, l.incarnation)
+}
+
+func (m *CollectionManager) registerPrivateStagingLease(name string, incarnation uint64) *PrivateStagingLease {
+	if m == nil || name == "" || incarnation == 0 {
+		return nil
+	}
+	mu, priv, seq := m.stagingFence()
+	token := seq.Add(1)
+	mu.Lock()
+	if *priv == nil {
+		*priv = make(map[string]privateStagingReservation)
+	}
+	(*priv)[name] = privateStagingReservation{token: token, incarnation: incarnation}
+	mu.Unlock()
+	return &PrivateStagingLease{
+		mgr:         m,
+		name:        name,
+		token:       token,
+		incarnation: incarnation,
+	}
+}
+
+func (m *CollectionManager) listPrivateStagingCatalogEntries() ([]privateStagingCatalogEntry, error) {
+	if m == nil || m.initializationError != nil || m.isClosing() {
+		return nil, nil
+	}
+	if m.nativeJSON != nil {
+		return m.nativeJSON.listPrivateStagingCatalogEntries()
+	}
+	if m.db == nil {
+		return nil, nil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, nil
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		return nil, nil
+	}
+	prefix := []byte(systemCollectionMetaPrefix)
+	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{IncludeTombstones: true})
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var out []privateStagingCatalogEntry
+	var valBuf []byte
+	for it.Valid() {
+		key := it.UnsafeKey()
+		if !bytes.HasPrefix(key, prefix) {
+			break
+		}
+		if !it.IsDeleted() {
+			valBuf = it.ValueCopy(valBuf[:0])
+			if meta, decErr := decodeCollectionMeta(valBuf); decErr == nil && meta.PrivateStaging {
+				if inc, incErr := loadLegacyCatalogIncarnation(snap, meta.Name); incErr == nil && inc != 0 {
+					out = append(out, privateStagingCatalogEntry{
+						name:        meta.Name,
+						incarnation: inc,
+					})
+				}
+			}
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// reclaimAbandonedPrivateStagingCollections drops persisted PrivateStaging
+// collections (unconsumed ALTER replacements or SQL-owned ALTER backups) that
+// have no live in-memory lease on this database. Each drop is incarnation- and
+// PrivateStaging-checked under the catalog lock so live staging collections and
+// public collections can never be affected. Read-only opens exit cleanly without
+// modifying disk while keeping persisted PrivateStaging entries fenced.
+func (m *CollectionManager) reclaimAbandonedPrivateStagingCollections() {
+	entries, err := m.listPrivateStagingCatalogEntries()
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	for _, entry := range entries {
+		if entry.name == "" || entry.incarnation == 0 {
+			continue
+		}
+		if m.isPrivateStagingCollection(entry.name) {
+			continue
+		}
+		_, dropErr := m.dropAbandonedPrivateStagingIfIncarnation(entry.name, entry.incarnation)
+		if errors.Is(dropErr, backenddb.ErrReadOnly) {
+			return
+		}
+	}
 }
 
 // Drop drops the owned private staging collection only while this reservation

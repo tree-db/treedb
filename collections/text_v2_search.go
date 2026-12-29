@@ -3889,7 +3889,7 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 		}
 	}
 	hasBaseGen := false
-	promoteLen32 := func(upTo int) {
+	promoteLen32 := func(curBase, curField int) {
 		if flat.len32 != nil {
 			return
 		}
@@ -3905,9 +3905,12 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 				}
 			}
 		}
+		// Copy already-decoded fields of the current entry before it is marked present.
+		for j := 0; j < curField; j++ {
+			buf[curBase+j] = uint32(flat.len16[curBase+j])
+		}
 		flat.len32 = buf
 		flat.len16 = nil
-		_ = upTo
 	}
 
 	var prev uint64
@@ -3959,7 +3962,7 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 				} else if length <= math.MaxUint16 {
 					flat.len16[base+j] = uint16(length)
 				} else {
-					promoteLen32(base + j)
+					promoteLen32(base, j)
 					flat.len32[base+j] = uint32(length)
 				}
 			}

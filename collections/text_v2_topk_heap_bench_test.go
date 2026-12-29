@@ -469,3 +469,34 @@ func BenchmarkTextV2Search_50kCorpus(b *testing.B) {
 		})
 	}
 }
+
+func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
+	raw := encodeTextV2NormBlockValue(textV2NormBlockValue{
+		BlockStart: 1,
+		BlockSize:  textV2DefaultNormBlockSize,
+		FieldCount: 3,
+		Entries: []textV2NormBlockEntry{
+			{Ordinal: 1, Generation: 1, Flags: 0, FieldLengths: []uint32{12, 34, 56}},
+			{Ordinal: 2, Generation: 2, Flags: 0, FieldLengths: []uint32{3, 70000, 9}},
+			{Ordinal: 3, Generation: 3, Flags: 0, FieldLengths: []uint32{100, 200, 300}},
+		},
+	})
+	block, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, raw, nil)
+	if err != nil {
+		t.Fatalf("decodeTextV2SearchNormBlockFlatInto: %v", err)
+	}
+	want := map[uint64][]uint32{
+		1: {12, 34, 56},
+		2: {3, 70000, 9},
+		3: {100, 200, 300},
+	}
+	for ord, wantLens := range want {
+		entry, ok := block.find(ord)
+		if !ok {
+			t.Fatalf("missing ordinal %d", ord)
+		}
+		if !slices.Equal(entry.FieldLengths, wantLens) {
+			t.Fatalf("ordinal %d FieldLengths = %v, want %v", ord, entry.FieldLengths, wantLens)
+		}
+	}
+}

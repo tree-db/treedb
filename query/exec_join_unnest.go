@@ -667,7 +667,7 @@ func (cp *CompiledPlan) applyLookup(
 		// foreignRLSRes.Predicates conjunct on every fetched row (never trust the
 		// join-key index match alone).
 		projFields := spec.ForeignFields
-		needFullObj := len(projFields) == 0 || needRawDoc
+		needFullObj := len(projFields) == 0
 		var reqFields []string
 		if !needFullObj {
 			reqFields = append([]string{spec.ForeignField}, projFields...)
@@ -816,6 +816,28 @@ func (cp *CompiledPlan) applyLookup(
 						fVals[fi] = CloneValueOwned(fv)
 					}
 					obj = buildProjectedForeignObject(projFields, fVals)
+					if needRawDoc {
+						if !docLoaded {
+							if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+								return nil, ErrScanLimitExceeded
+							}
+							scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+							if err != nil {
+								return nil, err
+							}
+							stats.PrimaryDocsRead++
+							docLoaded = true
+						}
+						if !docFound {
+							scratch.RowArena.Reset()
+							continue
+						}
+						rawObj, err = decodeDocumentAsObjectOpts(rowFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						if err != nil {
+							return nil, err
+						}
+						stats.FullDocsMaterialized++
+					}
 				} else {
 					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
 						return nil, ErrScanLimitExceeded

@@ -242,6 +242,7 @@ func attachFromColsForReturning(
 	return &memTable{
 		columns:           outCols,
 		hidden:            outHidden,
+		syntheticDocCols:  joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
 		asPGArrayCols:     outAsPGArrayCols,
 		colIndex:          colIdx,
 		rootAliases:       outRoots,
@@ -289,6 +290,7 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 	}
 	cols := []string{"_id", "_doc"}
 	tbl := newMemTable(cols)
+	tbl.markSyntheticDocSlot(1)
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
@@ -657,6 +659,9 @@ func loadReturningMemTableByIDs(
 	}
 
 	tbl := newMemTable(cols)
+	if !hasDoc {
+		tbl.markSyntheticDocSlot(docColIdx)
+	}
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
@@ -977,6 +982,9 @@ func buildReturningMemTableFromDocs(
 	}
 
 	tbl := newMemTable(cols)
+	if !hasDoc {
+		tbl.markSyntheticDocSlot(docColIdx)
+	}
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)

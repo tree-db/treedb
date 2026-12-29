@@ -383,6 +383,14 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 
 	// Stage 4: Lookup reads LocalField (from doc/Unnest/PreProject) and produces As.
 	if plan.Lookup != nil {
+		if plan.Lookup.RawDocAs != "" {
+			if plan.Lookup.RawDocAs == plan.Lookup.As {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs %q must differ from As", ErrUnsupportedPlan, plan.Lookup.RawDocAs)
+			}
+			if plan.Lookup.JoinKind != JoinInner && plan.Lookup.JoinKind != JoinLeft {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs is only supported for JoinInner and JoinLeft", ErrUnsupportedPlan)
+			}
+		}
 		if plan.Lookup.LocalField != "_id" || opts.NullSemantics == NullSemanticsMongo {
 			addRowSlot(plan.Lookup.LocalField)
 		}

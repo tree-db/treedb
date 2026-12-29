@@ -252,6 +252,7 @@ type selectCompiler struct {
 	postOffset           int
 	joinNeedsFullObj     bool
 	joinNeedsRawDoc      bool
+	joinGroupNeedsRawDoc bool
 	joinRawDocName       string
 	joinFieldsNeeded     []string
 	joinFieldsSeen       map[string]struct{}
@@ -785,7 +786,23 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		plan.GroupBy.Aggs = c.aggs
 	}
 	if plan.Lookup != nil && c.joinNeedsRawDoc {
-		plan.Lookup.RawDocAs = c.joinRawDocAlias()
+		rawAlias := c.joinRawDocAlias()
+		plan.Lookup.RawDocAs = rawAlias
+		if c.joinGroupNeedsRawDoc && plan.GroupBy != nil {
+			hasRawKey := false
+			for _, gk := range plan.GroupBy.Keys {
+				if gk.Name == rawAlias {
+					hasRawKey = true
+					break
+				}
+			}
+			if !hasRawKey {
+				plan.GroupBy.Keys = append(plan.GroupBy.Keys, query.NamedExpr{
+					Name: rawAlias,
+					Expr: query.Field(rawAlias),
+				})
+			}
+		}
 	}
 	plan.PostProject = postProject
 	if plan.Distinct && len(c.asTextCols) > 0 {
@@ -1315,6 +1332,16 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						// When grouping by the join alias itself (GROUP BY r),
+						// literal JSON arrows on reserved metadata names must
+						// read the raw foreign document slot rather than the
+						// synthetic storage _id injected onto the ordinary r slot.
+						if k == 1 && len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+							c.joinNeedsRawDoc = true
+							c.joinGroupNeedsRawDoc = true
+							curExpr = query.Field(c.joinRawDocAlias())
+							break
+						}
 						// Post-group slots hold decoded group values rather than
 						// document projector paths, so traverse any remaining
 						// identifier suffix and JSON arrow segments with literal
@@ -1370,17 +1397,23 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			curExpr = baseExpr
 		}
 
-		for i := startLink; i < len(links); i++ {
-			link := links[i]
-			fallback := makeJSONExtractKeysExpr(curExpr, link.Path)
+		if startLink < len(links) {
+			totalSegs := 0
+			for i := startLink; i < len(links); i++ {
+				totalSegs += len(links[i].Path)
+			}
+			allKeys := make([]string, 0, totalSegs)
+			for i := startLink; i < len(links); i++ {
+				allKeys = append(allKeys, links[i].Path...)
+			}
+			fallback := makeJSONExtractKeysExpr(curExpr, allKeys)
 			if directEligible {
-				enc := encodeProjectorSegments(link.Path)
-				if directPrefix == "" {
-					directPrefix = enc
-				} else {
-					directPrefix += "." + enc
+				enc := encodeProjectorSegments(allKeys)
+				fullPath := enc
+				if directPrefix != "" {
+					fullPath = directPrefix + "." + enc
 				}
-				curExpr = query.Call("COALESCE", query.Field(directPrefix), fallback)
+				curExpr = query.Call("COALESCE", query.Field(fullPath), fallback)
 			} else {
 				curExpr = fallback
 			}
@@ -1714,11 +1747,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				encodedChildPath := encodeProjectorSegments(segs)
 				if inPostGroup && groupKeyNames != nil {
 					if key, found := groupKeyNames[c.canonicalKey(id)]; found {
-						a0 := query.Field(key.Name)
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
 						}
+						if len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias && isReservedJSONMetadataName(segs[0]) {
+							c.joinNeedsRawDoc = true
+							c.joinGroupNeedsRawDoc = true
+							return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+						}
+						a0 := query.Field(key.Name)
 						return query.Call("COALESCE", query.Field(key.Name+"."+encodedChildPath), query.Call("JSON_EXTRACT", a0, a1)), nil
 					}
 				}
@@ -1766,7 +1804,13 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
 			if inPostGroup && groupKeyNames != nil {
 				if key, found := groupKeyNames[c.canonicalKey(id)]; found {
-					a0 = query.Field(key.Name)
+					if len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias {
+						c.joinNeedsRawDoc = true
+						c.joinGroupNeedsRawDoc = true
+						a0 = query.Field(c.joinRawDocAlias())
+					} else {
+						a0 = query.Field(key.Name)
+					}
 				}
 			}
 			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -2562,7 +2606,10 @@ func (c *selectCompiler) joinRawDocAlias() string {
 			collectExprIdentNames(ob.Expr, taken)
 		}
 	}
-	base := "__join_raw_doc_" + c.joinAlias
+	// Use a NUL-prefixed internal slot name outside the user-addressable SQL
+	// identifier and JSON field namespace so a schemaless primary field (e.g.
+	// l->>'__join_raw_doc_r') can never be shadowed by the hidden raw-doc slot.
+	base := "\x00__join_raw_doc_" + c.joinAlias
 	cand := base
 	for suffix := 1; ; suffix++ {
 		if _, exists := taken[cand]; !exists {

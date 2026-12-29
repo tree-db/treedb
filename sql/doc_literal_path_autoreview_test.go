@@ -3,6 +3,7 @@ package sql_test
 import (
 	stdsql "database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1236,5 +1237,94 @@ func TestDocLiteralPath_GroupedIntermediateJSONArrow(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("row %d got %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+func TestDocLiteralPath_JoinRawSlotNamespaceGroupByAndSchemalessReturning(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Schemaless primary collection field "__join_raw_doc_r" accessed via
+	// arrow must NOT be shadowed by the hidden lookup raw-doc slot.
+	for _, name := range []string{"sl_join_l", "sl_join_r"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	lCol, _ := mgr.OpenCollection("sl_join_l")
+	rCol, _ := mgr.OpenCollection("sl_join_r")
+	if _, err := lCol.Insert([]byte("l1"), []byte(`{"k":1,"__join_raw_doc_r":"primary_field_val"}`)); err != nil {
+		t.Fatalf("insert left: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("store_r1"), []byte(`{"k":1,"tag":"r_tag"}`)); err != nil {
+		t.Fatalf("insert right: %v", err)
+	}
+
+	var leftArrow string
+	var rightArrowID stdsql.NullString
+	var rightStorageID string
+	if err := db.QueryRow(`
+		SELECT l->>'__join_raw_doc_r', r->>'_id', r._id
+		FROM sl_join_l AS l
+		JOIN sl_join_r AS r ON l.k = r.k
+	`).Scan(&leftArrow, &rightArrowID, &rightStorageID); err != nil {
+		t.Fatalf("schemaless join arrow: %v", err)
+	}
+	if leftArrow != "primary_field_val" {
+		t.Fatalf("l->>'__join_raw_doc_r' = %q, want primary_field_val", leftArrow)
+	}
+	if rightArrowID.Valid {
+		t.Fatalf("ungrouped r->>'_id' = %v, want NULL", rightArrowID)
+	}
+	if rightStorageID != "store_r1" {
+		t.Fatalf("ungrouped r._id = %q, want store_r1", rightStorageID)
+	}
+
+	// 2. Grouping by the join alias (GROUP BY r) must still keep r->>'_id' NULL
+	// while r._id preserves the storage ID.
+	var grpArrowID, grpExtractID stdsql.NullString
+	var grpStorageID string
+	var grpCnt int64
+	if err := db.QueryRow(`
+		SELECT r->>'_id', JSON_EXTRACT(r, '$._id'), r._id, COUNT(*)
+		FROM sl_join_l AS l
+		JOIN sl_join_r AS r ON l.k = r.k
+		GROUP BY r
+	`).Scan(&grpArrowID, &grpExtractID, &grpStorageID, &grpCnt); err != nil {
+		t.Fatalf("GROUP BY r: %v", err)
+	}
+	if grpArrowID.Valid || grpExtractID.Valid {
+		t.Fatalf("GROUP BY r literal _id leaked storage ID: arrow=%v extract=%v", grpArrowID, grpExtractID)
+	}
+	if grpStorageID != "store_r1" || grpCnt != 1 {
+		t.Fatalf("GROUP BY r got (r._id=%q, cnt=%d), want (store_r1, 1)", grpStorageID, grpCnt)
+	}
+
+	// 3. Schemaless INSERT RETURNING keeps synthetic _doc visible for RETURNING *
+	// while _doc->>'_id' reads the literal document member (NULL), not storage _id.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sl_ret",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection sl_ret: %v", err)
+	}
+	var retArrowID stdsql.NullString
+	var retID, retDoc string
+	if err := db.QueryRow(`
+		INSERT INTO sl_ret (_id, _doc) VALUES ('store_ret_1', '{"city":"Oslo"}')
+		RETURNING _doc->>'_id', *
+	`).Scan(&retArrowID, &retID, &retDoc); err != nil {
+		t.Fatalf("schemaless INSERT RETURNING: %v", err)
+	}
+	if retArrowID.Valid {
+		t.Fatalf("RETURNING _doc->>'_id' = %v, want NULL (must not leak storage _id)", retArrowID)
+	}
+	if retID != "store_ret_1" || !strings.Contains(retDoc, "Oslo") {
+		t.Fatalf("RETURNING * got (_id=%q, _doc=%q), want (store_ret_1, Oslo)", retID, retDoc)
 	}
 }

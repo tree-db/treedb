@@ -490,6 +490,7 @@ type memTable struct {
 	populateCols      []bool               // fields with PostgreSQL identifier folding
 	recordSlots       map[recordColumn]int // source and field are distinct, even when either contains dots
 	hidden            []bool               // optional per-column flag; hidden columns are omitted from SELECT *
+	syntheticDocCols  []bool               // optional per-column flag; marks synthetic collection _doc slots independent of SELECT * visibility
 	asPGArrayCols     []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
 	asJSONBCols       []bool               // optional per-column flag; columns backed by JSONB expressions/columns
 	decodedJSONCols   []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
@@ -1047,6 +1048,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		populateCols:      t.populateCols,
 		recordSlots:       t.recordIndex(alias, tableName),
 		hidden:            t.hidden,
+		syntheticDocCols:  t.syntheticDocCols,
 		asPGArrayCols:     t.asPGArrayCols,
 		asJSONBCols:       t.asJSONBCols,
 		decodedJSONCols:   t.decodedJSONCols,
@@ -1115,6 +1117,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
+	out.syntheticDocCols = tbl.syntheticDocCols
 	out.inheritColumnMetadata(tbl)
 	out.rootAliases = tbl.rootAliases
 	out.hasDeclaredDocCol = tbl.hasDeclaredDocCol
@@ -1172,6 +1175,18 @@ func (t *memTable) isDeclaredDocColumn() bool {
 // first so a joined alias literally named "doc" is never shadowed by another
 // source's "doc" column; isDeclaredDocColumn only disambiguates the implicit
 // whole-document "doc" shorthand from a regular column named "doc".
+func (t *memTable) markSyntheticDocSlot(idx int) {
+	if t == nil || idx < 0 {
+		return
+	}
+	if len(t.syntheticDocCols) <= idx {
+		grown := make([]bool, max(len(t.columns), idx+1))
+		copy(grown, t.syntheticDocCols)
+		t.syntheticDocCols = grown
+	}
+	t.syntheticDocCols[idx] = true
+}
+
 func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
 	if t == nil {
 		return false
@@ -1181,7 +1196,13 @@ func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
 		key = prefix + "._doc"
 	}
 	docSlot, ok := t.colIndex[key]
-	return ok && docSlot >= 0 && docSlot < len(t.hidden) && t.hidden[docSlot]
+	if !ok || docSlot < 0 {
+		return false
+	}
+	if docSlot < len(t.syntheticDocCols) && t.syntheticDocCols[docSlot] {
+		return true
+	}
+	return docSlot < len(t.hidden) && t.hidden[docSlot]
 }
 
 func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
@@ -3161,11 +3182,17 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outDecodedJSONCols = make([]bool, len(outCols))
 		copy(outDecodedJSONCols, src.decodedJSONCols)
 	}
+	var outSyntheticDocCols []bool
+	if len(src.syntheticDocCols) > 0 {
+		outSyntheticDocCols = make([]bool, len(outCols))
+		copy(outSyntheticDocCols, src.syntheticDocCols)
+	}
 	return &memTable{
 		columns:           outCols,
 		populateCols:      src.populateCols,
 		recordSlots:       src.recordSlots,
 		hidden:            outHidden,
+		syntheticDocCols:  outSyntheticDocCols,
 		asPGArrayCols:     outAsPGArrayCols,
 		asJSONBCols:       outAsJSONBCols,
 		decodedJSONCols:   outDecodedJSONCols,

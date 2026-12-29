@@ -787,6 +787,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		populateCols:      joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
 		recordSlots:       joinRecordIndexes(left, right),
 		hidden:            joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+		syntheticDocCols:  joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
 		asPGArrayCols:     joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 		asJSONBCols:       joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 		decodedJSONCols:   joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

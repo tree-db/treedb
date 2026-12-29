@@ -1345,22 +1345,25 @@ func traverseObjectPath(v Value, parts []string) Value {
 	return cur
 }
 
-func traverseLiteralObjectKeys(v Value, keys []string) Value {
+func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena) (Value, error) {
 	cur := v
-	for _, k := range keys {
+	for ki, k := range keys {
+		if cur.Kind == KindString || cur.Kind == KindBytes {
+			return extractLiteralJSONKeys(cur.Bytes, keys[ki:], arena)
+		}
 		if cur.Kind == KindArray {
 			if len(k) >= 3 && k[0] == '[' && k[len(k)-1] == ']' {
 				idx, err := strconv.Atoi(k[1 : len(k)-1])
 				if err != nil || idx < 0 || idx >= len(cur.Elems) {
-					return MissingValue()
+					return MissingValue(), nil
 				}
 				cur = cur.Elems[idx]
 				continue
 			}
-			return MissingValue()
+			return MissingValue(), nil
 		}
 		if cur.Kind != KindObject {
-			return MissingValue()
+			return MissingValue(), nil
 		}
 		found := false
 		for i := 0; i+1 < len(cur.Elems); i += 2 {
@@ -1371,10 +1374,18 @@ func traverseLiteralObjectKeys(v Value, keys []string) Value {
 			}
 		}
 		if !found {
-			return MissingValue()
+			return MissingValue(), nil
 		}
 	}
-	return cur
+	return cur, nil
+}
+
+func traverseLiteralObjectKeys(v Value, keys []string) Value {
+	res, err := traverseLiteralObjectKeysWithArena(v, keys, nil)
+	if err != nil {
+		return MissingValue()
+	}
+	return res
 }
 
 func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value, error) {
@@ -3030,7 +3041,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 		}
 		if src.Kind == KindObject || src.Kind == KindArray {
-			res := traverseLiteralObjectKeys(src, keys)
+			res, err := traverseLiteralObjectKeysWithArena(src, keys, arena)
+			if err != nil {
+				return Value{}, err
+			}
 			if res.Kind == KindMissing {
 				return NullValue(), nil
 			}

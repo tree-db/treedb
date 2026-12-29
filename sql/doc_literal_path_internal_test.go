@@ -2,10 +2,13 @@ package sql
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/query"
 )
 
 func TestDocLiteralPath_RowSchemaTxConstraintAndReloadEncodeBackslashColumn(t *testing.T) {
@@ -79,5 +82,54 @@ func TestDocLiteralPath_RowSchemaTxConstraintAndReloadEncodeBackslashColumn(t *t
 	}
 	if len(ids) != 1 || len(rows) != 1 || len(rows[0]) != 2 || rows[0][1].String != "parent_val" {
 		t.Fatalf("extractRowSchemaValuesFromTx = ids:%d rows:%+v, want 1 row with a\\b=parent_val", len(ids), rows)
+	}
+}
+
+func TestDocLiteralPath_ArrowChainPathBytesScaleLinearly(t *testing.T) {
+	measurePathBytes := func(depth int) int {
+		var b strings.Builder
+		b.WriteString("SELECT payload")
+		for i := 0; i < depth; i++ {
+			fmt.Fprintf(&b, "->'k%03d'", i)
+		}
+		b.WriteString("->>'leaf' FROM items")
+		stmt, err := Parse(b.String())
+		if err != nil {
+			t.Fatalf("Parse(depth=%d): %v", depth, err)
+		}
+		sel := stmt.(*SelectStmt)
+		c := &selectCompiler{
+			stmt: sel,
+			meta: collections.CollectionMeta{Name: "items"},
+		}
+		expr, err := c.lowerExpr(sel.Select[0].Expr, false)
+		if err != nil {
+			t.Fatalf("lowerExpr(depth=%d): %v", depth, err)
+		}
+		var totalBytes int
+		var walk func(e *query.Expr)
+		walk = func(e *query.Expr) {
+			if e == nil {
+				return
+			}
+			totalBytes += len(e.Path)
+			if e.Lit.Kind == query.KindString {
+				totalBytes += len(e.Lit.Bytes)
+			}
+			walk(e.Left)
+			walk(e.Right)
+			for _, a := range e.Args {
+				walk(a)
+			}
+		}
+		walk(expr)
+		return totalBytes
+	}
+
+	b16 := measurePathBytes(16)
+	b128 := measurePathBytes(128)
+	// 8x chain length must scale linearly (~8x), nowhere near quadratic (~64x).
+	if b128 > b16*12 {
+		t.Fatalf("lowered arrow chain path bytes grew super-linearly: depth=16 -> %d bytes, depth=128 -> %d bytes (ratio %.1fx)", b16, b128, float64(b128)/float64(b16))
 	}
 }

@@ -1957,6 +1957,47 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT copied FROM oc_qexpr WHERE id = 1`).Scan(&gotCopied); err != nil || gotCopied != 99 {
 				t.Fatalf("oc_qexpr.copied = %d err=%v, want 99 (from excluded.\"A\", not excluded.a)", gotCopied, err)
 			}
+
+			// #29 (PRRT_kwDOWSOVKs7J1Bg2): ENGINE = row ON CONFLICT honors RowColumnDef.FoldName.
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				if _, err := db.ExecContext(ctx, `CREATE TABLE row_up (ID BIGINT PRIMARY KEY, Email TEXT UNIQUE) ENGINE = row`); err != nil {
+					t.Fatalf("CREATE row_up: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO row_up (ID, Email) VALUES (1, 'a') ON CONFLICT (ID) DO NOTHING`); err != nil {
+					t.Fatalf("row_up ON CONFLICT (ID): %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO row_up (ID, Email) VALUES (2, 'a') ON CONFLICT (Email) DO NOTHING`); err != nil {
+					t.Fatalf("row_up ON CONFLICT (Email): %v", err)
+				}
+				var rc int64
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM row_up`).Scan(&rc); err != nil || rc != 1 {
+					t.Fatalf("row_up count = %d err=%v, want 1", rc, err)
+				}
+			}
+
+			// #30 (PRRT_kwDOWSOVKs7J1Bg8): Updatable view preserves quoted base column names on UPDATE & INSERT.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE doc_ab (id BIGINT PRIMARY KEY, a BIGINT NOT NULL DEFAULT 1, "A" BIGINT NOT NULL DEFAULT 2) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE doc_ab: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE VIEW v_ab AS SELECT id, "A" AS upper_a FROM doc_ab`); err != nil {
+				t.Fatalf("CREATE VIEW v_ab: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO doc_ab (id, a, "A") VALUES (1, 10, 20)`); err != nil {
+				t.Fatalf("seed doc_ab: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE v_ab SET upper_a = 7 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE v_ab SET upper_a = 7: %v", err)
+			}
+			var va, vA int64
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM doc_ab WHERE id = 1`).Scan(&va, &vA); err != nil || va != 10 || vA != 7 {
+				t.Fatalf("doc_ab(1) after view UPDATE = (a=%d, A=%d) err=%v, want (10, 7)", va, vA, err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO v_ab (id, upper_a) VALUES (2, 8)`); err != nil {
+				t.Fatalf("INSERT v_ab (id, upper_a): %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM doc_ab WHERE id = 2`).Scan(&va, &vA); err != nil || va != 1 || vA != 8 {
+				t.Fatalf("doc_ab(2) after view INSERT = (a=%d, A=%d) err=%v, want (1, 8)", va, vA, err)
+			}
 		})
 	}
 }

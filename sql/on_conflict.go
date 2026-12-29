@@ -49,10 +49,10 @@ func indexDefinitionFields(idx collections.IndexDefinition) []string {
 }
 
 func sameColumnSetFold(a, b []string) bool {
-	return sameColumnSetTarget(a, nil, b, nil)
+	return sameColumnSetTarget(a, nil, b, nil, nil)
 }
 
-func sameColumnSetTarget(a []string, aQuoted []bool, b []string, dc *collections.DocumentConstraints) bool {
+func sameColumnSetTarget(a []string, aQuoted []bool, b []string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
 	if len(a) != len(b) || len(a) == 0 {
 		return false
 	}
@@ -64,7 +64,7 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string, dc *collections
 			if used[j] {
 				continue
 			}
-			if onConflictColMatches(s, quoted, target, dc) {
+			if onConflictColMatches(s, quoted, target, schema, dc) {
 				used[j] = true
 				matched = true
 				break
@@ -77,9 +77,30 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string, dc *collections
 	return true
 }
 
-func onConflictColMatches(want string, quoted bool, actual string, dc *collections.DocumentConstraints) bool {
+func resolveRowSchemaColumnName(schema *collections.RowSchema, colName string, quoted bool) string {
+	if schema == nil || colName == "" || quoted {
+		return colName
+	}
+	lower := strings.ToLower(colName)
+	for _, c := range schema.Columns {
+		if c.Name == lower {
+			return c.Name
+		}
+	}
+	for _, c := range schema.Columns {
+		if c.FoldName && strings.ToLower(c.Name) == lower {
+			return c.Name
+		}
+	}
+	return colName
+}
+
+func onConflictColMatches(want string, quoted bool, actual string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
 	if quoted {
 		return actual == want
+	}
+	if schema != nil {
+		return actual == resolveRowSchemaColumnName(schema, want, false)
 	}
 	if dc != nil {
 		return actual == resolveDocAssignmentColumn(dc, want, false)
@@ -230,17 +251,17 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	if len(oc.TargetColumns) == 1 {
 		col := oc.TargetColumns[0]
 		quoted := len(oc.TargetColumnsQuoted) > 0 && oc.TargetColumnsQuoted[0]
-		if onConflictColMatches(col, quoted, "_id", nil) {
+		if onConflictColMatches(col, quoted, "_id", nil, nil) {
 			return onConflictTarget{matchPK: true}, nil
 		}
 		if meta.Options.RowSchema != nil {
 			for _, c := range meta.Options.RowSchema.Columns {
-				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, nil) {
+				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, meta.Options.RowSchema, nil) {
 					return onConflictTarget{matchPK: true}, nil
 				}
 			}
 		} else if meta.Options.DocumentConstraints != nil {
-			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, meta.Options.DocumentConstraints) {
+			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, nil, meta.Options.DocumentConstraints) {
 				return onConflictTarget{matchPK: true}, nil
 			}
 		}
@@ -253,7 +274,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	}
 	var matchedNames []string
 	for _, ui := range allUnique {
-		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta.Options.DocumentConstraints) {
+		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta.Options.RowSchema, meta.Options.DocumentConstraints) {
 			continue
 		}
 		if ui.partialFilter == nil {

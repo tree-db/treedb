@@ -934,23 +934,28 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 	}
 	if len(srcCols) > 0 {
 		mapped := make([]string, len(srcCols))
+		mappedQuoted := make([]bool, len(srcCols))
 		seenBase := make(map[string]bool, len(srcCols))
 		for i, col := range srcCols {
 			bc := col
+			q := i < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[i]
 			if !spec.selectAll {
 				var ok bool
 				bc, ok = spec.viewToBase[col]
 				if !ok {
 					return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 				}
+				q = true
 			}
 			if seenBase[bc] {
 				return nil, viewDMLError("INSERT", spec.viewName, fmt.Sprintf("multiple assignments to base column %q", bc))
 			}
 			seenBase[bc] = true
 			mapped[i] = bc
+			mappedQuoted[i] = q
 		}
 		cp.Columns = mapped
+		cp.ColumnsQuoted = mappedQuoted
 	}
 
 	if stmt.OnConflict != nil {
@@ -966,6 +971,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 				tc[i] = bc
 			}
 			oc.TargetColumns = tc
+			oc.TargetColumnsQuoted = allTrueSlice(len(tc))
 		}
 		if oc.TargetWhere, err = rewriteViewExpr(oc.TargetWhere, ocOpts); err != nil {
 			return nil, err
@@ -981,7 +987,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 				if err != nil {
 					return nil, err
 				}
-				asgns[i] = Assignment{Column: bc, Value: val}
+				asgns[i] = Assignment{Column: bc, ColumnQuoted: true, Value: val}
 			}
 			oc.Assignments = asgns
 		}
@@ -1039,7 +1045,7 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 		if err != nil {
 			return nil, err
 		}
-		asgns[i] = Assignment{Column: bc, Value: val}
+		asgns[i] = Assignment{Column: bc, ColumnQuoted: true, Value: val}
 	}
 	cp.Assignments = asgns
 

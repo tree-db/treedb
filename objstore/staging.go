@@ -50,9 +50,28 @@ const (
 
 // CheckpointDB is a live database handle bound to the source directory being
 // staged by StageSnapshotDir. *db.DB satisfies this interface directly.
+// Implementations that also satisfy ContextCheckpointDB receive the caller's
+// context during checkpointing; legacy implementations fall back to Checkpoint.
 type CheckpointDB interface {
 	Dir() string
 	Checkpoint() error
+}
+
+// ContextCheckpointDB is an optional extension of CheckpointDB that honors
+// caller context cancellation and deadlines while checkpointing.
+type ContextCheckpointDB interface {
+	Dir() string
+	CheckpointContext(ctx context.Context) error
+}
+
+func checkpointLiveDB(ctx context.Context, liveDB CheckpointDB) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cdb, ok := liveDB.(ContextCheckpointDB); ok {
+		return cdb.CheckpointContext(ctx)
+	}
+	return liveDB.Checkpoint()
 }
 
 // StageDirOptions configures StageSnapshotDir.
@@ -67,7 +86,9 @@ type StageDirOptions struct {
 	MaxBytes int64
 	// LiveDB is an optional live database handle bound to dbDir. When non-nil,
 	// StageSnapshotDir resolves dbDir and verifies LiveDB.Dir() refers to the
-	// same directory before calling LiveDB.Checkpoint(). Required when dbDir is
+	// same directory before checkpointing (calling CheckpointContext(ctx) when
+	// LiveDB implements ContextCheckpointDB, or falling back to Checkpoint() for
+	// legacy CheckpointDB handles). Required when dbDir is
 	// held exclusively by a live RW store (so acknowledged writes are flushed
 	// out of wal/ before staging); closed or read-only unencrypted stores
 	// verified via db.PrepareSnapshot may leave it nil. Closed encrypted stores
@@ -884,7 +905,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
-		if err := opts.LiveDB.Checkpoint(); err != nil {
+		if err := checkpointLiveDB(ctx, opts.LiveDB); err != nil {
 			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
 		}
 	}

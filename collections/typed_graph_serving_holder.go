@@ -304,7 +304,12 @@ func (c *Collection) acquireColumnVectorGraphServingPreparedSearchWithCipher(
 	entry := c.vectorPreparedSearch[key]
 	if entry == nil {
 		c.vectorPreparedSearchMu.Unlock()
-		c.retireTypedGraphStaleCipherKeepers(key)
+		if err := c.retireTypedGraphStaleCipherKeepers(ctx, key); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.vectorPreparedSearchMu.Lock()
 		if c.vectorPreparedSearch == nil {
 			c.vectorPreparedSearch = make(map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry)

@@ -767,3 +767,42 @@ func TestExportSnapshotCutNonConditionalExpectedETagFailsBeforeStagingAndPreserv
 		t.Fatalf("InstallSnapshotCut(failover non-cond) wm=%+v etag=%q, want wm=%+v etag=\"\"", gotFOWM, gotFOETag, wm3)
 	}
 }
+
+func TestExportSnapshotCut_CanceledReleasesPartitionLock(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir)
+	srcDB, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = srcDB.Close() }()
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+	wm := replication.Watermark{PartitionID: "p-cancel", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	backend := objstore.NewMemoryBackend()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := replication.ExportSnapshotCut(canceledCtx, srcDB, srcDir, backend, "p-cancel", wm, replication.SnapshotCutOptions{
+		Applier: applier,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	// Partition lock MUST be released so a subsequent export succeeds immediately.
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, backend, "p-cancel", wm, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "after-cancel"},
+		Applier:     applier,
+	}); err != nil {
+		t.Fatalf("expected subsequent ExportSnapshotCut to succeed after canceled call released lock, got %v", err)
+	}
+}

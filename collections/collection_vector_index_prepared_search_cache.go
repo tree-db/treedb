@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -13,6 +14,72 @@ import (
 	"treedb.dev/internal/quantizedasset"
 	"treedb.dev/internal/rabitq"
 )
+
+type capturedBaseClosingEntry struct {
+	base columnVectorGraphSharedPreparedSearchKey
+	done chan struct{}
+}
+
+func capturedBaseKeyWithoutStamp(prepared *collectionVectorIndexPreparedSearch) columnVectorGraphSharedPreparedSearchKey {
+	if prepared == nil || prepared.capturedBase == nil {
+		return columnVectorGraphSharedPreparedSearchKey{}
+	}
+	if ref := prepared.capturedBase.holderRef(); ref != nil {
+		return ref.key.withoutCipherStamp()
+	}
+	return columnVectorGraphSharedPreparedSearchKey{}
+}
+
+func (c *Collection) registerCapturedBaseClosing(prepared *collectionVectorIndexPreparedSearch) chan struct{} {
+	done := make(chan struct{})
+	base := capturedBaseKeyWithoutStamp(prepared)
+	c.vectorBufferedCapturedBaseClosingMu.Lock()
+	c.vectorBufferedCapturedBaseClosing = append(c.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: base, done: done})
+	c.vectorBufferedCapturedBaseClosingMu.Unlock()
+	return done
+}
+
+func (c *Collection) finishCapturedBaseClosing(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	c.vectorBufferedCapturedBaseClosingMu.Lock()
+	for i, entry := range c.vectorBufferedCapturedBaseClosing {
+		if entry.done == done {
+			copy(c.vectorBufferedCapturedBaseClosing[i:], c.vectorBufferedCapturedBaseClosing[i+1:])
+			c.vectorBufferedCapturedBaseClosing[len(c.vectorBufferedCapturedBaseClosing)-1] = capturedBaseClosingEntry{}
+			c.vectorBufferedCapturedBaseClosing = c.vectorBufferedCapturedBaseClosing[:len(c.vectorBufferedCapturedBaseClosing)-1]
+			break
+		}
+	}
+	c.vectorBufferedCapturedBaseClosingMu.Unlock()
+	close(done)
+}
+
+func (c *Collection) waitCapturedBaseClosingContext(ctx context.Context, targetBase columnVectorGraphSharedPreparedSearchKey) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var waits []chan struct{}
+	c.vectorBufferedCapturedBaseClosingMu.Lock()
+	for _, entry := range c.vectorBufferedCapturedBaseClosing {
+		if targetBase == (columnVectorGraphSharedPreparedSearchKey{}) || entry.base == targetBase || entry.base == (columnVectorGraphSharedPreparedSearchKey{}) {
+			waits = append(waits, entry.done)
+		}
+	}
+	c.vectorBufferedCapturedBaseClosingMu.Unlock()
+	for _, done := range waits {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
 
 type collectionVectorIndexPreparedSearchFamily uint8
 
@@ -367,15 +434,14 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			continue
 		}
 		var oldEntryCipherStamp columnAssetCipherStamp
-		oldDetachedClosing := false
+		var oldCloseDone chan struct{}
 		if entry != nil {
 			delete(c.vectorBufferedSearch, slot)
 			oldPrepared = entry.prepared
 			oldEntryCipherStamp = entry.cipherStamp
 			c.vectorBufferedSearchInvalidations++
 			if oldPrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && oldEntryCipherStamp != cipherStamp {
-				c.vectorBufferedCapturedBaseClosing.Add(1)
-				oldDetachedClosing = true
+				oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
 			}
 		}
 		entry = &collectionVectorIndexPreparedSearchCacheEntry{
@@ -393,10 +459,10 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		acquireStats.HNSWSearchPackCacheBuilds++
 		c.vectorBufferedSearchMu.Unlock()
 
-		if oldPrepared != nil && (slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || oldDetachedClosing) {
+		if oldPrepared != nil && (slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || oldCloseDone != nil) {
 			_ = oldPrepared.Close()
-			if oldDetachedClosing {
-				c.vectorBufferedCapturedBaseClosing.Done()
+			if oldCloseDone != nil {
+				c.finishCapturedBaseClosing(oldCloseDone)
 			}
 			oldPrepared = nil
 		}
@@ -1461,21 +1527,20 @@ func (c *Collection) invalidateCollectionVectorIndexPreparedSearch(slot collecti
 			<-ready
 			continue
 		}
-		closeDetachedCapturedBase := false
+		var closeDone chan struct{}
 		if entry != nil && (prepared == nil || entry.prepared == prepared) {
 			delete(c.vectorBufferedSearch, slot)
 			closePrepared = entry.prepared
 			c.vectorBufferedSearchInvalidations++
 			if closePrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-				c.vectorBufferedCapturedBaseClosing.Add(1)
-				closeDetachedCapturedBase = true
+				closeDone = c.registerCapturedBaseClosing(closePrepared)
 			}
 		}
 		c.vectorBufferedSearchMu.Unlock()
 		if closePrepared != nil {
 			_ = closePrepared.Close()
-			if closeDetachedCapturedBase {
-				c.vectorBufferedCapturedBaseClosing.Done()
+			if closeDone != nil {
+				c.finishCapturedBaseClosing(closeDone)
 			}
 		}
 		return
@@ -1516,9 +1581,10 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 			}
 		}
 		if len(waits) == 0 {
+			closeDones := make(map[collectionVectorIndexPreparedSearchCacheSlot]chan struct{})
 			for slot, entry := range c.vectorBufferedSearch {
 				if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && entry != nil && entry.prepared != nil {
-					c.vectorBufferedCapturedBaseClosing.Add(1)
+					closeDones[slot] = c.registerCapturedBaseClosing(entry.prepared)
 				}
 				entries = append(entries, entry)
 			}
@@ -1532,8 +1598,8 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 			for slot, entry := range closedSlots {
 				if entry != nil && entry.prepared != nil {
 					closeErr = errors.Join(closeErr, entry.prepared.Close())
-					if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-						c.vectorBufferedCapturedBaseClosing.Done()
+					if done := closeDones[slot]; done != nil {
+						c.finishCapturedBaseClosing(done)
 					}
 				}
 			}

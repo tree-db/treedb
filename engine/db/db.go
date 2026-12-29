@@ -6298,7 +6298,19 @@ func (db *DB) commitManualRootAttempt(newRootID uint64, basis StateToken, condit
 // writes through an unlocked barrier drain. The checkpoint itself does not
 // advance CommitSeq; it seals the resulting previously-published backend state.
 func (db *DB) Checkpoint() error {
-	return db.checkpoint(false)
+	return db.checkpointContext(context.Background(), false)
+}
+
+// CheckpointContext is Checkpoint with cooperative cancellation while waiting
+// for durable root publication and between retry stages.
+func (db *DB) CheckpointContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return db.checkpointContext(ctx, false)
 }
 
 // CheckpointAndConvergeCommandWAL establishes a durable checkpoint boundary
@@ -6308,13 +6320,29 @@ func (db *DB) Checkpoint() error {
 // Close. Callers that require CommitSeq to remain unchanged should call
 // Checkpoint directly.
 func (db *DB) CheckpointAndConvergeCommandWAL() error {
+	return db.CheckpointAndConvergeCommandWALContext(context.Background())
+}
+
+// CheckpointAndConvergeCommandWALContext is CheckpointAndConvergeCommandWAL
+// with cooperative cancellation while waiting for durable root publication and
+// between stages.
+func (db *DB) CheckpointAndConvergeCommandWALContext(ctx context.Context) error {
 	if db == nil {
 		return ErrClosed
 	}
-	if !db.commandWAL || db.privateCOWOwner != nil {
-		return db.Checkpoint()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := db.CheckpointForImmediateCommandWALCleanup(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !db.commandWAL || db.privateCOWOwner != nil {
+		return db.CheckpointContext(ctx)
+	}
+	if err := db.CheckpointForImmediateCommandWALCleanupContext(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	preScan := db.StartCommandWALClosedSegmentPreScan()
@@ -6339,7 +6367,19 @@ func (db *DB) CheckpointWithoutCommandWALCleanup() error {
 // DurabilityWALOnRelaxed, once the durable root covers frontier, it may skip
 // fsyncing already-closed rotated WAL segments that cleanup is about to remove.
 func (db *DB) CheckpointForImmediateCommandWALCleanup() error {
-	return db.checkpointWithCommandWALCleanupMode(false, false, true)
+	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), false, false, true)
+}
+
+// CheckpointForImmediateCommandWALCleanupContext is
+// CheckpointForImmediateCommandWALCleanup with cooperative cancellation.
+func (db *DB) CheckpointForImmediateCommandWALCleanupContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return db.checkpointWithCommandWALCleanupModeContext(ctx, false, false, true)
 }
 
 // MaintainCommandWALCoveredPrefix rotates the physical command-WAL prefix and
@@ -6513,16 +6553,30 @@ func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool,
 // maintenance operation such as CompactStorage. Command-WAL cleanup must not
 // recursively acquire maintenanceMu in that case.
 func (db *DB) checkpoint(maintenanceAlreadyHeld bool) error {
-	return db.checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, true)
+	return db.checkpointContext(context.Background(), maintenanceAlreadyHeld)
+}
+
+func (db *DB) checkpointContext(ctx context.Context, maintenanceAlreadyHeld bool) error {
+	return db.checkpointWithCommandWALCleanupModeContext(ctx, maintenanceAlreadyHeld, true, false)
 }
 
 func (db *DB) checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, cleanupCommandWAL bool) error {
-	return db.checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, false)
+	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, false)
 }
 
 func (db *DB) checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
+	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
+}
+
+func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil {
 		return ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if db.stagedSystemOpsCount.Load() > 0 && db.privateCOWOwner == nil {
 		if err := db.flushStagedSystemOpsDirect(true); err != nil {
@@ -6530,16 +6584,22 @@ func (db *DB) checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanu
 		}
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !db.commandWAL {
 			if err := db.drainNoWALSyncPublishBarriers(); err != nil {
 				return err
 			}
 		}
 		db.teardownMu.RLock()
-		err := db.checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
+		err := db.checkpointTeardownPinnedContext(ctx, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
 		db.teardownMu.RUnlock()
 		drain := commandWALPendingDrain(err)
 		if drain == nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := drain.Drain(); err != nil {
@@ -6550,6 +6610,10 @@ func (db *DB) checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanu
 
 // checkpointTeardownPinned runs while the caller holds teardownMu.RLock.
 func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
+	return db.checkpointTeardownPinnedContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
+}
+
+func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil || db.closing.Load() {
 		return ErrClosed
 	}
@@ -6606,7 +6670,10 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		// Checkpoint is a root durability boundary in every profile. Waiting is
 		// deliberately outside write/commit/root-build locks; Publisher owns the
 		// dependency -> index -> alternate-meta ordering for this exact prefix.
-		if err := runtime.coordinator.WaitThrough(context.Background(), visibleCommitSeq); err != nil {
+		if err := runtime.coordinator.WaitThrough(ctx, visibleCommitSeq); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return publicRootPublicationErrorV1(err)
 		}
 		db.notifySystemOpsSyncedThrough(visibleCommitSeq)

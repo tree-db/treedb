@@ -504,9 +504,21 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		owner = candidate
 		return nil
 	}
+	retiredStaleForOwnerBudget := false
 	for {
 		if c.db.IsClosing() {
 			return nil, backenddb.ErrClosed
+		}
+		// Retire stale cache-owned cipher keepers outside the storage barrier
+		// before logical owner admission so a 1-owner budget can replace an
+		// idle sibling or local keeper.
+		if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingBase != nil && state.servingBase.preparedKey != "" {
+			if preKey, keyErr := state.servingBase.servingPreparedSearchKey(c); keyErr == nil {
+				_, _, preKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+				if err := c.retireTypedGraphStaleCipherKeepers(ctx, preKey); err != nil {
+					return nil, err
+				}
+			}
 		}
 		exclusive := drain
 		drain = false
@@ -572,6 +584,10 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		}
 		if drain {
 			continue
+		}
+		if errors.Is(err, errTypedGraphOwnerBudget) && !retiredStaleForOwnerBudget {
+			retiredStaleForOwnerBudget = true
+			retry = true
 		}
 		if !retry {
 			return owner, err

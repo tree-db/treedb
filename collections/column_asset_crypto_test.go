@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	treedb "treedb.dev"
@@ -2975,5 +2976,207 @@ func TestTypedGraphServingRetiresStaleCipherKeeperUnderOnePoolBudget(t *testing.
 	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
 	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", onePoolLimits); err != nil {
 		t.Fatalf("expected Ensure-path replacement under 1-pool budget to close stale keeper before build, got %v", err)
+	}
+}
+
+func TestCapturedBaseClosingConcurrentWaitAndCancel(t *testing.T) {
+	col := &Collection{}
+	// Stress concurrent register/wait/finish under -race (no WaitGroup reuse panic).
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(2)
+		done := col.registerCapturedBaseClosing(nil)
+		go func() {
+			defer wg.Done()
+			if err := col.waitCapturedBaseClosingContext(context.Background(), columnVectorGraphSharedPreparedSearchKey{}); err != nil {
+				t.Errorf("waitCapturedBaseClosingContext: %v", err)
+			}
+		}()
+		go func(ch chan struct{}) {
+			defer wg.Done()
+			col.finishCapturedBaseClosing(ch)
+		}(done)
+	}
+	wg.Wait()
+
+	// Waiting with a target base ignores unrelated bases and honors ctx cancellation.
+	targetBase := columnVectorGraphSharedPreparedSearchKey{family: columnVectorGraphSharedPreparedSearchKeyServing, logical: "target"}
+	otherBase := columnVectorGraphSharedPreparedSearchKey{family: columnVectorGraphSharedPreparedSearchKeyServing, logical: "other"}
+	otherDone := make(chan struct{})
+	col.vectorBufferedCapturedBaseClosingMu.Lock()
+	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: otherBase, done: otherDone})
+	col.vectorBufferedCapturedBaseClosingMu.Unlock()
+	if err := col.waitCapturedBaseClosingContext(context.Background(), targetBase); err != nil {
+		t.Fatalf("expected wait for targetBase to ignore unrelated otherBase, got %v", err)
+	}
+	col.finishCapturedBaseClosing(otherDone)
+
+	targetDone := make(chan struct{})
+	col.vectorBufferedCapturedBaseClosingMu.Lock()
+	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: targetBase, done: targetDone})
+	col.vectorBufferedCapturedBaseClosingMu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := col.waitCapturedBaseClosingContext(ctx, targetBase); !errors.Is(err, context.Canceled) {
+		col.finishCapturedBaseClosing(targetDone)
+		t.Fatalf("expected context.Canceled waiting for targetBase, got %v", err)
+	}
+	col.finishCapturedBaseClosing(targetDone)
+}
+
+func TestRetireTypedGraphStaleCipherKeepersIgnoresDelayedStamp(t *testing.T) {
+	requireTypedGraphPreparedHolderTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 167, 0x77))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 32
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	limits := typedGraphOverlapLimits()
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+	state := col.collectionSchemaCoordinator().typedPublication.Load()
+	if state == nil || state.servingBase == nil {
+		t.Fatal("missing serving base")
+	}
+
+	// Record an old stamp s1, then move to current stamp s2 and warm the keeper under s2.
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(d)
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	_, _, s2 := resolveHandleColumnAssetCipherWithStamp(d)
+	if s1 == s2 {
+		t.Fatalf("expected distinct stamps s1/s2, got %+v", s1)
+	}
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); err != nil {
+		t.Fatalf("warm s2 keeper: %v", err)
+	}
+	staleKey, err := state.servingBase.servingPreparedSearchKey(col)
+	if err != nil {
+		t.Fatalf("servingPreparedSearchKey: %v", err)
+	}
+	staleKey.cipherStamp = s1
+	if err := col.retireTypedGraphStaleCipherKeepers(context.Background(), staleKey); err != nil {
+		t.Fatalf("retireTypedGraphStaleCipherKeepers(staleKey): %v", err)
+	}
+	if !col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
+		t.Fatal("delayed old-stamp request MUST NOT evict current s2 keeper")
+	}
+}
+
+func TestTypedGraphSiblingKeeperRetiredUnderOneOwnerLogicalBudget(t *testing.T) {
+	requireTypedGraphPreparedHolderTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 168, 0x78))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col1, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(1): %v", err)
+	}
+	col2, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(2): %v", err)
+	}
+	const n = 32
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col1.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col1.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	limits := typedGraphOverlapLimits()
+	limits.Owners = 1
+	installTypedGraphServingStateForInternalTest(t, col1, "embedding_graph", limits)
+
+	// Subcase A: sibling col1 holds an idle keeper under s1; Ensure/warm on col2 under s2 retires it before logical owner reserve.
+	if _, err := col1.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); err != nil {
+		t.Fatalf("warm col1 keeper under s1: %v", err)
+	}
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	if _, err := col2.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); err != nil {
+		t.Fatalf("expected col2 Ensure/warm under 1-owner budget to retire sibling stale keeper, got %v", err)
+	}
+	if col1.hasCollectionVectorIndexPreparedSearchCacheEntries() {
+		t.Fatal("expected sibling col1 stale keeper to be retired")
+	}
+
+	// Subcase B: sibling col2 holds an idle keeper under s2; direct read on col1 under s3 retires it outside barrier before logical owner reserve.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	owner, err := col1.openTypedGraphReadOwnerWithContext(context.Background(), limits)
+	if err != nil {
+		t.Fatalf("expected col1 direct read under 1-owner budget to retire sibling stale keeper, got %v", err)
+	}
+	_ = owner.Close()
+	if col2.hasCollectionVectorIndexPreparedSearchCacheEntries() {
+		t.Fatal("expected sibling col2 stale keeper to be retired by direct read")
 	}
 }

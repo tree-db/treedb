@@ -261,12 +261,25 @@ func (c *Collection) retireTypedGraphCapturedBaseKeepers(index string) {
 
 // retireTypedGraphStaleCipherKeepers retires idle cache-owned captured-base
 // keepers matching key's DB and logical identity whose cipherStamp differs
-// from key.cipherStamp, and waits for any already-detached keeper close to
-// finish releasing capacity before replacement reservation. Independently held
-// read-view owners retain their own references and remain valid.
-func (c *Collection) retireTypedGraphStaleCipherKeepers(key columnVectorGraphSharedPreparedSearchKey) {
+// from the authoritative current stamp for key.db, and waits (cancelably) for
+// matching detached keeper closes to finish releasing capacity before
+// replacement reservation. Delayed callers carrying an older stamp never evict
+// a keeper built for the current stamp, and independently held read-view owners
+// retain their own references and remain valid.
+func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key columnVectorGraphSharedPreparedSearchKey) error {
 	if c == nil || key.family != columnVectorGraphSharedPreparedSearchKeyServing || key.db == nil {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, _, currentStamp := resolveHandleColumnAssetCipherWithStamp(key.db)
+	if key.cipherStamp != currentStamp {
+		// Delayed request carrying a superseded stamp must not evict current keepers.
+		return nil
 	}
 	handles := []*Collection{c}
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
@@ -286,6 +299,9 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(key columnVectorGraphSha
 	}
 	targetBase := key.withoutCipherStamp()
 	for _, handle := range handles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var stale []*collectionVectorIndexPreparedSearch
 		var slots []collectionVectorIndexPreparedSearchCacheSlot
 		handle.vectorBufferedSearchMu.Lock()
@@ -293,7 +309,7 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(key columnVectorGraphSha
 			if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || entry == nil || entry.building || entry.prepared == nil {
 				continue
 			}
-			if entry.cipherStamp == key.cipherStamp {
+			if entry.cipherStamp == currentStamp {
 				continue
 			}
 			stale = append(stale, entry.prepared)
@@ -301,17 +317,27 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(key columnVectorGraphSha
 		}
 		handle.vectorBufferedSearchMu.Unlock()
 		for i, old := range stale {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Revalidate authoritative stamp right before detaching each keeper.
+			if _, _, latestStamp := resolveHandleColumnAssetCipherWithStamp(key.db); latestStamp != currentStamp {
+				return nil
+			}
 			old.mu.RLock()
 			match := !old.closed && old.capturedBase != nil && old.capturedBase.holderRef() != nil &&
 				old.capturedBase.holderRef().key.withoutCipherStamp() == targetBase &&
-				old.capturedBase.holderRef().key.cipherStamp != key.cipherStamp
+				old.capturedBase.holderRef().key.cipherStamp != currentStamp
 			old.mu.RUnlock()
 			if match {
 				handle.invalidateCollectionVectorIndexPreparedSearch(slots[i], old)
 			}
 		}
-		handle.vectorBufferedCapturedBaseClosing.Wait()
+		if err := handle.waitCapturedBaseClosingContext(ctx, targetBase); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // A build may finish after another handle's fold has swept idle keepers, even

@@ -2984,6 +2984,12 @@ func (db *DB) Checkpoint() (err error) {
 	return db.checkpointContext(context.Background())
 }
 
+// CheckpointContext is Checkpoint with cooperative cancellation while waiting
+// for checkpoint ownership and durable root publication.
+func (db *DB) CheckpointContext(ctx context.Context) error {
+	return db.checkpointContext(ctx)
+}
+
 func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	start := time.Now()
 	defer func() {
@@ -3002,7 +3008,7 @@ func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	if db.cached != nil {
 		return db.checkpointCachedForPublicCommandWALContext(ctx)
 	}
-	return db.backend.CheckpointAndConvergeCommandWAL()
+	return db.backend.CheckpointAndConvergeCommandWALContext(ctx)
 }
 
 func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
@@ -3047,12 +3053,15 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 	if db.commandWALCached && db.backend != nil {
 		var checkpointErr error
 		if skipAutoVacuum {
-			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupNoAutoVacuum()
+			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupNoAutoVacuumContext(ctx)
 		} else {
-			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanup()
+			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupContext(ctx)
 		}
 		if checkpointErr != nil {
 			return checkpointErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		db.clearPublishedPublicCommandWALPending()
 		preScan := db.backend.StartCommandWALClosedSegmentPreScan()

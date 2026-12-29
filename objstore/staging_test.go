@@ -1802,3 +1802,86 @@ func TestStageSnapshot_ChecksRebindSupportBeforeCheckpointOrCopy(t *testing.T) {
 		t.Fatalf("expected no staging dir entries created, got %d", len(entries))
 	}
 }
+
+type contextCheckpointHookDB struct {
+	dir               string
+	checkpointContext func(ctx context.Context) error
+	legacyCalled      bool
+}
+
+func (c *contextCheckpointHookDB) Dir() string { return c.dir }
+func (c *contextCheckpointHookDB) Checkpoint() error {
+	c.legacyCalled = true
+	return errors.New("legacy Checkpoint should not be called for ContextCheckpointDB")
+}
+func (c *contextCheckpointHookDB) CheckpointContext(ctx context.Context) error {
+	return c.checkpointContext(ctx)
+}
+
+func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(dbDir): %v", err)
+	}
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll(stagingRoot): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	live := &contextCheckpointHookDB{
+		dir: dbDir,
+		checkpointContext: func(c context.Context) error {
+			close(entered)
+			<-c.Done()
+			return c.Err()
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      live,
+		})
+		if cleanup != nil {
+			cleanup()
+		}
+		done <- err
+	}()
+	<-entered
+	cancel()
+	err := <-done
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if live.legacyCalled {
+		t.Fatal("expected CheckpointContext(ctx) to be called instead of legacy Checkpoint()")
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatalf("ReadDir(stagingRoot): %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no staging dir created on canceled checkpoint, got %d", len(entries))
+	}
+}
+
+func TestStageIncrementalSnapshot_CheckpointContextCancellation(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	backend := NewMemoryBackend()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := StageIncrementalSnapshot(ctx, d, dbDir, backend, "p", nil, PublishOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from StageIncrementalSnapshot, got %v", err)
+	}
+	page, listErr := backend.List(context.Background(), "", "", 100)
+	if listErr != nil {
+		t.Fatalf("backend.List: %v", listErr)
+	}
+	if len(page.Objects) != 0 {
+		t.Fatalf("expected no remote objects published on canceled export, got %v", page.Objects)
+	}
+}

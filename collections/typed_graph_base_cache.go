@@ -214,6 +214,14 @@ func (c *Collection) openTypedGraphCapturedBaseCacheWithCipher(ctx context.Conte
 		return nil, errTypedGraphOwnerBudget
 	}
 	r.descriptorBytes += 2 * int64(len(base.preparedKey))
+	// Retire stale cache-owned cipher keepers before reserving logical owner
+	// capacity so a 1-owner budget can replace an idle keeper.
+	if servingKey, keyErr := base.servingPreparedSearchKey(c); keyErr == nil {
+		servingKey.cipherStamp = cipherStamp
+		if err := c.retireTypedGraphStaleCipherKeepers(ctx, servingKey); err != nil {
+			return nil, err
+		}
+	}
 	if err := r.reserve(&coord.typedGraphOwners, limits); err != nil {
 		return nil, err
 	}

@@ -31760,7 +31760,16 @@ func (db *DB) clearValueLogGroupedFrameCache() {
 // when the public owner is about to run fallback convergence and authoritative
 // command-WAL cleanup immediately afterwards.
 func (db *DB) CheckpointDeferringCommandWALCleanup() error {
-	return db.checkpointDeferringCommandWALCleanupWithOptions(false)
+	return db.checkpointDeferringCommandWALCleanupWithOptions(context.Background(), false)
+}
+
+// CheckpointDeferringCommandWALCleanupContext is
+// CheckpointDeferringCommandWALCleanup with cooperative cancellation.
+func (db *DB) CheckpointDeferringCommandWALCleanupContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.checkpointDeferringCommandWALCleanupWithOptions(ctx, false)
 }
 
 // CheckpointDeferringCommandWALCleanupNoAutoVacuum runs the same durable
@@ -31768,24 +31777,39 @@ func (db *DB) CheckpointDeferringCommandWALCleanup() error {
 // the best-effort synchronous sparse-index auto-vacuum check (for example when
 // CompactStorage is about to run its own audit and vacuum phases).
 func (db *DB) CheckpointDeferringCommandWALCleanupNoAutoVacuum() error {
-	return db.checkpointDeferringCommandWALCleanupWithOptions(true)
+	return db.checkpointDeferringCommandWALCleanupWithOptions(context.Background(), true)
 }
 
-func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(skipAutoVacuum bool) error {
+// CheckpointDeferringCommandWALCleanupNoAutoVacuumContext is
+// CheckpointDeferringCommandWALCleanupNoAutoVacuum with cooperative cancellation.
+func (db *DB) CheckpointDeferringCommandWALCleanupNoAutoVacuumContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.checkpointDeferringCommandWALCleanupWithOptions(ctx, true)
+}
+
+func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(ctx context.Context, skipAutoVacuum bool) error {
 	if db == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if db.closing.Load() {
 		return errDBClosing
 	}
 	if db.cow != nil {
-		err := db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(context.Background(), skipAutoVacuum)
+		err := db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(ctx, skipAutoVacuum)
 		if err == nil {
 			db.clearValueLogGroupedFrameCache()
 		}
 		return err
 	}
-	return db.checkpointContextWithCommandWALCleanupOptions(context.Background(), false, skipAutoVacuum, true)
+	return db.checkpointContextWithCommandWALCleanupOptions(ctx, false, skipAutoVacuum, true)
 }
 
 // CheckpointContext is Checkpoint with cooperative cancellation while waiting

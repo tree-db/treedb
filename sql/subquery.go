@@ -757,6 +757,20 @@ func joinRecordIndexes(left, right *memTable) map[recordColumn]int {
 }
 
 func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
+	if len(t.populateCols) == 0 {
+		if len(id.Parts) == 1 {
+			name := id.Parts[0]
+			for i, c := range t.columns {
+				if c == name && !t.isSyntheticRawDocCol(i) {
+					return i, "", true
+				}
+			}
+		} else if len(id.Parts) > 2 {
+			if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
+				return slot, strings.Join(id.Parts[2:], "."), true
+			}
+		}
+	}
 	path := id.Path()
 	slot, subPath, ok := t.resolvePath(path)
 	if len(t.populateCols) == 0 || (ok && !t.isPopulateCol(slot)) {

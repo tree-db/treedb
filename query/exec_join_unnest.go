@@ -470,15 +470,17 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
-	// Build join match index: hash -> list of (foreignKey, foreignObject[, rawDocObject]).
+	// Build join match index: hash -> list of (docSeq, foreignKey, foreignObject).
+	// Optional raw documents are stored in a side slice indexed by docSeq-1 only
+	// when RawDocAs is configured so ordinary lookups pay zero extra storage.
 	needRawDoc := cp.lookupRawDocIdx >= 0
 	type foreignMatch struct {
 		docSeq int
 		key    Value
 		obj    Value
-		raw    Value
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
+	var foreignRawDocs []Value
 	nextForeignSeq := 0
 	var memUsed int64
 	for i := range rows {
@@ -491,6 +493,13 @@ func (cp *CompiledPlan) applyLookup(
 	addForeignMatch := func(k, obj, raw Value) error {
 		nextForeignSeq++
 		seq := nextForeignSeq
+		if needRawDoc {
+			memUsed += ValueApproxBytes(raw) + valueElemSize
+			if maxMem > 0 && memUsed > maxMem {
+				return ErrMemoryLimitExceeded
+			}
+			foreignRawDocs = append(foreignRawDocs, raw)
+		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
 			var seenForeignKeys map[uint64][]Value
 			if len(k.Elems) > 8 {
@@ -524,19 +533,15 @@ func (cp *CompiledPlan) applyLookup(
 				if maxMem > 0 && memUsed > maxMem {
 					return ErrMemoryLimitExceeded
 				}
-				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj, raw: raw})
+				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
 			}
 		}
-		rawBytes := int64(0)
-		if needRawDoc {
-			rawBytes = ValueApproxBytes(raw)
-		}
-		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + rawBytes + 32
+		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
 		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		h := HashValue(k)
-		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj, raw: raw})
+		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj})
 		return nil
 	}
 
@@ -945,14 +950,18 @@ func (cp *CompiledPlan) applyLookup(
 				docID []byte
 				key   Value
 				obj   Value
-				raw   Value
+			}
+			type rowLookupRawMatch struct {
+				rowLookupMatch
+				raw Value
 			}
 			var (
-				mergeMu       sync.Mutex
-				mergedMatches []rowLookupMatch
-				totalDocs     atomic.Int64
-				totalFullMats atomic.Int64
-				totalMem      atomic.Int64
+				mergeMu          sync.Mutex
+				mergedMatches    []rowLookupMatch
+				mergedRawMatches []rowLookupRawMatch
+				totalDocs        atomic.Int64
+				totalFullMats    atomic.Int64
+				totalMem         atomic.Int64
 			)
 			totalMem.Store(memUsed)
 			prevDocs := stats.PrimaryDocsRead
@@ -978,10 +987,11 @@ func (cp *CompiledPlan) applyLookup(
 				scratch.EnsureTuple(len(projFields))
 
 				var (
-					localMatches  []rowLookupMatch
-					localDocs     int64
-					localFullMats int64
-					n             int64
+					localMatches    []rowLookupMatch
+					localRawMatches []rowLookupRawMatch
+					localDocs       int64
+					localFullMats   int64
+					n               int64
 				)
 				for {
 					if n&1023 == 0 {
@@ -1089,18 +1099,25 @@ func (cp *CompiledPlan) applyLookup(
 					idCopy := bytes.Clone(rec.ID)
 					rawBytes := int64(0)
 					if needRawDoc {
-						rawBytes = ValueApproxBytes(rawObj)
+						rawBytes = ValueApproxBytes(rawObj) + valueElemSize
 					}
 					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + rawBytes + int64(len(idCopy)) + 32
 					if maxMem > 0 && totalMem.Add(delta) > maxMem {
 						return ErrMemoryLimitExceeded
 					}
-					localMatches = append(localMatches, rowLookupMatch{
+					match := rowLookupMatch{
 						docID: idCopy,
 						key:   fkOwned,
 						obj:   obj,
-						raw:   rawObj,
-					})
+					}
+					if needRawDoc {
+						localRawMatches = append(localRawMatches, rowLookupRawMatch{
+							rowLookupMatch: match,
+							raw:            rawObj,
+						})
+					} else {
+						localMatches = append(localMatches, match)
+					}
 					scratch.RowArena.Reset()
 				}
 				if localDocs > 0 {
@@ -1109,9 +1126,14 @@ func (cp *CompiledPlan) applyLookup(
 				if localFullMats > 0 {
 					totalFullMats.Add(localFullMats)
 				}
-				if len(localMatches) > 0 {
+				if len(localMatches) > 0 || len(localRawMatches) > 0 {
 					mergeMu.Lock()
-					mergedMatches = append(mergedMatches, localMatches...)
+					if len(localMatches) > 0 {
+						mergedMatches = append(mergedMatches, localMatches...)
+					}
+					if len(localRawMatches) > 0 {
+						mergedRawMatches = append(mergedRawMatches, localRawMatches...)
+					}
 					mergeMu.Unlock()
 				}
 				return nil
@@ -1122,12 +1144,23 @@ func (cp *CompiledPlan) applyLookup(
 			stats.PrimaryDocsRead += totalDocs.Load()
 			stats.FullDocsMaterialized += totalFullMats.Load()
 
-			sort.Slice(mergedMatches, func(i, j int) bool {
-				return bytes.Compare(mergedMatches[i].docID, mergedMatches[j].docID) < 0
-			})
-			for _, m := range mergedMatches {
-				if err := addForeignMatch(m.key, m.obj, m.raw); err != nil {
-					return nil, err
+			if needRawDoc {
+				sort.Slice(mergedRawMatches, func(i, j int) bool {
+					return bytes.Compare(mergedRawMatches[i].docID, mergedRawMatches[j].docID) < 0
+				})
+				for _, m := range mergedRawMatches {
+					if err := addForeignMatch(m.key, m.obj, m.raw); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				sort.Slice(mergedMatches, func(i, j int) bool {
+					return bytes.Compare(mergedMatches[i].docID, mergedMatches[j].docID) < 0
+				})
+				for _, m := range mergedMatches {
+					if err := addForeignMatch(m.key, m.obj, Value{}); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -1139,11 +1172,8 @@ func (cp *CompiledPlan) applyLookup(
 
 	// Probe foreignMap for each local row and emit joined rows according to JoinKind.
 	out := make([]stagedRow, 0, len(rows))
-	type matchPair struct {
-		obj Value
-		raw Value
-	}
-	var matchScratch []matchPair
+	var matchScratch []Value
+	var matchRawScratch []Value
 	outMem := memUsed
 	for i := range rows {
 		if i&1023 == 0 {
@@ -1162,6 +1192,9 @@ func (cp *CompiledPlan) applyLookup(
 			}
 		}
 		matchScratch = matchScratch[:0]
+		if needRawDoc {
+			matchRawScratch = matchRawScratch[:0]
+		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
 			lv = NullValue()
 		}
@@ -1201,7 +1234,10 @@ func (cp *CompiledPlan) applyLookup(
 						if seenSeqSet != nil {
 							if _, ok := seenSeqSet[m.docSeq]; !ok {
 								seenSeqSet[m.docSeq] = struct{}{}
-								matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
+								matchScratch = append(matchScratch, m.obj)
+								if needRawDoc {
+									matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
+								}
 							}
 						} else {
 							already := false
@@ -1219,7 +1255,10 @@ func (cp *CompiledPlan) applyLookup(
 										seenSeqSet[s] = struct{}{}
 									}
 								}
-								matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
+								matchScratch = append(matchScratch, m.obj)
+								if needRawDoc {
+									matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
+								}
 							}
 						}
 					}
@@ -1229,7 +1268,10 @@ func (cp *CompiledPlan) applyLookup(
 			h := HashValue(lv)
 			for _, m := range foreignMap[h] {
 				if ValuesEqualForGroup(m.key, lv, cp.opts.NullSemantics) {
-					matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
+					matchScratch = append(matchScratch, m.obj)
+					if needRawDoc {
+						matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
+					}
 				}
 			}
 		}
@@ -1243,9 +1285,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			arr := make([]Value, len(matchScratch))
-			for mi, mp := range matchScratch {
-				arr[mi] = mp.obj
-			}
+			copy(arr, matchScratch)
 			r.tuple[cp.lookupAsIdx] = ArrayValue(arr)
 			if needRawDoc {
 				r.tuple[cp.lookupRawDocIdx] = NullValue()
@@ -1253,7 +1293,7 @@ func (cp *CompiledPlan) applyLookup(
 			out = append(out, r)
 
 		case JoinInner:
-			for mi, m := range matchScratch {
+			for mi, obj := range matchScratch {
 				if mi&1023 == 0 {
 					if err := ctx.Err(); err != nil {
 						return nil, err
@@ -1265,9 +1305,9 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				tup := make([]Value, len(r.tuple))
 				copy(tup, r.tuple)
-				tup[cp.lookupAsIdx] = m.obj
+				tup[cp.lookupAsIdx] = obj
 				if needRawDoc {
-					tup[cp.lookupRawDocIdx] = m.raw
+					tup[cp.lookupRawDocIdx] = matchRawScratch[mi]
 				}
 				out = append(out, stagedRow{
 					id:       r.id,
@@ -1286,7 +1326,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				out = append(out, r)
 			} else {
-				for mi, m := range matchScratch {
+				for mi, obj := range matchScratch {
 					if mi&1023 == 0 {
 						if err := ctx.Err(); err != nil {
 							return nil, err
@@ -1298,9 +1338,9 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					tup := make([]Value, len(r.tuple))
 					copy(tup, r.tuple)
-					tup[cp.lookupAsIdx] = m.obj
+					tup[cp.lookupAsIdx] = obj
 					if needRawDoc {
-						tup[cp.lookupRawDocIdx] = m.raw
+						tup[cp.lookupRawDocIdx] = matchRawScratch[mi]
 					}
 					out = append(out, stagedRow{
 						id:       r.id,

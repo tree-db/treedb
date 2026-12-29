@@ -929,15 +929,57 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 	return path
 }
 
-func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
-	id, ok := e.(*IdentExpr)
-	if !ok || len(id.Parts) < 2 {
-		return "", false
+func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) {
+	if id == nil || len(id.Parts) < 2 {
+		return nil, false
+	}
+	if c.joinAlias != "" && id.Parts[0] == c.joinAlias {
+		return id.Parts[1:], true
 	}
 	if c.isForeignPrefix(id.Parts[0]) {
-		return strings.Join(id.Parts[1:], "."), true
+		return id.Parts[1:], true
 	}
-	return "", false
+	if c.joinTable != "" && !strings.Contains(c.joinTable, ".") && len(id.Parts) >= 3 &&
+		strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.joinTable {
+		return id.Parts[2:], true
+	}
+	return nil, false
+}
+
+func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok {
+		return "", false
+	}
+	segs, ok := c.matchJoinFieldSegments(id)
+	if !ok {
+		return "", false
+	}
+	return strings.Join(segs, "."), true
+}
+
+func (c *selectCompiler) recordJoinFieldSegments(segs []string) {
+	if len(segs) == 0 {
+		return
+	}
+	for _, s := range segs {
+		if s == "" || s == "_id" || strings.Contains(s, `\`) {
+			// Foreign "_id" may live only in primary record metadata (JSON/template-v1),
+			// and literal backslash keys cannot be passed unescaped into
+			// Lookup.ForeignFields / NewRowFieldProjector without being interpreted as
+			// path escapes; decode full foreign objects instead.
+			c.joinNeedsFullObj = true
+			return
+		}
+	}
+	enc := encodeProjectorSegments(segs)
+	if c.joinFieldsSeen == nil {
+		c.joinFieldsSeen = make(map[string]struct{})
+	}
+	if _, ok := c.joinFieldsSeen[enc]; !ok {
+		c.joinFieldsSeen[enc] = struct{}{}
+		c.joinFieldsNeeded = append(c.joinFieldsNeeded, enc)
+	}
 }
 
 func (c *selectCompiler) recordJoinField(field string) {
@@ -1261,17 +1303,35 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 		}
-		if fField, ok := c.matchJoinField(n); ok {
-			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); needsDecode {
-				return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue(castTarget))), nil
+		if fParts, ok := c.matchJoinFieldSegments(n); ok {
+			var baseExpr *query.Expr
+			needsLiteralExtract := false
+			for _, p := range fParts {
+				if strings.IndexByte(p, '.') >= 0 || strings.IndexByte(p, '\\') >= 0 {
+					needsLiteralExtract = true
+					break
+				}
 			}
+			if needsLiteralExtract {
+				baseExpr = makeJSONExtractKeysExpr(query.Field(c.joinAlias), fParts)
+			} else {
+				baseExpr = query.Field(c.joinAlias + "." + strings.Join(fParts, "."))
+			}
+			if len(fParts) == 1 {
+				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fParts[0]); needsDecode {
+					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
+				}
+			}
+			return baseExpr, nil
 		}
-		path := c.stripPrimaryPrefix(n.Path())
-		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && path == c.unnestAlias {
-			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		parts := c.stripPrimaryParts(n.Parts)
+		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(parts) == 1 && parts[0] == c.unnestAlias {
+			return query.Call("CAST", query.Field(parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
 		}
-		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
-			return query.Call("CAST", query.Field(escapeRowFieldProjectorPathForMeta(c.meta, path)), query.Lit(query.StringValue(castTarget))), nil
+		if len(parts) == 1 {
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
+				return query.Call("CAST", query.Field(c.resolveIdentProjectorPath(n)), query.Lit(query.StringValue(castTarget))), nil
+			}
 		}
 		return query.Field(c.resolveIdentProjectorPath(n)), nil
 
@@ -1321,7 +1381,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if maxJPKeyLen > 0 {
 				ck := c.canonicalKey(baseNode)
 				for i := 0; i < len(links)-1 && len(ck) <= maxJPKeyLen; i++ {
-					jp := strings.Join(links[i].Path, ".")
+					jp := encodeCanonicalIdentSegments(links[i].Path)
 					ck = fmt.Sprintf("jp:%v:%s:%d:%s", links[i].AsText, ck, len(jp), jp)
 					if key, found := groupKeyNames[ck]; found {
 						curExpr = query.Field(key.Name)
@@ -2536,14 +2596,13 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 		(c.joinTable != "" && !strings.Contains(c.joinTable, ".") && len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.joinTable)) {
 		return c.stripPrimaryPrefix(id.Path())
 	}
-	path := c.stripPrimaryPrefix(id.Path())
-	if metaHasDeclaredColumn(c.meta, path) {
-		return escapeRowFieldProjectorPath(path)
+	if len(parts) == 1 {
+		if metaHasDeclaredColumn(c.meta, parts[0]) {
+			return escapeRowFieldProjectorPath(parts[0])
+		}
+		return escapeRowFieldProjectorPathForMeta(c.meta, parts[0])
 	}
-	if len(parts) > 1 && metaHasDeclaredColumn(c.meta, parts[0]) {
-		return encodeProjectorSegments(parts)
-	}
-	return escapeRowFieldProjectorPathForMeta(c.meta, path)
+	return encodeProjectorSegments(parts)
 }
 
 func collectExprIdentNames(e Expr, taken map[string]struct{}) {
@@ -3386,48 +3445,30 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		norm := c.stripPrimaryPrefix(n.Path())
-		if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
-			if norm == c.joinAlias {
-				c.joinNeedsFullObj = true
-			} else {
-				c.recordJoinField(norm[len(c.joinAlias)+1:])
-			}
-		} else if len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0]) {
-			if len(n.Parts) == 1 {
-				c.joinNeedsFullObj = true
-			} else {
-				c.recordJoinField(strings.Join(n.Parts[1:], "."))
-			}
+		if fParts, ok := c.matchJoinFieldSegments(n); ok {
+			c.recordJoinFieldSegments(fParts)
+		} else if len(n.Parts) == 1 && ((c.joinAlias != "" && n.Parts[0] == c.joinAlias) || c.isForeignPrefix(n.Parts[0])) {
+			c.joinNeedsFullObj = true
 		}
 	case *JSONPathExpr:
 		if id, ok := n.Target.(*IdentExpr); ok {
-			norm := c.stripPrimaryPrefix(id.Path())
-			if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
-				var baseParts []string
-				if norm != c.joinAlias {
-					sub := norm[len(c.joinAlias)+1:]
-					c.recordJoinField(sub)
-					baseParts = strings.Split(sub, ".")
-				}
-				parts := append(baseParts, n.Path...)
-				if len(parts) == 0 {
-					c.joinNeedsFullObj = true
-				} else {
-					c.recordJoinField(strings.Join(parts, "."))
-				}
-				return
-			}
-			if len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
-				if len(id.Parts) > 1 {
-					c.recordJoinField(strings.Join(id.Parts[1:], "."))
-				}
-				parts := append([]string(nil), id.Parts[1:]...)
+			if fParts, ok := c.matchJoinFieldSegments(id); ok {
+				c.recordJoinFieldSegments(fParts)
+				parts := make([]string, 0, len(fParts)+len(n.Path))
+				parts = append(parts, fParts...)
 				parts = append(parts, n.Path...)
 				if len(parts) == 0 {
 					c.joinNeedsFullObj = true
 				} else {
-					c.recordJoinField(strings.Join(parts, "."))
+					c.recordJoinFieldSegments(parts)
+				}
+				return
+			}
+			if len(id.Parts) == 1 && ((c.joinAlias != "" && id.Parts[0] == c.joinAlias) || c.isForeignPrefix(id.Parts[0])) {
+				if len(n.Path) == 0 {
+					c.joinNeedsFullObj = true
+				} else {
+					c.recordJoinFieldSegments(n.Path)
 				}
 				return
 			}
@@ -3473,8 +3514,27 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 }
 
+func encodeCanonicalIdentSegments(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 1 {
+		return fmt.Sprintf("%d:%s", len(parts[0]), parts[0])
+	}
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%s", len(p), p)
+	}
+	return b.String()
+}
+
 func (c *selectCompiler) canonicalKey(e Expr) string {
-	return exprCanonicalKeyWith(e, func(id *IdentExpr) string { return c.stripPrimaryPrefix(id.Path()) })
+	return exprCanonicalKeyWith(e, func(id *IdentExpr) string {
+		return encodeCanonicalIdentSegments(c.stripPrimaryParts(id.Parts))
+	})
 }
 
 func exprCanonicalKey(e Expr) string {
@@ -3491,7 +3551,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		if normIdent != nil {
 			p = normIdent(n)
 		} else {
-			p = n.Path()
+			p = encodeCanonicalIdentSegments(n.Parts)
 		}
 		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:
@@ -3499,7 +3559,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 	case *ParamExpr:
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
-		jp := strings.Join(n.Path, ".")
+		jp := encodeCanonicalIdentSegments(n.Path)
 		return fmt.Sprintf("jp:%v:%s:%d:%s", n.AsText, exprCanonicalKeyWith(n.Target, normIdent), len(jp), jp)
 	case *BinaryExpr:
 		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKeyWith(n.Left, normIdent), exprCanonicalKeyWith(n.Right, normIdent))

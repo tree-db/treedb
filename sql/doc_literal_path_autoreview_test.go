@@ -1973,3 +1973,131 @@ func TestDocLiteralPath_GroupedJSONAndUnnestDoNotProjectorEscapeBackslashKeys(t 
 		t.Fatalf("UNNEST el = (extract=%q, arrow=%q), want (u_one_bs, u_one_bs)", unnestExtract, unnestArrow)
 	}
 }
+
+func TestDocLiteralPath_NestedJSONDistinctFromQuotedDottedColumnAndJoinBoundaries(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Both `payload` and `"payload.child"` are declared columns.
+	//    `payload.child->>'name'` must traverse nested `payload -> child -> name`,
+	//    while `"payload.child"->>'name'` reads the literal dotted column.
+	payloadCols := []string{"id", "payload", "payload.child"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "nested_vs_dotted",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &payloadCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection nested_vs_dotted: %v", err)
+	}
+	pCol, _ := mgr.OpenCollection("nested_vs_dotted")
+	if _, err := pCol.Insert([]byte("p1"), []byte(`{"id":1,"payload":{"child":{"name":"nested_val"}},"payload.child":{"name":"literal_val"}}`)); err != nil {
+		t.Fatalf("Insert nested_vs_dotted: %v", err)
+	}
+	var nestedName, literalName string
+	if err := db.QueryRow(`SELECT payload.child->>'name', "payload.child"->>'name' FROM nested_vs_dotted`).Scan(&nestedName, &literalName); err != nil {
+		t.Fatalf("SELECT nested vs literal dotted column: %v", err)
+	}
+	if nestedName != "nested_val" || literalName != "literal_val" {
+		t.Fatalf("got (nested=%q, literal=%q), want (nested_val, literal_val)", nestedName, literalName)
+	}
+
+	// 2. JOIN where joined doc has BOTH literal `"a.b"` and nested `a.b`, and
+	//    left table has BOTH `fk` and literal `"r.score"` alongside joined `r.score`.
+	leftCols := []string{"id", "fk", "r.score"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "join_bound_left",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &leftCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection join_bound_left: %v", err)
+	}
+	lCol, _ := mgr.OpenCollection("join_bound_left")
+	if _, err := lCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":10,"r.score":100}`)); err != nil {
+		t.Fatalf("Insert l1: %v", err)
+	}
+	if _, err := lCol.Insert([]byte("l2"), []byte(`{"id":2,"fk":10,"r.score":200}`)); err != nil {
+		t.Fatalf("Insert l2: %v", err)
+	}
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "join_bound_right",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection join_bound_right: %v", err)
+	}
+	rCol, _ := mgr.OpenCollection("join_bound_right")
+	if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":10,"score":7,"a.b":55,"a":{"b":3}}`)); err != nil {
+		t.Fatalf("Insert r1: %v", err)
+	}
+
+	// 2a. Quoted foreign field `r."a.b"` vs nested foreign path `r.a.b` in expressions.
+	var litForeign, nestedForeign int64
+	if err := db.QueryRow(`
+		SELECT r."a.b" + 0, r.a.b + 0
+		FROM join_bound_left AS l
+		JOIN join_bound_right AS r ON l.fk = r.id
+		WHERE l.id = 1
+	`).Scan(&litForeign, &nestedForeign); err != nil {
+		t.Fatalf("JOIN SELECT r.\"a.b\" + 0, r.a.b + 0: %v", err)
+	}
+	if litForeign != 55 || nestedForeign != 3 {
+		t.Fatalf("got (r.\"a.b\"=%d, r.a.b=%d), want (55, 3)", litForeign, nestedForeign)
+	}
+
+	// 2b. Segment-aware GROUP BY and SUM deduplication on compiled executor.
+	rows, err := db.Query(`
+		SELECT r.score, "r.score", SUM(r.score), SUM("r.score")
+		FROM join_bound_left AS l
+		JOIN join_bound_right AS r ON l.fk = r.id
+		GROUP BY r.score, "r.score"
+		ORDER BY "r.score" ASC
+	`)
+	if err != nil {
+		t.Fatalf("GROUP BY r.score, \"r.score\": %v", err)
+	}
+	defer rows.Close()
+	type grpRow struct{ rScore, lLit, sumR, sumLit int64 }
+	var got []grpRow
+	for rows.Next() {
+		var gr grpRow
+		if err := rows.Scan(&gr.rScore, &gr.lLit, &gr.sumR, &gr.sumLit); err != nil {
+			t.Fatalf("scan grouped row: %v", err)
+		}
+		got = append(got, gr)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []grpRow{{7, 100, 7, 100}, {7, 200, 7, 200}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("GROUP BY r.score, \"r.score\" = %+v, want %+v", got, want)
+	}
+
+	// 2c. Segment-aware aggregate deduplication in extended executor (STRING_AGG forces extended agg path).
+	var extSumR, extSumLit int64
+	var extAggR, extAggLit string
+	if err := db.QueryRow(`
+		SELECT SUM(r.score), SUM("r.score"),
+		       STRING_AGG(CAST(r.score AS TEXT), ',' ORDER BY l.id),
+		       STRING_AGG(CAST("r.score" AS TEXT), ',' ORDER BY l.id)
+		FROM join_bound_left AS l
+		JOIN join_bound_right AS r ON l.fk = r.id
+	`).Scan(&extSumR, &extSumLit, &extAggR, &extAggLit); err != nil {
+		t.Fatalf("extended executor SUM/STRING_AGG(r.score vs \"r.score\"): %v", err)
+	}
+	if extSumR != 14 || extSumLit != 300 || extAggR != "7,7" || extAggLit != "100,200" {
+		t.Fatalf("extended executor got (sumR=%d, sumLit=%d, aggR=%q, aggLit=%q), want (14, 300, \"7,7\", \"100,200\")",
+			extSumR, extSumLit, extAggR, extAggLit)
+	}
+}

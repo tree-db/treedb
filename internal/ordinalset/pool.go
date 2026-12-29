@@ -41,6 +41,10 @@ const (
 	// finished bitmap size.
 	estBuilderBytesPerContainer = 48
 
+	// estBuilderBytesPerRangeCall conservatively charges run-payload/slice growth
+	// when an AddRange call touches already-charged container IDs.
+	estBuilderBytesPerRangeCall = 64
+
 	// maxBuilderScratchBytes caps cumulative mutable builder scratch estimated
 	// across AddRange calls on a single Builder.
 	maxBuilderScratchBytes = 256 << 20

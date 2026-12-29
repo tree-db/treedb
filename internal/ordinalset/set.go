@@ -1040,17 +1040,26 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 		end++
 	}
 	addedContainers := (mergedHi - mergedLo) - overlap
-	if addedContainers == 0 {
-		return true
+	var addedBytes uint64
+	if addedContainers > 0 {
+		if addedContainers > maxBuilderScratchBytes/estBuilderBytesPerContainer {
+			return false
+		}
+		addedBytes = addedContainers * estBuilderBytesPerContainer
 	}
-	if addedContainers > maxBuilderScratchBytes/estBuilderBytesPerContainer {
+	// Charge per-call growth even when touching already-charged containers so
+	// repeated disjoint AddRange calls cannot grow mutable scratch unboundedly.
+	if addedBytes > maxBuilderScratchBytes-estBuilderBytesPerRangeCall {
 		return false
 	}
-	addedBytes := addedContainers * estBuilderBytesPerContainer
+	addedBytes += estBuilderBytesPerRangeCall
 	if addedBytes > maxBuilderScratchBytes-b.rangeEstBytes {
 		return false
 	}
 	b.rangeEstBytes += addedBytes
+	if addedContainers == 0 {
+		return true
+	}
 	merged := containerSpan{lo: mergedLo, hiExcl: mergedHi}
 	if end == idx {
 		b.rangeContainers = slices.Insert(b.rangeContainers, idx, merged)
@@ -2108,8 +2117,8 @@ func AndNot(dst, a, b *Set) *Set {
 			return dst.setAll(minB)
 		}
 		if minB == 0 {
-			if maxB, okMax := b.Max(); okMax && maxB+1 < a.universe && b.RangeCount(0, maxB) == maxB+1 {
-				res, err := FromRange(maxB+1, a.universe)
+			if end, okPref := contiguousPrefixEnd(b, 0, a.universe-1); okPref && end < a.universe && b.RangeCount(end, a.universe-1) == 0 {
+				res, err := FromRange(end, a.universe)
 				if err != nil {
 					panic(err)
 				}
@@ -2329,32 +2338,83 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		}
 	}
 	if hasAll {
-		for {
-			extended := false
-			allCovered := true
-			for _, s := range nonEmpty {
-				if s.kind == KindAll {
-					continue
-				}
-				maxS, ok := s.Max()
-				if !ok || maxS < maxAll {
-					continue
-				}
-				if nextAll, okExt := contiguousPrefixEnd(s, maxAll, maxS); okExt {
-					maxAll = nextAll
-					extended = true
-					if maxS < maxAll {
+		// Single forward cursor merge across all non-All operands that reach
+		// at or above maxAll: avoids repeated RangeCount/Rank calls on long
+		// alternating bitmap tails.
+		type tailCursor struct {
+			it   Iterator
+			cur  uint64
+			done bool
+		}
+		var cursorsBuf [16]tailCursor
+		cursors := cursorsBuf[:0]
+		for _, s := range nonEmpty {
+			if s.kind == KindAll {
+				continue
+			}
+			maxS, ok := s.Max()
+			if !ok || maxS < maxAll {
+				continue
+			}
+			it := s.Iterator()
+			v, okAdv := it.Advance(maxAll)
+			if okAdv {
+				cursors = append(cursors, tailCursor{it: it, cur: v})
+			}
+		}
+		allCovered := len(cursors) == 0
+		if !allCovered {
+			for {
+				advanced := false
+				remaining := 0
+				for i := range cursors {
+					tc := &cursors[i]
+					if tc.done {
 						continue
 					}
+					for !tc.done && tc.cur < maxAll {
+						v, okNext := tc.it.Next()
+						if !okNext {
+							tc.done = true
+						} else {
+							tc.cur = v
+						}
+					}
+					if tc.done {
+						continue
+					}
+					remaining++
+					if tc.cur == maxAll {
+						if maxAll == math.MaxUint64 {
+							// Cannot represent All(2^64).
+							remaining = -1
+							break
+						}
+						maxAll++
+						advanced = true
+						v, okNext := tc.it.Next()
+						if !okNext {
+							tc.done = true
+							remaining--
+						} else {
+							tc.cur = v
+						}
+					}
 				}
-				allCovered = false
+				if remaining < 0 {
+					break
+				}
+				if remaining == 0 {
+					allCovered = true
+					break
+				}
+				if !advanced {
+					break
+				}
 			}
-			if allCovered {
-				return dst.setAll(maxAll)
-			}
-			if !extended {
-				break
-			}
+		}
+		if allCovered {
+			return dst.setAll(maxAll)
 		}
 	}
 

@@ -1387,7 +1387,7 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	// cumulatively exceed 256 MiB must latch ErrOrdinalSetMemoryLimit.
 	// Using container spans directly avoids allocating huge bitmaps in unit test.
 	var bCum Builder
-	const containersPerBatch = (maxBuilderScratchBytes / estBuilderBytesPerContainer) / 2
+	const containersPerBatch = (maxBuilderScratchBytes/estBuilderBytesPerContainer)/2 - 4
 	const batchSpan = containersPerBatch << 16
 	if !bCum.chargeRangeBudget(0, batchSpan) {
 		t.Fatal("first half batch unexpectedly rejected")
@@ -1395,8 +1395,17 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	if !bCum.chargeRangeBudget(batchSpan, 2*batchSpan) {
 		t.Fatal("second half batch unexpectedly rejected")
 	}
-	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+(2<<16)) {
+	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+(10<<16)) {
 		t.Fatal("overflowing cumulative batch unexpectedly accepted")
+	}
+	// Repeated disjoint AddRange calls on already-charged containers must also
+	// charge per-call growth instead of staying free.
+	prevEst := bCum.rangeEstBytes
+	if !bCum.chargeRangeBudget(0, 100) {
+		t.Fatal("small same-container call unexpectedly rejected")
+	}
+	if bCum.rangeEstBytes <= prevEst {
+		t.Fatalf("same-container AddRange did not charge growth: before=%d after=%d", prevEst, bCum.rangeEstBytes)
 	}
 	// Reset clears budget tracking cleanly.
 	bCum.Reset()
@@ -1536,6 +1545,21 @@ func TestReviewFix_AlignedDenseBoundaryAndPrefixAndNot(t *testing.T) {
 	defer ReleaseSet(subTail)
 	if subTail.Count() != 1 || !subTail.Contains(200) {
 		t.Fatalf("AndNot(All(201), fullPrefix) = count %d, want {200}", subTail.Count())
+	}
+
+	// Out-of-universe MaxUint64 outlier must not disable prefix shortcut or wrap.
+	var bOutlier Builder
+	bOutlier.AddRange(0, 200)
+	bOutlier.Add(math.MaxUint64)
+	withOutlier, err := bOutlier.Build()
+	if err != nil {
+		t.Fatalf("bOutlier.Build: %v", err)
+	}
+	defer ReleaseSet(withOutlier)
+	subOutlier := AndNot(nil, All(201), withOutlier)
+	defer ReleaseSet(subOutlier)
+	if subOutlier.Count() != 1 || !subOutlier.Contains(200) {
+		t.Fatalf("AndNot(All(201), fullPrefix+{MaxUint64}) = count %d, want {200}", subOutlier.Count())
 	}
 }
 

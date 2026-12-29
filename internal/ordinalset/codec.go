@@ -51,6 +51,9 @@ func (s *Set) MarshalBinaryAppend(dst []byte) ([]byte, error) {
 		if s.epoch0 == nil || s.epoch0.IsEmpty() {
 			return nil, ErrCorruptOrdinalSet
 		}
+		if memSize := s.epoch0.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes {
+			return nil, ErrOrdinalSetMemoryLimit
+		}
 		encSize := s.epoch0.EncodedSize()
 		if encSize <= 0 || uint64(encSize) > math.MaxUint32 {
 			return nil, ErrCorruptOrdinalSet
@@ -68,10 +71,16 @@ func (s *Set) MarshalBinaryAppend(dst []byte) ([]byte, error) {
 		if len(s.epochs) == 0 || len(s.epochs) > maxEpochsDefault {
 			return nil, ErrCorruptOrdinalSet
 		}
+		var totalBytes uint64
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.epochs)))
 		for _, e := range s.epochs {
 			if e.bm == nil || e.bm.IsEmpty() {
 				return nil, ErrCorruptOrdinalSet
+			}
+			if memSize := e.bm.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes-totalBytes {
+				return nil, ErrOrdinalSetMemoryLimit
+			} else {
+				totalBytes += uint64(memSize)
 			}
 			encSize := e.bm.EncodedSize()
 			if encSize <= 0 || uint64(encSize) > math.MaxUint32 {
@@ -176,6 +185,10 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 		if err != nil {
 			return nil, err
 		}
+		if memSize := bm.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes {
+			releaseBitmap(bm)
+			return nil, ErrOrdinalSetMemoryLimit
+		}
 		card := bm.Count()
 		if card == 0 {
 			releaseBitmap(bm)
@@ -196,6 +209,7 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 		off := 4
 		epochs := make([]epochBitmap, 0, int(epochCount))
 		var total uint64
+		var totalBytes uint64
 		var prevHi uint32
 		for i := uint32(0); i < epochCount; i++ {
 			if len(payload)-off < 8 {
@@ -218,6 +232,13 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 			if err != nil {
 				releaseEpochs(epochs)
 				return nil, err
+			}
+			if memSize := bm.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes-totalBytes {
+				releaseBitmap(bm)
+				releaseEpochs(epochs)
+				return nil, ErrOrdinalSetMemoryLimit
+			} else {
+				totalBytes += uint64(memSize)
 			}
 			off += int(bmLen)
 			c := bm.Count()

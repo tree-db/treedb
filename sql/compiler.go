@@ -1533,7 +1533,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			if curExpr == nil {
 				if c.isWholeDocumentIdent(id.Path()) {
-					if len(firstLink.Path) > 0 && c.mustExtractPrimaryJSONFromRawDoc(firstLink.Path[0]) {
+					fullSegs := make([]string, 0, len(firstLink.Path)+len(links))
+					for i := range links {
+						fullSegs = append(fullSegs, links[i].Path...)
+					}
+					if len(fullSegs) > 0 && c.mustExtractPrimaryJSONPathFromRawDoc(fullSegs) {
 						curExpr = makeJSONExtractKeysExpr(query.Field(query.PrimaryRawDocField), firstLink.Path)
 					} else {
 						curExpr = query.Field(firstEnc)
@@ -1584,7 +1588,13 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				if directPrefix != "" {
 					fullPath = directPrefix + "." + enc
 				}
-				curExpr = query.Call("COALESCE", query.Field(fullPath), fallback)
+				if c.isJoinAliasPath(fullPath) || c.isUnnestAliasPath(fullPath) ||
+					(c.joinAlias != "" && (fullPath == c.joinAlias || strings.HasPrefix(c.joinAlias, fullPath+"."))) ||
+					(c.unnestAlias != "" && (fullPath == c.unnestAlias || strings.HasPrefix(c.unnestAlias, fullPath+"."))) {
+					curExpr = fallback
+				} else {
+					curExpr = query.Call("COALESCE", query.Field(fullPath), fallback)
+				}
 			} else {
 				curExpr = fallback
 			}
@@ -1946,7 +1956,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 					}
 				}
 				if c.isWholeDocumentIdent(id.Path()) {
-					if c.mustExtractPrimaryJSONFromRawDoc(segs[0]) {
+					if c.mustExtractPrimaryJSONPathFromRawDoc(segs) {
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
@@ -2888,6 +2898,37 @@ func (c *selectCompiler) mustExtractPrimaryJSONFromRawDoc(seg string) bool {
 	return false
 }
 
+func (c *selectCompiler) mustExtractPrimaryJSONPathFromRawDoc(segs []string) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	if c.mustExtractPrimaryJSONFromRawDoc(segs[0]) {
+		return true
+	}
+	if c == nil || (c.joinAlias == "" && c.unnestAlias == "") {
+		return false
+	}
+	var b strings.Builder
+	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(seg)
+		prefix := b.String()
+		if (c.joinAlias != "" && prefix == c.joinAlias) || (c.unnestAlias != "" && prefix == c.unnestAlias) {
+			return true
+		}
+	}
+	full := b.String()
+	if c.joinAlias != "" && strings.HasPrefix(c.joinAlias, full+".") {
+		return true
+	}
+	if c.unnestAlias != "" && strings.HasPrefix(c.unnestAlias, full+".") {
+		return true
+	}
+	return false
+}
+
 func isReservedJSONMetadataName(seg string) bool {
 	return seg == "_doc" || seg == "_id" || seg == "_score"
 }
@@ -2934,6 +2975,15 @@ func makeJSONExtractKeysStrictExpr(target *query.Expr, keys []string) *query.Exp
 		args[1+i] = query.Lit(query.StringValue(k))
 	}
 	return query.Call("JSON_EXTRACT_KEYS_STRICT", args...)
+}
+
+func makeJSONExtractKeysBaseJSONExpr(target *query.Expr, keys []string) *query.Expr {
+	args := make([]*query.Expr, 1+len(keys))
+	args[0] = target
+	for i, k := range keys {
+		args[1+i] = query.Lit(query.StringValue(k))
+	}
+	return query.Call("JSON_EXTRACT_KEYS_BASE_JSON", args...)
 }
 
 func (c *selectCompiler) exprTypeScope() ExprTypeScope {

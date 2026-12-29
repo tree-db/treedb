@@ -8318,7 +8318,23 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil {
 			if slot, subParts, ok := tbl.resolveIdentParts(n); ok {
 				if len(subParts) > 0 {
-					return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
+					isDocBacked := tbl.isSyntheticRawDocCol(slot)
+					if !isDocBacked {
+						if len(n.Parts) >= 2 {
+							if _, hasSyn := tbl.resolveSyntheticDocSlot(n.Parts[0]); hasSyn {
+								isDocBacked = true
+							}
+						}
+						if !isDocBacked && len(n.Parts) >= 2 && !tbl.rootAliases[n.Parts[0]] {
+							if _, hasSyn := tbl.resolveSyntheticDocSlot(""); hasSyn {
+								isDocBacked = true
+							}
+						}
+					}
+					if isDocBacked {
+						return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
+					}
+					return makeJSONExtractKeysBaseJSONExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
 				}
 				return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 			}

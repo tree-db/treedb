@@ -199,6 +199,8 @@ func attachFromColsForReturning(
 	}
 
 	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
+	qualIdx := make(map[recordColumn]int, nTarget*2+len(fromTbl.qualIndex)+nFrom)
+	schemaQualSources := make(map[string]bool, len(fromTbl.schemaQualSources)+1)
 	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
 
 	var targetTableName string
@@ -208,18 +210,24 @@ func attachFromColsForReturning(
 				continue
 			}
 			colIdx[targetAlias+"."+c] = i
+			qualIdx[recordColumn{source: targetAlias, field: c}] = i
 		}
 		outRoots[targetAlias] = true
 	} else {
 		bareTarget := bareTableQualifier(targetTable)
 		targetTableName = bareTarget
+		if strings.Contains(targetTable, ".") {
+			schemaQualSources[targetTable] = true
+		}
 		for i, c := range targetTbl.columns {
 			if targetTbl.isSyntheticRawDocCol(i) {
 				continue
 			}
 			colIdx[targetTable+"."+c] = i
+			qualIdx[recordColumn{source: targetTable, field: c}] = i
 			if bareTarget != "" && bareTarget != targetTable {
 				colIdx[bareTarget+"."+c] = i
+				qualIdx[recordColumn{source: bareTarget, field: c}] = i
 			}
 		}
 		outRoots[targetTable] = true
@@ -233,6 +241,16 @@ func attachFromColsForReturning(
 			if _, exists := colIdx[k]; !exists {
 				colIdx[k] = nTarget + idx
 			}
+		}
+	}
+	for rc, idx := range fromTbl.qualIndex {
+		if _, exists := qualIdx[rc]; !exists {
+			qualIdx[rc] = nTarget + idx
+		}
+	}
+	for s, v := range fromTbl.schemaQualSources {
+		if v {
+			schemaQualSources[s] = true
 		}
 	}
 	for k, v := range fromTbl.rootAliases {
@@ -298,6 +316,8 @@ func attachFromColsForReturning(
 		syntheticDocSlots:    joinedSynDocSlots,
 		asPGArrayCols:        outAsPGArrayCols,
 		colIndex:             colIdx,
+		qualIndex:            qualIdx,
+		schemaQualSources:    schemaQualSources,
 		rootAliases:          outRoots,
 		hasDeclaredDocCol:    targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
 		docRootIsDeclaredCol: docRootDeclared,
@@ -507,7 +527,7 @@ func loadReturningMemTableByIDs(
 			}
 			cols = append(cols, cn)
 			hidden = append(hidden, false)
-			expr := query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))
+			expr := query.Field(escapeRowFieldProjectorPath(cn))
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}

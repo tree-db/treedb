@@ -39,7 +39,7 @@ func streamUnnestDocument(
 ) error {
 	switch format {
 	case collections.DocumentFormatBSON:
-		return streamUnnestBSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
+		return streamUnnestBSON(doc, pathParts, literalKeys, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	case collections.DocumentFormatTemplateV1:
 		if mat == nil {
 			return fmt.Errorf("%w: template-v1 unnest requires JSON materializer", ErrUnsupportedPlan)
@@ -204,7 +204,7 @@ func streamUnnestJSON(
 	return nil
 }
 
-func lookupBSONUnnestPath(doc []byte, pathParts []string) (bsoncore.Value, bool) {
+func lookupBSONUnnestPath(doc []byte, pathParts []string, literalKeys bool) (bsoncore.Value, bool) {
 	if len(pathParts) == 0 {
 		return bsoncore.Value{}, false
 	}
@@ -222,10 +222,15 @@ func lookupBSONUnnestPath(doc []byte, pathParts []string) (bsoncore.Value, bool)
 			}
 			cur = next
 		case bsoncore.TypeArray:
-			if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
+			var idxStr string
+			if len(part) >= 3 && part[0] == '[' && part[len(part)-1] == ']' {
+				idxStr = part[1 : len(part)-1]
+			} else if !literalKeys && len(part) > 0 {
+				idxStr = part
+			} else {
 				return bsoncore.Value{}, false
 			}
-			u, parseErr := strconv.ParseUint(part[1:len(part)-1], 10, strconv.IntSize)
+			u, parseErr := strconv.ParseUint(idxStr, 10, strconv.IntSize)
 			if parseErr != nil {
 				return bsoncore.Value{}, false
 			}
@@ -248,12 +253,13 @@ func lookupBSONUnnestPath(doc []byte, pathParts []string) (bsoncore.Value, bool)
 func streamUnnestBSON(
 	doc []byte,
 	pathParts []string,
+	literalKeys bool,
 	preserveEmpty bool,
 	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
-	rv, found := lookupBSONUnnestPath(doc, pathParts)
+	rv, found := lookupBSONUnnestPath(doc, pathParts, literalKeys)
 	if !found {
 		if preserveEmpty {
 			if preserveScalar {

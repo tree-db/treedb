@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -3902,6 +3904,150 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if ctasSum != 30 {
 			t.Fatalf("CTAS post-join UNNEST sum = %d, want 30", ctasSum)
+		}
+
+		// 14j. INSERT, UPDATE, UPDATE...FROM, and DELETE RETURNING all keep literal t."a.b" distinct from nested t.a.b.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_ret_dml",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_ret_dml: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar6552_ret_src (id INT PRIMARY KEY, delta INT)`); err != nil {
+			t.Fatalf("CREATE ar6552_ret_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_ret_src (id, delta) VALUES (1, 10)`); err != nil {
+			t.Fatalf("INSERT ar6552_ret_src: %v", err)
+		}
+		var insLit, insNest int64
+		if err := db.QueryRow(`INSERT INTO ar6552_ret_dml (_doc) VALUES ('{"id":1,"a.b":101,"a":{"b":202}}') RETURNING ar6552_ret_dml."a.b", ar6552_ret_dml.a.b`).Scan(&insLit, &insNest); err != nil {
+			t.Fatalf("INSERT RETURNING ar6552_ret_dml.\"a.b\", ar6552_ret_dml.a.b: %v", err)
+		}
+		if insLit != 101 || insNest != 202 {
+			t.Fatalf("INSERT RETURNING got (%d, %d), want (101, 202)", insLit, insNest)
+		}
+		var updLit, updNest int64
+		if err := db.QueryRow(`UPDATE ar6552_ret_dml AS t SET tag = 'u1' WHERE t.id = 1 RETURNING t."a.b", t.a.b`).Scan(&updLit, &updNest); err != nil {
+			t.Fatalf("UPDATE RETURNING t.\"a.b\", t.a.b: %v", err)
+		}
+		if updLit != 101 || updNest != 202 {
+			t.Fatalf("UPDATE RETURNING got (%d, %d), want (101, 202)", updLit, updNest)
+		}
+		var updFromLit, updFromNest int64
+		if err := db.QueryRow(`UPDATE ar6552_ret_dml AS t SET tag = 'u2' FROM ar6552_ret_src AS s WHERE t.id = s.id RETURNING t."a.b", t.a.b`).Scan(&updFromLit, &updFromNest); err != nil {
+			t.Fatalf("UPDATE FROM RETURNING t.\"a.b\", t.a.b: %v", err)
+		}
+		if updFromLit != 101 || updFromNest != 202 {
+			t.Fatalf("UPDATE FROM RETURNING got (%d, %d), want (101, 202)", updFromLit, updFromNest)
+		}
+		var delLit, delNest int64
+		if err := db.QueryRow(`DELETE FROM ar6552_ret_dml AS t WHERE t.id = 1 RETURNING t."a.b", t.a.b`).Scan(&delLit, &delNest); err != nil {
+			t.Fatalf("DELETE RETURNING ar6552_ret_dml t.\"a.b\", t.a.b: %v", err)
+		}
+		if delLit != 101 || delNest != 202 {
+			t.Fatalf("DELETE RETURNING ar6552_ret_dml got (%d, %d), want (101, 202)", delLit, delNest)
+		}
+
+		// 14k. Legacy BSON UnnestSpec.Path ("arr.0.items", PathParts == nil) preserves numeric array traversal.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_bson_legacy_num",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_bson_legacy_num: %v", err)
+		}
+		bsonLegCol, _ := mgr.OpenCollection("ar6552_bson_legacy_num")
+		bsonLegDoc, err := bson.Marshal(bson.D{
+			{Key: "arr", Value: bson.A{
+				bson.D{{Key: "items", Value: bson.A{int64(7), int64(8)}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal legacy num: %v", err)
+		}
+		if _, err := bsonLegCol.Insert([]byte("b1"), bsonLegDoc); err != nil {
+			t.Fatalf("Insert bsonLegCol: %v", err)
+		}
+		legCP, err := query.Compile(bsonLegCol, mgr, query.QueryPlan{
+			CollectionName: "ar6552_bson_legacy_num",
+			Unnest:         &query.UnnestSpec{Path: "arr.0.items", Alias: "u"},
+			PostProject:    []query.NamedExpr{{Name: "v", Expr: query.Field("u")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Compile legacy BSON UnnestSpec.Path: %v", err)
+		}
+		legRes, err := legCP.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute legacy BSON UnnestSpec.Path: %v", err)
+		}
+		if len(legRes.Rows) != 2 || legRes.Rows[0].Values[0].I64 != 7 || legRes.Rows[1].Values[0].I64 != 8 {
+			t.Fatalf("legacy BSON arr.0.items got %+v, want [7, 8]", legRes.Rows)
+		}
+
+		// 14l. Quoted dotted join alias "payload.child" must NOT shadow primary _doc->'payload'->'child' or JSON_EXTRACT(_doc, '$.payload.child').
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_dotted_alias_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_dotted_alias_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_dotted_alias_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_dotted_alias_rhs: %v", err)
+		}
+		daLhs, _ := mgr.OpenCollection("ar6552_dotted_alias_lhs")
+		daRhs, _ := mgr.OpenCollection("ar6552_dotted_alias_rhs")
+		if _, err := daLhs.Insert([]byte("d1"), []byte(`{"id":1,"payload":{"child":"from_primary"}}`)); err != nil {
+			t.Fatalf("Insert daLhs: %v", err)
+		}
+		if _, err := daRhs.Insert([]byte("d1"), []byte(`{"id":1,"x":"from_join"}`)); err != nil {
+			t.Fatalf("Insert daRhs: %v", err)
+		}
+		var arrowVal, extractVal string
+		if err := db.QueryRow(`
+			SELECT _doc->'payload'->>'child', JSON_EXTRACT(_doc, '$.payload.child')
+			FROM ar6552_dotted_alias_lhs AS l
+			JOIN ar6552_dotted_alias_rhs AS "payload.child" ON l.id = "payload.child".id
+		`).Scan(&arrowVal, &extractVal); err != nil {
+			t.Fatalf("dotted join alias primary JSON extraction: %v", err)
+		}
+		if arrowVal != "from_primary" || extractVal != "from_primary" {
+			t.Fatalf("dotted join alias shadowed primary JSON: arrow=%q extract=%q, want from_primary", arrowVal, extractVal)
+		}
+
+		// 14m. Extended CTE predicate parses base JSON-text slot (j.k = 1) while staying strict for nested string fields.
+		var cteHits int64
+		if err := db.QueryRow(`
+			WITH c AS (SELECT '{"k":1,"nested":"{\"m\":2}"}' AS j)
+			SELECT COUNT(*) FROM c WHERE j.k = 1
+		`).Scan(&cteHits); err != nil {
+			t.Fatalf("CTE base JSON-text predicate WHERE j.k = 1: %v", err)
+		}
+		if cteHits != 1 {
+			t.Fatalf("CTE WHERE j.k = 1 got %d rows, want 1", cteHits)
+		}
+		var cteStrictHits int64
+		if err := db.QueryRow(`
+			WITH c AS (SELECT '{"k":1,"nested":"{\"m\":2}"}' AS j)
+			SELECT COUNT(*) FROM c WHERE j.nested.m = 2
+		`).Scan(&cteStrictHits); err != nil {
+			t.Fatalf("CTE nested JSON-text strict predicate WHERE j.nested.m = 2: %v", err)
+		}
+		if cteStrictHits != 0 {
+			t.Fatalf("CTE WHERE j.nested.m = 2 got %d rows, want 0 (nested string must stay strict)", cteStrictHits)
 		}
 	})
 }

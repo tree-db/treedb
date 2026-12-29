@@ -2802,6 +2802,10 @@ type transformingCondStreamWrapper struct {
 	transformed []byte
 }
 
+func (w *transformingCondStreamWrapper) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.PutReaderIfAbsent(ctx, key, r, size, contentType)
+}
+
 func (w *transformingCondStreamWrapper) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
 	// Substitute a completely different seekable reader while forwarding ctx
 	// unchanged; HTTPBackend must NOT reuse the original file's SHA-256 hint.

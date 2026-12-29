@@ -297,12 +297,11 @@ func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend,
 		raw, err := authBackend.Get(ctx, key)
 		return raw, "", err
 	}
-	gwe, ok := authBackend.(GetWithETagBackend)
-	if !ok {
-		return nil, "", fmt.Errorf("objstore: gc authoritative backend does not implement GetWithETagBackend: %w", errors.ErrUnsupported)
-	}
-	raw, etag, err := gwe.GetWithETag(ctx, key)
+	raw, etag, err := readAuthoritativeBytesWithETag(ctx, authBackend, nil, key, -1)
 	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			return nil, "", fmt.Errorf("objstore: gc authoritative backend does not implement route-safe GetWithETagBackend: %w", errors.ErrUnsupported)
+		}
 		return nil, "", err
 	}
 	etag = normalizeETag(etag)
@@ -506,7 +505,11 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires a backend implementing both ListBackend and DeleteBackend")
 	}
 	cb, okCond := authBackend.(ConditionalBackend)
-	gwe, okGetWithETag := authBackend.(GetWithETagBackend)
+	okGetWithETag := canReadAuthoritativeWithETag(authBackend)
+	gwe, _ := authBackend.(GetWithETagBackend)
+	if !canUseUnroutedFallbackGetter(gwe) {
+		gwe = nil
+	}
 	if !opts.DryRun && !opts.AllowUnfenced {
 		if !okCond {
 			return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
@@ -756,12 +759,13 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	fetchedSnapIDs := make(map[string]struct{}, len(manifestKeys))
 	sawLiveInSnapshots := false
 
+	primaryCtx := withPrimaryOnlyReads(ctx)
 	for _, mKey := range manifestKeys {
 		snapID, _ := parseSnapshotManifestKey(snapshotsPrefix, mKey)
 		entry := objectsByKey[mKey]
 		stats.SnapshotsScanned++
 
-		raw, getErr := authBackend.Get(ctx, mKey)
+		raw, getErr := authBackend.Get(primaryCtx, mKey)
 		if getErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc fetch snapshot manifest %q: %w", mKey, getErr)
 		}

@@ -74,6 +74,10 @@ func (b *mutateOnStatStreamBackend) Stat(ctx context.Context, key string) (Objec
 	return b.MemoryBackend.Stat(ctx, key)
 }
 
+func (b *mutateOnStatStreamBackend) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return b.PutReaderIfAbsent(ctx, key, r, size, contentType)
+}
+
 func (b *mutateOnStatStreamBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -1409,6 +1413,10 @@ func (b *retry409StreamBackend) Get(ctx context.Context, key string) ([]byte, er
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *retry409StreamBackend) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return b.PutReaderIfAbsent(ctx, key, r, size, contentType)
+}
+
 func (b *retry409StreamBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -1460,6 +1468,10 @@ type tempDirSpyStreamBackend struct {
 	*MemoryBackend
 	scratchDir   string
 	sawTempInDir bool
+}
+
+func (b *tempDirSpyStreamBackend) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return b.PutReaderIfAbsent(ctx, key, r, size, contentType)
 }
 
 func (b *tempDirSpyStreamBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
@@ -3076,6 +3088,10 @@ type cancelOnLeaseRecoverBackend struct {
 	onLeaseCommit func()
 }
 
+func (b *cancelOnLeaseRecoverBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.GetWithETag(ctx, key)
+}
+
 func (b *cancelOnLeaseRecoverBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
 	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
 		return "", err
@@ -3445,6 +3461,10 @@ func (b *hookBeforeLeaseRecoverBackend) PutIfMatch(ctx context.Context, key stri
 	return "", ErrConditionalPutMissingETag
 }
 
+func (b *hookBeforeLeaseRecoverBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.GetWithETag(ctx, key)
+}
+
 func (b *hookBeforeLeaseRecoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if strings.HasSuffix(key, "/"+DefaultManifestFileName) && b.failOnce.CompareAndSwap(true, false) {
 		return nil, "", b.getErr
@@ -3487,6 +3507,10 @@ func (b *hookBeforePtrRecoverBackend) PutIfMatch(ctx context.Context, key string
 		}
 	}
 	return "", ErrConditionalPutMissingETag
+}
+
+func (b *hookBeforePtrRecoverBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.GetWithETag(ctx, key)
 }
 
 func (b *hookBeforePtrRecoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
@@ -4276,6 +4300,235 @@ func TestReview6547792485_EmbeddedFailoverAndPrimaryOnly(t *testing.T) {
 			DryRun:              true,
 		}); !errors.Is(err, rbErr) {
 			t.Fatalf("GC err=%v, want primary rollback error %v", err, rbErr)
+		}
+	})
+}
+
+type krHTTP6548249471 struct {
+	*HTTPBackend
+	prefix          string
+	putIfAbsentHits int
+}
+
+func (w *krHTTP6548249471) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return w.HTTPBackend.Put(ctx, w.prefix+key, data, ct)
+}
+func (w *krHTTP6548249471) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	w.putIfAbsentHits++
+	return w.HTTPBackend.PutIfAbsent(ctx, w.prefix+key, data, ct)
+}
+func (w *krHTTP6548249471) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return w.HTTPBackend.PutIfMatch(ctx, w.prefix+key, data, ct, expectedETag)
+}
+func (w *krHTTP6548249471) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.HTTPBackend.Get(ctx, w.prefix+key)
+}
+func (w *krHTTP6548249471) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.HTTPBackend.Stat(ctx, w.prefix+key)
+}
+
+type routedRangeOnlyWeakMetaBackend struct {
+	inner      *MemoryBackend
+	rangeCalls int
+	fullCalls  int
+}
+
+func (b *routedRangeOnlyWeakMetaBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedRangeOnlyWeakMetaBackend) Get(context.Context, string) ([]byte, error) {
+	b.fullCalls++
+	return nil, errors.ErrUnsupported
+}
+func (b *routedRangeOnlyWeakMetaBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedRangeOnlyWeakMetaBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	if err == nil {
+		meta.ETag = `W/"weak-head"`
+	}
+	return meta, err
+}
+func (b *routedRangeOnlyWeakMetaBackend) GetRangeVerifiedRouted(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls++
+	rr, err := b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+	if err == nil {
+		rr.ETag = `W/"weak-range"`
+	}
+	return rr, err
+}
+
+func TestReview6548249471_UnifiedRoutingAndDigestOnly(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. PRRT_kwDOWSOVKs7KG_67 + cross-file manifest.go:1734: opaque wrapper
+	// embedding *HTTPBackend never uses promoted GetWithETag or
+	// PutReaderIfAbsent.
+	t.Run("embedded_http_skips_promoted_get_with_etag_and_streaming_put", func(t *testing.T) {
+		var mu sync.Mutex
+		objs := map[string][]byte{}
+		etags := map[string]string{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := strings.TrimPrefix(r.URL.Path, "/")
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				objs[key] = body
+				etags[key] = `"etag-` + sha256HexBytes(body)[:8] + `"`
+				w.Header().Set("ETag", etags[key])
+				w.WriteHeader(http.StatusCreated)
+			case http.MethodHead:
+				b, ok := objs[key]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+				w.Header().Set("ETag", etags[key])
+				w.WriteHeader(http.StatusOK)
+			case http.MethodGet:
+				b, ok := objs[key]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+				w.Header().Set("ETag", etags[key])
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(b)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer srv.Close()
+
+		hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		w := &krHTTP6548249471{HTTPBackend: hb, prefix: "ns/"}
+		if canUseUnroutedOptionalMethod(w) {
+			t.Fatalf("expected canUseUnroutedOptionalMethod(krHTTP6548249471) == false")
+		}
+		if !canUseUnroutedOptionalMethod(hb) {
+			t.Fatalf("expected canUseUnroutedOptionalMethod(*HTTPBackend) == true")
+		}
+		// Seed translated key and verify promoted HTTPBackend.GetWithETag is NOT called.
+		ptrBytes := []byte("http-ns-ptr")
+		if err := hb.Put(ctx, "ns/pfx/"+DefaultManifestFileName, ptrBytes, "application/json"); err != nil {
+			t.Fatalf("seed translated: %v", err)
+		}
+		if err := hb.Put(ctx, "pfx/"+DefaultManifestFileName, []byte("wrong-untranslated"), "application/json"); err != nil {
+			t.Fatalf("seed untranslated: %v", err)
+		}
+		if _, err := recoverCommittedPointerETagWithGetter(ctx, w, w, "pfx/"+DefaultManifestFileName, ptrBytes); !errors.Is(err, ErrConditionalPutMissingETag) {
+			t.Fatalf("recover err=%v, want ErrConditionalPutMissingETag", err)
+		}
+
+		// StageIncrementalSnapshot must use overridden PutIfAbsent, not promoted PutReaderIfAbsent.
+		localDir := t.TempDir()
+		vlogDir := filepath.Join(localDir, "value_vlog")
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-kr-http"), 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), []byte("seg-kr-http"), 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, w, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-kr-http",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if w.putIfAbsentHits == 0 {
+			t.Fatalf("expected overridden PutIfAbsent to be called instead of promoted PutReaderIfAbsent")
+		}
+		mu.Lock()
+		_, hasTranslated := objs["ns/pfx/"+m.RemoteSegments[0].ObjectKey]
+		_, hasUntranslated := objs["pfx/"+m.RemoteSegments[0].ObjectKey]
+		mu.Unlock()
+		if !hasTranslated || hasUntranslated {
+			t.Fatalf("hasTranslated=%v hasUntranslated=%v, want (true, false)", hasTranslated, hasUntranslated)
+		}
+	})
+
+	// 2. Cross-file gc.go:763: every snapshot manifest read in GC uses
+	// primary-only context and aborts with 0 deletions if primary fails even
+	// when the mirror has a valid manifest for the same snapshot ID.
+	t.Run("gc_snapshot_manifest_primary_only_aborts_zero_deletions", func(t *testing.T) {
+		snapErr := errors.New("primary snapshot manifest unavailable")
+		snapKey := "ns/pfx/snapshots/snap-old/manifest.json"
+		primary := &errOnGetPrimaryBackend{MemoryBackend: NewMemoryBackend(), failKey: snapKey, failErr: snapErr}
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w := &krFailoverRoutedGWE6547792485{krFailover6547792485: &krFailover6547792485{FailoverBackend: fb, prefix: "ns/"}}
+
+		mOld := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-old",
+			CreatedAtUTC:  time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339),
+			MetaFile:      "snapshots/snap-old/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("old")),
+			MetaBytes:     int64(len("old")),
+		}
+		mOldJSON, err := marshalManifestJSON(mOld)
+		if err != nil {
+			t.Fatalf("marshal mOld: %v", err)
+		}
+		// Seed old manifest on both primary (so List finds it) and mirror (valid).
+		if err := primary.Put(ctx, snapKey, mOldJSON, "application/json"); err != nil {
+			t.Fatalf("seed primary snap-old: %v", err)
+		}
+		if err := mirror.Put(ctx, snapKey, mOldJSON, "application/json"); err != nil {
+			t.Fatalf("seed mirror snap-old: %v", err)
+		}
+		mLive := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-live",
+			CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+			MetaFile:      "snapshots/snap-live/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("live")),
+			MetaBytes:     int64(len("live")),
+		}
+		if _, err := PublishManifestConditional(ctx, w, "pfx", mLive, ""); err != nil {
+			t.Fatalf("seed live: %v", err)
+		}
+		stats, err := GarbageCollectRemote(ctx, w, "pfx", GCOptions{
+			KeepRecentSnapshots: 1,
+			DryRun:              true,
+		})
+		if !errors.Is(err, snapErr) {
+			t.Fatalf("GC err=%v, want primary snapshot manifest error %v", err, snapErr)
+		}
+		if stats.UnreferencedObjectsDeleted != 0 || stats.ExpiredManifestsDeleted != 0 {
+			t.Fatalf("expected 0 deletions, got %+v", stats)
+		}
+	})
+
+	// 3. PRRT_kwDOWSOVKs7KG_7D: digest-only metadata verification
+	// (requireETag == false) succeeds via bounded routed range with a weak
+	// ETag when no full-read capability is available.
+	t.Run("digest_only_routed_range_allows_weak_etag", func(t *testing.T) {
+		data := []byte("metadata-archive-digest-only-weak-range")
+		sha := sha256HexBytes(data)
+		mem := NewMemoryBackend()
+		if err := mem.Put(ctx, "meta.tar.zst", data, "application/zstd"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		b := &routedRangeOnlyWeakMetaBackend{inner: mem}
+		gotETag, err := verifyExistingObjectSHA256Mode(withInventoryBoundedVerify(ctx, true), b, "meta.tar.zst", int64(len(data)), sha, ObjectMeta{}, false, false)
+		if err != nil {
+			t.Fatalf("digest-only metadata verify failed: %v", err)
+		}
+		if gotETag != "" || b.rangeCalls != 1 || b.fullCalls != 0 {
+			t.Fatalf("gotETag=%q rangeCalls=%d fullCalls=%d, want (\"\", 1, 0)", gotETag, b.rangeCalls, b.fullCalls)
 		}
 	})
 }

@@ -401,6 +401,15 @@ func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.
 	return normalizeETag(etag), nil
 }
 
+// RoutedConditionalStreamingPutBackend is optionally implemented by wrapper
+// backends whose streaming conditional create applies the same key routing as
+// Stat, Get, and PutIfAbsent. It uses a distinct method name so embedding a
+// built-in backend never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedConditionalStreamingPutBackend interface {
+	PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error)
+}
+
 // RoutedSinglePassVerifier is optionally implemented by wrapper backends whose
 // single-pass verifier applies the same key routing and coherence rules as
 // Stat and Get. It uses a distinct method name so embedding *FSBackend never
@@ -718,6 +727,7 @@ func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
 
 func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, error) {
 	var verifiedETag string
+	anyNonStrongETag := false
 	if isStrongETag(meta.ETag) {
 		verifiedETag = normalizeETag(meta.ETag)
 	}
@@ -753,9 +763,14 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		}
 		respETag := normalizeETag(resp.ETag)
 		if !isStrongETag(respETag) {
-			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
-		}
-		if verifiedETag == "" {
+			if requireETag {
+				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
+			}
+			// Digest-only metadata verification (requireETag == false): hash
+			// verified range bytes without requiring a strong ETag, keeping
+			// total-size, chunk-length, and final SHA-256 checks.
+			anyNonStrongETag = true
+		} else if verifiedETag == "" {
 			verifiedETag = respETag
 		} else if !etagsMatch(respETag, verifiedETag) {
 			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
@@ -768,6 +783,9 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 	}
 	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
 		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	if anyNonStrongETag {
+		return "", nil
 	}
 	return verifiedETag, nil
 }
@@ -1732,17 +1750,19 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	requireRangeETag := expected != nil && conflictRequireETag
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
+	authCondStreamRouted, hasAuthCondStreamRouted := authBackend.(RoutedConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
-	if embeddedFailoverBackend(authBackend) != nil {
-		// An opaque wrapper embedding *FailoverBackend can inherit
+	if !canUseUnroutedOptionalMethod(authBackend) {
+		// An opaque wrapper embedding any Backend (*HTTPBackend, *FSBackend,
+		// *MemoryBackend, *FailoverBackend, or custom) can inherit
 		// PutReaderIfAbsent / PutReader while overriding PutIfAbsent / Put for
-		// key routing; never stream through a promoted failover method.
+		// key routing; never stream through a promoted optional method.
 		authCondStream = nil
 		hasAuthCondStream = false
 		authStream = nil
 		hasAuthStream = false
 	}
-	useStream := (hasAuthCond && hasAuthCondStream) || (!hasAuthCond && hasAuthStream)
+	useStream := (hasAuthCond && (hasAuthCondStreamRouted || hasAuthCondStream)) || (!hasAuthCond && hasAuthStream)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
 	if err != nil {
 		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
@@ -2148,7 +2168,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 								return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
 							}
 						}
-						putETag, putErr = authCondStream.PutReaderIfAbsent(uploadCtx, fullKey, f, size, "application/octet-stream")
+						if hasAuthCondStreamRouted {
+							putETag, putErr = authCondStreamRouted.PutReaderIfAbsentRouted(uploadCtx, fullKey, f, size, "application/octet-stream")
+						} else {
+							putETag, putErr = authCondStream.PutReaderIfAbsent(uploadCtx, fullKey, f, size, "application/octet-stream")
+						}
 						if putErr == nil || !errors.Is(putErr, ErrConditionalRequestConflict) {
 							break
 						}
@@ -2743,14 +2767,14 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		authAny = unwrapped
 	}
 	authBackend, _ := authAny.(Backend)
-	authRGWE, hasAuthRGWE := authAny.(RoutedGetWithETagBackend)
 	authGWE, hasAuthGWE := authAny.(GetWithETagBackend)
-	if hasAuthGWE && authBackend != nil && embeddedFailoverBackend(authBackend) != nil {
-		// Never call a GetWithETag method promoted from an embedded
-		// *FailoverBackend, which may bypass an opaque wrapper's key routing.
+	if hasAuthGWE && !canUseUnroutedFallbackGetter(authGWE) {
+		// Never call a GetWithETag method promoted from an embedded Backend,
+		// which may bypass an opaque wrapper's key routing.
 		authGWE = nil
 		hasAuthGWE = false
 	}
+	_ = hasAuthGWE
 	if _, ok := authAny.(ConditionalBackend); !ok {
 		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
@@ -2817,19 +2841,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		curETag string
 		getErr  error
 	)
-	if hasAuthRGWE {
-		curRaw, curETag, getErr = authRGWE.GetWithETagRouted(ctx, pointerKey)
-		if errors.Is(getErr, errors.ErrUnsupported) {
-			if hasAuthGWE {
-				curRaw, curETag, getErr = authGWE.GetWithETag(ctx, pointerKey)
-			} else {
-				curRaw, getErr = getter.Get(ctx, pointerKey)
-			}
-		}
-	} else if hasAuthGWE {
-		curRaw, curETag, getErr = authGWE.GetWithETag(ctx, pointerKey)
-	} else {
+	curRaw, curETag, getErr = readAuthoritativeBytesWithETag(ctx, authBackend, authGWE, pointerKey, -1)
+	if errors.Is(getErr, errors.ErrUnsupported) {
 		curRaw, getErr = getter.Get(ctx, pointerKey)
+		curETag = ""
 	}
 	if getErr != nil {
 		if errors.Is(getErr, ErrNotFound) {
@@ -3010,97 +3025,193 @@ func cleanupCommittedLease(cleanupCtx context.Context, cb ConditionalBackend, au
 	_, _ = cb.PutIfMatch(cleanupCtx, key, unfencedJSON, "application/json", fenceETag)
 }
 
+// canUseUnroutedOptionalMethod reports whether unrouted optional methods on b
+// (GetWithETag, OpenGetWithETag, PutReaderIfAbsent, PutReader) are safe to call
+// directly without bypassing an opaque wrapper's overridden base key routing.
+// It unwraps explicit transparent wrappers (such as meter.WrapBackend) and
+// returns true for built-in concrete backends and custom backends that do not
+// anonymously embed another Backend.
+func canUseUnroutedOptionalMethod(b Backend) bool {
+	if b == nil {
+		return false
+	}
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if t, isTransparent := cur.(interface{ UnwrapTransparentBackend() Backend }); isTransparent {
+			next := t.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			cur = next
+			continue
+		}
+		break
+	}
+	if _, stillTransparent := cur.(interface{ UnwrapTransparentBackend() Backend }); stillTransparent {
+		return false
+	}
+	switch cur.(type) {
+	case *HTTPBackend, *FSBackend, *MemoryBackend, *FailoverBackend:
+		return true
+	}
+	v := reflect.ValueOf(cur)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return false
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return true
+	}
+	return !hasEmbeddedBackendField(v.Type(), nil)
+}
+
+func canUseUnroutedFallbackGetter(g GetWithETagBackend) bool {
+	if g == nil {
+		return false
+	}
+	if b, ok := g.(Backend); ok {
+		return canUseUnroutedOptionalMethod(b)
+	}
+	return true
+}
+
+func hasEmbeddedBackendField(t reflect.Type, seen map[reflect.Type]struct{}) bool {
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[reflect.Type]struct{})
+	}
+	if _, dup := seen[t]; dup {
+		return false
+	}
+	seen[t] = struct{}{}
+	backendType := reflect.TypeOf((*Backend)(nil)).Elem()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		ft := f.Type
+		if ft.Implements(backendType) || reflect.PointerTo(ft).Implements(backendType) {
+			return true
+		}
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct && hasEmbeddedBackendField(ft, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// canReadAuthoritativeWithETag reports whether b supports a route-safe
+// authoritative bytes+ETag read.
+func canReadAuthoritativeWithETag(b Backend) bool {
+	if b == nil {
+		return false
+	}
+	if _, ok := b.(RoutedGetWithETagBackend); ok {
+		return true
+	}
+	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		return true
+	}
+	if canUseUnroutedOptionalMethod(b) {
+		_, ok := b.(GetWithETagBackend)
+		return ok
+	}
+	return false
+}
+
+// readAuthoritativeBytesWithETag reads bytes and ETag from the authoritative
+// primary backend while keeping opaque wrappers on their explicit routed
+// methods. When maxBytes >= 0, streaming reads stop at maxBytes+1 bytes.
+func readAuthoritativeBytesWithETag(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, maxBytes int64) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	ctx = withPrimaryOnlyReads(ctx)
+	readStream := func(rc io.ReadCloser) ([]byte, error) {
+		defer func() { _ = rc.Close() }()
+		if maxBytes >= 0 {
+			return readAllWithSizeHint(io.LimitReader(newCtxReader(ctx, rc), maxBytes+1), maxBytes)
+		}
+		return io.ReadAll(newCtxReader(ctx, rc))
+	}
+	if b == nil {
+		if canUseUnroutedFallbackGetter(fallbackGetter) {
+			return fallbackGetter.GetWithETag(ctx, key)
+		}
+		return nil, "", errors.ErrUnsupported
+	}
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return nil, "", err
+	}
+	if didUnwrap {
+		b = primary
+	}
+	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+		data, etag, readErr := rgwe.GetWithETagRouted(ctx, key)
+		if !errors.Is(readErr, errors.ErrUnsupported) {
+			return data, etag, readErr
+		}
+	}
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, etag, streamErr := rs.OpenGetWithETagRouted(ctx, key)
+		if streamErr == nil {
+			data, readErr := readStream(rc)
+			return data, etag, readErr
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return nil, "", streamErr
+		}
+	}
+	if hb, ok := b.(*HTTPBackend); ok && maxBytes >= 0 {
+		rc, etag, streamErr := hb.OpenGetWithETag(ctx, key)
+		if streamErr != nil {
+			return nil, "", streamErr
+		}
+		data, readErr := readStream(rc)
+		return data, etag, readErr
+	}
+	if canUseUnroutedOptionalMethod(b) {
+		if gwe, ok := b.(GetWithETagBackend); ok {
+			return gwe.GetWithETag(ctx, key)
+		}
+	}
+	if canUseUnroutedFallbackGetter(fallbackGetter) {
+		return fallbackGetter.GetWithETag(ctx, key)
+	}
+	return nil, "", errors.ErrUnsupported
+}
+
 // recoverCommittedPointerETagWithGetter recovers a strong ETag after a
 // conditional PUT committed (2xx) without returning an ETag header. It always
 // reads from the authoritative primary backend (never a failover mirror),
 // verifies exact byte equality against expectedBytes, and requires a strong
 // ETag. When b lacks a built-in or routed ETag-bearing read interface,
-// fallbackGetter (resolved from the same authoritative backend) is used.
+// fallbackGetter (if route-safe) is used.
 func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, expectedBytes []byte) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 	}
-	ctx = withPrimaryOnlyReads(ctx)
-	var (
-		got      []byte
-		etag     string
-		readErr  error
-		resolved bool
-	)
-	if b == nil {
-		if fallbackGetter == nil {
-			return "", fmt.Errorf("objstore: recover ETag for %q: nil backend: %w", key, ErrConditionalPutMissingETag)
-		}
-		got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
-		resolved = true
-	} else {
-		primary, didUnwrap, err := unwrapPrimaryForVerify(b)
-		if err != nil {
-			return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, err)
-		}
-		if didUnwrap {
-			b = primary
-		}
-	}
-	wantLen := int64(len(expectedBytes))
-	readBounded := func(rc io.ReadCloser) ([]byte, error) {
-		defer func() { _ = rc.Close() }()
-		return readAllWithSizeHint(io.LimitReader(newCtxReader(ctx, rc), wantLen+1), wantLen)
-	}
-	if !resolved {
-		if hb, ok := b.(*HTTPBackend); ok {
-			var rc io.ReadCloser
-			rc, etag, readErr = hb.OpenGetWithETag(ctx, key)
-			if readErr == nil {
-				got, readErr = readBounded(rc)
-			}
-			resolved = true
-		}
-	}
-	if !resolved {
-		if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
-			var rc io.ReadCloser
-			rc, etag, readErr = rs.OpenGetWithETagRouted(ctx, key)
-			if readErr == nil {
-				got, readErr = readBounded(rc)
-				resolved = true
-			} else if !errors.Is(readErr, errors.ErrUnsupported) {
-				resolved = true
-			}
-		}
-	}
-	if !resolved {
-		if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
-			got, etag, readErr = rgwe.GetWithETagRouted(ctx, key)
-			if !errors.Is(readErr, errors.ErrUnsupported) {
-				resolved = true
-			}
-		}
-	}
-	if !resolved {
-		if gwe, ok := isKnownGetWithETagBackend(b); ok {
-			got, etag, readErr = gwe.GetWithETag(ctx, key)
-			resolved = true
-		}
-	}
-	if !resolved && fallbackGetter != nil {
-		fallbackSafe := embeddedFailoverBackend(b) == nil
-		if fallbackSafe {
-			if fb, ok := fallbackGetter.(Backend); ok && embeddedFailoverBackend(fb) != nil {
-				fallbackSafe = false
-			}
-		}
-		if fallbackSafe {
-			got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
-			resolved = true
-		}
-	}
-	if !resolved {
-		return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)
-	}
+	got, etag, readErr := readAuthoritativeBytesWithETag(ctx, b, fallbackGetter, key, int64(len(expectedBytes)))
 	if readErr != nil {
+		if errors.Is(readErr, errors.ErrUnsupported) {
+			return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)
+		}
 		return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, readErr)
 	}
 	if !bytes.Equal(got, expectedBytes) {

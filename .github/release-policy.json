@@ -18,8 +18,8 @@
       "pure-go-core",
       "race-smoke",
       "lean-proofs-build",
-      "lean-proofs-db",
-      "lean-proofs-kv-rootpub",
+      "lean-proofs-db-rootpub",
+      "lean-proofs-kv",
       "lean-proofs-powerloss",
       "lean-proofs",
       "storage-maintenance-kv",
@@ -226,7 +226,7 @@
         "Verify Live Lean Proof Contracts (-race)"
       ]
     },
-    "lean-proofs-db": {
+    "lean-proofs-db-rootpub": {
       "repository": "engine",
       "workflow": "ci.yml",
       "branch": "main",
@@ -239,10 +239,10 @@
       "api_only": true,
       "run_group": "ci",
       "steps": [
-        "Verify Lean DB, Pager, Tree & Freelist (-race)"
+        "Verify Lean DB, RootPublication, Pager, Tree & Freelist (-race)"
       ]
     },
-    "lean-proofs-kv-rootpub": {
+    "lean-proofs-kv": {
       "repository": "engine",
       "workflow": "ci.yml",
       "branch": "main",
@@ -255,7 +255,7 @@
       "api_only": true,
       "run_group": "ci",
       "steps": [
-        "Verify Lean KV & RootPublication (-race)"
+        "Verify Lean KV (-race)"
       ]
     },
     "lean-proofs-powerloss": {

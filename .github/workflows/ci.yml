@@ -351,6 +351,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       run_lean: ${{ steps.changes.outputs.run_lean }}
+      oracle_artifact: ${{ steps.changes.outputs.oracle_artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -362,6 +363,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          echo "oracle_artifact=treedb-lean-oracle-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_REF" ]; then
             echo "run_lean=true" >> "$GITHUB_OUTPUT"
             echo "reason=event-${EVENT_NAME}" >> "$GITHUB_OUTPUT"
@@ -478,7 +480,7 @@ jobs:
         if: steps.changes.outputs.run_lean == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: treedb-lean-oracle-${{ github.run_attempt }}
+          name: ${{ steps.changes.outputs.oracle_artifact }}
           path: internal/proofs/.lake/build/bin/treedb-lean-oracle
           if-no-files-found: error
           retention-days: 1
@@ -500,7 +502,7 @@ jobs:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
-  lean-proofs-db:
+  lean-proofs-db-rootpub:
     needs: [lean-proofs-build]
     if: ${{ needs.lean-proofs-build.outputs.run_lean == 'true' }}
     runs-on: ubuntu-latest
@@ -531,9 +533,9 @@ jobs:
       - name: Download Lean oracle binary
         uses: actions/download-artifact@v4
         with:
-          name: treedb-lean-oracle-${{ github.run_attempt }}
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
           path: ${{ runner.temp }}/lean-oracle
-      - name: Verify Lean DB, Pager, Tree & Freelist (-race)
+      - name: Verify Lean DB, RootPublication, Pager, Tree & Freelist (-race)
         env:
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
         run: |
@@ -541,6 +543,7 @@ jobs:
           export TREEDB_LEAN_ORACLE="$RUNNER_TEMP/lean-oracle/treedb-lean-oracle"
           chmod +x "$TREEDB_LEAN_ORACLE"
           go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          go test -trimpath -race -count=1 -v ./internal/rootpublication
           go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
           go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
           go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
@@ -554,7 +557,7 @@ jobs:
           path: ~/.cache/go-build
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
-  lean-proofs-kv-rootpub:
+  lean-proofs-kv:
     needs: [lean-proofs-build]
     if: ${{ needs.lean-proofs-build.outputs.run_lean == 'true' }}
     runs-on: ubuntu-latest
@@ -585,9 +588,9 @@ jobs:
       - name: Download Lean oracle binary
         uses: actions/download-artifact@v4
         with:
-          name: treedb-lean-oracle-${{ github.run_attempt }}
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
           path: ${{ runner.temp }}/lean-oracle
-      - name: Verify Lean KV & RootPublication (-race)
+      - name: Verify Lean KV (-race)
         env:
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
         run: |
@@ -595,7 +598,6 @@ jobs:
           export TREEDB_LEAN_ORACLE="$RUNNER_TEMP/lean-oracle/treedb-lean-oracle"
           chmod +x "$TREEDB_LEAN_ORACLE"
           go test -trimpath -race -count=1 -v ./engine/kv -run '^TestBgStorageMaintainLean'
-          go test -trimpath -race -count=1 -v ./internal/rootpublication
       - name: Prune unused Go build cache entries (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
@@ -637,7 +639,7 @@ jobs:
       - name: Download Lean oracle binary
         uses: actions/download-artifact@v4
         with:
-          name: treedb-lean-oracle-${{ github.run_attempt }}
+          name: ${{ needs.lean-proofs-build.outputs.oracle_artifact }}
           path: ${{ runner.temp }}/lean-oracle
       - name: Verify Lean Power-Loss Oracle & 14-Mutant Gate (-race)
         env:
@@ -661,7 +663,7 @@ jobs:
           key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
   lean-proofs:
-    needs: [lean-proofs-build, lean-proofs-db, lean-proofs-kv-rootpub, lean-proofs-powerloss]
+    needs: [lean-proofs-build, lean-proofs-db-rootpub, lean-proofs-kv, lean-proofs-powerloss]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -670,13 +672,13 @@ jobs:
         env:
           BUILD_RESULT: ${{ needs.lean-proofs-build.result }}
           RUN_LEAN: ${{ needs.lean-proofs-build.outputs.run_lean }}
-          DB_RESULT: ${{ needs.lean-proofs-db.result }}
-          KV_RESULT: ${{ needs.lean-proofs-kv-rootpub.result }}
+          DB_RESULT: ${{ needs.lean-proofs-db-rootpub.result }}
+          KV_RESULT: ${{ needs.lean-proofs-kv.result }}
           PL_RESULT: ${{ needs.lean-proofs-powerloss.result }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          echo "lean-proofs-build=${BUILD_RESULT} run_lean=${RUN_LEAN} db=${DB_RESULT} kv-rootpub=${KV_RESULT} powerloss=${PL_RESULT}"
+          echo "lean-proofs-build=${BUILD_RESULT} run_lean=${RUN_LEAN} db-rootpub=${DB_RESULT} kv=${KV_RESULT} powerloss=${PL_RESULT}"
           test "${BUILD_RESULT}" = "success"
           if [ "${RUN_LEAN}" = "true" ]; then
             test "${DB_RESULT}" = "success"

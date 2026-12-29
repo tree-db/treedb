@@ -19454,6 +19454,65 @@ func computeRadixLUTMemCap(hasPushedFilter bool, fastFilter []columnarFastPred, 
 	return radixLUTSubBudget(maxMem)
 }
 
+// fitRadixCompactPhase1Budget fits Phase-1 compact staging, reserved sub-budgets
+// (dictPinCap + lutMemCap + selMemCap), and the spill trigger strictly within
+// maxMem. It clamps worker concurrency if needed so at least one spill chunk
+// (workerBufBytes) fits alongside compact staging and Phase-1 reserves, returns
+// ErrMemoryLimitExceeded if even a single worker + one spill chunk cannot fit,
+// and guarantees the returned spill trigger is strictly positive (never 0,
+// which disables eviction in radixSpillStore) and <= remaining budget.
+func fitRadixCompactPhase1Budget(maxMem, curTrigger, phase1Reserved int64, workers, activeParts, workerBufBytes int) (effWorkers int, effTrigger int64, err error) {
+	if workers < 1 {
+		workers = 1
+	}
+	if maxMem <= 0 {
+		return workers, curTrigger, nil
+	}
+	if activeParts < 1 || workerBufBytes < 1 {
+		return 0, 0, ErrMemoryLimitExceeded
+	}
+	perWorker := int64(activeParts) * int64(workerBufBytes)
+	minChunk := int64(workerBufBytes)
+	avail := maxMem - phase1Reserved
+	if avail < perWorker+minChunk {
+		return 0, 0, ErrMemoryLimitExceeded
+	}
+	maxWorkers := int((avail - minChunk) / perWorker)
+	if maxWorkers < 1 {
+		return 0, 0, ErrMemoryLimitExceeded
+	}
+	effWorkers = workers
+	if effWorkers > maxWorkers {
+		effWorkers = maxWorkers
+	}
+	compactStaging := int64(effWorkers) * perWorker
+	remaining := avail - compactStaging // guaranteed >= minChunk >= 1
+	headroom := maxMem / 8
+	if maxMem >= 1<<30 {
+		if minHeadroom := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; headroom < minHeadroom {
+			headroom = minHeadroom
+		}
+	}
+	target := remaining - headroom
+	if target < minChunk {
+		target = minChunk
+	}
+	if target > remaining {
+		target = remaining
+	}
+	effTrigger = curTrigger
+	if effTrigger <= 0 || effTrigger > target {
+		effTrigger = target
+	}
+	if effTrigger > remaining {
+		effTrigger = remaining
+	}
+	if effTrigger < 1 {
+		effTrigger = 1
+	}
+	return effWorkers, effTrigger, nil
+}
+
 func (cp *CompiledPlan) execRadixGroupByPass(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -19596,6 +19655,20 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
+	phase1Reserved := dictPinCap + lutMemCap + selMemCap
+	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
+	if maxMem > 0 && zeroCopyMaxSlab == 0 {
+		// Fit compact staging + Phase-1 reserves + spill trigger strictly within
+		// maxMem, reducing Phase-1 worker count if needed and failing closed if
+		// minimum staging + one spill chunk cannot fit.
+		effWorkers, effTrigger, fitErr := fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		if fitErr != nil {
+			return nil, false, false, fitErr
+		}
+		workers = effWorkers
+		store.spillTrigger = effTrigger
+	}
+
 	var (
 		scanCount   atomic.Int64
 		matchedRows atomic.Int64
@@ -19608,33 +19681,6 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 	}()
-
-	phase1Reserved := dictPinCap + lutMemCap + selMemCap
-	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
-	if maxMem > 0 && zeroCopyMaxSlab == 0 {
-		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
-		// zero-copy staging cap on very high worker counts); reserve actual
-		// compact-staging capacity + pinned dict cap + LUT cap + selection cap + headroom before spilling.
-		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
-		reserve := compactStaging + phase1Reserved + maxMem/8
-		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
-			reserve = minReserve
-		}
-		if maxTrigger := maxMem - reserve; maxTrigger < store.spillTrigger {
-			minTrigger := maxMem / 2
-			if phase1Reserved > 0 {
-				if adj := minTrigger - phase1Reserved; adj >= 1024 {
-					minTrigger = adj
-				} else {
-					minTrigger = 1024
-				}
-			}
-			if maxTrigger < minTrigger {
-				maxTrigger = minTrigger
-			}
-			store.spillTrigger = maxTrigger
-		}
-	}
 
 	getWorker := func(workerID int) (*radixPhase1Worker, error) {
 		if workerID < 0 || workerID >= len(wStates) {

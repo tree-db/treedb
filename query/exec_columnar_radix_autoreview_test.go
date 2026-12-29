@@ -2908,3 +2908,41 @@ func TestColumnarMixedFilter_UnaryNegPreservesPruningAndLateMatTopNPreservesOrde
 		}
 	})
 }
+
+func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisablesSpill(t *testing.T) {
+	// 1. 8 KiB budget, 2 workers, minimum layout 8 parts x 512B = 4096B/worker:
+	//    2 workers would consume all 8 KiB in staging alone. Must clamp to 1
+	//    worker (4096B staging) and fit spillTrigger strictly within the
+	//    remaining 4096B while remaining >= 1 (never 0).
+	w, trig, err := fitRadixCompactPhase1Budget(8192, 4096, 0, 2, 8, 512)
+	if err != nil {
+		t.Fatalf("fitRadixCompactPhase1Budget(8KiB, 2w): %v", err)
+	}
+	if w != 1 {
+		t.Fatalf("effWorkers = %d, want 1", w)
+	}
+	staging := int64(w) * 8 * 512
+	remaining := int64(8192) - staging
+	if trig < 1 || trig > remaining {
+		t.Fatalf("effTrigger = %d outside [1, %d]", trig, remaining)
+	}
+
+	// 2. When minimum 1-worker staging + Phase-1 reserves + one spill chunk
+	//    cannot fit in maxMem, must fail closed with ErrMemoryLimitExceeded.
+	if _, _, err := fitRadixCompactPhase1Budget(4096, 2048, 0, 2, 8, 512); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("4KiB tight budget err = %v, want ErrMemoryLimitExceeded", err)
+	}
+	if _, _, err := fitRadixCompactPhase1Budget(8192, 4096, 4096, 2, 8, 512); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("8KiB with 4KiB reserves err = %v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// 3. Even when remaining budget equals exactly one spill chunk (512B),
+	//    trigger must remain positive (>= 1) and <= remaining.
+	w2, trig2, err := fitRadixCompactPhase1Budget(4608, 4096, 0, 4, 8, 512)
+	if err != nil {
+		t.Fatalf("exact 1-worker + 1-chunk fit: %v", err)
+	}
+	if w2 != 1 || trig2 < 1 || trig2 > 512 {
+		t.Fatalf("exact fit got (w=%d, trig=%d), want (1, [1..512])", w2, trig2)
+	}
+}

@@ -624,7 +624,7 @@ func (a *AggregateArena) forEachCode(g EncodedGranule, fn func(uint32) error) er
 	}
 }
 
-func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
+func parseUint32PFORHeaderCardinality(raw []byte, rows int) (uint32, error) {
 	if err := validateGranuleDecodeRows(rows); err != nil {
 		return 0, err
 	}
@@ -637,6 +637,97 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 	cardinality := binary.LittleEndian.Uint32(raw[1:5])
 	if cardinality == 0 || cardinality > maxCodeCardinality {
 		return 0, errUint32PFORInvalidCardinality(cardinality)
+	}
+	return cardinality, nil
+}
+
+func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
+	cardinality, err := parseUint32PFORHeaderCardinality(raw, rows)
+	if err != nil {
+		return 0, err
+	}
+	pos := uint32PFORHeaderBytes
+	for off := 0; off < rows; off += pforChunkSize {
+		chunkLen := min(pforChunkSize, rows-off)
+		if len(raw)-pos < uint32PFORChunkBaseHeaderBytes {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		b := int(raw[pos])
+		maxBW := int(raw[pos+1])
+		pos += uint32PFORChunkBaseHeaderBytes
+		if b > 32 || maxBW > 32 || maxBW < b {
+			return 0, errUint32PFORInvalidBitWidth(b, maxBW)
+		}
+		packedLen := (chunkLen*b + 7) >> 3
+		if b == maxBW {
+			if len(raw)-pos < packedLen {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
+				if raw[pos+packedLen-1]>>remBits != 0 {
+					return 0, errUint32PFORNonZeroPadding()
+				}
+			}
+			pos += packedLen
+		} else {
+			if len(raw)-pos < uint32PFORPatchHeaderBytes {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			patchCount := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+			pos += uint32PFORPatchHeaderBytes
+			if patchCount <= 0 || patchCount > chunkLen {
+				return 0, errUint32PFORInvalidPatchCount(patchCount, chunkLen)
+			}
+			resBits := maxBW - b
+			resBytes := (resBits + 7) >> 3
+			patchEntryBytes := uint32PFORPatchIndexBytes + resBytes
+			patchBytes := patchCount * patchEntryBytes
+			if len(raw)-pos < packedLen {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			if remBits := (chunkLen * b) & 7; remBits != 0 && packedLen > 0 {
+				if raw[pos+packedLen-1]>>remBits != 0 {
+					return 0, errUint32PFORNonZeroPadding()
+				}
+			}
+			pos += packedLen
+			if len(raw)-pos < patchBytes {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			prevIdx := -1
+			for p := 0; p < patchCount; p++ {
+				idx := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+				pos += 2
+				if idx >= chunkLen || idx <= prevIdx {
+					return 0, errUint32PFORInvalidPatchIndex(idx, prevIdx, chunkLen)
+				}
+				prevIdx = idx
+				var res uint32
+				switch resBytes {
+				case 1:
+					res = uint32(raw[pos])
+				case 2:
+					res = uint32(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+				case 3:
+					res = uint32(raw[pos]) | uint32(raw[pos+1])<<8 | uint32(raw[pos+2])<<16
+				case 4:
+					res = binary.LittleEndian.Uint32(raw[pos : pos+4])
+				}
+				pos += resBytes
+				if res == 0 {
+					return 0, errUint32PFORZeroPatchResidual()
+				}
+				if resBits < 32 && res >= (uint32(1)<<resBits) {
+					return 0, errUint32PFORNonZeroPadding()
+				}
+				if shifted := res << b; shifted >= cardinality {
+					return 0, errUint32PFORCodeOutOfRange(shifted, cardinality)
+				}
+			}
+		}
+	}
+	if pos != len(raw) {
+		return 0, errUint32PFORTrailingBytes()
 	}
 	return cardinality, nil
 }

@@ -281,36 +281,39 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 	if len(contract.Columns) != len(desc.Columns) {
 		return cert, fmt.Errorf("typedcolumn: layout contract columns=%d descriptor columns=%d", len(contract.Columns), len(desc.Columns))
 	}
-	contractColumns := make(map[string]ColumnPartLayoutContractColumn, len(contract.Columns))
-	for _, column := range contract.Columns {
-		contractColumns[column.Name] = column
+	contractColumnIndex := make(map[string]int, len(contract.Columns))
+	for i, column := range contract.Columns {
+		contractColumnIndex[column.Name] = i
 	}
 	for _, columnDesc := range desc.Columns {
-		contractColumn, ok := contractColumns[columnDesc.Name]
+		colIdx, ok := contractColumnIndex[columnDesc.Name]
 		if !ok {
 			return cert, fmt.Errorf("typedcolumn: layout contract missing column %s", columnDesc.Name)
 		}
+		contractColumn := cert.Contract.Columns[colIdx]
 		column, ok := columns[columnDesc.Name]
 		if !ok {
 			return cert, fmt.Errorf("typedcolumn: layout contract descriptor column %s missing decoded column", columnDesc.Name)
 		}
-		if err := certifyLayoutContractColumn(image, desc, columnDesc, column, contractColumn, verifyChecksums); err != nil {
+		certifiedColumn, err := certifyLayoutContractColumn(image, desc, columnDesc, column, contractColumn, contract.Version, verifyChecksums)
+		if err != nil {
 			return cert, err
 		}
-		if contractColumn.DirectViewCertified {
+		cert.Contract.Columns[colIdx] = certifiedColumn
+		if certifiedColumn.DirectViewCertified {
 			cert.DirectViewCertified++
 		}
-		if contractColumn.StreamingCertified {
+		if certifiedColumn.StreamingCertified {
 			cert.StreamingCertified++
 		}
-		if contractColumn.StatsCertified {
+		if certifiedColumn.StatsCertified {
 			cert.StatsCertified++
 		}
-		if contractColumn.PruningCertified {
+		if certifiedColumn.PruningCertified {
 			cert.PruningCertified++
 		}
-		if !contractColumn.DirectViewCertified && !contractColumn.StreamingCertified {
-			cert.CertificationFallback = append(cert.CertificationFallback, contractColumn.Name+":no_fast_layout")
+		if !certifiedColumn.DirectViewCertified && !certifiedColumn.StreamingCertified {
+			cert.CertificationFallback = append(cert.CertificationFallback, certifiedColumn.Name+":no_fast_layout")
 		}
 	}
 	return cert, nil
@@ -683,41 +686,79 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 	}
 }
 
-func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, verifyChecksums bool) error {
+const legacyMixedScalarInt64LayoutContractVersion uint16 = 2
+
+// legacyV2MixedScalarInt64StreamingFallback identifies the exact legacy
+// version-2 layout contract condition where pre-#1746 writers persisted
+// StreamingCertified=false for mixed scalar Int64 columns combining at least
+// one uncompressed EncodingRawInt64 block with at least one streamable
+// non-raw/compressed Int64 block (excluding compressed raw_int64 sections,
+// which pre-#1746 writers already certified with StreamingCertified=true).
+func legacyV2MixedScalarInt64StreamingFallback(contractVersion uint16, logicalType string, sectionDef ColumnDefinition, blocks []ColumnBlock, expectedLayout columnPartContractLayout) bool {
+	if contractVersion != legacyMixedScalarInt64LayoutContractVersion {
+		return false
+	}
+	if logicalType != "int64" || sectionDef.Type != ColumnTypeInt64 || sectionDef.FixedWidthElements != 0 {
+		return false
+	}
+	if expectedLayout.direct || !expectedLayout.streaming || len(blocks) == 0 {
+		return false
+	}
+	if sectionDef.Encoding == EncodingRawInt64 && sectionDef.Compression != CompressionNone {
+		return false
+	}
+	hasUncompressedRaw := false
+	hasStreamableNonDirect := false
+	for _, block := range blocks {
+		if block.Descriptor.Encoding == EncodingRawInt64 && block.Descriptor.Compression == CompressionNone {
+			hasUncompressedRaw = true
+			continue
+		}
+		blockDef := sectionDef
+		blockDef.Encoding = block.Descriptor.Encoding
+		blockDef.Compression = block.Descriptor.Compression
+		if physicalColumnLayoutForContract(logicalType, blockDef).streaming {
+			hasStreamableNonDirect = true
+		}
+	}
+	return hasUncompressedRaw && hasStreamableNonDirect
+}
+
+func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, contractVersion uint16, verifyChecksums bool) (ColumnPartLayoutContractColumn, error) {
 	if contract.Encoding == EncodingRawUint32OffsetsList || column.Definition.Encoding == EncodingRawUint32OffsetsList {
-		return certifyLayoutContractOffsetsListColumn(image, desc, columnDesc, column, contract, verifyChecksums)
+		return contract, certifyLayoutContractOffsetsListColumn(image, desc, columnDesc, column, contract, verifyChecksums)
 	}
 	if contract.Encoding == EncodingRawBytesOffsets || column.Definition.Encoding == EncodingRawBytesOffsets {
-		return certifyLayoutContractBytesColumn(image, desc, columnDesc, column, contract, verifyChecksums)
+		return contract, certifyLayoutContractBytesColumn(image, desc, columnDesc, column, contract, verifyChecksums)
 	}
 	section, ok := image.columnDataSection(columnDesc.Name)
 	if !ok {
-		return fmt.Errorf("typedcolumn: layout contract column %s missing image section", columnDesc.Name)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s missing image section", columnDesc.Name)
 	}
 	var sectionRaw []byte
 	if section.Offset >= 0 && section.Length >= 0 && section.Offset <= len(image.Bytes)-section.Length {
 		sectionRaw = image.sectionBytes(section)
 	}
 	if err := certifyLayoutContractSection("column "+columnDesc.Name, contract.Section, section, sectionRaw, verifyChecksums); err != nil {
-		return err
+		return ColumnPartLayoutContractColumn{}, err
 	}
 	if contract.Type != columnDesc.Type || contract.Type != column.Definition.Type {
-		return fmt.Errorf("typedcolumn: layout contract column %s type=%s descriptor=%s definition=%s", columnDesc.Name, contract.Type, columnDesc.Type, column.Definition.Type)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s type=%s descriptor=%s definition=%s", columnDesc.Name, contract.Type, columnDesc.Type, column.Definition.Type)
 	}
 	if contract.Encoding != section.Encoding || contract.Compression != section.Compression {
-		return fmt.Errorf("typedcolumn: layout contract column %s encoding=%s compression=%s want section encoding=%s compression=%s", columnDesc.Name, contract.Encoding, contract.Compression, section.Encoding, section.Compression)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s encoding=%s compression=%s want section encoding=%s compression=%s", columnDesc.Name, contract.Encoding, contract.Compression, section.Encoding, section.Compression)
 	}
 	if contract.FixedWidthElements != column.Definition.FixedWidthElements || contract.FixedWidthElements != columnDesc.FixedWidthElements {
-		return fmt.Errorf("typedcolumn: layout contract column %s fixed_width_elements=%d want %d", columnDesc.Name, contract.FixedWidthElements, column.Definition.FixedWidthElements)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s fixed_width_elements=%d want %d", columnDesc.Name, contract.FixedWidthElements, column.Definition.FixedWidthElements)
 	}
 	if contract.BitsPerElement != column.Definition.BitsPerElement || contract.BitsPerElement != columnDesc.BitsPerElement {
-		return fmt.Errorf("typedcolumn: layout contract column %s bits_per_element=%d want %d", columnDesc.Name, contract.BitsPerElement, column.Definition.BitsPerElement)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s bits_per_element=%d want %d", columnDesc.Name, contract.BitsPerElement, column.Definition.BitsPerElement)
 	}
 	if contract.Rows != desc.RowCount || section.Rows != desc.RowCount {
-		return fmt.Errorf("typedcolumn: layout contract column %s rows=%d section_rows=%d descriptor_rows=%d", columnDesc.Name, contract.Rows, section.Rows, desc.RowCount)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s rows=%d section_rows=%d descriptor_rows=%d", columnDesc.Name, contract.Rows, section.Rows, desc.RowCount)
 	}
 	if len(contract.Blocks) != len(column.Blocks) || len(contract.Blocks) != len(columnDesc.Blocks) {
-		return fmt.Errorf("typedcolumn: layout contract column %s blocks=%d descriptor=%d", columnDesc.Name, len(contract.Blocks), len(column.Blocks))
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s blocks=%d descriptor=%d", columnDesc.Name, len(contract.Blocks), len(column.Blocks))
 	}
 	expectedDef := column.Definition
 	expectedDef.Encoding = contract.Encoding
@@ -729,28 +770,33 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 		expectedLayout.pruning = false
 	}
 	if contract.ElementSize != expectedLayout.elementSize || contract.Alignment != expectedLayout.alignment || contract.Endian != expectedLayout.endian || contract.LengthMultiple != expectedLayout.lengthMultiple || contract.BytesPerRow != expectedLayout.bytesPerRow || contract.LogicalBitsPerRow != expectedLayout.logicalBitsPerRow {
-		return fmt.Errorf("typedcolumn: layout contract column %s element/alignment/endian/length/row=(%d,%d,%s,%d,%d,%d) want (%d,%d,%s,%d,%d,%d)", columnDesc.Name, contract.ElementSize, contract.Alignment, contract.Endian, contract.LengthMultiple, contract.BytesPerRow, contract.LogicalBitsPerRow, expectedLayout.elementSize, expectedLayout.alignment, expectedLayout.endian, expectedLayout.lengthMultiple, expectedLayout.bytesPerRow, expectedLayout.logicalBitsPerRow)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s element/alignment/endian/length/row=(%d,%d,%s,%d,%d,%d) want (%d,%d,%s,%d,%d,%d)", columnDesc.Name, contract.ElementSize, contract.Alignment, contract.Endian, contract.LengthMultiple, contract.BytesPerRow, contract.LogicalBitsPerRow, expectedLayout.elementSize, expectedLayout.alignment, expectedLayout.endian, expectedLayout.lengthMultiple, expectedLayout.bytesPerRow, expectedLayout.logicalBitsPerRow)
 	}
-	if contract.DirectViewCertified != expectedLayout.direct || contract.StreamingCertified != expectedLayout.streaming || contract.StatsCertified != expectedLayout.stats || contract.PruningCertified != expectedLayout.pruning {
-		return fmt.Errorf("typedcolumn: layout contract column %s capability flags direct=%v streaming=%v stats=%v pruning=%v want direct=%v streaming=%v stats=%v pruning=%v", columnDesc.Name, contract.DirectViewCertified, contract.StreamingCertified, contract.StatsCertified, contract.PruningCertified, expectedLayout.direct, expectedLayout.streaming, expectedLayout.stats, expectedLayout.pruning)
+	effectiveStreaming := contract.StreamingCertified
+	if !contract.StreamingCertified && legacyV2MixedScalarInt64StreamingFallback(contractVersion, contract.LogicalType, expectedDef, column.Blocks, expectedLayout) {
+		effectiveStreaming = true
 	}
+	if contract.DirectViewCertified != expectedLayout.direct || effectiveStreaming != expectedLayout.streaming || contract.StatsCertified != expectedLayout.stats || contract.PruningCertified != expectedLayout.pruning {
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s capability flags direct=%v streaming=%v stats=%v pruning=%v want direct=%v streaming=%v stats=%v pruning=%v", columnDesc.Name, contract.DirectViewCertified, contract.StreamingCertified, contract.StatsCertified, contract.PruningCertified, expectedLayout.direct, expectedLayout.streaming, expectedLayout.stats, expectedLayout.pruning)
+	}
+	contract.StreamingCertified = effectiveStreaming
 	if contract.Dictionary != (column.Definition.Type == ColumnTypeLowCardinalityCode) {
-		return fmt.Errorf("typedcolumn: layout contract column %s dictionary=%v type=%s", columnDesc.Name, contract.Dictionary, column.Definition.Type)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s dictionary=%v type=%s", columnDesc.Name, contract.Dictionary, column.Definition.Type)
 	}
 	if contract.DictionaryOrdered && contract.DictionaryCollation == "" {
-		return fmt.Errorf("typedcolumn: layout contract column %s dictionary order requires collation", columnDesc.Name)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s dictionary order requires collation", columnDesc.Name)
 	}
 	if contract.Dictionary {
 		dictSection, err := image.singleSection(ColumnPartImageSectionDictionaries)
 		if err != nil {
 			if contract.DictionarySection != (ColumnPartLayoutContractSection{}) || contract.StreamingCertified || contract.PruningCertified || contract.StatsCertified {
-				return fmt.Errorf("typedcolumn: layout contract column %s dictionary identity: %w", columnDesc.Name, err)
+				return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s dictionary identity: %w", columnDesc.Name, err)
 			}
 		} else if contract.DictionarySection.Offset != dictSection.Offset || contract.DictionarySection.Length != dictSection.Length {
-			return fmt.Errorf("typedcolumn: layout contract column %s dictionary section offset/length=(%d,%d) want (%d,%d)", columnDesc.Name, contract.DictionarySection.Offset, contract.DictionarySection.Length, dictSection.Offset, dictSection.Length)
+			return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s dictionary section offset/length=(%d,%d) want (%d,%d)", columnDesc.Name, contract.DictionarySection.Offset, contract.DictionarySection.Length, dictSection.Offset, dictSection.Length)
 		} else if dictSection.Offset >= 0 && dictSection.Length >= 0 && dictSection.Offset <= len(image.Bytes)-dictSection.Length {
 			if err := certifyLayoutContractSection("column "+columnDesc.Name+" dictionary", contract.DictionarySection, dictSection, image.sectionBytes(dictSection), verifyChecksums); err != nil {
-				return err
+				return ColumnPartLayoutContractColumn{}, err
 			}
 		}
 	}
@@ -759,27 +805,27 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 	defaultCount := 0
 	for i, block := range column.Blocks {
 		if err := certifyLayoutContractBlock(columnDesc.Name, i, contract, block, contract.Blocks[i], payloadOffset); err != nil {
-			return err
+			return ColumnPartLayoutContractColumn{}, err
 		}
 		payloadOffset += block.Descriptor.StoredBytes
 		nullCount += block.Granule.NullCount
 		defaultCount += block.Granule.DefaultCount
 	}
 	if payloadOffset != section.Offset+section.Length {
-		return fmt.Errorf("typedcolumn: layout contract column %s consumed=%d section=%d", columnDesc.Name, payloadOffset-section.Offset, section.Length)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s consumed=%d section=%d", columnDesc.Name, payloadOffset-section.Offset, section.Length)
 	}
 	if contract.NullCount != nullCount || contract.DefaultCount != defaultCount {
-		return fmt.Errorf("typedcolumn: layout contract column %s null/default counts=(%d,%d) want (%d,%d)", columnDesc.Name, contract.NullCount, contract.DefaultCount, nullCount, defaultCount)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s null/default counts=(%d,%d) want (%d,%d)", columnDesc.Name, contract.NullCount, contract.DefaultCount, nullCount, defaultCount)
 	}
 	if contract.NullMaskPresent != (nullCount > 0) || contract.DefaultMaskPresent != (defaultCount > 0) {
-		return fmt.Errorf("typedcolumn: layout contract column %s null/default mask flags=(%v,%v) want (%v,%v)", columnDesc.Name, contract.NullMaskPresent, contract.DefaultMaskPresent, nullCount > 0, defaultCount > 0)
+		return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s null/default mask flags=(%v,%v) want (%v,%v)", columnDesc.Name, contract.NullMaskPresent, contract.DefaultMaskPresent, nullCount > 0, defaultCount > 0)
 	}
 	if contract.DirectViewCertified {
 		if nullCount != 0 || defaultCount != 0 || contract.NullMaskPresent || contract.DefaultMaskPresent {
-			return fmt.Errorf("typedcolumn: layout contract column %s direct-view null/default counts=(%d,%d) mask_flags=(%v,%v)", columnDesc.Name, nullCount, defaultCount, contract.NullMaskPresent, contract.DefaultMaskPresent)
+			return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s direct-view null/default counts=(%d,%d) mask_flags=(%v,%v)", columnDesc.Name, nullCount, defaultCount, contract.NullMaskPresent, contract.DefaultMaskPresent)
 		}
 	}
-	return nil
+	return contract, nil
 }
 
 func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, verifyChecksums bool) error {

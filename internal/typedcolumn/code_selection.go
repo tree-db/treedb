@@ -62,15 +62,26 @@ func (r *GranuleReader) CountUint32CodesIn(g EncodedGranule, selection RowSelect
 		scratch = &Uint32CodeSelectionScratch{}
 	}
 	if g.Encoding == EncodingUint32PFOR {
-		decoded, cardinality, err := r.decodeUint32PFORCodes(g)
+		raw, err := r.decompressPayload(g)
 		if err != nil {
 			return 0, err
 		}
+		cardinality, err := parseUint32PFORHeaderCardinality(raw, g.Rows)
+		if err != nil {
+			return 0, err
+		}
+		// Build the query bitset before decoding into r.codes so a caller-supplied
+		// codes slice aliasing r.codes (e.g. from DecodeUint32Codes) is preserved.
 		bits, any := prepareUint32CodeSet(codes, cardinality, scratch)
+		decoded, decodedCard, err := DecodeUint32PFORInto(r.codes[:0], raw, g.Rows)
+		if err != nil {
+			return 0, err
+		}
+		r.codes = decoded
 		if !any {
 			return 0, nil
 		}
-		return countUint32SliceCodeSetSelection(decoded, cardinality, selection, bits)
+		return countUint32SliceCodeSetSelection(decoded, decodedCard, selection, bits)
 	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {
@@ -130,15 +141,26 @@ func (r *GranuleReader) SelectUint32CodesIn(g EncodedGranule, selection RowSelec
 		scratch = &Uint32CodeSelectionScratch{}
 	}
 	if g.Encoding == EncodingUint32PFOR {
-		decoded, cardinality, err := r.decodeUint32PFORCodes(g)
+		raw, err := r.decompressPayload(g)
 		if err != nil {
 			return RowSelection{}, err
 		}
+		cardinality, err := parseUint32PFORHeaderCardinality(raw, g.Rows)
+		if err != nil {
+			return RowSelection{}, err
+		}
+		// Build the query bitset before decoding into r.codes so a caller-supplied
+		// codes slice aliasing r.codes (e.g. from DecodeUint32Codes) is preserved.
 		bits, any := prepareUint32CodeSet(codes, cardinality, scratch)
+		decoded, decodedCard, err := DecodeUint32PFORInto(r.codes[:0], raw, g.Rows)
+		if err != nil {
+			return RowSelection{}, err
+		}
+		r.codes = decoded
 		if !any {
 			return NewEmptyRowSelection(g.Rows)
 		}
-		return selectUint32SliceCodeSetSelection(decoded, cardinality, g.Rows, selection, bits, scratch)
+		return selectUint32SliceCodeSetSelection(decoded, decodedCard, g.Rows, selection, bits, scratch)
 	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {

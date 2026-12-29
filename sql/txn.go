@@ -7636,6 +7636,11 @@ func loadCollectionToMemTableInTx(
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
+			if k == "_doc" {
+				// Preserve synthetic hidden "_doc" slot for the full raw document payload
+				// so JSON_EXTRACT(_doc, '$._doc') and _doc->>'_doc' inspect the raw JSON.
+				continue
+			}
 			if _, exists := colSet[k]; !exists {
 				colSet[k] = len(cols)
 				cols = append(cols, k)

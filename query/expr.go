@@ -258,6 +258,7 @@ const (
 	fnCond
 	fnCase
 	fnJSONExtract
+	fnJSONExtractKeys
 	fnJSONText
 	fnMeta
 	fnMongoConcat
@@ -464,6 +465,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnCase, true
 	case "JSON_EXTRACT":
 		return fnJSONExtract, true
+	case "JSON_EXTRACT_KEYS":
+		return fnJSONExtractKeys, true
 	case "JSON_TEXT":
 		return fnJSONText, true
 	case "META":
@@ -1008,6 +1011,21 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 				ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
 			}
+		case fnJSONExtractKeys:
+			if len(args) >= 2 {
+				allLit := true
+				keys := make([]string, 0, len(args)-1)
+				for _, a := range args[1:] {
+					if a.kind != ExprLiteral || a.lit.Kind != KindString {
+						allLit = false
+						break
+					}
+					keys = append(keys, a.lit.AsString())
+				}
+				if allLit {
+					ce.jsonPath = keys
+				}
+			}
 		case fnMongoPath, fnMongoAggPath:
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 				p := strings.TrimPrefix(args[1].lit.AsString(), "$.")
@@ -1260,8 +1278,14 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 // parseJSONPathSegments splits a JSON path such as "$[0]", "$.a.b", or
 // "$.a[1].b[2]" into jsonparser/traverseObjectPath segments ("a", "[1]", "b", "[2]").
 func parseJSONPathSegments(raw string) []string {
-	p := strings.TrimPrefix(raw, "$.")
-	p = strings.TrimPrefix(p, "$")
+	var p string
+	if strings.HasPrefix(raw, "$.") {
+		p = raw[2:]
+	} else if strings.HasPrefix(raw, "$") {
+		p = raw[1:]
+	} else {
+		p = raw
+	}
 	if p == "" {
 		return nil
 	}
@@ -1319,6 +1343,82 @@ func traverseObjectPath(v Value, parts []string) Value {
 		}
 	}
 	return cur
+}
+
+func traverseLiteralObjectKeys(v Value, keys []string) Value {
+	cur := v
+	for _, k := range keys {
+		if cur.Kind != KindObject {
+			return MissingValue()
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].Kind == KindString && string(cur.Elems[i].Bytes) == k {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return MissingValue()
+		}
+	}
+	return cur
+}
+
+func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value, error) {
+	if len(keys) == 0 {
+		return NullValue(), nil
+	}
+	cur := doc
+	dt := jsonparser.Object
+	for _, k := range keys {
+		if dt != jsonparser.Object {
+			return NullValue(), nil
+		}
+		// jsonparser.Get interprets "[N]" as an array index rather than a literal
+		// object key, and compares raw JSON key bytes without unescaping
+		// backslashes/quotes. Walk the object directly in those cases.
+		if (len(k) >= 2 && k[0] == '[' && k[len(k)-1] == ']') || strings.ContainsAny(k, `\"`) {
+			var foundRaw []byte
+			var foundType jsonparser.ValueType
+			found := false
+			err := jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
+				if found {
+					return nil
+				}
+				var keyStr string
+				if bytes.IndexByte(key, '\\') >= 0 {
+					u, uErr := jsonparser.Unescape(key, nil)
+					if uErr != nil {
+						return uErr
+					}
+					keyStr = string(u)
+				} else {
+					keyStr = string(key)
+				}
+				if keyStr == k {
+					foundRaw = value
+					foundType = dataType
+					found = true
+				}
+				return nil
+			})
+			if err != nil || !found {
+				return NullValue(), nil
+			}
+			cur = foundRaw
+			dt = foundType
+			continue
+		}
+		nextRaw, nextType, _, err := jsonparser.Get(cur, k)
+		if err != nil {
+			return NullValue(), nil
+		}
+		cur = nextRaw
+		dt = nextType
+	}
+	return parseJSONParserValue(cur, dt, arena)
 }
 
 func valueTruthy(v Value) bool {
@@ -2873,6 +2973,43 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		return parseJSONParserValue(raw, dt, arena)
+
+	case fnJSONExtractKeys:
+		if len(ce.args) < 2 {
+			return NullValue(), nil
+		}
+		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if src.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		keys := ce.jsonPath
+		if len(keys) == 0 {
+			keys = make([]string, 0, len(ce.args)-1)
+			for _, a := range ce.args[1:] {
+				kv, err := a.Eval(tuple, meta, arena, semantics)
+				if err != nil {
+					return Value{}, err
+				}
+				if kv.IsNullOrMissing() {
+					return NullValue(), nil
+				}
+				keys = append(keys, kv.AsString())
+			}
+		}
+		if src.Kind == KindObject {
+			res := traverseLiteralObjectKeys(src, keys)
+			if res.Kind == KindMissing {
+				return NullValue(), nil
+			}
+			return res, nil
+		}
+		if src.Kind != KindString && src.Kind != KindBytes {
+			return NullValue(), nil
+		}
+		return extractLiteralJSONKeys(src.Bytes, keys, arena)
 
 	case fnJSONText:
 		if len(ce.args) != 1 {

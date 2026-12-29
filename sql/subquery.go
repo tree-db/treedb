@@ -3411,6 +3411,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
+			if k == "_doc" {
+				// Preserve synthetic hidden "_doc" slot for the full raw document payload
+				// so JSON_EXTRACT(_doc, '$._doc') and _doc->>'_doc' inspect the raw JSON.
+				continue
+			}
 			if _, exists := colSet[k]; !exists {
 				colSet[k] = len(cols)
 				cols = append(cols, k)
@@ -7924,28 +7929,38 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				base := id.Parts[0]
 				isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 				if isRoot {
-					if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
-						if len(n.Path) == 1 {
-							out = query.Field(fmt.Sprintf("__slot_%d", slot))
-						} else {
-							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+					if !isReservedJSONMetadataName(n.Path[0]) {
+						if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
+							if len(n.Path) == 1 {
+								out = query.Field(fmt.Sprintf("__slot_%d", slot))
+							} else {
+								out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), n.Path[1:])
+							}
 						}
-					} else if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
-						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
-					} else {
-						out = query.Lit(query.NullValue())
+					}
+					if out == nil {
+						if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+						} else {
+							out = query.Lit(query.NullValue())
+						}
 					}
 				} else if isDoc {
-					if slot, exists := tbl.colIndex[n.Path[0]]; exists {
-						if len(n.Path) == 1 {
-							out = query.Field(fmt.Sprintf("__slot_%d", slot))
-						} else {
-							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+					if !isReservedJSONMetadataName(n.Path[0]) {
+						if slot, exists := tbl.colIndex[n.Path[0]]; exists {
+							if len(n.Path) == 1 {
+								out = query.Field(fmt.Sprintf("__slot_%d", slot))
+							} else {
+								out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), n.Path[1:])
+							}
 						}
-					} else if docSlot, exists := tbl.colIndex["_doc"]; exists {
-						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
-					} else {
-						out = query.Lit(query.NullValue())
+					}
+					if out == nil {
+						if docSlot, exists := tbl.colIndex["_doc"]; exists {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+						} else {
+							out = query.Lit(query.NullValue())
+						}
 					}
 				}
 			}
@@ -7955,7 +7970,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			out = query.Call("JSON_EXTRACT", target, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+			out = makeJSONExtractKeysExpr(target, n.Path)
 		}
 		if n.AsText {
 			return query.Call("JSON_TEXT", out), nil
@@ -8108,27 +8123,30 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 					isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 					if isRoot || isDoc {
 						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {
-							p := strings.TrimPrefix(pv.AsString(), "$.")
-							p = strings.TrimPrefix(p, "$")
+							p := trimJSONRootPrefix(pv.AsString())
 							if p != "" && !strings.ContainsAny(p, "[]*") && !strings.HasPrefix(p, ".") && !strings.HasSuffix(p, ".") && !strings.Contains(p, "..") {
 								segs := strings.Split(p, ".")
 								if isRoot {
-									if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
-										if len(segs) == 1 {
-											return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+									if !isReservedJSONMetadataName(segs[0]) {
+										if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
+											if len(segs) == 1 {
+												return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+											}
+											return makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
 										}
-										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
 									}
 									if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
 										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
 									}
 									return query.Lit(query.NullValue()), nil
 								}
-								if slot, exists := tbl.colIndex[segs[0]]; exists {
-									if len(segs) == 1 {
-										return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+								if !isReservedJSONMetadataName(segs[0]) {
+									if slot, exists := tbl.colIndex[segs[0]]; exists {
+										if len(segs) == 1 {
+											return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+										}
+										return makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
 									}
-									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
 								}
 								if docSlot, exists := tbl.colIndex["_doc"]; exists {
 									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil

@@ -692,3 +692,176 @@ func TestDocLiteralColumn_DeleteUsingPreservesDeclaredDocMetadataWhenAbsent(t *t
 		t.Fatalf("remaining rows = %d, want 1", rem)
 	}
 }
+
+func TestDocLiteralPath_JSONArrowFallbacksPreserveBracketAndDollarKeys(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE arrow_special_keys (id INT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO arrow_special_keys (id, payload) VALUES (1, '{"a[b]":"bracket_val","a":{"b":"wrong_nested"},"$k":"dollar_val","k":"wrong_nodollar","[0]":"lit_zero"}')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Direct compiler fallback (both field target and computed expression target).
+	var gotBracket, gotDollar, gotZero, compBracket, compDollar string
+	if err := db.QueryRow(`
+		SELECT payload->>'a[b]', payload->>'$k', payload->>'[0]',
+		       COALESCE(payload, '{}')->>'a[b]', COALESCE(payload, '{}')->>'$k'
+		FROM arrow_special_keys
+	`).Scan(&gotBracket, &gotDollar, &gotZero, &compBracket, &compDollar); err != nil {
+		t.Fatalf("direct arrow special keys: %v", err)
+	}
+	if gotBracket != "bracket_val" || gotDollar != "dollar_val" || gotZero != "lit_zero" || compBracket != "bracket_val" || compDollar != "dollar_val" {
+		t.Fatalf("direct arrow special keys got (%q, %q, %q, %q, %q)", gotBracket, gotDollar, gotZero, compBracket, compDollar)
+	}
+
+	// In-memory / window lowerExprForMem path.
+	var rn int64
+	if err := db.QueryRow(`
+		SELECT payload->>'a[b]', payload->>'$k', payload->>'[0]',
+		       COALESCE(payload, '{}')->>'a[b]', COALESCE(payload, '{}')->>'$k',
+		       row_number() OVER ()
+		FROM arrow_special_keys
+	`).Scan(&gotBracket, &gotDollar, &gotZero, &compBracket, &compDollar, &rn); err != nil {
+		t.Fatalf("window arrow special keys: %v", err)
+	}
+	if gotBracket != "bracket_val" || gotDollar != "dollar_val" || gotZero != "lit_zero" || compBracket != "bracket_val" || compDollar != "dollar_val" || rn != 1 {
+		t.Fatalf("window arrow special keys got (%q, %q, %q, %q, %q, rn=%d)", gotBracket, gotDollar, gotZero, compBracket, compDollar, rn)
+	}
+}
+
+func TestDocLiteralPath_JSONExtractDoesNotSubstituteReservedMetadata(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_meta_keys",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("doc_meta_keys")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Row 1 has NO literal _doc property; row 2 HAS a literal _doc property.
+	if _, err := col.Insert([]byte("m1"), []byte(`{"id":1,"p":"$._doc","val":"plain"}`)); err != nil {
+		t.Fatalf("Insert m1: %v", err)
+	}
+	if _, err := col.Insert([]byte("m2"), []byte(`{"id":2,"p":"$._doc","_doc":"literal_doc_prop"}`)); err != nil {
+		t.Fatalf("Insert m2: %v", err)
+	}
+
+	checkMode := func(label, queryStr string) {
+		t.Helper()
+		rows, err := db.Query(queryStr)
+		if err != nil {
+			t.Fatalf("%s query: %v", label, err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int
+			var litDoc, dynDoc, arrowDoc stdsql.NullString
+			if err := rows.Scan(&id, &litDoc, &dynDoc, &arrowDoc); err != nil {
+				t.Fatalf("%s scan: %v", label, err)
+			}
+			if id == 1 {
+				if litDoc.Valid || dynDoc.Valid || arrowDoc.Valid {
+					t.Fatalf("%s row 1 (no literal _doc): got lit=%v dyn=%v arrow=%v, want all NULL", label, litDoc, dynDoc, arrowDoc)
+				}
+			} else if id == 2 {
+				if !litDoc.Valid || litDoc.String != "literal_doc_prop" ||
+					!dynDoc.Valid || dynDoc.String != "literal_doc_prop" ||
+					!arrowDoc.Valid || arrowDoc.String != "literal_doc_prop" {
+					t.Fatalf("%s row 2 (literal _doc): got lit=%v dyn=%v arrow=%v, want all literal_doc_prop", label, litDoc, dynDoc, arrowDoc)
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+	}
+
+	checkMode("direct", `SELECT id, JSON_EXTRACT(_doc, '$._doc'), JSON_EXTRACT(_doc, p), _doc->>'_doc' FROM doc_meta_keys ORDER BY id`)
+	checkMode("window", `SELECT id, lit_d, dyn_d, arr_d FROM (SELECT id, JSON_EXTRACT(_doc, '$._doc') AS lit_d, JSON_EXTRACT(_doc, p) AS dyn_d, _doc->>'_doc' AS arr_d, row_number() OVER (ORDER BY id) AS rn FROM doc_meta_keys) sub ORDER BY id`)
+}
+
+func TestDocLiteralPath_JSONExtractSlotShortcutPreservesDollarPrefixKey(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE slot_dollar_tbl (id INT PRIMARY KEY, a JSONB)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO slot_dollar_tbl (id, a) VALUES (1, '{"$b":"wanted","b":"other"}')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var directVal, winVal, aliasVal string
+	var rn int64
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.a.$b') FROM slot_dollar_tbl`).Scan(&directVal); err != nil {
+		t.Fatalf("direct JSON_EXTRACT $.a.$b: %v", err)
+	}
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.a.$b'), row_number() OVER () FROM slot_dollar_tbl`).Scan(&winVal, &rn); err != nil {
+		t.Fatalf("window JSON_EXTRACT $.a.$b: %v", err)
+	}
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.a.$b'), row_number() OVER () FROM slot_dollar_tbl AS t`).Scan(&aliasVal, &rn); err != nil {
+		t.Fatalf("window alias JSON_EXTRACT t $.a.$b: %v", err)
+	}
+	if directVal != "wanted" || winVal != "wanted" || aliasVal != "wanted" {
+		t.Fatalf("$.a.$b got (direct=%q, win=%q, alias=%q), want all wanted", directVal, winVal, aliasVal)
+	}
+}
+
+func TestDocLiteralPath_LookupJoinBackslashArrowKey(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE join_bslash_left (id INT PRIMARY KEY, label TEXT)`); err != nil {
+		t.Fatalf("CREATE left: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO join_bslash_left (id, label) VALUES (1, 'L1')`); err != nil {
+		t.Fatalf("INSERT left: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "join_bslash_right",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection right: %v", err)
+	}
+	rCol, err := mgr.OpenCollection("join_bslash_right")
+	if err != nil {
+		t.Fatalf("OpenCollection right: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":1,"a\\b":"bslash_val","a\\\\b":"double_bslash"}`)); err != nil {
+		t.Fatalf("Insert right: %v", err)
+	}
+
+	var got string
+	if err := db.QueryRow(`
+		SELECT r->>'a\b'
+		FROM join_bslash_left AS l
+		JOIN join_bslash_right AS r ON l.id = r.id
+	`).Scan(&got); err != nil {
+		t.Fatalf("JOIN r->>'a\\b': %v", err)
+	}
+	if got != "bslash_val" {
+		t.Fatalf("JOIN r->>'a\\b' = %q, want bslash_val", got)
+	}
+}

@@ -3,6 +3,7 @@ package caching
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -4440,4 +4441,96 @@ func TestRelaxedCommandWALWriteBurstMultipleRotationsBoundsFirstPointMiss(t *tes
 
 	flushHeld = false
 	cdb.flushMu.Unlock()
+
+	// Also verify 8-byte key workloads near latest64's load threshold experience
+	// zero hash-index growth/relocation on both shard rotation (Freeze) and the
+	// first caching point read.
+	t.Run("u64_8byte_keys_no_growth_on_rotation_or_first_point_read", func(t *testing.T) {
+		u64Dir := t.TempDir()
+		u64Backend := NewMockBackend()
+		u64DB, err := Open(u64Dir, u64Backend, Options{
+			AllowUnsafe:        true,
+			RelaxedSync:        true,
+			ExternalCommandWAL: true,
+			MemtableMode:       "append_only",
+			MemtableShards:     1,
+			FlushThreshold:     1 << 30,
+		})
+		if err != nil {
+			t.Fatalf("Open(u64): %v", err)
+		}
+		defer func() { _ = u64DB.Close() }()
+
+		var u64Ticket uint64
+		u64DB.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+			rev := assignRevision()
+			u64Ticket++
+			return rev, u64Ticket, nil
+		})
+
+		u64DB.flushMu.Lock()
+		u64FlushHeld := true
+		defer func() {
+			if u64FlushHeld {
+				u64DB.flushMu.Unlock()
+			}
+		}()
+
+		const (
+			// 4 * 4,096 = 16,384 sits below 32,768 * 0.7 = 22,937;
+			// 5 * 4,096 = 20,480 + 2,500 = 22,980 crosses 22,937 while dirty tail (2,500) < 4,096!
+			u64Synced = 5 * memtable.AppendOnlyLazyLatestMaxDirtyEntries // 20,480
+			u64Tail   = 2500                                             // total = 22,980 > 22,937
+			u64Total  = u64Synced + u64Tail
+		)
+		writeDescendingU64Generation := func(genOffset uint64) *memtable.AppendOnly {
+			var k8 [8]byte
+			val := []byte("v")
+			for i := u64Total; i >= 1; i-- {
+				binary.BigEndian.PutUint64(k8[:], genOffset+uint64(i))
+				if _, err := u64DB.SetPointViaCommandWALHookWithMVCCInput(k8[:], val, false, mvccadmission.Input{}); err != nil {
+					t.Fatalf("SetPointViaCommandWALHook(u64 %d): %v", i, err)
+				}
+			}
+			return u64DB.memtables.Load().rootPointShards[0].mutable.(*memtable.AppendOnly)
+		}
+
+		// Generation 0: check shard rotation (Freeze) does not resize/relocate latest64.
+		gen0 := writeDescendingU64Generation(0)
+		_, rotCapBefore := gen0.LatestIndexCaps()
+		rotRelocBefore := gen0.LatestIndexRelocatedEntries()
+
+		u64DB.mu.Lock()
+		if err := u64DB.rotateMemtableLocked(false); err != nil {
+			u64DB.mu.Unlock()
+			t.Fatalf("rotateMemtableLocked(u64): %v", err)
+		}
+		u64DB.mu.Unlock()
+
+		_, rotCapAfter := gen0.LatestIndexCaps()
+		if rotCapAfter != rotCapBefore || gen0.LatestIndexRelocatedEntries() != rotRelocBefore {
+			t.Fatalf("shard rotation grew/relocated 8-byte latest64: cap %d->%d reloc %d->%d",
+				rotCapBefore, rotCapAfter, rotRelocBefore, gen0.LatestIndexRelocatedEntries())
+		}
+
+		// Generation 1 (active mutable): check first caching point read does not resize/relocate latest64.
+		gen1 := writeDescendingU64Generation(1_000_000)
+		_, readCapBefore := gen1.LatestIndexCaps()
+		readRelocBefore := gen1.LatestIndexRelocatedEntries()
+
+		var miss8 [8]byte
+		binary.BigEndian.PutUint64(miss8[:], ^uint64(0))
+		if got, err := u64DB.Get(miss8[:]); err != nil || got != nil {
+			t.Fatalf("Get(miss8)=(%q, %v), want (nil, nil)", got, err)
+		}
+
+		_, readCapAfter := gen1.LatestIndexCaps()
+		if readCapAfter != readCapBefore || gen1.LatestIndexRelocatedEntries() != readRelocBefore {
+			t.Fatalf("first caching point read grew/relocated 8-byte latest64: cap %d->%d reloc %d->%d",
+				readCapBefore, readCapAfter, readRelocBefore, gen1.LatestIndexRelocatedEntries())
+		}
+
+		u64FlushHeld = false
+		u64DB.flushMu.Unlock()
+	})
 }

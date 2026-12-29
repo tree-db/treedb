@@ -949,7 +949,7 @@ func TestAppendOnlyUnorderedAppendUsesSortedRunIndexBeforeHashFallback(t *testin
 	if got := len(m.sortedRuns); got != 2 {
 		t.Fatalf("sorted run count after order break=%d want=2", got)
 	}
-	if got := m.latest.len() + len(m.latest64); got != 0 {
+	if got := m.latest.len() + m.latest64.len(); got != 0 {
 		t.Fatalf("hash latest index len after order break=%d want=0", got)
 	}
 
@@ -993,7 +993,7 @@ func TestAppendOnlyUnorderedAppendUsesSortedRunIndexBeforeHashFallback(t *testin
 	if m.snapCount != 0 {
 		t.Fatalf("expected mutable unordered iterator to keep shared snapshot uncached after rebuild; got snapCount=%d", m.snapCount)
 	}
-	if got := m.latest.len() + len(m.latest64); got != 0 {
+	if got := m.latest.len() + m.latest64.len(); got != 0 {
 		t.Fatalf("hash latest index len after sorted-run iterator=%d want=0", got)
 	}
 	if got := len(m.sortedRuns); got != 2 {
@@ -1047,7 +1047,7 @@ func TestAppendOnlyUnorderedReverseIteratorDoesNotCacheSharedSnapshot(t *testing
 	if m.snapshot != nil {
 		t.Fatalf("expected mutable unordered reverse iterator to keep shared snapshot nil after rebuild")
 	}
-	if got := m.latest.len() + len(m.latest64); got != 0 {
+	if got := m.latest.len() + m.latest64.len(); got != 0 {
 		t.Fatalf("hash latest index len after reverse sorted-run iterator=%d want=0", got)
 	}
 }
@@ -1293,7 +1293,7 @@ func TestAppendOnlyLatestIndexFallbackLatestWinsAndOwnsBytes(t *testing.T) {
 	m.Reset()
 	m.mu.RLock()
 	latestLen := m.latest.len()
-	latest64Len := len(m.latest64)
+	latest64Len := m.latest64.len()
 	m.mu.RUnlock()
 	if latestLen != 0 || latest64Len != 0 {
 		t.Fatalf("reset leaked latest-index entries: latest=%d latest64=%d", latestLen, latest64Len)

@@ -407,7 +407,7 @@ func TestAppendOnlySortedRunsFrozenLookupsIteratorDuplicatesAndTombstones(t *tes
 	if got := len(m.sortedRuns); got != 3 {
 		t.Fatalf("sorted run count=%d want=3", got)
 	}
-	if got := m.latest.len() + len(m.latest64); got != 0 {
+	if got := m.latest.len() + m.latest64.len(); got != 0 {
 		t.Fatalf("hash latest index len=%d want 0 before fallback", got)
 	}
 
@@ -463,7 +463,7 @@ func TestAppendOnlySortedRunsFallbackBuildsHashIndexAfterRunCap(t *testing.T) {
 	m.mu.RLock()
 	runCount := len(m.sortedRuns)
 	latestDirty := m.latestDirty
-	latestLen := m.latest.len() + len(m.latest64)
+	latestLen := m.latest.len() + m.latest64.len()
 	count := m.count
 	m.mu.RUnlock()
 	if runCount != 0 {
@@ -688,7 +688,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			ordered := m.ordered
 			dirty := m.latestDirty
 			runCount := len(m.sortedRuns)
-			latestSize := m.latest.len() + len(m.latest64)
+			latestSize := m.latest.len() + m.latest64.len()
 			m.mu.RUnlock()
 			if ordered {
 				t.Fatalf("expected memtable to become unordered")
@@ -712,7 +712,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			m.mu.RLock()
 			dirty = m.latestDirty
 			runCount = len(m.sortedRuns)
-			latestSize = m.latest.len() + len(m.latest64)
+			latestSize = m.latest.len() + m.latest64.len()
 			m.mu.RUnlock()
 			if dirty {
 				t.Fatalf("expected duplicate write to keep sorted-run index clean")
@@ -732,7 +732,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			m.mu.RLock()
 			dirty = m.latestDirty
 			runCount = len(m.sortedRuns)
-			latestSize = m.latest.len() + len(m.latest64)
+			latestSize = m.latest.len() + m.latest64.len()
 			m.mu.RUnlock()
 			if dirty {
 				t.Fatalf("expected delete to keep sorted-run index clean")
@@ -797,7 +797,7 @@ func benchmarkAppendOnlyGetOrderedVsReverseScan(b *testing.B, count int) {
 	reverse.ordered = false
 	reverse.latestDirty = true
 	reverse.latest.clear()
-	clear(reverse.latest64)
+	reverse.latest64.clear()
 	reverse.mu.Unlock()
 
 	var first [8]byte
@@ -1181,10 +1181,10 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 		m.Set(u64Key[:], []byte{byte(i)})
 	}
 	m.mu.RLock()
-	if !m.latestDirty || m.latest.len() != 0 || len(m.latest64) != 0 {
+	if !m.latestDirty || m.latest.len() != 0 || m.latest64.len() != 0 {
 		m.mu.RUnlock()
 		t.Fatalf("expected lazy deferral after ResetDropEntries: dirty=%v latest=%d latest64=%d",
-			m.latestDirty, m.latest.len(), len(m.latest64))
+			m.latestDirty, m.latest.len(), m.latest64.len())
 	}
 	m.mu.RUnlock()
 
@@ -1522,6 +1522,138 @@ func TestAppendOnlyLazyLatestWriteReservesHeadroomSoFirstReadNeverGrowsIndex(t *
 		}
 		if got := mt.LatestIndexRelocatedEntries() - relocBefore; got != 0 {
 			t.Fatalf("Freeze() after mutable iteration relocated %d slots, want 0", got)
+		}
+	})
+
+	t.Run("u64_8byte_keys_near_load_limit_never_resize_on_read_or_freeze", func(t *testing.T) {
+		for _, op := range []string{"read", "freeze"} {
+			t.Run(op, func(t *testing.T) {
+				mt := NewAppendOnlyWithCapacity(0)
+				mt.SetLazyLatestIndex(true)
+				t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+				var keyBuf [8]byte
+				val := []byte("v")
+				for i := totalEntries; i >= 1; i-- {
+					// Include key == 0 on the final iteration to exercise zero-key sentinel safety.
+					binary.BigEndian.PutUint64(keyBuf[:], uint64(i-1))
+					mt.SetEntryWithRevisionHash(keyBuf[:], val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(keyBuf[:]))
+				}
+
+				_, u64CapBefore := mt.LatestIndexCaps()
+				relocBefore := mt.LatestIndexRelocatedEntries()
+				builtBefore := mt.LatestIndexEntriesBuilt()
+
+				if op == "read" {
+					var missKey [8]byte
+					binary.BigEndian.PutUint64(missKey[:], ^uint64(0))
+					if _, _, _, _, found := mt.GetEntryWithRevisionHash(missKey[:], xxhash.Sum64(missKey[:])); found {
+						t.Fatal("unexpected hit on missing 8-byte key")
+					}
+					var zeroKey [8]byte
+					got, _, _, _, found := mt.GetEntryWithRevision(zeroKey[:])
+					if !found || !bytes.Equal(got, val) {
+						t.Fatalf("8-byte zero-key lookup=(%q, found=%t), want %q", got, found, val)
+					}
+				} else {
+					mt.Freeze()
+				}
+
+				_, u64CapAfter := mt.LatestIndexCaps()
+				if u64CapAfter != u64CapBefore {
+					t.Fatalf("8-byte %s resized latest64: capBefore=%d capAfter=%d", op, u64CapBefore, u64CapAfter)
+				}
+				if got := mt.LatestIndexRelocatedEntries() - relocBefore; got != 0 {
+					t.Fatalf("8-byte %s relocated %d entries, want 0", op, got)
+				}
+				if got := mt.LatestIndexEntriesBuilt() - builtBefore; got != dirtyTailEntries {
+					t.Fatalf("8-byte %s builtDelta=%d, want %d", op, got, dirtyTailEntries)
+				}
+			})
+		}
+	})
+
+	t.Run("u64_only_tail_does_not_grow_generic_index", func(t *testing.T) {
+		// 176,128 distinct generic keys fit in 262,144 slots (max load 183,500) with
+		// 4,096 headroom (180,224 <= 183,500). Appending a full 4,096-entry tail of
+		// ONLY 8-byte keys must not grow or rehash the generic index.
+		const genericPrefix = 43 * AppendOnlyLazyLatestMaxDirtyEntries // 176,128
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var genKey [12]byte
+		copy(genKey[:4], "g12:")
+		val := []byte("v")
+		for i := genericPrefix; i >= 1; i-- {
+			binary.BigEndian.PutUint64(genKey[4:], uint64(i))
+			mt.SetEntryWithRevisionHash(genKey[:], val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(genKey[:]))
+		}
+		genCapBefore, _ := mt.LatestIndexCaps()
+		genRelocBefore := mt.latest.relocated.Load()
+
+		var u64Key [8]byte
+		for i := AppendOnlyLazyLatestMaxDirtyEntries; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mt.SetEntryWithRevisionHash(u64Key[:], val, page.ValuePtr{}, node.FlagInline, page.EntryRevision(genericPrefix+i), xxhash.Sum64(u64Key[:]))
+		}
+		genCapAfter, _ := mt.LatestIndexCaps()
+		genRelocAfter := mt.latest.relocated.Load()
+		if genCapAfter != genCapBefore || genRelocAfter != genRelocBefore {
+			t.Fatalf("8-byte-only tail grew generic index: cap %d->%d, reloc %d->%d",
+				genCapBefore, genCapAfter, genRelocBefore, genRelocAfter)
+		}
+	})
+
+	t.Run("reserved_u64_prefix_plus_single_generic_tail_does_not_overallocate", func(t *testing.T) {
+		const reservedU64 = 131_072 // 32 * 4,096
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		mt.ReserveAdditionalEntries(reservedU64 + 16)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var u64Key [8]byte
+		val := []byte("v")
+		for i := reservedU64; i >= 1; i-- {
+			binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+			mt.Set(u64Key[:], val)
+		}
+		mt.Set([]byte("single-generic-tail-key"), val)
+
+		if got, del, ok := mt.Get([]byte("single-generic-tail-key")); !ok || del || !bytes.Equal(got, val) {
+			t.Fatalf("Get(single-generic-tail-key)=(%q,%v,%v)", got, del, ok)
+		}
+		genCap, _ := mt.LatestIndexCaps()
+		if genCap != appendOnlyHashMinCap {
+			t.Fatalf("1-entry generic tail allocated %d slots, want min cap %d", genCap, appendOnlyHashMinCap)
+		}
+	})
+
+	t.Run("duplicate_heavy_sorted_runs_overflow_keeps_index_allocation_capped", func(t *testing.T) {
+		const distinctKeys = 4096
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+
+		var genKey [12]byte
+		copy(genKey[:4], "dup:")
+		val := []byte("v")
+		// 256 ascending runs over the same 4,096 generic keys (1,048,576 entries),
+		// plus 1 write of the 257th run to overflow appendOnlySortedRunMaxCount.
+		for run := 0; run < appendOnlySortedRunMaxCount; run++ {
+			for k := 0; k < distinctKeys; k++ {
+				binary.BigEndian.PutUint64(genKey[4:], uint64(k))
+				mt.Set(genKey[:], val)
+			}
+		}
+		binary.BigEndian.PutUint64(genKey[4:], 0)
+		mt.Set(genKey[:], val)
+
+		genCap, _ := mt.LatestIndexCaps()
+		// 4,096 distinct keys + 4,096 headroom = 8,192 -> 16,384 slots (256 KiB, not 32 MiB).
+		wantMaxCap := appendOnlyHashCapForEntries(distinctKeys + AppendOnlyLazyLatestMaxDirtyEntries)
+		if genCap > wantMaxCap {
+			t.Fatalf("duplicate-heavy run overflow allocated %d slots, want <= %d", genCap, wantMaxCap)
 		}
 	})
 }

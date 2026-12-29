@@ -2362,6 +2362,42 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got := readPayload(1); got != `"123"` {
 				t.Fatalf("UPDATE FROM src.payload.x got %s, want \"123\"", got)
 			}
+
+			// #45 (Codex P2 PRRT_kwDOWSOVKs7J2Ilj): Preserve JSON provenance for computed INSERT ... SELECT projections (COALESCE over view) without double-encoding CAST(... AS JSONB).
+			if _, err := db.ExecContext(ctx, `CREATE VIEW json_sel_src_v AS SELECT id, payload FROM json_sel_src`); err != nil {
+				t.Fatalf("CREATE VIEW json_sel_src_v: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 30, COALESCE(payload, payload) FROM json_sel_src_v`); err != nil {
+				t.Fatalf("INSERT ... SELECT COALESCE from view: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 40, COALESCE(payload, payload) FROM json_sel_src`); err != nil {
+				t.Fatalf("INSERT ... SELECT COALESCE from table: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 50, CAST('{"a":1}' AS JSONB)`); err != nil {
+				t.Fatalf("INSERT ... SELECT CAST JSONB: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE VIEW json_cast_v AS SELECT 51 AS id, CAST('{"a":1}' AS JSONB) AS payload`); err != nil {
+				t.Fatalf("CREATE VIEW json_cast_v: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id, payload FROM json_cast_v`); err != nil {
+				t.Fatalf("INSERT ... SELECT from CAST view: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{31, `"hello"`},
+				{32, `"123"`},
+				{41, `"hello"`},
+				{42, `"123"`},
+				{50, `{"a":1}`},
+				{51, `{"a":1}`},
+			} {
+				got, ok := readDstPayload(check.id)
+				if !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

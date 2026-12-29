@@ -486,14 +486,15 @@ func putPooledIDChunks(chunks []*[]byte) {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns       []string
-	populateCols  []bool               // fields with PostgreSQL identifier folding
-	recordSlots   map[recordColumn]int // source and field are distinct, even when either contains dots
-	hidden        []bool               // optional per-column flag; hidden columns are omitted from SELECT *
-	asPGArrayCols []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
-	asJSONBCols   []bool               // optional per-column flag; columns backed by JSONB expressions/columns
-	colIndex      map[string]int       // maps column names and alias.col names -> slot index
-	rootAliases   map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
+	columns         []string
+	populateCols    []bool               // fields with PostgreSQL identifier folding
+	recordSlots     map[recordColumn]int // source and field are distinct, even when either contains dots
+	hidden          []bool               // optional per-column flag; hidden columns are omitted from SELECT *
+	asPGArrayCols   []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
+	asJSONBCols     []bool               // optional per-column flag; columns backed by JSONB expressions/columns
+	decodedJSONCols []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
+	colIndex        map[string]int       // maps column names and alias.col names -> slot index
+	rootAliases     map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
 	dbTypes           []string // Exact canonical SQL type names (e.g. "UBIGINT") where scalarTypes is lossy.
@@ -592,6 +593,24 @@ func (t *memTable) isJSONB(colIdx int) bool {
 	return colIdx >= 0 && colIdx < len(t.asJSONBCols) && t.asJSONBCols[colIdx]
 }
 
+func (t *memTable) isDecodedJSON(colIdx int) bool {
+	if colIdx < 0 {
+		return false
+	}
+	if colIdx < len(t.decodedJSONCols) && t.decodedJSONCols[colIdx] {
+		return true
+	}
+	return colIdx < len(t.dbTypes) && isJSONScalarSQLType(t.dbTypes[colIdx])
+}
+
+func (t *memTable) isDecodedJSONIdent(id *IdentExpr) bool {
+	if t == nil || id == nil {
+		return false
+	}
+	slot, _, ok := t.resolveIdent(id)
+	return ok && t.isDecodedJSON(slot)
+}
+
 func (t *memTable) isPopulateCol(slot int) bool {
 	return slot >= 0 && slot < len(t.populateCols) && t.populateCols[slot]
 }
@@ -683,6 +702,7 @@ func (t *memTable) inheritColumnMetadata(src *memTable) {
 	t.dbTypes = src.dbTypes
 	t.asPGArrayCols = src.asPGArrayCols
 	t.asJSONBCols = src.asJSONBCols
+	t.decodedJSONCols = src.decodedJSONCols
 }
 
 // Both ordinary and lateral joins append the right slots after all left
@@ -923,20 +943,21 @@ func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	idx, roots := buildAliasedColIndex(t.columns, alias, tableName)
 	return &memTable{
-		columns:       t.columns,
-		populateCols:  t.populateCols,
-		recordSlots:   t.recordIndex(alias, tableName),
-		hidden:        t.hidden,
-		asPGArrayCols: t.asPGArrayCols,
-		asJSONBCols:   t.asJSONBCols,
-		scalarTypes:   t.scalarTypes,
-		dbTypes:       t.dbTypes,
-		colIndex:      idx,
-		rootAliases:   roots,
-		databaseName:  t.databaseName,
-		sessionLookup: t.sessionLookup,
-		catalogCtx:    t.catalogCtx,
-		rows:          t.rows,
+		columns:         t.columns,
+		populateCols:    t.populateCols,
+		recordSlots:     t.recordIndex(alias, tableName),
+		hidden:          t.hidden,
+		asPGArrayCols:   t.asPGArrayCols,
+		asJSONBCols:     t.asJSONBCols,
+		decodedJSONCols: t.decodedJSONCols,
+		scalarTypes:     t.scalarTypes,
+		dbTypes:         t.dbTypes,
+		colIndex:        idx,
+		rootAliases:     roots,
+		databaseName:    t.databaseName,
+		sessionLookup:   t.sessionLookup,
+		catalogCtx:      t.catalogCtx,
+		rows:            t.rows,
 	}
 }
 
@@ -1041,12 +1062,13 @@ func (t *memTable) resolveSlot(path string) int {
 }
 
 type memTableRows struct {
-	cols          []string
-	colTypes      []string
-	dbTypes       []string
-	rows          [][]query.Value
-	asPGArrayCols []bool
-	pos           int
+	cols            []string
+	colTypes        []string
+	dbTypes         []string
+	decodedJSONCols []bool
+	rows            [][]query.Value
+	asPGArrayCols   []bool
+	pos             int
 }
 
 func (r *memTableRows) Columns() []string { return r.cols }
@@ -1279,7 +1301,7 @@ func execExtendedSelectWithLoader(
 		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
 		return &explainRows{plan: plan}, nil
 	}
-	return &memTableRows{cols: tbl.columns, colTypes: memTableColumnTypes(tbl), dbTypes: tbl.dbTypes, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
+	return &memTableRows{cols: tbl.columns, colTypes: memTableColumnTypes(tbl), dbTypes: tbl.dbTypes, decodedJSONCols: tbl.decodedJSONCols, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {
@@ -1972,7 +1994,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var projExprs []*compiledMemExpr
 	var outItemExprs []Expr
 	var outAsPGArrayCols []bool
-	var outAsJSONBCols, outPopulateCols []bool
+	var outAsJSONBCols, outDecodedJSONCols, outPopulateCols []bool
 	var outScalarTypes []string
 	var outDBTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
@@ -2006,6 +2028,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				}
 				if src.isJSONB(cIdx) {
 					markAsPGArrayCol(&outAsJSONBCols, outIdx)
+				}
+				if src.isDecodedJSON(cIdx) {
+					markAsPGArrayCol(&outDecodedJSONCols, outIdx)
 				}
 				if cIdx < len(src.scalarTypes) {
 					setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[cIdx])
@@ -2059,6 +2084,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		} else if (ce.slotOnly && src.isJSONB(ce.slotIdx)) || classifySQLJSONBExpr(item.Expr, src.lookupColumnType) == sqlJSONBYes {
 			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		}
+		if (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent) {
+			markAsPGArrayCol(&outDecodedJSONCols, outIdx)
+		}
 		if item.Alias != "" {
 			aliasToOutIdx[item.Alias] = outIdx
 		}
@@ -2076,6 +2104,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		res.databaseName = src.databaseName
 		res.asPGArrayCols = outAsPGArrayCols
 		res.asJSONBCols = outAsJSONBCols
+		res.decodedJSONCols = outDecodedJSONCols
 		res.populateCols = outPopulateCols
 		res.scalarTypes = outScalarTypes
 		res.dbTypes = outDBTypes
@@ -2374,6 +2403,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	out.populateCols = outPopulateCols
 	out.asPGArrayCols = outAsPGArrayCols
 	out.asJSONBCols = outAsJSONBCols
+	out.decodedJSONCols = outDecodedJSONCols
 	out.scalarTypes = outScalarTypes
 	out.dbTypes = outDBTypes
 	out.rows = projRows
@@ -2435,6 +2465,7 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	}
 	tbl.asPGArrayCols = cs.AsPGArrayCols
 	tbl.asJSONBCols = cs.AsJSONBCols
+	tbl.decodedJSONCols = cs.DecodedJSONCols
 	tbl.markNativeProjectionScalarTypes(stmt, schema)
 	return tbl, nil
 }
@@ -2943,18 +2974,24 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outAsJSONBCols = make([]bool, len(outCols))
 		copy(outAsJSONBCols, src.asJSONBCols)
 	}
+	var outDecodedJSONCols []bool
+	if len(src.decodedJSONCols) > 0 {
+		outDecodedJSONCols = make([]bool, len(outCols))
+		copy(outDecodedJSONCols, src.decodedJSONCols)
+	}
 	return &memTable{
-		columns:       outCols,
-		populateCols:  src.populateCols,
-		recordSlots:   src.recordSlots,
-		hidden:        outHidden,
-		asPGArrayCols: outAsPGArrayCols,
-		asJSONBCols:   outAsJSONBCols,
-		scalarTypes:   src.scalarTypes,
-		dbTypes:       src.dbTypes,
-		colIndex:      outIdx,
-		rootAliases:   outRoots,
-		rows:          outRows,
+		columns:         outCols,
+		populateCols:    src.populateCols,
+		recordSlots:     src.recordSlots,
+		hidden:          outHidden,
+		asPGArrayCols:   outAsPGArrayCols,
+		asJSONBCols:     outAsJSONBCols,
+		decodedJSONCols: outDecodedJSONCols,
+		scalarTypes:     src.scalarTypes,
+		dbTypes:         src.dbTypes,
+		colIndex:        outIdx,
+		rootAliases:     outRoots,
+		rows:            outRows,
 	}, nil
 }
 
@@ -3332,17 +3369,18 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[j.Table] = true
 		}
 		return &memTable{
-			columns:       outCols,
-			populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
-			recordSlots:   joinRecordIndexes(left, right),
-			hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
-			asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
-			asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
-			scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
-			dbTypes:       joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
-			colIndex:      colIdx,
-			rootAliases:   outRoots,
-			rows:          outRows,
+			columns:         outCols,
+			populateCols:    joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+			recordSlots:     joinRecordIndexes(left, right),
+			hidden:          joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+			asPGArrayCols:   joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+			asJSONBCols:     joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+			decodedJSONCols: joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
+			scalarTypes:     joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+			dbTypes:         joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
+			colIndex:        colIdx,
+			rootAliases:     outRoots,
+			rows:            outRows,
 		}
 	}
 
@@ -6689,6 +6727,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			if src.isJSONB(slot) {
 				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
+			}
+			if src.isDecodedJSON(slot) {
+				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))

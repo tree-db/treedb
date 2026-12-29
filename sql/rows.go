@@ -567,26 +567,27 @@ func (r *showTablesRows) Next(dest []driver.Value) error {
 }
 
 type queryRows struct {
-	cols          []string
-	colTypes      []string
-	rows          []query.Row
-	pos           int
-	joinExtracts  []joinFieldExtract
-	asTextCols    []bool
-	asPGArrayCols []bool
-	postDistinct  bool
-	postLimit     int
-	postOffset    int
-	seenDistinct  map[string]struct{}
-	postSkipped   int
-	postEmitted   int
-	docColIdx     int
-	docFormat     collections.DocumentFormat
-	col           *collections.Collection
-	mat           *collections.StoredDocumentJSONMaterializer
-	matBuf        []byte
-	releaseValues func()
-	pooled        bool
+	cols            []string
+	colTypes        []string
+	rows            []query.Row
+	pos             int
+	joinExtracts    []joinFieldExtract
+	asTextCols      []bool
+	asPGArrayCols   []bool
+	decodedJSONCols []bool
+	postDistinct    bool
+	postLimit       int
+	postOffset      int
+	seenDistinct    map[string]struct{}
+	postSkipped     int
+	postEmitted     int
+	docColIdx       int
+	docFormat       collections.DocumentFormat
+	col             *collections.Collection
+	mat             *collections.StoredDocumentJSONMaterializer
+	matBuf          []byte
+	releaseValues   func()
+	pooled          bool
 }
 
 var queryRowsPool sync.Pool
@@ -635,21 +636,22 @@ func newQueryRowsWithSelectPooledEx(cs *CompiledSelect, sel *SelectStmt, res *qu
 		qr = &queryRows{}
 	}
 	*qr = queryRows{
-		cols:          cols,
-		colTypes:      inferSelectOutputSQLTypes(cs.Collection, sel, cols),
-		rows:          rows,
-		joinExtracts:  cs.JoinExtracts,
-		asTextCols:    cs.AsTextCols,
-		asPGArrayCols: cs.AsPGArrayCols,
-		postDistinct:  cs.PostDistinct,
-		postLimit:     cs.PostLimit,
-		postOffset:    cs.PostOffset,
-		seenDistinct:  seen,
-		docColIdx:     cs.DocColIdx,
-		docFormat:     cs.DocFormat,
-		col:           cs.Collection,
-		releaseValues: releaseValues,
-		pooled:        poolStruct,
+		cols:            cols,
+		colTypes:        inferSelectOutputSQLTypes(cs.Collection, sel, cols),
+		rows:            rows,
+		joinExtracts:    cs.JoinExtracts,
+		asTextCols:      cs.AsTextCols,
+		asPGArrayCols:   cs.AsPGArrayCols,
+		decodedJSONCols: cs.DecodedJSONCols,
+		postDistinct:    cs.PostDistinct,
+		postLimit:       cs.PostLimit,
+		postOffset:      cs.PostOffset,
+		seenDistinct:    seen,
+		docColIdx:       cs.DocColIdx,
+		docFormat:       cs.DocFormat,
+		col:             cs.Collection,
+		releaseValues:   releaseValues,
+		pooled:          poolStruct,
 	}
 	return qr
 }

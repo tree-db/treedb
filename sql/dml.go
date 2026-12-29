@@ -5251,15 +5251,16 @@ func isJSONScalarSQLType(st string) bool {
 func driverRowsJSONCols(rows driver.Rows) []bool {
 	switch r := rows.(type) {
 	case *queryRows:
-		if len(r.colTypes) == 0 {
+		if len(r.colTypes) == 0 && len(r.decodedJSONCols) == 0 {
 			return nil
 		}
 		var out []bool
-		for i, st := range r.colTypes {
+		for i := range r.cols {
 			if i < len(r.asTextCols) && r.asTextCols[i] {
 				continue
 			}
-			if isJSONScalarSQLType(st) {
+			isJSON := (i < len(r.colTypes) && isJSONScalarSQLType(r.colTypes[i])) || (i < len(r.decodedJSONCols) && r.decodedJSONCols[i])
+			if isJSON {
 				if out == nil {
 					out = make([]bool, len(r.cols))
 				}
@@ -5268,12 +5269,13 @@ func driverRowsJSONCols(rows driver.Rows) []bool {
 		}
 		return out
 	case *memTableRows:
-		if len(r.dbTypes) == 0 {
+		if len(r.dbTypes) == 0 && len(r.decodedJSONCols) == 0 {
 			return nil
 		}
 		var out []bool
-		for i, st := range r.dbTypes {
-			if isJSONScalarSQLType(st) {
+		for i := range r.cols {
+			isJSON := (i < len(r.dbTypes) && isJSONScalarSQLType(r.dbTypes[i])) || (i < len(r.decodedJSONCols) && r.decodedJSONCols[i])
+			if isJSON {
 				if out == nil {
 					out = make([]bool, len(r.cols))
 				}

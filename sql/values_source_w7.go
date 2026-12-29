@@ -431,6 +431,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 	// Set operations inherit output names and folding rules from the left side.
 	res.populateCols = lhsTbl.populateCols
 	res.asJSONBCols = slices.Clone(lhsTbl.asJSONBCols)
+	res.decodedJSONCols = slices.Clone(lhsTbl.decodedJSONCols)
 	res.scalarTypes = slices.Clone(lhsTbl.scalarTypes)
 	if len(lhsTbl.asPGArrayCols) > 0 {
 		res.asPGArrayCols = append([]bool(nil), lhsTbl.asPGArrayCols...)
@@ -456,6 +457,11 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 		for i, isJSONB := range res.asJSONBCols {
 			if isJSONB && !rhsTbl.isJSONB(i) {
 				res.asJSONBCols[i] = false
+			}
+		}
+		for i, isDecJSON := range res.decodedJSONCols {
+			if isDecJSON && !rhsTbl.isDecodedJSON(i) {
+				res.decodedJSONCols[i] = false
 			}
 		}
 		for i, typ := range res.scalarTypes {

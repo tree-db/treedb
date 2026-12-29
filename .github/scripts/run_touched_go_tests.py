@@ -254,35 +254,57 @@ def _find_testing_import_qualifiers(tokens: list[tuple[str, str, int, int]]) -> 
 
 
 def _is_single_testing_t_param(
+    fn_name: str,
     param_tokens: list[tuple[str, str, int, int]],
     testing_qualifiers: set[str],
 ) -> bool:
-    """Return True iff parameter tokens represent a single `*<testing>.T` parameter."""
-    if not testing_qualifiers:
-        return False
+    """Return True iff parameter tokens can represent a single `*testing.T` (including type aliases)."""
     cleaned = [(k, t) for (k, t, _, _) in param_tokens]
     if cleaned and cleaned[-1] == ("PUNCT", ","):
         cleaned = cleaned[:-1]
     if any(tok == ("PUNCT", ",") for tok in cleaned):
         return False
-    for qual in testing_qualifiers:
-        if qual == "":
-            star_t = [("PUNCT", "*"), ("IDENT", "T")]
-        else:
-            star_t = [("PUNCT", "*"), ("IDENT", qual), ("PUNCT", "."), ("IDENT", "T")]
-        if cleaned == star_t:
-            return True
-        if len(cleaned) == len(star_t) + 1 and cleaned[0][0] == "IDENT" and cleaned[1:] == star_t:
-            return True
+    # Optional leading parameter name before `*`
+    if len(cleaned) >= 2 and cleaned[0][0] == "IDENT" and cleaned[1] == ("PUNCT", "*"):
+        type_tokens = cleaned[1:]
+    else:
+        type_tokens = cleaned
+
+    # Qualified pointer type: `*qual.TypeName`
+    if (
+        len(type_tokens) == 4
+        and type_tokens[0] == ("PUNCT", "*")
+        and type_tokens[1][0] == "IDENT"
+        and type_tokens[2] == ("PUNCT", ".")
+        and type_tokens[3][0] == "IDENT"
+    ):
+        qual = type_tokens[1][1]
+        type_name = type_tokens[3][1]
+        if qual in testing_qualifiers:
+            return type_name == "T"
+        if qual == "testing" and testing_qualifiers:
+            # File explicitly imported `"testing"` under an alias/dot rather than `testing`.
+            return False
+        if fn_name == "TestMain" and type_name == "M":
+            return False
+        return True
+
+    # Unqualified pointer type: `*TypeName` (dot-import `*T` or same/cross-file type alias `type MyT = testing.T`)
+    if len(type_tokens) == 2 and type_tokens[0] == ("PUNCT", "*") and type_tokens[1][0] == "IDENT":
+        type_name = type_tokens[1][1]
+        if fn_name == "TestMain" and type_name == "M":
+            return False
+        if "" in testing_qualifiers and type_name in ("M", "B", "F"):
+            return False
+        return True
+
     return False
 
 
 def parse_go_test_functions(source: str) -> list[FuncSpan]:
-    """Extract top-level `func TestXxx(t *testing.T)` line spans from Go source."""
+    """Extract top-level `func TestXxx(t *testing.T)` (including type aliases) line spans from Go source."""
     tokens = tokenize_go(source)
     testing_qualifiers = _find_testing_import_qualifiers(tokens)
-    if not testing_qualifiers:
-        return []
     m = len(tokens)
     idx = 0
     brace_depth = 0
@@ -345,7 +367,7 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
             # Runnable `func TestXxx(t *testing.T)` has no return signature; `{` follows immediately.
             if (
                 _is_go_test_name(fn_name)
-                and _is_single_testing_t_param(param_tokens, testing_qualifiers)
+                and _is_single_testing_t_param(fn_name, param_tokens, testing_qualifiers)
                 and j < m
                 and tokens[j][:2] == ("PUNCT", "{")
             ):

@@ -627,6 +627,38 @@ func TestMain(m *testing.M) {
             self.assertEqual(plans[0].file_tests["pkg/legacy_test.go"], ["TestLegacyTag"])
             self.assertEqual(plans[0].tests, ["TestLegacyTag"])
 
+    def test_testing_t_type_aliases_same_and_cross_file_recognized(self) -> None:
+        same_file_alias = '''package sample
+
+import "testing"
+
+type MyT = testing.T
+
+func TestSameFileAlias(t *MyT) {
+\tt.Log("ok")
+}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(same_file_alias)],
+            ["TestSameFileAlias"],
+        )
+
+        # Cross-file alias: this file does not import "testing" at all.
+        cross_file_alias = '''package sample
+
+func TestCrossFileAlias(t *T) {
+\tt.Log("ok")
+}
+
+func TestMain(m *M) {
+\t_ = m.Run()
+}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(cross_file_alias)],
+            ["TestCrossFileAlias"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

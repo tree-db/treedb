@@ -790,7 +790,11 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 	var unnestParts []string
 	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 	if cp.plan.Unnest != nil {
-		unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
+		if len(cp.plan.Unnest.PathParts) > 0 {
+			unnestParts = cp.plan.Unnest.PathParts
+		} else {
+			unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
+		}
 	}
 	var mat *collections.StoredDocumentJSONMaterializer
 	if docFmt == collections.DocumentFormatTemplateV1 {
@@ -2670,7 +2674,11 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 	var unnestParts []string
 	if cp.plan.Unnest != nil {
-		unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
+		if len(cp.plan.Unnest.PathParts) > 0 {
+			unnestParts = cp.plan.Unnest.PathParts
+		} else {
+			unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
+		}
 	}
 
 	canEarlyStop := !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && len(cp.plan.OrderBy) == 0 && cp.plan.Limit > 0

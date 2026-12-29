@@ -622,19 +622,20 @@ func TestDocLiteralColumn_RightJoinDocAliasNotShadowedByOtherSourceDocColumn(t *
 		t.Fatalf("RIGHT JOIN AS doc = (arrowText=%q, jsonExtract=%q, arrowVal=%q), want all right_alias_city", arrowText, jsonExtract, arrowVal)
 	}
 
-	// Single-table explicit alias `AS doc` on a table that ALSO declares a `doc`
-	// JSONB column must resolve `doc->>'id'` via the table alias consistently on
-	// both direct compiler and extended mem-table (window) paths.
-	var directID, winID string
+	// Single-table primary source named or aliased `doc` on a table that ALSO
+	// declares a `doc` JSONB column must let the declared `doc` column win over
+	// the primary source on both direct compiler and extended mem-table paths,
+	// while `_doc` remains the explicit whole-document reference.
+	var directCity, winCity, directWholeID, winWholeID string
 	var rn int64
-	if err := db.QueryRow(`SELECT doc->>'id' FROM left_has_doc_col AS doc`).Scan(&directID); err != nil {
+	if err := db.QueryRow(`SELECT doc->>'city', _doc->>'id' FROM left_has_doc_col AS doc`).Scan(&directCity, &directWholeID); err != nil {
 		t.Fatalf("direct SELECT FROM left_has_doc_col AS doc: %v", err)
 	}
-	if err := db.QueryRow(`SELECT doc->>'id', row_number() OVER () FROM left_has_doc_col AS doc`).Scan(&winID, &rn); err != nil {
+	if err := db.QueryRow(`SELECT doc->>'city', _doc->>'id', row_number() OVER () FROM left_has_doc_col AS doc`).Scan(&winCity, &winWholeID, &rn); err != nil {
 		t.Fatalf("window SELECT FROM left_has_doc_col AS doc: %v", err)
 	}
-	if directID != "1" || winID != "1" || rn != 1 {
-		t.Fatalf("AS doc parity = (direct=%q, window=%q, rn=%d), want (\"1\", \"1\", 1)", directID, winID, rn)
+	if directCity != "left_doc_city" || winCity != "left_doc_city" || directWholeID != "1" || winWholeID != "1" || rn != 1 {
+		t.Fatalf("AS doc parity = (directCity=%q, winCity=%q, directWholeID=%q, winWholeID=%q, rn=%d), want (left_doc_city, left_doc_city, 1, 1, 1)", directCity, winCity, directWholeID, winWholeID, rn)
 	}
 }
 
@@ -2300,4 +2301,245 @@ func TestDocLiteralPath_JoinDirectProjOnKeyQualifierPrecedenceAndBareForeign(t *
 	if pqID != 1 || pqRN != 1 {
 		t.Fatalf("SELECT public.pub_qual_items.id got (id=%d, rn=%d), want (1, 1)", pqID, pqRN)
 	}
+}
+
+func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Table literally named `doc` with a declared `doc` column must not shadow
+	//    the declared column on arrow operators, static JSON_EXTRACT, or dynamic
+	//    JSON_EXTRACT in either direct or extended (window) execution; `_doc`
+	//    remains the whole-document target.
+	t.Run("table_named_doc_does_not_shadow_declared_doc_column", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE doc (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE TABLE doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO doc (id, city, doc) VALUES (1, 'row_city', '{"city":"col_city"}')`); err != nil {
+			t.Fatalf("INSERT doc: %v", err)
+		}
+		var arrCity, staticCity, dynCity, wholeCity string
+		if err := db.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city' FROM doc`, "$.city").Scan(&arrCity, &staticCity, &dynCity, &wholeCity); err != nil {
+			t.Fatalf("direct SELECT FROM doc: %v", err)
+		}
+		if arrCity != "col_city" || staticCity != "col_city" || dynCity != "col_city" || wholeCity != "row_city" {
+			t.Fatalf("direct FROM doc = (%q, %q, %q, %q), want (col_city, col_city, col_city, row_city)", arrCity, staticCity, dynCity, wholeCity)
+		}
+		var rn int64
+		if err := db.QueryRow(`SELECT doc->>'city', JSON_EXTRACT(doc, '$.city'), JSON_EXTRACT(doc, $1), _doc->>'city', ROW_NUMBER() OVER () FROM doc`, "$.city").Scan(&arrCity, &staticCity, &dynCity, &wholeCity, &rn); err != nil {
+			t.Fatalf("window SELECT FROM doc: %v", err)
+		}
+		if arrCity != "col_city" || staticCity != "col_city" || dynCity != "col_city" || wholeCity != "row_city" || rn != 1 {
+			t.Fatalf("window FROM doc = (%q, %q, %q, %q, rn=%d), want (col_city, col_city, col_city, row_city, 1)", arrCity, staticCity, dynCity, wholeCity, rn)
+		}
+	})
+
+	// 2. Quoted schemaless identifiers `"a.b"`, `t."a.b"`, and `"a\b"` must resolve
+	//    to literal top-level keys rather than splitting on `.` or interpreting `\`.
+	t.Run("quoted_schemaless_identifiers_escape_literal_keys", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "schemaless_lit",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection schemaless_lit: %v", err)
+		}
+		col, err := mgr.OpenCollection("schemaless_lit")
+		if err != nil {
+			t.Fatalf("OpenCollection schemaless_lit: %v", err)
+		}
+		if _, err := col.Insert([]byte("s1"), []byte(`{"id":1,"a.b":"lit_dot","a":{"b":"nested_dot"},"a\\b":"lit_bslash"}`)); err != nil {
+			t.Fatalf("Insert s1: %v", err)
+		}
+		var bareDot, qualDot, bareBslash, qualBslash, unquotedNested string
+		if err := db.QueryRow(`SELECT "a.b", t."a.b", "a\b", t."a\b", a.b FROM schemaless_lit AS t`).Scan(&bareDot, &qualDot, &bareBslash, &qualBslash, &unquotedNested); err != nil {
+			t.Fatalf("SELECT schemaless quoted keys: %v", err)
+		}
+		if bareDot != "lit_dot" || qualDot != "lit_dot" || bareBslash != "lit_bslash" || qualBslash != "lit_bslash" || unquotedNested != "nested_dot" {
+			t.Fatalf("schemaless quoted keys = (%q, %q, %q, %q, %q), want (lit_dot, lit_dot, lit_bslash, lit_bslash, nested_dot)", bareDot, qualDot, bareBslash, qualBslash, unquotedNested)
+		}
+	})
+
+	// 3. Post-group property access on grouped object or SELECT alias must preserve
+	//    literal dotted/backslash keys without flattening.
+	t.Run("post_group_literal_property_segments", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "grp_lit_obj",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection grp_lit_obj: %v", err)
+		}
+		col, err := mgr.OpenCollection("grp_lit_obj")
+		if err != nil {
+			t.Fatalf("OpenCollection grp_lit_obj: %v", err)
+		}
+		if _, err := col.Insert([]byte("g1"), []byte(`{"id":1,"obj":{"a.b":"grp_lit","a":{"b":"grp_nested"}}}`)); err != nil {
+			t.Fatalf("Insert g1: %v", err)
+		}
+		var got string
+		var cnt int64
+		if err := db.QueryRow(`SELECT obj."a.b", COUNT(*) FROM grp_lit_obj GROUP BY obj`).Scan(&got, &cnt); err != nil {
+			t.Fatalf("GROUP BY obj SELECT obj.\"a.b\": %v", err)
+		}
+		if got != "grp_lit" || cnt != 1 {
+			t.Fatalf("GROUP BY obj got (%q, %d), want (grp_lit, 1)", got, cnt)
+		}
+	})
+
+	// 4. Extended JOIN ON with unqualified quoted column `"r.id" = r.id` must not
+	//    misclassify `"r.id"` as qualified by right alias `r`.
+	t.Run("join_on_unqualified_quoted_dot_column_matching_right_alias", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_on_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_on_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_on_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_on_rhs: %v", err)
+		}
+		lCol, _ := mgr.OpenCollection("j_on_lhs")
+		rCol, _ := mgr.OpenCollection("j_on_rhs")
+		if _, err := lCol.Insert([]byte("l1"), []byte(`{"r.id":42,"lval":"L42"}`)); err != nil {
+			t.Fatalf("Insert l1: %v", err)
+		}
+		if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":42,"rval":"R42"}`)); err != nil {
+			t.Fatalf("Insert r1: %v", err)
+		}
+		var lval, rval string
+		if err := db.QueryRow(`SELECT l.lval, r.rval FROM j_on_lhs AS l JOIN j_on_rhs AS r ON "r.id" = r.id`).Scan(&lval, &rval); err != nil {
+			t.Fatalf("JOIN ON \"r.id\" = r.id: %v", err)
+		}
+		if lval != "L42" || rval != "R42" {
+			t.Fatalf("JOIN ON \"r.id\" = r.id got (%q, %q), want (L42, R42)", lval, rval)
+		}
+		// General ON expression path (`AND 1=1`) must also classify `"r.id"` on left.
+		if err := db.QueryRow(`SELECT l.lval, r.rval FROM j_on_lhs AS l JOIN j_on_rhs AS r ON "r.id" = r.id AND 1 = 1`).Scan(&lval, &rval); err != nil {
+			t.Fatalf("general JOIN ON \"r.id\" = r.id: %v", err)
+		}
+		if lval != "L42" || rval != "R42" {
+			t.Fatalf("general JOIN ON \"r.id\" = r.id got (%q, %q), want (L42, R42)", lval, rval)
+		}
+	})
+
+	// 5. Joined memory table must keep `(source, field)` distinct so `x."a.b"` and
+	//    `"x.a".b` never collide when flattened to `"x.a.b"`.
+	t.Run("joined_memtable_distinct_qualified_keys", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "qual_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection qual_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "qual_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection qual_rhs: %v", err)
+		}
+		lCol, _ := mgr.OpenCollection("qual_lhs")
+		rCol, _ := mgr.OpenCollection("qual_rhs")
+		if _, err := lCol.Insert([]byte("q1"), []byte(`{"a.b":"from_left"}`)); err != nil {
+			t.Fatalf("Insert q1: %v", err)
+		}
+		if _, err := rCol.Insert([]byte("q2"), []byte(`{"b":"from_right"}`)); err != nil {
+			t.Fatalf("Insert q2: %v", err)
+		}
+		var leftVal, rightVal string
+		if err := db.QueryRow(`SELECT x."a.b", "x.a".b FROM qual_lhs AS x CROSS JOIN qual_rhs AS "x.a"`).Scan(&leftVal, &rightVal); err != nil {
+			t.Fatalf("CROSS JOIN x.\"a.b\", \"x.a\".b: %v", err)
+		}
+		if leftVal != "from_left" || rightVal != "from_right" {
+			t.Fatalf("CROSS JOIN got (left=%q, right=%q), want (from_left, from_right)", leftVal, rightVal)
+		}
+	})
+
+	// 6. UNNEST("a.b") vs UNNEST(a.b) must preserve literal dotted paths on both
+	//    compiled and extended (window) execution paths.
+	t.Run("unnest_preserves_quoted_literal_dotted_array_path", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "unnest_lit",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection unnest_lit: %v", err)
+		}
+		col, err := mgr.OpenCollection("unnest_lit")
+		if err != nil {
+			t.Fatalf("OpenCollection unnest_lit: %v", err)
+		}
+		if _, err := col.Insert([]byte("u1"), []byte(`{"id":1,"a.b":["lit1","lit2"],"a":{"b":["nest1"]}}`)); err != nil {
+			t.Fatalf("Insert u1: %v", err)
+		}
+
+		collectStrings := func(q string) []string {
+			t.Helper()
+			rows, err := db.Query(q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer func() { _ = rows.Close() }()
+			var out []string
+			for rows.Next() {
+				var s string
+				if err := rows.Scan(&s); err != nil {
+					t.Fatalf("scan %q: %v", q, err)
+				}
+				out = append(out, s)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err %q: %v", q, err)
+			}
+			return out
+		}
+
+		directLit := collectStrings(`SELECT el FROM unnest_lit, UNNEST("a.b") AS el ORDER BY el`)
+		if len(directLit) != 2 || directLit[0] != "lit1" || directLit[1] != "lit2" {
+			t.Fatalf("direct UNNEST(\"a.b\") = %v, want [lit1 lit2]", directLit)
+		}
+		directQualLit := collectStrings(`SELECT el FROM unnest_lit AS t, UNNEST(t."a.b") AS el ORDER BY el`)
+		if len(directQualLit) != 2 || directQualLit[0] != "lit1" || directQualLit[1] != "lit2" {
+			t.Fatalf("direct UNNEST(t.\"a.b\") = %v, want [lit1 lit2]", directQualLit)
+		}
+		directNest := collectStrings(`SELECT el FROM unnest_lit, UNNEST(a.b) AS el ORDER BY el`)
+		if len(directNest) != 1 || directNest[0] != "nest1" {
+			t.Fatalf("direct UNNEST(a.b) = %v, want [nest1]", directNest)
+		}
+		extLit := collectStrings(`SELECT el FROM (SELECT el, ROW_NUMBER() OVER () AS rn FROM unnest_lit, UNNEST("a.b") AS el) sub ORDER BY el`)
+		if len(extLit) != 2 || extLit[0] != "lit1" || extLit[1] != "lit2" {
+			t.Fatalf("extended UNNEST(\"a.b\") = %v, want [lit1 lit2]", extLit)
+		}
+		extQualLit := collectStrings(`SELECT el FROM (SELECT el, ROW_NUMBER() OVER () AS rn FROM unnest_lit AS t, UNNEST(t."a.b") AS el) sub ORDER BY el`)
+		if len(extQualLit) != 2 || extQualLit[0] != "lit1" || extQualLit[1] != "lit2" {
+			t.Fatalf("extended UNNEST(t.\"a.b\") = %v, want [lit1 lit2]", extQualLit)
+		}
+		extNest := collectStrings(`SELECT el FROM (SELECT el, ROW_NUMBER() OVER () AS rn FROM unnest_lit, UNNEST(a.b) AS el) sub ORDER BY el`)
+		if len(extNest) != 1 || extNest[0] != "nest1" {
+			t.Fatalf("extended UNNEST(a.b) = %v, want [nest1]", extNest)
+		}
+	})
 }

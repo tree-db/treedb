@@ -2356,8 +2356,9 @@ func (p *parser) parseUnnest() (*UnnestClause, error) {
 		alias = a
 	}
 	return &UnnestClause{
-		Path:  pathExpr.Path(),
-		Alias: alias,
+		Path:      pathExpr.Path(),
+		PathIdent: pathExpr,
+		Alias:     alias,
 	}, nil
 }
 
@@ -7041,6 +7042,19 @@ func splitSQLStatements(src string) ([]string, error) {
 
 func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 	if u == nil || !u.AfterJoin || stmt.Join == nil {
+		return false
+	}
+	if u.PathIdent != nil {
+		if len(u.PathIdent.Parts) < 2 {
+			return false
+		}
+		prefix := u.PathIdent.Parts[0]
+		if prefix == stmt.Join.Alias || prefix == stmt.Join.Table {
+			return true
+		}
+		if prefix == stmt.From.Alias || prefix == stmt.From.Name {
+			return false
+		}
 		return false
 	}
 	if dot := strings.IndexByte(u.Path, '.'); dot >= 0 {

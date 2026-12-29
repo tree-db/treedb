@@ -197,6 +197,7 @@ type TableRef struct {
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
 type UnnestClause struct {
 	Path      string
+	PathIdent *IdentExpr
 	Alias     string
 	AfterJoin bool
 }

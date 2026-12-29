@@ -25,7 +25,7 @@ func (ec *extendedExecCtx) execMemJoinOnExpr(
 	left, right *memTable,
 	j *JoinClause,
 	build func([][]query.Value) *memTable,
-	isLeftPref, isRightPref func(string) bool,
+	isLeftPref, isRightPref func(*IdentExpr) bool,
 ) (*memTable, error) {
 	nLeft, nRight := len(left.columns), len(right.columns)
 	schema := build(nil)
@@ -37,10 +37,10 @@ func (ec *extendedExecCtx) execMemJoinOnExpr(
 		return nil, err
 	}
 
-	// side reports 1 when path belongs only to the left input, 2 when only to
+	// side reports 1 when id belongs only to the left input, 2 when only to
 	// the right input, and 0 when unknown or ambiguous.
-	side := func(path string) int {
-		l, r := isLeftPref(path), isRightPref(path)
+	side := func(id *IdentExpr) int {
+		l, r := isLeftPref(id), isRightPref(id)
 		if l != r {
 			if l {
 				return 1
@@ -50,8 +50,8 @@ func (ec *extendedExecCtx) execMemJoinOnExpr(
 		if l && r {
 			return 0
 		}
-		_, _, inL := left.resolvePath(path)
-		_, _, inR := right.resolvePath(path)
+		_, _, inL := left.resolveIdent(id)
+		_, _, inR := right.resolveIdent(id)
 		switch {
 		case inL && !inR:
 			return 1
@@ -71,7 +71,7 @@ func (ec *extendedExecCtx) execMemJoinOnExpr(
 		if !lok || !rok {
 			continue
 		}
-		ls, rs := side(li.Path()), side(ri.Path())
+		ls, rs := side(li), side(ri)
 		if ls == 2 && rs == 1 {
 			li, ri = ri, li
 		} else if ls != 1 || rs != 2 {

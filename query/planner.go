@@ -209,7 +209,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		return nil, fmt.Errorf("%w: negative limit %d", ErrUnsupportedPlan, plan.Limit)
 	}
 	if plan.Unnest != nil {
-		if strings.TrimSpace(plan.Unnest.Path) == "" || strings.TrimSpace(plan.Unnest.Alias) == "" {
+		if (len(plan.Unnest.PathParts) == 0 && strings.TrimSpace(plan.Unnest.Path) == "") || strings.TrimSpace(plan.Unnest.Alias) == "" {
 			return nil, fmt.Errorf("%w: unnest requires non-empty Path and Alias", ErrUnsupportedPlan)
 		}
 	}

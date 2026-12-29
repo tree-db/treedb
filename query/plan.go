@@ -141,6 +141,7 @@ type HybridSearchSpec struct {
 // UnnestSpec describes a streaming array unnest stage ($unwind / UNNEST).
 type UnnestSpec struct {
 	Path          string
+	PathParts     []string
 	Alias         string
 	IndexAlias    string
 	PreserveEmpty bool

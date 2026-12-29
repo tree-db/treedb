@@ -266,18 +266,19 @@ func attachFromColsForReturning(
 	}
 
 	return &memTable{
-		columns:           outCols,
-		hidden:            outHidden,
-		syntheticDocCols:  joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
-		syntheticDocSlots: joinedSynDocSlots,
-		asPGArrayCols:     outAsPGArrayCols,
-		colIndex:          colIdx,
-		rootAliases:       outRoots,
-		hasDeclaredDocCol: targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
-		databaseName:      targetTbl.databaseName,
-		sessionLookup:     targetTbl.sessionLookup,
-		catalogCtx:        targetTbl.catalogCtx,
-		rows:              outRows,
+		columns:              outCols,
+		hidden:               outHidden,
+		syntheticDocCols:     joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots:    joinedSynDocSlots,
+		asPGArrayCols:        outAsPGArrayCols,
+		colIndex:             colIdx,
+		rootAliases:          outRoots,
+		hasDeclaredDocCol:    targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		docRootIsDeclaredCol: targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol,
+		databaseName:         targetTbl.databaseName,
+		sessionLookup:        targetTbl.sessionLookup,
+		catalogCtx:           targetTbl.catalogCtx,
+		rows:                 outRows,
 	}
 }
 

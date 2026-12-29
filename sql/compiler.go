@@ -300,17 +300,32 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	// UNNEST.
 	if c.stmt.Unnest != nil {
-		if c.stmt.Join != nil {
-			if dot := strings.IndexByte(c.stmt.Unnest.Path, '.'); dot >= 0 {
-				first := c.stmt.Unnest.Path[:dot]
+		if c.stmt.Unnest.PathIdent != nil && len(c.stmt.Unnest.PathIdent.Parts) > 0 {
+			if c.stmt.Join != nil && len(c.stmt.Unnest.PathIdent.Parts) >= 2 {
+				first := c.stmt.Unnest.PathIdent.Parts[0]
 				if c.isForeignPrefix(first) {
 					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
 				}
 			}
-		}
-		plan.Unnest = &query.UnnestSpec{
-			Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
-			Alias: c.stmt.Unnest.Alias,
+			parts := c.stripPrimaryParts(c.stmt.Unnest.PathIdent.Parts)
+			plan.Unnest = &query.UnnestSpec{
+				Path:      strings.Join(parts, "."),
+				PathParts: parts,
+				Alias:     c.stmt.Unnest.Alias,
+			}
+		} else {
+			if c.stmt.Join != nil {
+				if dot := strings.IndexByte(c.stmt.Unnest.Path, '.'); dot >= 0 {
+					first := c.stmt.Unnest.Path[:dot]
+					if c.isForeignPrefix(first) {
+						return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
+					}
+				}
+			}
+			plan.Unnest = &query.UnnestSpec{
+				Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
+				Alias: c.stmt.Unnest.Alias,
+			}
 		}
 	}
 
@@ -1330,14 +1345,24 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if inPostGroup && len(n.Parts) > 1 {
 			if groupKeyNames != nil {
 				for k := len(n.Parts) - 1; k >= 1; k-- {
-					prefix := &IdentExpr{Parts: n.Parts[:k]}
+					var qParts []bool
+					if len(n.quotedParts) > 0 {
+						qParts = n.quotedParts[:min(k, len(n.quotedParts))]
+					}
+					prefix := &IdentExpr{Parts: n.Parts[:k], quotedParts: qParts}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						if segmentsHavePathSeparator(n.Parts[k:]) {
+							return makeJSONExtractKeysExpr(query.Field(key.Name), n.Parts[k:]), nil
+						}
 						return query.Field(key.Name + "." + strings.Join(n.Parts[k:], ".")), nil
 					}
 				}
 			}
 			if c.aliasToExpr != nil && !c.ambiguousSelectAlias[n.Parts[0]] {
 				if aliased, found := c.aliasToExpr[n.Parts[0]]; found {
+					if segmentsHavePathSeparator(n.Parts[1:]) {
+						return makeJSONExtractKeysExpr(aliased, n.Parts[1:]), nil
+					}
 					if aliased.Kind == query.ExprFieldRef {
 						return query.Field(aliased.Path + "." + strings.Join(n.Parts[1:], ".")), nil
 					}
@@ -2613,11 +2638,17 @@ func (c *selectCompiler) isWholeDocumentIdent(base string) bool {
 	if c.isForeignPrefix(base) || (c.unnestAlias != "" && base == c.unnestAlias) {
 		return false
 	}
-	if base == "_doc" || base == c.primaryAlias || base == c.primaryTable {
+	if base == "_doc" {
+		return true
+	}
+	if base == "doc" && c.hasDeclaredColumn("doc") {
+		return false
+	}
+	if base == c.primaryAlias || base == c.primaryTable {
 		return true
 	}
 	if base == "doc" {
-		return !c.hasDeclaredColumn("doc")
+		return true
 	}
 	return false
 }
@@ -2663,7 +2694,7 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 		if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
 			return c.unnestAlias
 		}
-		if metaHasDeclaredColumn(c.meta, id.Parts[0]) {
+		if (len(id.quotedParts) > 0 && id.quotedParts[0]) || metaHasDeclaredColumn(c.meta, id.Parts[0]) {
 			return escapeRowFieldProjectorPath(id.Parts[0])
 		}
 		return escapeRowFieldProjectorPathForMeta(c.meta, id.Parts[0])
@@ -2679,7 +2710,8 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	}
 	parts := c.stripPrimaryParts(id.Parts)
 	if len(parts) == 1 {
-		if metaHasDeclaredColumn(c.meta, parts[0]) {
+		colIdx := len(id.Parts) - 1
+		if (len(id.quotedParts) > colIdx && id.quotedParts[colIdx]) || metaHasDeclaredColumn(c.meta, parts[0]) {
 			return escapeRowFieldProjectorPath(parts[0])
 		}
 		return escapeRowFieldProjectorPathForMeta(c.meta, parts[0])

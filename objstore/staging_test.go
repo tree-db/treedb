@@ -1120,30 +1120,139 @@ func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
 
 func TestStageSnapshot_SharedBudgetAcrossLiveRetries(t *testing.T) {
 	ctx := context.Background()
-	srcDir := t.TempDir()
-	dstDir := t.TempDir()
-	payload := bytes.Repeat([]byte("b"), 100)
-	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), payload, 0o600); err != nil {
+	dbDir := filepath.Join(t.TempDir(), "live-budget-retry-db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Total budget allows one copy (100 bytes) plus a little slack (150 bytes),
-	// NOT a full second copy (200 bytes).
-	budget := newStagingByteBudget(150)
-	// First attempt mutates index.db right before post-walk verification so it
-	// copies 100 bytes and then fails verification.
-	err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, budget, func() {})
+
+	// Measure the exact copied bytes of one staging pass.
+	baselineDir, baselineCleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+	})
 	if err != nil {
-		t.Fatalf("unexpected initial copy error: %v", err)
+		t.Fatalf("baseline StageSnapshotDir: %v", err)
 	}
-	if budget.used != 100 {
-		t.Fatalf("budget.used = %d, want 100", budget.used)
-	}
-	if err := clearDirContents(dstDir); err != nil {
+	var oneAttemptBytes int64
+	if err := filepath.WalkDir(baselineDir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		oneAttemptBytes += info.Size()
+		return nil
+	}); err != nil {
+		baselineCleanup()
 		t.Fatal(err)
 	}
-	// Second attempt sharing the same budget must fail with ErrStagingBudgetExceeded.
-	if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, budget, nil); !errors.Is(err, ErrStagingBudgetExceeded) {
-		t.Fatalf("expected ErrStagingBudgetExceeded on retry with exhausted shared budget, got %v", err)
+	baselineCleanup()
+	if oneAttemptBytes <= 0 {
+		t.Fatalf("expected positive oneAttemptBytes, got %d", oneAttemptBytes)
+	}
+
+	// Budget permits one full attempt (plus slack) but NOT a second full attempt.
+	// Wait: also include slack for durable-root rebind? Attempt 0 fails post-walk
+	// BEFORE verifyPrivateStagedCopy runs, so rebind never consumes budget on attempt 0.
+	maxBytes := oneAttemptBytes + oneAttemptBytes/2
+	swapArtifact := filepath.Join(dbDir, "index.db.new.ready")
+	t.Cleanup(func() { _ = os.Remove(swapArtifact) })
+
+	var attempts int
+	origHook := liveSnapshotStageAttemptHook
+	liveSnapshotStageAttemptHook = func(attempt int) func() {
+		attempts = attempt + 1
+		if attempt == 0 {
+			return func() {
+				// Inject an unfinished swap artifact AFTER attempt 0 has copied
+				// all files so post-walk verification fails and triggers retry.
+				if err := os.WriteFile(swapArtifact, []byte("swap"), 0o600); err != nil {
+					t.Errorf("write swap artifact: %v", err)
+				}
+			}
+		}
+		// Remove the artifact before attempt 1 so attempt 1 enters the copy
+		// preflight and fails specifically with ErrStagingBudgetExceeded.
+		_ = os.Remove(swapArtifact)
+		return nil
+	}
+	t.Cleanup(func() { liveSnapshotStageAttemptHook = origHook })
+
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+		MaxBytes:    maxBytes,
+	}); !errors.Is(err, ErrStagingBudgetExceeded) {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected ErrStagingBudgetExceeded across live retries, got dir=%q err=%v", dir, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 live retry attempts, got %d", attempts)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == stagingRootLockFileName {
+			continue
+		}
+		t.Fatalf("expected stagingRoot clean after budget exhaustion, got entry %q", entry.Name())
+	}
+}
+
+func TestStageSnapshot_VerifySnapshotCancelsCtxReturningNil(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dbDir := filepath.Join(t.TempDir(), "verify-cancel-db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+		VerifySnapshot: func(context.Context, string) error {
+			called = true
+			cancel()
+			return nil
+		},
+	})
+	if !called {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatal("expected VerifySnapshot to be called")
+	}
+	if !errors.Is(err, context.Canceled) {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected context.Canceled when VerifySnapshot cancels ctx and returns nil, got dir=%q err=%v", dir, err)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == stagingRootLockFileName {
+			continue
+		}
+		t.Fatalf("expected stagingRoot clean after canceled VerifySnapshot, got entry %q", entry.Name())
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -1788,6 +1789,17 @@ func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
 	if err := owner.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	captureBudget := func() memtable.COWStats {
+		t.Helper()
+		r, capErr := col.nativeJSON.Capture(col.name)
+		if capErr != nil {
+			t.Fatalf("Capture: %v", capErr)
+		}
+		stats := r.capture.NativeAllocator().(interface{ Stats() memtable.COWStats }).Stats()
+		_ = r.Close()
+		return stats
+	}
+	beforeStats := captureBudget()
 	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectTypedColumnPartMetadata(native): %v", err)
@@ -1801,5 +1813,8 @@ func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
 	}
 	if totalRows != len(ids) {
 		t.Fatalf("total rows=%d want %d (parts=%+v)", totalRows, len(ids), parts)
+	}
+	if afterStats := captureBudget(); afterStats.ExternalLeases != beforeStats.ExternalLeases || afterStats.ReservedBytes != beforeStats.ReservedBytes {
+		t.Fatalf("expected native allocator leases/reserved restored after InspectTypedColumnPartMetadata: before=%+v after=%+v", beforeStats, afterStats)
 	}
 }

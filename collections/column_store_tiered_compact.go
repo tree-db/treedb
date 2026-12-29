@@ -143,16 +143,86 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 		return nil, errors.New("collections: column store compaction requires enabled column_store")
 	}
 	cfg := read.meta.Options.ColumnStore.copy()
+	if cfg.ActiveManifest == nil {
+		return nil, errors.New("collections: typed-column metadata inspection requires active column manifest")
+	}
+	if cfg.RecoveryAuthoritativeManifest == nil {
+		return nil, errors.New("collections: typed-column metadata inspection requires recovery-authoritative column manifest")
+	}
+	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
+		return nil, errors.New("collections: typed-column metadata inspection requires active recovery-authoritative manifest")
+	}
+	if cfg.RecoveryAuthoritativeAppliedCommandLSN == 0 {
+		return nil, errors.New("collections: typed-column metadata inspection requires recovery-authoritative AppliedCommandLSN")
+	}
 	if cfg.AssetManager == nil {
 		return nil, errors.New("collections: column store compaction requires column asset manager metadata")
 	}
 	manifest, ok := read.collection.domains.Get("column/manifest")
-	if !ok {
+	if !ok || manifest.baseRoot == 0 {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	records, err := loadColumnManifestRecordsFromRoot(read.capture.Snapshot(), manifest.baseRoot)
+	snap := read.capture.Snapshot()
+	if err := validateColumnManifestIdentityAtRoot(snap, manifest.baseRoot, *cfg.ActiveManifest); err != nil {
+		return nil, err
+	}
+	manifestCharge, err := nativeTypedReadManifestCapacity(snap, manifest.baseRoot, nil)
 	if err != nil {
 		return nil, err
+	}
+	lease, err := read.capture.NativeAllocator().AdmitNativeBytes(manifestCharge)
+	if err != nil {
+		return nil, fmt.Errorf("native typed-column metadata manifest reserve %d bytes: %w", manifestCharge, err)
+	}
+	defer lease.Close()
+
+	records, err := loadColumnManifestRecordsFromRoot(snap, manifest.baseRoot)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := decodeColumnManifestSnapshotForScan(records)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateColumnManifestSnapshot(decoded, records, cfg, *cfg.ActiveManifest, read.meta.Name, "typed-column metadata inspection"); err != nil {
+		return nil, err
+	}
+
+	// Preflight peak single-part workspace (raw + decrypted + manifest + stats)
+	// before opening or reading any typed-column part image.
+	var maxPartBytes uint64
+	for _, rec := range records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, decErr := decodeColumnManifestPartRecord(rec.value)
+		if decErr != nil {
+			return nil, decErr
+		}
+		if part.PartRole == ColumnManifestPartRoleTombstone {
+			continue
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
+			if part.AssetRef.Length < 0 {
+				return nil, backenddb.ErrNativeSemanticUnsupported
+			}
+			if uint64(part.AssetRef.Length) > maxPartBytes {
+				maxPartBytes = uint64(part.AssetRef.Length)
+			}
+		}
+	}
+	if maxPartBytes > 0 {
+		partScratch, mulErr := nativeTypedCheckedMul(maxPartBytes, 16)
+		if mulErr != nil {
+			return nil, mulErr
+		}
+		totalCharge := manifestCharge
+		if addErr := nativeTypedCheckedAdd(&totalCharge, partScratch); addErr != nil {
+			return nil, addErr
+		}
+		if err := lease.Resize(totalCharge); err != nil {
+			return nil, fmt.Errorf("native typed-column metadata part reserve %d bytes: %w", totalCharge, err)
+		}
 	}
 	return inspectTypedColumnPartMetadataFromRecords(ctx, read.database, cfg, records, true)
 }

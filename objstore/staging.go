@@ -26,11 +26,12 @@ import (
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
 
 var (
-	errSnapshotSymlink       = errors.New("objstore: symlink is not supported in snapshot staging")
-	errUnfinishedIndexSwap   = errors.New("objstore: unfinished index swap artifact present")
-	sameFileFunc             = os.SameFile
-	removeStageOwnerLockFunc = removeStageOwnerLockBound
-	maxValidityMarkerBytes   = int64(64 << 20)
+	errSnapshotSymlink           = errors.New("objstore: symlink is not supported in snapshot staging")
+	errUnfinishedIndexSwap       = errors.New("objstore: unfinished index swap artifact present")
+	sameFileFunc                 = os.SameFile
+	removeStageOwnerLockFunc     = removeStageOwnerLockBound
+	liveSnapshotStageAttemptHook func(attempt int) func()
+	maxValidityMarkerBytes       = int64(64 << 20)
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -1125,7 +1126,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				return "", nil, err
 			}
 		}
-		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, nil); err == nil {
+		var beforeCopyMeta func()
+		if liveSnapshotStageAttemptHook != nil {
+			beforeCopyMeta = liveSnapshotStageAttemptHook(attempt)
+		}
+		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, beforeCopyMeta); err == nil {
 			verifyErr := verifyPrivateStagedCopy(ctx, stageDir, budget, "live snapshot", opts.VerifySnapshot)
 			if verifyErr == nil {
 				handedOff = true
@@ -1181,6 +1186,11 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDir string, budget *stagi
 	if verifyFn != nil {
 		if err := verifyFn(ctx, stageDir); err != nil {
 			return &verifierCallbackError{err: err}
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

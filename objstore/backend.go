@@ -299,32 +299,43 @@ func (b *HTTPBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadC
 	return resp.Body, normalizeETag(resp.Header.Get("ETag")), nil
 }
 
-// verifyObjectSHA256BoundedGet performs a plain HTTP GET (accepting HTTP 200
-// even when an endpoint ignores Range) and streams at most expectedSize+1 bytes
-// to verify exact length and SHA-256 without buffering the full body in heap.
-func (b *HTTPBackend) verifyObjectSHA256BoundedGet(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, error) {
+// VerifyObjectSHA256 performs a plain HTTP GET (accepting HTTP 200 even when
+// an endpoint ignores Range), rejects a declared Content-Length mismatch
+// before reading the body, and streams at most expectedSize+1 bytes to verify
+// exact length and SHA-256 without buffering the full body in heap. It returns
+// the normalized ETag from that same response and the exact number of body
+// bytes read (0 on Content-Length mismatch).
+func (b *HTTPBackend) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	resp, err := b.openGetHTTP(ctx, key)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	if resp.ContentLength >= 0 && resp.ContentLength != expectedSize {
-		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", key, resp.ContentLength, expectedSize, ErrPreconditionFailed)
+		return "", 0, fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", key, resp.ContentLength, expectedSize, ErrPreconditionFailed)
 	}
 	h := sha256.New()
 	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(resp.Body, expectedSize+1)))
 	if copyErr != nil {
-		return "", copyErr
+		return "", n, copyErr
 	}
 	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
-		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
+		return "", n, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
 	}
-	return normalizeETag(resp.Header.Get("ETag")), nil
+	return normalizeETag(resp.Header.Get("ETag")), n, nil
+}
+
+// verifyObjectSHA256BoundedGet performs a plain HTTP GET (accepting HTTP 200
+// even when an endpoint ignores Range) and streams at most expectedSize+1 bytes
+// to verify exact length and SHA-256 without buffering the full body in heap.
+func (b *HTTPBackend) verifyObjectSHA256BoundedGet(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, error) {
+	etag, _, err := b.VerifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+	return etag, err
 }
 
 // Stat queries object size and ETag via HTTP HEAD.

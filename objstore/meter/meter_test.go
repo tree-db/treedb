@@ -3785,8 +3785,8 @@ func TestStageIncrementalSnapshot_MeteredHTTPStaleHeadUsesStreamGET(t *testing.T
 	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-stream-ok"` {
 		t.Fatalf("RemoteSegments=%+v, want ETag \"strong-stream-ok\"", m.RemoteSegments)
 	}
-	if headCalls.Load() != 1 {
-		t.Fatalf("expected only pre-upload HEAD (1) and conflict recovery via streaming GET, got headCalls=%d", headCalls.Load())
+	if headCalls.Load() != 0 {
+		t.Fatalf("expected metered HTTP single-pass GET verification with zero HEAD calls, got headCalls=%d", headCalls.Load())
 	}
 }
 
@@ -3879,5 +3879,183 @@ func TestPublishManifestConditional_MeteredFailoverHTTPMissingETagRecovers(t *te
 	etag2, err := objstore.PublishManifestConditional(ctx, cond, "pfx", m2, etag1)
 	if err != nil || etag2 == "" || strings.HasPrefix(etag2, "W/") {
 		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+}
+
+type countGetBodyTransport struct {
+	base      http.RoundTripper
+	getBodies atomic.Int64
+	getReads  atomic.Int64
+	getBytes  atomic.Int64
+}
+
+func (t *countGetBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || req.Method != http.MethodGet || resp.Body == nil {
+		return resp, err
+	}
+	t.getBodies.Add(1)
+	resp.Body = &trackingCountBody{rc: resp.Body, reads: &t.getReads, bytes: &t.getBytes}
+	return resp, nil
+}
+
+type trackingCountBody struct {
+	rc    io.ReadCloser
+	reads *atomic.Int64
+	bytes *atomic.Int64
+}
+
+func (b *trackingCountBody) Read(p []byte) (int, error) {
+	b.reads.Add(1)
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.bytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (b *trackingCountBody) Close() error { return b.rc.Close() }
+
+func TestStageIncrementalSnapshot_MeteredHTTPContentLengthMismatchSkipsBodyRead(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J_IyD: metered *HTTPBackend rejects a Content-Length
+	// mismatch from the GET headers without reading the response body, and
+	// reports 0 body bytes read to the meter.
+	ctx := context.Background()
+	segData := []byte("metered-http-cl-mismatch")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-cl-mismatch")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	body := bytes.Repeat([]byte("X"), len(segData)+4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			if strings.HasSuffix(r.URL.Path, segKey) && r.Header.Get("If-None-Match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", `"put-ok"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.Header().Set("ETag", `"wrong-size"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	tr := &countGetBodyTransport{base: srv.Client().Transport}
+	if tr.base == nil {
+		tr.base = http.DefaultTransport
+	}
+	client := &http.Client{Transport: tr}
+	hb := objstore.NewHTTPBackend(srv.URL, client, nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	_, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-cl-mismatch",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if tr.getBodies.Load() != 1 || tr.getReads.Load() != 0 || tr.getBytes.Load() != 0 {
+		t.Fatalf("GET body tracking bodies=%d reads=%d bytes=%d, want (1, 0, 0)", tr.getBodies.Load(), tr.getReads.Load(), tr.getBytes.Load())
+	}
+	if got := mb.Snapshot().Ops[OpGetWithETag]; got.Calls != 1 || got.BytesOut != 0 || got.Errors != 1 {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=0 Errors=1", got)
+	}
+}
+
+func TestMeter_ConditionalPutMissingETagCountsUploadedBytes(t *testing.T) {
+	// Cross-file meter.go:946/957/1256: PutIfAbsent, PutIfMatch, and
+	// PutReaderIfAbsent count uploaded bytes when HTTP conditional PUT commits
+	// without a strong ETag (ErrConditionalPutMissingETag), while still
+	// preserving the error metric and counting 0 bytes on 412 rejections.
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/reject") {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/weak") {
+			w.Header().Set("ETag", `W/"weak"`)
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+	cond := wrapped.(objstore.ConditionalBackend)
+	csp := wrapped.(objstore.ConditionalStreamingPutBackend)
+
+	p1 := []byte("put-if-absent-missing")
+	p2 := []byte("put-if-match-weak")
+	p3 := []byte("put-reader-if-absent-missing")
+	pRej := []byte("rejected-412")
+
+	if _, err := cond.PutIfAbsent(ctx, "a", p1, "application/octet-stream"); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutIfAbsent err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := cond.PutIfAbsent(ctx, "reject", pRej, "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfAbsent reject err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := cond.PutIfMatch(ctx, "weak", p2, "application/octet-stream", `"prev"`); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutIfMatch err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := cond.PutIfMatch(ctx, "reject", pRej, "application/octet-stream", `"prev"`); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfMatch reject err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := csp.PutReaderIfAbsent(ctx, "c", bytes.NewReader(p3), int64(len(p3)), "application/octet-stream"); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutReaderIfAbsent err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := csp.PutReaderIfAbsent(ctx, "reject", bytes.NewReader(pRej), int64(len(pRej)), "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutReaderIfAbsent reject err=%v, want ErrPreconditionFailed", err)
+	}
+
+	snap := mb.Snapshot()
+	if got := snap.Ops[OpPutIfAbsent]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p1)) {
+		t.Fatalf("OpPutIfAbsent=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p1))
+	}
+	if got := snap.Ops[OpPutIfMatch]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p2)) {
+		t.Fatalf("OpPutIfMatch=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p2))
+	}
+	if got := snap.Ops[OpPutReaderIfAbsent]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p3)) {
+		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p3))
 	}
 }

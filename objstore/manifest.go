@@ -880,7 +880,7 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 
 func isStrongETag(etag string) bool {
 	trimmed := normalizeETag(etag)
-	return trimmed != "" && !isWeakETag(trimmed)
+	return trimmed != "" && trimmed != "*" && !isWeakETag(trimmed)
 }
 
 // verifyExistingRemoteObjectSHA256 verifies a range-backed object reference

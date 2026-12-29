@@ -3495,3 +3495,113 @@ func (b *hookBeforePtrRecoverBackend) GetWithETag(ctx context.Context, key strin
 	}
 	return b.gcGetWithETagOnlyMissingETagBackend.GetWithETag(ctx, key)
 }
+
+func TestPublishManifestConditional_WildcardLeaseETagRecoversAndReleases(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J_IyH: bare "*" is not a strong ETag, so an HTTP endpoint
+	// returning ETag: * on lease acquisition triggers ETag recovery via GET and
+	// lets both the final commit and any deferred lease release succeed.
+	if isStrongETag("*") || isStrongETag(" * ") {
+		t.Fatalf("isStrongETag must reject wildcard '*'")
+	}
+
+	ctx := context.Background()
+	var mu sync.Mutex
+	objs := map[string][]byte{}
+	etags := map[string]string{}
+	seq := 0
+	var leasePutReturnedWildcard bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objs[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if want := r.Header.Get("If-Match"); want != "" {
+				if want == "*" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if cur, exists := etags[key]; !exists || cur != want {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			seq++
+			objs[key] = body
+			realETag := fmt.Sprintf(`"ver-%d"`, seq)
+			etags[key] = realETag
+			if strings.HasSuffix(key, "/"+DefaultManifestFileName) && r.Header.Get("If-Match") != "" && !leasePutReturnedWildcard {
+				leasePutReturnedWildcard = true
+				w.Header().Set("ETag", "*")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("ETag", realETag)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			data, exists := objs[key]
+			etag := etags[key]
+			mu.Unlock()
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+	m1 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-wild-1",
+		MetaFile:      "snapshots/snap-wild-1/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("wild-1")),
+		MetaBytes:     int64(len("wild-1")),
+	}
+	etag1, err := PublishManifestConditional(ctx, hb, "pfx", m1, "")
+	if err != nil || !isStrongETag(etag1) {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	m2 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-wild-2",
+		MetaFile:      "snapshots/snap-wild-2/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("wild-2")),
+		MetaBytes:     int64(len("wild-2")),
+	}
+	etag2, err := PublishManifestConditional(ctx, hb, "pfx", m2, etag1)
+	if err != nil || !isStrongETag(etag2) {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+	if !leasePutReturnedWildcard {
+		t.Fatalf("expected lease PUT to return wildcard ETag")
+	}
+	mu.Lock()
+	ptrRaw := objs["pfx/"+DefaultManifestFileName]
+	mu.Unlock()
+	var got SnapshotManifest
+	if err := json.Unmarshal(ptrRaw, &got); err != nil {
+		t.Fatalf("Unmarshal pointer: %v", err)
+	}
+	if got.SnapshotID != "snap-wild-2" || got.GCLeaseID != "" {
+		t.Fatalf("pointer=%+v, want SnapshotID=snap-wild-2 and empty GCLeaseID", got)
+	}
+}

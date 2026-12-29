@@ -1853,6 +1853,7 @@ func captureChildUpdateForBeforeTriggers(
 	if err != nil {
 		return nil, err
 	}
+	ctx = conn.withStagedSerialCtx(ctx, tx, childStmt.Table)
 	schema := meta.Options.RowSchema
 	childCol := openCollectionOptionalInTx(mgr, tx, childStmt.Table)
 	budget := newMemBudget(qOpts)

@@ -2903,10 +2903,19 @@ func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1Fie
 	if c.RLSEnabled() {
 		return false, false, stats, ErrRLSMissingPrincipal
 	}
-	return c.updateTemplateV1PatchValidated(docID, patches, false)
+	return c.updateTemplateV1PatchValidated(docID, patches, false, false)
 }
 
-func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+// UpdateTemplateV1PatchChecked applies value-typed field patches while
+// enforcing DocumentConstraints integer bounds under the mutation lock (used by SQL DML).
+func (c *Collection) UpdateTemplateV1PatchChecked(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c.RLSEnabled() {
+		return false, false, stats, ErrRLSMissingPrincipal
+	}
+	return c.updateTemplateV1PatchValidated(docID, patches, false, true)
+}
+
+func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool, enforceDocConstraints bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
 	if c == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionNil
 	}
@@ -2923,10 +2932,10 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 		}
 	}
 	if c.nativeJSON == nil {
-		return c.legacyUpdateTemplateV1PatchSingle(docID, patches, trustedRowSchema)
+		return c.legacyUpdateTemplateV1PatchSingle(docID, patches, trustedRowSchema, enforceDocConstraints)
 	}
 	items := [1]TemplateV1PatchBatchItem{{DocumentID: docID, Patches: patches}}
-	results, stats, err := c.updateTemplateV1PatchBatchValidated(items[:], true, trustedRowSchema)
+	results, stats, err := c.updateTemplateV1PatchBatchValidated(items[:], true, trustedRowSchema, enforceDocConstraints)
 	if err != nil {
 		return false, false, TemplateV1PatchStats{}, err
 	}
@@ -3032,10 +3041,19 @@ func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem
 	if c.RLSEnabled() {
 		return nil, TemplateV1PatchStats{}, ErrRLSMissingPrincipal
 	}
-	return c.updateTemplateV1PatchBatchValidated(items, false, false)
+	return c.updateTemplateV1PatchBatchValidated(items, false, false, false)
 }
 
-func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1PatchBatchItem, prevalidated bool, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+// UpdateTemplateV1PatchBatchChecked applies value-typed field patches while
+// enforcing DocumentConstraints integer bounds under the mutation lock (used by SQL DML).
+func (c *Collection) UpdateTemplateV1PatchBatchChecked(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+	if c.RLSEnabled() {
+		return nil, TemplateV1PatchStats{}, ErrRLSMissingPrincipal
+	}
+	return c.updateTemplateV1PatchBatchValidated(items, false, false, true)
+}
+
+func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1PatchBatchItem, prevalidated bool, trustedRowSchema bool, enforceDocConstraints bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionNil
 	}
@@ -3064,9 +3082,9 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 		}
 	}
 	if c.nativeJSON != nil {
-		return c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+		return c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema, enforceDocConstraints)
 	}
-	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema, enforceDocConstraints)
 }
 
 func scanStoredTemplateV1ScalarOnlyValue(raw []byte, pos *int) (bool, error) {
@@ -3274,7 +3292,7 @@ func templateV1PatchItemsMayTouchAnyIndex(meta *CollectionMeta, items []Template
 	return false
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool, enforceDocConstraints bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.manager.isClosing() {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
@@ -3306,7 +3324,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 			return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 		}
 		var incarnationChanged bool
-		results, stats, committed, incarnationChanged, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema, &expectedIncarnation)
+		results, stats, committed, incarnationChanged, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema, enforceDocConstraints, &expectedIncarnation)
 		if err != nil && !incarnationChanged && nativeSingleMutationRetryable(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
@@ -3332,7 +3350,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	return results, stats, nil
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool, expectedIncarnation *uint64) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, incarnationChanged bool, resultErr error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool, enforceDocConstraints bool, expectedIncarnation *uint64) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, incarnationChanged bool, resultErr error) {
 	lockVector, _, err := c.prepareNativeProducerMutationLock()
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, false, err
@@ -3358,7 +3376,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		}
 	}
 
-	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items, trustedRowSchema)
+	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items, trustedRowSchema, enforceDocConstraints)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, false, err
 	}
@@ -3633,7 +3651,7 @@ func (r *nativePatchMemoTemplateResolver) nextTemplateV1ID() (uint64, error) {
 	return r.base.nextTemplateV1ID()
 }
 
-func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem, trustedRowSchema bool) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
+func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem, trustedRowSchema bool, enforceDocConstraints bool) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
 	if t == nil {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
@@ -3784,7 +3802,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, updateBatchItemError(i, err)
 		}
-		if changed {
+		if changed && enforceDocConstraints {
 			if dcErr := validatePatchedTemplateV1DocumentConstraints(g.probe.meta.Options.DocumentConstraints, patched, item.Patches, planner.options.templateResolver); dcErr != nil {
 				return nil, TemplateV1PatchStats{}, updateBatchItemError(i, dcErr)
 			}
@@ -3994,7 +4012,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	return result, stats, nil
 }
 
-func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool, enforceDocConstraints bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
 	if c.db == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionDBNil
 	}
@@ -4030,7 +4048,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 		if patchErr != nil {
 			return nil, false, patchErr
 		}
-		if changed {
+		if changed && enforceDocConstraints {
 			if dcErr := validatePatchedTemplateV1DocumentConstraints(meta.Options.DocumentConstraints, patched, patches, curResolver); dcErr != nil {
 				return nil, false, dcErr
 			}
@@ -4064,7 +4082,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 	return matched, modified, attemptStats, nil
 }
 
-func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool, enforceDocConstraints bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.db == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionDBNil
 	}
@@ -4136,7 +4154,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 					if err != nil {
 						return nil, false, err
 					}
-					if changed {
+					if changed && enforceDocConstraints {
 						if dcErr := validatePatchedTemplateV1DocumentConstraints(c.currentMeta().Options.DocumentConstraints, patched, items[itemIdx].Patches, curResolver); dcErr != nil {
 							return nil, false, dcErr
 						}

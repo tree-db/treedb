@@ -1665,7 +1665,7 @@ func applyUpdateChunkReturningIDs(
 		if len(items) == 0 {
 			return matchedIDs, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
 			return nil, stats, wrapDocIntRangeErr(err)

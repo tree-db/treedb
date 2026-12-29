@@ -105,7 +105,7 @@ func onConflictColMatches(want string, quoted bool, actual string, schema *colle
 	if dc != nil {
 		return actual == resolveDocAssignmentColumn(dc, want, false)
 	}
-	return actual == strings.ToLower(want)
+	return strings.EqualFold(actual, want)
 }
 
 func validateOnConflictTargetWhere(meta collections.CollectionMeta, table string, expr Expr, params []ParamValue) error {

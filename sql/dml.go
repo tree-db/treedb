@@ -1228,7 +1228,7 @@ func applyUpdateSingle(
 		if err != nil {
 			return 0, stats, err
 		}
-		matched, _, pstats, err := col.UpdateTemplateV1Patch(id, patches)
+		matched, _, pstats, err := col.UpdateTemplateV1PatchChecked(id, patches)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
 			return 0, stats, wrapDocIntRangeErr(err)
@@ -1397,7 +1397,7 @@ func applyUpdateMultiRowAtomic(
 		if len(items) == 0 {
 			return noopMatched, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		stats.ChunksExecuted = 1
 		if err != nil {
@@ -1497,7 +1497,7 @@ func applyUpdateTemplateV1VolatileDefaults(
 	if err := ctx.Err(); err != nil {
 		return 0, stats, err
 	}
-	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 	stats.TemplateV1PatchStats = pstats
 	stats.ChunksExecuted = 1
 	if err != nil {
@@ -1568,7 +1568,7 @@ func applyUpdateChunk(
 		if len(items) == 0 {
 			return noopMatched, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
 			return 0, stats, wrapDocIntRangeErr(err)
@@ -2049,6 +2049,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 					next, err = applyInt64Inc(cv, op)
 				}
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
 					return err
 				}
 				if err := checkDocSignedIncResult(op, next); err != nil {
@@ -2066,6 +2069,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 					next, err = applyInt64Inc(int64(cv), op)
 				}
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
 					return err
 				}
 				if err := checkDocSignedIncResult(op, next); err != nil {
@@ -2077,6 +2083,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			case uint64:
 				next, err := applyUint64Inc(cv, op)
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
 					return err
 				}
 				if err := checkDocSignedIncResult(op, next); err != nil {
@@ -2116,6 +2125,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 							next, iErr = applyInt64Inc(i, op)
 						}
 						if iErr != nil {
+							if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+								return wrapDocIntRangeErr(iErr)
+							}
 							return iErr
 						}
 						if err := checkDocSignedIncResult(op, next); err != nil {
@@ -3070,6 +3082,9 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				} else {
 					next, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path)
 					if err != nil {
+						if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+							return nil, wrapDocIntRangeErr(err)
+						}
 						return nil, err
 					}
 					if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {

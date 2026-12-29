@@ -1381,8 +1381,8 @@ func TestDocConstraintsReviewBatch(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT s FROM conc_s WHERE id = 1`).Scan(&finalS); err != nil {
 				t.Fatalf("SELECT conc_s: %v", err)
 			}
-			if finalS > 32767 || okCount != 7 || ovfErrs == 0 {
-				t.Fatalf("concurrent SMALLINT: finalS=%d okCount=%d ovfErrs=%d other=%v, want finalS<=32767 okCount=7 ovfErrs>0", finalS, okCount, ovfErrs, otherErr)
+			if finalS != 32767 || okCount != 7 || ovfErrs != 17 || len(otherErr) != 0 {
+				t.Fatalf("concurrent SMALLINT: finalS=%d okCount=%d ovfErrs=%d other=%v, want finalS=32767 okCount=7 ovfErrs=17 other=[]", finalS, okCount, ovfErrs, otherErr)
 			}
 
 			// #11: Quoted ON CONFLICT ("ID") resolves case-sensitively.
@@ -2056,6 +2056,110 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			}
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_star_u`).Scan(&cnt); err != nil || cnt != 1 {
 				t.Fatalf("doc_star_u count after v_star_u ON CONFLICT (A) = %d err=%v, want 1", cnt, err)
+			}
+
+			// #33 (PRRT_kwDOWSOVKs7J1PgI): BIGINT 9223372036854775807 + 1 returns SQLSTATE 22003 across all 3 formats.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE big_ovf (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE big_ovf: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO big_ovf (id, v) VALUES (1, 9223372036854775807)`); err != nil {
+				t.Fatalf("INSERT big_ovf: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE big_ovf SET v = v + 1 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "BIGINT increment overflow")
+
+			// #34 (PRRT_kwDOWSOVKs7J1PgT): View over physical mixed-case FoldName column resolves email -> Email.
+			if _, err := db.ExecContext(ctx, `CREATE VIEW v_fold_phys AS SELECT id, email FROM fold_phys`); err != nil {
+				t.Fatalf("CREATE VIEW v_fold_phys: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE v_fold_phys SET email = 'v@w' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE v_fold_phys SET email: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT "Email" FROM fold_phys WHERE id = 1`).Scan(&gotEmail); err != nil || gotEmail != "v@w" {
+				t.Fatalf("fold_phys.Email after view UPDATE = %q err=%v, want v@w", gotEmail, err)
+			}
+
+			// #35 (PRRT_kwDOWSOVKs7J1VcB): EXCLUDED.upper_a in ON CONFLICT DO UPDATE over view preserves quoted "A".
+			if _, err := db.ExecContext(ctx, `INSERT INTO v_ab (id, upper_a) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET upper_a = EXCLUDED.upper_a`); err != nil {
+				t.Fatalf("v_ab ON CONFLICT EXCLUDED.upper_a: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM doc_ab WHERE id = 1`).Scan(&va, &vA); err != nil || va != 77 || vA != 99 {
+				t.Fatalf("doc_ab(1) after v_ab ON CONFLICT EXCLUDED.upper_a = (a=%d, A=%d) err=%v, want (77, 99)", va, vA, err)
+			}
+
+			// #36 (PRRT_kwDOWSOVKs7J1Vb9): Schema-less ENGINE = document ON CONFLICT (A) matches case-insensitively.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE doc_schemaless (A BIGINT UNIQUE) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE doc_schemaless: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO doc_schemaless (A) VALUES (1) ON CONFLICT (A) DO NOTHING`); err != nil {
+				t.Fatalf("doc_schemaless ON CONFLICT (A) insert 1: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO doc_schemaless (A) VALUES (1) ON CONFLICT (A) DO NOTHING`); err != nil {
+				t.Fatalf("doc_schemaless ON CONFLICT (A) dup: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_schemaless`).Scan(&cnt); err != nil || cnt != 1 {
+				t.Fatalf("doc_schemaless count = %d err=%v, want 1", cnt, err)
+			}
+
+			// #37 (PRRT_kwDOWSOVKs7J1PgE): Direct public UpdateTemplateV1Patch does not enforce SQL DocumentConstraints.
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE pub_patch (id BIGINT PRIMARY KEY, s SMALLINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+					t.Fatalf("CREATE pub_patch: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO pub_patch (id, s) VALUES (1, 32767)`); err != nil {
+					t.Fatalf("seed pub_patch: %v", err)
+				}
+				_, err = db.ExecContext(ctx, `UPDATE pub_patch SET s = s + 1 WHERE id = 1`)
+				assertSQLState(t, err, "22003", "SQL UPDATE SMALLINT overflow")
+				pCol, pErr := mgr.OpenCollectionShared("pub_patch")
+				if pErr != nil {
+					t.Fatalf("OpenCollectionShared pub_patch: %v", pErr)
+				}
+				pkB, _ := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64}, collections.RowInt64(1))
+				if _, _, _, uErr := pCol.UpdateTemplateV1Patch(pkB, []collections.TemplateV1FieldPatch{collections.PatchIncInt64("s", 1)}); uErr != nil {
+					t.Fatalf("public UpdateTemplateV1Patch should not enforce SQL DocumentConstraints: %v", uErr)
+				}
+			}
+
+			// #38 (PRRT_kwDOWSOVKs7J1PgO): BEFORE UPDATE row trigger + UPDATE FROM serial DEFAULT in tx.
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE trig_ser (id BIGINT PRIMARY KEY, s BIGSERIAL NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+					t.Fatalf("CREATE trig_ser: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE trig_log (msg TEXT NOT NULL)`); err != nil {
+					t.Fatalf("CREATE trig_log: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE trig_src (id BIGINT PRIMARY KEY) ENGINE = document`); err != nil {
+					t.Fatalf("CREATE trig_src: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE FUNCTION trig_noop() RETURNS TRIGGER AS $$ INSERT INTO trig_log (msg) VALUES ('b'); $$ LANGUAGE SQL`); err != nil {
+					t.Fatalf("CREATE FUNCTION trig_noop: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TRIGGER trg_ser BEFORE UPDATE ON trig_ser FOR EACH ROW EXECUTE FUNCTION trig_noop()`); err != nil {
+					t.Fatalf("CREATE TRIGGER: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO trig_ser (id) VALUES (1)`); err != nil {
+					t.Fatalf("INSERT trig_ser: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO trig_src (id) VALUES (1)`); err != nil {
+					t.Fatalf("INSERT trig_src: %v", err)
+				}
+				txTrig, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx trig serial: %v", err)
+				}
+				if _, err := txTrig.ExecContext(ctx, `UPDATE trig_ser AS t SET s = DEFAULT FROM trig_src AS src WHERE t.id = src.id`); err != nil {
+					_ = txTrig.Rollback()
+					t.Fatalf("tx UPDATE FROM serial DEFAULT with BEFORE UPDATE trigger: %v", err)
+				}
+				var tsVal int64
+				if err := txTrig.QueryRowContext(ctx, `SELECT s FROM trig_ser WHERE id = 1`).Scan(&tsVal); err != nil || tsVal != 2 {
+					_ = txTrig.Rollback()
+					t.Fatalf("trig_ser.s = %d err=%v, want 2", tsVal, err)
+				}
+				if err := txTrig.Commit(); err != nil {
+					t.Fatalf("tx Commit trig_ser: %v", err)
+				}
 			}
 		})
 	}

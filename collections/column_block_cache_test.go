@@ -2366,6 +2366,74 @@ func TestColumnBlockCache_SkewedTwoShardColdTrimReachesTargetInSingleCall(t *tes
 	}
 }
 
+func TestColumnBlockCache_FourShardInterleavedAgesRespectsColdOrder(t *testing.T) {
+	// With 4 non-empty shards holding equal-sized blocks in interleaved global
+	// insertion order:
+	//   shard 0: [t1, t3]
+	//   shard 1: [t2]
+	//   shard 2: [t4]
+	//   shard 3: [t5]
+	// a 2-block trim must evict the two coldest entries (t1 and t2) rather than
+	// draining t3 from shard 0 before t2 in shard 1.
+	cache := newColumnBlockCacheWithShardCount(16<<20, 4)
+	defer cache.Close()
+
+	makeGran := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, 2048) // ~16 KiB
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	cid := cache.internCol("interleaved")
+	findKeyForShard := func(targetShard int, startID uint32) (columnBlockCompactKey, uint32) {
+		for id := startID; id < startID+10000; id++ {
+			pk := i5BlockCachePartKey("/tmp/four_shard_interleaved", "ns", id, 0)
+			cp := cache.internPartKey(pk)
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) == targetShard {
+				return ck, id + 1
+			}
+		}
+		t.Fatalf("failed to find key for shard %d", targetShard)
+		return columnBlockCompactKey{}, 0
+	}
+
+	var nextID uint32 = 1
+	k1, nextID := findKeyForShard(0, nextID) // oldest (t1) in shard 0
+	k2, nextID := findKeyForShard(1, nextID) // t2 in shard 1
+	k3, nextID := findKeyForShard(0, nextID) // t3 in shard 0
+	k4, nextID := findKeyForShard(2, nextID) // t4 in shard 2
+	k5, _ := findKeyForShard(3, nextID)      // newest (t5) in shard 3
+
+	g := makeGran(1)
+	for i, k := range []columnBlockCompactKey{k1, k2, k3, k4, k5} {
+		if !cache.putGranuleCompact(k, makeGran(int64(i+1))) {
+			t.Fatalf("put key %d failed", i+1)
+		}
+	}
+
+	wantFreed := 2 * g.approxBytes
+	freed := cache.evictColdBytes(wantFreed, wantFreed)
+	if freed != wantFreed {
+		t.Fatalf("evictColdBytes freed=%d, want %d", freed, wantFreed)
+	}
+	if _, ok := cache.getGranuleCompact(k1); ok {
+		t.Fatal("expected oldest entry k1 (t1, shard 0) to be evicted")
+	}
+	if _, ok := cache.getGranuleCompact(k2); ok {
+		t.Fatal("expected second-oldest entry k2 (t2, shard 1) to be evicted")
+	}
+	if _, ok := cache.getGranuleCompact(k3); !ok {
+		t.Fatal("newer entry k3 (t3, shard 0) was evicted before colder k2 (t2, shard 1)")
+	}
+	if _, ok := cache.getGranuleCompact(k4); !ok {
+		t.Fatal("expected k4 (t4, shard 2) to remain resident")
+	}
+	if _, ok := cache.getGranuleCompact(k5); !ok {
+		t.Fatal("expected k5 (t5, shard 3) to remain resident")
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit container memory limit test")

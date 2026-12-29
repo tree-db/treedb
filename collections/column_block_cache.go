@@ -4308,10 +4308,12 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				// hotter shard (e.g., when nonEmpty == 2, tails[0] protects tails[1]).
 				mid := (nonEmpty - 1) / 2
 				watermark = tails[mid]
-				if mid+1 < nonEmpty && tails[mid+1] > watermark {
-					// Drain every entry strictly older than the next warmer shard's
-					// tail in a single pass without touching the warmer half of shards.
-					watermark = tails[mid+1] - 1
+				if nonEmpty == 2 && tails[1] > watermark {
+					// With exactly two non-empty shards, mid == 0 so tails[0] only admits
+					// one entry from the colder shard per pass; every entry strictly older
+					// than tails[1] is strictly older than every entry in the other shard
+					// and can be drained in a single pass without violating global order.
+					watermark = tails[1] - 1
 				}
 				if watermark < minWatermark {
 					watermark = minWatermark

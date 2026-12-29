@@ -6367,6 +6367,17 @@ func dmlTargetAlias(table, alias string) string {
 	return dmlImplicitAlias(table)
 }
 
+type multiDMLScanOmitDocKey struct{}
+
+func withMultiDMLScanOmitDoc(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLScanOmitDocKey{}, true)
+}
+
+func multiDMLScanOmitDocFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLScanOmitDocKey{}).(bool)
+	return v
+}
+
 func buildDMLFromQuals(from *TableRef) map[string]struct{} {
 	if from == nil {
 		return nil
@@ -6959,7 +6970,11 @@ func evalMultiDMLJoin(
 		if fromTbl != nil {
 			fromTbl.detachPooledSlabToExact()
 		}
-		targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		if multiDMLOmitDocFromCtx(ctx) {
+			targetTbl, err = ec.loadTargetTableOmitDoc(targetTable, effTargetAlias)
+		} else {
+			targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -190,7 +190,110 @@ func TestDocConstraintsOmitDoc_EndToEndFormatsAndUndeclaredExtra(t *testing.T) {
 			if n, err := resUnqual.RowsAffected(); err != nil || n != 0 {
 				t.Fatalf("unqualified extra rows affected = %d (err=%v), want 0", n, err)
 			}
+
+			// Transactional DELETE ... USING omits _doc on declared columns and keeps _doc for undeclared a.extra.
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			resDelDecl, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s USING (VALUES (1)) AS v(id) WHERE %s.id = v.id`, tbl, tbl))
+			if err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("tx DELETE USING declared: %v", err)
+			}
+			if n, err := resDelDecl.RowsAffected(); err != nil || n != 1 {
+				_ = tx.Rollback()
+				t.Fatalf("tx DELETE USING declared rows = %d (err=%v), want 1", n, err)
+			}
+			resDelExtra, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s AS a USING (VALUES (2), (3)) AS v(id) WHERE a.id = v.id AND a.extra = 1`, tbl))
+			if err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("tx DELETE USING extra: %v", err)
+			}
+			if n, err := resDelExtra.RowsAffected(); err != nil || n != 1 {
+				_ = tx.Rollback()
+				t.Fatalf("tx DELETE USING extra rows = %d (err=%v), want 1", n, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("tx Commit: %v", err)
+			}
 		})
+	}
+}
+
+func TestDocConstraintsOmitDoc_NonPKScanFallbackAndTxDeleteBudget(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE big_doc (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE big_doc: %v", err)
+	}
+	bigNote := make([]byte, 8192)
+	for i := range bigNote {
+		bigNote[i] = 'x'
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO big_doc (id, balance, note) VALUES (1, 100, $1), (2, 200, $2)`, string(bigNote), string(bigNote)); err != nil {
+		t.Fatalf("INSERT big_doc: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("big_doc")
+	if err != nil {
+		t.Fatalf("OpenCollection big_doc: %v", err)
+	}
+
+	// Non-PK join fallback (WHERE big_doc.balance = v.bal) in autocommit and explicit tx:
+	// omitting _doc keeps note/doc out of the target scan layout's _doc slot.
+	res, err := db.ExecContext(ctx, `UPDATE big_doc SET balance = 150 FROM (VALUES (100)) AS v(bal) WHERE big_doc.balance = v.bal`)
+	if err != nil {
+		t.Fatalf("autocommit non-PK UPDATE FROM: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("autocommit non-PK rows = %d (err=%v), want 1", n, err)
+	}
+
+	// Direct scan loader verification inside explicit transaction.
+	tx, err := conn.mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	tblWithDoc, err := loadCollectionToMemTableInTx(ctx, col, tx, nil, "big_doc", "big_doc", query.QueryOptions{}, newMemBudget(query.QueryOptions{}))
+	if err != nil {
+		_ = tx.Abort()
+		t.Fatalf("loadCollectionToMemTableInTx withDoc: %v", err)
+	}
+	tblNoDoc, err := loadCollectionToMemTableInTx(withMultiDMLScanOmitDoc(ctx), col, tx, nil, "big_doc", "big_doc", query.QueryOptions{}, newMemBudget(query.QueryOptions{}))
+	_ = tx.Abort()
+	if err != nil {
+		t.Fatalf("loadCollectionToMemTableInTx omitDoc: %v", err)
+	}
+	docIdx := -1
+	for i, cn := range tblNoDoc.columns {
+		if cn == "_doc" {
+			docIdx = i
+			break
+		}
+	}
+	if docIdx < 0 || len(tblNoDoc.rows) != 2 || len(tblWithDoc.rows) != 2 {
+		t.Fatalf("unexpected layout: docIdx=%d noDocRows=%d withDocRows=%d", docIdx, len(tblNoDoc.rows), len(tblWithDoc.rows))
+	}
+	if tblWithDoc.rows[0][docIdx].Kind == query.KindNull {
+		t.Fatal("expected withDoc scan to materialize _doc")
+	}
+	if tblNoDoc.rows[0][docIdx].Kind != query.KindNull {
+		t.Fatalf("expected omitDoc scan _doc KindNull, got %v", tblNoDoc.rows[0][docIdx].Kind)
+	}
+	// Verify transactional non-PK DELETE ... USING works cleanly too.
+	sqlTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("sql BeginTx: %v", err)
+	}
+	defer func() { _ = sqlTx.Rollback() }()
+	delRes, err := sqlTx.ExecContext(ctx, `DELETE FROM big_doc USING (VALUES (150)) AS v(bal) WHERE big_doc.balance = v.bal`)
+	if err != nil {
+		t.Fatalf("tx non-PK DELETE USING: %v", err)
+	}
+	if n, err := delRes.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("tx non-PK DELETE rows = %d (err=%v), want 1", n, err)
 	}
 }
 

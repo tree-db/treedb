@@ -6085,8 +6085,14 @@ func execDeleteInTx(
 
 	var ids [][]byte
 	if stmt.Using != nil {
+		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+		includeDoc := rlsEnabled || len(stmt.UsingJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
+		joinCtx := ctx
+		if !includeDoc {
+			joinCtx = withMultiDMLOmitDoc(ctx)
+		}
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -7288,9 +7294,10 @@ func loadCollectionToMemTableInTx(
 	}
 
 	docFmt := docFormatForTx(col, meta)
+	omitDoc := multiDMLScanOmitDocFromCtx(ctx)
 
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
+	if !omitDoc && docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		var err error
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -7305,13 +7312,16 @@ func loadCollectionToMemTableInTx(
 		scanLimit = int(opts.MaxScanDocs)
 	}
 
-	materializeDocVal := func(id, raw []byte) ([]byte, query.Value, bool, error) {
+	materializeDocVal := func(id, raw []byte, skipDocVal bool) ([]byte, query.Value, bool, error) {
 		if docFmt == collections.DocumentFormatTemplateV1 {
 			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
-				if len(stagedRaw) > 0 {
-					return stagedRaw, query.BytesValue(append([]byte(nil), stagedRaw...)), true, nil
+				if skipDocVal || len(stagedRaw) == 0 {
+					return stagedRaw, query.NullValue(), true, nil
 				}
-				return stagedRaw, query.NullValue(), true, nil
+				return stagedRaw, query.BytesValue(append([]byte(nil), stagedRaw...)), true, nil
+			}
+			if skipDocVal {
+				return raw, query.NullValue(), false, nil
 			}
 			if len(raw) > 0 && raw[0] != '{' && mat != nil {
 				var mErr error
@@ -7324,6 +7334,9 @@ func loadCollectionToMemTableInTx(
 			if len(raw) > 0 {
 				return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil
 			}
+			return raw, query.NullValue(), false, nil
+		}
+		if skipDocVal {
 			return raw, query.NullValue(), false, nil
 		}
 		if docFmt == collections.DocumentFormatBSON {
@@ -7435,7 +7448,7 @@ func loadCollectionToMemTableInTx(
 					return false, err
 				}
 			}
-			rawJSON, docVal, isStaged, mErr := materializeDocVal(rec.ID, rec.Document)
+			rawJSON, docVal, isStaged, mErr := materializeDocVal(rec.ID, rec.Document, omitDoc && !hasDoc)
 			if mErr != nil {
 				return false, mErr
 			}
@@ -7525,7 +7538,7 @@ func loadCollectionToMemTableInTx(
 				return false, err
 			}
 		}
-		raw, docVal, _, mErr := materializeDocVal(rec.ID, rec.Document)
+		raw, docVal, _, mErr := materializeDocVal(rec.ID, rec.Document, false)
 		if mErr != nil {
 			return false, mErr
 		}

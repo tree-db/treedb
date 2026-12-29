@@ -5,9 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql/driver"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,19 +83,16 @@ func execInsertWithQueryOpts(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return 0, err
-	}
 	selectColCount := -1
 	if stmt.Select != nil {
-		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
+		colCount, selRows, jsonCols, err := materializeSelectForInsertWithJSONCols(ctx, mgr, stmt.Select, params, qOpts)
 		if err != nil {
 			return 0, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		stmt = &copied
 	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
@@ -131,24 +126,6 @@ func execInsertWithQueryOpts(
 	return n, nil
 }
 
-func rejectUnsupportedDocumentConstraintsSQLWrite(meta collections.CollectionMeta) error {
-	if meta.Options.DocumentConstraints == nil {
-		return nil
-	}
-	return schemaErr("0A000", "treedb/sql: SQL writes to collection %q with document_constraints are not supported yet", meta.Name)
-}
-
-func rejectUnsupportedDocumentConstraintsTarget(mgr *collections.CollectionManager, table string) error {
-	col, err := mgr.OpenCollection(table)
-	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil
-		}
-		return err
-	}
-	return rejectUnsupportedDocumentConstraintsSQLWrite(col.Meta())
-}
-
 func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return 0, err
@@ -163,9 +140,6 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertOnConflictAutocommit(ctx, mgr, stmt, params, selectColCount)
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, err
-	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	effectiveStmt := stmt
@@ -184,6 +158,7 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
@@ -206,12 +181,15 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return 0, err
+	}
 
 	if affected, handled, err := tryExecBulkVectorInsert(ctx, mgr, col, meta, format, effectiveStmt, params, idColIdx, docColIdx); handled {
 		return affected, err
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMeta(ctx, mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -274,9 +252,6 @@ func ExecUpdate(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return 0, stats, err
-	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
 	var updCols []string
 	if hasTrigs {
@@ -323,11 +298,9 @@ func execUpdateCore(
 		return 0, stats, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, stats, err
-	}
 	schema := meta.Options.RowSchema
-	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+	dc := meta.Options.DocumentConstraints
+	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
 		return 0, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
@@ -358,7 +331,7 @@ func execUpdateCore(
 			defer joinRes.releaseIDChunks()
 			defer joinRes.releaseMatchedIDs()
 			defer joinRes.releaseJoinedSlab()
-			allOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, schema, true)
+			allOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, schema, dc, true)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -390,7 +363,7 @@ func execUpdateCore(
 
 	// Compile assignments into structured patch ops.
 	var opsBuf [4]compiledUpdateOp
-	ops, err := compileUpdateOpsWithMgrInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -430,6 +403,13 @@ func execUpdateCore(
 	if format == collections.DocumentFormatTemplateV1 && hasVolatileDefaultOps(ops) {
 		affected, st, err := applyUpdateTemplateV1VolatileDefaults(ctx, mgr, col, ids, ops)
 		stats.add(st)
+		return affected, stats, err
+	}
+
+	if dc != nil && len(ids) > chunkSize {
+		affected, st, err := applyUpdateChunk(ctx, mgr, col, format, ids, ops)
+		stats.add(st)
+		stats.ChunksExecuted++
 		return affected, stats, err
 	}
 
@@ -632,6 +612,10 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 }
 
 func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	return compileUpdateOpsWithDocConstraintsInto(dst, ctx, assignments, params, schema, nil, mgr, table)
+}
+
+func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, dc *collections.DocumentConstraints, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	var ops []compiledUpdateOp
 	if dst != nil && cap(dst) >= len(assignments) {
 		ops = dst[:0]
@@ -678,10 +662,20 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 				}
 				rowCol = sc
 			}
+		} else if dc != nil {
+			a.Column = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+			var dcErr error
+			rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
+			if dcErr != nil {
+				return nil, dcErr
+			}
+			if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+				return nil, err
+			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
-			if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == a.Column {
+			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTarget(dc, a.Column, id) {
 				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
@@ -785,59 +779,67 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 				defCopy := *a.parentDefaultCol
 				op.DefaultCol = &defCopy
 				op.DefaultVolatile = true
-			} else if rowCol != nil && rowCol.DefaultExpr != "" {
-				defCol := *rowCol
-				if !enumColsLoaded {
-					var err error
-					enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, table)
-					if err != nil {
-						return nil, err
-					}
-					enumColsLoaded = true
-				}
-				if ut, isUT := enumCols[defCol.Name]; isUT {
-					defCol = resolveColumnDefaultDomainType(defCol, ut)
-				}
-				expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
+			} else if rowCol != nil {
+				defCol, hasDefault, err := resolveEffectiveColumnDefault(ctx, mgr, table, *rowCol, &enumCols, &enumColsLoaded)
 				if err != nil {
 					return nil, err
 				}
-				if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
-					return nil, err
-				}
-				if columnDefaultIsVolatile(expr) {
-					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-						targetType := rowDeclaredSQLType(defCol)
-						if targetType == "" {
-							targetType = string(defCol.Type)
-						}
-						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-					}
-					defCopy := defCol
-					op.DefaultCol = &defCopy
-					op.DefaultVolatile = true
-				} else {
-					if !defaultStmtTimeInit {
-						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
-						defaultStmtTimeInit = true
-					}
-					valCol := defCol
-					valCol.Nullable = true
-					rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
-					if err != nil {
-						return nil, err
-					}
-					isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
-					if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+				if hasDefault {
+					if defCol.AutoIncrement {
 						defCopy := defCol
 						op.DefaultCol = &defCopy
+						op.DefaultVolatile = true
 					} else {
-						op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
+						expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
+						if err != nil {
+							return nil, err
+						}
+						if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
+							return nil, err
+						}
+						if columnDefaultIsVolatile(expr) {
+							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+								targetType := rowDeclaredSQLType(defCol)
+								if targetType == "" {
+									targetType = string(defCol.Type)
+								}
+								return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+							}
+							defCopy := defCol
+							op.DefaultCol = &defCopy
+							op.DefaultVolatile = true
+						} else {
+							if !defaultStmtTimeInit {
+								defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+								defaultStmtTimeInit = true
+							}
+							valCol := defCol
+							valCol.Nullable = true
+							rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
+							if err != nil {
+								return nil, err
+							}
+							isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+							if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+								defCopy := defCol
+								op.DefaultCol = &defCopy
+							} else {
+								op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
+							}
+						}
 					}
+				} else {
+					op.Val = query.NullValue()
 				}
 			} else {
 				op.Val = query.NullValue()
 			}
+		} else if dc != nil && op.RowCol != nil && op.RowCol.Type == collections.RowColJSON && op.RowCol.ArrayElementType == "" {
+			v, err := evalDMLExprForDocJSON(ctx, a.Value, params, mgr)
+			if err != nil {
+				return nil, err
+			}
+			op.Val = v
 		} else {
 			v, err := evalDMLExprContext(ctx, a.Value, params, mgr)
 			if err != nil {
@@ -857,12 +859,29 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
+			if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+				// Defer NOT NULL enforcement until an existing row is selected
+				// so zero-row UPDATEs succeed without SQLSTATE 23502.
+				continue
+			}
+			if dc != nil && op.RowCol.Type == collections.RowColJSON && op.RowCol.ArrayElementType == "" && !op.RowCol.Nullable &&
+				(op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) && bytes.Equal(bytes.TrimSpace(op.Val.Bytes), []byte("null")) {
+				continue
+			}
+			if dc != nil {
+				if err := checkDocUpdateOpIntBounds(op); err != nil {
+					return nil, err
+				}
+			}
 			if !op.IsVec && !op.Val.IsNullOrMissing() &&
 				((op.RowCol.Type == collections.RowColString && op.Val.Kind == query.KindString) ||
 					(op.RowCol.Type == collections.RowColBytes && op.Val.Kind == query.KindBytes)) {
 				continue
 			}
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				if dc != nil {
+					return nil, wrapDocNotNullErr(err, op.RowCol.Name)
+				}
 				return nil, err
 			}
 		}
@@ -878,7 +897,7 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 		}
 		if op.Vec == nil {
 			if !col.Nullable {
-				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+				return collections.TemplateV1FieldPatch{}, errDocNotNullViolation(col.Name)
 			}
 			return collections.PatchSetNull(op.Path), nil
 		}
@@ -895,7 +914,7 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 	}
 	if op.Val.IsNullOrMissing() {
 		if !col.Nullable {
-			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+			return collections.TemplateV1FieldPatch{}, errDocNotNullViolation(col.Name)
 		}
 		return collections.PatchSetNull(op.Path), nil
 	}
@@ -953,9 +972,9 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 		case query.KindBytes:
 			return collections.PatchSetBytes(op.Path, append([]byte(nil), op.Val.Bytes...)), nil
 		case query.KindString:
-			decoded, err := base64.StdEncoding.DecodeString(op.Val.AsString())
+			decoded, err := decodeSQLBytesString(col.Name, op.Val.AsString())
 			if err != nil {
-				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string: %w", col.Name, err)
+				return collections.TemplateV1FieldPatch{}, err
 			}
 			return collections.PatchSetBytes(op.Path, decoded), nil
 		default:
@@ -980,7 +999,7 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 			}
 			if bytes.Equal(trimmed, []byte("null")) {
 				if !col.Nullable {
-					return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+					return collections.TemplateV1FieldPatch{}, errDocNotNullViolation(col.Name)
 				}
 				return collections.PatchSetNull(op.Path), nil
 			}
@@ -1107,6 +1126,18 @@ func canUseBSONSet(ops []compiledUpdateOp) bool {
 		if strings.Contains(op.Path, ".") {
 			return false
 		}
+		if op.IsVec {
+			return false
+		}
+		if op.RowCol != nil {
+			if !op.RowCol.Nullable && op.Val.IsNullOrMissing() {
+				return false
+			}
+			switch op.RowCol.Type {
+			case collections.RowColJSON, collections.RowColFloat64, collections.RowColFloat32Vector, collections.RowColBytes:
+				return false
+			}
+		}
 	}
 	return len(ops) > 0
 }
@@ -1115,13 +1146,20 @@ func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, err
 	fields := make([]collections.BSONSetField, len(ops))
 	for i, op := range ops {
 		if op.Val.IsNullOrMissing() {
+			if op.RowCol != nil && !op.RowCol.Nullable {
+				return nil, errDocNotNullViolation(op.RowCol.Name)
+			}
 			fields[i] = collections.BSONSetField{
 				Key:   op.Path,
 				Value: bson.RawValue{Type: bson.TypeNull},
 			}
 			continue
 		}
-		t, raw, err := bson.MarshalValue(sanitizeForBSON(queryValueToGo(op.Val)))
+		converted, err := convertJSONNumbersForBSON(sanitizeForBSON(queryValueToGo(op.Val)))
+		if err != nil {
+			return nil, err
+		}
+		t, raw, err := bson.MarshalValue(converted)
 		if err != nil {
 			return nil, err
 		}
@@ -1142,12 +1180,37 @@ func applyUpdateSingle(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
-		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, [][]byte{id}, ops, domChecks)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed++
+			if len(results) > 0 && results[0].Matched {
+				return 1, stats, nil
+			}
+			return 0, stats, nil
+		}
+		hasNotNullSet := false
+		for _, op := range ops {
+			if op.Kind == updateOpSet && op.RowCol != nil && !op.RowCol.Nullable && op.DefaultCol == nil {
+				if op.Val.IsNullOrMissing() || (op.RowCol.Type == collections.RowColJSON && op.RowCol.ArrayElementType == "" &&
+					(op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) && bytes.Equal(bytes.TrimSpace(op.Val.Bytes), []byte("null"))) {
+					hasNotNullSet = true
+					break
+				}
+			}
+		}
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) || hasNotNullSet {
 			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 			if err != nil {
 				return 0, stats, err
@@ -1171,10 +1234,10 @@ func applyUpdateSingle(
 		if err != nil {
 			return 0, stats, err
 		}
-		matched, _, pstats, err := col.UpdateTemplateV1Patch(id, patches)
+		matched, _, pstats, err := col.UpdateTemplateV1PatchChecked(id, patches)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
-			return 0, stats, err
+			return 0, stats, wrapDocIntRangeErr(err)
 		}
 		if matched {
 			return 1, stats, nil
@@ -1182,6 +1245,18 @@ func applyUpdateSingle(
 		return 0, stats, nil
 
 	case collections.DocumentFormatBSON:
+		if hasDeferredDefaultOps(ops) {
+			if _, found, err := col.GetInto(id, nil); err != nil {
+				return 0, stats, err
+			} else if !found {
+				return 0, stats, nil
+			}
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		if canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
@@ -1198,7 +1273,7 @@ func applyUpdateSingle(
 			return 0, stats, nil
 		}
 		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
-			return patchBSONDocument(current, ops)
+			return patchBSONDocumentWithDomainChecks(ctx, current, ops, domChecks)
 		})
 		if err != nil {
 			return 0, stats, err
@@ -1209,8 +1284,20 @@ func applyUpdateSingle(
 		return 0, stats, nil
 
 	default:
+		if hasDeferredDefaultOps(ops) {
+			if _, found, err := col.GetInto(id, nil); err != nil {
+				return 0, stats, err
+			} else if !found {
+				return 0, stats, nil
+			}
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
-			return patchJSONDocument(current, ops)
+			return patchJSONDocumentWithDomainChecks(ctx, current, ops, domChecks)
 		})
 		if err != nil {
 			return 0, stats, err
@@ -1263,6 +1350,27 @@ func buildTemplateV1UpdateItems(
 	return items, noopMatched, nil
 }
 
+type docDomainCheckKey struct {
+	path   string
+	utName string
+}
+
+func appendUniqueDocDomainIncChecks(dst []docDomainIncCheck, seen map[docDomainCheckKey]struct{}, src []docDomainIncCheck) []docDomainIncCheck {
+	for _, ck := range src {
+		var utName string
+		if ck.ut != nil {
+			utName = ck.ut.Name
+		}
+		key := docDomainCheckKey{path: ck.op.Path, utName: utName}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, ck)
+	}
+	return dst
+}
+
 func applyUpdateMultiRowAtomic(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1275,7 +1383,43 @@ func applyUpdateMultiRowAtomic(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, ids, allOps)
 		}
-		var stats UpdateStats
+		var (
+			stats     UpdateStats
+			domChecks []docDomainIncCheck
+			seenDom   map[docDomainCheckKey]struct{}
+		)
+		needLockedJSON := false
+		for _, rowOps := range allOps {
+			if hasUint64DocIncOp(rowOps) {
+				needLockedJSON = true
+			}
+			rowDC, dcErr := loadDocDomainIncChecks(ctx, mgr, col, rowOps)
+			if dcErr != nil {
+				return 0, stats, dcErr
+			}
+			if len(rowDC) > 0 {
+				needLockedJSON = true
+				if seenDom == nil {
+					seenDom = make(map[docDomainCheckKey]struct{}, len(rowDC))
+				}
+				domChecks = appendUniqueDocDomainIncChecks(domChecks, seenDom, rowDC)
+			}
+		}
+		if needLockedJSON {
+			results, err := applyTemplateV1JSONUpdateBatchPerRow(ctx, mgr, col, ids, allOps, domChecks)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			stats.ChunksExecuted = 1
+			var matched int64
+			for _, r := range results {
+				if r.Matched {
+					matched++
+				}
+			}
+			return matched, stats, nil
+		}
 		items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
 		var noopMatched int64
 		colName := col.Meta().Name
@@ -1316,11 +1460,11 @@ func applyUpdateMultiRowAtomic(
 		if len(items) == 0 {
 			return noopMatched, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		stats.ChunksExecuted = 1
 		if err != nil {
-			return 0, stats, err
+			return 0, stats, wrapDocIntRangeErr(err)
 		}
 		matched := noopMatched
 		for _, r := range results {
@@ -1347,13 +1491,26 @@ func applyUpdateMultiRowAtomic(
 				matched bool
 				uErr    error
 			)
+			rowOps := allOps[i]
+			if hasDeferredDefaultOps(rowOps) {
+				rowOps, uErr = materializeDeferredDefaultOps(ctx, mgr, colName, rowOps)
+				if uErr != nil {
+					_ = tx.Abort()
+					return 0, stats, uErr
+				}
+			}
+			rowDomChecks, dcErr := loadDocDomainIncChecks(ctx, mgr, col, rowOps)
+			if dcErr != nil {
+				_ = tx.Abort()
+				return 0, stats, dcErr
+			}
 			if format == collections.DocumentFormatBSON {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, allOps[i])
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, rowDomChecks)
 				})
 			} else {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, allOps[i])
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, rowDomChecks)
 				})
 				if uErr == nil {
 					stats.JSONPatchUsed++
@@ -1398,6 +1555,25 @@ func applyUpdateTemplateV1VolatileDefaults(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
+	if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+		results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
+		if err != nil {
+			return 0, stats, err
+		}
+		stats.JSONPatchUsed += int64(len(ids))
+		stats.ChunksExecuted = 1
+		var matched int64
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+	}
 	items, noopMatched, err := buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
 	if err != nil {
 		return 0, stats, err
@@ -1408,11 +1584,11 @@ func applyUpdateTemplateV1VolatileDefaults(
 	if err := ctx.Err(); err != nil {
 		return 0, stats, err
 	}
-	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 	stats.TemplateV1PatchStats = pstats
 	stats.ChunksExecuted = 1
 	if err != nil {
-		return 0, stats, err
+		return 0, stats, wrapDocIntRangeErr(err)
 	}
 	matched := noopMatched
 	for _, r := range results {
@@ -1432,10 +1608,28 @@ func applyUpdateChunk(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
+		}
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			var matched int64
+			for _, r := range results {
+				if r.Matched {
+					matched++
+				}
+			}
+			return matched, stats, nil
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64
@@ -1461,10 +1655,10 @@ func applyUpdateChunk(
 		if len(items) == 0 {
 			return noopMatched, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
-			return 0, stats, err
+			return 0, stats, wrapDocIntRangeErr(err)
 		}
 		matched := noopMatched
 		for _, r := range results {
@@ -1475,7 +1669,16 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	case collections.DocumentFormatBSON:
-		if canUseBSONSet(ops) {
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
+		if !volatile && canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
 				return 0, stats, err
@@ -1501,25 +1704,22 @@ func applyUpdateChunk(
 				}
 				return matched, stats, nil
 			}
-			var matched int64
-			for _, id := range ids {
-				m, _, err := col.UpdateBSONSet(id, fields)
-				if err != nil {
-					return matched, stats, err
-				}
-				stats.BSONSetUsed++
-				if m {
-					matched++
-				}
-			}
-			return matched, stats, nil
+			// Fall through to atomic UpdateBatch when secondary unique indexes change.
 		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1536,12 +1736,29 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	default:
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1561,6 +1778,10 @@ func applyUpdateChunk(
 }
 
 func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
+}
+
+func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
@@ -1572,6 +1793,11 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
+	}
+	if len(domChecks) > 0 {
+		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+			return nil, false, err
+		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
@@ -1632,6 +1858,10 @@ func normalizeBSONValue(v any) any {
 }
 
 func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	return patchBSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
+}
+
+func patchBSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
 	m, err := unmarshalBSONToMap(current)
 	if err != nil {
 		return nil, false, err
@@ -1639,7 +1869,16 @@ func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
 	}
-	out, err := bson.Marshal(sanitizeForBSON(m))
+	if len(domChecks) > 0 {
+		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+			return nil, false, err
+		}
+	}
+	converted, err := convertJSONNumbersForBSON(sanitizeForBSON(m))
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := bson.Marshal(converted)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1773,6 +2012,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 	for _, op := range ops {
 		switch op.Kind {
 		case updateOpSet:
+			if op.RowCol != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+				return errDocNotNullViolation(op.RowCol.Name)
+			}
 			val := queryValueToGo(op.Val)
 			if op.IsVec {
 				val = op.Vec
@@ -1786,6 +2028,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 							return err
 						}
 						if rv.IsNull {
+							if !op.RowCol.Nullable {
+								return errDocNotNullViolation(op.RowCol.Name)
+							}
 							val = nil
 						} else {
 							var parsed any
@@ -1803,13 +2048,38 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						if err := dec.Decode(&parsed); err != nil {
 							return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
 						}
+						if parsed == nil && !op.RowCol.Nullable {
+							return errDocNotNullViolation(op.RowCol.Name)
+						}
 						val = parsed
+					}
+				case collections.RowColBytes:
+					switch op.Val.Kind {
+					case query.KindBytes:
+						out := make([]byte, len(op.Val.Bytes))
+						copy(out, op.Val.Bytes)
+						val = out
+					case query.KindString:
+						decoded, err := decodeSQLBytesString(op.RowCol.Name, op.Val.AsString())
+						if err != nil {
+							return err
+						}
+						val = decoded
 					}
 				case collections.RowColFloat32Vector:
 					if !op.IsVec && (op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) {
-						var vec []float32
-						if err := json.Unmarshal(op.Val.Bytes, &vec); err != nil {
+						vec, err := parseFloat32VectorJSON(string(op.Val.Bytes))
+						if err != nil {
 							return fmt.Errorf("treedb/sql: invalid VECTOR for column %q: %w", op.RowCol.Name, err)
+						}
+						if len(vec) == 0 {
+							return fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", op.RowCol.Name)
+						}
+						for i, elem := range vec {
+							f := float64(elem)
+							if math.IsNaN(f) || math.IsInf(f, 0) {
+								return fmt.Errorf("treedb/sql: column %q float32_vector[%d] must be finite", op.RowCol.Name, i)
+							}
 						}
 						val = vec
 					}
@@ -1851,27 +2121,69 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				default:
 					return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q (%T)", op.Path, cur)
 				}
-				setNestedMap(m, op.Path, base+opFloatDelta(op))
+				next, err := checkedAddFloat64(base, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 				continue
 			}
 			switch cv := cur.(type) {
 			case int64:
-				next, err := applyInt64Inc(cv, op)
+				var (
+					next any
+					err  error
+				)
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsFloat && !op.IsUint && cv >= 0 {
+					next, err = applyUint64Inc(uint64(cv), op)
+				} else {
+					next, err = applyInt64Inc(cv, op)
+				}
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
+					return err
+				}
+				if err := checkDocSignedIncResult(op, next); err != nil {
 					return err
 				}
 				setNestedMap(m, op.Path, next)
 			case int32:
-				next, err := applyInt64Inc(int64(cv), op)
+				var (
+					next any
+					err  error
+				)
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsFloat && !op.IsUint && cv >= 0 {
+					next, err = applyUint64Inc(uint64(cv), op)
+				} else {
+					next, err = applyInt64Inc(int64(cv), op)
+				}
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
+					return err
+				}
+				if err := checkDocSignedIncResult(op, next); err != nil {
 					return err
 				}
 				setNestedMap(m, op.Path, next)
 			case float64:
-				setNestedMap(m, op.Path, cv+opFloatDelta(op))
+				next, err := checkedAddFloat64(cv, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			case uint64:
 				next, err := applyUint64Inc(cv, op)
 				if err != nil {
+					if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+						return wrapDocIntRangeErr(err)
+					}
+					return err
+				}
+				if err := checkDocSignedIncResult(op, next); err != nil {
 					return err
 				}
 				setNestedMap(m, op.Path, next)
@@ -1883,6 +2195,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						if err != nil {
 							return err
 						}
+						if err := checkDocSignedIncResult(op, next); err != nil {
+							return err
+						}
 						setNestedMap(m, op.Path, next)
 						continue
 					}
@@ -1891,12 +2206,30 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 				}
-				setNestedMap(m, op.Path, f+opFloatDelta(op))
+				next, err := checkedAddFloat64(f, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
-						next, err := applyInt64Inc(i, op)
-						if err != nil {
+						var (
+							next any
+							iErr error
+						)
+						if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
+							next, iErr = applyUint64Inc(uint64(i), op)
+						} else {
+							next, iErr = applyInt64Inc(i, op)
+						}
+						if iErr != nil {
+							if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+								return wrapDocIntRangeErr(iErr)
+							}
+							return iErr
+						}
+						if err := checkDocSignedIncResult(op, next); err != nil {
 							return err
 						}
 						setNestedMap(m, op.Path, next)
@@ -1907,6 +2240,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						if err != nil {
 							return err
 						}
+						if err := checkDocSignedIncResult(op, next); err != nil {
+							return err
+						}
 						setNestedMap(m, op.Path, next)
 						continue
 					}
@@ -1915,7 +2251,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q for increment", op.Path)
 				}
-				setNestedMap(m, op.Path, f+opFloatDelta(op))
+				next, err := checkedAddFloat64(f, opFloatDelta(op), op.Path)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			default:
 				return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 			}
@@ -2246,6 +2586,50 @@ func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.Collection
 	return evalDMLExprContext(context.Background(), e, params, mgr)
 }
 
+func isFromJSONColLit(expr Expr) bool {
+	lit, ok := expr.(*LiteralExpr)
+	return ok && lit.FromJSONCol && lit.Val.Kind == query.KindString
+}
+
+func evalDMLExprForDocJSON(ctx context.Context, expr Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
+	if lit, ok := expr.(*LiteralExpr); ok && lit.FromJSONCol && lit.Val.Kind == query.KindString {
+		quoted, err := json.Marshal(lit.Val.AsString())
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringValue(string(quoted)), nil
+	}
+	evalSub := func(sub Expr) (query.Value, error) {
+		return evalDMLExprContext(ctx, sub, params, mgr)
+	}
+	if exprHasMixedJSON(expr, nil) {
+		v, isDec, err := evalExprWithJSONProvenance(expr, nil, evalSub)
+		if err != nil {
+			return query.Value{}, err
+		}
+		if v.Kind == query.KindString && isDec {
+			quoted, mErr := json.Marshal(v.AsString())
+			if mErr != nil {
+				return query.Value{}, mErr
+			}
+			return query.StringValue(string(quoted)), nil
+		}
+		return v, nil
+	}
+	v, err := evalDMLExprContext(ctx, expr, params, mgr)
+	if err != nil {
+		return query.Value{}, err
+	}
+	if v.Kind == query.KindString && exprIsJSON(expr, nil) {
+		quoted, mErr := json.Marshal(v.AsString())
+		if mErr != nil {
+			return query.Value{}, mErr
+		}
+		return query.StringValue(string(quoted)), nil
+	}
+	return v, nil
+}
+
 func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
@@ -2501,7 +2885,11 @@ func sanitizeForJSON(v any) (any, bool) {
 
 func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
 	if format == collections.DocumentFormatBSON {
-		return bson.Marshal(sanitizeForBSON(m))
+		converted, err := convertJSONNumbersForBSON(sanitizeForBSON(m))
+		if err != nil {
+			return nil, err
+		}
+		return bson.Marshal(converted)
 	}
 	sanitized, _ := sanitizeForJSON(m)
 	return json.Marshal(sanitized)
@@ -2808,11 +3196,49 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
+				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
+						return nil, err
+					}
+				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat {
-				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
-					return nil, err
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+					if v.Int64 < 0 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+					u := uint64(v.Int64)
+					var nextU uint64
+					if op.DeltaI64 >= 0 {
+						if uint64(op.DeltaI64) > math.MaxUint64-u {
+							return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+						}
+						nextU = u + uint64(op.DeltaI64)
+					} else {
+						mag := uint64(-(op.DeltaI64 + 1)) + 1
+						if mag > u {
+							return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+						}
+						nextU = u - mag
+					}
+					if nextU > math.MaxInt64 {
+						ensureRewritten()
+						rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Uint64Value(nextU), RowCol: op.RowCol}
+					}
+				} else {
+					next, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path)
+					if err != nil {
+						if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+							return nil, wrapDocIntRangeErr(err)
+						}
+						return nil, err
+					}
+					if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+						if err := checkDocIntWidthBounds(*op.RowCol, next); err != nil {
+							return nil, err
+						}
+					}
 				}
 			}
 		case collections.ProjectedScalarUint64:
@@ -2821,13 +3247,42 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
+				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
+					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
+						return nil, err
+					}
+				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
+			} else if !op.IsFloat && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+				var nextU uint64
+				if op.DeltaI64 >= 0 {
+					if uint64(op.DeltaI64) > math.MaxUint64-v.Uint64 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+					nextU = v.Uint64 + uint64(op.DeltaI64)
+				} else {
+					mag := uint64(-(op.DeltaI64 + 1)) + 1
+					if mag > v.Uint64 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+					nextU = v.Uint64 - mag
+				}
+				ensureRewritten()
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Uint64Value(nextU), RowCol: op.RowCol}
 			}
 		case collections.ProjectedScalarFloat64:
 			if op.IsUint {
+				nextF, err := checkedAddFloat64(v.Float64, opFloatDelta(op), op.Path)
+				if err != nil {
+					return nil, err
+				}
 				ensureRewritten()
-				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Float64Value(v.Float64 + opFloatDelta(op)), RowCol: op.RowCol}
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Float64Value(nextF), RowCol: op.RowCol}
+			} else if op.IsFloat {
+				if _, err := checkedAddFloat64(v.Float64, opFloatDelta(op), op.Path); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -2880,7 +3335,7 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 			}
 		}
 	}
-	if rowSchemaHasColumn(meta.Options.RowSchema, name) {
+	if rowSchemaHasColumn(meta.Options.RowSchema, name) || docConstraintsColumnIndexByName(meta.Options.DocumentConstraints, name) >= 0 {
 		return true
 	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil {
@@ -4707,7 +5162,15 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
 	}
-	v, err := evalDMLExprContext(ctx, expr, params, mgr)
+	var (
+		v   query.Value
+		err error
+	)
+	if col.Type == collections.RowColJSON && col.ArrayElementType == "" {
+		v, err = evalDMLExprForDocJSON(ctx, expr, params, mgr)
+	} else {
+		v, err = evalDMLExprContext(ctx, expr, params, mgr)
+	}
 	if err != nil {
 		return collections.RowValue{}, err
 	}
@@ -4779,17 +5242,9 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 		case query.KindBytes:
 			return collections.RowBytes(append([]byte(nil), v.Bytes...)), nil
 		case query.KindString:
-			s := v.AsString()
-			if strings.HasPrefix(s, "\\x") || strings.HasPrefix(s, "\\X") {
-				decoded, err := hex.DecodeString(s[2:])
-				if err != nil {
-					return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid hex bytea literal: %w", col.Name, err)
-				}
-				return collections.RowBytes(decoded), nil
-			}
-			decoded, err := base64.StdEncoding.DecodeString(s)
+			decoded, err := decodeSQLBytesString(col.Name, v.AsString())
 			if err != nil {
-				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes, hex (\\x...), or valid base64 string: %w", col.Name, err)
+				return collections.RowValue{}, err
 			}
 			return collections.RowBytes(decoded), nil
 		default:
@@ -4831,9 +5286,9 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 	}
 }
 
-func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, assignments []Assignment) bool {
+func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, dc *collections.DocumentConstraints, assignments []Assignment) bool {
 	if schema == nil {
-		return false
+		return docConstraintsAssignmentsTouchPK(dc, assignments)
 	}
 	var genPKExpr Expr
 	for _, sc := range schema.Columns {
@@ -4865,6 +5320,58 @@ func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]
 	return EncodeRowPrimaryKeyID(col, v)
 }
 
+func checkedAddFloat64(base, delta float64, path string) (float64, error) {
+	next := base + delta
+	if math.IsNaN(next) || math.IsInf(next, 0) {
+		return 0, schemaErr("22003", "treedb/sql: numeric overflow incrementing field %q", path)
+	}
+	return next, nil
+}
+
+func isJSONScalarSQLType(st string) bool {
+	u := strings.ToUpper(strings.TrimSpace(st))
+	return u == "JSON" || u == "JSONB"
+}
+
+func driverRowsJSONCols(rows driver.Rows) []bool {
+	switch r := rows.(type) {
+	case *queryRows:
+		if len(r.colTypes) == 0 && len(r.decodedJSONCols) == 0 {
+			return nil
+		}
+		var out []bool
+		for i := range r.cols {
+			if i < len(r.asTextCols) && r.asTextCols[i] {
+				continue
+			}
+			isJSON := (i < len(r.colTypes) && isJSONScalarSQLType(r.colTypes[i])) || (i < len(r.decodedJSONCols) && r.decodedJSONCols[i])
+			if isJSON {
+				if out == nil {
+					out = make([]bool, len(r.cols))
+				}
+				out[i] = true
+			}
+		}
+		return out
+	case *memTableRows:
+		if len(r.dbTypes) == 0 && len(r.decodedJSONCols) == 0 {
+			return nil
+		}
+		var out []bool
+		for i := range r.cols {
+			isJSON := (i < len(r.dbTypes) && isJSONScalarSQLType(r.dbTypes[i])) || (i < len(r.decodedJSONCols) && r.decodedJSONCols[i])
+			if isJSON {
+				if out == nil {
+					out = make([]bool, len(r.cols))
+				}
+				out[i] = true
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func materializeSelectForInsert(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -4872,11 +5379,22 @@ func materializeSelectForInsert(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int, [][]query.Value, error) {
-	cols, rows, err := materializeSelectWithCols(ctx, mgr, sel, params, qOpts)
+	nCols, rows, _, err := materializeSelectForInsertWithJSONCols(ctx, mgr, sel, params, qOpts)
+	return nCols, rows, err
+}
+
+func materializeSelectForInsertWithJSONCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (int, [][]query.Value, []bool, error) {
+	cols, rows, jsonCols, err := materializeSelectWithColsAndJSON(ctx, mgr, sel, params, qOpts)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return len(cols), rows, nil
+	return len(cols), rows, jsonCols, nil
 }
 
 func materializeSelectWithCols(
@@ -4886,22 +5404,33 @@ func materializeSelectWithCols(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) ([]string, [][]query.Value, error) {
+	cols, rows, _, err := materializeSelectWithColsAndJSON(ctx, mgr, sel, params, qOpts)
+	return cols, rows, err
+}
+
+func materializeSelectWithColsAndJSON(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([]string, [][]query.Value, []bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if sel.Explain {
-		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
 	selIsPart, pErr := selectInvolvesPartitionedParent(mgr, sel)
 	if pErr != nil {
-		return nil, nil, pErr
+		return nil, nil, nil, pErr
 	}
 	if sel.HasExtended || selIsPart {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return drainDriverRowsWithCols(rows)
+		return drainDriverRowsWithColsAndJSON(rows)
 	}
 	col, err := mgr.OpenCollection(sel.From.Name)
 	if err != nil {
@@ -4909,53 +5438,68 @@ func materializeSelectWithCols(
 			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); (vErr == nil && isView) || isVirtualCatalogTable(sel.From.Name) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
-				return drainDriverRowsWithCols(rows)
+				return drainDriverRowsWithColsAndJSON(rows)
 			}
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if sel.Join != nil {
 		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); (vErr == nil && isView) || isVirtualCatalogTable(sel.Join.Table) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
-				return drainDriverRowsWithCols(rows)
+				return drainDriverRowsWithColsAndJSON(rows)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(mgr, sel, nil) {
 			rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			return drainDriverRowsWithCols(rows)
+			return drainDriverRowsWithColsAndJSON(rows)
 		}
+	}
+	lookupMeta := func(name string) (collections.CollectionMeta, bool) {
+		jc, jErr := mgr.OpenCollection(name)
+		if jErr != nil {
+			return collections.CollectionMeta{}, false
+		}
+		return jc.Meta(), true
+	}
+	if selectHasMixedJSONWithLookup(sel, col.Meta(), lookupMeta) {
+		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return drainDriverRowsWithColsAndJSON(rows)
 	}
 	cs, err := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if cs.LimitZero {
 		cols := append([]string(nil), cs.Columns...)
-		return cols, nil, nil
+		return cols, nil, nil, nil
 	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return drainDriverRowsWithCols(newQueryRows(cs, res))
+	return drainDriverRowsWithColsAndJSON(newQueryRows(cs, res))
 }
 
-func drainDriverRowsWithCols(rows driver.Rows) ([]string, [][]query.Value, error) {
+func drainDriverRowsWithColsAndJSON(rows driver.Rows) ([]string, [][]query.Value, []bool, error) {
 	cols := append([]string(nil), rows.Columns()...)
+	jsonCols := driverRowsJSONCols(rows)
 	_, vals, err := drainDriverRowsToQueryValues(rows)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return cols, vals, nil
+	return cols, vals, jsonCols, nil
 }
 
 func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error) {
@@ -5020,6 +5564,10 @@ func driverValueToQueryValue(dv driver.Value) query.Value {
 }
 
 func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
+	return valuesToLiteralExprRowsWithJSONCols(rows, nil)
+}
+
+func valuesToLiteralExprRowsWithJSONCols(rows [][]query.Value, jsonCols []bool) [][]Expr {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -5030,7 +5578,10 @@ func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
 			if v.Kind == query.KindMissing {
 				v = query.NullValue()
 			}
-			exprRow[j] = &LiteralExpr{Val: v}
+			exprRow[j] = &LiteralExpr{
+				Val:         v,
+				FromJSONCol: j < len(jsonCols) && jsonCols[j] && v.Kind == query.KindString,
+			}
 		}
 		out[i] = exprRow
 	}
@@ -5816,14 +6367,16 @@ func evalMultiDMLJoin(
 	}
 
 	joinedTbl := &memTable{
-		columns:       outCols,
-		scalarTypes:   joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
-		hidden:        outHidden,
-		colIndex:      colIdx,
-		rootAliases:   outRoots,
-		databaseName:  DatabaseNameFromContext(ctx),
-		sessionLookup: SessionParamLookupFromContext(ctx),
-		catalogCtx:    ctx,
+		columns:         outCols,
+		scalarTypes:     joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
+		dbTypes:         joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
+		decodedJSONCols: joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
+		hidden:          outHidden,
+		colIndex:        colIdx,
+		rootAliases:     outRoots,
+		databaseName:    DatabaseNameFromContext(ctx),
+		sessionLookup:   SessionParamLookupFromContext(ctx),
+		catalogCtx:      ctx,
 	}
 
 	var (
@@ -6349,6 +6902,28 @@ func evalMultiUpdateOpsCore(
 	schema *collections.RowSchema,
 	usePool bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	return evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, nil, usePool)
+}
+
+func evalMultiUpdateOpsWithDocConstraints(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+) ([][]compiledUpdateOp, error) {
+	ops, _, err := evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, dc, false)
+	return ops, err
+}
+
+func evalMultiUpdateOpsWithDocConstraintsCore(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
 	defer func() {
 		if retErr != nil {
 			lease.release()
@@ -6388,13 +6963,14 @@ func evalMultiUpdateOpsCore(
 		vecParamIdx = make([]int, nAssign)
 		skipAssign = make([]bool, nAssign)
 	}
-	if schema != nil && nAssign > 0 {
+	if (schema != nil || dc != nil) && nAssign > 0 {
 		rowColCopies = make([]collections.RowColumnDef, nAssign)
 	}
 
 	var (
 		enumCols            map[string]*persistedUserType
 		enumColsLoaded      bool
+		resolvedExprs       []Expr
 		defaultCtx          context.Context
 		defaultStmtTimeInit bool
 		defaultCols         []*collections.RowColumnDef
@@ -6408,40 +6984,74 @@ func evalMultiUpdateOpsCore(
 		if a.Column == "_id" {
 			return nil, lease, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
 		}
-		if schema != nil {
-			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
-				top := a.Column[:dot]
-				sc, ok := rowSchemaColumnByName(schema, top)
-				if !ok {
-					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
-				}
-				if sc.PrimaryKey {
-					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
-				}
-				if sc.GeneratedExpr != "" {
-					return nil, lease, errGeneratedUpdateWrite(sc.Name)
-				}
-				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
-					return nil, lease, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+		if schema != nil || dc != nil {
+			var (
+				sc    collections.RowColumnDef
+				hasSC bool
+			)
+			if schema != nil {
+				if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+					top := a.Column[:dot]
+					col, ok := rowSchemaColumnByName(schema, top)
+					if !ok {
+						return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
+					}
+					if col.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+					}
+					if col.GeneratedExpr != "" {
+						return nil, lease, errGeneratedUpdateWrite(col.Name)
+					}
+					if col.Type != collections.RowColJSON || col.ArrayElementType != "" {
+						return nil, lease, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+					}
+				} else {
+					col, ok := rowSchemaColumnByName(schema, a.Column)
+					if !ok {
+						return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+					}
+					if col.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+					}
+					if col.GeneratedExpr != "" {
+						if isDefaultKeywordExpr(a.Value) {
+							skipAssign[i] = true
+							continue
+						}
+						return nil, lease, errGeneratedUpdateWrite(col.Name)
+					}
+					sc = col
+					hasSC = true
 				}
 			} else {
-				sc, ok := rowSchemaColumnByName(schema, a.Column)
-				if !ok {
-					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+				targetCol := resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+				rc, dcErr := docConstraintRowColDef(dc, targetCol)
+				if dcErr != nil {
+					return nil, lease, dcErr
 				}
-				if sc.PrimaryKey {
-					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+				var (
+					targetMgr   *collections.CollectionManager
+					targetTable string
+				)
+				if res.ec != nil {
+					targetMgr = res.ec.mgr
+					targetTable = res.targetTable
 				}
-				if sc.GeneratedExpr != "" {
-					if isDefaultKeywordExpr(a.Value) {
-						skipAssign[i] = true
-						continue
+				if err := rejectDocNestedDomainUpdate(res.ec.ctx, targetMgr, targetTable, dc, targetCol, &enumCols, &enumColsLoaded); err != nil {
+					return nil, lease, err
+				}
+				if rc != nil {
+					if rc.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, targetCol)
 					}
-					return nil, lease, errGeneratedUpdateWrite(sc.Name)
+					sc = *rc
+					hasSC = true
 				}
+			}
+			if hasSC {
 				rowColCopies[i] = sc
 				rowCols[i] = &rowColCopies[i]
-				if isDefaultKeywordExpr(a.Value) && (a.parentDefaultCol != nil || sc.DefaultExpr != "") {
+				if isDefaultKeywordExpr(a.Value) {
 					if a.parentDefaultCol != nil {
 						if defaultCols == nil {
 							defaultCols = make([]*collections.RowColumnDef, len(assignments))
@@ -6454,63 +7064,69 @@ func evalMultiUpdateOpsCore(
 						defaultVolatile[i] = true
 						continue
 					}
-					defCol := sc
-					if !enumColsLoaded && res.ec != nil && res.ec.mgr != nil && res.targetTable != "" {
-						var eErr error
-						enumCols, eErr = loadTableEnumColumnsCtx(res.ec.ctx, res.ec.mgr, res.targetTable)
-						if eErr != nil {
-							return nil, lease, eErr
+					var targetMgr *collections.CollectionManager
+					var targetTable string
+					if res.ec != nil {
+						targetMgr = res.ec.mgr
+						targetTable = res.targetTable
+					}
+					defCol, hasDefault, dErr := resolveEffectiveColumnDefault(res.ec.ctx, targetMgr, targetTable, sc, &enumCols, &enumColsLoaded)
+					if dErr != nil {
+						return nil, lease, dErr
+					}
+					if hasDefault {
+						if defaultCols == nil {
+							defaultCols = make([]*collections.RowColumnDef, len(assignments))
+							defaultVolatile = make([]bool, len(assignments))
+							defaultVals = make([]query.Value, len(assignments))
+							hasDefaultVal = make([]bool, len(assignments))
 						}
-						enumColsLoaded = true
-					}
-					if ut, isUT := enumCols[defCol.Name]; isUT {
-						defCol = resolveColumnDefaultDomainType(defCol, ut)
-					}
-					expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
-					if err != nil {
-						return nil, lease, err
-					}
-					if err := validateColumnDefaultExprASTWithMgr(defCol, expr, res.ec.mgr); err != nil {
-						return nil, lease, err
-					}
-					if defaultCols == nil {
-						defaultCols = make([]*collections.RowColumnDef, len(assignments))
-						defaultVolatile = make([]bool, len(assignments))
-						defaultVals = make([]query.Value, len(assignments))
-						hasDefaultVal = make([]bool, len(assignments))
-					}
-					if columnDefaultIsVolatile(expr) {
-						if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-							targetType := rowDeclaredSQLType(defCol)
-							if targetType == "" {
-								targetType = string(defCol.Type)
-							}
-							return nil, lease, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-						}
-						defCopy := defCol
-						defaultCols[i] = &defCopy
-						defaultVolatile[i] = true
-					} else {
-						if !defaultStmtTimeInit {
-							defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
-							defaultStmtTimeInit = true
-						}
-						valCol := defCol
-						valCol.Nullable = true
-						rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, res.ec.mgr)
-						if err != nil {
-							return nil, lease, err
-						}
-						isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
-						if (rv.IsNull || isJSONNull) && !sc.Nullable {
+						if defCol.AutoIncrement {
 							defCopy := defCol
 							defaultCols[i] = &defCopy
+							defaultVolatile[i] = true
 						} else {
-							defaultVals[i] = defaultRowValueToUpdateQueryValue(defCol, rv)
-							hasDefaultVal[i] = true
+							expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
+							if err != nil {
+								return nil, lease, err
+							}
+							if err := validateColumnDefaultExprASTWithMgr(defCol, expr, targetMgr); err != nil {
+								return nil, lease, err
+							}
+							if columnDefaultIsVolatile(expr) {
+								if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+									targetType := rowDeclaredSQLType(defCol)
+									if targetType == "" {
+										targetType = string(defCol.Type)
+									}
+									return nil, lease, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+								}
+								defCopy := defCol
+								defaultCols[i] = &defCopy
+								defaultVolatile[i] = true
+							} else {
+								if !defaultStmtTimeInit {
+									defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
+									defaultStmtTimeInit = true
+								}
+								valCol := defCol
+								valCol.Nullable = true
+								rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, targetMgr)
+								if err != nil {
+									return nil, lease, err
+								}
+								isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+								if (rv.IsNull || isJSONNull) && !sc.Nullable {
+									defCopy := defCol
+									defaultCols[i] = &defCopy
+								} else {
+									defaultVals[i] = defaultRowValueToUpdateQueryValue(defCol, rv)
+									hasDefaultVal[i] = true
+								}
+							}
 						}
+						continue
 					}
-					continue
 				}
 			}
 		}
@@ -6531,6 +7147,12 @@ func evalMultiUpdateOpsCore(
 		resolvedVal, err := res.ec.resolveSubqueriesInExpr(a.Value, res.scope(), res.joinedTbl)
 		if err != nil {
 			return nil, lease, err
+		}
+		if resolvedVal != a.Value {
+			if resolvedExprs == nil {
+				resolvedExprs = make([]Expr, nAssign)
+			}
+			resolvedExprs[i] = resolvedVal
 		}
 		ce, err := compileMemExpr(resolvedVal, res.joinedTbl, params)
 		if err != nil {
@@ -6604,8 +7226,12 @@ func evalMultiUpdateOpsCore(
 			if skipAssign[i] {
 				continue
 			}
+			path := a.Column
+			if dc != nil {
+				path = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+			}
 			op := compiledUpdateOp{
-				Path:   a.Column,
+				Path:   path,
 				Kind:   updateOpSet,
 				RowCol: rowCols[i],
 			}
@@ -6623,25 +7249,86 @@ func evalMultiUpdateOpsCore(
 				}
 			} else if defaultCols != nil && defaultCols[i] != nil {
 				if defaultVolatile[i] {
-					if !defaultStmtTimeInit {
-						defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
-						defaultStmtTimeInit = true
-					}
 					defCol := *defaultCols[i]
-					rv, err := evalColumnDefaultRowValue(defaultCtx, defCol, res.ec.mgr)
-					if err != nil {
-						return nil, lease, err
+					if defCol.AutoIncrement {
+						var targetCol *collections.Collection
+						if res.ec != nil && res.ec.mgr != nil && res.targetTable != "" && stagedSerialScopeFromContext(res.ec.ctx, res.targetTable) == nil {
+							var oErr error
+							targetCol, oErr = res.ec.mgr.OpenCollectionShared(res.targetTable)
+							if oErr != nil {
+								return nil, lease, oErr
+							}
+						}
+						nextVal, nErr := nextSerialValue(res.ec.ctx, res.ec.mgr, targetCol, res.targetTable, defCol.Name)
+						if nErr != nil {
+							return nil, lease, nErr
+						}
+						if defCol.Type == collections.RowColUint64 {
+							op.Val = query.Uint64Value(uint64(nextVal))
+						} else {
+							op.Val = query.Int64Value(nextVal)
+						}
+					} else {
+						if !defaultStmtTimeInit {
+							defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
+							defaultStmtTimeInit = true
+						}
+						rv, err := evalColumnDefaultRowValue(defaultCtx, defCol, res.ec.mgr)
+						if err != nil {
+							return nil, lease, err
+						}
+						op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
 					}
-					op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
 				} else {
 					op.DefaultCol = defaultCols[i]
 				}
 			} else if hasDefaultVal != nil && hasDefaultVal[i] {
 				op.Val = defaultVals[i]
 			} else {
-				v, err := compiledExprs[i].eval(row)
-				if err != nil {
-					return nil, lease, err
+				var (
+					v   query.Value
+					err error
+				)
+				if dc != nil && rowCols[i] != nil && rowCols[i].Type == collections.RowColJSON && rowCols[i].ArrayElementType == "" {
+					idIsJSON := func(id *IdentExpr) bool { return memTableColIsJSON(res.joinedTbl, id) }
+					evalTarget := a.Value
+					if resolvedExprs != nil && resolvedExprs[i] != nil {
+						evalTarget = resolvedExprs[i]
+					}
+					if exprHasMixedJSON(evalTarget, idIsJSON) {
+						evalSub := func(sub Expr) (query.Value, error) {
+							ce, cErr := compileMemExpr(sub, res.joinedTbl, params)
+							if cErr != nil {
+								return query.Value{}, cErr
+							}
+							return ce.eval(row)
+						}
+						var isDec bool
+						v, isDec, err = evalExprWithJSONProvenance(evalTarget, idIsJSON, evalSub)
+						if err != nil {
+							return nil, lease, err
+						}
+						if v.Kind == query.KindString && isDec {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+							}
+						}
+					} else {
+						v, err = compiledExprs[i].eval(row)
+						if err != nil {
+							return nil, lease, err
+						}
+						if v.Kind == query.KindString && exprIsJSON(evalTarget, idIsJSON) {
+							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+								v = query.StringValue(string(quoted))
+							}
+						}
+					}
+				} else {
+					v, err = compiledExprs[i].eval(row)
+					if err != nil {
+						return nil, lease, err
+					}
 				}
 				op.Val = v
 			}
@@ -6649,7 +7336,18 @@ func evalMultiUpdateOpsCore(
 				return nil, lease, err
 			}
 			if rowCols[i] != nil && op.DefaultCol == nil {
+				if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+					return nil, lease, errDocNotNullViolation(op.RowCol.Name)
+				}
+				if dc != nil {
+					if err := checkDocUpdateOpIntBounds(op); err != nil {
+						return nil, lease, err
+					}
+				}
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+					if dc != nil {
+						return nil, lease, wrapDocNotNullErr(err, op.RowCol.Name)
+					}
 					return nil, lease, err
 				}
 			}

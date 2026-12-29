@@ -2553,6 +2553,8 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 				return nil, err
 			}
 			stmt.Columns = append(stmt.Columns, colIdent.Path())
+			topQuoted := len(colIdent.quotedParts) > 0 && colIdent.quotedParts[0]
+			stmt.ColumnsQuoted = append(stmt.ColumnsQuoted, topQuoted)
 			if p.cur.Kind != TokComma {
 				break
 			}
@@ -2710,6 +2712,14 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 				return nil, err
 			}
 			clause.TargetColumns = append(clause.TargetColumns, colIdent.Path())
+			quoted := false
+			for _, q := range colIdent.quotedParts {
+				if q {
+					quoted = true
+					break
+				}
+			}
+			clause.TargetColumnsQuoted = append(clause.TargetColumnsQuoted, quoted)
 			if p.cur.Kind != TokComma {
 				break
 			}
@@ -2759,9 +2769,11 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 			if err != nil {
 				return nil, err
 			}
+			topQuoted := len(colIdent.quotedParts) > 0 && colIdent.quotedParts[0]
 			clause.Assignments = append(clause.Assignments, Assignment{
-				Column: colIdent.Path(),
-				Value:  val,
+				Column:       colIdent.Path(),
+				ColumnQuoted: topQuoted,
+				Value:        val,
 			})
 			if p.cur.Kind != TokComma {
 				break
@@ -2949,9 +2961,11 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		topQuoted := len(colIdent.quotedParts) > 0 && colIdent.quotedParts[0]
 		stmt.Assignments = append(stmt.Assignments, Assignment{
-			Column: colIdent.Path(),
-			Value:  val,
+			Column:       colIdent.Path(),
+			ColumnQuoted: topQuoted,
+			Value:        val,
 		})
 		if p.cur.Kind != TokComma {
 			break

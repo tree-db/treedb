@@ -32,20 +32,21 @@ type joinFieldExtract struct {
 // CompiledSelect pairs a compiled TreeDB/query physical plan with SQL-level
 // output metadata (EXPLAIN mode, column names, join field extraction, star format).
 type CompiledSelect struct {
-	Plan          *query.CompiledPlan
-	Explain       bool
-	LimitZero     bool
-	PostDistinct  bool
-	PostLimit     int
-	PostOffset    int
-	Columns       []string
-	JoinExtracts  []joinFieldExtract
-	AsTextCols    []bool
-	AsPGArrayCols []bool
-	AsJSONBCols   []bool
-	DocColIdx     int // >= 0 if SELECT * projects _doc that may need JSON materialization
-	DocFormat     collections.DocumentFormat
-	Collection    *collections.Collection
+	Plan            *query.CompiledPlan
+	Explain         bool
+	LimitZero       bool
+	PostDistinct    bool
+	PostLimit       int
+	PostOffset      int
+	Columns         []string
+	JoinExtracts    []joinFieldExtract
+	AsTextCols      []bool
+	AsPGArrayCols   []bool
+	AsJSONBCols     []bool
+	DecodedJSONCols []bool
+	DocColIdx       int // >= 0 if SELECT * projects _doc that may need JSON materialization
+	DocFormat       collections.DocumentFormat
+	Collection      *collections.Collection
 }
 
 // CompileSelect lowers a parsed SelectStmt onto a TreeDB/query CompiledPlan
@@ -200,20 +201,21 @@ func compileSelectWithContext(
 	}
 
 	return &CompiledSelect{
-		Plan:          cp,
-		Explain:       stmt.Explain,
-		LimitZero:     c.limitZero,
-		PostDistinct:  c.postDistinct,
-		PostLimit:     c.postLimit,
-		PostOffset:    c.postOffset,
-		Columns:       c.outColumns,
-		JoinExtracts:  c.joinExtracts,
-		AsTextCols:    c.asTextCols,
-		AsPGArrayCols: c.asPGArrayCols,
-		AsJSONBCols:   c.asJSONBCols,
-		DocColIdx:     c.docColIdx,
-		DocFormat:     docFmt,
-		Collection:    col,
+		Plan:            cp,
+		Explain:         stmt.Explain,
+		LimitZero:       c.limitZero,
+		PostDistinct:    c.postDistinct,
+		PostLimit:       c.postLimit,
+		PostOffset:      c.postOffset,
+		Columns:         c.outColumns,
+		JoinExtracts:    c.joinExtracts,
+		AsTextCols:      c.asTextCols,
+		AsPGArrayCols:   c.asPGArrayCols,
+		AsJSONBCols:     c.asJSONBCols,
+		DecodedJSONCols: c.decodedJSONCols,
+		DocColIdx:       c.docColIdx,
+		DocFormat:       docFmt,
+		Collection:      col,
 	}, nil
 }
 
@@ -255,6 +257,7 @@ type selectCompiler struct {
 	asTextCols           []bool
 	asPGArrayCols        []bool
 	asJSONBCols          []bool
+	decodedJSONCols      []bool
 	outColumns           []string
 	outColExprs          []*query.Expr
 	outColIsVecDist      []bool
@@ -461,6 +464,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					c.outColumns = append(c.outColumns, colName)
 					if rowSchemaHasArrayCol(c.meta.Options.RowSchema, colName) {
 						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+					} else if rowSchemaHasJSONBCol(c.meta.Options.RowSchema, colName) {
+						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 					}
 					c.outColExprs = append(c.outColExprs, qe)
 					c.outColIsVecDist = append(c.outColIsVecDist, false)
@@ -558,6 +563,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, colName)
+					if col, _, ok := docConstraintsColumnByName(c.meta.Options.DocumentConstraints, colName); ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == "" {
+						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+					}
 					c.outColExprs = append(c.outColExprs, qe)
 					c.outColIsVecDist = append(c.outColIsVecDist, false)
 					if outIdx != srcIdx {
@@ -608,6 +616,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 					} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
 						markAsPGArrayCol(&c.asJSONBCols, outIdx)
+						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 					}
 					jExpr := query.Field(c.joinAlias + "." + fField)
 					c.outColExprs = append(c.outColExprs, jExpr)
@@ -646,6 +655,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 		} else if classifySQLJSONBExpr(item.Expr, c.lookupColumnType) == sqlJSONBYes {
 			markAsPGArrayCol(&c.asJSONBCols, outIdx)
+		}
+		if exprIsJSON(item.Expr, c.isDecodedJSONIdent) {
+			markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
@@ -2322,6 +2334,31 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		return col.Type, col.ArrayElementType != "", true
 	}
 	return "", false, false
+}
+
+func (c *selectCompiler) isDecodedJSONIdent(id *IdentExpr) bool {
+	if c == nil || id == nil {
+		return false
+	}
+	if len(id.Parts) == 2 && c.isForeignPrefix(id.Parts[0]) {
+		return rowSchemaHasJSONBCol(c.joinSchema, id.Parts[1])
+	}
+	if col := c.lookupRowColumn(id); col != nil {
+		return col.Type == collections.RowColJSON && col.ArrayElementType == ""
+	}
+	if dc := c.meta.Options.DocumentConstraints; dc != nil && len(id.Parts) > 0 {
+		stripped := c.stripPrimaryPrefix(id.Path())
+		colIdx := 0
+		if stripped != id.Path() && len(id.Parts) >= 2 {
+			colIdx = 1
+		}
+		quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+		field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
+		if col, _, ok := docConstraintsColumnByName(dc, field); ok {
+			return col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+		}
+	}
+	return false
 }
 
 func (c *selectCompiler) isUUIDColumn(id *IdentExpr) bool {

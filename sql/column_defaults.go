@@ -850,9 +850,32 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 			continue
 		}
 		sc := *out[i].DefaultCol
-		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
-		if err != nil {
-			return nil, err
+		var (
+			rv  collections.RowValue
+			err error
+		)
+		if sc.AutoIncrement {
+			var col *collections.Collection
+			if mgr != nil && table != "" && stagedSerialScopeFromContext(ctx, table) == nil {
+				col, err = mgr.OpenCollectionShared(table)
+				if err != nil {
+					return nil, err
+				}
+			}
+			nextVal, nErr := nextSerialValue(ctx, mgr, col, table, sc.Name)
+			if nErr != nil {
+				return nil, nErr
+			}
+			if sc.Type == collections.RowColUint64 {
+				rv = collections.RowUint64(uint64(nextVal))
+			} else {
+				rv = collections.RowInt64(nextVal)
+			}
+		} else {
+			rv, err = evalColumnDefaultRowValue(ctx, sc, mgr)
+			if err != nil {
+				return nil, wrapDocNotNullErr(err, sc.Name)
+			}
 		}
 		out[i].Val = defaultRowValueToUpdateQueryValue(sc, rv)
 		out[i].DefaultCol = nil
@@ -862,8 +885,11 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 	}
 	for _, op := range out {
 		if op.Kind == updateOpSet && op.RowCol != nil {
-			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+			if err := checkDocUpdateOpIntBounds(op); err != nil {
 				return nil, err
+			}
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, wrapDocNotNullErr(err, op.RowCol.Name)
 			}
 		}
 	}

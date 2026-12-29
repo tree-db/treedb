@@ -1015,7 +1015,7 @@ func applyUpdateSingleWithGeneratedCols(
 	if len(patches) == 0 {
 		return 1, stats, nil
 	}
-	matched, _, pstats, err := col.UpdateTemplateV1Patch(id, patches)
+	matched, _, pstats, err := col.UpdateTemplateV1PatchChecked(id, patches)
 	stats.TemplateV1PatchStats = pstats
 	if err != nil {
 		return 0, stats, err
@@ -1062,7 +1062,7 @@ func applyUpdateChunkWithGeneratedCols(
 	if len(items) == 0 {
 		return noopMatched, stats, nil
 	}
-	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 	stats.TemplateV1PatchStats = pstats
 	if err != nil {
 		return 0, stats, err
@@ -1112,7 +1112,7 @@ func applyUpdateMultiRowWithGeneratedCols(
 	if len(items) == 0 {
 		return noopMatched, stats, nil
 	}
-	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 	stats.TemplateV1PatchStats = pstats
 	if err != nil {
 		return 0, stats, err
@@ -1162,7 +1162,7 @@ func applyUpdateChunkReturningIDsWithGeneratedCols(
 	if len(items) == 0 {
 		return matchedIDs, stats, nil
 	}
-	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 	stats.TemplateV1PatchStats = pstats
 	if err != nil {
 		return nil, stats, err

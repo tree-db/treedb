@@ -121,7 +121,7 @@ func TestPrimaryOnlyJSONAndTemplateV1ActivationAndFallbacks(t *testing.T) {
 						PatchSetInt64("score", 11),
 						PatchSetBool("updated", true),
 					},
-				}}, false)
+				}}, false, false)
 			}
 			if err != nil {
 				_ = tx.releasePooled()

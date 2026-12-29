@@ -473,7 +473,7 @@ func (c *sqlConn) updateTouchesTablePrimaryKey(table string, assignments []Assig
 	touches := false
 	col.WithMetaView(func(meta *collections.CollectionMeta) {
 		if meta != nil {
-			touches = updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, assignments)
+			touches = updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, assignments)
 		}
 	})
 	return touches

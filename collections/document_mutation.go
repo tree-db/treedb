@@ -397,7 +397,7 @@ func (c *Collection) mutateDocumentUnchecked(id []byte, mut DocumentMutation, op
 	// Fast path 1: template-v1 slotted TD1D byte-splice patching (zero JSON materialization).
 	if format == DocumentFormatTemplateV1 {
 		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
-			matched, modified, _, err := c.updateTemplateV1PatchValidated(id, patches, false)
+			matched, modified, _, err := c.updateTemplateV1PatchValidated(id, patches, false, false)
 			if err != nil {
 				return MutateResult{}, err
 			}
@@ -643,7 +643,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				for _, id := range candidateIDs[start:end] {
 					items = append(items, TemplateV1PatchBatchItem{DocumentID: id, Patches: patches})
 				}
-				results, _, err := c.updateTemplateV1PatchBatchValidated(items, false, false)
+				results, _, err := c.updateTemplateV1PatchBatchValidated(items, false, false, false)
 				if err != nil {
 					return total.result(), err
 				}

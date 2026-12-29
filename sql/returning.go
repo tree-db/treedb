@@ -1415,19 +1415,16 @@ func execInsertReturning(
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return nil, err
-	}
 	selectColCount := -1
 	if stmt.Select != nil {
-		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
+		colCount, selRows, jsonCols, err := materializeSelectForInsertWithJSONCols(ctx, mgr, stmt.Select, params, qOpts)
 		if err != nil {
 			return nil, err
 		}
 		selectColCount = colCount
 		copied := *stmt
 		copied.Select = nil
-		copied.Rows = valuesToLiteralExprRows(selRows)
+		copied.Rows = valuesToLiteralExprRowsWithJSONCols(selRows, jsonCols)
 		stmt = &copied
 	}
 	if err := prevalidateReturningProjection(collections.CollectionMeta{}, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
@@ -1454,9 +1451,6 @@ func execInsertReturning(
 		return nil, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, err
-	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
@@ -1481,6 +1475,7 @@ func execInsertReturning(
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
@@ -1520,8 +1515,11 @@ func execInsertReturning(
 		}
 		return rows, nil
 	}
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return nil, err
+	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMeta(ctx, mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,10 +1594,28 @@ func applyUpdateChunkReturningIDs(
 	ops []compiledUpdateOp,
 ) ([][]byte, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return nil, stats, err
+	}
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateChunkReturningIDsWithGeneratedCols(ctx, mgr, col, format, ids, ops)
+		}
+		if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+			results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
+			if err != nil {
+				return nil, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			matchedIDs := make([][]byte, 0, len(results))
+			for i, r := range results {
+				if r.Matched {
+					matchedIDs = append(matchedIDs, ids[i])
+				}
+			}
+			return matchedIDs, stats, nil
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
@@ -1649,10 +1665,10 @@ func applyUpdateChunkReturningIDs(
 		if len(items) == 0 {
 			return matchedIDs, stats, nil
 		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		results, pstats, err := col.UpdateTemplateV1PatchBatchChecked(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
-			return nil, stats, err
+			return nil, stats, wrapDocIntRangeErr(err)
 		}
 		for i, r := range results {
 			if r.Matched {
@@ -1662,7 +1678,16 @@ func applyUpdateChunkReturningIDs(
 		return matchedIDs, stats, nil
 
 	case collections.DocumentFormatBSON:
-		if canUseBSONSet(ops) {
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
+		if !volatile && canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
 				return nil, stats, err
@@ -1688,25 +1713,21 @@ func applyUpdateChunkReturningIDs(
 				}
 				return matchedIDs, stats, nil
 			}
-			matchedIDs := make([][]byte, 0, len(ids))
-			for _, id := range ids {
-				m, _, err := col.UpdateBSONSet(id, fields)
-				if err != nil {
-					return matchedIDs, stats, err
-				}
-				stats.BSONSetUsed++
-				if m {
-					matchedIDs = append(matchedIDs, id)
-				}
-			}
-			return matchedIDs, stats, nil
 		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1723,12 +1744,29 @@ func applyUpdateChunkReturningIDs(
 		return matchedIDs, stats, nil
 
 	default:
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, domChecks)
 				},
 			}
 		}
@@ -1791,11 +1829,9 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, stats, err
-	}
 	schema := meta.Options.RowSchema
-	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+	dc := meta.Options.DocumentConstraints
+	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
 		return nil, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
@@ -1817,7 +1853,7 @@ func execUpdateReturning(
 			if err != nil {
 				return nil, stats, err
 			}
-			allOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+			allOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, schema, dc)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -1935,7 +1971,7 @@ func execUpdateReturning(
 	}
 
 	ctx = ensureColumnDefaultStatementCtx(ctx)
-	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -2013,6 +2049,9 @@ func execUpdateReturning(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
+			return nil, stats, err
+		}
 		preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, [][]byte{pointID}, ops, stmt.Returning, params, qOpts)
 		if err != nil {
 			return nil, stats, err
@@ -2042,20 +2081,18 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
+	if len(ids) > 0 {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+			return nil, stats, err
+		}
+	}
 	preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, ids, ops, stmt.Returning, params, qOpts)
 	if err != nil {
 		return nil, stats, err
 	}
 	var allMatched [][]byte
-	for start := 0; start < len(ids); start += chunkSize {
-		if err := ctx.Err(); err != nil {
-			return nil, stats, err
-		}
-		end := start + chunkSize
-		if end > len(ids) {
-			end = len(ids)
-		}
-		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
+	if dc != nil && len(ids) > chunkSize {
+		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids, ops)
 		stats.add(st)
 		stats.ChunksExecuted++
 		if err != nil {
@@ -2066,6 +2103,28 @@ func execUpdateReturning(
 				return nil, stats, err
 			}
 			allMatched = append(allMatched, id)
+		}
+	} else {
+		for start := 0; start < len(ids); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			end := start + chunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
+			stats.add(st)
+			stats.ChunksExecuted++
+			if err != nil {
+				return nil, stats, err
+			}
+			for _, id := range matched {
+				if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+					return nil, stats, err
+				}
+				allMatched = append(allMatched, id)
+			}
 		}
 	}
 	if preRows != nil {

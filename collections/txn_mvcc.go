@@ -12839,6 +12839,8 @@ type txnCollectionFreshnessExpectation struct {
 	viewNativeSchemaHash      [32]byte
 	viewNativeSchemaHashValid bool
 	legacyDomain              *collectionWriteDomain
+	legacyManager             *CollectionManager
+	skipLegacyDomainCheck     bool
 	legacyIncarnation         uint64
 	legacyPrimaryRoot         uint64
 	legacyCatalogHash         [32]byte
@@ -12998,6 +13000,7 @@ func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *Collec
 		viewNativeSchemaHash:      viewSchemaHash,
 		viewNativeSchemaHashValid: viewSchemaHashValid,
 		legacyDomain:              st.legacyDomain,
+		legacyManager:             tx.manager,
 		legacyIncarnation:         st.snapLegacyIncarnation,
 		legacyPrimaryRoot:         st.legacyPrimaryRoot,
 		legacyCatalogHash:         st.legacyCatalogHash,
@@ -13061,13 +13064,17 @@ func (e txnCollectionFreshnessExpectation) checkNativeCollection(live *nativeCol
 }
 
 func (e txnCollectionFreshnessExpectation) checkLegacyDomain(m *CollectionManager, name string) error {
-	if !e.active {
+	if !e.active || e.skipLegacyDomainCheck {
 		return nil
 	}
 	if e.legacyDomain == nil || e.legacyIncarnation == 0 {
 		return ErrTxnConflict
 	}
-	if e.legacyDomain.dropped.Load() || m.existingWriteDomainForCollection(name) != e.legacyDomain {
+	owner := e.legacyManager
+	if owner == nil {
+		owner = m
+	}
+	if e.legacyDomain.dropped.Load() || owner.existingWriteDomainForCollection(name) != e.legacyDomain {
 		return ErrTxnConflict
 	}
 	return nil

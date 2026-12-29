@@ -28,17 +28,39 @@ type CollectionSwapSpec struct {
 	RequireSnapshotFresh bool
 }
 
+// CollectionSwapInstalledState captures the exact post-swap identity and
+// committed state installed at Target so RollbackSwappedCollections can
+// conditionally reverse a published swap batch only if Target has not received
+// any concurrent write or DDL mutation since the swap.
+type CollectionSwapInstalledState struct {
+	Target                 string
+	Backup                 string
+	native                 bool
+	nativeIncarnation      uint64
+	nativeDocGen           uint64
+	nativeSchemaHash       [32]byte
+	nativeSchemaHashValid  bool
+	legacyIncarnation      uint64
+	legacyPrimaryRoot      uint64
+	legacyCatalogHash      [32]byte
+	legacyCatalogHashValid bool
+}
+
 // SwapCollectionsResult reports the storage publication outcome of
 // SwapCollections / SwapCollectionsIfTxFresh so callers can distinguish
 // pre-publication failures (no catalog state changed) from post-publication or
 // ambiguous errors that require catalog reconciliation.
 type SwapCollectionsResult struct {
-	// Published is true when the swap became visible in the catalog (even if a
-	// post-publication durability error was also returned).
+	// Published is true when the swap became logically installed in the catalog
+	// (even if a post-publication durability error was also returned).
 	Published bool
 	// Ambiguous is true when publication returned an uncertain/ambiguous
-	// outcome after submission and the catalog may already reflect the swap.
+	// outcome after submission (for example, WAL assignment without confirmed
+	// logical installation) and the catalog may or may not reflect the swap.
 	Ambiguous bool
+	// Installed captures the exact identity and committed state of each swapped
+	// Target for conditional rollback via RollbackSwappedCollections.
+	Installed []CollectionSwapInstalledState
 }
 
 var testSwapAfterPublishErrHook struct {
@@ -55,6 +77,35 @@ func runTestSwapAfterPublishErrHook(native bool, swaps []CollectionSwapSpec) (Sw
 	}
 	res, err := fn(native, swaps)
 	return res, err, true
+}
+
+var testNativeSwapWriteHook struct {
+	mu sync.RWMutex
+	fn func(swaps []CollectionSwapSpec) (backenddb.NativePublicationResult, error, bool)
+}
+
+func runTestNativeSwapWriteHook(swaps []CollectionSwapSpec) (backenddb.NativePublicationResult, error, bool) {
+	testNativeSwapWriteHook.mu.RLock()
+	fn := testNativeSwapWriteHook.fn
+	testNativeSwapWriteHook.mu.RUnlock()
+	if fn == nil {
+		return backenddb.NativePublicationResult{}, nil, false
+	}
+	return fn(swaps)
+}
+
+func classifyNativeSwapWriteOutcome(result backenddb.NativePublicationResult, err error) SwapCollectionsResult {
+	var outcome SwapCollectionsResult
+	if err == nil {
+		outcome.Published = true
+		return outcome
+	}
+	if result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) {
+		outcome.Published = true
+	} else if result.Assigned || result.Uncertain || errors.Is(err, ErrCommitAmbiguous) {
+		outcome.Ambiguous = true
+	}
+	return outcome
 }
 
 func validateCollectionSwapSpecs(swaps []CollectionSwapSpec) error {
@@ -165,6 +216,81 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, expectations)
 }
 
+// RollbackSwappedCollections conditionally and atomically reverses a published
+// swap batch (moving each Backup back onto Target and dropping the aborted
+// replacement) ONLY if every Target still matches the exact identity and
+// committed generation/root state captured in installed. Never falls back to an
+// unconditional overwrite; if any Target received a concurrent write or DDL
+// mutation, ErrTxnConflict is returned with all backups intact.
+func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwapInstalledState) error {
+	if m == nil || m.backingDB() == nil {
+		return fmt.Errorf("collections: nil manager")
+	}
+	if m.isClosing() {
+		return fmt.Errorf("collections: manager is closing")
+	}
+	if len(installed) == 0 {
+		return nil
+	}
+	bakPresent := 0
+	for _, st := range installed {
+		if st.Backup == "" {
+			return fmt.Errorf("%w: rollback state for %q has no backup name", ErrTxnConflict, st.Target)
+		}
+		_, err := m.OpenCollection(st.Backup)
+		if err == nil {
+			bakPresent++
+		} else if !errors.Is(err, ErrCollectionNotFound) {
+			return err
+		}
+	}
+	if bakPresent == 0 {
+		// None of the backup collections exist (for example, an ambiguous swap
+		// that failed before logical installation); nothing to roll back.
+		return nil
+	}
+	if bakPresent != len(installed) {
+		return fmt.Errorf("%w: partial swap backup state (%d/%d backups present)", ErrTxnConflict, bakPresent, len(installed))
+	}
+
+	reverseSpecs := make([]CollectionSwapSpec, len(installed))
+	expectations := make([]txnCollectionFreshnessExpectation, len(installed))
+	for i, st := range installed {
+		reverseSpecs[i] = CollectionSwapSpec{
+			Target:      st.Target,
+			Replacement: st.Backup,
+		}
+		if st.native {
+			expectations[i] = txnCollectionFreshnessExpectation{
+				active:                true,
+				name:                  st.Target,
+				nativeIncarnation:     st.nativeIncarnation,
+				nativeDocGen:          st.nativeDocGen,
+				nativeSchemaHash:      st.nativeSchemaHash,
+				nativeSchemaHashValid: st.nativeSchemaHashValid,
+			}
+		} else {
+			expectations[i] = txnCollectionFreshnessExpectation{
+				active:                 true,
+				name:                   st.Target,
+				skipLegacyDomainCheck:  true,
+				legacyIncarnation:      st.legacyIncarnation,
+				legacyPrimaryRoot:      st.legacyPrimaryRoot,
+				legacyCatalogHash:      st.legacyCatalogHash,
+				legacyCatalogHashValid: st.legacyCatalogHashValid,
+			}
+		}
+	}
+	res, err := m.swapCollectionsWithCommandWALIntentAndExpectations(reverseSpecs, nil, expectations)
+	if err != nil {
+		return err
+	}
+	if !res.Published {
+		return fmt.Errorf("%w: conditional rollback swap was not confirmed published", ErrCommitAmbiguous)
+	}
+	return nil
+}
+
 func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
 	for _, spec := range swaps {
 		if spec.Backup != "" {
@@ -204,7 +330,11 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
 		res, err := m.nativeJSON.swapCollectionsWithExpectations(swaps, expectations)
-		if (err == nil || res.Published || res.Ambiguous || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		// Emit catalog change events only after confirmed logical installation;
+		// ambiguous failures (e.g. WAL assigned before install) must not tell
+		// subscribers that the swap happened when the original catalog may still
+		// be live.
+		if (err == nil || res.Published || backenddb.CommitPublicationAccepted(err)) && csCaptured {
 			m.emitSwapCollectionChangeEvents(swaps)
 		}
 		return res, err
@@ -344,6 +474,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		targetIncarnation []byte
 		hasTargetInc      bool
 		targetVecVers     map[string][]byte
+		installedState    CollectionSwapInstalledState
 	}
 	loaded := make([]legacySwapLoaded, len(swaps))
 
@@ -578,18 +709,53 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		if item.hasReplDocGen {
 			setInline(systemCollectionDocumentGenerationKey(spec.Target), item.replDocGen)
 		}
+		newTargetRoots := make(map[string]uint64, len(newTargetRootNames))
+		var newTargetOverlays map[string][]uint64
 		for j, replRootName := range replRootNames {
 			newTargetRootName := newTargetRootNames[j]
 			if rootID, ok := item.replCat.roots[replRootName]; ok {
 				setInline(systemCollectionRootKey(newTargetRootName), encodeRootID(rootID))
+				newTargetRoots[newTargetRootName] = rootID
 			}
 			if overlay, ok := item.replCat.rootOverlays[replRootName]; ok && len(overlay) > 0 {
 				setInline(systemCollectionRootOverlayKey(newTargetRootName), encodeRootIDList(overlay))
+				if newTargetOverlays == nil {
+					newTargetOverlays = make(map[string][]uint64, len(item.replCat.rootOverlays))
+				}
+				newTargetOverlays[newTargetRootName] = overlay
 			}
 		}
 		for idxName, rawVer := range item.replVecVers {
 			setInline(nativeVectorVersionKey(spec.Target, idxName), rawVer)
 		}
+		installedCat := &collectionCatalog{
+			meta:            item.targetMeta,
+			primaryRootName: collectionPrimaryRootName(item.targetMeta.Name),
+			roots:           newTargetRoots,
+			rootOverlays:    newTargetOverlays,
+		}
+		var replInc uint64
+		if item.hasReplInc {
+			replInc, _ = nativeCatalogIdentityValue(item.replIncarnation, false)
+		}
+		catHash, fpErr := legacyCatalogFingerprint(installedCat)
+		if fpErr != nil {
+			return SwapCollectionsResult{}, fpErr
+		}
+		item.installedState = CollectionSwapInstalledState{
+			Target:                 spec.Target,
+			Backup:                 spec.Backup,
+			native:                 false,
+			legacyIncarnation:      replInc,
+			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
+			legacyCatalogHash:      catHash,
+			legacyCatalogHashValid: true,
+		}
+	}
+
+	installedStates := make([]CollectionSwapInstalledState, len(loaded))
+	for i := range loaded {
+		installedStates[i] = loaded[i].installedState
 	}
 
 	entries := make([]systemTargetEntry, 0, len(entryMap))
@@ -665,7 +831,8 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		} else if errors.Is(publishErr, ErrCommitAmbiguous) {
 			outcome.Ambiguous = true
 		}
-		if replay == nil && (publishErr == nil || outcome.Published || outcome.Ambiguous) && csCaptured {
+		outcome.Installed = installedStates
+		if replay == nil && (publishErr == nil || outcome.Published) && csCaptured {
 			m.emitSwapCollectionChangeEvents(swaps)
 		}
 	}()
@@ -1045,23 +1212,42 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		return false, nil, SwapCollectionsResult{}, errors.Join(err, cancelPrivateNativePublication(native))
 	}
 
-	result, err := m.db.WriteNativePublication(native, intent, false)
+	installedStates := make([]CollectionSwapInstalledState, len(inputs))
+	for i := range inputs {
+		in := &inputs[i]
+		schemaHash, fpErr := collectionMetaSchemaFingerprint(in.newTargetMeta)
+		if fpErr != nil {
+			return false, nil, SwapCollectionsResult{}, errors.Join(fpErr, cancelPrivateNativePublication(native))
+		}
+		installedStates[i] = CollectionSwapInstalledState{
+			Target:                in.spec.Target,
+			Backup:                in.spec.Backup,
+			native:                true,
+			nativeIncarnation:     in.replacement.incarnation,
+			nativeDocGen:          in.replacement.documentGeneration,
+			nativeSchemaHash:      schemaHash,
+			nativeSchemaHashValid: true,
+		}
+	}
+
+	var result backenddb.NativePublicationResult
+	if hookRes, hookErr, fired := runTestNativeSwapWriteHook(swaps); fired {
+		result = hookRes
+		err = hookErr
+	} else {
+		result, err = m.db.WriteNativePublication(native, intent, false)
+	}
 	if !result.Consumed {
 		err = errors.Join(err, cancelPrivateNativePublication(native))
 	}
+	outcome = classifyNativeSwapWriteOutcome(result, err)
 	if err == nil {
-		outcome.Published = true
 		if hookRes, hookErr, fired := runTestSwapAfterPublishErrHook(true, swaps); fired && hookErr != nil {
 			outcome = hookRes
 			err = hookErr
 		}
-	} else {
-		if result.Assigned || result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) {
-			outcome.Published = true
-		} else if result.Uncertain || errors.Is(err, ErrCommitAmbiguous) {
-			outcome.Ambiguous = true
-		}
 	}
+	outcome.Installed = installedStates
 
 	allNames := swapCollectionAllNames(swaps)
 	if err == nil || outcome.Published || outcome.Ambiguous {

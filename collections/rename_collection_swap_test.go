@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -819,54 +820,46 @@ func TestSwapCollections_CommandWALEncodeDecodeAndReplay(t *testing.T) {
 		t.Fatalf("overlapping names err=%v, want ErrCorrupt", err)
 	}
 
-	// Verify WAL replay via CommandKindCatalogSwapCollections.
+	// Verify CommandWAL recovery actually replays an unapplied
+	// CommandKindCatalogSwapCollections frame (plus an idempotent repeat frame)
+	// and advances AppliedCommandLSN.
 	dir := t.TempDir()
-	db, err := backenddb.Open(backenddb.Options{
-		Dir:                    dir,
-		Durability:             backenddb.DurabilityDurable,
-		DisableBackgroundPrune: true,
-	})
-	if err != nil {
-		t.Fatalf("backenddb.Open: %v", err)
+	if err := saveCollectionCommandWALFormat(dir); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
 	}
-	mgr := NewCollectionManager(db)
-	for _, name := range []string{"t1", "r1", "t2", "r2"} {
-		if _, err := mgr.CreateCollection(&CollectionMeta{
-			Name:    name,
-			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
-		}); err != nil {
-			t.Fatalf("CreateCollection %s: %v", name, err)
-		}
-		c, _ := mgr.OpenCollection(name)
-		if _, err := c.Insert([]byte("k1"), []byte(fmt.Sprintf(`{"name":%q}`, name))); err != nil {
-			t.Fatalf("Insert %s: %v", name, err)
-		}
-	}
-	res, err := mgr.SwapCollections([]CollectionSwapSpec{
-		{Target: "t1", Replacement: "r1", Backup: "b1"},
-		{Target: "t2", Replacement: "r2"},
-	})
-	if err != nil || !res.Published {
-		t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
-	}
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("mgr.Close: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("db.Close: %v", err)
-	}
+	t1Meta := CollectionMeta{Name: "t1", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	r1Meta := CollectionMeta{Name: "r1", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	t2Meta := CollectionMeta{Name: "t2", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	r2Meta := CollectionMeta{Name: "r2", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
 
-	// Reopen and verify persisted state survived cleanly.
-	db2, err := backenddb.Open(backenddb.Options{
-		Dir:                    dir,
-		Durability:             backenddb.DurabilityDurable,
-		DisableBackgroundPrune: true,
-	})
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
+	makeInsert := func(name string) []byte {
+		p, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, []commitlog.CollectionDocument{
+			{ID: []byte("k1"), Document: []byte(fmt.Sprintf(`{"name":%q}`, name))},
+		})
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload(%s): %v", name, err)
+		}
+		return p
 	}
-	defer func() { _ = db2.Close() }()
-	mgr2 := NewCollectionManager(db2)
+	writeCollectionCommandWALFrame(t, dir, 1, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, t1Meta))
+	writeCollectionCommandWALFrame(t, dir, 2, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("t1"))
+	writeCollectionCommandWALFrame(t, dir, 3, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, r1Meta))
+	writeCollectionCommandWALFrame(t, dir, 4, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("r1"))
+	writeCollectionCommandWALFrame(t, dir, 5, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, t2Meta))
+	writeCollectionCommandWALFrame(t, dir, 6, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("t2"))
+	writeCollectionCommandWALFrame(t, dir, 7, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, r2Meta))
+	writeCollectionCommandWALFrame(t, dir, 8, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("r2"))
+	writeCollectionCommandWALFrame(t, dir, 9, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+	// Idempotent replay of a second swap frame when replacements are already
+	// moved must still advance AppliedCommandLSN without failing recovery.
+	writeCollectionCommandWALFrame(t, dir, 10, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+
+	reopen := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = reopen.Close() }()
+	if got := reopen.State().AppliedCommandLSN; got != 10 {
+		t.Fatalf("AppliedCommandLSN=%d, want 10", got)
+	}
+	mgr2 := NewCollectionManager(reopen)
 	defer func() { _ = mgr2.Close() }()
 
 	checkDoc := func(colName, wantSub string) {
@@ -885,7 +878,7 @@ func TestSwapCollections_CommandWALEncodeDecodeAndReplay(t *testing.T) {
 	checkDoc("t2", `"r2"`)
 	for _, gone := range []string{"r1", "r2"} {
 		if _, err := mgr2.OpenCollection(gone); !errors.Is(err, ErrCollectionNotFound) {
-			t.Fatalf("%s should be gone after swap, err=%v", gone, err)
+			t.Fatalf("%s should be gone after swap WAL replay, err=%v", gone, err)
 		}
 	}
 }
@@ -1110,4 +1103,192 @@ func TestLegacyIdentityOnlyFreshness_RejectsDropAndRecreateBeforeFirstTouch(t *t
 			t.Fatalf("swapped items k1 = (%q, %v), want repl", got, err)
 		}
 	})
+}
+
+func TestSwapCollections_AssignedWithoutLogicalInstallIsAmbiguousAndEmitsNoChangeEvents(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"amb_t", "amb_r"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+		c, _ := mgr.OpenCollection(name)
+		if _, err := c.Insert([]byte("k1"), []byte(fmt.Sprintf(`{"src":%q}`, name))); err != nil {
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	defer cancelWatch()
+	cs, err := mgr.Watch(watchCtx, WatchOptions{BufferSize: 16})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Simulate WAL assignment failing before logical installation.
+	simErr := errors.New("simulated pre-install WAL assignment failure")
+	testNativeSwapWriteHook.mu.Lock()
+	prev := testNativeSwapWriteHook.fn
+	testNativeSwapWriteHook.fn = func(swaps []CollectionSwapSpec) (backenddb.NativePublicationResult, error, bool) {
+		return backenddb.NativePublicationResult{
+			Assigned:         true,
+			LogicalInstalled: false,
+			Uncertain:        true,
+		}, simErr, true
+	}
+	testNativeSwapWriteHook.mu.Unlock()
+	defer func() {
+		testNativeSwapWriteHook.mu.Lock()
+		testNativeSwapWriteHook.fn = prev
+		testNativeSwapWriteHook.mu.Unlock()
+	}()
+
+	res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+		Target:      "amb_t",
+		Replacement: "amb_r",
+		Backup:      "amb_bak",
+	}})
+	if !errors.Is(err, simErr) {
+		t.Fatalf("err = %v, want %v", err, simErr)
+	}
+	if res.Published {
+		t.Fatalf("Assigned=true, LogicalInstalled=false must NOT report Published=true: %+v", res)
+	}
+	if !res.Ambiguous {
+		t.Fatalf("Assigned=true, LogicalInstalled=false must report Ambiguous=true: %+v", res)
+	}
+	// No change-stream events should be emitted for an unconfirmed ambiguous swap.
+	if ev, ok, evErr := cs.TryNext(); evErr != nil || ok {
+		t.Fatalf("unexpected change-stream event on ambiguous pre-install failure: ev=%+v ok=%v err=%v", ev, ok, evErr)
+	}
+	// RollbackSwappedCollections must be a clean no-op when the swap never installed.
+	if rbErr := mgr.RollbackSwappedCollections(res.Installed); rbErr != nil {
+		t.Fatalf("RollbackSwappedCollections on uninstalled swap: %v", rbErr)
+	}
+	origCol, err := mgr.OpenCollection("amb_t")
+	if err != nil {
+		t.Fatalf("OpenCollection amb_t: %v", err)
+	}
+	got, err := origCol.Get([]byte("k1"))
+	if err != nil || !bytes.Contains(got, []byte(`"amb_t"`)) {
+		t.Fatalf("amb_t k1 = (%q, %v), want amb_t", got, err)
+	}
+}
+
+func TestLegacyFreshness_SecondManagerOnSameDBAllowsUnchangedRenameAndSwap(t *testing.T) {
+	mgr1, _, cleanup := openSwapTestManager(t, true)
+	defer cleanup()
+	mgr2 := NewCollectionManager(mgr1.db)
+	defer func() { _ = mgr2.Close() }()
+
+	for _, name := range []string{"shared_a", "shared_b", "shared_b_repl"} {
+		if _, err := mgr1.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+		c, _ := mgr1.OpenCollection(name)
+		if _, err := c.Insert([]byte("k1"), []byte(fmt.Sprintf(`{"name":%q}`, name))); err != nil {
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+
+	tx, err := mgr1.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+	if _, err := tx.Get("shared_a", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get shared_a: %v", err)
+	}
+	if _, err := tx.Get("shared_b", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get shared_b: %v", err)
+	}
+
+	// Publishing through a second CollectionManager on the same backing DB must
+	// validate the legacy write domain against tx's owning manager (mgr1).
+	if err := mgr2.RenameCollectionIfTxFresh(tx, "shared_a", "shared_a_renamed", false, true); err != nil {
+		t.Fatalf("mgr2.RenameCollectionIfTxFresh unchanged collection failed: %v", err)
+	}
+	res, err := mgr2.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+		Target:               "shared_b",
+		Replacement:          "shared_b_repl",
+		Backup:               "shared_b_bak",
+		RequireSnapshotFresh: true,
+	}})
+	if err != nil || !res.Published {
+		t.Fatalf("mgr2.SwapCollectionsIfTxFresh unchanged collection failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestRollbackSwappedCollections_RefusesOverwriteAfterDirectWrite(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			for _, name := range []string{"rb_t", "rb_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			tCol, _ := mgr.OpenCollection("rb_t")
+			rCol, _ := mgr.OpenCollection("rb_r")
+			if _, err := tCol.Insert([]byte("k1"), []byte(`{"state":"orig"}`)); err != nil {
+				t.Fatalf("insert orig: %v", err)
+			}
+			if _, err := rCol.Insert([]byte("k1"), []byte(`{"state":"repl"}`)); err != nil {
+				t.Fatalf("insert repl: %v", err)
+			}
+
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:      "rb_t",
+				Replacement: "rb_r",
+				Backup:      "rb_bak",
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+			}
+
+			// Direct collection writer opens swapped target and writes an
+			// acknowledged document before rollback runs.
+			liveCol, err := mgr.OpenCollection("rb_t")
+			if err != nil {
+				t.Fatalf("OpenCollection rb_t: %v", err)
+			}
+			if _, err := liveCol.Insert([]byte("direct_k2"), []byte(`{"state":"acknowledged_direct_write"}`)); err != nil {
+				t.Fatalf("direct insert: %v", err)
+			}
+
+			// Conditional rollback must refuse to discard the acknowledged write
+			// and must retain the backup collection.
+			if rbErr := mgr.RollbackSwappedCollections(res.Installed); !errors.Is(rbErr, ErrTxnConflict) {
+				t.Fatalf("RollbackSwappedCollections after direct write = %v, want ErrTxnConflict", rbErr)
+			}
+			checkCol, err := mgr.OpenCollection("rb_t")
+			if err != nil {
+				t.Fatalf("OpenCollection rb_t after refused rollback: %v", err)
+			}
+			got, err := checkCol.Get([]byte("direct_k2"))
+			if err != nil || !bytes.Contains(got, []byte("acknowledged_direct_write")) {
+				t.Fatalf("acknowledged direct write was lost: (%q, %v)", got, err)
+			}
+			if _, err := mgr.OpenCollection("rb_bak"); err != nil {
+				t.Fatalf("expected backup rb_bak retained after refused rollback: %v", err)
+			}
+		})
+	}
 }

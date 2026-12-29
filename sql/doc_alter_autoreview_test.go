@@ -1563,3 +1563,112 @@ func TestDocAlter_PostPublicationSwapErrorReconcilesOriginalTable(t *testing.T) 
 		})
 	}
 }
+
+func TestDocAlter_BackupEnforcesRLSPolicyAndDirectWriteRefusesRollbackOverwrite(t *testing.T) {
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE rls_alter_tbl (id INT, tenant_id TEXT, secret TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO rls_alter_tbl (id, tenant_id, secret) VALUES (1, 'tenant_a', 'top_secret_a')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE rls_alter_tbl ADD COLUMN extra TEXT`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER TABLE: %v", err)
+	}
+
+	// Enable RLS on the live table right before SwapCollectionsIfTxFresh runs so
+	// txn_ddl must bind the live policy onto the backup collection BEFORE the
+	// swap makes the backup visible.
+	restorePreSwap := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+		if table == "rls_alter_tbl" {
+			mgr.SetCollectionRLSPolicy(table, collections.RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+			})
+		}
+	})
+	defer restorePreSwap()
+
+	var (
+		checkedBackupRLS atomic.Bool
+		backupName       string
+		rlsErr           error
+	)
+	simErr := errors.New("simulated post-publish failure after direct write")
+	restore := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+		if len(swaps) != 1 || swaps[0].Backup == "" {
+			return collections.SwapCollectionsResult{Published: true}, simErr
+		}
+		backupName = swaps[0].Backup
+		// 1. Verify cross-tenant read on the live backup collection is denied by RLS.
+		bakCol, oErr := mgr.OpenCollection(backupName)
+		if oErr != nil {
+			rlsErr = fmt.Errorf("OpenCollection backup: %w", oErr)
+		} else {
+			tenantBCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "tenant_b"})
+			var leaked int
+			_, scanErr := bakCol.ScanBorrowedDocumentsRangeFuncContext(tenantBCtx, collections.PrimaryKeyRangeScanOptions{}, 100, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				leaked++
+				return true, nil
+			})
+			if scanErr != nil {
+				rlsErr = fmt.Errorf("ScanDocuments backup tenant_b: %w", scanErr)
+			} else if leaked != 0 {
+				rlsErr = fmt.Errorf("cross-tenant read on backup %q leaked %d row(s)", backupName, leaked)
+			}
+			checkedBackupRLS.Store(true)
+		}
+		// 2. Simulate a direct collection writer acknowledging a write on the
+		// newly visible target before rollback runs.
+		liveTarget, tErr := mgr.OpenCollection("rls_alter_tbl")
+		if tErr == nil {
+			tenantACtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "tenant_a"})
+			_, _ = liveTarget.InsertContext(tenantACtx, []byte("direct_ack"), []byte(`{"id":99,"tenant_id":"tenant_a","secret":"acknowledged_direct"}`))
+		}
+		return collections.SwapCollectionsResult{Published: true}, simErr
+	})
+	defer restore()
+
+	commitErr := tx.Commit()
+	if !checkedBackupRLS.Load() {
+		t.Fatalf("expected hook to inspect backup RLS (commitErr=%v)", commitErr)
+	}
+	if rlsErr != nil {
+		t.Fatalf("backup RLS check failed: %v", rlsErr)
+	}
+	// Commit must surface BOTH the original error AND the incomplete-rollback
+	// reconciliation error (never silently discarding the acknowledged write).
+	if !errors.Is(commitErr, simErr) {
+		t.Fatalf("commitErr = %v, want to wrap original %v", commitErr, simErr)
+	}
+	if !errors.Is(commitErr, collections.ErrTxnConflict) || !strings.Contains(commitErr.Error(), "incomplete rollback") {
+		t.Fatalf("commitErr = %v, want incomplete rollback + ErrTxnConflict", commitErr)
+	}
+	// The direct writer's acknowledged document must be preserved on rls_alter_tbl.
+	liveCol, err := mgr.OpenCollection("rls_alter_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection rls_alter_tbl: %v", err)
+	}
+	tenantACtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "tenant_a"})
+	gotDoc, err := liveCol.GetContext(tenantACtx, []byte("direct_ack"))
+	if err != nil || !strings.Contains(string(gotDoc), "acknowledged_direct") {
+		t.Fatalf("acknowledged direct write was discarded: (%q, %v)", gotDoc, err)
+	}
+	// Backup must remain retained and still enforce RLS.
+	bakCol, err := mgr.OpenCollection(backupName)
+	if err != nil {
+		t.Fatalf("expected backup %q retained after refused rollback: %v", backupName, err)
+	}
+	if !bakCol.RLSPolicy().Enabled {
+		t.Fatalf("retained backup %q lost its RLS policy", backupName)
+	}
+}

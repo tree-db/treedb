@@ -1858,14 +1858,20 @@ func copyShortPtr(dst, src unsafe.Pointer, n int) {
 // fallback, it honors fastPredAlwaysTrue so FilterOnlyColumns whose value slices
 // were legitimately omitted by zone metadata remain satisfied.
 func evalColumnarFastFilterMaskNoLUT(
+	ctx context.Context,
 	batch *collections.ProjectedColumnBatch,
 	preds []columnarFastPred,
 	dstRows []int,
 	semantics NullSemantics,
-) ([]int, bool) {
+) ([]int, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
 	n := batch.Rows
 	if n == 0 {
-		return dstRows[:0], true
+		return dstRows[:0], true, nil
 	}
 	var activeStack [16]int
 	var active []int
@@ -1877,40 +1883,45 @@ func evalColumnarFastFilterMaskNoLUT(
 	for i := range preds {
 		p := &preds[i]
 		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
-			return nil, false
+			return nil, false, nil
 		}
 		if fastPredAlwaysTrue(batch, p, semantics) {
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		if !isNullPredKind(p.kind) && (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
-			return nil, false
+			return nil, false, nil
 		}
 		switch p.kind {
 		case colPredIsNull, colPredIsNotNull:
 			if (col.Valid != nil && len(col.Valid) < n) || (col.Missing != nil && len(col.Missing) < n) {
-				return nil, false
+				return nil, false, nil
 			}
 		case colPredIntEq, colPredIntNeq, colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte, colPredIntIn:
 			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
-				return nil, false
+				return nil, false, nil
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			if !isDictStringColumn(col, n) && !(col.Kind == collections.ProjectedColumnString && len(col.Strings) == n) {
-				return nil, false
+				return nil, false, nil
 			}
 		default:
-			return nil, false
+			return nil, false, nil
 		}
 		active = append(active, i)
 	}
 	if len(active) == 0 {
-		return fillAllVisibleRowIndices(batch, dstRows), true
+		return fillAllVisibleRowIndices(batch, dstRows), true, nil
 	}
 
 	out := dstRows[:0]
 	vis := batch.Visible
 	for r := 0; r < n; r++ {
+		if r&1023 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
 		if vis != nil && !vis[r] {
 			continue
 		}
@@ -1976,7 +1987,7 @@ func evalColumnarFastFilterMaskNoLUT(
 			out = append(out, r)
 		}
 	}
-	return out, true
+	return out, true, nil
 }
 
 func evalDictPredBytes(b []byte, p *columnarFastPred) bool {
@@ -18911,6 +18922,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		var dictFilterLUT []uint8
 		if cp.filterExpr != nil && !allPredsTrue {
 			pushedDictFilter := false
+			partLUTsBudgetFailed := false
 			if sameColDictFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
 				sc := &batch.Columns[plan.strKeySlot]
 				dictLen := radixDictLen(sc)
@@ -18947,6 +18959,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
 								return err
 							}
+							partLUTsBudgetFailed = true
 							ok = false
 						}
 						if impossible {
@@ -19003,29 +19016,35 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
 						fastMatched = true
-					} else if luts, order, allTrue, impossible, ok := ws.partLUTs.evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics); ok {
-						if impossible {
-							return nil
-						}
-						if allTrue || len(order) == 0 {
-							if hasResidualFilter {
-								matched = fillAllVisibleRowIndices(batch, ws.selRows[:0])
-								ws.selRows = matched[:0]
-							} else {
-								filtered = false
+					} else if !partLUTsBudgetFailed {
+						if luts, order, allTrue, impossible, ok := ws.partLUTs.evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics); ok {
+							if impossible {
+								return nil
 							}
-						} else {
-							matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
-							ws.selRows = matched[:0]
-						}
-						fastMatched = true
-					} else if err := ws.partLUTs.takeBudgetErr(); err != nil {
-						if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
-							return err
+							if allTrue || len(order) == 0 {
+								if hasResidualFilter {
+									matched = fillAllVisibleRowIndices(batch, ws.selRows[:0])
+									ws.selRows = matched[:0]
+								} else {
+									filtered = false
+								}
+							} else {
+								matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
+								ws.selRows = matched[:0]
+							}
+							fastMatched = true
+						} else if err := ws.partLUTs.takeBudgetErr(); err != nil {
+							if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
+								return err
+							}
 						}
 					}
 					if !fastMatched {
-						if rows, ok := evalColumnarFastFilterMaskNoLUT(batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics); ok {
+						rows, ok, err := evalColumnarFastFilterMaskNoLUT(ctx, batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics)
+						if err != nil {
+							return err
+						}
+						if ok {
 							matched = rows
 							ws.selRows = matched[:0]
 							fastMatched = true

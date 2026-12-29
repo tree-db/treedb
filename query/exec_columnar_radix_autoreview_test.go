@@ -377,13 +377,22 @@ func TestEvalColumnarFastFilterMaskNoLUTPreservesAlwaysTrueOmittedFilterOnlyColu
 		t.Fatalf("expected ErrMemoryLimitExceeded from takeBudgetErr, got %v", err)
 	}
 
-	got, ok := evalColumnarFastFilterMaskNoLUT(batch, preds, nil, NullSemanticsSQL)
+	got, ok, err := evalColumnarFastFilterMaskNoLUT(context.Background(), batch, preds, nil, NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("unexpected error from evalColumnarFastFilterMaskNoLUT: %v", err)
+	}
 	if !ok {
 		t.Fatalf("expected evalColumnarFastFilterMaskNoLUT to succeed")
 	}
 	want := []int{1, 3}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("matched rows = %v, want %v", got, want)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := evalColumnarFastFilterMaskNoLUT(canceledCtx, batch, preds, nil, NullSemanticsSQL); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from evalColumnarFastFilterMaskNoLUT, got %v", err)
 	}
 }
 
@@ -494,6 +503,254 @@ func TestPreFilterReclaimLUTShrinkRespectsMaxMemAndGranuleFallbackCachesPerPart(
 		// Granule 3 exceeds maxScan=5 -> scan-limit accounting must still fire.
 		if _, err := fn(0, batch); !errors.Is(err, ErrScanLimitExceeded) {
 			t.Fatalf("granule 3: err=%v, want ErrScanLimitExceeded", err)
+		}
+	})
+
+	t.Run("prefilter_retries_fresh_when_oversized_buffer_blocks_shrink", func(t *testing.T) {
+		makeDictCol := func(name string, n int) collections.ProjectedColumnSlice {
+			var arena []byte
+			offs := make([]uint32, n+1)
+			for i := 0; i < n; i++ {
+				offs[i] = uint32(len(arena))
+				arena = append(arena, fmt.Sprintf("v-%04d", i)...)
+			}
+			offs[n] = uint32(len(arena))
+			return collections.ProjectedColumnSlice{
+				Name:         name,
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1},
+			}
+		}
+		preds := []columnarFastPred{
+			{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+			{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+		}
+		for _, mode := range []string{"whole_part", "granule"} {
+			t.Run(mode, func(t *testing.T) {
+				var curMem atomic.Int64
+				pf := &columnarPreFilterSpec{
+					preCols:   []string{"c0", "c1"},
+					prePreds:  preds,
+					fullPreds: preds,
+					semantics: NullSemanticsSQL,
+					workers:   make([]columnarPreFilterWorkerState, 1),
+				}
+				// Cap 100 bytes: seed slot 0 with an 80-byte reused buffer so shrinking to 32 bytes
+				// requires 80+32=112 > 100 headroom, and a second 64-byte LUT cannot fit without
+				// discarding old buffers and retrying fresh (32 + 64 = 96 <= 100).
+				pf.setMemoryBudget(&curMem, 100)
+				pf.setFailOpenOnBudget(false)
+				defer pf.release()
+
+				ws := &pf.workers[0]
+				big := make([]uint8, 80)
+				ws.lutBufs = [][]uint8{big, nil}
+				ws.lutBufAcc = []int64{int64(cap(big)), 0}
+				curMem.Store(int64(cap(big)))
+
+				batch := &collections.ProjectedColumnBatch{
+					Rows:       2,
+					PartIdx:    1,
+					Generation: 9,
+					PartID:     99,
+					Columns: []collections.ProjectedColumnSlice{
+						makeDictCol("c0", 32),
+						makeDictCol("c1", 64),
+					},
+				}
+
+				var keep bool
+				var err error
+				if mode == "whole_part" {
+					fn := pf.makePreFilterFn(context.Background(), nil, 0, nil)
+					keep, err = fn(0, batch, nil)
+				} else {
+					fn := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+					keep, err = fn(0, batch)
+				}
+				if err != nil || !keep {
+					t.Fatalf("%s: expected fresh retry to succeed under 100B cap, got keep=%v err=%v curMem=%d", mode, keep, err, curMem.Load())
+				}
+				if curMem.Load() <= 0 || curMem.Load() > 100 {
+					t.Fatalf("%s: curMem=%d out of (0, 100]", mode, curMem.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("whole_part_prefilter_fail_open_releases_partial_luts", func(t *testing.T) {
+		makeDictCol := func(name string, n int) collections.ProjectedColumnSlice {
+			var arena []byte
+			offs := make([]uint32, n+1)
+			for i := 0; i < n; i++ {
+				offs[i] = uint32(len(arena))
+				arena = append(arena, fmt.Sprintf("v-%04d", i)...)
+			}
+			offs[n] = uint32(len(arena))
+			return collections.ProjectedColumnSlice{
+				Name:         name,
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1},
+			}
+		}
+		preds := []columnarFastPred{
+			{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+			{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("v-000")},
+		}
+		var curMem atomic.Int64
+		pf := &columnarPreFilterSpec{
+			preCols:   []string{"c0", "c1"},
+			prePreds:  preds,
+			fullPreds: preds,
+			semantics: NullSemanticsSQL,
+			workers:   make([]columnarPreFilterWorkerState, 1),
+		}
+		// 60 + 60 = 120 > 100: c0 allocates 60B then c1 fails; fail-open must release c0.
+		pf.setMemoryBudget(&curMem, 100)
+		pf.setFailOpenOnBudget(true)
+		defer pf.release()
+
+		fn := pf.makePreFilterFn(context.Background(), nil, 0, nil)
+		batch := &collections.ProjectedColumnBatch{
+			Rows:       2,
+			PartIdx:    0,
+			Generation: 5,
+			PartID:     11,
+			Columns: []collections.ProjectedColumnSlice{
+				makeDictCol("c0", 60),
+				makeDictCol("c1", 60),
+			},
+		}
+		keepGranules := []bool{false, false}
+		keep, err := fn(0, batch, keepGranules)
+		if err != nil || !keep || !keepGranules[0] || !keepGranules[1] {
+			t.Fatalf("whole-part fail-open: keep=%v keepGranules=%v err=%v", keep, keepGranules, err)
+		}
+		if curMem.Load() != 0 {
+			t.Fatalf("whole-part fail-open leaked partial LUT bytes: curMem=%d want 0", curMem.Load())
+		}
+	})
+
+	t.Run("part_lut_cache_avoids_rebuilding_non_fitting_set_allows_subsets_and_recovers_after_transient_contention", func(t *testing.T) {
+		makeDictCol := func(name string, n int) collections.ProjectedColumnSlice {
+			var arena []byte
+			offs := make([]uint32, n+1)
+			for i := 0; i < n; i++ {
+				offs[i] = uint32(len(arena))
+				arena = append(arena, fmt.Sprintf("v-%04d", i)...)
+			}
+			offs[n] = uint32(len(arena))
+			return collections.ProjectedColumnSlice{
+				Name:         name,
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1},
+			}
+		}
+		zonePreds := []collections.ColumnZonePredicate{
+			{Column: "c0", Op: collections.ColumnZoneOpEq, IsString: true, StrVal: "v-0000"},
+			{Column: "c1", Op: collections.ColumnZoneOpEq, IsString: true, StrVal: "v-0000"},
+		}
+		preds := []columnarFastPred{
+			{slotIdx: 0, kind: colPredDictEq, strVal: []byte("v-0000")},
+			{slotIdx: 1, kind: colPredDictEq, strVal: []byte("v-0000")},
+		}
+		bindColumnarFastPredsToZone(preds, []string{"c0", "c1"}, zonePreds)
+		if preds[0].zonePredIdx <= 0 || preds[1].zonePredIdx <= 0 {
+			t.Fatalf("expected zonePredIdx bound for both preds, got %d %d", preds[0].zonePredIdx, preds[1].zonePredIdx)
+		}
+
+		// 1. Non-fitting active set {c0(60), c1(60)} (120B > 100B cap):
+		// must fail fast without building partial LUTs, yet allow subset {0} (60B <= 100B) when c1 is always-true,
+		// and preserve cached subset {0} when a later block needs {0,1} again.
+		var curMem atomic.Int64
+		var cache columnarPartLUTCache
+		cache.setMemoryBudget(&curMem, 100)
+		defer cache.release()
+
+		bothActive := &collections.ProjectedColumnBatch{
+			Rows:       2,
+			PartIdx:    0,
+			Generation: 12,
+			PartID:     34,
+			Columns: []collections.ProjectedColumnSlice{
+				makeDictCol("c0", 60),
+				makeDictCol("c1", 60),
+			},
+		}
+		if _, _, _, _, ok := cache.evalActiveLUTs(bothActive, preds, NullSemanticsSQL); ok {
+			t.Fatalf("expected both-active block (120B) to exceed 100B cap")
+		}
+		if err := cache.takeBudgetErr(); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", err)
+		}
+		if curMem.Load() != 0 {
+			t.Fatalf("partial LUT allocated on non-fitting evalActiveLUTs: curMem=%d", curMem.Load())
+		}
+
+		// Block with c1 always-true only needs c0 (60B <= 100B): must succeed!
+		onlyC0Active := *bothActive
+		onlyC0Active.AlwaysTrueZoneMask = 1 << 1
+		luts, order, allTrue, impossible, ok := cache.evalActiveLUTs(&onlyC0Active, preds, NullSemanticsSQL)
+		if !ok || allTrue || impossible || len(order) != 1 || order[0] != 0 || len(luts[0]) != 60 {
+			t.Fatalf("subset block failed: ok=%v allTrue=%v impossible=%v order=%v", ok, allTrue, impossible, order)
+		}
+		c0Acc := curMem.Load()
+		if c0Acc != 60 {
+			t.Fatalf("unexpected curMem for c0 subset: %d want 60", c0Acc)
+		}
+
+		// Subsequent both-active block skips immediately without evicting cached c0 LUT.
+		if _, _, _, _, ok := cache.evalActiveLUTs(bothActive, preds, NullSemanticsSQL); ok {
+			t.Fatalf("expected repeated both-active block to skip under 100B cap")
+		}
+		if err := cache.takeBudgetErr(); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on repeated both-active block, got %v", err)
+		}
+		if curMem.Load() != c0Acc || !cache.valid || len(cache.luts[0]) != 60 {
+			t.Fatalf("skipping non-fitting block corrupted cached subset LUT: curMem=%d want %d valid=%v", curMem.Load(), c0Acc, cache.valid)
+		}
+
+		// 2. Transient contention from another worker must NOT permanently blacklist {c0(32), c1(32)} under 100B cap.
+		var sharedMem atomic.Int64
+		sharedMem.Store(50) // peer worker temporarily holds 50B
+		var transientCache columnarPartLUTCache
+		transientCache.setMemoryBudget(&sharedMem, 100)
+		defer transientCache.release()
+
+		fittingBatch := &collections.ProjectedColumnBatch{
+			Rows:       2,
+			PartIdx:    1,
+			Generation: 12,
+			PartID:     35,
+			Columns: []collections.ProjectedColumnSlice{
+				makeDictCol("c0", 32),
+				makeDictCol("c1", 32),
+			},
+		}
+		if _, _, _, _, ok := transientCache.evalActiveLUTs(fittingBatch, preds, NullSemanticsSQL); ok {
+			t.Fatalf("expected transient contention to reject fitting batch while peer holds 50B")
+		}
+		if err := transientCache.takeBudgetErr(); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded under transient contention, got %v", err)
+		}
+		if sharedMem.Load() != 50 {
+			t.Fatalf("transient contention leaked partial LUT bytes: sharedMem=%d want 50", sharedMem.Load())
+		}
+		if transientCache.hasNoFitMask(1, 12, 35, 0b11) {
+			t.Fatalf("transient contention must NOT record permanent noFitMask for fitting predicates")
+		}
+
+		// Peer releases its 50B -> next block on the SAME part must succeed with LUTs!
+		sharedMem.Add(-50)
+		luts2, order2, allTrue2, impossible2, ok2 := transientCache.evalActiveLUTs(fittingBatch, preds, NullSemanticsSQL)
+		if !ok2 || allTrue2 || impossible2 || len(order2) != 2 || len(luts2[0]) != 32 || len(luts2[1]) != 32 {
+			t.Fatalf("expected recovery after transient contention cleared: ok=%v allTrue=%v impossible=%v order=%v", ok2, allTrue2, impossible2, order2)
 		}
 	})
 }

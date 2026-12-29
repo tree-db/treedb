@@ -2882,6 +2882,38 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload from scalar subquery = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #57 (Codex P2 PRRT_kwDOWSOVKs7J5F14): Preserve decoded JSON provenance through MIN/MAX aggregates and value-preserving window functions.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT 230, MIN(payload) FROM json_sel_src_v WHERE id = 2`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 231, MAX(payload) FROM json_sel_src_v WHERE id = 1`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 232, MIN(payload) FROM json_sel_src_v WHERE id IN (1, 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 233, MAX(payload) FROM json_sel_src_v WHERE id IN (1, 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 245, FIRST_VALUE(payload) OVER (ORDER BY id) FROM json_sel_src_v WHERE id = 2`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 240, LAG(payload) OVER (ORDER BY id) FROM json_sel_src_v WHERE id IN (1, 2)`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("agg/window JSON %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{230, `"123"`},
+				{231, `"hello"`},
+				{232, `"123"`},
+				{233, `"hello"`},
+				{247, `"123"`},
+				{242, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from agg/window = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			if got, ok := readDstPayload(241); ok {
+				t.Fatalf("json_sel_dst(241).payload from LAG = %q, want NULL", got)
+			}
 		})
 	}
 }

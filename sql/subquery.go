@@ -2079,6 +2079,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			copy(newJSONB, src.asJSONBCols)
 			src.asJSONBCols = newJSONB
 		}
+		if len(src.decodedJSONCols) > 0 {
+			newDec := make([]bool, len(src.decodedJSONCols), len(src.columns))
+			copy(newDec, src.decodedJSONCols)
+			src.decodedJSONCols = newDec
+		}
 		winScope := src.exprTypeScope()
 		for wIdx, we := range winPlan.exprs {
 			colIdx, ok := src.colIndex[winPlan.names[wIdx]]
@@ -2089,6 +2094,19 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			setMemScalarType(&src.scalarTypes, colIdx, sqlTypeToMemScalarString(wt))
 			if wt.IsJSONScalar() {
 				markAsPGArrayCol(&src.asJSONBCols, colIdx)
+			}
+			if we != nil && we.Func != nil && len(we.Func.Args) >= 1 {
+				switch strings.ToUpper(we.Func.Name) {
+				case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "MIN", "MAX":
+					if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) {
+						markAsPGArrayCol(&src.decodedJSONCols, colIdx)
+					}
+				case "LAG", "LEAD":
+					if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) &&
+						(len(we.Func.Args) < 3 || exprIsJSON(we.Func.Args[2], src.isDecodedJSONIdent)) {
+						markAsPGArrayCol(&src.decodedJSONCols, colIdx)
+					}
+				}
 			}
 		}
 	}
@@ -6879,6 +6897,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))
+			if exprIsJSON(key.expr, src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
+			}
 		}
 		if (key.compiled != nil && key.compiled.slotOnly && src.isPGArray(key.compiled.slotIdx)) ||
 			exprProducesPGArray(key.expr, func(id *IdentExpr) bool {
@@ -6916,6 +6937,10 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, sqlTypeToMemScalarString(t))
 		if t.IsJSONScalar() {
 			markAsPGArrayCol(&grpTbl.asJSONBCols, len(grpKeys)+i)
+		}
+		if (strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX")) &&
+			len(a.fn.Args) == 1 && exprIsJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
+			markAsPGArrayCol(&grpTbl.decodedJSONCols, len(grpKeys)+i)
 		}
 		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {

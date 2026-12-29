@@ -383,7 +383,6 @@ func TestNoUnpairedAMD64Assembly(t *testing.T) {
 	allowlist := map[string]string{
 		"internal/vectorops/dot_amd64.s":              "ARM64 uses internal/vectorops/dot_arm64.go via simd-go",
 		"internal/tree/internal_route_search_amd64.s": "B-tree point-lookup route helper",
-		"internal/typedcolumn/avo_kernels_amd64.s":    "tracked by tree-db/treedb#1882",
 	}
 	seenAllowlist := make(map[string]bool, len(allowlist))
 

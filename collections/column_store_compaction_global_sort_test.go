@@ -2384,32 +2384,56 @@ func TestGlobalSortMergeHighCore192Scaling(t *testing.T) {
 		t.Fatalf("Phase 3 192c wide perWorkerBudget=%d want <= 2 GiB", perWorker192)
 	}
 
-	// Verify <= 32 GiB / 16-core exact parity for Phase 1 scatter, Phase 3 budget,
-	// Phase 1 in-mem budget, and spill bucket limits.
-	for _, rawAuto := range []int64{4 << 30, 8 << 30} {
+	// Verify <= 20 GiB (rawAuto <= 5 GiB) / 16-core exact parity for Phase 1 scatter,
+	// Phase 3 budget, Phase 1 in-mem budget, and spill bucket limits.
+	for _, rawAuto := range []int64{4 << 30, 5 << 30} {
 		if got := resolveGlobalSortScatterWorkersWithInputs(0, 400, 16, 0, rawAuto); got != 16 {
 			t.Fatalf("16c rawAuto=%d scatter workers=%d want 16", rawAuto, got)
 		}
 		if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAuto); got != maxGlobalSortPhase3AutoTotalBudgetBytes {
-			t.Fatalf("<=32GiB rawAuto=%d phase3 budget=%d want %d", rawAuto, got, maxGlobalSortPhase3AutoTotalBudgetBytes)
+			t.Fatalf("<=20GiB rawAuto=%d phase3 budget=%d want %d", rawAuto, got, maxGlobalSortPhase3AutoTotalBudgetBytes)
 		}
 		if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, rawAuto); got != maxGlobalSortInMemAutoTotalBudgetBytes {
-			t.Fatalf("<=32GiB rawAuto=%d inMem budget=%d want %d", rawAuto, got, maxGlobalSortInMemAutoTotalBudgetBytes)
+			t.Fatalf("<=20GiB rawAuto=%d inMem budget=%d want %d", rawAuto, got, maxGlobalSortInMemAutoTotalBudgetBytes)
 		}
 		if got := resolveGlobalSortMaxSpillBucketsWithInputs(16, rawAuto); got != globalSortMaxSpillBuckets {
 			t.Fatalf("16c rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
 		}
 		if got := resolveGlobalSortMaxSpillBucketsWithInputs(192, rawAuto); got != globalSortMaxSpillBuckets {
-			t.Fatalf("192c <=32GiB rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
+			t.Fatalf("192c <=20GiB rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
+		}
+		w16, perW16 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+			0, 200, 16, 0, rawAuto, wide105Cols, 256_000,
+		)
+		if w16 < 1 || w16 > 4 {
+			t.Fatalf("16c rawAuto=%d wide Phase 3 workers=%d want in [1,4]", rawAuto, w16)
+		}
+		if perW16 > defaultGlobalSortMergeMemoryBudgetBytes {
+			t.Fatalf("16c rawAuto=%d wide Phase 3 perWorker=%d exceeds 512 MiB cap", rawAuto, perW16)
+		}
+	}
+
+	// Verify 32 GB cloud VMs (MemTotal ~30.74 GiB -> rawAuto ~7.68 GiB, and 32 GiB -> 8 GiB)
+	// scale Phase 3 smoothly at rawAuto/2 without falling off a cliff back to 2.5 GiB.
+	for _, rawAuto := range []int64{7864 << 20, 8 << 30} {
+		wantP3 := rawAuto / 2
+		if got := resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAuto); got != wantP3 {
+			t.Fatalf("32GB-VM rawAuto=%d phase3 budget=%d want %d", rawAuto, got, wantP3)
+		}
+		if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, rawAuto); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+			t.Fatalf("32GB-VM rawAuto=%d inMem budget=%d want %d", rawAuto, got, maxGlobalSortInMemAutoTotalBudgetBytes)
+		}
+		if got := resolveGlobalSortMaxSpillBucketsWithInputs(16, rawAuto); got != globalSortMaxSpillBuckets {
+			t.Fatalf("16c 32GB-VM rawAuto=%d maxSpillBuckets=%d want %d", rawAuto, got, globalSortMaxSpillBuckets)
 		}
 		w32, perW32 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 			0, 200, 16, 0, rawAuto, wide105Cols, 256_000,
 		)
-		if w32 < 1 || w32 > 4 {
-			t.Fatalf("16c rawAuto=%d wide Phase 3 workers=%d want in [1,4]", rawAuto, w32)
+		if w32 < 5 || w32 > 16 {
+			t.Fatalf("16c 32GB-VM rawAuto=%d wide Phase 3 workers=%d want in [5,16]", rawAuto, w32)
 		}
-		if perW32 > defaultGlobalSortMergeMemoryBudgetBytes {
-			t.Fatalf("16c rawAuto=%d wide Phase 3 perWorker=%d exceeds 512 MiB cap", rawAuto, perW32)
+		if perW32 <= defaultGlobalSortMergeMemoryBudgetBytes || perW32 > maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes {
+			t.Fatalf("16c 32GB-VM rawAuto=%d wide Phase 3 perWorker=%d want in (512MiB, 2GiB]", rawAuto, perW32)
 		}
 	}
 

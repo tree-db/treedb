@@ -59,8 +59,9 @@ const (
 	defaultIngestLineChunkBytes           = 4 << 20   // 4 MiB line-aligned chunk size
 	defaultIngestLiveByteBudget           = 256 << 20 // 256 MiB ingest-wide live batch byte budget floor
 	ingestCompactWideSchemaCols           = 32
-	ingestCompactMaxBulkAutoBudget        = 384 << 20       // 384 MiB cap on wide-schema bulk ingest live budget (<= 32 GiB hosts)
-	ingestCompactHighRAMThresholdBytes    = int64(32) << 30 // 32 GiB host RAM threshold above which wide-schema bulk budget scales
+	ingestCompactMaxBulkAutoBudget        = 384 << 20       // 384 MiB cap on wide-schema bulk ingest live budget (<= 16 GiB hosts)
+	ingestCompactLowRAMThresholdBytes     = int64(16) << 30 // 16 GiB host RAM threshold above which wide-schema bulk budget ramps smoothly
+	ingestCompactHighRAMThresholdBytes    = int64(32) << 30 // 32 GiB host RAM threshold where smooth ramp reaches hostMemBytes/16 (2 GiB)
 	ingestCompactMaxBulkAutoBudgetHighRAM = int64(8) << 30  // 8 GiB ceiling on wide-schema bulk ingest live budget on high-RAM hosts
 	ingestCompactMinWorkerBatchBytes      = 16 << 20        // 16 MiB floor for scaled per-worker compact batch target
 	ingestCompactMaxPoolRetainBytes       = 256 << 20       // 256 MiB cap on total retained compactSortBucketPool capacity (<= 384 MiB budget)
@@ -532,8 +533,19 @@ type ingestCompactMemoryPolicy struct {
 
 func resolveIngestWideBulkAutoBudgetCapWithInputs(hostMemBytes, goMemLimitBytes int64) int64 {
 	capBytes := int64(ingestCompactMaxBulkAutoBudget)
-	if strconv.IntSize >= 64 && hostMemBytes > ingestCompactHighRAMThresholdBytes {
-		scaled := hostMemBytes / 16
+	if strconv.IntSize >= 64 {
+		var scaled int64
+		switch {
+		case hostMemBytes >= ingestCompactHighRAMThresholdBytes:
+			scaled = hostMemBytes / 16
+		case hostMemBytes > ingestCompactLowRAMThresholdBytes:
+			// Continuous linear ramp from 384 MiB at 16 GiB to 2 GiB (32 GiB/16)
+			// at 32 GiB so Linux 32 GB VMs (MemTotal ~30.7 GiB) do not fall off a
+			// cliff back to 384 MiB:
+			//   (2048 MiB - 384 MiB) / (32 GiB - 16 GiB) = 1664 / 16384 = 13 / 128.
+			excess := hostMemBytes - ingestCompactLowRAMThresholdBytes
+			scaled = ingestCompactMaxBulkAutoBudget + (excess*13)/128
+		}
 		if scaled > ingestCompactMaxBulkAutoBudgetHighRAM {
 			scaled = ingestCompactMaxBulkAutoBudgetHighRAM
 		}
@@ -553,8 +565,16 @@ func resolveIngestWideBulkAutoBudgetCapWithInputs(hostMemBytes, goMemLimitBytes 
 	return capBytes
 }
 
+func detectIngestEffectiveHostMemoryBytes() int64 {
+	hostMem := detectHostMemoryBytes()
+	if cgroupMem := detectGlobalSortCgroupMemoryLimitBytes(); cgroupMem > 0 && (hostMem <= 0 || cgroupMem < hostMem) {
+		return cgroupMem
+	}
+	return hostMem
+}
+
 func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool) int64 {
-	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, detectHostMemoryBytes(), debug.SetMemoryLimit(-1))
+	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, detectIngestEffectiveHostMemoryBytes(), debug.SetMemoryLimit(-1))
 }
 
 func computeIngestBudgetLimitWithInputs(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool, hostMemBytes, goMemLimitBytes int64) int64 {

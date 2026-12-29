@@ -395,7 +395,11 @@ func resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget int64) int64
 	if rawAutoTotalBudget <= 0 {
 		return rawAutoTotalBudget
 	}
-	if rawAutoTotalBudget <= globalSortHighRAMAutoBudgetThresholdBytes {
+	// Keep <= 20 GiB hosts (rawAuto = hostRAM/4 <= 5 GiB) bounded at 2.5 GiB,
+	// then scale continuously at rawAuto/2 above 5 GiB so 32 GB VMs reporting
+	// ~30.7 GiB MemTotal (rawAuto ~7.68 GiB) get ~3.84 GiB instead of falling
+	// off a discontinuity back to 2.5 GiB.
+	if rawAutoTotalBudget <= maxGlobalSortPhase3AutoTotalBudgetBytes*2 {
 		if rawAutoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
 			return maxGlobalSortPhase3AutoTotalBudgetBytes
 		}
@@ -404,9 +408,6 @@ func resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget int64) int64
 	scaled := rawAutoTotalBudget / 2
 	if scaled > maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes {
 		scaled = maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes
-	}
-	if scaled < maxGlobalSortPhase3AutoTotalBudgetBytes {
-		scaled = maxGlobalSortPhase3AutoTotalBudgetBytes
 	}
 	return scaled
 }

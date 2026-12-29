@@ -416,6 +416,13 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
 		return etag, err
 	}
+	if mb, ok := b.(*MemoryBackend); ok && expectedSize == 0 {
+		rc, readETag, streamErr := mb.OpenGetWithETag(ctx, fullKey)
+		if streamErr != nil {
+			return "", streamErr
+		}
+		return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+	}
 	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
 		etag, _, err := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
 		if err == nil {
@@ -938,6 +945,13 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 		if rETag, rErr := verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag); !errors.Is(rErr, errors.ErrUnsupported) {
 			return rETag, rErr
 		}
+	}
+	if mb, ok := b.(*MemoryBackend); ok && expectedSize == 0 {
+		rc, readETag, streamErr := mb.OpenGetWithETag(ctx, fullKey)
+		if streamErr != nil {
+			return "", streamErr
+		}
+		return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
 	}
 	if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
 		return rETag, rErr

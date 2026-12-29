@@ -3920,3 +3920,49 @@ func TestReview6546309586_RangeIgnoredTypedError(t *testing.T) {
 		})
 	}
 }
+
+func TestStageIncrementalSnapshot_MemoryBackendExistingEmptyObject(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KEvIW: inventory-backed staging deduplicates an existing
+	// zero-byte object on concrete *MemoryBackend using OpenGetWithETag with
+	// the bounded stream verifier instead of failing in verifyExistingFullRead.
+	ctx := context.Background()
+	idxData := []byte("idx-empty-seg-mem")
+	emptySHA := sha256HexBytes(nil)
+	segKey := "pfx/objects/" + emptySHA[:2] + "/" + emptySHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile empty seg: %v", err)
+	}
+
+	mem := NewMemoryBackend()
+	wantETag, err := mem.PutIfAbsent(ctx, segKey, nil, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed empty object: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: 0, SHA256: emptySHA},
+		},
+	}
+	m, err := StageIncrementalSnapshot(ctx, nil, localDir, mem, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-empty-mem",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != 0 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want 0-byte segment with ETag %q", m.RemoteSegments, wantETag)
+	}
+}

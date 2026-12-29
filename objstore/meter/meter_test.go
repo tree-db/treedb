@@ -4153,3 +4153,52 @@ func TestStageIncrementalSnapshot_MeteredHTTPGet403Head404UploadsConditionally(t
 		t.Fatalf("RemoteSegments=%+v, want ETag \"created-after-head404\"", m.RemoteSegments)
 	}
 }
+
+func TestStageIncrementalSnapshot_MeteredMemoryBackendExistingEmptyObject(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KEvIW: verify metered *MemoryBackend also deduplicates
+	// an existing zero-byte object cleanly via OpenGetWithETagRouted.
+	ctx := context.Background()
+	idxData := []byte("idx-empty-seg-metered-mem")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	emptySum := sha256.Sum256(nil)
+	emptySHA := hex.EncodeToString(emptySum[:])
+	segKey := "pfx/objects/" + emptySHA[:2] + "/" + emptySHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile empty seg: %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	wantETag, err := mem.PutIfAbsent(ctx, segKey, nil, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed empty object: %v", err)
+	}
+	wrapped, _ := WrapBackend(mem, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: 0, SHA256: emptySHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-empty-metered-mem",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != 0 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want 0-byte segment with ETag %q", m.RemoteSegments, wantETag)
+	}
+}

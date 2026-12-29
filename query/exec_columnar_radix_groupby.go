@@ -2000,7 +2000,7 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 	}
 
 	if chunkCap <= 0 {
-		matched := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, 0, n, semantics, chunkBuf[:0])
+		matched := evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, preds, luts, order, 0, n, semantics, chunkBuf[:0])
 		if len(matched) > 0 {
 			return flush(matched)
 		}
@@ -2029,7 +2029,7 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 			winEnd = n
 		}
 		tail := out[len(out):len(out):chunkCap]
-		added := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, winStart, winEnd, semantics, tail)
+		added := evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, preds, luts, order, winStart, winEnd, semantics, tail)
 		out = out[:len(out)+len(added)]
 		winStart = winEnd
 		if len(out) >= chunkCap {

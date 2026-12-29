@@ -994,8 +994,30 @@ func evalColumnarDictFilterMaskWithLUTsRange(
 		}
 		order = active
 	}
-	if len(order) == 0 {
+	return evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, preds, luts, order, start, end, semantics, dstRows)
+}
+
+// evalColumnarDictFilterMaskWithLUTsRangePrepared evaluates a pre-filtered
+// predicate order over [start, end) without re-scanning zone-predicate
+// always-true metadata on every window.
+func evalColumnarDictFilterMaskWithLUTsRangePrepared(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	luts [][]uint8,
+	order []int,
+	start, end int,
+	semantics NullSemantics,
+	dstRows []int,
+) []int {
+	n := batch.Rows
+	if n == 0 || start >= end || len(order) == 0 {
 		return dstRows[:0]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > n {
+		end = n
 	}
 
 	out := dstRows[:0]

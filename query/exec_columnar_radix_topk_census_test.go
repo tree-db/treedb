@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2681,5 +2683,115 @@ func TestRadixTopKCensus_SingleWorkerInMemorySentinelDoesNotAbandonCensus(t *tes
 	}
 	if len(aggParts) != 1 || aggParts[0] != 0 {
 		t.Fatalf("expected only sentinel partition 0 aggregated while partitions 1..3 pruned, got %v", aggParts)
+	}
+}
+
+func TestRadixTopK_EntryOwnedBytesBoundDictAndSpillSkipLoser(t *testing.T) {
+	// 1. entryOwnedBytesBound must cover tupleOwnedBytes for both fixed-width
+	// shapes and dictionary-backed string shapes (where e.length == 0).
+	dictStr := strings.Repeat("dict-payload-", 40) // 520 bytes
+	dictRefs := []radixDictRef{{
+		arena:   []byte(dictStr),
+		offsets: []uint32{0, uint32(len(dictStr))},
+	}}
+	shapes := []struct {
+		name  string
+		shape radixKeyShape
+		roles []uint8
+	}{
+		{name: "int64", shape: radixShapeInt64, roles: []uint8{radixKeyRoleInt0}},
+		{name: "str_dict", shape: radixShapeString, roles: []uint8{radixKeyRoleStr}},
+		{name: "i64_str_dict", shape: radixShapeInt64String, roles: []uint8{radixKeyRoleInt0, radixKeyRoleStr}},
+		{name: "i64_i64_str_dict", shape: radixShapeInt64Int64String, roles: []uint8{radixKeyRoleInt0, radixKeyRoleInt1, radixKeyRoleStr}},
+	}
+	for _, tc := range shapes {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &radixGroupByPlan{
+				shape:         tc.shape,
+				origKeyRole:   tc.roles,
+				aggs:          []radixAggSpec{{op: AggCountStar}},
+				countStarOnly: true,
+			}
+			tbl := &radixPartTable{
+				plan:     plan,
+				dictRefs: dictRefs,
+				count:    1,
+				counts:   []int64{7},
+			}
+			switch tc.shape {
+			case radixShapeInt64:
+				tbl.entI64 = []radixEntryI64{{key: 42}}
+			case radixShapeString:
+				tbl.entStr = []radixEntryStr{{off: 0, length: 0, isDictRef: 1}}
+			case radixShapeInt64String:
+				tbl.entI64Str = []radixEntryI64Str{{k0: 42, off: 0, length: 0, isDictRef: 1}}
+			case radixShapeInt64Int64String:
+				tbl.entI64I64Str = []radixEntryI64I64Str{{k0: 42, k1: 99, off: 0, length: 0, isDictRef: 1}}
+			}
+			bound := tbl.entryOwnedBytesBound(0)
+			var arena ByteArena
+			row, err := tbl.materializeEntryOwned(0, &arena)
+			if err != nil {
+				t.Fatalf("materializeEntryOwned: %v", err)
+			}
+			actual := tupleOwnedBytes(row)
+			if bound < actual {
+				t.Fatalf("%s: entryOwnedBytesBound=%d < actual tupleOwnedBytes=%d", tc.name, bound, actual)
+			}
+		})
+	}
+
+	// 2. Spill codec round-trip: loser candidate header carries keyBytes +
+	// rowEncodedBytes so replay can skip loser payload without decoding row,
+	// while winner candidate decodes exact orderKeys + row.
+	var buf bytes.Buffer
+	loserPayload := strings.Repeat("L", 4096)
+	loser := radixTopKItem{
+		orderKeys: []Value{Int64Value(1)},
+		row:       []Value{StringValue(loserPayload), Int64Value(1)},
+		partSeq:   0,
+		entryIdx:  0,
+	}
+	loser.memBytes = tupleOwnedBytes(loser.orderKeys) + tupleOwnedBytes(loser.row)
+	winner := radixTopKItem{
+		orderKeys: []Value{Int64Value(999)},
+		row:       []Value{StringValue("winner"), Int64Value(999)},
+		partSeq:   0,
+		entryIdx:  1,
+	}
+	winner.memBytes = tupleOwnedBytes(winner.orderKeys) + tupleOwnedBytes(winner.row)
+	if err := encodeRadixTopKItem(&buf, loser); err != nil {
+		t.Fatalf("encode loser: %v", err)
+	}
+	if err := encodeRadixTopKItem(&buf, winner); err != nil {
+		t.Fatalf("encode winner: %v", err)
+	}
+	br := bufio.NewReader(&buf)
+	hdr1, err := readRadixTopKItemHeader(br)
+	if err != nil {
+		t.Fatalf("read hdr1: %v", err)
+	}
+	if hdr1.keyBytes >= hdr1.memBytes || hdr1.rowEncodedBytes < 4096 {
+		t.Fatalf("unexpected hdr1=%+v", hdr1)
+	}
+	keys1, err := decodeRadixTopKItemKeys(br, hdr1.nKeys)
+	if err != nil || len(keys1) != 1 || keys1[0].I64 != 1 {
+		t.Fatalf("decode keys1 = (%v, %v), want [1]", keys1, err)
+	}
+	// Skip loser row payload directly without decoding or allocating it.
+	if _, err := io.CopyN(io.Discard, br, int64(hdr1.rowEncodedBytes)); err != nil {
+		t.Fatalf("skip loser row: %v", err)
+	}
+	hdr2, err := readRadixTopKItemHeader(br)
+	if err != nil {
+		t.Fatalf("read hdr2: %v", err)
+	}
+	keys2, err := decodeRadixTopKItemKeys(br, hdr2.nKeys)
+	if err != nil || len(keys2) != 1 || keys2[0].I64 != 999 {
+		t.Fatalf("decode keys2 = (%v, %v), want [999]", keys2, err)
+	}
+	row2, err := decodeRadixTopKItemRow(br)
+	if err != nil || len(row2) != 2 || row2[0].AsString() != "winner" || row2[1].I64 != 999 {
+		t.Fatalf("decode row2 = (%v, %v), want [winner, 999]", row2, err)
 	}
 }

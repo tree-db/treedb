@@ -10204,22 +10204,25 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 // tupleOwnedBytes(row) for the row produced by materializeEntryOwned(entryIdx).
 func (t *radixPartTable) entryOwnedBytesBound(entryIdx int) int64 {
 	p := t.plan
-	b := int64(len(p.origKeyRole)+len(p.aggs)) * valueElemSize
+	// tupleOwnedBytes counts valueElemSize for the slice slot plus
+	// ValueApproxBytes(v), which adds another valueElemSize per Value plus
+	// string/bytes payload length.
+	b := int64(len(p.origKeyRole)+len(p.aggs)) * (2 * valueElemSize)
 	switch p.shape {
 	case radixShapeString:
 		e := &t.entStr[entryIdx]
 		if e.isNull == 0 {
-			b += int64(e.length)
+			b += int64(len(t.entryStrBytes(e.off, e.length, e.isDictRef)))
 		}
 	case radixShapeInt64String:
 		e := &t.entI64Str[entryIdx]
 		if e.nullMask&2 == 0 {
-			b += int64(e.length)
+			b += int64(len(t.entryStrBytes(e.off, e.length, e.isDictRef)))
 		}
 	case radixShapeInt64Int64String:
 		e := &t.entI64I64Str[entryIdx]
 		if e.nullMask&4 == 0 {
-			b += int64(e.length)
+			b += int64(len(t.entryStrBytes(e.off, e.length, e.isDictRef)))
 		}
 	}
 	if p.hasDateTruncKey {
@@ -11344,13 +11347,13 @@ func repartitionRadixChunkWithBudget(
 	budget *radixPhase2Collector,
 	subBufsCharged *int64,
 ) error {
-	ensureSubBufCap := func(sp int, extra int, closeRaw func()) error {
+	ensureSubBufCap := func(sp int, extra int, closeRaw func()) (bool, error) {
 		dst := subBufs[sp]
 		if len(dst)+extra <= cap(dst) {
-			return nil
+			return true, nil
 		}
 		if budget == nil || budget.maxMem <= 0 || subBufsCharged == nil {
-			return nil
+			return true, nil
 		}
 		oldCap := cap(dst)
 		newCap := oldCap * 2
@@ -11376,7 +11379,7 @@ func repartitionRadixChunkWithBudget(
 				}
 				if len(subBufs[j]) > 0 {
 					if err := subStore.AppendChunk(j, subBufs[j], subCounts[j]); err != nil {
-						return err
+						return false, err
 					}
 					subCounts[j] = 0
 				}
@@ -11390,7 +11393,7 @@ func repartitionRadixChunkWithBudget(
 			}
 			if subStore != nil && subStore.LiveMemBytes() > 0 {
 				if err := subStore.evictToTarget(0); err != nil {
-					return err
+					return false, err
 				}
 			}
 			// Retry with exact minimum needed capacity if full subBufLimit still
@@ -11400,7 +11403,7 @@ func repartitionRadixChunkWithBudget(
 				if minCap < newCap && budget.tryReserveActiveMem(int64(minCap)) {
 					newCap = minCap
 				} else {
-					return ErrMemoryLimitExceeded
+					return false, nil
 				}
 			}
 		}
@@ -11414,7 +11417,7 @@ func repartitionRadixChunkWithBudget(
 			budget.releaseActiveMem(rel)
 			budget.broadcastMemReleased()
 		}
-		return nil
+		return true, nil
 	}
 	packHdr := plan.packHashMask
 	keyOff := plan.keyOffset
@@ -11488,7 +11491,12 @@ func repartitionRadixChunkWithBudget(
 				h := radixHashInt64(k0, false, nextSeed)
 				sp := int(h >> shift)
 				if rawHdrOff[sp] < 0 {
-					if err := ensureSubBufCap(sp, 16, func() { closeRawOther(sp) }); err != nil {
+					ok, err := ensureSubBufCap(sp, 16, func() { closeRawOther(sp) })
+					if err != nil {
+						closeRawBlocks()
+						return err
+					}
+					if !ok {
 						if len(subBufs[sp]) > 0 {
 							if fErr := subStore.AppendChunk(sp, subBufs[sp], subCounts[sp]); fErr != nil {
 								closeRawBlocks()
@@ -11517,32 +11525,39 @@ func repartitionRadixChunkWithBudget(
 					rawHdrOff[sp] = len(subBufs[sp])
 					subBufs[sp] = append(subBufs[sp], 0, 0, 0, 0, 0, 0, 0, 0)
 					rawBlkCnt[sp] = 0
-				} else if err := ensureSubBufCap(sp, 8, func() { closeRawOther(sp) }); err != nil {
-					binary.LittleEndian.PutUint64(subBufs[sp][rawHdrOff[sp]:], (uint64(radixRawI64BlockFlag)<<56)|uint64(rawBlkCnt[sp]))
-					rawHdrOff[sp] = -1
-					rawBlkCnt[sp] = 0
-					if fErr := subStore.AppendChunk(sp, subBufs[sp], subCounts[sp]); fErr != nil {
+				} else {
+					ok, err := ensureSubBufCap(sp, 8, func() { closeRawOther(sp) })
+					if err != nil {
 						closeRawBlocks()
-						return fErr
+						return err
 					}
-					subCounts[sp] = 0
-					if c := int64(cap(subBufs[sp])); c > 0 && budget != nil && budget.maxMem > 0 && subBufsCharged != nil {
-						subBufs[sp] = nil
-						rel := min(c, *subBufsCharged)
-						*subBufsCharged -= rel
-						budget.releaseActiveMem(rel)
-						budget.broadcastMemReleased()
-					} else {
-						subBufs[sp] = subBufs[sp][:0]
+					if !ok {
+						binary.LittleEndian.PutUint64(subBufs[sp][rawHdrOff[sp]:], (uint64(radixRawI64BlockFlag)<<56)|uint64(rawBlkCnt[sp]))
+						rawHdrOff[sp] = -1
+						rawBlkCnt[sp] = 0
+						if fErr := subStore.AppendChunk(sp, subBufs[sp], subCounts[sp]); fErr != nil {
+							closeRawBlocks()
+							return fErr
+						}
+						subCounts[sp] = 0
+						if c := int64(cap(subBufs[sp])); c > 0 && budget != nil && budget.maxMem > 0 && subBufsCharged != nil {
+							subBufs[sp] = nil
+							rel := min(c, *subBufsCharged)
+							*subBufsCharged -= rel
+							budget.releaseActiveMem(rel)
+							budget.broadcastMemReleased()
+						} else {
+							subBufs[sp] = subBufs[sp][:0]
+						}
+						var oneRec [16]byte
+						binary.LittleEndian.PutUint64(oneRec[0:8], (uint64(radixRawI64BlockFlag)<<56)|1)
+						binary.LittleEndian.PutUint64(oneRec[8:16], uint64(k0))
+						if aErr := subStore.AppendChunk(sp, oneRec[:], 1); aErr != nil {
+							closeRawBlocks()
+							return aErr
+						}
+						continue
 					}
-					var oneRec [16]byte
-					binary.LittleEndian.PutUint64(oneRec[0:8], (uint64(radixRawI64BlockFlag)<<56)|1)
-					binary.LittleEndian.PutUint64(oneRec[8:16], uint64(k0))
-					if aErr := subStore.AppendChunk(sp, oneRec[:], 1); aErr != nil {
-						closeRawBlocks()
-						return aErr
-					}
-					continue
 				}
 				subBufs[sp] = binary.LittleEndian.AppendUint64(subBufs[sp], uint64(k0))
 				rawBlkCnt[sp]++
@@ -11646,7 +11661,11 @@ func repartitionRadixChunkWithBudget(
 		}
 		sp := int(h >> shift)
 		recLen := pos - start
-		if err := ensureSubBufCap(sp, recLen, nil); err != nil {
+		ok, err := ensureSubBufCap(sp, recLen, nil)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			// Flush subBufs[sp] and reclaim its capacity, then retry or stream
 			// small records directly via a stack buffer with zero heap allocation.
 			if len(subBufs[sp]) > 0 {
@@ -11664,7 +11683,11 @@ func repartitionRadixChunkWithBudget(
 			} else {
 				subBufs[sp] = subBufs[sp][:0]
 			}
-			if err2 := ensureSubBufCap(sp, recLen, nil); err2 != nil {
+			ok2, err2 := ensureSubBufCap(sp, recLen, nil)
+			if err2 != nil {
+				return err2
+			}
+			if !ok2 {
 				if recLen <= 256 {
 					var stackRec [256]byte
 					copy(stackRec[:recLen], chunk[start:pos])
@@ -11674,7 +11697,7 @@ func repartitionRadixChunkWithBudget(
 					}
 					continue
 				}
-				return err2
+				return ErrMemoryLimitExceeded
 			}
 		}
 		dstOff := len(subBufs[sp])
@@ -11902,6 +11925,10 @@ func (c *radixPhase2Collector) releaseSpillReadMem(delta int64) {
 }
 
 func (c *radixPhase2Collector) releaseActiveMemHolder(delta int64) {
+	c.releaseActiveMemHolders(delta, 1)
+}
+
+func (c *radixPhase2Collector) releaseActiveMemHolders(delta int64, holders int32) {
 	if c == nil {
 		return
 	}
@@ -11909,7 +11936,9 @@ func (c *radixPhase2Collector) releaseActiveMemHolder(delta int64) {
 	if delta > 0 {
 		c.activeHTMem.Add(-delta)
 	}
-	c.memHolders.Add(-1)
+	if holders > 0 {
+		c.memHolders.Add(-holders)
+	}
 	if c.memWaitCond != nil {
 		c.memWaitCond.Broadcast()
 	}
@@ -12184,11 +12213,28 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 }
 
 func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
-	var hdr [28]byte
+	var rowBuf bytes.Buffer
+	var rowLen [4]byte
+	binary.LittleEndian.PutUint32(rowLen[:], uint32(len(item.row)))
+	if _, err := rowBuf.Write(rowLen[:]); err != nil {
+		return err
+	}
+	for _, v := range item.row {
+		if err := encodeRadixSpillValue(&rowBuf, v); err != nil {
+			return err
+		}
+	}
+	keyBytes := tupleOwnedBytes(item.orderKeys)
+	if keyBytes > item.memBytes {
+		keyBytes = item.memBytes
+	}
+	var hdr [40]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(item.partSeq))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(item.entryIdx))
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(item.memBytes))
-	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(item.orderKeys)))
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(keyBytes))
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(item.orderKeys)))
+	binary.LittleEndian.PutUint32(hdr[36:40], uint32(rowBuf.Len()))
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -12197,71 +12243,85 @@ func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 			return err
 		}
 	}
-	var rowLen [4]byte
-	binary.LittleEndian.PutUint32(rowLen[:], uint32(len(item.row)))
-	if _, err := w.Write(rowLen[:]); err != nil {
-		return err
-	}
-	for _, v := range item.row {
-		if err := encodeRadixSpillValue(w, v); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := w.Write(rowBuf.Bytes())
+	return err
 }
 
 type radixTopKItemHeader struct {
-	partSeq  int64
-	entryIdx int
-	memBytes int64
-	nKeys    uint32
+	partSeq         int64
+	entryIdx        int
+	memBytes        int64
+	keyBytes        int64
+	nKeys           uint32
+	rowEncodedBytes uint32
 }
 
 func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
-	var hdr [28]byte
+	var hdr [40]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return radixTopKItemHeader{}, err
 	}
 	return radixTopKItemHeader{
-		partSeq:  int64(binary.LittleEndian.Uint64(hdr[0:8])),
-		entryIdx: int(binary.LittleEndian.Uint64(hdr[8:16])),
-		memBytes: int64(binary.LittleEndian.Uint64(hdr[16:24])),
-		nKeys:    binary.LittleEndian.Uint32(hdr[24:28]),
+		partSeq:         int64(binary.LittleEndian.Uint64(hdr[0:8])),
+		entryIdx:        int(binary.LittleEndian.Uint64(hdr[8:16])),
+		memBytes:        int64(binary.LittleEndian.Uint64(hdr[16:24])),
+		keyBytes:        int64(binary.LittleEndian.Uint64(hdr[24:32])),
+		nKeys:           binary.LittleEndian.Uint32(hdr[32:36]),
+		rowEncodedBytes: binary.LittleEndian.Uint32(hdr[36:40]),
 	}, nil
 }
 
-func decodeRadixTopKItemBody(r *bufio.Reader, hdr radixTopKItemHeader) (radixTopKItem, error) {
-	item := radixTopKItem{
-		partSeq:  hdr.partSeq,
-		entryIdx: hdr.entryIdx,
-		memBytes: hdr.memBytes,
+func decodeRadixTopKItemKeys(r *bufio.Reader, nKeys uint32) ([]Value, error) {
+	if nKeys == 0 {
+		return nil, nil
 	}
-	if hdr.nKeys > 0 {
-		item.orderKeys = make([]Value, hdr.nKeys)
-		for i := range item.orderKeys {
-			v, err := decodeRadixSpillValue(r)
-			if err != nil {
-				return radixTopKItem{}, err
-			}
-			item.orderKeys[i] = v
+	keys := make([]Value, nKeys)
+	for i := range keys {
+		v, err := decodeRadixSpillValue(r)
+		if err != nil {
+			return nil, err
 		}
+		keys[i] = v
 	}
+	return keys, nil
+}
+
+func decodeRadixTopKItemRow(r *bufio.Reader) ([]Value, error) {
 	var rowLen [4]byte
 	if _, err := io.ReadFull(r, rowLen[:]); err != nil {
-		return radixTopKItem{}, err
+		return nil, err
 	}
 	nRow := binary.LittleEndian.Uint32(rowLen[:])
-	if nRow > 0 {
-		item.row = make([]Value, nRow)
-		for i := range item.row {
-			v, err := decodeRadixSpillValue(r)
-			if err != nil {
-				return radixTopKItem{}, err
-			}
-			item.row[i] = v
-		}
+	if nRow == 0 {
+		return nil, nil
 	}
-	return item, nil
+	row := make([]Value, nRow)
+	for i := range row {
+		v, err := decodeRadixSpillValue(r)
+		if err != nil {
+			return nil, err
+		}
+		row[i] = v
+	}
+	return row, nil
+}
+
+func decodeRadixTopKItemBody(r *bufio.Reader, hdr radixTopKItemHeader) (radixTopKItem, error) {
+	keys, err := decodeRadixTopKItemKeys(r, hdr.nKeys)
+	if err != nil {
+		return radixTopKItem{}, err
+	}
+	row, err := decodeRadixTopKItemRow(r)
+	if err != nil {
+		return radixTopKItem{}, err
+	}
+	return radixTopKItem{
+		orderKeys: keys,
+		row:       row,
+		partSeq:   hdr.partSeq,
+		entryIdx:  hdr.entryIdx,
+		memBytes:  hdr.memBytes,
+	}, nil
 }
 
 func decodeRadixTopKItem(r *bufio.Reader) (radixTopKItem, error) {
@@ -13804,33 +13864,117 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						if hdrErr != nil {
 							return hdrErr
 						}
-						// Reserve both the decoded winner payload and any pending
-						// heap-growth allocation BEFORE decoding the body so
-						// parallel fallback workers never retain uncharged decoded
-						// items while waiting for shared memory headroom.
+						// 1. Reserve and decode ONLY ORDER BY keys first so losing
+						// spilled candidates skip their row payload without ever
+						// reserving payload or heap-growth memory.
+						var itemHolders int32
+						keyHeld := int64(0)
+						if hdr.keyBytes > 0 {
+							if !c.acquireActiveMemWait(ctx, hdr.keyBytes, readerSelfHolders, readerSelfHeldBytes) {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+								return ErrMemoryLimitExceeded
+							}
+							keyHeld = hdr.keyBytes
+							itemHolders++
+						}
+						orderKeys, keyErr := decodeRadixTopKItemKeys(br, hdr.nKeys)
+						if keyErr != nil {
+							if itemHolders > 0 {
+								c.releaseActiveMemHolders(keyHeld, itemHolders)
+							}
+							return keyErr
+						}
 						c.mu.Lock()
+						canWin := len(c.topKHeap) < c.keep ||
+							c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
 						_, growBytes := c.topKHeapGrowAllocBytesLocked()
 						c.mu.Unlock()
-						reserveBytes := hdr.memBytes + growBytes
-						if reserveBytes > 0 && !c.acquireActiveMemWait(ctx, reserveBytes, readerSelfHolders, readerSelfHeldBytes) {
+						if !canWin {
+							if itemHolders > 0 {
+								c.releaseActiveMemHolders(keyHeld, itemHolders)
+							}
+							if hdr.rowEncodedBytes > 0 {
+								if _, skipErr := io.CopyN(io.Discard, br, int64(hdr.rowEncodedBytes)); skipErr != nil {
+									return skipErr
+								}
+							}
+							continue
+						}
+						// 2. Reserve row payload + heap growth. If reservation
+						// fails, recheck under c.mu whether another worker grew
+						// the heap (reducing growBytes) or tightened the bound.
+						rowMem := hdr.memBytes - hdr.keyBytes
+						if rowMem < 0 {
+							rowMem = 0
+						}
+						extraHeld := int64(0)
+						for {
+							needExtra := rowMem + growBytes
+							if needExtra <= 0 {
+								break
+							}
+							if c.acquireActiveMemWait(ctx, needExtra, readerSelfHolders+itemHolders, readerSelfHeldBytes+keyHeld) {
+								extraHeld = needExtra
+								itemHolders++
+								break
+							}
 							if err := ctx.Err(); err != nil {
+								if itemHolders > 0 {
+									c.releaseActiveMemHolders(keyHeld, itemHolders)
+								}
 								return err
+							}
+							c.mu.Lock()
+							canWinNow := len(c.topKHeap) < c.keep ||
+								c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
+							_, newGrowBytes := c.topKHeapGrowAllocBytesLocked()
+							c.mu.Unlock()
+							if !canWinNow {
+								canWin = false
+								break
+							}
+							if newGrowBytes < growBytes {
+								growBytes = newGrowBytes
+								continue
+							}
+							if itemHolders > 0 {
+								c.releaseActiveMemHolders(keyHeld, itemHolders)
 							}
 							return ErrMemoryLimitExceeded
 						}
-						rw, decErr := decodeRadixTopKItemBody(br, hdr)
-						if decErr != nil {
-							if reserveBytes > 0 {
-								c.releaseActiveMemHolder(reserveBytes)
+						if !canWin {
+							if itemHolders > 0 {
+								c.releaseActiveMemHolders(keyHeld, itemHolders)
 							}
-							return decErr
+							if hdr.rowEncodedBytes > 0 {
+								if _, skipErr := io.CopyN(io.Discard, br, int64(hdr.rowEncodedBytes)); skipErr != nil {
+									return skipErr
+								}
+							}
+							continue
 						}
-						held := reserveBytes
+						rowVals, rowErr := decodeRadixTopKItemRow(br)
+						if rowErr != nil {
+							if itemHolders > 0 {
+								c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
+							}
+							return rowErr
+						}
+						rw := radixTopKItem{
+							orderKeys: orderKeys,
+							row:       rowVals,
+							partSeq:   hdr.partSeq,
+							entryIdx:  hdr.entryIdx,
+							memBytes:  hdr.memBytes,
+						}
+						held := keyHeld + extraHeld
 						c.mu.Lock()
 						pErr := c.pushGlobalTopKFromReservedLocked(rw, &held)
 						c.mu.Unlock()
-						if reserveBytes > 0 {
-							c.releaseActiveMemHolder(held)
+						if itemHolders > 0 {
+							c.releaseActiveMemHolders(held, itemHolders)
 						}
 						if pErr != nil {
 							return pErr

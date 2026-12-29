@@ -430,7 +430,7 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 			if s, okSeek := r.(io.Seeker); okSeek {
 				if baseOff, seekErr := s.Seek(0, io.SeekCurrent); seekErr == nil {
 					effectiveHash := presetHash
-					if effectiveHash == "" && size > 0 {
+					if (effectiveHash == "" || strings.EqualFold(effectiveHash, unsignedPayloadSHA256)) && size > 0 {
 						if ctxSHA := precomputedSHA256FromContext(ctx, r, baseOff, size); ctxSHA != "" {
 							effectiveHash = ctxSHA
 							req.Header.Set("X-Amz-Content-Sha256", ctxSHA)

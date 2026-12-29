@@ -4893,3 +4893,172 @@ func TestStageIncrementalSnapshot_SelfVerifyingTransparentPrimaryOnFailover(t *t
 		t.Fatalf("StageIncrementalSnapshot(nonVR) err=%v, want errors.ErrUnsupported", err)
 	}
 }
+
+type opaqueSelfVerifyingEmbeddedFailover struct {
+	*objstore.FailoverBackend
+	mem        *objstore.MemoryBackend
+	rangeCalls int
+}
+
+func (w *opaqueSelfVerifyingEmbeddedFailover) SelfVerifiesRange() bool { return true }
+func (w *opaqueSelfVerifyingEmbeddedFailover) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	w.rangeCalls++
+	return w.mem.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+type transparentEmbeddedFailoverNoOverride struct {
+	*objstore.FailoverBackend
+}
+
+func (w transparentEmbeddedFailoverNoOverride) UnwrapTransparentBackend() objstore.Backend {
+	return w.FailoverBackend
+}
+
+type cycleEmbeddedFailover struct {
+	*objstore.FailoverBackend
+}
+
+func TestStageIncrementalSnapshot_VerifiedRangeCapabilityEdgeCases(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J0ZTK / PRRT_kwDOWSOVKs7J0ZTN / PRRT_kwDOWSOVKs7J0ZTR
+	segData := []byte("vr-cap-edge-case-seg")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-vr-cap-edge")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	// (a) Opaque wrapper embedding *FailoverBackend (non-VR primary) that
+	// declares SelfVerifiesRange() == true -> accepted.
+	mem := objstore.NewMemoryBackend()
+	nonVRInner, err := objstore.NewFailoverBackend(&condPlainNonVRBackend{inner: mem}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(nonVRInner): %v", err)
+	}
+	svOpaque := &opaqueSelfVerifyingEmbeddedFailover{FailoverBackend: nonVRInner, mem: mem}
+	outerSV, err := objstore.NewFailoverBackend(svOpaque, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(outerSV): %v", err)
+	}
+	if !outerSV.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == true for SelfVerifyingRangeBackend")
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, outerSV, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-opaque-sv-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot(opaque self-verifying): %v", err)
+	}
+
+	// (b) Transparent wrapper embedding *FailoverBackend (non-VR primary)
+	// without overriding GetRangeVerified or SelfVerifiesRange -> rejected.
+	tpNoOverride := transparentEmbeddedFailoverNoOverride{FailoverBackend: nonVRInner}
+	outerTP, err := objstore.NewFailoverBackend(tpNoOverride, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(outerTP): %v", err)
+	}
+	if outerTP.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == false for transparent wrapper embedding non-VR failover")
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, outerTP, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-tp-embed-nonvr",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(tp embed non-VR) err=%v, want errors.ErrUnsupported", err)
+	}
+
+	// (c) Cycle: opaque wrapper embedding the exact *FailoverBackend that uses
+	// it as primary -> returns false cleanly without stack overflow.
+	cyc := &cycleEmbeddedFailover{}
+	cycFB, err := objstore.NewFailoverBackend(cyc, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(cycFB): %v", err)
+	}
+	cyc.FailoverBackend = cycFB
+	if cycFB.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == false on cycle")
+	}
+}
+
+func TestStageIncrementalSnapshot_PrecomputedSHA256OverridesUnsignedPayload(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J0ZTF: preset X-Amz-Content-Sha256: UNSIGNED-PAYLOAD is
+	// overridden by a validated staging precomputed SHA-256 digest hint, while
+	// an explicit hex digest preset is preserved.
+	const segSize = (16 << 20) + 4096
+	segData := bytes.Repeat([]byte("U"), segSize)
+	wantSHA := testSHA256(segData)
+	customHex := strings.Repeat("a", 64)
+
+	runWithPreset := func(t *testing.T, preset string) string {
+		t.Helper()
+		localDir := t.TempDir()
+		vlogDir := filepath.Join(localDir, "value_vlog")
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-preset"), 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		var (
+			mu   sync.Mutex
+			seen string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Method == http.MethodPut {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if strings.Contains(r.URL.Path, "value-l255-000001.log") {
+					mu.Lock()
+					seen = r.Header.Get("X-Amz-Content-Sha256")
+					mu.Unlock()
+				}
+				w.Header().Set("ETag", `"etag-ok"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), map[string]string{
+			"X-Amz-Content-Sha256": preset,
+		})
+		if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-preset-sha",
+			Concurrency: 1,
+		}); err != nil {
+			t.Fatalf("StageIncrementalSnapshot(%q): %v", preset, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return seen
+	}
+
+	if got := runWithPreset(t, "UNSIGNED-PAYLOAD"); got != wantSHA {
+		t.Fatalf("preset UNSIGNED-PAYLOAD sent %q, want %q", got, wantSHA)
+	}
+	if got := runWithPreset(t, customHex); got != customHex {
+		t.Fatalf("explicit hex preset sent %q, want %q", got, customHex)
+	}
+}

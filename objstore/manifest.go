@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -432,66 +433,120 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 	return "", nil
 }
 
-func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
-	if b == nil {
-		return false
+// SelfVerifyingRangeBackend is optionally implemented by wrapper backends that
+// supply their own GetRangeVerified verification independently of any embedded
+// *FailoverBackend or wrapped inner backend.
+type SelfVerifyingRangeBackend interface {
+	SelfVerifiesRange() bool
+}
+
+func embeddedFailoverBackend(b Backend) *FailoverBackend {
+	v := reflect.ValueOf(b)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return nil
+		}
+		v = v.Elem()
 	}
-	cur := b
-	var seenFailover map[*FailoverBackend]struct{}
-	transparentDepth := 0
-	for {
-		if fb, ok := cur.(*FailoverBackend); ok {
-			if fb == nil || fb.primary == nil {
-				return false
-			}
-			if seenFailover == nil {
-				seenFailover = make(map[*FailoverBackend]struct{})
-			}
-			if _, dup := seenFailover[fb]; dup {
-				return false
-			}
-			seenFailover[fb] = struct{}{}
-			cur = fb.primary
-			// Distinct failover links are guarded by seenFailover rather than
-			// charged against the transparent-wrapper depth limit (matching
-			// unwrapAuthoritativeBackend).
-			transparentDepth = 0
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	t := v.Type()
+	fbType := reflect.TypeOf((*FailoverBackend)(nil))
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
 			continue
 		}
-		if uw, ok := cur.(transparentBackendUnwrapper); ok {
-			if transparentDepth >= maxBackendUnwrapDepth {
-				return false
+		fv := v.Field(i)
+		if !fv.CanInterface() {
+			continue
+		}
+		if f.Type == fbType && !fv.IsNil() {
+			if fb, ok := fv.Interface().(*FailoverBackend); ok {
+				return fb
 			}
-			// Match failover.go's dispatch: if a transparent wrapper does not
-			// itself implement VerifiedRangeBackend, failover.go will not call
-			// GetRangeVerified through it.
-			if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
-				return false
+		}
+		if f.Type.Kind() == reflect.Struct || (f.Type.Kind() == reflect.Pointer && !fv.IsNil()) {
+			if inner, ok := fv.Interface().(Backend); ok {
+				if fb := embeddedFailoverBackend(inner); fb != nil {
+					return fb
+				}
 			}
-			// Recurse only through transparent wrappers known to forward
-			// GetRangeVerified (such as objstore/meter's capVerifiedRange). A
-			// self-verifying transparent wrapper satisfies failover.go's
-			// verified-read dispatch directly.
-			if fwd, ok := cur.(interface{ ForwardsVerifiedRange() bool }); !ok || !fwd.ForwardsVerifiedRange() {
-				return true
-			}
+		}
+	}
+	return nil
+}
+
+func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	return primarySupportsVerifiedRangeWithSeen(b, nil, nil, 0)
+}
+
+func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*FailoverBackend]struct{}, seenWrappers map[any]struct{}, transparentDepth int) bool {
+	if cur == nil {
+		return false
+	}
+	// 1. Concrete *FailoverBackend: cycle-check and recurse on primary.
+	if fb, ok := cur.(*FailoverBackend); ok {
+		if fb == nil || fb.primary == nil {
+			return false
+		}
+		if seenFailover == nil {
+			seenFailover = make(map[*FailoverBackend]struct{})
+		}
+		if _, dup := seenFailover[fb]; dup {
+			return false
+		}
+		seenFailover[fb] = struct{}{}
+		return primarySupportsVerifiedRangeWithSeen(fb.primary, seenFailover, seenWrappers, 0)
+	}
+	// 2. Explicit opt-in self-verifying wrapper: honor before consulting any
+	// promoted PrimarySupportsVerifiedRange or unwrapping.
+	if sv, ok := cur.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := cur.(VerifiedRangeBackend)
+		return hasVR
+	}
+	// 3. Transparent wrapper.
+	if uw, ok := cur.(transparentBackendUnwrapper); ok {
+		if transparentDepth >= maxBackendUnwrapDepth {
+			return false
+		}
+		if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
+			return false
+		}
+		if fwd, ok := cur.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
 			next := uw.UnwrapTransparentBackend()
 			if next == nil {
 				return false
 			}
-			transparentDepth++
-			cur = next
-			continue
+			return primarySupportsVerifiedRangeWithSeen(next, seenFailover, seenWrappers, transparentDepth+1)
 		}
-		// Consult PrimarySupportsVerifiedRange before falling back to
-		// VerifiedRangeBackend so nested embedded failovers are inspected
-		// without bypassing opaque wrappers for I/O.
-		if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
-			return pvr.PrimarySupportsVerifiedRange()
+		// Do not blindly treat a promoted FailoverBackend.GetRangeVerified as
+		// self-verifying on a transparent wrapper that embeds *FailoverBackend.
+		if fb := embeddedFailoverBackend(cur); fb != nil {
+			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
 		}
-		_, hasVR := cur.(VerifiedRangeBackend)
-		return hasVR
+		return true
 	}
+	// 4. Opaque wrapper exposing PrimarySupportsVerifiedRange().
+	if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+		if fb := embeddedFailoverBackend(cur); fb != nil {
+			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
+		}
+		if rv := reflect.ValueOf(cur); rv.IsValid() && rv.Type().Comparable() {
+			if seenWrappers == nil {
+				seenWrappers = make(map[any]struct{})
+			}
+			if _, dup := seenWrappers[cur]; dup {
+				return false
+			}
+			seenWrappers[cur] = struct{}{}
+		}
+		return pvr.PrimarySupportsVerifiedRange()
+	}
+	// 5. Leaf backend.
+	_, hasVR := cur.(VerifiedRangeBackend)
+	return hasVR
 }
 
 func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {

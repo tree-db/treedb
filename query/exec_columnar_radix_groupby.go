@@ -1968,40 +1968,48 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 		return nil
 	}
 
-	var out []int
-	step := n
-	if chunkCap > 0 {
-		if cap(chunkBuf) < chunkCap {
-			out = make([]int, 0, chunkCap)
-		} else {
-			out = chunkBuf[:0:chunkCap]
+	if chunkCap <= 0 {
+		matched := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, 0, n, semantics, chunkBuf[:0])
+		if len(matched) > 0 {
+			return flush(matched)
 		}
-		step = chunkCap
+		return nil
+	}
+	var out []int
+	if cap(chunkBuf) < chunkCap {
+		out = make([]int, 0, chunkCap)
 	} else {
-		out = chunkBuf[:0]
+		out = chunkBuf[:0:chunkCap]
 	}
 
 	// Evaluate bounded row windows using evalColumnarDictFilterMaskWithLUTsRange
-	// so the default chunked path preserves specialized typed dictionary-code
-	// loops, hoisted null checks, and selectivity-ordered refinement while
-	// strictly bounding each emitted selection chunk to <= chunkCap rows.
-	for winStart := 0; winStart < n; winStart += step {
+	// and coalesce surviving rows into out up to chunkCap before flushing so
+	// sparse selections avoid emitting tiny per-window chunks while strictly
+	// bounding selection memory to <= chunkCap rows.
+	for winStart := 0; winStart < n; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		winEnd := winStart + step
+		rem := chunkCap - len(out)
+		winEnd := winStart + rem
 		if winEnd > n {
 			winEnd = n
 		}
-		matched := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, winStart, winEnd, semantics, out[:0])
-		if len(matched) > 0 {
-			if err := flush(matched); err != nil {
+		tail := out[len(out):len(out):chunkCap]
+		added := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, winStart, winEnd, semantics, tail)
+		out = out[:len(out)+len(added)]
+		winStart = winEnd
+		if len(out) >= chunkCap {
+			if err := flush(out); err != nil {
 				return err
 			}
+			out = out[:0]
 		}
-		out = matched[:0]
+	}
+	if len(out) > 0 {
+		return flush(out)
 	}
 	return nil
 }
@@ -3175,6 +3183,23 @@ func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
 		return nil
 	}
 	cursors := w.initRawI64Cursors(partLimit)
+	err := w.scatterDenseInt64RawFilteredWithCursors(ctx, vals, matched, shift, partLimit, store, cursors)
+	w.syncRawI64Cursors(cursors)
+	return err
+}
+
+func (w *radixPhase1Worker) scatterDenseInt64RawFilteredWithCursors(
+	ctx context.Context,
+	vals []int64,
+	matched []int,
+	shift uint,
+	partLimit int,
+	store *radixSpillStore,
+	cursors []radixRec5Cursor,
+) error {
+	if len(matched) == 0 || partLimit <= 0 {
+		return nil
+	}
 	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
 	numParts := 1 << (64 - shift)
 	checkLimit := partLimit < numParts
@@ -3182,7 +3207,6 @@ func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
 
 	for blk := 0; blk < len(matched); blk += 4096 {
 		if err := ctx.Err(); err != nil {
-			w.syncRawI64Cursors(cursors)
 			return err
 		}
 		blkEnd := min(blk+4096, len(matched))
@@ -3195,7 +3219,6 @@ func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
 				off := c.off
 				if off+8 > c.cap {
 					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
-						w.syncRawI64Cursors(cursors)
 						return err
 					}
 					off = c.off
@@ -3215,7 +3238,6 @@ func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
 				off := c.off
 				if off+8 > c.cap {
 					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
-						w.syncRawI64Cursors(cursors)
 						return err
 					}
 					off = c.off
@@ -3225,7 +3247,6 @@ func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
 			}
 		}
 	}
-	w.syncRawI64Cursors(cursors)
 	return nil
 }
 
@@ -15307,6 +15328,7 @@ type radixChunkedDictPreAgg struct {
 	batch        *collections.ProjectedColumnBatch
 	sc           *collections.ProjectedColumnSlice
 	dictLen      int
+	matchedRows  int
 	w            *radixPhase1Worker
 	curGen       uint32
 	active       []uint32
@@ -15401,10 +15423,13 @@ func (a *radixChunkedDictPreAgg) enabled() bool {
 	return a != nil && a.kind != radixChunkedDictNone
 }
 
-func (a *radixChunkedDictPreAgg) initOnFirstChunk() {
+func (a *radixChunkedDictPreAgg) initOnFirstChunk(firstChunkLen int) {
 	a.initialized = true
 	w := a.w
 	dictLen := a.dictLen
+	if a.kind == radixChunkedDictCountSparse && firstChunkLen >= dictLen/4 {
+		a.kind = radixChunkedDictCountDense
+	}
 	switch a.kind {
 	case radixChunkedDictCountSparse:
 		a.curGen = w.nextDictGen(dictLen)
@@ -15447,13 +15472,34 @@ func (a *radixChunkedDictPreAgg) initOnFirstChunk() {
 	}
 }
 
+func (a *radixChunkedDictPreAgg) promoteSparseCountToDense() {
+	w := a.w
+	dictLen := a.dictLen
+	counts := w.dictCounts[:dictLen]
+	gens := w.dictGen[:dictLen]
+	curGen := a.curGen
+	for c := 0; c < dictLen; c++ {
+		if gens[c] != curGen {
+			counts[c] = 0
+		}
+	}
+	if a.active != nil {
+		w.dictActive = a.active[:0]
+		a.active = nil
+	}
+	a.kind = radixChunkedDictCountDense
+}
+
 func (a *radixChunkedDictPreAgg) consumeChunk(ctx context.Context, chunk []int, sem NullSemantics) error {
 	if len(chunk) == 0 {
 		return nil
 	}
 	if !a.initialized {
-		a.initOnFirstChunk()
+		a.initOnFirstChunk(len(chunk))
+	} else if a.kind == radixChunkedDictCountSparse && a.matchedRows+len(chunk) >= a.dictLen/4 {
+		a.promoteSparseCountToDense()
 	}
+	a.matchedRows += len(chunk)
 	sc := a.sc
 	scValid := sc.Valid
 	scMissing := sc.Missing
@@ -16219,6 +16265,8 @@ func (cp *CompiledPlan) emitRadixDictPreAggDistinct(
 type radixBatchComputedLUTs struct {
 	prepared          bool
 	deferDictFlush    bool
+	deferRawI64Sync   bool
+	rawI64Cursors     []radixRec5Cursor
 	dictPreAggChecked bool
 	skipDictPreAgg    bool
 	hasExtLUT         [2]bool
@@ -16528,6 +16576,12 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 				vals := kc.Int64s
 				if radixNativeLE && plan.keyOffset == 8 && plan.fixedBytes == 16 {
 					if filtered {
+						if preparedLUTs != nil && preparedLUTs.deferRawI64Sync {
+							if preparedLUTs.rawI64Cursors == nil {
+								preparedLUTs.rawI64Cursors = w.initRawI64Cursors(partLimit)
+							}
+							return w.scatterDenseInt64RawFilteredWithCursors(ctx, vals, matched, shift, partLimit, store, preparedLUTs.rawI64Cursors)
+						}
 						return w.scatterDenseInt64RawFiltered(ctx, vals, matched, shift, partLimit, store)
 					}
 					return w.scatterDenseInt64Raw(ctx, vals, startRow, len(vals), shift, partLimit, store)
@@ -19763,12 +19817,19 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					return ws.selRows[:0:selChunkCap]
 				}
 				var dictAcc radixChunkedDictPreAgg
-				batchComputedLUTs := radixBatchComputedLUTs{deferDictFlush: selChunkCap > 0}
+				batchComputedLUTs := radixBatchComputedLUTs{
+					deferDictFlush:  selChunkCap > 0,
+					deferRawI64Sync: selChunkCap > 0,
+				}
 				if selChunkCap > 0 {
 					dictAcc = initRadixChunkedDictPreAgg(plan, batch, ws, perWorkerPreAggBudget)
 				}
 				isCompositeDictPreAgg := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
 				finishChunked := func(chunkErr error) error {
+					if batchComputedLUTs.rawI64Cursors != nil {
+						ws.syncRawI64Cursors(batchComputedLUTs.rawI64Cursors)
+						batchComputedLUTs.rawI64Cursors = nil
+					}
 					if chunkErr != nil {
 						dictAcc.abort()
 						if isCompositeDictPreAgg && batchComputedLUTs.deferDictFlush && ws.localPreAgg != nil {

@@ -2021,3 +2021,197 @@ func TestRadixGroupBy_LeadingKeySampleRespectsSelChunkCap(t *testing.T) {
 		}
 	}
 }
+
+func TestRadixChunkedDictCount_PromotesSparseToDensePreservingCountsAndNulls(t *testing.T) {
+	const (
+		dictLen = 64
+		rows    = 128
+	)
+	dict := make([]string, dictLen)
+	for i := range dict {
+		dict[i] = fmt.Sprintf("k%02d", i)
+	}
+	codes := make([]uint32, rows)
+	valid := make([]bool, rows)
+	for i := 0; i < rows; i++ {
+		if i%16 == 0 {
+			valid[i] = false
+			continue
+		}
+		valid[i] = true
+		codes[i] = uint32(i % dictLen)
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows: rows,
+		Columns: []collections.ProjectedColumnSlice{{
+			Name:         "grp",
+			Kind:         collections.ProjectedColumnString,
+			Dict:         dict,
+			DictCodesU32: codes,
+			Valid:        valid,
+		}},
+	}
+	plan := &radixGroupByPlan{
+		shape:         radixShapeString,
+		countStarOnly: true,
+		dictPreAggStr: true,
+		strKeySlot:    0,
+	}
+	st := acquireRadixPhase1Staging(8, 4096)
+	w := &radixPhase1Worker{
+		staging: st,
+		bufs:    st.bufs,
+		counts:  st.counts,
+	}
+	defer w.release()
+	// Pre-fill stale non-zero counts from a previous generation so promotion
+	// must zero stale entries while preserving current-generation counts.
+	w.dictCounts = make([]int64, dictLen)
+	for i := range w.dictCounts {
+		w.dictCounts[i] = 999999
+	}
+
+	acc := initRadixChunkedDictPreAgg(plan, batch, w, 1<<20)
+	if acc.kind != radixChunkedDictCountSparse {
+		t.Fatalf("initial kind = %v, want sparse", acc.kind)
+	}
+	// First chunk (< dictLen/4 = 16): stays sparse, records both valid codes and NULLs.
+	chunk1 := make([]int, 10)
+	for i := range chunk1 {
+		chunk1[i] = i
+	}
+	if err := acc.consumeChunk(context.Background(), chunk1, NullSemanticsSQL); err != nil {
+		t.Fatalf("consumeChunk 1: %v", err)
+	}
+	if acc.kind != radixChunkedDictCountSparse {
+		t.Fatalf("after chunk1 (10 < 16) kind = %v, want sparse", acc.kind)
+	}
+	// Second chunk pushes cumulative matched rows past dictLen/4 (10+12=22 >= 16),
+	// triggering in-place promotion to dense.
+	chunk2 := make([]int, 12)
+	for i := range chunk2 {
+		chunk2[i] = 10 + i
+	}
+	if err := acc.consumeChunk(context.Background(), chunk2, NullSemanticsSQL); err != nil {
+		t.Fatalf("consumeChunk 2: %v", err)
+	}
+	if acc.kind != radixChunkedDictCountDense {
+		t.Fatalf("after chunk2 (22 >= 16) kind = %v, want dense", acc.kind)
+	}
+	// Third chunk runs directly on dense accumulator.
+	chunk3 := make([]int, rows-22)
+	for i := range chunk3 {
+		chunk3[i] = 22 + i
+	}
+	if err := acc.consumeChunk(context.Background(), chunk3, NullSemanticsSQL); err != nil {
+		t.Fatalf("consumeChunk 3: %v", err)
+	}
+
+	var wantCounts [dictLen]int64
+	var wantNulls int64
+	for i := 0; i < rows; i++ {
+		if !valid[i] {
+			wantNulls++
+		} else {
+			wantCounts[codes[i]]++
+		}
+	}
+	if acc.nullCnt != wantNulls {
+		t.Fatalf("nullCnt = %d, want %d", acc.nullCnt, wantNulls)
+	}
+	for c := 0; c < dictLen; c++ {
+		if w.dictCounts[c] != wantCounts[c] {
+			t.Fatalf("dictCounts[%d] = %d, want %d", c, w.dictCounts[c], wantCounts[c])
+		}
+	}
+}
+
+func TestRadixChunkedRawI64Scatter_ReusesOpenCursorsAndCoalescesSparseLUTWindows(t *testing.T) {
+	if !radixNativeLE {
+		t.Skip("raw int64 fast scatter requires little-endian")
+	}
+	const (
+		totalRows = 8192
+		chunkCap  = 256
+		numParts  = 4
+		shift     = 62
+	)
+	keys := make([]int64, totalRows)
+	flags := make([]int64, totalRows)
+	for i := 0; i < totalRows; i++ {
+		keys[i] = int64(100000 + i)
+		if i%64 == 0 { // 128 surviving rows across 32 windows (< chunkCap)
+			flags[i] = 1
+		}
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows: totalRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "k", Kind: collections.ProjectedColumnInt64, Int64s: keys},
+			{Name: "flag", Kind: collections.ProjectedColumnInt64, Int64s: flags},
+		},
+	}
+	preds := []columnarFastPred{{
+		kind:    colPredIntEq,
+		slotIdx: 1,
+		intVal:  1,
+	}}
+	order := []int{0}
+
+	// 1. Sparse selection coalesces across windows into a single flush (< chunkCap).
+	flushCalls := 0
+	var coalesced []int
+	if err := evalColumnarDictFilterMaskWithLUTsChunked(
+		context.Background(), batch, preds, nil, order,
+		make([]int, 0, chunkCap), chunkCap, NullSemanticsSQL,
+		func(chunk []int) error {
+			flushCalls++
+			coalesced = append(coalesced, chunk...)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("evalColumnarDictFilterMaskWithLUTsChunked: %v", err)
+	}
+	if flushCalls != 1 {
+		t.Fatalf("sparse LUT windows emitted %d chunks for 128 surviving rows (chunkCap=%d), want 1", flushCalls, chunkCap)
+	}
+	if len(coalesced) != totalRows/64 {
+		t.Fatalf("coalesced len = %d, want %d", len(coalesced), totalRows/64)
+	}
+
+	// 2. Reusing open rawI64Cursors across multiple chunks writes a single
+	// 8-byte raw block header per partition instead of one header per chunk.
+	store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+	defer store.Close()
+	st := acquireRadixPhase1Staging(numParts, 4096)
+	w := &radixPhase1Worker{
+		staging: st,
+		bufs:    st.bufs,
+		counts:  st.counts,
+	}
+	defer w.release()
+	cursors := w.initRawI64Cursors(numParts)
+	for i := 0; i < len(coalesced); i += 4 {
+		end := min(i+4, len(coalesced))
+		if err := w.scatterDenseInt64RawFilteredWithCursors(context.Background(), keys, coalesced[i:end], shift, numParts, store, cursors); err != nil {
+			t.Fatalf("scatterDenseInt64RawFilteredWithCursors: %v", err)
+		}
+	}
+	w.syncRawI64Cursors(cursors)
+	var totalWritten int64
+	for p := 0; p < numParts; p++ {
+		cnt := w.counts[p]
+		if cnt == 0 {
+			continue
+		}
+		totalWritten += cnt
+		// Exactly ONE 8-byte header + cnt*8 payload bytes when cursor stayed open.
+		wantBytes := int(8 + cnt*8)
+		if len(w.bufs[p]) != wantBytes {
+			t.Fatalf("part %d len=%d bytes for %d keys, want %d (single raw block header)", p, len(w.bufs[p]), cnt, wantBytes)
+		}
+	}
+	if totalWritten != int64(len(coalesced)) {
+		t.Fatalf("totalWritten = %d, want %d", totalWritten, len(coalesced))
+	}
+}

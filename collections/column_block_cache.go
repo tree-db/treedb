@@ -2747,11 +2747,13 @@ func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBy
 			budget = defaultColumnBlockCacheMinBytes
 		}
 	}
-	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+	if goMemLimitBytes >= 0 && goMemLimitBytes < math.MaxInt64 {
 		// columnBlockCache stores pointer-free (noscan) buffers and enforces
 		// GOMEMLIMIT-aware cold shedding (78% -> 65%) via maybeTrimForMemoryLimit,
 		// so capping at GOMEMLIMIT/2 avoids trapping 32 GiB+ hosts below their
 		// hot dictionary working set while keeping headroom for query scratch.
+		// Go treats GOMEMLIMIT=0 as a valid finite soft limit (math.MaxInt64 is
+		// the unset sentinel), so zero clamps to the 64 MiB floor.
 		memLimitCap := goMemLimitBytes / 2
 		if memLimitCap < defaultColumnBlockCacheMinBytes {
 			memLimitCap = defaultColumnBlockCacheMinBytes

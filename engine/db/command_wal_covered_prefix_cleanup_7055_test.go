@@ -430,32 +430,53 @@ func TestCommandWALDebtCoveredRotationViewTieBreakAndFailClosed(t *testing.T) {
 		t.Fatalf("active token: %v", err)
 	}
 	closedTok, err := commitlog.NewStableCommandWALResourceToken(rootpublication.StableResourceSpec{
-		File:           f,
-		Kind:           rootpublication.ResourceCommandWAL,
-		LogicalLane:    "lane-0",
-		Reachability:   rootpublication.ReachabilityCommandWALRotated,
-		ResourceID:     "0:1",
-		Generation:     1,
-		Digest:         digest,
-		Frontier:       rootpublication.DurableFrontier{Bytes: 4096, MaxLSN: 10},
-		DiagnosticPath: filepath.Join("maindb", "wal", filepath.Base(path)),
-		SyncThrough:    noopSync,
+		File:             f,
+		Kind:             rootpublication.ResourceCommandWAL,
+		LogicalLane:      "lane-0",
+		Reachability:     rootpublication.ReachabilityCommandWALRotated,
+		ResourceID:       "0:1",
+		Generation:       1,
+		Digest:           digest,
+		Frontier:         rootpublication.DurableFrontier{Bytes: 4096, MaxLSN: 10},
+		DiagnosticPath:   filepath.Join("maindb", "wal", filepath.Base(path)),
+		AllRelaxedFrames: true,
+		SyncThrough:      noopSync,
 	})
 	if err != nil {
 		activeTok.Release()
 		t.Fatalf("closed token: %v", err)
 	}
+	mixedClosedTok, err := commitlog.NewStableCommandWALResourceToken(rootpublication.StableResourceSpec{
+		File:             f,
+		Kind:             rootpublication.ResourceCommandWAL,
+		LogicalLane:      "lane-0",
+		Reachability:     rootpublication.ReachabilityCommandWALRotated,
+		ResourceID:       "0:1",
+		Generation:       1,
+		Digest:           digest,
+		Frontier:         rootpublication.DurableFrontier{Bytes: 4096, MaxLSN: 10},
+		DiagnosticPath:   filepath.Join("maindb", "wal", filepath.Base(path)),
+		AllRelaxedFrames: false,
+		SyncThrough:      noopSync,
+	})
+	if err != nil {
+		activeTok.Release()
+		closedTok.Release()
+		t.Fatalf("mixed closed token: %v", err)
+	}
+	defer mixedClosedTok.Release()
 	zeroLSNClosedTok, err := commitlog.NewStableCommandWALResourceToken(rootpublication.StableResourceSpec{
-		File:           f,
-		Kind:           rootpublication.ResourceCommandWAL,
-		LogicalLane:    "lane-0",
-		Reachability:   rootpublication.ReachabilityCommandWALRotated,
-		ResourceID:     "0:1",
-		Generation:     1,
-		Digest:         digest,
-		Frontier:       rootpublication.DurableFrontier{Bytes: 4096, MaxLSN: 0},
-		DiagnosticPath: filepath.Join("maindb", "wal", filepath.Base(path)),
-		SyncThrough:    noopSync,
+		File:             f,
+		Kind:             rootpublication.ResourceCommandWAL,
+		LogicalLane:      "lane-0",
+		Reachability:     rootpublication.ReachabilityCommandWALRotated,
+		ResourceID:       "0:1",
+		Generation:       1,
+		Digest:           digest,
+		Frontier:         rootpublication.DurableFrontier{Bytes: 4096, MaxLSN: 0},
+		DiagnosticPath:   filepath.Join("maindb", "wal", filepath.Base(path)),
+		AllRelaxedFrames: true,
+		SyncThrough:      noopSync,
 	})
 	if err != nil {
 		activeTok.Release()
@@ -464,15 +485,18 @@ func TestCommandWALDebtCoveredRotationViewTieBreakAndFailClosed(t *testing.T) {
 	}
 	defer zeroLSNClosedTok.Release()
 
-	// Active tokens and zero-MaxLSN closed tokens must always fail closed.
+	// Active tokens, mixed durable+relaxed tokens, and zero-MaxLSN closed tokens must always fail closed.
 	if isCoveredRotatedWALToken(activeTok, 100) {
 		t.Fatal("active command-WAL token must never be treated as covered")
+	}
+	if isCoveredRotatedWALToken(mixedClosedTok, 100) {
+		t.Fatal("mixed durable+relaxed closed command-WAL token must never skip sync")
 	}
 	if isCoveredRotatedWALToken(zeroLSNClosedTok, 100) {
 		t.Fatal("zero-MaxLSN closed command-WAL token must fail closed")
 	}
 	if !isCoveredRotatedWALToken(closedTok, 10) {
-		t.Fatal("closed command-WAL token with MaxLSN <= skipCoveredThroughLSN should be covered")
+		t.Fatal("closed all-relaxed command-WAL token with MaxLSN <= skipCoveredThroughLSN should be covered")
 	}
 	if isCoveredRotatedWALToken(closedTok, 9) {
 		t.Fatal("closed command-WAL token with MaxLSN > skipCoveredThroughLSN must not be covered")
@@ -1001,12 +1025,16 @@ func TestPrepareCommandWALCoveredPrefixCleanupRetainsDurableAnchorWhenFullyCover
 	if syncsAfter <= syncsBefore {
 		t.Fatalf("expected active segment sync to retain durable upper-bound anchor: before=%d after=%d", syncsBefore, syncsAfter)
 	}
+	wantCoveredSyncs := 0
+	if !commandWALDeletionBarrierSupportedFn() {
+		wantCoveredSyncs = 1
+	}
 	for _, tok := range tokens {
 		got := syncedByResource[tok.ResourceID()]
 		if isCoveredRotatedWALToken(tok, skipThrough) {
-			if got != 0 {
-				t.Fatalf("earlier covered rotated segment %s (MaxLSN=%d <= %d) synced %d times, want 0",
-					tok.ResourceID(), tok.Frontier().MaxLSN, skipThrough, got)
+			if got != wantCoveredSyncs {
+				t.Fatalf("earlier covered rotated segment %s (MaxLSN=%d <= %d) synced %d times, want %d",
+					tok.ResourceID(), tok.Frontier().MaxLSN, skipThrough, got, wantCoveredSyncs)
 			}
 		} else if got != 1 {
 			t.Fatalf("anchor/uncovered segment %s (reachability=%q MaxLSN=%d) synced %d times, want 1",

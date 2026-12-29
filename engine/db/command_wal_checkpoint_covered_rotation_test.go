@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -355,32 +357,58 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 			t.Fatalf("child durableRootAppliedCommandLSN=%d want >= %d", got, frontier)
 		}
 
+		if d.CommandWALActiveBytes() == 0 {
+			t.Fatalf("child expected non-empty active WAL segment containing frontier=%d to act as recovery anchor", frontier)
+		}
+		preSegs, err := listWALSegments(dir)
+		if err != nil {
+			t.Fatalf("child listWALSegments: %v", err)
+		}
+		var activeSegPath string
+		var activeSegSeq uint64
+		for _, seg := range preSegs {
+			if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
+				if seg.seq >= activeSegSeq {
+					activeSegSeq = seg.seq
+					activeSegPath = seg.path
+				}
+			}
+		}
+		if activeSegPath == "" {
+			t.Fatalf("child failed to locate active command WAL segment before checkpoint")
+		}
+
 		tokens, err := d.commandWALDebt.rotationFileViewThrough(frontier)
 		if err != nil {
 			t.Fatalf("child rotationFileViewThrough: %v", err)
 		}
-		if len(tokens) < 2 {
-			t.Fatalf("child expected >= 2 rotated WAL tokens before checkpoint, got %d", len(tokens))
+		var closedTokens []*rootpublication.StableResourceToken
+		for _, tok := range tokens {
+			if isCoveredRotatedWALToken(tok, frontier-1) {
+				closedTokens = append(closedTokens, tok)
+			}
 		}
-		// rotationFileViewThrough returns rotated segments in rotation order:
-		// the final token is the per-lane recovery anchor and earlier tokens are
-		// superseded covered segments.
-		anchorToken := tokens[len(tokens)-1]
-		earlierTokens := tokens[:len(tokens)-1]
+		if len(closedTokens) == 0 {
+			t.Fatalf("child expected >= 1 covered closed rotated WAL token before checkpoint, got 0 (total=%d)", len(tokens))
+		}
 
 		synced := make(map[string]int, len(tokens))
 		d.commandWALDebt.testObserveRotationFileSync = func(tok *rootpublication.StableResourceToken) {
 			synced[tok.ResourceID()]++
 		}
+		syncsBefore := commandWALFileSyncCalls(t, d)
 		if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
 			t.Fatalf("child CheckpointForImmediateCommandWALCleanup: %v", err)
 		}
-		if synced[anchorToken.ResourceID()] == 0 {
-			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to sync recovery anchor %s", anchorToken.ResourceID())
+		// The active segment containing frontier must be synced via the
+		// active-rotation path (RotateCommandWALActiveSegment(true)) to serve as
+		// the durable upper-bound recovery anchor.
+		if syncsAfter := commandWALFileSyncCalls(t, d); syncsAfter <= syncsBefore {
+			t.Fatalf("child expected active-rotation anchor sync for %s: before=%d after=%d", filepath.Base(activeSegPath), syncsBefore, syncsAfter)
 		}
 		skippedEarlier := 0
 		var skippedPath string
-		for _, tok := range earlierTokens {
+		for _, tok := range closedTokens {
 			if synced[tok.ResourceID()] == 0 {
 				skippedEarlier++
 				if skippedPath == "" {
@@ -389,9 +417,9 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 			}
 		}
 		if skippedEarlier == 0 || skippedPath == "" {
-			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to skip syncing at least one earlier covered segment (earlier=%d, skippedPath=%q)", len(earlierTokens), skippedPath)
+			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to skip syncing at least one earlier covered segment (closed=%d, skippedPath=%q)", len(closedTokens), skippedPath)
 		}
-		fmt.Printf("SKIPPED_SEG=%s\nANCHOR_SEG=%s\n", skippedPath, anchorToken.DiagnosticPath())
+		fmt.Printf("SKIPPED_SEG=%s\nANCHOR_SEG=%s\n", skippedPath, activeSegPath)
 		// Exit immediately WITHOUT calling d.Close() so Close cannot run
 		// covered-segment cleanup before the parent inspects the WAL namespace
 		// and reopens from the crashed post-checkpoint state.
@@ -506,20 +534,60 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 	}
 	damageOccupiedFrame(skippedSeg.path)
 
-	// Negative control: without the synced recovery anchor, recovery must
-	// reject the torn skipped segment.
+	// Negative control: run a fresh crash-exit child into negDir (preserving
+	// valid physical dependency inodes), damage its skipped segment, and remove
+	// its synced recovery anchor — recovery must fail with WAL corruption.
 	negDir := t.TempDir()
-	copyDirExceptLockForTest(t, dir, negDir)
-	relAnchor, err := filepath.Rel(dir, anchorSeg.path)
+	negCmd := exec.Command(os.Args[0], "-test.run=^TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines$")
+	negCmd.Env = append(os.Environ(), envChildFlag+"=1", envChildDir+"="+negDir)
+	negOut, negCmdErr := negCmd.CombinedOutput()
+	if negCmdErr != nil {
+		t.Fatalf("negative-control crash-exit child failed: %v\n%s", negCmdErr, string(negOut))
+	}
+	var negSkippedPath, negAnchorPath string
+	for _, line := range strings.Split(string(negOut), "\n") {
+		line = strings.TrimSpace(line)
+		if p, ok := strings.CutPrefix(line, "SKIPPED_SEG="); ok {
+			negSkippedPath = p
+		} else if p, ok := strings.CutPrefix(line, "ANCHOR_SEG="); ok {
+			negAnchorPath = p
+		}
+	}
+	negSegs, err := listWALSegments(negDir)
 	if err != nil {
-		t.Fatalf("Rel(%s, %s): %v", dir, anchorSeg.path, err)
+		t.Fatalf("listWALSegments(%s): %v", negDir, err)
 	}
-	if err := os.Remove(filepath.Join(negDir, relAnchor)); err != nil {
-		t.Fatalf("Remove anchor in negative control dir: %v", err)
+	negSkippedBase := filepath.Base(negSkippedPath)
+	negAnchorBase := filepath.Base(negAnchorPath)
+	var negSkippedSeg logSegment
+	var hasNegSkipped bool
+	for _, seg := range negSegs {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && filepath.Base(seg.path) == negSkippedBase {
+			negSkippedSeg = seg
+			hasNegSkipped = true
+		}
 	}
-	if negDB, negErr := Open(makeOpts(negDir)); negErr == nil {
+	if !hasNegSkipped {
+		t.Fatalf("negative-control skipped segment %q not found", negSkippedBase)
+	}
+	for _, seg := range negSegs {
+		if seg.valueLog || !isCommandWALLaneSegment(seg) || seg.lane != negSkippedSeg.lane {
+			continue
+		}
+		if seg.seq > negSkippedSeg.seq {
+			if err := os.Remove(seg.path); err != nil {
+				t.Fatalf("Remove later segment %s in negative control: %v", seg.path, err)
+			}
+		}
+	}
+	damageOccupiedFrame(negSkippedSeg.path)
+	negDB, negErr := Open(makeOpts(negDir))
+	if negErr == nil {
 		_ = negDB.Close()
-		t.Fatalf("expected Open to reject torn skipped segment %s when recovery anchor %s is removed", skippedBase, anchorBase)
+		t.Fatalf("expected Open to reject torn skipped segment %s when recovery anchor %s is removed", negSkippedBase, negAnchorBase)
+	}
+	if !errors.Is(negErr, commitlog.ErrCorrupt) && !errors.Is(negErr, commitlog.ErrCommandWALTerminalTail) && !errors.Is(negErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("negative control Open error = %v, want WAL corruption error", negErr)
 	}
 
 	reopened, err := Open(makeOpts(dir))
@@ -692,5 +760,191 @@ func TestCommandWALCleanupWave2AnchorUnlinkFailureAfterSyncedWave1NotRecoveryReq
 	}
 	if d.commandWALCleanupNamespaceDirty.Load() {
 		t.Fatalf("commandWALCleanupNamespaceDirty should remain false when all Wave 1 deletions crossed the inter-wave barrier and Wave 2 made no mutation")
+	}
+	if got := d.commandWALCleanupRemoved.Load(); got != uint64(removedWave1.Load()) {
+		t.Fatalf("commandWALCleanupRemoved = %d, want %d (Wave 1 removals already crossed the inter-wave barrier)", got, removedWave1.Load())
+	}
+	if got := d.commandWALCleanupBytes.Load(); got == 0 {
+		t.Fatalf("commandWALCleanupBytes = 0, want > 0 for barrier-synced Wave 1 removals")
+	}
+	if got := d.commandWALCleanupUnlinkedPending.Load(); got != 0 {
+		t.Fatalf("commandWALCleanupUnlinkedPending = %d, want 0 when Wave 1 crossed barrier and Wave 2 did not mutate", got)
+	}
+	if got := d.commandWALCleanupBytesPending.Load(); got != 0 {
+		t.Fatalf("commandWALCleanupBytesPending = %d, want 0 when Wave 1 crossed barrier and Wave 2 did not mutate", got)
+	}
+}
+
+func TestCloseCommandWALCheckpointPrefixSyncsMixedDurableRelaxedSegment(t *testing.T) {
+	if !commandWALDeletionBarrierSupportedFn() {
+		t.Skip("platform does not support deletion directory sync barriers; relaxed checkpoints preserve all rotation syncs")
+	}
+	const (
+		envChildFlag = "TREEDB_TEST_MIXED_DURABLE_RELAXED_CHILD"
+		envChildDir  = "TREEDB_TEST_MIXED_DURABLE_RELAXED_DIR"
+	)
+	var durableKey [8]byte
+	binary.BigEndian.PutUint64(durableKey[:], 0xffffffff)
+	durableVal := bytes.Repeat([]byte{'D'}, 512)
+
+	reopenOpts := func(p string, readOnly bool) Options {
+		return Options{
+			Dir:                             p,
+			ReadOnly:                        readOnly,
+			ResolvedProfile:                 ProfileCommandWALRelaxed,
+			Durability:                      DurabilityWALOnRelaxed,
+			MemtableMode:                    "cow_btree",
+			CommandWAL:                      true,
+			WALMaxSegmentBytes:              64 << 10,
+			FreshRelaxedStandaloneWALStream: true,
+			IndexOuterLeavesInValueLog:      true,
+			DisableBackgroundPrune:          true,
+			ValueLog:                        ValueLogOptions{PointerThreshold: 1 << 20},
+		}
+	}
+
+	if os.Getenv(envChildFlag) == "1" {
+		dir := os.Getenv(envChildDir)
+		d, err := OpenForNativeSemanticOwner(reopenOpts(dir, false))
+		if err != nil {
+			t.Fatalf("OpenForNativeSemanticOwner: %v", err)
+		}
+		// Start with a synchronous (CommandDurabilityDurable) frame in a stream
+		// WAL segment, then append relaxed frames into that same segment until
+		// it rotates and produces additional pure-relaxed rotated segments plus
+		// a non-empty active anchor segment.
+		if err := d.SetSync(durableKey[:], durableVal); err != nil {
+			t.Fatalf("SetSync durable seed: %v", err)
+		}
+		seedRelaxedCommandWALRange7055(t, d, 0, 16, 16, 'm')
+		frontier := d.CommandWALNextLSN() - 1
+		if got := waitForDurableRootThroughVisible7055(t, d); got < frontier {
+			t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, frontier)
+		}
+
+		tokens, err := d.commandWALDebt.rotationFileViewThrough(frontier)
+		if err != nil {
+			t.Fatalf("rotationFileViewThrough: %v", err)
+		}
+		var mixedTok, pureRelaxedTok *rootpublication.StableResourceToken
+		for _, tok := range tokens {
+			if tok.Reachability() != rootpublication.ReachabilityCommandWALRotated {
+				continue
+			}
+			if tok.Frontier().MaxLSN > frontier-1 {
+				continue
+			}
+			if !tok.AllRelaxedFrames() {
+				if mixedTok == nil || tok.Generation() < mixedTok.Generation() {
+					mixedTok = tok
+				}
+			} else if pureRelaxedTok == nil {
+				pureRelaxedTok = tok
+			}
+		}
+		if mixedTok == nil {
+			t.Fatalf("expected rotated segment containing durable+relaxed frames with AllRelaxedFrames=false (tokens=%d)", len(tokens))
+		}
+		if pureRelaxedTok == nil {
+			t.Fatalf("expected subsequent pure-relaxed rotated segment with AllRelaxedFrames=true (tokens=%d)", len(tokens))
+		}
+		if isCoveredRotatedWALToken(mixedTok, frontier-1) {
+			t.Fatalf("mixed durable+relaxed segment %s must NOT qualify for covered rotation sync skip", mixedTok.ResourceID())
+		}
+
+		synced := make(map[string]int, len(tokens))
+		d.commandWALDebt.testObserveRotationFileSync = func(tok *rootpublication.StableResourceToken) {
+			synced[tok.ResourceID()]++
+		}
+		if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
+			t.Fatalf("CheckpointForImmediateCommandWALCleanup: %v", err)
+		}
+		if synced[mixedTok.ResourceID()] == 0 {
+			t.Fatalf("mixed durable+relaxed segment %s skipped sync (got 0, want >= 1)", mixedTok.ResourceID())
+		}
+		if synced[pureRelaxedTok.ResourceID()] != 0 {
+			t.Fatalf("pure-relaxed covered segment %s synced %d times, want 0", pureRelaxedTok.ResourceID(), synced[pureRelaxedTok.ResourceID()])
+		}
+		fmt.Printf("MIXED_SEG=%s\n", filepath.Base(mixedTok.DiagnosticPath()))
+		// Exit without d.Close() so covered WAL segments stay on disk with their
+		// original physical dependency inodes intact for parent crash recovery.
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCloseCommandWALCheckpointPrefixSyncsMixedDurableRelaxedSegment$")
+	cmd.Env = append(os.Environ(), envChildFlag+"=1", envChildDir+"="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mixed-segment crash-exit child failed: %v\n%s", err, string(out))
+	}
+	var mixedBase string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if p, ok := strings.CutPrefix(line, "MIXED_SEG="); ok {
+			mixedBase = p
+		}
+	}
+	if mixedBase == "" {
+		t.Fatalf("expected MIXED_SEG from child\n%s", string(out))
+	}
+
+	// 1. Intact read-only reopen succeeds with original physical inodes and
+	// preserves the durable key without cleaning up the retained WAL segments.
+	intactDB, err := OpenForNativeSemanticOwner(reopenOpts(dir, true))
+	if err != nil {
+		t.Fatalf("intact read-only reopen failed: %v", err)
+	}
+	gotDurable, err := intactDB.Get(durableKey[:])
+	_ = intactDB.Close()
+	if err != nil || !bytes.Equal(gotDurable, durableVal) {
+		t.Fatalf("intact reopen Get(durableKey) mismatch: err=%v len=%d", err, len(gotDurable))
+	}
+
+	// 2. Tear the final relaxed frame inside the mixed durable+relaxed segment
+	// while keeping the valid later anchor intact; recovery MUST reject the
+	// segment with WAL corruption because the earlier durable frame cleared
+	// allRelaxed (proving why mixed segments must retain their sync barrier).
+	tornMixedPath := filepath.Join(WALDirPath(dir), mixedBase)
+	f, err := os.OpenFile(tornMixedPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile(%s): %v", tornMixedPath, err)
+	}
+	logicalSize, err := commitlog.LogicalFileSize(f)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("LogicalFileSize(%s): %v", tornMixedPath, err)
+	}
+	fixed, err := commitlog.HasFixedWALMagic(f)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("HasFixedWALMagic(%s): %v", tornMixedPath, err)
+	}
+	off := logicalSize - 16
+	if fixed {
+		off += 4096
+	}
+	var buf [8]byte
+	if _, err := f.ReadAt(buf[:], off); err != nil {
+		_ = f.Close()
+		t.Fatalf("ReadAt(%s@%d): %v", tornMixedPath, off, err)
+	}
+	for i := range buf {
+		buf[i] ^= 0xff
+	}
+	if _, err := f.WriteAt(buf[:], off); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt(%s@%d): %v", tornMixedPath, off, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(%s): %v", tornMixedPath, err)
+	}
+	tornDB, tornErr := OpenForNativeSemanticOwner(reopenOpts(dir, false))
+	if tornErr == nil {
+		_ = tornDB.Close()
+		t.Fatalf("expected Open to reject mixed durable+relaxed segment %s with torn relaxed suffix even with valid later anchor", mixedBase)
+	}
+	if !errors.Is(tornErr, commitlog.ErrCorrupt) && !errors.Is(tornErr, commitlog.ErrCommandWALTerminalTail) && !errors.Is(tornErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("torn mixed-segment Open error = %v, want WAL corruption error", tornErr)
 	}
 }

@@ -1598,10 +1598,12 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		db.durablePublishMu.Unlock()
 	}
 	decisions = proof.segments
-	removed := uint64(0)
+	removedSynced := uint64(0)
+	removedSyncedBytes := uint64(0)
+	removedUnsynced := uint64(0)
+	removedUnsyncedBytes := uint64(0)
 	namespaceMutated := false
 	unsyncedMutation := false
-	removedBytes := uint64(0)
 	removedLogicalBytes := int64(0)
 	scannedBytes := uint64(0)
 	scannedFrames := uint64(0)
@@ -1667,9 +1669,17 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			}
 			continue
 		}
-		removed++
-		if !decision.deletionSynced {
+		if decision.deletionSynced {
+			removedSynced++
+			if decision.Size > 0 {
+				removedSyncedBytes += uint64(decision.Size)
+			}
+		} else {
 			unsyncedMutation = true
+			removedUnsynced++
+			if decision.Size > 0 {
+				removedUnsyncedBytes += uint64(decision.Size)
+			}
 		}
 		if decision.generationKnown {
 			if proof.journalPool != nil {
@@ -1677,9 +1687,6 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			} else if proof.journalOwner != nil {
 				proof.journalOwner.EvictSealedSegmentSummary(decision.seq)
 			}
-		}
-		if decision.Size > 0 {
-			removedBytes += uint64(decision.Size)
 		}
 		removedLogicalBytes += decision.LogicalSize
 	}
@@ -1702,10 +1709,14 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		db.commandWALCleanupRetainedError.Add(retainedError)
 	}
 	db.commandWALCleanupOldestPinnedLSN.Store(oldestPinnedLSN)
-	if removed > 0 || namespaceMutated {
-		if removed > 0 {
-			db.commandWALCleanupUnlinkedPending.Add(removed)
-			db.commandWALCleanupBytesPending.Add(removedBytes)
+	if removedSynced > 0 {
+		db.commandWALCleanupRemoved.Add(removedSynced)
+		db.commandWALCleanupBytes.Add(removedSyncedBytes)
+	}
+	if removedSynced > 0 || removedUnsynced > 0 || namespaceMutated {
+		if removedUnsynced > 0 {
+			db.commandWALCleanupUnlinkedPending.Add(removedUnsynced)
+			db.commandWALCleanupBytesPending.Add(removedUnsyncedBytes)
 		}
 		if removedLogicalBytes > 0 {
 			db.commandWALClosedBytes.Add(-removedLogicalBytes)

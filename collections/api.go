@@ -5854,6 +5854,33 @@ func (l *PrivateStagingLease) Release() {
 	mu.Unlock()
 }
 
+// consumeOnSwapPublication restores any temporary incarnation-scoped RLS
+// binding owned by this lease on its originating manager before releasing
+// the lease after confirmed swap publication.
+func (l *PrivateStagingLease) consumeOnSwapPublication() {
+	if l == nil {
+		return
+	}
+	if l.mgr != nil && l.incarnation != 0 {
+		l.mgr.restoreSwapBackupRLSPolicyByIncarnation(l.name, l.incarnation)
+	}
+	l.Release()
+}
+
+func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot, catalog *collectionCatalog) (bool, error) {
+	if catalog == nil || !catalog.meta.PrivateStaging {
+		return true, nil
+	}
+	if c == nil || c.privateStagingLease == nil || c.db == nil || snap == nil {
+		return false, nil
+	}
+	inc, err := loadLegacyCatalogIncarnation(snap, c.name)
+	if err != nil {
+		return false, err
+	}
+	return c.privateStagingLease.matchesDB(c.db, c.name, inc), nil
+}
+
 // BindTemporaryRLSPolicy attaches a temporary incarnation-scoped RLS policy to
 // the private staging collection so it is restored automatically when the swap
 // consumes this incarnation or Drop() removes it.

@@ -2506,3 +2506,54 @@ func TestDocAlter_RLSTableAlterPreservesMultiTenantRows(t *testing.T) {
 		t.Fatalf("tenant_a saw %d tenant_b rows (err=%v), want 0", leakCount, err)
 	}
 }
+
+func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
+	_, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN status_dom AS TEXT DEFAULT 'active'`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		table string
+		inTxn bool
+	}{
+		{"autocommit", "doc_dom_auto", false},
+		{"transaction", "doc_dom_tx", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, `CREATE TABLE `+tc.table+` (id INT PRIMARY KEY) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO `+tc.table+` (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT %s: %v", tc.table, err)
+			}
+			if tc.inTxn {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE `+tc.table+` ADD COLUMN st status_dom NOT NULL`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx ALTER ADD COLUMN domain NOT NULL: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+			} else {
+				if _, err := db.ExecContext(ctx, `ALTER TABLE `+tc.table+` ADD COLUMN st status_dom NOT NULL`); err != nil {
+					t.Fatalf("autocommit ALTER ADD COLUMN domain NOT NULL: %v", err)
+				}
+			}
+			var got string
+			if err := db.QueryRowContext(ctx, `SELECT st FROM `+tc.table+` WHERE id = 1`).Scan(&got); err != nil {
+				t.Fatalf("SELECT st: %v", err)
+			}
+			if got != "active" {
+				t.Fatalf("%s backfilled st = %q, want active", tc.name, got)
+			}
+		})
+	}
+}

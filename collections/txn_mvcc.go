@@ -4911,6 +4911,15 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 				return false
 			}
 			if catalog != nil {
+				allowed, privErr := st.col.allowsLegacyPrivateStagingCatalog(newSnap, catalog)
+				if privErr != nil {
+					rebuildErr = privErr
+					return false
+				}
+				if !allowed {
+					rebuildErr = ErrTxnConflict
+					return false
+				}
 				view = newCollectionReadViewAtSnapshot(st.col, newSnap, catalog, false, mappedresource.ScopeCollectionReadView)
 			}
 			if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
@@ -8964,7 +8973,7 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 		if replayIntent == nil {
 			expectations = make([]txnCollectionFreshnessExpectation, len(swaps))
 			for i, spec := range swaps {
-				exp, _, expErr := tx.captureFreshnessExpectationLocked(tx.manager, spec.Target, !spec.RequireSnapshotFresh)
+				exp, _, expErr := tx.captureFreshnessExpectationLocked(tx.manager, spec.Target, spec.AllowTargetIdentityOnly)
 				if expErr != nil {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 					return SwapCollectionsResult{}, expErr
@@ -9702,6 +9711,13 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 			return nil, err
 		}
 		if catalog != nil {
+			allowed, privErr := col.allowsLegacyPrivateStagingCatalog(tx.snap, catalog)
+			if privErr != nil {
+				return nil, privErr
+			}
+			if !allowed {
+				return nil, ErrTxnConflict
+			}
 			existedInSnap = true
 			snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
 			if err != nil {
@@ -11680,7 +11696,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
 				if spec.ReplacementLease != nil {
-					spec.ReplacementLease.Release()
+					spec.ReplacementLease.consumeOnSwapPublication()
 				}
 			}
 		}
@@ -12666,7 +12682,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 						m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 					}
 					if spec.ReplacementLease != nil {
-						spec.ReplacementLease.Release()
+						spec.ReplacementLease.consumeOnSwapPublication()
 					}
 				}
 			}
@@ -13842,11 +13858,11 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 	if tx.shouldValidateReadsLocked() {
 		if identityOnly && tx.opts.Isolation == IsolationSerializable && st.scanned {
 			// A serializable scan over the swap target requires whole-collection
-			// freshness even when RequireSnapshotFresh is unset.
+			// freshness even when AllowTargetIdentityOnly is set.
 			identityOnly = false
 		}
 		// Always capture retained TrackReadSet / row-lock baselines even when
-		// RequireSnapshotFresh (!identityOnly) is set: a READ COMMITTED refresh
+		// Whole-target freshness (!identityOnly) is set: a READ COMMITTED refresh
 		// can advance whole-collection freshness while retaining older
 		// TrackReadSet key baselines that must still be validated at swap time.
 		var keys []string

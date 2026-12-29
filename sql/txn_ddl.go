@@ -2562,7 +2562,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				Target:                         stagedSwaps[i].table,
 				Replacement:                    stagedSwaps[i].tempName,
 				Backup:                         stagedSwaps[i].backupName,
-				RequireSnapshotFresh:           stagedSwaps[i].requireSnapshotFresh,
+				AllowTargetIdentityOnly:        !stagedSwaps[i].requireSnapshotFresh,
 				TargetWritesIncorporated:       true,
 				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
 				ExpectedReplacementFreshness:   &freshCopy,

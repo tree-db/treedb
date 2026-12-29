@@ -118,10 +118,10 @@ func TestRenameAndSwap_NativeCatalogReimportSchemaFingerprint(t *testing.T) {
 			t.Fatalf("repl Insert: %v", err)
 		}
 		res, err := mgr.SwapCollectionsIfTxFresh(tx2, []CollectionSwapSpec{{
-			Target:               meta.Name,
-			Replacement:          replMeta.Name,
-			Backup:               "docs_reimport_bak2",
-			RequireSnapshotFresh: true,
+			Target:                  meta.Name,
+			Replacement:             replMeta.Name,
+			Backup:                  "docs_reimport_bak2",
+			AllowTargetIdentityOnly: false,
 		}})
 		if err != nil {
 			t.Fatalf("SwapCollectionsIfTxFresh with unchanged reimport failed: %v", err)
@@ -187,10 +187,10 @@ func TestRenameAndSwap_NativeCatalogReimportSchemaFingerprint(t *testing.T) {
 			t.Fatalf("CreateCollection repl: %v", err)
 		}
 		res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-			Target:               meta.Name,
-			Replacement:          replMeta.Name,
-			Backup:               "docs_reimport_conflict_bak",
-			RequireSnapshotFresh: true,
+			Target:                  meta.Name,
+			Replacement:             replMeta.Name,
+			Backup:                  "docs_reimport_conflict_bak",
+			AllowTargetIdentityOnly: false,
 		}})
 		if !errors.Is(err, ErrTxnConflict) {
 			t.Fatalf("SwapCollectionsIfTxFresh after CreateIndex err=%v, want ErrTxnConflict", err)
@@ -240,10 +240,10 @@ func TestRenameAndSwap_RejectInactiveBaseline(t *testing.T) {
 					t.Fatalf("RenameCollectionIfTxFresh(unobserved, fresh=%v) err=%v, want ErrTxnConflict", reqFresh, err)
 				}
 				res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-					Target:               meta.Name,
-					Replacement:          replMeta.Name,
-					Backup:               "unobserved_bak",
-					RequireSnapshotFresh: reqFresh,
+					Target:                  meta.Name,
+					Replacement:             replMeta.Name,
+					Backup:                  "unobserved_bak",
+					AllowTargetIdentityOnly: !reqFresh,
 				}})
 				if !errors.Is(err, ErrTxnConflict) {
 					t.Fatalf("SwapCollectionsIfTxFresh(unobserved, fresh=%v) err=%v, want ErrTxnConflict", reqFresh, err)
@@ -265,10 +265,10 @@ func TestRenameAndSwap_RejectInactiveBaseline(t *testing.T) {
 				t.Fatalf("RenameCollectionIfTxFresh(post-snapshot) err=%v, want ErrTxnConflict", err)
 			}
 			if _, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-				Target:               postMeta.Name,
-				Replacement:          replMeta.Name,
-				Backup:               "post_snap_bak",
-				RequireSnapshotFresh: false,
+				Target:                  postMeta.Name,
+				Replacement:             replMeta.Name,
+				Backup:                  "post_snap_bak",
+				AllowTargetIdentityOnly: true,
 			}}); !errors.Is(err, ErrTxnConflict) {
 				t.Fatalf("SwapCollectionsIfTxFresh(post-snapshot) err=%v, want ErrTxnConflict", err)
 			}
@@ -364,10 +364,10 @@ func TestRenameAndSwap_RejectCrossDatabaseTransaction(t *testing.T) {
 					t.Fatalf("cross-db RenameCollectionIfTxFresh(fresh=%v) err=%v, want ErrTxnConflict", reqFresh, err)
 				}
 				res, err := mgr2.SwapCollectionsIfTxFresh(tx1, []CollectionSwapSpec{{
-					Target:               meta.Name,
-					Replacement:          "db2_repl",
-					Backup:               "db2_bak",
-					RequireSnapshotFresh: reqFresh,
+					Target:                  meta.Name,
+					Replacement:             "db2_repl",
+					Backup:                  "db2_bak",
+					AllowTargetIdentityOnly: !reqFresh,
 				}})
 				if !errors.Is(err, ErrTxnConflict) {
 					t.Fatalf("cross-db SwapCollectionsIfTxFresh(fresh=%v) err=%v, want ErrTxnConflict", reqFresh, err)
@@ -470,10 +470,10 @@ func TestTxSnapshotMembership_LiveHandleFallbackCannotAuthorizeDDL(t *testing.T)
 				t.Fatalf("CreateCollection repl: %v", err)
 			}
 			if _, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-				Target:               meta.Name,
-				Replacement:          "late_repl",
-				Backup:               "late_bak",
-				RequireSnapshotFresh: false,
+				Target:                  meta.Name,
+				Replacement:             "late_repl",
+				Backup:                  "late_bak",
+				AllowTargetIdentityOnly: true,
 			}}); !errors.Is(err, ErrTxnConflict) {
 				t.Fatalf("SwapCollectionsIfTxFresh(identity-only) after Get err=%v, want ErrTxnConflict", err)
 			}
@@ -568,10 +568,10 @@ func TestSwapCollections_AtomicNoGapConcurrentCreateAndWrite(t *testing.T) {
 					t.Fatalf("repl insert %d: %v", i, err)
 				}
 				res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-					Target:               targetName,
-					Replacement:          replName,
-					Backup:               bakName,
-					RequireSnapshotFresh: true,
+					Target:                  targetName,
+					Replacement:             replName,
+					Backup:                  bakName,
+					AllowTargetIdentityOnly: false,
 				}})
 				_ = tx.Abort()
 				if err != nil {
@@ -648,8 +648,8 @@ func TestSwapCollections_MultiTableConflictPreservesFirstTable(t *testing.T) {
 			}
 
 			res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{
-				{Target: "tbl1", Replacement: "repl1", Backup: "bak1", RequireSnapshotFresh: true},
-				{Target: "tbl2", Replacement: "repl2", Backup: "bak2", RequireSnapshotFresh: true},
+				{Target: "tbl1", Replacement: "repl1", Backup: "bak1", AllowTargetIdentityOnly: false},
+				{Target: "tbl2", Replacement: "repl2", Backup: "bak2", AllowTargetIdentityOnly: false},
 			})
 			if !errors.Is(err, ErrTxnConflict) {
 				t.Fatalf("SwapCollectionsIfTxFresh err=%v, want ErrTxnConflict", err)
@@ -758,10 +758,10 @@ func TestSwapCollections_PostPublicationErrorReportsOutcomeAndReconciles(t *test
 					}()
 
 					res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-						Target:               "pub_target",
-						Replacement:          "pub_repl",
-						Backup:               "pub_bak",
-						RequireSnapshotFresh: true,
+						Target:                  "pub_target",
+						Replacement:             "pub_repl",
+						Backup:                  "pub_bak",
+						AllowTargetIdentityOnly: false,
 					}})
 					if !fired.Load() {
 						t.Fatalf("expected fault-injection hook to fire")
@@ -1021,10 +1021,10 @@ func TestLegacyIdentityOnlyFreshness_RejectsDropAndRecreateBeforeFirstTouch(t *t
 		}
 
 		res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-			Target:               "items",
-			Replacement:          "items_repl",
-			Backup:               "items_bak",
-			RequireSnapshotFresh: false,
+			Target:                  "items",
+			Replacement:             "items_repl",
+			Backup:                  "items_bak",
+			AllowTargetIdentityOnly: true,
 		}})
 		if !errors.Is(err, ErrTxnConflict) {
 			t.Fatalf("SwapCollectionsIfTxFresh(identityOnly) = (%+v, %v), want ErrTxnConflict", res, err)
@@ -1088,10 +1088,10 @@ func TestLegacyIdentityOnlyFreshness_RejectsDropAndRecreateBeforeFirstTouch(t *t
 		// RequireSnapshotFresh=false (identity-only) must still succeed when
 		// the incarnation did not change.
 		res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-			Target:               "items",
-			Replacement:          "items_repl",
-			Backup:               "items_bak",
-			RequireSnapshotFresh: false,
+			Target:                  "items",
+			Replacement:             "items_repl",
+			Backup:                  "items_bak",
+			AllowTargetIdentityOnly: true,
 		}})
 		if err != nil || !res.Published {
 			t.Fatalf("SwapCollectionsIfTxFresh(identityOnly, same incarnation) = (%+v, %v), want published", res, err)
@@ -1219,10 +1219,10 @@ func TestLegacyFreshness_SecondManagerOnSameDBAllowsUnchangedRenameAndSwap(t *te
 		t.Fatalf("mgr2.RenameCollectionIfTxFresh unchanged collection failed: %v", err)
 	}
 	res, err := mgr2.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
-		Target:               "shared_b",
-		Replacement:          "shared_b_repl",
-		Backup:               "shared_b_bak",
-		RequireSnapshotFresh: true,
+		Target:                  "shared_b",
+		Replacement:             "shared_b_repl",
+		Backup:                  "shared_b_bak",
+		AllowTargetIdentityOnly: false,
 	}})
 	if err != nil || !res.Published {
 		t.Fatalf("mgr2.SwapCollectionsIfTxFresh unchanged collection failed: res=%+v err=%v", res, err)
@@ -1689,10 +1689,10 @@ func TestCommitWithCollectionSwaps_TemplateV1DMLChangeEventsAndLateWatcher(t *te
 	}
 
 	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:               "ddl_target",
-		Replacement:          "ddl_repl",
-		Backup:               "ddl_bak",
-		RequireSnapshotFresh: true,
+		Target:                  "ddl_target",
+		Replacement:             "ddl_repl",
+		Backup:                  "ddl_bak",
+		AllowTargetIdentityOnly: false,
 	}})
 	if watchErr != nil {
 		t.Fatalf("late Watch registration: %v", watchErr)
@@ -1789,10 +1789,10 @@ func TestCommitWithCollectionSwaps_DisjointConcurrentDMLSucceeds(t *testing.T) {
 			}
 
 			res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-				Target:               "swap_a",
-				Replacement:          "swap_a_repl",
-				Backup:               "swap_a_bak",
-				RequireSnapshotFresh: true,
+				Target:                  "swap_a",
+				Replacement:             "swap_a_repl",
+				Backup:                  "swap_a_bak",
+				AllowTargetIdentityOnly: false,
 			}})
 			if err != nil || !res.Published {
 				t.Fatalf("CommitWithCollectionSwaps with disjoint concurrent DML: res=%+v err=%v", res, err)
@@ -2429,9 +2429,9 @@ func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializa
 				t.Fatalf("concurrent Replace k1: %v", err)
 			}
 			res1, err1 := tx1.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-				Target:               "id_read_conflict_t",
-				Replacement:          "id_read_conflict_r",
-				RequireSnapshotFresh: false,
+				Target:                  "id_read_conflict_t",
+				Replacement:             "id_read_conflict_r",
+				AllowTargetIdentityOnly: true,
 			}})
 			_ = tx1.Abort()
 			if !errors.Is(err1, ErrTxnConflict) || res1.Published {
@@ -2456,9 +2456,9 @@ func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializa
 				t.Fatalf("concurrent Replace k1: %v", err)
 			}
 			res2, err2 := tx2.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-				Target:               "id_read_swaponly_t",
-				Replacement:          "id_read_swaponly_r",
-				RequireSnapshotFresh: false,
+				Target:                  "id_read_swaponly_t",
+				Replacement:             "id_read_swaponly_r",
+				AllowTargetIdentityOnly: true,
 			}})
 			_ = tx2.Abort()
 			if !errors.Is(err2, ErrTxnConflict) || res2.Published {
@@ -2479,9 +2479,9 @@ func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializa
 				t.Fatalf("concurrent Replace k2: %v", err)
 			}
 			res3, err3 := tx3.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-				Target:               "id_read_disjoint_t",
-				Replacement:          "id_read_disjoint_r",
-				RequireSnapshotFresh: false,
+				Target:                  "id_read_disjoint_t",
+				Replacement:             "id_read_disjoint_r",
+				AllowTargetIdentityOnly: true,
 			}})
 			_ = tx3.Abort()
 			if err3 != nil || !res3.Published {
@@ -2504,9 +2504,9 @@ func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializa
 				t.Fatalf("concurrent Replace k2: %v", err)
 			}
 			res4, err4 := tx4.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-				Target:               "id_ser_scan_t",
-				Replacement:          "id_ser_scan_r",
-				RequireSnapshotFresh: false,
+				Target:                  "id_ser_scan_t",
+				Replacement:             "id_ser_scan_r",
+				AllowTargetIdentityOnly: true,
 			}})
 			_ = tx4.Abort()
 			if !errors.Is(err4, ErrTxnConflict) || res4.Published {
@@ -2559,9 +2559,9 @@ func TestCommitWithCollectionSwaps_NativeCatalogHistoryEffectsDetectOverlappingN
 		t.Fatalf("tx.Get hist_c: %v", err)
 	}
 	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:               "hist_a",
-		Replacement:          "hist_a_repl",
-		RequireSnapshotFresh: true,
+		Target:                  "hist_a",
+		Replacement:             "hist_a_repl",
+		AllowTargetIdentityOnly: false,
 	}})
 	if err != nil || !res.Published {
 		t.Fatalf("CommitWithCollectionSwaps: res=%+v err=%v", res, err)
@@ -2655,9 +2655,9 @@ func TestCommitWithCollectionSwaps_RejectsUnincorporatedTargetWritesAndMutatedRe
 		t.Fatalf("tx3.RefreshSnapshot: %v", err)
 	}
 	if res, err := tx3.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:               "guard_t",
-		Replacement:          "guard_r",
-		RequireSnapshotFresh: false,
+		Target:                  "guard_t",
+		Replacement:             "guard_r",
+		AllowTargetIdentityOnly: true,
 	}}); !errors.Is(err, ErrTxnConflict) || res.Published {
 		t.Fatalf("post-RefreshSnapshot stale tracked dep = (res=%+v, err=%v), want ErrTxnConflict", res, err)
 	}
@@ -3153,7 +3153,7 @@ func TestNativeSwap_RequireSnapshotFreshValidatesRetainedPointReads(t *testing.T
 		Target:                         "rc_swap_target",
 		Replacement:                    "rc_swap_repl",
 		Backup:                         "rc_swap_bak",
-		RequireSnapshotFresh:           true,
+		AllowTargetIdentityOnly:        false,
 		ExpectedReplacementIncarnation: replInc,
 		ReplacementLease:               replLease,
 	}})
@@ -3577,5 +3577,228 @@ func TestCommandWALSwapPayloadV3_PreservesFenceBackupFlagAndReplay(t *testing.T)
 	}
 	if doc, err := pub.Get([]byte("k2")); err != nil || string(doc) != `{"secret":"new"}` {
 		t.Fatalf("wal_target Get(k2) = (%q, %v), want ({secret:new}, nil)", string(doc), err)
+	}
+}
+
+func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
+	// 1. Legacy transaction snapshot privacy (both name-reuse directions + READ COMMITTED refresh)
+	//    and stale public handle OpenCollectionReadView rejection.
+	t.Run("legacy_txn_snapshot_and_read_view_privacy", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		// 1a. Name is private in tx1's snapshot, then dropped and recreated public:
+		//     tx1 MUST reject reading the old private incarnation.
+		privCol, _, _, privLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+			Name:    "reused_priv_to_pub",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		})
+		if err != nil {
+			t.Fatalf("CreatePrivateStagingCollection: %v", err)
+		}
+		if _, err := privCol.Insert([]byte("s1"), []byte(`{"secret":"v1"}`)); err != nil {
+			t.Fatalf("Insert private: %v", err)
+		}
+		if err := privCol.Flush(); err != nil {
+			t.Fatalf("Flush private: %v", err)
+		}
+		tx1, err := mgr.BeginTransaction(TransactionOptions{})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx1: %v", err)
+		}
+		defer func() { _ = tx1.Abort() }()
+		if _, err := privLease.Drop(); err != nil {
+			t.Fatalf("privLease.Drop: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "reused_priv_to_pub",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection public: %v", err)
+		}
+		if _, err := tx1.Get("reused_priv_to_pub", []byte("s1")); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("tx1.Get on snapshot-private/live-public name = %v, want ErrTxnConflict", err)
+		}
+
+		// 1b. Public collection opened by tx2 (READ COMMITTED) and retained handle,
+		//     then dropped and recreated as private staging: BOTH tx2's READ COMMITTED
+		//     refresh AND stale public handle OpenCollectionReadView must reject,
+		//     while the staging owner's handle can still open a read view.
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "reused_pub_to_priv",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection reused_pub_to_priv: %v", err)
+		}
+		stalePubCol, err := mgr.OpenCollection("reused_pub_to_priv")
+		if err != nil {
+			t.Fatalf("OpenCollection stalePubCol: %v", err)
+		}
+		if _, err := stalePubCol.Insert([]byte("p1"), []byte(`{"pub":1}`)); err != nil {
+			t.Fatalf("Insert pub: %v", err)
+		}
+		if err := stalePubCol.Flush(); err != nil {
+			t.Fatalf("Flush pub: %v", err)
+		}
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx2: %v", err)
+		}
+		defer func() { _ = tx2.Abort() }()
+		if _, err := tx2.Get("reused_pub_to_priv", []byte("p1")); err != nil {
+			t.Fatalf("tx2 initial Get: %v", err)
+		}
+		if _, err := mgr.DropCollection("reused_pub_to_priv"); err != nil {
+			t.Fatalf("DropCollection reused_pub_to_priv: %v", err)
+		}
+		ownerCol, _, _, ownerLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+			Name:    "reused_pub_to_priv",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		})
+		if err != nil {
+			t.Fatalf("CreatePrivateStagingCollection reused_pub_to_priv: %v", err)
+		}
+		defer func() { _, _ = ownerLease.Drop() }()
+		if _, err := ownerCol.Insert([]byte("s2"), []byte(`{"secret":"v2"}`)); err != nil {
+			t.Fatalf("Insert ownerCol: %v", err)
+		}
+		if err := ownerCol.Flush(); err != nil {
+			t.Fatalf("Flush ownerCol: %v", err)
+		}
+		if err := tx2.RefreshSnapshot(); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("tx2 READ COMMITTED RefreshSnapshot after rebound to private = %v, want ErrTxnConflict", err)
+		}
+		if rv, err := stalePubCol.OpenCollectionReadView(); !errors.Is(err, ErrCollectionNotFound) {
+			if rv != nil {
+				_ = rv.Close()
+			}
+			t.Fatalf("stale public handle OpenCollectionReadView after private rebind = %v, want ErrCollectionNotFound", err)
+		}
+		ownerRV, err := ownerCol.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("staging owner OpenCollectionReadView failed: %v", err)
+		}
+		_ = ownerRV.Close()
+	})
+
+	// 2. Ordinary DropCollection restores temporary backup RLS policy on both
+	//    native and legacy backends, and swap consumption restores a staging
+	//    lease's BindTemporaryRLSPolicy without ClearReplacementRLSIncarnation
+	//    (including across managers on the same DB), and SwapCollectionsIfTxFresh
+	//    rejects stale targets by default.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			// 2a. Ordinary DropCollection restores temporary backup RLS policy.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "ord_drop_rls",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection ord_drop_rls: %v", err)
+			}
+			inc := uint64(0)
+			if mgr.nativeJSON != nil {
+				if c, err := mgr.OpenCollection("ord_drop_rls"); err == nil {
+					inc = c.nativeIncarnation
+				}
+			} else {
+				snap := mgr.db.AcquireSnapshot()
+				inc, _ = loadLegacyCatalogIncarnation(snap, "ord_drop_rls")
+				_ = snap.Close()
+			}
+			if inc == 0 {
+				t.Fatalf("expected non-zero incarnation for ord_drop_rls")
+			}
+			mgr.bindSwapBackupRLSPolicy("ord_drop_rls", RLSPolicy{Enabled: true, TenantField: "tenant"}, inc)
+			if !mgr.CollectionRLSPolicy("ord_drop_rls").Enabled {
+				t.Fatalf("expected temporary RLS policy enabled before drop")
+			}
+			if _, err := mgr.DropCollection("ord_drop_rls"); err != nil {
+				t.Fatalf("DropCollection ord_drop_rls: %v", err)
+			}
+			if mgr.CollectionRLSPolicy("ord_drop_rls").Enabled {
+				t.Fatalf("ordinary DropCollection did not restore temporary RLS policy")
+			}
+
+			// 2b. Swap consumption restores lease's BindTemporaryRLSPolicy without
+			//     ClearReplacementRLSIncarnation, even across a second manager on same DB.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "pub_tgt",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection pub_tgt: %v", err)
+			}
+			_, stInc, _, stLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "stage_rls_x",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection stage_rls_x: %v", err)
+			}
+			stLease.BindTemporaryRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant"})
+			if !mgr.CollectionRLSPolicy("stage_rls_x").Enabled {
+				t.Fatalf("expected temporary RLS policy on stage_rls_x")
+			}
+			swapDB := mgr.db
+			if swapDB == nil && mgr.nativeJSON != nil {
+				swapDB = mgr.nativeJSON.db
+			}
+			mgr2 := newCollectionManager(swapDB, collectionManagerOptions{registerBackendHooks: false, skipChangeStreamRestore: true})
+			defer func() { _ = mgr2.Close() }()
+			if _, err := mgr2.SwapCollections([]CollectionSwapSpec{{
+				Target:                         "pub_tgt",
+				Replacement:                    "stage_rls_x",
+				ExpectedReplacementIncarnation: stInc,
+				ReplacementLease:               stLease,
+			}}); err != nil {
+				t.Fatalf("cross-manager SwapCollections: %v", err)
+			}
+			if mgr.CollectionRLSPolicy("stage_rls_x").Enabled {
+				t.Fatalf("swap consumption did not restore lease's temporary RLS policy on lease manager")
+			}
+
+			// 2c. Default SwapCollectionsIfTxFresh (AllowTargetIdentityOnly=false)
+			//     rejects concurrent target mutations.
+			tx, err := mgr.BeginTransaction(TransactionOptions{})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			defer func() { _ = tx.Abort() }()
+			if _, err := tx.Get("pub_tgt", []byte("k1")); err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				t.Fatalf("tx.Get: %v", err)
+			}
+			pubCol, err := mgr.OpenCollection("pub_tgt")
+			if err != nil {
+				t.Fatalf("OpenCollection pub_tgt: %v", err)
+			}
+			if _, err := pubCol.Insert([]byte("k2"), []byte(`{"x":1}`)); err != nil {
+				t.Fatalf("concurrent insert pub_tgt: %v", err)
+			}
+			if err := pubCol.Flush(); err != nil {
+				t.Fatalf("Flush pub_tgt: %v", err)
+			}
+			_, rInc, _, rLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "stage_default_fresh",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection: %v", err)
+			}
+			defer func() { _, _ = rLease.Drop() }()
+			if _, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+				Target:                         "pub_tgt",
+				Replacement:                    "stage_default_fresh",
+				ExpectedReplacementIncarnation: rInc,
+				ReplacementLease:               rLease,
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("default SwapCollectionsIfTxFresh on stale target = %v, want ErrTxnConflict", err)
+			}
+		})
 	}
 }

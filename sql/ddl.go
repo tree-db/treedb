@@ -6084,18 +6084,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nErr
-				}
-				if nonEmpty {
-					if colDef.AutoIncrement {
-						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
-					}
-					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-				}
-			}
 			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
 			if uErr != nil {
 				return uErr
@@ -6116,6 +6104,18 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 						domainDefault = dv
 						hasDomainDefault = true
 					}
+				}
+			}
+			if !colDef.Nullable {
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nErr
+				}
+				if nonEmpty && !hasDomainDefault {
+					if colDef.AutoIncrement {
+						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
+					}
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 				}
 			}
 			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, hasDomainDefault, domainDefault); err != nil {

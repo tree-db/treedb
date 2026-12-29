@@ -95,7 +95,7 @@ type CollectionSwapSpec struct {
 	Target                         string
 	Replacement                    string
 	Backup                         string
-	RequireSnapshotFresh           bool
+	AllowTargetIdentityOnly        bool
 	TargetWritesIncorporated       bool
 	ExpectedReplacementIncarnation uint64
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
@@ -538,7 +538,7 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 	excludeTargets := make(map[string]struct{}, len(swaps))
 	for i, spec := range swaps {
 		excludeTargets[spec.Target] = struct{}{}
-		exp, _, err := tx.captureFreshnessExpectationForManager(m, spec.Target, !spec.RequireSnapshotFresh)
+		exp, _, err := tx.captureFreshnessExpectationForManager(m, spec.Target, spec.AllowTargetIdentityOnly)
 		if err != nil {
 			return SwapCollectionsResult{}, err
 		}
@@ -1050,7 +1050,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
 				if spec.ReplacementLease != nil {
-					spec.ReplacementLease.Release()
+					spec.ReplacementLease.consumeOnSwapPublication()
 				}
 			}
 		}
@@ -1734,7 +1734,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 					owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
 				if spec.ReplacementLease != nil {
-					spec.ReplacementLease.Release()
+					spec.ReplacementLease.consumeOnSwapPublication()
 				}
 			}
 			if csCaptured {

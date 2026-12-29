@@ -1752,13 +1752,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
 	authCondStreamRouted, hasAuthCondStreamRouted := authBackend.(RoutedConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
-	if !canUseUnroutedOptionalMethod(authBackend) {
-		// An opaque wrapper embedding any Backend (*HTTPBackend, *FSBackend,
-		// *MemoryBackend, *FailoverBackend, or custom) can inherit
-		// PutReaderIfAbsent / PutReader while overriding PutIfAbsent / Put for
-		// key routing; never stream through a promoted optional method.
+	if hasAuthCondStream && !canUseUnroutedOptionalMethod(authBackend, condStreamPutBackendType) {
+		// An opaque wrapper embedding a backend that implements
+		// ConditionalStreamingPutBackend can inherit PutReaderIfAbsent while
+		// overriding PutIfAbsent for key routing; never stream through a
+		// promoted optional method.
 		authCondStream = nil
 		hasAuthCondStream = false
+	}
+	if hasAuthStream && !canUseUnroutedOptionalMethod(authBackend, streamPutBackendType) {
 		authStream = nil
 		hasAuthStream = false
 	}
@@ -3025,13 +3027,21 @@ func cleanupCommittedLease(cleanupCtx context.Context, cb ConditionalBackend, au
 	_, _ = cb.PutIfMatch(cleanupCtx, key, unfencedJSON, "application/json", fenceETag)
 }
 
-// canUseUnroutedOptionalMethod reports whether unrouted optional methods on b
-// (GetWithETag, OpenGetWithETag, PutReaderIfAbsent, PutReader) are safe to call
-// directly without bypassing an opaque wrapper's overridden base key routing.
-// It unwraps explicit transparent wrappers (such as meter.WrapBackend) and
-// returns true for built-in concrete backends and custom backends that do not
-// anonymously embed another Backend.
-func canUseUnroutedOptionalMethod(b Backend) bool {
+var (
+	getWithETagBackendType   = reflect.TypeOf((*GetWithETagBackend)(nil)).Elem()
+	streamPutBackendType     = reflect.TypeOf((*StreamingPutBackend)(nil)).Elem()
+	condStreamPutBackendType = reflect.TypeOf((*ConditionalStreamingPutBackend)(nil)).Elem()
+)
+
+// canUseUnroutedOptionalMethod reports whether the optional method set
+// identified by ifaceType is safe to call directly on b without bypassing an
+// opaque wrapper's overridden base key routing. It unwraps explicit
+// transparent wrappers (such as meter.WrapBackend), allows built-in concrete
+// backends, and otherwise returns false only when b anonymously embeds a field
+// (directly or through nested anonymous structs) that implements ifaceType.
+// Embedding base Backend alone cannot promote optional methods, so wrappers
+// embedding base Backend and implementing ifaceType explicitly are allowed.
+func canUseUnroutedOptionalMethod(b Backend, ifaceType reflect.Type) bool {
 	if b == nil {
 		return false
 	}
@@ -3067,7 +3077,7 @@ func canUseUnroutedOptionalMethod(b Backend) bool {
 	if v.Kind() != reflect.Struct {
 		return true
 	}
-	return !hasEmbeddedBackendField(v.Type(), nil)
+	return !hasEmbeddedMethod(v.Type(), ifaceType, nil)
 }
 
 func canUseUnroutedFallbackGetter(g GetWithETagBackend) bool {
@@ -3075,12 +3085,12 @@ func canUseUnroutedFallbackGetter(g GetWithETagBackend) bool {
 		return false
 	}
 	if b, ok := g.(Backend); ok {
-		return canUseUnroutedOptionalMethod(b)
+		return canUseUnroutedOptionalMethod(b, getWithETagBackendType)
 	}
 	return true
 }
 
-func hasEmbeddedBackendField(t reflect.Type, seen map[reflect.Type]struct{}) bool {
+func hasEmbeddedMethod(t reflect.Type, ifaceType reflect.Type, seen map[reflect.Type]struct{}) bool {
 	if t.Kind() != reflect.Struct {
 		return false
 	}
@@ -3091,20 +3101,19 @@ func hasEmbeddedBackendField(t reflect.Type, seen map[reflect.Type]struct{}) boo
 		return false
 	}
 	seen[t] = struct{}{}
-	backendType := reflect.TypeOf((*Backend)(nil)).Elem()
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		if !f.Anonymous {
 			continue
 		}
 		ft := f.Type
-		if ft.Implements(backendType) || reflect.PointerTo(ft).Implements(backendType) {
+		if ft.Implements(ifaceType) || reflect.PointerTo(ft).Implements(ifaceType) {
 			return true
 		}
 		for ft.Kind() == reflect.Pointer {
 			ft = ft.Elem()
 		}
-		if ft.Kind() == reflect.Struct && hasEmbeddedBackendField(ft, seen) {
+		if ft.Kind() == reflect.Struct && hasEmbeddedMethod(ft, ifaceType, seen) {
 			return true
 		}
 	}
@@ -3123,7 +3132,7 @@ func canReadAuthoritativeWithETag(b Backend) bool {
 	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		return true
 	}
-	if canUseUnroutedOptionalMethod(b) {
+	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
 		_, ok := b.(GetWithETagBackend)
 		return ok
 	}
@@ -3132,7 +3141,8 @@ func canReadAuthoritativeWithETag(b Backend) bool {
 
 // readAuthoritativeBytesWithETag reads bytes and ETag from the authoritative
 // primary backend while keeping opaque wrappers on their explicit routed
-// methods. When maxBytes >= 0, streaming reads stop at maxBytes+1 bytes.
+// methods. When maxBytes >= 0, bounded streaming reads are preferred over
+// buffered reads and stop at maxBytes+1 bytes.
 func readAuthoritativeBytesWithETag(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, maxBytes int64) ([]byte, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -3160,31 +3170,52 @@ func readAuthoritativeBytesWithETag(ctx context.Context, b Backend, fallbackGett
 	if didUnwrap {
 		b = primary
 	}
-	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
-		data, etag, readErr := rgwe.GetWithETagRouted(ctx, key)
-		if !errors.Is(readErr, errors.ErrUnsupported) {
-			return data, etag, readErr
+	tryStream := func() ([]byte, string, bool, error) {
+		if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+			rc, etag, streamErr := rs.OpenGetWithETagRouted(ctx, key)
+			if streamErr == nil {
+				data, readErr := readStream(rc)
+				return data, etag, true, readErr
+			}
+			if !errors.Is(streamErr, errors.ErrUnsupported) {
+				return nil, "", true, streamErr
+			}
 		}
-	}
-	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
-		rc, etag, streamErr := rs.OpenGetWithETagRouted(ctx, key)
-		if streamErr == nil {
+		if hb, ok := b.(*HTTPBackend); ok && maxBytes >= 0 {
+			rc, etag, streamErr := hb.OpenGetWithETag(ctx, key)
+			if streamErr != nil {
+				return nil, "", true, streamErr
+			}
 			data, readErr := readStream(rc)
+			return data, etag, true, readErr
+		}
+		return nil, "", false, nil
+	}
+	tryBuffered := func() ([]byte, string, bool, error) {
+		if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+			data, etag, readErr := rgwe.GetWithETagRouted(ctx, key)
+			if !errors.Is(readErr, errors.ErrUnsupported) {
+				return data, etag, true, readErr
+			}
+		}
+		return nil, "", false, nil
+	}
+	if maxBytes >= 0 {
+		if data, etag, handled, readErr := tryStream(); handled {
 			return data, etag, readErr
 		}
-		if !errors.Is(streamErr, errors.ErrUnsupported) {
-			return nil, "", streamErr
+		if data, etag, handled, readErr := tryBuffered(); handled {
+			return data, etag, readErr
+		}
+	} else {
+		if data, etag, handled, readErr := tryBuffered(); handled {
+			return data, etag, readErr
+		}
+		if data, etag, handled, readErr := tryStream(); handled {
+			return data, etag, readErr
 		}
 	}
-	if hb, ok := b.(*HTTPBackend); ok && maxBytes >= 0 {
-		rc, etag, streamErr := hb.OpenGetWithETag(ctx, key)
-		if streamErr != nil {
-			return nil, "", streamErr
-		}
-		data, readErr := readStream(rc)
-		return data, etag, readErr
-	}
-	if canUseUnroutedOptionalMethod(b) {
+	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
 		if gwe, ok := b.(GetWithETagBackend); ok {
 			return gwe.GetWithETag(ctx, key)
 		}

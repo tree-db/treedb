@@ -575,6 +575,10 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	liveManifestKey := joinPrefixKey(canonicalPrefix, cleanManifestRel)
 	needFence := !opts.DryRun && okCond && okGetWithETag
 	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, needFence)
+	if err != nil && needFence && opts.AllowUnfenced && errors.Is(err, errors.ErrUnsupported) {
+		needFence = false
+		rawLive, liveETag, err = readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, false)
+	}
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc fetch live manifest %q: %w", liveManifestKey, err)
 	}

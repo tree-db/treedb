@@ -116,12 +116,15 @@ func RestoreSnapshotWithOptions(
 		manifestRaw []byte
 		etag        string
 	)
-	if _, authHasGWE := authBackend.(GetWithETagBackend); authHasGWE {
-		gwe, ok := backend.(GetWithETagBackend)
-		if !ok {
-			return nil, "", errors.New("objstore: ConditionalBackend must implement GetWithETagBackend for atomic manifest+ETag restore")
+	if canReadAuthoritativeWithETag(authBackend) {
+		manifestRaw, etag, err = readAuthoritativeBytesWithETag(ctx, authBackend, nil, manifestFullKey, -1)
+		if errors.Is(err, errors.ErrUnsupported) {
+			if _, authIsCond := authBackend.(ConditionalBackend); authIsCond {
+				return nil, "", errors.New("objstore: ConditionalBackend must implement GetWithETagBackend for atomic manifest+ETag restore")
+			}
+			manifestRaw, err = backend.Get(ctx, manifestFullKey)
+			etag = ""
 		}
-		manifestRaw, etag, err = gwe.GetWithETag(ctx, manifestFullKey)
 		if err != nil {
 			return nil, "", fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
 		}

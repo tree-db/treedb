@@ -4202,3 +4202,192 @@ func TestStageIncrementalSnapshot_MeteredMemoryBackendExistingEmptyObject(t *tes
 		t.Fatalf("RemoteSegments=%+v, want 0-byte segment with ETag %q", m.RemoteSegments, wantETag)
 	}
 }
+
+type countingGETBody struct {
+	rc   io.ReadCloser
+	read *atomic.Int64
+}
+
+func (c *countingGETBody) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.read.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingGETBody) Close() error { return c.rc.Close() }
+
+type countingGETTransport struct {
+	base     http.RoundTripper
+	getBytes atomic.Int64
+}
+
+func (t *countingGETTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || req.Method != http.MethodGet || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	if strings.HasSuffix(req.URL.Path, "/manifest.json") && !strings.Contains(req.URL.Path, "/snapshots/") {
+		resp.Body = &countingGETBody{rc: resp.Body, read: &t.getBytes}
+	}
+	return resp, nil
+}
+
+func TestPublishManifestConditional_MeteredHTTPMissingETagUsesBoundedStream(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		stored   = map[string][]byte{}
+		oversize atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			stored[key] = body
+			mu.Unlock()
+			// Commit 201 without ETag header to trigger pointer ETag recovery.
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			raw, ok := stored[key]
+			data := append([]byte(nil), raw...)
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if oversize.Load() && strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/") {
+				data = append(data, bytes.Repeat([]byte("x"), 1<<20)...)
+			}
+			w.Header().Set("ETag", `"recovered-strong"`)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	rt := &countingGETTransport{base: srv.Client().Transport}
+	client := &http.Client{Transport: rt}
+	hb := objstore.NewHTTPBackend(srv.URL, client, nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+
+	sum := sha256.Sum256([]byte("meta"))
+	m := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-bounded-recover",
+		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+		MetaFile:      "snapshots/snap-bounded-recover/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum[:]),
+		MetaBytes:     int64(len("meta")),
+	}
+	cb := wrapped.(objstore.ConditionalBackend)
+	gotETag, err := objstore.PublishManifestConditional(ctx, cb, "pfx", m, "")
+	if err != nil {
+		t.Fatalf("PublishManifestConditional exact match: %v", err)
+	}
+	if gotETag != `"recovered-strong"` {
+		t.Fatalf("gotETag=%q, want \"recovered-strong\"", gotETag)
+	}
+	mu.Lock()
+	exactLen := int64(len(stored["pfx/"+objstore.DefaultManifestFileName]))
+	mu.Unlock()
+	if got := rt.getBytes.Load(); got != exactLen {
+		t.Fatalf("exact GET bytes read=%d, want %d", got, exactLen)
+	}
+
+	// Oversized GET response must stop at exactLen+1 bytes via OpenGetWithETagRouted
+	// instead of buffering the full 1 MiB body via GetWithETagRouted.
+	oversize.Store(true)
+	rt.getBytes.Store(0)
+	beforeOut := mb.Snapshot().Ops[OpGetWithETag].BytesOut
+	if _, err := objstore.PublishManifestConditional(ctx, cb, "pfx2", m, ""); err == nil {
+		t.Fatalf("expected oversized recovery response to fail")
+	}
+	if got := rt.getBytes.Load(); got > exactLen+1 {
+		t.Fatalf("oversized GET read %d bytes, want <= %d (bounded stream)", got, exactLen+1)
+	}
+	if delta := mb.Snapshot().Ops[OpGetWithETag].BytesOut - beforeOut; delta > uint64(exactLen+1) {
+		t.Fatalf("metered BytesOut delta=%d, want <= %d", delta, exactLen+1)
+	}
+}
+
+type casOnlyNoGWEBackend struct {
+	*minimalStubBackend
+}
+
+func (b *casOnlyNoGWEBackend) Delete(_ context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.data, key)
+	return nil
+}
+
+func (b *casOnlyNoGWEBackend) List(_ context.Context, prefix, _ string, _ int) (objstore.ListPage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var objs []objstore.ObjectEntry
+	for k, v := range b.data {
+		if strings.HasPrefix(k, prefix) {
+			objs = append(objs, objstore.ObjectEntry{Key: k, Size: int64(len(v))})
+		}
+	}
+	return objstore.ListPage{Objects: objs}, nil
+}
+
+func (b *casOnlyNoGWEBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if err := b.Put(ctx, key, data, contentType); err != nil {
+		return "", err
+	}
+	return `"etag-1"`, nil
+}
+
+func (b *casOnlyNoGWEBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, _ string) (string, error) {
+	if err := b.Put(ctx, key, data, contentType); err != nil {
+		return "", err
+	}
+	return `"etag-2"`, nil
+}
+
+func TestGarbageCollectRemote_MeteredCASOnlyAllowUnfenced(t *testing.T) {
+	ctx := context.Background()
+	raw := &casOnlyNoGWEBackend{minimalStubBackend: &minimalStubBackend{data: map[string][]byte{}}}
+	sum := sha256.Sum256([]byte("live-meta"))
+	live := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-live",
+		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+		MetaFile:      "snapshots/snap-live/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum[:]),
+		MetaBytes:     int64(len("live-meta")),
+	}
+	liveJSON, err := json.Marshal(live)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	raw.data["pfx/"+objstore.DefaultManifestFileName] = liveJSON
+
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+	if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "pfx", objstore.GCOptions{
+		DryRun:        false,
+		AllowUnfenced: false,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("AllowUnfenced=false err=%v, want ErrUnsupported", err)
+	}
+	if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "pfx", objstore.GCOptions{
+		DryRun:        false,
+		AllowUnfenced: true,
+	}); err != nil {
+		t.Fatalf("AllowUnfenced=true err=%v, want nil", err)
+	}
+}

@@ -4407,10 +4407,10 @@ func TestReview6548249471_UnifiedRoutingAndDigestOnly(t *testing.T) {
 
 		hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
 		w := &krHTTP6548249471{HTTPBackend: hb, prefix: "ns/"}
-		if canUseUnroutedOptionalMethod(w) {
+		if canUseUnroutedOptionalMethod(w, getWithETagBackendType) {
 			t.Fatalf("expected canUseUnroutedOptionalMethod(krHTTP6548249471) == false")
 		}
-		if !canUseUnroutedOptionalMethod(hb) {
+		if !canUseUnroutedOptionalMethod(hb, getWithETagBackendType) {
 			t.Fatalf("expected canUseUnroutedOptionalMethod(*HTTPBackend) == true")
 		}
 		// Seed translated key and verify promoted HTTPBackend.GetWithETag is NOT called.
@@ -4531,4 +4531,111 @@ func TestReview6548249471_UnifiedRoutingAndDigestOnly(t *testing.T) {
 			t.Fatalf("gotETag=%q rangeCalls=%d fullCalls=%d, want (\"\", 1, 0)", gotETag, b.rangeCalls, b.fullCalls)
 		}
 	})
+}
+
+type baseEmbeddedExplicitGWEBackend struct {
+	Backend
+	inner          *MemoryBackend
+	prefix         string
+	omitPutETag    atomic.Bool
+	getWithETagHit atomic.Int64
+	putIfMatchHit  atomic.Int64
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) k(key string) string { return b.prefix + key }
+
+func (b *baseEmbeddedExplicitGWEBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, b.k(key))
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, b.k(key))
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, b.k(key), data, contentType)
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, b.k(key))
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) List(ctx context.Context, prefix, cursor string, limit int) (ListPage, error) {
+	page, err := b.inner.List(ctx, b.k(prefix), cursor, limit)
+	if err != nil {
+		return ListPage{}, err
+	}
+	for i := range page.Objects {
+		page.Objects[i].Key = strings.TrimPrefix(page.Objects[i].Key, b.prefix)
+	}
+	return page, nil
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	b.getWithETagHit.Add(1)
+	return b.inner.GetWithETag(ctx, b.k(key))
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	etag, err := b.inner.PutIfAbsent(ctx, b.k(key), data, contentType)
+	if err == nil && b.omitPutETag.Load() {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, err
+}
+
+func (b *baseEmbeddedExplicitGWEBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	b.putIfMatchHit.Add(1)
+	etag, err := b.inner.PutIfMatch(ctx, b.k(key), data, contentType, expectedETag)
+	if err == nil && b.omitPutETag.Load() {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, err
+}
+
+func TestCanUseUnroutedOptionalMethod_BaseBackendEmbedding(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryBackend()
+	w := &baseEmbeddedExplicitGWEBackend{
+		Backend: mem,
+		inner:   mem,
+		prefix:  "ns/",
+	}
+	if !canUseUnroutedOptionalMethod(w, getWithETagBackendType) {
+		t.Fatalf("expected wrapper embedding base Backend with explicit GetWithETag to be allowed")
+	}
+
+	m := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-base-embed",
+		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+		MetaFile:      "snapshots/snap-base-embed/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta")),
+		MetaBytes:     int64(len("meta")),
+	}
+	// Seed a missing-ETag conditional put so PublishManifestConditional must
+	// recover the committed ETag via w.GetWithETag at the translated key.
+	w.omitPutETag.Store(true)
+	gotETag, err := PublishManifestConditional(ctx, w, "pfx", m, "")
+	if err != nil {
+		t.Fatalf("PublishManifestConditional: %v", err)
+	}
+	if gotETag == "" {
+		t.Fatalf("expected recovered strong ETag")
+	}
+	if w.getWithETagHit.Load() == 0 {
+		t.Fatalf("expected explicit GetWithETag to be invoked")
+	}
+	w.omitPutETag.Store(false)
+
+	// Fenced GC must also succeed using w's explicit GetWithETag and PutIfMatch.
+	if _, err := GarbageCollectRemote(ctx, w, "pfx", GCOptions{
+		KeepRecentSnapshots: 1,
+		DryRun:              false,
+	}); err != nil {
+		t.Fatalf("GarbageCollectRemote fenced: %v", err)
+	}
+	if w.putIfMatchHit.Load() == 0 {
+		t.Fatalf("expected fenced GC to invoke PutIfMatch")
+	}
 }

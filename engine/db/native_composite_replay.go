@@ -42,6 +42,12 @@ func (b *Batch) AttachVectorGraphReplayGroup(intent *CommandWALIntent, group *Ro
 	return b.attachNativeReplayGroup(intent, group, commitlog.CommandKindCollectionRebuildVectorIndex)
 }
 
+// AttachCatalogSwapReplayGroup preserves the original callback-scoped replay
+// authority for an atomic catalog swap + co-committed collection batch frame.
+func (b *Batch) AttachCatalogSwapReplayGroup(intent *CommandWALIntent, group *RootPublicationBuildGroup) error {
+	return b.attachNativeReplayGroup(intent, group, commitlog.CommandKindCatalogSwapCollections)
+}
+
 func (b *Batch) attachNativeReplayGroup(intent *CommandWALIntent, group *RootPublicationBuildGroup, kind commitlog.CommandKind) error {
 	if b == nil || b.db == nil {
 		return ErrClosed

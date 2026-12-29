@@ -1900,3 +1900,225 @@ func TestCommitWithCollectionSwaps_CommandWALV2ReplayAtomicity(t *testing.T) {
 		t.Fatalf("cw_dml[k_del] = (%q, %v), want (nil, nil)", gotDel, err)
 	}
 }
+
+func TestCommitWithCollectionSwaps_CommandWALV2ReplayTemplateV1(t *testing.T) {
+	dir := t.TempDir()
+	if err := saveCollectionCommandWALFormat(dir); err != nil {
+		t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+	}
+	tMeta := CollectionMeta{Name: "cw_tv1_t", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	rMeta := CollectionMeta{Name: "cw_tv1_repl", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	dMeta := CollectionMeta{Name: "cw_tv1_dml", Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1}}
+
+	makeInsert := func(name string, docs []commitlog.CollectionDocument) []byte {
+		p, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload(%s): %v", name, err)
+		}
+		return p
+	}
+	writeCollectionCommandWALFrame(t, dir, 1, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, tMeta))
+	writeCollectionCommandWALFrame(t, dir, 2, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_tv1_t", []commitlog.CollectionDocument{
+		{ID: []byte("id1"), Document: []byte(`{"v":"before_swap"}`)},
+	}))
+	writeCollectionCommandWALFrame(t, dir, 3, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, rMeta))
+	writeCollectionCommandWALFrame(t, dir, 4, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_tv1_repl", []commitlog.CollectionDocument{
+		{ID: []byte("id1"), Document: []byte(`{"v":"after_swap"}`)},
+	}))
+	var initEnc TemplateV1Encoder
+	initK1, err := initEnc.EncodeDocument([]string{"kind", "n"}, []any{"orig", int64(1)})
+	if err != nil {
+		t.Fatalf("EncodeDocument initK1: %v", err)
+	}
+	initKDel, err := initEnc.EncodeDocument([]string{"kind", "n"}, []any{"drop", int64(2)})
+	if err != nil {
+		t.Fatalf("EncodeDocument initKDel: %v", err)
+	}
+	writeCollectionCommandWALFrame(t, dir, 5, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, dMeta))
+	writeCollectionCommandWALFrame(t, dir, 6, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("cw_tv1_dml", []commitlog.CollectionDocument{
+		{ID: []byte("k1"), Document: initK1},
+		{ID: []byte("k_del"), Document: initKDel},
+	}))
+
+	var txEnc TemplateV1Encoder
+	replayedK1, err := txEnc.EncodeDocument([]string{"kind", "n"}, []any{"replayed", int64(10)})
+	if err != nil {
+		t.Fatalf("EncodeDocument replayedK1: %v", err)
+	}
+	insertedK2, err := txEnc.EncodeDocument([]string{"kind", "n"}, []any{"inserted", int64(20)})
+	if err != nil {
+		t.Fatalf("EncodeDocument insertedK2: %v", err)
+	}
+	payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+		[]commitlog.CatalogSwapCollectionEntry{{
+			Target:      "cw_tv1_t",
+			Replacement: "cw_tv1_repl",
+			Backup:      "cw_tv1_bak",
+		}},
+		[]commitlog.CollectionTxnBatch{{
+			Collection: "cw_tv1_dml",
+			Puts: []commitlog.CollectionDocument{
+				{ID: []byte("k1"), Document: replayedK1},
+				{ID: []byte("k2"), Document: insertedK2},
+			},
+			Deletes: [][]byte{[]byte("k_del")},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsWithTxnPayload: %v", err)
+	}
+	// Combined swap + template-v1 batch plus an idempotent duplicate frame.
+	writeCollectionCommandWALFrame(t, dir, 7, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+	writeCollectionCommandWALFrame(t, dir, 8, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+
+	db2 := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db2.Close() }()
+	if got := db2.State().AppliedCommandLSN; got != 8 {
+		t.Fatalf("AppliedCommandLSN=%d, want 8", got)
+	}
+	mgr2 := NewCollectionManager(db2)
+	defer func() { _ = mgr2.Close() }()
+
+	tLive, err := mgr2.OpenCollection("cw_tv1_t")
+	if err != nil {
+		t.Fatalf("OpenCollection cw_tv1_t: %v", err)
+	}
+	gotT, err := tLive.Get([]byte("id1"))
+	if err != nil || !bytes.Contains(gotT, []byte(`"after_swap"`)) {
+		t.Fatalf("cw_tv1_t[id1] = (%q, %v), want after_swap", gotT, err)
+	}
+	dLive, err := mgr2.OpenCollection("cw_tv1_dml")
+	if err != nil {
+		t.Fatalf("OpenCollection cw_tv1_dml: %v", err)
+	}
+	gotK1Raw, err := dLive.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("Get cw_tv1_dml[k1]: %v", err)
+	}
+	gotK1, err := dLive.StoredDocumentJSON(gotK1Raw)
+	if err != nil || !bytes.Contains(gotK1, []byte(`"replayed"`)) {
+		t.Fatalf("cw_tv1_dml[k1] = (%q, %v), want replayed", gotK1, err)
+	}
+	gotK2Raw, err := dLive.Get([]byte("k2"))
+	if err != nil {
+		t.Fatalf("Get cw_tv1_dml[k2]: %v", err)
+	}
+	gotK2, err := dLive.StoredDocumentJSON(gotK2Raw)
+	if err != nil || !bytes.Contains(gotK2, []byte(`"inserted"`)) {
+		t.Fatalf("cw_tv1_dml[k2] = (%q, %v), want inserted", gotK2, err)
+	}
+	if gotDel, err := dLive.Get([]byte("k_del")); err != nil || gotDel != nil {
+		t.Fatalf("cw_tv1_dml[k_del] = (%q, %v), want (nil, nil)", gotDel, err)
+	}
+}
+
+func TestSwapCollections_ConcurrentDropWithChangeStreamNoDeadlock(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := mgr.Watch(ctx, WatchOptions{BufferSize: 64})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "cs_dml",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection cs_dml: %v", err)
+	}
+
+	const iters = 16
+	for i := 0; i < iters; i++ {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    fmt.Sprintf("cs_drop_%d", i),
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection cs_drop_%d: %v", i, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    fmt.Sprintf("cs_t_%d", i),
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection cs_t_%d: %v", i, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    fmt.Sprintf("cs_r_%d", i),
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection cs_r_%d: %v", i, err)
+		}
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		for i := 0; i < iters; i++ {
+			if _, err := mgr.DropCollection(fmt.Sprintf("cs_drop_%d", i)); err != nil {
+				errCh <- fmt.Errorf("DropCollection(%d): %w", i, err)
+				return
+			}
+		}
+		errCh <- nil
+	}()
+	go func() {
+		for i := 0; i < iters; i++ {
+			if i%2 == 0 {
+				if _, err := mgr.SwapCollections([]CollectionSwapSpec{{
+					Target:      fmt.Sprintf("cs_t_%d", i),
+					Replacement: fmt.Sprintf("cs_r_%d", i),
+				}}); err != nil {
+					errCh <- fmt.Errorf("SwapCollections(%d): %w", i, err)
+					return
+				}
+			} else {
+				var lastErr error
+				for attempt := 0; attempt < 16; attempt++ {
+					tx, err := mgr.BeginTransaction()
+					if err != nil {
+						errCh <- fmt.Errorf("BeginTransaction(%d): %w", i, err)
+						return
+					}
+					if _, err := tx.Get(fmt.Sprintf("cs_t_%d", i), []byte("probe")); err != nil {
+						_ = tx.Abort()
+						errCh <- fmt.Errorf("tx.Get(cs_t_%d): %w", i, err)
+						return
+					}
+					if _, err := tx.Insert("cs_dml", []byte(fmt.Sprintf("k%d", i)), []byte(`{"v":1}`)); err != nil {
+						_ = tx.Abort()
+						errCh <- fmt.Errorf("tx.Insert(%d): %w", i, err)
+						return
+					}
+					_, err = tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+						Target:      fmt.Sprintf("cs_t_%d", i),
+						Replacement: fmt.Sprintf("cs_r_%d", i),
+					}})
+					if err == nil {
+						lastErr = nil
+						break
+					}
+					_ = tx.Abort()
+					if errors.Is(err, ErrTxnConflict) || errors.Is(err, ErrConcurrentMutation) {
+						lastErr = err
+						continue
+					}
+					errCh <- fmt.Errorf("CommitWithCollectionSwaps(%d): %w", i, err)
+					return
+				}
+				if lastErr != nil {
+					errCh <- fmt.Errorf("CommitWithCollectionSwaps(%d) exhausted retries: %w", i, lastErr)
+					return
+				}
+			}
+		}
+		errCh <- nil
+	}()
+
+	for k := 0; k < 2; k++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

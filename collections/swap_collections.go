@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,12 +11,15 @@ import (
 	"strings"
 	"sync"
 
+	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 )
 
 // CollectionSwapSpec describes one atomic collection swap within
@@ -1230,74 +1234,94 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 	if coord == nil {
 		return false, nil, SwapCollectionsResult{}, backenddb.ErrClosed
 	}
-	coord.nativeCreateMu.Lock()
-	defer coord.nativeCreateMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
-	capture, err := m.db.CaptureNativeSemanticState()
-	if err != nil {
-		return false, nil, SwapCollectionsResult{}, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
-	basis := capture.State()
-	base, ok := basis.(*nativeEngineVersion)
-	if basis != nil && !ok {
-		return false, nil, SwapCollectionsResult{}, backenddb.ErrNativeSemanticUnsupported
-	}
-	if base == nil || testForceNativeCatalogReimport.Load() {
-		base, err = importNativeJSONCatalog(capture)
-		if base != nil {
-			defer func() {
-				record := base.Release()
-				base = nil
-				resultErr = errors.Join(resultErr, finishPrivateNative(record))
-			}()
-		}
-		if err != nil {
-			return false, nil, SwapCollectionsResult{}, err
-		}
-	}
-
-	inputs, effects, installedStates, needRetry, err := prepareNativeSwapInputsAndEffects(base, swaps, expectations, replExpectations, readExpectations)
-	if err != nil {
-		return needRetry, nil, SwapCollectionsResult{}, err
-	}
-
-	next, err := prepareNativeCatalogSwap(base, inputs, effects)
-	if err != nil {
-		if next != nil {
-			err = errors.Join(err, finishPrivateNative(next.Release()))
-		}
-		return false, nil, SwapCollectionsResult{}, err
-	}
-
-	native := &backenddb.NativePreparedPublication{
-		State:         next,
-		Basis:         basis,
-		StartSequence: capture.LogicalSequence(),
-	}
-	payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntries(swaps))
-	if err != nil {
-		return false, nil, SwapCollectionsResult{}, errors.Join(err, cancelPrivateNativePublication(native))
-	}
-	intent, err := m.db.NewTrustedCommandWALIntent(
-		commitlog.CommandKindCatalogSwapCollections,
-		commitlog.CommandScopeCatalog,
-		commitlog.PayloadFormatCatalogSwapCollectionsV1,
-		payload,
+	var (
+		inputs          []nativeCatalogSwapInput
+		needDetachFence bool
 	)
-	if err != nil {
-		return false, nil, SwapCollectionsResult{}, errors.Join(err, cancelPrivateNativePublication(native))
-	}
-
-	var result backenddb.NativePublicationResult
 	func() {
+		// Acquire changeStreamCommitMu BEFORE nativeCreateMu -> m.mu to match
+		// DropCollection / RenameCollection lock ordering and prevent ABBA deadlocks.
 		var csCaptured, csExclusive bool
 		if owner != nil {
 			csCaptured, csExclusive = owner.enterChangeStreamCommit()
 			defer owner.exitChangeStreamCommit(csExclusive)
 		}
+		coord.nativeCreateMu.Lock()
+		defer coord.nativeCreateMu.Unlock()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		capture, err := m.db.CaptureNativeSemanticState()
+		if err != nil {
+			resultErr = err
+			return
+		}
+		defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
+		basis := capture.State()
+		base, ok := basis.(*nativeEngineVersion)
+		if basis != nil && !ok {
+			resultErr = backenddb.ErrNativeSemanticUnsupported
+			return
+		}
+		if base == nil || testForceNativeCatalogReimport.Load() {
+			base, err = importNativeJSONCatalog(capture)
+			if base != nil {
+				defer func() {
+					record := base.Release()
+					base = nil
+					resultErr = errors.Join(resultErr, finishPrivateNative(record))
+				}()
+			}
+			if err != nil {
+				resultErr = err
+				return
+			}
+		}
+
+		var (
+			effects         []memtable.COWMutation
+			installedStates []CollectionSwapInstalledState
+			needRetry       bool
+		)
+		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(base, swaps, expectations, replExpectations, readExpectations)
+		if err != nil {
+			retry = needRetry
+			resultErr = err
+			return
+		}
+
+		next, err := prepareNativeCatalogSwap(base, inputs, effects)
+		if err != nil {
+			if next != nil {
+				err = errors.Join(err, finishPrivateNative(next.Release()))
+			}
+			resultErr = err
+			return
+		}
+
+		native := &backenddb.NativePreparedPublication{
+			State:         next,
+			Basis:         basis,
+			StartSequence: capture.LogicalSequence(),
+		}
+		payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntries(swaps))
+		if err != nil {
+			resultErr = errors.Join(err, cancelPrivateNativePublication(native))
+			return
+		}
+		intent, err := m.db.NewTrustedCommandWALIntent(
+			commitlog.CommandKindCatalogSwapCollections,
+			commitlog.CommandScopeCatalog,
+			commitlog.PayloadFormatCatalogSwapCollectionsV1,
+			payload,
+		)
+		if err != nil {
+			resultErr = errors.Join(err, cancelPrivateNativePublication(native))
+			return
+		}
+
+		var result backenddb.NativePublicationResult
 		if hookRes, hookErr, fired := runTestNativeSwapWriteHook(swaps); fired {
 			result = hookRes
 			err = hookErr
@@ -1315,38 +1339,49 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			}
 		}
 		outcome.Installed = installedStates
-		// Emit catalog change events only after confirmed logical installation;
-		// release changeStreamCommitMu before applyNativeSwapPostPublish takes schemaMu.
 		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) && csCaptured {
 			owner.emitSwapCollectionChangeEvents(swaps)
 		}
+
+		allNames := swapCollectionAllNames(swaps)
+		if err == nil || outcome.Published || outcome.Ambiguous {
+			m.invalidateNativeSwapCaches(inputs, allNames)
+			needDetachFence = true
+		}
+
+		if err != nil {
+			if outcome.Published || outcome.Ambiguous {
+				resultErr = err
+				return
+			}
+			if !result.Assigned && !result.LogicalInstalled && !result.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+				retry = true
+				outcome = SwapCollectionsResult{}
+				resultErr = err
+				return
+			}
+			outcome = SwapCollectionsResult{}
+			resultErr = err
+			return
+		}
 	}()
 
-	allNames := swapCollectionAllNames(swaps)
-	if err == nil || outcome.Published || outcome.Ambiguous {
-		detachedWorkers = m.applyNativeSwapPostPublish(inputs, allNames)
+	// Detach background compaction under schemaMu AFTER releasing m.mu,
+	// nativeCreateMu, and changeStreamCommitMu to preserve global lock ordering.
+	if needDetachFence {
+		allNames := swapCollectionAllNames(swaps)
+		detachedWorkers = detachSwapBackgroundCompactionWithSchemaFence(m.db, allNames)
 	}
-
-	if err != nil {
-		if outcome.Published || outcome.Ambiguous {
-			return false, detachedWorkers, outcome, err
-		}
-		if !result.Assigned && !result.LogicalInstalled && !result.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
-			return true, nil, SwapCollectionsResult{}, err
-		}
-		return false, nil, SwapCollectionsResult{}, err
-	}
-	return false, detachedWorkers, outcome, nil
+	return retry, detachedWorkers, outcome, resultErr
 }
 
-func (m *NativeJSONManager) applyNativeSwapPostPublish(inputs []nativeCatalogSwapInput, allNames []string) []*BackgroundColumnCompactionController {
+func (m *NativeJSONManager) invalidateNativeSwapCaches(inputs []nativeCatalogSwapInput, allNames []string) {
 	for _, name := range allNames {
 		if c := collectionSchemaCoordinatorForDBCollection(m.db, name); c != nil {
 			c.liveDocCount.invalidate()
 		}
 		m.openCache.Delete(name)
 	}
-	detachedWorkers := detachSwapBackgroundCompactionWithSchemaFence(m.db, allNames)
 	for i := range inputs {
 		in := &inputs[i]
 		if c := collectionSchemaCoordinatorForDBCollection(m.db, in.spec.Target); c != nil {
@@ -1358,7 +1393,6 @@ func (m *NativeJSONManager) applyNativeSwapPostPublish(inputs []nativeCatalogSwa
 			}
 		}
 	}
-	return detachedWorkers
 }
 
 func prepareNativeSwapInputsAndEffects(
@@ -1864,6 +1898,13 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 		_, err = manager.swapCollectionsWithCommandWALIntent(specs, intent)
 		return err
 	}
+	needsNative, err := replayCatalogSwapCollectionsNeedsNativePath(db, p.TxnBatches)
+	if err != nil {
+		return err
+	}
+	if needsNative {
+		return replayCatalogSwapCollectionsNativeBatches(db, env, intent, manager, specs, p.TxnBatches)
+	}
 	tx, err := manager.BeginTransaction(TransactionOptions{})
 	if err != nil {
 		return err
@@ -1883,4 +1924,583 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 	}
 	_, err = tx.commitWithCollectionSwapsAndCommandWALIntent(context.Background(), specs, intent)
 	return err
+}
+
+func replayCatalogSwapCollectionsNeedsNativePath(db *backenddb.DB, batches []commitlog.CollectionTxnBatch) (bool, error) {
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	token, ok := snap.StateToken()
+	if !ok {
+		return false, backenddb.ErrClosed
+	}
+	for _, b := range batches {
+		encoded, err := snap.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionMetaKey(b.Collection)))
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		meta, err := decodeCollectionMeta(encoded)
+		if err != nil {
+			return false, err
+		}
+		if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 ||
+			columnStoreWriteEnabled(meta) || meta.Options.ColumnSidecars != nil ||
+			len(meta.TextIndexes) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// replayCatalogSwapCollectionsNativeBatches replays an atomic catalog swap +
+// co-committed collection batch frame using the native startup replay pipeline
+// so template-v1, typed-storage, and text-indexed collections accepted by the
+// native commit path recover without hitting legacy transaction restrictions.
+func replayCatalogSwapCollectionsNativeBatches(
+	db *backenddb.DB,
+	env commitlog.CommandEnvelope,
+	intent *backenddb.CommandWALIntent,
+	manager *CollectionManager,
+	specs []CollectionSwapSpec,
+	batches []commitlog.CollectionTxnBatch,
+) (resultErr error) {
+	if err := db.ValidateCommandWALReplayOperationV1(intent); err != nil {
+		return err
+	}
+	snapshot := db.AcquireSnapshot()
+	if snapshot == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { resultErr = joinErrors(resultErr, snapshot.Close()) }()
+	token, ok := snapshot.StateToken()
+	if !ok {
+		return backenddb.ErrClosed
+	}
+
+	swapEntryMap, _, _, swapNoop, err := loadAndBuildLegacySwapEntries(manager, snapshot, specs, nil, nil, nil, true)
+	if err != nil {
+		return err
+	}
+	if swapNoop {
+		return manager.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			return db.PublishStagedCommandWALNoop(intent, false)
+		})
+	}
+
+	read := func(key string) ([]byte, error) { return snapshot.GetAtRoot(token.SystemRootPageID, []byte(key)) }
+	rootFor := func(qualified string) (uint64, error) {
+		if _, err := read(systemCollectionRootOverlayKey(qualified)); err == nil {
+			return 0, backenddb.ErrNativeSemanticUnsupported
+		} else if !errors.Is(err, tree.ErrKeyNotFound) {
+			return 0, err
+		}
+		encoded, err := read(systemCollectionRootKey(qualified))
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		return decodeRootID(encoded)
+	}
+
+	type prepared struct {
+		name   string
+		root   uint64
+		policy backenddb.OrderedRootStoragePolicy
+		delta  *batch.Batch
+	}
+	var ordered []prepared
+	defer func() {
+		for i := range ordered {
+			if ordered[i].delta != nil {
+				ordered[i].delta.Close()
+				ordered[i].delta = nil
+			}
+		}
+		ordered = nil
+	}()
+
+	type collectionRows struct {
+		name            string
+		incarnation     uint64
+		meta            CollectionMeta
+		root            uint64
+		rows            nativeJSONRows
+		planner         insertBatchPlanner
+		runtimes        []indexRuntime
+		typed           []*nativeTypedDelta
+		templateRecords []templateV1Record
+	}
+	var cols []*collectionRows
+	noAdmission := func(uint64) error { return nil }
+
+	for batchIdx, b := range batches {
+		name := b.Collection
+		if err := ValidateCollectionName(name); err != nil {
+			return err
+		}
+		var target *collectionRows
+		for _, existing := range cols {
+			if existing.name == name {
+				target = existing
+				break
+			}
+		}
+		if target == nil {
+			encoded, err := read(systemCollectionMetaKey(name))
+			if err != nil {
+				return err
+			}
+			meta, err := decodeCollectionMeta(encoded)
+			if err != nil {
+				return err
+			}
+			meta, err = nativeJSONMeta(meta)
+			if err != nil {
+				return err
+			}
+			if meta.Name != name {
+				return backenddb.ErrNativeSemanticUnsupported
+			}
+			var inc uint64
+			if identity, err := read(nativeCatalogIncarnationPrefix + name); err == nil {
+				inc, err = nativeCatalogIdentityValue(identity, false)
+				if err != nil {
+					return err
+				}
+			} else if !errors.Is(err, tree.ErrKeyNotFound) {
+				return err
+			}
+			root, err := rootFor(collectionPrimaryRootName(name))
+			if err != nil {
+				return err
+			}
+			planner, err := nativeJSONInsertPlanner(meta)
+			if err != nil {
+				return err
+			}
+			runtimes, err := planner.indexRuntimes()
+			if err != nil {
+				return err
+			}
+			if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+				templateRoot, err := rootFor(collectionTemplateRootName(name))
+				if err != nil {
+					return err
+				}
+				planner.options.templateResolver = &templateV1SnapshotResolver{snap: snapshot, rootID: templateRoot}
+				planner.options.allowTemplateV1Stored = true
+			}
+			target = &collectionRows{
+				name:        name,
+				incarnation: inc,
+				meta:        meta,
+				root:        root,
+				planner:     planner,
+				runtimes:    runtimes,
+			}
+			cols = append(cols, target)
+		}
+
+		original := func(id []byte) ([]byte, error) {
+			if target.root == 0 {
+				return nil, tree.ErrKeyNotFound
+			}
+			return snapshot.GetAtRoot(target.root, id)
+		}
+
+		if nativeTypedMeta(target.meta) {
+			var rows []columnDeclaredRow
+			var residual [][]byte
+			if len(b.Puts) > 0 {
+				declared := make([]columnWriteDocument, len(b.Puts))
+				for i, doc := range b.Puts {
+					declared[i] = columnWriteDocument{ID: doc.ID, Document: doc.Document}
+				}
+				rows, residual, err = nativeTypedDocumentRows(target.meta, declared)
+				if err != nil {
+					return err
+				}
+			}
+			op := ColumnPublishOperationInsert
+			if len(b.Deletes) > 0 {
+				op = ColumnPublishOperationUpdate
+			} else {
+				for _, row := range rows {
+					if _, origErr := original(row.ID); origErr == nil {
+						op = ColumnPublishOperationUpdate
+						break
+					} else if !errors.Is(origErr, tree.ErrKeyNotFound) {
+						return origErr
+					}
+				}
+			}
+			sort.Sort(nativeTypedRowsOrder{rows: rows, retained: residual})
+			for i := 1; i < len(rows); i++ {
+				if bytes.Equal(rows[i-1].ID, rows[i].ID) {
+					return ErrDuplicateDocumentID
+				}
+			}
+			if len(rows) == 0 && len(b.Deletes) == 0 {
+				continue
+			}
+			if err := nativeTypedValidateResidual(target.meta, rows, residual); err != nil {
+				return err
+			}
+			if err := nativeTypedValidateIndexRows(target.meta, rows, noAdmission); err != nil {
+				return err
+			}
+			amount, err := nativeTypedMutationBuildCapacity(target.meta, rows, residual, b.Deletes)
+			if err != nil {
+				return err
+			}
+			target.typed = append(target.typed, &nativeTypedDelta{
+				rows:          rows,
+				retained:      residual,
+				deleted:       b.Deletes,
+				operation:     op,
+				appliedLSN:    env.LSN,
+				memberOrdinal: uint32(batchIdx),
+				buildCapacity: amount,
+			})
+			continue
+		}
+
+		var templateDocuments [][]byte
+		if normalizedDocumentFormat(target.planner.options.documentFormat) == DocumentFormatTemplateV1 && len(b.Puts) > 0 {
+			inputs := make([][]byte, len(b.Puts))
+			for i := range b.Puts {
+				inputs[i] = b.Puts[i].Document
+			}
+			preparedDocs, records, _, resolver, err := prepareInsertDocuments(inputs, target.planner.options)
+			if err != nil {
+				return err
+			}
+			templateDocuments = preparedDocs
+			target.planner.options.templateResolver = resolver
+			target.templateRecords = append(target.templateRecords, records...)
+		}
+		for docIdx, doc := range b.Puts {
+			var normalized [][]byte
+			if templateDocuments != nil {
+				normalized = templateDocuments[docIdx : docIdx+1]
+			} else {
+				normalized, _, _, _, err = prepareInsertDocuments([][]byte{doc.Document}, target.planner.options)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err = orderedIndexStateForDocumentWithArena(normalized[0], target.runtimes, target.planner.options, nil); err != nil {
+				return err
+			}
+			row, err := target.rows.touch(doc.ID, original, noAdmission)
+			if err != nil {
+				return err
+			}
+			row.current = bytes.Clone(normalized[0])
+		}
+		for _, id := range b.Deletes {
+			row, err := target.rows.touch(id, original, noAdmission)
+			if err != nil {
+				return err
+			}
+			row.current = nil
+		}
+	}
+
+	for _, target := range cols {
+		typed := nativeTypedMeta(target.meta)
+		if typed && len(target.meta.Indexes) == 0 {
+			continue
+		}
+		var (
+			plan     *directBufferedInsertPlan
+			changed  []preparedBatchUpdate
+			runtimes []indexRuntime
+		)
+		if typed {
+			var head *nativeTypedDelta
+			var mutations []memtable.COWMutation
+			for _, delta := range target.typed {
+				delta.previous = head
+				head = delta
+				for _, row := range delta.rows {
+					mutations = append(mutations, memtable.COWMutation{Key: row.ID})
+				}
+				for _, id := range delta.deleted {
+					mutations = append(mutations, memtable.COWMutation{Key: id})
+				}
+			}
+			sort.Slice(mutations, func(i, j int) bool { return bytes.Compare(mutations[i].Key, mutations[j].Key) < 0 })
+			n := 0
+			for _, mutation := range mutations {
+				if n != 0 && bytes.Equal(mutations[n-1].Key, mutation.Key) {
+					continue
+				}
+				mutations[n] = mutation
+				n++
+			}
+			clear(mutations[n:])
+			mutations = mutations[:n]
+			stateRoot, e := rootFor(collectionIndexStateRootName(target.name))
+			if e != nil {
+				return e
+			}
+			readOld := func(id []byte) ([]byte, error) {
+				if stateRoot == 0 {
+					return nil, nil
+				}
+				raw, e := snapshot.GetAtRoot(stateRoot, id)
+				if errors.Is(e, tree.ErrKeyNotFound) {
+					return nil, nil
+				}
+				return raw, e
+			}
+			plan, changed, runtimes, err = nativeTypedIndexFinalPlan(target.meta, mutations, head, readOld, noAdmission)
+		} else {
+			plan, changed, runtimes, err = nativeJSONFinalRowsResolved(target.name, target.meta, &target.rows, noAdmission, nil, updateBatchModeAny, target.planner.options.templateResolver)
+		}
+		if err != nil {
+			return err
+		}
+		if !typed {
+			if err = nativeTemplatePlanEntries(plan, target.name, target.templateRecords, target.planner.options, noAdmission); err != nil {
+				return err
+			}
+		}
+		replacements := batchUniqueReplacementOwners(runtimes, changed)
+		for runtimeIdx, runtime := range runtimes {
+			if !runtime.def.unique {
+				continue
+			}
+			root, err := rootFor(collectionSecondaryRootName(target.name, runtime.def.name))
+			if err != nil {
+				return err
+			}
+			if root == 0 {
+				continue
+			}
+			for _, item := range changed {
+				if !preparedBatchUpdateIndexChanged(item, runtimeIdx) {
+					continue
+				}
+				for _, encoded := range item.newState.valuesAt(runtimeIdx) {
+					_, prefix, err := appendIndexValuePrefixSlice(make([]byte, 0, 2+len(encoded)), encoded)
+					if err != nil {
+						return err
+					}
+					it, err := snapshot.IteratorAtRoot(root, prefix, prefixEnd(prefix))
+					if err != nil {
+						return err
+					}
+					err = func() (iterErr error) {
+						defer func() { iterErr = joinErrors(iterErr, it.Close()) }()
+						for ; it.Valid(); it.Next() {
+							if it.IsDeleted() {
+								continue
+							}
+							owner, err := indexKeyDocumentID(runtime.def.valueType, it.UnsafeKey())
+							if err != nil {
+								return err
+							}
+							if batchUpdateUniqueOwnerConflicts(runtime.def.name, encoded, owner, item.documentID, replacements) {
+								return fmt.Errorf("%w %q", ErrUniqueIndexConflict, runtime.def.name)
+							}
+						}
+						return it.Error()
+					}()
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		primary := make([]memtable.COWMutation, len(plan.primaryEntries))
+		additional, _, err := extractNativeInsertEffects(target.name, target.incarnation, plan, primary, noAdmission, target.meta)
+		if err != nil {
+			return err
+		}
+		if len(target.meta.TextIndexes) != 0 {
+			catalog := &collectionCatalog{meta: target.meta, roots: make(map[string]uint64)}
+			for _, rName := range collectionRootNames(target.meta) {
+				root, e := rootFor(rName)
+				if e != nil {
+					return e
+				}
+				catalog.roots[rName] = root
+			}
+			text, e := nativeTextMutationDomains(snapshot, catalog, target.rows.rows, target.planner.options.templateResolver, noAdmission)
+			if e != nil {
+				return e
+			}
+			additional = append(additional, text...)
+		}
+		for i := 0; i <= len(additional); i++ {
+			if typed && i == 0 {
+				continue
+			}
+			qualified, entries := collectionPrimaryRootName(target.name), primary
+			policy := nativeInsertRootPolicy(plan, qualified)
+			if i > 0 {
+				input := additional[i-1]
+				qualified = target.name + "/" + input.name
+				policy, entries = input.policy, input.entries
+			}
+			root, err := rootFor(qualified)
+			if err != nil {
+				return err
+			}
+			delta := batch.New(nil, int(^uint(0)>>1))
+			ordered = append(ordered, prepared{name: qualified, root: root, policy: policy, delta: delta})
+			for _, row := range entries {
+				if row.Flags&node.FlagTombstone != 0 {
+					err = delta.Delete(row.Key)
+				} else {
+					err = delta.Set(row.Key, row.Value)
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	physical := db.NewPhysicalBatch().(*backenddb.Batch)
+	defer func() { resultErr = joinErrors(resultErr, physical.Close()) }()
+	capture, err := db.AcquireStableResourceCaptureLease()
+	if err != nil {
+		return err
+	}
+	defer capture.Release()
+	group, err := db.BeginRootPublicationBuildGroupBorrowingLease(snapshot, capture)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = joinErrors(resultErr, group.Close()) }()
+	system := batch.New(nil, int(^uint(0)>>1))
+	defer system.Close()
+
+	// Apply catalog swap system entries first, then overlay co-committed batch
+	// root/meta updates in the same atomic system delta.
+	swapKeys := make([]string, 0, len(swapEntryMap))
+	for k := range swapEntryMap {
+		swapKeys = append(swapKeys, k)
+	}
+	sort.Strings(swapKeys)
+	for _, k := range swapKeys {
+		entry := swapEntryMap[k]
+		if entry.flags&node.FlagTombstone != 0 {
+			if err = system.Delete(entry.key); err != nil {
+				return err
+			}
+		} else {
+			if err = system.Set(entry.key, entry.value); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, input := range ordered {
+		root, err := group.BuildNativeOrderedRoot(backenddb.OrderedRootDeltaBatchPublishInput{
+			BaseRoot:      input.root,
+			StoragePolicy: input.policy,
+			Delta:         input.delta,
+		})
+		if err != nil {
+			return err
+		}
+		var value [8]byte
+		binary.BigEndian.PutUint64(value[:], root)
+		if err = system.Set([]byte(systemCollectionRootKey(input.name)), value[:]); err != nil {
+			return err
+		}
+	}
+
+	var typedResources *rootpublication.StableResourceSetBuilder
+	var typedClosure *rootpublication.StableResourceSet
+	var typedRequirements rootpublication.StableLogicalObligationRequirements
+	defer func() {
+		if typedResources != nil {
+			resultErr = joinErrors(resultErr, typedResources.AbandonWithError())
+		}
+		if typedClosure != nil {
+			resultErr = joinErrors(resultErr, typedClosure.ReleaseWithError())
+		}
+	}()
+	for _, target := range cols {
+		if len(target.typed) == 0 {
+			continue
+		}
+		manifest, err := rootFor(collectionColumnManifestRootName(target.name))
+		if err != nil {
+			return err
+		}
+		work, err := prepareNativeTypedReplayMaterialization(nativeTypedMaterializeInput{
+			meta:             target.meta,
+			baseManifestRoot: manifest,
+			deltas:           target.typed,
+			snapshot:         snapshot,
+			capture:          capture,
+			group:            group,
+		})
+		if work != nil {
+			defer func() { done, e := work.release(); done.Complete(); resultErr = joinErrors(resultErr, e) }()
+		}
+		if err != nil {
+			return err
+		}
+		if err = work.materialize(); err != nil {
+			return err
+		}
+		if typedResources == nil {
+			typedResources = rootpublication.NewStableResourceSetBuilder()
+		}
+		requirements, err := rootpublication.MergeStableLogicalObligationRequirements(typedRequirements, work.requirements)
+		if err != nil {
+			return err
+		}
+		if err = typedResources.Merge(work.resources); err != nil {
+			return err
+		}
+		work.resources = nil
+		typedRequirements = requirements
+		for _, root := range work.roots {
+			var value [8]byte
+			binary.BigEndian.PutUint64(value[:], root.root)
+			if err = system.Set([]byte(systemCollectionRootKey(target.name+"/"+root.name)), value[:]); err != nil {
+				return err
+			}
+		}
+		encoded, err := encodeCollectionMeta(work.meta)
+		if err != nil {
+			return err
+		}
+		if err = system.Set([]byte(systemCollectionMetaKey(target.name)), encoded); err != nil {
+			return err
+		}
+	}
+	if typedResources != nil {
+		typedClosure, err = typedResources.Freeze()
+		if err != nil {
+			return err
+		}
+		typedResources = nil
+		if err = group.SetNativeDurableResources(typedClosure, typedRequirements); err != nil {
+			return err
+		}
+		typedClosure = nil
+	}
+	if err = group.BuildNativeSystemDelta(system); err != nil {
+		return err
+	}
+	if err = physical.AttachCatalogSwapReplayGroup(intent, group); err != nil {
+		return err
+	}
+	return physical.WriteSync()
 }

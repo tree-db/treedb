@@ -11529,6 +11529,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		tx.cold.beforeNativeCommit()
 	}
 
+	// Acquire changeStreamCommitMu BEFORE nativeCreateMu -> m.nativeJSON.mu to
+	// match DropCollection / RenameCollection lock ordering and avoid ABBA deadlocks.
+	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
+	prep.hookCSActive = true
+	prep.hookCSCaptured = csCaptured
+	prep.hookCSExclusive = csExclusive
+	defer prep.exitCS()
+	if csCaptured && anyChangedRebaseWithoutOldDoc && retryForOldDoc != nil {
+		// A change-stream watcher registered after rebase resolution skipped
+		// out.oldDoc and before enterChangeStreamCommit() acquired
+		// changeStreamCommitMu. Abort this attempt cleanly before any WAL
+		// append or COW mutation and retry with forceKeepOldDoc=true so
+		// emitChangeStreamEventsLocked receives the exact live pre-image.
+		*retryForOldDoc = true
+		return false, nil
+	}
+
 	var (
 		nativeSwapCoord  *collectionDBSchemaCoordinators
 		nativeSwapLocked bool
@@ -11552,21 +11569,6 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		nativeSwapCoord.nativeCreateMu.Lock()
 		m.nativeJSON.mu.Lock()
 		nativeSwapLocked = true
-	}
-
-	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
-	prep.hookCSActive = true
-	prep.hookCSCaptured = csCaptured
-	prep.hookCSExclusive = csExclusive
-	defer prep.exitCS()
-	if csCaptured && anyChangedRebaseWithoutOldDoc && retryForOldDoc != nil {
-		// A change-stream watcher registered after rebase resolution skipped
-		// out.oldDoc and before enterChangeStreamCommit() acquired
-		// changeStreamCommitMu. Abort this attempt cleanly before any WAL
-		// append or COW mutation and retry with forceKeepOldDoc=true so
-		// emitChangeStreamEventsLocked receives the exact live pre-image.
-		*retryForOldDoc = true
-		return false, nil
 	}
 	defer prep.unlockSeqFence()
 	if swapState != nil {
@@ -11631,14 +11633,19 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
 			}
 		}
-		// Release changeStreamCommitMu before applyNativeSwapPostPublish takes schemaMu.
+		allSwapNames := swapCollectionAllNames(swapState.swaps)
+		needDetachFence := err == nil || outcome.Published || outcome.Ambiguous
+		if needDetachFence {
+			m.nativeJSON.invalidateNativeSwapCaches(swapInputs, allSwapNames)
+		}
+		// Release m.nativeJSON.mu -> nativeCreateMu -> changeStreamCommitMu
+		// BEFORE detachSwapBackgroundCompactionWithSchemaFence takes schemaMu.
+		unlockNativeSwap()
 		prep.exitCS()
 		var detachedWorkers []*BackgroundColumnCompactionController
-		if err == nil || outcome.Published || outcome.Ambiguous {
-			allSwapNames := swapCollectionAllNames(swapState.swaps)
-			detachedWorkers = m.nativeJSON.applyNativeSwapPostPublish(swapInputs, allSwapNames)
+		if needDetachFence {
+			detachedWorkers = detachSwapBackgroundCompactionWithSchemaFence(m.nativeJSON.db, allSwapNames)
 		}
-		unlockNativeSwap()
 		for _, w := range detachedWorkers {
 			w.Stop()
 		}

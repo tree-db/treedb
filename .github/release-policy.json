@@ -9,6 +9,7 @@
       "race-smoke",
       "lean-proofs",
       "storage-maintenance-and-budgets",
+      "arm64-neon-parity",
       "formal-and-durability",
       "compaction-liveness-and-soak",
       "full-sweep-linux",
@@ -142,6 +143,22 @@
       "run_group": "ci",
       "steps": [
         "Storage Maintenance & Resource Budgets (-race)"
+      ]
+    },
+    "arm64-neon-parity": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Test ARM64 NEON Parity"
       ]
     },
     "formal-and-durability": {

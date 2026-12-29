@@ -394,6 +394,8 @@ func nativeTextStreamingNormRecordCharge(fields uint64) (uint64, error) {
 	var s nativeTextAdmissionSum
 	s.array(1, uint64(unsafe.Sizeof(textV2SearchFlatNormBlock{})))
 	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint32(0))))
+	// Account for the transient len16 arena held alongside len32 during promotion.
+	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint16(0))))
 	s.mapEntries(1, uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchNormBlock{})))
 	if s.bad {
 		return 0, memtable.ErrCOWCapacity

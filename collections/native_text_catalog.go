@@ -309,10 +309,10 @@ func (n *nativeTextCatalog) normBlockSelectedInto(reuse textV2SearchNormBlock, r
 
 // normBlockFlatSelectedInto decodes a norm block from the synchronous borrowed
 // record into a direct-indexed 128-ordinal flat block stored in reuse.flat.
-func (n *nativeTextCatalog) normBlockFlatSelectedInto(reuse textV2SearchNormBlock, root string, key []byte, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchNormBlock, found bool, err error) {
+func (n *nativeTextCatalog) normBlockFlatSelectedInto(reuse textV2SearchNormBlock, root string, key []byte, expectedFieldCount uint32, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchNormBlock, found bool, err error) {
 	found, err = n.withRecord(root, key, func(raw []byte) error {
 		var decodeErr error
-		decoded, decodeErr = decodeTextV2SearchNormBlockFlatInto(reuse, raw, allowed)
+		decoded, decodeErr = decodeTextV2SearchNormBlockFlatInto(reuse, raw, expectedFieldCount, allowed)
 		return decodeErr
 	})
 	return decoded, found, err

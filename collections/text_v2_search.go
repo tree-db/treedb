@@ -204,7 +204,6 @@ func (cache *textV2SearchBlockCache) recycleNormBlock(block textV2SearchNormBloc
 	if block.flat != nil {
 		block.flat.blockStart = 0
 		block.flat.present = [2]uint64{}
-		block.flat.genOverflow = nil
 	}
 	block.Entries = block.Entries[:0]
 	block.FieldLengths = block.FieldLengths[:0]
@@ -258,7 +257,6 @@ func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
 			}
 			slot.blockStart = 0
 			slot.present = [2]uint64{}
-			slot.genOverflow = nil
 		}
 	}
 	for blockStart, block := range cache.normBlocks {
@@ -310,26 +308,19 @@ func evictTextV2SmallestBlockKey[V any](m map[uint64]V) {
 }
 
 type textV2SearchFlatNormBlock struct {
-	blockStart  uint64
-	baseGen     uint64
-	blockSize   uint32
-	fieldCount  uint32
-	present     [2]uint64
-	flags       [128]byte
-	genDelta    [128]uint32
-	genOverflow map[uint8]uint64
-	len16       []uint16
-	len32       []uint32
-	lenScratch  [4]uint32
+	blockStart uint64
+	blockSize  uint32
+	fieldCount uint32
+	present    [2]uint64
+	flags      [128]byte
+	gen        [128]uint64
+	len16      []uint16
+	len32      []uint32
+	lenScratch [4]uint32
 }
 
 func (f *textV2SearchFlatNormBlock) generationAt(slot uint64) uint64 {
-	if f.genOverflow != nil {
-		if g, ok := f.genOverflow[uint8(slot)]; ok {
-			return g
-		}
-	}
-	return f.baseGen + uint64(f.genDelta[slot])
+	return f.gen[slot]
 }
 
 func (f *textV2SearchFlatNormBlock) lengthsAt(slot uint64) []uint32 {
@@ -639,6 +630,12 @@ func (t *textV2SearchTopK) addCandidateHeap(
 		return -1, false, false, nil
 	}
 	if candidate.score == worst.score {
+		if hasIncomingDocMap && incomingDocMap.known == "" && len(incomingDocMap.inverse) > 0 && r != nil && !worst.hasID() {
+			// Copy out of the recyclable 4-slot docmap arena before r.resolve(worst)
+			// can evict that block and overwrite its backing bytes.
+			var incomingBuf [64]byte
+			incomingDocMap.inverse = append(incomingBuf[:0], incomingDocMap.inverse...)
+		}
 		if r != nil && !worst.hasID() {
 			if err := r.resolve(worst); err != nil {
 				return -1, false, false, err
@@ -3822,7 +3819,7 @@ func decodeTextV2SearchNormBlockSelectedInto(reuse textV2SearchNormBlock, raw []
 	return block, nil
 }
 
-func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte, allowed *textV2SearchOrdinalAllowSet) (textV2SearchNormBlock, error) {
+func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte, expectedFieldCount uint32, allowed *textV2SearchOrdinalAllowSet) (textV2SearchNormBlock, error) {
 	cur, err := textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
 	if err != nil {
 		return textV2SearchNormBlock{}, err
@@ -3854,14 +3851,20 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 {
 		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count invalid")
 	}
+	if blockSize != textV2DefaultNormBlockSize {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block size %d want %d", blockSize, textV2DefaultNormBlockSize)
+	}
+	if expectedFieldCount > 0 && fieldCount != expectedFieldCount {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count %d want %d", fieldCount, expectedFieldCount)
+	}
+	if fieldCount > textV2PostingBlockMaxFieldCount || uint64(blockSize) > uint64(int(^uint(0)>>1))/uint64(fieldCount) {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block too large")
+	}
 	if entryCount > 0 && fieldCountRaw > 0 && entryCount > uint64(cur.remaining())/fieldCountRaw {
 		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count exceeds remaining payload")
 	}
 	if entryCount > uint64(int(^uint(0)>>1)) || entryCount*fieldCountRaw > uint64(int(^uint(0)>>1)) {
 		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block too large")
-	}
-	if blockSize != textV2DefaultNormBlockSize {
-		return decodeTextV2SearchNormBlockSelectedInto(reuse, raw, allowed)
 	}
 	selection, _ := newTextV2SearchBlockSelection(allowed, blockStart, blockSize, entryCount)
 	flat := reuse.flat
@@ -3870,11 +3873,9 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 	}
 	needLengths := int(blockSize) * int(fieldCountRaw)
 	flat.blockStart = blockStart
-	flat.baseGen = 0
 	flat.blockSize = blockSize
 	flat.fieldCount = fieldCount
 	flat.present = [2]uint64{}
-	flat.genOverflow = nil
 	if flat.len32 != nil {
 		if cap(flat.len32) < needLengths {
 			flat.len32 = make([]uint32, needLengths)
@@ -3888,7 +3889,6 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 			flat.len16 = flat.len16[:needLengths]
 		}
 	}
-	hasBaseGen := false
 	promoteLen32 := func(curBase, curField int) {
 		if flat.len32 != nil {
 			return
@@ -3935,18 +3935,7 @@ func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte
 		keep := selection.keep(ordinal)
 		if keep {
 			slot := ordinal - blockStart
-			if !hasBaseGen {
-				flat.baseGen = generation
-				hasBaseGen = true
-				flat.genDelta[slot] = 0
-			} else if generation >= flat.baseGen && generation-flat.baseGen <= math.MaxUint32 {
-				flat.genDelta[slot] = uint32(generation - flat.baseGen)
-			} else {
-				if flat.genOverflow == nil {
-					flat.genOverflow = make(map[uint8]uint64, 4)
-				}
-				flat.genOverflow[uint8(slot)] = generation
-			}
+			flat.gen[slot] = generation
 			flat.flags[slot] = flags
 			base := int(slot) * fc
 			for j := 0; j < fc; j++ {
@@ -4188,7 +4177,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			reuse = cache.borrowNormBlock()
 		}
 		if useFlat {
-			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
+			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], uint32(len(ctx.fieldNames)), cache.allowed)
 		} else {
 			decoded, found, err = catalog.nativeText.normBlockSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
 		}
@@ -4201,7 +4190,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			if directMapped && reuse.flat != nil {
 				reuse.flat.blockStart = 0
 				reuse.flat.present = [2]uint64{}
-				reuse.flat.genOverflow = nil
 			} else if !directMapped {
 				cache.recycleNormBlock(reuse)
 			}
@@ -4211,7 +4199,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			if directMapped && reuse.flat != nil {
 				reuse.flat.blockStart = 0
 				reuse.flat.present = [2]uint64{}
-				reuse.flat.genOverflow = nil
 			} else if !directMapped {
 				cache.recycleNormBlock(reuse)
 			}
@@ -4258,7 +4245,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			reuse = cache.borrowNormBlock()
 		}
 		if useFlat {
-			decoded, err = decodeTextV2SearchNormBlockFlatInto(reuse, raw, cache.allowed)
+			decoded, err = decodeTextV2SearchNormBlockFlatInto(reuse, raw, uint32(len(ctx.fieldNames)), cache.allowed)
 		} else {
 			decoded, err = decodeTextV2SearchNormBlockSelectedInto(reuse, raw, cache.allowed)
 		}
@@ -4266,7 +4253,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			if directMapped && reuse.flat != nil {
 				reuse.flat.blockStart = 0
 				reuse.flat.present = [2]uint64{}
-				reuse.flat.genOverflow = nil
 			} else if !directMapped {
 				cache.recycleNormBlock(reuse)
 			}
@@ -4277,7 +4263,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		if directMapped && decoded.flat != nil {
 			decoded.flat.blockStart = 0
 			decoded.flat.present = [2]uint64{}
-			decoded.flat.genOverflow = nil
 		} else if !directMapped {
 			cache.recycleNormBlock(decoded)
 		}

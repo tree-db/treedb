@@ -247,7 +247,7 @@ func TestCollectionsBudget_TextV2TopKMinHeapTieBreakParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode selected block %d: %v", blockStart, err)
 		}
-		flatBlock, err := decodeTextV2SearchNormBlockFlatInto(reuse, raw, nil)
+		flatBlock, err := decodeTextV2SearchNormBlockFlatInto(reuse, raw, 2, nil)
 		if err != nil {
 			t.Fatalf("decode flat block %d: %v", blockStart, err)
 		}
@@ -273,7 +273,7 @@ func TestCollectionsBudget_TextV2TopKMinHeapTieBreakParity(t *testing.T) {
 		Entries: []textV2NormBlockEntry{{Ordinal: 1, Generation: 1, FieldLengths: []uint32{2}}},
 	}), 0)
 	_, wantErr := decodeTextV2SearchNormBlock(badRaw)
-	_, gotErr := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, badRaw, nil)
+	_, gotErr := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, badRaw, 1, nil)
 	if wantErr == nil || gotErr == nil || wantErr.Error() != gotErr.Error() {
 		t.Fatalf("malformed error mismatch: got=%v want=%v", gotErr, wantErr)
 	}
@@ -481,7 +481,7 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 			{Ordinal: 3, Generation: 3, Flags: 0, FieldLengths: []uint32{100, 200, 300}},
 		},
 	})
-	block, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, raw, nil)
+	block, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, raw, 3, nil)
 	if err != nil {
 		t.Fatalf("decodeTextV2SearchNormBlockFlatInto: %v", err)
 	}
@@ -498,5 +498,19 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 		if !slices.Equal(entry.FieldLengths, wantLens) {
 			t.Fatalf("ordinal %d FieldLengths = %v, want %v", ord, entry.FieldLengths, wantLens)
 		}
+	}
+
+	// Header-only oversized field count and non-128 block size must fail before allocation.
+	hdrBadField := encodeTextV2NormBlockValue(textV2NormBlockValue{
+		BlockStart: 1, BlockSize: textV2DefaultNormBlockSize, FieldCount: 1 << 20,
+	})
+	if _, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, hdrBadField, 2, nil); err == nil {
+		t.Fatal("expected oversized field count header to fail before allocation")
+	}
+	hdrBadSize := encodeTextV2NormBlockValue(textV2NormBlockValue{
+		BlockStart: 1, BlockSize: 64, FieldCount: 2,
+	})
+	if _, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, hdrBadSize, 2, nil); err == nil {
+		t.Fatal("expected non-128 block size header to fail closed")
 	}
 }

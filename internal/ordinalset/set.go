@@ -739,9 +739,11 @@ type Builder struct {
 	b0        goaring.Builder // zero-value embedded; NEVER call goaring.NewBuilder
 	epochs    map[uint32]*goaring.Builder
 
-	rangeContainers *btree.BTreeG[containerSpan] // sorted, disjoint half-open container ID ranges [lo, hiExcl)
-	lookupPages     *btree.BTreeG[containerSpan] // sorted, disjoint half-open 256-container lookup page ranges
-	rangeEstBytes   uint64
+	rangeContainers    *btree.BTreeG[containerSpan] // sorted, disjoint half-open container ID ranges [lo, hiExcl)
+	lookupPages        *btree.BTreeG[containerSpan] // sorted, disjoint half-open 256-container lookup page ranges
+	promotedContainers *btree.BTreeG[containerSpan] // containers already charged worst-case 8 KiB bitset promotion
+	hasPointAdd        bool
+	rangeEstBytes      uint64
 
 	err error
 }
@@ -761,7 +763,9 @@ func (b *Builder) Reset() {
 	b.smallLen = 0
 	b.promoted = false
 	b.hasEpoch0 = false
-	b.b0.Reset()
+	// Drop retained epoch-0 container buffers and lookup pages so subsequent
+	// builds on non-zero epochs cannot accumulate unbudgeted live scratch.
+	b.b0 = goaring.Builder{}
 	for _, eb := range b.epochs {
 		eb.Reset()
 	}
@@ -774,6 +778,10 @@ func (b *Builder) Reset() {
 	if b.lookupPages != nil {
 		b.lookupPages.Clear()
 	}
+	if b.promotedContainers != nil {
+		b.promotedContainers.Clear()
+	}
+	b.hasPointAdd = false
 	b.rangeEstBytes = 0
 	b.err = nil
 }
@@ -829,6 +837,9 @@ func (b *Builder) AddRange(lo, hiExcl uint64) {
 	if numEpochs > maxEpochsDefault {
 		b.err = ErrNonMonotonicHighEntropyOrdinals
 		return
+	}
+	if span <= 4096 {
+		b.hasPointAdd = true
 	}
 	if !b.chargeRangeBudget(lo, hiExcl) {
 		b.err = ErrOrdinalSetMemoryLimit
@@ -897,8 +908,9 @@ func (b *Builder) addPromoted(ord uint64) {
 }
 
 func (b *Builder) addPromotedErr(ord uint64) error {
+	b.hasPointAdd = true
 	cid := ord >> 16
-	if !b.chargeContainerSpan(cid, cid+1, estBuilderBytesPerPoint) {
+	if !b.chargeContainerSpan(cid, cid+1, estBuilderBytesPerPoint, false) {
 		return ErrOrdinalSetMemoryLimit
 	}
 	hi := uint32(ord >> 32)
@@ -1037,7 +1049,7 @@ func (b *Builder) Build() (*Set, error) {
 func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 	cLo := lo >> 16
 	cHiExcl := ((hiExcl - 1) >> 16) + 1
-	return b.chargeContainerSpan(cLo, cHiExcl, estBuilderBytesPerRangeCall)
+	return b.chargeContainerSpan(cLo, cHiExcl, estBuilderBytesPerRangeCall, true)
 }
 
 func computeSpanMerge(tree *btree.BTreeG[containerSpan], lo, hiExcl uint64, delBuf []containerSpan) (added, mergedLo, mergedHi uint64, toDelete []containerSpan) {
@@ -1079,7 +1091,8 @@ func applySpanMerge(tree *btree.BTreeG[containerSpan], added, mergedLo, mergedHi
 	tree.Set(containerSpan{lo: mergedLo, hiExcl: mergedHi})
 }
 
-func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
+func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64, isRange bool) bool {
+	const estBuilderBitsetPromoBytes uint64 = 8192
 	if b.rangeContainers == nil {
 		b.rangeContainers = btree.NewBTreeG(lessContainerSpan)
 	}
@@ -1110,6 +1123,32 @@ func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
 		}
 		addedBytes += pageBytes
 	}
+	// When AddRange touches containers that already existed (e.g. seeded with
+	// a single point via Add), goaring.Builder can promote each array container
+	// to an 8 KiB bitset. Charge each such container at most once before mutating.
+	var (
+		promoAdded    uint64
+		promoMergedLo uint64
+		promoMergedHi uint64
+		promoToDelete []containerSpan
+	)
+	if isRange && b.hasPointAdd && (cHiExcl-cLo) > addedContainers {
+		if b.promotedContainers == nil {
+			b.promotedContainers = btree.NewBTreeG(lessContainerSpan)
+		}
+		var prDelBuf [8]containerSpan
+		promoAdded, promoMergedLo, promoMergedHi, promoToDelete = computeSpanMerge(b.promotedContainers, cLo, cHiExcl, prDelBuf[:])
+		if promoAdded > 0 {
+			if promoAdded > maxBuilderScratchBytes/estBuilderBitsetPromoBytes {
+				return false
+			}
+			promoBytes := promoAdded * estBuilderBitsetPromoBytes
+			if addedBytes > maxBuilderScratchBytes-promoBytes {
+				return false
+			}
+			addedBytes += promoBytes
+		}
+	}
 	if addedBytes > maxBuilderScratchBytes-perCallBytes {
 		return false
 	}
@@ -1120,6 +1159,9 @@ func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
 	b.rangeEstBytes += addedBytes
 	applySpanMerge(b.rangeContainers, addedContainers, cMergedLo, cMergedHi, cToDelete)
 	applySpanMerge(b.lookupPages, addedPages, pMergedLo, pMergedHi, pToDelete)
+	if promoAdded > 0 {
+		applySpanMerge(b.promotedContainers, promoAdded, promoMergedLo, promoMergedHi, promoToDelete)
+	}
 	return true
 }
 
@@ -1713,22 +1755,16 @@ func And(dst, a, b *Set) *Set {
 	}
 	// Fast path: Roaring32 ∩ Roaring32.
 	if a.kind == KindRoaring32 && b.kind == KindRoaring32 {
-		target := dst.epoch0
-		direct := dst != a && dst != b && target != nil && target != a.epoch0 && target != b.epoch0
-		if !direct {
-			target = acquireBitmap()
-		}
+		// Always compute into a fresh pooled bitmap so a memory-limit panic
+		// never leaves dst.epoch0 mutated with a stale Count.
+		target := acquireBitmap()
 		goaring.And(target, a.epoch0, b.epoch0)
 		if err := checkBitmapMemLimit(target); err != nil {
-			if !direct {
-				releaseBitmap(target)
-			}
+			releaseBitmap(target)
 			panic(err)
 		}
 		if target.IsEmpty() {
-			if !direct {
-				releaseBitmap(target)
-			}
+			releaseBitmap(target)
 			return dst.setEmpty()
 		}
 		card := bitmapCount(target)
@@ -1830,35 +1866,27 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 }
 
 // clipBitmapRange returns a newly pooled bitmap containing all values v in src
-// with lo <= v < hiExcl by visiting only populated ranges of src (never
-// materializing empty prefix/suffix containers). Returns (nil, nil) if empty.
+// with lo <= v < hiExcl by seeking directly to lo via goaring.Cursor (never
+// scanning discarded prefix containers). Returns (nil, nil) if empty.
 func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, error) {
-	if src == nil || src.IsEmpty() || lo >= hiExcl {
+	if src == nil || src.IsEmpty() || lo >= hiExcl || lo > math.MaxUint32 {
 		return nil, nil
 	}
+	cur := src.Cursor()
+	cur.Seek(uint32(lo))
 	b := acquireBuilder()
+	var buf [256]uint32
 	var added uint64
 	var estBytes uint64
 	var lastContainer uint64 = math.MaxUint64
 	var firstErr error
-	for rLo, rHi := range src.Ranges() {
-		if rHi <= lo {
-			continue
+	var runLo, runHi uint64
+	flushRun := func() bool {
+		if runLo >= runHi {
+			return true
 		}
-		if rLo >= hiExcl {
-			break
-		}
-		if rLo < lo {
-			rLo = lo
-		}
-		if rHi > hiExcl {
-			rHi = hiExcl
-		}
-		if rLo >= rHi {
-			continue
-		}
-		cStart := rLo >> 16
-		cEnd := (rHi - 1) >> 16
+		cStart := runLo >> 16
+		cEnd := (runHi - 1) >> 16
 		if cStart == lastContainer {
 			cStart++
 		}
@@ -1866,13 +1894,43 @@ func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, e
 			containers := cEnd - cStart + 1
 			if containers > maxTotalMaterializedBytes/estBuilderBytesPerContainer || containers*estBuilderBytesPerContainer > maxTotalMaterializedBytes-estBytes {
 				firstErr = ErrOrdinalSetMemoryLimit
-				break
+				return false
 			}
 			estBytes += containers * estBuilderBytesPerContainer
 			lastContainer = cEnd
 		}
-		b.AddRange(rLo, rHi)
-		added += rHi - rLo
+		b.AddRange(runLo, runHi)
+		added += runHi - runLo
+		runLo, runHi = 0, 0
+		return true
+	}
+	done := false
+	for !done {
+		n := cur.Fill(buf[:])
+		if n == 0 {
+			break
+		}
+		for i := 0; i < n; i++ {
+			v := uint64(buf[i])
+			if v >= hiExcl {
+				done = true
+				break
+			}
+			if runHi == 0 {
+				runLo, runHi = v, v+1
+			} else if v == runHi {
+				runHi++
+			} else {
+				if !flushRun() {
+					done = true
+					break
+				}
+				runLo, runHi = v, v+1
+			}
+		}
+	}
+	if firstErr == nil {
+		_ = flushRun()
 	}
 	if firstErr != nil {
 		releaseBuilder(b, 0, added, true)
@@ -2226,22 +2284,16 @@ func AndNot(dst, a, b *Set) *Set {
 	}
 	// Fast path: Roaring32 \ Roaring32.
 	if a.kind == KindRoaring32 && b.kind == KindRoaring32 {
-		target := dst.epoch0
-		direct := dst != a && dst != b && target != nil && target != a.epoch0 && target != b.epoch0
-		if !direct {
-			target = acquireBitmap()
-		}
+		// Always compute into a fresh pooled bitmap so a memory-limit panic
+		// never leaves dst.epoch0 mutated with a stale Count.
+		target := acquireBitmap()
 		goaring.AndNot(target, a.epoch0, b.epoch0)
 		if err := checkBitmapMemLimit(target); err != nil {
-			if !direct {
-				releaseBitmap(target)
-			}
+			releaseBitmap(target)
 			panic(err)
 		}
 		if target.IsEmpty() {
-			if !direct {
-				releaseBitmap(target)
-			}
+			releaseBitmap(target)
 			return dst.setEmpty()
 		}
 		return dst.setRoaring32Take(target, target.Count())
@@ -2563,6 +2615,19 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 			}
 			maxAll++
 			v, okNext := top.it.Next()
+			// Consume any contiguous prefix strictly forward-only without calling
+			// goaring.Bitmap.Rank (which rescans containers from 0 in v1.0.0).
+			for okNext && v == maxAll {
+				if maxAll == math.MaxUint64 {
+					allCovered = false
+					break
+				}
+				maxAll++
+				v, okNext = top.it.Next()
+			}
+			if !allCovered {
+				break
+			}
 			if !okNext {
 				last := len(h) - 1
 				h[0] = h[last]
@@ -2571,36 +2636,6 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 					siftDown(0)
 				}
 				continue
-			}
-			if v == maxAll {
-				if top.maxS == math.MaxUint64 && maxAll > 0 && top.s.RangeCount(maxAll, math.MaxUint64) == math.MaxUint64-maxAll+1 {
-					// Cannot represent All(2^64); exit without stepping to MaxUint64.
-					allCovered = false
-					break
-				}
-				// Genuine contiguous run of >= 2 elements: jump to run end in O(log len).
-				if nextAll, okExt := contiguousPrefixEnd(top.s, maxAll, top.maxS); okExt {
-					maxAll = nextAll
-					if maxAll > top.maxS {
-						last := len(h) - 1
-						h[0] = h[last]
-						h = h[:last]
-						if len(h) > 0 {
-							siftDown(0)
-						}
-						continue
-					}
-					v, okNext = top.it.Advance(maxAll)
-					if !okNext {
-						last := len(h) - 1
-						h[0] = h[last]
-						h = h[:last]
-						if len(h) > 0 {
-							siftDown(0)
-						}
-						continue
-					}
-				}
 			}
 			top.cur = v
 			siftDown(0)

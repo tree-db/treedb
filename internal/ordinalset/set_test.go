@@ -1763,3 +1763,35 @@ func TestReviewFix_ClipSparseAndRejectNonCanonicalCodec(t *testing.T) {
 		t.Fatalf("small KindEpochRoaring err = %v, want ErrCorruptOrdinalSet", err)
 	}
 }
+
+func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
+	// Seeding 40,000 single-point containers followed by 4,096 adjacent values
+	// per container can promote array containers to 8 KiB bitsets (312.5 MiB);
+	// Builder must fail closed before allocating past maxBuilderScratchBytes.
+	var b Builder
+	for i := uint64(0); i < 40000; i++ {
+		b.Add(i * 65536)
+	}
+	for i := uint64(0); i < 40000; i++ {
+		base := i * 65536
+		b.AddRange(base+1, base+4097)
+		if b.err != nil {
+			break
+		}
+	}
+	if _, err := b.Build(); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("expected ErrOrdinalSetMemoryLimit on mixed point+range bitset promotion, got %v", err)
+	}
+
+	// Reset must clear retained epoch-0 builder state cleanly.
+	b.Reset()
+	b.Add(uint64(1)<<32 + 7)
+	s, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build after Reset: %v", err)
+	}
+	defer ReleaseSet(s)
+	if s.Count() != 1 || !s.Contains(uint64(1)<<32+7) {
+		t.Fatalf("unexpected set after Reset: count=%d", s.Count())
+	}
+}

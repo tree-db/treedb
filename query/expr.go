@@ -1406,6 +1406,24 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value,
 		return NullValue(), nil
 	}
 	for _, k := range keys {
+		if dt == jsonparser.String {
+			unescaped, err := jsonparser.Unescape(cur, nil)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = bytes.TrimLeft(unescaped, " \t\r\n")
+			if len(cur) == 0 {
+				return NullValue(), nil
+			}
+			switch cur[0] {
+			case '{':
+				dt = jsonparser.Object
+			case '[':
+				dt = jsonparser.Array
+			default:
+				return NullValue(), nil
+			}
+		}
 		if dt == jsonparser.Array {
 			if len(k) < 3 || k[0] != '[' || k[len(k)-1] != ']' {
 				return NullValue(), nil

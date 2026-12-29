@@ -1328,3 +1328,26 @@ func TestDocLiteralPath_JoinRawSlotNamespaceGroupByAndSchemalessReturning(t *tes
 		t.Fatalf("RETURNING * got (_id=%q, _doc=%q), want (store_ret_1, Oslo)", retID, retDoc)
 	}
 }
+
+func TestDocLiteralPath_FlattenedArrowChainContinuesThroughJSONStrings(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE arrow_nested_json_str (id INT, payload TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO arrow_nested_json_str (id, payload) VALUES (1, '{"a":"{\"b\":\"Paris\",\"arr\":\"[\\\"x\\\",\\\"y\\\"]\"}"}')`,
+	); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var city, arrItem string
+	if err := db.QueryRow(`SELECT payload->'a'->>'b', payload->'a'->'arr'->>'[1]' FROM arrow_nested_json_str WHERE id = 1`).Scan(&city, &arrItem); err != nil {
+		t.Fatalf("SELECT flattened nested JSON string chain: %v", err)
+	}
+	if city != "Paris" || arrItem != "y" {
+		t.Fatalf("got (city=%q, arrItem=%q), want (Paris, y)", city, arrItem)
+	}
+}

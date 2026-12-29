@@ -3034,6 +3034,11 @@ func execCreateTableAsSelect(
 				optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: "bson"})
 				createStmt.Options = optsCopy
 			}
+		} else if explicitDocFmt == "" && defaultFormat != "" {
+			optsCopy := make([]DDLOption, len(createStmt.Options), len(createStmt.Options)+1)
+			copy(optsCopy, createStmt.Options)
+			optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: string(defaultFormat)})
+			createStmt.Options = optsCopy
 		}
 	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)

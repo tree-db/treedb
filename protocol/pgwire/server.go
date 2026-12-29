@@ -4139,8 +4139,8 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 		return sqlStr
 	}
 
-	// Do not pin document_format on CTAS: sql/ddl.go honors WithDefaultFormat
-	// and auto-selects bson when the query produces BYTEA or native BSON values.
+	// Do not pin document_format on CTAS: execCreateTableAsSelect applies
+	// WithDefaultFormat and auto-selects bson for BYTEA or native BSON values.
 	var docFmt string
 	if eng == "document" && ct.AsSelect == nil && !hasDocFormat {
 		switch effDocFmt {

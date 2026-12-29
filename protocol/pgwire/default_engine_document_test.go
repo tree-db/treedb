@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -896,5 +897,202 @@ func TestPGWire_DefaultEngineAutoAndEmpty(t *testing.T) {
 				t.Fatalf("auto_docs opts = %+v, want EngineDocument with nil RowSchema", opts)
 			}
 		})
+	}
+}
+
+func TestPGWire_DefaultEngineDocument_CTASFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"bson", collections.DocumentFormatBSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: tc.fmt})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+
+			if res := c.simpleQuery(`CREATE TABLE ctas_plain AS SELECT 1 AS n`); res.err != nil {
+				t.Fatalf("CREATE TABLE ctas_plain AS SELECT: %v", res.err)
+			}
+			col, err := env.mgr.OpenCollection("ctas_plain")
+			if err != nil {
+				t.Fatalf("OpenCollection(ctas_plain): %v", err)
+			}
+			opts := col.Meta().Options
+			if opts.Engine != collections.EngineDocument {
+				t.Fatalf("ctas_plain Engine = %q, want %q", opts.Engine, collections.EngineDocument)
+			}
+			if opts.DocumentFormat != tc.fmt {
+				t.Fatalf("ctas_plain DocumentFormat = %q, want %q", opts.DocumentFormat, tc.fmt)
+			}
+		})
+	}
+
+	// BYTEA projection under DefaultFormat=json must still auto-select bson.
+	env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatJSON})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	if res := c.simpleQuery(`CREATE TABLE ctas_bin_src (id BIGINT PRIMARY KEY, payload BYTEA NOT NULL) ENGINE = row`); res.err != nil {
+		t.Fatalf("CREATE TABLE ctas_bin_src: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO ctas_bin_src (id, payload) VALUES (1, '\x010203')`); res.err != nil {
+		t.Fatalf("INSERT ctas_bin_src: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE ctas_bin_doc AS SELECT id, payload FROM ctas_bin_src`); res.err != nil {
+		t.Fatalf("CREATE TABLE ctas_bin_doc AS SELECT: %v", res.err)
+	}
+	col, err := env.mgr.OpenCollection("ctas_bin_doc")
+	if err != nil {
+		t.Fatalf("OpenCollection(ctas_bin_doc): %v", err)
+	}
+	if opts := col.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentFormat != collections.DocumentFormatBSON {
+		t.Fatalf("ctas_bin_doc opts = %+v, want EngineDocument + DocumentFormatBSON", opts)
+	}
+}
+
+func TestPGWire_DefaultEngineDocument_TypedCopy(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE doc_cp (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score BIGINT NOT NULL DEFAULT 7, email TEXT UNIQUE)`); res.err != nil {
+		t.Fatalf("CREATE TABLE doc_cp: %v", res.err)
+	}
+	col, err := env.mgr.OpenCollection("doc_cp")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_cp): %v", err)
+	}
+	if opts := col.Meta().Options; opts.Engine != collections.EngineDocument || opts.RowSchema != nil || opts.DocumentConstraints == nil {
+		t.Fatalf("doc_cp opts = %+v, want EngineDocument with DocumentConstraints and nil RowSchema", opts)
+	}
+
+	// 1. Autocommit text COPY without column list.
+	tag, pgErr, state := runCopyIn(t, c, `COPY doc_cp FROM STDIN (FORMAT text)`, []byte("1\talice\t10\ta@example.com\n2\tbob\t20\tb@example.com\n"))
+	if pgErr != nil || tag != "COPY 2" || state != 'I' {
+		t.Fatalf("autocommit text COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+
+	// 2. Autocommit text COPY omitting DEFAULT column.
+	tag, pgErr, state = runCopyIn(t, c, `COPY doc_cp (id, name, email) FROM STDIN (FORMAT text)`, []byte("3\tcarol\tc@example.com\n"))
+	if pgErr != nil || tag != "COPY 1" || state != 'I' {
+		t.Fatalf("autocommit default-col text COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+
+	// 3. Autocommit binary COPY without column list (id, name, score, email).
+	buildBinRow := func(id int64, name string, score int64, email string) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("PGCOPY\n\xff\r\n\x00")
+		buf.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0})
+		writeInt16 := func(v int16) { buf.Write([]byte{byte(v >> 8), byte(v)}) }
+		writeInt32 := func(v int32) { buf.Write([]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}) }
+		writeInt64 := func(v int64) {
+			for s := 56; s >= 0; s -= 8 {
+				buf.WriteByte(byte(v >> s))
+			}
+		}
+		writeInt16(4)
+		writeInt32(8)
+		writeInt64(id)
+		writeInt32(int32(len(name)))
+		buf.WriteString(name)
+		writeInt32(8)
+		writeInt64(score)
+		writeInt32(int32(len(email)))
+		buf.WriteString(email)
+		writeInt16(-1)
+		return buf.Bytes()
+	}
+	tag, pgErr, state = runCopyIn(t, c, `COPY doc_cp FROM STDIN (FORMAT binary)`, buildBinRow(4, "dave", 40, "d@example.com"))
+	if pgErr != nil || tag != "COPY 1" || state != 'I' {
+		t.Fatalf("autocommit binary COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+
+	// 4. Explicit BEGIN transaction text COPY without column list (direct-session path).
+	if res := c.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN for text COPY: %+v", res)
+	}
+	tag, pgErr, state = runCopyIn(t, c, `COPY doc_cp FROM STDIN (FORMAT text)`, []byte("5\teve\t50\te@example.com\n"))
+	if pgErr != nil || tag != "COPY 1" || state != 'T' {
+		t.Fatalf("tx text COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+	// Explicit BEGIN omitting DEFAULT column.
+	tag, pgErr, state = runCopyIn(t, c, `COPY doc_cp (id, name, email) FROM STDIN (FORMAT text)`, []byte("6\tfrank\tf@example.com\n"))
+	if pgErr != nil || tag != "COPY 1" || state != 'T' {
+		t.Fatalf("tx default-col text COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+	if res := c.simpleQuery("COMMIT"); res.err != nil || res.state != 'I' {
+		t.Fatalf("COMMIT after tx text COPY: %+v", res)
+	}
+
+	// 5. Explicit BEGIN transaction binary COPY (direct-session path).
+	if res := c.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN for binary COPY: %+v", res)
+	}
+	tag, pgErr, state = runCopyIn(t, c, `COPY doc_cp (id, name, score, email) FROM STDIN (FORMAT binary)`, buildBinRow(7, "grace", 70, "g@example.com"))
+	if pgErr != nil || tag != "COPY 1" || state != 'T' {
+		t.Fatalf("tx binary COPY: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+	if res := c.simpleQuery("COMMIT"); res.err != nil || res.state != 'I' {
+		t.Fatalf("COMMIT after tx binary COPY: %+v", res)
+	}
+
+	// 6. Constraint enforcement: NOT NULL, PK, UNIQUE, and type decoding (both autocommit and tx).
+	for _, tc := range []struct {
+		name    string
+		inTx    bool
+		payload string
+		code    string
+	}{
+		{"autocommit_not_null", false, "10\t\\N\t1\tnn@example.com\n", SQLStateNotNullViolation},
+		{"autocommit_dup_pk", false, "1\tdup\t1\tdup1@example.com\n", SQLStateUniqueViolation},
+		{"autocommit_dup_unique", false, "11\tdup\t1\ta@example.com\n", SQLStateUniqueViolation},
+		{"autocommit_bad_int", false, "nope\tbad\t1\tbad@example.com\n", SQLStateInvalidTextRepr},
+		{"tx_not_null", true, "12\t\\N\t1\tnn2@example.com\n", SQLStateNotNullViolation},
+		{"tx_dup_pk", true, "1\tdup\t1\tdup2@example.com\n", SQLStateUniqueViolation},
+		{"tx_dup_unique", true, "13\tdup\t1\ta@example.com\n", SQLStateUniqueViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.inTx {
+				if res := c.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+					t.Fatalf("BEGIN: %+v", res)
+				}
+			}
+			_, pgErr, copyState := runCopyIn(t, c, `COPY doc_cp FROM STDIN (FORMAT text)`, []byte(tc.payload))
+			if tc.inTx {
+				if pgErr == nil && copyState == 'T' {
+					// Secondary UNIQUE constraints may be checked at COMMIT time in explicit transactions.
+					res := c.simpleQuery("COMMIT")
+					pgErr = res.err
+				} else {
+					if res := c.simpleQuery("ROLLBACK"); res.err != nil || res.state != 'I' {
+						t.Fatalf("ROLLBACK: %+v", res)
+					}
+				}
+			}
+			if pgErr == nil || pgErr.Code != tc.code {
+				t.Fatalf("%s: got err=%v, want SQLSTATE %s", tc.name, pgErr, tc.code)
+			}
+		})
+	}
+
+	res := c.simpleQuery(`SELECT id, name, score, email FROM doc_cp ORDER BY id ASC`)
+	if res.err != nil || len(res.rows) != 7 {
+		t.Fatalf("SELECT doc_cp: %+v", res)
+	}
+	wantRows := [][4]string{
+		{"1", "alice", "10", "a@example.com"},
+		{"2", "bob", "20", "b@example.com"},
+		{"3", "carol", "7", "c@example.com"},
+		{"4", "dave", "40", "d@example.com"},
+		{"5", "eve", "50", "e@example.com"},
+		{"6", "frank", "7", "f@example.com"},
+		{"7", "grace", "70", "g@example.com"},
+	}
+	for i, w := range wantRows {
+		if string(res.rows[i][0]) != w[0] || string(res.rows[i][1]) != w[1] || string(res.rows[i][2]) != w[2] || string(res.rows[i][3]) != w[3] {
+			t.Fatalf("row %d = (%q, %q, %q, %q), want %+v", i, string(res.rows[i][0]), string(res.rows[i][1]), string(res.rows[i][2]), string(res.rows[i][3]), w)
+		}
 	}
 }

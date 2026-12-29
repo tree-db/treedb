@@ -366,10 +366,17 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
 			continue
 		}
+		var oldEntryCipherStamp columnAssetCipherStamp
+		oldDetachedClosing := false
 		if entry != nil {
 			delete(c.vectorBufferedSearch, slot)
 			oldPrepared = entry.prepared
+			oldEntryCipherStamp = entry.cipherStamp
 			c.vectorBufferedSearchInvalidations++
+			if oldPrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && oldEntryCipherStamp != cipherStamp {
+				c.vectorBufferedCapturedBaseClosing.Add(1)
+				oldDetachedClosing = true
+			}
 		}
 		entry = &collectionVectorIndexPreparedSearchCacheEntry{
 			nativeIdentity: identity,
@@ -386,8 +393,12 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		acquireStats.HNSWSearchPackCacheBuilds++
 		c.vectorBufferedSearchMu.Unlock()
 
-		if oldPrepared != nil && slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase {
+		if oldPrepared != nil && (slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || oldDetachedClosing) {
 			_ = oldPrepared.Close()
+			if oldDetachedClosing {
+				c.vectorBufferedCapturedBaseClosing.Done()
+			}
+			oldPrepared = nil
 		}
 
 		callCollectionVectorIndexPreparedSearchBuildHookForTest(opts.IndexName)
@@ -1450,14 +1461,22 @@ func (c *Collection) invalidateCollectionVectorIndexPreparedSearch(slot collecti
 			<-ready
 			continue
 		}
+		closeDetachedCapturedBase := false
 		if entry != nil && (prepared == nil || entry.prepared == prepared) {
 			delete(c.vectorBufferedSearch, slot)
 			closePrepared = entry.prepared
 			c.vectorBufferedSearchInvalidations++
+			if closePrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
+				c.vectorBufferedCapturedBaseClosing.Add(1)
+				closeDetachedCapturedBase = true
+			}
 		}
 		c.vectorBufferedSearchMu.Unlock()
 		if closePrepared != nil {
 			_ = closePrepared.Close()
+			if closeDetachedCapturedBase {
+				c.vectorBufferedCapturedBaseClosing.Done()
+			}
 		}
 		return
 	}
@@ -1497,32 +1516,38 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 			}
 		}
 		if len(waits) == 0 {
-			for _, entry := range c.vectorBufferedSearch {
+			for slot, entry := range c.vectorBufferedSearch {
+				if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && entry != nil && entry.prepared != nil {
+					c.vectorBufferedCapturedBaseClosing.Add(1)
+				}
 				entries = append(entries, entry)
 			}
+			closedSlots := c.vectorBufferedSearch
 			c.vectorBufferedSearch = nil
 			if len(entries) > 0 {
 				c.vectorBufferedSearchCloses += uint64(len(entries))
 			}
 			c.vectorBufferedSearchMu.Unlock()
-			break
+			var closeErr error
+			for slot, entry := range closedSlots {
+				if entry != nil && entry.prepared != nil {
+					closeErr = errors.Join(closeErr, entry.prepared.Close())
+					if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
+						c.vectorBufferedCapturedBaseClosing.Done()
+					}
+				}
+			}
+			closeErr = errors.Join(closeErr, c.closeOnlineBaseQuantizedViews())
+			if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
+				c.manager.unregisterCollectionHandle(c)
+			}
+			return closeErr
 		}
 		c.vectorBufferedSearchMu.Unlock()
 		for _, ready := range waits {
 			<-ready
 		}
 	}
-	var closeErr error
-	for _, entry := range entries {
-		if entry != nil && entry.prepared != nil {
-			closeErr = errors.Join(closeErr, entry.prepared.Close())
-		}
-	}
-	closeErr = errors.Join(closeErr, c.closeOnlineBaseQuantizedViews())
-	if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
-		c.manager.unregisterCollectionHandle(c)
-	}
-	return closeErr
 }
 
 func (m *CollectionManager) closeCollectionVectorIndexPreparedSearchCaches() error {

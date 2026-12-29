@@ -259,6 +259,61 @@ func (c *Collection) retireTypedGraphCapturedBaseKeepers(index string) {
 	}
 }
 
+// retireTypedGraphStaleCipherKeepers retires idle cache-owned captured-base
+// keepers matching key's DB and logical identity whose cipherStamp differs
+// from key.cipherStamp, and waits for any already-detached keeper close to
+// finish releasing capacity before replacement reservation. Independently held
+// read-view owners retain their own references and remain valid.
+func (c *Collection) retireTypedGraphStaleCipherKeepers(key columnVectorGraphSharedPreparedSearchKey) {
+	if c == nil || key.family != columnVectorGraphSharedPreparedSearchKeyServing || key.db == nil {
+		return
+	}
+	handles := []*Collection{c}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		for _, domain := range coord.snapshotDomains() {
+			m := domain.manager
+			if m == nil {
+				continue
+			}
+			m.collectionsMu.RLock()
+			for handle := range m.collections {
+				if handle != c && handle.db == key.db && handle.collectionName() == key.collection {
+					handles = append(handles, handle)
+				}
+			}
+			m.collectionsMu.RUnlock()
+		}
+	}
+	targetBase := key.withoutCipherStamp()
+	for _, handle := range handles {
+		var stale []*collectionVectorIndexPreparedSearch
+		var slots []collectionVectorIndexPreparedSearchCacheSlot
+		handle.vectorBufferedSearchMu.Lock()
+		for slot, entry := range handle.vectorBufferedSearch {
+			if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || entry == nil || entry.building || entry.prepared == nil {
+				continue
+			}
+			if entry.cipherStamp == key.cipherStamp {
+				continue
+			}
+			stale = append(stale, entry.prepared)
+			slots = append(slots, slot)
+		}
+		handle.vectorBufferedSearchMu.Unlock()
+		for i, old := range stale {
+			old.mu.RLock()
+			match := !old.closed && old.capturedBase != nil && old.capturedBase.holderRef() != nil &&
+				old.capturedBase.holderRef().key.withoutCipherStamp() == targetBase &&
+				old.capturedBase.holderRef().key.cipherStamp != key.cipherStamp
+			old.mu.RUnlock()
+			if match {
+				handle.invalidateCollectionVectorIndexPreparedSearch(slots[i], old)
+			}
+		}
+		handle.vectorBufferedCapturedBaseClosing.Wait()
+	}
+}
+
 // A build may finish after another handle's fold has swept idle keepers, even
 // before this handle first registers with its manager. Recheck the completed
 // keeper against current immutable base identity; suffix-only advances keep

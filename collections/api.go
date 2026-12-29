@@ -611,6 +611,7 @@ type Collection struct {
 
 	vectorBufferedSearchMu            sync.RWMutex
 	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
+	vectorBufferedCapturedBaseClosing sync.WaitGroup
 	vectorBufferedSearchHits          atomic.Uint64
 	vectorBufferedSearchMisses        uint64
 	vectorBufferedSearchWaits         uint64

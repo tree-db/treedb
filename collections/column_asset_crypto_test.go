@@ -2815,3 +2815,165 @@ func TestQueryReadyBuildChargesRetainedInputBytesWithWorkspace(t *testing.T) {
 		t.Fatalf("expected QueryReadyBuildBoundError with RequiredBytes=%d, got %v", workspace+retained, err)
 	}
 }
+
+func TestTypedGraphServingRetiresStaleCipherKeeperUnderOnePoolBudget(t *testing.T) {
+	requireTypedGraphPreparedHolderTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 166, 0x76))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 32
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	probeLimits := typedGraphOverlapLimits()
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", probeLimits)
+	coord := col.collectionSchemaCoordinator()
+	state := coord.typedPublication.Load()
+	if state == nil || state.servingBase == nil {
+		t.Fatal("missing serving base")
+	}
+
+	// Probe exact single-pool physical usage, then release cleanly.
+	warmed, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", probeLimits)
+	if err != nil {
+		t.Fatalf("probe warm keeper: %v", err)
+	}
+	coord.typedGraphPhysical.Lock()
+	onePool := coord.typedGraphPhysical.stats
+	coord.typedGraphPhysical.Unlock()
+	if onePool.potentialSegments <= 0 || onePool.inventoryBytes <= 0 {
+		t.Fatalf("unexpected empty probe pool stats: %+v", onePool)
+	}
+	if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+	requireColumnServingLedgerEmpty(t, &coord.typedGraphPhysical)
+	_ = warmed
+
+	// Exact 1-pool budget fits either pool, NOT both.
+	onePoolLimits := probeLimits
+	onePoolLimits.Physical.Segments = onePool.potentialSegments
+	onePoolLimits.Physical.InventoryBytes = onePool.inventoryBytes
+	onePoolLimits.Physical.Descriptors = onePool.potentialDescriptors
+
+	setServingLimits := func(l typedGraphReadOwnerLimits) {
+		if p := coord.typedGraphServing.Load(); p != nil {
+			np := *p
+			np.options.Owners = l
+			coord.typedGraphServing.Store(&np)
+		}
+	}
+
+	// Subcase A: direct read path (no Ensure) retires idle stale-stamp keeper before reserving replacement.
+	setServingLimits(onePoolLimits)
+	_, err = col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", onePoolLimits)
+	if err != nil {
+		t.Fatalf("warm keeper under 1-pool budget: %v", err)
+	}
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(d)
+
+	// Change cipher stamp (re-register gets a strictly new monotonic regID).
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	_, _, s2 := resolveHandleColumnAssetCipherWithStamp(d)
+	if s2 == s1 {
+		t.Fatalf("expected new cipher stamp after re-registration, got identical %+v", s2)
+	}
+
+	cap2, _, _, err := state.servingBase.acquireServingHolder(context.Background(), col, state.servingRefs, "stale-keeper-direct-read", onePoolLimits.Physical)
+	if err != nil {
+		t.Fatalf("expected direct read under 1-pool budget to retire stale keeper and succeed, got %v", err)
+	}
+	if cap2.ref.holder.key.cipherStamp != s2 {
+		_ = cap2.Close()
+		t.Fatalf("expected new holder stamp %+v, got %+v", s2, cap2.ref.holder.key.cipherStamp)
+	}
+	if err := cap2.Close(); err != nil {
+		t.Fatalf("cap2.Close: %v", err)
+	}
+	if col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
+		t.Fatal("expected stale s1 keeper to be retired from vectorBufferedSearch")
+	}
+
+	// Subcase B: Ensure-style replacement closes stale-stamp keeper before building,
+	// while keeping an independently held reader alive.
+	twoPoolLimits := probeLimits
+	setServingLimits(twoPoolLimits)
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", twoPoolLimits); err != nil {
+		t.Fatalf("warm s2 keeper: %v", err)
+	}
+	indepCap, _, _, err := state.servingBase.acquireServingHolder(context.Background(), col, state.servingRefs, "indep-reader-s2", twoPoolLimits.Physical)
+	if err != nil {
+		t.Fatalf("acquire independent s2 reader: %v", err)
+	}
+	defer func() { _ = indepCap.Close() }()
+
+	// Change stamp to s3 and trigger Ensure/cache replacement.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	_, _, s3 := resolveHandleColumnAssetCipherWithStamp(d)
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", twoPoolLimits); err != nil {
+		t.Fatalf("Ensure-path replacement under s3: %v", err)
+	}
+	if !indepCap.ref.holder.ready() {
+		t.Fatal("expected independently held s2 reader to remain ready after stale keeper retirement")
+	}
+	if indepCap.ref.holder.key.cipherStamp != s2 || s3 == s2 {
+		t.Fatalf("unexpected stamps: indep=%+v s2=%+v s3=%+v", indepCap.ref.holder.key.cipherStamp, s2, s3)
+	}
+	// Verify Ensure-path replacement also succeeds under exact 1-pool budget with no active reader.
+	if err := indepCap.Close(); err != nil {
+		t.Fatalf("indepCap.Close: %v", err)
+	}
+	if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+	setServingLimits(onePoolLimits)
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", onePoolLimits); err != nil {
+		t.Fatalf("warm s3 keeper under 1-pool budget: %v", err)
+	}
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", onePoolLimits); err != nil {
+		t.Fatalf("expected Ensure-path replacement under 1-pool budget to close stale keeper before build, got %v", err)
+	}
+}

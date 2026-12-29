@@ -837,3 +837,130 @@ func TestDocConstraintsPointSelect_CachedSchemaPrivateAndRangeParity(t *testing.
 		t.Fatalf("col u: got (%v, %v), want (KindUint64, 7)", resPt.Rows[0].Values[2].Kind, resPt.Rows[0].Values[2].U64)
 	}
 }
+
+func TestDocConstraintsSelect_GroupedAndWindowByteaCoercionParity(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dc_bgrp (id BIGINT PRIMARY KEY, grp INT NOT NULL, raw BYTEA NOT NULL, f DOUBLE PRECISION NOT NULL, u UBIGINT NOT NULL) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE dc_bgrp: %v", err)
+	}
+	matchBytes := []byte{0xde, 0xad, 0xbe, 0xef}
+	otherBytes := []byte{0x01, 0x02}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dc_bgrp (id, grp, raw, f, u) VALUES (1, 10, $1, 5.0, 9), (2, 10, $2, 6.0, 10)`, matchBytes, otherBytes); err != nil {
+		t.Fatalf("INSERT committed: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Stage a third row matching matchBytes (RYOW overlay inside the tx).
+	if _, err := tx.ExecContext(ctx, `INSERT INTO dc_bgrp (id, grp, raw, f, u) VALUES (3, 10, $1, 7.0, 11)`, matchBytes); err != nil {
+		t.Fatalf("INSERT staged: %v", err)
+	}
+
+	// 1. Grouped aggregate with BYTEA equality predicate (committed id=1 + staged id=3).
+	var grp int64
+	var cnt int64
+	if err := tx.QueryRowContext(ctx, `SELECT grp, COUNT(*) FROM dc_bgrp WHERE raw = $1 GROUP BY grp`, matchBytes).Scan(&grp, &cnt); err != nil {
+		t.Fatalf("grouped SELECT: %v", err)
+	}
+	if grp != 10 || cnt != 2 {
+		t.Fatalf("grouped COUNT(*) with BYTEA predicate: got (grp=%d, cnt=%d), want (10, 2)", grp, cnt)
+	}
+
+	// 2. Extended tx SELECT (window function -> loadCollectionToMemTableInTx) preserves BYTEA/DOUBLE/UBIGINT kinds.
+	var idVal, rnVal any
+	var rawVal, fVal, uVal any
+	if err := tx.QueryRowContext(ctx, `SELECT id, raw, f, u, ROW_NUMBER() OVER (ORDER BY id) FROM dc_bgrp WHERE id = 1`).Scan(&idVal, &rawVal, &fVal, &uVal, &rnVal); err != nil {
+		t.Fatalf("window SELECT: %v", err)
+	}
+	gotRaw, ok := rawVal.([]byte)
+	if !ok || !bytes.Equal(gotRaw, matchBytes) {
+		t.Fatalf("window raw: got %T (%v), want []byte (%x)", rawVal, rawVal, matchBytes)
+	}
+	gotF, ok := fVal.(float64)
+	if !ok || gotF != 5.0 {
+		t.Fatalf("window f: got %T (%v), want float64 (5)", fVal, fVal)
+	}
+	gotU, ok := uVal.(int64)
+	if !ok || gotU != 9 {
+		t.Fatalf("window u: got %T (%v), want int64 (9) via database/sql driver", uVal, uVal)
+	}
+
+	// Verify loadCollectionToMemTableInTx directly preserves KindBytes, KindFloat64, and KindUint64.
+	col, err := conn.mgr.OpenCollection("dc_bgrp")
+	if err != nil {
+		t.Fatalf("OpenCollection dc_bgrp: %v", err)
+	}
+	mTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = mTx.Abort() }()
+	tbl, err := loadCollectionToMemTableInTx(ctx, col, mTx, nil, "dc_bgrp", "dc_bgrp", query.QueryOptions{}, &memBudget{limit: 1 << 20})
+	if err != nil {
+		t.Fatalf("loadCollectionToMemTableInTx: %v", err)
+	}
+	var checkedRow1 bool
+	rawIdx, fIdx, uIdx, idIdx := -1, -1, -1, -1
+	for i, cn := range tbl.columns {
+		switch cn {
+		case "id":
+			idIdx = i
+		case "raw":
+			rawIdx = i
+		case "f":
+			fIdx = i
+		case "u":
+			uIdx = i
+		}
+	}
+	for _, r := range tbl.rows {
+		if idIdx >= 0 && r[idIdx].I64 == 1 {
+			checkedRow1 = true
+			if r[rawIdx].Kind != query.KindBytes || !bytes.Equal(r[rawIdx].Bytes, matchBytes) {
+				t.Fatalf("memtable raw: got (%v, %x), want (KindBytes, %x)", r[rawIdx].Kind, r[rawIdx].Bytes, matchBytes)
+			}
+			if r[fIdx].Kind != query.KindFloat64 || r[fIdx].F64 != 5.0 {
+				t.Fatalf("memtable f: got (%v, %v), want (KindFloat64, 5)", r[fIdx].Kind, r[fIdx].F64)
+			}
+			if r[uIdx].Kind != query.KindUint64 || r[uIdx].U64 != 9 {
+				t.Fatalf("memtable u: got (%v, %v), want (KindUint64, 9)", r[uIdx].Kind, r[uIdx].U64)
+			}
+		}
+	}
+	if !checkedRow1 {
+		t.Fatal("memtable missing row id=1")
+	}
+
+	// 3. Window SELECT on staged row (id=3) also preserves BYTEA kind.
+	var stagedRawVal any
+	if err := tx.QueryRowContext(ctx, `SELECT id, raw, ROW_NUMBER() OVER (ORDER BY id) FROM dc_bgrp WHERE id = 3`).Scan(&idVal, &stagedRawVal, &rnVal); err != nil {
+		t.Fatalf("window staged SELECT: %v", err)
+	}
+	gotStagedRaw, ok := stagedRawVal.([]byte)
+	if !ok || !bytes.Equal(gotStagedRaw, matchBytes) {
+		t.Fatalf("window staged raw: got %T (%v), want []byte (%x)", stagedRawVal, stagedRawVal, matchBytes)
+	}
+
+	// 4. buildProjectedCoercers returns nil when no projected column needs coercion.
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64},
+			{Name: "name", Type: collections.RowColString},
+			{Name: "raw", Type: collections.RowColBytes},
+		},
+	}
+	if got := buildProjectedCoercers(schema, []string{"id", "name"}); got != nil {
+		t.Fatalf("buildProjectedCoercers(id, name) = %+v, want nil", got)
+	}
+	got := buildProjectedCoercers(schema, []string{"name", "raw"})
+	if len(got) != 2 || got[0].colType != "" || got[1].colType != collections.RowColBytes {
+		t.Fatalf("buildProjectedCoercers(name, raw) = %+v, want ['', bytes]", got)
+	}
+}

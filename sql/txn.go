@@ -2284,38 +2284,107 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 	return nil
 }
 
+type resolvedColumnCoercer struct {
+	colType   collections.RowColumnType
+	arrayElem string
+}
+
+func resolveRowSchemaForCoercion(meta collections.CollectionMeta) *collections.RowSchema {
+	if meta.Options.RowSchema != nil {
+		return meta.Options.RowSchema
+	}
+	if meta.Options.DocumentConstraints == nil {
+		return nil
+	}
+	if cached := docConstraintsTempRowSchemaCached(meta.Options.DocumentConstraints); cached != nil {
+		return cached
+	}
+	return docConstraintsAsTempRowSchema(meta)
+}
+
+func columnNeedsQueryCoercion(col *collections.RowColumnDef) bool {
+	return col.Type == collections.RowColBytes ||
+		col.Type == collections.RowColUint64 ||
+		col.Type == collections.RowColFloat64 ||
+		(col.Type == collections.RowColJSON && col.ArrayElementType != "")
+}
+
+// buildProjectedCoercers resolves coercion rules once per projected path.
+// It returns nil when no projected slot requires conversion.
+func buildProjectedCoercers(schema *collections.RowSchema, paths []string) []resolvedColumnCoercer {
+	if schema == nil || len(paths) == 0 {
+		return nil
+	}
+	var coercers []resolvedColumnCoercer
+	for i, path := range paths {
+		for j := range schema.Columns {
+			col := &schema.Columns[j]
+			if col.Name != path {
+				continue
+			}
+			if columnNeedsQueryCoercion(col) {
+				if coercers == nil {
+					coercers = make([]resolvedColumnCoercer, len(paths))
+				}
+				coercers[i] = resolvedColumnCoercer{
+					colType:   col.Type,
+					arrayElem: col.ArrayElementType,
+				}
+			}
+			break
+		}
+	}
+	return coercers
+}
+
+func applyProjectedCoercers(coercers []resolvedColumnCoercer, tuple []query.Value) {
+	for i, c := range coercers {
+		if c.colType != "" {
+			tuple[i] = coerceRowColumnQueryValue(c.colType, c.arrayElem, tuple[i])
+		}
+	}
+}
+
+func coerceRowColumnQueryValue(colType collections.RowColumnType, arrayElem string, v query.Value) query.Value {
+	if v.IsNullOrMissing() {
+		return v
+	}
+	switch colType {
+	case collections.RowColBytes:
+		if v.Kind == query.KindString {
+			if decoded, err := base64.StdEncoding.DecodeString(string(v.Bytes)); err == nil {
+				return query.BytesValue(decoded)
+			}
+		}
+	case collections.RowColUint64:
+		if v.Kind == query.KindInt64 && v.I64 >= 0 {
+			return query.Uint64Value(uint64(v.I64))
+		}
+	case collections.RowColJSON:
+		if arrayElem != "" {
+			return decodeStoredArrayLeaves(arrayElem, v)
+		}
+	case collections.RowColFloat64:
+		switch v.Kind {
+		case query.KindInt64:
+			return query.Float64Value(float64(v.I64))
+		case query.KindUint64:
+			return query.Float64Value(float64(v.U64))
+		}
+	}
+	return v
+}
+
 func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v query.Value) query.Value {
 	if v.IsNullOrMissing() {
 		return v
 	}
-	for _, col := range schema.Columns {
+	for i := range schema.Columns {
+		col := &schema.Columns[i]
 		if col.Name != path {
 			continue
 		}
-		switch col.Type {
-		case collections.RowColBytes:
-			if v.Kind == query.KindString {
-				if decoded, err := base64.StdEncoding.DecodeString(string(v.Bytes)); err == nil {
-					return query.BytesValue(decoded)
-				}
-			}
-		case collections.RowColUint64:
-			if v.Kind == query.KindInt64 && v.I64 >= 0 {
-				return query.Uint64Value(uint64(v.I64))
-			}
-		case collections.RowColJSON:
-			if col.ArrayElementType != "" {
-				return decodeStoredArrayLeaves(col.ArrayElementType, v)
-			}
-		case collections.RowColFloat64:
-			switch v.Kind {
-			case query.KindInt64:
-				return query.Float64Value(float64(v.I64))
-			case query.KindUint64:
-				return query.Float64Value(float64(v.U64))
-			}
-		}
-		break
+		return coerceRowColumnQueryValue(col.Type, col.ArrayElementType, v)
 	}
 	return v
 }
@@ -7405,6 +7474,8 @@ func loadCollectionToMemTableInTx(
 		}
 		scalars := make([]collections.ProjectedScalar, len(projPaths))
 		tuple := make([]query.Value, len(projPaths))
+		coerceDocSchema := resolveRowSchemaForCoercion(meta)
+		projCoercers := buildProjectedCoercers(coerceDocSchema, projPaths)
 
 		tbl := newMemTable(cols)
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
@@ -7434,7 +7505,7 @@ func loadCollectionToMemTableInTx(
 			}
 			if len(projPaths) > 0 {
 				if isStaged {
-					if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractJSONFieldsForTx(rawJSON, projPaths, coerceDocSchema, tuple); err != nil {
 						return false, err
 					}
 				} else if proj != nil {
@@ -7444,13 +7515,9 @@ func loadCollectionToMemTableInTx(
 					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
 						return false, err
 					}
-					if meta.Options.RowSchema != nil {
-						for pi, path := range projPaths {
-							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
-						}
-					}
+					applyProjectedCoercers(projCoercers, tuple)
 				} else {
-					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, coerceDocSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -9752,12 +9819,10 @@ func executeSelectInTxCoreWithMeta(
 		defer orderChunker.release()
 	}
 	idChunker := txSelectByteChunker{exactOnly: hasPointID, valChunker: valChunker}
-	coerceDocSchema := txMeta.Options.RowSchema
-	if coerceDocSchema == nil && txMeta.Options.DocumentConstraints != nil {
-		coerceDocSchema = docConstraintsTempRowSchemaCached(txMeta.Options.DocumentConstraints)
-		if coerceDocSchema == nil {
-			coerceDocSchema = docConstraintsAsTempRowSchema(txMeta)
-		}
+	coerceDocSchema := resolveRowSchemaForCoercion(txMeta)
+	var docProjCoercers []resolvedColumnCoercer
+	if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
+		docProjCoercers = buildProjectedCoercers(coerceDocSchema, paths)
 	}
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
@@ -9781,11 +9846,7 @@ func executeSelectInTxCoreWithMeta(
 				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
 					return query.Row{}, nil, false, err
 				}
-				if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
-					for pi, path := range paths {
-						tuple[pi] = coerceRowSchemaQueryValue(coerceDocSchema, path, tuple[pi])
-					}
-				}
+				applyProjectedCoercers(docProjCoercers, tuple)
 			} else if len(paths) > 0 {
 				if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, coerceDocSchema, tuple); err != nil {
 					return query.Row{}, nil, false, err
@@ -9798,11 +9859,7 @@ func executeSelectInTxCoreWithMeta(
 			if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
 				return query.Row{}, nil, false, err
 			}
-			if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
-				for pi, path := range paths {
-					tuple[pi] = coerceRowSchemaQueryValue(coerceDocSchema, path, tuple[pi])
-				}
-			}
+			applyProjectedCoercers(docProjCoercers, tuple)
 		} else if len(paths) > 0 {
 			if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, coerceDocSchema, tuple); err != nil {
 				return query.Row{}, nil, false, err
@@ -11062,6 +11119,11 @@ func executeGroupedSelectInTx(
 	scalars := make([]collections.ProjectedScalar, len(paths))
 	tuple := make([]query.Value, len(paths))
 	keyBuf := make([]query.Value, len(gb.Keys))
+	coerceDocSchema := resolveRowSchemaForCoercion(txMeta)
+	var docProjCoercers []resolvedColumnCoercer
+	if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
+		docProjCoercers = buildProjectedCoercers(coerceDocSchema, paths)
+	}
 
 	maxScan := math.MaxInt
 	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
@@ -11087,7 +11149,7 @@ func executeGroupedSelectInTx(
 				rowFmt = collections.DocumentFormatJSON
 				rowMat = nil
 				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, txMeta.Options.RowSchema, tuple); err != nil {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, coerceDocSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -11098,8 +11160,9 @@ func executeGroupedSelectInTx(
 				if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
 					return false, err
 				}
+				applyProjectedCoercers(docProjCoercers, tuple)
 			} else if len(paths) > 0 {
-				if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, txMeta.Options.RowSchema, tuple); err != nil {
+				if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, coerceDocSchema, tuple); err != nil {
 					return false, err
 				}
 			}
@@ -11110,8 +11173,9 @@ func executeGroupedSelectInTx(
 			if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
 				return false, err
 			}
+			applyProjectedCoercers(docProjCoercers, tuple)
 		} else if len(paths) > 0 {
-			if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, txMeta.Options.RowSchema, tuple); err != nil {
+			if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, coerceDocSchema, tuple); err != nil {
 				return false, err
 			}
 		}

@@ -225,19 +225,15 @@ func lookupBSONUnnestPath(doc []byte, pathParts []string) (bsoncore.Value, bool)
 			if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
 				return bsoncore.Value{}, false
 			}
-			idx := uint(0)
-			for i := 1; i < len(part)-1; i++ {
-				ch := part[i]
-				if ch < '0' || ch > '9' {
-					return bsoncore.Value{}, false
-				}
-				idx = idx*10 + uint(ch-'0')
+			u, parseErr := strconv.ParseUint(part[1:len(part)-1], 10, strconv.IntSize)
+			if parseErr != nil {
+				return bsoncore.Value{}, false
 			}
 			arr, ok := cur.ArrayOK()
 			if !ok {
 				return bsoncore.Value{}, false
 			}
-			next, err := arr.IndexErr(idx)
+			next, err := arr.IndexErr(uint(u))
 			if err != nil {
 				return bsoncore.Value{}, false
 			}

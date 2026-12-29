@@ -3586,18 +3586,11 @@ func navigateUnnestValueParts(v query.Value, parts []string) query.Value {
 			if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
 				return query.NullValue()
 			}
-			idx := 0
-			for i := 1; i < len(part)-1; i++ {
-				ch := part[i]
-				if ch < '0' || ch > '9' {
-					return query.NullValue()
-				}
-				idx = idx*10 + int(ch-'0')
-				if idx >= len(cur.Elems) {
-					return query.NullValue()
-				}
+			u, err := strconv.ParseUint(part[1:len(part)-1], 10, strconv.IntSize)
+			if err != nil || int(u) >= len(cur.Elems) {
+				return query.NullValue()
 			}
-			cur = cur.Elems[idx]
+			cur = cur.Elems[int(u)]
 			continue
 		}
 		if cur.Kind != query.KindObject {
@@ -3616,6 +3609,22 @@ func navigateUnnestValueParts(v query.Value, parts []string) query.Value {
 		}
 	}
 	return cur
+}
+
+func joinUnnestAliasSlots(left, right *memTable, nLeft int, colIdx map[string]int) map[string]int {
+	if len(left.unnestAliasSlots) == 0 && len(right.unnestAliasSlots) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(left.unnestAliasSlots)+len(right.unnestAliasSlots))
+	for name, slot := range left.unnestAliasSlots {
+		out[name] = slot
+		colIdx[name] = slot
+	}
+	for name, slot := range right.unnestAliasSlots {
+		out[name] = nLeft + slot
+		colIdx[name] = nLeft + slot
+	}
+	return out
 }
 
 func navigateNestedValueParts(v query.Value, parts []string) query.Value {
@@ -4045,6 +4054,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
 			rightAlias == "doc"
 		docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
+		unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 		return &memTable{
 			columns:              outCols,
 			populateCols:         joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
@@ -4052,6 +4062,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			hidden:               joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 			syntheticDocCols:     joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
 			syntheticDocSlots:    joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, j.Table),
+			unnestAliasSlots:     unnestSlots,
 			asPGArrayCols:        joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 			asJSONBCols:          joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 			decodedJSONCols:      joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

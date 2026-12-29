@@ -3747,5 +3747,64 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if gotDerivedNested != 7 {
 			t.Fatalf("derived nested JSON_EXTRACT = %d, want 7", gotDerivedNested)
 		}
+
+		// 14d. Overflowing BSON UNNEST index [18446744073709551616] must NOT wrap to 0.
+		var overflowCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar6552_bson_unnest, UNNEST(groups."[18446744073709551616]".items) AS u`).Scan(&overflowCnt); err != nil {
+			t.Fatalf("BSON UNNEST overflow index query: %v", err)
+		}
+		if overflowCnt != 0 {
+			t.Fatalf("BSON UNNEST overflow index count = %d, want 0", overflowCnt)
+		}
+
+		// 14e. Pre-join UNNEST alias colliding with source column `e` stays distinct from `t.e`
+		//      in general JOIN ON predicates, SELECT, and correlated LATERAL joins.
+		var gotPrimOn, gotElemOn int64
+		var gotOnLabel string
+		if err := db.QueryRow(`
+			SELECT t.e, e, r.label
+			FROM ar6552_uj_docs AS t
+			CROSS JOIN UNNEST(t.items) AS e
+			JOIN ar6552_uj_rhs AS r ON e = r.id AND t.e = 100
+		`).Scan(&gotPrimOn, &gotElemOn, &gotOnLabel); err != nil {
+			t.Fatalf("general JOIN ON with pre-join UNNEST alias e: %v", err)
+		}
+		if gotPrimOn != 100 || gotElemOn != 200 || gotOnLabel != "wrong_unnest_elem" {
+			t.Fatalf("general JOIN ON got (t.e=%d, e=%d, label=%q), want (100, 200, wrong_unnest_elem)", gotPrimOn, gotElemOn, gotOnLabel)
+		}
+		var latPrim, latElem, latIn int64
+		if err := db.QueryRow(`
+			SELECT t.e, e, s.v
+			FROM ar6552_uj_docs AS t
+			CROSS JOIN UNNEST(t.items) AS e
+			CROSS JOIN LATERAL (SELECT e AS v) AS s
+		`).Scan(&latPrim, &latElem, &latIn); err != nil {
+			t.Fatalf("correlated LATERAL with pre-join UNNEST alias e: %v", err)
+		}
+		if latPrim != 100 || latElem != 200 || latIn != 200 {
+			t.Fatalf("correlated LATERAL UNNEST alias got (t.e=%d, e=%d, s.v=%d), want (100, 200, 200)", latPrim, latElem, latIn)
+		}
+
+		// 14f. Correlated LATERAL reference traversing array element `l.arr."[0]".v`.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_lat_arr",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_lat_arr: %v", err)
+		}
+		laCol, _ := mgr.OpenCollection("ar6552_lat_arr")
+		if _, err := laCol.Insert([]byte("la1"), []byte(`{"arr":[{"v":7}]}`)); err != nil {
+			t.Fatalf("Insert la1: %v", err)
+		}
+		var latArrV int64
+		if err := db.QueryRow(`SELECT s.v FROM ar6552_lat_arr AS l CROSS JOIN LATERAL (SELECT l.arr."[0]".v AS v) AS s`).Scan(&latArrV); err != nil {
+			t.Fatalf("LATERAL array traversal l.arr.\"[0]\".v: %v", err)
+		}
+		if latArrV != 7 {
+			t.Fatalf("LATERAL array traversal got %d, want 7", latArrV)
+		}
 	})
 }

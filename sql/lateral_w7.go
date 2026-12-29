@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"treedb.dev/collections"
@@ -331,9 +332,42 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		val = b.row[slot]
 	}
 	if len(subParts) > 0 {
-		val = lookupOrderedJSONPathParts(val, subParts)
+		val = lookupOrderedJSONPathPartsWithArray(val, subParts)
 	}
 	return &LiteralExpr{Val: val}
+}
+
+func lookupOrderedJSONPathPartsWithArray(root query.Value, parts []string) query.Value {
+	cur := root
+	for _, p := range parts {
+		if cur.Kind == query.KindArray {
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return query.MissingValue()
+			}
+			u, err := strconv.ParseUint(p[1:len(p)-1], 10, strconv.IntSize)
+			if err != nil || int(u) >= len(cur.Elems) {
+				return query.MissingValue()
+			}
+			cur = cur.Elems[int(u)]
+			continue
+		}
+		if cur.Kind != query.KindObject {
+			return query.MissingValue()
+		}
+		found := false
+		var next query.Value
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == p {
+				next = cur.Elems[i+1]
+				found = true
+			}
+		}
+		if !found {
+			return query.MissingValue()
+		}
+		cur = next
+	}
+	return cur
 }
 
 // Keep the columns for each qualifier separate. A field on another join
@@ -830,6 +864,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
 		rightAlias == "doc"
 	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
+	unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 	return &memTable{
 		columns:              outCols,
 		populateCols:         joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
@@ -837,6 +872,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		hidden:               joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 		syntheticDocCols:     joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
 		syntheticDocSlots:    joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable),
+		unnestAliasSlots:     unnestSlots,
 		asPGArrayCols:        joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 		asJSONBCols:          joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 		decodedJSONCols:      joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

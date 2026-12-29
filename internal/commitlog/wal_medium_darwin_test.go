@@ -354,15 +354,20 @@ func TestWALMediumDarwin_AllowFixedOnAPFSSelectsFixedAndHybridBulkReturn(t *test
 	}
 
 	// Wait for any in-flight async fromBulkStream ahead preallocation (relaxed
-	// writes defer bulkStream -> fixedWAL return until it is ready/done).
+	// writes defer bulkStream -> fixedWAL return until it is ready/done). If the
+	// worker marked the reserve ready right before we acquired j.mu, the writer
+	// is still in bulkStream mode because only a foreground append rotates.
 	j.mu.Lock()
-	aheadInFlight := j.writer != nil && j.writer.fixed == nil && j.writer.containerSelection.bulkStream &&
+	stillBulkStream := j.writer != nil && j.writer.fixed == nil && j.writer.containerSelection.bulkStream
+	aheadInFlight := stillBulkStream &&
 		j.fixedAhead != nil && j.fixedAhead.fromBulkStream && !j.fixedAhead.ready && !j.fixedAhead.done
 	j.mu.Unlock()
 	if aheadInFlight {
 		aheadWait(t, j, func(s *fixedWALAheadSlot) bool {
 			return s == nil || !s.fromBulkStream || s.ready || s.done
 		})
+	}
+	if stillBulkStream {
 		if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(
 			CommandDurabilityRelaxed, 0, RawKVOpSet, []byte("relaxed-apfs-return-key-variable"), val, 170, true, false, nil,
 			func(_ uint64, rotations []*CommandJournalStableRotation) error {

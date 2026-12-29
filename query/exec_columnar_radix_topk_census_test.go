@@ -4198,5 +4198,118 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		if leaked := cArrP2.activeHTMem.Load(); leaked != 0 {
 			t.Fatalf("oversized array on-disk compare leaked activeHTMem=%d", leaked)
 		}
+
+		// 10e. Pass-1 heap-growth retry with disk-backed keys: with LIMIT 1, an early
+		//      wide-key candidate whose decoded keys fit but leave no room for the
+		//      pass1Heap slot must demote its keys to keysOnDisk and retry the slot
+		//      reservation so a later narrow winner can still win without OOM.
+		wideSlotCP := &CompiledPlan{
+			orderBy: []compiledOrderBy{
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+			},
+		}
+		earlyWideSlot := radixTopKItem{
+			orderKeys: []Value{StringValue("m" + strings.Repeat("w", 2048))},
+			row:       []Value{StringValue("early_wide")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		earlyWideSlot.memBytes = tupleOwnedBytes(earlyWideSlot.orderKeys) + tupleOwnedBytes(earlyWideSlot.row)
+		lateNarrowSlot := radixTopKItem{
+			orderKeys: []Value{StringValue("a")},
+			row:       []Value{StringValue("late_narrow")},
+			partSeq:   2,
+			entryIdx:  0,
+		}
+		lateNarrowSlot.memBytes = tupleOwnedBytes(lateNarrowSlot.orderKeys) + tupleOwnedBytes(lateNarrowSlot.row)
+		spillSlot := filepath.Join(t.TempDir(), "pass1_slot_retry.spill")
+		fsSlot, err := os.Create(spillSlot)
+		if err != nil {
+			t.Fatalf("create pass1_slot_retry.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fsSlot, earlyWideSlot); err != nil {
+			_ = fsSlot.Close()
+			t.Fatalf("encode earlyWideSlot: %v", err)
+		}
+		if err := encodeRadixTopKItem(fsSlot, lateNarrowSlot); err != nil {
+			_ = fsSlot.Close()
+			t.Fatalf("encode lateNarrowSlot: %v", err)
+		}
+		if err := fsSlot.Close(); err != nil {
+			t.Fatalf("close pass1_slot_retry.spill: %v", err)
+		}
+		// Budget fits earlyWideSlot's decoded keys (~2112 B) alone, NOT earlyWideSlot's keys
+		// + pass1Heap slot (~96 B) simultaneously -> forces demotion to keysOnDisk
+		// on ensurePass1HeapCap retry, then lateNarrowSlot wins and fits cleanly.
+		earlyKeyMem := tupleOwnedBytes(earlyWideSlot.orderKeys)
+		cSlot := &radixPhase2Collector{
+			cp:     wideSlotCP,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: earlyKeyMem + 32,
+		}
+		if err := cSlot.replaySpilledTopKWinners(context.Background(), spillSlot, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners pass1 slot retry with disk-backed keys: %v", err)
+		}
+		if len(cSlot.topKHeap) != 1 || cSlot.topKHeap[0].row[0].AsString() != "late_narrow" {
+			t.Fatalf("pass1 slot retry wrong winner: got %+v, want late_narrow", cSlot.topKHeap)
+		}
+		if peak := cSlot.peakMem.Load(); peak > cSlot.maxMem {
+			t.Fatalf("pass1 slot retry peakMem=%d exceeded maxMem=%d", peak, cSlot.maxMem)
+		}
+
+		// 10f. Pass-2 displaced-row reclaim: with a full heap holding a wide outgoing
+		//      row and a tight budget that cannot hold outgoing + incoming rows
+		//      simultaneously, replay must reclaim the displaced outgoing row before
+		//      charging and decoding the incoming winner (while staying <= maxMem).
+		outgoingWide := radixTopKItem{
+			orderKeys: []Value{StringValue("z")},
+			row:       []Value{StringValue("out_" + strings.Repeat("o", 4096))},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		outgoingWide.memBytes = tupleOwnedBytes(outgoingWide.orderKeys) + tupleOwnedBytes(outgoingWide.row)
+		incomingWide := radixTopKItem{
+			orderKeys: []Value{StringValue("a")},
+			row:       []Value{StringValue("in__" + strings.Repeat("i", 4096))},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		incomingWide.memBytes = tupleOwnedBytes(incomingWide.orderKeys) + tupleOwnedBytes(incomingWide.row)
+		spillReclaim := filepath.Join(t.TempDir(), "pass2_reclaim_row.spill")
+		frReclaim, err := os.Create(spillReclaim)
+		if err != nil {
+			t.Fatalf("create pass2_reclaim_row.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(frReclaim, incomingWide); err != nil {
+			_ = frReclaim.Close()
+			t.Fatalf("encode incomingWide: %v", err)
+		}
+		if err := frReclaim.Close(); err != nil {
+			t.Fatalf("close pass2_reclaim_row.spill: %v", err)
+		}
+		// Budget fits outgoingWide + incomingWide's small key + pass1 slot metadata,
+		// but CANNOT fit outgoingWide.row (4 KiB) + incomingWide.row (4 KiB) together.
+		cReclaim := &radixPhase2Collector{
+			cp:       wideSlotCP,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{outgoingWide},
+			topKMem:  outgoingWide.memBytes,
+			maxMem:   outgoingWide.memBytes + 1024,
+		}
+		cReclaim.topKMemAtomic.Store(outgoingWide.memBytes)
+		if err := cReclaim.replaySpilledTopKWinners(context.Background(), spillReclaim, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners reclaim displaced outgoing row: %v", err)
+		}
+		if len(cReclaim.topKHeap) != 1 || cReclaim.topKHeap[0].row[0].AsString() != incomingWide.row[0].AsString() {
+			t.Fatalf("pass2 reclaim wrong winner: got %+v", cReclaim.topKHeap)
+		}
+		if peak := cReclaim.peakMem.Load(); peak > cReclaim.maxMem {
+			t.Fatalf("pass2 reclaim peakMem=%d exceeded maxMem=%d", peak, cReclaim.maxMem)
+		}
+		if leaked := cReclaim.activeHTMem.Load(); leaked != 0 {
+			t.Fatalf("pass2 reclaim leaked activeHTMem=%d", leaked)
+		}
 	})
 }

@@ -13261,6 +13261,78 @@ func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radix
 	return item.keyPin, true
 }
 
+// reclaimTopKRootForReplayLocked evicts the worst item from a full global Top-K
+// heap when the incoming Pass-2 winner strictly beats it, preserving any active
+// keyPin charges and atomically transferring up to wantCredit of the freed
+// topKMem directly into activeHTMem so the caller can decode the replacement
+// row without exceeding maxMem or racing with concurrent workers.
+func (c *radixPhase2Collector) reclaimTopKRootForReplayLocked(orderKeys []Value, partSeq int64, entryIdx int, wantCredit int64) (canWin bool, credited int64) {
+	if c.keep <= 0 || len(c.topKHeap) < c.keep {
+		return true, 0
+	}
+	if c.compareTopK(orderKeys, partSeq, entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) >= 0 {
+		return false, 0
+	}
+	evicted := c.topKHeap[0]
+	evictedRetained := int64(0)
+	if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
+		evictedRetained = evicted.keyPin.keyMem
+		if evictedRetained > evicted.memBytes {
+			evictedRetained = evicted.memBytes
+		}
+		evicted.keyPin.keyMem = evictedRetained
+		evicted.keyPin.evicted = true
+	}
+	freed := evicted.memBytes - evictedRetained
+	h := c.topKHeap
+	last := len(h) - 1
+	h[0] = h[last]
+	h[last] = radixTopKItem{}
+	h = h[:last]
+	if len(h) > 1 {
+		worse := func(i, j int) bool {
+			return c.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
+		}
+		i := 0
+		hn := len(h)
+		for {
+			l := 2*i + 1
+			if l >= hn {
+				break
+			}
+			best := l
+			if r := l + 1; r < hn && worse(r, l) {
+				best = r
+			}
+			if !worse(best, i) {
+				break
+			}
+			h[i], h[best] = h[best], h[i]
+			i = best
+		}
+	}
+	c.topKHeap = h
+	if freed > 0 {
+		credit := freed
+		if wantCredit >= 0 && credit > wantCredit {
+			credit = wantCredit
+		}
+		c.memWaitMu.Lock()
+		c.topKMem -= freed
+		c.topKMemAtomic.Store(c.topKMem)
+		if credit > 0 {
+			c.activeHTMem.Add(credit)
+			c.memHolders.Add(1)
+		}
+		if freed > credit {
+			c.broadcastMemWaitersLocked()
+		}
+		c.memWaitMu.Unlock()
+		credited = credit
+	}
+	return true, credited
+}
+
 func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
 	if pin == nil {
 		return
@@ -14533,10 +14605,23 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		if len(pass1Heap) < c.keep {
 			if err := ensurePass1HeapCap(len(pass1Heap)+1, cand.holders, cand.keyMem); err != nil {
-				if cand.holders > 0 {
+				if errors.Is(err, ErrMemoryLimitExceeded) && !cand.keysOnDisk && cand.holders > 0 {
 					c.releaseActiveMemHolders(cand.keyMem, cand.holders)
+					cand.orderKeys = nil
+					cand.keyMem = 0
+					cand.holders = 0
+					cand.keysOnDisk = true
+					err = ensurePass1HeapCap(len(pass1Heap)+1, 0, 0)
 				}
-				return err
+				if errors.Is(err, ErrMemoryLimitExceeded) && demotePass1KeysToDisk(nil) {
+					err = ensurePass1HeapCap(len(pass1Heap)+1, cand.holders, cand.keyMem)
+				}
+				if err != nil {
+					if cand.holders > 0 {
+						c.releaseActiveMemHolders(cand.keyMem, cand.holders)
+					}
+					return err
+				}
 			}
 			pass1Push(cand)
 		} else if comparePass1CandExtra(cand, pass1Heap[0], cand.holders, cand.keyMem) < 0 {
@@ -14765,19 +14850,20 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			rowMem = 0
 		}
 		extraHeld := int64(0)
+		reclaimedRoot := false
 		for {
-			needExtra := rowMem + growBytes
+			needExtra := rowMem + growBytes - extraHeld
 			if needExtra <= 0 {
 				break
 			}
-			if acquireReplayMem(needExtra, pass1CapHolders+itemHolders, pass1CapMem+keyHeld) {
-				extraHeld = needExtra
+			if acquireReplayMem(needExtra, pass1CapHolders+itemHolders, pass1CapMem+keyHeld+extraHeld) {
+				extraHeld += needExtra
 				itemHolders++
 				break
 			}
 			if err := ctx.Err(); err != nil {
 				if itemHolders > 0 {
-					c.releaseActiveMemHolders(keyHeld, itemHolders)
+					c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
 				}
 				return err
 			}
@@ -14785,23 +14871,41 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			canWinNow := len(c.topKHeap) < c.keep ||
 				c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
 			_, newGrowBytes := c.topKHeapGrowAllocBytesLocked()
-			c.mu.Unlock()
 			if !canWinNow {
+				c.mu.Unlock()
 				canWin = false
 				break
 			}
 			if newGrowBytes < growBytes {
+				c.mu.Unlock()
 				growBytes = newGrowBytes
 				continue
 			}
+			if !reclaimedRoot && len(c.topKHeap) >= c.keep {
+				winAfterReclaim, credited := c.reclaimTopKRootForReplayLocked(orderKeys, hdr.partSeq, hdr.entryIdx, needExtra)
+				c.mu.Unlock()
+				reclaimedRoot = true
+				if !winAfterReclaim {
+					canWin = false
+					break
+				}
+				if credited > 0 {
+					extraHeld += credited
+					itemHolders++
+					growBytes = 0
+					continue
+				}
+			} else {
+				c.mu.Unlock()
+			}
 			if itemHolders > 0 {
-				c.releaseActiveMemHolders(keyHeld, itemHolders)
+				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
 			}
 			return ErrMemoryLimitExceeded
 		}
 		if !canWin {
 			if itemHolders > 0 {
-				c.releaseActiveMemHolders(keyHeld, itemHolders)
+				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
 			}
 			if hdr.rowEncodedBytes > 0 {
 				if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {

@@ -2314,7 +2314,7 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 	//    JSON_EXTRACT in either direct or extended (window) execution; `_doc`
 	//    remains the whole-document target.
 	t.Run("table_named_doc_does_not_shadow_declared_doc_column", func(t *testing.T) {
-		if _, err := db.Exec(`CREATE TABLE doc (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+		if _, err := db.Exec(`CREATE TABLE doc (id INT PRIMARY KEY, city TEXT, doc JSONB) ENGINE = document WITH (document_format = 'json')`); err != nil {
 			t.Fatalf("CREATE TABLE doc: %v", err)
 		}
 		if _, err := db.Exec(`INSERT INTO doc (id, city, doc) VALUES (1, 'row_city', '{"city":"col_city"}')`); err != nil {
@@ -2569,6 +2569,227 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 		extNest := collectStrings(`SELECT el FROM (SELECT el, ROW_NUMBER() OVER () AS rn FROM unnest_lit, UNNEST(a.b) AS el) sub ORDER BY el`)
 		if len(extNest) != 1 || extNest[0] != "nest1" {
 			t.Fatalf("extended UNNEST(a.b) = %v, want [nest1]", extNest)
+		}
+	})
+
+	// 7. Round-4 regressions: post-join UNNEST("a.b") on right input, UNNEST(public.r.items),
+	//    UNNEST(l.payload.items) with rival alias "l.payload", DELETE RETURNING on table/alias `doc`,
+	//    joined explicit `AS doc` not shadowed by left physical table `doc`, extended JOIN ON
+	//    `l.payload."a.b"`, and lateral join preserving qualIndex.
+	t.Run("round4_postjoin_unnest_returning_doc_and_lateral_qual", func(t *testing.T) {
+		// 7a. Physical table `doc` (with declared `doc` col) aliased `l` joined with
+		//     `other AS doc`: `doc->>'city'` must read `other`'s row, NOT `l`'s `doc` column.
+		if _, err := db.Exec(`CREATE TABLE other_doc_rhs (id INT PRIMARY KEY, city TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE other_doc_rhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO other_doc_rhs (id, city) VALUES (1, 'rhs_alias_city')`); err != nil {
+			t.Fatalf("INSERT other_doc_rhs: %v", err)
+		}
+		var rhsCity, rhsExtract string
+		if err := db.QueryRow(`
+			SELECT doc->>'city', JSON_EXTRACT(doc, '$.city')
+			FROM doc AS l
+			RIGHT JOIN other_doc_rhs AS doc ON l.id = doc.id
+		`).Scan(&rhsCity, &rhsExtract); err != nil {
+			t.Fatalf("RIGHT JOIN other_doc_rhs AS doc: %v", err)
+		}
+		if rhsCity != "rhs_alias_city" || rhsExtract != "rhs_alias_city" {
+			t.Fatalf("joined AS doc = (%q, %q), want (rhs_alias_city, rhs_alias_city)", rhsCity, rhsExtract)
+		}
+
+		// 7b. DELETE RETURNING on table `doc` and alias `AS doc` (autocommit + explicit tx).
+		if _, err := db.Exec(`INSERT INTO doc (id, city, doc) VALUES (2, 'row2', '{"city":"col2"}'), (3, 'row3', '{"city":"col3"}'), (4, 'row4', '{"city":"col4"}')`); err != nil {
+			t.Fatalf("INSERT doc rows 2..4: %v", err)
+		}
+		var delCity string
+		if err := db.QueryRow(`DELETE FROM doc WHERE id = 2 RETURNING doc->>'city'`).Scan(&delCity); err != nil {
+			t.Fatalf("autocommit DELETE FROM doc RETURNING: %v", err)
+		}
+		if delCity != "col2" {
+			t.Fatalf("autocommit DELETE FROM doc RETURNING = %q, want col2", delCity)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin tx: %v", err)
+		}
+		if err := tx.QueryRow(`DELETE FROM doc WHERE id = 3 RETURNING doc->>'city'`).Scan(&delCity); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx DELETE FROM doc RETURNING: %v", err)
+		}
+		if delCity != "col3" {
+			_ = tx.Rollback()
+			t.Fatalf("tx DELETE FROM doc RETURNING = %q, want col3", delCity)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit tx: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE aliased_doc_del (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE TABLE aliased_doc_del: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO aliased_doc_del (id, city, doc) VALUES (1, 'r_city', '{"city":"c_city"}')`); err != nil {
+			t.Fatalf("INSERT aliased_doc_del: %v", err)
+		}
+		if err := db.QueryRow(`DELETE FROM aliased_doc_del AS doc WHERE id = 1 RETURNING doc->>'city'`).Scan(&delCity); err != nil {
+			t.Fatalf("DELETE FROM aliased_doc_del AS doc RETURNING: %v", err)
+		}
+		if delCity != "c_city" {
+			t.Fatalf("DELETE FROM aliased_doc_del AS doc RETURNING = %q, want c_city", delCity)
+		}
+
+		// 7c. Extended JOIN ON with literal nested key `l.payload."a.b"` vs `l.payload.a.b`.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_nest_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_nest_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_nest_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_nest_rhs: %v", err)
+		}
+		nlCol, _ := mgr.OpenCollection("j_nest_lhs")
+		nrCol, _ := mgr.OpenCollection("j_nest_rhs")
+		if _, err := nlCol.Insert([]byte("n1"), []byte(`{"id":1,"payload":{"a.b":10,"a":{"b":20},"items":["from_l"]}}`)); err != nil {
+			t.Fatalf("Insert j_nest_lhs: %v", err)
+		}
+		if _, err := nrCol.Insert([]byte("n1"), []byte(`{"id":1,"k":10,"items":["from_r"],"a.b":["rhs_arr"]}`)); err != nil {
+			t.Fatalf("Insert j_nest_rhs: %v", err)
+		}
+		var matchedK int64
+		if err := db.QueryRow(`
+			SELECT r.k
+			FROM j_nest_lhs AS l
+			RIGHT JOIN j_nest_rhs AS r ON l.payload."a.b" = r.k
+		`).Scan(&matchedK); err != nil {
+			t.Fatalf("RIGHT JOIN ON l.payload.\"a.b\" = r.k: %v", err)
+		}
+		if matchedK != 10 {
+			t.Fatalf("RIGHT JOIN ON l.payload.\"a.b\" = r.k got %d, want 10", matchedK)
+		}
+		if err := db.QueryRow(`
+			SELECT r.k
+			FROM j_nest_lhs AS l
+			JOIN j_nest_rhs AS r ON l.payload."a.b" = r.k AND 1 = 1
+		`).Scan(&matchedK); err != nil {
+			t.Fatalf("general JOIN ON l.payload.\"a.b\" = r.k: %v", err)
+		}
+		if matchedK != 10 {
+			t.Fatalf("general JOIN ON l.payload.\"a.b\" = r.k got %d, want 10", matchedK)
+		}
+
+		// 7d. Post-join UNNEST(public.j_nest_rhs.items) and UNNEST(l.payload.items)
+		//     with rival alias `"l.payload"` on rhs.
+		var gotItem string
+		if err := db.QueryRow(`
+			SELECT el
+			FROM j_nest_lhs AS l
+			JOIN j_nest_rhs ON l.id = j_nest_rhs.id,
+			UNNEST(public.j_nest_rhs.items) AS el
+		`).Scan(&gotItem); err != nil {
+			t.Fatalf("post-join UNNEST(public.j_nest_rhs.items): %v", err)
+		}
+		if gotItem != "from_r" {
+			t.Fatalf("UNNEST(public.j_nest_rhs.items) = %q, want from_r", gotItem)
+		}
+		if err := db.QueryRow(`
+			SELECT el
+			FROM j_nest_lhs AS l
+			JOIN j_nest_rhs AS "l.payload" ON l.id = "l.payload".id,
+			UNNEST(l.payload.items) AS el
+		`).Scan(&gotItem); err != nil {
+			t.Fatalf("post-join UNNEST(l.payload.items) with rival alias: %v", err)
+		}
+		if gotItem != "from_l" {
+			t.Fatalf("UNNEST(l.payload.items) with rival alias = %q, want from_l", gotItem)
+		}
+		if err := db.QueryRow(`
+			SELECT el
+			FROM j_nest_lhs AS l
+			JOIN j_nest_rhs AS "l.payload" ON l.id = "l.payload".id,
+			UNNEST("l.payload".items) AS el
+		`).Scan(&gotItem); err != nil {
+			t.Fatalf("post-join UNNEST(\"l.payload\".items): %v", err)
+		}
+		if gotItem != "from_r" {
+			t.Fatalf("UNNEST(\"l.payload\".items) = %q, want from_r", gotItem)
+		}
+
+		// 7e. Post-join UNNEST("a.b") when only right input declares `"a.b"`.
+		rhsDeclCols := []string{"id", "a.b"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_unnest_rhs_decl",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &rhsDeclCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_unnest_rhs_decl: %v", err)
+		}
+		lhsDeclCols := []string{"id"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "j_unnest_lhs_decl",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &lhsDeclCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection j_unnest_lhs_decl: %v", err)
+		}
+		ulCol, _ := mgr.OpenCollection("j_unnest_lhs_decl")
+		urCol, _ := mgr.OpenCollection("j_unnest_rhs_decl")
+		if _, err := ulCol.Insert([]byte("u1"), []byte(`{"id":1}`)); err != nil {
+			t.Fatalf("Insert j_unnest_lhs_decl: %v", err)
+		}
+		if _, err := urCol.Insert([]byte("u1"), []byte(`{"id":1,"a.b":["from_rhs_decl"]}`)); err != nil {
+			t.Fatalf("Insert j_unnest_rhs_decl: %v", err)
+		}
+		if err := db.QueryRow(`
+			SELECT el
+			FROM j_unnest_lhs_decl AS l
+			JOIN j_unnest_rhs_decl AS r ON l.id = r.id,
+			UNNEST("a.b") AS el
+		`).Scan(&gotItem); err != nil {
+			t.Fatalf("post-join UNNEST(\"a.b\") on right input: %v", err)
+		}
+		if gotItem != "from_rhs_decl" {
+			t.Fatalf("post-join UNNEST(\"a.b\") = %q, want from_rhs_decl", gotItem)
+		}
+
+		// 7f. Lateral join preserves qualIndex so `l.a.b` reads nested `b` from `l.a`
+		//     rather than colliding with literal column `"a.b"`.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "lat_qual_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection lat_qual_lhs: %v", err)
+		}
+		lqCol, _ := mgr.OpenCollection("lat_qual_lhs")
+		if _, err := lqCol.Insert([]byte("lq1"), []byte(`{"id":1,"a":{"b":"nested_b"},"a.b":"lit_ab"}`)); err != nil {
+			t.Fatalf("Insert lat_qual_lhs: %v", err)
+		}
+		var latNested, latLit string
+		if err := db.QueryRow(`
+			SELECT l.a.b, l."a.b"
+			FROM lat_qual_lhs AS l
+			CROSS JOIN LATERAL (SELECT l.id AS sid) AS s
+		`).Scan(&latNested, &latLit); err != nil {
+			t.Fatalf("LATERAL SELECT l.a.b, l.\"a.b\": %v", err)
+		}
+		if latNested != "nested_b" || latLit != "lit_ab" {
+			t.Fatalf("LATERAL qual got (nested=%q, lit=%q), want (nested_b, lit_ab)", latNested, latLit)
 		}
 	})
 }

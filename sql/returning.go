@@ -130,6 +130,9 @@ func registerReturningTableAliases(tbl *memTable, tableName string) {
 	if bare != "" {
 		tbl.rootAliases[bare] = true
 	}
+	if tbl.isDeclaredDocColumn() && (tableName == "doc" || bare == "doc") {
+		tbl.docRootIsDeclaredCol = true
+	}
 }
 
 func registerReturningTableAlias(tbl *memTable, alias string) {
@@ -143,6 +146,9 @@ func registerReturningTableAlias(tbl *memTable, alias string) {
 		tbl.rootAliases = make(map[string]bool, 2)
 	}
 	tbl.rootAliases[alias] = true
+	if tbl.isDeclaredDocColumn() && alias == "doc" {
+		tbl.docRootIsDeclaredCol = true
+	}
 }
 
 // attachFromColsForReturning combines the target RETURNING memTable (left,

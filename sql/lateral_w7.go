@@ -737,6 +737,28 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	nLeft, nRight := len(left.columns), len(right.columns)
 	outCols := append(append(make([]string, 0, nLeft+nRight), left.columns...), right.columns...)
 	colIdx := make(map[string]int, len(left.colIndex)+(nLeft+nRight)*3)
+	qualIdx := make(map[recordColumn]int, len(left.qualIndex)+len(right.qualIndex)+(nLeft+nRight)*2)
+	for k, idx := range left.qualIndex {
+		qualIdx[k] = idx
+	}
+	for k, idx := range right.qualIndex {
+		if _, exists := qualIdx[k]; !exists {
+			qualIdx[k] = nLeft + idx
+		}
+	}
+	outSchemaQual := make(map[string]bool, len(left.schemaQualSources)+len(right.schemaQualSources)+2)
+	for k, v := range left.schemaQualSources {
+		outSchemaQual[k] = v
+	}
+	for k, v := range right.schemaQualSources {
+		outSchemaQual[k] = v
+	}
+	if strings.Contains(leftTable, ".") && leftTable != leftAlias {
+		outSchemaQual[leftTable] = true
+	}
+	if strings.Contains(rightTable, ".") && rightTable != rightAlias {
+		outSchemaQual[rightTable] = true
+	}
 	for k, idx := range left.colIndex {
 		if strings.Contains(k, ".") {
 			colIdx[k] = idx
@@ -748,9 +770,11 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
+			qualIdx[recordColumn{source: leftAlias, field: c}] = i
 		}
 		if leftTable != "" && leftTable != leftAlias {
 			colIdx[leftTable+"."+c] = i
+			qualIdx[recordColumn{source: leftTable, field: c}] = i
 		}
 	}
 	for i, c := range right.columns {
@@ -759,10 +783,14 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
+			qualIdx[recordColumn{source: rightAlias, field: c}] = nLeft + i
 		}
 		if rightTable != "" && rightTable != rightAlias {
 			if _, exists := colIdx[rightTable+"."+c]; !exists {
 				colIdx[rightTable+"."+c] = nLeft + i
+			}
+			if _, exists := qualIdx[recordColumn{source: rightTable, field: c}]; !exists {
+				qualIdx[recordColumn{source: rightTable, field: c}] = nLeft + i
 			}
 		}
 	}
@@ -794,6 +822,10 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			outRoots[r] = true
 		}
 	}
+	explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
+		(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
+		(rightAlias == "doc" && !right.isDeclaredDocColumn())
+	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
 	return &memTable{
 		columns:              outCols,
 		populateCols:         joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
@@ -806,9 +838,12 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		decodedJSONCols:      joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
 		scalarTypes:          joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
 		colIndex:             colIdx,
+		qualIndex:            qualIdx,
+		schemaQualSources:    outSchemaQual,
 		rootAliases:          outRoots,
 		hasDeclaredDocCol:    left.hasDeclaredDocCol || right.hasDeclaredDocCol,
-		docRootIsDeclaredCol: left.docRootIsDeclaredCol || right.docRootIsDeclaredCol,
+		docRootIsDeclaredCol: docRootDeclared,
+		explicitDocRootAlias: explicitForeignDoc,
 		databaseName:         left.databaseName,
 		sessionLookup:        left.sessionLookup,
 		catalogCtx:           left.catalogCtx,

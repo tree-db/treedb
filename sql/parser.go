@@ -7040,6 +7040,43 @@ func splitSQLStatements(src string) ([]string, error) {
 	return stmts, nil
 }
 
+func identMatchesSourceQualifier(id *IdentExpr, alias, table string) bool {
+	if id == nil || len(id.Parts) < 2 {
+		return false
+	}
+	if alias != "" {
+		if id.Parts[0] == alias {
+			return true
+		}
+		if alias == table || (strings.Contains(table, ".") && alias == bareTableQualifier(table)) {
+			if table != "" {
+				if id.Parts[0] == table {
+					return true
+				}
+				if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
+					return true
+				}
+				if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if table != "" {
+		if id.Parts[0] == table {
+			return true
+		}
+		if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
+			return true
+		}
+		if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
+			return true
+		}
+	}
+	return false
+}
+
 func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 	if u == nil || !u.AfterJoin || stmt.Join == nil {
 		return false
@@ -7048,12 +7085,11 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 		if len(u.PathIdent.Parts) < 2 {
 			return false
 		}
-		prefix := u.PathIdent.Parts[0]
-		if prefix == stmt.Join.Alias || prefix == stmt.Join.Table {
-			return true
-		}
-		if prefix == stmt.From.Alias || prefix == stmt.From.Name {
+		if identMatchesSourceQualifier(u.PathIdent, stmt.From.Alias, stmt.From.Name) {
 			return false
+		}
+		if identMatchesSourceQualifier(u.PathIdent, stmt.Join.Alias, stmt.Join.Table) {
+			return true
 		}
 		return false
 	}

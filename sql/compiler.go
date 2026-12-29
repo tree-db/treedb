@@ -302,9 +302,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	if c.stmt.Unnest != nil {
 		if c.stmt.Unnest.PathIdent != nil && len(c.stmt.Unnest.PathIdent.Parts) > 0 {
 			if c.stmt.Join != nil && len(c.stmt.Unnest.PathIdent.Parts) >= 2 {
-				first := c.stmt.Unnest.PathIdent.Parts[0]
-				if c.isForeignPrefix(first) {
-					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
+				if !identMatchesSourceQualifier(c.stmt.Unnest.PathIdent, c.primaryAlias, c.primaryTable) &&
+					identMatchesSourceQualifier(c.stmt.Unnest.PathIdent, c.joinAlias, c.stmt.Join.Table) {
+					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, c.stmt.Unnest.PathIdent.Path())
 				}
 			}
 			parts := c.stripPrimaryParts(c.stmt.Unnest.PathIdent.Parts)

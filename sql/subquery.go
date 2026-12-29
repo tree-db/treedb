@@ -1172,6 +1172,18 @@ func (t *memTable) isDeclaredDocColumn() bool {
 // first so a joined alias literally named "doc" is never shadowed by another
 // source's "doc" column; isDeclaredDocColumn only disambiguates the implicit
 // whole-document "doc" shorthand from a regular column named "doc".
+func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
+	if t == nil {
+		return false
+	}
+	key := "_doc"
+	if prefix != "" {
+		key = prefix + "._doc"
+	}
+	docSlot, ok := t.colIndex[key]
+	return ok && docSlot >= 0 && docSlot < len(t.hidden) && t.hidden[docSlot]
+}
+
 func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
 	if t == nil {
 		return false, false
@@ -7929,7 +7941,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				base := id.Parts[0]
 				isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 				if isRoot {
-					if !isReservedJSONMetadataName(n.Path[0]) {
+					if !isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot(base) {
 						if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
 							if len(n.Path) == 1 {
 								out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -7946,7 +7958,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 						}
 					}
 				} else if isDoc {
-					if !isReservedJSONMetadataName(n.Path[0]) {
+					if !isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot("") {
 						if slot, exists := tbl.colIndex[n.Path[0]]; exists {
 							if len(n.Path) == 1 {
 								out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -8127,7 +8139,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 							if p != "" && !strings.ContainsAny(p, "[]*") && !strings.HasPrefix(p, ".") && !strings.HasSuffix(p, ".") && !strings.Contains(p, "..") {
 								segs := strings.Split(p, ".")
 								if isRoot {
-									if !isReservedJSONMetadataName(segs[0]) {
+									if !isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot(base) {
 										if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
 											if len(segs) == 1 {
 												return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
@@ -8140,7 +8152,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 									}
 									return query.Lit(query.NullValue()), nil
 								}
-								if !isReservedJSONMetadataName(segs[0]) {
+								if !isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("") {
 									if slot, exists := tbl.colIndex[segs[0]]; exists {
 										if len(segs) == 1 {
 											return query.Field(fmt.Sprintf("__slot_%d", slot)), nil

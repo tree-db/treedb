@@ -1154,3 +1154,33 @@ func TestDocLiteralPath_LookupJoinRawDocAliasCollisionFree(t *testing.T) {
 		t.Fatalf("r._id = %q, want store_r1", rightStorageID)
 	}
 }
+
+func TestDocLiteralPath_DerivedTableAndCTEReservedColumnNames(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	var arrowID, arrowDoc, arrowScore string
+	var extID int64
+	if err := db.QueryRow(`
+		SELECT d->>'_id', d->>'_doc', d->>'_score', JSON_EXTRACT(d, '$._id')
+		FROM (SELECT 1 AS _id, 'derived_doc' AS _doc, 9 AS _score) AS d
+	`).Scan(&arrowID, &arrowDoc, &arrowScore, &extID); err != nil {
+		t.Fatalf("derived table reserved columns: %v", err)
+	}
+	if arrowID != "1" || arrowDoc != "derived_doc" || arrowScore != "9" || extID != 1 {
+		t.Fatalf("derived table got (%q, %q, %q, %d), want (1, derived_doc, 9, 1)", arrowID, arrowDoc, arrowScore, extID)
+	}
+
+	var cteID string
+	if err := db.QueryRow(`
+		WITH c AS (SELECT 42 AS _id)
+		SELECT c->>'_id' FROM c
+	`).Scan(&cteID); err != nil {
+		t.Fatalf("CTE reserved column: %v", err)
+	}
+	if cteID != "42" {
+		t.Fatalf("CTE c->>'_id' = %q, want 42", cteID)
+	}
+}

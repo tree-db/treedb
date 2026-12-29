@@ -2945,6 +2945,35 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload from mixed agg/window/groupby = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #59 (Codex P2 PRRT_kwDOWSOVKs7J5gre): Normalize representation differences between LAG/LEAD value and default arguments.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 270, LAG(payload, 1, CAST('{}' AS JSONB)) OVER (ORDER BY id) FROM json_sel_src_v WHERE id IN (1, 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 280, LEAD(payload, 1, CAST('{}' AS JSONB)) OVER (ORDER BY id) FROM json_sel_src_v WHERE id IN (1, 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 290, LAG(CAST('{}' AS JSONB), 1, payload) OVER (ORDER BY id) FROM json_sel_src_v WHERE id IN (1, 2)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 300, LAG(payload, 1, '{}') OVER (ORDER BY id) FROM json_sel_src_v WHERE id IN (1, 2)`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("LAG/LEAD mixed default %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{271, `{}`},
+				{272, `"hello"`},
+				{281, `"123"`},
+				{282, `{}`},
+				{291, `"hello"`},
+				{292, `{}`},
+				{301, `{}`},
+				{302, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from LAG/LEAD mixed default = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

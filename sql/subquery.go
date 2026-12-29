@@ -2104,8 +2104,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 						markAsPGArrayCol(&src.decodedJSONCols, colIdx)
 					}
 				case "LAG", "LEAD":
-					if exprHasMixedJSON(we.Func.Args[0], src.isDecodedJSONIdent) ||
-						(len(we.Func.Args) >= 3 && exprHasMixedJSON(we.Func.Args[2], src.isDecodedJSONIdent)) {
+					if lagLeadHasMixedJSON(we.Func.Args, src.isDecodedJSONIdent) {
 						markAsPGArrayCol(&src.asJSONBCols, colIdx)
 					} else if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) &&
 						(len(we.Func.Args) < 3 || exprIsJSON(we.Func.Args[2], src.isDecodedJSONIdent)) {
@@ -7113,6 +7112,25 @@ func exprHasCustomNode(e Expr) bool {
 	default:
 		return false
 	}
+}
+
+func lagLeadHasMixedJSON(args []Expr, identIsJSON func(*IdentExpr) bool) bool {
+	if len(args) >= 1 && exprHasMixedJSON(args[0], identIsJSON) {
+		return true
+	}
+	if len(args) >= 3 {
+		if exprHasMixedJSON(args[2], identIsJSON) {
+			return true
+		}
+		a0Lit, a0IsLit := args[0].(*LiteralExpr)
+		a2Lit, a2IsLit := args[2].(*LiteralExpr)
+		a0Null := a0IsLit && a0Lit.Val.Kind == query.KindNull
+		a2Null := a2IsLit && a2Lit.Val.Kind == query.KindNull
+		if !a0Null && !a2Null {
+			return exprIsJSON(args[0], identIsJSON) != exprIsJSON(args[2], identIsJSON)
+		}
+	}
+	return false
 }
 
 func compileMixedJSONNormalizedExpr(expr Expr, tbl *memTable, params []ParamValue) *compiledMemExpr {

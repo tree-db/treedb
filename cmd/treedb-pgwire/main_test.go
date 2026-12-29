@@ -1385,6 +1385,22 @@ func TestPGWireStorageBackendSelection(t *testing.T) {
 		t.Fatalf("expected invalid -storage-backend to fail")
 	}
 
+	// 0. Omitted -default-engine defaults to "auto" and explicit "auto" is accepted.
+	autoDefaultCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir()})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(default): %v", err)
+	}
+	if autoDefaultCfg.defaultEngine != "auto" {
+		t.Fatalf("expected default -default-engine=auto, got %q", autoDefaultCfg.defaultEngine)
+	}
+	autoExplicitCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-default-engine", "auto"})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(auto): %v", err)
+	}
+	if autoExplicitCfg.defaultEngine != "auto" {
+		t.Fatalf("expected explicit -default-engine=auto, got %q", autoExplicitCfg.defaultEngine)
+	}
+
 	// 1. Default -storage-backend=auto selects native for document/row and backend-only for column/hybrid.
 	docCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-durability", "durable", "-default-engine", "document"})
 	if err != nil {

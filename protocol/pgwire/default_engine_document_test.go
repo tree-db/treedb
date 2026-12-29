@@ -148,6 +148,10 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 	if got := chEmpty.rewriteCreateTableDefaultEngine(plain); got != plain {
 		t.Fatalf("DefaultEngine=\"\" mutated SQL: got %q, want %q", got, plain)
 	}
+	chAuto := &connHandler{srv: &Server{cfg: Config{DefaultEngine: "auto", DefaultFormat: collections.DocumentFormatJSON}}}
+	if got := chAuto.rewriteCreateTableDefaultEngine(plain); got != plain {
+		t.Fatalf("DefaultEngine=\"auto\" mutated SQL: got %q, want %q", got, plain)
+	}
 
 	chDoc := &connHandler{srv: &Server{cfg: Config{DefaultEngine: "document"}}}
 
@@ -845,4 +849,52 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			t.Fatalf("expected duplicate PK insert into like_def_copy to fail, got nil error")
 		}
 	})
+}
+
+func TestPGWire_DefaultEngineAutoAndEmpty(t *testing.T) {
+	for _, eng := range []string{"auto", ""} {
+		name := eng
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: eng, DefaultFormat: collections.DocumentFormatJSON})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+
+			if res := c.simpleQuery(`CREATE TABLE auto_typed (id BIGINT PRIMARY KEY, value BIGINT DEFAULT 0)`); res.err != nil {
+				t.Fatalf("CREATE TABLE auto_typed: %v", res.err)
+			}
+			if res := c.simpleQuery(`ALTER TABLE auto_typed ADD CONSTRAINT auto_typed_val_chk CHECK (value >= 0)`); res.err != nil {
+				t.Fatalf("ALTER TABLE auto_typed ADD CHECK: %v", res.err)
+			}
+			if res := c.simpleQuery(`INSERT INTO auto_typed (id) VALUES (1)`); res.err != nil {
+				t.Fatalf("INSERT auto_typed: %v", res.err)
+			}
+			if res := c.simpleQuery(`SELECT value FROM auto_typed WHERE id = 1`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+				t.Fatalf("SELECT auto_typed: got %+v, want 0", res)
+			}
+			if res := c.simpleQuery(`INSERT INTO auto_typed (id, value) VALUES (2, -1)`); res.err == nil {
+				t.Fatalf("expected CHECK violation on auto_typed, got nil error")
+			}
+			typedCol, err := env.mgr.OpenCollection("auto_typed")
+			if err != nil {
+				t.Fatalf("OpenCollection(auto_typed): %v", err)
+			}
+			if opts := typedCol.Meta().Options; opts.Engine != collections.EngineRow || opts.RowSchema == nil {
+				t.Fatalf("auto_typed opts = %+v, want EngineRow with RowSchema", opts)
+			}
+
+			if res := c.simpleQuery(`CREATE TABLE auto_docs ()`); res.err != nil {
+				t.Fatalf("CREATE TABLE auto_docs: %v", res.err)
+			}
+			docCol, err := env.mgr.OpenCollection("auto_docs")
+			if err != nil {
+				t.Fatalf("OpenCollection(auto_docs): %v", err)
+			}
+			if opts := docCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.RowSchema != nil {
+				t.Fatalf("auto_docs opts = %+v, want EngineDocument with nil RowSchema", opts)
+			}
+		})
+	}
 }

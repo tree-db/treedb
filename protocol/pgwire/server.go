@@ -30,7 +30,7 @@ import (
 
 // Config configures a PostgreSQL Wire Protocol v3 Server.
 type Config struct {
-	// DefaultEngine, when non-empty (e.g. "row", "column", "hybrid", "vector", "document"),
+	// DefaultEngine, when non-empty and not "auto" (e.g. "row", "column", "hybrid", "vector", "document"),
 	// is automatically injected into CREATE TABLE statements that omit an explicit ENGINE clause.
 	DefaultEngine string
 
@@ -4096,7 +4096,7 @@ func (c *connHandler) promoteLocalSessionForRelease(targetDepth int) {
 
 func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	eng := c.srv.cfg.DefaultEngine
-	if eng == "" {
+	if eng == "" || eng == "auto" {
 		return sqlStr
 	}
 	lex := tdbsql.NewLexer(sqlStr)

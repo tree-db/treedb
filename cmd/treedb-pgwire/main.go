@@ -83,7 +83,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	addr := fs.String("addr", "127.0.0.1:5432", "listen address (host:port for tcp, socket path for unix)")
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
-	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
+	defaultEngine := fs.String("default-engine", "auto", "default CREATE TABLE engine: auto (row for typed tables, document for schemaless tables), document, row, column, hybrid, or vector")
 	storageBackend := fs.String("storage-backend", "auto", "storage backend mode: auto (native for document/row/vector; backend-only cached-leaf-log for column/hybrid to preserve full column schemas, which does not support CREATE TEXT INDEX in WAL mode), native (always use native semantic owner, supporting CREATE TEXT INDEX in WAL mode; NOT an in-place migration for existing column/hybrid directories), or backend-only (always use cached-leaf-log backend)")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
@@ -394,10 +394,10 @@ func parseFormat(raw string) (collections.DocumentFormat, error) {
 
 func parseDefaultEngine(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "document", "row", "column", "hybrid", "vector":
+	case "auto", "document", "row", "column", "hybrid", "vector":
 		return strings.ToLower(strings.TrimSpace(raw)), nil
 	default:
-		return "", fmt.Errorf("unsupported -default-engine %q (expected document, row, column, hybrid, or vector)", raw)
+		return "", fmt.Errorf("unsupported -default-engine %q (expected auto, document, row, column, hybrid, or vector)", raw)
 	}
 }
 

@@ -33,10 +33,29 @@ var ErrRenameCollectionUnsupported = errors.New("collections: rename collection 
 // without leaking target roots or indexes. Collections with typed-column
 // storage or vector indexes fail closed with ErrRenameCollectionUnsupported.
 func (m *CollectionManager) RenameCollection(from, to string, dropTarget bool) error {
-	return m.renameCollectionWithCommandWALIntent(from, to, dropTarget, nil)
+	return m.renameCollectionWithCommandWALIntentAndExpectation(from, to, dropTarget, nil, txnCollectionFreshnessExpectation{})
+}
+
+// RenameCollectionIfTxFresh atomically validates tx's captured state for from
+// inside the collection's storage publication boundary before renaming from to
+// to. When requireSnapshotFresh is true, both identity/incarnation and
+// committed document/schema state must still match tx's captured baseline;
+// otherwise only collection identity/incarnation is required. Any concurrent
+// direct or transactional mutation returns ErrTxnConflict without renaming
+// from.
+func (m *CollectionManager) RenameCollectionIfTxFresh(tx *Transaction, from, to string, dropTarget bool, requireSnapshotFresh bool) error {
+	exp, _, err := tx.captureFreshnessExpectation(from, !requireSnapshotFresh)
+	if err != nil {
+		return err
+	}
+	return m.renameCollectionWithCommandWALIntentAndExpectation(from, to, dropTarget, nil, exp)
 }
 
 func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string, dropTarget bool, replay *backenddb.CommandWALIntent) error {
+	return m.renameCollectionWithCommandWALIntentAndExpectation(from, to, dropTarget, replay, txnCollectionFreshnessExpectation{})
+}
+
+func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(from, to string, dropTarget bool, replay *backenddb.CommandWALIntent, expected txnCollectionFreshnessExpectation) error {
 	if m == nil {
 		return fmt.Errorf("collections: nil manager")
 	}
@@ -52,7 +71,7 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
-		droppedTarget, err := m.nativeJSON.renameCollectionWithDroppedTarget(from, to, dropTarget)
+		droppedTarget, err := m.nativeJSON.renameCollectionWithDroppedTargetAndExpectation(from, to, dropTarget, expected)
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			m.emitRenameCollectionChangeEvent(from, to, droppedTarget)
 		}
@@ -95,7 +114,16 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	defer unlockSchemas()
 
 	// Pre-flight existence check before flushing write domains so an invalid
-	// rename (missing source or target conflict) never disrupts live domains.
+	// rename (missing source, target conflict, or stale txn expectation) never
+	// disrupts live domains.
+	if expected.active {
+		if err := expected.checkLegacyDomain(m, from); err != nil {
+			return err
+		}
+		if err := expected.checkColVerConflict(); err != nil {
+			return err
+		}
+	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
 		return fmt.Errorf("collections: database is closed")
@@ -113,6 +141,9 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	if preFromCatalog == nil {
 		if replay != nil {
 			return m.db.PublishStagedCommandWALNoop(replay, false)
+		}
+		if expected.active {
+			return ErrTxnConflict
 		}
 		return ErrCollectionNotFound
 	}
@@ -161,7 +192,16 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 		if replay != nil {
 			return m.db.PublishStagedCommandWALNoop(replay, false)
 		}
+		if expected.active {
+			return ErrTxnConflict
+		}
 		return ErrCollectionNotFound
+	}
+	if expected.active {
+		if err := expected.checkLegacyCatalog(m, from, fromCatalog); err != nil {
+			_ = snap.Close()
+			return err
+		}
 	}
 	if err := validateRenameCollectionMeta(from, fromCatalog.meta); err != nil {
 		_ = snap.Close()
@@ -446,6 +486,10 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) e
 }
 
 func (m *NativeJSONManager) renameCollectionWithDroppedTarget(from, to string, dropTarget bool) (bool, error) {
+	return m.renameCollectionWithDroppedTargetAndExpectation(from, to, dropTarget, txnCollectionFreshnessExpectation{})
+}
+
+func (m *NativeJSONManager) renameCollectionWithDroppedTargetAndExpectation(from, to string, dropTarget bool, expected txnCollectionFreshnessExpectation) (bool, error) {
 	if m == nil || m.db == nil {
 		return false, backenddb.ErrClosed
 	}
@@ -473,7 +517,7 @@ func (m *NativeJSONManager) renameCollectionWithDroppedTarget(from, to string, d
 			return false, err
 		}
 		var droppedTarget bool
-		retry, detachedFromWorker, detachedToWorker, err := m.renameCollectionOnce(from, to, dropTarget, &droppedTarget)
+		retry, detachedFromWorker, detachedToWorker, err := m.renameCollectionOnce(from, to, dropTarget, expected, &droppedTarget)
 		detachedFromWorker.Stop()
 		detachedToWorker.Stop()
 		if err == nil {
@@ -486,7 +530,7 @@ func (m *NativeJSONManager) renameCollectionWithDroppedTarget(from, to string, d
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget bool, droppedTarget *bool) (retry bool, detachedFromWorker, detachedToWorker *BackgroundColumnCompactionController, resultErr error) {
+func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget bool, expected txnCollectionFreshnessExpectation, droppedTarget *bool) (retry bool, detachedFromWorker, detachedToWorker *BackgroundColumnCompactionController, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
 		return false, nil, nil, backenddb.ErrClosed
@@ -522,7 +566,15 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 
 	existing, found := base.names.Get(from)
 	if !found || existing == nil {
+		if expected.active {
+			return false, nil, nil, ErrTxnConflict
+		}
 		return false, nil, nil, ErrCollectionNotFound
+	}
+	if expected.active {
+		if err := expected.checkNativeCollection(existing); err != nil {
+			return false, nil, nil, err
+		}
 	}
 	if err := validateRenameCollectionMeta(from, *existing.schema.meta); err != nil {
 		return false, nil, nil, err

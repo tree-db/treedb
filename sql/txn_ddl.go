@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -2292,7 +2293,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				policy = origCol.RLSPolicy()
 			}
 		}
-		backupName, swapErr := stageAndSwapTxTable(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		backupName, swapErr := stageAndSwapTxTable(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy, isSchemaAlter)
 		if swapErr != nil {
 			runUndo()
 			return swapErr
@@ -2573,6 +2574,20 @@ func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfi
 	return out
 }
 
+var stageAndSwapBeforeBackupRenameHook struct {
+	mu sync.RWMutex
+	fn func(table string)
+}
+
+func runStageAndSwapBeforeBackupRenameHook(table string) {
+	stageAndSwapBeforeBackupRenameHook.mu.RLock()
+	fn := stageAndSwapBeforeBackupRenameHook.fn
+	stageAndSwapBeforeBackupRenameHook.mu.RUnlock()
+	if fn != nil {
+		fn(table)
+	}
+}
+
 // stageAndSwapTxTable stages the final schema + RYOW rows of table into a
 // temporary collection, moves the live table to a backup name, and renames the
 // temporary collection into place. Returns the backup collection name so the
@@ -2586,6 +2601,7 @@ func stageAndSwapTxTable(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
+	requireSnapshotFresh bool,
 ) (string, error) {
 	var tempName string
 	for attempt := 0; attempt < 32; attempt++ {
@@ -2687,7 +2703,8 @@ func stageAndSwapTxTable(
 	}
 
 	backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
-	if err := mgr.RenameCollection(table, backupName, false); err != nil {
+	runStageAndSwapBeforeBackupRenameHook(table)
+	if err := mgr.RenameCollectionIfTxFresh(tx, table, backupName, false, requireSnapshotFresh); err != nil {
 		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
 			return "", fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
 		}
@@ -2882,9 +2899,15 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: out})
 		case collections.DocumentFormatTemplateV1:
 			if mat != nil {
-				patched, _, pErr := mat.PatchTemplateV1DocumentInto(nil, rec.Document, tplPatches)
+				patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rec.Document, tplPatches)
 				if pErr != nil {
 					return false, pErr
+				}
+				if !changed {
+					patched, pErr = mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
+					if pErr != nil {
+						return false, pErr
+					}
 				}
 				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			} else {

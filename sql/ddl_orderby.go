@@ -346,6 +346,14 @@ func formatShowCreateRowColumnDefWithOptions(col collections.RowColumnDef, vecto
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
 	if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
+		if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
+			switch strings.ToUpper(strings.TrimSpace(col.DeclaredType)) {
+			case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
+				typeStr = "SMALLSERIAL"
+			case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
+				typeStr = "SERIAL"
+			}
+		}
 	} else if col.Type == collections.RowColFloat32Vector {
 		if dim := vectorDimsByCol[col.Name]; dim > 0 {
 			typeStr = fmt.Sprintf("VECTOR(%d)", dim)

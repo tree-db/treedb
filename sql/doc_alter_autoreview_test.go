@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,9 +296,9 @@ func TestDocAlter_DomainDefaultBackfillInTx(t *testing.T) {
 			// For BSON, also insert a document with rich BSON-specific types to verify
 			// unrelated BSON field types are preserved verbatim across transactional backfill.
 			var (
-				wantOID  = bson.NewObjectID()
-				wantTime = bson.NewDateTimeFromTime(time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC))
-				wantBin  = bson.Binary{Subtype: 0x80, Data: []byte{0xDE, 0xAD, 0xBE, 0xEF}}
+				wantOID    = bson.NewObjectID()
+				wantTime   = bson.NewDateTimeFromTime(time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC))
+				wantBin    = bson.Binary{Subtype: 0x80, Data: []byte{0xDE, 0xAD, 0xBE, 0xEF}}
 				wantI32    = int32(42)
 				bsonID     = []byte("bson_rich_row")
 				tv1ID      = []byte("tv1_rich_row")
@@ -552,6 +554,8 @@ func TestShowCreate_DocumentConstraints_PreservesDeclaredTypes(t *testing.T) {
 
 	createDDL := `CREATE TABLE doc_types_orig (
 		id BIGSERIAL PRIMARY KEY,
+		sm SMALLSERIAL,
+		s SERIAL,
 		i2 SMALLINT NOT NULL,
 		i4 INTEGER,
 		i8 BIGINT,
@@ -583,6 +587,8 @@ func TestShowCreate_DocumentConstraints_PreservesDeclaredTypes(t *testing.T) {
 
 	wantSnippets := []string{
 		"id BIGSERIAL PRIMARY KEY",
+		"sm SMALLSERIAL",
+		"s SERIAL",
 		"i2 SMALLINT NOT NULL",
 		"i4 INTEGER",
 		"i8 BIGINT",
@@ -637,5 +643,490 @@ func TestShowCreate_DocumentConstraints_PreservesDeclaredTypes(t *testing.T) {
 	}
 	if strings.Replace(replayShowDDL, "doc_types_replay", "doc_types_orig", 1) != showDDL {
 		t.Fatalf("SHOW CREATE TABLE not idempotent across replay:\norig:   %s\nreplay: %s", showDDL, replayShowDDL)
+	}
+}
+
+func TestDocAlter_TemplateV1_UnchangedDefaultPreservesDocument(t *testing.T) {
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN d_tv1_def7 AS INT DEFAULT 7 NOT NULL`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tv1_unchanged (id INT, name TEXT) ENGINE = document WITH (document_format = 'template_v1')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("tv1_unchanged")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	wantBin := []byte{0xca, 0xfe, 0xba, 0xbe}
+	// Pre-existing TD1D document whose undeclared field c1 already equals the new
+	// column's default (7), so PatchTemplateV1DocumentInto returns changed == false.
+	preSameDoc, err := collections.EncodeTemplateV1Document(
+		[]string{"id", "name", "c1", "raw_bin"},
+		[]any{int64(1), "already_default", int64(7), wantBin},
+	)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc_same"), preSameDoc); err != nil {
+		t.Fatalf("col.Insert preSameDoc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tv1_unchanged (id, name) VALUES (2, 'needs_backfill')`); err != nil {
+		t.Fatalf("INSERT row 2: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE tv1_unchanged ADD COLUMN c1 d_tv1_def7`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER TABLE ADD COLUMN c1: %v", err)
+	}
+
+	verify := func(q interface {
+		QueryContext(context.Context, string, ...any) (*stdsql.Rows, error)
+		QueryRowContext(context.Context, string, ...any) *stdsql.Row
+	}, phase string) {
+		rows, err := q.QueryContext(ctx, `SELECT id, name, c1 FROM tv1_unchanged ORDER BY id`)
+		if err != nil {
+			t.Fatalf("%s SELECT: %v", phase, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var id int
+			var name string
+			var c1 int64
+			if err := rows.Scan(&id, &name, &c1); err != nil {
+				t.Fatalf("%s scan: %v", phase, err)
+			}
+			got = append(got, fmt.Sprintf("%d:%s:%d", id, name, c1))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", phase, err)
+		}
+		want := "1:already_default:7,2:needs_backfill:7"
+		if strings.Join(got, ",") != want {
+			t.Fatalf("%s rows = %q, want %q", phase, strings.Join(got, ","), want)
+		}
+		var rawBin any
+		if err := q.QueryRowContext(ctx, `SELECT raw_bin FROM tv1_unchanged WHERE id = 1`).Scan(&rawBin); err != nil {
+			t.Fatalf("%s SELECT raw_bin: %v", phase, err)
+		}
+		gotBytes, ok := rawBin.([]byte)
+		if !ok || !bytes.Equal(gotBytes, wantBin) {
+			t.Fatalf("%s raw_bin = (%T %v), want []byte(%x)", phase, rawBin, rawBin, wantBin)
+		}
+	}
+
+	verify(tx, "in-tx")
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	verify(db, "post-commit")
+}
+
+func hasCollectionIndex(meta collections.CollectionMeta, name string) bool {
+	for _, idx := range meta.Indexes {
+		if idx.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDocAlter_StaleSnapshotRejected_ConcurrentDirectCreateIndex_Legacy(t *testing.T) {
+	mgr, db, cleanup := openDocAlterTestDB(t, true)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE docs_legacy_idx (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO docs_legacy_idx (id, name) VALUES (1, 'seed')`); err != nil {
+		t.Fatalf("seed INSERT: %v", err)
+	}
+
+	tx1, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var cnt int
+	if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs_legacy_idx`).Scan(&cnt); err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("pin SELECT: %v", err)
+	}
+	if cnt != 1 {
+		_ = tx1.Rollback()
+		t.Fatalf("cnt = %d, want 1", cnt)
+	}
+
+	// Direct CreateIndex updates legacy catalog metadata and secondary roots
+	// without modifying the primary root.
+	col, err := mgr.OpenCollection("docs_legacy_idx")
+	if err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_direct_legacy", Field: "name"}); err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("direct col.CreateIndex: %v", err)
+	}
+
+	if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_legacy_idx ADD COLUMN extra TEXT`); err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("tx1 ALTER TABLE: %v", err)
+	}
+	if err := tx1.Commit(); err == nil {
+		t.Fatalf("expected transactional ALTER commit to fail with ErrTxnConflict after direct legacy CreateIndex, got nil")
+	} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+		t.Fatalf("expected ErrTxnConflict, got: %v", err)
+	}
+
+	// Verify the concurrent index and row remain intact.
+	liveCol, err := mgr.OpenCollection("docs_legacy_idx")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+	if !hasCollectionIndex(liveCol.Meta(), "idx_direct_legacy") {
+		t.Fatalf("concurrent direct index idx_direct_legacy was lost: indexes=%+v", liveCol.Meta().Indexes)
+	}
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT name FROM docs_legacy_idx WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("post-conflict SELECT: %v", err)
+	}
+	if name != "seed" {
+		t.Fatalf("got name=%q, want seed", name)
+	}
+}
+
+func TestDocAlter_ReadCommitted_StagedAlterRejectsConcurrentCreateIndexAfterRefresh(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			for _, withSavepoint := range []bool{false, true} {
+				subName := "direct_refresh"
+				if withSavepoint {
+					subName = "refresh_and_savepoint_rollback"
+				}
+				t.Run(subName, func(t *testing.T) {
+					mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+					defer cleanup()
+					ctx := context.Background()
+
+					if _, err := db.ExecContext(ctx, `CREATE TABLE docs_rc_idx (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+						t.Fatalf("CREATE TABLE: %v", err)
+					}
+					if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_idx (id, name) VALUES (1, 'seed')`); err != nil {
+						t.Fatalf("seed INSERT: %v", err)
+					}
+
+					tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						t.Fatalf("BeginTx READ COMMITTED: %v", err)
+					}
+					if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_rc_idx ADD COLUMN extra TEXT`); err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("tx1 ALTER TABLE: %v", err)
+					}
+					if withSavepoint {
+						if _, err := tx1.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+							_ = tx1.Rollback()
+							t.Fatalf("SAVEPOINT sp1: %v", err)
+						}
+					}
+
+					// Concurrent CreateIndex changes live schema after ALTER is staged.
+					col, err := mgr.OpenCollection("docs_rc_idx")
+					if err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+					if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_rc_concurrent", Field: "name"}); err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("concurrent col.CreateIndex: %v", err)
+					}
+
+					// Subsequent in-tx SELECT refreshes READ COMMITTED view.
+					var cnt int
+					if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs_rc_idx`).Scan(&cnt); err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("in-tx refresh SELECT: %v", err)
+					}
+					if cnt != 1 {
+						_ = tx1.Rollback()
+						t.Fatalf("cnt = %d, want 1", cnt)
+					}
+					if withSavepoint {
+						if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_rc_idx ADD COLUMN extra2 TEXT`); err != nil {
+							_ = tx1.Rollback()
+							t.Fatalf("tx1 second ALTER TABLE: %v", err)
+						}
+						if _, err := tx1.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+							_ = tx1.Rollback()
+							t.Fatalf("ROLLBACK TO SAVEPOINT sp1: %v", err)
+						}
+					}
+
+					if err := tx1.Commit(); err == nil {
+						t.Fatalf("expected READ COMMITTED staged ALTER commit to fail with ErrTxnConflict after concurrent CreateIndex + refresh, got nil")
+					} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+						t.Fatalf("expected ErrTxnConflict, got: %v", err)
+					}
+
+					liveCol, err := mgr.OpenCollection("docs_rc_idx")
+					if err != nil {
+						t.Fatalf("reopen collection: %v", err)
+					}
+					if !hasCollectionIndex(liveCol.Meta(), "idx_rc_concurrent") {
+						t.Fatalf("concurrent index idx_rc_concurrent was dropped on commit: indexes=%+v", liveCol.Meta().Indexes)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDocAlter_AtomicBackupRenameRejectsLateDirectMutation(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			t.Run("late_direct_insert_right_before_backup_rename", func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE docs_race_ins (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_race_ins (id, name) VALUES (1, 'seed')`); err != nil {
+					t.Fatalf("seed INSERT: %v", err)
+				}
+
+				tx1, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				var cnt int
+				if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs_race_ins`).Scan(&cnt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("pin SELECT: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_race_ins ADD COLUMN extra TEXT`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("ALTER TABLE: %v", err)
+				}
+
+				// Inject a direct col.Insert AFTER pre-flight CheckCollectionSnapshotFresh
+				// passed and staging completed, immediately before backup rename.
+				var hookFired atomic.Bool
+				var injectErr error
+				restore := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+					if table != "docs_race_ins" || !hookFired.CompareAndSwap(false, true) {
+						return
+					}
+					col, oErr := mgr.OpenCollection(table)
+					if oErr != nil {
+						injectErr = oErr
+						return
+					}
+					_, injectErr = col.Insert([]byte("late_doc_99"), []byte(`{"id":99,"name":"late_direct"}`))
+				})
+				defer restore()
+
+				commitErr := tx1.Commit()
+				if !hookFired.Load() {
+					t.Fatalf("expected backup rename hook to fire")
+				}
+				if injectErr != nil {
+					t.Fatalf("injected direct col.Insert failed: %v", injectErr)
+				}
+				if commitErr == nil {
+					t.Fatalf("expected commit to fail with ErrTxnConflict after late direct insert, got nil")
+				}
+				if !errors.Is(commitErr, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(commitErr.Error()), "conflict") {
+					t.Fatalf("expected ErrTxnConflict, got: %v", commitErr)
+				}
+
+				var gotName string
+				if err := db.QueryRowContext(ctx, `SELECT name FROM docs_race_ins WHERE id = 99`).Scan(&gotName); err != nil {
+					t.Fatalf("late direct insert row 99 was lost: %v", err)
+				}
+				if gotName != "late_direct" {
+					t.Fatalf("row 99 name = %q, want late_direct", gotName)
+				}
+			})
+
+			t.Run("late_direct_create_index_right_before_backup_rename", func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE docs_race_idx (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_race_idx (id, name) VALUES (1, 'seed')`); err != nil {
+					t.Fatalf("seed INSERT: %v", err)
+				}
+
+				tx1, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_race_idx ADD COLUMN extra TEXT`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("ALTER TABLE: %v", err)
+				}
+
+				var hookFired atomic.Bool
+				var injectErr error
+				restore := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+					if table != "docs_race_idx" || !hookFired.CompareAndSwap(false, true) {
+						return
+					}
+					col, oErr := mgr.OpenCollection(table)
+					if oErr != nil {
+						injectErr = oErr
+						return
+					}
+					_, injectErr = col.CreateIndex(collections.IndexDefinition{Name: "idx_late_direct", Field: "name"})
+				})
+				defer restore()
+
+				commitErr := tx1.Commit()
+				if !hookFired.Load() {
+					t.Fatalf("expected backup rename hook to fire")
+				}
+				if injectErr != nil {
+					t.Fatalf("injected direct col.CreateIndex failed: %v", injectErr)
+				}
+				if commitErr == nil {
+					t.Fatalf("expected commit to fail with ErrTxnConflict after late direct CreateIndex, got nil")
+				}
+				if !errors.Is(commitErr, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(commitErr.Error()), "conflict") {
+					t.Fatalf("expected ErrTxnConflict, got: %v", commitErr)
+				}
+
+				liveCol, err := mgr.OpenCollection("docs_race_idx")
+				if err != nil {
+					t.Fatalf("reopen collection: %v", err)
+				}
+				if !hasCollectionIndex(liveCol.Meta(), "idx_late_direct") {
+					t.Fatalf("late direct index idx_late_direct was lost: indexes=%+v", liveCol.Meta().Indexes)
+				}
+			})
+
+			t.Run("concurrent_direct_inserter_vs_tx_alter_zero_lost_writes", func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE docs_stress_race (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_stress_race (id, name) VALUES (0, 'seed')`); err != nil {
+					t.Fatalf("seed INSERT: %v", err)
+				}
+
+				stop := make(chan struct{})
+				var (
+					wg          sync.WaitGroup
+					committedMu sync.Mutex
+					committed   []int
+				)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					id := 1
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						col, err := mgr.OpenCollection("docs_stress_race")
+						if err != nil {
+							continue
+						}
+						key := []byte(fmt.Sprintf("direct_%06d", id))
+						doc := []byte(fmt.Sprintf(`{"id":%d,"name":"direct_%d"}`, id, id))
+						if _, err := col.Insert(key, doc); err == nil {
+							committedMu.Lock()
+							committed = append(committed, id)
+							committedMu.Unlock()
+							id++
+						}
+						if id > 80 {
+							return
+						}
+					}
+				}()
+
+				for i := 0; i < 12; i++ {
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						continue
+					}
+					_, aErr := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE docs_stress_race ADD COLUMN c_%d TEXT`, i))
+					if aErr != nil {
+						_ = tx.Rollback()
+						continue
+					}
+					_ = tx.Commit()
+				}
+				close(stop)
+				wg.Wait()
+
+				// Every direct col.Insert that returned nil MUST remain present.
+				rows, err := db.QueryContext(ctx, `SELECT id FROM docs_stress_race`)
+				if err != nil {
+					t.Fatalf("post-stress SELECT: %v", err)
+				}
+				defer func() { _ = rows.Close() }()
+				present := make(map[int]bool)
+				for rows.Next() {
+					var id int
+					if err := rows.Scan(&id); err != nil {
+						t.Fatalf("scan: %v", err)
+					}
+					present[id] = true
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatalf("rows.Err: %v", err)
+				}
+				if !present[0] {
+					t.Fatalf("seed row 0 missing")
+				}
+				committedMu.Lock()
+				defer committedMu.Unlock()
+				if len(committed) == 0 {
+					t.Fatalf("expected at least one committed direct insert during stress race")
+				}
+				for _, id := range committed {
+					if !present[id] {
+						t.Fatalf("committed direct insert id=%d was LOST across concurrent transactional ALTER", id)
+					}
+				}
+			})
+		})
 	}
 }

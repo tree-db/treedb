@@ -11,9 +11,12 @@ import (
 	"treedb.dev/internal/memtable"
 )
 
+var nextNativeSchemaStateID atomic.Uint64
+
 // nativeSchemaState is shared until explicit schema/interpretation replacement.
 // Ordinary domain mutations retain one descriptor, never copy this metadata.
 type nativeSchemaState struct {
+	id            uint64
 	refs          atomic.Int64
 	meta          *CollectionMeta
 	cachedMeta    atomic.Pointer[CollectionMeta]
@@ -179,7 +182,12 @@ func newNativeSchemaState(meta *CollectionMeta, admit cowbtree.OwnedMapAdmit) (*
 	// descriptor has no uncharged caller/catalog substring dependency.
 	copied := meta.copy()
 	nativeSchemaOwnStrings(reflect.ValueOf(copied))
-	s := &nativeSchemaState{meta: copied, refund: refund, canonicalBSON: isCanonicalNativeBSONMeta(copied)}
+	s := &nativeSchemaState{
+		id:            nextNativeSchemaStateID.Add(1),
+		meta:          copied,
+		refund:        refund,
+		canonicalBSON: isCanonicalNativeBSONMeta(copied),
+	}
 	if planner, err := nativeJSONInsertPlanner(*copied); err == nil {
 		if len(planner.indexes) == 0 {
 			planner.cachedIndexRuntimes = emptyIndexRuntimes

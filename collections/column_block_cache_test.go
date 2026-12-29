@@ -1868,9 +1868,10 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 		{name: "2GiB_container_with_1.2GiB_memlimit", hostMem: 2 << 30, goMemLimit: mem2GiBLimit, want: 512 << 20},
 		{name: "4GiB_container", hostMem: 4 << 30, goMemLimit: unset, want: 1 << 30},
 		{name: "4GiB_container_with_2.4GiB_memlimit", hostMem: 4 << 30, goMemLimit: mem4GiBLimit, want: 1 << 30},
-		{name: "6GiB_container_baseline_cap", hostMem: 6 << 30, goMemLimit: unset, want: 1536 << 20},
-		{name: "7GiB_container_baseline_cap", hostMem: 7 << 30, goMemLimit: unset, want: 1536 << 20},
-		{name: "8GiB_host_scaling_floor", hostMem: 8 << 30, goMemLimit: unset, want: (8 << 30) / 3},
+		{name: "6GiB_container_ramp_start", hostMem: 6 << 30, goMemLimit: unset, want: 1536 << 20},
+		{name: "7GiB_container_linear_ramp", hostMem: 7 << 30, goMemLimit: unset, want: (1536 << 20) + ((1 << 30) * 5 / 12)},
+		{name: "8GiB_host_linear_ramp", hostMem: 8 << 30, goMemLimit: unset, want: (1536 << 20) + ((2 << 30) * 5 / 12)},
+		{name: "12GiB_host_ramp_end", hostMem: 12 << 30, goMemLimit: unset, want: 4 << 30},
 		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: unset, want: (16 << 30) / 3},
 		{name: "16GiB_host_with_9.6GiB_memlimit", hostMem: 16 << 30, goMemLimit: mem16GiBLimit, want: mem16GiBLimit / 2},
 		{name: "c8g_4xlarge_30.74GiB_host", hostMem: c8g4xlMemTotal, goMemLimit: unset, want: c8g4xlMemTotal / 3},
@@ -1905,6 +1906,42 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 	wantSoftCap := (c8gBudget * 3) / 4
 	if got := c8gCache.dictColSoftCap(); got != wantSoftCap || got < (69*(1<<30))/10 {
 		t.Fatalf("c8g.4xlarge dictColSoftCap=%d (%d MiB), want %d (~6.9 GiB)", got, got>>20, wantSoftCap)
+	}
+
+	// Verify continuity and monotonicity across the 6 GiB, 8 GiB, and 12 GiB
+	// transition points for both unset GOMEMLIMIT and pgwire's 60% GOMEMLIMIT.
+	pgwireLimit := func(hostMem int64) int64 {
+		return (hostMem/100)*60 + ((hostMem%100)*60)/100
+	}
+	const step = int64(1 << 20) // 1 MiB
+	for _, boundary := range []int64{6 << 30, 8 << 30, 12 << 30} {
+		for _, mode := range []struct {
+			name    string
+			limitFn func(int64) int64
+		}{
+			{name: "unset_memlimit", limitFn: func(int64) int64 { return unset }},
+			{name: "pgwire_60pct_memlimit", limitFn: pgwireLimit},
+		} {
+			lo := resolveDefaultColumnBlockCacheMaxBytesWithInputs(boundary-step, mode.limitFn(boundary-step))
+			mid := resolveDefaultColumnBlockCacheMaxBytesWithInputs(boundary, mode.limitFn(boundary))
+			hi := resolveDefaultColumnBlockCacheMaxBytesWithInputs(boundary+step, mode.limitFn(boundary+step))
+			if lo > mid || mid > hi {
+				t.Fatalf("%s at %d GiB not monotonic: lo=%d mid=%d hi=%d", mode.name, boundary>>30, lo, mid, hi)
+			}
+			// Max slope anywhere in the curve is 5/12 (< 0.5 byte/byte), so a 1 MiB
+			// RAM step must never jump by more than 1 MiB (zero cliff).
+			if mid-lo > step || hi-mid > step {
+				t.Fatalf("%s cliff at %d GiB: lo=%d mid=%d hi=%d (deltas=%d,%d > %d)",
+					mode.name, boundary>>30, lo, mid, hi, mid-lo, hi-mid, step)
+			}
+			// Exact byte-level continuity right across the boundary.
+			bPrev := resolveDefaultColumnBlockCacheMaxBytesWithInputs(boundary-1, mode.limitFn(boundary-1))
+			bNext := resolveDefaultColumnBlockCacheMaxBytesWithInputs(boundary+1, mode.limitFn(boundary+1))
+			if bPrev > mid || mid > bNext || mid-bPrev > 1 || bNext-mid > 1 {
+				t.Fatalf("%s byte discontinuity at %d GiB: prev=%d mid=%d next=%d",
+					mode.name, boundary>>30, bPrev, mid, bNext)
+			}
+		}
 	}
 
 	// TREEDB_COLUMN_BLOCK_CACHE_MB override must take precedence over host scaling.

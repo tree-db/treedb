@@ -31,14 +31,15 @@ const (
 	// across 79 parts) are scanned repeatedly. The cache is pointer-free (noscan),
 	// GOMEMLIMIT-trimmed via maybeTrimForMemoryLimit, and overridable via
 	// TREEDB_COLUMN_BLOCK_CACHE_MB.
-	defaultColumnBlockCacheMaxBytes64     int64  = 1536 << 20 // 1.5 GiB on 64-bit
-	defaultColumnBlockCacheMaxBytes32     int64  = 64 << 20   // 64 MiB on 32-bit
-	defaultColumnBlockCacheScaledMaxBytes int64  = 64 << 30   // 64 GiB ceiling on large 64-bit hosts
-	defaultColumnBlockCacheScaleHostFloor int64  = 8 << 30    // 8 GiB host RAM threshold for smooth scaling
-	defaultColumnBlockCacheMinBytes       int64  = 64 << 20   // 64 MiB floor when GOMEMLIMIT or host RAM is tight
-	columnBlockCacheMinShards                    = 64
-	columnBlockCacheMaxShards                    = 512
-	columnBlockCacheAccessClockSampleMask uint64 = 63
+	defaultColumnBlockCacheMaxBytes64         int64  = 1536 << 20 // 1.5 GiB on 64-bit
+	defaultColumnBlockCacheMaxBytes32         int64  = 64 << 20   // 64 MiB on 32-bit
+	defaultColumnBlockCacheScaledMaxBytes     int64  = 64 << 30   // 64 GiB ceiling on large 64-bit hosts
+	defaultColumnBlockCacheRampStartHostBytes int64  = 6 << 30    // 6 GiB: host/4 reaches 1.5 GiB baseline
+	defaultColumnBlockCacheRampEndHostBytes   int64  = 12 << 30   // 12 GiB: linear ramp reaches host/3 (4 GiB)
+	defaultColumnBlockCacheMinBytes           int64  = 64 << 20   // 64 MiB floor when GOMEMLIMIT or host RAM is tight
+	columnBlockCacheMinShards                        = 64
+	columnBlockCacheMaxShards                        = 512
+	columnBlockCacheAccessClockSampleMask     uint64 = 63
 
 	columnBlockCacheEntryOverheadBytes   int64 = 128
 	columnBlockCacheGranuleOverheadBytes int64 = int64(unsafe.Sizeof(columnBlockCachedGranule{}))
@@ -2703,23 +2704,26 @@ func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBy
 		return defaultColumnBlockCacheMaxBytes32
 	}
 	budget := defaultColumnBlockCacheMaxBytes64
-	if hostMemBytes >= defaultColumnBlockCacheScaleHostFloor {
-		scaled := hostMemBytes / 3
-		if scaled > defaultColumnBlockCacheScaledMaxBytes {
-			scaled = defaultColumnBlockCacheScaledMaxBytes
+	switch {
+	case hostMemBytes >= defaultColumnBlockCacheRampEndHostBytes:
+		// 12 GiB+ hosts scale smoothly at host/3 up to the 64 GiB ceiling
+		// (e.g. 12 GiB -> 4 GiB, 30.74 GiB -> 10.25 GiB, 384 GiB -> 64 GiB).
+		budget = hostMemBytes / 3
+		if budget > defaultColumnBlockCacheScaledMaxBytes {
+			budget = defaultColumnBlockCacheScaledMaxBytes
 		}
-		if scaled > budget {
-			budget = scaled
-		}
-	} else if hostMemBytes > 0 {
+	case hostMemBytes > defaultColumnBlockCacheRampStartHostBytes:
+		// Linearly bridge (6 GiB -> 1.5 GiB) to (12 GiB -> 4 GiB = 12 GiB / 3)
+		// with slope (2.5 GiB / 6 GiB) = 5/12 so there is no budget cliff at
+		// intermediate host/container sizes. delta < 6 GiB so delta*5 cannot overflow.
+		delta := hostMemBytes - defaultColumnBlockCacheRampStartHostBytes
+		budget = defaultColumnBlockCacheMaxBytes64 + (delta*5)/12
+	case hostMemBytes > 0:
 		// Prevent small containers (e.g. 2-4 GiB cgroup limit) from inheriting
-		// the 1.5 GiB baseline without GOMEMLIMIT set.
-		hostCap := hostMemBytes / 4
-		if hostCap < defaultColumnBlockCacheMinBytes {
-			hostCap = defaultColumnBlockCacheMinBytes
-		}
-		if budget > hostCap {
-			budget = hostCap
+		// the 1.5 GiB baseline without GOMEMLIMIT set; reaches 1.5 GiB at 6 GiB.
+		budget = hostMemBytes / 4
+		if budget < defaultColumnBlockCacheMinBytes {
+			budget = defaultColumnBlockCacheMinBytes
 		}
 	}
 	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {

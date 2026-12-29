@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 	"unsafe"
 	"weak"
 
@@ -324,7 +325,9 @@ func (idx *dictTrigramIndex) posting(tg uint32) ([]uint16, bool) {
 func dictTrigramSoundByte(b byte, caseInsensitive, allASCII, validUTF8 bool) bool {
 	if caseInsensitive {
 		if allASCII {
-			return true
+			// Reject non-ASCII pattern bytes (e.g. 'K', 'İ') even on an
+			// ASCII-only dictionary because matchSQLLike folds them to ASCII.
+			return b < 0x80
 		}
 		// Under Go's unicode.ToLower, U+0130 ('İ') folds to 'i' and U+212A ('K')
 		// folds to 'k'. Reject non-ASCII bytes and {i,I,k,K} when dictionary
@@ -340,6 +343,10 @@ func dictTrigramSoundByte(b byte, caseInsensitive, allASCII, validUTF8 bool) boo
 }
 
 func extractLiteralTrigrams(src []byte, isPattern, caseInsensitive, allASCII, validUTF8 bool, out []uint32) []uint32 {
+	if !caseInsensitive && !utf8.Valid(src) {
+		allASCII = false
+		validUTF8 = false
+	}
 	out = out[:0]
 	runStart := 0
 	flush := func(end int) {

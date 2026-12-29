@@ -88,6 +88,52 @@ func TestDictTrigramLikeParityAndUnicode(t *testing.T) {
 			}
 		}
 	}
+
+	// Codex P1/P2 regressions:
+	// 1. ASCII-only dictionary with non-ASCII ILIKE pattern ('K' folds to 'k').
+	asciiCol := buildTestURLDict(2560, []string{"https://sci.example/kelvin"})
+	if !asciiCol.DictAllASCII {
+		t.Fatal("expected asciiCol.DictAllASCII == true")
+	}
+	asciiRef := *asciiCol
+	asciiRef.DictImmutable = false
+	pKelvin := &columnarFastPred{
+		kind:            colPredDictLike,
+		likeFast:        likeFastGeneral,
+		likePattern:     []byte("%Kelvin%"),
+		caseInsensitive: true,
+	}
+	clear(lutRef)
+	clear(lutGot)
+	_ = buildDictPredLUT(asciiCol, pKelvin, lutGot[:2560])
+	clear(lutGot)
+	wantKelvin := buildDictPredLUT(&asciiRef, pKelvin, lutRef[:2560])
+	gotKelvin := buildDictPredLUT(asciiCol, pKelvin, lutGot[:2560])
+	if gotKelvin != wantKelvin || gotKelvin == 0 {
+		t.Fatalf("ASCII-dict non-ASCII ILIKE hits=%d want=%d (must be > 0)", gotKelvin, wantKelvin)
+	}
+	// 2. Valid-UTF-8 dictionary with invalid UTF-8 LIKE pattern bytes.
+	utfCol := buildTestURLDict(2560, []string{"\uFFFD\uFFFD\uFFFDZabcdef"})
+	if !utfCol.DictValidUTF8 {
+		t.Fatal("expected utfCol.DictValidUTF8 == true")
+	}
+	utfRef := *utfCol
+	utfRef.DictImmutable = false
+	pBadUTF := &columnarFastPred{
+		kind:             colPredDictLike,
+		likeFast:         likeFastGeneral,
+		likePattern:      []byte("%\xff\xff\xff_abcdef%"),
+		prefilterLiteral: []byte("abcdef"),
+	}
+	clear(lutRef)
+	clear(lutGot)
+	_ = buildDictPredLUT(utfCol, pBadUTF, lutGot[:2560])
+	clear(lutGot)
+	wantBad := buildDictPredLUT(&utfRef, pBadUTF, lutRef[:2560])
+	gotBad := buildDictPredLUT(utfCol, pBadUTF, lutGot[:2560])
+	if gotBad != wantBad || gotBad == 0 {
+		t.Fatalf("valid-UTF8 dict invalid-UTF8 LIKE hits=%d want=%d (must be > 0)", gotBad, wantBad)
+	}
 }
 
 func TestDictTrigramWeakPointerRelease(t *testing.T) {

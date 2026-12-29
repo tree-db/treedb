@@ -4205,9 +4205,10 @@ func populateAndOrderProjectedPartTasksByZone(
 					}
 				} else {
 					cp, cpErr = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-						IncludeRowLocators:       false,
-						ValidateRowLocators:      false,
-						IncludeAggregateMetadata: false,
+						IncludeRowLocators:          false,
+						ValidateRowLocators:         false,
+						IncludeAggregateMetadata:    false,
+						DeferPayloadShapeValidation: true,
 					})
 				}
 				if cpErr != nil {
@@ -4301,9 +4302,10 @@ func populateAndOrderProjectedPartTasksByZone(
 					}
 				}
 				cp, cpErr = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-					IncludeRowLocators:       false,
-					ValidateRowLocators:      false,
-					IncludeAggregateMetadata: false,
+					IncludeRowLocators:          false,
+					ValidateRowLocators:         false,
+					IncludeAggregateMetadata:    false,
+					DeferPayloadShapeValidation: true,
 				})
 			}
 			if cpErr != nil {

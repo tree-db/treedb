@@ -2823,33 +2823,28 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	}
 	defer mem.releaseAll()
 
-	allNonEmptyParts := func() []int {
-		parts := make([]int, 0, activeParts)
+	runParallelPartitions := func(shouldRun func(p int) bool) error {
+		nRun := 0
+		var maxSpillRead int64
 		for p := 0; p < activeParts; p++ {
-			if store.PartitionRowCount(p) > 0 {
-				parts = append(parts, p)
+			if (shouldRun != nil && !shouldRun(p)) || store.PartitionRowCount(p) == 0 {
+				continue
 			}
-		}
-		return parts
-	}
-
-	runParallelPartitions := func(parts []int) error {
-		if len(parts) == 0 {
-			return nil
-		}
-		nw := min(p2Workers, len(parts))
-		if collector.maxMem > 0 && nw > 1 {
-			var maxSpillRead int64
-			for _, p := range parts {
+			nRun++
+			if collector.maxMem > 0 {
 				if r := store.PartitionSpillReadMemBytes(p); r > maxSpillRead {
 					maxSpillRead = r
 				}
 			}
-			if maxSpillRead > 0 {
-				avail := collector.maxMem - store.LiveMemBytes() - collector.topKMemAtomic.Load()
-				for nw > 1 && int64(nw)*maxSpillRead > avail/2 {
-					nw--
-				}
+		}
+		if nRun == 0 {
+			return nil
+		}
+		nw := min(p2Workers, nRun)
+		if collector.maxMem > 0 && nw > 1 && maxSpillRead > 0 {
+			avail := collector.maxMem - store.LiveMemBytes() - collector.topKMemAtomic.Load()
+			for nw > 1 && int64(nw)*maxSpillRead > avail/2 {
+				nw--
 			}
 		}
 		if nw <= 1 {
@@ -2866,11 +2861,11 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					releaseRadixL2SubSplitter(l2Split)
 				}
 			}()
-			for _, p := range parts {
+			for p := 0; p < activeParts; p++ {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if store.PartitionRowCount(p) == 0 {
+				if (shouldRun != nil && !shouldRun(p)) || store.PartitionRowCount(p) == 0 {
 					continue
 				}
 				partSeq := int64(p) << uint(4*radixMaxRecursiveDepth)
@@ -2924,12 +2919,11 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 						setFBErr(err)
 						return
 					}
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(parts) {
+					p := int(nextIdx.Add(1) - 1)
+					if p >= activeParts {
 						return
 					}
-					p := parts[idx]
-					if store.PartitionRowCount(p) == 0 {
+					if (shouldRun != nil && !shouldRun(p)) || store.PartitionRowCount(p) == 0 {
 						continue
 					}
 					partSeq := int64(p) << uint(4*radixMaxRecursiveDepth)
@@ -2953,7 +2947,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	if !mem.tryReserve(outsBytes) {
 		radixTopKCensusLastMemFallbacks.Add(1)
 		mem.releaseAll()
-		return runParallelPartitions(allNonEmptyParts())
+		return runParallelPartitions(nil)
 	}
 	outs := make([]partCensusOut, activeParts)
 
@@ -3091,7 +3085,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		radixTopKCensusLastMemFallbacks.Add(1)
 		outs = nil
 		mem.releaseAll()
-		return runParallelPartitions(allNonEmptyParts())
+		return runParallelPartitions(nil)
 	}
 
 	// Upfront check: when census results show that a large fraction of
@@ -3115,7 +3109,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			radixTopKCensusLastMemFallbacks.Add(1)
 			outs = nil
 			mem.releaseAll()
-			return runParallelPartitions(allNonEmptyParts())
+			return runParallelPartitions(nil)
 		}
 		kthHeap = make([]int64, 0, keep)
 	}
@@ -3237,7 +3231,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			radixTopKCensusLastParallelFallback.Add(1)
 			outs = nil
 			mem.releaseAll()
-			return runParallelPartitions(allNonEmptyParts())
+			return runParallelPartitions(nil)
 		}
 	}
 
@@ -3251,7 +3245,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		radixTopKCensusLastMemFallbacks.Add(1)
 		outs = nil
 		mem.releaseAll()
-		return runParallelPartitions(allNonEmptyParts())
+		return runParallelPartitions(nil)
 	}
 
 	var totalDistinct int64
@@ -3381,26 +3375,35 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	}
 
 	fallbackRemainingParallel := func(includeAll bool, minUpper int64, isMemFallback bool) error {
-		parts := make([]int, 0, activeParts)
-		stripSet := make([]bool, activeParts)
+		useStackMask := activeParts <= 512
+		var runMask [8]uint64
 		anyStrip := false
 		for p := 0; p < activeParts; p++ {
 			if sentineled[p] || store.PartitionRowCount(p) == 0 {
+				sentineled[p] = false
+				verifiedPart[p] = false
 				continue
 			}
 			if !includeAll && partMaxUpper(p) < minUpper {
+				// Partition is provably pruned: keep its distinct count in
+				// collector.totalGroups and release its buffered RAM/spill
+				// before running selective fallback workers.
+				store.ReleasePartition(p)
+				sentineled[p] = false
+				verifiedPart[p] = false
 				continue
 			}
-			parts = append(parts, p)
+			if useStackMask {
+				runMask[p>>6] |= 1 << uint(p&63)
+			}
 			sentineled[p] = true
 			collector.totalGroups.Add(-outs[p].distinct)
 			if verifiedPart[p] {
-				stripSet[p] = true
 				anyStrip = true
 			}
 		}
 		if anyStrip {
-			stripPartitionsFromTopK(stripSet)
+			stripPartitionsFromTopK(verifiedPart)
 		}
 		verifyChunkScratch.release(mem)
 		if reusableTbl != nil {
@@ -3413,13 +3416,29 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 		outs = nil
 		candHeap = nil
+		verifiedPart = nil
+		partMaxTiedCount = nil
+		var fallbackFlags []bool
+		if useStackMask {
+			sentineled = nil
+		} else {
+			fallbackFlags = sentineled
+			sentineled = nil
+		}
 		mem.releaseAll()
 		if isMemFallback {
 			radixTopKCensusLastMemFallbacks.Add(1)
 		} else {
 			radixTopKCensusLastParallelFallback.Add(1)
 		}
-		return runParallelPartitions(parts)
+		if useStackMask {
+			return runParallelPartitions(func(p int) bool {
+				return runMask[p>>6]&(1<<uint(p&63)) != 0
+			})
+		}
+		return runParallelPartitions(func(p int) bool {
+			return p >= 0 && p < len(fallbackFlags) && fallbackFlags[p]
+		})
 	}
 
 	serialSentinels := 0
@@ -3650,7 +3669,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	// must fall back to aggregatePartition so exact (subPartSeq, entryIdx)
 	// tie-break order matches census-disabled execution across LIMIT/OFFSET.
 	if !fullTieBreak {
-		var tieParts []int
+		useStackMask := activeParts <= 512
+		var tieMask [8]uint64
+		hasTie := false
 		fullHeap := len(collector.topKHeap) >= keep && len(collector.topKHeap[0].orderKeys) > 0
 		var finalExactMin int64
 		var worstPartIdx int
@@ -3659,22 +3680,28 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			worstPartIdx = int(collector.topKHeap[0].partSeq >> uint(4*radixMaxRecursiveDepth))
 		}
 		for p := 0; p < activeParts; p++ {
-			if !verifiedPart[p] || sentineled[p] || partMaxTiedCount[p] <= 0 {
-				continue
-			}
-			if !fullHeap || partMaxTiedCount[p] > finalExactMin ||
-				(partMaxTiedCount[p] == finalExactMin && (!singleOrderBy || p <= worstPartIdx)) {
-				tieParts = append(tieParts, p)
+			runTie := verifiedPart[p] && !sentineled[p] && partMaxTiedCount[p] > 0 &&
+				(!fullHeap || partMaxTiedCount[p] > finalExactMin ||
+					(partMaxTiedCount[p] == finalExactMin && (!singleOrderBy || p <= worstPartIdx)))
+			if runTie {
+				hasTie = true
+				if useStackMask {
+					tieMask[p>>6] |= 1 << uint(p&63)
+				}
+				sentineled[p] = true
+				collector.totalGroups.Add(-outs[p].distinct)
+			} else {
+				sentineled[p] = false
 			}
 		}
-		if len(tieParts) > 0 {
-			stripSet := make([]bool, activeParts)
-			for _, p := range tieParts {
-				sentineled[p] = true
-				stripSet[p] = true
-				collector.totalGroups.Add(-outs[p].distinct)
+		if hasTie {
+			if useStackMask {
+				stripTopKWhere(func(pIdx int) bool {
+					return pIdx >= 0 && pIdx < activeParts && tieMask[pIdx>>6]&(1<<uint(pIdx&63)) != 0
+				})
+			} else {
+				stripPartitionsFromTopK(sentineled)
 			}
-			stripPartitionsFromTopK(stripSet)
 			verifyChunkScratch.release(mem)
 			if reusableTbl != nil {
 				releaseRadixPartTable(reusableTbl)
@@ -3686,8 +3713,24 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			outs = nil
 			candHeap = nil
+			verifiedPart = nil
+			partMaxTiedCount = nil
+			var tieFlags []bool
+			if useStackMask {
+				sentineled = nil
+			} else {
+				tieFlags = sentineled
+				sentineled = nil
+			}
 			mem.releaseAll()
-			return runParallelPartitions(tieParts)
+			if useStackMask {
+				return runParallelPartitions(func(p int) bool {
+					return tieMask[p>>6]&(1<<uint(p&63)) != 0
+				})
+			}
+			return runParallelPartitions(func(p int) bool {
+				return p >= 0 && p < len(tieFlags) && tieFlags[p]
+			})
 		}
 	}
 

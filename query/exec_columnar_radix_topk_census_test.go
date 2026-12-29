@@ -3674,4 +3674,135 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("syncOut restored stale pre-growth counts slice: cap=%d, want >= 64", cap(tbl.counts))
 		}
 	})
+
+	// 10. Autoreview 6552130632: streaming compare for huge losing string/bytes keys
+	//     (>256B shared prefix), lazy pass1Heap seeding, stack-first >8 ORDER BY keys,
+	//     and exact ValueApproxBytes (0 payload for fixed-width keys).
+	t.Run("replay_streaming_wide_string_and_lazy_pass1_and_fixed_key_mem", func(t *testing.T) {
+		orderBy := make([]compiledOrderBy, 10)
+		for i := range orderBy {
+			orderBy[i] = compiledOrderBy{desc: false, nullsLast: true}
+		}
+		cp := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: orderBy,
+		}
+		prefix := strings.Repeat("A", 1024)
+		cutStr := prefix + "M" + strings.Repeat("0", 512)
+		loserStr := prefix + "Z" + strings.Repeat("9", 32<<10) // 33 KiB loser
+		winnerStr := prefix + "B" + strings.Repeat("1", 512)   // 1537 B winner
+
+		makeKeys := func(s string) []Value {
+			ks := make([]Value, 10)
+			ks[0] = StringValue(s)
+			for i := 1; i < len(ks); i++ {
+				ks[i] = Int64Value(int64(i))
+			}
+			return ks
+		}
+		seed := radixTopKItem{
+			orderKeys: makeKeys(cutStr),
+			row:       []Value{StringValue("seed")},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		seed.memBytes = tupleOwnedBytes(seed.orderKeys) + tupleOwnedBytes(seed.row)
+
+		// 10a. All-losing spill with 33 KiB string key and 10 ORDER BY keys under
+		//      a tight budget that CANNOT fit pass1Heap seeding OR the 33 KiB string
+		//      must still succeed cleanly (lazy pass1Heap + streaming compare + 0-alloc stack).
+		spillLoser := filepath.Join(t.TempDir(), "all_losers.spill")
+		f, err := os.Create(spillLoser)
+		if err != nil {
+			t.Fatalf("create all_losers.spill: %v", err)
+		}
+		loserItem := radixTopKItem{
+			orderKeys: makeKeys(loserStr),
+			row:       []Value{StringValue("lose")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		loserItem.memBytes = tupleOwnedBytes(loserItem.orderKeys) + tupleOwnedBytes(loserItem.row)
+		if err := encodeRadixTopKItem(f, loserItem); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode loser: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close all_losers.spill: %v", err)
+		}
+		// Verify fixed-width key header stores ValueApproxBytes(Int64) == valueElemSize.
+		var rawBuf bytes.Buffer
+		fixedItem := radixTopKItem{
+			orderKeys: []Value{Int64Value(42)},
+			row:       []Value{Int64Value(42)},
+		}
+		if err := encodeRadixTopKItem(&rawBuf, fixedItem); err != nil {
+			t.Fatalf("encode fixedItem: %v", err)
+		}
+		rawBytes := rawBuf.Bytes()
+		kMem := int64(binary.LittleEndian.Uint64(rawBytes[52+8 : 52+16]))
+		if kMem != valueElemSize {
+			t.Fatalf("fixed-width key header kMemBytes = %d, want %d", kMem, valueElemSize)
+		}
+
+		// Budget only allows seed + 16B slack: cannot allocate pass1Heap OR loserStr.
+		cLoser := &radixPhase2Collector{
+			cp:       cp,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seed},
+			topKMem:  seed.memBytes,
+			maxMem:   seed.memBytes + 16,
+		}
+		cLoser.topKMemAtomic.Store(seed.memBytes)
+		if err := cLoser.replaySpilledTopKWinners(context.Background(), spillLoser, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners all-losing wide string under tiny budget: %v", err)
+		}
+		if len(cLoser.topKHeap) != 1 || cLoser.topKHeap[0].row[0].AsString() != "seed" {
+			t.Fatalf("unexpected all-loser heap: %+v", cLoser.topKHeap)
+		}
+
+		// 10b. Mixed loser (33 KiB) + winner (shared 1024B prefix > 256B stack buf):
+		//      budget < 33 KiB still rejects loser without allocating it and losslessly
+		//      reconstructs the winning string from cutBytes[:off] + stream remainder.
+		spillMixed := filepath.Join(t.TempDir(), "mixed_wide.spill")
+		f2, err := os.Create(spillMixed)
+		if err != nil {
+			t.Fatalf("create mixed_wide.spill: %v", err)
+		}
+		winItem := radixTopKItem{
+			orderKeys: makeKeys(winnerStr),
+			row:       []Value{StringValue("win")},
+			partSeq:   2,
+			entryIdx:  0,
+		}
+		winItem.memBytes = tupleOwnedBytes(winItem.orderKeys) + tupleOwnedBytes(winItem.row)
+		if err := encodeRadixTopKItem(f2, loserItem); err != nil {
+			_ = f2.Close()
+			t.Fatalf("encode loser in mixed: %v", err)
+		}
+		if err := encodeRadixTopKItem(f2, winItem); err != nil {
+			_ = f2.Close()
+			t.Fatalf("encode winner in mixed: %v", err)
+		}
+		if err := f2.Close(); err != nil {
+			t.Fatalf("close mixed_wide.spill: %v", err)
+		}
+		cMixed := &radixPhase2Collector{
+			cp:       cp,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seed},
+			topKMem:  seed.memBytes,
+			maxMem:   seed.memBytes + winItem.memBytes + 8192, // well below 33 KiB loser
+		}
+		cMixed.topKMemAtomic.Store(seed.memBytes)
+		if err := cMixed.replaySpilledTopKWinners(context.Background(), spillMixed, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners mixed wide string: %v", err)
+		}
+		if len(cMixed.topKHeap) != 1 || cMixed.topKHeap[0].row[0].AsString() != "win" || cMixed.topKHeap[0].orderKeys[0].AsString() != winnerStr {
+			t.Fatalf("mixed wide string winner mismatch: got row=%v keyLen=%d want keyLen=%d",
+				cMixed.topKHeap[0].row, len(cMixed.topKHeap[0].orderKeys[0].Bytes), len(winnerStr))
+		}
+	})
 }

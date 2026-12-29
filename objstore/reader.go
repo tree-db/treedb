@@ -99,15 +99,23 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		vr = nil
 	}
 	var replicaPins map[string]string
+	initialPinned := opts.ETag != ""
 	if opts.ETag != "" {
-		pinKey := ""
 		if fo != nil {
-			pinKey = initialPinReplica
-			if pinKey == "" {
-				pinKey = defaultPrimaryReplicaPath(fo)
+			// Weak manifest ETags (e.g. from MirrorSnapshot destination Stat)
+			// cannot act as strong replica pins on failover digest-verified paths.
+			if isStrongETag(opts.ETag) {
+				pinKey := initialPinReplica
+				if pinKey == "" {
+					pinKey = defaultPrimaryReplicaPath(fo)
+				}
+				replicaPins = map[string]string{pinKey: opts.ETag}
+			} else {
+				initialPinned = false
 			}
+		} else {
+			replicaPins = map[string]string{"": opts.ETag}
 		}
-		replicaPins = map[string]string{pinKey: opts.ETag}
 	}
 	blockSize := opts.BlockSize
 	if blockSize <= 0 {
@@ -129,7 +137,7 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		verified:         vr,
 		hasVerifier:      hasVerifier,
 		isFailover:       isFailover,
-		initialPinned:    opts.ETag != "",
+		initialPinned:    initialPinned,
 		key:              cleanedKey,
 		sha:              sha,
 		size:             size,
@@ -536,10 +544,11 @@ func (r *rangeSource) acquire(replicaPath string) (*baseVerifyFlight, bool) {
 	return fl, true
 }
 
-func (r *rangeSource) finish(replicaPath string, fl *baseVerifyFlight, err error, callerCanceled bool) {
+func (r *rangeSource) finish(replicaPath string, fl *baseVerifyFlight, err error, callerCanceled bool, strongETag string) {
 	r.baseVerifyMu.Lock()
 	fl.err = err
 	fl.callerCanceled = callerCanceled
+	fl.strongETag = strongETag
 	if r.baseVerifyFlights[replicaPath] == fl {
 		delete(r.baseVerifyFlights, replicaPath)
 	}
@@ -748,9 +757,10 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		data, etag, rp, verified, attempted, ferr := r.failover.readRangeForCachedReader(ctx, req)
 		elapsed := time.Since(start)
 		if attempted || ferr != nil {
+			hasExtraVerifyIO := ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 1 || ioCounter.bytesDown > int64(len(data)) || (ferr != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0)))
 			for _, m := range r.failoverMeters {
 				m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
-				if ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0) {
+				if hasExtraVerifyIO {
 					m.RecordTransparentVerificationIO(ioCounter.statCalls, ioCounter.rangeCalls, ioCounter.bytesDown, 1, int64(len(data)))
 				}
 			}
@@ -837,6 +847,13 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 				}
 			}
 			r.mode = rangeModeVerified
+		} else if r.failover != nil {
+			// Digest-verified base-only failover result (exact size + full
+			// SHA-256 verified): accept without downgrading an already-latched
+			// verified mode or weakening pinned verified-primary routing.
+			if r.mode != rangeModeVerified && !(r.hasVerifier && r.initialPinned) {
+				r.mode = rangeModeRaw
+			}
 		} else {
 			if r.mode == rangeModeVerified || (r.hasVerifier && r.initialPinned) {
 				r.etagMu.Unlock()

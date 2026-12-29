@@ -5034,6 +5034,68 @@ func TestMeteredFailover_VerificationIOCostAccounting(t *testing.T) {
 			t.Fatalf("wire-metered cost=%+v, want exact HTTP GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
 		}
 	})
+
+	t.Run("pinned_primary_failure_followed_by_mirror_digest_scan_counts_both", func(t *testing.T) {
+		primary := &failingVerifiedMeterBackend{err: errors.New("primary 503")}
+		mirror := objstore.NewMemoryBackend()
+		if err := mirror.Put(ctx, "big.log", data, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-pinned-etag"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, blockSize)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt pinned primary failure -> mirror scan: %v", err)
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRangeVerified].Calls != 1 || snap.Ops[OpGetRangeVerified].BytesOut != blockSize {
+			t.Fatalf("logical OpGetRangeVerified = %+v, want Calls=1 BytesOut=%d", snap.Ops[OpGetRangeVerified], blockSize)
+		}
+		// 1 failed pinned primary attempt + 2 verified mirror chunks = 3 range calls, 1.5 MiB downloaded.
+		if snap.VerificationStatCalls != 0 || snap.VerificationRangeCalls != 3 || snap.VerificationBytesDown != objSize {
+			t.Fatalf("verification counters = (stat=%d range=%d bytes=%d), want (0, 3, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, objSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("pinned failure + mirror scan cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+}
+
+type failingVerifiedMeterBackend struct {
+	err error
+}
+
+func (b *failingVerifiedMeterBackend) Put(context.Context, string, []byte, string) error {
+	return b.err
+}
+func (b *failingVerifiedMeterBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, b.err
+}
+func (b *failingVerifiedMeterBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, b.err
+}
+func (b *failingVerifiedMeterBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{}, b.err
+}
+func (b *failingVerifiedMeterBackend) GetRangeVerified(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, b.err
 }
 
 type selfVerifyingUnsupportedVR struct {

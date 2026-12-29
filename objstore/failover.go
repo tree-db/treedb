@@ -609,7 +609,7 @@ func (c *verifyIOCounter) addFrom(other *verifyIOCounter) {
 
 type baseVerifyCoordinator interface {
 	acquire(replicaPath string) (flight *baseVerifyFlight, isLeader bool)
-	finish(replicaPath string, flight *baseVerifyFlight, err error, callerCanceled bool)
+	finish(replicaPath string, flight *baseVerifyFlight, err error, callerCanceled bool, strongETag string)
 	tryCache(offset, length int64) ([]byte, bool)
 	prepareSpool(totalSize int64) *verifiedSpool
 	onVerified(spool *verifiedSpool)
@@ -619,6 +619,7 @@ type baseVerifyFlight struct {
 	done           chan struct{}
 	err            error
 	callerCanceled bool
+	strongETag     string
 }
 
 type cachedFailoverReadReq struct {
@@ -764,7 +765,7 @@ func verifyCandidateRangeBySHA256(
 	return rangeBytes, strongETag, true, backendAttempted, nil
 }
 
-func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cachedFailoverReadReq, replicaPath string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
+func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cachedFailoverReadReq, replicaPath string, inFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
 	if nf, meters := transparentFailoverBackendWithMeters(b); nf != nil {
 		nestedReq := req
 		var nestedIO *verifyIOCounter
@@ -773,15 +774,16 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 			nestedReq.ioCounter = nestedIO
 		}
 		start := time.Now()
-		data, etag, servedRP, verified, attempted, err := nf.readRangeForCachedReaderWithSeen(ctx, nestedReq, replicaPath, seen)
+		data, etag, servedRP, verified, attempted, err := nf.readRangeForCachedReaderWithSeen(ctx, nestedReq, replicaPath, inFallback, seen)
 		elapsed := time.Since(start)
 		if nestedIO != nil {
 			req.ioCounter.addFrom(nestedIO)
 		}
 		if attempted || err != nil {
+			hasExtraVerifyIO := nestedIO != nil && (nestedIO.statCalls > 0 || nestedIO.rangeCalls > 1 || nestedIO.bytesDown > int64(len(data)) || (err != nil && (nestedIO.statCalls > 0 || nestedIO.rangeCalls > 0 || nestedIO.bytesDown > 0)))
 			for _, m := range meters {
 				m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, err)
-				if nestedIO != nil && (nestedIO.statCalls > 0 || nestedIO.rangeCalls > 0 || nestedIO.bytesDown > 0) {
+				if hasExtraVerifyIO {
 					m.RecordTransparentVerificationIO(nestedIO.statCalls, nestedIO.rangeCalls, nestedIO.bytesDown, 1, int64(len(data)))
 				}
 			}
@@ -792,9 +794,16 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 	if req.pinLookup != nil {
 		pinnedETag = req.pinLookup(replicaPath)
 	}
+	// Weak manifest ETags (e.g. copied by MirrorSnapshot from destination Stat)
+	// cannot satisfy strong ETag validation; treat them as absent so the
+	// digest-verified path validates exact size and SHA-256 instead of falsely
+	// rejecting an unchanged object.
+	if !isStrongETag(pinnedETag) {
+		pinnedETag = ""
+	}
 	_, hasRVR := b.(RoutedVerifiedRangeBackend)
 	_, hasVR := unroutedVerifiedRangeBackend(b)
-	if hasRVR || hasVR {
+	if (hasRVR || hasVR) && backendSupportsVerifiedRangeForReader(b, false, nil, 0) {
 		if pinnedETag != "" {
 			if err := ctx.Err(); err != nil {
 				return nil, "", replicaPath, true, false, err
@@ -803,16 +812,17 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 			resp, err := readRangeVerifiedBackend(opCtx, b, req.key, req.offset, req.length, req.expectedSize, pinnedETag)
 			cancel()
 			if !errors.Is(err, errors.ErrUnsupported) {
+				req.ioCounter.add(0, 1, int64(len(resp.Data)))
 				return resp.Data, resp.ETag, replicaPath, true, true, err
 			}
 		} else {
-			data, strongETag, _, attempted, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, true, req.opTimeout, req.ioCounter, nil)
+			data, strongETag, attempted, err := tryUnpinnedVerifiedCandidate(ctx, b, req, replicaPath)
 			if !errors.Is(err, errors.ErrUnsupported) {
 				return data, strongETag, replicaPath, true, attempted, err
 			}
 		}
 	}
-	if !req.allowRaw || isFailoverThroughTransparent(b) {
+	if isFailoverThroughTransparent(b) || (!req.allowRaw && !(inFallback && req.expectedSHA != "")) {
 		return nil, "", replicaPath, false, false, errors.ErrUnsupported
 	}
 
@@ -859,7 +869,7 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 	)
 	if flight != nil {
 		defer func() {
-			req.baseVerify.finish(replicaPath, flight, retErr, callerCanceled)
+			req.baseVerify.finish(replicaPath, flight, retErr, callerCanceled, "")
 		}()
 	}
 	if spool != nil {
@@ -919,16 +929,100 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 	return data, "", replicaPath, false, attempted, nil
 }
 
-// readRangeForCachedReader serves CachedRangeReaderAt reads by validating
-// metadata (via GetRangeVerified when supported, or digest-verified passes on
-// base-only candidates when allowRaw is true) strictly on the exact candidate
-// backend that serves the range bytes. Never runs Stat on primary followed by
-// GetRange on fallback.
-func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, req cachedFailoverReadReq) ([]byte, string, string, bool, bool, error) {
-	return f.readRangeForCachedReaderWithSeen(ctx, req, "", nil)
+func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFailoverReadReq, replicaPath string) ([]byte, string, bool, error) {
+	var (
+		flight *baseVerifyFlight
+		spool  *verifiedSpool
+	)
+	if req.baseVerify != nil {
+		for {
+			if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
+				return cached, "", false, nil
+			}
+			fl, isLeader := req.baseVerify.acquire(replicaPath)
+			if isLeader {
+				flight = fl
+				spool = req.baseVerify.prepareSpool(req.expectedSize)
+				break
+			}
+			select {
+			case <-fl.done:
+			case <-ctx.Done():
+				return nil, "", false, ctx.Err()
+			}
+			if fl.err == nil {
+				if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
+					return cached, fl.strongETag, false, nil
+				}
+				if fl.strongETag != "" {
+					if err := ctx.Err(); err != nil {
+						return nil, "", false, err
+					}
+					opCtx, cancel := withPerOpTimeout(ctx, req.opTimeout)
+					resp, rerr := readRangeVerifiedBackend(opCtx, b, req.key, req.offset, req.length, req.expectedSize, fl.strongETag)
+					cancel()
+					if !errors.Is(rerr, errors.ErrUnsupported) {
+						req.ioCounter.add(0, 1, int64(len(resp.Data)))
+						return resp.Data, resp.ETag, true, rerr
+					}
+					return nil, "", false, rerr
+				}
+				// Object was not retained in cache/spool (e.g. over spool
+				// budget); run a direct read without looping.
+				break
+			}
+			if fl.callerCanceled {
+				continue
+			}
+			return nil, "", false, fl.err
+		}
+	}
+	var (
+		retErr         error
+		callerCanceled bool
+		retETag        string
+	)
+	if flight != nil {
+		defer func() {
+			req.baseVerify.finish(replicaPath, flight, retErr, callerCanceled, retETag)
+		}()
+	}
+	if spool != nil {
+		defer func() {
+			if spool != nil {
+				spool.release()
+			}
+		}()
+	}
+
+	data, strongETag, _, attempted, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, true, req.opTimeout, req.ioCounter, spool)
+	retErr = err
+	if err != nil {
+		callerCanceled = ctx.Err() != nil
+		return nil, "", attempted, err
+	}
+	retETag = strongETag
+	if spool != nil && spool.valid() && strongETag == "" {
+		// Retain/populate verified bytes when the replica omitted a strong ETag
+		// so subsequent uncached blocks do not repeat the full-object download.
+		// When a strong ETag was observed, future misses take the fast 1-request
+		// pinned path (and coalesced waiters use retETag directly).
+		req.baseVerify.onVerified(spool)
+		spool = nil
+	}
+	return data, strongETag, attempted, nil
 }
 
-func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, req cachedFailoverReadReq, replicaPrefix string, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
+// readRangeForCachedReader serves CachedRangeReaderAt reads by validating
+// metadata (via GetRangeVerified when supported, or digest-verified passes on
+// base-only candidates when allowRaw or fallback is enabled) strictly on the
+// exact candidate backend that serves the range bytes. Never runs Stat on
+// primary followed by GetRange on fallback.
+func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, req cachedFailoverReadReq) ([]byte, string, string, bool, bool, error) {
+	return f.readRangeForCachedReaderWithSeen(ctx, req, "", false, nil)
+}
+
+func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, req cachedFailoverReadReq, replicaPrefix string, inFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, string, bool, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -948,7 +1042,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 	primaryReq.opTimeout = minPositiveDuration(req.opTimeout, f.primaryTimeout)
 
 	if primaryOnlyReads(ctx) {
-		data, etag, servedRP, verified, attempted, err := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
+		data, etag, servedRP, verified, attempted, err := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, inFallback, seen)
 		if err == nil && attempted {
 			f.primaryReads.Add(1)
 		}
@@ -964,7 +1058,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 					f.releaseProbe(true)
 				}
 			}()
-			d, e, rp, v, att, rerr := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, seen)
+			d, e, rp, v, att, rerr := readCandidateRangeForCachedReader(ctx, f.primary, primaryReq, primaryRP, inFallback, seen)
 			if !att {
 				f.releaseProbe(isProbe)
 				probeHandled = true
@@ -1021,9 +1115,9 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 	if f.fallback == nil {
 		return nil, "", fallbackRP, false, primaryAttempted, errors.ErrUnsupported
 	}
-	fallbackReq := req
-	fallbackReq.opTimeout = 0
-	data, etag, servedRP, verified, fallbackAttempted, err := readCandidateRangeForCachedReader(ctx, f.fallback, fallbackReq, fallbackRP, seen)
+	// Pass req unchanged so any inherited outer PrimaryTimeout still bounds a
+	// nested fallback without applying f.primaryTimeout to f.fallback.
+	data, etag, servedRP, verified, fallbackAttempted, err := readCandidateRangeForCachedReader(ctx, f.fallback, req, fallbackRP, true, seen)
 	if fallbackAttempted {
 		f.fallbackReads.Add(1)
 	}

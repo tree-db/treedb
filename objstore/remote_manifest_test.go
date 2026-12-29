@@ -7871,3 +7871,328 @@ func TestCachedRangeReaderAt_DiskCacheSparseReadRemainsDemandDriven(t *testing.T
 		}
 	}
 }
+
+func TestCachedRangeReaderAt_NestedFallbackInheritsOuterPrimaryTimeout(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("outer-fallback-wins-when-nested-fallback-stalls")
+	sha := sha256HexBytes(want)
+
+	innerPrimary := &gatedFaultBaseBackend{data: want, etag: `"ip"`, rangeErr: errors.New("inner primary down")}
+	innerFallback := &gatedFaultBaseBackend{data: want, etag: `"if"`, delay: 2 * time.Second}
+	innerFB, err := NewFailoverBackend(innerPrimary, innerFallback, FailoverOptions{
+		FailureThreshold: 1,
+		Cooldown:         time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("inner NewFailoverBackend: %v", err)
+	}
+	// Open inner circuit so inner immediately routes to its stalled fallback.
+	innerFB.mu.Lock()
+	innerFB.consecutiveFailures = 1
+	innerFB.openUntil = time.Now().Add(time.Minute)
+	innerFB.mu.Unlock()
+
+	outerFallback := NewMemoryBackend()
+	if err := outerFallback.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("seed outerFallback: %v", err)
+	}
+	outerFB, err := NewFailoverBackend(innerFB, outerFallback, FailoverOptions{
+		PrimaryTimeout:   40 * time.Millisecond,
+		FailureThreshold: 1,
+		Cooldown:         time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("outer NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	start := time.Now()
+	got := make([]byte, len(want))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt nested stalled fallback failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got=%q, want %q", got, want)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("outer PrimaryTimeout was not enforced on nested fallback: elapsed=%v", elapsed)
+	}
+	if outerFB.Stats().FallbackReads != 1 {
+		t.Fatalf("expected outer fallback to serve read, stats=%+v", outerFB.Stats())
+	}
+}
+
+type weakStatBaseBackend struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	etag    string
+}
+
+func newWeakStatBaseBackend(etag string) *weakStatBaseBackend {
+	return &weakStatBaseBackend{
+		objects: make(map[string][]byte),
+		etag:    etag,
+	}
+}
+
+func (b *weakStatBaseBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	b.objects[key] = append([]byte(nil), data...)
+	b.mu.Unlock()
+	return nil
+}
+func (b *weakStatBaseBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	data, ok := b.objects[key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return append([]byte(nil), data...), nil
+}
+func (b *weakStatBaseBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	b.mu.Lock()
+	data, ok := b.objects[key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, ErrNotFound
+	}
+	end := min(offset+length, int64(len(data)))
+	return append([]byte(nil), data[offset:end]...), nil
+}
+func (b *weakStatBaseBackend) Stat(_ context.Context, key string) (ObjectMeta, error) {
+	b.mu.Lock()
+	data, ok := b.objects[key]
+	etag := b.etag
+	b.mu.Unlock()
+	if !ok {
+		return ObjectMeta{}, ErrNotFound
+	}
+	return ObjectMeta{Size: int64(len(data)), ETag: etag}, nil
+}
+
+func TestMirrorSnapshot_WeakDestinationETagReadsThroughBaseOnlyFailover(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dbInst, err := treedb.Open(treedb.Options{Dir: srcDir})
+	if err != nil {
+		t.Fatalf("treedb.Open src: %v", err)
+	}
+	batch := dbInst.NewBatch()
+	wantVal := bytes.Repeat([]byte("weak-mirror-value-"), 16)
+	if err := batch.Set([]byte("k-weak"), wantVal); err != nil {
+		_ = batch.Close()
+		_ = dbInst.Close()
+		t.Fatalf("batch.Set: %v", err)
+	}
+	if err := batch.WriteSync(); err != nil {
+		_ = batch.Close()
+		_ = dbInst.Close()
+		t.Fatalf("batch.WriteSync: %v", err)
+	}
+	_ = batch.Close()
+
+	src := NewMemoryBackend()
+	const prefix = "weak-mirror/test"
+	if _, err := PublishSnapshot(ctx, dbInst, srcDir, src, prefix, PublishOptions{
+		SnapshotID: "snap-weak-mirror",
+		BlockSize:  4 << 10,
+	}); err != nil {
+		_ = dbInst.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	_ = dbInst.Close()
+
+	dstPrimary := newWeakStatBaseBackend(`W/"weak-etag-1"`)
+	dstMirror := newWeakStatBaseBackend(`W/"weak-etag-2"`)
+	mirroredManifest, _, err := MirrorSnapshot(ctx, src, dstPrimary, prefix, MirrorOptions{})
+	if err != nil {
+		t.Fatalf("MirrorSnapshot: %v", err)
+	}
+	if len(mirroredManifest.RemoteSegments) == 0 || mirroredManifest.RemoteSegments[0].ETag != `W/"weak-etag-1"` {
+		t.Fatalf("expected weak ETag in mirrored manifest, got %+v", mirroredManifest.RemoteSegments)
+	}
+
+	fb, err := NewFailoverBackend(dstPrimary, dstMirror, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	handle, err := OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "mount"), fb, prefix, OpenOptions{
+		BlockSize: 4 << 10,
+	})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot with weak destination ETag: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+
+	got, err := handle.DB.Get([]byte("k-weak"))
+	if err != nil {
+		t.Fatalf("DB.Get from base-only failover with weak manifest ETag failed: %v", err)
+	}
+	if !bytes.Equal(got, wantVal) {
+		t.Fatalf("DB.Get mismatch: got len %d, want len %d", len(got), len(wantVal))
+	}
+}
+
+func TestCachedRangeReaderAt_UnpinnedVerifiedReplicaWithoutETagReusesVerifiedBytes(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const numBlocks = 4
+	want := make([]byte, numBlocks*blockSize)
+	for i := range want {
+		want[i] = byte((i*61 + 7) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	for _, tc := range []struct {
+		name     string
+		ramCache bool
+	}{
+		{"ram_cache", true},
+		{"disk_cache_retained_spool", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &delayedChunkVerifiedBackend{data: want, etag: ""}
+			mirror := NewMemoryBackend()
+			fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+			if err != nil {
+				t.Fatalf("NewFailoverBackend: %v", err)
+			}
+			opts := RangeReaderOptions{
+				BlockSize: blockSize,
+				Context:   ctx,
+			}
+			if tc.ramCache {
+				opts.RAMCache = NewSharedRangeBlockCache(4 << 20)
+			} else {
+				dc, err := NewDiskRangeBlockCache(t.TempDir())
+				if err != nil {
+					t.Fatalf("NewDiskRangeBlockCache: %v", err)
+				}
+				opts.DiskCache = dc
+			}
+			r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), opts)
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+
+			for blk := 0; blk < numBlocks; blk++ {
+				off := int64(blk) * blockSize
+				got := make([]byte, 32)
+				if _, err := r.ReadAt(got, off); err != nil {
+					t.Fatalf("ReadAt block %d: %v", blk, err)
+				}
+				if !bytes.Equal(got, want[off:off+32]) {
+					t.Fatalf("block %d mismatch", blk)
+				}
+			}
+			if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+				t.Fatalf("expected single full download without ETag: calls=%d bytes=%d, want (1, %d)",
+					primary.rangeCalls.Load(), primary.bytesServed.Load(), len(want))
+			}
+		})
+	}
+}
+
+func TestCachedRangeReaderAt_VerifiedPrimaryFailsOverToBaseOnlyMirror(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	copy(want[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(want[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+	sha := sha256HexBytes(want)
+
+	t.Run("first_miss_with_initial_manifest_etag", func(t *testing.T) {
+		primary := &customETagVerifiedBackend{data: want, etag: `"primary-etag"`, rangeErr: context.DeadlineExceeded}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"mirror-base-etag"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-etag"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt verified primary -> base-only mirror (initial pin): %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) || mirror.rangeCalls.Load() != 1 {
+			t.Fatalf("got=%q mirrorCalls=%d, want valid bytes from base-only mirror", got, mirror.rangeCalls.Load())
+		}
+	})
+
+	t.Run("after_latching_verified_mode_on_primary", func(t *testing.T) {
+		primary := &customETagVerifiedBackend{data: want, etag: `"primary-etag"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"mirror-base-etag"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		// Block 0 served by verified primary -> latches verified mode and primary ETag.
+		buf0 := make([]byte, 32)
+		if _, err := r.ReadAt(buf0, 0); err != nil {
+			t.Fatalf("ReadAt block 0 on primary: %v", err)
+		}
+		if !bytes.Equal(buf0, bytes.Repeat([]byte("A"), 32)) {
+			t.Fatalf("block 0 mismatch")
+		}
+
+		// Primary fails on block 1 -> base-only mirror must serve via full digest verification.
+		primary.mu.Lock()
+		primary.rangeErr = context.DeadlineExceeded
+		primary.mu.Unlock()
+		buf1 := make([]byte, 32)
+		if _, err := r.ReadAt(buf1, blockSize); err != nil {
+			t.Fatalf("ReadAt block 1 after verified primary outage: %v", err)
+		}
+		if !bytes.Equal(buf1, bytes.Repeat([]byte("B"), 32)) || mirror.rangeCalls.Load() != 1 {
+			t.Fatalf("block 1 got=%q mirrorCalls=%d", buf1, mirror.rangeCalls.Load())
+		}
+	})
+
+	t.Run("corrupt_base_only_mirror_fails_closed", func(t *testing.T) {
+		primary := &customETagVerifiedBackend{data: want, etag: `"primary-etag"`, rangeErr: context.DeadlineExceeded}
+		corrupt := bytes.Repeat([]byte("Z"), len(want))
+		mirror := &countingGatedBaseBackend{data: corrupt, etag: `"mirror-corrupt"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-etag"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		if _, err := r.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("corrupt base-only mirror err=%v, want ErrRemoteSnapshotStale", err)
+		}
+	})
+}

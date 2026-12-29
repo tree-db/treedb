@@ -1686,3 +1686,80 @@ func TestReviewFix_SymmetricCodec32BitLimit(t *testing.T) {
 		t.Fatalf("zero encoded size err = %v, want ErrCorruptOrdinalSet", err)
 	}
 }
+
+func TestReviewFix_ClipSparseAndRejectNonCanonicalCodec(t *testing.T) {
+	// Sparse Roaring32 clipped near the end of epoch 0 must match exact semantics
+	// without materializing empty prefix containers.
+	var b Builder
+	for i := uint64(0); i < 100; i++ {
+		b.Add(i * 40000000)
+	}
+	s, err := b.Build()
+	if err != nil {
+		t.Fatalf("b.Build(): %v", err)
+	}
+	defer ReleaseSet(s)
+	clipped := And(nil, s, All(uint64(math.MaxUint32)-5))
+	defer ReleaseSet(clipped)
+	if clipped.Count() != s.Count() {
+		t.Fatalf("andAllWith sparse clip count=%d want %d", clipped.Count(), s.Count())
+	}
+	suffix := AndNot(nil, s, All(2_000_000_000))
+	defer ReleaseSet(suffix)
+	wantSuffix := uint64(0)
+	s.ForEach(func(v uint64) bool {
+		if v >= 2_000_000_000 {
+			wantSuffix++
+		}
+		return true
+	})
+	if suffix.Count() != wantSuffix {
+		t.Fatalf("andNotByAll sparse clip count=%d want %d", suffix.Count(), wantSuffix)
+	}
+
+	// Non-canonical codec encodings must fail closed with ErrCorruptOrdinalSet.
+	wrapCodec := func(kind Kind, payload []byte) []byte {
+		buf := make([]byte, 0, codecHeaderSize+len(payload)+codecTrailerSize)
+		buf = append(buf, codecMagic[0], codecMagic[1], codecMagic[2], codecMagic[3], codecVersion, byte(kind), 0, 0)
+		buf = append(buf, payload...)
+		buf = binary.LittleEndian.AppendUint32(buf, crc.Checksum(buf))
+		return buf
+	}
+	smallBm := goaring.Of(1, 2, 3)
+	rawSmall, err := smallBm.AppendBinary(nil)
+	if err != nil {
+		t.Fatalf("AppendBinary smallBm: %v", err)
+	}
+	pR32 := binary.LittleEndian.AppendUint32(nil, uint32(len(rawSmall)))
+	pR32 = append(pR32, rawSmall...)
+	if _, err := UnmarshalBinary(wrapCodec(KindRoaring32, pR32)); !errors.Is(err, ErrCorruptOrdinalSet) {
+		t.Fatalf("non-canonical KindRoaring32 err = %v, want ErrCorruptOrdinalSet", err)
+	}
+
+	// Non-canonical KindEpochRoaring (sole epoch 0, even with > maxSmallSorted) must fail closed.
+	var bigVals []uint32
+	for i := uint32(0); i < maxSmallSorted+10; i++ {
+		bigVals = append(bigVals, i*2)
+	}
+	bigBm := goaring.Of(bigVals...)
+	rawBig, err := bigBm.AppendBinary(nil)
+	if err != nil {
+		t.Fatalf("AppendBinary bigBm: %v", err)
+	}
+	pEpoch0 := binary.LittleEndian.AppendUint32(nil, 1) // epochCount = 1
+	pEpoch0 = binary.LittleEndian.AppendUint32(pEpoch0, 0)
+	pEpoch0 = binary.LittleEndian.AppendUint32(pEpoch0, uint32(len(rawBig)))
+	pEpoch0 = append(pEpoch0, rawBig...)
+	if _, err := UnmarshalBinary(wrapCodec(KindEpochRoaring, pEpoch0)); !errors.Is(err, ErrCorruptOrdinalSet) {
+		t.Fatalf("sole-epoch-0 KindEpochRoaring err = %v, want ErrCorruptOrdinalSet", err)
+	}
+
+	// Non-canonical KindEpochRoaring (card <= maxSmallSorted on non-zero epoch) must fail closed.
+	pEpochSmall := binary.LittleEndian.AppendUint32(nil, 1)
+	pEpochSmall = binary.LittleEndian.AppendUint32(pEpochSmall, 1)
+	pEpochSmall = binary.LittleEndian.AppendUint32(pEpochSmall, uint32(len(rawSmall)))
+	pEpochSmall = append(pEpochSmall, rawSmall...)
+	if _, err := UnmarshalBinary(wrapCodec(KindEpochRoaring, pEpochSmall)); !errors.Is(err, ErrCorruptOrdinalSet) {
+		t.Fatalf("small KindEpochRoaring err = %v, want ErrCorruptOrdinalSet", err)
+	}
+}

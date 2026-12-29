@@ -190,7 +190,7 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 			return nil, ErrOrdinalSetMemoryLimit
 		}
 		card := bm.Count()
-		if card == 0 {
+		if card == 0 || card <= maxSmallSorted {
 			releaseBitmap(bm)
 			return nil, ErrCorruptOrdinalSet
 		}
@@ -250,7 +250,7 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 			total += c
 			epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
 		}
-		if off != len(payload) {
+		if off != len(payload) || total <= maxSmallSorted || (len(epochs) == 1 && epochs[0].hi32 == 0) {
 			releaseEpochs(epochs)
 			return nil, ErrCorruptOrdinalSet
 		}

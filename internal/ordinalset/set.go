@@ -1780,33 +1780,17 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 	maxHi := uint32((limit - 1) >> 32)
 	maxLoExcl := uint64(uint32(limit-1)) + 1
 	if b.kind == KindRoaring32 {
-		mask, err := buildRangeBitmap(0, maxLoExcl)
+		target, err := clipBitmapRange(b.epoch0, 0, maxLoExcl)
 		if err != nil {
 			panic(err)
 		}
-		target := dst.epoch0
-		direct := dst != b && target != nil && target != b.epoch0 && target != mask
-		if !direct {
-			target = acquireBitmap()
-		}
-		goaring.And(target, b.epoch0, mask)
-		releaseBitmap(mask)
-		if err := checkBitmapMemLimit(target); err != nil {
-			if !direct {
-				releaseBitmap(target)
-			}
-			panic(err)
-		}
-		if target.IsEmpty() {
-			if !direct {
-				releaseBitmap(target)
-			}
+		if target == nil {
 			return dst.setEmpty()
 		}
 		return dst.setRoaring32Take(target, target.Count())
 	}
 
-	// KindEpochRoaring: keep full epochs < maxHi, intersect epoch == maxHi.
+	// KindEpochRoaring: keep full epochs < maxHi, clip epoch == maxHi.
 	var epochs []epochBitmap
 	var total uint64
 	var totalBytes uint64
@@ -1826,21 +1810,12 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 			continue
 		}
-		mask, err := buildRangeBitmap(0, maxLoExcl)
+		bm, err := clipBitmapRange(e.bm, 0, maxLoExcl)
 		if err != nil {
 			releaseEpochs(epochs)
 			panic(err)
 		}
-		bm := acquireBitmap()
-		goaring.And(bm, e.bm, mask)
-		releaseBitmap(mask)
-		if err := checkBitmapMemLimit(bm); err != nil {
-			releaseBitmap(bm)
-			releaseEpochs(epochs)
-			panic(err)
-		}
-		if bm.IsEmpty() {
-			releaseBitmap(bm)
+		if bm == nil {
 			continue
 		}
 		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
@@ -1852,6 +1827,75 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 		epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 	}
 	return dst.setEpochsTake(epochs, total)
+}
+
+// clipBitmapRange returns a newly pooled bitmap containing all values v in src
+// with lo <= v < hiExcl by visiting only populated ranges of src (never
+// materializing empty prefix/suffix containers). Returns (nil, nil) if empty.
+func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, error) {
+	if src == nil || src.IsEmpty() || lo >= hiExcl {
+		return nil, nil
+	}
+	b := acquireBuilder()
+	var added uint64
+	var estBytes uint64
+	var lastContainer uint64 = math.MaxUint64
+	var firstErr error
+	for rLo, rHi := range src.Ranges() {
+		if rHi <= lo {
+			continue
+		}
+		if rLo >= hiExcl {
+			break
+		}
+		if rLo < lo {
+			rLo = lo
+		}
+		if rHi > hiExcl {
+			rHi = hiExcl
+		}
+		if rLo >= rHi {
+			continue
+		}
+		cStart := rLo >> 16
+		cEnd := (rHi - 1) >> 16
+		if cStart == lastContainer {
+			cStart++
+		}
+		if cStart <= cEnd {
+			containers := cEnd - cStart + 1
+			if containers > maxTotalMaterializedBytes/estBuilderBytesPerContainer || containers*estBuilderBytesPerContainer > maxTotalMaterializedBytes-estBytes {
+				firstErr = ErrOrdinalSetMemoryLimit
+				break
+			}
+			estBytes += containers * estBuilderBytesPerContainer
+			lastContainer = cEnd
+		}
+		b.AddRange(rLo, rHi)
+		added += rHi - rLo
+	}
+	if firstErr != nil {
+		releaseBuilder(b, 0, added, true)
+		return nil, firstErr
+	}
+	if added == 0 {
+		releaseBuilder(b, 0, 0, false)
+		return nil, nil
+	}
+	bm := acquireBitmap()
+	b.Bitmap(bm)
+	memBytes := bm.MemSize()
+	if memBytes < 0 || uint64(memBytes) > maxTotalMaterializedBytes {
+		releaseBuilder(b, memBytes, added, true)
+		releaseBitmap(bm)
+		return nil, ErrOrdinalSetMemoryLimit
+	}
+	releaseBuilder(b, memBytes, added, false)
+	if bm.IsEmpty() {
+		releaseBitmap(bm)
+		return nil, nil
+	}
+	return bm, nil
 }
 
 func andSmallWith(dst *Set, small []uint64, b *Set) *Set {
@@ -1914,18 +1958,12 @@ func Or(dst, a, b *Set) *Set {
 		if err := check32BitUnionBudget(is32BitPlatform, a.epoch0, b.epoch0); err != nil {
 			panic(err)
 		}
-		target := dst.epoch0
-		// On 32-bit hosts always compute into a fresh pooled bitmap so a
-		// post-check panic can never leave dst.epoch0 mutated with stale Count.
-		direct := !is32BitPlatform && dst != a && dst != b && target != nil && target != a.epoch0 && target != b.epoch0
-		if !direct {
-			target = acquireBitmap()
-		}
+		// Always compute into a fresh pooled bitmap so a post-check memory-limit
+		// panic can never leave dst.epoch0 mutated with stale Count on any host.
+		target := acquireBitmap()
 		goaring.Or(target, a.epoch0, b.epoch0)
 		if err := checkBitmapMemLimit(target); err != nil {
-			if !direct {
-				releaseBitmap(target)
-			}
+			releaseBitmap(target)
 			panic(err)
 		}
 		return dst.setRoaring32Take(target, target.Count())
@@ -2292,27 +2330,11 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 	maxHi := uint32((limit - 1) >> 32)
 	maxLoExcl := uint64(uint32(limit-1)) + 1
 	if a.kind == KindRoaring32 {
-		mask, err := buildRangeBitmap(0, maxLoExcl)
+		target, err := clipBitmapRange(a.epoch0, maxLoExcl, uint64(1)<<32)
 		if err != nil {
 			panic(err)
 		}
-		target := dst.epoch0
-		direct := dst != a && target != nil && target != a.epoch0 && target != mask
-		if !direct {
-			target = acquireBitmap()
-		}
-		goaring.AndNot(target, a.epoch0, mask)
-		releaseBitmap(mask)
-		if err := checkBitmapMemLimit(target); err != nil {
-			if !direct {
-				releaseBitmap(target)
-			}
-			panic(err)
-		}
-		if target.IsEmpty() {
-			if !direct {
-				releaseBitmap(target)
-			}
+		if target == nil {
 			return dst.setEmpty()
 		}
 		return dst.setRoaring32Take(target, target.Count())
@@ -2337,21 +2359,12 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 			continue
 		}
-		mask, err := buildRangeBitmap(0, maxLoExcl)
+		bm, err := clipBitmapRange(e.bm, maxLoExcl, uint64(1)<<32)
 		if err != nil {
 			releaseEpochs(epochs)
 			panic(err)
 		}
-		bm := acquireBitmap()
-		goaring.AndNot(bm, e.bm, mask)
-		releaseBitmap(mask)
-		if err := checkBitmapMemLimit(bm); err != nil {
-			releaseBitmap(bm)
-			releaseEpochs(epochs)
-			panic(err)
-		}
-		if bm.IsEmpty() {
-			releaseBitmap(bm)
+		if bm == nil {
 			continue
 		}
 		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {

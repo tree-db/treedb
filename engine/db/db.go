@@ -223,20 +223,21 @@ type DB struct {
 	oneShotReadCache [dbOneShotReadCacheSlots]atomic.Pointer[oneShotRead]
 	ghostManager     *indexGhostManager
 
-	dir                     string
-	storeID                 uint64
-	commandWALDir           string
-	columnAssetRootDir      string
-	remoteColumnAssets      map[string]remoteColumnAssetEntry
-	remoteColumnUnregisters []func() error
-	chunkSize               int64
-	preferAppendAlloc       bool
-	freelistRegionPages     uint64
-	freelistRegionRadius    int
-	postPinReuseEnabled     bool
-	postPinLagThreshold     uint64
-	postPinRetiredRingCap   int
-	activeSealPin           atomic.Pointer[activeSealPinV1]
+	dir                                string
+	storeID                            uint64
+	commandWALDir                      string
+	columnAssetRootDir                 string
+	deferColumnAssetOpenChecksumVerify bool
+	remoteColumnAssets                 map[string]remoteColumnAssetEntry
+	remoteColumnUnregisters            []func() error
+	chunkSize                          int64
+	preferAppendAlloc                  bool
+	freelistRegionPages                uint64
+	freelistRegionRadius               int
+	postPinReuseEnabled                bool
+	postPinLagThreshold                uint64
+	postPinRetiredRingCap              int
+	activeSealPin                      atomic.Pointer[activeSealPinV1]
 
 	readOnly                       bool
 	allowHybridRemoteReadWrite     bool
@@ -2163,6 +2164,16 @@ type Options struct {
 	// bypassing the verified-page cache.
 	VerifyOnRead bool
 
+	// DeferColumnAssetOpenChecksumVerify defers full-body CRC32 byte verification
+	// of column-store (.tca) and vector-graph durable dependencies during Open.
+	// When false (default), Open reads and verifies every byte of every live
+	// column asset obligation before returning. When true, Open still verifies
+	// pinned file identity, existence, file size >= frontier, resource identity
+	// and digest, and logical obligation bounds/digests, while deferring payload
+	// byte CRC32 verification to read time (enforced by collections read
+	// integrity modes such as ColumnAssetReadIntegrityVerify / CachedVerify).
+	DeferColumnAssetOpenChecksumVerify bool
+
 	// testCommandWALRecoveryFailAfterLSN injects a one-shot recovery failure
 	// after the given LSN is published. It is package-private test plumbing so
 	// crash-recovery tests can avoid process-global failpoints.
@@ -3767,80 +3778,81 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		commandWALReplayNativeCollectionLayout: nativeSemanticOwner,
 		dependencyDirectoryRequiredFeature:     requiresDependencyDirectory,
 
-		valueLogManager:                vm,
-		frameCipher:                    frameCipher,
-		valueLogIdentityPins:           valueLogIdentityPins,
-		lock:                           lock,
-		adaptive:                       adaptiveCtrl,
-		keepRecent:                     opts.KeepRecent,
-		valueLogCompression:            opts.ValueLog.Compression,
-		valueLogCompressionGoal:        opts.ValueLog.CompressionGoal,
-		valueLogBalanceProfile:         opts.ValueLog.BalanceProfile,
-		valueLogPolicyConfig:           cloneCompressionPolicyConfig(opts.ValueLog.PolicyConfig),
-		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
-		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
-		valueLogBlockZSTDLevel:         opts.ValueLog.BlockZSTDLevel,
-		valueLogModeInherited:          modeInherited,
-		valueLogBlockCodecInherited:    codecInherited,
-		valueLogAutoPolicyInherited:    policyInherited,
-		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
-		valueLogColdSegmentTarget:      opts.ValueLog.Generational.ColdSegmentTargetBytes,
-		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,
-		hotLeafBlockCodecMinLZ:         opts.ValueLog.Generational.HotLeafBlockCodecMinLZ,
-		valueLogDictLookup:             dictLookup,
-		valueLogDictCurrentForClass:    opts.ValueLog.DictCurrentForClass,
-		valueLogDictLeafPayloadMode:    opts.ValueLog.DictLeafPayloadMode,
-		valueLogDictPut:                opts.ValueLog.DictPut,
-		valueLogDictSetCurrentForClass: opts.ValueLog.DictSetCurrentForClass,
-		valueLogDictSetLeafPayloadMode: opts.ValueLog.DictSetLeafPayloadMode,
-		valueLogDictPublishRewriteLeaf: opts.ValueLog.DictPublishRewriteLeaf,
-		defaultTemplateDecodeOpts:      templateDecodeOpts,
-		valueLogDomainThresholds:       NormalizeValueLogDomainThresholds(opts.ValueLog.DomainInlineThresholds),
-		leafFillTargetPPM:              opts.LeafFillTargetPPM,
-		internalFillTargetPPM:          opts.InternalFillTargetPPM,
-		leafPrefixCompression:          opts.LeafPrefixCompression,
-		indexColumnarLeaves:            opts.IndexColumnarLeaves,
-		indexPackedValuePtr:            opts.IndexPackedValuePtr,
-		indexInternalBaseDelta:         opts.IndexInternalBaseDelta,
-		indexInternalPrefixCompression: opts.IndexInternalPrefixCompression,
-		indexInternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
-		indexShortestSeparators:        opts.IndexShortestSeparators,
-		indexOuterLeavesInValueLog:     opts.IndexOuterLeavesInValueLog,
-		disableTwigLog:                 opts.DisableTwigLog,
-		indexSystemLeavesInPager:       systemPagerLeaves,
-		indexAdaptiveLeafEncoding:      opts.IndexAdaptiveLeafEncoding,
-		piggybackCompaction:            !opts.DisablePiggybackCompaction,
-		maintenanceOpsPerCoalesce:      opts.MaintenanceOpsPerCoalesce,
-		flushAdmission:                 FlushAdmissionDecisionForOptions(opts),
-		flushApplyConcurrency:          flushApplyConcurrency,
-		flushApplyMinEntries:           opts.FlushApplyMinEntries,
-		flushApplyMinSpans:             opts.FlushApplyMinSpans,
-		flushApplyMinBytes:             opts.FlushApplyMinBytes,
-		flushApplySpanNative:           opts.FlushApplySpanNative,
-		flushApplyWorkerPool:           flushApplyWorkerPool,
-		releaseFlushApplyWorkerPool:    releaseFlushApplyWorkerPool,
-		dir:                            opts.Dir,
-		allowHybridRemoteReadWrite:     opts.ValueLog.AllowHybridRemoteReadWrite,
-		commandWALDir:                  layout.walDir,
-		columnAssetRootDir:             layout.columnAssetDir,
-		remoteColumnAssets:             remoteColAssets,
-		remoteColumnUnregisters:        remoteColUnregs,
-		chunkSize:                      opts.ChunkSize,
-		preferAppendAlloc:              opts.PreferAppendAlloc,
-		freelistRegionPages:            opts.FreelistRegionPages,
-		freelistRegionRadius:           opts.FreelistRegionRadius,
-		postPinReuseEnabled:            !opts.DisablePostPinReuse,
-		postPinLagThreshold:            opts.PostPinLagThreshold,
-		postPinRetiredRingCap:          opts.PostPinRetiredRingCap,
-		durability:                     opts.Durability,
-		resolvedProfile:                opts.ResolvedProfile,
-		deprecatedProfileAlias:         opts.DeprecatedProfileAlias,
-		rootPublicationFixedDelay:      opts.rootPublicationFixedDelay,
-		rootPublicationClock:           opts.rootPublicationClock,
-		commandWAL:                     opts.CommandWAL,
-		commandWALStatsScan:            opts.CommandWALStatsScan,
-		walMaxSegmentBytes:             opts.WALMaxSegmentBytes,
-		commandWALSegmentTargetBytes:   opts.CommandWALSegmentTargetBytes,
+		valueLogManager:                    vm,
+		frameCipher:                        frameCipher,
+		valueLogIdentityPins:               valueLogIdentityPins,
+		lock:                               lock,
+		adaptive:                           adaptiveCtrl,
+		keepRecent:                         opts.KeepRecent,
+		valueLogCompression:                opts.ValueLog.Compression,
+		valueLogCompressionGoal:            opts.ValueLog.CompressionGoal,
+		valueLogBalanceProfile:             opts.ValueLog.BalanceProfile,
+		valueLogPolicyConfig:               cloneCompressionPolicyConfig(opts.ValueLog.PolicyConfig),
+		valueLogAutoPolicy:                 opts.ValueLog.AutoPolicy,
+		valueLogBlockCodec:                 opts.ValueLog.BlockCodec,
+		valueLogBlockZSTDLevel:             opts.ValueLog.BlockZSTDLevel,
+		valueLogModeInherited:              modeInherited,
+		valueLogBlockCodecInherited:        codecInherited,
+		valueLogAutoPolicyInherited:        policyInherited,
+		valueLogGenerationPolicy:           opts.ValueLog.Generational.Policy,
+		valueLogColdSegmentTarget:          opts.ValueLog.Generational.ColdSegmentTargetBytes,
+		allowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
+		hotLeafBlockCodecMinLZ:             opts.ValueLog.Generational.HotLeafBlockCodecMinLZ,
+		valueLogDictLookup:                 dictLookup,
+		valueLogDictCurrentForClass:        opts.ValueLog.DictCurrentForClass,
+		valueLogDictLeafPayloadMode:        opts.ValueLog.DictLeafPayloadMode,
+		valueLogDictPut:                    opts.ValueLog.DictPut,
+		valueLogDictSetCurrentForClass:     opts.ValueLog.DictSetCurrentForClass,
+		valueLogDictSetLeafPayloadMode:     opts.ValueLog.DictSetLeafPayloadMode,
+		valueLogDictPublishRewriteLeaf:     opts.ValueLog.DictPublishRewriteLeaf,
+		defaultTemplateDecodeOpts:          templateDecodeOpts,
+		valueLogDomainThresholds:           NormalizeValueLogDomainThresholds(opts.ValueLog.DomainInlineThresholds),
+		leafFillTargetPPM:                  opts.LeafFillTargetPPM,
+		internalFillTargetPPM:              opts.InternalFillTargetPPM,
+		leafPrefixCompression:              opts.LeafPrefixCompression,
+		indexColumnarLeaves:                opts.IndexColumnarLeaves,
+		indexPackedValuePtr:                opts.IndexPackedValuePtr,
+		indexInternalBaseDelta:             opts.IndexInternalBaseDelta,
+		indexInternalPrefixCompression:     opts.IndexInternalPrefixCompression,
+		indexInternalCompactChildRefs:      opts.IndexInternalCompactChildRefs,
+		indexShortestSeparators:            opts.IndexShortestSeparators,
+		indexOuterLeavesInValueLog:         opts.IndexOuterLeavesInValueLog,
+		disableTwigLog:                     opts.DisableTwigLog,
+		indexSystemLeavesInPager:           systemPagerLeaves,
+		indexAdaptiveLeafEncoding:          opts.IndexAdaptiveLeafEncoding,
+		piggybackCompaction:                !opts.DisablePiggybackCompaction,
+		maintenanceOpsPerCoalesce:          opts.MaintenanceOpsPerCoalesce,
+		flushAdmission:                     FlushAdmissionDecisionForOptions(opts),
+		flushApplyConcurrency:              flushApplyConcurrency,
+		flushApplyMinEntries:               opts.FlushApplyMinEntries,
+		flushApplyMinSpans:                 opts.FlushApplyMinSpans,
+		flushApplyMinBytes:                 opts.FlushApplyMinBytes,
+		flushApplySpanNative:               opts.FlushApplySpanNative,
+		flushApplyWorkerPool:               flushApplyWorkerPool,
+		releaseFlushApplyWorkerPool:        releaseFlushApplyWorkerPool,
+		dir:                                opts.Dir,
+		allowHybridRemoteReadWrite:         opts.ValueLog.AllowHybridRemoteReadWrite,
+		commandWALDir:                      layout.walDir,
+		columnAssetRootDir:                 layout.columnAssetDir,
+		deferColumnAssetOpenChecksumVerify: opts.DeferColumnAssetOpenChecksumVerify,
+		remoteColumnAssets:                 remoteColAssets,
+		remoteColumnUnregisters:            remoteColUnregs,
+		chunkSize:                          opts.ChunkSize,
+		preferAppendAlloc:                  opts.PreferAppendAlloc,
+		freelistRegionPages:                opts.FreelistRegionPages,
+		freelistRegionRadius:               opts.FreelistRegionRadius,
+		postPinReuseEnabled:                !opts.DisablePostPinReuse,
+		postPinLagThreshold:                opts.PostPinLagThreshold,
+		postPinRetiredRingCap:              opts.PostPinRetiredRingCap,
+		durability:                         opts.Durability,
+		resolvedProfile:                    opts.ResolvedProfile,
+		deprecatedProfileAlias:             opts.DeprecatedProfileAlias,
+		rootPublicationFixedDelay:          opts.rootPublicationFixedDelay,
+		rootPublicationClock:               opts.rootPublicationClock,
+		commandWAL:                         opts.CommandWAL,
+		commandWALStatsScan:                opts.CommandWALStatsScan,
+		walMaxSegmentBytes:                 opts.WALMaxSegmentBytes,
+		commandWALSegmentTargetBytes:       opts.CommandWALSegmentTargetBytes,
 		policy: WritePolicy{
 			InlineThreshold: inlineThreshold,
 			FlushThreshold:  opts.FlushThreshold,

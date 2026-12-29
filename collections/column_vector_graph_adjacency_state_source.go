@@ -24,7 +24,7 @@ func (c *Collection) openColumnVectorGraphAdjacencyStateSourcesForReaderWithSour
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
+	return openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, handleColumnAssetCipher(c.db))
 }
 
 func openColumnVectorGraphAdjacencyStateSourcesFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphAdjacencyDirectSources, typeddecode.Reason, error) {

@@ -90,6 +90,11 @@ func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCiphe
 	return nil, true
 }
 
+func handleColumnAssetCipher(db *backenddb.DB) *crypto.FrameCipher {
+	fc, _ := resolveHandleColumnAssetCipher(db)
+	return fc
+}
+
 func columnAssetCipherForRoot(rootDir string) *crypto.FrameCipher {
 	return crypto.DirCipher(rootDir)
 }

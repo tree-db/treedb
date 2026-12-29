@@ -536,7 +536,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksum = computed
 		baseChecksumOK = true
 	}
-	stOut, rErr := columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK, nil, c.db.FrameCipher())
+	stOut, rErr := columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK, nil, handleColumnAssetCipher(c.db))
 	if rErr != nil {
 		if openQuantized && !errors.Is(rErr, ErrVectorIndexSearchUnavailable) {
 			return stOut, nil, nil, 0, fmt.Errorf("%w: %v", ErrVectorIndexSearchUnavailable, rErr)
@@ -612,7 +612,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, state, graph); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state assets invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
-	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, c.db.FrameCipher()); err != nil {
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, handleColumnAssetCipher(c.db)); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q inverse-norm state asset invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
 	openedGen := graph.BaseManifestGeneration
@@ -726,7 +726,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires inv_norm state for metric %q: %v", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, invErr)
 		}
 	}
-	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, c.db.FrameCipher())
+	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, handleColumnAssetCipher(c.db))
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,

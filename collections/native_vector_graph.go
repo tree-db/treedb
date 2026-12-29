@@ -661,7 +661,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 			}
 		}
 		return lease.Resize(charge)
-	}, r.database.FrameCipher())
+	}, handleColumnAssetCipher(r.database))
 }
 
 func nativeVectorGraphRecordCapacity(snap *backenddb.Snapshot, root uint64, ordinary bool) (uint64, error) {

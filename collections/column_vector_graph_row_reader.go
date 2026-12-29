@@ -547,7 +547,7 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def Vecto
 	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, vectorState, graph); err != nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, err
 	}
-	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, vectorState, c.db.FrameCipher()); err != nil {
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, vectorState, handleColumnAssetCipher(c.db)); err != nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, err
 	}
 	if columnVectorGraphManifestMatchStatusWithBaseChecksum(catalog.meta.Name, graph, def, *cfg, baseChecksum) != columnVectorGraphManifestMatchLoaded {
@@ -591,7 +591,8 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def Vecto
 		},
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     graphCfg.AssetManager.Namespace,
-		cipher:             c.db.FrameCipher(),
+		cipher:             handleColumnAssetCipher(c.db),
+		cipherBound:        true,
 	}
 	if owner != nil {
 		*owner, err = c.acquireTypedGraphOwnerPin(records, cfg.ActiveManifest.Generation, cfg.AssetManager.Namespace, graph, vectorState)

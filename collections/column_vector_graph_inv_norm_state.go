@@ -283,7 +283,7 @@ func (c *Collection) openColumnVectorGraphInvNormStateSourceForReaderWithSourceA
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
+	return newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, handleColumnAssetCipher(c.db))
 }
 
 func newColumnVectorGraphInvNormStateSourceFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {

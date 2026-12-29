@@ -318,7 +318,7 @@ func (c *Collection) openColumnVectorGraphDocumentIDStateSourceForReaderWithSour
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
+	return newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, handleColumnAssetCipher(c.db))
 }
 
 func newColumnVectorGraphDocumentIDStateSourceFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {

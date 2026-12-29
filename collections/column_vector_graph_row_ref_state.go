@@ -484,7 +484,7 @@ func (c *Collection) openColumnVectorGraphRowRefStateSourceForReaderWithSourceAc
 	if c.db == nil {
 		return nil, errCollectionDBNil
 	}
-	return newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, records, pack, access, c.db.FrameCipher())
+	return newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, records, pack, access, handleColumnAssetCipher(c.db))
 }
 
 func newColumnVectorGraphRowRefStateSourceFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, records []columnManifestRecord) (*columnVectorGraphRowRefStateSource, error) {

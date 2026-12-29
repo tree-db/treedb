@@ -830,7 +830,7 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 			if !descriptor.assets.HasCodes || descriptor.assets.Codes.AssetID != columnVectorGraphQuantizedCodesAssetID(q) {
 				return fmt.Errorf("%w: quantized asset %q has no matching zero-row scalar_u8 code-plane identity", errColumnVectorGraphQuantizedAssetMissing, name)
 			}
-			prepared, loadErr := loadColumnVectorGraphQuantizedAssetSetWithCipher(c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, c.db.FrameCipher())
+			prepared, loadErr := loadColumnVectorGraphQuantizedAssetSetWithCipher(c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, handleColumnAssetCipher(c.db))
 			if loadErr != nil {
 				return loadErr
 			}
@@ -870,7 +870,7 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no serving source capability", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)
 	}
 	status, err := ref.holder.acquireLegacyScalarU8AssetWithContext(ctx, descriptor, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
-		return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(ctx, c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, access, c.db.FrameCipher())
+		return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipher(ctx, c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, access, handleColumnAssetCipher(c.db))
 	})
 	if err != nil {
 		return fmt.Errorf("%w: column_graph %q quantized index %q shared scalar_u8 code plane: %w", ErrVectorIndexSearchUnavailable, reader.def.Name, name, err)

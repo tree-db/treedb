@@ -1953,7 +1953,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 			adapterColumn,
 			manager,
 			nil,
-			c.db.FrameCipher(),
+			handleColumnAssetCipher(c.db),
 		)
 		release := func() {
 			if part != nil && part.handle != nil {

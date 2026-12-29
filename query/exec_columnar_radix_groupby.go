@@ -3139,6 +3139,7 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 				w.bufs[partIdx] = nil
 				releaseRadixSpillChunk(ch)
 			}
+			w.releaseOversizePart(partIdx)
 			w.counts[partIdx] = 0
 			return nil
 		}
@@ -3148,7 +3149,9 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 		if w.flushes[partIdx] < 255 {
 			w.flushes[partIdx]++
 		}
-		return store.AppendOwnedChunk(partIdx, ch, cnt)
+		err := store.AppendOwnedChunk(partIdx, ch, cnt)
+		w.releaseOversizePart(partIdx)
+		return err
 	}
 	if len(w.bufs[partIdx]) == 0 {
 		return nil
@@ -3191,6 +3194,9 @@ func (w *radixPhase1Worker) reserveBufSlow(partIdx, need int, store *radixSpillS
 		if need <= slabCap {
 			ch = acquireRadixSpillChunk(slabCap)
 		} else {
+			if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
+				return nil, 0, err
+			}
 			ch = make([]byte, 0, need)
 		}
 		ch = ch[:need]
@@ -3605,6 +3611,12 @@ func (w *radixPhase1Worker) refillVarCursor(partIdx int, c *radixVarCursor, need
 		if need <= slabCap {
 			ch = acquireRadixSpillChunk(slabCap)
 		} else {
+			if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
+				c.base = nil
+				c.off = 0
+				c.cap = 0
+				return err
+			}
 			ch = make([]byte, 0, need)
 		}
 		w.bufs[partIdx] = ch
@@ -19911,14 +19923,15 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	isFallbackFromSample bool,
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
+	var sharedScanCount atomic.Int64
 	rows, used, enough, err := cp.execRadixGroupByPassWithDictReserve(
 		ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-		sampleParts, mode, keep, offset, isFallbackFromSample, true, stats,
+		sampleParts, mode, keep, offset, isFallbackFromSample, true, &sharedScanCount, stats,
 	)
 	if errors.Is(err, errRadixOversizeAdmission) {
 		rows, used, enough, err = cp.execRadixGroupByPassWithDictReserve(
 			ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-			sampleParts, mode, keep, offset, isFallbackFromSample, false, stats,
+			sampleParts, mode, keep, offset, isFallbackFromSample, false, &sharedScanCount, stats,
 		)
 	}
 	if errors.Is(err, errRadixOversizeAdmission) {
@@ -19941,6 +19954,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	offset int,
 	isFallbackFromSample bool,
 	allowOptionalDictReserve bool,
+	scanCount *atomic.Int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
@@ -20099,7 +20113,10 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
 		}
 		if fitErr != nil {
-			return nil, false, false, fitErr
+			// Pre-scan radix layout admission failed before scanning any rows:
+			// return unused with no error so the caller can fall back to the
+			// general GROUP BY executor under the same memory budget.
+			return nil, false, false, nil
 		}
 		workers = effWorkers
 		store.spillTrigger = effTrigger
@@ -20109,10 +20126,16 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 			oversizeCap = 1
 		}
 		store.setPhase1SharedBudget(&oversizeMem, oversizeCap)
+	} else if maxMem > 0 && zeroCopyMaxSlab > 0 {
+		zcStaging := int64(workers) * int64(activeParts) * int64(zeroCopyMaxSlab)
+		oversizeCap = maxMem - zcStaging - phase1Reserved
+		if oversizeCap < 1 {
+			oversizeCap = 1
+		}
+		store.setPhase1SharedBudget(&oversizeMem, oversizeCap)
 	}
 
 	var (
-		scanCount   atomic.Int64
 		matchedRows atomic.Int64
 		wStates     = make([]*radixPhase1Worker, workers)
 	)
@@ -20135,12 +20158,15 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		if zeroCopyMaxSlab > 0 {
 			zc := acquireRadixPhase1ZeroCopyBufs(activeParts)
 			ws = &radixPhase1Worker{
-				zcMeta:   zc,
-				zeroCopy: true,
-				maxSlab:  zeroCopyMaxSlab,
-				bufs:     zc.bufs,
-				counts:   zc.counts,
-				flushes:  zc.flushes,
+				ctx:         ctx,
+				zcMeta:      zc,
+				zeroCopy:    true,
+				maxSlab:     zeroCopyMaxSlab,
+				bufs:        zc.bufs,
+				counts:      zc.counts,
+				flushes:     zc.flushes,
+				oversizeMem: &oversizeMem,
+				oversizeCap: oversizeCap,
 			}
 		} else {
 			var st *radixPhase1Staging
@@ -20283,7 +20309,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	}
 	if useLeadingKeySample {
 		if preFilter != nil {
-			basePreFn := preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+			basePreFn := preFilter.makePreFilterGranuleFn(ctx, scanCount, maxScan, nil)
 			scanOpts.PreFilterGranule = func(workerID int, preBatch *collections.ProjectedColumnBatch) (bool, error) {
 				keepGran, err := basePreFn(workerID, preBatch)
 				if err != nil || !keepGran {
@@ -20309,9 +20335,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 			}
 		}
 	} else if usePreFilterGranule {
-		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, scanCount, maxScan, nil)
 	} else {
-		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
+		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, scanCount, maxScan, nil)
 	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -20759,7 +20785,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil
 		}
-		if errors.Is(err, errRadixOversizeAdmission) && !(allowOptionalDictReserve && maxMem > 0 && zeroCopyMaxSlab == 0 && (dictPinCap > 0 || lutMemCap > 0)) {
+		if errors.Is(err, errRadixOversizeAdmission) && !(allowOptionalDictReserve && maxMem > 0 && (dictPinCap > 0 || lutMemCap > 0)) {
 			return nil, true, false, ErrMemoryLimitExceeded
 		}
 		return nil, true, false, err

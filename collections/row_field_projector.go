@@ -1684,17 +1684,40 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	shared.mu.Unlock()
 	p.cacheTemplate(id, tpl)
 	canLearnRowTpl := p.lazyCol != nil && p.lazyCol.rowTemplateID.Load() == 0
+	var learnDC *DocumentConstraints
 	if canLearnRowTpl && p.externalNativeRead != nil {
-		canLearnRowTpl = p.externalNativeRead.collection != nil &&
+		extMeta := p.externalNativeRead.meta
+		extOK := p.externalNativeRead.collection != nil &&
 			p.externalNativeRead.collection.schema != nil &&
 			p.externalNativeRead.collection.incarnation != 0 &&
 			p.lazyCol.nativeIncarnation != 0 &&
 			p.externalNativeRead.collection.incarnation == p.lazyCol.nativeIncarnation &&
-			p.externalNativeRead.meta.Options.RowSchema != nil
+			normalizedDocumentFormat(extMeta.Options.DocumentFormat) == DocumentFormatTemplateV1
+		if extOK {
+			if extMeta.Options.RowSchema != nil {
+				canLearnRowTpl = true
+			} else if dc := extMeta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs && len(dc.Columns) > 0 {
+				learnDC = dc
+				canLearnRowTpl = true
+			} else {
+				canLearnRowTpl = false
+			}
+		} else {
+			canLearnRowTpl = false
+		}
 	}
 	if canLearnRowTpl {
-		if compiled, cerr := p.lazyCol.compiledRowSchema(); cerr == nil && compiled != nil && len(tpl.fields) == len(compiled.sortedFields) {
-			if p.externalNativeRead == nil || rowSchemaEqual(&compiled.schema, p.externalNativeRead.meta.Options.RowSchema) {
+		compiled, ok := p.lazyCol.compiledFastProjectionSchema()
+		if ok && compiled != nil && len(tpl.fields) == len(compiled.sortedFields) {
+			extMatch := p.externalNativeRead == nil
+			if !extMatch {
+				if learnDC != nil {
+					extMatch = documentConstraintsEqual(learnDC, p.lazyCol.currentMeta().Options.DocumentConstraints)
+				} else {
+					extMatch = rowSchemaEqual(&compiled.schema, p.externalNativeRead.meta.Options.RowSchema)
+				}
+			}
+			if extMatch {
 				match := true
 				for i, f := range compiled.sortedFields {
 					if tpl.fields[i] != f {
@@ -2394,11 +2417,116 @@ func (p *RowSchemaFastProjection) MatchesSchema(schema *RowSchema) bool {
 	return p.Schema == schema || rowSchemaEqual(p.Schema, schema)
 }
 
-func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, schema *RowSchema, colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
-	compiled, err := c.compiledRowSchema()
-	if err != nil || compiled == nil {
-		return RowSchemaFastProjection{}, false
+const compiledDocConstraintsCacheSlots = 64
+
+type compiledDocConstraintsEntry struct {
+	dc       DocumentConstraints
+	compiled *compiledRowSchema
+}
+
+var compiledDocConstraintsCache [compiledDocConstraintsCacheSlots]atomic.Pointer[compiledDocConstraintsEntry]
+
+func docConstraintsHash(dc *DocumentConstraints) uint64 {
+	var h uint64 = 14695981039346656037
+	if dc.OrderedPrimaryKeyIDs {
+		h = fnv64aAddByte(h, 1)
+	} else {
+		h = fnv64aAddByte(h, 0)
 	}
+	for i := range dc.Columns {
+		col := &dc.Columns[i]
+		h = fnv64aAddString(h, col.Name)
+		h = fnv64aAddString(h, string(col.Type))
+		h = fnv64aAddString(h, col.DeclaredType)
+		var flags byte
+		if col.FoldName {
+			flags |= 1 << 0
+		}
+		if col.NotNull {
+			flags |= 1 << 1
+		}
+		if col.PrimaryKey {
+			flags |= 1 << 2
+		}
+		if col.AutoIncrement {
+			flags |= 1 << 3
+		}
+		h = fnv64aAddByte(h, flags)
+		if col.DefaultExpr != "" {
+			h = fnv64aAddString(h, col.DefaultExpr)
+		}
+	}
+	return h
+}
+
+func compileDocConstraintsCached(dc *DocumentConstraints) (*compiledRowSchema, bool) {
+	if dc == nil || !dc.OrderedPrimaryKeyIDs || len(dc.Columns) == 0 {
+		return nil, false
+	}
+	slot := docConstraintsHash(dc) & (compiledDocConstraintsCacheSlots - 1)
+	if cached := compiledDocConstraintsCache[slot].Load(); cached != nil && documentConstraintsEqual(&cached.dc, dc) {
+		return cached.compiled, true
+	}
+	cols := make([]RowColumnDef, len(dc.Columns))
+	for i := range dc.Columns {
+		cols[i] = dc.Columns[i].ToRowColumnDef()
+	}
+	compiled, err := compileRowSchema(&RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	})
+	if err != nil {
+		return nil, false
+	}
+	entry := &compiledDocConstraintsEntry{
+		dc:       *copyDocumentConstraints(dc),
+		compiled: compiled,
+	}
+	compiledDocConstraintsCache[slot].Store(entry)
+	return compiled, true
+}
+
+func (c *Collection) compiledFastProjectionSchema() (*compiledRowSchema, bool) {
+	meta := c.currentMeta()
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return nil, false
+	}
+	if meta.Options.RowSchema != nil {
+		compiled, err := c.compiledRowSchema()
+		if err != nil || compiled == nil {
+			return nil, false
+		}
+		return compiled, true
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs && len(dc.Columns) > 0 {
+		return compileDocConstraintsCached(dc)
+	}
+	return nil, false
+}
+
+func isSafeDocConstraintFastProjName(name string) bool {
+	return strings.IndexByte(name, '.') < 0 && strings.IndexByte(name, '\\') < 0
+}
+
+func isSafeDocConstraintFastProjCol(col RowColumnDef) bool {
+	if !isSafeDocConstraintFastProjName(col.Name) {
+		return false
+	}
+	if strings.EqualFold(col.DeclaredType, "JSON") || strings.EqualFold(col.DeclaredType, "JSONB") {
+		return false
+	}
+	// Restrict DocumentConstraints fast projection to lossless template-v1 scalar
+	// encodings so callers without query.Kind coercion (e.g., sql/pk_fastpath.go)
+	// never observe base64 strings for RowColBytes or int64 for RowColUint64/Float64.
+	switch col.Type {
+	case RowColInt64, RowColBool, RowColString:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Collection) buildRowSchemaFastProjectionWithCompiled(rowTplID uint64, compiled *compiledRowSchema, schema *RowSchema, isDocConstraints bool, colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
 	var slots []int
 	if cap(slotBuf) >= len(colNames) {
 		slots = slotBuf[:len(colNames)]
@@ -2406,14 +2534,24 @@ func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, sch
 		slots = make([]int, len(colNames))
 	}
 	for i, name := range colNames {
+		if isDocConstraints && !isSafeDocConstraintFastProjName(name) {
+			return RowSchemaFastProjection{}, false
+		}
 		colIdx, ok := compiled.colByName[name]
 		if !ok {
 			return RowSchemaFastProjection{}, false
 		}
-		switch schema.Columns[colIdx].Type {
-		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
-		default:
-			return RowSchemaFastProjection{}, false
+		colDef := schema.Columns[colIdx]
+		if isDocConstraints {
+			if !isSafeDocConstraintFastProjCol(colDef) {
+				return RowSchemaFastProjection{}, false
+			}
+		} else {
+			switch colDef.Type {
+			case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
+			default:
+				return RowSchemaFastProjection{}, false
+			}
 		}
 		slots[i] = compiled.colToSorted[colIdx]
 	}
@@ -2425,41 +2563,99 @@ func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, sch
 	}, true
 }
 
+func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, schema *RowSchema, colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
+	compiled, err := c.compiledRowSchema()
+	if err != nil || compiled == nil {
+		return RowSchemaFastProjection{}, false
+	}
+	return c.buildRowSchemaFastProjectionWithCompiled(rowTplID, compiled, schema, false, colNames, slotBuf)
+}
+
+func (c *Collection) loadRowTemplateID() uint64 {
+	if tid := c.rowTemplateID.Load(); tid != 0 {
+		return tid
+	}
+	if rtc := c.rowTemplateCache; rtc != nil {
+		if tid := rtc.rowTemplateID.Load(); tid != 0 {
+			c.rowTemplateID.Store(tid)
+			return tid
+		}
+	}
+	return 0
+}
+
 // BuildRowSchemaFastProjection compiles a zero-allocation stateless fast
-// projection for top-level non-JSON RowSchema columns when the collection's
-// canonical rowTemplateID is warm (without requiring OrderedPrimaryKeyIDs).
+// projection for top-level non-JSON RowSchema columns (or lossless
+// DocumentConstraints{OrderedPrimaryKeyIDs: true} columns with plain names)
+// when the collection's canonical rowTemplateID is warm.
 // slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
 func (c *Collection) BuildRowSchemaFastProjection(colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
 	if c == nil || len(colNames) == 0 {
 		return RowSchemaFastProjection{}, false
 	}
-	rowTplID := c.rowTemplateID.Load()
+	rowTplID := c.loadRowTemplateID()
 	if rowTplID == 0 {
 		return RowSchemaFastProjection{}, false
 	}
 	meta := c.currentMeta()
-	schema := meta.Options.RowSchema
-	if schema == nil || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
 		return RowSchemaFastProjection{}, false
 	}
-	return c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+	if schema := meta.Options.RowSchema; schema != nil {
+		return c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs && len(dc.Columns) > 0 {
+		compiled, ok := compileDocConstraintsCached(dc)
+		if !ok {
+			return RowSchemaFastProjection{}, false
+		}
+		return c.buildRowSchemaFastProjectionWithCompiled(rowTplID, compiled, &compiled.schema, true, colNames, slotBuf)
+	}
+	return RowSchemaFastProjection{}, false
 }
 
 // BuildRowSchemaFastProjectionWithPK compiles a zero-allocation stateless fast
-// projection for top-level non-JSON RowSchema columns when the collection's
-// canonical rowTemplateID is warm and OrderedPrimaryKeyIDs is enabled.
+// projection for top-level non-JSON RowSchema columns (or lossless
+// DocumentConstraints{OrderedPrimaryKeyIDs: true} columns with plain names)
+// when the collection's canonical rowTemplateID is warm and OrderedPrimaryKeyIDs
+// is enabled.
 // slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
 func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotBuf []int) (RowSchemaFastProjection, RowColumnDef, bool) {
 	if c == nil || len(colNames) == 0 {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
-	rowTplID := c.rowTemplateID.Load()
+	rowTplID := c.loadRowTemplateID()
 	if rowTplID == 0 {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
 	meta := c.currentMeta()
-	schema := meta.Options.RowSchema
-	if schema == nil || !schema.OrderedPrimaryKeyIDs || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	var (
+		compiled         *compiledRowSchema
+		schema           *RowSchema
+		isDocConstraints bool
+	)
+	if rs := meta.Options.RowSchema; rs != nil {
+		if !rs.OrderedPrimaryKeyIDs {
+			return RowSchemaFastProjection{}, RowColumnDef{}, false
+		}
+		var err error
+		compiled, err = c.compiledRowSchema()
+		if err != nil || compiled == nil {
+			return RowSchemaFastProjection{}, RowColumnDef{}, false
+		}
+		schema = rs
+	} else if dc := meta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs && len(dc.Columns) > 0 {
+		var ok bool
+		compiled, ok = compileDocConstraintsCached(dc)
+		if !ok {
+			return RowSchemaFastProjection{}, RowColumnDef{}, false
+		}
+		schema = &compiled.schema
+		isDocConstraints = true
+	} else {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
 	var pkCol RowColumnDef
@@ -2475,7 +2671,10 @@ func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotB
 	if !hasPK {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
-	fp, ok := c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+	if isDocConstraints && !isSafeDocConstraintFastProjName(pkCol.Name) {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	fp, ok := c.buildRowSchemaFastProjectionWithCompiled(rowTplID, compiled, schema, isDocConstraints, colNames, slotBuf)
 	if !ok {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}

@@ -646,7 +646,17 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 	perWorkerBudget := totalBudget / int64(workers)
 	maxPerWorker := int64(defaultGlobalSortMergeMemoryBudgetBytes)
 	if totalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
-		maxPerWorker = maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
+		// Smoothly ramp the automatic per-worker ceiling from 512 MiB at
+		// totalBudget = 2.5 GiB to 2 GiB at totalBudget = 8 GiB (64 GiB host)
+		// so a 1-bucket compaction never jumps 4x across the 2.5 GiB threshold:
+		//   (2048 MiB - 512 MiB) / (8192 MiB - 2560 MiB) = 1536 / 5632 = 3 / 11.
+		const rampSpan = int64(8<<30) - maxGlobalSortPhase3AutoTotalBudgetBytes
+		excess := totalBudget - maxGlobalSortPhase3AutoTotalBudgetBytes
+		if excess >= rampSpan {
+			maxPerWorker = maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
+		} else {
+			maxPerWorker += (excess * 3) / 11
+		}
 	}
 	if perWorkerBudget > maxPerWorker {
 		perWorkerBudget = maxPerWorker

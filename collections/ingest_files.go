@@ -565,16 +565,34 @@ func resolveIngestWideBulkAutoBudgetCapWithInputs(hostMemBytes, goMemLimitBytes 
 	return capBytes
 }
 
-func detectIngestEffectiveHostMemoryBytes() int64 {
-	hostMem := detectHostMemoryBytes()
-	if cgroupMem := detectGlobalSortCgroupMemoryLimitBytes(); cgroupMem > 0 && (hostMem <= 0 || cgroupMem < hostMem) {
-		return cgroupMem
-	}
-	return hostMem
+func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool) int64 {
+	return computeIngestBudgetLimitWithMemoryInputs(
+		normOpts,
+		colCount,
+		canBulkAtomicCommit,
+		detectHostMemoryBytes(),
+		detectGlobalSortCgroupMemoryLimitBytes(),
+		debug.SetMemoryLimit(-1),
+	)
 }
 
-func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool) int64 {
-	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, detectIngestEffectiveHostMemoryBytes(), debug.SetMemoryLimit(-1))
+func computeIngestBudgetLimitWithMemoryInputs(
+	normOpts IngestFilesOptions,
+	colCount int,
+	canBulkAtomicCommit bool,
+	hostMemBytes, cgroupMemLimitBytes, goMemLimitBytes int64,
+) int64 {
+	effHostMem := hostMemBytes
+	effMemLimit := goMemLimitBytes
+	if cgroupMemLimitBytes > 0 {
+		if effHostMem <= 0 || cgroupMemLimitBytes < effHostMem {
+			effHostMem = cgroupMemLimitBytes
+		}
+		if effMemLimit <= 0 || effMemLimit == math.MaxInt64 || cgroupMemLimitBytes < effMemLimit {
+			effMemLimit = cgroupMemLimitBytes
+		}
+	}
+	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, effHostMem, effMemLimit)
 }
 
 func computeIngestBudgetLimitWithInputs(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool, hostMemBytes, goMemLimitBytes int64) int64 {
@@ -625,6 +643,15 @@ func computeIngestBudgetLimitWithInputs(normOpts IngestFilesOptions, colCount in
 			if budgetLimit > maxBulkAutoBudget {
 				budgetLimit = maxBulkAutoBudget
 			}
+		}
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		memLimitCap := goMemLimitBytes / 4
+		if memLimitCap < ingestCompactMinWorkerBatchBytes {
+			memLimitCap = ingestCompactMinWorkerBatchBytes
+		}
+		if budgetLimit > memLimitCap {
+			budgetLimit = memLimitCap
 		}
 	}
 	return budgetLimit

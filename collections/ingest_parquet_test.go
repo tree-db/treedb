@@ -5545,21 +5545,38 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 		t.Fatalf("wide 16-worker 16GiB queue caps commit=%d release=%d, want %d/%d", w16Pol16GiB.commitChCap, w16Pol16GiB.releaseChCap, ingestCompactWideCommitChCap, ingestCompactReleaseChCap)
 	}
 
-	// Wide schema (105 cols) with 16 workers on 32 GiB host smoothly scales up
-	// to full 16 * 96 MiB = 1.5 GiB live budget and commitChCap=8.
-	w16Budget32GiB := computeIngestBudgetLimitWithInputs(w16Opts, 105, true, host32GiB, math.MaxInt64)
-	if want32 := w16Opts.TargetBatchBytes * 16; w16Budget32GiB != want32 {
-		t.Fatalf("wide 16-worker 32GiB budgetLimit=%d, want %d", w16Budget32GiB, want32)
+	// Wide schema (105 cols) with 16 workers on 32 GiB 64-bit host smoothly scales
+	// up to full 16 * 96 MiB = 1.5 GiB live budget and commitChCap=8.
+	if strconv.IntSize >= 64 {
+		w16Budget32GiB := computeIngestBudgetLimitWithInputs(w16Opts, 105, true, host32GiB, math.MaxInt64)
+		if want32 := w16Opts.TargetBatchBytes * 16; w16Budget32GiB != want32 {
+			t.Fatalf("wide 16-worker 32GiB budgetLimit=%d, want %d", w16Budget32GiB, want32)
+		}
+		w16Pol32GiB := computeIngestCompactMemoryPolicy(w16Opts, 16, 105, w16Budget32GiB)
+		if w16Pol32GiB.workerBatchBytes != w16Opts.TargetBatchBytes {
+			t.Fatalf("wide 16-worker 32GiB workerBatchBytes=%d, want %d", w16Pol32GiB.workerBatchBytes, w16Opts.TargetBatchBytes)
+		}
+		if w16Pol32GiB.poolMaxTotalRetainBytes != w16Budget32GiB/2 {
+			t.Fatalf("wide 16-worker 32GiB poolMaxTotalRetainBytes=%d, want %d", w16Pol32GiB.poolMaxTotalRetainBytes, w16Budget32GiB/2)
+		}
+		if w16Pol32GiB.commitChCap != 8 || w16Pol32GiB.releaseChCap != ingestCompactReleaseChCap {
+			t.Fatalf("wide 16-worker 32GiB queue caps commit=%d release=%d, want 8/%d", w16Pol32GiB.commitChCap, w16Pol32GiB.releaseChCap, ingestCompactReleaseChCap)
+		}
 	}
-	w16Pol32GiB := computeIngestCompactMemoryPolicy(w16Opts, 16, 105, w16Budget32GiB)
-	if w16Pol32GiB.workerBatchBytes != w16Opts.TargetBatchBytes {
-		t.Fatalf("wide 16-worker 32GiB workerBatchBytes=%d, want %d", w16Pol32GiB.workerBatchBytes, w16Opts.TargetBatchBytes)
+
+	// Tight container cgroup limit (256 MiB, no GOMEMLIMIT) must bound both wide
+	// and narrow automatic ingest budgets to cgroup/4 = 64 MiB.
+	const cgroup256MiB = int64(256) << 20
+	if got := computeIngestBudgetLimitWithMemoryInputs(w16Opts, 105, true, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {
+		t.Fatalf("wide 16-worker 256MiB-cgroup budgetLimit=%d, want %d", got, int64(64<<20))
 	}
-	if w16Pol32GiB.poolMaxTotalRetainBytes != w16Budget32GiB/2 {
-		t.Fatalf("wide 16-worker 32GiB poolMaxTotalRetainBytes=%d, want %d", w16Pol32GiB.poolMaxTotalRetainBytes, w16Budget32GiB/2)
+	if got := computeIngestBudgetLimitWithMemoryInputs(defaultOpts, 8, true, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {
+		t.Fatalf("narrow 8-worker 256MiB-cgroup budgetLimit=%d, want %d", got, int64(64<<20))
 	}
-	if w16Pol32GiB.commitChCap != 8 || w16Pol32GiB.releaseChCap != ingestCompactReleaseChCap {
-		t.Fatalf("wide 16-worker 32GiB queue caps commit=%d release=%d, want 8/%d", w16Pol32GiB.commitChCap, w16Pol32GiB.releaseChCap, ingestCompactReleaseChCap)
+	singleCgroupOpts := defaultOpts
+	singleCgroupOpts.Workers = 1
+	if got := computeIngestBudgetLimitWithMemoryInputs(singleCgroupOpts, 8, false, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {
+		t.Fatalf("single-worker 256MiB-cgroup budgetLimit=%d, want %d", got, int64(64<<20))
 	}
 
 	// compactParquetRowHint must stay well above 4096 (no Wave C doubling regression)

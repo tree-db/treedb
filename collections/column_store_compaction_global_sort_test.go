@@ -2261,16 +2261,41 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 			Owner:      TypedStorageOwnerColumnPart,
 		}
 	}
-	// High-memory host (16 cores, 8 GiB raw auto budget) must clamp to
+	// <= 20 GiB host (16 cores, 5 GiB raw auto budget) must clamp to
 	// maxGlobalSortPhase3AutoTotalBudgetBytes (2.5 GiB) -> 4 workers, >= 512 MiB each.
 	workers, perWorker := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
-		0, 80, 16, 0, 8<<30, wideCols, 131072,
+		0, 80, 16, 0, 5<<30, wideCols, 131072,
 	)
 	if workers < 1 || workers > 4 {
-		t.Fatalf("high-RAM wide auto Phase 3 bucketWorkers=%d, want in [1,4]", workers)
+		t.Fatalf("<=20GiB wide auto Phase 3 bucketWorkers=%d, want in [1,4]", workers)
 	}
 	if perWorker < (512 << 20) {
-		t.Fatalf("high-RAM wide auto Phase 3 perWorkerBudget=%d, want >= 512 MiB", perWorker)
+		t.Fatalf("<=20GiB wide auto Phase 3 perWorkerBudget=%d, want >= 512 MiB", perWorker)
+	}
+	// 32 GiB host (16 cores, 8 GiB raw auto budget -> 4 GiB Phase 3 total) scales
+	// smoothly past 4 workers with > 512 MiB per worker.
+	w32, perW32 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 80, 16, 0, 8<<30, wideCols, 131072,
+	)
+	if w32 < 5 || w32 > 16 {
+		t.Fatalf("32GiB wide auto Phase 3 bucketWorkers=%d, want in [5,16]", w32)
+	}
+	if perW32 <= (512 << 20) {
+		t.Fatalf("32GiB wide auto Phase 3 perWorkerBudget=%d, want > 512 MiB", perW32)
+	}
+	// Continuity guard: with a single non-empty bucket, crossing 5 GiB raw auto
+	// budget by 2 bytes must not abruptly jump the per-worker cap from 512 MiB to 2 GiB.
+	_, singleAtCut := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 1, 16, 0, 5<<30, wideCols, 131072,
+	)
+	_, singleJustAbove := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 1, 16, 0, (5<<30)+2, wideCols, 131072,
+	)
+	if singleAtCut != defaultGlobalSortMergeMemoryBudgetBytes {
+		t.Fatalf("single-bucket at 5GiB rawAuto=%d, want %d", singleAtCut, int64(defaultGlobalSortMergeMemoryBudgetBytes))
+	}
+	if singleJustAbove != defaultGlobalSortMergeMemoryBudgetBytes {
+		t.Fatalf("single-bucket at 5GiB+2 rawAuto=%d, want smooth %d (no jump)", singleJustAbove, int64(defaultGlobalSortMergeMemoryBudgetBytes))
 	}
 	// Constrained host (e.g. GOMEMLIMIT=1GiB -> ~341 MiB raw auto budget) must
 	// drop to 1 worker and stay within the constrained budget.

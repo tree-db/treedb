@@ -1868,14 +1868,14 @@ func radixSelChunkCap(maxMem int64, workers int) int {
 	}
 	const intBytes = int64(unsafe.Sizeof(int(0)))
 	perWorkerSelBytes := (maxMem / 8) / int64(workers)
-	capRows := int(perWorkerSelBytes / intBytes)
+	capRows := perWorkerSelBytes / intBytes
 	if capRows < 1 {
 		return -1
 	}
 	if capRows > 4096 {
-		return 4096
+		capRows = 4096
 	}
-	return capRows
+	return int(capRows)
 }
 
 // planRadixSelectionBudget reserves bounded Phase-1 selection-buffer memory
@@ -1890,13 +1890,13 @@ func planRadixSelectionBudget(maxMem int64, workers int, needsSelection bool) (e
 	}
 	const intBytes = int64(unsafe.Sizeof(int(0)))
 	selBudget := maxMem / 8
-	maxWorkers := int(selBudget / intBytes)
+	maxWorkers := selBudget / intBytes
 	if maxWorkers < 1 {
 		return 0, 0, 0, ErrMemoryLimitExceeded
 	}
 	effWorkers = workers
-	if effWorkers > maxWorkers {
-		effWorkers = maxWorkers
+	if int64(effWorkers) > maxWorkers {
+		effWorkers = int(maxWorkers)
 	}
 	selChunkCap = radixSelChunkCap(maxMem, effWorkers)
 	if selChunkCap < 1 {

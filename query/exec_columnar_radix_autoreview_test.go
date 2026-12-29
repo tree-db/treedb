@@ -2359,6 +2359,14 @@ func TestRadixSelectionBudget_ClampsWorkersAndAccountsZeroCopySlab(t *testing.T)
 		t.Fatalf("planRadixSelectionBudget(tiny) err = %v, want ErrMemoryLimitExceeded", err)
 	}
 
+	// Large 64 GiB budget must not overflow int on 32-bit platforms before clamping.
+	if w64, c64, m64, err := planRadixSelectionBudget(int64(64)<<30, 1, true); err != nil || w64 != 1 || c64 != 4096 || m64 != 4096*intBytes {
+		t.Fatalf("planRadixSelectionBudget(64GiB, 1, true) = (%d, %d, %d, %v), want (1, 4096, %d, nil)", w64, c64, m64, err, 4096*intBytes)
+	}
+	if c64 := radixSelChunkCap(int64(64)<<30, 1); c64 != 4096 {
+		t.Fatalf("radixSelChunkCap(64GiB, 1) = %d, want 4096", c64)
+	}
+
 	// Unbounded or non-selection plans do not clamp workers or reserve selection bytes.
 	if w0, c0, m0, err := planRadixSelectionBudget(0, 16, true); err != nil || w0 != 16 || c0 != 0 || m0 != 0 {
 		t.Fatalf("planRadixSelectionBudget(0, 16, true) = (%d, %d, %d, %v), want (16, 0, 0, nil)", w0, c0, m0, err)

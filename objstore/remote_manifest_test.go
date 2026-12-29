@@ -3290,3 +3290,208 @@ func (b *weakStatVRBackend) Stat(ctx context.Context, key string) (ObjectMeta, e
 	}
 	return meta, err
 }
+
+type routedUnsupSVRangeBackend struct {
+	*MemoryBackend
+	svCalls int
+}
+
+func (b *routedUnsupSVRangeBackend) GetRangeVerifiedRouted(context.Context, string, int64, int64, int64, string) (RangeResponse, error) {
+	return RangeResponse{}, errors.ErrUnsupported
+}
+func (b *routedUnsupSVRangeBackend) SelfVerifiesRange() bool { return true }
+func (b *routedUnsupSVRangeBackend) GetRangeVerified(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.svCalls++
+	return b.MemoryBackend.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+}
+
+func TestReview6543182144_EdgeCases(t *testing.T) {
+	// 1. PRRT_kwDOWSOVKs7J9lmz: retryVerifiedRangeIfMissingStrongETag falls through
+	// from routed ErrUnsupported to SelfVerifyingRangeBackend + VerifiedRangeBackend.
+	t.Run("retry_range_routed_unsup_falls_through_to_sv", func(t *testing.T) {
+		ctx := context.Background()
+		data := []byte("retry-routed-unsup-sv")
+		sha := sha256HexBytes(data)
+		b := &routedUnsupSVRangeBackend{MemoryBackend: NewMemoryBackend()}
+		wantETag, err := b.PutIfAbsent(ctx, "seg", data, "application/octet-stream")
+		if err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		got, err := retryVerifiedRangeIfMissingStrongETag(ctx, b, "seg", int64(len(data)), sha, "", true)
+		if err != nil || got != wantETag || b.svCalls != 1 {
+			t.Fatalf("got=(%q, %v) svCalls=%d, want (%q, nil, 1)", got, err, b.svCalls, wantETag)
+		}
+	})
+
+	// 2. PRRT_kwDOWSOVKs7J9lm7 + cross-file gc.go: transient recovery error with
+	// active caller ctx still triggers detached lease cleanup in publish and GC.
+	t.Run("transient_lease_recovery_error_cleans_up", func(t *testing.T) {
+		seed := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-trans-seed",
+			MetaFile:      "snapshots/snap-trans-seed/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("tseed")),
+			MetaBytes:     int64(len("tseed")),
+		}
+		transient := errors.New("transient GET 503")
+		for _, mode := range []string{"publish", "gc"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx := context.Background()
+				base := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+				etag, err := PublishManifestConditional(ctx, base, "pfx", seed, "")
+				if err != nil {
+					t.Fatalf("seed PublishManifestConditional: %v", err)
+				}
+				hooked := &hookBeforeLeaseRecoverBackend{gcGetWithETagOnlyMissingETagBackend: base, getErr: transient}
+				if mode == "publish" {
+					m2 := &SnapshotManifest{
+						SchemaVersion: SnapshotManifestSchemaVersion,
+						SnapshotID:    "snap-trans-2",
+						MetaFile:      "snapshots/snap-trans-2/meta.tar.zst",
+						MetaSHA256:    sha256HexBytes([]byte("tm2")),
+						MetaBytes:     int64(len("tm2")),
+					}
+					if _, err := PublishManifestConditional(ctx, hooked, "pfx", m2, etag); !errors.Is(err, transient) {
+						t.Fatalf("err=%v, want transient error %v", err, transient)
+					}
+				} else {
+					if _, err := GarbageCollectRemote(ctx, hooked, "pfx", GCOptions{KeepRecentSnapshots: 1}); !errors.Is(err, transient) {
+						t.Fatalf("err=%v, want transient error %v", err, transient)
+					}
+				}
+				if hooked.putIfMatchCount != 2 {
+					t.Fatalf("putIfMatchCount=%d, want 2 (acquire + detached cleanup)", hooked.putIfMatchCount)
+				}
+				raw, err := base.inner.Get(ctx, "pfx/"+DefaultManifestFileName)
+				if err != nil {
+					t.Fatalf("Get pointer: %v", err)
+				}
+				var got SnapshotManifest
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatalf("Unmarshal pointer: %v", err)
+				}
+				if got.GCLeaseID != "" {
+					t.Fatalf("expected detached cleanup to release lease, got GCLeaseID=%q", got.GCLeaseID)
+				}
+			})
+		}
+	})
+
+	// 3. Cross-file manifest.go: all 3 final-pointer paths preserve
+	// errors.Is(err, ErrConditionalPutMissingETag) on recovery failure.
+	t.Run("final_pointer_recovery_failure_preserves_missing_etag_sentinel", func(t *testing.T) {
+		ctx := context.Background()
+		transient := errors.New("transient recovery failure")
+
+		// (a) Initial pointer PutIfAbsent
+		base1 := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+		b1 := &hookBeforePtrRecoverBackend{gcGetWithETagOnlyMissingETagBackend: base1, failOn: "PutIfAbsent", getErr: transient}
+		m1 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-ptr-err-1",
+			MetaFile:      "snapshots/snap-ptr-err-1/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("pe1")),
+			MetaBytes:     int64(len("pe1")),
+		}
+		if _, err := PublishManifestConditional(ctx, b1, "pfx", m1, ""); !errors.Is(err, ErrConditionalPutMissingETag) || !errors.Is(err, transient) {
+			t.Fatalf("initial pointer err=%v, want both ErrConditionalPutMissingETag and transient", err)
+		}
+
+		// (b) Existing-version fast-path PutIfMatch
+		base2 := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+		etag2, err := PublishManifestConditional(ctx, base2, "pfx", m1, "")
+		if err != nil {
+			t.Fatalf("seed fast-path: %v", err)
+		}
+		b2 := &hookBeforePtrRecoverBackend{gcGetWithETagOnlyMissingETagBackend: base2, failOn: "PutIfMatch", failCount: 1, getErr: transient}
+		if _, err := PublishManifestConditional(ctx, b2, "pfx", m1, etag2); !errors.Is(err, ErrConditionalPutMissingETag) || !errors.Is(err, transient) {
+			t.Fatalf("fast-path pointer err=%v, want both ErrConditionalPutMissingETag and transient", err)
+		}
+
+		// (c) Fenced final pointer PutIfMatch (lease acquire recovers; final commit recovery fails)
+		base3 := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+		etag3, err := PublishManifestConditional(ctx, base3, "pfx", m1, "")
+		if err != nil {
+			t.Fatalf("seed fenced: %v", err)
+		}
+		m2 := &SnapshotManifest{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			SnapshotID:    "snap-ptr-err-2",
+			MetaFile:      "snapshots/snap-ptr-err-2/meta.tar.zst",
+			MetaSHA256:    sha256HexBytes([]byte("pe2")),
+			MetaBytes:     int64(len("pe2")),
+		}
+		b3 := &hookBeforePtrRecoverBackend{gcGetWithETagOnlyMissingETagBackend: base3, failOn: "PutIfMatch", failAtMatch: 2, getErr: transient}
+		if _, err := PublishManifestConditional(ctx, b3, "pfx", m2, etag3); !errors.Is(err, ErrConditionalPutMissingETag) || !errors.Is(err, transient) {
+			t.Fatalf("fenced final pointer err=%v, want both ErrConditionalPutMissingETag and transient", err)
+		}
+	})
+}
+
+type hookBeforeLeaseRecoverBackend struct {
+	*gcGetWithETagOnlyMissingETagBackend
+	failOnce atomic.Bool
+	getErr   error
+}
+
+func (b *hookBeforeLeaseRecoverBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
+		return "", err
+	}
+	b.putIfMatchCount++
+	if b.putIfMatchCount == 1 {
+		b.failOnce.Store(true)
+	}
+	return "", ErrConditionalPutMissingETag
+}
+
+func (b *hookBeforeLeaseRecoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.HasSuffix(key, "/"+DefaultManifestFileName) && b.failOnce.CompareAndSwap(true, false) {
+		return nil, "", b.getErr
+	}
+	return b.gcGetWithETagOnlyMissingETagBackend.GetWithETag(ctx, key)
+}
+
+type hookBeforePtrRecoverBackend struct {
+	*gcGetWithETagOnlyMissingETagBackend
+	failOn      string
+	failCount   int
+	failAtMatch int
+	matchesSeen int
+	failNext    atomic.Bool
+	getErr      error
+}
+
+func (b *hookBeforePtrRecoverBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	etag, err := b.inner.PutIfAbsent(ctx, key, data, ct)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(key, "/"+DefaultManifestFileName) {
+		if b.failOn == "PutIfAbsent" {
+			b.failNext.Store(true)
+		}
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, nil
+}
+
+func (b *hookBeforePtrRecoverBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
+		return "", err
+	}
+	b.matchesSeen++
+	if b.failOn == "PutIfMatch" {
+		if (b.failCount > 0 && b.matchesSeen == b.failCount) || (b.failAtMatch > 0 && b.matchesSeen == b.failAtMatch) {
+			b.failNext.Store(true)
+		}
+	}
+	return "", ErrConditionalPutMissingETag
+}
+
+func (b *hookBeforePtrRecoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.HasSuffix(key, "/"+DefaultManifestFileName) && b.failNext.CompareAndSwap(true, false) {
+		return nil, "", b.getErr
+	}
+	return b.gcGetWithETagOnlyMissingETagBackend.GetWithETag(ctx, key)
+}

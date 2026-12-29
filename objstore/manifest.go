@@ -316,29 +316,27 @@ func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullK
 	if !requireETag || expectedSize <= 0 || isStrongETag(etag) {
 		return etag, nil
 	}
-	switch v := b.(type) {
-	case *HTTPBackend:
+	if hb, ok := b.(*HTTPBackend); ok {
 		return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
-			return v.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+			return hb.GetRangeVerified(c, fullKey, off, n, total, wantETag)
 		})
-	case RoutedVerifiedRangeBackend:
-		rETag, rErr := verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
-			return v.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
-		})
-		if errors.Is(rErr, errors.ErrUnsupported) {
-			return etag, nil
-		}
-		return rETag, rErr
-	default:
-		if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
-			if vr, ok := b.(VerifiedRangeBackend); ok {
-				return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
-					return vr.GetRangeVerified(c, fullKey, off, n, total, wantETag)
-				})
-			}
-		}
-		return etag, nil
 	}
+	if rvr, ok := b.(RoutedVerifiedRangeBackend); ok {
+		rETag, rErr := verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return rvr.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
+		})
+		if !errors.Is(rErr, errors.ErrUnsupported) {
+			return rETag, rErr
+		}
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		if vr, ok := b.(VerifiedRangeBackend); ok {
+			return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+				return vr.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+			})
+		}
+	}
+	return etag, nil
 }
 
 func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.ReadCloser, etag string, expectedSize int64, expectedSHA string) (string, error) {
@@ -2662,7 +2660,12 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, versionedJSON)
+			var recErr error
+			newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, versionedJSON)
+			if recErr != nil {
+				return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
+			}
+			return newETag, nil
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2730,7 +2733,12 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
+			var recErr error
+			newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
+			if recErr != nil {
+				return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
+			}
+			return newETag, nil
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2781,7 +2789,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
 		pubFenceETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, fencedCurJSON)
-		if err != nil && ctx != nil && ctx.Err() != nil {
+		if err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			cleanupCommittedLease(cleanupCtx, backend, authBackend, authGWE, pointerKey, fencedCurJSON, unfencedCurJSON)
 			cancel()
@@ -2831,9 +2839,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
 		committed = true
-		newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
-		if err != nil {
-			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+		var recErr error
+		newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
+		if recErr != nil {
+			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
 		}
 		return newETag, nil
 	}
@@ -2845,9 +2854,9 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 }
 
 // cleanupCommittedLease performs a bounded detached release of a lease whose
-// acquiring CAS committed without returning an ETag when caller cancellation
-// interrupted ETag recovery. It verifies exact fenced bytes and a strong ETag
-// before issuing the unfenced CAS write.
+// acquiring CAS committed without returning an ETag when ETag recovery failed.
+// It verifies exact fenced bytes and a strong ETag before issuing the unfenced
+// CAS write.
 func cleanupCommittedLease(cleanupCtx context.Context, cb ConditionalBackend, authBackend Backend, authGWE GetWithETagBackend, key string, fencedJSON, unfencedJSON []byte) {
 	fenceETag, recErr := recoverCommittedPointerETagWithGetter(cleanupCtx, authBackend, authGWE, key, fencedJSON)
 	if recErr != nil {

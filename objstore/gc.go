@@ -627,7 +627,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
 		if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
 			fencedETag, fenceErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, gwe, liveManifestKey, fencedJSON)
-			if fenceErr != nil && ctx != nil && ctx.Err() != nil {
+			if fenceErr != nil {
 				cleanupCtx, cancel := dst.WithTimeout(world, context.WithoutCancel(ctx), 10*time.Second)
 				cleanupCommittedLease(cleanupCtx, cb, authBackend, gwe, liveManifestKey, fencedJSON, unfencedJSON)
 				cancel()

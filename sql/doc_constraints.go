@@ -466,15 +466,22 @@ func applyTemplateV1JSONUpdateBatch(
 	ops []compiledUpdateOp,
 	domChecks []docDomainIncCheck,
 ) ([]collections.UpdateBatchResult, error) {
-	colName := col.Meta().Name
-	volatile := hasVolatileDefaultOps(ops)
-	if !volatile && hasDeferredDefaultOps(ops) {
-		var err error
-		ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
-		if err != nil {
-			return nil, err
-		}
+	allOps := make([][]compiledUpdateOp, len(ids))
+	for i := range ids {
+		allOps[i] = ops
 	}
+	return applyTemplateV1JSONUpdateBatchPerRow(ctx, mgr, col, ids, allOps, domChecks)
+}
+
+func applyTemplateV1JSONUpdateBatchPerRow(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	allOps [][]compiledUpdateOp,
+	domChecks []docDomainIncCheck,
+) ([]collections.UpdateBatchResult, error) {
+	colName := col.Meta().Name
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
 		return nil, err
@@ -482,6 +489,7 @@ func applyTemplateV1JSONUpdateBatch(
 	defer func() { _ = mat.Close() }()
 	items := make([]collections.UpdateBatchItem, len(ids))
 	for i, id := range ids {
+		rowBaseOps := allOps[i]
 		items[i] = collections.UpdateBatchItem{
 			DocumentID: id,
 			Update: func(current []byte) ([]byte, bool, error) {
@@ -489,10 +497,10 @@ func applyTemplateV1JSONUpdateBatch(
 				if mErr != nil {
 					return nil, false, mErr
 				}
-				rowOps := ops
-				if volatile {
+				rowOps := rowBaseOps
+				if hasDeferredDefaultOps(rowOps) {
 					var vErr error
-					rowOps, vErr = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+					rowOps, vErr = materializeDeferredDefaultOps(ctx, mgr, colName, rowOps)
 					if vErr != nil {
 						return nil, false, vErr
 					}

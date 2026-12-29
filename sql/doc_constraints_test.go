@@ -2161,6 +2161,44 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("tx Commit trig_ser: %v", err)
 				}
 			}
+
+			// #39 (PRRT_kwDOWSOVKs7J1nSL [P1]): Concurrent domain inc + volatile DEFAULT never violates CHECK (VALUE >= 0).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dom_vol_conc (id BIGINT PRIMARY KEY, v nonneg_d NOT NULL, s BIGINT NOT NULL DEFAULT nextval('dom_vol_seq_%s')) ENGINE = document%s`, tc.name, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dom_vol_conc: %v", err)
+			}
+			for _, returning := range []bool{false, true} {
+				if _, err := db.ExecContext(ctx, `DELETE FROM dom_vol_conc WHERE id = 1`); err != nil {
+					t.Fatalf("DELETE dom_vol_conc: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO dom_vol_conc (id, v) VALUES (1, 1)`); err != nil {
+					t.Fatalf("seed dom_vol_conc: %v", err)
+				}
+				const nWorkers = 8
+				var wg sync.WaitGroup
+				for g := 0; g < nWorkers; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for retry := 0; retry < 32; retry++ {
+							var uErr error
+							if returning {
+								var ret int64
+								uErr = db.QueryRowContext(ctx, `UPDATE dom_vol_conc SET v = v - 1, s = DEFAULT WHERE id = 1 RETURNING v`).Scan(&ret)
+							} else {
+								_, uErr = db.ExecContext(ctx, `UPDATE dom_vol_conc SET v = v - 1, s = DEFAULT WHERE id = 1`)
+							}
+							if uErr == nil || !strings.Contains(strings.ToLower(uErr.Error()), "concurrent modification") {
+								break
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				var finalV int64
+				if err := db.QueryRowContext(ctx, `SELECT v FROM dom_vol_conc WHERE id = 1`).Scan(&finalV); err != nil || finalV < 0 {
+					t.Fatalf("dom_vol_conc.v (returning=%v) after concurrent volatile DEFAULT decrements = %d err=%v, want >= 0", returning, finalV, err)
+				}
+			}
 		})
 	}
 }

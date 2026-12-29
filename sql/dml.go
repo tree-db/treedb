@@ -1357,6 +1357,36 @@ func applyUpdateMultiRowAtomic(
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, ids, allOps)
 		}
 		var stats UpdateStats
+		var domChecks []docDomainIncCheck
+		needLockedJSON := false
+		for _, rowOps := range allOps {
+			if hasUint64DocIncOp(rowOps) {
+				needLockedJSON = true
+			}
+			rowDC, dcErr := loadDocDomainIncChecks(ctx, mgr, col, rowOps)
+			if dcErr != nil {
+				return 0, stats, dcErr
+			}
+			if len(rowDC) > 0 {
+				needLockedJSON = true
+				domChecks = append(domChecks, rowDC...)
+			}
+		}
+		if needLockedJSON {
+			results, err := applyTemplateV1JSONUpdateBatchPerRow(ctx, mgr, col, ids, allOps, domChecks)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.JSONPatchUsed += int64(len(ids))
+			stats.ChunksExecuted = 1
+			var matched int64
+			for _, r := range results {
+				if r.Matched {
+					matched++
+				}
+			}
+			return matched, stats, nil
+		}
 		items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
 		var noopMatched int64
 		colName := col.Meta().Name
@@ -1436,13 +1466,18 @@ func applyUpdateMultiRowAtomic(
 					return 0, stats, uErr
 				}
 			}
+			rowDomChecks, dcErr := loadDocDomainIncChecks(ctx, mgr, col, rowOps)
+			if dcErr != nil {
+				_ = tx.Abort()
+				return 0, stats, dcErr
+			}
 			if format == collections.DocumentFormatBSON {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, rowOps)
+					return patchBSONDocumentWithDomainChecks(ctx, current, rowOps, rowDomChecks)
 				})
 			} else {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, rowOps)
+					return patchJSONDocumentWithDomainChecks(ctx, current, rowOps, rowDomChecks)
 				})
 				if uErr == nil {
 					stats.JSONPatchUsed++
@@ -1487,6 +1522,25 @@ func applyUpdateTemplateV1VolatileDefaults(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
+	domChecks, err := loadDocDomainIncChecks(ctx, mgr, col, ops)
+	if err != nil {
+		return 0, stats, err
+	}
+	if hasUint64DocIncOp(ops) || len(domChecks) > 0 {
+		results, err := applyTemplateV1JSONUpdateBatch(ctx, mgr, col, ids, ops, domChecks)
+		if err != nil {
+			return 0, stats, err
+		}
+		stats.JSONPatchUsed += int64(len(ids))
+		stats.ChunksExecuted = 1
+		var matched int64
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+	}
 	items, noopMatched, err := buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
 	if err != nil {
 		return 0, stats, err

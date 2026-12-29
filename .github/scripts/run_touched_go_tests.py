@@ -409,6 +409,8 @@ def _run_git(repo_root: str, args: list[str], check: bool = True) -> subprocess.
         ["git", *args],
         cwd=repo_root,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=check,
     )
@@ -610,13 +612,17 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
             base_src = _run_git(repo_root, ["show", f"{merge_base}:{old_posix}"], check=False).stdout
             same_tags = _extract_build_constraint_lines(base_src) == _extract_build_constraint_lines(src)
             if same_pkg and same_suffix and same_tags and not _is_excluded_test_path(old_posix):
-                if status == "R100":
+                old_oid = _run_git(repo_root, ["rev-parse", f"{merge_base}:{old_posix}"], check=False).stdout.strip()
+                new_oid = _run_git(repo_root, ["rev-parse", f"{head_sha}:{rel_posix}"], check=False).stdout.strip()
+                if old_oid and old_oid == new_oid:
                     matched: set[str] = set()
                 else:
                     diff_out = _run_git(
                         repo_root,
                         [
                             "diff",
+                            "--text",
+                            "--no-textconv",
                             "-U0",
                             "-M",
                             f"{merge_base}..{head_sha}",
@@ -631,11 +637,20 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                 # Moved into a new package, renamed from non-test file, or filename/header
                 # build constraint changed -> run all runnable tests in file.
                 matched = {fn.name for fn in funcs}
+        elif status == "A":
+            # Newly added *_test.go file: select all runnable tests directly (and
+            # always retain the file in the plan for compile coverage even if empty
+            # or malformed, e.g. containing a NUL byte).
+            matched = {fn.name for fn in funcs}
         else:
+            old_oid = _run_git(repo_root, ["rev-parse", f"{merge_base}:{rel_posix}"], check=False).stdout.strip()
+            new_oid = _run_git(repo_root, ["rev-parse", f"{head_sha}:{rel_posix}"], check=False).stdout.strip()
             diff_out = _run_git(
                 repo_root,
                 [
                     "diff",
+                    "--text",
+                    "--no-textconv",
                     "-U0",
                     "--no-renames",
                     f"{merge_base}..{head_sha}",
@@ -644,12 +659,11 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                 ],
             ).stdout
             hunks = parse_diff_hunks(diff_out)
-            if not hunks:
+            if not hunks and old_oid and old_oid == new_oid:
+                # Pure metadata/mode-only change with identical blob content.
                 continue
-            tags_changed = False
-            if status == "M":
-                base_src = _run_git(repo_root, ["show", f"{merge_base}:{rel_posix}"], check=False).stdout
-                tags_changed = _extract_build_constraint_lines(base_src) != _extract_build_constraint_lines(src)
+            base_src = _run_git(repo_root, ["show", f"{merge_base}:{rel_posix}"], check=False).stdout
+            tags_changed = _extract_build_constraint_lines(base_src) != _extract_build_constraint_lines(src)
             if tags_changed:
                 # A build-tag edit (e.g. `!race` -> `race`) can make existing tests
                 # newly eligible without touching any function body lines.

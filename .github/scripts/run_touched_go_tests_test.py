@@ -659,6 +659,69 @@ func TestMain(m *M) {
             ["TestCrossFileAlias"],
         )
 
+    def test_rename_r100_with_reordered_statements_runs_changed_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/reorder_old_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestReordered(t *testing.T) {\n\ta := 1\n\tb := 2\n\t_, _ = a, b\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/r100-reorder")
+            _git(tmp, "mv", "pkg/reorder_old_test.go", "pkg/reorder_new_test.go")
+            # Reorder two identical lines so Git's similarity index can still score R100
+            # while the blob OID differs.
+            _write(
+                tmp,
+                "pkg/reorder_new_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestReordered(t *testing.T) {\n\tb := 2\n\ta := 1\n\t_, _ = a, b\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "rename and reorder statements")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].file_tests["pkg/reorder_new_test.go"], ["TestReordered"])
+            self.assertEqual(plans[0].tests, ["TestReordered"])
+
+    def test_nul_byte_added_and_modified_test_files_retained_in_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/existing_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestExisting(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/nul")
+            with open(os.path.join(tmp, "pkg/existing_test.go"), "wb") as fh:
+                fh.write(
+                    b'package pkg\n\nimport "testing"\n\nfunc TestExisting(t *testing.T) {\n\t// \x00\n}\n'
+                )
+            with open(os.path.join(tmp, "pkg/added_nul_test.go"), "wb") as fh:
+                fh.write(
+                    b'package pkg\n\nimport "testing"\n\n// \x00\nfunc TestAddedNul(t *testing.T) {}\n'
+                )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "introduce nul bytes")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertIn("pkg/existing_test.go", plans[0].touched_files)
+            self.assertIn("pkg/added_nul_test.go", plans[0].touched_files)
+            self.assertEqual(plans[0].tests, ["TestAddedNul", "TestExisting"])
+
 
 if __name__ == "__main__":
     unittest.main()

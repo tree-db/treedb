@@ -188,6 +188,9 @@ func TestLookupSpec_RawDocAsValidationAndIndexedForeignFields(t *testing.T) {
 		if !v[3].IsNullOrMissing() {
 			t.Fatalf("%s raw._id = %v, want NULL/missing", label, v[3])
 		}
+		if res.Stats.FullDocsMaterialized != 1 {
+			t.Fatalf("%s FullDocsMaterialized = %d, want 1", label, res.Stats.FullDocsMaterialized)
+		}
 	}
 	checkPlan("unindexed")
 	if _, err := rCol.CreateIndex(collections.IndexDefinition{Name: "idx_k", Field: "k"}); err != nil {

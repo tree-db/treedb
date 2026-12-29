@@ -1199,10 +1199,7 @@ func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
 	if !ok || docSlot < 0 {
 		return false
 	}
-	if docSlot < len(t.syntheticDocCols) && t.syntheticDocCols[docSlot] {
-		return true
-	}
-	return docSlot < len(t.hidden) && t.hidden[docSlot]
+	return docSlot < len(t.syntheticDocCols) && t.syntheticDocCols[docSlot]
 }
 
 func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
@@ -3329,6 +3326,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
+				tbl.markSyntheticDocSlot(docColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -3488,6 +3486,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
+		tbl.markSyntheticDocSlot(docColIdx)
 	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
@@ -3590,6 +3589,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			populateCols:      joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
 			recordSlots:       joinRecordIndexes(left, right),
 			hidden:            joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+			syntheticDocCols:  joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
 			asPGArrayCols:     joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 			asJSONBCols:       joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 			decodedJSONCols:   joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

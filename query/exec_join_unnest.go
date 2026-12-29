@@ -1075,6 +1075,9 @@ func (cp *CompiledPlan) applyLookup(
 						if err != nil {
 							return err
 						}
+						if !needFullObj {
+							localFullMats++
+						}
 					}
 					fkOwned := CloneValueOwned(fk)
 					idCopy := bytes.Clone(rec.ID)

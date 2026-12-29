@@ -769,12 +769,16 @@ func TestDocLiteralPath_JSONExtractDoesNotSubstituteReservedMetadata(t *testing.
 			t.Fatalf("%s query: %v", label, err)
 		}
 		defer func() { _ = rows.Close() }()
+		seen := map[int]bool{}
+		rowCount := 0
 		for rows.Next() {
 			var id int
 			var litDoc, dynDoc, arrowDoc stdsql.NullString
 			if err := rows.Scan(&id, &litDoc, &dynDoc, &arrowDoc); err != nil {
 				t.Fatalf("%s scan: %v", label, err)
 			}
+			seen[id] = true
+			rowCount++
 			if id == 1 {
 				if litDoc.Valid || dynDoc.Valid || arrowDoc.Valid {
 					t.Fatalf("%s row 1 (no literal _doc): got lit=%v dyn=%v arrow=%v, want all NULL", label, litDoc, dynDoc, arrowDoc)
@@ -789,6 +793,9 @@ func TestDocLiteralPath_JSONExtractDoesNotSubstituteReservedMetadata(t *testing.
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+		if rowCount != 2 || !seen[1] || !seen[2] {
+			t.Fatalf("%s: got rowCount=%d seen=%v, want 2 rows with IDs 1 and 2", label, rowCount, seen)
 		}
 	}
 
@@ -1054,12 +1061,16 @@ func TestDocLiteralPath_BackslashArrowKeysNoDoubleUnescape(t *testing.T) {
 		t.Fatalf("SELECT backslash arrow: %v", err)
 	}
 	defer func() { _ = rows.Close() }()
+	seen := map[int]bool{}
+	rowCount := 0
 	for rows.Next() {
 		var id int
 		var single, double stdsql.NullString
 		if err := rows.Scan(&id, &single, &double); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
+		seen[id] = true
+		rowCount++
 		if id == 1 {
 			if !single.Valid || single.String != "one" || double.Valid {
 				t.Fatalf("row 1 got single=%v double=%v, want (one, NULL)", single, double)
@@ -1072,6 +1083,9 @@ func TestDocLiteralPath_BackslashArrowKeysNoDoubleUnescape(t *testing.T) {
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows.Err: %v", err)
+	}
+	if rowCount != 2 || !seen[1] || !seen[2] {
+		t.Fatalf("got rowCount=%d seen=%v, want 2 rows with IDs 1 and 2", rowCount, seen)
 	}
 }
 
@@ -1349,5 +1363,53 @@ func TestDocLiteralPath_FlattenedArrowChainContinuesThroughJSONStrings(t *testin
 	}
 	if city != "Paris" || arrItem != "y" {
 		t.Fatalf("got (city=%q, arrItem=%q), want (Paris, y)", city, arrItem)
+	}
+}
+
+func TestDocLiteralPath_ReturningDerivedRealDocColumnAndLiteralDocMember(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. UPDATE ... FROM derived source with real _id and _doc columns must NOT
+	// classify the hidden FROM _doc column as synthetic.
+	if _, err := db.Exec(`CREATE TABLE b1target (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("CREATE b1target: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO b1target (id, v) VALUES (1, 0)`); err != nil {
+		t.Fatalf("INSERT b1target: %v", err)
+	}
+	var gotArrow, gotExtract int
+	if err := db.QueryRow(`
+		UPDATE b1target SET v = 1
+		FROM (SELECT 42 AS _id, 'not_json' AS _doc) AS d
+		WHERE b1target.id = 1
+		RETURNING d->>'_id', JSON_EXTRACT(d, '$._id')
+	`).Scan(&gotArrow, &gotExtract); err != nil {
+		t.Fatalf("UPDATE FROM derived _id/_doc RETURNING: %v", err)
+	}
+	if gotArrow != 42 || gotExtract != 42 {
+		t.Fatalf("got (d->>'_id'=%d, JSON_EXTRACT=%d), want (42, 42)", gotArrow, gotExtract)
+	}
+
+	// 2. Schemaless document with a literal "_doc" member and no "_id" member
+	// still marks the raw payload _doc slot synthetic so _doc->>'_id' is NULL
+	// while _doc->>'_doc' returns the literal member.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sl_lit_doc_ret",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection sl_lit_doc_ret: %v", err)
+	}
+	var litID, litDoc stdsql.NullString
+	if err := db.QueryRow(`
+		INSERT INTO sl_lit_doc_ret (_id, _doc) VALUES ('store_99', '{"_doc":"inner_val"}')
+		RETURNING _doc->>'_id', _doc->>'_doc'
+	`).Scan(&litID, &litDoc); err != nil {
+		t.Fatalf("schemaless literal _doc INSERT RETURNING: %v", err)
+	}
+	if litID.Valid || !litDoc.Valid || litDoc.String != "inner_val" {
+		t.Fatalf("got (_doc->>'_id'=%v, _doc->>'_doc'=%v), want (NULL, inner_val)", litID, litDoc)
 	}
 }

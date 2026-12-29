@@ -282,6 +282,9 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 		}
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		if !hasDoc {
+			tbl.markSyntheticDocSlot(len(cols) - 1)
+		}
 		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
@@ -363,6 +366,9 @@ func buildReturningMemTableFromRowSchema(
 	}
 	tbl := newMemTable(cols)
 	tbl.hidden = hidden
+	if !hasDoc {
+		tbl.markSyntheticDocSlot(len(cols) - 1)
+	}
 	markMemTablePGArrayCols(tbl, schema)
 	tbl.databaseName = dbName
 	registerReturningTableAliases(tbl, tableName)
@@ -460,6 +466,9 @@ func loadReturningMemTableByIDs(
 
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		if !hasDoc {
+			tbl.markSyntheticDocSlot(len(cols) - 1)
+		}
 		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
@@ -659,9 +668,7 @@ func loadReturningMemTableByIDs(
 	}
 
 	tbl := newMemTable(cols)
-	if !hasDoc {
-		tbl.markSyntheticDocSlot(docColIdx)
-	}
+	tbl.markSyntheticDocSlot(docColIdx)
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
@@ -982,9 +989,7 @@ func buildReturningMemTableFromDocs(
 	}
 
 	tbl := newMemTable(cols)
-	if !hasDoc {
-		tbl.markSyntheticDocSlot(docColIdx)
-	}
+	tbl.markSyntheticDocSlot(docColIdx)
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)

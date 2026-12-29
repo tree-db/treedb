@@ -448,6 +448,20 @@ _KNOWN_GOARCH = frozenset({
 })
 
 
+def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
+    """Return normalized leading `//go:build` / `// +build` directive lines before `package`."""
+    directives: list[str] = []
+    for raw_line in source.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("package ") or line.startswith("package\t"):
+            break
+        if line.startswith("//go:build") or line.startswith("// +build") or line.startswith("//+build"):
+            directives.append(" ".join(line.split()))
+    return tuple(directives)
+
+
 def _go_filename_constraint_suffix(rel_posix: str) -> tuple[str, ...]:
     """Return any implicit Go _GOOS / _GOARCH build-constraint tokens on a *_test.go filename."""
     base = pathlib.PurePosixPath(rel_posix).name
@@ -511,7 +525,9 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
         if status.startswith("R") and old_posix is not None:
             same_pkg = pathlib.PurePosixPath(old_posix).parent == pathlib.PurePosixPath(rel_posix).parent
             same_suffix = _go_filename_constraint_suffix(old_posix) == _go_filename_constraint_suffix(rel_posix)
-            if same_pkg and same_suffix and old_posix.endswith("_test.go"):
+            base_src = _run_git(repo_root, ["show", f"{merge_base}:{old_posix}"], check=False).stdout
+            same_tags = _extract_build_constraint_lines(base_src) == _extract_build_constraint_lines(src)
+            if same_pkg and same_suffix and same_tags and old_posix.endswith("_test.go"):
                 if status == "R100":
                     matched: set[str] = set()
                 else:
@@ -530,8 +546,8 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                     hunks = parse_diff_hunks(diff_out)
                     matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
             else:
-                # Moved into a new package, renamed from non-test file, or filename
-                # GOOS/GOARCH constraint changed -> run all runnable tests in file.
+                # Moved into a new package, renamed from non-test file, or filename/header
+                # build constraint changed -> run all runnable tests in file.
                 matched = {fn.name for fn in funcs}
         else:
             diff_out = _run_git(
@@ -548,7 +564,16 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
             hunks = parse_diff_hunks(diff_out)
             if not hunks:
                 continue
-            matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
+            tags_changed = False
+            if status == "M":
+                base_src = _run_git(repo_root, ["show", f"{merge_base}:{rel_posix}"], check=False).stdout
+                tags_changed = _extract_build_constraint_lines(base_src) != _extract_build_constraint_lines(src)
+            if tags_changed:
+                # A build-tag edit (e.g. `!race` -> `race`) can make existing tests
+                # newly eligible without touching any function body lines.
+                matched = {fn.name for fn in funcs}
+            else:
+                matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
 
         key = _resolve_module_and_package(repo_root, head_sha, rel_posix)
         if key not in grouped:

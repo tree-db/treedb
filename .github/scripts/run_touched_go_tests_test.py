@@ -432,6 +432,34 @@ func TestAddedOnMainAfterBranch(t *testing.T) {}
             self.assertEqual(plans[0].file_tests["pkg/os_linux_test.go"], ["TestBecomesLinux"])
             self.assertEqual(plans[0].tests, ["TestBecomesLinux", "TestChangedAfterRename"])
 
+    def test_build_tag_only_edit_selects_all_tests_in_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/tagged_test.go",
+                '//go:build !race\n\npackage pkg\n\nimport "testing"\n\nfunc TestNewlyEligible(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/buildtag")
+            _write(
+                tmp,
+                "pkg/tagged_test.go",
+                '//go:build race\n\npackage pkg\n\nimport "testing"\n\nfunc TestNewlyEligible(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "enable under race")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].file_tests["pkg/tagged_test.go"], ["TestNewlyEligible"])
+            self.assertEqual(plans[0].tests, ["TestNewlyEligible"])
+
     def test_aliased_and_dot_testing_imports_recognized(self) -> None:
         aliased_src = '''package sample
 

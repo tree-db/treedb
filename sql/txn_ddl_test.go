@@ -795,3 +795,36 @@ func TestSQLTxnDDL_AlterAddColumnDefaultPreservesUntouchedJSONRawBytes(t *testin
 		t.Fatalf("backfilled JSON missing default status: got=%s", gotRaw)
 	}
 }
+
+func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_tstz",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "ts_tz", Type: collections.RowColString, DeclaredType: "TIMESTAMP(6) WITH TIME ZONE"},
+					{Name: "ts_notz", Type: collections.RowColString, DeclaredType: "TIMESTAMP(3) WITHOUT TIME ZONE"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	var tblName, ddl string
+	if err := db.QueryRow(`SHOW CREATE TABLE doc_tstz`).Scan(&tblName, &ddl); err != nil {
+		t.Fatalf("SHOW CREATE TABLE: %v", err)
+	}
+	if !bytes.Contains([]byte(ddl), []byte(`TIMESTAMP(6) WITH TIME ZONE`)) {
+		t.Fatalf("SHOW CREATE lost TIMESTAMP(6) WITH TIME ZONE: %s", ddl)
+	}
+	if !bytes.Contains([]byte(ddl), []byte(`TIMESTAMP(3) WITHOUT TIME ZONE`)) {
+		t.Fatalf("SHOW CREATE lost TIMESTAMP(3) WITHOUT TIME ZONE: %s", ddl)
+	}
+}

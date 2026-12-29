@@ -8923,9 +8923,13 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 			return SwapCollectionsResult{}, backenddb.ErrClosed
 		}
 		swapTargetSet = make(map[string]struct{}, len(swaps))
+		swapTargetAllowDiscard := make(map[string]bool, len(swaps))
 		swapNonTargetSet := make(map[string]struct{}, 2*len(swaps))
 		for _, spec := range swaps {
 			swapTargetSet[spec.Target] = struct{}{}
+			if spec.TargetWritesIncorporated {
+				swapTargetAllowDiscard[spec.Target] = true
+			}
 			swapNonTargetSet[spec.Replacement] = struct{}{}
 			if spec.Backup != "" {
 				swapNonTargetSet[spec.Backup] = struct{}{}
@@ -8937,6 +8941,10 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 				return true
 			}
 			if _, isTarget := swapTargetSet[name]; isTarget {
+				if !swapTargetAllowDiscard[name] && st.hasWrites && len(st.writes) > 0 {
+					swapOverlapErr = fmt.Errorf("%w: buffered DML on swap target %q not marked incorporated into replacement", ErrTxnConflict, name)
+					return false
+				}
 				return true
 			}
 			if _, clash := swapNonTargetSet[name]; clash && st.hasWrites && len(st.writes) > 0 {
@@ -12636,6 +12644,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	if publishErr != nil {
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+			tx.recordCommittedKeysLocked(m.txnSeq.Add(1))
 		}
 		return publishErr
 	}
@@ -13735,7 +13744,13 @@ func (tx *Transaction) captureReadDependencyFreshnessExpectationsLocked(expected
 	sort.Strings(names)
 	out := make([]txnCollectionFreshnessExpectation, 0, len(names))
 	for _, name := range names {
-		exp, _, err := tx.captureFreshnessExpectationLocked(expectedMgr, name, false)
+		st := tx.lookupColLocked(name)
+		// Validate serializable scans with whole-collection freshness, but use
+		// key-baseline point-read validation for non-scan TrackReadSet reads so
+		// retained read baselines remain enforced across READ COMMITTED snapshot
+		// refreshes and unrelated key writes do not cause false conflicts.
+		identityOnly := !(tx.opts.Isolation == IsolationSerializable && st != nil && st.scanned)
+		exp, _, err := tx.captureFreshnessExpectationLocked(expectedMgr, name, identityOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -13896,9 +13911,6 @@ func (e txnCollectionFreshnessExpectation) checkNativePointReads(
 	if live == nil {
 		return false, ErrTxnConflict
 	}
-	if live.documentGeneration == e.nativeDocGen {
-		return false, nil
-	}
 	if live.pending != nil && live.pending.Len() > 0 {
 		return true, backenddb.ErrRootPublicationBasisMismatch
 	}
@@ -13906,7 +13918,10 @@ func (e txnCollectionFreshnessExpectation) checkNativePointReads(
 		return false, ErrTxnConflict
 	}
 	if nativeColumnNeedsReconstruct(live.schema.meta) || nativeTypedMeta(*live.schema.meta) {
-		return false, ErrTxnConflict
+		if live.documentGeneration != e.nativeDocGen {
+			return false, ErrTxnConflict
+		}
+		return false, nil
 	}
 	d, hasPrimary := live.domains.Get("primary")
 	if !hasPrimary || d == nil {

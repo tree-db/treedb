@@ -2514,3 +2514,150 @@ func TestCommitWithCollectionSwaps_IdentityOnlyValidatesTrackedReadsAndSerializa
 		})
 	}
 }
+
+func TestCommitWithCollectionSwaps_NativeCatalogHistoryEffectsDetectOverlappingNativeTxn(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"hist_a", "hist_a_repl", "hist_c"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	aCol, _ := mgr.OpenCollection("hist_a")
+	rCol, _ := mgr.OpenCollection("hist_a_repl")
+	cCol, _ := mgr.OpenCollection("hist_c")
+	_, _ = aCol.Insert([]byte("k1"), []byte(`{"v":"old_a"}`))
+	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"new_a"}`))
+	_, _ = cCol.Insert([]byte("c1"), []byte(`{"v":"c_v1"}`))
+
+	// Open an overlapping NativeJSONTxn that reads old hist_a (read-only binding)
+	// and updates hist_c.
+	ntx, err := mgr.nativeJSON.Begin("hist_a", "hist_c")
+	if err != nil {
+		t.Fatalf("nativeJSON.Begin: %v", err)
+	}
+	defer func() { _ = ntx.Close() }()
+	if _, err := ntx.GetFrom("hist_a", []byte("k1")); err != nil {
+		t.Fatalf("ntx.GetFrom hist_a: %v", err)
+	}
+
+	// Tracked txn reads hist_c and swaps hist_a.
+	tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+	if _, err := tx.Get("hist_a", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get hist_a: %v", err)
+	}
+	if _, err := tx.Get("hist_c", []byte("c1")); err != nil {
+		t.Fatalf("tx.Get hist_c: %v", err)
+	}
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:               "hist_a",
+		Replacement:          "hist_a_repl",
+		RequireSnapshotFresh: true,
+	}})
+	if err != nil || !res.Published {
+		t.Fatalf("CommitWithCollectionSwaps: res=%+v err=%v", res, err)
+	}
+
+	// Now the overlapping NativeJSONTxn writes hist_c and attempts to commit:
+	// because the swap recorded a CatalogNamespace effect on hist_a, ntx's
+	// catalog dependency on hist_a MUST conflict and reject Commit.
+	if err := ntx.InsertBatchInto("hist_c", [][]byte{[]byte("c2")}, [][]byte{[]byte(`{"v":"c_v2"}`)}); err != nil {
+		t.Fatalf("ntx.InsertBatchInto hist_c: %v", err)
+	}
+	if err := ntx.Commit(); err == nil {
+		t.Fatalf("expected overlapping NativeJSONTxn to fail after catalog swap of read collection hist_a, got nil")
+	}
+}
+
+func TestCommitWithCollectionSwaps_RejectsUnincorporatedTargetWritesAndMutatedReplacementAndRefreshSnapshotTrackedRead(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"guard_t", "guard_r", "guard_dep"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	tCol, _ := mgr.OpenCollection("guard_t")
+	rCol, _ := mgr.OpenCollection("guard_r")
+	depCol, _ := mgr.OpenCollection("guard_dep")
+	_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"t1"}`))
+	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"r1"}`))
+	_, _ = depCol.Insert([]byte("d1"), []byte(`{"v":"d1"}`))
+
+	// 1. Buffered target write without TargetWritesIncorporated=true is rejected.
+	tx1, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx1: %v", err)
+	}
+	if _, err := tx1.Insert("guard_t", []byte("k_new"), []byte(`{"v":"buffered"}`)); err != nil {
+		t.Fatalf("tx1.Insert guard_t: %v", err)
+	}
+	if res, err := tx1.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "guard_t",
+		Replacement: "guard_r",
+	}}); !errors.Is(err, ErrTxnConflict) || res.Published {
+		t.Fatalf("unincorporated target write = (res=%+v, err=%v), want ErrTxnConflict", res, err)
+	}
+
+	// 2. External direct write to replacement invalidates ExpectedReplacementFreshness.
+	freshTok, err := mgr.CaptureCollectionFreshness("guard_r")
+	if err != nil {
+		t.Fatalf("CaptureCollectionFreshness: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("intruder"), []byte(`{"v":"external"}`)); err != nil {
+		t.Fatalf("direct Insert into guard_r: %v", err)
+	}
+	tx2, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	_, _ = tx2.Get("guard_t", []byte("k1"))
+	if res, err := tx2.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:                       "guard_t",
+		Replacement:                  "guard_r",
+		ExpectedReplacementFreshness: &freshTok,
+	}}); !errors.Is(err, ErrTxnConflict) || res.Published {
+		t.Fatalf("mutated replacement swap = (res=%+v, err=%v), want ErrTxnConflict", res, err)
+	}
+
+	// 3. READ COMMITTED RefreshSnapshot preserves tracked read baseline against
+	// a direct Collection.Replace on both swap target and read-only dependency.
+	tx3, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationReadCommitted,
+		TrackReadSet: true,
+	})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx3: %v", err)
+	}
+	if _, err := tx3.Get("guard_t", []byte("k1")); err != nil {
+		t.Fatalf("tx3.Get guard_t: %v", err)
+	}
+	if _, err := tx3.Get("guard_dep", []byte("d1")); err != nil {
+		t.Fatalf("tx3.Get guard_dep: %v", err)
+	}
+	if _, err := depCol.Replace([]byte("d1"), []byte(`{"v":"d2_direct"}`)); err != nil {
+		t.Fatalf("direct Replace guard_dep: %v", err)
+	}
+	if err := tx3.RefreshSnapshot(); err != nil {
+		t.Fatalf("tx3.RefreshSnapshot: %v", err)
+	}
+	if res, err := tx3.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:               "guard_t",
+		Replacement:          "guard_r",
+		RequireSnapshotFresh: false,
+	}}); !errors.Is(err, ErrTxnConflict) || res.Published {
+		t.Fatalf("post-RefreshSnapshot stale tracked dep = (res=%+v, err=%v), want ErrTxnConflict", res, err)
+	}
+}

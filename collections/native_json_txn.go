@@ -3031,7 +3031,15 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	}
 	st.logicalGroupActive = true
 	var prebuiltEffects *txnhistory.PrebuiltEffects
-	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
+	if swapPlan != nil && len(swapPlan.swaps) > 0 {
+		swapHistEffects := swapCatalogHistoryEffects(swapPlan.swaps)
+		if len(swapHistEffects) > 0 {
+			combinedEffects := make([]txnhistory.Effect, 0, len(effects)+len(swapHistEffects))
+			combinedEffects = append(combinedEffects, effects...)
+			combinedEffects = append(combinedEffects, swapHistEffects...)
+			effects = combinedEffects
+		}
+	} else if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
 		prebuiltEffects = t.bindings[0].prebuiltEffects
 	}
 	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)

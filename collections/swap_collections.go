@@ -20,7 +20,72 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
+
+// CollectionFreshnessToken captures the exact committed identity, document
+// generation / primary root, and schema fingerprint of a collection at a point
+// in time so SwapCollections can verify atomically that a staged replacement
+// was not mutated or rebound before publication.
+type CollectionFreshnessToken struct {
+	active            bool
+	native            bool
+	incarnation       uint64
+	nativeDocGen      uint64
+	nativeSchemaHash  [32]byte
+	legacyPrimaryRoot uint64
+	legacyCatalogHash [32]byte
+}
+
+func (tok *CollectionFreshnessToken) checkNativeCollection(live *nativeCollectionState) error {
+	if tok == nil || !tok.active {
+		return nil
+	}
+	if !tok.native || live == nil || tok.incarnation == 0 || live.incarnation != tok.incarnation {
+		return ErrTxnConflict
+	}
+	if live.documentGeneration != tok.nativeDocGen {
+		return ErrTxnConflict
+	}
+	if live.schema == nil {
+		return ErrTxnConflict
+	}
+	liveHash, err := live.schema.schemaFingerprint()
+	if err != nil {
+		return err
+	}
+	if liveHash != tok.nativeSchemaHash {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (tok *CollectionFreshnessToken) checkLegacyCatalog(snap *backenddb.Snapshot, name string, cat *collectionCatalog) error {
+	if tok == nil || !tok.active {
+		return nil
+	}
+	if tok.native || cat == nil || tok.incarnation == 0 {
+		return ErrTxnConflict
+	}
+	liveInc, err := loadLegacyCatalogIncarnation(snap, name)
+	if err != nil {
+		return err
+	}
+	if liveInc == 0 || liveInc != tok.incarnation {
+		return ErrTxnConflict
+	}
+	if cat.rootID(cat.primaryRootName) != tok.legacyPrimaryRoot {
+		return ErrTxnConflict
+	}
+	liveHash, err := legacyCatalogFingerprint(cat)
+	if err != nil {
+		return err
+	}
+	if liveHash != tok.legacyCatalogHash {
+		return ErrTxnConflict
+	}
+	return nil
+}
 
 // CollectionSwapSpec describes one atomic collection swap within
 // SwapCollections or SwapCollectionsIfTxFresh: the existing Target collection
@@ -31,8 +96,80 @@ type CollectionSwapSpec struct {
 	Replacement                    string
 	Backup                         string
 	RequireSnapshotFresh           bool
+	TargetWritesIncorporated       bool
 	ExpectedReplacementIncarnation uint64
+	ExpectedReplacementFreshness   *CollectionFreshnessToken
 	BackupRLSPolicy                *RLSPolicy
+	PreserveTargetRLSOnBackup      bool
+}
+
+// CaptureCollectionFreshness returns a point-in-time freshness token for name
+// capturing its incarnation, committed document state, and schema fingerprint.
+func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionFreshnessToken, error) {
+	if m == nil {
+		return CollectionFreshnessToken{}, errCollectionManagerNil
+	}
+	if m.isClosing() {
+		return CollectionFreshnessToken{}, backenddb.ErrClosed
+	}
+	if strings.TrimSpace(name) == "" {
+		return CollectionFreshnessToken{}, ErrCollectionNotFound
+	}
+	if m.nativeJSON != nil {
+		read, err := m.nativeJSON.Capture(name)
+		if err != nil {
+			return CollectionFreshnessToken{}, err
+		}
+		defer func() { _ = read.Close() }()
+		c := read.collection
+		if c == nil || c.incarnation == 0 || c.schema == nil {
+			return CollectionFreshnessToken{}, ErrCollectionNotFound
+		}
+		schemaHash, err := c.schema.schemaFingerprint()
+		if err != nil {
+			return CollectionFreshnessToken{}, err
+		}
+		return CollectionFreshnessToken{
+			active:           true,
+			native:           true,
+			incarnation:      c.incarnation,
+			nativeDocGen:     c.documentGeneration,
+			nativeSchemaHash: schemaHash,
+		}, nil
+	}
+	if m.db == nil {
+		return CollectionFreshnessToken{}, errCollectionDBNil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return CollectionFreshnessToken{}, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	cat, err := loadCollectionCatalog(snap, name)
+	if err != nil {
+		return CollectionFreshnessToken{}, err
+	}
+	if cat == nil {
+		return CollectionFreshnessToken{}, ErrCollectionNotFound
+	}
+	inc, err := loadLegacyCatalogIncarnation(snap, name)
+	if err != nil {
+		return CollectionFreshnessToken{}, err
+	}
+	if inc == 0 {
+		inc = 1
+	}
+	catHash, err := legacyCatalogFingerprint(cat)
+	if err != nil {
+		return CollectionFreshnessToken{}, err
+	}
+	return CollectionFreshnessToken{
+		active:            true,
+		native:            false,
+		incarnation:       inc,
+		legacyPrimaryRoot: cat.rootID(cat.primaryRootName),
+		legacyCatalogHash: catHash,
+	}, nil
 }
 
 // CollectionIncarnation returns the persisted catalog incarnation for name,
@@ -91,8 +228,17 @@ func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapS
 	}
 	var bound []string
 	for _, spec := range swaps {
-		if spec.Backup != "" && spec.BackupRLSPolicy != nil && spec.BackupRLSPolicy.Enabled {
-			owner.SetCollectionRLSPolicy(spec.Backup, *spec.BackupRLSPolicy)
+		if spec.Backup == "" {
+			continue
+		}
+		var pol RLSPolicy
+		if spec.BackupRLSPolicy != nil {
+			pol = *spec.BackupRLSPolicy
+		} else if spec.PreserveTargetRLSOnBackup {
+			pol = owner.CollectionRLSPolicy(spec.Target)
+		}
+		if pol.Enabled {
+			owner.SetCollectionRLSPolicy(spec.Backup, pol)
 			bound = append(bound, spec.Backup)
 		}
 	}
@@ -109,6 +255,37 @@ func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapS
 			owner.SetCollectionRLSPolicy(name, RLSPolicy{})
 		}
 	}
+}
+
+// swapCatalogHistoryEffects returns CatalogNamespace PointEffects for every
+// collection name whose binding changes in swaps so native transaction history
+// journals the swap and overlapping NativeJSONTxn readers detect conflicts.
+func swapCatalogHistoryEffects(swaps []CollectionSwapSpec) []txnhistory.Effect {
+	if len(swaps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 3*len(swaps))
+	out := make([]txnhistory.Effect, 0, 3*len(swaps))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, txnhistory.Effect{
+			Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
+			Kind:      txnhistory.PointEffect,
+			Key:       []byte(name),
+		})
+	}
+	for _, spec := range swaps {
+		add(spec.Target)
+		add(spec.Replacement)
+		add(spec.Backup)
+	}
+	return out
 }
 
 // CollectionSwapInstalledState captures the exact post-swap identity and
@@ -973,7 +1150,7 @@ func loadAndBuildLegacySwapEntries(
 			if targetCat == nil && i < len(expectations) && expectations[i].active {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
-			if replCat == nil && ((i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0) {
+			if replCat == nil && ((i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 || (spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active)) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			return nil, nil, nil, false, ErrCollectionNotFound
@@ -985,6 +1162,11 @@ func loadAndBuildLegacySwapEntries(
 		}
 		if i < len(replExpectations) && replExpectations[i].active {
 			if err := replExpectations[i].checkLegacyCatalog(m, spec.Replacement, snap, replCat); err != nil {
+				return nil, nil, nil, false, err
+			}
+		}
+		if spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active {
+			if err := spec.ExpectedReplacementFreshness.checkLegacyCatalog(snap, spec.Replacement, replCat); err != nil {
 				return nil, nil, nil, false, err
 			}
 		}
@@ -1400,6 +1582,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			State:         next,
 			Basis:         basis,
 			StartSequence: capture.LogicalSequence(),
+			Effects:       swapCatalogHistoryEffects(swaps),
 		}
 		payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntries(swaps))
 		if err != nil {
@@ -1522,6 +1705,9 @@ func prepareNativeSwapInputsAndEffects(
 		if err := re.checkNativeCollection(readCol); err != nil {
 			return nil, nil, nil, false, err
 		}
+		if retryPointReads, err := re.checkNativePointReads(readCol, snap, valReader); err != nil {
+			return nil, nil, nil, retryPointReads, err
+		}
 	}
 
 	inputs := make([]nativeCatalogSwapInput, len(swaps))
@@ -1547,13 +1733,18 @@ func prepareNativeSwapInputsAndEffects(
 
 		repl, replFound := base.names.Get(spec.Replacement)
 		if !replFound || repl == nil {
-			if (i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 {
+			if (i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 || (spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			return nil, nil, nil, false, ErrCollectionNotFound
 		}
 		if spec.ExpectedReplacementIncarnation != 0 && repl.incarnation != spec.ExpectedReplacementIncarnation {
 			return nil, nil, nil, false, ErrTxnConflict
+		}
+		if spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active {
+			if err := spec.ExpectedReplacementFreshness.checkNativeCollection(repl); err != nil {
+				return nil, nil, nil, false, err
+			}
 		}
 		if i < len(replExpectations) && replExpectations[i].active {
 			if err := replExpectations[i].checkNativeCollection(repl); err != nil {

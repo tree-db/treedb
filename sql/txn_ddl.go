@@ -2494,7 +2494,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				policy = origCol.RLSPolicy()
 			}
 		}
-		tempName, tempInc, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		tempName, tempInc, tempFresh, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
 		if stageErr != nil {
 			cleanupStagedTemps()
 			return errors.Join(stageErr, runUndo())
@@ -2504,32 +2504,58 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			table:                tblName,
 			tempName:             tempName,
 			tempIncarnation:      tempInc,
+			tempFreshness:        tempFresh,
 			backupName:           backupName,
 			policy:               policy,
 			requireSnapshotFresh: isSchemaAlter,
 		})
+	}
+	finalizePossiblyPublishedMeta := func(includeBindings bool) error {
+		for _, nt := range newTempOwners {
+			c.trackTempTable(nt.name, nt.token)
+		}
+		if !includeBindings {
+			return nil
+		}
+		var metaErr error
+		for tbl, cols := range typeBindings {
+			if droppedSet[tbl] || len(cols) == 0 {
+				continue
+			}
+			if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		for _, st := range stagedList {
+			if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
+				continue
+			}
+			if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, defaultUserTypeSchemaFromMeta(st.Meta)); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		for tbl, prof := range deferredProfilePuts {
+			if err := recordTableCompressionProfile(ctx, mgr, tbl, prof); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		return metaErr
 	}
 	var phase4FinalizationErr error
 	if len(stagedSwaps) > 0 {
 		swapSpecs := make([]collections.CollectionSwapSpec, len(stagedSwaps))
 		for i := range stagedSwaps {
 			runStageAndSwapBeforeBackupRenameHook(stagedSwaps[i].table)
-			if curPolicy := mgr.CollectionRLSPolicy(stagedSwaps[i].table); curPolicy.Enabled {
-				stagedSwaps[i].policy = curPolicy
-				mgr.SetCollectionRLSPolicy(stagedSwaps[i].tempName, curPolicy)
-			}
-			var backupPolicy *collections.RLSPolicy
-			if stagedSwaps[i].policy.Enabled {
-				p := stagedSwaps[i].policy
-				backupPolicy = &p
-			}
+			freshCopy := stagedSwaps[i].tempFreshness
 			swapSpecs[i] = collections.CollectionSwapSpec{
 				Target:                         stagedSwaps[i].table,
 				Replacement:                    stagedSwaps[i].tempName,
 				Backup:                         stagedSwaps[i].backupName,
 				RequireSnapshotFresh:           stagedSwaps[i].requireSnapshotFresh,
+				TargetWritesIncorporated:       true,
 				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
-				BackupRLSPolicy:                backupPolicy,
+				ExpectedReplacementFreshness:   &freshCopy,
+				PreserveTargetRLSOnBackup:      true,
 			}
 		}
 		// Track whether this combined commit also includes co-committed DML on
@@ -2568,9 +2594,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			} else if hasOtherCommittedWork && (swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
 				// Combined swap + DML/CREATE commit may already be logically
 				// installed atomically: preserve the entire possibly-published
-				// transaction rather than reversing only the swaps or running
-				// destructive undo against newly created tables.
-				return swapErr
+				// transaction and run non-destructive metadata/temp-table
+				// finalization rather than destructive undo.
+				return errors.Join(swapErr, finalizePossiblyPublishedMeta(true))
 			} else {
 				var recErr error
 				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
@@ -2585,11 +2611,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		}
 		for i, s := range stagedSwaps {
-			if s.policy.Enabled {
-				if newCol, oErr := mgr.OpenCollection(s.table); oErr == nil {
-					newCol.SetRLSPolicy(s.policy)
-				}
-			}
+			// Target keeps its live name-bound RLS policy automatically; never
+			// overwrite it with a pre-swap cached snapshot. Track backup policy
+			// cleanup based on whether the backup actually received a policy.
+			bakPolicyEnabled := mgr.CollectionRLSPolicy(s.backupName).Enabled
 			var bakInc uint64
 			if i < len(swapRes.Installed) {
 				bakInc = swapRes.Installed[i].BackupIncarnation()
@@ -2598,7 +2623,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				name        string
 				incarnation uint64
 				hasPolicy   bool
-			}{name: s.backupName, incarnation: bakInc, hasPolicy: s.policy.Enabled})
+			}{name: s.backupName, incarnation: bakInc, hasPolicy: bakPolicyEnabled})
 			publishedInEarlyPhase[s.table] = true
 		}
 	} else {
@@ -2615,9 +2640,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				// undo, while still surfacing the post-publication durability error.
 				phase4FinalizationErr = phase4Err
 			} else if errors.Is(phase4Err, collections.ErrCommitAmbiguous) {
-				// Commit outcome is ambiguous after submission; do not run
-				// destructive undo against potentially published DDL/DML state.
-				return phase4Err
+				// Commit outcome is ambiguous after submission; register
+				// Phase-1 temp-table ownership and do not run destructive undo
+				// against potentially published DDL/DML state.
+				return errors.Join(phase4Err, finalizePossiblyPublishedMeta(false))
 			} else {
 				return errors.Join(phase4Err, runUndo())
 			}
@@ -2800,6 +2826,7 @@ type stagedTxTableSwap struct {
 	table                string
 	tempName             string
 	tempIncarnation      uint64
+	tempFreshness        collections.CollectionFreshnessToken
 	backupName           string
 	policy               collections.RLSPolicy
 	requireSnapshotFresh bool
@@ -2813,15 +2840,10 @@ func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedT
 	if err != nil {
 		if rbRes.Published {
 			// The reverse swap became logically visible even though post-publish
-			// durability returned an error: restore target RLS policies and clear
-			// consumed backup policies, while still surfacing the durability error.
+			// durability returned an error: target retains its live name-bound
+			// RLS policy; clear only the consumed backup policy.
 			for _, s := range swaps {
-				if s.policy.Enabled {
-					if restoredCol, oErr := mgr.OpenCollection(s.table); oErr == nil {
-						restoredCol.SetRLSPolicy(s.policy)
-					}
-					mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
-				}
+				mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
 			}
 			return fmt.Errorf("sql: rollback of published DDL swap published with durability error: %w", err)
 		}
@@ -2831,12 +2853,7 @@ func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedT
 		return fmt.Errorf("sql: incomplete rollback of published DDL swap (backups retained): %w", err)
 	}
 	for _, s := range swaps {
-		if s.policy.Enabled {
-			if restoredCol, err := mgr.OpenCollection(s.table); err == nil {
-				restoredCol.SetRLSPolicy(s.policy)
-			}
-			mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
-		}
+		mgr.SetCollectionRLSPolicy(s.backupName, collections.RLSPolicy{})
 	}
 	return nil
 }
@@ -2854,7 +2871,7 @@ func stageTxTableReplacement(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
-) (string, uint64, error) {
+) (string, uint64, collections.CollectionFreshnessToken, error) {
 	var tempName string
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
@@ -2862,7 +2879,7 @@ func stageTxTableReplacement(
 		tempMeta.Name = cand
 		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
 		if cErr != nil {
-			return "", 0, cErr
+			return "", 0, collections.CollectionFreshnessToken{}, cErr
 		}
 		if !existed {
 			tempName = cand
@@ -2870,14 +2887,14 @@ func stageTxTableReplacement(
 		}
 	}
 	if tempName == "" {
-		return "", 0, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
+		return "", 0, collections.CollectionFreshnessToken{}, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
 	}
 	tempInc, incErr := mgr.CollectionIncarnation(tempName)
 	if incErr != nil || tempInc == 0 {
 		if incErr == nil {
 			incErr = fmt.Errorf("treedb/sql: staging collection %q has zero incarnation", tempName)
 		}
-		return "", 0, incErr
+		return "", 0, collections.CollectionFreshnessToken{}, incErr
 	}
 	stagedOK := false
 	defer func() {
@@ -2888,22 +2905,22 @@ func stageTxTableReplacement(
 
 	tempCol, err := mgr.OpenCollection(tempName)
 	if err != nil {
-		return "", 0, err
+		return "", 0, collections.CollectionFreshnessToken{}, err
 	}
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
 		if err != nil {
-			return "", 0, err
+			return "", 0, collections.CollectionFreshnessToken{}, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(ids); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", 0, err
+				return "", 0, collections.CollectionFreshnessToken{}, err
 			}
 			end := min(start+chunkSize, len(ids))
 			if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
-				return "", 0, err
+				return "", 0, collections.CollectionFreshnessToken{}, err
 			}
 		}
 	} else {
@@ -2912,7 +2929,7 @@ func stageTxTableReplacement(
 		if format == collections.DocumentFormatTemplateV1 && origCol != nil {
 			mat, err = origCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				return "", 0, err
+				return "", 0, collections.CollectionFreshnessToken{}, err
 			}
 			defer func() { _ = mat.Close() }()
 		}
@@ -2944,16 +2961,16 @@ func stageTxTableReplacement(
 			return true, nil
 		})
 		if err != nil {
-			return "", 0, err
+			return "", 0, collections.CollectionFreshnessToken{}, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", 0, err
+				return "", 0, collections.CollectionFreshnessToken{}, err
 			}
 			end := min(start+chunkSize, len(savedIDs))
 			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return "", 0, err
+				return "", 0, collections.CollectionFreshnessToken{}, err
 			}
 		}
 	}
@@ -2965,8 +2982,13 @@ func stageTxTableReplacement(
 		tempCol.SetRLSPolicy(policy)
 	}
 
+	tempFresh, fErr := mgr.CaptureCollectionFreshness(tempName)
+	if fErr != nil {
+		return "", 0, collections.CollectionFreshnessToken{}, fErr
+	}
+
 	stagedOK = true
-	return tempName, tempInc, nil
+	return tempName, tempInc, tempFresh, nil
 }
 
 // A view is a document, a table is a collection. Their normal MVCC checks

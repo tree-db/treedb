@@ -313,8 +313,29 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
 		"BOOLEAN", "TEXT", "VARCHAR", "CHAR",
 		"JSON", "JSONB", "DATE", "UUID",
-		"TIMESTAMP", "TIMESTAMPTZ":
+		"TIMESTAMP", "TIMESTAMPTZ",
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
 		return d, true
+	}
+	for _, tzSuffix := range []string{" WITH TIME ZONE", " WITHOUT TIME ZONE"} {
+		if strings.HasSuffix(d, tzSuffix) {
+			base := strings.TrimSpace(strings.TrimSuffix(d, tzSuffix))
+			if strings.HasPrefix(base, "TIMESTAMP(") && strings.HasSuffix(base, ")") {
+				inner := strings.TrimSpace(base[len("TIMESTAMP(") : len(base)-1])
+				if inner != "" {
+					allDigits := true
+					for i := 0; i < len(inner); i++ {
+						if inner[i] < '0' || inner[i] > '9' {
+							allDigits = false
+							break
+						}
+					}
+					if allDigits {
+						return "TIMESTAMP(" + inner + ")" + tzSuffix, true
+					}
+				}
+			}
+		}
 	}
 	if strings.HasSuffix(d, ")") {
 		for _, prefix := range []string{"VARCHAR(", "CHAR(", "TIMESTAMP(", "TIMESTAMPTZ("} {

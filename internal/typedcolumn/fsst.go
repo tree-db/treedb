@@ -450,15 +450,19 @@ func (t *FSSTTable) decodeFSSTTail(out, src []byte, pos, startLen, maxBytes int)
 			if pos > maxPos-li {
 				return nil, fsstErrBudget(maxBytes)
 			}
-			if pos <= len(out)-8 {
+			if pos <= len(out)-8 && pos <= maxPos-8 {
 				word := binary.LittleEndian.Uint64(syms[code][:])
 				binary.LittleEndian.PutUint64(out[pos:pos+8], word)
 			} else if li <= len(out)-pos {
 				copy(out[pos:pos+li], syms[code][:li])
 			} else {
 				out = growFSSTDecodeBuf(out, pos, li)
-				word := binary.LittleEndian.Uint64(syms[code][:])
-				binary.LittleEndian.PutUint64(out[pos:pos+8], word)
+				if pos <= maxPos-8 {
+					word := binary.LittleEndian.Uint64(syms[code][:])
+					binary.LittleEndian.PutUint64(out[pos:pos+8], word)
+				} else {
+					copy(out[pos:pos+li], syms[code][:li])
+				}
 			}
 			pos += li
 			src = src[1:]

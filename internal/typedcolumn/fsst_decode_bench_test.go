@@ -486,6 +486,55 @@ func TestFSSTWordDecodeIntoBounded_FailClosedAndEdgeCases(t *testing.T) {
 	}
 }
 
+func TestFSSTWordDecodeIntoBounded_DoesNotOverwriteBeyondMaxBytes(t *testing.T) {
+	var tbl FSSTTable
+	tbl.Count = 3
+	tbl.Lens[0] = 1
+	copy(tbl.Symbols[0][:], "abcdefgh") // trailing bytes 1..7 intentionally non-zero
+	tbl.Lens[1] = 5
+	copy(tbl.Symbols[1][:], "VWXYZ123")
+	tbl.Lens[2] = 4
+	copy(tbl.Symbols[2][:], "mnop9999")
+
+	for _, tc := range []struct {
+		name     string
+		startLen int
+		maxBytes int
+		src      []byte
+		want     string
+	}{
+		{name: "maxBytes1_len1", startLen: 0, maxBytes: 1, src: []byte{0}, want: "a"},
+		{name: "maxBytes5_len5", startLen: 0, maxBytes: 5, src: []byte{1}, want: "VWXYZ"},
+		{name: "maxBytes5_prefix10", startLen: 10, maxBytes: 5, src: []byte{0, 2}, want: "amnop"},
+		{name: "maxBytes12_crossFastToTail", startLen: 0, maxBytes: 12, src: []byte{1, 2, 0, 0, 0}, want: "VWXYZmnopaaa"},
+		{name: "maxBytes12_prefix7", startLen: 7, maxBytes: 12, src: []byte{1, 2, 0, 0, 0}, want: "VWXYZmnopaaa"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := make([]byte, 64)
+			for i := range backing {
+				backing[i] = byte(0xA0 + (i & 0x3F))
+			}
+			wantPrefix := append([]byte(nil), backing[:tc.startLen]...)
+			wantBeyond := append([]byte(nil), backing[tc.startLen+tc.maxBytes:]...)
+
+			got, err := tbl.DecodeIntoBounded(backing[:tc.startLen], tc.src, tc.maxBytes)
+			if err != nil {
+				t.Fatalf("DecodeIntoBounded: %v", err)
+			}
+			if !bytes.Equal(got[:tc.startLen], wantPrefix) {
+				t.Fatalf("prefix corrupted: got=%x want=%x", got[:tc.startLen], wantPrefix)
+			}
+			if string(got[tc.startLen:]) != tc.want {
+				t.Fatalf("decoded mismatch: got=%q want=%q", got[tc.startLen:], tc.want)
+			}
+			if !bytes.Equal(backing[tc.startLen+tc.maxBytes:], wantBeyond) {
+				t.Fatalf("bytes beyond startLen+maxBytes (%d) were overwritten:\n got=%x\nwant=%x",
+					tc.startLen+tc.maxBytes, backing[tc.startLen+tc.maxBytes:], wantBeyond)
+			}
+		})
+	}
+}
+
 func TestFSSTWordDecodeIntoBounded_RandomizedParityAndGrowth(t *testing.T) {
 	rng := rand.New(rand.NewSource(1932))
 	var tbl FSSTTable

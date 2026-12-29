@@ -79,6 +79,19 @@ func TestW26_BucketedWorkerBatchPoolReuseZeroAllocs(t *testing.T) {
 		t.Fatalf("nativeWorkerDeltasCharge(%d, %d) failed", workers, wantBucket)
 	}
 
+	// Drain any pre-existing batches from earlier tests in the global strong
+	// freelist so warm.Close() is guaranteed a slot under the global count/byte
+	// ceilings regardless of test execution order.
+	drained := make([]*batch.Batch, 0, 8)
+	for i := 0; i < 8; i++ {
+		drained = append(drained, batch.AcquireRetainingLargeEntries(nil, threshold))
+	}
+	defer func() {
+		for _, b := range drained {
+			_ = b.Close()
+		}
+	}()
+
 	// Seed the strong freelist with the exact bucketed size and verify it survives GC.
 	warm := batch.AcquireBoundedRetainingLargeEntries(nil, threshold, bucketNativeBuildWorkerEntries(varyingMaxSources[0]))
 	if err := warm.Close(); err != nil {

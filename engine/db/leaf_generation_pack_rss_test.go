@@ -211,6 +211,7 @@ func TestLeafRefRewriteCtx_ReleaseLeafPackScratchClearsState(t *testing.T) {
 }
 
 func TestCompactStorageFull_StorageDenseMultiGenCoalesceRoundTrip(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
 	dir := t.TempDir()
 	opts := Options{
 		Dir:                        dir,

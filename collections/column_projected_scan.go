@@ -809,12 +809,38 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	totalParts := len(tasks)
 
+	blockCache := activeColumnBlockCache()
+	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
+	allowHeaderMetaCache := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
+	cleanRootDir := ""
+	if view.ColumnAssetRootDir != "" {
+		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
+	}
+
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
 	if workers < 1 {
 		workers = 1
+	}
+	// Expand eligible multi-granule parts into disjoint [blockStart, blockEnd)
+	// sub-tasks BEFORE clamping workers to len(tasks) and before allocating
+	// per-worker slices (e.g., workerRLSVis).
+	canSplitIntraPart := workers > 1 &&
+		len(tasks) < workers*2 &&
+		opts.TopKBound == nil &&
+		opts.OrderByZoneColumn == "" &&
+		opts.PreFilter == nil &&
+		!opts.IncludeDocIDs &&
+		!hasAlwaysEmptyZonePred &&
+		len(stringListBindings) == 0 &&
+		allowBlockCache &&
+		blockCache.enabled() &&
+		cleanRootDir != "" &&
+		((hasPreFilterGranule && len(preNames) > 0) || (opts.ZeroCopyGranules && !hasAnyPreFilter && len(resolvedNames) > 0))
+	if canSplitIntraPart {
+		tasks = expandProjectedScanTasksForIntraPartParallelism(tasks, workers, allowHeaderMetaCache, cleanRootDir)
 	}
 	if workers > len(tasks) {
 		workers = len(tasks)
@@ -1187,14 +1213,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, err
 	}
 
-	blockCache := activeColumnBlockCache()
-	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
-	allowHeaderMetaCache := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
-	cleanRootDir := ""
-	if view.ColumnAssetRootDir != "" {
-		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
-	}
-
 	// Optional min/max-first part ordering and pre-read dynamic Top-K pruning.
 	zoneOrderReqCol := opts.OrderByZoneColumn
 	zoneOrderDesc := opts.OrderByZoneDesc
@@ -1292,12 +1310,51 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		_ = ws.rc.close()
 		releaseProjectedWorkerState(ws)
 	}
-	processTask := func(workerID int, ws *projectedWorkerState, task projectedScanPartTask) bool {
+	processTask := func(workerID int, ws *projectedWorkerState, task projectedScanPartTask) (ok bool) {
+		grp := task.group
+		if grp != nil {
+			defer func() {
+				if grp.remainingSubTasks.Add(-1) != 0 || !ok {
+					return
+				}
+				if grp.anyAlwaysTrue.Load() {
+					alwaysTrueParts.Add(1)
+				}
+				if s := grp.skippedFilterCols.Load(); s > 0 {
+					skippedFilterOnlyColParts.Add(s)
+				}
+				if grp.anyScanned.Load() {
+					partsScanned.Add(1)
+				} else {
+					partsPruned.Add(1)
+					if grp.anyPreFilterPruned.Load() {
+						preFilterPartsPruned.Add(1)
+					}
+					if !grp.granulesAccounted.Load() {
+						if g := grp.partGranules.Load(); g > 0 {
+							granulesPruned.Add(g)
+						}
+					}
+				}
+			}()
+		}
+		recordPartPruned := func(g int) {
+			if grp != nil {
+				grp.partGranules.Store(int64(g))
+				grp.partPruned.Store(true)
+			} else {
+				partsPruned.Add(1)
+				granulesPruned.Add(int64(g))
+			}
+		}
 		if cancelFlag.Load() || ctx.Err() != nil {
 			if ctx.Err() != nil {
 				setErr(ctx.Err())
 			}
 			return false
+		}
+		if grp != nil && (grp.partPruned.Load() || grp.partEmptyVis.Load() || grp.fallbackClaimed.Load()) {
+			return true
 		}
 		if canPrePruneTopK && canPruneProjectedPartTaskByTopK(task, opts.TopKBound, zoneOrderNullsLast) {
 			partsPruned.Add(1)
@@ -1386,8 +1443,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		partIsPreEvolution := part.isPreEvolution()
 
 		if hasAlwaysEmptyZonePred {
-			partsPruned.Add(1)
-			granulesPruned.Add(int64(granuleCount))
+			recordPartPruned(granuleCount)
 			return true
 		}
 
@@ -1404,8 +1460,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		if (hasNonStringZonePred || nonStringTopK != nil) &&
 			!typedColumnAdapterPartMatchesZone(part, nonStringZonePreds, nonStringTopK, topKNullsLast) {
-			partsPruned.Add(1)
-			granulesPruned.Add(int64(granuleCount))
+			recordPartPruned(granuleCount)
 			return true
 		}
 		if hasNonStringZonePred {
@@ -1483,8 +1538,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				strZoneCacheHit[si] = true
 				if !evalStringZoneMatchesMinMax(zp, nullable, allNull, hasNull, hasRange, minStr, maxStr) {
-					partsPruned.Add(1)
-					granulesPruned.Add(int64(granuleCount))
+					recordPartPruned(granuleCount)
 					return true
 				}
 				if !allNull && !hasNull && hasRange && evalStringZoneAlwaysTrue(zp, minStr, maxStr, nil) {
@@ -1515,8 +1569,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				if active {
 					ws.zoneKeepBlock = mask
 					if keptBlocks == 0 {
-						partsPruned.Add(1)
-						granulesPruned.Add(int64(granuleCount))
+						recordPartPruned(granuleCount)
 						return true
 					}
 					keepBlock = mask
@@ -1544,8 +1597,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if !ok {
 				// Entire part was overwritten/deleted.
 				visCount = 0
-				rowsScanned.Add(int64(rowCount))
-				partsScanned.Add(1)
+				if grp != nil {
+					if grp.zeroVisReported.CompareAndSwap(false, true) {
+						rowsScanned.Add(int64(rowCount))
+						grp.anyScanned.Store(true)
+						grp.granulesAccounted.Store(true)
+					}
+					grp.partEmptyVis.Store(true)
+				} else {
+					rowsScanned.Add(int64(rowCount))
+					partsScanned.Add(1)
+				}
 				return false
 			}
 			partVisIdxSaved = partVisIdx
@@ -1565,8 +1627,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 			if visCount == 0 {
-				rowsScanned.Add(int64(rowCount))
-				partsScanned.Add(1)
+				if grp != nil {
+					if grp.zeroVisReported.CompareAndSwap(false, true) {
+						rowsScanned.Add(int64(rowCount))
+						grp.anyScanned.Store(true)
+						grp.granulesAccounted.Store(true)
+					}
+					grp.partEmptyVis.Store(true)
+				} else {
+					rowsScanned.Add(int64(rowCount))
+					partsScanned.Add(1)
+				}
 				return false
 			}
 			return true
@@ -1629,8 +1700,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 			if (hasStringZonePred && !allStrTrue) || stringTopK != nil {
 				if !typedColumnAdapterPartMatchesZone(part, stringZonePreds, stringTopK, topKNullsLast) {
-					partsPruned.Add(1)
-					granulesPruned.Add(int64(granuleCount))
+					recordPartPruned(granuleCount)
 					return true
 				}
 			}
@@ -1638,9 +1708,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				if !checkPartVisibility() {
 					return true
 				}
+				if grp != nil && grp.partPruned.Load() {
+					return true
+				}
 				if !runPartDictFilter(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part) {
-					partsPruned.Add(1)
-					granulesPruned.Add(int64(granuleCount))
+					recordPartPruned(granuleCount)
 					return true
 				}
 			}
@@ -1717,7 +1789,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		if partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0 {
 			ws.batch.ZonePredicates = opts.ZonePredicates
-			alwaysTrueParts.Add(1)
+			if grp != nil {
+				grp.anyAlwaysTrue.Store(true)
+			} else {
+				alwaysTrueParts.Add(1)
+			}
 		} else {
 			ws.batch.ZonePredicates = nil
 		}
@@ -1732,6 +1808,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		)
 		if hasFilterOnlyCols && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) {
 			anyResSkip := false
+			var localSkippedFilterCols int64
 			if cap(ws.skipResolved) < len(resolvedNames) {
 				ws.skipResolved = make([]bool, len(resolvedNames))
 			} else {
@@ -1742,7 +1819,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				if len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs) {
 					ws.skipResolved[i] = true
 					anyResSkip = true
-					skippedFilterOnlyColParts.Add(1)
+					localSkippedFilterCols++
+				}
+			}
+			if localSkippedFilterCols > 0 {
+				if grp != nil {
+					grp.skippedFilterCols.Store(localSkippedFilterCols)
+				} else {
+					skippedFilterOnlyColParts.Add(localSkippedFilterCols)
 				}
 			}
 			if anyResSkip {
@@ -1907,8 +1991,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					if active {
 						ws.zoneKeepBlock = mask
 						if keptBlocks == 0 {
-							partsPruned.Add(1)
-							granulesPruned.Add(int64(granuleCount))
+							recordPartPruned(granuleCount)
 							return true
 						}
 						keepBlock = mask
@@ -1919,8 +2002,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				if active {
 					ws.zoneKeepBlock = mask
 					if keptBlocks == 0 {
-						partsPruned.Add(1)
-						granulesPruned.Add(int64(granuleCount))
+						recordPartPruned(granuleCount)
 						return true
 					}
 					keepBlock = mask
@@ -1991,7 +2073,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 			}
-			zcPreRes, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+			zcPreRes, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 				&parsed,
 				payloadAdapterOpts,
 				preNames,
@@ -2019,6 +2101,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				&ws.batchScratch,
 				&cancelFlag,
 				workerID,
+				task.blockStart,
+				task.blockEnd,
 				preFilterGranuleFn,
 				opts.PartDictFilter,
 				opts.GranuleDictColFilterCols,
@@ -2032,7 +2116,29 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					setErr(err)
 					return false
 				}
-				if zcPreRes.anyMatched || zcPreRes.rowsScanned > 0 {
+				if grp != nil {
+					if zcPreRes.rowsScanned > 0 {
+						rowsScanned.Add(zcPreRes.rowsScanned)
+					}
+					if zcPreRes.visibleRows > 0 {
+						visibleRows.Add(zcPreRes.visibleRows)
+					}
+					if zcPreRes.granulesScanned > 0 {
+						granulesScanned.Add(zcPreRes.granulesScanned)
+					}
+					if zcPreRes.granulesPruned > 0 {
+						granulesPruned.Add(zcPreRes.granulesPruned)
+					}
+					if zcPreRes.preFilterGranulesPruned > 0 {
+						preFilterGranulesPruned.Add(zcPreRes.preFilterGranulesPruned)
+					}
+					grp.granulesAccounted.Store(true)
+					if zcPreRes.anyMatched || zcPreRes.rowsScanned > 0 {
+						grp.anyScanned.Store(true)
+					} else if zcPreRes.granulesPruned > 0 || zcPreRes.preFilterGranulesPruned > 0 {
+						grp.anyPreFilterPruned.Store(true)
+					}
+				} else if zcPreRes.anyMatched || zcPreRes.rowsScanned > 0 {
 					rowsScanned.Add(zcPreRes.rowsScanned)
 					visibleRows.Add(zcPreRes.visibleRows)
 					granulesScanned.Add(zcPreRes.granulesScanned)
@@ -2066,6 +2172,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 
 		if hasAnyPreFilter {
+			// If a split part falls back to full-part PREWHERE decoding, allow
+			// at most one sub-task to execute the full part so rows are never duplicated.
+			if grp != nil && !grp.fallbackClaimed.CompareAndSwap(false, true) {
+				return true
+			}
 			// Determine whether sub-part block pruning is valid across the union
 			// of prefilter and projected columns so both phases stay row-aligned.
 			canSubPrune := false
@@ -2367,10 +2478,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 			if !anyMatch {
-				partsPruned.Add(1)
-				preFilterPartsPruned.Add(1)
-				granulesPruned.Add(int64(granuleCount))
-				preFilterGranulesPruned.Add(int64(preSurvivingGranules))
+				if grp != nil {
+					granulesPruned.Add(int64(granuleCount))
+					preFilterGranulesPruned.Add(int64(preSurvivingGranules))
+					grp.granulesAccounted.Store(true)
+					grp.anyPreFilterPruned.Store(true)
+				} else {
+					partsPruned.Add(1)
+					preFilterPartsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					preFilterGranulesPruned.Add(int64(preSurvivingGranules))
+				}
 				return true
 			}
 
@@ -2420,8 +2538,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				if opts.PartDictFilter != nil {
 					if !runPartDictFilter(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part) {
-						partsPruned.Add(1)
-						granulesPruned.Add(int64(granuleCount))
+						if grp != nil {
+							granulesPruned.Add(int64(granuleCount))
+							grp.granulesAccounted.Store(true)
+						} else {
+							partsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+						}
 						return true
 					}
 				}
@@ -2541,7 +2664,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved {
-				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
+				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
 					part,
 					resolvedNames,
 					resolvedFields,
@@ -2559,6 +2682,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					&ws.batchScratch,
 					&cancelFlag,
 					workerID,
+					task.blockStart,
+					task.blockEnd,
 					fn,
 				)
 				if zcRes.used {
@@ -2568,7 +2693,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					if zcRes.granulesPruned > 0 {
 						granulesPruned.Add(zcRes.granulesPruned)
 					}
-					partsScanned.Add(1)
+					if grp != nil {
+						grp.granulesAccounted.Store(true)
+						grp.anyScanned.Store(true)
+					} else {
+						partsScanned.Add(1)
+					}
 					if err != nil {
 						setErr(err)
 						return false
@@ -2585,6 +2715,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					setErr(err)
 					return false
 				}
+			}
+			// If a split part falls back to full-part decoding, allow at most one
+			// sub-task to execute the full part so rows are never duplicated.
+			if grp != nil && !grp.fallbackClaimed.CompareAndSwap(false, true) {
+				return true
 			}
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
@@ -2714,7 +2849,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		rowsScanned.Add(int64(rowCount))
 		visibleRows.Add(visCount)
 		granulesScanned.Add(int64(ws.batch.Granules))
-		partsScanned.Add(1)
+		if grp != nil {
+			grp.granulesAccounted.Store(true)
+			grp.anyScanned.Store(true)
+		} else {
+			partsScanned.Add(1)
+		}
 
 		if err := fn(workerID, &ws.batch); err != nil {
 			setErr(err)
@@ -3394,10 +3534,32 @@ func compactProjectedColumnSlice(
 	return dst
 }
 
+const (
+	projectedScanMinSplitGranules      = 4
+	projectedScanMinGranulesPerSubTask = 2
+)
+
+type projectedScanPartGroupState struct {
+	remainingSubTasks  atomic.Int32
+	partPruned         atomic.Bool
+	partEmptyVis       atomic.Bool
+	fallbackClaimed    atomic.Bool
+	anyScanned         atomic.Bool
+	anyPreFilterPruned atomic.Bool
+	granulesAccounted  atomic.Bool
+	anyAlwaysTrue      atomic.Bool
+	skippedFilterCols  atomic.Int64
+	partGranules       atomic.Int64
+	zeroVisReported    atomic.Bool
+}
+
 type projectedScanPartTask struct {
 	partIdx      int
 	physical     columnManifestAssetRefForScan
 	typedRef     columnManifestAssetRefForScan
+	blockStart   int
+	blockEnd     int
+	group        *projectedScanPartGroupState
 	hasZoneStats bool
 	zoneIsString bool
 	zoneHasRange bool
@@ -3408,6 +3570,158 @@ type projectedScanPartTask struct {
 	zoneMinStr   string
 	zoneMaxStr   string
 	zoneGranules int
+}
+
+func estimateProjectedScanPartGranules(task projectedScanPartTask, allowHeaderMetaCache bool, cleanRootDir string, defaultGranuleRows int) int {
+	if allowHeaderMetaCache && cleanRootDir != "" {
+		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref); ok {
+			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
+				if g := columnPartImageGranuleCount(snap.imageHeader); g > 0 {
+					return g
+				}
+			}
+		}
+	}
+	rows := task.typedRef.Rows
+	if rows <= 0 {
+		rows = task.physical.Rows
+	}
+	if rows <= 0 {
+		return 0
+	}
+	if defaultGranuleRows <= 0 {
+		defaultGranuleRows = 8192
+	}
+	return (rows + defaultGranuleRows - 1) / defaultGranuleRows
+}
+
+func expandProjectedScanTasksForIntraPartParallelism(
+	tasks []projectedScanPartTask,
+	requestedWorkers int,
+	allowHeaderMetaCache bool,
+	cleanRootDir string,
+) []projectedScanPartTask {
+	targetTasks := requestedWorkers * 2
+	if requestedWorkers <= 1 || len(tasks) == 0 || len(tasks) >= targetTasks {
+		return tasks
+	}
+
+	defaultGranuleRows := typedColumnDefaultRowsPerGranule()
+	if defaultGranuleRows <= 0 {
+		defaultGranuleRows = 8192
+	}
+
+	estGranules := make([]int, len(tasks))
+	maxSlices := make([]int, len(tasks))
+	totalEligibleGranules := 0
+	ineligibleParts := 0
+	eligibleParts := 0
+	for i, task := range tasks {
+		g := estimateProjectedScanPartGranules(task, allowHeaderMetaCache, cleanRootDir, defaultGranuleRows)
+		estGranules[i] = g
+		if g >= projectedScanMinSplitGranules {
+			ms := g / projectedScanMinGranulesPerSubTask
+			if ms >= 2 {
+				maxSlices[i] = ms
+				totalEligibleGranules += g
+				eligibleParts++
+				continue
+			}
+		}
+		maxSlices[i] = 1
+		ineligibleParts++
+	}
+	if eligibleParts == 0 || totalEligibleGranules == 0 {
+		return tasks
+	}
+
+	eligibleBudget := targetTasks - ineligibleParts
+	if eligibleBudget <= eligibleParts {
+		return tasks
+	}
+
+	slicesPerPart := make([]int, len(tasks))
+	totalAllocated := 0
+	for i := range tasks {
+		if maxSlices[i] <= 1 {
+			slicesPerPart[i] = 1
+			continue
+		}
+		want := int((int64(eligibleBudget)*int64(estGranules[i]) + int64(totalEligibleGranules)/2) / int64(totalEligibleGranules))
+		if want < 1 {
+			want = 1
+		}
+		if want > maxSlices[i] {
+			want = maxSlices[i]
+		}
+		slicesPerPart[i] = want
+		totalAllocated += want
+	}
+
+	for totalAllocated < eligibleBudget {
+		bestIdx := -1
+		for i := range tasks {
+			if slicesPerPart[i] >= maxSlices[i] {
+				continue
+			}
+			if bestIdx < 0 || int64(estGranules[i])*int64(slicesPerPart[bestIdx]) > int64(estGranules[bestIdx])*int64(slicesPerPart[i]) {
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		slicesPerPart[bestIdx]++
+		totalAllocated++
+	}
+	for totalAllocated > eligibleBudget {
+		worstIdx := -1
+		for i := range tasks {
+			if maxSlices[i] <= 1 || slicesPerPart[i] <= 1 {
+				continue
+			}
+			if worstIdx < 0 || int64(estGranules[i])*int64(slicesPerPart[worstIdx]) < int64(estGranules[worstIdx])*int64(slicesPerPart[i]) {
+				worstIdx = i
+			}
+		}
+		if worstIdx < 0 {
+			break
+		}
+		slicesPerPart[worstIdx]--
+		totalAllocated--
+	}
+
+	totalTasks := ineligibleParts + totalAllocated
+	if totalTasks <= len(tasks) {
+		return tasks
+	}
+
+	expanded := make([]projectedScanPartTask, 0, totalTasks)
+	for i, task := range tasks {
+		k := slicesPerPart[i]
+		if k <= 1 {
+			expanded = append(expanded, task)
+			continue
+		}
+		gTotal := estGranules[i]
+		grp := &projectedScanPartGroupState{}
+		grp.remainingSubTasks.Store(int32(k))
+		for s := 0; s < k; s++ {
+			bStart := (s * gTotal) / k
+			bEnd := ((s + 1) * gTotal) / k
+			if s == k-1 {
+				// 0 sentinel scans through numBlocks so trailing blocks are never missed
+				// even if actual block count exceeds estimated granules.
+				bEnd = 0
+			}
+			sub := task
+			sub.blockStart = bStart
+			sub.blockEnd = bEnd
+			sub.group = grp
+			expanded = append(expanded, sub)
+		}
+	}
+	return expanded
 }
 
 func columnPartImageGranuleCount(img typedcolumn.ColumnPartImage) int {

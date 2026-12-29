@@ -62,8 +62,12 @@ class PackagePlan:
 
 
 def _is_go_test_name(name: str) -> bool:
-    """Follow Go testing rules: TestXxx where char after 'Test' is not ASCII lowercase, excluding TestMain."""
-    if not name.startswith("Test") or name == "TestMain":
+    """Follow Go testing rules: TestXxx where char after 'Test' is not ASCII lowercase.
+
+    Note: `TestMain(m *testing.M)` is excluded by `_is_single_testing_t_param`,
+    whereas `TestMain(t *testing.T)` is a normal runnable test in `go test`.
+    """
+    if not name.startswith("Test"):
         return False
     if len(name) == 4:
         return True
@@ -402,7 +406,10 @@ def _is_excluded_test_path(rel_posix: str) -> bool:
     if not rel_posix.endswith("_test.go"):
         return True
     parts = pathlib.PurePosixPath(rel_posix).parts
-    return "vendor" in parts or "testdata" in parts
+    for part in parts:
+        if part in ("vendor", "testdata") or part.startswith(("_", ".")):
+            return True
+    return False
 
 
 def _blob_exists_at_commit(repo_root: str, commit: str, rel_posix: str) -> bool:
@@ -448,18 +455,71 @@ _KNOWN_GOARCH = frozenset({
 })
 
 
+_GO_BUILD_LINE_RE = re.compile(r"^//go:build(?:[ \t].*)?$")
+_PLUS_BUILD_LINE_RE = re.compile(r"^//[ \t]*\+build(?:[ \t].*)?$")
+
+
 def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
-    """Return normalized leading `//go:build` / `// +build` directive lines before `package`."""
-    directives: list[str] = []
-    for raw_line in source.splitlines():
+    """Return effective leading Go build constraints before the `package` clause.
+
+    Follows Go `go/build` rules:
+    - `//go:build` directives apply anywhere before `package` (no blank line required)
+      and supersede legacy `// +build` directives when present.
+    - Legacy `// +build` directives apply only when followed by at least one blank
+      line before the `package` clause.
+    - Lines inside `/* ... */` block comments are ignored.
+    """
+    go_build: list[str] = []
+    plus_pending: list[str] = []
+    plus_effective: list[str] = []
+    in_block_comment = False
+
+    text = source.lstrip("\ufeff")
+    for raw_line in text.splitlines():
         line = raw_line.strip()
+        if in_block_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                continue
+            in_block_comment = False
+            line = line[end_idx + 2 :].strip()
+            if not line:
+                continue
+
+        if not line:
+            if plus_pending:
+                plus_effective.extend(plus_pending)
+                plus_pending.clear()
+            continue
+
+        # Strip any leading/inline `/* ... */` block comments on this header line.
+        while line.startswith("/*"):
+            end_idx = line.find("*/", 2)
+            if end_idx == -1:
+                in_block_comment = True
+                line = ""
+                break
+            line = line[end_idx + 2 :].strip()
         if not line:
             continue
-        if line.startswith("package ") or line.startswith("package\t"):
-            break
-        if line.startswith("//go:build") or line.startswith("// +build") or line.startswith("//+build"):
-            directives.append(" ".join(line.split()))
-    return tuple(directives)
+
+        if line.startswith("//"):
+            if _GO_BUILD_LINE_RE.match(line):
+                go_build.append(" ".join(line.split()))
+            elif _PLUS_BUILD_LINE_RE.match(line):
+                plus_pending.append(" ".join(line.split()))
+            continue
+
+        # Any non-comment, non-blank token (normally `package ...`) ends the
+        # build-constraint header; any pending `// +build` lines without a
+        # separating blank line are doc comments, not build constraints.
+        break
+
+    if go_build:
+        return ("go:build", *go_build)
+    if plus_effective:
+        return ("+build", *plus_effective)
+    return ()
 
 
 def _go_filename_constraint_suffix(rel_posix: str) -> tuple[str, ...]:
@@ -527,7 +587,7 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
             same_suffix = _go_filename_constraint_suffix(old_posix) == _go_filename_constraint_suffix(rel_posix)
             base_src = _run_git(repo_root, ["show", f"{merge_base}:{old_posix}"], check=False).stdout
             same_tags = _extract_build_constraint_lines(base_src) == _extract_build_constraint_lines(src)
-            if same_pkg and same_suffix and same_tags and old_posix.endswith("_test.go"):
+            if same_pkg and same_suffix and same_tags and not _is_excluded_test_path(old_posix):
                 if status == "R100":
                     matched: set[str] = set()
                 else:

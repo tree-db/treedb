@@ -542,6 +542,91 @@ func TestDotImport(t *T) {}
                 )
             self.assertEqual(rc, 2)
 
+    def test_testmain_t_vs_m_signatures(self) -> None:
+        src_t = '''package sample
+
+import "testing"
+
+func TestMain(t *testing.T) {
+\tt.Log("ordinary test")
+}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(src_t)],
+            ["TestMain"],
+        )
+
+        src_m = '''package sample
+
+import "testing"
+
+func TestMain(m *testing.M) {
+\t_ = m.Run()
+}
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(src_m)],
+            [],
+        )
+
+    def test_rename_ignored_prefix_to_visible_runs_all_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/_feature_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestWasUnderscore(t *testing.T) {}\n',
+            )
+            _write(
+                tmp,
+                "pkg/.hidden_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestWasDot(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/unhide")
+            _git(tmp, "mv", "pkg/_feature_test.go", "pkg/feature_test.go")
+            _git(tmp, "mv", "pkg/.hidden_test.go", "pkg/hidden_test.go")
+            _git(tmp, "commit", "-m", "rename ignored files to visible")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].file_tests["pkg/feature_test.go"], ["TestWasUnderscore"])
+            self.assertEqual(plans[0].file_tests["pkg/hidden_test.go"], ["TestWasDot"])
+            self.assertEqual(plans[0].tests, ["TestWasDot", "TestWasUnderscore"])
+
+    def test_legacy_plus_build_blank_line_removal_triggers_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/legacy_test.go",
+                '// +build !race\n\npackage pkg\n\nimport "testing"\n\nfunc TestLegacyTag(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/drop-blank-line")
+            _write(
+                tmp,
+                "pkg/legacy_test.go",
+                '// +build !race\npackage pkg\n\nimport "testing"\n\nfunc TestLegacyTag(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "remove blank line after legacy +build")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].file_tests["pkg/legacy_test.go"], ["TestLegacyTag"])
+            self.assertEqual(plans[0].tests, ["TestLegacyTag"])
+
 
 if __name__ == "__main__":
     unittest.main()

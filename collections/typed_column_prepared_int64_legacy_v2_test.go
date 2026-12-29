@@ -73,6 +73,11 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 	skip(20) // descriptor section (offset i64 + length i64 + checksum u32)
 	headerEndV2 := off
 	skip(20) // v3 dictionary_index_header section (stripped when downgrading to legacy v2)
+	auxCount := int(readU32())
+	for i := 0; i < auxCount; i++ {
+		_ = readStr()
+		skip(20)
+	}
 	bodyStartV3 := off
 	colCount := int(readU32())
 	found := false

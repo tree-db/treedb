@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"fmt"
+	"sort"
 
 	"treedb.dev/internal/crc"
 )
@@ -91,6 +92,11 @@ type ColumnPartLayoutContractColumn struct {
 	Blocks              []ColumnPartLayoutContractBlock
 }
 
+type ColumnPartLayoutContractAuxDictionary struct {
+	Name    string
+	Section ColumnPartLayoutContractSection
+}
+
 type ColumnPartLayoutContract struct {
 	Version               uint16
 	PartID                uint64
@@ -99,7 +105,17 @@ type ColumnPartLayoutContract struct {
 	ManifestBytes         int
 	Descriptor            ColumnPartLayoutContractSection
 	DictionaryIndexHeader ColumnPartLayoutContractSection
+	AuxDictionaries       []ColumnPartLayoutContractAuxDictionary
 	Columns               []ColumnPartLayoutContractColumn
+}
+
+func (c ColumnPartLayoutContract) AuxDictionary(name string) (ColumnPartLayoutContractAuxDictionary, bool) {
+	for _, aux := range c.AuxDictionaries {
+		if aux.Name == name {
+			return aux, true
+		}
+	}
+	return ColumnPartLayoutContractAuxDictionary{}, false
 }
 
 type ColumnPartLayoutCertification struct {
@@ -200,10 +216,44 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 		return ColumnPartLayoutContract{}, err
 	}
 	var dictIndexHeader ColumnPartLayoutContractSection
+	var auxDicts []ColumnPartLayoutContractAuxDictionary
 	if version >= ColumnPartLayoutContractVersion {
 		dictIndexHeader, err = decodeColumnPartLayoutContractSection(&dec)
 		if err != nil {
 			return ColumnPartLayoutContract{}, err
+		}
+		auxDictCount, err := dec.u32()
+		if err != nil {
+			return ColumnPartLayoutContract{}, err
+		}
+		auxDictTotal, err := dec.boundedCount(auxDictCount, 24, "layout contract aux dictionaries")
+		if err != nil {
+			return ColumnPartLayoutContract{}, err
+		}
+		if auxDictTotal > 0 {
+			auxDicts = make([]ColumnPartLayoutContractAuxDictionary, 0, auxDictTotal)
+			seenAux := make(map[string]struct{}, auxDictTotal)
+			for i := 0; i < auxDictTotal; i++ {
+				auxName, err := dec.str()
+				if err != nil {
+					return ColumnPartLayoutContract{}, err
+				}
+				if auxName == "" {
+					return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: layout contract aux dictionary %d has empty name", i)
+				}
+				if _, exists := seenAux[auxName]; exists {
+					return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: duplicate layout contract aux dictionary %s", auxName)
+				}
+				seenAux[auxName] = struct{}{}
+				auxSec, err := decodeColumnPartLayoutContractSection(&dec)
+				if err != nil {
+					return ColumnPartLayoutContract{}, err
+				}
+				auxDicts = append(auxDicts, ColumnPartLayoutContractAuxDictionary{
+					Name:    auxName,
+					Section: auxSec,
+				})
+			}
 		}
 	}
 	columnCount, err := dec.u32()
@@ -222,6 +272,7 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 		ManifestBytes:         manifestBytes,
 		Descriptor:            descriptor,
 		DictionaryIndexHeader: dictIndexHeader,
+		AuxDictionaries:       auxDicts,
 		Columns:               make([]ColumnPartLayoutContractColumn, 0, columnsTotal),
 	}
 	seen := make(map[string]struct{}, columnsTotal)
@@ -304,6 +355,9 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 			if contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
 				return cert, fmt.Errorf("typedcolumn: layout contract dictionary index header present without dictionaries section")
 			}
+			if len(contract.AuxDictionaries) > 0 {
+				return cert, fmt.Errorf("typedcolumn: layout contract aux dictionaries present without dictionaries section")
+			}
 		} else if hasDictRaw {
 			if contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
 				if contract.DictionaryIndexHeader.Offset != dictSection.Offset || contract.DictionaryIndexHeader.Length <= 0 || contract.DictionaryIndexHeader.Length > dictSection.Length {
@@ -327,8 +381,51 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 				if verifyChecksums && dictIndexInfo.indexCRC != contract.DictionaryIndexHeader.Checksum {
 					return cert, fmt.Errorf("typedcolumn: layout contract dictionary index header checksum=%08x want %08x", dictIndexInfo.indexCRC, contract.DictionaryIndexHeader.Checksum)
 				}
-			} else if contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
-				return cert, fmt.Errorf("typedcolumn: layout contract dictionary index header present for non-indexed dictionaries section")
+				partDictCols := make(map[string]struct{}, len(desc.Columns))
+				for _, columnDesc := range desc.Columns {
+					if columnDesc.Type == ColumnTypeLowCardinalityCode || columnDesc.Type == ColumnTypeStringList {
+						partDictCols[columnDesc.Name] = struct{}{}
+					}
+				}
+				expectedAuxCount := 0
+				for name := range dictIndexInfo.entries {
+					if _, isCol := partDictCols[name]; !isCol {
+						expectedAuxCount++
+					}
+				}
+				if len(contract.AuxDictionaries) != expectedAuxCount {
+					return cert, fmt.Errorf("typedcolumn: layout contract aux dictionaries=%d want %d", len(contract.AuxDictionaries), expectedAuxCount)
+				}
+				for _, aux := range contract.AuxDictionaries {
+					if _, isCol := partDictCols[aux.Name]; isCol {
+						return cert, fmt.Errorf("typedcolumn: layout contract aux dictionary %s duplicates physical dictionary column", aux.Name)
+					}
+					entry, ok := dictIndexInfo.entries[aux.Name]
+					if !ok {
+						return cert, fmt.Errorf("typedcolumn: layout contract aux dictionary %s absent from indexed dictionary table", aux.Name)
+					}
+					wantOffset := dictSection.Offset + entry.offset
+					wantLength := entry.compressedLen
+					if aux.Section.Offset != wantOffset || aux.Section.Length != wantLength {
+						return cert, fmt.Errorf("typedcolumn: layout contract aux dictionary %s offset/length=(%d,%d) want (%d,%d)", aux.Name, aux.Section.Offset, aux.Section.Length, wantOffset, wantLength)
+					}
+					if verifyChecksums {
+						var blockRaw []byte
+						if entry.compressedLen > 0 {
+							blockRaw = dictRaw[entry.offset : entry.offset+entry.compressedLen]
+						}
+						if got := crc.Checksum(blockRaw); got != aux.Section.Checksum {
+							return cert, fmt.Errorf("typedcolumn: layout contract aux dictionary %s checksum=%08x want %08x", aux.Name, got, aux.Section.Checksum)
+						}
+					}
+				}
+			} else {
+				if contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
+					return cert, fmt.Errorf("typedcolumn: layout contract dictionary index header present for non-indexed dictionaries section")
+				}
+				if len(contract.AuxDictionaries) > 0 {
+					return cert, fmt.Errorf("typedcolumn: layout contract aux dictionaries present for non-indexed dictionaries section")
+				}
 			}
 		} else if contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
 			if dictSection.Encoding != EncodingDictionaryDense || dictSection.Compression != CompressionNone {
@@ -337,6 +434,15 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 			if contract.DictionaryIndexHeader.Offset != dictSection.Offset || contract.DictionaryIndexHeader.Length <= 0 || contract.DictionaryIndexHeader.Length > dictSection.Length {
 				return cert, fmt.Errorf("typedcolumn: layout contract dictionary index header offset/length=(%d,%d) invalid for dictionaries section (%d,%d)", contract.DictionaryIndexHeader.Offset, contract.DictionaryIndexHeader.Length, dictSection.Offset, dictSection.Length)
 			}
+			dataStart := dictSection.Offset + contract.DictionaryIndexHeader.Length
+			dataEnd := dictSection.Offset + dictSection.Length
+			for _, aux := range contract.AuxDictionaries {
+				if aux.Section.Offset < dataStart || aux.Section.Length < 0 || aux.Section.Offset > dataEnd || aux.Section.Length > dataEnd-aux.Section.Offset {
+					return cert, fmt.Errorf("typedcolumn: layout contract aux dictionary %s offset/length=(%d,%d) outside indexed dictionaries payload=[%d:%d]", aux.Name, aux.Section.Offset, aux.Section.Length, dataStart, dataEnd)
+				}
+			}
+		} else if len(contract.AuxDictionaries) > 0 {
+			return cert, fmt.Errorf("typedcolumn: layout contract aux dictionaries present without dictionary index header")
 		}
 	}
 	dictCtx := layoutContractCertifyDictContext{
@@ -491,6 +597,7 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 		dictBytes        []byte
 		dictIndexInfo    layoutContractIndexedDictInfo
 		dictIndexHeader  ColumnPartLayoutContractSection
+		auxDicts         []ColumnPartLayoutContractAuxDictionary
 		dictFullChecksum uint32
 	)
 	if dictionaryData.section.Kind == ColumnPartImageSectionDictionaries {
@@ -509,6 +616,32 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 				Length:   dictIndexInfo.tableEnd,
 				Checksum: dictIndexInfo.indexCRC,
 			}
+			partDictCols := make(map[string]struct{}, len(part.Descriptor.Columns))
+			for _, columnDesc := range part.Descriptor.Columns {
+				if columnDesc.Type == ColumnTypeLowCardinalityCode || columnDesc.Type == ColumnTypeStringList {
+					partDictCols[columnDesc.Name] = struct{}{}
+				}
+			}
+			for name, entry := range dictIndexInfo.entries {
+				if _, isCol := partDictCols[name]; isCol {
+					continue
+				}
+				var blockBytes []byte
+				if entry.compressedLen > 0 {
+					blockBytes = dictBytes[entry.offset : entry.offset+entry.compressedLen]
+				}
+				auxDicts = append(auxDicts, ColumnPartLayoutContractAuxDictionary{
+					Name: name,
+					Section: ColumnPartLayoutContractSection{
+						Offset:   dictionaryData.section.Offset + entry.offset,
+						Length:   entry.compressedLen,
+						Checksum: crc.Checksum(blockBytes),
+					},
+				})
+			}
+			sort.Slice(auxDicts, func(i, j int) bool {
+				return auxDicts[i].Name < auxDicts[j].Name
+			})
 		} else {
 			dictFullChecksum = dictionaryData.payloadChecksum()
 		}
@@ -523,6 +656,11 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 	enc.i64(int64(manifestBytes))
 	encodeColumnPartLayoutContractSection(&enc, ColumnPartLayoutContractSection{Offset: descriptorData.section.Offset, Length: descriptorData.payloadLen(), Checksum: descriptorData.payloadChecksum()})
 	encodeColumnPartLayoutContractSection(&enc, dictIndexHeader)
+	enc.u32(uint32(len(auxDicts)))
+	for _, aux := range auxDicts {
+		enc.str(aux.Name)
+		encodeColumnPartLayoutContractSection(&enc, aux.Section)
+	}
 	enc.u32(uint32(len(part.Descriptor.Columns)))
 	for _, columnDesc := range part.Descriptor.Columns {
 		column, ok := part.Columns[columnDesc.Name]

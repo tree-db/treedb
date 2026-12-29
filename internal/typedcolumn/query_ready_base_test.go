@@ -663,6 +663,11 @@ func queryReadyBaseRewriteLayoutContractChecksum(tb testing.TB, image *ColumnPar
 	encodeColumnPartLayoutContractSection(&enc, contract.Descriptor)
 	if contract.Version >= ColumnPartLayoutContractVersion {
 		encodeColumnPartLayoutContractSection(&enc, contract.DictionaryIndexHeader)
+		enc.u32(uint32(len(contract.AuxDictionaries)))
+		for _, aux := range contract.AuxDictionaries {
+			enc.str(aux.Name)
+			encodeColumnPartLayoutContractSection(&enc, aux.Section)
+		}
 	}
 	enc.u32(uint32(len(contract.Columns)))
 	for _, contractColumn := range contract.Columns {

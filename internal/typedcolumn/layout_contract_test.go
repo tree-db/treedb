@@ -563,6 +563,11 @@ func encodeLayoutContractForTest(t *testing.T, contract ColumnPartLayoutContract
 	encodeColumnPartLayoutContractSection(&enc, contract.Descriptor)
 	if contract.Version >= ColumnPartLayoutContractVersion {
 		encodeColumnPartLayoutContractSection(&enc, contract.DictionaryIndexHeader)
+		enc.u32(uint32(len(contract.AuxDictionaries)))
+		for _, aux := range contract.AuxDictionaries {
+			enc.str(aux.Name)
+			encodeColumnPartLayoutContractSection(&enc, aux.Section)
+		}
 	}
 	enc.u32(uint32(len(contract.Columns)))
 	for _, column := range contract.Columns {
@@ -638,6 +643,15 @@ func mustLayoutContractBlockStoredBytesOffset(t *testing.T, contractRaw []byte, 
 		mustValidationSkipI64(t, &dec) // dict index header offset
 		mustValidationSkipI64(t, &dec) // dict index header length
 		mustValidationReadU32(t, &dec) // dict index header checksum
+		auxCount := mustValidationReadU32(t, &dec)
+		for i := uint32(0); i < auxCount; i++ {
+			if _, err := dec.str(); err != nil {
+				t.Fatalf("decode layout contract aux dict name: %v", err)
+			}
+			mustValidationSkipI64(t, &dec) // aux offset
+			mustValidationSkipI64(t, &dec) // aux length
+			mustValidationReadU32(t, &dec) // aux checksum
+		}
 	}
 	columnCount := mustValidationReadU32(t, &dec)
 	for columnIndex := 0; columnIndex < int(columnCount); columnIndex++ {
@@ -924,6 +938,7 @@ func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *
 			// Downgrade to legacy v2 contract with StreamingCertified=false.
 			contract.Version = legacyLayoutContractVersion
 			contract.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
+			contract.AuxDictionaries = nil
 			col.StreamingCertified = false
 			dictContractV3RewriteLayoutContractInImage(t, &legacy, contract)
 
@@ -1078,10 +1093,11 @@ func dictContractV3BuildIndexedMultiDictImage(t *testing.T, perColumn bool, incl
 		},
 	}
 	dicts := map[string]map[string]int64{
-		"small_s": smallDict,
-		"large_s": largeDict,
-		"empty_s": {},
-		"tags":    tagDict,
+		"small_s":                   smallDict,
+		"large_s":                   largeDict,
+		"empty_s":                   {},
+		"tags":                      tagDict,
+		"__treedb_adapter_metadata": {"value_type:small_s=string": 0, "value_type:large_s=string": 1},
 	}
 	logicalTypes := map[string]string{
 		"id":      "int64",
@@ -1185,6 +1201,20 @@ func TestLayoutContractV3PerColumnDictionaryBlocksEncodeDecodeAndCertify(t *test
 	if !ok || !absentCol.Dictionary || absentCol.DictionarySection != (ColumnPartLayoutContractSection{}) || absentCol.StreamingCertified || absentCol.StatsCertified || absentCol.PruningCertified {
 		t.Fatalf("absent_s=%+v want zero DictionarySection and uncertified streaming/stats/pruning", absentCol)
 	}
+	// Verify auxiliary __treedb_adapter_metadata dictionary is persisted and CRC-covered.
+	metaAux, ok := contract.AuxDictionary("__treedb_adapter_metadata")
+	if !ok {
+		t.Fatalf("missing __treedb_adapter_metadata in AuxDictionaries=%+v", contract.AuxDictionaries)
+	}
+	metaEntry, ok := info.entries["__treedb_adapter_metadata"]
+	if !ok {
+		t.Fatalf("v2 dict table missing __treedb_adapter_metadata")
+	}
+	if metaAux.Section.Offset != dictSec.Offset+metaEntry.offset ||
+		metaAux.Section.Length != metaEntry.compressedLen ||
+		metaAux.Section.Checksum != crc.Checksum(dictRaw[metaEntry.offset:metaEntry.offset+metaEntry.compressedLen]) {
+		t.Fatalf("metaAux=%+v want offset=%d len=%d", metaAux, dictSec.Offset+metaEntry.offset, metaEntry.compressedLen)
+	}
 
 	// Manifest-only (partial image.Bytes) certification succeeds and checks bounds.
 	descSec := mustValidationSection(t, image, ColumnPartImageSectionDescriptor)
@@ -1201,12 +1231,34 @@ func TestLayoutContractV3PerColumnDictionaryBlocksEncodeDecodeAndCertify(t *test
 		t.Fatalf("manifest-only CertifyColumnPartLayoutContract: %v", err)
 	}
 
-	// Manifest-only certification fails closed if column DictionarySection falls inside index header.
+	// Manifest-only certification fails closed if column DictionarySection or AuxDictionary falls inside index header.
 	badContract := contract
 	badContract.Columns = append([]ColumnPartLayoutContractColumn(nil), contract.Columns...)
 	mustLayoutContractColumnPtr(t, &badContract, "small_s").DictionarySection.Offset = dictSec.Offset
 	if _, err := CertifyColumnPartLayoutContract(manifestOnlyImg, desc, decodedCols, descRaw, encodeLayoutContractForTest(t, badContract)); err == nil || !strings.Contains(err.Error(), "outside indexed dictionaries payload") {
 		t.Fatalf("manifest-only out-of-payload dict err=%v want outside indexed dictionaries payload", err)
+	}
+	badAuxContract := contract
+	badAuxContract.AuxDictionaries = append([]ColumnPartLayoutContractAuxDictionary(nil), contract.AuxDictionaries...)
+	badAuxContract.AuxDictionaries[0].Section.Offset = dictSec.Offset
+	if _, err := CertifyColumnPartLayoutContract(manifestOnlyImg, desc, decodedCols, descRaw, encodeLayoutContractForTest(t, badAuxContract)); err == nil || !strings.Contains(err.Error(), "outside indexed dictionaries payload") {
+		t.Fatalf("manifest-only out-of-payload aux dict err=%v want outside indexed dictionaries payload", err)
+	}
+
+	// Corrupting the auxiliary __treedb_adapter_metadata dictionary block fails closed with checksum.
+	corruptMetaAux := cloneColumnPartImageBytes(image)
+	corruptMetaAux.Bytes[metaAux.Section.Offset+metaAux.Section.Length/2] ^= 0x55
+	if _, err := CertifyColumnPartLayoutContractFromImage(corruptMetaAux); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("corrupt aux __treedb_adapter_metadata block err=%v want checksum failure", err)
+	}
+
+	// Dropping AuxDictionaries from a v3 contract fails closed.
+	droppedAux := cloneColumnPartImageBytes(image)
+	cDrop := mustLayoutContractFromImage(t, droppedAux)
+	cDrop.AuxDictionaries = nil
+	dictContractV3RewriteLayoutContractInImage(t, &droppedAux, cDrop)
+	if _, err := CertifyColumnPartLayoutContractFromImage(droppedAux); err == nil || !strings.Contains(err.Error(), "aux dictionaries") {
+		t.Fatalf("dropped aux dictionaries err=%v want aux dictionaries mismatch", err)
 	}
 
 	// Corrupting the v2 index header payload fails closed with checksum.
@@ -1293,6 +1345,7 @@ func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
 		c := mustLayoutContractFromImage(t, legacy)
 		c.Version = legacyLayoutContractVersion
 		c.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
+		c.AuxDictionaries = nil
 		for i := range c.Columns {
 			if c.Columns[i].Dictionary {
 				c.Columns[i].DictionarySection = fullDictContract

@@ -195,6 +195,20 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 	if fast.hasDictIndexHeader != wantHasDictHdr || fast.dictIndexHeader != full.DictionaryIndexHeader {
 		t.Fatalf("dictIndexHeader mismatch: fast=(%v,%+v) full=(%v,%+v)", fast.hasDictIndexHeader, fast.dictIndexHeader, wantHasDictHdr, full.DictionaryIndexHeader)
 	}
+	if len(fast.auxDictionaries) != len(full.AuxDictionaries) {
+		t.Fatalf("auxDictionaries count=%d want %d", len(fast.auxDictionaries), len(full.AuxDictionaries))
+	}
+	for _, wantAux := range full.AuxDictionaries {
+		gotAux, ok := fast.auxDictionaries[wantAux.Name]
+		if !ok || gotAux != wantAux.Section {
+			t.Fatalf("aux dict %q mismatch: ok=%v got=%+v want=%+v", wantAux.Name, ok, gotAux, wantAux.Section)
+		}
+	}
+	if wantHasDictHdr {
+		if _, ok := fast.auxDictionaries[typedColumnAdapterMetadataDictionary]; !ok {
+			t.Fatalf("expected %q in v3 auxDictionaries=%+v", typedColumnAdapterMetadataDictionary, fast.auxDictionaries)
+		}
+	}
 	if len(fast.columns) != len(full.Columns) {
 		t.Fatalf("column count=%d want %d", len(fast.columns), len(full.Columns))
 	}
@@ -983,9 +997,15 @@ func dictContractV3DowngradeContractBytesToV2(t *testing.T, v3Bytes []byte) []by
 	if len(v3Bytes) < columnPartLayoutContractV3HeaderBytes {
 		t.Fatalf("v3 contract bytes too short: %d", len(v3Bytes))
 	}
-	out := make([]byte, 0, len(v3Bytes)-columnPartLayoutContractSectionBytes)
+	auxCount := binary.LittleEndian.Uint32(v3Bytes[72:76])
+	off := 76
+	for i := uint32(0); i < auxCount; i++ {
+		nameLen := int(binary.LittleEndian.Uint32(v3Bytes[off : off+4]))
+		off += 4 + nameLen + columnPartLayoutContractSectionBytes
+	}
+	out := make([]byte, 0, 52+len(v3Bytes)-off)
 	out = append(out, v3Bytes[:52]...)
-	out = append(out, v3Bytes[72:]...)
+	out = append(out, v3Bytes[off:]...)
 	binary.LittleEndian.PutUint16(out[0:2], 2)
 	return out
 }
@@ -1290,6 +1310,26 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "checksum") {
 			t.Fatalf("scan of corrupted large_url_0 err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("corrupt_adapter_metadata_dictionary_fails_closed", func(t *testing.T) {
+		col, d, cleanup := dictContractV3BuildLargeStringDictCollection(t, 1, 1024)
+		defer cleanup()
+		ref, _, contract := dictContractV3InspectFirstPart(t, col, d)
+		metaAux, ok := contract.AuxDictionary(typedColumnAdapterMetadataDictionary)
+		if !ok || metaAux.Section.Length == 0 {
+			t.Fatalf("missing %q in v3 AuxDictionaries=%+v", typedColumnAdapterMetadataDictionary, contract.AuxDictionaries)
+		}
+		// Flip a byte inside the __treedb_adapter_metadata v2 dictionary block.
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(metaAux.Section.Offset+metaAux.Section.Length/2))
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"small_tag"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("cold scan with corrupt %q dict block err=%v want checksum failure", typedColumnAdapterMetadataDictionary, err)
 		}
 	})
 

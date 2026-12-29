@@ -69,6 +69,8 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 			return 0, errFP32ImageBoundLayout
 		}
 		n.add(64 + int64(align-1) + int64(len("part_dictionaries")) + 4 + 4 + int64(len(name)) + 4)
+		// Account for a potential v3 layout-contract auxiliary dictionary entry (name len + name + 20-byte section).
+		n.add(4 + int64(len(name)) + 20)
 		for value := range entries {
 			if uint64(len(value)) > math.MaxUint32 {
 				return 0, errFP32ImageBoundLayout
@@ -90,10 +92,10 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 	// reserve its fixed payload too for tiny/empty parts.
 	n.add(rowLocatorContiguousPayloadBytes + 4)
 	n.product(int64(rows), 32)
-	// Layout contract: fixed v3 header (76 bytes); scalar/vector column metadata (no offset
+	// Layout contract: fixed v3 header (80 bytes incl. DictionaryIndexHeader + auxDictCount); scalar/vector column metadata (no offset
 	// list extensions/dictionaries); 88 bytes per block. Logical strings owned
 	// by image options are included rather than assuming their spelling.
-	n.add(76 + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
+	n.add(80 + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
 	n.product(g, 2*88)
 	n.product(int64(rows), binary.MaxVarintLen64)
 	n.product(int64(rows), 4*int64(v.FixedWidthElements))

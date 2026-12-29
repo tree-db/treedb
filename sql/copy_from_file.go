@@ -66,6 +66,7 @@ type CopyFromFileSpec struct {
 	Workers        int
 	BatchSize      int
 	HasHeader      bool
+	Compact        bool
 }
 
 // IsCopyFromFileStatement reports whether sqlStr is a `COPY ... FROM '<path>'`
@@ -113,7 +114,7 @@ func IsCopyFromFileStatement(sqlStr string) bool {
 // ParseCopyFromFileStatement parses:
 //
 //	COPY <table> [(col1, col2, ...)] FROM '<path_or_glob>' [WITH]
-//	  [(FORMAT json|ndjson|jsonl|tsv|parquet, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M, HEADER [true|false])]
+//	  [(FORMAT json|ndjson|jsonl|tsv|parquet, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M, HEADER [true|false], COMPACT [true|false])]
 func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 	lex := NewLexer(sqlStr)
 	var toks []Token
@@ -221,10 +222,10 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 		pos++
 	}
 
-	// Optional parenthesized option list: (FORMAT ..., ON_ERROR ..., WORKERS ..., BATCH_SIZE ..., HEADER ...)
+	// Optional parenthesized option list: (FORMAT ..., ON_ERROR ..., WORKERS ..., BATCH_SIZE ..., HEADER ..., COMPACT ...)
 	if pos < len(toks) && toks[pos].Kind == TokLParen {
 		pos++
-		seen := make(map[string]struct{}, 5)
+		seen := make(map[string]struct{}, 6)
 		for pos < len(toks) && toks[pos].Kind != TokRParen {
 			optName := strings.ToUpper(unquoteCopyToken(toks[pos]))
 			if _, dup := seen[optName]; dup {
@@ -286,20 +287,20 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 				pos = nextPos
 
 			case "HEADER":
-				if pos < len(toks) && toks[pos].Kind != TokComma && toks[pos].Kind != TokRParen {
-					val := strings.ToLower(unquoteCopyToken(toks[pos]))
-					pos++
-					switch val {
-					case "true", "t", "on", "1":
-						spec.HasHeader = true
-					case "false", "f", "off", "0":
-						spec.HasHeader = false
-					default:
-						return nil, &SQLStateError{Code: "22023", Message: fmt.Sprintf("treedb/sql: COPY HEADER %q is not a valid boolean", val)}
-					}
-				} else {
-					spec.HasHeader = true
+				v, nextPos, err := parseCopyOptionalBool(toks, pos, "HEADER")
+				if err != nil {
+					return nil, err
 				}
+				spec.HasHeader = v
+				pos = nextPos
+
+			case "COMPACT":
+				v, nextPos, err := parseCopyOptionalBool(toks, pos, "COMPACT")
+				if err != nil {
+					return nil, err
+				}
+				spec.Compact = v
+				pos = nextPos
 
 			default:
 				return nil, &SQLStateError{Code: "0A000", Message: fmt.Sprintf("treedb/sql: COPY option %q is not supported", optName)}
@@ -330,6 +331,25 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 		}
 	}
 	return spec, nil
+}
+
+func parseCopyOptionalBool(toks []Token, pos int, name string) (bool, int, error) {
+	if pos < len(toks) && toks[pos].Kind != TokComma && toks[pos].Kind != TokRParen {
+		val := strings.ToLower(unquoteCopyToken(toks[pos]))
+		pos++
+		switch val {
+		case "true", "t", "on", "1":
+			return true, pos, nil
+		case "false", "f", "off", "0":
+			return false, pos, nil
+		default:
+			return false, pos, &SQLStateError{
+				Code:    "22023",
+				Message: fmt.Sprintf("treedb/sql: COPY %s %q is not a valid boolean", name, val),
+			}
+		}
+	}
+	return true, pos, nil
 }
 
 func parseCopyPositiveInt(toks []Token, pos int, name string, maxVal int) (int, int, error) {
@@ -533,21 +553,26 @@ func pathWithinAnyRoot(realPath string, canonicalRoots []string) bool {
 // ExecCopyFromFile parses, authorizes, validates, and executes a
 // `COPY <table> FROM '<path_or_glob>'` statement against mgr.
 func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, allow bool, roots []string, sqlStr string) (collections.IngestFilesResult, error) {
+	res, _, _, err := execCopyFromFileResolved(ctx, mgr, allow, roots, sqlStr)
+	return res, err
+}
+
+func execCopyFromFileResolved(ctx context.Context, mgr *collections.CollectionManager, allow bool, roots []string, sqlStr string) (collections.IngestFilesResult, string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return collections.IngestFilesResult{}, err
+		return collections.IngestFilesResult{}, "", false, err
 	}
 	if mgr == nil {
-		return collections.IngestFilesResult{}, errors.New("treedb/sql: COPY FROM file requires a CollectionManager")
+		return collections.IngestFilesResult{}, "", false, errors.New("treedb/sql: COPY FROM file requires a CollectionManager")
 	}
 	spec, err := ParseCopyFromFileStatement(sqlStr)
 	if err != nil {
-		return collections.IngestFilesResult{}, err
+		return collections.IngestFilesResult{}, "", false, err
 	}
 	if !allow {
-		return collections.IngestFilesResult{}, ErrCopyFromFileDisabled
+		return collections.IngestFilesResult{}, "", false, ErrCopyFromFileDisabled
 	}
 	tableName := spec.Table
 	if !spec.ExplicitSchema {
@@ -557,20 +582,20 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 				if resolved, found := resolveExistingRelation(ctx, mgr, sp, tableName); found {
 					tableName = resolved
 				} else if !strings.Contains(tableName, ".") && !isReservedInternalCollection(tableName) && !searchPathIncludesPublic(sp) {
-					return collections.IngestFilesResult{}, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, tableName)
+					return collections.IngestFilesResult{}, "", false, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, tableName)
 				}
 			}
 		}
 	}
 	if isReservedInternalCollection(tableName) {
-		return collections.IngestFilesResult{}, &SQLStateError{
+		return collections.IngestFilesResult{}, "", false, &SQLStateError{
 			Code:    "42501",
 			Message: fmt.Sprintf("treedb/sql: cannot COPY into reserved collection %q", tableName),
 		}
 	}
 	files, err := ValidateCopyFromPattern(spec.Pattern, roots)
 	if err != nil {
-		return collections.IngestFilesResult{}, err
+		return collections.IngestFilesResult{}, "", false, err
 	}
 	hasTSV := false
 	hasParquet := false
@@ -586,7 +611,7 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 			hasTSV = true
 		}
 		if len(spec.Columns) > 0 && spec.Format == collections.IngestFilesFormatAuto && !isTSV && !isParquet {
-			return collections.IngestFilesResult{}, &SQLStateError{
+			return collections.IngestFilesResult{}, "", false, &SQLStateError{
 				Code:    "0A000",
 				Message: "treedb/sql: COPY FORMAT json does not support an explicit column list",
 			}
@@ -594,26 +619,26 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	}
 	col, err := mgr.OpenCollection(tableName)
 	if err != nil {
-		return collections.IngestFilesResult{}, err
+		return collections.IngestFilesResult{}, "", false, err
 	}
 	if _, isMV, mvErr := lookupMatView(ctx, mgr, tableName); mvErr != nil {
-		return collections.IngestFilesResult{}, mvErr
+		return collections.IngestFilesResult{}, "", false, mvErr
 	} else if isMV {
-		return collections.IngestFilesResult{}, &SQLStateError{
+		return collections.IngestFilesResult{}, "", false, &SQLStateError{
 			Code:    "0A000",
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on materialized view %q", tableName),
 		}
 	}
 	if tableHasTriggers(mgr, tableName) {
-		return collections.IngestFilesResult{}, &SQLStateError{
+		return collections.IngestFilesResult{}, "", false, &SQLStateError{
 			Code:    "0A000",
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with triggers", tableName),
 		}
 	}
 	if _, isPart, pErr := lookupPartitionedParent(mgr, tableName); pErr != nil {
-		return collections.IngestFilesResult{}, pErr
+		return collections.IngestFilesResult{}, "", false, pErr
 	} else if isPart {
-		return collections.IngestFilesResult{}, &SQLStateError{
+		return collections.IngestFilesResult{}, "", false, &SQLStateError{
 			Code:    "0A000",
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on partitioned parent table %q", tableName),
 		}
@@ -621,14 +646,14 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	meta := col.Meta()
 	if meta.Options.RowSchema != nil {
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0 {
-			return collections.IngestFilesResult{}, &SQLStateError{
+			return collections.IngestFilesResult{}, "", false, &SQLStateError{
 				Code:    "0A000",
 				Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with CHECK or FOREIGN KEY constraints", tableName),
 			}
 		}
 		for _, sc := range meta.Options.RowSchema.Columns {
 			if sc.ArrayElementType != "" {
-				return collections.IngestFilesResult{}, &SQLStateError{
+				return collections.IngestFilesResult{}, "", false, &SQLStateError{
 					Code:    "0A000",
 					Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with typed array column %q", tableName, sc.Name),
 				}
@@ -637,10 +662,10 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	}
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, tableName)
 	if err != nil {
-		return collections.IngestFilesResult{}, err
+		return collections.IngestFilesResult{}, "", false, err
 	}
 	if len(enumCols) > 0 {
-		return collections.IngestFilesResult{}, &SQLStateError{
+		return collections.IngestFilesResult{}, "", false, &SQLStateError{
 			Code:    "0A000",
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with enum columns", tableName),
 		}
@@ -649,7 +674,7 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	var tsvCols, parquetCols []string
 	if len(spec.Columns) > 0 {
 		if colErr := validateCopyFromFileColumns(tableName, meta, spec.Columns, targetsParquet); colErr != nil {
-			return collections.IngestFilesResult{}, colErr
+			return collections.IngestFilesResult{}, "", false, colErr
 		}
 		switch spec.Format {
 		case collections.IngestFilesFormatParquet:
@@ -680,9 +705,23 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 		reconcileCopySerialHighwater(ctx, mgr, col, tableName, meta.Options.RowSchema)
 	}
 	if ingestErr != nil && res.RowsInserted > 0 {
-		return res, fmt.Errorf("%w (committed %d rows in earlier batches)", ingestErr, res.RowsInserted)
+		return res, tableName, false, fmt.Errorf("%w (committed %d rows in earlier batches)", ingestErr, res.RowsInserted)
 	}
-	return res, ingestErr
+	if ingestErr != nil {
+		return res, tableName, false, ingestErr
+	}
+	compacted := false
+	if spec.Compact && res.RowsInserted > 0 && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		compactOpts := collections.ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			GlobalSortMerge:      len(collections.CollectionOrderByColumns(meta)) > 0,
+		}
+		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
+			return res, tableName, true, err
+		}
+		compacted = true
+	}
+	return res, tableName, compacted, nil
 }
 
 func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string, targetsParquet bool) error {
@@ -866,7 +905,10 @@ func (c *sqlConn) execCopyFromFile(ctx context.Context, queryStr string, args []
 		return nil, fmt.Errorf("%w: COPY FROM file is not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	ctx = c.withSearchPathSession(ctx)
-	res, err := ExecCopyFromFile(ctx, c.connector.mgr, c.connector.cfg.allowCopyFromFile, c.connector.cfg.copyFromRoots, queryStr)
+	res, tableName, compacted, err := execCopyFromFileResolved(ctx, c.connector.mgr, c.connector.cfg.allowCopyFromFile, c.connector.cfg.copyFromRoots, queryStr)
+	if compacted {
+		c.connector.invalidateCollection(tableName)
+	}
 	if err != nil {
 		return nil, err
 	}

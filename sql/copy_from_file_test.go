@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/tree-db/compress/gzip"
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 )
@@ -566,5 +568,292 @@ func TestCopyFromFile_SerialHighwaterPreservedOnCacheMissAndCancel(t *testing.T)
 	}
 	if maxID != 26 {
 		t.Fatalf("after canceled-ctx reconcile, MAX(id) = %d, want 26", maxID)
+	}
+}
+
+func TestCopyFromFile_ParseCompactOption(t *testing.T) {
+	// Default (omitted) must be false.
+	spec, err := ParseCopyFromFileStatement(`COPY hits FROM '/tmp/hits.parquet' (FORMAT parquet)`)
+	if err != nil {
+		t.Fatalf("ParseCopyFromFileStatement(default): %v", err)
+	}
+	if spec.Compact {
+		t.Fatalf("expected default Compact=false")
+	}
+
+	// Bare COMPACT and truthy values.
+	for _, opt := range []string{"COMPACT", "COMPACT true", "COMPACT t", "COMPACT on", "COMPACT 1", "COMPACT 'TRUE'"} {
+		s, err := ParseCopyFromFileStatement(fmt.Sprintf(`COPY hits FROM '/tmp/hits.parquet' (FORMAT parquet, %s)`, opt))
+		if err != nil {
+			t.Fatalf("ParseCopyFromFileStatement(%s): %v", opt, err)
+		}
+		if !s.Compact {
+			t.Fatalf("option %q: expected Compact=true", opt)
+		}
+	}
+
+	// Falsy values.
+	for _, opt := range []string{"COMPACT false", "COMPACT f", "COMPACT off", "COMPACT 0", "COMPACT 'FALSE'"} {
+		s, err := ParseCopyFromFileStatement(fmt.Sprintf(`COPY hits FROM '/tmp/hits.parquet' (FORMAT parquet, %s)`, opt))
+		if err != nil {
+			t.Fatalf("ParseCopyFromFileStatement(%s): %v", opt, err)
+		}
+		if s.Compact {
+			t.Fatalf("option %q: expected Compact=false", opt)
+		}
+	}
+
+	// Invalid boolean value returns SQLSTATE 22023.
+	for _, bad := range []string{"maybe", "yes", "2"} {
+		_, err := ParseCopyFromFileStatement(fmt.Sprintf(`COPY hits FROM '/tmp/hits.parquet' (FORMAT parquet, COMPACT %s)`, bad))
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "22023" {
+			t.Fatalf("COMPACT %s: expected SQLSTATE 22023, got %v", bad, err)
+		}
+	}
+
+	// Duplicate COMPACT option returns ErrSyntax.
+	if _, err := ParseCopyFromFileStatement(`COPY hits FROM '/tmp/hits.parquet' (COMPACT true, COMPACT false)`); !errors.Is(err, ErrSyntax) {
+		t.Fatalf("duplicate COMPACT: expected ErrSyntax, got %v", err)
+	}
+}
+
+type copyCompactParquetRow struct {
+	Grp int64  `parquet:"grp"`
+	ID  int64  `parquet:"id"`
+	Val int64  `parquet:"val"`
+	Tag string `parquet:"tag"`
+}
+
+func writeCopyCompactParquet(t *testing.T, path string, groups [][]copyCompactParquetRow) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	w := parquet.NewGenericWriter[copyCompactParquetRow](f)
+	for gi, rows := range groups {
+		if len(rows) > 0 {
+			if _, err := w.Write(rows); err != nil {
+				t.Fatalf("write row group %d: %v", gi, err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatalf("flush row group %d: %v", gi, err)
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close parquet writer: %v", err)
+	}
+}
+
+func openColumnSQLDBForCopyTest(t *testing.T, opts ...Option) (*stdsql.DB, *collections.CollectionManager) {
+	t.Helper()
+	dir := t.TempDir()
+	dbOpts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(dbOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	conn := NewConnector(mgr, opts...)
+	sqlDB := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = cleanup()
+	})
+	return sqlDB, mgr
+}
+
+func TestCopyFromFile_CompactParquetAndNoOpCases(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Build a 250-row multi-row-group Parquet file with unsorted grp/id keys.
+	const numGroups = 5
+	const rowsPerGroup = 50
+	const totalRows = numGroups * rowsPerGroup
+	groups := make([][]copyCompactParquetRow, numGroups)
+	var wantSum int64
+	for g := 0; g < numGroups; g++ {
+		rows := make([]copyCompactParquetRow, rowsPerGroup)
+		for i := 0; i < rowsPerGroup; i++ {
+			idx := g*rowsPerGroup + i
+			grp := int64((idx*7 + 3) % 10)
+			id := int64(totalRows - idx)
+			val := int64(idx + 1)
+			wantSum += val
+			rows[i] = copyCompactParquetRow{
+				Grp: grp,
+				ID:  id,
+				Val: val,
+				Tag: fmt.Sprintf("tag_%d", grp),
+			}
+		}
+		groups[g] = rows
+	}
+	pqPath := filepath.Join(dataDir, "multi_batch.parquet")
+	writeCopyCompactParquet(t, pqPath, groups)
+
+	emptyPQPath := filepath.Join(dataDir, "empty.parquet")
+	writeCopyCompactParquet(t, emptyPQPath, nil)
+
+	ndPath := filepath.Join(dataDir, "row_data.ndjson")
+	if err := os.WriteFile(ndPath, []byte(`{"id":1,"name":"alpha"}`+"\n"+`{"id":2,"name":"beta"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Partial-error multi-file NDJSON: 2 valid 25-row files followed by a 3rd file with a malformed line,
+	// so ON_ERROR stop commits 2 L0 parts (50 rows) and fails on the 3rd file without compacting.
+	for fileIdx := 1; fileIdx <= 2; fileIdx++ {
+		var buf strings.Builder
+		for i := 1; i <= 25; i++ {
+			id := (fileIdx-1)*25 + i
+			fmt.Fprintf(&buf, `{"grp":%d,"id":%d,"val":1,"tag":"ok"}`+"\n", id%5, id)
+		}
+		if err := os.WriteFile(filepath.Join(dataDir, fmt.Sprintf("partial_err_%d.ndjson", fileIdx)), []byte(buf.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "partial_err_3.ndjson"), []byte(`{"grp":1,"id":51,"val":1,"tag":"ok"}`+"\n{not-valid-json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, mgr := openColumnSQLDBForCopyTest(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	ctx := context.Background()
+
+	// 1. Control table WITHOUT COMPACT leaves multiple L0 parts.
+	if _, err := db.Exec(`CREATE TABLE pq_uncompacted (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+		t.Fatalf("create pq_uncompacted: %v", err)
+	}
+	resUncomp, err := db.Exec(fmt.Sprintf(`COPY pq_uncompacted FROM '%s' (FORMAT parquet, WORKERS 1, BATCH_SIZE 50, COMPACT false)`, pqPath))
+	if err != nil {
+		t.Fatalf("COPY pq_uncompacted: %v", err)
+	}
+	if n, _ := resUncomp.RowsAffected(); n != totalRows {
+		t.Fatalf("pq_uncompacted RowsAffected=%d want %d", n, totalRows)
+	}
+	colUncomp, err := mgr.OpenCollection("pq_uncompacted")
+	if err != nil {
+		t.Fatalf("OpenCollection(pq_uncompacted): %v", err)
+	}
+	uncompParts, err := colUncomp.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(uncompacted): %v", err)
+	}
+	if len(uncompParts) <= 1 {
+		t.Fatalf("expected >1 uncompacted L0 parts with BATCH_SIZE 50 across 250 rows, got %d (%+v)", len(uncompParts), uncompParts)
+	}
+
+	// 2. Column table WITH COMPACT true compacts multiple L0 parts into a single sorted L1 part.
+	if _, err := db.Exec(`CREATE TABLE pq_compacted (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+		t.Fatalf("create pq_compacted: %v", err)
+	}
+	resComp, err := db.Exec(fmt.Sprintf(`COPY pq_compacted FROM '%s' (FORMAT parquet, WORKERS 1, BATCH_SIZE 50, COMPACT true)`, pqPath))
+	if err != nil {
+		t.Fatalf("COPY pq_compacted: %v", err)
+	}
+	if n, _ := resComp.RowsAffected(); n != totalRows {
+		t.Fatalf("pq_compacted RowsAffected=%d want %d", n, totalRows)
+	}
+	colComp, err := mgr.OpenCollection("pq_compacted")
+	if err != nil {
+		t.Fatalf("OpenCollection(pq_compacted): %v", err)
+	}
+	compParts, err := colComp.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(compacted): %v", err)
+	}
+	if len(compParts) != 1 {
+		t.Fatalf("expected 1 compacted L1 part after COPY COMPACT true, got %d (%+v)", len(compParts), compParts)
+	}
+	if compParts[0].Rows != totalRows || !compParts[0].HasFullMinMax {
+		t.Fatalf("unexpected compacted L1 part metadata: %+v", compParts[0])
+	}
+
+	var gotCnt, gotSum int64
+	if err := db.QueryRow(`SELECT COUNT(*), SUM(val) FROM pq_compacted`).Scan(&gotCnt, &gotSum); err != nil {
+		t.Fatalf("select count/sum pq_compacted: %v", err)
+	}
+	if gotCnt != totalRows || gotSum != wantSum {
+		t.Fatalf("pq_compacted count=%d sum=%d, want count=%d sum=%d", gotCnt, gotSum, totalRows, wantSum)
+	}
+
+	// 3. Bare COMPACT keyword also compacts cleanly.
+	if _, err := db.Exec(`CREATE TABLE pq_bare_compact (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+		t.Fatalf("create pq_bare_compact: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY pq_bare_compact FROM '%s' (FORMAT parquet, WORKERS 1, BATCH_SIZE 50, COMPACT)`, pqPath)); err != nil {
+		t.Fatalf("COPY pq_bare_compact: %v", err)
+	}
+	colBare, err := mgr.OpenCollection("pq_bare_compact")
+	if err != nil {
+		t.Fatalf("OpenCollection(pq_bare_compact): %v", err)
+	}
+	bareParts, err := colBare.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(bare): %v", err)
+	}
+	if len(bareParts) != 1 || bareParts[0].Rows != totalRows {
+		t.Fatalf("expected 1 compacted part for bare COMPACT, got %+v", bareParts)
+	}
+
+	// 4. No-op on non-column (row) table with COMPACT true.
+	if _, err := db.Exec(`CREATE TABLE row_tbl (id INT PRIMARY KEY, name TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("create row_tbl: %v", err)
+	}
+	resRow, err := db.Exec(fmt.Sprintf(`COPY row_tbl FROM '%s' (FORMAT ndjson, COMPACT true)`, ndPath))
+	if err != nil {
+		t.Fatalf("COPY row_tbl COMPACT true: %v", err)
+	}
+	if n, _ := resRow.RowsAffected(); n != 2 {
+		t.Fatalf("row_tbl RowsAffected=%d want 2", n)
+	}
+
+	// 5. No-op on 0-row Parquet ingest on column table with COMPACT true.
+	if _, err := db.Exec(`CREATE TABLE pq_empty (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+		t.Fatalf("create pq_empty: %v", err)
+	}
+	resEmpty, err := db.Exec(fmt.Sprintf(`COPY pq_empty FROM '%s' (FORMAT parquet, COMPACT true)`, emptyPQPath))
+	if err != nil {
+		t.Fatalf("COPY pq_empty COMPACT true: %v", err)
+	}
+	if n, _ := resEmpty.RowsAffected(); n != 0 {
+		t.Fatalf("pq_empty RowsAffected=%d want 0", n)
+	}
+
+	// 6. Partial/failed ingest with COMPACT true returns ingest error and does NOT compact.
+	if _, err := db.Exec(`CREATE TABLE pq_partial_err (grp BIGINT NOT NULL, id BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = column ORDER BY (grp, id)`); err != nil {
+		t.Fatalf("create pq_partial_err: %v", err)
+	}
+	// Seed 2 uncompacted L0 parts first (COMPACT false) so compaction would visibly merge them into 1 L1 part.
+	for fileIdx := 1; fileIdx <= 2; fileIdx++ {
+		p := filepath.Join(dataDir, fmt.Sprintf("partial_err_%d.ndjson", fileIdx))
+		if _, err := db.Exec(fmt.Sprintf(`COPY pq_partial_err FROM '%s' (FORMAT ndjson, WORKERS 1, BATCH_SIZE 25, COMPACT false)`, p)); err != nil {
+			t.Fatalf("seed pq_partial_err file %d: %v", fileIdx, err)
+		}
+	}
+	colPartErr, err := mgr.OpenCollection("pq_partial_err")
+	if err != nil {
+		t.Fatalf("OpenCollection(pq_partial_err): %v", err)
+	}
+	partsBeforeErr, err := colPartErr.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(before err): %v", err)
+	}
+	if len(partsBeforeErr) != 2 {
+		t.Fatalf("expected 2 seeded L0 parts before failed COPY, got %d (%+v)", len(partsBeforeErr), partsBeforeErr)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY pq_partial_err FROM '%s' (FORMAT ndjson, ON_ERROR stop, WORKERS 1, BATCH_SIZE 25, COMPACT true)`, filepath.Join(dataDir, "partial_err_3.ndjson"))); err == nil {
+		t.Fatalf("expected ingest error on malformed ndjson, got nil")
+	}
+	partErrParts, err := colPartErr.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(partial_err): %v", err)
+	}
+	if len(partErrParts) < 2 {
+		t.Fatalf("expected failed COPY COMPACT true NOT to compact existing L0 parts, got %d parts (%+v)", len(partErrParts), partErrParts)
 	}
 }

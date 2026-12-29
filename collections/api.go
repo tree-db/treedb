@@ -5390,11 +5390,16 @@ func (m *CollectionManager) createCollectionWithCommandWALIntent(normalized Coll
 }
 
 func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normalized CollectionMeta, commandWALIntent *backenddb.CommandWALIntent, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight) (*CollectionMeta, bool, error) {
+	created, _, existed, err := m.createCollectionWithPreparedCommandWALIntentAndHook(normalized, commandWALIntent, prepareCommandWALIntent, extraPreflight, nil)
+	return created, existed, err
+}
+
+func (m *CollectionManager) createCollectionWithPreparedCommandWALIntentAndHook(normalized CollectionMeta, commandWALIntent *backenddb.CommandWALIntent, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight, onInstalled func(incarnation uint64)) (*CollectionMeta, uint64, bool, error) {
 	coveredCommandWALIntent := commandWALIntent != nil && commandWALIntent.AssignedLSN() != 0
 	coveredCommandWALIntent = coveredCommandWALIntent || prepareCommandWALIntent != nil
 	if !coveredCommandWALIntent {
 		if err := validateColumnStoreProfileSupportForDB(m.db, normalized.Options.ColumnStore, "create"); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 	}
 	unlockSchema := func() {}
@@ -5427,43 +5432,43 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	}
 	snap := m.db.AcquireStableSnapshot()
 	if snap == nil {
-		return nil, false, backenddb.ErrClosed
+		return nil, 0, false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
 	existing, err := loadCollectionCatalog(snap, normalized.Name)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if existing != nil {
 		if normalized.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
 			// A colliding private staging create must report existence without
 			// touching the existing collection or installing any visibility fence.
-			return nil, true, nil
+			return nil, 0, true, nil
 		}
 		if !normalized.PrivateStaging && existing.meta.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
-			return nil, false, ErrTxnConflict
+			return nil, 0, false, ErrTxnConflict
 		}
 		if !sameCollectionMeta(existing.meta, normalized) {
-			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
+			return nil, 0, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 		}
 		commandWALIntent, err := prepareIntent()
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if commandWALIntent != nil {
 			if err := m.publishCommandWALNoop(commandWALIntent, false); err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 		}
-		return existing.meta.copy(), true, nil
+		return existing.meta.copy(), 0, true, nil
 	}
 	encoded, err := encodeCollectionMeta(normalized)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	plan, err := m.buildCreateCollectionInitialTextV2Plan(normalized)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	iterators := make([]iterator.UnsafeIterator, 0, len(plan.rootNames))
 	defer func() {
@@ -5485,6 +5490,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	if hook := testBeforeCreateCollectionPublishHook.ptr.Load(); hook != nil && hook.fn != nil {
 		hook.fn(normalized)
 	}
+	var installedInc uint64
 	buildSystemUpdates := func(current *backenddb.Snapshot, rootIDs []uint64) (map[string][]byte, error) {
 		if len(rootIDs) != len(plan.rootNames) {
 			return nil, unexpectedOrderedRootCountError(normalized.Name, len(plan.rootNames), len(rootIDs))
@@ -5504,6 +5510,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		if err != nil {
 			return nil, err
 		}
+		installedInc = nextIdentity
 		updates := createCollectionSystemUpdates(normalized.Name, encoded, plan.rootNames, rootIDs)
 		for key, value := range identityUpdates {
 			updates[key] = value
@@ -5559,11 +5566,11 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	if m.db.CommandWALEnabled() || commandWALIntent != nil || prepareCommandWALIntent != nil {
 		commandWALIntent, err := prepareIntent()
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		intent, err := m.newCatalogCreateCollectionCommandWALIntent(normalized, commandWALIntent)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		err = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 			_, _, publishErr := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
@@ -5577,12 +5584,18 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		if err != nil {
 			if errors.Is(err, errCreateCollectionNoopExistingSchema) {
 				finishCreateCount(false)
-				return normalized.copy(), true, nil
+				return normalized.copy(), 0, true, nil
 			}
-			return nil, false, err
+			if backenddb.CommitPublicationAccepted(err) && installedInc != 0 {
+				return normalized.copy(), installedInc, false, err
+			}
+			return nil, 0, false, err
 		}
 		finishCreateCount(true)
-		return normalized.copy(), false, nil
+		if onInstalled != nil && installedInc != 0 {
+			onInstalled(installedInc)
+		}
+		return normalized.copy(), installedInc, false, nil
 	}
 	if len(ordered) == 0 {
 		_, _, err = m.db.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (result iterator.UnsafeIterator, resultErr error) {
@@ -5626,13 +5639,19 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	}
 	if errors.Is(err, errCreateCollectionNoopExistingSchema) {
 		finishCreateCount(false)
-		return normalized.copy(), true, nil
+		return normalized.copy(), 0, true, nil
 	}
 	if err != nil {
-		return nil, false, err
+		if backenddb.CommitPublicationAccepted(err) && installedInc != 0 {
+			return normalized.copy(), installedInc, false, err
+		}
+		return nil, 0, false, err
 	}
 	finishCreateCount(true)
-	return normalized.copy(), false, nil
+	if onInstalled != nil && installedInc != 0 {
+		onInstalled(installedInc)
+	}
+	return normalized.copy(), installedInc, false, nil
 }
 
 func (m *CollectionManager) createCollectionExistingSchemaPreflight(normalized CollectionMeta, extra backenddb.OrderedRootGroupPreflight) backenddb.OrderedRootGroupPreflight {
@@ -5958,7 +5977,7 @@ func (l *PrivateStagingLease) Drop() (bool, error) {
 	if !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
 		return false, ErrTxnConflict
 	}
-	dropped, err := l.mgr.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(l.name, nil, l.incarnation, true)
+	dropped, err := l.mgr.dropOwnedPrivateStagingIfIncarnation(l.name, l.incarnation)
 	if err == nil || errors.Is(err, ErrCollectionNotFound) {
 		l.Release()
 	}
@@ -5987,15 +6006,22 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 	stagingMeta := meta
 	stagingMeta.PrivateStaging = true
 	var (
-		createdMeta *CollectionMeta
-		existed     bool
-		err         error
+		createdMeta  *CollectionMeta
+		installedInc uint64
+		existed      bool
+		lease        *PrivateStagingLease
+		err          error
 	)
+	installLease := func(inc uint64) {
+		if inc != 0 && lease == nil {
+			lease = m.registerPrivateStagingLease(name, inc)
+		}
+	}
 	if m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, 0, false, nil, backenddb.ErrClosed
 		}
-		createdMeta, existed, err = m.nativeJSON.createPrivateStagingCollection(stagingMeta)
+		createdMeta, installedInc, existed, err = m.nativeJSON.createPrivateStagingCollection(stagingMeta, installLease)
 	} else {
 		if m.initializationError != nil {
 			return nil, 0, false, nil, m.initializationError
@@ -6009,45 +6035,33 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 		var normalized CollectionMeta
 		normalized, err = normalizeCollectionMeta(stagingMeta)
 		if err == nil {
-			createdMeta, existed, err = m.createCollectionWithPreparedCommandWALIntent(normalized, nil, nil, nil)
+			createdMeta, installedInc, existed, err = m.createCollectionWithPreparedCommandWALIntentAndHook(normalized, nil, nil, nil, installLease)
 		}
 	}
 	if err != nil {
-		// If a fresh incarnation was logically installed despite a post-install
-		// error, it already carries PrivateStaging=true on disk; attempt
-		// incarnation-scoped cleanup and keep it fenced if cleanup cannot be
-		// confirmed.
-		if createdMeta != nil && !existed {
-			if installedInc, incErr := m.collectionIncarnationWithPrivacy(name, true); incErr == nil && installedInc != 0 {
-				_, _ = m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, installedInc, true)
+		// If a fresh incarnation was confirmed logically installed despite a
+		// post-install error, attempt cleanup ONLY on that exact installed
+		// incarnation AND requiring persisted PrivateStaging=true. Never look
+		// up an incarnation by name; if unknown, leave it for startup reclamation.
+		if createdMeta != nil && !existed && installedInc != 0 {
+			if lease != nil {
+				_, _ = lease.Drop()
+			} else {
+				_, _ = m.dropOwnedPrivateStagingIfIncarnation(name, installedInc)
 			}
+		} else if lease != nil {
+			lease.Release()
 		}
 		return nil, 0, false, nil, err
 	}
 	if existed {
 		return nil, 0, true, nil, nil
 	}
-	inc, incErr := m.collectionIncarnationWithPrivacy(name, true)
-	if incErr != nil || inc == 0 {
-		if incErr == nil {
-			incErr = fmt.Errorf("collections: staging collection %q has zero incarnation", name)
+	if installedInc == 0 || lease == nil {
+		if lease != nil {
+			_, _ = lease.Drop()
 		}
-		return nil, 0, false, nil, incErr
-	}
-	mu, priv, seq := m.stagingFence()
-	mu.Lock()
-	if *priv == nil {
-		*priv = make(map[string]privateStagingReservation)
-	}
-	tok := seq.Add(1)
-	(*priv)[name] = privateStagingReservation{token: tok, incarnation: inc}
-	mu.Unlock()
-
-	lease := &PrivateStagingLease{
-		mgr:         m,
-		name:        name,
-		token:       tok,
-		incarnation: inc,
+		return nil, 0, false, nil, fmt.Errorf("collections: staging collection %q has zero incarnation", name)
 	}
 
 	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
@@ -6055,9 +6069,13 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 		_, dropErr := lease.Drop()
 		return nil, 0, false, nil, errors.Join(openErr, dropErr)
 	}
+	if !col.currentMeta().PrivateStaging {
+		lease.Release()
+		return nil, 0, false, nil, ErrTxnConflict
+	}
 	col.privateStagingLease = lease
 	col.ensureAutoCompactionStartedAndTrigger()
-	return col, inc, false, lease, nil
+	return col, installedInc, false, lease, nil
 }
 
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {

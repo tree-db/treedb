@@ -483,9 +483,10 @@ func swapSpecsToCommandWALEntries(swaps []CollectionSwapSpec) []commitlog.Catalo
 	entries := make([]commitlog.CatalogSwapCollectionEntry, len(swaps))
 	for i, spec := range swaps {
 		entries[i] = commitlog.CatalogSwapCollectionEntry{
-			Target:      spec.Target,
-			Replacement: spec.Replacement,
-			Backup:      spec.Backup,
+			Target:                    spec.Target,
+			Replacement:               spec.Replacement,
+			Backup:                    spec.Backup,
+			FenceBackupPrivateStaging: spec.FenceBackupPrivateStaging,
 		}
 	}
 	return entries
@@ -738,7 +739,7 @@ func (m *CollectionManager) attachSwapBackupPrivateStagingLeases(swaps []Collect
 
 func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
 	for _, spec := range swaps {
-		if spec.Backup != "" {
+		if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
 			m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
 			m.emitRenameCollectionChangeEvent(spec.Replacement, spec.Target, false)
 		} else {
@@ -2322,9 +2323,10 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 	specs := make([]CollectionSwapSpec, len(p.Swaps))
 	for i, s := range p.Swaps {
 		specs[i] = CollectionSwapSpec{
-			Target:      s.Target,
-			Replacement: s.Replacement,
-			Backup:      s.Backup,
+			Target:                    s.Target,
+			Replacement:               s.Replacement,
+			Backup:                    s.Backup,
+			FenceBackupPrivateStaging: s.FenceBackupPrivateStaging,
 		}
 	}
 	if len(p.TxnBatches) == 0 {

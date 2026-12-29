@@ -3255,10 +3255,10 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 					}
 				}
 
-				var sawOut, sawIn bool
+				var sawTargetDrop, sawIn bool
 				pollCtx, pollCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 				defer pollCancel()
-				for !sawOut || !sawIn {
+				for !sawTargetDrop || !sawIn {
 					ev, nextErr := watch.Next(pollCtx)
 					if nextErr != nil {
 						break
@@ -3266,15 +3266,34 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 					if ev.Collection == "cs_repl_stage" && ev.OperationType == ChangeOpInsert {
 						t.Fatalf("pre-publication staging insert leaked into change stream: %+v", ev)
 					}
-					if ev.OperationType == ChangeOpRename && ev.Collection == "cs_target" && ev.ToCollection == "cs_bak" {
-						sawOut = true
+					if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" {
+						t.Fatalf("fenced backup name leaked into live change stream: %+v", ev)
+					}
+					if ev.OperationType == ChangeOpDrop && ev.Collection == "cs_target" {
+						sawTargetDrop = true
 					}
 					if ev.OperationType == ChangeOpRename && ev.Collection == "cs_repl_stage" && ev.ToCollection == "cs_target" {
 						sawIn = true
 					}
 				}
-				if !sawOut || !sawIn {
-					t.Fatalf("missing swap rename events: sawOut=%v sawIn=%v", sawOut, sawIn)
+				if !sawTargetDrop || !sawIn {
+					t.Fatalf("missing swap change events: sawTargetDrop=%v sawIn=%v", sawTargetDrop, sawIn)
+				}
+				// Also verify durable/resumed change-stream history does NOT expose cs_bak.
+				histWatch, hErr := m.Watch(watchCtx, WatchOptions{StartAfter: &ChangeResumeToken{}})
+				if hErr == nil {
+					defer func() { _ = histWatch.Close() }()
+					hCtx, hCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+					defer hCancel()
+					for {
+						ev, err := histWatch.Next(hCtx)
+						if err != nil {
+							break
+						}
+						if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" {
+							t.Fatalf("fenced backup name leaked into resumed change-stream history: %+v", ev)
+						}
+					}
 				}
 			})
 		}
@@ -3430,5 +3449,110 @@ func TestPrivateStagingAndFencedBackup_CrashReopenIsolationAndReclamation(t *tes
 				t.Fatalf("tenant_tbl Get(t2) after recovery = (%q, %v), want ({tenant:secret_a,v:2}, nil)", string(got), err)
 			}
 		})
+	}
+}
+
+func TestCommandWALSwapPayloadV3_PreservesFenceBackupFlagAndReplay(t *testing.T) {
+	// 1. V3 payload round-trip preserves FenceBackupPrivateStaging for both
+	//    swaps-only and swaps+TxnBatches payloads, while V1/V2 remain valid.
+	swapsV3 := []commitlog.CatalogSwapCollectionEntry{{
+		Target:                    "t_pub",
+		Replacement:               "t_stage",
+		Backup:                    "t_bak",
+		FenceBackupPrivateStaging: true,
+	}}
+	pSwapsOnly, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapsV3)
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsPayload(v3): %v", err)
+	}
+	decSwapsOnly, err := commitlog.DecodeCatalogSwapCollectionsPayload(pSwapsOnly)
+	if err != nil {
+		t.Fatalf("DecodeCatalogSwapCollectionsPayload(v3): %v", err)
+	}
+	if len(decSwapsOnly.Swaps) != 1 || !decSwapsOnly.Swaps[0].FenceBackupPrivateStaging || decSwapsOnly.Swaps[0].Backup != "t_bak" || len(decSwapsOnly.TxnBatches) != 0 {
+		t.Fatalf("decoded v3 swaps-only = %+v", decSwapsOnly)
+	}
+
+	batches := []commitlog.CollectionTxnBatch{{
+		Collection: "other_col",
+		Puts:       []commitlog.CollectionDocument{{ID: []byte("k1"), Document: []byte(`{"x":1}`)}},
+	}}
+	pWithTxn, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(swapsV3, batches)
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsWithTxnPayload(v3): %v", err)
+	}
+	decWithTxn, err := commitlog.DecodeCatalogSwapCollectionsPayload(pWithTxn)
+	if err != nil {
+		t.Fatalf("DecodeCatalogSwapCollectionsPayload(v3+txn): %v", err)
+	}
+	if len(decWithTxn.Swaps) != 1 || !decWithTxn.Swaps[0].FenceBackupPrivateStaging || len(decWithTxn.TxnBatches) != 1 {
+		t.Fatalf("decoded v3+txn = %+v", decWithTxn)
+	}
+
+	// 2. End-to-end CommandWAL recovery of a v3 fenced swap frame must persist
+	//    PrivateStaging=true on the backup collection, keep it hidden from public
+	//    OpenCollection, and reclaim it on writable manager open.
+	dir := t.TempDir()
+	if err := saveCollectionCommandWALFormat(dir); err != nil {
+		t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+	}
+	targetMeta := CollectionMeta{Name: "wal_target", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	stageMeta := CollectionMeta{Name: "wal_stage", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}, PrivateStaging: true}
+	makeInsert := func(name, id, doc string) []byte {
+		p, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, []commitlog.CollectionDocument{
+			{ID: []byte(id), Document: []byte(doc)},
+		})
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload(%s): %v", name, err)
+		}
+		return p
+	}
+	swapPayload, err := commitlog.EncodeCatalogSwapCollectionsPayload([]commitlog.CatalogSwapCollectionEntry{{
+		Target:                    "wal_target",
+		Replacement:               "wal_stage",
+		Backup:                    "wal_fenced_bak",
+		FenceBackupPrivateStaging: true,
+	}})
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsPayload: %v", err)
+	}
+	writeCollectionCommandWALFrame(t, dir, 1, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, targetMeta))
+	writeCollectionCommandWALFrame(t, dir, 2, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("wal_target", "k1", `{"secret":"orig"}`))
+	writeCollectionCommandWALFrame(t, dir, 3, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, stageMeta))
+	writeCollectionCommandWALFrame(t, dir, 4, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("wal_stage", "k2", `{"secret":"new"}`))
+	writeCollectionCommandWALFrame(t, dir, 5, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, swapPayload)
+
+	reopen := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = reopen.Close() }()
+	if got := reopen.State().AppliedCommandLSN; got != 5 {
+		t.Fatalf("AppliedCommandLSN=%d, want 5", got)
+	}
+	// Before writable manager startup reclamation runs, verify persisted catalog
+	// entry for wal_fenced_bak carries PrivateStaging=true.
+	snap := reopen.AcquireStableSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireStableSnapshot returned nil")
+	}
+	catEntry, err := loadCollectionCatalog(snap, "wal_fenced_bak")
+	_ = snap.Close()
+	if err != nil || catEntry == nil || !catEntry.meta.PrivateStaging {
+		t.Fatalf("replayed catalog entry wal_fenced_bak = (%+v, %v), want PrivateStaging=true", catEntry, err)
+	}
+	// Writable manager open must reclaim the replayed fenced backup while preserving wal_target.
+	m2 := NewCollectionManager(reopen)
+	defer func() { _ = m2.Close() }()
+	if _, openErr := m2.OpenCollection("wal_fenced_bak"); !errors.Is(openErr, ErrCollectionNotFound) {
+		t.Fatalf("replayed fenced backup OpenCollection = %v, want ErrCollectionNotFound", openErr)
+	}
+	entriesAfter, err := m2.listPrivateStagingCatalogEntries()
+	if err != nil || len(entriesAfter) != 0 {
+		t.Fatalf("expected replayed fenced backup reclaimed on open, got (%+v, %v)", entriesAfter, err)
+	}
+	pub, err := m2.OpenCollection("wal_target")
+	if err != nil {
+		t.Fatalf("OpenCollection wal_target after replay: %v", err)
+	}
+	if doc, err := pub.Get([]byte("k2")); err != nil || string(doc) != `{"secret":"new"}` {
+		t.Fatalf("wal_target Get(k2) = (%q, %v), want ({secret:new}, nil)", string(doc), err)
 	}
 }

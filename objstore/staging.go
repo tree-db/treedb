@@ -499,6 +499,8 @@ func isSameOrWithinDirCtx(ctx context.Context, baseDir, targetDir string) (bool,
 	return matched, nil
 }
 
+var checkUnfinishedIndexSwapForStage = checkNoUnfinishedIndexSwap
+
 func checkNoUnfinishedIndexSwap(dir string) error {
 	for _, name := range indexSwapArtifactNames {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
@@ -760,13 +762,6 @@ func isMissingLockErr(err error) bool {
 func isMissingCanonicalIndexErr(err error) bool {
 	var pe *fs.PathError
 	return errors.As(err, &pe) && errors.Is(pe.Err, os.ErrNotExist) && filepath.Base(pe.Path) == "index.db"
-}
-
-func isMissingCanonicalIndexDuringSwap(dir string, err error) bool {
-	if !isMissingCanonicalIndexErr(err) {
-		return false
-	}
-	return errors.Is(checkNoUnfinishedIndexSwap(dir), errUnfinishedIndexSwap)
 }
 
 func waitRetryBackoff(ctx context.Context, d time.Duration) error {
@@ -1154,7 +1149,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	// externally read-only, or in-process read-only stores). If a live index
 	// swap finishes between PrepareSnapshot's index.db check and our fallback
 	// swap-artifact check, retry PrepareSnapshot within a bounded loop.
-	var prepErr error
+	var (
+		prepErr               error
+		missingDuringLiveSwap bool
+	)
 	for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
 		if prepAttempt > 0 {
 			if err := clearDirContentsBound(stageDir, stageDirInfo); err != nil {
@@ -1175,7 +1173,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			handedOff = true
 			return stageDir, stageCleanup, nil
 		}
-		if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {
+		if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) {
+			// Classify the missing index.db with a single swap-artifact check
+			// per attempt so a swap finishing between checks cannot lose the
+			// live-fallback decision and return a stale ENOENT.
+			if errors.Is(checkUnfinishedIndexSwapForStage(resolvedDir), errUnfinishedIndexSwap) {
+				missingDuringLiveSwap = true
+				break
+			}
 			if _, idxErr := os.Stat(filepath.Join(resolvedDir, "index.db")); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
 				if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
 					return "", nil, sleepErr
@@ -1204,7 +1209,6 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		handedOff = true
 		return stageDir, stageCleanup, nil
 	}
-	missingDuringLiveSwap := opts.LiveDB != nil && isMissingCanonicalIndexDuringSwap(resolvedDir, prepErr)
 	if !errors.Is(prepErr, db.ErrLocked) && !missingDuringLiveSwap {
 		return "", nil, prepErr
 	}

@@ -1735,4 +1735,58 @@ func TestDocumentMaterializerRefreshesCachesOnCipherGenChange(t *testing.T) {
 	if view.rowAssetReadCache.effectiveCipher() != nil || view.typedColumnAssetReadCache.effectiveCipher() != nil {
 		t.Fatal("expected rebuilt caches to drop unregistered explicit cipher")
 	}
+
+	// Registering/unregistering on an unrelated DB MUST NOT bump this handle's version
+	// or invalidate its caches.
+	stableRowCache := view.rowAssetReadCache
+	stableTypedCache := view.typedColumnAssetReadCache
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(after unrelated register): %v", err)
+	}
+	if view.rowAssetReadCache != stableRowCache || view.typedColumnAssetReadCache != stableTypedCache {
+		t.Fatal("expected unrelated explicit cipher registration NOT to invalidate caches")
+	}
+	UnregisterColumnAssetCipher(unrelatedDir)
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(after unrelated unregister): %v", err)
+	}
+	if view.rowAssetReadCache != stableRowCache || view.typedColumnAssetReadCache != stableTypedCache {
+		t.Fatal("expected unrelated explicit cipher unregistration NOT to invalidate caches")
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8IgnoresUnrelatedCipherGenChange(t *testing.T) {
+	dir := t.TempDir()
+	unrelatedDir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	_, _, gen0 := resolveHandleColumnAssetCipherWithGen(rw)
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 125, 0x66))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated directory register/unregister MUST leave gen unchanged.
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	_, _, gen1 := resolveHandleColumnAssetCipherWithGen(rw)
+	UnregisterColumnAssetCipher(unrelatedDir)
+	_, _, gen2 := resolveHandleColumnAssetCipherWithGen(rw)
+	if gen1 != gen0 || gen2 != gen0 {
+		t.Fatalf("expected unrelated cipher changes not to bump handle gen: gen0=%d gen1=%d gen2=%d", gen0, gen1, gen2)
+	}
+
+	// Matching directory register and unregister MUST each strictly bump gen.
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	_, _, gen3 := resolveHandleColumnAssetCipherWithGen(rw)
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	_, _, gen4 := resolveHandleColumnAssetCipherWithGen(rw)
+	if gen3 <= gen0 || gen4 <= gen3 {
+		t.Fatalf("expected matching cipher changes to strictly bump handle gen: gen0=%d gen3=%d gen4=%d", gen0, gen3, gen4)
+	}
 }

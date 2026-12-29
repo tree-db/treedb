@@ -22,14 +22,11 @@ const (
 var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
 
 var (
-	explicitColumnAssetCiphersMu sync.RWMutex
-	explicitColumnAssetCiphers   = make(map[string][]*crypto.FrameCipher)
-	explicitColumnAssetCipherGen atomic.Uint64
+	explicitColumnAssetCiphersMu    sync.RWMutex
+	explicitColumnAssetCiphers      = make(map[string][]*crypto.FrameCipher)
+	explicitColumnAssetCipherDirGen = make(map[string]uint64)
+	explicitColumnAssetCipherGen    atomic.Uint64
 )
-
-func explicitColumnAssetCipherGeneration() uint64 {
-	return explicitColumnAssetCipherGen.Load()
-}
 
 // RegisterColumnAssetCipher associates an optional FrameCipher with rootDir for
 // transparent encrypt-after-compress .tca column-asset block writes and reads.
@@ -46,7 +43,7 @@ func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 		} else {
 			delete(explicitColumnAssetCiphers, clean)
 		}
-		explicitColumnAssetCipherGen.Add(1)
+		explicitColumnAssetCipherDirGen[clean] = explicitColumnAssetCipherGen.Add(1)
 	}
 	crypto.RegisterDirCipher(rootDir, fc)
 }
@@ -65,13 +62,29 @@ func UnregisterColumnAssetCipher(rootDir string) {
 // inherits registrations from the parent of db.Dir(). Returns (nil, true)
 // when neither the handle nor any explicit registration applies.
 func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
+	cipher, bound, _ = resolveHandleColumnAssetCipherWithGen(db)
+	return cipher, bound
+}
+
+// resolveHandleColumnAssetCipherWithGen returns the handle's bound cipher
+// policy together with a monotonic version scoped strictly to the explicit
+// registrations matching this handle (asset root, its immediate parent, and
+// exact db.Dir()). Both cipher selection and version are captured under the
+// same read lock so unrelated databases' registrations never bump the version.
+func resolveHandleColumnAssetCipherWithGen(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool, gen uint64) {
 	if db == nil {
-		return nil, true
+		return nil, true, 0
 	}
-	return resolveHandleColumnAssetCipherFromIdentity(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+	cipher, bound, gen = resolveHandleColumnAssetCipherFromIdentityWithGen(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+	return cipher, bound, gen
 }
 
 func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
+	cipher, bound, _ = resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher, assetRoot, dbDir)
+	return cipher, bound
+}
+
+func resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, gen uint64) {
 	var ciphers []*crypto.FrameCipher
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
@@ -93,6 +106,9 @@ func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher,
 			seen[seenN] = clean
 			seenN++
 		}
+		if g := explicitColumnAssetCipherDirGen[clean]; g > gen {
+			gen = g
+		}
 		if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
 			for i := len(stack) - 1; i >= 0; i-- {
 				ciphers = append(ciphers, stack[i])
@@ -108,9 +124,9 @@ func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher,
 	appendDir(dbDir)
 	explicitColumnAssetCiphersMu.RUnlock()
 	if len(ciphers) == 0 {
-		return nil, true
+		return nil, true, gen
 	}
-	return crypto.NewCombinedFrameCipher(ciphers...), true
+	return crypto.NewCombinedFrameCipher(ciphers...), true, gen
 }
 
 func handleColumnAssetCipher(db *backenddb.DB) *crypto.FrameCipher {

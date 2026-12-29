@@ -1687,3 +1687,73 @@ func TestStageSnapshotDir_CheckpointRedirectedSymlinkCreatesNoDirInsideSource(t 
 		t.Fatalf("expected no subdirectory created inside dbDir, statErr=%v", statErr)
 	}
 }
+
+func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassification(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	stagingRoot := filepath.Join(base, "staging")
+
+	d, err := db.Open(db.Options{Dir: dbDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.SetSync([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	idxPath := filepath.Join(dbDir, "index.db")
+	idxBackup := filepath.Join(base, "index.db.backup")
+	readyPath := filepath.Join(dbDir, "index.db.new.ready")
+	restored := false
+	defer func() {
+		if !restored {
+			_ = os.Remove(readyPath)
+			_ = os.Rename(idxBackup, idxPath)
+		}
+	}()
+
+	origCheck := checkUnfinishedIndexSwapForStage
+	defer func() { checkUnfinishedIndexSwapForStage = origCheck }()
+
+	var swapCheckCalls int
+	checkUnfinishedIndexSwapForStage = func(dir string) error {
+		swapCheckCalls++
+		err := origCheck(dir)
+		if swapCheckCalls == 1 && errors.Is(err, errUnfinishedIndexSwap) {
+			// Simulate the index swap finishing right after the first check.
+			_ = os.Remove(readyPath)
+			if renErr := os.Rename(idxBackup, idxPath); renErr != nil {
+				return renErr
+			}
+			restored = true
+		}
+		return err
+	}
+
+	stageDir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: d.Dir(),
+			checkpoint: func() error {
+				if renErr := os.Rename(idxPath, idxBackup); renErr != nil {
+					return renErr
+				}
+				return os.WriteFile(readyPath, []byte("swap-in-progress"), 0o600)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected live fallback staging to succeed after swap finishes, got %v (swapCheckCalls=%d)", err, swapCheckCalls)
+	}
+	defer cleanup()
+	if swapCheckCalls != 1 {
+		t.Fatalf("expected single swap-artifact check per attempt, got %d", swapCheckCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr != nil {
+		t.Fatalf("expected staged index.db to exist, got %v", statErr)
+	}
+}

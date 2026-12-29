@@ -889,8 +889,7 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 	if ref.key.family == columnVectorGraphSharedPreparedSearchKeyServing && (access == nil || access.pool != ref.holder.servingSegments) {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no serving source capability", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)
 	}
-	cipherGen := explicitColumnAssetCipherGeneration()
-	cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+	cipher, cipherBound, cipherGen := resolveHandleColumnAssetCipherWithGen(c.db)
 	status, err := ref.holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(ctx, descriptor, cipherGen, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
 		return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, access, cipher, cipherBound)
 	})

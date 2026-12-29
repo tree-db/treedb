@@ -781,7 +781,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 	}
 	rootDir := v.collection.db.ColumnAssetRootDir()
 	namespace := cfg.AssetManager.Namespace
-	cipherGen := explicitColumnAssetCipherGeneration()
+	handleCipher, handleCipherBound, cipherGen := resolveHandleColumnAssetCipherWithGen(v.collection.db)
 	servingAccess, err := v.materializerServingSourceAccess()
 	if err != nil {
 		return err
@@ -803,7 +803,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
-		readCache.setCipherBound(resolveHandleColumnAssetCipher(v.collection.db))
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -837,7 +837,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
-		readCache.setCipherBound(resolveHandleColumnAssetCipher(v.collection.db))
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest

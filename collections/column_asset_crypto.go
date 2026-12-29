@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
@@ -23,7 +24,12 @@ var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
 var (
 	explicitColumnAssetCiphersMu sync.RWMutex
 	explicitColumnAssetCiphers   = make(map[string][]*crypto.FrameCipher)
+	explicitColumnAssetCipherGen atomic.Uint64
 )
+
+func explicitColumnAssetCipherGeneration() uint64 {
+	return explicitColumnAssetCipherGen.Load()
+}
 
 // RegisterColumnAssetCipher associates an optional FrameCipher with rootDir for
 // transparent encrypt-after-compress .tca column-asset block writes and reads.
@@ -40,6 +46,7 @@ func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 		} else {
 			delete(explicitColumnAssetCiphers, clean)
 		}
+		explicitColumnAssetCipherGen.Add(1)
 	}
 	crypto.RegisterDirCipher(rootDir, fc)
 }
@@ -54,7 +61,8 @@ func UnregisterColumnAssetCipher(rootDir string) {
 // to crypto.DirCipher (which merges sibling handles' keys). The combined
 // policy checks db.FrameCipher() first (when non-nil), followed by all active
 // explicit RegisterColumnAssetCipher registrations matching the handle's asset
-// root (or parent) and db.Dir() (or parent) newest-first. Returns (nil, true)
+// root (or its immediate parent) and exact db.Dir() newest-first. It never
+// inherits registrations from the parent of db.Dir(). Returns (nil, true)
 // when neither the handle nor any explicit registration applies.
 func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
 	if db == nil {
@@ -68,7 +76,7 @@ func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher,
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
 	}
-	var seen [4]string
+	var seen [3]string
 	seenN := 0
 	explicitColumnAssetCiphersMu.RLock()
 	appendDir := func(dir string) {
@@ -98,11 +106,6 @@ func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher,
 		}
 	}
 	appendDir(dbDir)
-	if dbDir != "" {
-		if clean := filepath.Clean(dbDir); filepath.Dir(clean) != clean {
-			appendDir(filepath.Dir(clean))
-		}
-	}
 	explicitColumnAssetCiphersMu.RUnlock()
 	if len(ciphers) == 0 {
 		return nil, true

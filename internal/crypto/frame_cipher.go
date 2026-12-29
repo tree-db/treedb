@@ -309,6 +309,9 @@ func (c *FrameCipher) OpenFrame(dst, ciphertext, aad []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: frame truncated (%d bytes)", ErrAuthFailed, len(ciphertext))
 	}
 	keyID := binary.LittleEndian.Uint32(ciphertext[:KeyIDSize])
+	if m, ok := c.ring.(*multiKeyRing); ok && m.tryAllKeys {
+		return m.openFrame(c, dst, ciphertext, keyID, aad)
+	}
 	aead, err := c.ring.KeyByID(keyID)
 	if err != nil {
 		return nil, err
@@ -316,6 +319,10 @@ func (c *FrameCipher) OpenFrame(dst, ciphertext, aad []byte) ([]byte, error) {
 	if aead == nil {
 		return nil, fmt.Errorf("%w: key_id=%d", ErrKeyNotFound, keyID)
 	}
+	return c.openFrameWithAEAD(dst, ciphertext, keyID, aead, aad)
+}
+
+func (c *FrameCipher) openFrameWithAEAD(dst, ciphertext []byte, keyID uint32, aead cipher.AEAD, aad []byte) ([]byte, error) {
 	nonceSize := aead.NonceSize()
 	minLen := KeyIDSize + nonceSize + aead.Overhead()
 	if len(ciphertext) < minLen {
@@ -341,6 +348,31 @@ func (c *FrameCipher) OpenFrame(dst, ciphertext, aad []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
 	}
 	return out, nil
+}
+
+func (m *multiKeyRing) openFrame(c *FrameCipher, dst, ciphertext []byte, keyID uint32, aad []byte) ([]byte, error) {
+	var lastErr error
+	for i := len(m.rings) - 1; i >= 0; i-- {
+		if m.rings[i] == nil {
+			continue
+		}
+		aead, err := m.rings[i].KeyByID(keyID)
+		if errors.Is(err, ErrKeyNotFound) || (err == nil && aead == nil) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out, openErr := c.openFrameWithAEAD(dst, ciphertext, keyID, aead, aad)
+		if openErr == nil {
+			return out, nil
+		}
+		lastErr = openErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w: key_id=%d", ErrKeyNotFound, keyID)
 }
 
 func buildFullAAD(sc *cipherScratch, keyID uint32, aad []byte) []byte {
@@ -412,7 +444,8 @@ func AppendTCAAAD(dst []byte, assetID, blockOffset uint64) []byte {
 }
 
 type multiKeyRing struct {
-	rings []KeyRing
+	rings      []KeyRing
+	tryAllKeys bool
 }
 
 func (m *multiKeyRing) ActiveKey() (uint32, cipher.AEAD) {
@@ -473,7 +506,7 @@ func NewCombinedFrameCipher(ciphers ...*FrameCipher) *FrameCipher {
 	case 1:
 		return single
 	default:
-		return newFrameCipherNoCheck(&multiKeyRing{rings: rings})
+		return newFrameCipherNoCheck(&multiKeyRing{rings: rings, tryAllKeys: true})
 	}
 }
 

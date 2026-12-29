@@ -193,7 +193,9 @@ type CollectionReadView struct {
 	assetClosedCounters             documentMaterializerAssetCounters
 	rowAssetReadCache               *columnPhysicalAssetReadCache
 	rowAssetReadIntegrity           ColumnAssetReadIntegrity
+	rowAssetCipherGen               uint64
 	typedColumnAssetReadCache       *columnPhysicalAssetReadCache
+	typedColumnAssetCipherGen       uint64
 	typedColumnReconstructionCache  *typedColumnPartReconstructionCache
 	columnSnapshotView              *columnPhysicalScanSnapshotView
 	preparedMaterializer            *columnPhysicalScanSnapshotView // immutable, fully validated publication metadata
@@ -779,11 +781,12 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 	}
 	rootDir := v.collection.db.ColumnAssetRootDir()
 	namespace := cfg.AssetManager.Namespace
+	cipherGen := explicitColumnAssetCipherGeneration()
 	servingAccess, err := v.materializerServingSourceAccess()
 	if err != nil {
 		return err
 	}
-	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace {
+	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace && v.rowAssetCipherGen == cipherGen {
 		if err := v.rowAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -815,8 +818,9 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		}
 		v.rowAssetReadCache = &readCache
 		v.rowAssetReadIntegrity = rowIntegrity
+		v.rowAssetCipherGen = cipherGen
 	}
-	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace {
+	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace && v.typedColumnAssetCipherGen == cipherGen {
 		if err := v.typedColumnAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -847,6 +851,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 			return err
 		}
 		v.typedColumnAssetReadCache = &readCache
+		v.typedColumnAssetCipherGen = cipherGen
 	}
 	return nil
 }

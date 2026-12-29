@@ -1563,3 +1563,176 @@ func TestVectorPartitionStoredAssetChecksumEncrypted(t *testing.T) {
 		t.Fatalf("verifyVectorPartitionAssetsWithContextV1: %v", err)
 	}
 }
+
+func TestColumnAssetEncryptionSameKeyIDHandleAndExplicit(t *testing.T) {
+	dir := t.TempDir()
+	const sharedKeyID = uint32(99)
+	ownRing := testTCAKeyRing(t, sharedKeyID, 0x11)
+	explicitRing := testTCAKeyRing(t, sharedKeyID, 0x77)
+	siblingRing := testTCAKeyRing(t, sharedKeyID, 0xAA)
+
+	explicitFC, err := crypto.NewFrameCipher(explicitRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rw, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: ownRing,
+	})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	rootDir := rw.ColumnAssetRootDir()
+	RegisterColumnAssetCipher(rootDir, explicitFC)
+	defer UnregisterColumnAssetCipher(rootDir)
+
+	unregSibling := crypto.RegisterDirCipherHandle(rootDir, siblingFC)
+	defer unregSibling()
+
+	resolved, bound := resolveHandleColumnAssetCipher(rw)
+	if !bound || resolved == nil {
+		t.Fatalf("resolveHandleColumnAssetCipher = (%v, %v), want non-nil bound cipher", resolved, bound)
+	}
+
+	// Writes MUST still select the handle's own key.
+	ownPlain := []byte("handle-written-same-key-id")
+	ownSealed, err := SealColumnAssetBlock(resolved, 1, 0, ownPlain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock(resolved): %v", err)
+	}
+	if got, err := OpenColumnAssetBlock(rw.FrameCipher(), 1, 0, ownSealed); err != nil || !bytes.Equal(got, ownPlain) {
+		t.Fatalf("expected handle key to decrypt write from resolved cipher: (%q, %v)", got, err)
+	}
+
+	// Reads MUST decrypt both handle-written and explicit-written blocks sharing keyID=99.
+	if got, err := OpenColumnAssetBlock(resolved, 1, 0, ownSealed); err != nil || !bytes.Equal(got, ownPlain) {
+		t.Fatalf("resolved cipher failed to read handle-written block: (%q, %v)", got, err)
+	}
+	expPlain := []byte("explicit-written-same-key-id")
+	expSealed, err := SealColumnAssetBlock(explicitFC, 2, 0, expPlain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock(explicit): %v", err)
+	}
+	if got, err := OpenColumnAssetBlock(resolved, 2, 0, expSealed); err != nil || !bytes.Equal(got, expPlain) {
+		t.Fatalf("resolved cipher failed to read explicit-written block with same keyID: (%q, %v)", got, err)
+	}
+
+	// Unregistered sibling handle key sharing keyID=99 MUST still fail authentication.
+	sibSealed, err := SealColumnAssetBlock(siblingFC, 3, 0, []byte("sibling-same-key-id"))
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock(sibling): %v", err)
+	}
+	if _, err := OpenColumnAssetBlock(resolved, 3, 0, sibSealed); !errors.Is(err, crypto.ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed for sibling key sharing keyID=%d, got %v", sharedKeyID, err)
+	}
+}
+
+func TestColumnAssetEncryptionNestedDBDoesNotInheritParentDirExplicitKey(t *testing.T) {
+	base := t.TempDir()
+	outerDir := filepath.Join(base, "outer")
+	innerDir := filepath.Join(outerDir, "inner")
+	if err := os.MkdirAll(innerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outerDB, err := backenddb.Open(backenddb.Options{Dir: outerDir})
+	if err != nil {
+		t.Fatalf("Open(outer): %v", err)
+	}
+	defer func() { _ = outerDB.Close() }()
+	innerDB, err := backenddb.Open(backenddb.Options{Dir: innerDir})
+	if err != nil {
+		t.Fatalf("Open(inner): %v", err)
+	}
+	defer func() { _ = innerDB.Close() }()
+
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 123, 0x44))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(outerDir, fc)
+	defer UnregisterColumnAssetCipher(outerDir)
+
+	if got, bound := resolveHandleColumnAssetCipher(outerDB); !bound || got == nil {
+		t.Fatalf("expected outerDB to resolve explicit cipher on outerDir, got (%v, %v)", got, bound)
+	}
+	if got, bound := resolveHandleColumnAssetCipher(innerDB); !bound || got != nil {
+		t.Fatalf("expected nested unkeyed innerDB NOT to inherit outerDir explicit cipher, got (%v, %v)", got, bound)
+	}
+}
+
+func TestDocumentMaterializerRefreshesCachesOnCipherGenChange(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.Enabled = true
+	cfg.AssetManager = testTCAAssetManagerConfig("mat_cipher_gen_ns")
+	col := &Collection{db: rw, name: "docs"}
+	view := &CollectionReadView{collection: col}
+	defer func() {
+		if view.rowAssetReadCache != nil {
+			_ = view.rowAssetReadCache.close()
+		}
+		if view.typedColumnAssetReadCache != nil {
+			_ = view.typedColumnAssetReadCache.close()
+		}
+	}()
+
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(1): %v", err)
+	}
+	firstRowCache := view.rowAssetReadCache
+	firstTypedCache := view.typedColumnAssetReadCache
+	if firstRowCache.effectiveCipher() != nil || firstTypedCache.effectiveCipher() != nil {
+		t.Fatal("expected nil effectiveCipher before explicit registration")
+	}
+
+	// Same generation reuses both caches.
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(2): %v", err)
+	}
+	if view.rowAssetReadCache != firstRowCache || view.typedColumnAssetReadCache != firstTypedCache {
+		t.Fatal("expected caches to be reused when explicit cipher generation is unchanged")
+	}
+
+	// Registering an explicit cipher invalidates both caches and picks up the new cipher.
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 124, 0x55))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(after register): %v", err)
+	}
+	secondRowCache := view.rowAssetReadCache
+	secondTypedCache := view.typedColumnAssetReadCache
+	if secondRowCache == firstRowCache || secondTypedCache == firstTypedCache {
+		t.Fatal("expected both asset caches to be rebuilt after explicit cipher registration")
+	}
+	if secondRowCache.effectiveCipher() == nil || secondTypedCache.effectiveCipher() == nil {
+		t.Fatal("expected rebuilt caches to bind newly registered explicit cipher")
+	}
+
+	// Unregistering invalidates both caches and drops the unregistered cipher.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	if err := view.ensureAssetReadCaches(cfg, ColumnAssetReadIntegrityVerify); err != nil {
+		t.Fatalf("ensureAssetReadCaches(after unregister): %v", err)
+	}
+	if view.rowAssetReadCache == secondRowCache || view.typedColumnAssetReadCache == secondTypedCache {
+		t.Fatal("expected both asset caches to be rebuilt after explicit cipher unregistration")
+	}
+	if view.rowAssetReadCache.effectiveCipher() != nil || view.typedColumnAssetReadCache.effectiveCipher() != nil {
+		t.Fatal("expected rebuilt caches to drop unregistered explicit cipher")
+	}
+}

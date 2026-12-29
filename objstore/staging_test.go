@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1631,5 +1632,58 @@ func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no staged entries in %q, got %d", stagingRoot, len(entries))
+	}
+}
+
+func TestStageSnapshotDir_CheckpointRedirectedSymlinkCreatesNoDirInsideSource(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevated privileges on Windows")
+	}
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d, err := db.Open(db.Options{Dir: dbDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.SetSync([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+
+	safeTarget := filepath.Join(base, "safe-stage")
+	if err := os.MkdirAll(safeTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "stage-alias")
+	if err := os.Symlink(safeTarget, alias); err != nil {
+		t.Fatal(err)
+	}
+	stagingRoot := filepath.Join(alias, "sub", "leaf")
+	escapeTarget := filepath.Join(dbDir, "must-not-exist")
+
+	dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: d.Dir(),
+			checkpoint: func() error {
+				if rmErr := os.Remove(alias); rmErr != nil {
+					return rmErr
+				}
+				if symErr := os.Symlink(escapeTarget, alias); symErr != nil {
+					return symErr
+				}
+				return d.Checkpoint()
+			},
+		},
+	})
+	if err == nil {
+		cleanup()
+		t.Fatalf("expected error when staging alias is redirected into dbDir during checkpoint, got dir=%q", dir)
+	}
+	if _, statErr := os.Lstat(escapeTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected %q not to be created inside dbDir, statErr=%v", escapeTarget, statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(escapeTarget, "sub")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no subdirectory created inside dbDir, statErr=%v", statErr)
 	}
 }

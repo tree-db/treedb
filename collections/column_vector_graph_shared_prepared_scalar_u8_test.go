@@ -335,6 +335,64 @@ func TestColumnGraphSharedPreparedLegacyScalarU8AssetFirstLoaderCancellationClos
 	}
 }
 
+func TestSharedPreparedLegacyScalarU8ReloadsOnCipherGenChange(t *testing.T) {
+	holder := &columnVectorGraphSharedPreparedSearch{}
+	descriptor := columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{
+		definition: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+	}
+	firstResource := &columnVectorGraphQuantizedAssetResource{}
+	secondResource := &columnVectorGraphQuantizedAssetResource{}
+	loads := 0
+	makeLoader := func(res *columnVectorGraphQuantizedAssetResource) func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		return func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+			loads++
+			return columnVectorGraphQuantizedAssetLoadStatus{
+				Definition:   descriptor.definition,
+				Asset:        descriptor.assets.Codes,
+				Prepared:     &quantizedasset.Prepared{},
+				resource:     res,
+				ownsResource: true,
+			}, nil
+		}
+	}
+
+	st1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 1, makeLoader(firstResource))
+	if err != nil || st1.resource != firstResource || loads != 1 {
+		t.Fatalf("first acquire=(%v, %v) loads=%d, want firstResource and loads=1", st1.resource, err, loads)
+	}
+	// Same cipher generation reuses cached entry.
+	st2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 1, makeLoader(secondResource))
+	if err != nil || st2.resource != firstResource || loads != 1 {
+		t.Fatalf("same-gen acquire=(%v, %v) loads=%d, want cached firstResource and loads=1", st2.resource, err, loads)
+	}
+	// Changed cipher generation retires old entry (keeping it open for existing readers) and reloads.
+	st3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 2, makeLoader(secondResource))
+	if err != nil || st3.resource != secondResource || loads != 2 {
+		t.Fatalf("new-gen acquire=(%v, %v) loads=%d, want secondResource and loads=2", st3.resource, err, loads)
+	}
+	// Error on a new generation MUST NOT fall back to the retired decrypted entry.
+	sentinelErr := errors.New("explicit cipher unregistered")
+	if _, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 3, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		loads++
+		return columnVectorGraphQuantizedAssetLoadStatus{}, sentinelErr
+	}); !errors.Is(err, sentinelErr) || loads != 3 {
+		t.Fatalf("gen-3 failing acquire err=%v loads=%d, want sentinelErr and loads=3", err, loads)
+	}
+	// Closing the holder must release both retired and current resources.
+	if err := holder.close(); err != nil {
+		t.Fatalf("holder close: %v", err)
+	}
+	firstResource.mu.Lock()
+	firstClosed := firstResource.closed
+	firstResource.mu.Unlock()
+	secondResource.mu.Lock()
+	secondClosed := secondResource.closed
+	secondResource.mu.Unlock()
+	if !firstClosed || !secondClosed {
+		t.Fatalf("expected holder close to release retired and current resources, got firstClosed=%t secondClosed=%t", firstClosed, secondClosed)
+	}
+}
+
 func TestColumnGraphSharedPreparedLegacyScalarU8AssetCloseDuringLoad(t *testing.T) {
 	holder := &columnVectorGraphSharedPreparedSearch{}
 	descriptor := columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{

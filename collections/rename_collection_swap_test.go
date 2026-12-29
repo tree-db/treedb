@@ -3674,6 +3674,28 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			}
 			t.Fatalf("stale public handle OpenCollectionReadView after private rebind = %v, want ErrCollectionNotFound", err)
 		}
+		if doc, err := stalePubCol.Get([]byte("s2")); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("stale public handle Get after private rebind = (%q, %v), want ErrCollectionNotFound", string(doc), err)
+		}
+		if doc, found, err := stalePubCol.GetInto([]byte("s2"), nil); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("stale public handle GetInto after private rebind = (%q, %v, %v), want ErrCollectionNotFound", string(doc), found, err)
+		}
+		ownerDoc, err := ownerCol.Get([]byte("s2"))
+		if err != nil || string(ownerDoc) != `{"secret":"v2"}` {
+			t.Fatalf("staging owner Get = (%q, %v), want secret v2", string(ownerDoc), err)
+		}
+		ownerInto, found, err := ownerCol.GetInto([]byte("s2"), nil)
+		if err != nil || !found || string(ownerInto) != `{"secret":"v2"}` {
+			t.Fatalf("staging owner GetInto = (%q, %v, %v), want secret v2", string(ownerInto), found, err)
+		}
+		// Repeat stale public reads after owner warmed caches to verify one-shot
+		// cached catalog reads cannot bypass legacy private staging ownership.
+		if doc, err := stalePubCol.Get([]byte("s2")); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("stale public handle Get after cache warm = (%q, %v), want ErrCollectionNotFound", string(doc), err)
+		}
+		if doc, found, err := stalePubCol.GetInto([]byte("s2"), nil); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("stale public handle GetInto after cache warm = (%q, %v, %v), want ErrCollectionNotFound", string(doc), found, err)
+		}
 		ownerRV, err := ownerCol.OpenCollectionReadView()
 		if err != nil {
 			t.Fatalf("staging owner OpenCollectionReadView failed: %v", err)

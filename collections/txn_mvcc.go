@@ -4905,7 +4905,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 				}
 			}
 		} else {
-			catalog, catErr := st.col.catalogForSnapshot(newSnap)
+			catalog, catErr := st.col.catalogForSnapshotRaw(newSnap)
 			if catErr != nil {
 				rebuildErr = catErr
 				return false
@@ -9706,7 +9706,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		if legacyDomain == nil || legacyDomain.dropped.Load() {
 			return nil, ErrTxnConflict
 		}
-		catalog, err := col.catalogForSnapshot(tx.snap)
+		catalog, err := col.catalogForSnapshotRaw(tx.snap)
 		if err != nil {
 			return nil, err
 		}

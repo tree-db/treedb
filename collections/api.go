@@ -27378,11 +27378,19 @@ func (s batchUniqueReplacementSet) allows(indexName string, encoded, documentID 
 }
 
 func (c *Collection) catalogForSnapshot(snap *backenddb.Snapshot) (*collectionCatalog, error) {
-	return c.catalogForSnapshotWithWriteDomainLockState(snap, false)
+	return c.catalogForSnapshotWithOptions(snap, false, true)
+}
+
+func (c *Collection) catalogForSnapshotRaw(snap *backenddb.Snapshot) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithOptions(snap, false, false)
 }
 
 func (c *Collection) catalogForSnapshotWithWriteDomainLocked(snap *backenddb.Snapshot) (*collectionCatalog, error) {
-	return c.catalogForSnapshotWithWriteDomainLockState(snap, true)
+	return c.catalogForSnapshotWithOptions(snap, true, true)
+}
+
+func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.Snapshot, writeDomainLocked bool) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithOptions(snap, writeDomainLocked, true)
 }
 
 func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
@@ -27393,6 +27401,9 @@ func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, com
 		cached.pager == p &&
 		cached.systemRoot == systemRoot &&
 		cached.commitSeq == commitSeq {
+		if cached.catalog != nil && cached.catalog.meta.PrivateStaging {
+			return nil
+		}
 		return cached.catalog
 	}
 	if domain := c.writeDomain; domain != nil {
@@ -27400,6 +27411,9 @@ func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, com
 			cached.pager == p &&
 			cached.systemRoot == systemRoot &&
 			cached.commitSeq == commitSeq {
+			if cached.catalog != nil && cached.catalog.meta.PrivateStaging {
+				return nil
+			}
 			c.catalogCache.Store(cached)
 			return cached.catalog
 		}
@@ -27438,7 +27452,7 @@ func (c *Collection) cachedCatalogForSnapshot(snap *backenddb.Snapshot) *collect
 	return c.cachedCatalogForState(snap.Pager(), state.SystemRootPageID, state.CommitSeq)
 }
 
-func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.Snapshot, writeDomainLocked bool) (*collectionCatalog, error) {
+func (c *Collection) catalogForSnapshotWithOptions(snap *backenddb.Snapshot, writeDomainLocked, enforcePrivateStaging bool) (*collectionCatalog, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -27446,8 +27460,22 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 	systemRoot := snapshotSystemRoot(snap)
 	commitSeq := snapshotCommitSeq(snap)
 
+	checkVisible := func(catalog *collectionCatalog) (*collectionCatalog, error) {
+		if !enforcePrivateStaging || catalog == nil || !catalog.meta.PrivateStaging {
+			return catalog, nil
+		}
+		allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, nil
+		}
+		return catalog, nil
+	}
+
 	if cached := c.cachedCatalogForSnapshot(snap); cached != nil {
-		return cached, nil
+		return checkVisible(cached)
 	}
 
 	var cached *collectionCatalog
@@ -27460,16 +27488,24 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 		cached = nil
 	}
 	if cached != nil {
-		c.rememberCatalogFromLoad(snap, cached)
-		return cached, nil
+		visible, err := checkVisible(cached)
+		if err != nil || visible == nil {
+			return nil, err
+		}
+		c.rememberCatalogFromLoad(snap, visible)
+		return visible, nil
 	}
 
 	catalog, err := loadCollectionCatalog(snap, c.collectionName())
 	if err != nil {
 		return nil, err
 	}
-	c.rememberCatalogFromLoad(snap, catalog)
-	return catalog, nil
+	visible, err := checkVisible(catalog)
+	if err != nil || visible == nil {
+		return nil, err
+	}
+	c.rememberCatalogFromLoad(snap, visible)
+	return visible, nil
 }
 
 func (c *Collection) collectionName() string {

@@ -425,7 +425,13 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		var currentWALBytes atomic.Int64
 		currentWALBytes.Store(4 << 20)
 		db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
-		db.commandWALCleanupDeferTimeoutNanos.Store(int64(80 * time.Millisecond))
+		// Use a long deferral timeout (2s) with an already-expired deferral start
+		// so attempt 1 runs immediately; if an incomplete attempt wrongly cleared
+		// commandWALCleanupDeferredSince, attempt 2 would be delayed by a second
+		// full 2s deferral window instead of completing on the next 250ms retry tick.
+		db.commandWALCleanupDeferTimeoutNanos.Store(int64(2 * time.Second))
+		expired := time.Now().Add(-3 * time.Second)
+		db.commandWALCleanupDeferredSince.Store(&expired)
 		// Periodic checkpoints disabled (interval=0), idle timer active (50ms) so every
 		// idle tick re-arms while the foreground iterator stays open.
 		db.StartAutoCheckpoint(0, 64<<20, 50*time.Millisecond)
@@ -439,9 +445,12 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 		}
 		defer func() { _ = it.Close() }()
 
+		start := time.Now()
 		db.requestCommandWALCleanup()
 
-		deadline := time.Now().Add(3 * time.Second)
+		// Must complete well inside the 2s deferral timeout (within ~1.2s, proving
+		// attempt 2 did NOT restart a fresh 2s deferral window after incomplete attempt 1).
+		deadline := start.Add(1200 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if backend.cleanupCalls.Load() >= 2 && !db.commandWALCleanupPending.Load() {
 				break
@@ -449,10 +458,13 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 			time.Sleep(20 * time.Millisecond)
 		}
 		if got := backend.cleanupCalls.Load(); got < 2 {
-			t.Fatalf("expected incomplete cleanup attempt to stay retry-armed despite armed idle timer and active iterator; calls=%d pending=%v", got, db.commandWALCleanupPending.Load())
+			t.Fatalf("expected incomplete cleanup attempt to keep deferral deadline and retry immediately despite armed idle timer and active iterator; calls=%d pending=%v elapsed=%v", got, db.commandWALCleanupPending.Load(), time.Since(start))
 		}
 		if db.commandWALCleanupPending.Load() {
 			t.Fatalf("expected commandWALCleanupPending cleared after retry completed")
+		}
+		if db.commandWALCleanupDeferredSince.Load() != nil {
+			t.Fatalf("expected commandWALCleanupDeferredSince cleared after retry completed")
 		}
 	})
 

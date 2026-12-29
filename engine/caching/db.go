@@ -31994,7 +31994,6 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
 		return false
 	}
-	db.commandWALCleanupDeferredSince.Store(nil)
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
 		db.commandWALCleanupPending.Store(true)
@@ -32015,6 +32014,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		}
 		return false
 	}
+	db.commandWALCleanupDeferredSince.Store(nil)
 	db.commandWALCleanupCompletions.Add(1)
 	return false
 }

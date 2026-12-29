@@ -5172,7 +5172,7 @@ func execUpdateInTx(
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
 		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
-		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDoc(meta, stmt.Alias, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
+		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
 		joinCtx := ctx
 		if !includeDoc {
 			joinCtx = withMultiDMLOmitDoc(ctx)

@@ -1,0 +1,256 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"fmt"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+func TestDocConstraintsOmitDoc_NeedsDocMatrix(t *testing.T) {
+	meta := collections.CollectionMeta{
+		Name: "accounts",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, PrimaryKey: true, NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, NotNull: true},
+				},
+			},
+		},
+	}
+	schemalessMeta := collections.CollectionMeta{
+		Name: "docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}
+
+	parseUpdate := func(q string) *UpdateStmt {
+		t.Helper()
+		stmt, err := Parse(q)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", q, err)
+		}
+		u, ok := stmt.(*UpdateStmt)
+		if !ok {
+			t.Fatalf("expected *UpdateStmt for %q, got %T", q, stmt)
+		}
+		return u
+	}
+
+	// Eligible declared-column UPDATE ... FROM (VALUES ...) omits _doc.
+	eligible := []string{
+		`UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id`,
+		`UPDATE accounts AS a SET balance = a.balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE a.id = v.id`,
+		`UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id RETURNING accounts.id, accounts.balance`,
+	}
+	for _, q := range eligible {
+		u := parseUpdate(q)
+		if dmlStatementNeedsDocWithFrom(meta, u.Alias, u.From, u.FromJoins, u.Assignments, u.Where, u.Returning, false) {
+			t.Fatalf("expected omitDoc (false) for eligible DocumentConstraints query: %s", q)
+		}
+	}
+
+	// Schemaless document tables MUST stay conservative (need _doc).
+	uBase := parseUpdate(eligible[0])
+	if !dmlStatementNeedsDocWithFrom(schemalessMeta, uBase.Alias, uBase.From, uBase.FromJoins, uBase.Assignments, uBase.Where, uBase.Returning, false) {
+		t.Fatal("expected needDoc=true for schemaless document table")
+	}
+
+	// Triggers, FROM joins, undeclared fields (qualified, unqualified, unknown qualifier),
+	// RETURNING *, _doc, doc, and dotted assignments MUST retain _doc.
+	if !dmlStatementNeedsDocWithFrom(meta, uBase.Alias, uBase.From, uBase.FromJoins, uBase.Assignments, uBase.Where, uBase.Returning, true) {
+		t.Fatal("expected needDoc=true when hasTriggers=true")
+	}
+	uJoin := parseUpdate(`UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) JOIN (VALUES (1)) AS w(id) ON v.id = w.id WHERE accounts.id = v.id`)
+	if !dmlStatementNeedsDocWithFrom(meta, uJoin.Alias, uJoin.From, uJoin.FromJoins, uJoin.Assignments, uJoin.Where, uJoin.Returning, false) {
+		t.Fatal("expected needDoc=true when len(fromJoins) > 0")
+	}
+
+	mustNeedDoc := []struct {
+		name string
+		sql  string
+	}{
+		{"qualified_undeclared_target", `UPDATE accounts AS a SET balance = 0 FROM (VALUES (1)) AS v(id) WHERE a.id = v.id AND a.extra = 1`},
+		{"unqualified_undeclared", `UPDATE accounts SET balance = 0 FROM (VALUES (1)) AS v(id) WHERE accounts.id = v.id AND extra = 1`},
+		{"unknown_qualifier", `UPDATE accounts SET balance = 0 FROM (VALUES (1)) AS v(id) WHERE accounts.id = v.id AND nested.flag = 1`},
+		{"returning_star", `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id RETURNING *`},
+		{"returning_doc", `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id RETURNING _doc`},
+		{"returning_undeclared", `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id RETURNING extra`},
+		{"doc_ident", `UPDATE accounts SET balance = 0 FROM (VALUES (1)) AS v(id) WHERE accounts.id = v.id AND doc IS NOT NULL`},
+		{"dotted_assignment", `UPDATE accounts SET meta.k = v.delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id`},
+		{"unqualified_from_col_conservative", `UPDATE accounts SET balance = balance + delta FROM (VALUES (1, 10)) AS v(id, delta) WHERE accounts.id = v.id`},
+	}
+	for _, tc := range mustNeedDoc {
+		u := parseUpdate(tc.sql)
+		if !dmlStatementNeedsDocWithFrom(meta, u.Alias, u.From, u.FromJoins, u.Assignments, u.Where, u.Returning, false) {
+			t.Fatalf("%s: expected needDoc=true for %q", tc.name, tc.sql)
+		}
+	}
+}
+
+func TestDocConstraintsOmitDoc_EndToEndFormatsAndUndeclaredExtra(t *testing.T) {
+	ctx := context.Background()
+	formats := []string{"bson", "json", "template-v1"}
+	for _, fmtName := range formats {
+		t.Run(fmtName, func(t *testing.T) {
+			db, conn, cleanup := openDocPKTestDB(t)
+			defer cleanup()
+			tbl := "acc_" + fmtName
+			if fmtName == "template-v1" {
+				tbl = "acc_tv1"
+			}
+			createSQL := fmt.Sprintf(`CREATE TABLE %s (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = '%s')`, tbl, fmtName)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, balance) VALUES (1, 100), (2, 200)`, tbl)); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+
+			// Declared-only UPDATE ... FROM (VALUES ...) omits _doc and updates both rows.
+			res, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET balance = balance + v.delta FROM (VALUES (1, -25), (2, 25)) AS v(id, delta) WHERE %s.id = v.id`, tbl, tbl))
+			if err != nil {
+				t.Fatalf("UPDATE FROM: %v", err)
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 2 {
+				t.Fatalf("rows affected = %d (err=%v), want 2", n, err)
+			}
+
+			// Verify loadCollectionRowsByIDsWithOptions actually omits _doc (sets NullValue) when omitDoc is set.
+			col, err := conn.mgr.OpenCollection(tbl)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			id1 := encodeInt64PKID(1)
+			loaded, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, tbl, tbl, [][]byte{id1}, newMemBudget(query.QueryOptions{}), false)
+			if err != nil {
+				t.Fatalf("loadCollectionRowsByIDsWithOptions: %v", err)
+			}
+			defer loaded.releaseOwnedIDChunks()
+			if len(loaded.rows) != 1 {
+				t.Fatalf("loaded rows = %d, want 1", len(loaded.rows))
+			}
+			docIdx := -1
+			for i, cn := range loaded.columns {
+				if cn == "_doc" {
+					docIdx = i
+					break
+				}
+			}
+			if docIdx >= 0 && loaded.rows[0][docIdx].Kind != query.KindNull {
+				t.Fatalf("expected omitted _doc KindNull, got %v", loaded.rows[0][docIdx].Kind)
+			}
+
+			// Verify undeclared extra field stored via collection API (or SQL for template-v1) is STILL matched via _doc.
+			id3 := encodeInt64PKID(3)
+			if fmtName == "template-v1" {
+				if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, balance, extra) VALUES (3, 300, 1)`, tbl)); err != nil {
+					t.Fatalf("INSERT extraDoc (template-v1): %v", err)
+				}
+			} else {
+				var extraDoc []byte
+				if fmtName == "bson" {
+					extraDoc, err = bson.Marshal(bson.M{"_id": string(id3), "id": int64(3), "balance": int64(300), "extra": int64(1)})
+				} else {
+					extraDoc = []byte(`{"id":3,"balance":300,"extra":1}`)
+				}
+				if err != nil {
+					t.Fatalf("encode extraDoc: %v", err)
+				}
+				if _, err := col.Insert(id3, extraDoc); err != nil {
+					t.Fatalf("Insert extraDoc: %v", err)
+				}
+			}
+			resExtra, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE %s AS a SET balance = 999 FROM (VALUES (1), (2), (3)) AS v(id) WHERE a.id = v.id AND a.extra = 1`, tbl))
+			if err != nil {
+				t.Fatalf("UPDATE extra qualified: %v", err)
+			}
+			if n, err := resExtra.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("qualified extra rows affected = %d (err=%v), want 1", n, err)
+			}
+			// Verify balance actually updated to 999 while leaving rows 1 & 2 untouched.
+			var bal3 int64
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT balance FROM %s WHERE id = 3`, tbl)).Scan(&bal3); err != nil || bal3 != 999 {
+				t.Fatalf("row 3 balance = %d (err=%v), want 999", bal3, err)
+			}
+			// Unqualified undeclared field stays conservative (needDoc=true); memTable.resolvePath does not resolve unqualified extra.
+			resUnqual, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET balance = 777 FROM (VALUES (1), (2), (3)) AS v(id) WHERE %s.id = v.id AND extra = 1`, tbl, tbl))
+			if err != nil {
+				t.Fatalf("UPDATE extra unqualified: %v", err)
+			}
+			if n, err := resUnqual.RowsAffected(); err != nil || n != 0 {
+				t.Fatalf("unqualified extra rows affected = %d (err=%v), want 0", n, err)
+			}
+		})
+	}
+}
+
+func BenchmarkDocConstraintsOmitDoc_BSONLoadRows(b *testing.B) {
+	ctx := context.Background()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, b.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		b.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		b.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	conn := NewConnector(mgr)
+	db := stdsql.OpenDB(conn)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE b_acc (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+		b.Fatalf("CREATE TABLE: %v", err)
+	}
+	const nRows = 256
+	ids := make([][]byte, 0, nRows)
+	for i := 1; i <= nRows; i++ {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO b_acc (id, balance) VALUES (%d, %d)`, i, 1000000)); err != nil {
+			b.Fatalf("INSERT %d: %v", i, err)
+		}
+		ids = append(ids, encodeInt64PKID(int64(i)))
+	}
+	col, err := mgr.OpenCollection("b_acc")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	b.Run("include_doc", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			tbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "b_acc", "b_acc", ids, newMemBudget(query.QueryOptions{}), true)
+			if err != nil {
+				b.Fatal(err)
+			}
+			tbl.releaseOwnedSlab()
+			tbl.releaseOwnedIDChunks()
+		}
+	})
+	b.Run("omit_doc", func(b *testing.B) {
+		omitCtx := withMultiDMLOmitDoc(ctx)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			tbl, err := loadCollectionRowsByIDsWithOptions(omitCtx, col, nil, nil, "b_acc", "b_acc", ids, newMemBudget(query.QueryOptions{}), false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			tbl.releaseOwnedSlab()
+			tbl.releaseOwnedIDChunks()
+		}
+	})
+}

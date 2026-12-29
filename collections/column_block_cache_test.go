@@ -5082,3 +5082,265 @@ func BenchmarkColumnBlockCache_ParallelHits(b *testing.B) {
 		})
 	})
 }
+
+func TestColumnBlockCache_TrimAuditLivenessInvariants(t *testing.T) {
+	smallVals := make([]int64, 512) // ~4 KiB shared read-only payload
+	smallVals[0] = int64(1) << 40
+	bigVals := make([]int64, 8192) // ~64 KiB shared read-only payload
+	bigVals[0] = int64(1) << 40
+
+	t.Run("hit_after_lock_evict_cap_at_tail_still_drains_remaining_entries", func(t *testing.T) {
+		cache := newColumnBlockCacheWithShardCount(64<<20, 4)
+		defer cache.Close()
+
+		cid := cache.internCol("audit_tail_move_seq")
+		cp := cache.internPartKey(i5BlockCachePartKey("/tmp/audit_tail_move_seq", "ns", 1, 0))
+		const totalEntries = 100 // > 64 columnBlockCacheMaxEvictsPerShardLock
+		keys := make([]columnBlockCompactKey, 0, totalEntries)
+		for gidx := int32(0); len(keys) < totalEntries && gidx < 100000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) != 0 {
+				continue
+			}
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+				t.Fatalf("put entry %d failed", len(keys))
+			}
+			keys = append(keys, ck)
+		}
+		if len(keys) != totalEntries {
+			t.Fatalf("placed %d/%d entries", len(keys), totalEntries)
+		}
+
+		// After the first 64 evictions yield shard 0 with entry 64 as the new
+		// unresumed shard.tail, touch all remaining entries so their moveSeq
+		// exceeds the initial lock's lruMoveGen.
+		var touched sync.Once
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			touched.Do(func() {
+				for _, ck := range keys {
+					cache.accessClock.Store(columnBlockCacheAccessClockSampleMask)
+					cache.getGranuleCompact(ck)
+				}
+			})
+		}
+		// Force chunk handoff right after the first 64 evictions by capping GOMEMLIMIT=0
+		// with >512 entries? Even simpler: test evictColdBytesChunk directly across 2 chunks
+		// AND maybeTrimForMemoryLimit with 600 entries (>512 foreground eviction cap).
+		for gidx := int32(100000); len(keys) < 600 && gidx < 500000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) != 0 {
+				continue
+			}
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+				t.Fatalf("put extra entry %d failed", len(keys))
+			}
+			keys = append(keys, ck)
+		}
+
+		cache.memLimitFn = func() int64 { return 0 } // GOMEMLIMIT=0 -> drainAll
+		cache.memUsageFn = func() (int64, uint64, bool) { return 64 << 20, 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if st := cache.Stats(); st.ActiveEntries != 0 || cache.residentBytes.Load() != 0 {
+			t.Fatalf("stale shardMaxMoveSeq stranded entries under GOMEMLIMIT=0: active=%d resident=%d",
+				st.ActiveEntries, cache.residentBytes.Load())
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("per_shard_cursor_reset_cap_does_not_abort_512_shard_cold_tail", func(t *testing.T) {
+		const (
+			maxBytes = int64(256 << 20)
+			simLimit = int64(1 << 30)
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 512)
+		defer cache.Close()
+
+		cid := cache.internCol("audit_512_resets")
+		cp := cache.internPartKey(i5BlockCachePartKey("/tmp/audit_512_resets", "ns", 1, 0))
+
+		// Place 2 oversized entries in each of shards 0..79 (80 shards > old global 64 cap)
+		// so Pass 0 skips tail and saves resumeIdx on the second entry in 80 shards.
+		warmKeys := make([]columnBlockCompactKey, 80)
+		filledOversized := 0
+		for gidx := int32(0); filledOversized < 80*2 && gidx < 2000000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si >= 80 {
+				continue
+			}
+			cache.shards[si].mu.Lock()
+			cnt := len(cache.shards[si].entries)
+			cache.shards[si].mu.Unlock()
+			if cnt >= 2 {
+				continue
+			}
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+				t.Fatalf("put oversized shard %d failed", si)
+			}
+			if cnt == 1 {
+				warmKeys[si] = ck
+			}
+			filledOversized++
+		}
+		if filledOversized != 160 {
+			t.Fatalf("filledOversized=%d want 160", filledOversized)
+		}
+
+		// Place 1 fitting small entry in each of cold late shards 400..431 (32 shards).
+		var coldSmallKeys []columnBlockCompactKey
+		var smallBytes int64
+		for gidx := int32(2000000); len(coldSmallKeys) < 32 && gidx < 5000000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si < 400 || si >= 432 {
+				continue
+			}
+			cache.shards[si].mu.Lock()
+			cnt := len(cache.shards[si].entries)
+			cache.shards[si].mu.Unlock()
+			if cnt >= 1 {
+				continue
+			}
+			g := newColumnBlockCachedInt64Granule(smallVals, nil, nil)
+			smallBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put cold small shard %d failed", si)
+			}
+			coldSmallKeys = append(coldSmallKeys, ck)
+		}
+		if len(coldSmallKeys) != 32 {
+			t.Fatalf("placed %d/32 cold small keys", len(coldSmallKeys))
+		}
+
+		// Floor leaves headroom for all 32 small entries (~132 KiB), blocking ~64 KiB big entries after 2 smalls?
+		// Keep headroom = 32*smallBytes + 512 (< bigBytes ~64 KiB... wait: 32*4KiB = 128 KiB > 64 KiB, so use larger bigVals!).
+		big1MB := make([]int64, 128<<10) // 1 MiB > 32 * 4 KiB
+		big1MB[0] = int64(1) << 40
+		// Replace big entries with 1 MiB so bigBytes > 32 * smallBytes.
+		cache.Clear()
+		filledOversized = 0
+		for gidx := int32(0); filledOversized < 80*2 && gidx < 2000000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si >= 80 {
+				continue
+			}
+			cache.shards[si].mu.Lock()
+			cnt := len(cache.shards[si].entries)
+			cache.shards[si].mu.Unlock()
+			if cnt >= 2 {
+				continue
+			}
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(big1MB, nil, nil)) {
+				t.Fatalf("put 1MB oversized shard %d failed", si)
+			}
+			if cnt == 1 {
+				warmKeys[si] = ck
+			}
+			filledOversized++
+		}
+		for _, ck := range coldSmallKeys {
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+				t.Fatal("re-put cold small failed")
+			}
+		}
+
+		before := cache.residentBytes.Load()
+		cache.memTrimFloorCap = before - (32*smallBytes + 1024)
+
+		// Invalidate saved resume cursors across all 80 shards (80 > 64) after chunk 0.
+		var invalidated sync.Once
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			invalidated.Do(func() {
+				for _, wk := range warmKeys {
+					cache.accessClock.Store(columnBlockCacheAccessClockSampleMask)
+					cache.getGranuleCompact(wk)
+				}
+			})
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		for idx, ck := range coldSmallKeys {
+			if _, ok := cache.getGranuleCompact(ck); ok {
+				t.Fatalf("cold small entry %d in late shard %d survived because cursor resets aborted sweep early",
+					idx, cache.shardIndexCompact(ck))
+			}
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("mid_chunk_admissions_above_floor_not_capped_by_pre_chunk_avail", func(t *testing.T) {
+		const (
+			maxBytes = int64(64 << 20)
+			simLimit = int64(128 << 20)
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		cid := cache.internCol("audit_mid_chunk_avail")
+		cp := cache.internPartKey(i5BlockCachePartKey("/tmp/audit_mid_chunk_avail", "ns", 1, 0))
+
+		var s0Keys, s1Keys, s2AdmitKeys []columnBlockCompactKey
+		var entryBytes int64
+		for gidx := int32(0); len(s0Keys) < 2 || len(s1Keys) < 2 || len(s2AdmitKeys) < 20; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			si := cache.shardIndexCompact(ck)
+			if si == 0 && len(s0Keys) < 2 {
+				s0Keys = append(s0Keys, ck)
+			} else if si == 1 && len(s1Keys) < 2 {
+				s1Keys = append(s1Keys, ck)
+			} else if si == 2 && len(s2AdmitKeys) < 20 {
+				s2AdmitKeys = append(s2AdmitKeys, ck)
+			}
+		}
+		// Insert shard 0 entries first (colder), then shard 1 entries (newer).
+		for _, ck := range s0Keys {
+			g := newColumnBlockCachedInt64Granule(smallVals, nil, nil)
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatal("put initial s0 failed")
+			}
+		}
+		for _, ck := range s1Keys {
+			if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+				t.Fatal("put initial s1 failed")
+			}
+		}
+
+		// Pre-chunk resident = 4*entryBytes, floor = entryBytes -> pre-chunk avail = 3*entryBytes.
+		// Pass 0 (watermark = s1Keys[0]-1) evicts s0Keys[0..1] (2*entryBytes, still above floor)
+		// without hitting floorReached, then fires testEvictColdPassHook(0), which admits 20
+		// more entries into shard 2. Without maxFreed=0, stale pre-chunk avail (3*entryBytes)
+		// would cap total eviction at 3 entries and exit with incomplete=false, stranding
+		// 20*entryBytes above minFloor.
+		cache.memTrimFloorCap = entryBytes
+		var admitted sync.Once
+		cache.testEvictColdPassHook = func(int) {
+			admitted.Do(func() {
+				for _, ck := range s2AdmitKeys {
+					if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+						t.Errorf("mid-chunk admit failed")
+					}
+				}
+			})
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if got := cache.residentBytes.Load(); got > entryBytes {
+			t.Fatalf("stale pre-chunk avail stranded mid-chunk admissions above minFloor: resident=%d floor=%d",
+				got, entryBytes)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+}

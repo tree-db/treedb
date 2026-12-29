@@ -246,10 +246,9 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			wantSub: "WITH (document_format = 'json', compression_profile = 'balanced')",
 		},
 		{
-			name:    "merge_empty_with",
-			in:      `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH ()`,
-			wantSub: "WITH (document_format = 'json')",
-			notSub:  "document_format = 'json',",
+			name:      "merge_empty_with_left_for_parser_error",
+			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH ()`,
+			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH ()`,
 		},
 		{
 			name:    "preserve_explicit_document_format",
@@ -258,19 +257,61 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			notSub:  "'json'",
 		},
 		{
+			name:    "preserve_explicit_whitespace_quoted_document_format",
+			in:      `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH (" document_format " = 'bson')`,
+			wantSub: `WITH (" document_format " = 'bson')`,
+			notSub:  "'json'",
+		},
+		{
 			name:      "preserve_explicit_row_with_options",
 			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH (compression_profile = 'balanced') ENGINE = row`,
 			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH (compression_profile = 'balanced') ENGINE = row`,
 		},
 		{
-			name:    "ctas_injects_before_as",
+			name:    "ctas_injects_engine_without_pinning_format",
 			in:      `CREATE TABLE t AS SELECT 1`,
-			wantSub: "\n ENGINE = document WITH (document_format = 'json') AS SELECT 1",
+			wantSub: "\n ENGINE = document AS SELECT 1",
+			notSub:  "document_format",
 		},
 		{
 			name:    "value_named_document_format_not_confused_with_key",
 			in:      `CREATE TABLE t (id BIGINT PRIMARY KEY) WITH (compression_profile = 'document_format')`,
 			wantSub: "WITH (document_format = 'json', compression_profile = 'document_format')",
+		},
+		{
+			name:    "table_named_engine_not_confused_with_engine_clause",
+			in:      `CREATE TABLE public.engine (id BIGINT PRIMARY KEY)`,
+			wantSub: "\n ENGINE = document WITH (document_format = 'json') ",
+		},
+		{
+			name:      "partition_by_left_unchanged",
+			in:        `CREATE TABLE p (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) PARTITION BY RANGE (id)`,
+			wantExact: `CREATE TABLE p (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) PARTITION BY RANGE (id)`,
+		},
+		{
+			name:      "partition_of_left_unchanged",
+			in:        `CREATE TABLE p_0 PARTITION OF p FOR VALUES FROM (0) TO (100)`,
+			wantExact: `CREATE TABLE p_0 PARTITION OF p FOR VALUES FROM (0) TO (100)`,
+		},
+		{
+			name:      "nullable_typed_cols_stay_row",
+			in:        `CREATE TABLE t (n BIGINT)`,
+			wantExact: `CREATE TABLE t (n BIGINT)`,
+		},
+		{
+			name:      "uuid_col_stays_row",
+			in:        `CREATE TABLE t (id UUID PRIMARY KEY)`,
+			wantExact: `CREATE TABLE t (id UUID PRIMARY KEY)`,
+		},
+		{
+			name:      "generated_col_stays_row",
+			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY, d BIGINT GENERATED ALWAYS AS (id * 2) STORED)`,
+			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY, d BIGINT GENERATED ALWAYS AS (id * 2) STORED)`,
+		},
+		{
+			name:      "array_col_stays_row",
+			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY, tags TEXT[])`,
+			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY, tags TEXT[])`,
 		},
 	}
 	for _, tc := range fmtCases {
@@ -294,4 +335,175 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 	if strings.Contains(gotRow, "document_format") {
 		t.Fatalf("DefaultEngine=row unexpectedly injected document_format: %q", gotRow)
 	}
+}
+
+func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
+	t.Run("partition_parent_and_child_engines", func(t *testing.T) {
+		env := startDurableTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		// Implicit row parent and child.
+		if res := c.simpleQuery(`CREATE TABLE part_row (id BIGINT NOT NULL, val BIGINT) PARTITION BY RANGE (id)`); res.err != nil {
+			t.Fatalf("CREATE TABLE part_row: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE part_row_0 PARTITION OF part_row FOR VALUES FROM (0) TO (10)`); res.err != nil {
+			t.Fatalf("CREATE TABLE part_row_0: %v", res.err)
+		}
+		for _, name := range []string{"part_row", "part_row_0"} {
+			col, err := env.mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", name, err)
+			}
+			if got := col.Meta().Options.Engine; got != collections.EngineRow {
+				t.Fatalf("%s Engine = %q, want %q", name, got, collections.EngineRow)
+			}
+		}
+
+		// Explicit hybrid parent and child inheriting parent engine.
+		if res := c.simpleQuery(`CREATE TABLE part_hyb (id BIGINT NOT NULL, val BIGINT) ENGINE = hybrid PARTITION BY RANGE (id)`); res.err != nil {
+			t.Fatalf("CREATE TABLE part_hyb: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE part_hyb_0 PARTITION OF part_hyb FOR VALUES FROM (0) TO (10)`); res.err != nil {
+			t.Fatalf("CREATE TABLE part_hyb_0: %v", res.err)
+		}
+		col, err := env.mgr.OpenCollection("part_hyb_0")
+		if err != nil {
+			t.Fatalf("OpenCollection(part_hyb_0): %v", err)
+		}
+		if got := col.Meta().Options.Engine; got != collections.EngineHybrid {
+			t.Fatalf("part_hyb_0 Engine = %q, want %q", got, collections.EngineHybrid)
+		}
+	})
+
+	t.Run("ctas_bytea_auto_bson_under_json_default", func(t *testing.T) {
+		env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatJSON})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE ctas_src (id BIGINT PRIMARY KEY, payload BYTEA NOT NULL) ENGINE = row`); res.err != nil {
+			t.Fatalf("CREATE TABLE ctas_src: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO ctas_src (id, payload) VALUES (1, '\x010203')`); res.err != nil {
+			t.Fatalf("INSERT ctas_src: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE ctas_doc AS SELECT id, payload FROM ctas_src`); res.err != nil {
+			t.Fatalf("CREATE TABLE ctas_doc AS SELECT: %v", res.err)
+		}
+		col, err := env.mgr.OpenCollection("ctas_doc")
+		if err != nil {
+			t.Fatalf("OpenCollection(ctas_doc): %v", err)
+		}
+		opts := col.Meta().Options
+		if opts.Engine != collections.EngineDocument {
+			t.Fatalf("ctas_doc Engine = %q, want %q", opts.Engine, collections.EngineDocument)
+		}
+		if opts.DocumentFormat != collections.DocumentFormatBSON {
+			t.Fatalf("ctas_doc DocumentFormat = %q, want %q", opts.DocumentFormat, collections.DocumentFormatBSON)
+		}
+	})
+
+	t.Run("uuid_generated_and_nullable_typed_stay_row", func(t *testing.T) {
+		env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE uuid_t (id UUID PRIMARY KEY, name TEXT NOT NULL)`); res.err != nil {
+			t.Fatalf("CREATE TABLE uuid_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE gen_t (id BIGINT PRIMARY KEY, doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED)`); res.err != nil {
+			t.Fatalf("CREATE TABLE gen_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE nullable_t (n BIGINT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE nullable_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE public.engine (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)`); res.err != nil {
+			t.Fatalf("CREATE TABLE public.engine: %v", res.err)
+		}
+
+		for _, name := range []string{"uuid_t", "gen_t", "nullable_t"} {
+			col, err := env.mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", name, err)
+			}
+			if got := col.Meta().Options.Engine; got != collections.EngineRow {
+				t.Fatalf("%s Engine = %q, want %q", name, got, collections.EngineRow)
+			}
+		}
+
+		// Nullable typed column must still reject invalid numeric input.
+		if res := c.simpleQuery(`INSERT INTO nullable_t (n) VALUES ('not a number')`); res.err == nil {
+			t.Fatalf("expected INSERT invalid bigint into nullable_t to fail, got nil error")
+		}
+
+		// Table named public.engine must still receive ENGINE = document.
+		engCol, err := env.mgr.OpenCollection("engine")
+		if err != nil {
+			t.Fatalf("OpenCollection(engine): %v", err)
+		}
+		if opts := engCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentConstraints == nil || !opts.DocumentConstraints.OrderedPrimaryKeyIDs {
+			t.Fatalf("engine table opts = %+v, want EngineDocument with OrderedPrimaryKeyIDs=true", opts)
+		}
+	})
+
+	t.Run("shadowed_table_search_path_fails_closed", func(t *testing.T) {
+		env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE shadow_t (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)`); res.err != nil {
+			t.Fatalf("CREATE TABLE public.shadow_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO shadow_t (id, val) VALUES (1, 100)`); res.err != nil {
+			t.Fatalf("INSERT public.shadow_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE SCHEMA s2`); res.err != nil {
+			t.Fatalf("CREATE SCHEMA s2: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE s2.shadow_t (id BIGINT, val BIGINT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE s2.shadow_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO s2.shadow_t (id, val) VALUES (1, 10), (1, 20)`); res.err != nil {
+			t.Fatalf("INSERT s2.shadow_t: %v", res.err)
+		}
+
+		// Without search_path modification, public.shadow_t PK fast-path applies.
+		astDel, err := tdbsql.Parse(`DELETE FROM shadow_t WHERE id = $1`)
+		if err != nil {
+			t.Fatalf("Parse DELETE: %v", err)
+		}
+		hDefault := &connHandler{srv: env.srv}
+		if !hDefault.isSingleRowAtomicDML(astDel) {
+			t.Fatalf("expected isSingleRowAtomicDML == true for default search_path")
+		}
+		// With search_path touched, uniquePKCol fails closed to retain implicit tx.
+		hShadow := &connHandler{srv: env.srv, searchPathTouched: true}
+		if got := hShadow.uniquePKCol("shadow_t"); got != "" {
+			t.Fatalf("expected uniquePKCol == \"\" when searchPathTouched=true, got %q", got)
+		}
+		if hShadow.isSingleRowAtomicDML(astDel) {
+			t.Fatalf("expected isSingleRowAtomicDML == false when searchPathTouched=true")
+		}
+
+		// Wire-level extended-protocol DELETE under SET search_path = s2 deletes both
+		// duplicate rows in s2.shadow_t while leaving public.shadow_t untouched.
+		if res := c.simpleQuery(`SET search_path = s2`); res.err != nil {
+			t.Fatalf("SET search_path = s2: %v", res.err)
+		}
+		c.writeParse("del_shadow", `DELETE FROM shadow_t WHERE id = $1`, []uint32{OIDInt8})
+		c.writeBind("", "del_shadow", []int16{FormatText}, [][]byte{[]byte("1")}, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		expectCommandComplete(t, c, "DELETE 2")
+		expectReady(t, c, 'I')
+
+		if res := c.simpleQuery(`SELECT COUNT(*) FROM public.shadow_t`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+			t.Fatalf("expected public.shadow_t to retain 1 row, got %+v", res)
+		}
+		if res := c.simpleQuery(`SELECT COUNT(*) FROM s2.shadow_t`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+			t.Fatalf("expected s2.shadow_t to have 0 rows, got %+v", res)
+		}
+	})
 }

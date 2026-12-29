@@ -2678,8 +2678,11 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 		return s.Select == nil && len(s.Rows) == 1
 	case *tdbsql.UpdateStmt:
 		pkCol := c.uniquePKCol(s.Table)
+		if pkCol == "" {
+			return false
+		}
 		for _, a := range s.Assignments {
-			if a.Column == "_id" || (pkCol != "" && a.Column == pkCol) {
+			if a.Column == "_id" || a.Column == pkCol {
 				return false
 			}
 			// Require blind scalar assignments (literal or bound parameter) so
@@ -2693,22 +2696,36 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 		}
 		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	case *tdbsql.DeleteStmt:
-		return c.whereMatchesBarePK(s.Table, c.uniquePKCol(s.Table), s.Where)
+		pkCol := c.uniquePKCol(s.Table)
+		if pkCol == "" {
+			return false
+		}
+		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	default:
 		return false
 	}
 }
 
 func (c *connHandler) uniquePKCol(table string) string {
+	// Fail closed once search_path has been modified so shadowed relations
+	// (including explicit public.t names flattened by the parser) retain
+	// implicit MVCC transaction protection.
+	if c.searchPathTouched {
+		return ""
+	}
+	meta, ok := c.lookupCollectionMeta(table)
+	if !ok || meta == nil {
+		return ""
+	}
 	pkCol := "_id"
-	if schema := c.lookupRowSchema(table); schema != nil && schema.OrderedPrimaryKeyIDs {
+	if schema := meta.Options.RowSchema; schema != nil && schema.OrderedPrimaryKeyIDs {
 		for _, col := range schema.Columns {
 			if col.PrimaryKey {
 				return col.Name
 			}
 		}
 	}
-	if dc := c.lookupDocConstraints(table); dc != nil && dc.OrderedPrimaryKeyIDs {
+	if dc := meta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs {
 		for _, col := range dc.Columns {
 			if col.PrimaryKey {
 				return col.Name
@@ -4082,34 +4099,101 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	if eng == "" {
 		return sqlStr
 	}
-	var docFmt string
-	if eng == "document" {
-		switch f := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat))); f {
-		case "template-v1", "template_v1", "json", "bson":
-			docFmt = f
-		}
-	}
 	lex := tdbsql.NewLexer(sqlStr)
 	t1 := lex.Next()
 	if t1.Kind == tdbsql.TokError || !strings.EqualFold(t1.Raw, "CREATE") {
 		return sqlStr
 	}
 	t2 := lex.Next()
-	if t2.Kind != tdbsql.TokError && (strings.EqualFold(t2.Raw, "TEMP") || strings.EqualFold(t2.Raw, "TEMPORARY")) {
+	for t2.Kind != tdbsql.TokError &&
+		(strings.EqualFold(t2.Raw, "UNLOGGED") || strings.EqualFold(t2.Raw, "LOCAL") ||
+			strings.EqualFold(t2.Raw, "TEMP") || strings.EqualFold(t2.Raw, "TEMPORARY")) {
 		t2 = lex.Next()
 	}
 	if t2.Kind == tdbsql.TokError || !strings.EqualFold(t2.Raw, "TABLE") {
 		return sqlStr
 	}
 
+	parsed, err := tdbsql.ParseUncached(sqlStr)
+	if err != nil {
+		return sqlStr
+	}
+	ct, ok := parsed.(*tdbsql.CreateTableStmt)
+	if !ok {
+		return sqlStr
+	}
+	// Preserve explicit ENGINE clauses and partition parent/child engine selection.
+	if ct.HasEngine || ct.PartitionBy != nil || ct.PartitionOf != nil {
+		return sqlStr
+	}
+	if eng == "document" && !shouldInjectDocumentDefaultEngine(ct) {
+		return sqlStr
+	}
+
+	// Do not pin document_format on CTAS: sql/ddl.go honors WithDefaultFormat
+	// and auto-selects bson when the query produces BYTEA or native BSON values.
+	var docFmt string
+	if eng == "document" && ct.AsSelect == nil {
+		hasDocFormat := false
+		for _, opt := range ct.Options {
+			if opt.Key == "document_format" {
+				hasDocFormat = true
+				break
+			}
+		}
+		if !hasDocFormat {
+			switch f := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat))); f {
+			case "template-v1", "template_v1", "json", "bson":
+				docFmt = f
+			}
+		}
+	}
+
+	insertPos, withLParenPos := findCreateTableEngineInsertPos(sqlStr, &lex)
+	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
+	// preceding insertPos is terminated instead of swallowing the injected clause.
+	if docFmt != "" {
+		if withLParenPos >= insertPos {
+			docFmtAssign := "document_format = '" + docFmt + "'"
+			if len(ct.Options) > 0 {
+				docFmtAssign += ", "
+			}
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:withLParenPos+1] + docFmtAssign + sqlStr[withLParenPos+1:]
+		}
+		if withLParenPos < 0 {
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " WITH (document_format = '" + docFmt + "') " + sqlStr[insertPos:]
+		}
+	}
+	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
+}
+
+func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt) bool {
+	if len(ct.Columns) == 0 {
+		return true
+	}
+	hasDocConstraint := ct.TablePrimaryKey != ""
+	for _, col := range ct.Columns {
+		if col.GeneratedExpr != "" {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(col.TypeName), "UUID") {
+			return false
+		}
+		if strings.Contains(col.TypeName, "[]") {
+			return false
+		}
+		if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+			hasDocConstraint = true
+		}
+	}
+	return hasDocConstraint
+}
+
+func findCreateTableEngineInsertPos(sqlStr string, lex *tdbsql.Lexer) (insertPos, withLParenPos int) {
 	depth := 0
-	insertPos := len(sqlStr)
-	withLParenPos := -1
+	insertPos = len(sqlStr)
+	withLParenPos = -1
 	expectWithLParen := false
-	inWithBody := false
-	expectWithKey := false
-	hasWithOpts := false
-	hasDocFormat := false
 	for {
 		tok := lex.Next()
 		if tok.Kind == tdbsql.TokError || tok.Kind == tdbsql.TokEOF {
@@ -4119,31 +4203,9 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			expectWithLParen = false
 			if depth == 0 && tok.Kind == tdbsql.TokLParen {
 				withLParenPos = tok.Pos
-				inWithBody = true
-				expectWithKey = true
 				depth++
 				continue
 			}
-		}
-		if inWithBody && depth == 1 {
-			if tok.Kind == tdbsql.TokRParen {
-				inWithBody = false
-				depth--
-				continue
-			}
-			hasWithOpts = true
-			if expectWithKey {
-				if strings.EqualFold(strings.Trim(tok.Raw, `"`), "document_format") {
-					hasDocFormat = true
-				}
-				expectWithKey = false
-			} else if tok.Kind == tdbsql.TokComma {
-				expectWithKey = true
-			}
-			if tok.Kind == tdbsql.TokLParen {
-				depth++
-			}
-			continue
 		}
 		switch tok.Kind {
 		case tdbsql.TokLParen:
@@ -4157,7 +4219,7 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 				insertPos = tok.Pos
 			}
 			if depth == 0 {
-				goto done
+				return insertPos, withLParenPos
 			}
 		case tdbsql.TokWith:
 			if depth == 0 && tok.Pos < insertPos {
@@ -4171,31 +4233,11 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 				insertPos = tok.Pos
 			}
 			if depth == 0 {
-				goto done
-			}
-		default:
-			if depth == 0 && strings.EqualFold(tok.Raw, "ENGINE") {
-				// Explicit ENGINE clause already present.
-				return sqlStr
+				return insertPos, withLParenPos
 			}
 		}
 	}
-done:
-	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
-	// preceding insertPos is terminated instead of swallowing the injected clause.
-	if docFmt != "" {
-		if withLParenPos >= insertPos && !hasDocFormat {
-			docFmtAssign := "document_format = '" + docFmt + "'"
-			if hasWithOpts {
-				docFmtAssign += ", "
-			}
-			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:withLParenPos+1] + docFmtAssign + sqlStr[withLParenPos+1:]
-		}
-		if withLParenPos < 0 {
-			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " WITH (document_format = '" + docFmt + "') " + sqlStr[insertPos:]
-		}
-	}
-	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
+	return insertPos, withLParenPos
 }
 
 // --- AST & Schema Metadata Resolution ---
@@ -4456,14 +4498,6 @@ func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
 		return nil
 	}
 	return meta.Options.RowSchema
-}
-
-func (c *connHandler) lookupDocConstraints(table string) *collections.DocumentConstraints {
-	meta, ok := c.lookupCollectionMeta(table)
-	if !ok || meta == nil {
-		return nil
-	}
-	return meta.Options.DocumentConstraints
 }
 
 func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {

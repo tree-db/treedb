@@ -543,6 +543,12 @@ func TestPatchJSONDocument_ExactSpliceAlloc(t *testing.T) {
 	}{
 		{name: "shrink_string", current: shrinkDoc, ops: shrinkOps, wantLen: len(`{"_id":"k1","counter":42,"payload":"x"}`)},
 		{name: "grow_string", current: growDoc, ops: growOps, wantLen: len(`{"_id":"k1","counter":42,"payload":"` + longVal + `"}`)},
+		{
+			name:    "inc_large_int_no_boxing",
+			current: []byte(`{"_id":"k1","counter":1000}`),
+			ops:     []compiledUpdateOp{{Path: "counter", Kind: updateOpInc, DeltaI64: 1}},
+			wantLen: len(`{"_id":"k1","counter":1001}`),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out []byte
@@ -583,9 +589,17 @@ func TestPatchJSONDocument_ExactSpliceAlloc(t *testing.T) {
 				ops:  []compiledUpdateOp{{Path: "a", Kind: updateOpInc, DeltaI64: 1}},
 			},
 			{
-				name: "late_escape_char",
-				doc:  []byte(`{"a":1,"z":"ok<bad"}`),
+				name: "late_escape_char_after_large_inc",
+				doc:  []byte(`{"a":1000,"z":"ok<bad"}`),
 				ops:  []compiledUpdateOp{{Path: "a", Kind: updateOpInc, DeltaI64: 1}},
+			},
+			{
+				name: "late_overflow_after_large_inc",
+				doc:  []byte(`{"a":1000,"z":9223372036854775807}`),
+				ops: []compiledUpdateOp{
+					{Path: "a", Kind: updateOpInc, DeltaI64: 1},
+					{Path: "z", Kind: updateOpInc, DeltaI64: 1},
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

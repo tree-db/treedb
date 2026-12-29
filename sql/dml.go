@@ -2023,13 +2023,122 @@ func needsJSONMarshalEscape(b []byte) bool {
 	return false
 }
 
+func checkDocSignedIncInt64OK(op compiledUpdateOp, v int64) bool {
+	if op.RowCol == nil {
+		return true
+	}
+	switch op.RowCol.Type {
+	case collections.RowColInt64:
+		return checkDocIntWidthBounds(*op.RowCol, v) == nil
+	case collections.RowColUint64:
+		return v >= 0
+	}
+	return true
+}
+
+func checkDocSignedIncUint64OK(op compiledUpdateOp, v uint64) bool {
+	if op.RowCol == nil {
+		return true
+	}
+	if op.RowCol.Type == collections.RowColInt64 {
+		return v <= math.MaxInt64 && checkDocIntWidthBounds(*op.RowCol, int64(v)) == nil
+	}
+	return true
+}
+
+func encodeFlatJSONQueryIncResult(dst []byte, v query.Value, op compiledUpdateOp) ([]byte, bool) {
+	switch v.Kind {
+	case query.KindInt64:
+		if !checkDocSignedIncInt64OK(op, v.I64) {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, v.I64, 10), true
+	case query.KindUint64:
+		if !checkDocSignedIncUint64OK(op, v.U64) {
+			return dst, false
+		}
+		return strconv.AppendUint(dst, v.U64, 10), true
+	default:
+		return dst, false
+	}
+}
+
+func encodeFlatJSONUint64Inc(dst []byte, u uint64, op compiledUpdateOp) ([]byte, bool) {
+	if op.IsUint {
+		v, err := applyExactSignedMagInc(false, u, op)
+		if err != nil {
+			return dst, false
+		}
+		return encodeFlatJSONQueryIncResult(dst, v, op)
+	}
+	if op.DeltaI64 >= 0 {
+		d := uint64(op.DeltaI64)
+		if u <= math.MaxUint64-d {
+			next := u + d
+			if !checkDocSignedIncUint64OK(op, next) {
+				return dst, false
+			}
+			return strconv.AppendUint(dst, next, 10), true
+		}
+		return dst, false
+	}
+	mag := uint64(-(op.DeltaI64 + 1)) + 1
+	if u >= mag {
+		next := u - mag
+		if !checkDocSignedIncUint64OK(op, next) {
+			return dst, false
+		}
+		return strconv.AppendUint(dst, next, 10), true
+	}
+	next := int64(u) + op.DeltaI64
+	if !checkDocSignedIncInt64OK(op, next) {
+		return dst, false
+	}
+	return strconv.AppendInt(dst, next, 10), true
+}
+
+func encodeFlatJSONInc(dst []byte, valBytes []byte, op compiledUpdateOp) ([]byte, bool) {
+	if i, iErr := strconv.ParseInt(string(valBytes), 10, 64); iErr == nil {
+		if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
+			return encodeFlatJSONUint64Inc(dst, uint64(i), op)
+		}
+		if !op.IsUint {
+			d := op.DeltaI64
+			if (d > 0 && i > math.MaxInt64-d) || (d < 0 && i < math.MinInt64-d) {
+				return dst, false
+			}
+			next := i + d
+			if !checkDocSignedIncInt64OK(op, next) {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, next, 10), true
+		}
+		curNeg := i < 0
+		var curMag uint64
+		if curNeg {
+			curMag = uint64(-(i + 1)) + 1
+		} else {
+			curMag = uint64(i)
+		}
+		v, err := applyExactSignedMagInc(curNeg, curMag, op)
+		if err != nil {
+			return dst, false
+		}
+		return encodeFlatJSONQueryIncResult(dst, v, op)
+	}
+	if u, uErr := strconv.ParseUint(string(valBytes), 10, 64); uErr == nil {
+		return encodeFlatJSONUint64Inc(dst, u, op)
+	}
+	return dst, false
+}
+
 // trySpliceFlatJSONFields emits canonical compact JSON matching json.Marshal
 // byte-for-byte on already-sorted, escape-free flat objects when every op
 // targets an existing field without errors. It validates all fields, key
 // ordering, escapes, and replacement encodings (computing the exact output
-// length on the stack) before allocating the output buffer once, so late
-// fallbacks allocate zero bytes and shrinking/growing string replacements
-// never over-allocate or reallocate.
+// length on the stack with typed int64/uint64 arithmetic) before allocating
+// the output buffer once, so late fallbacks allocate zero bytes and
+// shrinking/growing string replacements never over-allocate or reallocate.
 func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
 		return nil, false, false
@@ -2114,38 +2223,8 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		if f.kind != 'n' {
 			return nil, false, false
 		}
-		valBytes := current[f.vs:f.ve]
-		var (
-			next any
-			err  error
-		)
-		if i, iErr := strconv.ParseInt(string(valBytes), 10, 64); iErr == nil {
-			if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
-				next, err = applyUint64Inc(uint64(i), op)
-			} else {
-				next, err = applyInt64Inc(i, op)
-			}
-			if err != nil {
-				return nil, false, false
-			}
-		} else if u, uErr := strconv.ParseUint(string(valBytes), 10, 64); uErr == nil {
-			next, err = applyUint64Inc(u, op)
-			if err != nil {
-				return nil, false, false
-			}
-		} else {
-			return nil, false, false
-		}
-		if err := checkDocSignedIncResult(op, next); err != nil {
-			return nil, false, false
-		}
-		var enc []byte
-		switch nv := next.(type) {
-		case int64:
-			enc = strconv.AppendInt(numBuf[fi][:0], nv, 10)
-		case uint64:
-			enc = strconv.AppendUint(numBuf[fi][:0], nv, 10)
-		default:
+		enc, ok := encodeFlatJSONInc(numBuf[fi][:0], current[f.vs:f.ve], op)
+		if !ok {
 			return nil, false, false
 		}
 		numLen[fi] = uint8(len(enc))

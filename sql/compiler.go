@@ -1281,7 +1281,34 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		directEligible := false
 		startLink := 0
 
-		if id, ok := baseNode.(*IdentExpr); ok {
+		// If inPostGroup, check whether any intermediate JSON arrow prefix
+		// matches a GROUP BY key so post-group projections reuse the grouped
+		// slot (preferring the outermost matching link, matching recursive
+		// lowerExprWithGroup) while preserving O(n) chain lowering.
+		if inPostGroup && len(groupKeyNames) > 0 && len(links) > 1 {
+			maxJPKeyLen := 0
+			for k := range groupKeyNames {
+				if strings.HasPrefix(k, "jp:") && len(k) > maxJPKeyLen {
+					maxJPKeyLen = len(k)
+				}
+			}
+			if maxJPKeyLen > 0 {
+				ck := c.canonicalKey(baseNode)
+				for i := 0; i < len(links)-1 && len(ck) <= maxJPKeyLen; i++ {
+					jp := strings.Join(links[i].Path, ".")
+					ck = fmt.Sprintf("jp:%v:%s:%d:%s", links[i].AsText, ck, len(jp), jp)
+					if key, found := groupKeyNames[ck]; found {
+						curExpr = query.Field(key.Name)
+						startLink = i + 1
+					}
+				}
+			}
+		}
+
+		if curExpr != nil {
+			// Matched an intermediate GROUP BY expression above; lower the
+			// remaining suffix via literal JSON_EXTRACT_KEYS below.
+		} else if id, ok := baseNode.(*IdentExpr); ok {
 			firstLink := links[0]
 			firstEnc := encodeProjectorSegments(firstLink.Path)
 			if inPostGroup && groupKeyNames != nil {

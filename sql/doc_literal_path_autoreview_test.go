@@ -1184,3 +1184,57 @@ func TestDocLiteralPath_DerivedTableAndCTEReservedColumnNames(t *testing.T) {
 		t.Fatalf("CTE c->>'_id' = %q, want 42", cteID)
 	}
 }
+
+func TestDocLiteralPath_GroupedIntermediateJSONArrow(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE grouped_arrow_items (id BIGINT PRIMARY KEY, payload JSON)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO grouped_arrow_items (id, payload) VALUES (1, '{"a":{"b":"Paris","c\\d":"Lyon"}}'), (2, '{"a":{"b":"Paris","c\\d":"Lyon"}}'), (3, '{"a":{"b":"Berlin","c\\d":"Munich"}}')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	rows, err := db.Query(`
+		SELECT payload->'a'->>'b', payload->'a'->>'c\d', COUNT(*)
+		FROM grouped_arrow_items
+		GROUP BY payload->'a'
+		ORDER BY payload->'a'->>'b'
+	`)
+	if err != nil {
+		t.Fatalf("GROUP BY payload->'a': %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type gotRow struct {
+		city string
+		esc  string
+		cnt  int64
+	}
+	var got []gotRow
+	for rows.Next() {
+		var r gotRow
+		if err := rows.Scan(&r.city, &r.esc, &r.cnt); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []gotRow{
+		{city: "Berlin", esc: "Munich", cnt: 1},
+		{city: "Paris", esc: "Lyon", cnt: 2},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

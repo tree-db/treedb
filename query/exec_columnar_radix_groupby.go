@@ -11135,11 +11135,12 @@ type radixPhase2Collector struct {
 	earlyStop   atomic.Bool
 	globalBound atomic.Pointer[radixGlobalTopKBound]
 
-	mu           sync.Mutex
-	topKHeap     []radixTopKItem
-	topKMem      int64
-	partRows     []radixPartChunkRows
-	collectedMem int64
+	mu             sync.Mutex
+	topKHeap       []radixTopKItem
+	topKMem        int64
+	topKHeapCapMem int64
+	partRows       []radixPartChunkRows
+	collectedMem   int64
 }
 
 func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
@@ -11177,16 +11178,51 @@ func (c *radixPhase2Collector) compareTopK(aKeys []Value, aPart int64, aEntry in
 	return 0
 }
 
+const radixTopKItemStructBytes = int64(unsafe.Sizeof(radixTopKItem{}))
+
+// topKHeapGrowAllocBytesLocked returns the exact backing-array allocation size
+// (in bytes) required if pushing one more item into c.topKHeap grows the slice,
+// or 0 if len(c.topKHeap) < cap(c.topKHeap) or the heap is already full.
+func (c *radixPhase2Collector) topKHeapGrowAllocBytesLocked() (nextCap int, allocBytes int64) {
+	h := c.topKHeap
+	if len(h) >= c.keep || len(h) < cap(h) {
+		return 0, 0
+	}
+	nextCap = cap(h) * 2
+	if nextCap == 0 {
+		nextCap = 8
+	}
+	if nextCap > c.keep {
+		nextCap = c.keep
+	}
+	if nextCap < len(h)+1 {
+		nextCap = len(h) + 1
+	}
+	return nextCap, int64(nextCap) * radixTopKItemStructBytes
+}
+
 func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	h := c.topKHeap
 	worse := func(i, j int) bool {
 		return c.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
 	}
 	if len(h) < c.keep {
-		c.topKMem += item.memBytes
-		if c.maxMem > 0 && c.topKMem > c.maxMem {
+		nextCap, growAllocBytes := c.topKHeapGrowAllocBytesLocked()
+		// Account for both the item payload and any new heap backing array
+		// BEFORE allocating or mutating c.topKMem. During copy(next, h), old
+		// and new backing arrays coexist, so the peak check adds growAllocBytes
+		// on top of the existing c.topKMem (which already includes c.topKHeapCapMem).
+		if c.maxMem > 0 && c.topKMem+item.memBytes+growAllocBytes > c.maxMem {
 			return ErrMemoryLimitExceeded
 		}
+		if growAllocBytes > 0 {
+			next := make([]radixTopKItem, len(h), nextCap)
+			copy(next, h)
+			h = next
+			c.topKMem += growAllocBytes - c.topKHeapCapMem
+			c.topKHeapCapMem = growAllocBytes
+		}
+		c.topKMem += item.memBytes
 		h = append(h, item)
 		i := len(h) - 1
 		for i > 0 {
@@ -11207,10 +11243,11 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 		return nil
 	}
 	if c.compareTopK(item.orderKeys, item.partSeq, item.entryIdx, h[0].orderKeys, h[0].partSeq, h[0].entryIdx) < 0 {
-		c.topKMem += item.memBytes - h[0].memBytes
-		if c.maxMem > 0 && c.topKMem > c.maxMem {
+		nextMem := c.topKMem + item.memBytes - h[0].memBytes
+		if c.maxMem > 0 && nextMem > c.maxMem {
 			return ErrMemoryLimitExceeded
 		}
+		c.topKMem = nextMem
 		h[0] = item
 		hn := len(h)
 		i := 0

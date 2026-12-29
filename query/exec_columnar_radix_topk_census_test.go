@@ -2125,3 +2125,131 @@ func TestRadixTopKCensus_SentinelReleasesAggregationBuffersBetweenIterations(t *
 		t.Fatalf("activeHTMem=%d want 0", got)
 	}
 }
+
+func TestRadixTopKCensus_SerialSentinelBudgetsSpillIOBeforeAggregatePartition(t *testing.T) {
+	ctx := context.Background()
+	const numParts = 4
+	const keep = 2
+
+	// Create a store that spills Partition 0 to disk with a chunk >= 32 KiB (> 16 KiB trigger floor).
+	store := newRadixSpillStore(numParts, 32<<10, t.TempDir())
+	defer store.Close()
+	bigChunk := makeCensusInlineStrChunk(1, 16, 100, 2048) // ~33 KiB > 16 KiB trigger -> spills
+	if err := store.AppendChunk(0, bigChunk, 16); err != nil {
+		t.Fatalf("AppendChunk(0): %v", err)
+	}
+	if err := store.AppendChunk(1, makeCensusInlineStrChunk(101, 1, 10, 16), 1); err != nil {
+		t.Fatalf("AppendChunk(1): %v", err)
+	}
+	if err := store.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+	spillIO := store.PartitionSpillReadMemBytes(0)
+	if spillIO <= 0 {
+		t.Fatalf("expected spilled partition 0 to report positive PartitionSpillReadMemBytes, got %d", spillIO)
+	}
+
+	cp := &CompiledPlan{
+		orderBy: []compiledOrderBy{
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}, desc: true},
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+		},
+	}
+	plan := &radixGroupByPlan{
+		dictPreAggStr: true,
+		origKeyRole:   []uint8{radixKeyRoleStr},
+		aggs:          []radixAggSpec{{op: AggCountStar}},
+	}
+
+	// Pick collector.maxMem so origPartBudget alone fits, while origPartBudget + spillIO
+	// exceeds collector.maxMem alongside retained census metadata: census must release
+	// its retained state (activeHTMem == 0) BEFORE calling aggregatePartition.
+	const origPartBudget = 32 << 10
+	collector := &radixPhase2Collector{
+		cp:     cp,
+		mode:   radixOutTopK,
+		keep:   keep,
+		maxMem: store.LiveMemBytes() + origPartBudget + spillIO/2,
+	}
+
+	fallbacksBefore := radixTopKCensusLastMemFallbacks.Load()
+	var sawPart0 bool
+	var activeHTDuringPart0 int64 = -1
+	err := cp.execDictPreAggTopKCensus(ctx, plan, store, 0, nil, numParts, 1, origPartBudget, keep, collector,
+		func(wCtx context.Context, st *radixSpillStore, partIdx int, partSeq int64, depth int, seed uint64, budget int64, reusableTbl **radixPartTable, l2Split **radixL2SubSplitter, chunkScratch *[]byte, scratch *ExecutorScratch) error {
+			if budget != origPartBudget {
+				t.Errorf("part %d: budget=%d want original %d", partIdx, budget, origPartBudget)
+			}
+			if partIdx == 0 {
+				sawPart0 = true
+				activeHTDuringPart0 = collector.activeHTMem.Load()
+			}
+			collector.totalGroups.Add(1)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("execDictPreAggTopKCensus: %v", err)
+	}
+	if !sawPart0 {
+		t.Fatalf("expected sentinel partition 0 to be aggregated via legacy fallback")
+	}
+	if activeHTDuringPart0 != 0 {
+		t.Fatalf("expected census state released before aggregating spilled sentinel part 0, activeHTMem=%d", activeHTDuringPart0)
+	}
+	if radixTopKCensusLastMemFallbacks.Load() <= fallbacksBefore {
+		t.Fatalf("expected census mem fallback counter to increment when partBudget + spillIO exceeded maxMem")
+	}
+}
+
+func TestRadixPhase2Collector_TopKHeapBackingArrayBudgetAndStripRetention(t *testing.T) {
+	cp := &CompiledPlan{
+		orderBy: []compiledOrderBy{
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: true},
+		},
+	}
+	// Budget allows initial 8-slot backing array + item payloads, but rejects growth to 16 slots.
+	const keep = 16
+	const itemPayload = int64(64)
+	initCapBytes := int64(8) * radixTopKItemStructBytes
+	tightMax := initCapBytes + 8*itemPayload + int64(16)*radixTopKItemStructBytes - 1
+
+	c := &radixPhase2Collector{
+		cp:     cp,
+		mode:   radixOutTopK,
+		keep:   keep,
+		maxMem: tightMax,
+	}
+	for i := 0; i < 8; i++ {
+		it := radixTopKItem{
+			orderKeys: []Value{Int64Value(int64(100 - i))},
+			partSeq:   int64(i) << uint(4*radixMaxRecursiveDepth),
+			entryIdx:  i,
+			memBytes:  itemPayload,
+		}
+		if err := c.pushGlobalTopKLocked(it); err != nil {
+			t.Fatalf("push %d unexpectedly failed: %v", i, err)
+		}
+	}
+	if c.topKHeapCapMem != initCapBytes {
+		t.Fatalf("topKHeapCapMem=%d want %d", c.topKHeapCapMem, initCapBytes)
+	}
+	wantMem := initCapBytes + 8*itemPayload
+	if c.topKMem != wantMem {
+		t.Fatalf("topKMem=%d want %d", c.topKMem, wantMem)
+	}
+
+	// 9th push would grow backing array from 8 -> 16 slots (exceeding tightMax during growth):
+	// must fail with ErrMemoryLimitExceeded without mutating topKMem or growing topKHeap.
+	it9 := radixTopKItem{
+		orderKeys: []Value{Int64Value(50)},
+		partSeq:   int64(8) << uint(4*radixMaxRecursiveDepth),
+		entryIdx:  8,
+		memBytes:  itemPayload,
+	}
+	if err := c.pushGlobalTopKLocked(it9); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("9th push: got err=%v want ErrMemoryLimitExceeded", err)
+	}
+	if c.topKMem != wantMem || len(c.topKHeap) != 8 || cap(c.topKHeap) != 8 {
+		t.Fatalf("failed growth mutated collector: topKMem=%d len=%d cap=%d", c.topKMem, len(c.topKHeap), cap(c.topKHeap))
+	}
+}

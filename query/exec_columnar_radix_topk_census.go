@@ -3279,7 +3279,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 		}
 		collector.topKHeap = h
-		collector.topKMem = newMem
+		collector.topKMem = newMem + collector.topKHeapCapMem
 		if len(h) == collector.keep && len(h[0].orderKeys) > 0 {
 			collector.globalBound.Store(&radixGlobalTopKBound{
 				key0:    h[0].orderKeys[0],
@@ -3397,14 +3397,23 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			// Preserve the exact legacy partBudget so aggregatePartition uses the
 			// same L2-split / recursive-repartition layout (and thus exact partSeq
-			// and entryIdx tie-break order) as census-disabled execution. When
-			// retained census metadata leaves insufficient room for partBudget,
-			// release census metadata and fall back cleanly with the original budget.
+			// and entryIdx tie-break order) as census-disabled execution. Also
+			// account for ForEachChunk's spill reader buffer and chunk scratch
+			// BEFORE entering aggregatePartition; if retained census state leaves
+			// insufficient room for both, release census state and fall back cleanly.
+			spillIOBytes := store.PartitionSpillReadMemBytes(x.partIdx)
 			if collector.maxMem > 0 {
+				needAgg := partBudget
+				if needAgg < 16*1024 {
+					needAgg = 16 * 1024
+				}
 				avail := collector.maxMem - store.LiveMemBytes() - mem.reserved.Load() - collector.topKMem
-				if avail < 16*1024 || (partBudget > 0 && avail < partBudget) {
+				if avail < needAgg+spillIOBytes {
 					return fallbackRemainingParallel(true, 0, true)
 				}
+			}
+			if spillIOBytes > 0 && !mem.tryReserve(spillIOBytes) {
+				return fallbackRemainingParallel(true, 0, true)
 			}
 			serialSentinels++
 			sentineled[x.partIdx] = true
@@ -3419,9 +3428,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			partSeq := int64(x.partIdx) << uint(4*radixMaxRecursiveDepth)
 			var aggChunkScratch []byte
-			if err := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &aggChunkScratch, scratch); err != nil {
-				return err
-			}
+			aggErr := aggregatePartition(ctx, store, x.partIdx, partSeq, 0, 0, partBudget, &reusableTbl, &l2Split, &aggChunkScratch, scratch)
 			// Do not retain uncharged aggregation buffers across census
 			// iterations: aggregatePartition subtracts table/L2 charges on
 			// return, so release both immediately after each sentinel scan.
@@ -3434,6 +3441,12 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				l2Split = nil
 			}
 			aggChunkScratch = nil
+			if spillIOBytes > 0 {
+				mem.release(spillIOBytes)
+			}
+			if aggErr != nil {
+				return aggErr
+			}
 			mem.topKMem.Store(collector.topKMem)
 			continue
 		}
@@ -3484,12 +3497,22 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			partMaxTiedCount[x.partIdx] = maxTied
 		}
 		for _, it := range items {
+			if collector.maxMem > 0 {
+				_, growAllocBytes := collector.topKHeapGrowAllocBytesLocked()
+				if growAllocBytes > 0 && store.LiveMemBytes()+mem.reserved.Load()+collector.topKMem+growAllocBytes > collector.maxMem {
+					mem.release(itemsMem)
+					return fallbackRemainingParallel(true, 0, true)
+				}
+			}
 			if err := collector.pushGlobalTopKLocked(it); err != nil {
 				mem.release(itemsMem)
+				if errors.Is(err, ErrMemoryLimitExceeded) {
+					return fallbackRemainingParallel(true, 0, true)
+				}
 				return err
 			}
+			mem.topKMem.Store(collector.topKMem)
 		}
-		mem.topKMem.Store(collector.topKMem)
 		mem.release(itemsMem)
 	}
 

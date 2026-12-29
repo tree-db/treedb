@@ -133,12 +133,13 @@ type radixPartition struct {
 	totalBytes     int64
 	rowCount       int64
 
-	spilled       bool
-	spillPath     string
-	spillFile     *os.File
-	spillBuf      *bufio.Writer
-	spillBufBytes int64
-	diskBytes     int64
+	spilled            bool
+	spillPath          string
+	spillFile          *os.File
+	spillBuf           *bufio.Writer
+	spillBufBytes      int64
+	diskBytes          int64
+	maxSpillChunkBytes int64
 }
 
 // radixSpillStore manages P hash-disjoint partitions of packed binary tuples
@@ -428,6 +429,9 @@ func writeFramedChunkLocked(p *radixPartition, data []byte) error {
 	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(data)))
+	if int64(len(data)) > p.maxSpillChunkBytes {
+		p.maxSpillChunkBytes = int64(len(data))
+	}
 	if p.spillBuf != nil {
 		if _, err := p.spillBuf.Write(hdr[:]); err != nil {
 			return err
@@ -757,6 +761,22 @@ func (s *radixSpillStore) PartitionRowCount(partIdx int) int64 {
 
 func (s *radixSpillStore) PartitionTotalBytes(partIdx int) int64 {
 	return s.parts[partIdx].totalBytes
+}
+
+// PartitionSpillReadMemBytes returns the exact transient memory required by
+// ForEachChunk to stream spilled partition partIdx (the bufio reader buffer
+// plus the scratch slice needed to hold the largest framed chunk on disk).
+// Returns 0 for in-memory partitions.
+func (s *radixSpillStore) PartitionSpillReadMemBytes(partIdx int) int64 {
+	p := &s.parts[partIdx]
+	if !p.spilled {
+		return 0
+	}
+	readerBytes := int64(s.spillReaderBufBytes)
+	if readerBytes < 16 {
+		readerBytes = 16
+	}
+	return readerBytes + p.maxSpillChunkBytes
 }
 
 // ForEachChunk streams every packed tuple chunk belonging to partition partIdx

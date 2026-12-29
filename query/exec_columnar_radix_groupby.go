@@ -12938,7 +12938,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if c.store == nil {
 						return ErrMemoryLimitExceeded
 					}
+					c.store.spillMu.Lock()
 					spillDir, dirErr := c.store.ensureSpillDirLocked()
+					c.store.spillMu.Unlock()
 					if dirErr != nil {
 						return dirErr
 					}

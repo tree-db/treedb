@@ -236,6 +236,95 @@ func TestOpenBackendForVlogGC_FailClosedAndDictCallbacks(t *testing.T) {
 			t.Fatalf("GetLeafPayloadMode(%d)=(useRaw=%t, ok=%t) want=(false, true)", dictID, useRaw, ok)
 		}
 	})
+
+	t.Run("bench_unsafe_profile_opens_for_vlog_gc", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsForBenchmark(treedb.ProfileBenchUnsafe, dir)
+		opts.DisableBackgroundPrune = true
+		db, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open(bench_unsafe): %v", err)
+		}
+		if err := db.SetSync([]byte("k"), bytes.Repeat([]byte("v"), 64)); err != nil {
+			_ = db.Close()
+			t.Fatalf("SetSync: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		backend, cleanup, err := openBackendForVlogGC(dir)
+		if err != nil {
+			t.Fatalf("openBackendForVlogGC(bench_unsafe): %v", err)
+		}
+		defer func() { _ = cleanup() }()
+		if _, err := backend.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{DryRun: true}); err != nil {
+			t.Fatalf("ValueLogGC(dry-run) on bench_unsafe: %v", err)
+		}
+	})
+
+	t.Run("profileless_backend_store_opens_for_vlog_gc", func(t *testing.T) {
+		dir := t.TempDir()
+		backendDir := resolveMainDBDir(dir)
+		rawOpts := treedbdb.Options{
+			Dir:                        backendDir,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: false,
+		}
+		raw, err := treedbdb.Open(rawOpts)
+		if err != nil {
+			t.Fatalf("treedbdb.Open(profile-less): %v", err)
+		}
+		if err := raw.SetSync([]byte("k"), bytes.Repeat([]byte("p"), 64)); err != nil {
+			_ = raw.Close()
+			t.Fatalf("SetSync: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Ensure format.json exists and has empty DurabilityProfile.
+		cfg, ok, err := treedbdb.LoadFormatConfig(backendDir)
+		if err != nil {
+			t.Fatalf("LoadFormatConfig: %v", err)
+		}
+		if ok && cfg.DurabilityProfile != "" {
+			cfg.DurabilityProfile = ""
+			if err := treedbdb.SaveFormatConfig(backendDir, cfg); err != nil {
+				t.Fatalf("SaveFormatConfig: %v", err)
+			}
+		} else if !ok {
+			if err := treedbdb.SaveFormatConfig(backendDir, treedbdb.FormatConfig{}); err != nil {
+				t.Fatalf("SaveFormatConfig(empty): %v", err)
+			}
+		}
+
+		// Verify external-recovery marker still blocks profile-less stores.
+		markerPath := filepath.Join(dir, "external-recovery.json")
+		if err := os.WriteFile(markerPath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatalf("write external-recovery.json: %v", err)
+		}
+		if b, cl, err := openBackendForVlogGC(dir); err == nil {
+			if cl != nil {
+				_ = cl()
+			} else if b != nil {
+				_ = b.Close()
+			}
+			t.Fatal("openBackendForVlogGC succeeded on profile-less store with external-recovery.json")
+		} else if !errors.Is(err, treedb.ErrExternalRecovery) {
+			t.Fatalf("err=%v, want treedb.ErrExternalRecovery", err)
+		}
+		_ = os.Remove(markerPath)
+
+		backend, cleanup, err := openBackendForVlogGC(dir)
+		if err != nil {
+			t.Fatalf("openBackendForVlogGC(profile-less): %v", err)
+		}
+		defer func() { _ = cleanup() }()
+		if _, err := backend.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{DryRun: true}); err != nil {
+			t.Fatalf("ValueLogGC(dry-run) on profile-less: %v", err)
+		}
+	})
 }
 
 func seedOuterLeafValueLogDB(t *testing.T, dir string, count int) map[string][]byte {

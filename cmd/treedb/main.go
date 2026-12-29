@@ -22,6 +22,8 @@ import (
 
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/internal/dictdb"
+	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/template"
 )
 
@@ -829,10 +831,66 @@ func runVlogGC(dir string, args []string) {
 }
 
 func openBackendForVlogGC(dir string) (*treedbdb.DB, func() error, error) {
-	return treedb.OpenBackend(treedb.Options{
-		Dir:      resolveTreeDBRootDir(dir),
-		ReadOnly: false,
-	})
+	rootDir := resolveTreeDBRootDir(dir)
+	backendDir := resolveMainDBDir(rootDir)
+	opts := treedb.Options{Dir: rootDir, ReadOnly: false}
+	cfg, ok, err := treedbdb.LoadFormatConfig(backendDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ok {
+		switch cfg.DurabilityProfile {
+		case treedb.ProfileBenchUnsafe:
+			treedb.ApplyBenchmarkProfile(&opts, cfg.DurabilityProfile)
+		case "":
+			// Preserve compatibility for valid profile-less low-level backend
+			// stores while still enforcing external-recovery refusal, INIT.LOCK
+			// ownership, strict format config loading, and dictdb callbacks.
+			if err := refuseVlogGCExternalRecovery(rootDir); err != nil {
+				return nil, nil, err
+			}
+			lockPath := filepath.Join(rootDir, "INIT.LOCK")
+			if err := treedbdb.EnsureStorageLayoutDirsForOpen(0o755, lockPath, rootDir); err != nil {
+				return nil, nil, err
+			}
+			lock, err := lockfile.Acquire(lockPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() { _ = lock.Close() }()
+			if err := refuseVlogGCExternalRecovery(rootDir); err != nil {
+				return nil, nil, err
+			}
+			opts.Dir = backendDir
+			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
+			cfg.ApplyToOptions(&opts)
+			backend, err := treedbdb.Open(opts)
+			if err != nil {
+				return nil, nil, err
+			}
+			store := dictdb.New(backend)
+			backend.SetDictCallbacks(
+				nil,
+				store.GetCurrentForClass,
+				store.GetLeafPayloadMode,
+				store.PutDictBytes,
+				store.SetCurrentForClass,
+				store.SetLeafPayloadMode,
+				store.PublishRewriteLeafDict,
+			)
+			return backend, backend.Close, nil
+		}
+	}
+	return treedb.OpenBackend(opts)
+}
+
+func refuseVlogGCExternalRecovery(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "external-recovery.json")); err == nil {
+		return treedb.ErrExternalRecovery
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func resolveMainDBDir(dir string) string {

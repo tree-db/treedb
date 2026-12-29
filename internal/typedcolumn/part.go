@@ -1149,11 +1149,8 @@ func decodeLowCardinalityBlockCodes(r *GranuleReader, dst []uint32, def ColumnDe
 		if headerCardinality > def.Cardinality {
 			return nil, fmt.Errorf("typedcolumn: low-cardinality column %s granule header cardinality %d exceeds column cardinality %d", def.Name, headerCardinality, def.Cardinality)
 		}
-		for _, code := range out {
-			if code >= def.Cardinality {
-				return nil, fmt.Errorf("typedcolumn: low-cardinality column %s code %d outside cardinality %d", def.Name, code, def.Cardinality)
-			}
-		}
+		// DecodeUint32PFORInto already guarantees every decoded code < headerCardinality
+		// on every chunk, and headerCardinality <= def.Cardinality.
 		return out, nil
 	default:
 		codes, err := r.DecodeUint32CodesInto(dst, g)

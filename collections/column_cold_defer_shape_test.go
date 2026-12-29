@@ -483,3 +483,136 @@ func TestDeferPayloadShapeValidation_ColdProjectedScanIgnoresUnprojectedCorruptS
 		t.Fatalf("SkipChecksums scan of corrupted tag err=%v want 'exceeds column cardinality'", err)
 	}
 }
+
+func TestDeferPayloadShapeValidation_PackedUintPaddingHandoff(t *testing.T) {
+	cases := []struct {
+		name               string
+		colType            typedcolumn.ColumnType
+		encoding           typedcolumn.Encoding
+		fixedWidthElements int
+		bitsPerElement     int
+	}{
+		{
+			name:               "packed_bit_10_elems",
+			colType:            typedcolumn.ColumnTypePackedBitVector,
+			encoding:           typedcolumn.EncodingRawPackedBitVector,
+			fixedWidthElements: 10, // 10 bits -> 2 bytes/row, 6 unused high padding bits in byte 1
+			bitsPerElement:     1,
+		},
+		{
+			name:               "packed_uint2_5_elems",
+			colType:            typedcolumn.ColumnTypePackedUint2Vector,
+			encoding:           typedcolumn.EncodingRawPackedUint2Vector,
+			fixedWidthElements: 5, // 10 bits -> 2 bytes/row, 6 unused high padding bits in byte 1
+			bitsPerElement:     2,
+		},
+		{
+			name:               "packed_uint4_3_elems",
+			colType:            typedcolumn.ColumnTypePackedUint4Vector,
+			encoding:           typedcolumn.EncodingRawPackedUint4Vector,
+			fixedWidthElements: 3, // 12 bits -> 2 bytes/row, 4 unused high padding bits in byte 1
+			bitsPerElement:     4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const rows = 4
+			unpacked := make([]uint8, rows*tc.fixedWidthElements)
+			maxVal := uint8((1 << tc.bitsPerElement) - 1)
+			for i := range unpacked {
+				unpacked[i] = uint8(i) & maxVal
+			}
+			encoded, err := typedcolumn.EncodePackedUintRows(nil, rows, tc.fixedWidthElements, tc.bitsPerElement, unpacked)
+			if err != nil {
+				t.Fatalf("EncodePackedUintRows: %v", err)
+			}
+			packedRows, err := typedcolumn.NewPackedUintRows(rows, tc.fixedWidthElements, tc.bitsPerElement, encoded)
+			if err != nil {
+				t.Fatalf("NewPackedUintRows: %v", err)
+			}
+
+			part, err := typedcolumn.BuildColumnPart(1930, typedcolumn.Options{
+				SchemaMode: typedcolumn.ColumnSchemaFixed,
+				Columns: []typedcolumn.ColumnDefinition{
+					{Name: "id", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingRawInt64, Compression: typedcolumn.CompressionNone, CompressionSet: true},
+					{
+						Name:               "packed",
+						Type:               tc.colType,
+						FixedWidthElements: tc.fixedWidthElements,
+						BitsPerElement:     tc.bitsPerElement,
+						Encoding:           tc.encoding,
+						Compression:        typedcolumn.CompressionNone,
+						CompressionSet:     true,
+					},
+				},
+				LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{Columns: []string{"id"}},
+				SortKey:           typedcolumn.SortKey{Columns: []typedcolumn.SortKeyColumn{{Column: "id"}}},
+				PartPolicy:        typedcolumn.ColumnPartPolicy{RowsPerGranule: rows},
+				Compression:       typedcolumn.ColumnCompressionPolicy{Default: typedcolumn.CompressionNone},
+			}, typedcolumn.Batch{
+				Rows:              rows,
+				Columns:           map[string][]int64{"id": {1, 2, 3, 4}},
+				PackedUintColumns: map[string]typedcolumn.PackedUintRows{"packed": packedRows},
+			})
+			if err != nil {
+				t.Fatalf("BuildColumnPart: %v", err)
+			}
+			img, err := typedcolumn.BuildColumnPartImage(part, typedcolumn.ColumnPartImageOptions{
+				LayoutLogicalTypes: map[string]string{
+					"id":     "int64",
+					"packed": string(tc.colType),
+				},
+			})
+			if err != nil {
+				t.Fatalf("BuildColumnPartImage: %v", err)
+			}
+
+			sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "packed")
+			if !ok {
+				t.Fatalf("image missing ColumnData section for packed")
+			}
+			rowBytes, err := typedcolumn.PackedUintRowBytes(tc.fixedWidthElements, tc.bitsPerElement)
+			if err != nil {
+				t.Fatalf("PackedUintRowBytes: %v", err)
+			}
+			if sec.Length != rows*rowBytes {
+				t.Fatalf("packed section len=%d want %d", sec.Length, rows*rowBytes)
+			}
+
+			// Flip an unused high padding bit in row 0's final byte without changing payload length.
+			tamperedRaw := append([]byte(nil), img.Bytes...)
+			tamperedRaw[sec.Offset+rowBytes-1] |= 0x80
+			tamperedImg, err := typedcolumn.ParseColumnPartImage(tamperedRaw)
+			if err != nil {
+				t.Fatalf("ParseColumnPartImage(tampered): %v", err)
+			}
+
+			// 1. Strict attach (DeferPayloadShapeValidation: false) MUST fail closed on non-zero padding bits.
+			if _, err := typedcolumn.ColumnPartFromImage(tamperedImg); err == nil || !strings.Contains(err.Error(), "padding") {
+				t.Fatalf("ColumnPartFromImage(strict) err=%v want padding error", err)
+			}
+
+			// 2. Deferred attach (DeferPayloadShapeValidation: true) MUST accept the length-valid payload without scanning padding bits.
+			deferredPart, err := typedcolumn.ColumnPartFromImageWithOptions(tamperedImg, typedcolumn.ColumnPartImageReadOptions{
+				DeferPayloadShapeValidation: true,
+			})
+			if err != nil {
+				t.Fatalf("ColumnPartFromImageWithOptions(DeferPayloadShapeValidation=true): %v", err)
+			}
+
+			// 3. Decoding the deferred granule via GranuleReader.DecodePackedUintInto MUST fail closed on non-zero padding bits!
+			packedCol := deferredPart.Columns["packed"]
+			if len(packedCol.Blocks) != 1 {
+				t.Fatalf("packed blocks=%d want 1", len(packedCol.Blocks))
+			}
+			var gr typedcolumn.GranuleReader
+			if _, err := gr.DecodePackedUintInto(nil, packedCol.Blocks[0].Granule, tc.fixedWidthElements, tc.bitsPerElement); err == nil || !strings.Contains(err.Error(), "padding") {
+				t.Fatalf("DecodePackedUintInto(deferred) err=%v want padding error", err)
+			}
+			if _, err := deferredPart.PackedUintColumn("packed", nil); err == nil || !strings.Contains(err.Error(), "padding") {
+				t.Fatalf("PackedUintColumn(deferred) err=%v want padding error", err)
+			}
+		})
+	}
+}

@@ -11139,14 +11139,15 @@ type radixPhase2Collector struct {
 	earlyStop     atomic.Bool
 	globalBound   atomic.Pointer[radixGlobalTopKBound]
 
-	memWaitMu      sync.Mutex
-	memWaitCond    *sync.Cond
-	mu             sync.Mutex
-	topKHeap       []radixTopKItem
-	topKMem        int64
-	topKHeapCapMem int64
-	partRows       []radixPartChunkRows
-	collectedMem   int64
+	memWaitMu       sync.Mutex
+	memWaitCond     *sync.Cond
+	waiterHeldCount int32
+	mu              sync.Mutex
+	topKHeap        []radixTopKItem
+	topKMem         int64
+	topKHeapCapMem  int64
+	partRows        []radixPartChunkRows
+	collectedMem    int64
 }
 
 func (c *radixPhase2Collector) liveStoreBytes() int64 {
@@ -11154,10 +11155,6 @@ func (c *radixPhase2Collector) liveStoreBytes() int64 {
 		return 0
 	}
 	return c.store.LiveMemBytes()
-}
-
-func (c *radixPhase2Collector) sharedUsedMemLocked() int64 {
-	return c.liveStoreBytes() + c.activeHTMem.Load() + c.topKMem
 }
 
 func (c *radixPhase2Collector) broadcastMemReleased() {
@@ -11171,37 +11168,74 @@ func (c *radixPhase2Collector) broadcastMemReleased() {
 	c.memWaitMu.Unlock()
 }
 
-func (c *radixPhase2Collector) acquireSpillReadMem(delta int64) bool {
-	return c.acquireActiveMemWait(delta, 0)
-}
-
-func (c *radixPhase2Collector) acquireActiveMemWait(delta int64, selfHolders int32) bool {
+func (c *radixPhase2Collector) tryReserveActiveMemLocked(delta int64) bool {
 	if c == nil || delta <= 0 {
 		return true
 	}
-	if c.tryReserveActiveMem(delta) {
+	if c.maxMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+delta > c.maxMem {
+		return false
+	}
+	c.activeHTMem.Add(delta)
+	return true
+}
+
+func (c *radixPhase2Collector) acquireSpillReadMem(delta int64) bool {
+	return c.acquireActiveMemWait(context.Background(), delta, 0, 0)
+}
+
+func (c *radixPhase2Collector) acquireActiveMemWait(ctx context.Context, delta int64, selfHolders int32, selfHeldBytes int64) bool {
+	if c == nil || delta <= 0 {
+		return true
+	}
+	c.memWaitMu.Lock()
+	if c.tryReserveActiveMemLocked(delta) {
 		c.memHolders.Add(1)
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+		c.memWaitMu.Unlock()
 		return true
 	}
 	if c.maxMem <= 0 {
+		c.memWaitMu.Unlock()
 		return true
 	}
+	var stopCancel func() bool
+	if ctx != nil {
+		stopCancel = context.AfterFunc(ctx, c.broadcastMemReleased)
+	}
 	for {
-		c.memWaitMu.Lock()
-		if c.tryReserveActiveMem(delta) {
-			c.memHolders.Add(1)
+		if ctx != nil && ctx.Err() != nil {
 			c.memWaitMu.Unlock()
-			return true
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return false
 		}
-		if c.memHolders.Load() <= selfHolders || c.liveStoreBytes()+c.topKMemAtomic.Load()+delta > c.maxMem {
+		// Only wait when at least one OTHER active holder is NOT also blocked
+		// waiting here and releasing all other active holders' memory could
+		// leave enough headroom alongside our own retained reservations.
+		if c.memHolders.Load() <= c.waiterHeldCount+selfHolders ||
+			c.liveStoreBytes()+c.topKMem+selfHeldBytes+delta > c.maxMem {
 			c.memWaitMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
 			return false
 		}
 		if c.memWaitCond == nil {
 			c.memWaitCond = sync.NewCond(&c.memWaitMu)
 		}
+		c.waiterHeldCount += selfHolders
 		c.memWaitCond.Wait()
-		c.memWaitMu.Unlock()
+		c.waiterHeldCount -= selfHolders
+		if c.tryReserveActiveMemLocked(delta) {
+			c.memHolders.Add(1)
+			c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+			c.memWaitMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return true
+		}
 	}
 }
 
@@ -11209,60 +11243,82 @@ func (c *radixPhase2Collector) releaseSpillReadMem(delta int64) {
 	if c == nil || delta <= 0 {
 		return
 	}
-	c.releaseActiveMem(delta)
+	c.releaseActiveMemHolder(delta)
+}
+
+func (c *radixPhase2Collector) releaseActiveMemHolder(delta int64) {
+	if c == nil {
+		return
+	}
+	c.memWaitMu.Lock()
+	if delta > 0 {
+		c.activeHTMem.Add(-delta)
+	}
 	c.memHolders.Add(-1)
-	c.broadcastMemReleased()
+	if c.memWaitCond != nil {
+		c.memWaitCond.Broadcast()
+	}
+	c.memWaitMu.Unlock()
 }
 
 func (c *radixPhase2Collector) addHeldHTMem(delta int64) {
 	if c == nil || delta <= 0 {
 		return
 	}
+	c.memWaitMu.Lock()
 	c.activeHTMem.Add(delta)
 	c.memHolders.Add(1)
+	c.memWaitMu.Unlock()
 }
 
 func (c *radixPhase2Collector) releaseHeldHTMem(delta int64) {
 	if c == nil || delta <= 0 {
 		return
 	}
-	c.activeHTMem.Add(-delta)
-	c.memHolders.Add(-1)
-	c.broadcastMemReleased()
+	c.releaseActiveMemHolder(delta)
 }
 
 func (c *radixPhase2Collector) tryReserveActiveMem(delta int64) bool {
 	if c == nil || delta <= 0 {
 		return true
 	}
-	if c.maxMem > 0 {
-		live := c.liveStoreBytes()
-		for {
-			prevHT := c.activeHTMem.Load()
-			nextHT := prevHT + delta
-			if live+nextHT+c.topKMemAtomic.Load() > c.maxMem {
-				return false
-			}
-			if c.activeHTMem.CompareAndSwap(prevHT, nextHT) {
-				break
-			}
-		}
-	} else {
-		c.activeHTMem.Add(delta)
+	c.memWaitMu.Lock()
+	ok := c.tryReserveActiveMemLocked(delta)
+	if ok {
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
 	}
-	c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
-	return true
+	c.memWaitMu.Unlock()
+	return ok
+}
+
+func (c *radixPhase2Collector) tryReserveActiveMemHeld(delta int64) bool {
+	if c == nil || delta <= 0 {
+		return true
+	}
+	c.memWaitMu.Lock()
+	ok := c.tryReserveActiveMemLocked(delta)
+	if ok {
+		c.memHolders.Add(1)
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+	}
+	c.memWaitMu.Unlock()
+	return ok
 }
 
 func (c *radixPhase2Collector) releaseActiveMem(delta int64) {
 	if c == nil || delta <= 0 {
 		return
 	}
+	c.memWaitMu.Lock()
 	c.activeHTMem.Add(-delta)
+	if c.memWaitCond != nil {
+		c.memWaitCond.Broadcast()
+	}
+	c.memWaitMu.Unlock()
 }
 
-func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
-	cur := liveChunks + c.activeHTMem.Load() + c.topKMemAtomic.Load()
+func (c *radixPhase2Collector) observePeakMemLocked(liveChunks int64) {
+	cur := liveChunks + c.activeHTMem.Load() + c.topKMem
 	for {
 		prev := c.peakMem.Load()
 		if cur <= prev {
@@ -11272,6 +11328,12 @@ func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
 			return
 		}
 	}
+}
+
+func (c *radixPhase2Collector) observePeakMem(liveChunks int64) {
+	c.memWaitMu.Lock()
+	c.observePeakMemLocked(liveChunks)
+	c.memWaitMu.Unlock()
 }
 
 func (c *radixPhase2Collector) compareTopK(aKeys []Value, aPart int64, aEntry int, bKeys []Value, bPart int64, bEntry int) int {
@@ -11324,28 +11386,36 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	worse := func(i, j int) bool {
 		return c.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
 	}
-	sharedBase := c.sharedUsedMemLocked()
 	if len(h) < c.keep {
 		nextCap, growAllocBytes := c.topKHeapGrowAllocBytesLocked()
-		// Account for both the item payload and any new heap backing array
-		// against the shared Phase-2 budget BEFORE allocating or mutating
-		// c.topKMem. During copy(next, h), old and new backing arrays coexist,
-		// so the peak check adds growAllocBytes on top of sharedBase (which
-		// already includes c.topKHeapCapMem, live partition chunks, and
-		// activeHTMem).
-		if c.maxMem > 0 && sharedBase+item.memBytes+growAllocBytes > c.maxMem {
+		// Atomically check and reserve both the item payload and any new heap
+		// backing array under memWaitMu so concurrent activeHTMem/spill-read
+		// reservations cannot race past c.maxMem. During copy(next, h), old
+		// and new backing arrays coexist, so reserve growAllocBytes on top of
+		// existing c.topKMem first and release oldCapMem after copy completes.
+		c.memWaitMu.Lock()
+		if c.maxMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+item.memBytes+growAllocBytes > c.maxMem {
+			c.memWaitMu.Unlock()
 			return ErrMemoryLimitExceeded
 		}
+		oldCapMem := c.topKHeapCapMem
+		c.topKMem += item.memBytes + growAllocBytes
+		c.topKMemAtomic.Store(c.topKMem)
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+		c.memWaitMu.Unlock()
 		if growAllocBytes > 0 {
 			next := make([]radixTopKItem, len(h), nextCap)
 			copy(next, h)
 			h = next
-			c.topKMem += growAllocBytes - c.topKHeapCapMem
+			c.memWaitMu.Lock()
+			c.topKMem -= oldCapMem
 			c.topKHeapCapMem = growAllocBytes
+			c.topKMemAtomic.Store(c.topKMem)
+			if oldCapMem > 0 && c.memWaitCond != nil {
+				c.memWaitCond.Broadcast()
+			}
+			c.memWaitMu.Unlock()
 		}
-		c.topKMem += item.memBytes
-		c.topKMemAtomic.Store(c.topKMem)
-		c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
 		h = append(h, item)
 		i := len(h) - 1
 		for i > 0 {
@@ -11367,12 +11437,18 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	}
 	if c.compareTopK(item.orderKeys, item.partSeq, item.entryIdx, h[0].orderKeys, h[0].partSeq, h[0].entryIdx) < 0 {
 		delta := item.memBytes - h[0].memBytes
-		if c.maxMem > 0 && delta > 0 && sharedBase+delta > c.maxMem {
+		c.memWaitMu.Lock()
+		if c.maxMem > 0 && delta > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+delta > c.maxMem {
+			c.memWaitMu.Unlock()
 			return ErrMemoryLimitExceeded
 		}
 		c.topKMem += delta
 		c.topKMemAtomic.Store(c.topKMem)
-		c.observePeakMem(c.liveStoreBytes() + c.pinnedDictMem)
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
+		if delta < 0 && c.memWaitCond != nil {
+			c.memWaitCond.Broadcast()
+		}
+		c.memWaitMu.Unlock()
 		h[0] = item
 		hn := len(h)
 		i := 0
@@ -11449,7 +11525,7 @@ func (c *radixPhase2Collector) harvestTable(
 	partSeq int64,
 	scratch *ExecutorScratch,
 ) error {
-	return c.harvestTableWithRelease(ctx, tbl, partSeq, scratch, nil, 0)
+	return c.harvestTableWithRelease(ctx, tbl, partSeq, scratch, nil, 0, 0)
 }
 
 func (c *radixPhase2Collector) harvestTableWithRelease(
@@ -11459,6 +11535,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 	scratch *ExecutorScratch,
 	onTableDone func(),
 	selfHolders int32,
+	selfHeldBytes int64,
 ) error {
 	n := tbl.count
 	if n == 0 {
@@ -12392,17 +12469,16 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				onTableDone()
 				winnersReserved := int64(cap(remWinners))*radixTopKItemStructBytes + remPayloadMem
-				if !c.acquireActiveMemWait(winnersReserved, selfHolders) {
+				if !c.acquireActiveMemWait(ctx, winnersReserved, selfHolders, selfHeldBytes) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					return ErrMemoryLimitExceeded
 				}
 				winnersHeld := true
 				defer func() {
 					if winnersHeld {
-						if winnersReserved > 0 {
-							c.releaseActiveMem(winnersReserved)
-						}
-						c.memHolders.Add(-1)
-						c.broadcastMemReleased()
+						c.releaseActiveMemHolder(winnersReserved)
 					}
 				}()
 				c.mu.Lock()
@@ -19562,10 +19638,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					}
 				}
 
-				if canRunL2 && collector.tryReserveActiveMem(subBufMem) {
-					if subBufMem > 0 {
-						collector.memHolders.Add(1)
-					}
+				if canRunL2 && collector.tryReserveActiveMemHeld(subBufMem) {
 					st.ReleasePartition(partIdx)
 					collector.l2SubSplits.Add(1)
 					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
@@ -19659,7 +19732,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if subBufMem > 0 {
 							l2SelfHolders = 1
 						}
-						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders)
+						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders, subBufMem)
 						if !subTblReleased {
 							collector.releaseHeldHTMem(htMem)
 							// Drop chunk and dict references BEFORE advancing to the next sub-partition or resetting splitter.bufs.
@@ -19747,7 +19820,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					collector.releaseHeldHTMem(htMem)
 				}
 			}
-			harvestErr := collector.harvestTableWithRelease(wCtx, tbl, partSeq, scratch, onTblDone, 0)
+			harvestErr := collector.harvestTableWithRelease(wCtx, tbl, partSeq, scratch, onTblDone, 0, 0)
 			if !tblReleased {
 				collector.releaseHeldHTMem(htMem)
 				// Drop chunk and dict references BEFORE st.ReleasePartition recycles partition slabs.

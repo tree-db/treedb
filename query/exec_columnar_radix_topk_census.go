@@ -1327,23 +1327,21 @@ func (m *radixCensusMemTracker) tryReserve(delta int64) bool {
 	if m == nil || delta <= 0 {
 		return true
 	}
+	m.collector.memWaitMu.Lock()
 	if m.collector.maxMem > 0 {
-		for {
-			prevHT := m.collector.activeHTMem.Load()
-			nextHT := prevHT + delta
-			cur := m.store.LiveMemBytes() + nextHT + m.topKMem.Load()
-			if cur > m.collector.maxMem {
-				return false
-			}
-			if m.collector.activeHTMem.CompareAndSwap(prevHT, nextHT) {
-				break
-			}
+		topK := m.topKMem.Load()
+		if m.collector.topKMem > topK {
+			topK = m.collector.topKMem
 		}
-	} else {
-		m.collector.activeHTMem.Add(delta)
+		if m.store.LiveMemBytes()+m.collector.activeHTMem.Load()+topK+delta > m.collector.maxMem {
+			m.collector.memWaitMu.Unlock()
+			return false
+		}
 	}
+	m.collector.activeHTMem.Add(delta)
+	m.collector.observePeakMemLocked(m.store.LiveMemBytes() + m.pinnedDictMem)
+	m.collector.memWaitMu.Unlock()
 	m.reserved.Add(delta)
-	m.collector.observePeakMem(m.store.LiveMemBytes() + m.pinnedDictMem)
 	return true
 }
 
@@ -1352,7 +1350,7 @@ func (m *radixCensusMemTracker) release(delta int64) {
 		return
 	}
 	m.reserved.Add(-delta)
-	m.collector.activeHTMem.Add(-delta)
+	m.collector.releaseActiveMem(delta)
 }
 
 func (m *radixCensusMemTracker) releaseAll() {
@@ -1360,7 +1358,7 @@ func (m *radixCensusMemTracker) releaseAll() {
 		return
 	}
 	if rem := m.reserved.Swap(0); rem != 0 {
-		m.collector.activeHTMem.Add(-rem)
+		m.collector.releaseActiveMem(rem)
 	}
 }
 
@@ -3301,8 +3299,13 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 		}
 		collector.topKHeap = h
+		collector.memWaitMu.Lock()
 		collector.topKMem = newMem + collector.topKHeapCapMem
 		collector.topKMemAtomic.Store(collector.topKMem)
+		if collector.memWaitCond != nil {
+			collector.memWaitCond.Broadcast()
+		}
+		collector.memWaitMu.Unlock()
 		if len(h) == collector.keep && len(h[0].orderKeys) > 0 {
 			collector.globalBound.Store(&radixGlobalTopKBound{
 				key0:    h[0].orderKeys[0],

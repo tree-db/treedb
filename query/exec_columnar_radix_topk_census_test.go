@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2351,6 +2352,131 @@ func TestRadixSpillStore_IncreasingChunkSizesAndReadBudgetEnforcement(t *testing
 	if fitCollector.activeHTMem.Load() != 0 || scratch != nil {
 		t.Fatalf("fit budget leaked state: activeHTMem=%d scratch=%v", fitCollector.activeHTMem.Load(), scratch != nil)
 	}
+}
+
+func TestRadixCollector_SharedBudgetAtomicityAndParallelWaitNoDeadlock(t *testing.T) {
+	cp := &CompiledPlan{
+		orderBy: []compiledOrderBy{{desc: true}},
+		opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+	}
+
+	t.Run("atomic_active_and_topk_reservations", func(t *testing.T) {
+		const maxMem = int64(2048)
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   4,
+			maxMem: maxMem,
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 400; i++ {
+					if c.tryReserveActiveMem(600) {
+						c.memWaitMu.Lock()
+						used := c.activeHTMem.Load() + c.topKMem
+						c.memWaitMu.Unlock()
+						if used > maxMem {
+							t.Errorf("worker %d observed budget overflow during active reserve: %d > %d", id, used, maxMem)
+						}
+						c.releaseActiveMem(600)
+					}
+					c.mu.Lock()
+					_ = c.pushGlobalTopKLocked(radixTopKItem{
+						orderKeys: []Value{Int64Value(int64(id*1000 + i))},
+						partSeq:   int64(id),
+						entryIdx:  i,
+						memBytes:  256 + int64((i%4)*64),
+					})
+					c.memWaitMu.Lock()
+					used := c.activeHTMem.Load() + c.topKMem
+					c.memWaitMu.Unlock()
+					c.mu.Unlock()
+					if used > maxMem {
+						t.Errorf("worker %d observed budget overflow after Top-K push: %d > %d", id, used, maxMem)
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		if got := c.peakMem.Load(); got > maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", got, maxMem)
+		}
+	})
+
+	t.Run("parallel_l2_holders_do_not_deadlock", func(t *testing.T) {
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   4,
+			maxMem: 1000,
+		}
+		// Two L2 workers each retain a 400-byte sub-splitter buffer (total 800/1000).
+		if !c.tryReserveActiveMemHeld(400) || !c.tryReserveActiveMemHeld(400) {
+			t.Fatalf("expected both L2 sub-buffer reservations to fit")
+		}
+		start := make(chan struct{})
+		done := make(chan bool, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				// Request 500 bytes while holding 400 bytes: 400+500 <= 1000 could
+				// fit ONLY if the other worker released, so both workers entering
+				// wait simultaneously must break symmetry without deadlocking.
+				ok := c.acquireActiveMemWait(context.Background(), 500, 1, 400)
+				if ok {
+					c.releaseActiveMemHolder(500)
+				}
+				c.releaseHeldHTMem(400)
+				done <- ok
+			}()
+		}
+		close(start)
+		for i := 0; i < 2; i++ {
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("parallel L2 workers deadlocked in acquireActiveMemWait")
+			}
+		}
+		if got := c.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem=%d want 0", got)
+		}
+		if got := c.memHolders.Load(); got != 0 {
+			t.Fatalf("memHolders=%d want 0", got)
+		}
+	})
+
+	t.Run("wait_unblocks_on_context_cancel", func(t *testing.T) {
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   4,
+			maxMem: 1000,
+		}
+		// Another active holder occupies 600 bytes and never releases before cancel.
+		c.addHeldHTMem(600)
+		defer c.releaseHeldHTMem(600)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			done <- c.acquireActiveMemWait(ctx, 500, 0, 0)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		select {
+		case ok := <-done:
+			if ok {
+				c.releaseActiveMemHolder(500)
+				t.Fatalf("expected acquireActiveMemWait to fail on context cancellation")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("acquireActiveMemWait hung after context cancellation")
+		}
+	})
 }
 
 func TestRadixTopKCensus_SingleWorkerInMemorySentinelDoesNotAbandonCensus(t *testing.T) {

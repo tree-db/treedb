@@ -1652,6 +1652,22 @@ func TestReviewFix_OrAllContiguousRuns(t *testing.T) {
 	if uDesc.Kind() != KindAll || uDesc.Count() != L+10 {
 		t.Fatalf("OrAll descending singletons = kind %v count %d, want KindAll count %d", uDesc.Kind(), uDesc.Count(), L+10)
 	}
+
+	// Dense run followed by an isolated math.MaxUint64 outlier must still jump
+	// across the run in O(log len) instead of stepping through every ordinal.
+	var bOut Builder
+	bOut.AddRange(1, 1<<24)
+	bOut.Add(math.MaxUint64)
+	sOut, err := bOut.Build()
+	if err != nil {
+		t.Fatalf("bOut.Build: %v", err)
+	}
+	defer ReleaseSet(sOut)
+	uOut := OrAll(nil, All(1), sOut, All(1))
+	defer ReleaseSet(uOut)
+	if uOut.Count() != (1<<24)+1 || !uOut.Contains((1<<24)-1) || uOut.Contains(1<<24) || !uOut.Contains(math.MaxUint64) {
+		t.Fatalf("OrAll dense+MaxUint64 outlier count=%d want %d", uOut.Count(), (1<<24)+1)
+	}
 }
 
 func TestReviewFix_SymmetricCodec32BitLimit(t *testing.T) {

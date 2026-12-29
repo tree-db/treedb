@@ -2290,6 +2290,7 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 func andNotEpochs(dst, a, b *Set) *Set {
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	visitEpochs(a, b, func(hi uint32, bmA, bmB *goaring.Bitmap) {
 		if bmA == nil {
 			return
@@ -2310,6 +2311,12 @@ func andNotEpochs(dst, a, b *Set) *Set {
 				return
 			}
 		}
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
+		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
 	})
@@ -2318,10 +2325,24 @@ func andNotEpochs(dst, a, b *Set) *Set {
 
 // contiguousPrefixEnd returns (end, true) when s contains start and covers
 // the maximal contiguous half-open run [start, end) within [start, maxS],
-// avoiding overflow past math.MaxUint64.
+// avoiding overflow past math.MaxUint64 while still skipping dense runs that
+// precede an isolated MaxUint64 outlier.
 func contiguousPrefixEnd(s *Set, start, maxS uint64) (uint64, bool) {
-	if maxS == math.MaxUint64 || !s.Contains(start) {
+	if !s.Contains(start) {
 		return start, false
+	}
+	if maxS == math.MaxUint64 {
+		if start > 0 && s.RangeCount(start, math.MaxUint64) == math.MaxUint64-start+1 {
+			return start, false
+		}
+		if start == 0 {
+			// Full uint64 universe is unrepresentable when both 0 and MaxUint64
+			// belong to a contiguous run; only stop if no gap exists.
+			if s.RangeCount(0, math.MaxUint64-1) == math.MaxUint64 && s.Contains(math.MaxUint64) {
+				return start, false
+			}
+		}
+		maxS = math.MaxUint64 - 1
 	}
 	if s.RangeCount(start, maxS) == maxS-start+1 {
 		return maxS + 1, true

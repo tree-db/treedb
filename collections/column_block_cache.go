@@ -2477,6 +2477,8 @@ type columnBlockCache struct {
 	_              [56]byte
 	usedBytes      atomic.Int64
 	_              [56]byte
+	residentBytes  atomic.Int64
+	_              [56]byte
 	evictHand      atomic.Uint64
 	_              [56]byte
 	accessClock    atomic.Uint64
@@ -3127,6 +3129,7 @@ func (c *columnBlockCache) deleteGranulesCompactUnaccounted(partHash uint64, com
 			delete(shard.entries, key)
 			shard.freeSlotLocked(idx)
 			shard.usedBytes -= b
+			c.residentBytes.Add(-b)
 			totalFreed += b
 		}
 		shard.mu.Unlock()
@@ -3217,6 +3220,7 @@ func (c *columnBlockCache) promotePartColCompact(
 		target.payloads[idx] = columnBlockCachePayload{granule: entry}
 		target.slots[idx].bytes = entryBytes
 		target.usedBytes += entryBytes - oldBytes
+		c.residentBytes.Add(entryBytes - oldBytes)
 		c.usedBytes.Add(-oldBytes)
 		target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 		target.mu.Unlock()
@@ -3230,6 +3234,7 @@ func (c *columnBlockCache) promotePartColCompact(
 	target.pushFrontLocked(idx)
 	target.entries[partColKey] = idx
 	target.usedBytes += entryBytes
+	c.residentBytes.Add(entryBytes)
 	target.mu.Unlock()
 	return true
 }
@@ -3256,6 +3261,7 @@ func (c *columnBlockCache) deleteDictModeCompact(compactPart columnBlockCompactP
 		delete(shard.entries, key)
 		shard.freeSlotLocked(idx)
 		shard.usedBytes -= freed
+		c.residentBytes.Add(-freed)
 		shard.dictEntries.Add(-1)
 		c.adjustColDictStateUsage(c.lookupColDictState(colID), -freed, -1)
 	}
@@ -3448,6 +3454,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 			if d.runeLens.CompareAndSwap(nil, &lens) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
+				c.residentBytes.Add(extraBytes)
 				shard.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
@@ -3588,6 +3595,7 @@ func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 			if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
+				c.residentBytes.Add(extraBytes)
 				shard.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
@@ -3697,6 +3705,7 @@ func (c *columnBlockCache) putEntryCompact(
 			target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
 			target.slots[idx].bytes = entryBytes
 			target.usedBytes += delta
+			c.residentBytes.Add(delta)
 			c.usedBytes.Add(delta)
 			target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
 			if isDict {
@@ -3710,6 +3719,7 @@ func (c *columnBlockCache) putEntryCompact(
 		delete(target.entries, key)
 		target.freeSlotLocked(idx)
 		target.usedBytes -= oldBytes
+		c.residentBytes.Add(-oldBytes)
 		c.usedBytes.Add(-oldBytes)
 		if isDict {
 			target.dictEntries.Add(-1)
@@ -3780,6 +3790,7 @@ func (c *columnBlockCache) putEntryCompact(
 		target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
 		target.slots[idx].bytes = entryBytes
 		target.usedBytes += entryBytes - oldBytes
+		c.residentBytes.Add(entryBytes - oldBytes)
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
 		target.moveToFrontLocked(idx, c.nextInsertAccessSeq())
@@ -3797,6 +3808,7 @@ func (c *columnBlockCache) putEntryCompact(
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
 	target.usedBytes += entryBytes
+	c.residentBytes.Add(entryBytes)
 	if isDict {
 		target.dictEntries.Add(1)
 		c.adjustColDictStateUsage(colState, entryBytes, 1)
@@ -3957,6 +3969,7 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 			delete(shard.entries, victimKey)
 			shard.freeSlotLocked(victimIdx)
 			shard.usedBytes -= victimBytes
+			c.residentBytes.Add(-victimBytes)
 			shardFreed += victimBytes
 			shardEvicts++
 			dictEntries++
@@ -4013,6 +4026,7 @@ func (c *columnBlockCache) evictForReservation(
 			delete(shard.entries, victimKey)
 			shard.freeSlotLocked(victimIdx)
 			shard.usedBytes -= victimBytes
+			c.residentBytes.Add(-victimBytes)
 			shardFreed += victimBytes
 			shardEvicts++
 			if victimKey.kind == columnBlockCacheKindDict {
@@ -4174,12 +4188,28 @@ func (c *columnBlockCache) readRuntimeMemUsageLocked() (runtimeBytes int64, gcCy
 	return int64(used), c.memSamples[2].Value.Uint64(), true
 }
 
+func (c *columnBlockCache) tryDebitResidentForTrim(victimBytes, minFloor int64) bool {
+	if minFloor <= 0 {
+		c.residentBytes.Add(-victimBytes)
+		return true
+	}
+	for {
+		cur := c.residentBytes.Load()
+		if cur-victimBytes < minFloor {
+			return false
+		}
+		if c.residentBytes.CompareAndSwap(cur, cur-victimBytes) {
+			return true
+		}
+	}
+}
+
 // maybeTrimForMemoryLimit sheds the globally coldest LRU entries when an
 // explicit GOMEMLIMIT is active and Go's runtime memory footprint approaches
 // the soft limit, preventing GC thrashing during memory-intensive query phases
 // while keeping the hot working set resident.
 func (c *columnBlockCache) maybeTrimForMemoryLimit() {
-	if c == nil || c.closed.Load() || c.usedBytes.Load() <= 0 {
+	if c == nil || c.closed.Load() || c.residentBytes.Load() <= 0 {
 		return
 	}
 	if c.memUsageFn == nil {
@@ -4228,7 +4258,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		return
 	}
 	minFloor := c.memTrimFloorBytes(limit)
-	curCache := c.usedBytes.Load()
+	curCache := c.residentBytes.Load()
 	avail := curCache - minFloor
 	if avail <= 0 {
 		return
@@ -4240,6 +4270,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	freed, incomplete := c.evictColdBytesChunk(
 		excess,
 		avail,
+		minFloor,
 		drainAll,
 		columnBlockCacheForegroundMaxPasses,
 		columnBlockCacheForegroundMaxEvicts,
@@ -4268,15 +4299,16 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 // finishMemoryLimitTrimBackground completes a memory-pressure trim whose
 // foreground query-path chunk hit its bounded pass or eviction budget. It runs
 // single-flight (holding trimRunning until exit), re-clamps each bounded chunk
-// against the current cache floor so concurrent invalidations never over-shed,
-// and exits promptly on Close().
+// against the current resident cache floor so concurrent invalidations or
+// admission reservations never over-shed, and exits promptly on Close().
 func (c *columnBlockCache) finishMemoryLimitTrimBackground(remTarget, remMax, limit int64, drainAll bool, gcCycle uint64) {
 	defer func() {
 		c.trimRunning.Store(false)
 		c.trimWG.Done()
 	}()
+	minFloor := c.memTrimFloorBytes(limit)
 	for remTarget > 0 && remMax > 0 && !c.closed.Load() {
-		avail := c.usedBytes.Load() - c.memTrimFloorBytes(limit)
+		avail := c.residentBytes.Load() - minFloor
 		if avail <= 0 {
 			return
 		}
@@ -4294,6 +4326,7 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(remTarget, remMax, li
 		freed, incomplete := c.evictColdBytesChunk(
 			chunkTarget,
 			chunkMax,
+			minFloor,
 			drainAll,
 			0,
 			columnBlockCacheForegroundMaxEvicts,
@@ -4319,11 +4352,11 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(remTarget, remMax, li
 // preserving the caller's cache floor. Must never be called with any shard
 // lock held.
 func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
-	freed, _ := c.evictColdBytesChunk(targetBytes, maxFreed, false, 0, 0)
+	freed, _ := c.evictColdBytesChunk(targetBytes, maxFreed, 0, false, 0, 0)
 	return freed
 }
 
-func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed int64, drainAll bool, maxPasses, maxEvicts int) (int64, bool) {
+func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor int64, drainAll bool, maxPasses, maxEvicts int) (int64, bool) {
 	if targetBytes <= 0 || c.closed.Load() {
 		return 0, false
 	}
@@ -4461,6 +4494,7 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed int64, drai
 			var shardEvicts uint64
 			var shardDictEvicts int32
 			oversizedSkips := 0
+			shardHitEvictCap := false
 			for victimIdx != columnBlockCacheNoIdx && shardFreed < remaining {
 				va := shard.slots[victimIdx].lastAccess
 				if va > watermark {
@@ -4471,7 +4505,7 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed int64, drai
 				}
 				victimBytes := shard.slots[victimIdx].bytes
 				prev := shard.slots[victimIdx].prev
-				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
+				if (maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed) || !c.tryDebitResidentForTrim(victimBytes, minFloor) {
 					oversizedSkips++
 					if oversizedSkips >= columnBlockCacheMaxOversizedSkipsPerLock {
 						if prev != columnBlockCacheNoIdx {
@@ -4499,6 +4533,9 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed int64, drai
 				}
 				victimIdx = prev
 				if shardEvicts >= columnBlockCacheMaxEvictsPerShardLock || (maxEvicts > 0 && totalEvicts+int(shardEvicts) >= maxEvicts) {
+					if shardEvicts >= columnBlockCacheMaxEvictsPerShardLock && victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark {
+						shardHitEvictCap = true
+					}
 					if oversizedSkips > 0 && victimIdx != columnBlockCacheNoIdx {
 						resumeIdx[i] = victimIdx
 						resumeKey[i] = shard.slots[victimIdx].key
@@ -4522,6 +4559,11 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed int64, drai
 				totalFreed += shardFreed
 				totalEvicts += int(shardEvicts)
 				passFreed += shardFreed
+			}
+			if shardHitEvictCap && !unbounded {
+				// Re-sort live shard tails on the next pass so remaining colder
+				// entries in this shard are evicted before warmer shards.
+				break
 			}
 		}
 		if c.testEvictColdPassHook != nil {
@@ -4682,6 +4724,7 @@ func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) 
 				delete(shard.entries, k)
 				shard.freeSlotLocked(idx)
 				shard.usedBytes -= entryBytes
+				c.residentBytes.Add(-entryBytes)
 				freed += entryBytes
 				removed++
 				if k.kind == columnBlockCacheKindDict {
@@ -4729,6 +4772,9 @@ func (c *columnBlockCache) Clear() {
 		shard.tail = columnBlockCacheNoIdx
 		shard.freeHead = columnBlockCacheNoIdx
 		shard.usedBytes = 0
+		if freed > 0 {
+			c.residentBytes.Add(-freed)
+		}
 		shard.tailAccess.Store(0)
 		shard.dictEntries.Store(0)
 		shard.mu.Unlock()

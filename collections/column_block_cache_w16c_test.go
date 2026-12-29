@@ -183,6 +183,10 @@ func assertColumnBlockCacheInvariants(t *testing.T, cache *columnBlockCache) {
 	if used != sumBytes {
 		t.Fatalf("cache usedBytes=%d != sum(shard.usedBytes)=%d", used, sumBytes)
 	}
+	resident := cache.residentBytes.Load()
+	if resident != sumBytes {
+		t.Fatalf("cache residentBytes=%d != sum(shard.usedBytes)=%d", resident, sumBytes)
+	}
 	if used < 0 || used > cache.maxBytes {
 		t.Fatalf("cache usedBytes=%d outside [0, maxBytes=%d]", used, cache.maxBytes)
 	}

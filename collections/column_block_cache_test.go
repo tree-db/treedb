@@ -2603,6 +2603,235 @@ func TestColumnBlockCache_ThreeShardRoundRobinReachesTargetAndZeroLimitDrainsAll
 	})
 }
 
+func TestColumnBlockCache_SkewedThreeShardShardLockCapPreservesColdOrder(t *testing.T) {
+	// With 3 non-empty shards holding equal-sized blocks in insertion order:
+	//   shard 0: [1..99]
+	//   shard 1: [100]
+	//   shard 2: [200]
+	// a 65-block trim hits the 64-evict per-shard lock cap on shard 0. It must
+	// re-sort live tails on the next pass and evict entry 65 from shard 0 before
+	// touching warmer entry 100 in shard 1.
+	cache := newColumnBlockCacheWithShardCount(16<<20, 4)
+	defer cache.Close()
+
+	makeGran := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, 2048) // ~16 KiB
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	cid := cache.internCol("skew3_cap")
+	gatherKeys := func(targetShard, count int, startID uint32) ([]columnBlockCompactKey, uint32) {
+		out := make([]columnBlockCompactKey, 0, count)
+		id := startID
+		for len(out) < count {
+			pk := i5BlockCachePartKey("/tmp/skew3_lock_cap", "ns", id, 0)
+			cp := cache.internPartKey(pk)
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) == targetShard {
+				out = append(out, ck)
+			}
+			id++
+			if id > startID+500000 {
+				t.Fatalf("failed to find %d keys for shard %d", count, targetShard)
+			}
+		}
+		return out, id
+	}
+
+	var nextID uint32 = 1
+	s0Keys, nextID := gatherKeys(0, 99, nextID)
+	s1Keys, nextID := gatherKeys(1, 1, nextID)
+	s2Keys, _ := gatherKeys(2, 1, nextID)
+
+	var entryBytes int64
+	seq := int64(1)
+	for _, k := range s0Keys {
+		g := makeGran(seq)
+		entryBytes = g.approxBytes
+		if !cache.putGranuleCompact(k, g) {
+			t.Fatalf("put shard 0 key %d failed", seq)
+		}
+		seq++
+	}
+	if !cache.putGranuleCompact(s1Keys[0], makeGran(100)) {
+		t.Fatal("put shard 1 key failed")
+	}
+	if !cache.putGranuleCompact(s2Keys[0], makeGran(200)) {
+		t.Fatal("put shard 2 key failed")
+	}
+
+	wantFreed := 65 * entryBytes
+	freed := cache.evictColdBytes(wantFreed, wantFreed)
+	if freed != wantFreed {
+		t.Fatalf("evictColdBytes freed=%d, want %d", freed, wantFreed)
+	}
+	for i := 0; i < 65; i++ {
+		if _, ok := cache.getGranuleCompact(s0Keys[i]); ok {
+			t.Fatalf("expected cold shard 0 entry %d to be evicted", i+1)
+		}
+	}
+	for i := 65; i < len(s0Keys); i++ {
+		if _, ok := cache.getGranuleCompact(s0Keys[i]); !ok {
+			t.Fatalf("expected shard 0 entry %d to remain resident", i+1)
+		}
+	}
+	if _, ok := cache.getGranuleCompact(s1Keys[0]); !ok {
+		t.Fatal("warmer shard 1 entry (100) was evicted before colder shard 0 entry (65)")
+	}
+	if _, ok := cache.getGranuleCompact(s2Keys[0]); !ok {
+		t.Fatal("warmer shard 2 entry (200) was unexpectedly evicted")
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_TrimFloorHoldsUnderConcurrentInvalidationAndReservation(t *testing.T) {
+	const granInt64s = 2048 // ~16 KiB payload per granule
+	makeGran := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, granInt64s)
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+
+	t.Run("concurrent_invalidation_never_drops_below_floor", func(t *testing.T) {
+		const (
+			maxBytes = int64(16 << 20)
+			simLimit = int64(20 << 20) // minFloor = 1.25 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		minFloor := cache.memTrimFloorBytes(simLimit)
+		if minFloor != simLimit/columnBlockCacheMemTrimFloorLimitDiv {
+			t.Fatalf("unexpected minFloor=%d want %d", minFloor, simLimit/columnBlockCacheMemTrimFloorLimitDiv)
+		}
+
+		// Populate shard 0 with 160 cold granules (fileID=1, spanning >64 lock cap)
+		// plus 60 newer granules in fileID=2 that will be invalidated mid-trim.
+		// After pass 0 evicts 64 granules and InvalidateSegment removes 60 granules,
+		// 96 granules (~1.60 MiB) remain (> minFloor = 1.25 MiB), so pass 1 may
+		// evict only the ~17 granules above minFloor and must stop at >= minFloor.
+		cid := cache.internCol("floor_inv")
+		pkCold := i5BlockCachePartKey("/tmp/floor_race", "ns", 1, 0)
+		cpCold := cache.internPartKey(pkCold)
+		var entryBytes int64
+		placedCold := 0
+		for gidx := int32(0); placedCold < 160 && gidx < 10000; gidx++ {
+			ck := columnBlockCompactKey{part: cpCold, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) != 0 {
+				continue
+			}
+			g := makeGran(int64(placedCold + 1))
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put cold granule %d failed", placedCold)
+			}
+			placedCold++
+		}
+		if placedCold != 160 {
+			t.Fatalf("placed only %d/160 cold granules", placedCold)
+		}
+		pkInv := i5BlockCachePartKey("/tmp/floor_race", "ns", 2, 0)
+		cpInv := cache.internPartKey(pkInv)
+		for gidx := int32(0); gidx < 60; gidx++ {
+			ck := columnBlockCompactKey{part: cpInv, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if !cache.putGranuleCompact(ck, makeGran(int64(1000+gidx))) {
+				t.Fatalf("put invalidatable granule %d failed", gidx)
+			}
+		}
+
+		// After pass 0 evicts 64 cold granules, invalidating fileID=2 removes 60
+		// granules (~1.0 MiB). Without atomic residentBytes CAS enforcement, pass 1
+		// would use the stale initial avail snapshot and evict below minFloor.
+		var invOnce sync.Once
+		cache.testEvictColdPassHook = func(pass int) {
+			if pass == 0 {
+				invOnce.Do(func() {
+					cache.InvalidateSegment("/tmp/floor_race", "ns", 2)
+				})
+			}
+		}
+
+		cache.memLimitFn = func() int64 { return simLimit }
+		// Large runtimeUsed forces trim to request the entire initial avail.
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		resident := cache.residentBytes.Load()
+		if resident < minFloor {
+			t.Fatalf("trim violated floor after mid-trim invalidation: resident=%d < minFloor=%d (entryBytes=%d)",
+				resident, minFloor, entryBytes)
+		}
+		if resident >= minFloor+entryBytes {
+			t.Fatalf("expected trim to shed down to within one entry of floor: resident=%d minFloor=%d entryBytes=%d",
+				resident, minFloor, entryBytes)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("inflight_reservation_refund_never_drops_below_floor", func(t *testing.T) {
+		const (
+			maxBytes = int64(16 << 20)
+			simLimit = int64(20 << 20) // minFloor = 1.25 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		minFloor := cache.memTrimFloorBytes(simLimit)
+		cid := cache.internCol("floor_res")
+		pk := i5BlockCachePartKey("/tmp/floor_res", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		// Populate strictly minFloor + 10 entries of resident data.
+		sample := makeGran(0)
+		entryBytes := sample.approxBytes
+		minEntries := int((minFloor + entryBytes - 1) / entryBytes)
+		totalEntries := minEntries + 10
+		for gidx := int32(0); gidx < int32(totalEntries); gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if !cache.putGranuleCompact(ck, makeGran(int64(gidx+1))) {
+				t.Fatalf("put granule %d failed", gidx)
+			}
+		}
+
+		// Simulate an in-flight admission reservation that inflates usedBytes by
+		// 50 entries without publishing to any shard, then refunds mid-trim.
+		reserveAmt := 50 * entryBytes
+		cache.usedBytes.Add(reserveAmt)
+		var refundOnce sync.Once
+		refund := func() {
+			refundOnce.Do(func() {
+				cache.usedBytes.Add(-reserveAmt)
+			})
+		}
+		defer refund()
+
+		cache.testEvictColdPassHook = func(pass int) {
+			if pass == 0 {
+				refund()
+			}
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+		refund()
+
+		resident := cache.residentBytes.Load()
+		if resident < minFloor {
+			t.Fatalf("trim spent reservation bytes and dropped below floor: resident=%d < minFloor=%d",
+				resident, minFloor)
+		}
+		if resident >= int64(totalEntries)*entryBytes {
+			t.Fatalf("expected trim to shed resident bytes above floor: resident=%d initial=%d",
+				resident, int64(totalEntries)*entryBytes)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+}
+
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit container memory limit test")

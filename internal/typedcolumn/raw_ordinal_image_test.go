@@ -480,6 +480,46 @@ func TestRawOrdinalColumnPartImageRejectsPerColumnDictAndAutoCodec(t *testing.T)
 			}
 		})
 	}
+	for _, dictCase := range []struct {
+		name  string
+		dicts map[string]map[string]int64
+	}{
+		{name: "nil_dicts_with_per_column_flag", dicts: nil},
+		{name: "empty_dicts_with_per_column_flag", dicts: map[string]map[string]int64{}},
+	} {
+		t.Run(dictCase.name, func(t *testing.T) {
+			opts, values, imageOpts, batch := rawOrdinalTestInput(ColumnTypeInt64, 8)
+			imageOpts.Dictionaries = dictCase.dicts
+			imageOpts.PerColumnDictionaryBlocks = true
+			shape := rawOrdinalTestShape(ColumnTypeInt64, values)
+			shapePlan, err := PlanRawOrdinalColumnPartImageShape(opts, shape, imageOpts)
+			if err != nil {
+				t.Fatalf("PlanRawOrdinalColumnPartImageShape: %v", err)
+			}
+			valPlan, err := PlanRawOrdinalColumnPartImage(opts, values, imageOpts)
+			if err != nil {
+				t.Fatalf("PlanRawOrdinalColumnPartImage: %v", err)
+			}
+			if shapePlan != valPlan {
+				t.Fatalf("shape/value plan mismatch: shape=%+v val=%+v", shapePlan, valPlan)
+			}
+			got, err := BuildRawOrdinalColumnPartImage(78, opts, values, imageOpts)
+			if err != nil {
+				t.Fatalf("BuildRawOrdinalColumnPartImage: %v", err)
+			}
+			part, err := BuildColumnPart(78, opts, batch)
+			if err != nil {
+				t.Fatalf("BuildColumnPart: %v", err)
+			}
+			want, err := BuildColumnPartImage(part, imageOpts)
+			if err != nil {
+				t.Fatalf("BuildColumnPartImage: %v", err)
+			}
+			if !bytes.Equal(got.Image.Bytes, want.Bytes) {
+				t.Fatalf("dictionary-free image mismatch raw=%d generic=%d", len(got.Image.Bytes), len(want.Bytes))
+			}
+		})
+	}
 }
 
 func TestRawOrdinalColumnPartImageLayoutContractV3HeaderBoundParity(t *testing.T) {

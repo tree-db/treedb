@@ -1179,6 +1179,9 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		if scanFullCRC != 0 {
 			t.Fatalf("cold ScanProjectedColumnsParallel ran full-part CRC on %d bytes", scanFullCRC)
 		}
+		if scanSecCRC <= 0 {
+			t.Fatalf("expected positive section checksum bytes on cold scan, got %d", scanSecCRC)
+		}
 		scanRatio := float64(totalDictBytes) / float64(scanSecCRC)
 		t.Logf("cold ScanProjectedColumnsParallel(small_tag): totalDictBytes=%d scanSecCRC=%d (%.1fx reduction)", totalDictBytes, scanSecCRC, scanRatio)
 		if scanRatio <= 10.0 {
@@ -1203,6 +1206,9 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		aggSecCRC := columnAssetSectionChecksumBytes.Load() - secBefore
 		if aggFullCRC != 0 {
 			t.Fatalf("cold QueryColumnMetadataAggregates ran full-part CRC on %d bytes", aggFullCRC)
+		}
+		if aggSecCRC <= 0 {
+			t.Fatalf("expected positive section checksum bytes on cold metadata agg, got %d", aggSecCRC)
 		}
 		aggRatio := float64(totalDictBytes) / float64(aggSecCRC)
 		t.Logf("cold QueryColumnMetadataAggregates(small_tag): totalDictBytes=%d aggSecCRC=%d (%.1fx reduction)", totalDictBytes, aggSecCRC, aggRatio)

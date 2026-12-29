@@ -133,7 +133,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 			return plan, ErrRawOrdinalImageUnsupported
 		}
 	}
-	if imageOpts.BuildCodec != nil || imageOpts.SectionAutoCodec || imageOpts.PerColumnDictionaryBlocks || imageOpts.SectionCompression != CompressionNone || imageOpts.RowLocatorSectionCompression != CompressionNone || imageOpts.DictionarySectionCompression != CompressionNone || imageOpts.PruningMetadataSectionCompression != CompressionNone {
+	if imageOpts.BuildCodec != nil || imageOpts.SectionAutoCodec || (imageOpts.PerColumnDictionaryBlocks && len(imageOpts.Dictionaries) > 0) || imageOpts.SectionCompression != CompressionNone || imageOpts.RowLocatorSectionCompression != CompressionNone || imageOpts.DictionarySectionCompression != CompressionNone || imageOpts.PruningMetadataSectionCompression != CompressionNone {
 		return plan, ErrRawOrdinalImageUnsupported
 	}
 	for _, name := range []string{p.Name, v.Name} {

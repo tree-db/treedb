@@ -2205,6 +2205,46 @@ func TestVerifyExisting_RoutedVerifiedRangeFallbackWhenFullReadUnsupported(t *te
 	}
 }
 
+func TestFSBackend_GetRangeVerified_RetriesOnceOnIdenticalAtomicPut(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J12HL: publishing identical bytes via atomic Put between
+	// hashing and post-read stat bumps the old unlinked inode's ctime;
+	// GetRangeVerified retries once from a fresh descriptor and succeeds.
+	ctx := context.Background()
+	root := t.TempDir()
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	data := bytes.Repeat([]byte("R"), 4096)
+	wantETag := formatSHA256ETag(sha256.Sum256(data))
+	if err := b.Put(ctx, "obj.bin", data, ""); err != nil {
+		t.Fatalf("initial Put: %v", err)
+	}
+	var hookCalls int
+	prevHook := testFSAfterRangeHashHook
+	testFSAfterRangeHashHook = func(pass int) {
+		if pass == 1 {
+			hookCalls++
+			if hookCalls == 1 {
+				time.Sleep(15 * time.Millisecond)
+				_ = b.Put(ctx, "obj.bin", data, "")
+			}
+		}
+	}
+	t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
+
+	rr, err := b.GetRangeVerified(ctx, "obj.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified after identical atomic Put: %v", err)
+	}
+	if !bytes.Equal(rr.Data, data) || rr.ETag != wantETag || rr.TotalSize != int64(len(data)) {
+		t.Fatalf("unexpected response: len=%d total=%d etag=%q", len(rr.Data), rr.TotalSize, rr.ETag)
+	}
+	if hookCalls != 2 {
+		t.Fatalf("expected 1 retry (2 hash passes), got %d", hookCalls)
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

@@ -1226,8 +1226,12 @@ func readAtChunksCtx(ctx context.Context, f *os.File, buf []byte, offset int64) 
 	return nil
 }
 
+var errFSObjectReplaced = errors.New("objstore: filesystem object replaced")
+
 // GetRangeVerified reads [offset, offset+length) from key and verifies size
-// and ETag consistency before returning.
+// and ETag consistency before returning. If a concurrent atomic rename replaces
+// the directory entry with a different inode during verification, it retries
+// once from a fresh descriptor using the original expectedSize and expectedETag.
 func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1241,6 +1245,22 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if err != nil {
 		return RangeResponse{}, err
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, verr := b.getRangeVerifiedOnce(ctx, key, cleanKey, full, offset, length, expectedSize, expectedETag, attempt == 0)
+		if errors.Is(verr, errFSObjectReplaced) && attempt == 0 {
+			if ctx != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					return RangeResponse{}, cerr
+				}
+			}
+			continue
+		}
+		return resp, verr
+	}
+	return RangeResponse{}, fmt.Errorf("%w: file identity changed for %q", ErrRemoteSnapshotStale, key)
+}
+
+func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, full string, offset, length, expectedSize int64, expectedETag string, allowReplaceRetry bool) (RangeResponse, error) {
 	f, info, err := openRegularNoBlock(full)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
@@ -1439,6 +1459,11 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		}
 	}
 	if okPre && identityAvailable && !identityStable {
+		if allowReplaceRetry {
+			if pathInfo, pathErr := os.Stat(full); pathErr == nil && !os.SameFile(info, pathInfo) {
+				return RangeResponse{}, errFSObjectReplaced
+			}
+		}
 		return RangeResponse{}, fmt.Errorf("%w: file identity changed for %q", ErrRemoteSnapshotStale, key)
 	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {

@@ -197,11 +197,28 @@ func checkSortedInputLimit(is32Bit bool, n int) error {
 	return nil
 }
 
-func checkEncodedDecodeLimit(is32Bit bool, encodedLen int) error {
-	if is32Bit && uint64(encodedLen) > maxSingleBitmapBytes/estDecoded32BitGrowthFactor {
+func maxEncodedBitmapBytes(is32Bit bool) uint64 {
+	if is32Bit {
+		return maxSingleBitmapBytes / estDecoded32BitGrowthFactor
+	}
+	return 0xffffffff // math.MaxUint32
+}
+
+func checkEncodedSizeLimit(is32Bit bool, encodedLen uint64) error {
+	if encodedLen == 0 {
+		return ErrCorruptOrdinalSet
+	}
+	if encodedLen > maxEncodedBitmapBytes(is32Bit) {
 		return ErrOrdinalSetMemoryLimit
 	}
 	return nil
+}
+
+func checkEncodedDecodeLimit(is32Bit bool, encodedLen int) error {
+	if encodedLen <= 0 {
+		return ErrCorruptOrdinalSet
+	}
+	return checkEncodedSizeLimit(is32Bit, uint64(encodedLen))
 }
 
 func checkBitmapMemLimit(bm *goaring.Bitmap) error {

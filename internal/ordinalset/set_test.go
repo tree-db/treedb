@@ -1370,3 +1370,151 @@ func TestReviewFix_MemBytesDropsBackingCapOnAllAndEmpty(t *testing.T) {
 	}
 	ReleaseSet(ep)
 }
+
+func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
+	// Overlapping AddRange calls on the same container must NOT double-charge.
+	var bOverlap Builder
+	for i := 0; i < 20; i++ {
+		bOverlap.AddRange(1<<32, (1<<32)+100)
+	}
+	s, err := bOverlap.Build()
+	if err != nil {
+		t.Fatalf("overlapping AddRange failed: %v", err)
+	}
+	ReleaseSet(s)
+
+	// Disjoint AddRange calls that individually stay under 256 MiB but
+	// cumulatively exceed 256 MiB must latch ErrOrdinalSetMemoryLimit.
+	// Using container spans directly avoids allocating huge bitmaps in unit test.
+	var bCum Builder
+	const containersPerBatch = (maxTotalMaterializedBytes / estBytesPerContainer) / 2
+	const batchSpan = containersPerBatch << 16
+	if !bCum.chargeRangeBudget(0, batchSpan) {
+		t.Fatal("first half batch unexpectedly rejected")
+	}
+	if !bCum.chargeRangeBudget(batchSpan, 2*batchSpan) {
+		t.Fatal("second half batch unexpectedly rejected")
+	}
+	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+1) {
+		t.Fatal("overflowing cumulative batch unexpectedly accepted")
+	}
+	// Reset clears budget tracking cleanly.
+	bCum.Reset()
+	if !bCum.chargeRangeBudget(0, batchSpan) {
+		t.Fatal("budget not cleared after Reset")
+	}
+}
+
+func TestReviewFix_OrAllCollectivelyContiguousExtensions(t *testing.T) {
+	const bigLimit = uint64(maxEpochsDefault+10) << 32
+	sL := mustFromSorted(t, []uint64{bigLimit})
+	defer ReleaseSet(sL)
+	sL1 := mustFromSorted(t, []uint64{bigLimit + 1})
+	defer ReleaseSet(sL1)
+
+	for _, tc := range []struct {
+		name string
+		sets []*Set
+	}{
+		{"ascending", []*Set{All(bigLimit), sL, sL1}},
+		{"descending", []*Set{All(bigLimit), sL1, sL}},
+		{"all_last", []*Set{sL1, sL, All(bigLimit)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := OrAll(nil, tc.sets...)
+			defer ReleaseSet(res)
+			if !res.IsAll() || res.Count() != bigLimit+2 {
+				t.Fatalf("OrAll(%s) = (%v, %d), want (All, %d)", tc.name, res.Kind(), res.Count(), bigLimit+2)
+			}
+		})
+	}
+}
+
+func TestReviewFix_OrCountOverflowPanics(t *testing.T) {
+	allMax := All(math.MaxUint64)
+	last := mustFromSorted(t, []uint64{math.MaxUint64})
+	defer ReleaseSet(last)
+
+	for _, pair := range [][2]*Set{{allMax, last}, {last, allMax}} {
+		func() {
+			defer func() {
+				r := recover()
+				err, ok := r.(error)
+				if !ok || !errors.Is(err, ErrOrdinalSetCardinalityOverflow) {
+					t.Fatalf("OrCount overflow panic = %v, want ErrOrdinalSetCardinalityOverflow", r)
+				}
+			}()
+			_ = OrCount(pair[0], pair[1])
+		}()
+	}
+}
+
+func TestReviewFix_AlignedDenseBoundaryAndPrefixAndNot(t *testing.T) {
+	const boundary = uint64(2) << 32 // aligned to 2^32
+	var b Builder
+	b.Add(10)
+	b.AddRange(uint64(1)<<32, (uint64(1)<<32)+100)
+	b.AddRange(boundary, boundary+50)
+	s, err := b.Build()
+	if err != nil {
+		t.Fatalf("b.Build: %v", err)
+	}
+	defer ReleaseSet(s)
+
+	// And with aligned All(boundary) keeps epochs 0 and 1, drops epoch 2.
+	inter := And(nil, All(boundary), s)
+	defer ReleaseSet(inter)
+	if inter.Count() != 101 || inter.Contains(boundary) || !inter.Contains((uint64(1)<<32)+99) {
+		t.Fatalf("And(All(boundary), s) count=%d unexpected", inter.Count())
+	}
+
+	// AndNot by aligned All(boundary) drops epochs 0 and 1, keeps epoch 2.
+	diff := AndNot(nil, s, All(boundary))
+	defer ReleaseSet(diff)
+	if diff.Count() != 50 || !diff.Contains(boundary) || diff.Contains((uint64(1)<<32)+99) {
+		t.Fatalf("AndNot(s, All(boundary)) count=%d unexpected", diff.Count())
+	}
+
+	// AndNot(All(N+1), densePrefix([0, N))) returns singleton {N} without
+	// materializing [0, N+1), even when N > maxTotalMaterializedBytes estimate.
+	const n = uint64(maxEpochsDefault+10) << 32
+	tail := AndNot(nil, All(n+1), All(n))
+	defer ReleaseSet(tail)
+	if tail.Count() != 1 || !tail.Contains(n) {
+		t.Fatalf("AndNot(All(n+1), All(n)) = count %d, want {n}", tail.Count())
+	}
+	// Non-All dense prefix represented as KindRoaring32.
+	prefixR32, err := FromRange(1, 200)
+	if err != nil {
+		t.Fatalf("FromRange: %v", err)
+	}
+	defer ReleaseSet(prefixR32)
+	var bPrefix Builder
+	bPrefix.AddRange(0, 200)
+	fullPrefix, err := bPrefix.Build()
+	if err != nil {
+		t.Fatalf("bPrefix.Build: %v", err)
+	}
+	defer ReleaseSet(fullPrefix)
+	subTail := AndNot(nil, All(201), fullPrefix)
+	defer ReleaseSet(subTail)
+	if subTail.Count() != 1 || !subTail.Contains(200) {
+		t.Fatalf("AndNot(All(201), fullPrefix) = count %d, want {200}", subTail.Count())
+	}
+}
+
+func TestReviewFix_SymmetricCodec32BitLimit(t *testing.T) {
+	limit32 := maxEncodedBitmapBytes(true)
+	if err := checkEncodedSizeLimit(true, limit32); err != nil {
+		t.Fatalf("32-bit exact limit rejected: %v", err)
+	}
+	if err := checkEncodedSizeLimit(true, limit32+1); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("32-bit limit+1 err = %v, want ErrOrdinalSetMemoryLimit", err)
+	}
+	if err := checkEncodedSizeLimit(false, uint64(math.MaxUint32)); err != nil {
+		t.Fatalf("64-bit MaxUint32 rejected: %v", err)
+	}
+	if err := checkEncodedSizeLimit(true, 0); !errors.Is(err, ErrCorruptOrdinalSet) {
+		t.Fatalf("zero encoded size err = %v, want ErrCorruptOrdinalSet", err)
+	}
+}

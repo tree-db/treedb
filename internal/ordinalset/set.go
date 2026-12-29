@@ -82,6 +82,9 @@ var (
 	// ErrUnsortedOrdinals is returned by FromSorted / FromSortedU32 when the
 	// input slice is not monotonically non-decreasing.
 	ErrUnsortedOrdinals = errors.New("ordinalset: input ordinals are not sorted")
+
+	// ErrOrdinalSetCardinalityOverflow is raised when OrCount exceeds math.MaxUint64.
+	ErrOrdinalSetCardinalityOverflow = errors.New("ordinalset: cardinality overflows uint64")
 )
 
 type epochBitmap struct {
@@ -733,7 +736,15 @@ type Builder struct {
 	b0        goaring.Builder // zero-value embedded; NEVER call goaring.NewBuilder
 	epochs    map[uint32]*goaring.Builder
 
+	rangeContainers []containerSpan // sorted, merged half-open container ID ranges [lo, hiExcl)
+	rangeEstBytes   uint64
+
 	err error
+}
+
+type containerSpan struct {
+	lo     uint64
+	hiExcl uint64
 }
 
 // Reset clears all values and any latched error while retaining allocated
@@ -749,6 +760,8 @@ func (b *Builder) Reset() {
 	if len(b.epochs) > 0 {
 		clear(b.epochs)
 	}
+	b.rangeContainers = b.rangeContainers[:0]
+	b.rangeEstBytes = 0
 	b.err = nil
 }
 
@@ -804,7 +817,7 @@ func (b *Builder) AddRange(lo, hiExcl uint64) {
 		b.err = ErrNonMonotonicHighEntropyOrdinals
 		return
 	}
-	if estimateRangeTotalBytes(lo, hiExcl) > maxTotalMaterializedBytes {
+	if !b.chargeRangeBudget(lo, hiExcl) {
 		b.err = ErrOrdinalSetMemoryLimit
 		return
 	}
@@ -937,9 +950,14 @@ func (b *Builder) Build() (*Set, error) {
 		}
 		dst := acquireBitmap()
 		b.b0.Bitmap(dst)
-		if err := checkBitmapMemLimit(dst); err != nil {
+		memSize := dst.MemSize()
+		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 			releaseBitmap(dst)
 			return nil, err
+		}
+		if memSize > maxTotalMaterializedBytes {
+			releaseBitmap(dst)
+			return nil, ErrOrdinalSetMemoryLimit
 		}
 		card := dst.Count()
 		s := AcquireSet()
@@ -958,31 +976,89 @@ func (b *Builder) Build() (*Set, error) {
 
 	epochs := make([]epochBitmap, 0, len(keys)+1)
 	var total uint64
-	if b.hasEpoch0 && b.b0.Count() > 0 {
+	var totalBytes uint64
+	addMeasured := func(hi uint32, eb *goaring.Builder) error {
 		bm := acquireBitmap()
-		b.b0.Bitmap(bm)
-		if err := checkBitmapMemLimit(bm); err != nil {
+		eb.Bitmap(bm)
+		memSize := bm.MemSize()
+		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
 			releaseBitmap(bm)
-			releaseEpochs(epochs)
-			return nil, err
+			return err
 		}
-		total += bm.Count()
-		epochs = append(epochs, epochBitmap{hi32: 0, bm: bm})
-	}
-	for _, hi := range keys {
-		bm := acquireBitmap()
-		b.epochs[hi].Bitmap(bm)
-		if err := checkBitmapMemLimit(bm); err != nil {
-			releaseBitmap(bm)
-			releaseEpochs(epochs)
-			return nil, err
+		if memSize > 0 {
+			if uint64(memSize) > maxTotalMaterializedBytes-totalBytes {
+				releaseBitmap(bm)
+				return ErrOrdinalSetMemoryLimit
+			}
+			totalBytes += uint64(memSize)
 		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
+		return nil
+	}
+	if b.hasEpoch0 && b.b0.Count() > 0 {
+		if err := addMeasured(0, &b.b0); err != nil {
+			releaseEpochs(epochs)
+			return nil, err
+		}
+	}
+	for _, hi := range keys {
+		if err := addMeasured(hi, b.epochs[hi]); err != nil {
+			releaseEpochs(epochs)
+			return nil, err
+		}
 	}
 	s := AcquireSet()
 	s.setEpochsTake(epochs, total)
 	return s, nil
+}
+
+// chargeRangeBudget merges the half-open 65,536-ordinal container interval for
+// [lo, hiExcl) into b.rangeContainers without double-charging overlaps. It
+// returns false (without mutating b.rangeContainers) if total estimated bytes
+// would exceed maxTotalMaterializedBytes.
+func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
+	cLo := lo >> 16
+	cHiExcl := ((hiExcl - 1) >> 16) + 1
+	// Find first span that could overlap or touch [cLo, cHiExcl].
+	idx := sort.Search(len(b.rangeContainers), func(i int) bool {
+		return b.rangeContainers[i].hiExcl >= cLo
+	})
+	mergedLo := cLo
+	mergedHi := cHiExcl
+	end := idx
+	var overlap uint64
+	for end < len(b.rangeContainers) && b.rangeContainers[end].lo <= mergedHi {
+		sp := b.rangeContainers[end]
+		if sp.lo < mergedLo {
+			mergedLo = sp.lo
+		}
+		if sp.hiExcl > mergedHi {
+			mergedHi = sp.hiExcl
+		}
+		overlap += sp.hiExcl - sp.lo
+		end++
+	}
+	addedContainers := (mergedHi - mergedLo) - overlap
+	if addedContainers == 0 {
+		return true
+	}
+	if addedContainers > maxTotalMaterializedBytes/estBytesPerContainer {
+		return false
+	}
+	addedBytes := addedContainers * estBytesPerContainer
+	if addedBytes > maxTotalMaterializedBytes-b.rangeEstBytes {
+		return false
+	}
+	b.rangeEstBytes += addedBytes
+	merged := containerSpan{lo: mergedLo, hiExcl: mergedHi}
+	if end == idx {
+		b.rangeContainers = slices.Insert(b.rangeContainers, idx, merged)
+	} else {
+		b.rangeContainers[idx] = merged
+		b.rangeContainers = slices.Delete(b.rangeContainers, idx+1, end)
+	}
+	return true
 }
 
 // Contains reports whether ord is present in s.
@@ -1659,7 +1735,7 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 		if e.hi32 > maxHi {
 			break
 		}
-		if e.hi32 < maxHi {
+		if e.hi32 < maxHi || (e.hi32 == maxHi && maxLoExcl == uint64(1)<<32) {
 			bm := cloneBitmapDirect(nil, e.bm)
 			total += bm.Count()
 			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
@@ -2011,8 +2087,25 @@ func AndNot(dst, a, b *Set) *Set {
 		return andNotByAll(dst, a, b.universe)
 	}
 	if a.kind == KindAll {
-		if minB, ok := b.Min(); !ok || minB >= a.universe {
+		minB, ok := b.Min()
+		if !ok || minB >= a.universe {
 			return dst.setAll(a.universe)
+		}
+		if minB == 0 {
+			if maxB, okMax := b.Max(); okMax {
+				if maxB >= a.universe-1 {
+					if b.RangeCount(0, a.universe-1) == a.universe {
+						return dst.setEmpty()
+					}
+				} else if b.RangeCount(0, maxB) == maxB+1 {
+					res, err := FromRange(maxB+1, a.universe)
+					if err != nil {
+						panic(err)
+					}
+					defer ReleaseSet(res)
+					return moveSet(dst, res)
+				}
+			}
 		}
 		mat, err := materializeAll(a.universe)
 		if err != nil {
@@ -2105,7 +2198,7 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 	var epochs []epochBitmap
 	var total uint64
 	for _, e := range a.epochs {
-		if e.hi32 < maxHi {
+		if e.hi32 < maxHi || (e.hi32 == maxHi && maxLoExcl == uint64(1)<<32) {
 			continue
 		}
 		if e.hi32 > maxHi {
@@ -2191,8 +2284,9 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		return Or(dst, nonEmpty[0], nonEmpty[1])
 	}
 
-	// Check for a covering All operand before folding so operand order never
-	// triggers unnecessary materialization or epoch-cap panics.
+	// Check for a covering (or collectively contiguously extended) All operand
+	// before folding so operand order never triggers unnecessary materialization
+	// or epoch-cap panics.
 	var maxAll uint64
 	hasAll := false
 	for _, s := range nonEmpty {
@@ -2202,18 +2296,30 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		}
 	}
 	if hasAll {
-		covered := true
-		for _, s := range nonEmpty {
-			if s.kind == KindAll {
-				continue
+		for {
+			extended := false
+			allCovered := true
+			for _, s := range nonEmpty {
+				if s.kind == KindAll {
+					continue
+				}
+				maxS, ok := s.Max()
+				if !ok || maxS < maxAll {
+					continue
+				}
+				if maxS < math.MaxUint64 && s.RangeCount(maxAll, maxS) == maxS-maxAll+1 {
+					maxAll = maxS + 1
+					extended = true
+					continue
+				}
+				allCovered = false
 			}
-			if maxS, ok := s.Max(); ok && maxS >= maxAll {
-				covered = false
+			if allCovered {
+				return dst.setAll(maxAll)
+			}
+			if !extended {
 				break
 			}
-		}
-		if covered {
-			return dst.setAll(maxAll)
 		}
 	}
 
@@ -2325,7 +2431,9 @@ func AndCount(a, b *Set) uint64 {
 	return total
 }
 
-// OrCount returns |a ∪ b| without allocating a result Set.
+// OrCount returns |a ∪ b| without allocating a result Set. It panics with
+// ErrOrdinalSetCardinalityOverflow if the mathematical union cardinality
+// exceeds math.MaxUint64 (for example, OrCount(All(math.MaxUint64), {math.MaxUint64})).
 func OrCount(a, b *Set) uint64 {
 	if a.IsEmpty() {
 		return b.Count()
@@ -2337,7 +2445,12 @@ func OrCount(a, b *Set) uint64 {
 		return goaring.OrCount(a.epoch0, b.epoch0)
 	}
 	ac := AndCount(a, b)
-	return (a.Count() - ac) + b.Count()
+	diff := a.Count() - ac
+	bc := b.Count()
+	if diff > math.MaxUint64-bc {
+		panic(ErrOrdinalSetCardinalityOverflow)
+	}
+	return diff + bc
 }
 
 // visitEpochs invokes fn for every epoch hi32 present in either a or b in

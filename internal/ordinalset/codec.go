@@ -55,6 +55,9 @@ func (s *Set) MarshalBinaryAppend(dst []byte) ([]byte, error) {
 		if encSize <= 0 || uint64(encSize) > math.MaxUint32 {
 			return nil, ErrCorruptOrdinalSet
 		}
+		if err := checkEncodedSizeLimit(is32BitPlatform, uint64(encSize)); err != nil {
+			return nil, err
+		}
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(encSize))
 		var err error
 		dst, err = s.epoch0.AppendBinary(dst)
@@ -73,6 +76,9 @@ func (s *Set) MarshalBinaryAppend(dst []byte) ([]byte, error) {
 			encSize := e.bm.EncodedSize()
 			if encSize <= 0 || uint64(encSize) > math.MaxUint32 {
 				return nil, ErrCorruptOrdinalSet
+			}
+			if err := checkEncodedSizeLimit(is32BitPlatform, uint64(encSize)); err != nil {
+				return nil, err
 			}
 			dst = binary.LittleEndian.AppendUint32(dst, e.hi32)
 			dst = binary.LittleEndian.AppendUint32(dst, uint32(encSize))

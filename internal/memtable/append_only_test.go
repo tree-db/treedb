@@ -1188,12 +1188,20 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 	}
 	m.mu.RUnlock()
 
-	// 5. Freeze() while latestDirty==true keeps frozenFast==false until rebuildLatestIndexLocked()
-	// finishes under m.mu.Lock(), remaining race-free under concurrent Get/GetEntry/SeekGE/NewIterator.
+	// 5. Freeze() syncs the bounded unindexed tail (< AppendOnlyLazyLatestMaxDirtyEntries)
+	// and publishes frozenFast=true immediately so rotated immutable tables never trigger
+	// synchronous index rebuilds on point-read misses, remaining race-free under concurrent readers.
 	m.Freeze()
-	if m.frozenFast.Load() {
-		t.Fatal("Freeze() must not publish frozenFast=true while latestDirty=true")
+	if !m.frozenFast.Load() {
+		t.Fatal("Freeze() must sync bounded dirty tail and publish frozenFast=true")
 	}
+	m.mu.RLock()
+	if m.latestDirty {
+		m.mu.RUnlock()
+		t.Fatal("Freeze() must leave latestDirty=false")
+	}
+	m.mu.RUnlock()
+	beforeConcurrentBuilt := m.LatestIndexEntriesBuilt()
 
 	wantTotal := runCapExceed + u64Count
 	startCh := make(chan struct{})
@@ -1245,8 +1253,8 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 	close(startCh)
 	wg.Wait()
 
-	if !m.frozenFast.Load() {
-		t.Fatal("expected frozenFast=true after frozen lazy latest index rebuild")
+	if got := m.LatestIndexEntriesBuilt(); got != beforeConcurrentBuilt {
+		t.Fatalf("frozen concurrent reads unexpectedly triggered index rebuild work: before=%d after=%d", beforeConcurrentBuilt, got)
 	}
 
 	// 6. ReleaseDropEntries() clears lazyLatest=false.
@@ -1257,4 +1265,87 @@ func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t
 		t.Fatalf("ReleaseDropEntries should clear config: lazy=%v readers=%v", m.lazyLatest, m.hasPointReaders.Load())
 	}
 	m.mu.RUnlock()
+}
+
+func TestAppendOnlyLazyLatestBoundsSynchronousReadWorkAcrossRotatedGenerations(t *testing.T) {
+	const (
+		rotatedGenerations = 5
+		entriesPerGen      = AppendOnlyLazyLatestMaxDirtyEntries*2 + 1234 // 9,426 entries/gen
+	)
+
+	frozen := make([]*AppendOnly, rotatedGenerations)
+	for gen := 0; gen < rotatedGenerations; gen++ {
+		mt := NewAppendOnlyWithCapacity(0)
+		mt.SetLazyLatestIndex(true)
+		for i := entriesPerGen; i >= 1; i-- {
+			k := []byte(fmt.Sprintf("gen-%02d-key-%06d", gen, i))
+			v := []byte(fmt.Sprintf("gen-%02d-val-%06d", gen, i))
+			mt.SetEntryWithRevisionHash(k, v, page.ValuePtr{}, node.FlagInline, page.EntryRevision(gen*entriesPerGen+i), xxhash.Sum64(k))
+		}
+		mt.mu.RLock()
+		unindexedBeforeFreeze := mt.count - mt.latestIndexedCount
+		mt.mu.RUnlock()
+		if unindexedBeforeFreeze <= 0 || unindexedBeforeFreeze >= AppendOnlyLazyLatestMaxDirtyEntries {
+			t.Fatalf("gen %d unindexed tail before Freeze=%d, want in (0, %d)", gen, unindexedBeforeFreeze, AppendOnlyLazyLatestMaxDirtyEntries)
+		}
+		mt.Freeze()
+		frozen[gen] = mt
+		t.Cleanup(func() { mt.ReleaseDropEntries() })
+	}
+
+	mutable := NewAppendOnlyWithCapacity(0)
+	mutable.SetLazyLatestIndex(true)
+	t.Cleanup(func() { mutable.ReleaseDropEntries() })
+	for i := entriesPerGen; i >= 1; i-- {
+		k := []byte(fmt.Sprintf("mutable-key-%06d", i))
+		v := []byte(fmt.Sprintf("mutable-val-%06d", i))
+		mutable.SetEntryWithRevisionHash(k, v, page.ValuePtr{}, node.FlagInline, page.EntryRevision(1_000_000+i), xxhash.Sum64(k))
+	}
+
+	totalBuilt := func() (mutableBuilt uint64, frozenBuilt uint64) {
+		mutableBuilt = mutable.LatestIndexEntriesBuilt()
+		for _, fg := range frozen {
+			frozenBuilt += fg.LatestIndexEntriesBuilt()
+		}
+		return mutableBuilt, frozenBuilt
+	}
+
+	mutBefore, frozBefore := totalBuilt()
+
+	// Probe newest-first (mutable -> frozen[last..0]) for a missing key, matching caching.DB.
+	missKey := []byte("definitely-missing-key")
+	missHash := xxhash.Sum64(missKey)
+	if _, _, _, _, found := mutable.GetEntryWithRevisionHash(missKey, missHash); found {
+		t.Fatal("unexpected hit in mutable table")
+	}
+	for gen := len(frozen) - 1; gen >= 0; gen-- {
+		if _, _, _, _, found := frozen[gen].GetEntryWithRevisionHash(missKey, missHash); found {
+			t.Fatalf("unexpected hit in frozen gen %d", gen)
+		}
+	}
+
+	mutAfter, frozAfter := totalBuilt()
+	if frozAfter != frozBefore {
+		t.Fatalf("point miss rebuilt %d entries across frozen generations, want 0", frozAfter-frozBefore)
+	}
+	readWork := mutAfter - mutBefore
+	if readWork == 0 || readWork >= AppendOnlyLazyLatestMaxDirtyEntries {
+		t.Fatalf("synchronous point-miss index work=%d, want in (0, %d)", readWork, AppendOnlyLazyLatestMaxDirtyEntries)
+	}
+
+	// Subsequent misses do 0 index rebuild work.
+	missKey2 := []byte("definitely-missing-key-2")
+	missHash2 := xxhash.Sum64(missKey2)
+	if _, _, _, _, found := mutable.GetEntryWithRevisionHash(missKey2, missHash2); found {
+		t.Fatal("unexpected hit in mutable table on second miss")
+	}
+	for gen := len(frozen) - 1; gen >= 0; gen-- {
+		if _, _, _, _, found := frozen[gen].GetEntryWithRevisionHash(missKey2, missHash2); found {
+			t.Fatalf("unexpected hit in frozen gen %d on second miss", gen)
+		}
+	}
+	mutAfter2, frozAfter2 := totalBuilt()
+	if mutAfter2 != mutAfter || frozAfter2 != frozAfter {
+		t.Fatalf("second point miss triggered unexpected index work: mutDelta=%d frozDelta=%d", mutAfter2-mutAfter, frozAfter2-frozAfter)
+	}
 }

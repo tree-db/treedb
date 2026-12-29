@@ -4305,3 +4305,139 @@ func TestNoteWriteCoalescesSubMillisecondStoresAndLazyMemtableProfileScope(t *te
 		ao.ReleaseDropEntries()
 	})
 }
+
+func TestRelaxedCommandWALWriteBurstMultipleRotationsBoundsFirstPointMiss(t *testing.T) {
+	dir := t.TempDir()
+	backend := NewMockBackend()
+	backend.Set([]byte("burst-backend-only"), []byte("from-backend"))
+	cdb, err := Open(dir, backend, Options{
+		AllowUnsafe:        true,
+		RelaxedSync:        true,
+		ExternalCommandWAL: true,
+		MemtableMode:       "append_only",
+		MemtableShards:     1,
+		FlushThreshold:     1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = cdb.Close() }()
+
+	var nextTicket uint64
+	cdb.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+		rev := assignRevision()
+		if rev == page.LegacyEntryRevision {
+			return 0, 0, errors.New("missing revision")
+		}
+		nextTicket++
+		return rev, nextTicket, nil
+	})
+
+	// Hold flushMu so the background flush worker cannot drain the rotated
+	// immutable queue before we measure point-read work across all queued generations.
+	cdb.flushMu.Lock()
+	flushHeld := true
+	defer func() {
+		if flushHeld {
+			cdb.flushMu.Unlock()
+		}
+	}()
+
+	const (
+		rotatedGenerations = 4
+		entriesPerGen      = memtable.AppendOnlyLazyLatestMaxDirtyEntries*2 + 900 // 9,092 entries/gen
+	)
+
+	// Fill and rotate 4 dirty write-only generations into the immutable queue,
+	// then fill a 5th active dirty mutable generation (~45.5k unordered writes total).
+	for gen := 0; gen <= rotatedGenerations; gen++ {
+		for i := entriesPerGen; i >= 1; i-- {
+			k := []byte(fmt.Sprintf("burst-gen-%02d-k-%06d", gen, i))
+			v := []byte(fmt.Sprintf("burst-gen-%02d-v-%06d", gen, i))
+			if _, err := cdb.SetPointViaCommandWALHookWithMVCCInput(k, v, false, mvccadmission.Input{}); err != nil {
+				t.Fatalf("SetPointViaCommandWALHookWithMVCCInput(gen=%d, i=%d): %v", gen, i, err)
+			}
+		}
+		if gen < rotatedGenerations {
+			cdb.mu.Lock()
+			rotErr := cdb.rotateMemtableLocked(false)
+			cdb.mu.Unlock()
+			if rotErr != nil {
+				t.Fatalf("rotateMemtableLocked(gen=%d): %v", gen, rotErr)
+			}
+		}
+	}
+
+	view := cdb.memtables.Load()
+	if view == nil || len(view.rootPointShards) != 1 {
+		t.Fatalf("expected 1 published rootPointShard, got view=%+v", view)
+	}
+	shardSnap := view.rootPointShards[0]
+	if len(shardSnap.immutables) != rotatedGenerations {
+		t.Fatalf("queued immutable generations=%d, want %d", len(shardSnap.immutables), rotatedGenerations)
+	}
+	mutableAO, ok := shardSnap.mutable.(*memtable.AppendOnly)
+	if !ok || mutableAO == nil {
+		t.Fatalf("mutable table type=%T, want *memtable.AppendOnly", shardSnap.mutable)
+	}
+	frozenAOs := make([]*memtable.AppendOnly, len(shardSnap.immutables))
+	for i, imm := range shardSnap.immutables {
+		ao, ok := imm.(*memtable.AppendOnly)
+		if !ok || ao == nil {
+			t.Fatalf("immutable[%d] type=%T, want *memtable.AppendOnly", i, imm)
+		}
+		frozenAOs[i] = ao
+	}
+
+	sampleBuilt := func() (mutBuilt uint64, frozBuilt uint64) {
+		mutBuilt = mutableAO.LatestIndexEntriesBuilt()
+		for _, ao := range frozenAOs {
+			frozBuilt += ao.LatestIndexEntriesBuilt()
+		}
+		return mutBuilt, frozBuilt
+	}
+
+	mutBefore, frozBefore := sampleBuilt()
+
+	// Issue one synchronous point-read miss that must probe mutable + all 4 rotated
+	// immutable generations before reaching backend.
+	got, err := cdb.Get([]byte("burst-backend-only"))
+	if err != nil {
+		t.Fatalf("Get(burst-backend-only): %v", err)
+	}
+	if string(got) != "from-backend" {
+		t.Fatalf("expected backend fallback value, got %q", got)
+	}
+
+	mutAfter, frozAfter := sampleBuilt()
+	if frozAfter != frozBefore {
+		t.Fatalf("point-read miss rebuilt %d entries across %d rotated frozen generations, want 0",
+			frozAfter-frozBefore, rotatedGenerations)
+	}
+	readWork := mutAfter - mutBefore
+	if readWork == 0 || readWork >= memtable.AppendOnlyLazyLatestMaxDirtyEntries {
+		t.Fatalf("synchronous point-miss index work=%d across %d total entries, want in (0, %d)",
+			readWork, (rotatedGenerations+1)*entriesPerGen, memtable.AppendOnlyLazyLatestMaxDirtyEntries)
+	}
+
+	// Second point miss does 0 additional index build work, and live hits across all generations succeed.
+	gotMiss, err := cdb.Get([]byte("burst-missing-key-2"))
+	if err != nil || gotMiss != nil {
+		t.Fatalf("second Get(missing)=(%q, %v), want (nil, nil)", gotMiss, err)
+	}
+	mutAfter2, frozAfter2 := sampleBuilt()
+	if mutAfter2 != mutAfter || frozAfter2 != frozAfter {
+		t.Fatalf("second point miss triggered index work: mutDelta=%d frozDelta=%d", mutAfter2-mutAfter, frozAfter2-frozAfter)
+	}
+	for gen := 0; gen <= rotatedGenerations; gen++ {
+		k := []byte(fmt.Sprintf("burst-gen-%02d-k-%06d", gen, 42))
+		want := fmt.Sprintf("burst-gen-%02d-v-%06d", gen, 42)
+		val, err := cdb.Get(k)
+		if err != nil || string(val) != want {
+			t.Fatalf("Get(%s)=(%q, %v), want %q", k, val, err, want)
+		}
+	}
+
+	flushHeld = false
+	cdb.flushMu.Unlock()
+}

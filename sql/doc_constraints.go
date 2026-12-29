@@ -969,26 +969,7 @@ func prepareInsertDocsWithConstraints(
 				default:
 					evalCtx = getStmtCtx()
 				}
-				if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && (isFromJSONColLit(expr) || exprHasMixedJSON(expr, nil) || exprIsJSON(expr, nil)) {
-					v, eErr := evalDMLExprForDocJSON(evalCtx, expr, params, mgr)
-					if eErr != nil {
-						return nil, nil, wrapDocNotNullErr(eErr, rc.Name)
-					}
-					if v.IsNullOrMissing() {
-						if !rc.Nullable {
-							return nil, nil, errDocNotNullViolation(rc.Name)
-						}
-						rv = collections.RowNull()
-					} else if v.Kind == query.KindString {
-						raw := []byte(v.AsString())
-						if !json.Valid(raw) {
-							return nil, nil, fmt.Errorf("treedb/sql: column %q requires valid JSON", rc.Name)
-						}
-						rv = collections.RowJSON(raw)
-					} else if rv, err = evalExprToRowValueContext(evalCtx, &LiteralExpr{Val: v}, params, rc, mgr); err != nil {
-						return nil, nil, wrapDocNotNullErr(err, rc.Name)
-					}
-				} else if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
+				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
 					if rc.Type == collections.RowColInt64 {
 						err = wrapDocIntRangeErr(err)
 					}

@@ -2711,6 +2711,88 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #53 (Codex P2 PRRT_kwDOWSOVKs7J4Fq2): Preserve decoded JSON provenance in DEFAULT expressions.
+			readColPayload := func(tblName string, pk int64) string {
+				t.Helper()
+				rCol, rErr := mgr.OpenCollectionShared(tblName)
+				if rErr != nil {
+					t.Fatalf("OpenCollectionShared %s: %v", tblName, rErr)
+				}
+				pkBytes, _ := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64}, collections.RowInt64(pk))
+				doc, found, gErr := rCol.GetInto(pkBytes, nil)
+				if gErr != nil || !found {
+					t.Fatalf("GetInto %s(%d): found=%v err=%v", tblName, pk, found, gErr)
+				}
+				if tc.format == collections.DocumentFormatBSON {
+					var docD bson.D
+					if uErr := bson.Unmarshal(doc, &docD); uErr != nil {
+						t.Fatalf("bson.Unmarshal: %v", uErr)
+					}
+					for _, e := range docD {
+						if e.Key == "payload" {
+							b, _ := json.Marshal(e.Value)
+							return string(b)
+						}
+					}
+					return ""
+				}
+				raw := doc
+				if tc.format == collections.DocumentFormatTemplateV1 {
+					mat, mErr := rCol.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						t.Fatalf("materializer: %v", mErr)
+					}
+					defer func() { _ = mat.Close() }()
+					raw, mErr = mat.MaterializeJSONInto(nil, doc)
+					if mErr != nil {
+						t.Fatalf("MaterializeJSONInto: %v", mErr)
+					}
+				}
+				var obj map[string]json.RawMessage
+				if uErr := json.Unmarshal(raw, &obj); uErr != nil {
+					t.Fatalf("json.Unmarshal: %v", uErr)
+				}
+				return strings.ReplaceAll(string(obj["payload"]), " ", "")
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE def_json_ext (id BIGINT PRIMARY KEY, payload JSONB NOT NULL DEFAULT JSON_EXTRACT('{"x":"123"}', '$.x')) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE def_json_ext: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_json_ext (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT omitted default: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_json_ext (id, payload) VALUES (2, DEFAULT)`); err != nil {
+				t.Fatalf("INSERT explicit DEFAULT: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_json_ext (id, payload) VALUES (3, '{"a":1}')`); err != nil {
+				t.Fatalf("INSERT literal override: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE def_json_ext SET payload = DEFAULT WHERE id = 3`); err != nil {
+				t.Fatalf("UPDATE SET payload = DEFAULT: %v", err)
+			}
+			for _, id := range []int64{1, 2, 3} {
+				if got := readColPayload("def_json_ext", id); got != `"123"` {
+					t.Fatalf("def_json_ext(%d).payload = %s, want \"123\"", id, got)
+				}
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE def_json_mix (id BIGINT PRIMARY KEY, payload JSONB NOT NULL DEFAULT COALESCE(JSON_EXTRACT('{"x":"123"}', '$.x'), CAST('{}' AS JSONB))) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE def_json_mix: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_json_mix (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT def_json_mix: %v", err)
+			}
+			if got := readColPayload("def_json_mix", 1); got != `"123"` {
+				t.Fatalf("def_json_mix(1).payload = %s, want \"123\"", got)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE def_json_lit (id BIGINT PRIMARY KEY, payload JSONB NOT NULL DEFAULT '{"a":1}') ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE def_json_lit: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_json_lit (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT def_json_lit: %v", err)
+			}
+			if got := readColPayload("def_json_lit", 1); got != `{"a":1}` {
+				t.Fatalf("def_json_lit(1).payload = %s, want {\"a\":1}", got)
+			}
 		})
 	}
 }

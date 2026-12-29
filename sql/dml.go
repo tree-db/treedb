@@ -5162,7 +5162,15 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
 	}
-	v, err := evalDMLExprContext(ctx, expr, params, mgr)
+	var (
+		v   query.Value
+		err error
+	)
+	if col.Type == collections.RowColJSON && col.ArrayElementType == "" {
+		v, err = evalDMLExprForDocJSON(ctx, expr, params, mgr)
+	} else {
+		v, err = evalDMLExprContext(ctx, expr, params, mgr)
+	}
 	if err != nil {
 		return collections.RowValue{}, err
 	}

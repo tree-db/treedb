@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -53,7 +54,8 @@ import (
 //          zero bytes, then hands surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	dictDistinctMaxParts             = 128 // 128 L2-resident partitions (8 KiB L1d write streams/worker)
+	dictDistinctDefaultParts         = 128  // default L2-resident partitions for <= 32 workers
+	dictDistinctMaxParts             = 1024 // upper partition cap for 192+ core hosts (5.33 parts/worker at 192c)
 	dictDistinctMaxGroupsPerTbl      = 1 << 24
 	dictDistinctNullKeyLen           = math.MaxUint32
 	dictDistinctDictRefKeyFlag       = uint32(1) << 31 // marks 8-byte (refID<<32 | code) dictRef payload; low 31 bits hold byte length
@@ -105,7 +107,12 @@ func releaseDictDistinctPairSet(s *pairFlatSet, usedMem *atomic.Int64, heldBytes
 // dictDistinctPartForceDisable is an internal test-only toggle used by A/B
 // benchmarks and parity tests to compare the 2-phase L2-partitioned dict-key
 // executor against the legacy per-worker bytesKeyTypedGroupTable path.
-var dictDistinctPartForceDisable atomic.Bool
+var (
+	dictDistinctPartForceDisable    atomic.Bool
+	dictDistinctPartExecHits        atomic.Int64
+	dictDistinctPartLastNumParts    atomic.Int64
+	dictDistinctPartLastInitWorkers atomic.Int64
+)
 
 func hasSingleKeyEqConstPred(fastFilter []columnarFastPred, keySlot int) bool {
 	for i := range fastFilter {
@@ -120,15 +127,15 @@ func chooseDictDistinctParts(workers int, maxMem int64) (numParts int, partShift
 	if workers < 1 {
 		workers = 1
 	}
-	numParts = dictDistinctMaxParts
+	numParts = phase2TargetParts(workers, dictDistinctDefaultParts, dictDistinctMaxParts)
 	if maxMem > 0 {
 		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts)*512 > budget {
+		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts)*512 > budget {
+		if int64(workers)*int64(numParts) > budget/512 {
 			numParts = 16
-			if int64(workers)*16*256 > budget {
+			if int64(workers)*16 > budget/256 {
 				numParts = 1
 			}
 		}
@@ -879,51 +886,92 @@ func (pb *dictDistinctPartBuf) appendSliceValsChunked(
 }
 
 type dictDistinctWorkerParts struct {
-	parts          [dictDistinctMaxParts]dictDistinctPartBuf
+	parts          []dictDistinctPartBuf
 	cachedCapBytes int64
 }
 
-var dictDistinctWorkerPartsPool = new(sync.Pool) // *dictDistinctWorkerParts
+var (
+	dictDistinctWorkerPartsPool      = new(sync.Pool) // *dictDistinctWorkerParts (<= 128-part default tier)
+	dictDistinctWorkerPartsTierPools [maxPhase2PartTiers]sync.Pool
+)
+
+func dictDistinctWorkerPartsPoolFor(numParts int) *sync.Pool {
+	if numParts <= dictDistinctDefaultParts {
+		return dictDistinctWorkerPartsPool
+	}
+	if tier := partTierIndex(numParts); tier >= 0 {
+		return &dictDistinctWorkerPartsTierPools[tier]
+	}
+	return nil
+}
+
+func newDictDistinctWorkerParts(numParts int) *dictDistinctWorkerParts {
+	return &dictDistinctWorkerParts{
+		parts: make([]dictDistinctPartBuf, numParts),
+	}
+}
 
 func acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap int, perWorkerMemCap int64) *dictDistinctWorkerParts {
-	if p := dictDistinctWorkerPartsPool.Get(); p != nil {
-		wp := p.(*dictDistinctWorkerParts)
-		var sum int64
-		for i := 0; i < numParts; i++ {
-			pb := &wp.parts[i]
-			pb.buf = pb.buf[:0]
-			pb.curRecs = 0
-			pb.recCount = 0
-			pb.valCount = 0
-			pb.totalBytes = 0
-			pb.compactedRecs = 0
-			pb.compactedBytes = 0
-			pb.capBytes = int64(cap(pb.buf))
-			if cap(pb.buf) > maxWarmSlabCap || (perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap) {
-				pb.releaseAll(nil)
-				continue
+	if pool := dictDistinctWorkerPartsPoolFor(numParts); pool != nil {
+		if p := pool.Get(); p != nil {
+			wp := p.(*dictDistinctWorkerParts)
+			if len(wp.parts) < numParts {
+				for i := range wp.parts {
+					wp.parts[i].releaseAll(nil)
+				}
+				allocLen := numParts
+				if allocLen < dictDistinctDefaultParts {
+					allocLen = dictDistinctDefaultParts
+				}
+				wp.parts = make([]dictDistinctPartBuf, allocLen)
 			}
-			pb.accounted = pb.capBytes
-			sum += pb.capBytes
+			var sum int64
+			for i := 0; i < numParts; i++ {
+				pb := &wp.parts[i]
+				pb.buf = pb.buf[:0]
+				pb.curRecs = 0
+				pb.recCount = 0
+				pb.valCount = 0
+				pb.totalBytes = 0
+				pb.compactedRecs = 0
+				pb.compactedBytes = 0
+				pb.capBytes = int64(cap(pb.buf))
+				if cap(pb.buf) > maxWarmSlabCap || (perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap) {
+					pb.releaseAll(nil)
+					continue
+				}
+				pb.accounted = pb.capBytes
+				sum += pb.capBytes
+			}
+			for i := numParts; i < len(wp.parts); i++ {
+				wp.parts[i].releaseAll(nil)
+			}
+			wp.cachedCapBytes = sum
+			return wp
 		}
-		for i := numParts; i < dictDistinctMaxParts; i++ {
-			wp.parts[i].releaseAll(nil)
-		}
-		wp.cachedCapBytes = sum
-		return wp
 	}
-	return &dictDistinctWorkerParts{}
+	allocLen := numParts
+	if allocLen < dictDistinctDefaultParts {
+		allocLen = dictDistinctDefaultParts
+	}
+	return newDictDistinctWorkerParts(allocLen)
 }
 
 func releaseDictDistinctWorkerParts(wp *dictDistinctWorkerParts, numParts int, curMem *atomic.Int64) {
 	if wp == nil {
 		return
 	}
+	limit := numParts
+	if limit > len(wp.parts) {
+		limit = len(wp.parts)
+	}
 	var total int64
-	for i := 0; i < numParts; i++ {
+	for i := 0; i < limit; i++ {
 		pb := &wp.parts[i]
-		if pb.accounted > 0 && curMem != nil {
-			curMem.Add(-pb.accounted)
+		if pb.accounted > 0 {
+			if curMem != nil {
+				curMem.Add(-pb.accounted)
+			}
 			pb.accounted = 0
 		}
 		pb.releaseOverflow(nil)
@@ -933,11 +981,24 @@ func releaseDictDistinctWorkerParts(wp *dictDistinctWorkerParts, numParts int, c
 		}
 		total += pb.capBytes
 	}
-	for i := numParts; i < dictDistinctMaxParts; i++ {
-		wp.parts[i].releaseAll(nil)
+	for i := limit; i < len(wp.parts); i++ {
+		pb := &wp.parts[i]
+		if pb.accounted > 0 {
+			if curMem != nil {
+				curMem.Add(-pb.accounted)
+			}
+			pb.accounted = 0
+		}
+		pb.releaseAll(nil)
 	}
 	wp.cachedCapBytes = total
-	dictDistinctWorkerPartsPool.Put(wp)
+	if len(wp.parts) == dictDistinctDefaultParts {
+		dictDistinctWorkerPartsPool.Put(wp)
+	} else if len(wp.parts) > dictDistinctDefaultParts {
+		if pool := dictDistinctWorkerPartsPoolFor(len(wp.parts)); pool != nil {
+			pool.Put(wp)
+		}
+	}
 }
 
 // ============================================================================
@@ -951,7 +1012,7 @@ type dictDistinctKeyMeta struct {
 }
 
 type dictDistinctPhase2Table struct {
-	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>48)&0xFF (clamped 0->1)
+	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>46)&0xFF (clamped 0->1)
 	keys           []dictDistinctKeyMeta
 	keyChunk       []uint32 // parallel to keys: chunkIdx for zeroCopyChunks, uint32(refCode>>32) for dictRef, or dictDistinctKeyArenaChunkTag for keyArena
 	keyArena       []byte
@@ -1207,7 +1268,7 @@ func (t *dictDistinctPhase2Table) grow() {
 	mask := uint64(newCap - 1)
 	for i := range t.keys {
 		h := t.keys[i].hash
-		tagHi := uint32((h>>48)&0xFF) << 24
+		tagHi := uint32((h>>46)&0xFF) << 24
 		if tagHi == 0 {
 			tagHi = 1 << 24
 		}
@@ -1289,7 +1350,7 @@ func (t *dictDistinctPhase2Table) findOrInsertZeroCopy(
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
-	tagHi := uint32((h>>48)&0xFF) << 24
+	tagHi := uint32((h>>46)&0xFF) << 24
 	if tagHi == 0 {
 		tagHi = 1 << 24
 	}
@@ -1367,7 +1428,7 @@ func (t *dictDistinctPhase2Table) findOrInsertDictRef(
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
-	tagHi := uint32((h>>48)&0xFF) << 24
+	tagHi := uint32((h>>46)&0xFF) << 24
 	if tagHi == 0 {
 		tagHi = 1 << 24
 	}
@@ -1479,7 +1540,7 @@ func (t *dictDistinctPhase2Table) findOrInsert(
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
-	tagHi := uint32((h>>48)&0xFF) << 24
+	tagHi := uint32((h>>46)&0xFF) << 24
 	if tagHi == 0 {
 		tagHi = 1 << 24
 	}
@@ -1559,7 +1620,7 @@ func (t *dictDistinctPhase2Table) findOrInsertNull(
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
 	h := bytesKeyNullHash
-	tagHi := uint32((h>>48)&0xFF) << 24
+	tagHi := uint32((h>>46)&0xFF) << 24
 	if tagHi == 0 {
 		tagHi = 1 << 24
 	}
@@ -2647,19 +2708,24 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	if maxMem > 0 {
 		perWorkerPoolCap = max((maxMem*5)/(int64(workers)*8), 1)
 	}
-	for w := 0; w < workers; w++ {
-		if tinyBudget {
-			workerParts[w] = &dictDistinctWorkerParts{}
-			continue
+	getWorkerParts := func(workerID int) *dictDistinctWorkerParts {
+		if wp := workerParts[workerID]; wp != nil {
+			return wp
 		}
-		wp := acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap, perWorkerPoolCap)
-		workerParts[w] = wp
-		if wp.cachedCapBytes > 0 {
-			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
-				releaseDictDistinctWorkerParts(wp, numParts, nil)
-				workerParts[w] = &dictDistinctWorkerParts{}
+		var wp *dictDistinctWorkerParts
+		if tinyBudget {
+			wp = newDictDistinctWorkerParts(numParts)
+		} else {
+			wp = acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap, perWorkerPoolCap)
+			if wp.cachedCapBytes > 0 {
+				if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
+					releaseDictDistinctWorkerParts(wp, numParts, nil)
+					wp = newDictDistinctWorkerParts(numParts)
+				}
 			}
 		}
+		workerParts[workerID] = wp
+		return wp
 	}
 
 	releaseComp := func(w int) {
@@ -3134,7 +3200,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			workerScratches[workerID] = sc
 		}
 
-		wp := workerParts[workerID]
+		wp := getWorkerParts(workerID)
 		vCol := &batch.Columns[p.valSlot]
 		vs := vCol.Int64s
 		valNullable := vCol.Valid != nil || vCol.Missing != nil
@@ -4090,6 +4156,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 	preFilter.release()
 	if !schemaReady.Load() {
+		dictDistinctPartExecHits.Add(1)
+		dictDistinctPartLastNumParts.Store(int64(numParts))
+		dictDistinctPartLastInitWorkers.Store(0)
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -4103,7 +4172,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// Compact/shrink Phase-1 buffers if actually under memory pressure.
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
 		for w := 0; w < workers; w++ {
-			if err := compactAllWorkerParts(w, workerParts[w], -1); err != nil {
+			wp := workerParts[w]
+			if wp == nil {
+				continue
+			}
+			if err := compactAllWorkerParts(w, wp, -1); err != nil {
 				if fallbackHit.Load() || errors.Is(err, errUnnestEarlyStop) {
 					return nil, false, nil
 				}
@@ -4112,19 +4185,41 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 	}
 
+	var initWorkers int64
+	for w := 0; w < workers; w++ {
+		if workerParts[w] != nil {
+			initWorkers++
+		}
+	}
+
 	// Identify non-empty partitions and schedule largest-first to eliminate
 	// hot-key tail stragglers in Phase 2.
 	var (
-		nonEmptyParts [dictDistinctMaxParts]int
-		partRecCounts [dictDistinctMaxParts]int
-		partValCounts [dictDistinctMaxParts]int
-		partByteSizes [dictDistinctMaxParts]int
+		nonEmptyStack [dictDistinctDefaultParts]int
+		recCntStack   [dictDistinctDefaultParts]int
+		valCntStack   [dictDistinctDefaultParts]int
+		byteSzStack   [dictDistinctDefaultParts]int
+		nonEmptyParts = nonEmptyStack[:]
+		partRecCounts = recCntStack[:]
+		partValCounts = valCntStack[:]
+		partByteSizes = byteSzStack[:]
 		nonEmptyCount int
 	)
+	if numParts > dictDistinctDefaultParts {
+		buf := make([]int, numParts*4)
+		nonEmptyParts = buf[:numParts]
+		partRecCounts = buf[numParts : numParts*2]
+		partValCounts = buf[numParts*2 : numParts*3]
+		partByteSizes = buf[numParts*3 : numParts*4]
+	}
 	for pi := 0; pi < numParts; pi++ {
 		recs, vals, bytesSum := 0, 0, 0
 		for w := 0; w < workers; w++ {
-			pb := &workerParts[w].parts[pi]
+			wp := workerParts[w]
+			if wp == nil {
+				continue
+			}
+			pb := &wp.parts[pi]
 			recs += pb.recCount
 			vals += pb.valCount
 			bytesSum += pb.totalBytes
@@ -4138,6 +4233,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 	}
 	if nonEmptyCount == 0 {
+		dictDistinctPartExecHits.Add(1)
+		dictDistinctPartLastNumParts.Store(int64(numParts))
+		dictDistinctPartLastInitWorkers.Store(initWorkers)
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -4147,16 +4245,21 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		stats.MemoryBytesUsed = peakMem.Load()
 		return nil, true, nil
 	}
-	// Insertion sort descending by partByteSizes (at most 256 partitions).
-	for i := 1; i < nonEmptyCount; i++ {
-		pi := nonEmptyParts[i]
-		bs := partByteSizes[pi]
-		j := i - 1
-		for j >= 0 && partByteSizes[nonEmptyParts[j]] < bs {
-			nonEmptyParts[j+1] = nonEmptyParts[j]
-			j--
+	if nonEmptyCount <= dictDistinctDefaultParts {
+		for i := 1; i < nonEmptyCount; i++ {
+			pi := nonEmptyParts[i]
+			bs := partByteSizes[pi]
+			j := i - 1
+			for j >= 0 && partByteSizes[nonEmptyParts[j]] < bs {
+				nonEmptyParts[j+1] = nonEmptyParts[j]
+				j--
+			}
+			nonEmptyParts[j+1] = pi
 		}
-		nonEmptyParts[j+1] = pi
+	} else {
+		sort.Slice(nonEmptyParts[:nonEmptyCount], func(i, j int) bool {
+			return partByteSizes[nonEmptyParts[i]] > partByteSizes[nonEmptyParts[j]]
+		})
 	}
 
 	// =========================================================================
@@ -4438,7 +4541,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 			// Stream every worker's chunked slabs for partition pi zero-copy into tbl.
 			for w := 0; w < workers; w++ {
-				pb := &workerParts[w].parts[pi]
+				wp := workerParts[w]
+				if wp == nil {
+					continue
+				}
+				pb := &wp.parts[pi]
 				if pb.recCount == 0 {
 					continue
 				}
@@ -4491,7 +4598,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				clear(tbl.zeroCopyChunks)
 				tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 				for w := 0; w < workers; w++ {
-					workerParts[w].parts[pi].releaseAll(&curMem)
+					if wp := workerParts[w]; wp != nil {
+						wp.parts[pi].releaseAll(&curMem)
+					}
 				}
 				continue
 			}
@@ -4601,7 +4710,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
 			for w := 0; w < workers; w++ {
-				pb := &workerParts[w].parts[pi]
+				wp := workerParts[w]
+				if wp == nil {
+					continue
+				}
+				pb := &wp.parts[pi]
 				if underPressure {
 					pb.releaseAll(&curMem)
 				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
@@ -4652,6 +4765,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		combined = append(combined, workerResults[pw]...)
 	}
 
+	dictDistinctPartExecHits.Add(1)
+	dictDistinctPartLastNumParts.Store(int64(numParts))
+	dictDistinctPartLastInitWorkers.Store(initWorkers)
 	stats.RowsExamined = totalScanned
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0

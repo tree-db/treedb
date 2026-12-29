@@ -227,12 +227,14 @@ func (c *Collection) hasCachedPreparedVectorSearch(opts VectorIndexSearchOptions
 		return false
 	}
 	slot := collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, queryMode)
+	_, _, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 	c.vectorBufferedSearchMu.RLock()
 	entry := c.vectorBufferedSearch[slot]
 	hit := entry != nil &&
 		!entry.building &&
 		entry.err == nil &&
 		entry.prepared != nil &&
+		entry.cipherStamp == cipherStamp &&
 		entry.commitSeq == commitSeq &&
 		entry.systemRoot == systemRoot
 	c.vectorBufferedSearchMu.RUnlock()

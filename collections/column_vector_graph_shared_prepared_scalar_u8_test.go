@@ -358,27 +358,31 @@ func TestSharedPreparedLegacyScalarU8ReloadsOnCipherGenChange(t *testing.T) {
 		}
 	}
 
-	st1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 1, makeLoader(firstResource))
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	s3 := columnAssetCipherStamp{count: 1, hash: 33, mix: 303}
+
+	st1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s1, makeLoader(firstResource))
 	if err != nil || st1.resource != firstResource || loads != 1 {
 		t.Fatalf("first acquire=(%v, %v) loads=%d, want firstResource and loads=1", st1.resource, err, loads)
 	}
-	// Same cipher generation reuses cached entry.
-	st2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 1, makeLoader(secondResource))
+	// Same cipher stamp reuses cached entry.
+	st2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s1, makeLoader(secondResource))
 	if err != nil || st2.resource != firstResource || loads != 1 {
-		t.Fatalf("same-gen acquire=(%v, %v) loads=%d, want cached firstResource and loads=1", st2.resource, err, loads)
+		t.Fatalf("same-stamp acquire=(%v, %v) loads=%d, want cached firstResource and loads=1", st2.resource, err, loads)
 	}
-	// Changed cipher generation retires old entry (keeping it open for existing readers) and reloads.
-	st3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 2, makeLoader(secondResource))
+	// Changed cipher stamp retires old entry (keeping it open for existing readers) and reloads.
+	st3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s2, makeLoader(secondResource))
 	if err != nil || st3.resource != secondResource || loads != 2 {
-		t.Fatalf("new-gen acquire=(%v, %v) loads=%d, want secondResource and loads=2", st3.resource, err, loads)
+		t.Fatalf("new-stamp acquire=(%v, %v) loads=%d, want secondResource and loads=2", st3.resource, err, loads)
 	}
-	// Error on a new generation MUST NOT fall back to the retired decrypted entry.
+	// Error on a new stamp MUST NOT fall back to the retired decrypted entry.
 	sentinelErr := errors.New("explicit cipher unregistered")
-	if _, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGen(context.Background(), descriptor, 3, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+	if _, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s3, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
 		loads++
 		return columnVectorGraphQuantizedAssetLoadStatus{}, sentinelErr
 	}); !errors.Is(err, sentinelErr) || loads != 3 {
-		t.Fatalf("gen-3 failing acquire err=%v loads=%d, want sentinelErr and loads=3", err, loads)
+		t.Fatalf("s3 failing acquire err=%v loads=%d, want sentinelErr and loads=3", err, loads)
 	}
 	// Closing the holder must release both retired and current resources.
 	if err := holder.close(); err != nil {
@@ -420,14 +424,18 @@ func TestSharedPreparedLegacyScalarU8ReleasesRetiredEntryOnLastLeaseClose(t *tes
 		}
 	}
 
-	// Acquire gen=1 with an active borrower lease, then retire it via gen=2.
-	_, rel1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 1, makeLoader(res1))
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	s3 := columnAssetCipherStamp{count: 1, hash: 33, mix: 303}
+
+	// Acquire s1 with an active borrower lease, then retire it via s2.
+	_, rel1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s1, makeLoader(res1))
 	if err != nil {
-		t.Fatalf("acquire gen=1: %v", err)
+		t.Fatalf("acquire s1: %v", err)
 	}
-	_, rel2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 2, makeLoader(res2))
+	_, rel2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s2, makeLoader(res2))
 	if err != nil {
-		t.Fatalf("acquire gen=2: %v", err)
+		t.Fatalf("acquire s2: %v", err)
 	}
 	if isClosed(res1) {
 		t.Fatal("retired res1 must remain open while its borrower lease is held")
@@ -444,14 +452,14 @@ func TestSharedPreparedLegacyScalarU8ReleasesRetiredEntryOnLastLeaseClose(t *tes
 		t.Fatal("current res2 must stay open")
 	}
 
-	// Release gen=2's lease FIRST so it is idle, then supersede it via gen=3.
+	// Release s2's lease FIRST so it is idle, then supersede it via s3.
 	// Idle res2 MUST close immediately upon retirement without waiting for holder close.
 	if err := rel2(); err != nil {
 		t.Fatalf("rel2: %v", err)
 	}
-	_, rel3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(context.Background(), descriptor, 3, makeLoader(res3))
+	_, rel3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s3, makeLoader(res3))
 	if err != nil {
-		t.Fatalf("acquire gen=3: %v", err)
+		t.Fatalf("acquire s3: %v", err)
 	}
 	if !isClosed(res2) {
 		t.Fatal("expected idle res2 to close immediately upon retirement")
@@ -478,33 +486,35 @@ func TestSharedPreparedLegacyScalarU8ZeroRowRevalidatesOnCipherGenChange(t *test
 	}
 	cache.cond = sync.NewCond(&cache.mu)
 
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
 	calls := 0
-	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 		calls++
 		return nil
 	}); err != nil || calls != 1 {
-		t.Fatalf("gen=1 first validate=(%v) calls=%d, want nil and 1", err, calls)
+		t.Fatalf("s1 first validate=(%v) calls=%d, want nil and 1", err, calls)
 	}
-	// Same cipher generation reuses cached success.
-	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+	// Same cipher stamp reuses cached success.
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 		calls++
 		return nil
 	}); err != nil || calls != 1 {
-		t.Fatalf("gen=1 cached validate=(%v) calls=%d, want nil and 1", err, calls)
+		t.Fatalf("s1 cached validate=(%v) calls=%d, want nil and 1", err, calls)
 	}
-	// Changed cipher generation MUST re-validate (and fail when key is missing).
-	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+	// Changed cipher stamp MUST re-validate (and fail when key is missing).
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 		calls++
 		return crypto.ErrMissingKeyRing
 	}); !errors.Is(err, crypto.ErrMissingKeyRing) || calls != 2 {
-		t.Fatalf("gen=2 validate=(%v) calls=%d, want ErrMissingKeyRing and 2", err, calls)
+		t.Fatalf("s2 validate=(%v) calls=%d, want ErrMissingKeyRing and 2", err, calls)
 	}
-	// Failed validation is retried on the next call for gen=2.
-	if err := cache.validateWithContextAndCipherGen(context.Background(), "q", q, 2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+	// Failed validation is retried on the next call for s2.
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 		calls++
 		return nil
 	}); err != nil || calls != 3 {
-		t.Fatalf("gen=2 retry validate=(%v) calls=%d, want nil and 3", err, calls)
+		t.Fatalf("s2 retry validate=(%v) calls=%d, want nil and 3", err, calls)
 	}
 }
 
@@ -531,26 +541,24 @@ func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
 		refsCount:  1,
 	}
 	k1 := baseKey
-	k1.cipherGen = 1
+	k1.cipherStamp = columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
 	k2 := baseKey
-	k2.cipherGen = 2
+	k2.cipherStamp = columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
 	if !k1.valid() || !k2.valid() {
-		t.Fatal("expected serving keys with non-zero cipherGen to be valid")
+		t.Fatal("expected serving keys with non-zero cipherStamp to be valid")
 	}
 	if k1 == k2 {
-		t.Fatal("expected serving keys with different cipherGen not to compare equal")
+		t.Fatal("expected serving keys with different cipherStamp not to compare equal")
 	}
-	if k1.withoutCipherGen() != baseKey || k2.withoutCipherGen() != baseKey {
-		t.Fatal("expected withoutCipherGen to normalize back to physical closure key")
+	if k1.withoutCipherStamp() != baseKey || k2.withoutCipherStamp() != baseKey {
+		t.Fatal("expected withoutCipherStamp to normalize back to physical closure key")
 	}
-	badGeneric := genericColumnVectorGraphSharedPreparedSearchKey("idx")
-	badGeneric.cipherGen = 1
-	if badGeneric.valid() {
-		t.Fatal("expected generic key with non-zero cipherGen to be invalid")
+	genericKey := genericColumnVectorGraphSharedPreparedSearchKey("idx")
+	genericKey.cipherStamp = columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	if !genericKey.valid() {
+		t.Fatal("expected generic key with non-zero cipherStamp to be valid")
 	}
 
-	// Verify explicit cipher register/unregister forces acquireColumnVectorGraphServingPreparedSearch
-	// to miss cache and invoke build again while unrelated DB changes still hit cache.
 	col := &Collection{db: rw, name: "docs"}
 	limits := typedGraphPhysicalResourceLimits{Segments: 1, Descriptors: 1, MappedBytes: 1, FallbackBytes: 1, InventoryBytes: 1}
 	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 141, 0x21))
@@ -564,10 +572,9 @@ func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
 		buildCalls++
 		return nil, sentinel
 	}
-	// Pre-populate a ready entry for the current generation (simulating an open holder).
-	_, _, gen1 := resolveHandleColumnAssetCipherWithGen(rw)
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(rw)
 	entryKey1 := baseKey
-	entryKey1.cipherGen = gen1
+	entryKey1.cipherStamp = s1
 	oldEntry := &columnVectorGraphSharedPreparedSearchCacheEntry{
 		ready:         make(chan struct{}),
 		serving:       true,
@@ -581,13 +588,13 @@ func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
 	col.vectorPreparedSearch = map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry{
 		entryKey1: oldEntry,
 	}
-	// Unrelated DB registration change MUST NOT change gen1 or miss cache.
+	// Unrelated DB registration change MUST NOT change s1 or miss cache.
 	unrelatedDir := t.TempDir()
 	RegisterColumnAssetCipher(unrelatedDir, fc)
 	UnregisterColumnAssetCipher(unrelatedDir)
-	_, _, genAfterUnrelated := resolveHandleColumnAssetCipherWithGen(rw)
-	if genAfterUnrelated != gen1 {
-		t.Fatalf("expected unrelated cipher change not to bump gen: gen1=%d after=%d", gen1, genAfterUnrelated)
+	_, _, sAfterUnrelated := resolveHandleColumnAssetCipherWithStamp(rw)
+	if sAfterUnrelated != s1 {
+		t.Fatalf("expected unrelated cipher change not to alter stamp: s1=%+v after=%+v", s1, sAfterUnrelated)
 	}
 	hitRef, _ := col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)
 	if col.vectorPreparedSearchHits != 1 || col.vectorPreparedSearchMisses != 0 {
@@ -596,7 +603,7 @@ func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
 	if hitRef != nil {
 		_ = hitRef.release()
 	}
-	// Unregistering this DB's explicit cipher bumps gen so acquire misses oldEntry
+	// Unregistering this DB's explicit cipher alters stamp so acquire misses oldEntry
 	// and enters the build path instead of reusing oldEntry.
 	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
 	_, _ = col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)

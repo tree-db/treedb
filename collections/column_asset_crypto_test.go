@@ -1767,28 +1767,313 @@ func TestSharedPreparedLegacyScalarU8IgnoresUnrelatedCipherGenChange(t *testing.
 	}
 	defer func() { _ = rw.Close() }()
 
-	_, _, gen0 := resolveHandleColumnAssetCipherWithGen(rw)
+	_, _, s0 := resolveHandleColumnAssetCipherWithStamp(rw)
 	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 125, 0x66))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Unrelated directory register/unregister MUST leave gen unchanged.
+	// Unrelated directory register/unregister MUST leave stamp unchanged.
 	RegisterColumnAssetCipher(unrelatedDir, fc)
-	_, _, gen1 := resolveHandleColumnAssetCipherWithGen(rw)
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(rw)
 	UnregisterColumnAssetCipher(unrelatedDir)
-	_, _, gen2 := resolveHandleColumnAssetCipherWithGen(rw)
-	if gen1 != gen0 || gen2 != gen0 {
-		t.Fatalf("expected unrelated cipher changes not to bump handle gen: gen0=%d gen1=%d gen2=%d", gen0, gen1, gen2)
+	_, _, s2 := resolveHandleColumnAssetCipherWithStamp(rw)
+	if s1 != s0 || s2 != s0 {
+		t.Fatalf("expected unrelated cipher changes not to alter handle stamp: s0=%+v s1=%+v s2=%+v", s0, s1, s2)
 	}
 
-	// Matching directory register and unregister MUST each strictly bump gen.
+	// Matching directory register and unregister MUST each produce a distinct stamp,
+	// and re-registering after unregister MUST NOT collide with the earlier stamp.
 	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
-	_, _, gen3 := resolveHandleColumnAssetCipherWithGen(rw)
+	_, _, s3 := resolveHandleColumnAssetCipherWithStamp(rw)
 	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
-	_, _, gen4 := resolveHandleColumnAssetCipherWithGen(rw)
-	if gen3 <= gen0 || gen4 <= gen3 {
-		t.Fatalf("expected matching cipher changes to strictly bump handle gen: gen0=%d gen3=%d gen4=%d", gen0, gen3, gen4)
+	_, _, s4 := resolveHandleColumnAssetCipherWithStamp(rw)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	_, _, s5 := resolveHandleColumnAssetCipherWithStamp(rw)
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	if s3 == s0 || s4 != s0 || s5 == s0 || s5 == s3 {
+		t.Fatalf("unexpected stamp transitions across A->empty->A: s0=%+v s3=%+v s4=%+v s5=%+v", s0, s3, s4, s5)
+	}
+}
+
+func TestColumnAssetCipherStampReclaimsRetiredDirsAndPreventsABA(t *testing.T) {
+	explicitColumnAssetCiphersMu.RLock()
+	before := len(explicitColumnAssetCiphers)
+	explicitColumnAssetCiphersMu.RUnlock()
+
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 126, 0x77))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		d := t.TempDir()
+		RegisterColumnAssetCipher(d, fc)
+		UnregisterColumnAssetCipher(d)
+	}
+
+	explicitColumnAssetCiphersMu.RLock()
+	after := len(explicitColumnAssetCiphers)
+	explicitColumnAssetCiphersMu.RUnlock()
+	if after != before {
+		t.Fatalf("expected zero retained per-dir records after unregistering retired dirs: before=%d after=%d", before, after)
+	}
+}
+
+func TestPreparedSearchCacheInvalidatesOnCipherStampChange(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+	if err := rw.SetSync([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	col := &Collection{db: rw, name: "docs"}
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 142, 0x33))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+		}
+	}()
+
+	opts := VectorIndexSearchOptions{IndexName: "vec", TopK: 1, Query: []float32{1}}
+	slot := collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, columnVectorGraphNativeSearchQueryModeExact)
+	commitSeq, systemRoot := dbCommitSeqAndSystemRoot(rw)
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(rw)
+	entry1 := &collectionVectorIndexPreparedSearchCacheEntry{
+		ready:       make(chan struct{}),
+		cipherStamp: s1,
+		commitSeq:   commitSeq,
+		systemRoot:  systemRoot,
+		prepared: &collectionVectorIndexPreparedSearch{
+			family:     collectionVectorIndexPreparedSearchFamilyExactHNSWPack,
+			pack:       &columnHNSWSearchPackPreparedView{ephemeralHeap: true},
+			packStatus: columnHNSWSearchPackPreparedStatusHeap,
+		},
+	}
+	close(entry1.ready)
+	col.vectorBufferedSearch = map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry{
+		slot: entry1,
+	}
+
+	// Unrelated registration MUST preserve both the routing probe and buffered cache hit.
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	if !col.hasCachedPreparedVectorSearch(opts, columnVectorGraphNativeSearchQueryModeExact) {
+		t.Fatal("expected hasCachedPreparedVectorSearch hit after unrelated cipher register")
+	}
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts, slot, func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		t.Fatal("unexpected rebuild after unrelated cipher register")
+		return nil, VectorIndexSearchResponse{}, nil
+	}, rw, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false); err != nil {
+		t.Fatalf("expected cache hit after unrelated cipher register, got %v", err)
+	}
+	UnregisterColumnAssetCipher(unrelatedDir)
+
+	// Unregistering this DB's explicit cipher MUST invalidate the routing probe AND force rebuild on both ordinary and native paths.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	cleaned = true
+	if col.hasCachedPreparedVectorSearch(opts, columnVectorGraphNativeSearchQueryModeExact) {
+		t.Fatal("expected hasCachedPreparedVectorSearch miss after matching cipher unregister")
+	}
+	rebuilt := false
+	sentinel := errors.New("rebuilt-under-new-stamp")
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts, slot, func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		rebuilt = true
+		return nil, VectorIndexSearchResponse{}, sentinel
+	}, rw, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false); !errors.Is(err, sentinel) || !rebuilt {
+		t.Fatalf("expected ordinary buffered cache rebuild after unregister, got rebuilt=%t err=%v", rebuilt, err)
+	}
+
+	// Native identity path must also invalidate on cipher stamp change.
+	natID := nativeColumnGraphPreparedIdentity{native: true, manifestGeneration: 1}
+	natEntry := &collectionVectorIndexPreparedSearchCacheEntry{
+		nativeIdentity: natID,
+		ready:          make(chan struct{}),
+		cipherStamp:    s1,
+		prepared: &collectionVectorIndexPreparedSearch{
+			family:     collectionVectorIndexPreparedSearchFamilyExactHNSWPack,
+			pack:       &columnHNSWSearchPackPreparedView{ephemeralHeap: true},
+			packStatus: columnHNSWSearchPackPreparedStatusHeap,
+		},
+	}
+	close(natEntry.ready)
+	col.vectorBufferedSearch = map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry{
+		slot: natEntry,
+	}
+	natRebuilt := false
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts, slot, func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		natRebuilt = true
+		return nil, VectorIndexSearchResponse{}, sentinel
+	}, rw, commitSeq, systemRoot, natID, false); !errors.Is(err, sentinel) || !natRebuilt {
+		t.Fatalf("expected native buffered cache rebuild after unregister, got rebuilt=%t err=%v", natRebuilt, err)
+	}
+}
+
+func TestGenericSharedPreparedSearchVersionsByCipherStamp(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+	col := &Collection{db: rw, name: "docs"}
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 143, 0x44))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+		}
+	}()
+
+	builds := 0
+	makeHolder := func() (*columnVectorGraphSharedPreparedSearch, error) {
+		builds++
+		adjacency := &columnVectorGraphAdjacencyDirectSources{}
+		rowRefs := &columnVectorGraphRowRefStateSource{}
+		docIDs := &columnVectorGraphDocumentIDStateSource{}
+		return &columnVectorGraphSharedPreparedSearch{
+			typedVectorSource:     &columnVectorGraphTypedColumnVectorSource{},
+			rowRefSource:          rowRefs,
+			documentIDSource:      docIDs,
+			adjacencyLayerSources: adjacency,
+			preparedSearch: &columnVectorGraphPreparedSearchView{
+				rows:        0,
+				dims:        1,
+				vector:      columnVectorGraphPreparedVectorView{rows: 0, dims: 1},
+				norm:        columnVectorGraphPreparedNormView{rows: 0, implicitUnit: true},
+				adjacency:   adjacency,
+				rowRefs:     rowRefs,
+				documentIDs: docIDs,
+			},
+		}, nil
+	}
+	ref1, err := col.acquireColumnVectorGraphSharedPreparedSearch("generic-idx", makeHolder)
+	if err != nil || builds != 1 {
+		t.Fatalf("acquire(1): err=%v builds=%d", err, builds)
+	}
+	defer func() { _ = ref1.release() }()
+
+	// Unrelated registration MUST reuse ref1's holder.
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	ref2, err := col.acquireColumnVectorGraphSharedPreparedSearch("generic-idx", makeHolder)
+	if err != nil || ref2.holder != ref1.holder || builds != 1 {
+		t.Fatalf("expected unrelated cipher register to reuse generic holder: ref2==ref1:%t builds=%d err=%v", ref2 != nil && ref2.holder == ref1.holder, builds, err)
+	}
+	_ = ref2.release()
+	UnregisterColumnAssetCipher(unrelatedDir)
+
+	// Unregistering this DB's explicit cipher MUST build a new holder while keeping ref1's holder alive.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	cleaned = true
+	ref3, err := col.acquireColumnVectorGraphSharedPreparedSearch("generic-idx", makeHolder)
+	if err != nil || ref3.holder == ref1.holder || builds != 2 {
+		t.Fatalf("expected matching cipher unregister to build new generic holder: same=%t builds=%d err=%v", ref3 != nil && ref3.holder == ref1.holder, builds, err)
+	}
+	_ = ref3.release()
+}
+
+func TestTypedColumnOneShotCacheInvalidatesOnExplicitCipherUnregister(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 144, 0x55))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	cfg := &ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "tc_cipher_cache",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tc_cipher_cache")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"kind":"a","ts":10}`), []byte(`{"kind":"a","ts":20}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	req := ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCount, GroupColumn: "kind"}
+	checkGroups := func(label string, res ColumnPhysicalQueryResult) {
+		t.Helper()
+		if len(res.Groups) != 1 || res.Groups[0].Key != "a" || res.Groups[0].Count != 2 {
+			t.Fatalf("%s RunColumnPhysicalQuery groups=%+v, want [{Key:a Count:2}]", label, res.Groups)
+		}
+	}
+	// Warm the one-shot cache.
+	res, err := col.RunColumnPhysicalQuery(req)
+	if err != nil {
+		t.Fatalf("warm RunColumnPhysicalQuery: %v", err)
+	}
+	checkGroups("warm", res)
+	col.typedColumnOneShotMu.Lock()
+	warmEntries := len(col.typedColumnOneShot)
+	col.typedColumnOneShotMu.Unlock()
+	if warmEntries == 0 {
+		t.Fatal("expected typed-column one-shot cache to be populated after warm query")
+	}
+
+	// Unrelated registration MUST preserve the warmed cache hit.
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	res, err = col.RunColumnPhysicalQuery(req)
+	if err != nil {
+		t.Fatalf("unrelated RunColumnPhysicalQuery: %v", err)
+	}
+	checkGroups("unrelated", res)
+	if !res.Diagnostics.TypedColumnOneShotCacheHit {
+		t.Fatal("expected typed-column one-shot cache hit after unrelated cipher register")
+	}
+	UnregisterColumnAssetCipher(unrelatedDir)
+
+	// Unregister the only usable explicit cipher without changing the DB snapshot.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	cleaned = true
+	if _, err := col.RunColumnPhysicalQuery(req); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected ErrMissingKeyRing after unregistering explicit cipher, got %v", err)
 	}
 }
 

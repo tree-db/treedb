@@ -14,6 +14,7 @@ const collectionTypedColumnOneShotCacheMaxEntries = 8
 type collectionTypedColumnOneShotCacheSlot struct {
 	commitSeq                uint64
 	systemRoot               uint64
+	cipherStamp              columnAssetCipherStamp
 	manifestGeneration       uint64
 	activeManifestChecksum   uint64
 	recoveryManifestChecksum uint64
@@ -280,6 +281,7 @@ func collectionTypedColumnOneShotCacheSlotFor(view columnPhysicalScanSnapshotVie
 	return collectionTypedColumnOneShotCacheSlot{
 		commitSeq:                view.CommitSeq,
 		systemRoot:               view.SystemRoot,
+		cipherStamp:              view.cipherStamp,
 		manifestGeneration:       view.Diagnostics.ManifestGeneration,
 		activeManifestChecksum:   view.Diagnostics.ActiveManifestChecksum,
 		recoveryManifestChecksum: view.Diagnostics.RecoveryManifestChecksum,

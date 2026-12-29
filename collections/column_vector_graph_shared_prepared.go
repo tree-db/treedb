@@ -33,19 +33,19 @@ const (
 // is binary, not a concatenated display string, and its DB pointer prevents a
 // reopened database at the same path from sharing process-local authority.
 type columnVectorGraphSharedPreparedSearchKey struct {
-	family     columnVectorGraphSharedPreparedSearchKeyFamily
-	db         *backenddb.DB
-	assetRoot  string
-	collection string
-	namespace  string
-	logical    string
-	refsDigest [32]byte
-	refsCount  int
-	cipherGen  uint64
+	family      columnVectorGraphSharedPreparedSearchKeyFamily
+	db          *backenddb.DB
+	assetRoot   string
+	collection  string
+	namespace   string
+	logical     string
+	refsDigest  [32]byte
+	refsCount   int
+	cipherStamp columnAssetCipherStamp
 }
 
-func (k columnVectorGraphSharedPreparedSearchKey) withoutCipherGen() columnVectorGraphSharedPreparedSearchKey {
-	k.cipherGen = 0
+func (k columnVectorGraphSharedPreparedSearchKey) withoutCipherStamp() columnVectorGraphSharedPreparedSearchKey {
+	k.cipherStamp = columnAssetCipherStamp{}
 	return k
 }
 
@@ -56,7 +56,7 @@ func genericColumnVectorGraphSharedPreparedSearchKey(logical string) columnVecto
 func (k columnVectorGraphSharedPreparedSearchKey) valid() bool {
 	switch k.family {
 	case columnVectorGraphSharedPreparedSearchKeyGeneric:
-		return k.logical != "" && k.db == nil && k.assetRoot == "" && k.collection == "" && k.namespace == "" && k.refsDigest == [32]byte{} && k.refsCount == 0 && k.cipherGen == 0
+		return k.logical != "" && k.db == nil && k.assetRoot == "" && k.collection == "" && k.namespace == "" && k.refsDigest == [32]byte{} && k.refsCount == 0
 	case columnVectorGraphSharedPreparedSearchKeyServing:
 		// A SHA-256 digest may legitimately be all zero bits. Non-empty exact
 		// authority is represented independently by refsCount.
@@ -106,15 +106,15 @@ type columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor struct {
 // cache. In particular, I/O for a first scalar-u8 request must never run while
 // vectorPreparedSearchMu is held.
 type columnVectorGraphSharedPreparedLegacyScalarU8AssetEntry struct {
-	descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
-	cipherGen  uint64
-	ready      chan struct{}
-	building   bool
-	refs       int
-	retired    bool
-	closed     bool
-	status     columnVectorGraphQuantizedAssetLoadStatus
-	err        error
+	descriptor  columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
+	cipherStamp columnAssetCipherStamp
+	ready       chan struct{}
+	building    bool
+	refs        int
+	retired     bool
+	closed      bool
+	status      columnVectorGraphQuantizedAssetLoadStatus
+	err         error
 }
 
 // columnVectorGraphLegacyScalarU8ZeroRowValidationCache keeps the exceptional
@@ -137,9 +137,9 @@ type columnVectorGraphLegacyScalarU8ZeroRowValidationCache struct {
 }
 
 type columnVectorGraphLegacyScalarU8ZeroRowValidationEntry struct {
-	building  bool
-	completed bool
-	cipherGen uint64
+	building    bool
+	completed   bool
+	cipherStamp columnAssetCipherStamp
 }
 
 func newColumnVectorGraphLegacyScalarU8ZeroRowValidationCache(def VectorIndexDefinition, state columnVectorIndexStateSnapshot) *columnVectorGraphLegacyScalarU8ZeroRowValidationCache {
@@ -189,10 +189,10 @@ func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validate(name st
 // deliberately still single-flight; cancellation only abandons this caller,
 // leaving the immutable publication's result available to later callers.
 func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithContext(ctx context.Context, name string, definition QuantizedVectorIndexDefinition, validate func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error) error {
-	return c.validateWithContextAndCipherGen(ctx, name, definition, 0, validate)
+	return c.validateWithContextAndCipherStamp(ctx, name, definition, columnAssetCipherStamp{}, validate)
 }
 
-func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithContextAndCipherGen(ctx context.Context, name string, definition QuantizedVectorIndexDefinition, cipherGen uint64, validate func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error) error {
+func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithContextAndCipherStamp(ctx context.Context, name string, definition QuantizedVectorIndexDefinition, cipherStamp columnAssetCipherStamp, validate func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error) error {
 	if c == nil || name == "" || validate == nil {
 		return fmt.Errorf("%w: zero-row legacy scalar_u8 validation request is invalid", errColumnVectorGraphQuantizedAssetInvalid)
 	}
@@ -215,7 +215,7 @@ func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithCont
 	c.mu.Lock()
 	for {
 		entry := &c.entries[index]
-		if entry.completed && entry.cipherGen == cipherGen {
+		if entry.completed && entry.cipherStamp == cipherStamp {
 			c.mu.Unlock()
 			return nil
 		}
@@ -228,7 +228,7 @@ func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithCont
 		}
 		entry.building = true
 		entry.completed = false
-		entry.cipherGen = cipherGen
+		entry.cipherStamp = cipherStamp
 		descriptor := c.descriptors[index]
 		c.mu.Unlock()
 
@@ -243,7 +243,7 @@ func (c *columnVectorGraphLegacyScalarU8ZeroRowValidationCache) validateWithCont
 		entry.building = false
 		if err == nil {
 			entry.completed = true
-			entry.cipherGen = cipherGen
+			entry.cipherStamp = cipherStamp
 		}
 		c.cond.Broadcast()
 		c.mu.Unlock()
@@ -299,7 +299,11 @@ type columnVectorGraphSharedPreparedSearchCacheSnapshot struct {
 }
 
 func (c *Collection) acquireColumnVectorGraphSharedPreparedSearch(key string, build func() (*columnVectorGraphSharedPreparedSearch, error)) (*columnVectorGraphSharedPreparedSearchRef, error) {
-	return c.acquireColumnVectorGraphSharedPreparedSearchWithContext(context.Background(), genericColumnVectorGraphSharedPreparedSearchKey(key), build)
+	k := genericColumnVectorGraphSharedPreparedSearchKey(key)
+	if c != nil && c.db != nil {
+		_, _, k.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
+	return c.acquireColumnVectorGraphSharedPreparedSearchWithContext(context.Background(), k, build)
 }
 
 func (c *Collection) acquireColumnVectorGraphSharedPreparedSearchWithContext(ctx context.Context, key columnVectorGraphSharedPreparedSearchKey, build func() (*columnVectorGraphSharedPreparedSearch, error)) (*columnVectorGraphSharedPreparedSearchRef, error) {
@@ -594,7 +598,7 @@ func (h *columnVectorGraphSharedPreparedSearch) releaseLegacyScalarU8AssetEntry(
 }
 
 func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithContext(ctx context.Context, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, load func() (columnVectorGraphQuantizedAssetLoadStatus, error)) (columnVectorGraphQuantizedAssetLoadStatus, error) {
-	status, release, err := h.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(ctx, descriptor, 0, load)
+	status, release, err := h.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(ctx, descriptor, columnAssetCipherStamp{}, load)
 	if release != nil && err == nil {
 		// Legacy lease-less callers rely on holder close for cleanup.
 		h.legacyScalarU8Mu.Lock()
@@ -609,12 +613,12 @@ func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithCo
 	return status, err
 }
 
-func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithContextAndCipherGen(ctx context.Context, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, cipherGen uint64, load func() (columnVectorGraphQuantizedAssetLoadStatus, error)) (columnVectorGraphQuantizedAssetLoadStatus, error) {
-	status, release, err := h.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(ctx, descriptor, cipherGen, load)
+func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithContextAndCipherStamp(ctx context.Context, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, cipherStamp columnAssetCipherStamp, load func() (columnVectorGraphQuantizedAssetLoadStatus, error)) (columnVectorGraphQuantizedAssetLoadStatus, error) {
+	status, release, err := h.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(ctx, descriptor, cipherStamp, load)
 	if release != nil && err == nil {
 		h.legacyScalarU8Mu.Lock()
 		for _, candidate := range h.legacyScalarU8Entries {
-			if candidate != nil && candidate.descriptor.definition.Name == descriptor.definition.Name && candidate.cipherGen == cipherGen && candidate.refs > 0 {
+			if candidate != nil && candidate.descriptor.definition.Name == descriptor.definition.Name && candidate.cipherStamp == cipherStamp && candidate.refs > 0 {
 				candidate.refs--
 				break
 			}
@@ -624,7 +628,7 @@ func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithCo
 	return status, err
 }
 
-func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithContextAndCipherGenLease(ctx context.Context, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, cipherGen uint64, load func() (columnVectorGraphQuantizedAssetLoadStatus, error)) (columnVectorGraphQuantizedAssetLoadStatus, func() error, error) {
+func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithContextAndCipherStampLease(ctx context.Context, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, cipherStamp columnAssetCipherStamp, load func() (columnVectorGraphQuantizedAssetLoadStatus, error)) (columnVectorGraphQuantizedAssetLoadStatus, func() error, error) {
 	if h == nil || descriptor.definition.Name == "" || load == nil {
 		return columnVectorGraphQuantizedAssetLoadStatus{}, nil, fmt.Errorf("%w: shared legacy scalar_u8 asset request is invalid", errColumnVectorGraphQuantizedAssetInvalid)
 	}
@@ -652,11 +656,11 @@ func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithCo
 				h.legacyScalarU8Entries = make([]*columnVectorGraphSharedPreparedLegacyScalarU8AssetEntry, 0, len(h.legacyScalarU8Assets))
 			}
 			entry = &columnVectorGraphSharedPreparedLegacyScalarU8AssetEntry{
-				descriptor: descriptor,
-				cipherGen:  cipherGen,
-				ready:      make(chan struct{}),
-				building:   true,
-				refs:       1,
+				descriptor:  descriptor,
+				cipherStamp: cipherStamp,
+				ready:       make(chan struct{}),
+				building:    true,
+				refs:        1,
 			}
 			h.legacyScalarU8Entries = append(h.legacyScalarU8Entries, entry)
 			h.legacyScalarU8Mu.Unlock()
@@ -740,7 +744,7 @@ func (h *columnVectorGraphSharedPreparedSearch) acquireLegacyScalarU8AssetWithCo
 			}
 			continue
 		}
-		if entry.cipherGen != cipherGen {
+		if entry.cipherStamp != cipherStamp {
 			h.removeLegacyScalarU8AssetEntryLocked(entry)
 			entry.retired = true
 			if entry.refs == 0 && !entry.closed {
@@ -965,8 +969,8 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 		if cache == nil {
 			return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no zero-row scalar-u8 validation metadata", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, reader.def.Name, name)
 		}
-		cipher, cipherBound, cipherGen := resolveHandleColumnAssetCipherWithGen(c.db)
-		err := cache.validateWithContextAndCipherGen(ctx, name, q, cipherGen, func(descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+		err := cache.validateWithContextAndCipherStamp(ctx, name, q, cipherStamp, func(descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
 			if !descriptor.assets.HasCodes || descriptor.assets.Codes.AssetID != columnVectorGraphQuantizedCodesAssetID(q) {
 				return fmt.Errorf("%w: quantized asset %q has no matching zero-row scalar_u8 code-plane identity", errColumnVectorGraphQuantizedAssetMissing, name)
 			}
@@ -1009,8 +1013,8 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 	if ref.key.family == columnVectorGraphSharedPreparedSearchKeyServing && (access == nil || access.pool != ref.holder.servingSegments) {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no serving source capability", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)
 	}
-	cipher, cipherBound, cipherGen := resolveHandleColumnAssetCipherWithGen(c.db)
-	status, releaseLease, err := ref.holder.acquireLegacyScalarU8AssetWithContextAndCipherGenLease(ctx, descriptor, cipherGen, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	status, releaseLease, err := ref.holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(ctx, descriptor, cipherStamp, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
 		return loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, c.db.ColumnAssetRootDir(), reader.catalog.meta.Name, *reader.catalog.meta.Options.ColumnStore, reader.def, reader.graph, descriptor.definition, descriptor.assets, access, cipher, cipherBound)
 	})
 	if err != nil {

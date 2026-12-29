@@ -21,11 +21,49 @@ const (
 
 var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
 
+type explicitColumnAssetCipherEntry struct {
+	regID uint64
+	fc    *crypto.FrameCipher
+}
+
+// columnAssetCipherStamp is a leak-free, order-sensitive 128-bit+count digest
+// over the exact active explicit registrations matching a handle's
+// [assetRoot, filepath.Dir(assetRoot), dbDir] lookup scope. The zero value
+// means no active explicit registrations match. Because every registration
+// gets a strictly monotonic regID and unregistering deletes empty stacks,
+// retired directories retain zero memory while A->empty->A cycles never collide.
+type columnAssetCipherStamp struct {
+	count uint64
+	hash  uint64
+	mix   uint64
+}
+
+func (s *columnAssetCipherStamp) mixUint64(v uint64) {
+	if s.count == 0 && s.hash == 0 && s.mix == 0 {
+		s.hash = 14695981039346656037 // FNV-1a offset basis
+		s.mix = 0x9e3779b97f4a7c15
+	}
+	s.hash ^= v
+	s.hash *= 1099511628211 // FNV-1a prime
+	z := s.mix + v + 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	s.mix = z ^ (z >> 31)
+}
+
+func (s *columnAssetCipherStamp) mixDirAndReg(dir string, regID uint64) {
+	for i := 0; i < len(dir); i++ {
+		s.mixUint64(uint64(dir[i]))
+	}
+	s.mixUint64(0xff)
+	s.mixUint64(regID)
+	s.count++
+}
+
 var (
-	explicitColumnAssetCiphersMu    sync.RWMutex
-	explicitColumnAssetCiphers      = make(map[string][]*crypto.FrameCipher)
-	explicitColumnAssetCipherDirGen = make(map[string]uint64)
-	explicitColumnAssetCipherGen    atomic.Uint64
+	explicitColumnAssetCiphersMu sync.RWMutex
+	explicitColumnAssetCiphers   = make(map[string][]explicitColumnAssetCipherEntry)
+	nextExplicitCipherRegID      atomic.Uint64
 )
 
 // RegisterColumnAssetCipher associates an optional FrameCipher with rootDir for
@@ -37,13 +75,13 @@ func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 	if rootDir != "" {
 		clean := filepath.Clean(rootDir)
 		if fc != nil {
-			explicitColumnAssetCiphers[clean] = append(explicitColumnAssetCiphers[clean], fc)
+			regID := nextExplicitCipherRegID.Add(1)
+			explicitColumnAssetCiphers[clean] = append(explicitColumnAssetCiphers[clean], explicitColumnAssetCipherEntry{regID: regID, fc: fc})
 		} else if stack := explicitColumnAssetCiphers[clean]; len(stack) > 1 {
 			explicitColumnAssetCiphers[clean] = stack[:len(stack)-1]
 		} else {
 			delete(explicitColumnAssetCiphers, clean)
 		}
-		explicitColumnAssetCipherDirGen[clean] = explicitColumnAssetCipherGen.Add(1)
 	}
 	crypto.RegisterDirCipher(rootDir, fc)
 }
@@ -62,29 +100,28 @@ func UnregisterColumnAssetCipher(rootDir string) {
 // inherits registrations from the parent of db.Dir(). Returns (nil, true)
 // when neither the handle nor any explicit registration applies.
 func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
-	cipher, bound, _ = resolveHandleColumnAssetCipherWithGen(db)
+	cipher, bound, _ = resolveHandleColumnAssetCipherWithStamp(db)
 	return cipher, bound
 }
 
-// resolveHandleColumnAssetCipherWithGen returns the handle's bound cipher
-// policy together with a monotonic version scoped strictly to the explicit
+// resolveHandleColumnAssetCipherWithStamp returns the handle's bound cipher
+// policy together with a leak-free comparable stamp over the active explicit
 // registrations matching this handle (asset root, its immediate parent, and
-// exact db.Dir()). Both cipher selection and version are captured under the
-// same read lock so unrelated databases' registrations never bump the version.
-func resolveHandleColumnAssetCipherWithGen(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool, gen uint64) {
+// exact db.Dir()). Both cipher selection and stamp are captured under the same
+// read lock so unrelated databases' registrations never change the stamp.
+func resolveHandleColumnAssetCipherWithStamp(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
 	if db == nil {
-		return nil, true, 0
+		return nil, true, columnAssetCipherStamp{}
 	}
-	cipher, bound, gen = resolveHandleColumnAssetCipherFromIdentityWithGen(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
-	return cipher, bound, gen
+	return resolveHandleColumnAssetCipherFromIdentityWithStamp(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
 }
 
 func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
-	cipher, bound, _ = resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher, assetRoot, dbDir)
+	cipher, bound, _ = resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher, assetRoot, dbDir)
 	return cipher, bound
 }
 
-func resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, gen uint64) {
+func resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
 	var ciphers []*crypto.FrameCipher
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
@@ -106,12 +143,10 @@ func resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher *crypto.Frame
 			seen[seenN] = clean
 			seenN++
 		}
-		if g := explicitColumnAssetCipherDirGen[clean]; g > gen {
-			gen = g
-		}
 		if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
 			for i := len(stack) - 1; i >= 0; i-- {
-				ciphers = append(ciphers, stack[i])
+				ciphers = append(ciphers, stack[i].fc)
+				stamp.mixDirAndReg(clean, stack[i].regID)
 			}
 		}
 	}
@@ -124,9 +159,9 @@ func resolveHandleColumnAssetCipherFromIdentityWithGen(frameCipher *crypto.Frame
 	appendDir(dbDir)
 	explicitColumnAssetCiphersMu.RUnlock()
 	if len(ciphers) == 0 {
-		return nil, true, gen
+		return nil, true, stamp
 	}
-	return crypto.NewCombinedFrameCipher(ciphers...), true, gen
+	return crypto.NewCombinedFrameCipher(ciphers...), true, stamp
 }
 
 func handleColumnAssetCipher(db *backenddb.DB) *crypto.FrameCipher {

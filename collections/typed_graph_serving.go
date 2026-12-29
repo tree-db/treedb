@@ -277,6 +277,9 @@ func (c *Collection) invalidateTypedGraphStaleBaseKeeper(index string) {
 		stale := true
 		if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingAdmitted && state.servingBase != nil && !old.closed && old.capturedBase != nil && old.capturedBase.holderRef() != nil {
 			currentKey, err := state.servingBase.servingPreparedSearchKey(c)
+			if err == nil {
+				_, _, currentKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+			}
 			stale = state.servingBase.graph.RowCount == 0 || err != nil || currentKey != old.capturedBase.holderRef().key
 		}
 		old.mu.RUnlock()

@@ -38,6 +38,7 @@ type nativeColumnGraphPreparedIdentity struct {
 
 type collectionVectorIndexPreparedSearchCacheEntry struct {
 	nativeIdentity nativeColumnGraphPreparedIdentity
+	cipherStamp    columnAssetCipherStamp
 	ready          chan struct{}
 	building       bool
 	commitSeq      uint64
@@ -260,10 +261,11 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 				return nil, response, acquireStats, err
 			}
 		}
+		_, _, cipherStamp := resolveHandleColumnAssetCipherWithStamp(database)
 		// Fast path: check for a valid, already-built cache entry under RLock
 		// so concurrent searches do not serialize on vectorBufferedSearchMu.
 		c.vectorBufferedSearchMu.RLock()
-		if entry := c.vectorBufferedSearch[slot]; entry != nil && !entry.building && entry.err == nil && entry.nativeIdentity == identity && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
+		if entry := c.vectorBufferedSearch[slot]; entry != nil && !entry.building && entry.err == nil && entry.nativeIdentity == identity && entry.cipherStamp == cipherStamp && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
 			prepared := entry.prepared
 			if pin && prepared != nil {
 				prepared.mu.RLock()
@@ -319,7 +321,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			}
 			continue
 		}
-		if entry != nil && entry.nativeIdentity == identity && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
+		if entry != nil && entry.nativeIdentity == identity && entry.cipherStamp == cipherStamp && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
 			if entry.err != nil {
 				delete(c.vectorBufferedSearch, slot)
 				c.vectorBufferedSearchErrors++
@@ -360,6 +362,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		}
 		entry = &collectionVectorIndexPreparedSearchCacheEntry{
 			nativeIdentity: identity,
+			cipherStamp:    cipherStamp,
 			ready:          make(chan struct{}),
 			building:       true,
 			commitSeq:      commitSeq,

@@ -81,12 +81,12 @@ type collectionQueryReadyGenerationCacheSnapshot struct {
 }
 
 type collectionQueryReadyGenerationCacheEntry struct {
-	identity  ColumnStoreCacheIdentity
-	files     typedcolumn.QueryReadyGenerationOpenFiles
-	cipherGen uint64
-	cache     *typedcolumn.QueryReadyGenerationOpenCache
-	refs      int
-	stale     bool
+	identity    ColumnStoreCacheIdentity
+	files       typedcolumn.QueryReadyGenerationOpenFiles
+	cipherStamp columnAssetCipherStamp
+	cache       *typedcolumn.QueryReadyGenerationOpenCache
+	refs        int
+	stale       bool
 }
 
 // collectionQueryReadyGenerationFileSelectionEqual compares the immutable
@@ -163,13 +163,13 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 		return nil, &typedcolumn.QueryReadyGenerationOpenError{State: typedcolumn.QueryReadyOpenUnsupportedOrStale, Err: errors.New("collections: query-ready file set does not match current column-store identity")}
 	}
 
-	openCipher, openCipherBound, openCipherGen := resolveHandleColumnAssetCipherWithGen(c.db)
+	openCipher, openCipherBound, openCipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 	files.DecryptFileRange = queryReadyDecryptFileRangeFunc(openCipher, openCipherBound)
 
 	var closeOld *typedcolumn.QueryReadyGenerationOpenCache
 	c.queryReadyGenerationMu.Lock()
 	entry := c.queryReadyGenerationEntry
-	if entry != nil && entry.identity == identity && entry.cipherGen == openCipherGen && collectionQueryReadyGenerationFileSelectionEqual(entry.files, files) {
+	if entry != nil && entry.identity == identity && entry.cipherStamp == openCipherStamp && collectionQueryReadyGenerationFileSelectionEqual(entry.files, files) {
 		c.queryReadyGenerationHits++
 	} else {
 		if entry != nil {
@@ -179,7 +179,7 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 			}
 			c.queryReadyGenerationInvalidations++
 		}
-		entry = &collectionQueryReadyGenerationCacheEntry{identity: identity, files: cloneCollectionQueryReadyGenerationOpenFiles(files), cipherGen: openCipherGen, cache: typedcolumn.NewQueryReadyGenerationOpenCache(key)}
+		entry = &collectionQueryReadyGenerationCacheEntry{identity: identity, files: cloneCollectionQueryReadyGenerationOpenFiles(files), cipherStamp: openCipherStamp, cache: typedcolumn.NewQueryReadyGenerationOpenCache(key)}
 		c.queryReadyGenerationEntry = entry
 		c.queryReadyGenerationBuilds++
 	}

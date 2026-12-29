@@ -70,6 +70,7 @@ func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
 		// Slabs are allocated lazily on demand and strictly guarded by runtime
@@ -77,12 +78,12 @@ func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
 		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
 		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+		for numParts > 16 && int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts) > budget/512 {
+		if int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts = 16
-			if int64(workers)*16 > budget/256 {
+			if int64(p1Workers)*16 > budget/256 {
 				numParts = 1
 			}
 		}
@@ -6739,6 +6740,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if workers < 1 {
 		workers = 1
 	}
+	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, partShift := chooseMKParts(workers, maxMem)
 
 	var filterOnlyCols []bool
@@ -6766,7 +6768,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 	}
 
 	// Always prefer zero-copy granule decoding: PreFilterGranule when preFilter
@@ -6775,14 +6777,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	useZeroCopyGranules := preFilter == nil
 
 	// Under tight memory budgets, use smaller 4 KiB slabs to minimize overhead.
-	largeSlabOK := maxMem == 0 || int64(workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
+	largeSlabOK := maxMem == 0 || int64(phase1Workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
 
 	var (
 		scanCount       atomic.Int64
 		curMem          atomic.Int64
 		peakMem         atomic.Int64
 		anyWordFallback atomic.Bool
-		workerState     = make([]*mkPhase1Worker, workers)
+		workerState     = make([]*mkPhase1Worker, phase1Workers)
 	)
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
@@ -6912,7 +6914,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -7579,7 +7581,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
 
 	// Flush all remaining worker-local pre-agg tables into their partition
-	// buffers and seal open chunks.
+	// buffers and seal open chunks in parallel across active Phase-1 workers.
 	var partCountsStack [mkDefaultParts]int64
 	partCounts := partCountsStack[:]
 	if numParts > mkDefaultParts {
@@ -7587,14 +7589,22 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	} else {
 		partCounts = partCounts[:numParts]
 	}
-	if wordModePhase2 {
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
+	activeWorkers := make([]*mkPhase1Worker, 0, len(workerState))
+	for _, ws := range workerState {
+		if ws != nil {
+			activeWorkers = append(activeWorkers, ws)
+		}
+	}
+	var flushFallback atomic.Bool
+	flushWorker := func(ws *mkPhase1Worker) {
+		if flushFallback.Load() {
+			return
+		}
+		if wordModePhase2 {
 			if ws.wordLocal != nil {
 				if !ws.wordLocal.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
+					flushFallback.Store(true)
+					return
 				}
 				if ws.wordLocal.accounted > 0 {
 					curMem.Add(-ws.wordLocal.accounted)
@@ -7606,49 +7616,76 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			ws.syncWordPartCurAll(len(plan.keys))
 			for p := 0; p < numParts; p++ {
 				ws.wordParts[p].sealCur()
+			}
+			return
+		}
+		var drainBuf []byte
+		if ws.wordLocal != nil {
+			var ok bool
+			drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.wordLocal.accounted > 0 {
+				curMem.Add(-ws.wordLocal.accounted)
+				ws.wordLocal.accounted = 0
+			}
+			releaseMKWordLocalTable(ws.wordLocal)
+			ws.wordLocal = nil
+		}
+		if planWordCapable {
+			ws.syncWordPartCurAll(len(plan.keys))
+			var ok bool
+			drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+		}
+		if ws.local != nil {
+			if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.local.accounted > 0 {
+				curMem.Add(-ws.local.accounted)
+				ws.local.accounted = 0
+			}
+			releaseMKLocalTable(ws.local)
+			ws.local = nil
+		}
+		for p := 0; p < numParts; p++ {
+			ws.parts[p].sealCur()
+		}
+	}
+	if len(activeWorkers) == 1 {
+		flushWorker(activeWorkers[0])
+	} else if len(activeWorkers) > 1 {
+		var flushWG sync.WaitGroup
+		flushWG.Add(len(activeWorkers) - 1)
+		for i := 1; i < len(activeWorkers); i++ {
+			ws := activeWorkers[i]
+			go func() {
+				defer flushWG.Done()
+				flushWorker(ws)
+			}()
+		}
+		flushWorker(activeWorkers[0])
+		flushWG.Wait()
+	}
+	if flushFallback.Load() {
+		return nil, false, nil
+	}
+	if wordModePhase2 {
+		for _, ws := range activeWorkers {
+			for p := 0; p < numParts; p++ {
 				partCounts[p] += ws.wordParts[p].count
 			}
 		}
 	} else {
-		var drainBuf []byte
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
-			if ws.wordLocal != nil {
-				var ok bool
-				drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-				if ws.wordLocal.accounted > 0 {
-					curMem.Add(-ws.wordLocal.accounted)
-					ws.wordLocal.accounted = 0
-				}
-				releaseMKWordLocalTable(ws.wordLocal)
-				ws.wordLocal = nil
-			}
-			if planWordCapable {
-				ws.syncWordPartCurAll(len(plan.keys))
-				var ok bool
-				drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-			}
-			if ws.local != nil {
-				if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
-				}
-				if ws.local.accounted > 0 {
-					curMem.Add(-ws.local.accounted)
-					ws.local.accounted = 0
-				}
-				releaseMKLocalTable(ws.local)
-				ws.local = nil
-			}
+		for _, ws := range activeWorkers {
 			for p := 0; p < numParts; p++ {
-				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
 		}
@@ -8090,7 +8127,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				wantGroups := int(min(partCounts[p], int64((wantBuckets*7)/10)))
 				wtbl.preSizeEmpty(wantBuckets, wantGroups, maxMem, &curMem, &peakMem)
 
-				for w := 0; w < workers; w++ {
+				for w := 0; w < phase1Workers; w++ {
 					ws := workerState[w]
 					if ws == nil || ws.wordParts[p].count == 0 {
 						continue
@@ -8247,7 +8284,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 			// Stream all workers' sealed chunks for partition p into tbl, releasing
 			// each partition buffer immediately after consumption.
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				ws := workerState[w]
 				if ws == nil || ws.parts[p].count == 0 {
 					continue

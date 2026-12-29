@@ -127,15 +127,16 @@ func chooseDictDistinctParts(workers int, maxMem int64) (numParts int, partShift
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, dictDistinctDefaultParts, dictDistinctMaxParts)
 	if maxMem > 0 {
 		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+		for numParts > 16 && int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts) > budget/512 {
+		if int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts = 16
-			if int64(workers)*16 > budget/256 {
+			if int64(p1Workers)*16 > budget/256 {
 				numParts = 1
 			}
 		}
@@ -2587,6 +2588,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	if workers < 1 {
 		workers = 1
 	}
+	phase1Workers := phase1ScatterWorkers(workers)
 
 	numParts, partShift := chooseDictDistinctParts(workers, maxMem)
 	pressureWatermark := (maxMem * 3) / 4
@@ -2597,9 +2599,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
 	if hasFastFilter {
 		if deferLikeFromPreFilter {
-			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 		} else {
-			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 		}
 	}
 	if hasFastFilter && deferLikeFromPreFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
@@ -2609,7 +2611,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			fastFilter = append([]columnarFastPred(nil), fastFilter...)
 			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 			if preFilter != nil {
-				preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+				preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 			}
 		}
 	}
@@ -2624,10 +2626,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		workerSelRows    [][]int
 	)
 	if hasFastFilter {
-		workerPartLUTs = make([]columnarPartLUTCache, workers)
-		workerSelRows = make([][]int, workers)
+		workerPartLUTs = make([]columnarPartLUTCache, phase1Workers)
+		workerSelRows = make([][]int, phase1Workers)
 		if useLazyDictLike {
-			workerLazyCaches = make([]columnarLazyDictLikeCache, workers)
+			workerLazyCaches = make([]columnarLazyDictLikeCache, phase1Workers)
 			defer func() {
 				for i := range workerLazyCaches {
 					workerLazyCaches[i].release()
@@ -2635,7 +2637,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}()
 		}
 		if sameColDictFilter {
-			sameColCaches = make([]sameColDictFilterCache, workers)
+			sameColCaches = make([]sameColDictFilterCache, phase1Workers)
 		}
 	}
 
@@ -2651,11 +2653,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		lockedKeyKinds []collections.ProjectedColumnKind
 		lockedSibKinds []siblingAggKind
 
-		workerParts      = make([]*dictDistinctWorkerParts, workers)
-		workerScratches  = make([]*dictDistinctBatchScratch, workers)
-		workerCompTbls   = make([]*dictDistinctPhase2Table, workers)
-		workerCompSets   = make([]*pairFlatSet, workers)
-		workerCompSetMem = make([]int64, workers)
+		workerParts      = make([]*dictDistinctWorkerParts, phase1Workers)
+		workerScratches  = make([]*dictDistinctBatchScratch, phase1Workers)
+		workerCompTbls   = make([]*dictDistinctPhase2Table, phase1Workers)
+		workerCompSets   = make([]*pairFlatSet, phase1Workers)
+		workerCompSetMem = make([]int64, phase1Workers)
 	)
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
@@ -2686,7 +2688,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 	numSib := len(p.siblingAggs)
 	sem := cp.opts.NullSemantics
-	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
+	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, numParts, maxMem)
 
 	var dictReg *radixDictRefRegistry
 	if !tinyBudget && !radixDictRefForceDisable.Load() {
@@ -2706,7 +2708,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
-		perWorkerPoolCap = max((maxMem*5)/(int64(workers)*8), 1)
+		perWorkerPoolCap = max((maxMem*5)/(int64(phase1Workers)*8), 1)
 	}
 	getWorkerParts := func(workerID int) *dictDistinctWorkerParts {
 		if wp := workerParts[workerID]; wp != nil {
@@ -2755,7 +2757,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 
 	defer func() {
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			releaseScratch(w)
 			releaseComp(w)
 			if wp := workerParts[w]; wp != nil {
@@ -2771,7 +2773,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 		var capBudget int64
 		if maxMem > 0 {
-			capBudget = max(maxMem/int64(workers*4), 1)
+			capBudget = max(maxMem/int64(phase1Workers*4), 1)
 		}
 		t := acquireDictDistinctPhase2Table(64, numSib, capBudget)
 		initBytes := t.approxBytes()
@@ -2942,7 +2944,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	populateDictHashes := wantPopulateDictHashes(dictDistinctPartWantPopulateDictHashes(hasFastFilter, p.keySlots, fastFilter))
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -3001,7 +3003,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		if fallbackHit.Load() {
 			return errUnnestEarlyStop
 		}
-		if workerID < 0 || workerID >= workers {
+		if workerID < 0 || workerID >= phase1Workers {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
 		if batch.Rows == 0 {
@@ -3172,7 +3174,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		if sc == nil {
 			var scratchCap int64
 			if maxMem > 0 {
-				scratchCap = max(maxMem/int64(workers*2), 1)
+				scratchCap = max(maxMem/int64(phase1Workers*2), 1)
 			}
 			sc = acquireDictDistinctScratch(scratchCap)
 			if initB := sc.approxBytes(); initB > 0 {
@@ -3191,7 +3193,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			if maxMem <= 0 || maxMem >= 4<<20 {
 				sc.dpc = acquireDictPairCache()
 			}
-			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(workers)*partPairDedupBytes <= maxMem/4) {
+			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(phase1Workers)*partPairDedupBytes <= maxMem/4) {
 				if tryReserveAtomicMem(&curMem, &peakMem, partPairDedupBytes, maxMem) {
 					sc.partDedup = acquirePartPairDedupTable()
 					sc.accounted += partPairDedupBytes
@@ -4141,7 +4143,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	// Free Phase-1 per-batch scratches, compactors, and scan-only LUT caches
 	// before Phase 2 budgeting starts.
-	for w := 0; w < workers; w++ {
+	for w := 0; w < phase1Workers; w++ {
 		releaseScratch(w)
 		releaseComp(w)
 	}
@@ -4171,7 +4173,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	// Compact/shrink Phase-1 buffers if actually under memory pressure.
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			wp := workerParts[w]
 			if wp == nil {
 				continue
@@ -4186,7 +4188,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 
 	var initWorkers int64
-	for w := 0; w < workers; w++ {
+	for w := 0; w < phase1Workers; w++ {
 		if workerParts[w] != nil {
 			initWorkers++
 		}
@@ -4214,7 +4216,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 	for pi := 0; pi < numParts; pi++ {
 		recs, vals, bytesSum := 0, 0, 0
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			wp := workerParts[w]
 			if wp == nil {
 				continue
@@ -4540,7 +4542,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 
 			// Stream every worker's chunked slabs for partition pi zero-copy into tbl.
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				wp := workerParts[w]
 				if wp == nil {
 					continue
@@ -4597,7 +4599,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			if useUnorderedLimit && len(outTuples) >= keep {
 				clear(tbl.zeroCopyChunks)
 				tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-				for w := 0; w < workers; w++ {
+				for w := 0; w < phase1Workers; w++ {
 					if wp := workerParts[w]; wp != nil {
 						wp.parts[pi].releaseAll(&curMem)
 					}
@@ -4709,7 +4711,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			clear(tbl.zeroCopyChunks)
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				wp := workerParts[w]
 				if wp == nil {
 					continue

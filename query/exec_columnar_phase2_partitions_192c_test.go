@@ -25,6 +25,26 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 	isPow2 := func(n int) bool { return n > 0 && n&(n-1) == 0 }
 	wantShift := func(n int) uint { return uint(64 - bits.TrailingZeros(uint(n))) }
 
+	t.Run("phase1ScatterWorkers", func(t *testing.T) {
+		for _, tc := range []struct {
+			workers int
+			want    int
+		}{
+			{0, 1},
+			{1, 1},
+			{16, 16},
+			{32, 32},
+			{48, 48},
+			{64, phase1ScatterMaxWorkers},
+			{128, phase1ScatterMaxWorkers},
+			{192, phase1ScatterMaxWorkers},
+		} {
+			if got := phase1ScatterWorkers(tc.workers); got != tc.want {
+				t.Fatalf("phase1ScatterWorkers(%d) = %d, want %d", tc.workers, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("chooseDictEvalParts", func(t *testing.T) {
 		wantUnbounded := []struct {
 			workers int
@@ -35,11 +55,11 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			{4, 64},
 			{8, 64},
 			{16, 64},
-			{32, 128},
-			{64, 256},
-			{128, 512},
-			{192, 1024},
-			{256, 1024},
+			{32, 64},
+			{64, 128},
+			{128, 256},
+			{192, 512},
+			{256, 512},
 			{512, 1024},
 		}
 		for _, tc := range wantUnbounded {
@@ -52,9 +72,10 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			}
 		}
 
-		// Default 64 MiB budget at 192 workers must stay >= 64 (specifically 128).
-		if npDef, shDef := chooseDictEvalParts(192, mem64MiB); npDef != 128 || shDef != wantShift(128) {
-			t.Fatalf("default 64MiB chooseDictEvalParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
+		// With Phase-1 scatter capped at 48 workers, default 64 MiB budget at 192
+		// workers keeps all 512 partitions (48*512 = 24,576 <= 32,768 slots).
+		if npDef, shDef := chooseDictEvalParts(192, mem64MiB); npDef != 512 || shDef != wantShift(512) {
+			t.Fatalf("default 64MiB chooseDictEvalParts(w=192) = (%d, %d), want (512, %d)", npDef, shDef, wantShift(512))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -62,7 +83,7 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			if !isPow2(np) || np < 1 || np > dictEvalMaxParts || sh != wantShift(np) {
 				t.Fatalf("tight 8MiB chooseDictEvalParts(w=%d) invalid (%d, %d)", w, np, sh)
 			}
-			if w == 192 && np >= dictEvalMaxParts {
+			if w == 192 && np >= 512 {
 				t.Fatalf("tight 8MiB chooseDictEvalParts(w=192) did not shrink: got %d", np)
 			}
 			npTiny, shTiny := chooseDictEvalParts(w, memTiny)
@@ -83,10 +104,11 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			{8, 128},
 			{16, 128},
 			{32, 128},
-			{64, 256},
-			{128, 512},
-			{192, 1024},
-			{256, 1024},
+			{64, 128},
+			{128, 256},
+			{192, 512},
+			{256, 512},
+			{512, 1024},
 		}
 		for _, tc := range wantUnbounded {
 			for _, maxMem := range []int64{unbounded, mem64GiB} {
@@ -98,8 +120,8 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			}
 		}
 
-		if npDef, shDef := chooseDictDistinctParts(192, mem64MiB); npDef != 128 || shDef != wantShift(128) {
-			t.Fatalf("default 64MiB chooseDictDistinctParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
+		if npDef, shDef := chooseDictDistinctParts(192, mem64MiB); npDef != 512 || shDef != wantShift(512) {
+			t.Fatalf("default 64MiB chooseDictDistinctParts(w=192) = (%d, %d), want (512, %d)", npDef, shDef, wantShift(512))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -107,7 +129,7 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			if !isPow2(np) || np < 1 || np > dictDistinctMaxParts || sh != wantShift(np) {
 				t.Fatalf("tight 8MiB chooseDictDistinctParts(w=%d) invalid (%d, %d)", w, np, sh)
 			}
-			if w == 192 && np >= dictDistinctMaxParts {
+			if w == 192 && np >= 512 {
 				t.Fatalf("tight 8MiB chooseDictDistinctParts(w=192) did not shrink: got %d", np)
 			}
 			npTiny, shTiny := chooseDictDistinctParts(w, memTiny)
@@ -130,9 +152,9 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			{32, 512},
 			{64, 512},
 			{128, 512},
-			{129, 1024},
-			{192, 1024},
-			{256, 1024},
+			{192, 512},
+			{256, 512},
+			{512, 1024},
 		}
 		for _, tc := range wantUnbounded {
 			for _, maxMem := range []int64{unbounded, mem64GiB} {
@@ -156,7 +178,7 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			if int64(w)*int64(np)*int64(sc)*16 > mem8MiB {
 				t.Fatalf("tight 8MiB choosePairL2Layout(w=%d) stage bytes exceed budget: (%d, %d, %d)", w, np, sc, cc)
 			}
-			if w == 192 && np >= pairL2MaxParts {
+			if w == 192 && np >= 512 {
 				t.Fatalf("tight 8MiB choosePairL2Layout(w=192) did not shrink: got %d", np)
 			}
 			npTiny, scTiny, ccTiny := choosePairL2Layout(w, memTiny)
@@ -176,11 +198,12 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			{4, 64},
 			{8, 64},
 			{16, 64},
-			{32, 128},
-			{64, 256},
-			{128, 512},
-			{192, 1024},
-			{256, 1024},
+			{32, 64},
+			{64, 128},
+			{128, 256},
+			{192, 512},
+			{256, 512},
+			{512, 1024},
 		}
 		for _, tc := range wantUnbounded {
 			for _, maxMem := range []int64{unbounded, mem64GiB} {
@@ -192,10 +215,10 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			}
 		}
 
-		// Regression guard: with DefaultMaxMemoryBytes (64 MiB) and 192 workers,
-		// chooseMKParts must NOT regress below the historical 64-partition floor.
-		if npDef, shDef := chooseMKParts(192, mem64MiB); npDef < 64 || npDef != 128 || shDef != wantShift(128) {
-			t.Fatalf("default 64MiB chooseMKParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
+		// With Phase-1 scatter capped at 48 workers, default 64 MiB budget at 192
+		// workers keeps all 512 partitions (48*512 = 24,576 <= 32,768 slots).
+		if npDef, shDef := chooseMKParts(192, mem64MiB); npDef != 512 || shDef != wantShift(512) {
+			t.Fatalf("default 64MiB chooseMKParts(w=192) = (%d, %d), want (512, %d)", npDef, shDef, wantShift(512))
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -203,7 +226,7 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			if !isPow2(np) || np < 1 || np > mkMaxParts || sh != wantShift(np) {
 				t.Fatalf("tight 8MiB chooseMKParts(w=%d) invalid (%d, %d)", w, np, sh)
 			}
-			if w == 192 && np >= mkMaxParts {
+			if w == 192 && np >= 512 {
 				t.Fatalf("tight 8MiB chooseMKParts(w=192) did not shrink: got %d", np)
 			}
 			npTiny, shTiny := chooseMKParts(w, memTiny)
@@ -739,11 +762,11 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 		if dictEvalPartExecHits.Load() <= beforeHits {
 			t.Fatalf("expected tryExecColumnarDictEvalPartitioned hit")
 		}
-		if gotParts := dictEvalPartLastNumParts.Load(); gotParts != 1024 {
-			t.Fatalf("dictEvalPartLastNumParts=%d want 1024", gotParts)
+		if gotParts := dictEvalPartLastNumParts.Load(); gotParts != 512 {
+			t.Fatalf("dictEvalPartLastNumParts=%d want 512", gotParts)
 		}
 		if initW := dictEvalPartLastInitWorkers.Load(); initW != 1 {
-			t.Fatalf("dictEvalPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 1024-part buffers)", initW)
+			t.Fatalf("dictEvalPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 512-part buffers)", initW)
 		}
 		assertRowsExactMatch(t, "DictEval_192Workers_1Part", gotRes.Rows, refRes.Rows, true)
 	})
@@ -783,11 +806,11 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 		if dictDistinctPartExecHits.Load() <= beforeHits {
 			t.Fatalf("expected execColumnarDictKeyPartitionedCountDistinct hit")
 		}
-		if gotParts := dictDistinctPartLastNumParts.Load(); gotParts != 1024 {
-			t.Fatalf("dictDistinctPartLastNumParts=%d want 1024", gotParts)
+		if gotParts := dictDistinctPartLastNumParts.Load(); gotParts != 512 {
+			t.Fatalf("dictDistinctPartLastNumParts=%d want 512", gotParts)
 		}
 		if initW := dictDistinctPartLastInitWorkers.Load(); initW != 1 {
-			t.Fatalf("dictDistinctPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 1024-part buffers)", initW)
+			t.Fatalf("dictDistinctPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 512-part buffers)", initW)
 		}
 		assertRowsExactMatch(t, "DictDistinct_192Workers_1Part", gotRes.Rows, refRes.Rows, true)
 	})

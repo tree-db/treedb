@@ -499,7 +499,16 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 
 var errFailoverTryMirror = errors.New("objstore: failover retry on mirror")
 
-func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, isFallback bool) ([]byte, string, bool, error) {
+func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, isFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
+	if nf, meters := transparentFailoverBackendWithMeters(b); nf != nil {
+		start := time.Now()
+		data, etag, verified, err := nf.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, seen)
+		elapsed := time.Since(start)
+		for _, m := range meters {
+			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, err)
+		}
+		return data, etag, verified, err
+	}
 	verifiedETag := expectedETag
 	if isFallback {
 		// Mirror AZs may hold distinct ETags for the same immutable object;
@@ -519,17 +528,22 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key strin
 			return resp.Data, resp.ETag, true, err
 		}
 	}
-	if !allowRaw {
+	if !allowRaw || isFailoverThroughTransparent(b) {
 		return nil, "", false, errors.ErrUnsupported
 	}
-	if expectedETag != "" {
+	if expectedSize >= 0 || expectedETag != "" {
 		meta, err := b.Stat(ctx, key)
 		if err != nil {
 			return nil, "", false, err
 		}
-		metaETag := normalizeETag(meta.ETag)
-		if metaETag == "" || !etagsMatch(metaETag, expectedETag) {
-			return nil, "", false, fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, key, metaETag, expectedETag)
+		if expectedSize >= 0 && meta.Size != expectedSize {
+			return nil, "", false, fmt.Errorf("%w: base-only failover size mismatch for %q (got %d, want %d)", ErrRemoteSnapshotStale, key, meta.Size, expectedSize)
+		}
+		if expectedETag != "" {
+			metaETag := normalizeETag(meta.ETag)
+			if metaETag == "" || !etagsMatch(metaETag, expectedETag) {
+				return nil, "", false, fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, key, metaETag, expectedETag)
+			}
 		}
 	}
 	data, err := b.GetRange(ctx, key, offset, length)
@@ -542,13 +556,26 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key strin
 // candidate backend that serves the range bytes. Never runs Stat on primary
 // followed by GetRange on fallback.
 func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw bool) ([]byte, string, bool, error) {
+	return f.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, nil)
+}
+
+func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if seen == nil {
+		seen = make(map[*FailoverBackend]struct{})
+	}
+	if _, dup := seen[f]; dup {
+		return nil, "", false, errors.ErrUnsupported
+	}
+	seen[f] = struct{}{}
+	defer delete(seen, f)
+
 	if primaryOnlyReads(ctx) {
 		pctx, cancel := f.primaryContext(ctx)
 		defer cancel()
-		data, etag, verified, err := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false)
+		data, etag, verified, err := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false, seen)
 		if err == nil {
 			f.primaryReads.Add(1)
 		}
@@ -565,11 +592,19 @@ func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key stri
 					f.releaseProbe(true)
 				}
 			}()
-			d, e, v, rerr := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false)
+			d, e, v, rerr := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false, seen)
+			if errors.Is(rerr, ErrNotFound) {
+				f.releaseProbe(isProbe)
+				probeHandled = true
+				if f.fallbackOnNotFound && f.fallback != nil {
+					return nil, "", false, errFailoverTryMirror
+				}
+				return nil, "", v, rerr
+			}
 			if errors.Is(rerr, errors.ErrUnsupported) || errors.Is(rerr, ErrRemoteSnapshotStale) {
 				f.releaseProbe(isProbe)
 				probeHandled = true
-				return nil, "", false, rerr
+				return nil, "", v, rerr
 			}
 			useFallback, retErr := f.shouldFallback(ctx, rerr, isProbe)
 			probeHandled = true
@@ -591,7 +626,7 @@ func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key stri
 		return nil, "", false, errors.ErrUnsupported
 	}
 	f.fallbackReads.Add(1)
-	data, _, verified, err := readCandidateRangeForCachedReader(ctx, f.fallback, key, offset, length, expectedSize, expectedETag, allowRaw, true)
+	data, _, verified, err := readCandidateRangeForCachedReader(ctx, f.fallback, key, offset, length, expectedSize, expectedETag, allowRaw, true, seen)
 	if err != nil {
 		return nil, "", verified, err
 	}

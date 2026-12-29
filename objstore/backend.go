@@ -409,6 +409,9 @@ func (b *HTTPBackend) GetRangeVerified(ctx context.Context, key string, offset, 
 		return b.httpClient().Do(req)
 	})
 	if err != nil {
+		if errors.Is(err, rangehttp.ErrNotFound) {
+			return RangeResponse{}, fmt.Errorf("objstore: range %q: %w: %w", key, err, ErrNotFound)
+		}
 		return RangeResponse{}, fmt.Errorf("objstore: range %q: %w", key, err)
 	}
 	return RangeResponse{Data: result.Data, TotalSize: result.TotalSize, ETag: result.ETag}, nil
@@ -1310,7 +1313,7 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
 			if expectedSize >= 0 || expectedETag != "" {
-				return RangeResponse{}, fmt.Errorf("%w: %s", ErrRemoteSnapshotStale, key)
+				return RangeResponse{}, fmt.Errorf("%w: %w: %s", ErrRemoteSnapshotStale, ErrNotFound, key)
 			}
 			return RangeResponse{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}

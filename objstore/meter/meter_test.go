@@ -4781,7 +4781,7 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 		t.Fatalf("direct GetRangeVerified err=%v, want ErrUnsupported", err)
 	}
 
-	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
 	for _, tc := range []struct {
 		name string
 		b    objstore.Backend
@@ -4790,6 +4790,7 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 		{"metered", wrapped},
 	} {
 		t.Run(tc.name+"_unpinned_uses_getrange", func(t *testing.T) {
+			before := mb.Snapshot().Ops[OpGetRange]
 			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
 				Context: ctx,
 			})
@@ -4803,6 +4804,12 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 			}
 			if !bytes.Equal(got, data) {
 				t.Fatalf("got=%q, want %q", got, data)
+			}
+			if tc.name == "metered" {
+				after := mb.Snapshot().Ops[OpGetRange]
+				if after.Calls-before.Calls != 1 || after.BytesOut-before.BytesOut != uint64(len(data)) || after.Errors != before.Errors {
+					t.Fatalf("metered OpGetRange delta: before=%+v after=%+v, want Calls+1 BytesOut+%d Errors+0", before, after, len(data))
+				}
 			}
 		})
 		t.Run(tc.name+"_pinned_matching_stat_etag_succeeds", func(t *testing.T) {
@@ -4826,6 +4833,7 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 		t.Run(tc.name+"_pinned_mismatched_stat_etag_rejected", func(t *testing.T) {
 			primary.etag = `"different-etag"`
 			beforeCalls := primary.getRangeCalls.Load()
+			beforeErrs := mb.Snapshot().Ops[OpGetRange].Errors
 			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
 				ETag:    `"manifest-etag"`,
 				Context: ctx,
@@ -4839,6 +4847,11 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 			}
 			if primary.getRangeCalls.Load() != beforeCalls {
 				t.Fatalf("GetRange called despite Stat ETag mismatch")
+			}
+			if tc.name == "metered" {
+				if afterErrs := mb.Snapshot().Ops[OpGetRange].Errors; afterErrs-beforeErrs != 1 {
+					t.Fatalf("metered OpGetRange error delta=%d, want 1", afterErrs-beforeErrs)
+				}
 			}
 		})
 	}

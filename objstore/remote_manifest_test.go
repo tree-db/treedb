@@ -5658,3 +5658,227 @@ func TestCachedRangeReaderAt_FailoverPerCandidateValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestFailoverBackend_VerifiedRangeNotFoundPolicy(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("verified-not-found-mirror-payload")
+
+	// FSBackend missing object with expectedSize >= 0 must preserve both
+	// ErrRemoteSnapshotStale and ErrNotFound.
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	if _, err := fsb.GetRangeVerified(ctx, "missing.bin", 0, 4, int64(len(want)), ""); !errors.Is(err, ErrNotFound) || !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("FSBackend missing err=%v, want ErrNotFound + ErrRemoteSnapshotStale", err)
+	}
+
+	primary := NewMemoryBackend() // missing object
+	mirror := NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+
+	// FallbackOnNotFound=false: returns ErrNotFound without hitting mirror or
+	// tripping circuit breaker.
+	fbNo, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: false})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend no-fallback: %v", err)
+	}
+	if _, err := fbNo.GetRangeVerified(ctx, "seg.log", 0, int64(len(want)), int64(len(want)), ""); !errors.Is(err, ErrNotFound) || !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("FallbackOnNotFound=false err=%v, want ErrNotFound + ErrRemoteSnapshotStale", err)
+	}
+	if fbNo.Stats().FallbackReads != 0 || fbNo.consecutiveFailures != 0 {
+		t.Fatalf("FallbackReads=%d consecutiveFailures=%d, want (0, 0)", fbNo.Stats().FallbackReads, fbNo.consecutiveFailures)
+	}
+
+	// FallbackOnNotFound=true: serves verified mirror without tripping circuit.
+	fbYes, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend fallback: %v", err)
+	}
+	rr, err := fbYes.GetRangeVerified(ctx, "seg.log", 0, int64(len(want)), int64(len(want)), "")
+	if err != nil {
+		t.Fatalf("FallbackOnNotFound=true GetRangeVerified: %v", err)
+	}
+	if !bytes.Equal(rr.Data, want) || fbYes.Stats().FallbackReads != 1 || fbYes.consecutiveFailures != 0 {
+		t.Fatalf("data=%q FallbackReads=%d consecutiveFailures=%d", rr.Data, fbYes.Stats().FallbackReads, fbYes.consecutiveFailures)
+	}
+
+	// CachedRangeReaderAt must obey the same FallbackOnNotFound policy.
+	sha := sha256HexBytes(want)
+	rNo, err := NewCachedRangeReaderAt(fbNo, "seg.log", sha, int64(len(want)), RangeReaderOptions{Context: ctx})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt no-fallback: %v", err)
+	}
+	defer func() { _ = rNo.Close() }()
+	if _, err := rNo.ReadAt(make([]byte, len(want)), 0); !errors.Is(err, ErrNotFound) || !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("cached FallbackOnNotFound=false err=%v, want ErrNotFound + ErrRemoteSnapshotStale", err)
+	}
+	if fbNo.Stats().FallbackReads != 0 || fbNo.consecutiveFailures != 0 {
+		t.Fatalf("cached FallbackOnNotFound=false FallbackReads=%d consecutiveFailures=%d, want (0, 0)", fbNo.Stats().FallbackReads, fbNo.consecutiveFailures)
+	}
+
+	rYes, err := NewCachedRangeReaderAt(fbYes, "seg.log", sha, int64(len(want)), RangeReaderOptions{Context: ctx})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt fallback: %v", err)
+	}
+	defer func() { _ = rYes.Close() }()
+	got := make([]byte, len(want))
+	if _, err := rYes.ReadAt(got, 0); err != nil {
+		t.Fatalf("cached FallbackOnNotFound=true ReadAt: %v", err)
+	}
+	if !bytes.Equal(got, want) || fbYes.Stats().FallbackReads != 2 || fbYes.consecutiveFailures != 0 {
+		t.Fatalf("cached got=%q FallbackReads=%d consecutiveFailures=%d", got, fbYes.Stats().FallbackReads, fbYes.consecutiveFailures)
+	}
+}
+
+func TestCachedRangeReaderAt_BaseOnlyFailoverSizeMismatch(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("base-only-size-check-payload")
+	primary := &failGetRangePlainBackend{data: append(append([]byte(nil), data...), 'X')}
+	mirror := &failGetRangePlainBackend{data: data}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if _, err := r.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("ReadAt size mismatch err=%v, want ErrRemoteSnapshotStale", err)
+	}
+	if primary.statCalls.Load() != 1 || primary.getRangeCalls.Load() != 0 {
+		t.Fatalf("primary stat=%d getRange=%d, want (1, 0)", primary.statCalls.Load(), primary.getRangeCalls.Load())
+	}
+}
+
+func TestCachedRangeReaderAt_FailoverRawThenVerifiedMirrorAllowed(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	data := make([]byte, 2*blockSize)
+	copy(data[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(data[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+
+	primary := &failGetRangePlainBackend{data: data}
+	mirror := NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", data, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		BlockSize: blockSize,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Block 0 served raw from base-only primary.
+	buf0 := make([]byte, 16)
+	if _, err := r.ReadAt(buf0, 0); err != nil {
+		t.Fatalf("ReadAt block 0 raw: %v", err)
+	}
+	// Primary fails; block 1 fails over to verified mirror and must succeed.
+	primary.rangeErr = context.DeadlineExceeded
+	buf1 := make([]byte, 16)
+	if _, err := r.ReadAt(buf1, blockSize); err != nil {
+		t.Fatalf("ReadAt block 1 verified mirror after raw primary: %v", err)
+	}
+	if !bytes.Equal(buf1, bytes.Repeat([]byte("B"), 16)) {
+		t.Fatalf("buf1=%q, want BBB...", buf1)
+	}
+}
+
+func TestCachedRangeReaderAt_NestedFailoverAndEmbeddedRejection(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("nested-failover-segment-data")
+	wrong := bytes.Repeat([]byte("Z"), len(want))
+	sha := sha256HexBytes(want)
+
+	t.Run("nested_failover_validates_serving_replica", func(t *testing.T) {
+		innerPrimary := &failGetRangePlainBackend{data: want, etag: `"ok"`, rangeErr: context.DeadlineExceeded}
+		innerFallback := &failGetRangePlainBackend{data: wrong, etag: `"wrong"`}
+		innerFB, err := NewFailoverBackend(innerPrimary, innerFallback, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("inner NewFailoverBackend: %v", err)
+		}
+		outerFB, err := NewFailoverBackend(innerFB, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("outer NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			ETag:    `"ok"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		if _, err := r.ReadAt(make([]byte, len(want)), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("nested failover err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		if innerFallback.statCalls.Load() != 1 || innerFallback.getRangeCalls.Load() != 0 {
+			t.Fatalf("innerFallback stat=%d getRange=%d, want (1, 0)", innerFallback.statCalls.Load(), innerFallback.getRangeCalls.Load())
+		}
+	})
+
+	t.Run("embedded_failover_candidate_rejected", func(t *testing.T) {
+		innerFB, err := NewFailoverBackend(&failGetRangePlainBackend{data: want}, &failGetRangePlainBackend{data: wrong}, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("inner NewFailoverBackend: %v", err)
+		}
+		opaque := &opaqueEmbeddedBaseFailover{FailoverBackend: innerFB}
+		outerFB, err := NewFailoverBackend(opaque, &failGetRangePlainBackend{data: wrong}, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("outer NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		if _, err := r.ReadAt(make([]byte, len(want)), 0); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("embedded failover candidate err=%v, want ErrUnsupported", err)
+		}
+	})
+}
+
+func TestCachedRangeReaderAt_PinnedBasePrimaryRoutesToVerifiedMirror(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("verified-mirror-wins-when-pinned")
+	primary := &failGetRangePlainBackend{data: bytes.Repeat([]byte("P"), len(want)), etag: `"p"`}
+	mirror := NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(want), int64(len(want)), RangeReaderOptions{
+		ETag:    `"manifest-etag"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	got := make([]byte, len(want))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt pinned base primary + verified mirror: %v", err)
+	}
+	if !bytes.Equal(got, want) || primary.getRangeCalls.Load() != 0 {
+		t.Fatalf("got=%q primaryGetRange=%d, want mirror bytes with 0 raw primary reads", got, primary.getRangeCalls.Load())
+	}
+}

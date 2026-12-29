@@ -313,7 +313,7 @@ func (b *MemoryBackend) GetRangeVerified(ctx context.Context, key string, offset
 	if !exists {
 		b.mu.RUnlock()
 		if expectedSize >= 0 || expectedETag != "" {
-			return RangeResponse{}, fmt.Errorf("%w: %s", ErrRemoteSnapshotStale, key)
+			return RangeResponse{}, fmt.Errorf("%w: %w: %s", ErrRemoteSnapshotStale, ErrNotFound, key)
 		}
 		return RangeResponse{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}

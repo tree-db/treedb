@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"treedb.dev/internal/remotereader"
 )
@@ -83,13 +84,13 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	}
 	vr, _ = unroutedVerifiedRangeBackend(backend)
 	hasVerifier := backendSupportsVerifiedRangeForReader(backend, !primaryOnlyReads(opts.Context), nil, 0)
-	fo := transparentFailoverBackend(backend)
+	fo, meters := transparentFailoverBackendWithMeters(backend)
 	isFailover := isFailoverThroughTransparent(backend)
 	if !hasVerifier {
 		rvr = nil
 		vr = nil
 	}
-	source := rangeSource{backend: backend, failover: fo, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, isFailover: isFailover, key: cleanedKey, size: size, etag: opts.ETag}
+	source := rangeSource{backend: backend, failover: fo, failoverMeters: meters, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, isFailover: isFailover, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
 		PrefetchBlocks:      opts.PrefetchBlocks,
@@ -205,27 +206,46 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 	return primarySupportsVerifiedRangeThroughTransparent(b)
 }
 
+// TransparentRangeMeter is optionally implemented by transparent wrappers
+// (such as meter.WrapBackend) so CachedRangeReaderAt keeps recording telemetry
+// when dispatching directly through an inner *FailoverBackend.
+type TransparentRangeMeter interface {
+	RecordTransparentRangeRead(verified bool, bytesOut uint64, elapsed time.Duration, err error)
+}
+
 func transparentFailoverBackend(b Backend) *FailoverBackend {
+	fb, _ := transparentFailoverBackendWithMeters(b)
+	return fb
+}
+
+func transparentFailoverBackendWithMeters(b Backend) (*FailoverBackend, []TransparentRangeMeter) {
+	var meters []TransparentRangeMeter
 	cur := b
 	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
 		if cur == nil {
-			return nil
+			return nil, nil
 		}
 		if fb, ok := cur.(*FailoverBackend); ok {
-			return fb
+			return fb, meters
 		}
 		uw, ok := cur.(transparentBackendUnwrapper)
 		if !ok {
-			return nil
+			return nil, nil
+		}
+		if m, ok := cur.(TransparentRangeMeter); ok {
+			meters = append(meters, m)
 		}
 		next := uw.UnwrapTransparentBackend()
 		if next == nil {
-			return nil
+			return nil, nil
 		}
 		cur = next
 	}
-	fb, _ := cur.(*FailoverBackend)
-	return fb
+	fb, ok := cur.(*FailoverBackend)
+	if !ok {
+		return nil, nil
+	}
+	return fb, meters
 }
 
 func isFailoverThroughTransparent(b Backend) bool {
@@ -269,6 +289,7 @@ const (
 type rangeSource struct {
 	backend        Backend
 	failover       *FailoverBackend
+	failoverMeters []TransparentRangeMeter
 	routedVerified RoutedVerifiedRangeBackend
 	verified       VerifiedRangeBackend
 	hasVerifier    bool
@@ -284,7 +305,10 @@ type rangeSource struct {
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
-	allowRaw := r.mode != rangeModeVerified
+	// When a failover reader has verified-range capability (e.g. a verified
+	// mirror with FallbackOnNotFound: true) and is pinned by an ETag, disallow
+	// raw primary results so the read routes through the verified mirror.
+	allowRaw := r.mode != rangeModeVerified && !(r.hasVerifier && expectedETag != "")
 	r.etagMu.Unlock()
 
 	var (
@@ -300,7 +324,12 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// Stat+GetRange on base-only candidates) strictly on the exact
 		// candidate backend that serves the range bytes. This also keeps a
 		// verified mirror available when a base-only primary's circuit opens.
+		start := time.Now()
 		data, etag, verified, ferr := r.failover.readRangeForCachedReader(ctx, r.key, startOff, fetchLen, r.size, expectedETag, allowRaw)
+		elapsed := time.Since(start)
+		for _, m := range r.failoverMeters {
+			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
+		}
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -360,7 +389,10 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 	if int64(len(raw)) == fetchLen {
 		r.etagMu.Lock()
 		if verifiedOK {
-			if r.mode == rangeModeRaw {
+			// Non-failover readers never switch raw -> verified. On a failover
+			// reader, a base-only primary may serve raw bytes initially and
+			// later fail over to a verified mirror, upgrading mode to verified.
+			if r.mode == rangeModeRaw && r.failover == nil {
 				r.etagMu.Unlock()
 				return nil, errors.ErrUnsupported
 			}

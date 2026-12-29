@@ -1323,6 +1323,17 @@ func (b *MeteredBackend) putReaderIfAbsentRouted(ctx context.Context, key string
 	return etag, err
 }
 
+// RecordTransparentRangeRead implements objstore.TransparentRangeMeter so
+// CachedRangeReaderAt preserves outer metering when dispatching directly
+// through an inner *objstore.FailoverBackend.
+func (b *MeteredBackend) RecordTransparentRangeRead(verified bool, bytesOut uint64, elapsed time.Duration, err error) {
+	op := opGetRange
+	if verified {
+		op = opGetRangeVerified
+	}
+	b.meter.record(op, 0, bytesOut, elapsed, err)
+}
+
 type countingReadCloser struct {
 	rc          io.ReadCloser
 	meter       *Meter

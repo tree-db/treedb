@@ -457,6 +457,7 @@ func (c *columnarPartLUTCache) releaseSlot(i int) {
 func (c *columnarPartLUTCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
 	c.curMem = cur
 	c.maxMem = maxMem
+	c.noFitMasks = c.noFitMasks[:0]
 }
 
 func (c *columnarPartLUTCache) setFailOpenOnBudget(failOpen bool) {
@@ -1057,6 +1058,9 @@ func (pf *columnarPreFilterSpec) setMemoryBudget(cur *atomic.Int64, maxMem int64
 	}
 	pf.curMem = cur
 	pf.maxMem = maxMem
+	for wi := range pf.workers {
+		pf.workers[wi].fallbackMasks = pf.workers[wi].fallbackMasks[:0]
+	}
 }
 
 // setFailOpenOnBudget configures PREWHERE to fail open (keeping all granules

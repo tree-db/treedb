@@ -1980,6 +1980,21 @@ func execInsertOnConflictInTxWithTargetInner(
 			if len(ops) == 0 && len(replRawJSON) == 0 && hasStagedRaw && len(stagedRaw) > 0 {
 				replRawJSON = stagedRaw
 			}
+			if docChanged && conn != nil && meta.Options.DocumentConstraints != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table) {
+				if tmpSchema := docConstraintsAsTempRowSchema(meta); tmpSchema != nil {
+					oldTuple, oErr := extractSchemaTupleFromTxDoc(col, format, existingDoc, stagedRaw, hasStagedRaw, conflictID, tmpSchema)
+					if oErr != nil {
+						rollbackStmt()
+						return 0, target, nil, oErr
+					}
+					newTuple, nErr := extractSchemaTupleFromTxDoc(col, format, replDoc, replRawJSON, len(replRawJSON) > 0, conflictID, tmpSchema)
+					if nErr != nil {
+						rollbackStmt()
+						return 0, target, nil, nErr
+					}
+					parentChanges = append(parentChanges, parentRowChange{oldTuple: oldTuple, newTuple: newTuple})
+				}
+			}
 		}
 
 		if len(target.uniqueIndexNames) > 0 {
@@ -2056,17 +2071,19 @@ func execInsertOnConflictInTxWithTargetInner(
 		updatedCount++
 	}
 
-	if conn != nil && meta.Options.RowSchema != nil {
-		for _, pt := range postTuples {
-			if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, pt); err != nil {
-				rollbackStmt()
-				return 0, target, nil, err
+	if conn != nil {
+		if schema := docConstraintsAsTempRowSchema(meta); schema != nil {
+			for _, pt := range postTuples {
+				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, schema, pt); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
 			}
-		}
-		if len(parentChanges) > 0 {
-			if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, parentChanges, nil); err != nil {
-				rollbackStmt()
-				return 0, target, nil, err
+			if len(parentChanges) > 0 {
+				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, schema, parentChanges, nil); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
 			}
 		}
 	}

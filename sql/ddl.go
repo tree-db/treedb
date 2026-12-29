@@ -2625,7 +2625,7 @@ func lookupLikeSourceMeta(
 
 func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
-	if meta.Options.RowSchema != nil {
+	if rowSchema := docConstraintsAsTempRowSchema(meta); rowSchema != nil {
 		vecDims := make(map[string]int)
 		if meta.Options.ColumnSidecars != nil {
 			for _, c := range meta.Options.ColumnSidecars.Columns {
@@ -2641,8 +2641,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				}
 			}
 		}
-		cols := make([]ColumnDef, 0, len(meta.Options.RowSchema.Columns))
-		for _, rc := range meta.Options.RowSchema.Columns {
+		cols := make([]ColumnDef, 0, len(rowSchema.Columns))
+		for _, rc := range rowSchema.Columns {
 			typeName, err := rowColumnTypeToSQLType(rc.Type)
 			if err != nil {
 				return nil, err
@@ -3034,6 +3034,11 @@ func execCreateTableAsSelect(
 				optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: "bson"})
 				createStmt.Options = optsCopy
 			}
+		} else if explicitDocFmt == "" && defaultFormat != "" {
+			optsCopy := make([]DDLOption, len(createStmt.Options), len(createStmt.Options)+1)
+			copy(optsCopy, createStmt.Options)
+			optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: string(defaultFormat)})
+			createStmt.Options = optsCopy
 		}
 	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
@@ -7500,7 +7505,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("treedb/sql: referenced table %q does not exist", fk.RefTable)
 			}
 			refMeta := refCol.Meta()
-			refSchema := refMeta.Options.RowSchema
+			refSchema := docConstraintsAsTempRowSchema(refMeta)
 			if refSchema == nil {
 				return fmt.Errorf("treedb/sql: referenced table %q does not have a row schema", fk.RefTable)
 			}

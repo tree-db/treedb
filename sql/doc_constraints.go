@@ -60,7 +60,10 @@ func docConstraintsAsTempRowSchema(meta collections.CollectionMeta) *collections
 	for i, c := range dc.Columns {
 		cols[i] = c.ToRowColumnDef()
 	}
-	return &collections.RowSchema{Columns: cols}
+	return &collections.RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	}
 }
 
 func extractRawJSONFieldBytes(

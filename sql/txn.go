@@ -3662,27 +3662,27 @@ func (c *sqlConn) execUpdateReturningInTx(
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
 	)
-	if hasConstraints && meta.Options.RowSchema != nil {
-		schema := meta.Options.RowSchema
+	constraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && constraintSchema != nil {
 		oldTuples = make([][]query.Value, len(pending))
 		newTuples = make([][]query.Value, len(pending))
 		for i, pu := range pending {
-			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, constraintSchema)
 			if err != nil {
 				return nil, err
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, constraintSchema)
 				if err != nil {
 					return nil, err
 				}
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, nt); err != nil {
 					return nil, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, ot); err != nil {
 					return nil, err
 				}
 				newTuples[i] = ot
@@ -3749,11 +3749,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 				}
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil {
-			schema := meta.Options.RowSchema
+		if hasConstraints && constraintSchema != nil {
 			var parentChanges []parentRowChange
 			for i := range pending {
-				if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, schema, newTuples[i]); err != nil {
+				if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, constraintSchema, newTuples[i]); err != nil {
 					return err
 				}
 				if pending[i].changed {
@@ -3761,7 +3760,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 				}
 			}
 			if len(parentChanges) > 0 {
-				if err := c.enforceParentUpdateFKsInTx(ctx, c.activeTx, stmt.Table, schema, parentChanges, nil); err != nil {
+				if err := c.enforceParentUpdateFKsInTx(ctx, c.activeTx, stmt.Table, constraintSchema, parentChanges, nil); err != nil {
 					return err
 				}
 			}
@@ -3915,11 +3914,11 @@ func (c *sqlConn) execDeleteReturningInTx(
 	}
 	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
 	var deletedTuples [][]query.Value
-	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
-		schema := meta.Options.RowSchema
+	delConstraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && delConstraintSchema != nil && len(pending) > 0 {
 		deletedTuples = make([][]query.Value, 0, len(pending))
 		for _, pd := range pending {
-			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, delConstraintSchema)
 			if err != nil {
 				return nil, err
 			}
@@ -3945,8 +3944,8 @@ func (c *sqlConn) execDeleteReturningInTx(
 				}
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
-			if err := c.enforceParentDeleteFKsInTx(ctx, c.activeTx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+		if hasConstraints && delConstraintSchema != nil && len(actualDeleted) > 0 {
+			if err := c.enforceParentDeleteFKsInTx(ctx, c.activeTx, stmt.Table, delConstraintSchema, actualDeleted, nil); err != nil {
 				return err
 			}
 		}
@@ -5631,27 +5630,27 @@ func execUpdateInTx(
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
 	)
-	if hasConstraints && meta.Options.RowSchema != nil {
-		schema := meta.Options.RowSchema
+	constraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && constraintSchema != nil {
 		oldTuples = make([][]query.Value, len(pending))
 		newTuples = make([][]query.Value, len(pending))
 		for i, pu := range pending {
-			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, constraintSchema)
 			if err != nil {
 				return 0, err
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, constraintSchema)
 				if err != nil {
 					return 0, err
 				}
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, nt); err != nil {
 					return 0, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, constraintSchema, ot); err != nil {
 					return 0, err
 				}
 				newTuples[i] = ot
@@ -5777,11 +5776,10 @@ func execUpdateInTx(
 				affected++
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil {
-			schema := meta.Options.RowSchema
+		if hasConstraints && constraintSchema != nil {
 			var parentChanges []parentRowChange
 			for i := range pending {
-				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, schema, newTuples[i]); err != nil {
+				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, constraintSchema, newTuples[i]); err != nil {
 					return err
 				}
 				if pending[i].changed {
@@ -5789,7 +5787,7 @@ func execUpdateInTx(
 				}
 			}
 			if len(parentChanges) > 0 {
-				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, schema, parentChanges, nil); err != nil {
+				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, constraintSchema, parentChanges, nil); err != nil {
 					return err
 				}
 			}
@@ -6171,11 +6169,11 @@ func execDeleteInTx(
 		return 0, err
 	}
 	var deletedTuples [][]query.Value
-	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
-		schema := meta.Options.RowSchema
+	delConstraintSchema := docConstraintsAsTempRowSchema(meta)
+	if hasConstraints && delConstraintSchema != nil && len(pending) > 0 {
 		deletedTuples = make([][]query.Value, 0, len(pending))
 		for _, pd := range pending {
-			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, delConstraintSchema)
 			if err != nil {
 				return 0, err
 			}
@@ -6203,8 +6201,8 @@ func execDeleteInTx(
 				deletedCount++
 			}
 		}
-		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
-			if err := conn.enforceParentDeleteFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+		if hasConstraints && delConstraintSchema != nil && len(actualDeleted) > 0 {
+			if err := conn.enforceParentDeleteFKsInTx(ctx, tx, stmt.Table, delConstraintSchema, actualDeleted, nil); err != nil {
 				return err
 			}
 		}

@@ -334,7 +334,8 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 		return 0, MapError(err)
 	}
 	meta := col.Meta()
-	schema := meta.Options.RowSchema
+	rowSchema := meta.Options.RowSchema
+	schema := copySchemaForMeta(meta)
 
 	var count int64
 	if spec.format == copyFormatJSON {
@@ -350,7 +351,7 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 				Message: "COPY FORMAT json cannot run inside an implicit transaction from earlier extended-protocol DML; send Sync to finish the pipeline before retrying",
 			}
 		}
-		if schema != nil {
+		if rowSchema != nil {
 			return 0, &PGError{
 				Code:    SQLStateFeatureNotSupported,
 				Message: "COPY FORMAT json requires a document collection",
@@ -364,7 +365,7 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 		}
 		count, err = c.handleCopyJSON(ctx, col, spec)
 	} else if schema != nil {
-		count, err = c.handleCopyRowSchema(ctx, tx, col, schema, spec, extended)
+		count, err = c.handleCopyRowSchema(ctx, tx, col, schema, rowSchema != nil, spec, extended)
 	} else {
 		count, err = c.handleCopyDocument(ctx, tx, col, spec, extended)
 	}
@@ -638,7 +639,25 @@ func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCo
 	return m, nil
 }
 
-func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, col *collections.Collection, schema *collections.RowSchema, spec *copySpec, extended bool) (int64, error) {
+func copySchemaForMeta(meta collections.CollectionMeta) *collections.RowSchema {
+	if meta.Options.RowSchema != nil {
+		return meta.Options.RowSchema
+	}
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
+		return nil
+	}
+	cols := make([]collections.RowColumnDef, len(dc.Columns))
+	for i, c := range dc.Columns {
+		cols[i] = c.ToRowColumnDef()
+	}
+	return &collections.RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	}
+}
+
+func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, col *collections.Collection, schema *collections.RowSchema, hasRowSchema bool, spec *copySpec, extended bool) (int64, error) {
 	mapping, err := buildRowCopyMapping(spec.table, schema, spec.columns)
 	if err != nil {
 		return 0, err
@@ -717,7 +736,7 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, co
 			if err := execCopyRowBatchInTx(ctx, tx, spec.table, schema, mapping, spec.columns, ids, rows); err != nil {
 				return 0, MapError(err)
 			}
-		} else if mapping.hasOmittedDefault {
+		} else if mapping.hasOmittedDefault || !hasRowSchema {
 			db := tdbsql.OpenDB(c.srv.mgr)
 			defer db.Close()
 			localTx, err := db.BeginTx(ctx, nil)

@@ -659,7 +659,7 @@ func (c *connHandler) handleCopyActive(ctx context.Context, sqlStr string, exten
 		return 0, MapError(err)
 	}
 	meta := col.Meta()
-	schema := meta.Options.RowSchema
+	schema := copySchemaForMeta(meta)
 
 	if spec.format == copyFormatJSON {
 		if c.hasExplicitTx() {

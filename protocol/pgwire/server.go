@@ -30,7 +30,7 @@ import (
 
 // Config configures a PostgreSQL Wire Protocol v3 Server.
 type Config struct {
-	// DefaultEngine, when non-empty (e.g. "row", "column", "hybrid", "vector", "document"),
+	// DefaultEngine, when non-empty and not "auto" (e.g. "row", "column", "hybrid", "vector", "document"),
 	// is automatically injected into CREATE TABLE statements that omit an explicit ENGINE clause.
 	DefaultEngine string
 
@@ -2678,8 +2678,11 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 		return s.Select == nil && len(s.Rows) == 1
 	case *tdbsql.UpdateStmt:
 		pkCol := c.uniquePKCol(s.Table)
+		if pkCol == "" {
+			return false
+		}
 		for _, a := range s.Assignments {
-			if a.Column == "_id" || (pkCol != "" && a.Column == pkCol) {
+			if a.Column == "_id" || a.Column == pkCol {
 				return false
 			}
 			// Require blind scalar assignments (literal or bound parameter) so
@@ -2693,16 +2696,37 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 		}
 		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	case *tdbsql.DeleteStmt:
-		return c.whereMatchesBarePK(s.Table, c.uniquePKCol(s.Table), s.Where)
+		pkCol := c.uniquePKCol(s.Table)
+		if pkCol == "" {
+			return false
+		}
+		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	default:
 		return false
 	}
 }
 
 func (c *connHandler) uniquePKCol(table string) string {
+	// Fail closed once search_path has been modified so shadowed relations
+	// (including explicit public.t names flattened by the parser) retain
+	// implicit MVCC transaction protection.
+	if c.searchPathTouched {
+		return ""
+	}
+	meta, ok := c.lookupCollectionMeta(table)
+	if !ok || meta == nil {
+		return ""
+	}
 	pkCol := "_id"
-	if schema := c.lookupRowSchema(table); schema != nil && schema.OrderedPrimaryKeyIDs {
+	if schema := meta.Options.RowSchema; schema != nil && schema.OrderedPrimaryKeyIDs {
 		for _, col := range schema.Columns {
+			if col.PrimaryKey {
+				return col.Name
+			}
+		}
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil && dc.OrderedPrimaryKeyIDs {
+		for _, col := range dc.Columns {
 			if col.PrimaryKey {
 				return col.Name
 			}
@@ -4072,7 +4096,7 @@ func (c *connHandler) promoteLocalSessionForRelease(targetDepth int) {
 
 func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	eng := c.srv.cfg.DefaultEngine
-	if eng == "" || eng == "document" {
+	if eng == "" || eng == "auto" {
 		return sqlStr
 	}
 	lex := tdbsql.NewLexer(sqlStr)
@@ -4081,19 +4105,200 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 		return sqlStr
 	}
 	t2 := lex.Next()
-	if t2.Kind != tdbsql.TokError && (strings.EqualFold(t2.Raw, "TEMP") || strings.EqualFold(t2.Raw, "TEMPORARY")) {
+	for t2.Kind != tdbsql.TokError &&
+		(strings.EqualFold(t2.Raw, "UNLOGGED") || strings.EqualFold(t2.Raw, "LOCAL") ||
+			strings.EqualFold(t2.Raw, "TEMP") || strings.EqualFold(t2.Raw, "TEMPORARY")) {
 		t2 = lex.Next()
 	}
 	if t2.Kind == tdbsql.TokError || !strings.EqualFold(t2.Raw, "TABLE") {
 		return sqlStr
 	}
 
+	parsed, err := tdbsql.ParseUncached(sqlStr)
+	if err != nil {
+		return sqlStr
+	}
+	ct, ok := parsed.(*tdbsql.CreateTableStmt)
+	if !ok {
+		return sqlStr
+	}
+	// Preserve explicit ENGINE clauses and partition parent/child engine selection.
+	if ct.HasEngine || ct.PartitionBy != nil || ct.PartitionOf != nil {
+		return sqlStr
+	}
+	hasDocFormat := false
+	effDocFmt := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat)))
+	for _, opt := range ct.Options {
+		if opt.Key == "document_format" {
+			hasDocFormat = true
+			effDocFmt = strings.ToLower(strings.TrimSpace(opt.Value))
+			break
+		}
+	}
+	if eng == "document" && !shouldInjectDocumentDefaultEngine(ct, effDocFmt) {
+		return sqlStr
+	}
+
+	// Do not pin document_format on CTAS: execCreateTableAsSelect applies
+	// WithDefaultFormat and auto-selects bson for BYTEA or native BSON values.
+	var docFmt string
+	if eng == "document" && ct.AsSelect == nil && !hasDocFormat {
+		switch effDocFmt {
+		case "template-v1", "template_v1", "json", "bson":
+			docFmt = effDocFmt
+		}
+	}
+
+	insertPos, withLParenPos := findCreateTableEngineInsertPos(sqlStr, &lex)
+	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
+	// preceding insertPos is terminated instead of swallowing the injected clause.
+	if docFmt != "" {
+		if withLParenPos >= insertPos {
+			docFmtAssign := "document_format = '" + docFmt + "'"
+			if len(ct.Options) > 0 {
+				docFmtAssign += ", "
+			}
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:withLParenPos+1] + docFmtAssign + sqlStr[withLParenPos+1:]
+		}
+		if withLParenPos < 0 {
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " WITH (document_format = '" + docFmt + "') " + sqlStr[insertPos:]
+		}
+	}
+	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
+}
+
+func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt string) bool {
+	if len(ct.Likes) > 0 || len(ct.Checks) > 0 || len(ct.ForeignKeys) > 0 || len(ct.OrderBy) > 0 {
+		return false
+	}
+	if len(ct.Columns) == 0 {
+		return true
+	}
+	hasDocConstraint := ct.TablePrimaryKey != ""
+	for _, col := range ct.Columns {
+		if len(col.Checks) > 0 || len(col.ForeignKeys) > 0 {
+			return false
+		}
+		if col.GeneratedExpr != "" {
+			return false
+		}
+		if col.Name == "_id" || col.Name == "_doc" || col.Name == "_score" {
+			return false
+		}
+		if !isKnownDocDefaultColType(col) {
+			return false
+		}
+		if len(col.UniqueConstraints) > 0 && isDocUnsupportedUniqueCol(col, effDocFmt) {
+			return false
+		}
+		if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+			hasDocConstraint = true
+		}
+	}
+	if len(ct.UniqueConstraints) > 0 {
+		colByName := make(map[string]tdbsql.ColumnDef, len(ct.Columns))
+		colByFold := make(map[string]tdbsql.ColumnDef, len(ct.Columns))
+		foldAmbiguous := make(map[string]bool, len(ct.Columns))
+		for _, col := range ct.Columns {
+			colByName[col.Name] = col
+			fold := strings.ToLower(col.Name)
+			if _, exists := colByFold[fold]; exists {
+				foldAmbiguous[fold] = true
+			} else {
+				colByFold[fold] = col
+			}
+		}
+		for _, uq := range ct.UniqueConstraints {
+			for i, colName := range uq.Columns {
+				var (
+					col tdbsql.ColumnDef
+					ok  bool
+				)
+				if i < len(uq.QuotedCols) && !uq.QuotedCols[i] {
+					fold := strings.ToLower(colName)
+					if foldAmbiguous[fold] {
+						return false
+					}
+					col, ok = colByFold[fold]
+				} else {
+					col, ok = colByName[colName]
+				}
+				if !ok || isDocUnsupportedUniqueCol(col, effDocFmt) {
+					return false
+				}
+			}
+		}
+	}
+	return hasDocConstraint
+}
+
+func isDocDefaultScalarTypeName(tn string) bool {
+	switch tn {
+	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2",
+		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID",
+		"UBIGINT", "UINT64", "UINT", "UINT32",
+		"DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4",
+		"NUMERIC", "DECIMAL",
+		"BOOL", "BOOLEAN",
+		"TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
+		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY",
+		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownDocDefaultColType(col tdbsql.ColumnDef) bool {
+	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
+	if isDocDefaultScalarTypeName(tn) {
+		return true
+	}
+	switch tn {
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY", "JSON", "JSONB", "VECTOR":
+		return true
+	default:
+		// Conservatively keep ENGINE = row for UUID, arrays, and any DOMAIN or
+		// user-defined type whose underlying storage type is unknown.
+		return false
+	}
+}
+
+func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
+	if col.VectorDims > 0 {
+		return true
+	}
+	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
+	if isDocDefaultScalarTypeName(tn) {
+		return false
+	}
+	switch tn {
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
+		return effDocFmt == "bson"
+	default:
+		// Conservatively keep ENGINE = row for JSON/JSONB, VECTOR, arrays, and
+		// any DOMAIN or user-defined type whose underlying storage type is unknown.
+		return true
+	}
+}
+
+func findCreateTableEngineInsertPos(sqlStr string, lex *tdbsql.Lexer) (insertPos, withLParenPos int) {
 	depth := 0
-	insertPos := len(sqlStr)
+	insertPos = len(sqlStr)
+	withLParenPos = -1
+	expectWithLParen := false
 	for {
 		tok := lex.Next()
 		if tok.Kind == tdbsql.TokError || tok.Kind == tdbsql.TokEOF {
 			break
+		}
+		if expectWithLParen {
+			expectWithLParen = false
+			if depth == 0 && tok.Kind == tdbsql.TokLParen {
+				withLParenPos = tok.Pos
+				depth++
+				continue
+			}
 		}
 		switch tok.Kind {
 		case tdbsql.TokLParen:
@@ -4106,28 +4311,26 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
 			}
+			if depth == 0 {
+				return insertPos, withLParenPos
+			}
 		case tdbsql.TokWith:
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
+			}
+			if depth == 0 {
+				expectWithLParen = true
 			}
 		case tdbsql.TokAs:
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
 			}
 			if depth == 0 {
-				goto done
-			}
-		default:
-			if depth == 0 && strings.EqualFold(tok.Raw, "ENGINE") {
-				// Explicit ENGINE clause already present.
-				return sqlStr
+				return insertPos, withLParenPos
 			}
 		}
 	}
-done:
-	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
-	// preceding insertPos is terminated instead of swallowing the injected clause.
-	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
+	return insertPos, withLParenPos
 }
 
 // --- AST & Schema Metadata Resolution ---

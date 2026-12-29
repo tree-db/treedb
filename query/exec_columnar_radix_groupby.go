@@ -13511,7 +13511,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				var b int64
 				for oi := range keys {
 					if !orderKeyIsTableBacked(oi) {
-						b += ValueApproxBytes(keys[oi])
+						if extra := ValueApproxBytes(keys[oi]) - valueElemSize; extra > 0 {
+							b += extra
+						}
 					}
 				}
 				return b

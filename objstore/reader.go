@@ -83,12 +83,13 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	}
 	vr, _ = unroutedVerifiedRangeBackend(backend)
 	hasVerifier := backendSupportsVerifiedRangeForReader(backend, !primaryOnlyReads(opts.Context), nil, 0)
+	fo := transparentFailoverBackend(backend)
 	isFailover := isFailoverThroughTransparent(backend)
 	if !hasVerifier {
 		rvr = nil
 		vr = nil
 	}
-	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, isFailover: isFailover, key: cleanedKey, size: size, etag: opts.ETag}
+	source := rangeSource{backend: backend, failover: fo, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, isFailover: isFailover, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
 		PrefetchBlocks:      opts.PrefetchBlocks,
@@ -204,6 +205,29 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 	return primarySupportsVerifiedRangeThroughTransparent(b)
 }
 
+func transparentFailoverBackend(b Backend) *FailoverBackend {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return nil
+		}
+		if fb, ok := cur.(*FailoverBackend); ok {
+			return fb
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			return nil
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	fb, _ := cur.(*FailoverBackend)
+	return fb
+}
+
 func isFailoverThroughTransparent(b Backend) bool {
 	cur := b
 	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
@@ -211,6 +235,9 @@ func isFailoverThroughTransparent(b Backend) bool {
 			return false
 		}
 		if _, ok := cur.(*FailoverBackend); ok {
+			return true
+		}
+		if embeddedFailoverBackend(cur) != nil {
 			return true
 		}
 		uw, ok := cur.(transparentBackendUnwrapper)
@@ -223,8 +250,10 @@ func isFailoverThroughTransparent(b Backend) bool {
 		}
 		cur = next
 	}
-	_, ok := cur.(*FailoverBackend)
-	return ok
+	if _, ok := cur.(*FailoverBackend); ok {
+		return true
+	}
+	return embeddedFailoverBackend(cur) != nil
 }
 
 type rangeReadMode uint8
@@ -239,6 +268,7 @@ const (
 // across a backend read.
 type rangeSource struct {
 	backend        Backend
+	failover       *FailoverBackend
 	routedVerified RoutedVerifiedRangeBackend
 	verified       VerifiedRangeBackend
 	hasVerifier    bool
@@ -254,6 +284,7 @@ type rangeSource struct {
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
+	allowRaw := r.mode != rangeModeVerified
 	r.etagMu.Unlock()
 
 	var (
@@ -264,7 +295,21 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		handled    bool
 		verifiedOK bool
 	)
-	if r.routedVerified != nil {
+	if r.failover != nil {
+		// Validate metadata (verified range when supported, or non-atomic
+		// Stat+GetRange on base-only candidates) strictly on the exact
+		// candidate backend that serves the range bytes. This also keeps a
+		// verified mirror available when a base-only primary's circuit opens.
+		data, etag, verified, ferr := r.failover.readRangeForCachedReader(ctx, r.key, startOff, fetchLen, r.size, expectedETag, allowRaw)
+		if ferr != nil {
+			return nil, ferr
+		}
+		raw = data
+		respETag = etag
+		handled = true
+		verifiedOK = verified
+	}
+	if !handled && r.routedVerified != nil {
 		res, verr := r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if !errors.Is(verr, errors.ErrUnsupported) {
 			if verr != nil {
@@ -291,33 +336,20 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		verifiedOK = true
 	}
 	if !handled {
-		// Never downgrade to raw GetRange after verified mode is latched, or
-		// when a snapshot with a verified-range capability is pinned by ETag.
-		// Plain non-failover backends implementing no verified-range capability
-		// preserve legacy GetRange reads even with a nonempty manifest ETag.
-		// On a base-only *FailoverBackend (direct or metered), direct
-		// GetRangeVerified stays fail-closed (ErrUnsupported), while
-		// CachedRangeReaderAt checks Stat.ETag before calling GetRange (note:
-		// non-atomic without VerifiedRangeBackend on primary/fallback).
+		// Never downgrade to raw GetRange after verified mode is latched, when
+		// a snapshot with a verified-range capability is pinned by ETag, or
+		// for an opaque wrapper embedding *FailoverBackend without a
+		// routing-safe verifier (cannot guarantee Stat and GetRange hit the
+		// same replica). Plain non-failover backends preserve legacy GetRange
+		// reads even with a nonempty manifest ETag.
 		r.etagMu.Lock()
-		disallowRaw := r.mode == rangeModeVerified || (r.hasVerifier && (r.etag != "" || expectedETag != ""))
-		pinnedBaseFailover := !disallowRaw && r.isFailover && !r.hasVerifier && expectedETag != ""
+		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.etag != "" || expectedETag != ""))
 		r.etagMu.Unlock()
 		if disallowRaw {
 			if routedErr != nil {
 				return nil, routedErr
 			}
 			return nil, errors.ErrUnsupported
-		}
-		if pinnedBaseFailover {
-			meta, statErr := r.backend.Stat(ctx, r.key)
-			if statErr != nil {
-				return nil, statErr
-			}
-			metaETag := normalizeETag(meta.ETag)
-			if metaETag == "" || !etagsMatch(metaETag, expectedETag) {
-				return nil, fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, metaETag, expectedETag)
-			}
 		}
 		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {

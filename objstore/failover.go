@@ -497,6 +497,109 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 	return resp, useFallback, retErr
 }
 
+var errFailoverTryMirror = errors.New("objstore: failover retry on mirror")
+
+func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, isFallback bool) ([]byte, string, bool, error) {
+	verifiedETag := expectedETag
+	if isFallback {
+		// Mirror AZs may hold distinct ETags for the same immutable object;
+		// verified mirror reads still enforce expectedSize and internal mirror
+		// coherence without rejecting valid cross-AZ ETag formats.
+		verifiedETag = ""
+	}
+	if rvr, ok := b.(RoutedVerifiedRangeBackend); ok {
+		resp, err := rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, verifiedETag)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return resp.Data, resp.ETag, true, err
+		}
+	}
+	if vb, ok := unroutedVerifiedRangeBackend(b); ok {
+		resp, err := vb.GetRangeVerified(ctx, key, offset, length, expectedSize, verifiedETag)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return resp.Data, resp.ETag, true, err
+		}
+	}
+	if !allowRaw {
+		return nil, "", false, errors.ErrUnsupported
+	}
+	if expectedETag != "" {
+		meta, err := b.Stat(ctx, key)
+		if err != nil {
+			return nil, "", false, err
+		}
+		metaETag := normalizeETag(meta.ETag)
+		if metaETag == "" || !etagsMatch(metaETag, expectedETag) {
+			return nil, "", false, fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, key, metaETag, expectedETag)
+		}
+	}
+	data, err := b.GetRange(ctx, key, offset, length)
+	return data, "", false, err
+}
+
+// readRangeForCachedReader serves CachedRangeReaderAt reads by validating
+// metadata (via GetRangeVerified when supported, or non-atomic Stat+GetRange
+// on a base-only candidate when allowRaw is true) strictly on the exact
+// candidate backend that serves the range bytes. Never runs Stat on primary
+// followed by GetRange on fallback.
+func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw bool) ([]byte, string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		pctx, cancel := f.primaryContext(ctx)
+		defer cancel()
+		data, etag, verified, err := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false)
+		if err == nil {
+			f.primaryReads.Add(1)
+		}
+		return data, etag, verified, err
+	}
+	tryPrimary, isProbe := f.acquirePrimaryAttempt()
+	if tryPrimary {
+		pctx, cancel := f.primaryContext(ctx)
+		probeHandled := false
+		data, etag, verified, err := func() ([]byte, string, bool, error) {
+			defer cancel()
+			defer func() {
+				if isProbe && !probeHandled {
+					f.releaseProbe(true)
+				}
+			}()
+			d, e, v, rerr := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false)
+			if errors.Is(rerr, errors.ErrUnsupported) || errors.Is(rerr, ErrRemoteSnapshotStale) {
+				f.releaseProbe(isProbe)
+				probeHandled = true
+				return nil, "", false, rerr
+			}
+			useFallback, retErr := f.shouldFallback(ctx, rerr, isProbe)
+			probeHandled = true
+			if !useFallback {
+				return d, e, v, retErr
+			}
+			return nil, "", false, errFailoverTryMirror
+		}()
+		if !errors.Is(err, errFailoverTryMirror) {
+			if !(errors.Is(err, errors.ErrUnsupported) && f.fallbackOnNotFound && f.fallback != nil) {
+				if err == nil {
+					f.primaryReads.Add(1)
+				}
+				return data, etag, verified, err
+			}
+		}
+	}
+	if f.fallback == nil {
+		return nil, "", false, errors.ErrUnsupported
+	}
+	f.fallbackReads.Add(1)
+	data, _, verified, err := readCandidateRangeForCachedReader(ctx, f.fallback, key, offset, length, expectedSize, expectedETag, allowRaw, true)
+	if err != nil {
+		return nil, "", verified, err
+	}
+	// Never return fallback's ETag so CachedRangeReaderAt does not latch a
+	// fallback ETag that differs from primary.
+	return data, "", verified, nil
+}
+
 func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	if rvr, ok := b.(RoutedVerifiedRangeBackend); ok {
 		resp, err := rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)

@@ -3184,6 +3184,28 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		b.WriteString("])")
 		return b.String()
 	case *resolvedExistsExpr:
+		var b strings.Builder
+		if n.Int64Domain != nil {
+			fmt.Fprintf(&b, "res_ex_dom:%v(", n.Negated)
+			for i, oe := range n.OuterExprs {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+			}
+			fmt.Fprintf(&b, ":[%d:%d:%d:%x:", n.Int64Domain.MinKey(), n.Int64Domain.MaxKey(), n.Int64Domain.Len(), n.Int64Domain.Hash64())
+			first := true
+			n.Int64Domain.ForEach(func(k int64) bool {
+				if !first {
+					b.WriteByte(',')
+				}
+				first = false
+				fmt.Fprintf(&b, "%d", k)
+				return true
+			})
+			b.WriteString("])")
+			return b.String()
+		}
 		var tupleKeys []string
 		for _, bucket := range n.KeySet {
 			for _, tup := range bucket {
@@ -3198,7 +3220,6 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 			}
 		}
 		sort.Strings(tupleKeys)
-		var b strings.Builder
 		fmt.Fprintf(&b, "res_ex:%v(", n.Negated)
 		for i, oe := range n.OuterExprs {
 			if i > 0 {

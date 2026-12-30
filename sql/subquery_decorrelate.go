@@ -253,6 +253,72 @@ func exprIsVolatileForDecorrelate(e Expr) bool {
 	}
 }
 
+// selectHasVolatileDecorrelate reports whether sub contains any volatile
+// expression in its FROM/JOIN/CTE/WHERE/SELECT clauses whose result cannot
+// safely be evaluated once and shared across outer rows.
+func selectHasVolatileDecorrelate(sub *SelectStmt) bool {
+	if sub == nil {
+		return false
+	}
+	for _, cte := range sub.With {
+		if selectHasVolatileDecorrelate(cte.Query) {
+			return true
+		}
+	}
+	if sub.From.Subquery != nil && selectHasVolatileDecorrelate(sub.From.Subquery) {
+		return true
+	}
+	if sub.From.TableFunc != nil {
+		if isVolatileDecorrelateFuncName(sub.From.TableFunc.Name) {
+			return true
+		}
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprIsVolatileForDecorrelate(arg) {
+				return true
+			}
+		}
+	}
+	checkJoin := func(j *JoinClause) bool {
+		if j == nil {
+			return false
+		}
+		if j.Subquery != nil && selectHasVolatileDecorrelate(j.Subquery) {
+			return true
+		}
+		if j.TableFunc != nil {
+			if isVolatileDecorrelateFuncName(j.TableFunc.Name) {
+				return true
+			}
+			for _, arg := range j.TableFunc.Args {
+				if exprIsVolatileForDecorrelate(arg) {
+					return true
+				}
+			}
+		}
+		return exprIsVolatileForDecorrelate(j.OnExpr)
+	}
+	if checkJoin(sub.Join) {
+		return true
+	}
+	for _, ej := range sub.ExtraJoins {
+		if checkJoin(ej) {
+			return true
+		}
+	}
+	if exprIsVolatileForDecorrelate(sub.Where) {
+		return true
+	}
+	for _, item := range sub.Select {
+		if !item.Star && exprIsVolatileForDecorrelate(item.Expr) {
+			return true
+		}
+	}
+	if exprIsVolatileForDecorrelate(sub.Having) {
+		return true
+	}
+	return false
+}
+
 // isNativePushdownOuterExpr reports whether outerExpr can safely be duplicated
 // into `outerExpr IS NOT NULL AND outerExpr IN (...)` / `outerExpr IS NULL OR
 // outerExpr NOT IN (...)` for native columnar execution.
@@ -323,10 +389,25 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 		return nil, err
 	}
 
+	// Do not share volatile inner results across outer rows (each outer row must
+	// draw independently rather than reusing one materialized key set).
+	if selectHasVolatileDecorrelate(sub) {
+		return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+	}
+	for _, e := range innerOnly {
+		if exprIsVolatileForDecorrelate(e) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+		}
+	}
+	for _, ie := range innerCorrExprs {
+		if exprIsVolatileForDecorrelate(ie) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+		}
+	}
+
 	// Project inner correlation keys and push IS NOT NULL + positional GROUP BY
 	// so NULL keys are discarded early and duplicates are collapsed inside the
-	// inner columnar GROUP BY engine. Omit IS NOT NULL for volatile inner key
-	// expressions so they are evaluated once and filtered during hash build.
+	// inner columnar GROUP BY engine.
 	k := len(innerCorrExprs)
 	innerProj := make([]SelectItem, k)
 	innerGroupBy := make([]Expr, k)
@@ -335,9 +416,7 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
-		if !exprIsVolatileForDecorrelate(ie) {
-			whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
-		}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
 	}
 
 	innerCopy := *sub
@@ -1087,7 +1166,16 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 		return unsupported()
 	}
 	for _, ie := range innerCorrExprs {
-		if containsNonWindowAggregate(ie) || exprContainsWindow(ie) {
+		if containsNonWindowAggregate(ie) || exprContainsWindow(ie) || exprIsVolatileForDecorrelate(ie) {
+			return unsupported()
+		}
+	}
+	// Do not share volatile inner results across outer rows.
+	if selectHasVolatileDecorrelate(sub) || exprIsVolatileForDecorrelate(aggFn) {
+		return unsupported()
+	}
+	for _, e := range innerOnly {
+		if exprIsVolatileForDecorrelate(e) {
 			return unsupported()
 		}
 	}
@@ -1105,9 +1193,7 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
-		if !exprIsVolatileForDecorrelate(ie) {
-			whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
-		}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
 	}
 	innerProj[k] = SelectItem{Expr: aggFn, Alias: "__agg_val"}
 

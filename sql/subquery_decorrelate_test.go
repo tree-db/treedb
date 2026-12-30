@@ -817,41 +817,111 @@ func TestSubqueryDecorrelate_ReviewRegressions_NonScalarUUIDAndVolatileInner(t *
 		t.Fatalf("UUID outer vs TEXT inner NOT EXISTS got %v, want [2 3]", gotIDs)
 	}
 
-	// 3. Volatile inner correlation key expression (e.g. using random()):
-	// omitting the duplicate IS NOT NULL WHERE predicate evaluates the key once
-	// while still filtering NULLs in hash-set / map construction.
+	// 3. Volatile inner subqueries (e.g. RANDOM() in WHERE, correlation key, or
+	// aggregate arg) must fail closed with ErrUnsupportedSQL rather than sharing
+	// a single materialized result across outer rows.
 	if _, err := db.Exec(`CREATE TABLE vol_outer (id INT PRIMARY KEY, k INT)`); err != nil {
 		t.Fatalf("create vol_outer: %v", err)
 	}
 	if _, err := db.Exec(`CREATE TABLE vol_inner (id INT PRIMARY KEY, k INT)`); err != nil {
 		t.Fatalf("create vol_inner: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO vol_outer VALUES (1, 10), (2, 20), (3, NULL)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO vol_outer VALUES (1, 10), (2, 10), (3, NULL)`); err != nil {
 		t.Fatalf("insert vol_outer: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO vol_inner VALUES (1, 10), (2, 10), (3, NULL)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO vol_inner VALUES (1, 10), (2, NULL)`); err != nil {
 		t.Fatalf("insert vol_inner: %v", err)
 	}
 
-	var cnt int64
-	if err := db.QueryRow(`
-		SELECT COUNT(*)
-		FROM vol_outer o
-		WHERE EXISTS (
-			SELECT 1 FROM vol_inner i
-			WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k
-		)
-	`).Scan(&cnt); err != nil || cnt != 1 {
-		t.Fatalf("volatile inner EXISTS = (%d, %v), want (1, nil)", cnt, err)
+	volatileQueries := []string{
+		`SELECT o.id FROM vol_outer o WHERE EXISTS (SELECT 1 FROM vol_inner i WHERE i.k = o.k AND RANDOM() < 0.5)`,
+		`SELECT o.id FROM vol_outer o WHERE EXISTS (SELECT 1 FROM vol_inner i WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k)`,
+		`SELECT o.id, (SELECT COUNT(*) FROM vol_inner i WHERE i.k = o.k AND RANDOM() < 0.5) FROM vol_outer o`,
+		`SELECT o.id, (SELECT COUNT(*) FROM vol_inner i WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k) FROM vol_outer o`,
+		`SELECT o.id, (SELECT SUM(i.k + RANDOM()) FROM vol_inner i WHERE i.k = o.k) FROM vol_outer o`,
 	}
-	if err := db.QueryRow(`
-		SELECT (
-			SELECT COUNT(*) FROM vol_inner i
-			WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k
-		)
-		FROM vol_outer o
-		WHERE o.id = 1
-	`).Scan(&cnt); err != nil || cnt != 2 {
-		t.Fatalf("volatile inner correlated scalar COUNT(*) = (%d, %v), want (2, nil)", cnt, err)
+	for _, q := range volatileQueries {
+		if _, err := db.Query(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("volatile inner query %q: got err=%v, want ErrUnsupportedSQL", q, err)
+		}
+	}
+
+	// 4. Distinct Int64DomainSet EXISTS subqueries with identical size (70) and
+	// identical min/max endpoints (1..200) must produce distinct grouping keys in
+	// execMemGroupBy (regression for sql/compiler.go:3186).
+	if _, err := db.Exec(`CREATE TABLE dom_outer (id INT PRIMARY KEY, k INT)`); err != nil {
+		t.Fatalf("create dom_outer: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dom_inner_a (id INT PRIMARY KEY, k INT)`); err != nil {
+		t.Fatalf("create dom_inner_a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dom_inner_b (id INT PRIMARY KEY, k INT)`); err != nil {
+		t.Fatalf("create dom_inner_b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO dom_outer VALUES (1, 1), (2, 2), (3, 3), (4, 999)`); err != nil {
+		t.Fatalf("insert dom_outer: %v", err)
+	}
+	// Populate 70 distinct int64 keys in each inner table (>64 threshold for Int64DomainSet),
+	// with identical min=1, max=200, and 68 shared keys {1, 10..76, 200}, differing only in 2 vs 3!
+	if _, err := db.Exec(`INSERT INTO dom_inner_a VALUES (1, 1), (2, 2), (3, 200)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO dom_inner_b VALUES (1, 1), (2, 3), (3, 200)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 67; i++ {
+		if _, err := db.Exec(fmt.Sprintf(`INSERT INTO dom_inner_a VALUES (%d, %d)`, 4+i, 10+i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`INSERT INTO dom_inner_b VALUES (%d, %d)`, 4+i, 10+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err = db.Query(`
+		WITH o AS (SELECT id, k FROM dom_outer)
+		SELECT
+			o.k,
+			EXISTS (SELECT 1 FROM dom_inner_a a WHERE a.k = o.k) AS in_a,
+			EXISTS (SELECT 1 FROM dom_inner_b b WHERE b.k = o.k) AS in_b,
+			COUNT(*) AS cnt
+		FROM o
+		GROUP BY
+			o.k,
+			EXISTS (SELECT 1 FROM dom_inner_a a WHERE a.k = o.k),
+			EXISTS (SELECT 1 FROM dom_inner_b b WHERE b.k = o.k)
+		ORDER BY o.k
+	`)
+	if err != nil {
+		t.Fatalf("distinct Int64Domain GROUP BY EXISTS: %v", err)
+	}
+	type domRow struct {
+		k        int64
+		inA, inB bool
+		cnt      int64
+	}
+	var domGot []domRow
+	for rows.Next() {
+		var r domRow
+		if err := rows.Scan(&r.k, &r.inA, &r.inB, &r.cnt); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		domGot = append(domGot, r)
+	}
+	_ = rows.Close()
+	wantDom := []domRow{
+		{k: 1, inA: true, inB: true, cnt: 1},
+		{k: 2, inA: true, inB: false, cnt: 1},
+		{k: 3, inA: false, inB: true, cnt: 1},
+		{k: 999, inA: false, inB: false, cnt: 1},
+	}
+	if len(domGot) != len(wantDom) {
+		t.Fatalf("distinct Int64Domain GROUP BY got %+v, want %+v", domGot, wantDom)
+	}
+	for i := range wantDom {
+		if domGot[i] != wantDom[i] {
+			t.Fatalf("distinct Int64Domain GROUP BY row %d got %+v, want %+v", i, domGot[i], wantDom[i])
+		}
 	}
 }

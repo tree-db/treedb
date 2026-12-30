@@ -121,8 +121,10 @@ func planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(
 	return windows, false, nil
 }
 
+var errInsertOnlyRecompressBlocked = errors.New("collections: insert-only recompression singleton exceeds window memory budget")
+
 func formatInsertOnlyBlockedRecompressError(blocked []uint64, maxWindowMemBytes int64) error {
-	return fmt.Errorf("collections: insert-only recompression singleton generation(s)=%v exceed window memory budget %d bytes", blocked, maxWindowMemBytes)
+	return fmt.Errorf("%w: generation(s)=%v exceed %d bytes", errInsertOnlyRecompressBlocked, blocked, maxWindowMemBytes)
 }
 
 func planInsertOnlyCompactionMergeWindowsWithBlocked(

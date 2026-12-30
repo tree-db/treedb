@@ -412,9 +412,11 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 				partCompactionNeeded = len(preEvolGens) > 0
 			}
 			if !partCompactionNeeded {
-				windows, blocked, hasMut, err := c.planInsertOnlyCompactionMergeWindowsForStateWithBlocked(state, ColumnStoreCompactOptions{
+				compactOpts := ColumnStoreCompactOptions{
 					MergeInsertOnlyParts: true,
-				})
+				}
+				applyColumnStoreCompactionCompressionDefaults(state.cfg, &compactOpts)
+				windows, blocked, hasMut, err := c.planInsertOnlyCompactionMergeWindowsForStateWithBlocked(state, compactOpts)
 				if err != nil {
 					return typedStorageManifestSummary{}, err
 				}
@@ -895,6 +897,7 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 
 	var allSuperseded []ColumnAssetRef
 	var loadedVectorIndexes []string
+	var partialBlockedErr error
 
 	if stats.PartCompactionNeeded {
 		loadedVectorIndexes, err = c.builtColumnGraphVectorIndexNames(ctx)
@@ -905,10 +908,21 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 			MergeInsertOnlyParts: true,
 		}, rewriteLockTimeout)
 		if err != nil {
-			return stats, err
+			if errors.Is(err, errInsertOnlyRecompressBlocked) {
+				stats.PartsCompacted = compactStats.Compacted
+				stats.RemainingPartCompactionDebt = true
+				allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
+				if !compactStats.Compacted {
+					return stats, err
+				}
+				partialBlockedErr = err
+			} else {
+				return stats, err
+			}
+		} else {
+			stats.PartsCompacted = compactStats.Compacted
+			allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
 		}
-		stats.PartsCompacted = compactStats.Compacted
-		allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
 	}
 
 	// When called from autonomous background maintenance (skipStandaloneGC=true)
@@ -1122,23 +1136,29 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 	}
 
 	if skipStandaloneGC {
+		if partialBlockedErr != nil {
+			return stats, partialBlockedErr
+		}
 		return stats, nil
 	}
 
 	after, err := c.planTypedStorageCompaction(ctx)
 	if err != nil {
+		if partialBlockedErr != nil {
+			return stats, partialBlockedErr
+		}
 		return stats, err
 	}
 	stats.MutationPartsAfter = after.MutationPartsBefore
 	stats.LivePartsAfter = after.LivePartsBefore
-	stats.RemainingPartCompactionDebt = after.PartCompactionNeeded
+	stats.RemainingPartCompactionDebt = after.PartCompactionNeeded || partialBlockedErr != nil
 	stats.RemainingRewriteSegments = after.RewriteEligibleSegments
 	stats.RemainingRewriteBytes = after.RewriteReclaimableBytes
 	stats.RemainingGCSegments = after.GCReclaimableSegmentsBefore
 	stats.RemainingGCBytes = after.GCReclaimableBytesBefore
 	stats.RemoteImmutableSkippedSegments = after.RemoteImmutableSkippedSegments
 	stats.RemoteImmutableSkippedBytes = after.RemoteImmutableSkippedBytes
-	return stats, nil
+	return stats, partialBlockedErr
 }
 
 func checkpointBackendAllowingStaleCleanupProof(db *backenddb.DB) error {
@@ -1547,9 +1567,11 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					break
 				}
 				if err != nil {
-					if isLocalDeadlineOnlyError(ctx, err) {
+					if isLocalDeadlineOnlyError(ctx, err) || errors.Is(err, errInsertOnlyRecompressBlocked) {
 						typedSkipVector = true
-						m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+						if isLocalDeadlineOnlyError(ctx, err) {
+							m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+						}
 						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseCompaction, meta.Name)
 						if tsStats.Enabled && tsMutated {
 							didWork = true

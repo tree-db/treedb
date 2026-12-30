@@ -13828,15 +13828,15 @@ func typedColumnAdapterDecodeGranuleMiss(
 	if !field.Nullable {
 		switch field.ValueType {
 		case ColumnStoreValueInt64:
-			owned := make([]int64, 0, block.Descriptor.RowCount)
-			vals, err := scratch.reader.DecodeInt64Into(owned, granule)
+			vals, err := scratch.reader.DecodeInt64Into(scratch.i64Scratch[:0], granule)
 			if err != nil {
 				return nil, err
 			}
+			scratch.i64Scratch = vals
 			if len(vals) != block.Descriptor.RowCount {
 				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, len(vals))
 			}
-			entry = newColumnBlockCachedInt64GranuleWithPolicy(vals, nil, nil, cache.shouldCompact32Bit())
+			entry = newColumnBlockCachedInt64GranuleFromScratch(vals, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueString:
 			codes, err := scratch.reader.DecodeLowCardinalityCodesInto(scratch.u32Scratch[:0], partCol.Definition, granule)
@@ -13960,21 +13960,23 @@ func typedColumnAdapterDecodeGranuleMiss(
 
 		switch field.ValueType {
 		case ColumnStoreValueInt64:
-			owned := make([]int64, n)
-			for j, raw := range dVals {
-				if !dDefs[j] && !dNulls[j] {
-					owned[j] = raw
+			if !allValid {
+				for j := 0; j < n; j++ {
+					if dDefs[j] || dNulls[j] {
+						dVals[j] = 0
+					}
 				}
 			}
-			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, valid, missing, cache.shouldCompact32Bit())
+			entry = newColumnBlockCachedInt64GranuleFromScratch(dVals, valid, missing, cache.shouldCompact32Bit())
 		case ColumnStoreValueString:
-			owned := make([]int64, n)
-			for j, raw := range dVals {
-				if !dDefs[j] && !dNulls[j] {
-					owned[j] = raw
+			if !allValid {
+				for j := 0; j < n; j++ {
+					if dDefs[j] || dNulls[j] {
+						dVals[j] = 0
+					}
 				}
 			}
-			entry = newColumnBlockCachedDictCodesGranule(owned, valid, missing)
+			entry = newColumnBlockCachedDictCodesGranuleFromScratch(dVals, valid, missing)
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			owned := make([]float64, n)
 			isF32 := field.ValueType == ColumnStoreValueFloat32

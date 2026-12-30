@@ -332,19 +332,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		val = b.row[slot]
 	}
 	if len(subParts) > 0 {
-		isDocBacked := b.left.isSyntheticRawDocCol(slot)
-		if !isDocBacked {
-			if len(id.Parts) >= 2 {
-				if _, hasSyn := b.left.resolveSyntheticDocSlot(id.Parts[0]); hasSyn {
-					isDocBacked = true
-				}
-			}
-			if !isDocBacked && len(id.Parts) >= 2 && !b.left.rootAliases[id.Parts[0]] {
-				if _, hasSyn := b.left.resolveSyntheticDocSlot(""); hasSyn {
-					isDocBacked = true
-				}
-			}
-		}
+		isDocBacked := b.left.isDocBackedCol(slot)
 		if (val.Kind == query.KindBytes || (!isDocBacked && val.Kind == query.KindString)) && len(val.Bytes) > 0 {
 			dec := json.NewDecoder(bytes.NewReader(val.Bytes))
 			dec.UseNumber()

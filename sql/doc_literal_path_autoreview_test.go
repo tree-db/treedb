@@ -4132,5 +4132,90 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if latDerivedV != 7 {
 			t.Fatalf("LATERAL derived JSONB l.payload.v = %d, want 7", latDerivedV)
 		}
+
+		// 14q. Autoreview regressions:
+		//   (1) Missing quoted UNNEST("a.b") in materialized path must NOT split
+		//       and expand nested a.b (matches native UNNEST).
+		//   (2) Materialized BSON UNNEST(arr."0".items) with window function
+		//       matches native canonical numeric array index traversal.
+		//   (3) Compound predicate payload.x = 7 parses derived JSON-text slot
+		//       even when joined with a document source whose own string field
+		//       remains opaque.
+		//   (4) JSON_EXTRACT(d, '$.payload.x') and JSON_EXTRACT(d.payload, '$.x')
+		//       both parse JSON text in a derived row while document string fields
+		//       remain opaque.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_nested_ab_doc",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_nested_ab_doc: %v", err)
+		}
+		nabCol, _ := mgr.OpenCollection("ar6552_nested_ab_doc")
+		if _, err := nabCol.Insert([]byte("n1"), []byte(`{"id":1,"a":{"b":[10,20]},"s":"{\"x\":7}"}`)); err != nil {
+			t.Fatalf("Insert ar6552_nested_ab_doc: %v", err)
+		}
+		var quotedMissingNative, quotedMissingWin int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar6552_nested_ab_doc, UNNEST("a.b") AS e`).Scan(&quotedMissingNative); err != nil {
+			t.Fatalf("native UNNEST(\"a.b\") missing literal: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER () AS rn, e FROM ar6552_nested_ab_doc, UNNEST("a.b") AS e) AS q`).Scan(&quotedMissingWin); err != nil {
+			t.Fatalf("window UNNEST(\"a.b\") missing literal: %v", err)
+		}
+		if quotedMissingNative != 0 || quotedMissingWin != 0 {
+			t.Fatalf("missing quoted UNNEST(\"a.b\") got native=%d window=%d, want 0/0", quotedMissingNative, quotedMissingWin)
+		}
+
+		// BSON numeric array index parity between native and window/materialized UNNEST.
+		var bsonWinSum int64
+		if err := db.QueryRow(`SELECT SUM(u) FROM (SELECT ROW_NUMBER() OVER () AS rn, u FROM ar6552_bson_legacy_num, UNNEST(arr."0".items) AS u) AS q`).Scan(&bsonWinSum); err != nil {
+			t.Fatalf("window BSON UNNEST(arr.\"0\".items): %v", err)
+		}
+		if bsonWinSum != 15 {
+			t.Fatalf("window BSON UNNEST(arr.\"0\".items) sum = %d, want 15", bsonWinSum)
+		}
+
+		// Derived JSON-text slot joined with document source: derived payload.x = 7 matches
+		// while document string s.x remains opaque (NULL).
+		var joinedDerivedHits, joinedDocStrHits int64
+		if err := db.QueryRow(`
+			SELECT COUNT(*)
+			FROM (SELECT 1 AS id, '{"x":7}' AS payload) AS d
+			JOIN ar6552_nested_ab_doc AS t ON d.id = t.id
+			WHERE payload.x = 7
+		`).Scan(&joinedDerivedHits); err != nil {
+			t.Fatalf("joined derived payload.x = 7: %v", err)
+		}
+		if joinedDerivedHits != 1 {
+			t.Fatalf("joined derived payload.x = 7 got %d, want 1", joinedDerivedHits)
+		}
+		if err := db.QueryRow(`
+			SELECT COUNT(*)
+			FROM (SELECT 1 AS id, '{"x":7}' AS payload) AS d
+			JOIN ar6552_nested_ab_doc AS t ON d.id = t.id
+			WHERE s.x = 7
+		`).Scan(&joinedDocStrHits); err != nil {
+			t.Fatalf("joined doc string s.x = 7: %v", err)
+		}
+		if joinedDocStrHits != 0 {
+			t.Fatalf("joined doc string s.x = 7 got %d, want 0 (doc string must remain opaque)", joinedDocStrHits)
+		}
+
+		// JSON_EXTRACT(d, '$.payload.x') and JSON_EXTRACT(d.payload, '$.x') both return 7
+		// for derived rows, while document string field t.s remains opaque.
+		var exRow, exCol int64
+		var exDocStr stdsql.NullInt64
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(d, '$.payload.x'), JSON_EXTRACT(d.payload, '$.x'), t.s.x + 0
+			FROM (SELECT 1 AS id, '{"x":7}' AS payload) AS d
+			JOIN ar6552_nested_ab_doc AS t ON d.id = t.id
+		`).Scan(&exRow, &exCol, &exDocStr); err != nil {
+			t.Fatalf("JSON_EXTRACT derived row vs col vs doc string: %v", err)
+		}
+		if exRow != 7 || exCol != 7 || exDocStr.Valid {
+			t.Fatalf("JSON_EXTRACT got row=%d col=%d docStr=%+v, want (7, 7, NULL)", exRow, exCol, exDocStr)
+		}
 	})
 }

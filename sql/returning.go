@@ -336,6 +336,7 @@ func attachFromColsForReturning(
 		hidden:               outHidden,
 		syntheticDocCols:     joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
 		syntheticDocSlots:    joinedSynDocSlots,
+		docBackedCols:        joinColumnMetadata(targetTbl.docBackedCols, fromTbl.docBackedCols, nTarget, nFrom),
 		asPGArrayCols:        outAsPGArrayCols,
 		colIndex:             colIdx,
 		qualIndex:            qualIdx,

@@ -5244,12 +5244,14 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	}
 	ownedID := tx.cloneDocBytesLocked(id)
 	ownedDoc := tx.cloneDocBytesLocked(document)
-	tx.stageWriteLocked(st, txnStagedWrite{
+	if err := tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		changeOp: txnChangeOpInsert,
 		docID:    ownedID,
 		document: ownedDoc,
-	})
+	}); err != nil {
+		return nil, err
+	}
 	return append([]byte(nil), ownedID...), nil
 }
 
@@ -5439,7 +5441,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 				tx.rebaseSetSeq++
 			}
 		}
-		if prev, hadPrev := st.staged.setWriteAndBaselineBytes(ownedID, txnStagedWrite{
+		prev, hadPrev, err := st.staged.setWriteAndBaselineBytes(ownedID, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: txnChangeOpInsert,
 			docID:    ownedID,
@@ -5447,7 +5449,11 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		}, txnSnapBaseline{
 			existed: false,
 			baseSeq: tx.startSeq,
-		}, captureBaseline); hadPrev && prev.rebaseBatch != nil {
+		}, captureBaseline)
+		if err != nil {
+			return err
+		}
+		if hadPrev && prev.rebaseBatch != nil {
 			st.indexedRebaseCount--
 			tx.rebaseSetSeq++
 		}
@@ -5496,12 +5502,14 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 		return false, err
 	}
-	tx.stageWriteLocked(st, txnStagedWrite{
+	if err := tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		changeOp: txnChangeOpReplace,
 		docID:    tx.cloneDocBytesLocked(id),
 		document: tx.cloneDocBytesLocked(document),
-	})
+	}); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -5739,11 +5747,13 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 			if p.baselineFound {
 				bdoc = p.baselineDoc
 			}
-			st.staged.captureBaselineBytes(ownedID, txnSnapBaseline{
+			if _, err := st.staged.captureBaselineBytes(ownedID, txnSnapBaseline{
 				existed: p.baselineFound,
 				baseSeq: tx.startSeq,
 				doc:     bdoc,
-			})
+			}); err != nil {
+				return replaced, err
+			}
 		}
 		if !p.exists {
 			continue
@@ -5762,12 +5772,14 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 			ownedDoc = tx.cloneDocBytesLocked(srcDoc)
 		}
 
-		tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
+		if err := tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: txnChangeOpReplace,
 			docID:    ownedID,
 			document: ownedDoc,
-		})
+		}); err != nil {
+			return replaced, err
+		}
 	}
 	if len(st.reads) > txnCollectionStatePoolMaxMapLen {
 		st.oversizedMaps |= txnStateOversizedReads
@@ -5874,15 +5886,19 @@ func (tx *Transaction) updateCore(collectionName string, id []byte, update func(
 			return true, false, err
 		}
 	} else {
-		tx.captureSnapshotBaselineWithDocLocked(st, ownedKey, true, priorDoc)
+		if err := tx.captureSnapshotBaselineWithDocLocked(st, ownedKey, true, priorDoc); err != nil {
+			return true, false, err
+		}
 	}
-	tx.stageWriteWithKeyLocked(st, ownedKey, txnStagedWrite{
+	if err := tx.stageWriteWithKeyLocked(st, ownedKey, txnStagedWrite{
 		op:            txnOpPut,
 		changeOp:      txnChangeOpUpdate,
 		docID:         ownedID,
 		document:      tx.cloneDocBytesLocked(replacement),
 		priorDocument: priorDoc,
-	})
+	}); err != nil {
+		return true, false, err
+	}
 	return true, true, nil
 }
 
@@ -6033,16 +6049,22 @@ func (tx *Transaction) stageReadCommittedRebase(
 				return true, false, err
 			}
 		} else {
-			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+			if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+				return true, false, err
+			}
 		}
-		tx.stageWriteLocked(st, txnStagedWrite{
+		if err := tx.stageWriteLocked(st, txnStagedWrite{
 			op: txnOpPut, changeOp: txnChangeOpUpdate, docID: ownedID,
 			document: stageNewDoc(), priorDocument: priorDoc,
-		})
+		}); err != nil {
+			return true, false, err
+		}
 		return true, true, nil
 	}
 	if !hasPrev {
-		tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+		if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+			return true, false, err
+		}
 	}
 	w := txnStagedWrite{
 		op:               txnOpPut,
@@ -6096,7 +6118,9 @@ func (tx *Transaction) stageReadCommittedRebase(
 	if hasPrev && prevWrite.rebaseBatch != nil {
 		st.indexedRebaseCount--
 	}
-	st.staged.setWriteBytes(ownedID, w)
+	if _, _, err := st.staged.setWriteBytes(ownedID, w); err != nil {
+		return true, false, err
+	}
 	st.rebases[docKey] = nextRebase
 	if st.staged.len() > txnCollectionStatePoolMaxMapLen {
 		st.oversizedMaps |= txnStateOversizedStaged
@@ -6333,15 +6357,19 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 				}
 			} else {
 				priorDoc = copyIntoInputSlab(current, len(ids)-i)
-				tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+				if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+					return matched, err
+				}
 			}
-			tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
+			if err := tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
 				op:            txnOpPut,
 				changeOp:      txnChangeOpUpdate,
 				docID:         ownedID,
 				document:      stageNewDoc(),
 				priorDocument: priorDoc,
-			})
+			}); err != nil {
+				return matched, err
+			}
 			continue
 		}
 
@@ -6368,7 +6396,9 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 			priorDoc = current
 		} else {
 			priorDoc = copyIntoInputSlab(current, len(ids)-i)
-			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+			if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+				return matched, err
+			}
 		}
 
 		w := txnStagedWrite{
@@ -6423,7 +6453,9 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 		if hasPrev && prevWrite.rebaseBatch != nil {
 			st.indexedRebaseCount--
 		}
-		st.staged.setWriteBytes(ownedID, w)
+		if _, _, err := st.staged.setWriteBytes(ownedID, w); err != nil {
+			return matched, err
+		}
 		st.rebases[docKey] = nextRebase
 		st.hasWrites = true
 		tx.deleteLockedReadCacheLocked(st, docKey)
@@ -6656,15 +6688,19 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 				}
 			} else {
 				priorDoc = copyIntoInputSlab(current)
-				tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+				if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+					return matched, err
+				}
 			}
-			tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
+			if err := tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
 				op:            txnOpPut,
 				changeOp:      txnChangeOpUpdate,
 				docID:         ownedID,
 				document:      stageNewDoc(),
 				priorDocument: priorDoc,
-			})
+			}); err != nil {
+				return matched, err
+			}
 			continue
 		}
 
@@ -6694,7 +6730,9 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 			priorDoc = current
 		} else {
 			priorDoc = copyIntoInputSlab(current)
-			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+			if err := tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc); err != nil {
+				return matched, err
+			}
 		}
 
 		w := txnStagedWrite{
@@ -6749,13 +6787,17 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 			if hasPrev && prevWrite.rebaseBatch != nil {
 				st.indexedRebaseCount--
 			}
-			st.staged.setWriteBytes(ownedID, w)
+			if _, _, err := st.staged.setWriteBytes(ownedID, w); err != nil {
+				return matched, err
+			}
 			st.rebases[docKey] = nextRebase
 		} else {
 			w.noopRebase = !chg
 			w.rebaseBatch = batchHandle
 			w.rebaseBatchIdx = int32(i)
-			st.staged.setWriteBytes(ownedID, w)
+			if _, _, err := st.staged.setWriteBytes(ownedID, w); err != nil {
+				return matched, err
+			}
 			st.indexedRebaseCount++
 		}
 		st.hasWrites = true
@@ -6796,10 +6838,12 @@ func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
 	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 		return false, err
 	}
-	tx.stageWriteLocked(st, txnStagedWrite{
+	if err := tx.stageWriteLocked(st, txnStagedWrite{
 		op:    txnOpDelete,
 		docID: tx.cloneDocBytesLocked(id),
-	})
+	}); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -7140,11 +7184,19 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				if found {
 					cachedDoc = tx.cloneDocBytesLocked(doc)
 				}
-				st.staged.putBaselineString(key.docID, txnSnapBaseline{
+				if err := st.staged.putBaselineString(key.docID, txnSnapBaseline{
 					existed: found,
 					baseSeq: tx.startSeq,
 					doc:     cachedDoc,
-				})
+				}); err != nil {
+					if prev, existed := tx.rowLocks[key]; !existed {
+						tx.releaseOneRowLockLocked(tbl, key)
+					} else {
+						tbl.restoreMode(tx, key, prev)
+					}
+					tx.mu.Unlock()
+					return false, nil, false, false, err
+				}
 				if !found {
 					tx.deleteLockedReadCacheLocked(st, key.docID)
 					// Row was deleted before we acquired the lock; release any
@@ -7530,11 +7582,19 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					if found {
 						cachedDoc = cloneBaselineDoc(doc)
 					}
-					st.staged.putBaselineString(docKey, txnSnapBaseline{
+					if err := st.staged.putBaselineString(docKey, txnSnapBaseline{
 						existed: found,
 						baseSeq: tx.startSeq,
 						doc:     cachedDoc,
-					})
+					}); err != nil {
+						if !hadLock {
+							tx.releaseOneRowLockLocked(tbl, key)
+						} else {
+							tbl.restoreMode(tx, key, prevMode)
+						}
+						tx.mu.Unlock()
+						return entries, anyRefreshed, err
+					}
 					if !found {
 						tx.deleteLockedReadCacheLocked(st, docKey)
 						if !hadLock {
@@ -7594,11 +7654,19 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 								if found {
 									ownedDoc = cloneBaselineDoc(doc)
 								}
-								st.staged.captureBaselineBytes(id, txnSnapBaseline{
+								if _, err := st.staged.captureBaselineBytes(id, txnSnapBaseline{
 									existed: found,
 									baseSeq: tx.startSeq,
 									doc:     ownedDoc,
-								})
+								}); err != nil {
+									if !hadLock {
+										tx.releaseOneRowLockLocked(tbl, key)
+									} else {
+										tbl.restoreMode(tx, key, prevMode)
+									}
+									tx.mu.Unlock()
+									return entries, anyRefreshed, err
+								}
 							}
 						}
 					}
@@ -7852,11 +7920,13 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 		return err
 	}
-	tx.stageWriteLocked(st, txnStagedWrite{
+	if err := tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		docID:    tx.cloneDocBytesLocked(id),
 		document: tx.cloneDocBytesLocked(document),
-	})
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -8478,6 +8548,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	}
 
 	sp := savepoints[idx]
+	var restoreErr error
 	tx.retainColsLocked(func(colName string, st *txnCollectionState) bool {
 		tx.clearLockedReadCacheLocked(st)
 		if saved, ok := sp.collections[colName]; ok {
@@ -8517,19 +8588,22 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 					}
 				}
 			}
-			st.staged.restoreFromSavepoint(saved.staged, func(docKey string) bool {
+			if err := st.staged.restoreFromSavepoint(saved.staged, func(docKey string) bool {
 				if tx.rowLocks != nil {
 					if _, locked := tx.rowLocks[txnKeyID{collection: colName, docID: docKey}]; locked {
 						return true
 					}
 				}
-				if tx.opts.TrackReadSet && st.reads != nil {
+				if tx.shouldTrackReadsLocked() && st.reads != nil {
 					if _, tracked := st.reads[docKey]; tracked {
 						return true
 					}
 				}
 				return false
-			})
+			}); err != nil {
+				restoreErr = err
+				return true
+			}
 			if st.staged.oversized || cap(st.staged.entries) > txnCollectionStatePoolMaxMapLen {
 				st.oversizedMaps |= txnStateOversizedStaged
 			} else {
@@ -8572,19 +8646,22 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				putTxnCollectionState(st)
 				return false
 			}
-			st.staged.restoreFromSavepoint(nil, func(docKey string) bool {
+			if err := st.staged.restoreFromSavepoint(nil, func(docKey string) bool {
 				if tx.rowLocks != nil {
 					if _, locked := tx.rowLocks[txnKeyID{collection: colName, docID: docKey}]; locked {
 						return true
 					}
 				}
-				if tx.opts.TrackReadSet && st.reads != nil {
+				if tx.shouldTrackReadsLocked() && st.reads != nil {
 					if _, tracked := st.reads[docKey]; tracked {
 						return true
 					}
 				}
 				return false
-			})
+			}); err != nil {
+				restoreErr = err
+				return true
+			}
 			st.rebases = nil
 			st.oversizedMaps &^= txnStateOversizedRebases
 			if !st.staged.oversized && cap(st.staged.entries) <= txnCollectionStatePoolMaxMapLen {
@@ -8606,6 +8683,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	tx.forceFullRefresh = true
 	tx.rebaseSetSeq++
 	tx.recomputeActiveTxnSeqLocked()
+	if restoreErr != nil {
+		return restoreErr
+	}
 	return nil
 }
 
@@ -9468,31 +9548,34 @@ func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool,
 	return found, err
 }
 
-func (tx *Transaction) captureSnapshotBaselineWithDocCapLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte, initCap int) {
+func (tx *Transaction) captureSnapshotBaselineWithDocCapLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte, initCap int) error {
 	if st.stagedCreated || st.stagedDropped {
-		return
+		return nil
 	}
 	if !st.staged.isAllocated() {
 		st.ensureStagedTable(initCap)
 	} else if st.staged.hasBaselineString(key) {
-		return
+		return nil
 	}
 	var doc []byte
 	if found {
 		doc = ownedDoc
 	}
-	st.staged.captureBaselineString(key, txnSnapBaseline{
+	if _, err := st.staged.captureBaselineString(key, txnSnapBaseline{
 		existed: found,
 		baseSeq: tx.startSeq,
 		doc:     doc,
-	})
+	}); err != nil {
+		return err
+	}
 	if st.staged.len() > txnCollectionStatePoolMaxMapLen {
 		st.oversizedMaps |= txnStateOversizedStaged
 	}
+	return nil
 }
 
-func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
-	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, ownedDoc, tx.stagedWriteHintLocked(st.name, 8))
+func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) error {
+	return tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, ownedDoc, tx.stagedWriteHintLocked(st.name, 8))
 }
 
 func (tx *Transaction) captureSnapshotBaselineWithKeyCapLocked(st *txnCollectionState, id []byte, key string, initCap int) error {
@@ -9510,8 +9593,7 @@ func (tx *Transaction) captureSnapshotBaselineWithKeyCapLocked(st *txnCollection
 	if found {
 		doc = tx.cloneDocBytesLocked(raw)
 	}
-	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, doc, initCap)
-	return nil
+	return tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, doc, initCap)
 }
 
 func (tx *Transaction) captureSnapshotBaselineCapLocked(st *txnCollectionState, id []byte, initCap int) error {
@@ -9542,11 +9624,11 @@ func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
 	tx.recordReadWithKeyLocked(st, id, string(id))
 }
 
-func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite) {
-	tx.stageWriteWithKeyLocked(st, unsafeStringFromBytes(w.docID), w)
+func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite) error {
+	return tx.stageWriteWithKeyLocked(st, unsafeStringFromBytes(w.docID), w)
 }
 
-func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key string, w txnStagedWrite) {
+func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key string, w txnStagedWrite) error {
 	st.ensureStagedTable(tx.stagedWriteHintLocked(st.name, 4))
 	if len(st.rebases) > 0 {
 		if _, had := st.rebases[key]; had {
@@ -9557,7 +9639,10 @@ func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key strin
 			tx.rebaseSetSeq++
 		}
 	}
-	idx, _ := st.staged.upsertEntryString(key)
+	idx, _, err := st.staged.upsertEntryString(key)
+	if err != nil {
+		return err
+	}
 	e := &st.staged.entries[idx]
 	if e.hasWrite {
 		prev := e.write
@@ -9583,6 +9668,7 @@ func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key strin
 	}
 	st.hasWrites = true
 	tx.deleteLockedReadCacheLocked(st, key)
+	return nil
 }
 
 func (tx *Transaction) hasSerializableScanLocked() bool {
@@ -12498,22 +12584,26 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 			return err
 		}
-		tx.stageWriteLocked(st, txnStagedWrite{
+		if err := tx.stageWriteLocked(st, txnStagedWrite{
 			op:       txnOpDelete,
 			changeOp: txnChangeOpDelete,
 			docID:    id,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	for _, rec := range docs {
 		if err := tx.captureSnapshotBaselineLocked(st, rec.ID); err != nil {
 			return err
 		}
-		tx.stageWriteLocked(st, txnStagedWrite{
+		if err := tx.stageWriteLocked(st, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: txnChangeOpReplace,
 			docID:    tx.cloneDocBytesLocked(rec.ID),
 			document: tx.cloneDocBytesLocked(rec.Document),
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

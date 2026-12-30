@@ -48,12 +48,15 @@ func TestTxnStagedTable_SortedUnsortedOverwriteAndPoolReset(t *testing.T) {
 	// Overwriting an existing key MUST update in place, preserve its original
 	// baseline, keep strictlySorted == true, and NOT allocate buckets.
 	tbl.captureBaselineBytes([]byte("k-0001"), txnSnapBaseline{existed: false, baseSeq: 999})
-	prev, hadPrev := tbl.setWriteBytes([]byte("k-0001"), txnStagedWrite{
+	prev, hadPrev, err := tbl.setWriteBytes([]byte("k-0001"), txnStagedWrite{
 		op:       txnOpPut,
 		changeOp: txnChangeOpUpdate,
 		docID:    []byte("k-0001"),
 		document: []byte(`{"i":101}`),
 	})
+	if err != nil {
+		t.Fatalf("setWriteBytes overwrite: %v", err)
+	}
 	if !hadPrev || string(prev.document) != `{"i":1}` {
 		t.Fatalf("overwrite prev mismatch: hadPrev=%v prev=%q", hadPrev, prev.document)
 	}
@@ -534,6 +537,239 @@ func TestTxnStagedTable_BucketRetentionAndArenaKeyIsolation(t *testing.T) {
 		if got != wantOrder[i] {
 			t.Fatalf("sorted[%d] = %q, want %q", i, got, wantOrder[i])
 		}
+	}
+}
+
+func TestTxnStagedTable_PooledBucketsResliceClearsStale(t *testing.T) {
+	var tbl txnStagedTable
+	tbl.ensure(32, nil, nil, nil)
+	if len(tbl.buckets) < 64 {
+		t.Fatalf("expected buckets len >= 64, got %d", len(tbl.buckets))
+	}
+	// Populate enough entries to scatter non-zero tagged entries throughout buckets[0:64].
+	for i := 0; i < 24; i++ {
+		k := []byte(fmt.Sprintf("stale-bucket-%03d", i))
+		if _, _, err := tbl.setWriteBytes(k, txnStagedWrite{op: txnOpPut, docID: append([]byte(nil), k...)}); err != nil {
+			t.Fatalf("setWriteBytes(%s): %v", k, err)
+		}
+	}
+	// Delete down to 6 live entries and compact so rehash shrinks len(buckets)
+	// (e.g. to 16) without shrinking cap(buckets) (64), leaving stale values in [len:cap].
+	for i := 6; i < 24; i++ {
+		tbl.deleteWriteBytes([]byte(fmt.Sprintf("stale-bucket-%03d", i)))
+	}
+	tbl.compact()
+	if cap(tbl.buckets) < 64 || len(tbl.buckets) >= cap(tbl.buckets) {
+		t.Fatalf("expected shrunk len < cap >= 64 after compact, got len=%d cap=%d", len(tbl.buckets), cap(tbl.buckets))
+	}
+	// Return to pool (resetForPool only clears [:len(buckets)]) and reuse with a
+	// larger initCap so ensure reslices pooledBuckets[:needBuckets] past old len.
+	pe, pb, pa := tbl.resetForPool(false, nil, nil, nil)
+	if cap(pb) < 64 {
+		t.Fatalf("expected pooled buckets cap >= 64, got %d", cap(pb))
+	}
+	var reused txnStagedTable
+	_, _, usedBuckets, _ := reused.ensure(32, pe, pb, pa)
+	if !usedBuckets {
+		t.Fatalf("expected ensure to reuse pooled buckets")
+	}
+	for i, slot := range reused.buckets {
+		if slot != txnStagedBucketEmpty {
+			t.Fatalf("reused buckets[%d] = %#x, want empty", i, slot)
+		}
+	}
+	// Probing keys that previously lived in the table must cleanly miss without panicking.
+	for i := 0; i < 24; i++ {
+		k := []byte(fmt.Sprintf("stale-bucket-%03d", i))
+		if reused.hasWriteBytes(k) {
+			t.Fatalf("stale hit for %q in reused table", k)
+		}
+	}
+}
+
+func TestTxnSerializableSavepointRollbackKeepsReadBaseline(t *testing.T) {
+	ctx := context.Background()
+	mgr, cols := w13_3_openNativeManager(t, DocumentFormatJSON, "ser_sp")
+	col := cols[0]
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	if _, err := col.Insert([]byte("k2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert k2: %v", err)
+	}
+
+	// IsolationSerializable with TrackReadSet: false MUST still keep baselines
+	// for read keys across savepoint rollback.
+	tx, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationSerializable,
+		TrackReadSet: false,
+	})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if err := tx.Savepoint("sp1"); err != nil {
+		t.Fatalf("Savepoint: %v", err)
+	}
+	if got, err := tx.Get("ser_sp", []byte("k1")); err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("Get k1 = %q err=%v", got, err)
+	}
+	if ok, err := tx.Replace("ser_sp", []byte("k1"), []byte(`{"v":10}`)); err != nil || !ok {
+		t.Fatalf("Replace k1 ok=%v err=%v", ok, err)
+	}
+	if err := tx.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("RollbackToSavepoint: %v", err)
+	}
+	tx.mu.Lock()
+	st := tx.lookupColLocked("ser_sp")
+	hasBase := st != nil && st.staged.hasBaselineString("k1")
+	hasWrite := st != nil && st.staged.hasWriteString("k1")
+	tx.mu.Unlock()
+	if !hasBase {
+		t.Fatalf("expected k1 baseline retained after SERIALIZABLE savepoint rollback")
+	}
+	if hasWrite {
+		t.Fatalf("expected k1 write discarded after savepoint rollback")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("clean SERIALIZABLE Commit after rollback failed: %v", err)
+	}
+
+	// Same scenario with a concurrent writer updating k1 MUST detect ErrTxnConflict.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationSerializable,
+		TrackReadSet: false,
+	})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	if err := tx2.Savepoint("sp1"); err != nil {
+		t.Fatalf("Savepoint tx2: %v", err)
+	}
+	if _, err := tx2.Get("ser_sp", []byte("k1")); err != nil {
+		t.Fatalf("Get k1 tx2: %v", err)
+	}
+	if ok, err := tx2.Replace("ser_sp", []byte("k1"), []byte(`{"v":20}`)); err != nil || !ok {
+		t.Fatalf("Replace k1 tx2 ok=%v err=%v", ok, err)
+	}
+	if err := tx2.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("RollbackToSavepoint tx2: %v", err)
+	}
+	// Write a different key (k2) so tx2 is a read-then-write SERIALIZABLE txn;
+	// the retained read baseline on k1 MUST catch the concurrent update to k1.
+	if ok, err := tx2.Replace("ser_sp", []byte("k2"), []byte(`{"v":22}`)); err != nil || !ok {
+		t.Fatalf("Replace k2 tx2 ok=%v err=%v", ok, err)
+	}
+	if ok, err := col.Replace([]byte("k1"), []byte(`{"v":99}`)); err != nil || !ok {
+		t.Fatalf("concurrent Replace k1 ok=%v err=%v", ok, err)
+	}
+	if err := tx2.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict after concurrent write to read key rolled back in SERIALIZABLE, got %v", err)
+	}
+}
+
+func TestTxnStagedTable_CompactRepacksKeyArenaWithSurvivingBaseline(t *testing.T) {
+	var tbl txnStagedTable
+	tbl.ensure(16, nil, nil, nil)
+	// Keep one surviving baseline entry so dst > 0 during every compaction.
+	if _, err := tbl.captureBaselineBytes([]byte("keep"), txnSnapBaseline{existed: true, baseSeq: 42, doc: []byte(`{"k":1}`)}); err != nil {
+		t.Fatalf("captureBaselineBytes(keep): %v", err)
+	}
+	var maxLen, maxCap int
+	for round := 0; round < 200; round++ {
+		for j := 0; j < 16; j++ {
+			k := []byte(fmt.Sprintf("ephemeral-round-%04d-item-%02d-padding", round, j))
+			if _, _, err := tbl.setWriteBytes(k, txnStagedWrite{op: txnOpPut, docID: append([]byte(nil), k...)}); err != nil {
+				t.Fatalf("setWriteBytes: %v", err)
+			}
+		}
+		tbl.clearAllWrites()
+		if len(tbl.keyArena) > maxLen {
+			maxLen = len(tbl.keyArena)
+		}
+		if cap(tbl.keyArena) > maxCap {
+			maxCap = cap(tbl.keyArena)
+		}
+		if b, ok := tbl.getBaselineBytes([]byte("keep")); !ok || !b.existed || b.baseSeq != 42 {
+			t.Fatalf("round %d: surviving baseline corrupted: ok=%v b=%+v", round, ok, b)
+		}
+	}
+	if tbl.len() != 1 || len(tbl.keyArena) != len("keep") {
+		t.Fatalf("expected compacted arena with only 'keep', got live=%d len(keyArena)=%d", tbl.len(), len(tbl.keyArena))
+	}
+	// Without repacking, 200 rounds * 16 * ~35B = ~112 KiB. With repacking it stays ~1 KiB.
+	if maxLen > 2048 || maxCap > 4096 {
+		t.Fatalf("keyArena grew unbounded across rollback rounds: maxLen=%d maxCap=%d", maxLen, maxCap)
+	}
+	// Also test hash-table mode (> txnStagedLinearThreshold surviving baselines)
+	// verifies bucket offsets are rebuilt cleanly after keyArena repack.
+	for i := 0; i < 6; i++ {
+		k := []byte(fmt.Sprintf("keep-%02d", i))
+		if _, err := tbl.captureBaselineBytes(k, txnSnapBaseline{existed: true, baseSeq: uint64(100 + i)}); err != nil {
+			t.Fatalf("captureBaselineBytes(%s): %v", k, err)
+		}
+	}
+	for round := 0; round < 50; round++ {
+		for j := 0; j < 16; j++ {
+			k := []byte(fmt.Sprintf("tmp-hash-%04d-%02d-0123456789abcdef", round, j))
+			if _, _, err := tbl.setWriteBytes(k, txnStagedWrite{op: txnOpPut, docID: append([]byte(nil), k...)}); err != nil {
+				t.Fatalf("setWriteBytes: %v", err)
+			}
+		}
+		tbl.clearAllWrites()
+	}
+	for i := 0; i < 6; i++ {
+		k := []byte(fmt.Sprintf("keep-%02d", i))
+		if b, ok := tbl.getBaselineBytes(k); !ok || b.baseSeq != uint64(100+i) {
+			t.Fatalf("hash-mode baseline %q lost after repack: ok=%v b=%+v", k, ok, b)
+		}
+	}
+}
+
+func TestTxnStagedTable_EntryLimitReturnsErrorWithoutMutation(t *testing.T) {
+	prevLimit := txnStagedMaxEntries
+	txnStagedMaxEntries = 6
+	defer func() { txnStagedMaxEntries = prevLimit }()
+
+	var tbl txnStagedTable
+	tbl.ensure(8, nil, nil, nil)
+	for i := 0; i < 6; i++ {
+		k := []byte(fmt.Sprintf("lim-%02d", i))
+		if _, _, err := tbl.setWriteBytes(k, txnStagedWrite{op: txnOpPut, docID: append([]byte(nil), k...), document: []byte(`{"v":1}`)}); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	// Snapshot internal state before overflow attempts.
+	entriesBefore := len(tbl.entries)
+	arenaBefore := len(tbl.keyArena)
+	writesBefore := tbl.writesLen()
+	baselinesBefore := tbl.baselinesLen()
+
+	newKey := []byte("lim-overflow")
+	if _, _, err := tbl.setWriteBytes(newKey, txnStagedWrite{op: txnOpPut, docID: newKey}); !errors.Is(err, errTxnStagedEntryLimit) {
+		t.Fatalf("setWriteBytes overflow err = %v, want %v", err, errTxnStagedEntryLimit)
+	}
+	if _, _, err := tbl.setWriteAndBaselineBytes(newKey, txnStagedWrite{op: txnOpPut, docID: newKey}, txnSnapBaseline{existed: true}, true); !errors.Is(err, errTxnStagedEntryLimit) {
+		t.Fatalf("setWriteAndBaselineBytes overflow err = %v, want %v", err, errTxnStagedEntryLimit)
+	}
+	if _, err := tbl.captureBaselineBytes(newKey, txnSnapBaseline{existed: true}); !errors.Is(err, errTxnStagedEntryLimit) {
+		t.Fatalf("captureBaselineBytes overflow err = %v, want %v", err, errTxnStagedEntryLimit)
+	}
+	if err := tbl.putBaselineBytes(newKey, txnSnapBaseline{existed: true}); !errors.Is(err, errTxnStagedEntryLimit) {
+		t.Fatalf("putBaselineBytes overflow err = %v, want %v", err, errTxnStagedEntryLimit)
+	}
+	if len(tbl.entries) != entriesBefore || len(tbl.keyArena) != arenaBefore || tbl.writesLen() != writesBefore || tbl.baselinesLen() != baselinesBefore {
+		t.Fatalf("overflow mutated table: entries=%d/%d arena=%d/%d writes=%d/%d baselines=%d/%d",
+			len(tbl.entries), entriesBefore, len(tbl.keyArena), arenaBefore,
+			tbl.writesLen(), writesBefore, tbl.baselinesLen(), baselinesBefore)
+	}
+	if tbl.hasWriteBytes(newKey) || tbl.hasBaselineBytes(newKey) {
+		t.Fatalf("overflow key leaked into staged table")
+	}
+
+	// Updating an existing key at the limit MUST still succeed.
+	if _, hadPrev, err := tbl.setWriteBytes([]byte("lim-00"), txnStagedWrite{op: txnOpPut, docID: []byte("lim-00"), document: []byte(`{"v":2}`)}); err != nil || !hadPrev {
+		t.Fatalf("updating existing key at limit failed: hadPrev=%v err=%v", hadPrev, err)
 	}
 }
 

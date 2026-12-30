@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/maphash"
 	"math"
 	"math/bits"
@@ -18,6 +19,15 @@ const (
 	txnStagedBucketTomb       = txnStagedBucketIdxMask
 	txnStagedTagShift         = 24
 	txnStagedMaxPooledBuckets = txnCollectionStatePoolMaxMapLen * 4 // 32768 uint32 = 128 KiB for <= 0.5 load at 8192 entries
+	txnStagedArenaRepackMin   = 256
+)
+
+var (
+	// txnStagedMaxEntries caps distinct entries to fit the 24-bit bucket index
+	// (entryIdx + 1 < txnStagedBucketTomb). Variable so tests can inject a
+	// reduced limit to verify the boundary without allocating 16M entries.
+	txnStagedMaxEntries    = int(txnStagedBucketIdxMask) - 1
+	errTxnStagedEntryLimit = errors.New("collections: transaction staged entry limit exceeded")
 )
 
 // txnStagedSortItem packs an 8-byte big-endian key prefix (at the first
@@ -71,6 +81,7 @@ type txnStagedTable struct {
 	writeCount       int
 	baselineCount    int
 	deadCount        int
+	deadKeyBytes     int
 	tombCount        int
 	lastLiveIdx      int
 	isStrictlySorted bool
@@ -175,6 +186,7 @@ func (t *txnStagedTable) ensure(
 			needBuckets := nextTxnStagedPow2(initCap * 2)
 			if pooledBuckets != nil && cap(pooledBuckets) >= needBuckets && cap(pooledBuckets) <= txnStagedMaxPooledBuckets {
 				t.buckets = pooledBuckets[:needBuckets]
+				clear(t.buckets)
 				usedPooledBuckets = true
 			} else if needBuckets <= txnStagedMaxPooledBuckets {
 				t.buckets = make([]uint32, needBuckets)
@@ -202,6 +214,7 @@ func (t *txnStagedTable) ensure(
 	t.writeCount = 0
 	t.baselineCount = 0
 	t.deadCount = 0
+	t.deadKeyBytes = 0
 	t.tombCount = 0
 	t.lastLiveIdx = -1
 	t.isStrictlySorted = true
@@ -209,21 +222,38 @@ func (t *txnStagedTable) ensure(
 }
 
 func (t *txnStagedTable) appendKey(key []byte) (off, length uint32) {
-	n := len(key)
-	if len(t.keyArena)+n > math.MaxUint32 {
+	n := uint64(len(key))
+	cur := uint64(len(t.keyArena))
+	if n > math.MaxUint32 || cur > math.MaxUint32 || n > math.MaxUint32-cur {
 		panic("collections: txnStagedTable keyArena overflow")
 	}
-	off = uint32(len(t.keyArena))
+	needed64 := cur + n
+	if needed64 > uint64(math.MaxInt) {
+		panic("collections: txnStagedTable keyArena overflow")
+	}
+	off = uint32(cur)
 	length = uint32(n)
-	if cap(t.keyArena)-len(t.keyArena) < n {
-		newCap := cap(t.keyArena) * 2
-		if newCap < 64 {
-			newCap = 64
+	if uint64(cap(t.keyArena))-cur < n {
+		curCap := uint64(cap(t.keyArena))
+		var newCap64 uint64
+		if curCap > uint64(math.MaxInt)/2 {
+			newCap64 = uint64(math.MaxInt)
+		} else {
+			newCap64 = curCap * 2
 		}
-		if newCap < len(t.keyArena)+n {
-			newCap = len(t.keyArena) + n
+		if newCap64 < 64 {
+			newCap64 = 64
 		}
-		next := make([]byte, len(t.keyArena), newCap)
+		if newCap64 < needed64 {
+			newCap64 = needed64
+		}
+		if newCap64 > math.MaxUint32 {
+			newCap64 = math.MaxUint32
+		}
+		if newCap64 > uint64(math.MaxInt) {
+			panic("collections: txnStagedTable keyArena overflow")
+		}
+		next := make([]byte, len(t.keyArena), int(newCap64))
 		copy(next, t.keyArena)
 		t.keyArena = next
 	}
@@ -389,7 +419,7 @@ func (t *txnStagedTable) hasBaselineString(key string) bool {
 
 // upsertEntryBytes returns the index of the live entry matching key, or
 // appends a new empty entry (updating isStrictlySorted and hash buckets).
-func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
+func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool, err error) {
 	var (
 		h          uint64
 		hashed     bool
@@ -403,7 +433,10 @@ func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
 		var ok bool
 		insertSlot, existingIdx, ok = t.findBucketSlotHash(key, h)
 		if ok {
-			return existingIdx, false
+			return existingIdx, false, nil
+		}
+		if len(t.entries) >= txnStagedMaxEntries {
+			return -1, false, errTxnStagedEntryLimit
 		}
 		rehashed = t.ensureBucketForInsert()
 	} else {
@@ -413,15 +446,15 @@ func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
 				continue
 			}
 			if bytes.Equal(t.keyBytes(i), key) {
-				return i, false
+				return i, false, nil
 			}
+		}
+		if len(t.entries) >= txnStagedMaxEntries {
+			return -1, false, errTxnStagedEntryLimit
 		}
 		rehashed = t.ensureBucketForInsert()
 	}
 
-	if len(t.entries) >= int(txnStagedBucketIdxMask)-1 {
-		panic("collections: txnStagedTable entry count overflow")
-	}
 	off, length := t.appendKey(key)
 	newIdx := len(t.entries)
 	if newIdx == 0 {
@@ -455,11 +488,14 @@ func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
 		}
 		t.buckets[insertSlot] = txnStagedPackBucket(h, newIdx)
 	}
-	return newIdx, true
+	return newIdx, true, nil
 }
 
-func (t *txnStagedTable) setWriteAndBaselineBytes(key []byte, w txnStagedWrite, b txnSnapBaseline, captureBaseline bool) (prev txnStagedWrite, hadPrev bool) {
-	idx, _ := t.upsertEntryBytes(key)
+func (t *txnStagedTable) setWriteAndBaselineBytes(key []byte, w txnStagedWrite, b txnSnapBaseline, captureBaseline bool) (prev txnStagedWrite, hadPrev bool, err error) {
+	idx, _, err := t.upsertEntryBytes(key)
+	if err != nil {
+		return txnStagedWrite{}, false, err
+	}
 	e := &t.entries[idx]
 	if captureBaseline && !e.hasBaseline {
 		e.baseline = b
@@ -474,15 +510,18 @@ func (t *txnStagedTable) setWriteAndBaselineBytes(key []byte, w txnStagedWrite, 
 		t.writeCount++
 	}
 	e.write = w
-	return prev, hadPrev
+	return prev, hadPrev, nil
 }
 
-func (t *txnStagedTable) upsertEntryString(key string) (int, bool) {
+func (t *txnStagedTable) upsertEntryString(key string) (int, bool, error) {
 	return t.upsertEntryBytes(unsafeBytesFromStringRO(key))
 }
 
-func (t *txnStagedTable) setWriteBytes(key []byte, w txnStagedWrite) (prev txnStagedWrite, hadPrev bool) {
-	idx, _ := t.upsertEntryBytes(key)
+func (t *txnStagedTable) setWriteBytes(key []byte, w txnStagedWrite) (prev txnStagedWrite, hadPrev bool, err error) {
+	idx, _, err := t.upsertEntryBytes(key)
+	if err != nil {
+		return txnStagedWrite{}, false, err
+	}
 	e := &t.entries[idx]
 	if e.hasWrite {
 		prev = e.write
@@ -492,41 +531,48 @@ func (t *txnStagedTable) setWriteBytes(key []byte, w txnStagedWrite) (prev txnSt
 		t.writeCount++
 	}
 	e.write = w
-	return prev, hadPrev
+	return prev, hadPrev, nil
 }
 
-func (t *txnStagedTable) setWriteString(key string, w txnStagedWrite) (prev txnStagedWrite, hadPrev bool) {
+func (t *txnStagedTable) setWriteString(key string, w txnStagedWrite) (prev txnStagedWrite, hadPrev bool, err error) {
 	return t.setWriteBytes(unsafeBytesFromStringRO(key), w)
 }
 
-func (t *txnStagedTable) captureBaselineBytes(key []byte, b txnSnapBaseline) bool {
-	idx, _ := t.upsertEntryBytes(key)
+func (t *txnStagedTable) captureBaselineBytes(key []byte, b txnSnapBaseline) (bool, error) {
+	idx, _, err := t.upsertEntryBytes(key)
+	if err != nil {
+		return false, err
+	}
 	e := &t.entries[idx]
 	if e.hasBaseline {
-		return false
+		return false, nil
 	}
 	e.baseline = b
 	e.hasBaseline = true
 	t.baselineCount++
-	return true
+	return true, nil
 }
 
-func (t *txnStagedTable) captureBaselineString(key string, b txnSnapBaseline) bool {
+func (t *txnStagedTable) captureBaselineString(key string, b txnSnapBaseline) (bool, error) {
 	return t.captureBaselineBytes(unsafeBytesFromStringRO(key), b)
 }
 
-func (t *txnStagedTable) putBaselineBytes(key []byte, b txnSnapBaseline) {
-	idx, _ := t.upsertEntryBytes(key)
+func (t *txnStagedTable) putBaselineBytes(key []byte, b txnSnapBaseline) error {
+	idx, _, err := t.upsertEntryBytes(key)
+	if err != nil {
+		return err
+	}
 	e := &t.entries[idx]
 	if !e.hasBaseline {
 		e.hasBaseline = true
 		t.baselineCount++
 	}
 	e.baseline = b
+	return nil
 }
 
-func (t *txnStagedTable) putBaselineString(key string, b txnSnapBaseline) {
-	t.putBaselineBytes(unsafeBytesFromStringRO(key), b)
+func (t *txnStagedTable) putBaselineString(key string, b txnSnapBaseline) error {
+	return t.putBaselineBytes(unsafeBytesFromStringRO(key), b)
 }
 
 func (t *txnStagedTable) removeDeadEntry(idx int, key []byte) {
@@ -536,6 +582,7 @@ func (t *txnStagedTable) removeDeadEntry(idx int, key []byte) {
 			t.tombCount++
 		}
 	}
+	t.deadKeyBytes += int(t.entries[idx].keyLen)
 	t.entries[idx] = txnStagedEntry{}
 	if idx == len(t.entries)-1 {
 		t.entries = t.entries[:idx]
@@ -551,6 +598,7 @@ func (t *txnStagedTable) removeDeadEntry(idx int, key []byte) {
 			t.buckets = t.buckets[:0]
 		}
 		t.deadCount = 0
+		t.deadKeyBytes = 0
 		t.tombCount = 0
 		t.lastLiveIdx = -1
 		t.isStrictlySorted = true
@@ -566,7 +614,8 @@ func (t *txnStagedTable) removeDeadEntry(idx int, key []byte) {
 		}
 		t.lastLiveIdx = newLast
 	}
-	if t.deadCount > 0 && t.deadCount >= len(t.entries)/2 {
+	if (t.deadCount > 0 && t.deadCount >= len(t.entries)/2) ||
+		(t.deadKeyBytes >= txnStagedArenaRepackMin && t.deadKeyBytes*2 >= len(t.keyArena)) {
 		t.compact()
 	}
 }
@@ -629,6 +678,7 @@ func (t *txnStagedTable) clearAllWrites() {
 			t.writeCount--
 			if !e.hasBaseline {
 				t.deadCount++
+				t.deadKeyBytes += int(e.keyLen)
 			}
 		}
 	}
@@ -636,13 +686,16 @@ func (t *txnStagedTable) clearAllWrites() {
 }
 
 // compact drops dead entries in-order, recomputes isStrictlySorted if needed,
-// and rebuilds buckets (or drops buckets when live <= txnStagedLinearThreshold).
+// repacks keyArena when dead bytes exceed threshold, and rebuilds buckets
+// (or drops buckets when live <= txnStagedLinearThreshold).
 func (t *txnStagedTable) compact() {
 	if len(t.entries) == 0 {
 		t.deadCount = 0
+		t.deadKeyBytes = 0
 		t.tombCount = 0
 		t.lastLiveIdx = -1
 		t.isStrictlySorted = true
+		t.keyArena = t.keyArena[:0]
 		if len(t.buckets) > 0 {
 			clear(t.buckets)
 			t.buckets = t.buckets[:0]
@@ -671,6 +724,21 @@ func (t *txnStagedTable) compact() {
 	t.entries = t.entries[:dst]
 	if dst == 0 {
 		t.keyArena = t.keyArena[:0]
+		t.deadKeyBytes = 0
+	} else if t.deadKeyBytes >= txnStagedArenaRepackMin && t.deadKeyBytes*2 >= len(t.keyArena) {
+		writeOff := 0
+		for i := 0; i < dst; i++ {
+			e := &t.entries[i]
+			klen := int(e.keyLen)
+			off := int(e.keyOff)
+			if off != writeOff {
+				copy(t.keyArena[writeOff:writeOff+klen], t.keyArena[off:off+klen])
+				e.keyOff = uint32(writeOff)
+			}
+			writeOff += klen
+		}
+		t.keyArena = t.keyArena[:writeOff]
+		t.deadKeyBytes = 0
 	}
 	t.deadCount = 0
 	t.tombCount = 0
@@ -706,6 +774,7 @@ func (t *txnStagedTable) pruneBaselines(keep func(key string) bool) {
 		e.baseline = txnSnapBaseline{}
 		t.baselineCount--
 		t.deadCount++
+		t.deadKeyBytes += int(e.keyLen)
 		pruned = true
 	}
 	if pruned {
@@ -876,7 +945,7 @@ func (t *txnStagedTable) cloneWritesOnly() *txnStagedTable {
 // any pre-existing baseline-only entries and any keys for which keepBaseline
 // returns true. Newly added write-only entries (not in saved and not kept by
 // keepBaseline) are dropped cleanly so no ghost entries remain.
-func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaseline func(key string) bool) {
+func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaseline func(key string) bool) error {
 	// Ensure saved has a bucket index if large so membership checks stay O(1).
 	if saved != nil && len(saved.entries) > txnStagedLinearThreshold && len(saved.buckets) == 0 {
 		saved.rehash(len(saved.entries) * 2)
@@ -909,11 +978,12 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 		t.writeCount = 0
 		t.baselineCount = 0
 		t.deadCount = 0
+		t.deadKeyBytes = 0
 		t.tombCount = 0
 		t.lastLiveIdx = -1
 		t.isStrictlySorted = true
 		if saved == nil || saved.writeCount == 0 {
-			return
+			return nil
 		}
 		if cap(t.entries) < len(saved.entries) {
 			t.entries = make([]txnStagedEntry, len(saved.entries))
@@ -937,7 +1007,7 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 		if len(t.entries) > txnStagedLinearThreshold {
 			t.rehash(len(t.entries) * 2)
 		}
-		return
+		return nil
 	}
 
 	// Preserve baseline-only entries (and keepBaseline entries), drop all other
@@ -961,6 +1031,7 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 			t.writeCount--
 			if !e.hasBaseline {
 				t.deadCount++
+				t.deadKeyBytes += int(e.keyLen)
 			}
 		}
 	}
@@ -972,7 +1043,10 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 				continue
 			}
 			k := saved.keyBytes(i)
-			idx, _ := t.upsertEntryBytes(k)
+			idx, _, err := t.upsertEntryBytes(k)
+			if err != nil {
+				return err
+			}
 			e := &t.entries[idx]
 			if !e.hasWrite {
 				e.hasWrite = true
@@ -988,6 +1062,7 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 			}
 		}
 	}
+	return nil
 }
 
 func (t *txnStagedTable) clearKeepCap() {
@@ -1004,6 +1079,7 @@ func (t *txnStagedTable) clearKeepCap() {
 	t.writeCount = 0
 	t.baselineCount = 0
 	t.deadCount = 0
+	t.deadKeyBytes = 0
 	t.tombCount = 0
 	t.lastLiveIdx = -1
 	t.isStrictlySorted = true

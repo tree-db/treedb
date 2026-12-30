@@ -4979,6 +4979,98 @@ func valuesHasDuplicateJoinKeys(
 	return false, true
 }
 
+func normalizeGuardDeclaredBaseType(decl string) string {
+	s := strings.ToUpper(strings.TrimSpace(decl))
+	if idx := strings.IndexByte(s, '('); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func isGuardNativeScalarColumn(col collections.RowColumnDef) bool {
+	if col.ArrayElementType != "" {
+		return false
+	}
+	base := normalizeGuardDeclaredBaseType(col.DeclaredType)
+	if strings.HasSuffix(base, "[]") {
+		return false
+	}
+	switch col.Type {
+	case collections.RowColInt64, collections.RowColUint64:
+		switch base {
+		case "", "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColFloat64:
+		switch base {
+		case "", "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8", "FLOAT":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColBool:
+		switch base {
+		case "", "BOOLEAN", "BOOL":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColString:
+		switch base {
+		case "", "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func guardRefsOnlyNativeScalarTargetCols(expr Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta) bool {
+	if expr == nil {
+		return true
+	}
+	effSchema := meta.Options.RowSchema
+	if effSchema == nil && meta.Options.DocumentConstraints != nil {
+		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	}
+	if effSchema == nil {
+		return false
+	}
+	colByName := make(map[string]collections.RowColumnDef, len(effSchema.Columns))
+	for _, c := range effSchema.Columns {
+		colByName[c.Name] = c
+	}
+	return exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		var colName string
+		switch len(id.Parts) {
+		case 1:
+			if _, isTarget := targetColSet[id.Parts[0]]; !isTarget {
+				return true
+			}
+			colName = id.Parts[0]
+		case 2:
+			if _, isTarget := targetQuals[id.Parts[0]]; !isTarget {
+				return true
+			}
+			colName = id.Parts[1]
+		default:
+			return false
+		}
+		c, ok := colByName[colName]
+		if !ok {
+			return false
+		}
+		return isGuardNativeScalarColumn(c)
+	})
+}
+
 func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta collections.CollectionMeta) bool {
 	if expr == nil || guardExprHasRankedSearch(expr) {
 		return false
@@ -4990,7 +5082,7 @@ func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta colle
 	for _, c := range targetCols {
 		targetColSet[c] = struct{}{}
 	}
-	return exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+	if !exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
 		if id == nil {
 			return false
 		}
@@ -5007,7 +5099,10 @@ func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta colle
 		default:
 			return false
 		}
-	})
+	}) {
+		return false
+	}
+	return guardRefsOnlyNativeScalarTargetCols(expr, targetQuals, targetColSet, meta)
 }
 
 func splitPointIDAndRowLocalGuard(
@@ -6833,11 +6928,11 @@ func execUpdateInTx(
 										params:    cloneGuardParams(params),
 										qOpts:     qOpts,
 									}
-									if guardExprHasJSONPath(rawGuard) {
-										// Fail closed for any JSONPathExpr in an UPDATE ... FROM guard
-										// so a FROM alias matching a target JSON column name (e.g.
-										// target col v vs VALUES alias v in v->>'gate') always keeps
-										// normal join binding semantics.
+									if !guardRefsOnlyNativeScalarTargetCols(rawGuard, targetQuals, targetColSet, meta) || guardExprHasJSONPath(rawGuard) {
+										// Fail closed outside native uncoerced scalar target columns
+										// (e.g. BYTEA/INTERVAL/NUMERIC/JSON/arrays) and for any
+										// JSONPathExpr in an UPDATE ... FROM guard so alias binding
+										// and JSON-to-SQL coercion always match the normal join path.
 										guardOK = false
 									} else if !exprReferencesFromIdent(rawGuard, targetQuals, targetColSet) {
 										ownedGuard, okClone := cloneGuardExprOwned(rawGuard)
@@ -6940,7 +7035,7 @@ func execUpdateInTx(
 												lockTracker.commit()
 												return affected, nil
 											}
-											if !isCheckViolation(err) && !(len(guardConjuncts) > 0 && isNumericOverflow(err)) {
+											if !isCheckViolation(err) && !isNumericOverflow(err) {
 												return 0, err
 											}
 										}
@@ -7174,7 +7269,7 @@ func execUpdateInTx(
 								lockTracker.commit()
 								return affected, nil
 							}
-							if !isCheckViolation(err) && !(guardExpr != nil && isNumericOverflow(err)) {
+							if !isCheckViolation(err) && !isNumericOverflow(err) {
 								return 0, err
 							}
 						}

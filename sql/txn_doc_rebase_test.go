@@ -2005,6 +2005,119 @@ func TestDeltaRebase_SpeculativeSmallintOverflowRetriesUnderLock(t *testing.T) {
 	}
 }
 
+func TestDeltaRebase_ByteaGuardColumnFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bytea_acc (id INT PRIMARY KEY, tag BYTEA, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO bytea_acc (id, tag, balance) VALUES (1, '\xdeadbeef', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE bytea_acc SET balance = balance + v.d FROM (VALUES (1, 10)) AS v(id, d) WHERE bytea_acc.id = v.id AND bytea_acc.tag = $1`, []byte{0xde, 0xad, 0xbe, 0xef})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE with BYTEA guard failed: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("BYTEA guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 1 {
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM bytea_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 110 {
+		t.Fatalf("balance = %d, want 110", bal)
+	}
+}
+
+func TestDeltaRebase_UnguardedSmallintOverflowRetriesUnderLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "sm_doc_acc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, DeclaredType: "SMALLINT", NotNull: true},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sm_doc_acc (id, balance) VALUES (1, 32767)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx tx1: %v", err)
+	}
+	if _, err := tx1.ExecContext(ctx, `UPDATE sm_doc_acc SET balance = 32766 WHERE id = 1`); err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("tx1 decrement: %v", err)
+	}
+
+	tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("BeginTx tx2: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		// Unguarded SMALLINT document increment sees 32767 -> speculative 22003 overflow
+		// retries under lock, waits for tx1 to commit 32766, and succeeds with 32767.
+		if _, err := tx2.ExecContext(ctx, `UPDATE sm_doc_acc SET balance = balance + 1 WHERE id = 1`); err != nil {
+			_ = tx2.Rollback()
+			done <- err
+			return
+		}
+		done <- tx2.Commit()
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("tx2 unguarded doc SMALLINT increment should retry under lock and succeed, got: %v", err)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM sm_doc_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 32767 {
+		t.Fatalf("balance = %d, want 32767", bal)
+	}
+}
+
 func BenchmarkDeltaRebaseHotRow(b *testing.B) {
 	cases := []struct {
 		name   string

@@ -491,14 +491,25 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 				return gsStats, err
 			}
 		}
-		windows, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForState(state, opts)
+		windows, blockedRecompress, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForStateWithBlocked(state, opts)
 		if err != nil {
 			return stats, err
 		}
 		if !hasMutation {
 			closeState()
 			closeState = nil
-			return c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, stats, mutationLockTimeout)
+			mergeStats, mergeErr := c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, stats, mutationLockTimeout)
+			if mergeErr != nil {
+				return mergeStats, mergeErr
+			}
+			if len(blockedRecompress) > 0 {
+				maxMem := opts.WindowMemoryBudgetBytes
+				if maxMem <= 0 {
+					maxMem = resolveGlobalSortRawAutoTotalBudgetBytes()
+				}
+				return mergeStats, formatInsertOnlyBlockedRecompressError(blockedRecompress, maxMem)
+			}
+			return mergeStats, nil
 		}
 	}
 

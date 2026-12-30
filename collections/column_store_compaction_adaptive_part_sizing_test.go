@@ -880,9 +880,43 @@ func TestInsertOnlyAutoWindowPlan_MaterializerAndMemoryBudgetBounds(t *testing.T
 		t.Fatalf("expected oversized wide fallback parts (>512MiB each) not to merge, got %v", oversizedWideWins)
 	}
 	// Over-budget recompression singleton must return an explicit error rather than
-	// enqueueing an oversized window.
+	// enqueueing an oversized window, AND must not discard runnable sibling windows.
 	if _, _, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(oversizedWideRecs, targetWideFB, true, nil, maxMemWideFB, estWideFB); err == nil {
 		t.Fatalf("expected over-budget recompression singleton to return error")
+	}
+	mixedRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, 2, 5_000, 256<<10, 1<<20)
+	oversizedGen3, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		PartRole: ColumnManifestPartRoleBase,
+		Rows:     20_000,
+		Bytes:    1 << 20,
+		Reason:   string(ColumnPublishOperationInsert),
+		Ref: ColumnAssetRef{
+			Namespace:  "test",
+			Kind:       ColumnAssetKindTCS1PartImage,
+			Generation: 3,
+			PartID:     1,
+			FileID:     1,
+			Length:     1 << 20,
+			Checksum:   30003,
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode oversized gen=3: %v", err)
+	}
+	mixedRecs = append(mixedRecs, columnManifestRecord{
+		key:   append(append([]byte(nil), columnManifestPartRecordPrefixBytes...), []byte("00000003-1")...),
+		value: oversizedGen3,
+	})
+	mixedWins, blockedGens, hasMutMixed, errMixed := planInsertOnlyCompactionMergeWindowsWithBlocked(
+		mixedRecs,
+		targetWideFB,
+		true,
+		func(gen uint64) (bool, error) { return gen == 3, nil },
+		maxMemWideFB,
+		estWideFB,
+	)
+	if errMixed != nil || hasMutMixed || len(mixedWins) != 1 || len(mixedWins[0]) != 2 || len(blockedGens) != 1 || blockedGens[0] != 3 {
+		t.Fatalf("expected runnable window [[1 2]] and blocked=[3], got wins=%v blocked=%v hasMut=%v err=%v", mixedWins, blockedGens, hasMutMixed, errMixed)
 	}
 	// Cgroup-aware auto budget caps insert-only worker selection below host RAM.
 	cgBudget := resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(96<<30, 8<<30)

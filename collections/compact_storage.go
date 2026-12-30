@@ -389,24 +389,38 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 	liveParts := len(livePartGens)
 	partCompactionNeeded := mutationParts > 0
 	if !partCompactionNeeded && liveParts > DefaultTypedStorageCompactPartThreshold {
-		useCompactBucketMerge := false
-		if len(cfg.AggregateMetadata) == 0 && columnStoreHasTypedColumnPartOwners(*cfg) {
-			if _, expectedRowCols, _, routeErr := (columnStoreCompactionState{cfg: *cfg}).buildInsertOnlyColumnRoutes(); routeErr == nil && expectedRowCols == 0 {
-				useCompactBucketMerge = true
+		if c.nativeJSON != nil {
+			// Native handles rewrite on MergeInsertOnlyParts when multiple data
+			// generations exist and do not use the ordinary window planner.
+			partCompactionNeeded = true
+		} else {
+			state := columnStoreCompactionState{
+				snap:     snap,
+				catalog:  catalog,
+				meta:     catalog.meta,
+				cfg:      *cfg,
+				rootName: rootName,
+				baseRoot: baseRoot,
+				manifest: manifest,
+				records:  records,
+			}
+			if state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+				preEvolGens, preErr := c.columnStoreCompactionPreEvolutionGenerationsFromDisk(state, "")
+				if preErr != nil {
+					return typedStorageManifestSummary{}, preErr
+				}
+				partCompactionNeeded = len(preEvolGens) > 0
+			}
+			if !partCompactionNeeded {
+				windows, blocked, hasMut, err := c.planInsertOnlyCompactionMergeWindowsForStateWithBlocked(state, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts: true,
+				})
+				if err != nil {
+					return typedStorageManifestSummary{}, err
+				}
+				partCompactionNeeded = hasMut || len(windows) > 0 || len(blocked) > 0
 			}
 		}
-		targetRows, maxWindowMemBytes, estimateWindowMem := resolveInsertOnlyAutoWindowPlanParamsWithInputs(
-			manifest.RowCount,
-			cfg.Columns,
-			useCompactBucketMerge,
-			0,
-			resolveGlobalSortRawAutoTotalBudgetBytes(),
-		)
-		windows, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(records, targetRows, false, nil, maxWindowMemBytes, estimateWindowMem)
-		if err != nil {
-			return typedStorageManifestSummary{}, err
-		}
-		partCompactionNeeded = hasMut || len(windows) > 0
 	}
 
 	var capturedBaseGen uint64

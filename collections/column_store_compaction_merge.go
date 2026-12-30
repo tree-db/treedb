@@ -3139,6 +3139,9 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 	if len(windows) == 0 {
 		return stats, nil
 	}
+	// Coalesce generation-summary sidecar refreshes across intermediate merge
+	// waves and flush once for the final published generation when exiting.
+	defer c.deferPendingColumnGenerationSummary(ctx)()
 	maxWindowsPerCommit := opts.MaxWindowsPerCommit
 	if maxWindowsPerCommit <= 0 {
 		maxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
@@ -3928,7 +3931,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 				orderedInputs,
 				preflight,
 				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-					return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(state.meta, updatedMeta, state.baseCommitSeq, state.baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+					return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(state.meta, updatedMeta, state.baseCommitSeq, state.baseSystemRoot, rootNames, baseRootIDs, rootIDs, false)
 				},
 			)
 			closeState()
@@ -3970,6 +3973,10 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 			stats.SupersededRefs = append(stats.SupersededRefs, supersededRefs...)
 			nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, rootNames, rootIDs)
 			c.setMeta(updatedMeta)
+			if cs := updatedMeta.Options.ColumnStore; cs != nil && cs.Enabled && cs.PhysicalMutationParts == 0 && cs.ActiveManifest != nil && cs.ActiveManifest.Generation != 0 && cs.ActiveManifest.Checksum != 0 {
+				c.pendingGenSummaryGen.Store(cs.ActiveManifest.Generation)
+				c.pendingGenSummaryChecksum.Store(cs.ActiveManifest.Checksum)
+			}
 			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 			c.invalidateTypedGraphPublication()

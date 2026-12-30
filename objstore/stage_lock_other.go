@@ -136,7 +136,7 @@ func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo,
 	}
 	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("objstore: snapshot source %q changed during open", relSlash)
+		return nil, nil, fmt.Errorf("%w: snapshot source %q changed during open", errSnapshotSourceChanged, relSlash)
 	}
 	return f, finfo, nil
 }

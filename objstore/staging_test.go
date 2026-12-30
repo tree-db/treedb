@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	treedb "treedb.dev"
@@ -2101,5 +2102,78 @@ func TestStageSnapshot_EncryptedKeyedReadOnlyLiveDB(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(staged, "index.db")); statErr != nil {
 		t.Fatalf("expected staged index.db present, stat err=%v", statErr)
+	}
+}
+
+func TestStageSnapshot_PermanentCopyWriteErrorNotRetriedOrMaskedByBudget(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Compute total staged source size so MaxBytes allows 1 attempt (plus small
+	// headroom) but a 2nd attempt would exceed MaxBytes and mask the write error
+	// with ErrStagingBudgetExceeded if permanent write errors were retried.
+	metaFiles, immFiles, err := walkSnapshotFiles(context.Background(), dbDir)
+	if err != nil {
+		t.Fatalf("walkSnapshotFiles: %v", err)
+	}
+	var sourceBytes int64
+	for _, rel := range append(metaFiles, immFiles...) {
+		info, statErr := os.Stat(filepath.Join(dbDir, filepath.FromSlash(rel)))
+		if statErr != nil {
+			t.Fatalf("stat %q: %v", rel, statErr)
+		}
+		sourceBytes += info.Size()
+	}
+	if sourceBytes <= 0 {
+		t.Fatalf("expected positive sourceBytes, got %d", sourceBytes)
+	}
+	tightBudget := sourceBytes + 1024
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	attempts := 0
+	origAttemptHook := liveSnapshotStageAttemptHook
+	liveSnapshotStageAttemptHook = func(attempt int) func() {
+		attempts++
+		return nil
+	}
+	t.Cleanup(func() { liveSnapshotStageAttemptHook = origAttemptHook })
+
+	// Inject syscall.ENOSPC on the first write (after budget.add has already
+	// charged the chunk bytes, so a retry would blow tightBudget).
+	origWrite := stageCopyWriteFunc
+	stageCopyWriteFunc = func(f *os.File, p []byte) (int, error) {
+		return 0, syscall.ENOSPC
+	}
+	t.Cleanup(func() { stageCopyWriteFunc = origWrite })
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+		MaxBytes:    tightBudget,
+	})
+	if err == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected StageSnapshotDir to fail on ENOSPC, got staged=%q", staged)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected permanent ENOSPC write error not to be retried (attempts=%d, want 1); err=%v", attempts, err)
+	}
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("expected errors.Is(err, syscall.ENOSPC), got %v", err)
+	}
+	if errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("permanent ENOSPC error was masked by ErrStagingBudgetExceeded: %v", err)
 	}
 }

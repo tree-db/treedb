@@ -1236,21 +1236,38 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 				if err := rawDoc.Validate(); err != nil {
 					return Value{}, err
 				}
+				docVal := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: meta.Document}
 				if arena != nil {
-					if max := arena.maxContiguousAlloc(); max >= 0 && int64(len(meta.Document)) > max {
+					limit := arena.maxContiguousAlloc()
+					if limit < 0 {
+						limit = math.MaxInt64
+					}
+					if limit == 0 {
 						return Value{}, ErrMemoryLimitExceeded
 					}
+					exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(docVal, limit)
+					if lErr != nil {
+						if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+							return Value{}, ErrMemoryLimitExceeded
+						}
+						return Value{}, lErr
+					}
+					buf, aErr := arena.Alloc(int(exactLen))
+					if aErr != nil {
+						return Value{}, aErr
+					}
+					out, encErr := collections.AppendBSONCoreValueRelaxedExtJSON(buf[:0], docVal, exactLen)
+					if encErr != nil {
+						if errors.Is(encErr, collections.ErrIndexedRawDocBudgetExceeded) {
+							return Value{}, ErrMemoryLimitExceeded
+						}
+						return Value{}, encErr
+					}
+					return BytesValue(out), nil
 				}
-				extJSON, err := bson.MarshalExtJSON(rawDoc, false, false)
+				extJSON, err := collections.AppendBSONCoreValueRelaxedExtJSON(nil, docVal, math.MaxInt64)
 				if err != nil {
 					return Value{}, err
-				}
-				if arena != nil {
-					cp, err := arena.CopyBytes(extJSON)
-					if err != nil {
-						return Value{}, err
-					}
-					return BytesValue(cp), nil
 				}
 				return BytesValue(extJSON), nil
 			case collections.DocumentFormatTemplateV1:
@@ -1403,7 +1420,40 @@ func traverseObjectPath(v Value, parts []string) Value {
 }
 
 func extractRawBSONJSONPathExtJSONFallback(rawDoc []byte, parts []string, arena *ByteArena) (Value, error) {
-	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(rawDoc), false, false)
+	docVal := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	var (
+		extJSON []byte
+		mErr    error
+	)
+	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
+		limit := arena.reclaimableRemainingBudgetBytes()
+		if limit < 0 {
+			limit = math.MaxInt64
+		}
+		if limit == 0 {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(docVal, limit)
+		if lErr != nil {
+			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			return Value{}, lErr
+		}
+		if exactLen > 0 {
+			if !arena.reserveHeapBytes(exactLen) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			defer arena.releaseHeapBytes(exactLen)
+			extJSON = make([]byte, 0, int(exactLen))
+		}
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(extJSON, docVal, exactLen)
+		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+	} else {
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(nil, docVal, math.MaxInt64)
+	}
 	if mErr != nil {
 		return Value{}, mErr
 	}
@@ -1411,7 +1461,11 @@ func extractRawBSONJSONPathExtJSONFallback(rawDoc []byte, parts []string, arena 
 	if gErr != nil {
 		return NullValue(), nil
 	}
-	return parseJSONParserValue(raw, dt, arena)
+	val, pErr := parseJSONParserValue(raw, dt, arena)
+	if pErr != nil {
+		return Value{}, pErr
+	}
+	return detachValueBytesFromExtJSON(val, arena)
 }
 
 func bsonCoreValueToRawExtractValue(v bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
@@ -1531,7 +1585,7 @@ func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena 
 		err     error
 	)
 	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
-		limit := arena.remainingBudgetBytes()
+		limit := arena.reclaimableRemainingBudgetBytes()
 		if limit < 0 {
 			limit = math.MaxInt64
 		}
@@ -1543,7 +1597,7 @@ func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena 
 			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
 				return Value{}, ErrMemoryLimitExceeded
 			}
-			return NullValue(), nil
+			return Value{}, lErr
 		}
 		if exactLen > 0 {
 			if !arena.reserveHeapBytes(exactLen) {
@@ -1559,7 +1613,10 @@ func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena 
 	} else {
 		extJSON, err = collections.AppendBSONCoreValueRelaxedExtJSON(nil, v, math.MaxInt64)
 	}
-	if err != nil || len(extJSON) == 0 {
+	if err != nil {
+		return Value{}, err
+	}
+	if len(extJSON) == 0 {
 		return NullValue(), nil
 	}
 	var (

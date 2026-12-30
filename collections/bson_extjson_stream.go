@@ -1,25 +1,26 @@
 package collections
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
-const maxBSONExtJSONDepth = 256
-
 // BSONCoreValueRelaxedExtJSONLen computes the exact relaxed Extended JSON byte
-// length for v with zero heap allocations, returning ErrIndexedRawDocBudgetExceeded
-// as soon as the running length exceeds maxBytes (when maxBytes >= 0).
+// length for v with zero heap allocations on flat values, returning
+// ErrIndexedRawDocBudgetExceeded as soon as the running length exceeds
+// maxBytes (when maxBytes >= 0).
 func BSONCoreValueRelaxedExtJSONLen(v bsoncore.Value, maxBytes int64) (int64, error) {
 	return bsonCoreValueExtJSONLenMode(v, maxBytes, false)
 }
@@ -29,6 +30,36 @@ func BSONCoreValueRelaxedExtJSONLen(v bsoncore.Value, maxBytes int64) (int64, er
 // encoder buffer, rejecting if output would exceed maxBytes (when maxBytes >= 0).
 func AppendBSONCoreValueRelaxedExtJSON(dst []byte, v bsoncore.Value, maxBytes int64) ([]byte, error) {
 	return appendBSONCoreValueExtJSONWithMaxBytesMode(dst, v, maxBytes, false)
+}
+
+func byteSlicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	aEnd := aStart + uintptr(len(a))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	bEnd := bStart + uintptr(len(b))
+	return aStart < bEnd && bStart < aEnd
+}
+
+func prepareDisjointExtJSONDst(dst []byte, src []byte, exactLen int64) []byte {
+	start := len(dst)
+	need := start + int(exactLen)
+	if cap(dst) < need {
+		buf := make([]byte, start, need)
+		copy(buf, dst)
+		return buf
+	}
+	// Check whether the destination write range overlaps the BSON input.
+	// If so, allocate a separate output buffer so encoding never clobbers src.
+	writeWindow := dst[start:need]
+	if byteSlicesOverlap(writeWindow, src) {
+		buf := make([]byte, start, need)
+		copy(buf, dst)
+		return buf
+	}
+	return dst
 }
 
 func appendBSONCoreDocExtJSONWithMaxBytesMode(dst []byte, raw bson.Raw, maxBytes int64, canonical bool) ([]byte, error) {
@@ -43,19 +74,14 @@ func appendBSONCoreDocExtJSONWithMaxBytesMode(dst []byte, raw bson.Raw, maxBytes
 		return nil, ErrIndexedRawDocBudgetExceeded
 	}
 	start := len(dst)
-	need := start + int(exactLen)
-	if cap(dst) < need {
-		buf := make([]byte, start, need)
-		copy(buf, dst)
-		dst = buf
-	}
+	dst = prepareDisjointExtJSONDst(dst, []byte(raw), exactLen)
 	em := bsonExtJSONEmitter{
 		buf:       dst,
 		start:     start,
 		limit:     exactLen,
 		canonical: canonical,
 	}
-	if err := em.emitDocument([]byte(raw), 0); err != nil {
+	if err := em.emitDocumentIterative([]byte(raw)); err != nil {
 		return nil, err
 	}
 	if int64(len(em.buf)-start) > maxBytes {
@@ -76,19 +102,14 @@ func appendBSONCoreValueExtJSONWithMaxBytesMode(dst []byte, v bsoncore.Value, ma
 		return nil, ErrIndexedRawDocBudgetExceeded
 	}
 	start := len(dst)
-	need := start + int(exactLen)
-	if cap(dst) < need {
-		buf := make([]byte, start, need)
-		copy(buf, dst)
-		dst = buf
-	}
+	dst = prepareDisjointExtJSONDst(dst, v.Data, exactLen)
 	em := bsonExtJSONEmitter{
 		buf:       dst,
 		start:     start,
 		limit:     exactLen,
 		canonical: canonical,
 	}
-	if err := em.emitValue(v, 0); err != nil {
+	if err := em.emitValueIterative(v); err != nil {
 		return nil, err
 	}
 	if int64(len(em.buf)-start) > maxBytes {
@@ -106,7 +127,7 @@ func bsonCoreDocExtJSONLenMode(raw []byte, maxBytes int64, canonical bool) (int6
 		limit:     maxBytes,
 		canonical: canonical,
 	}
-	if err := em.emitDocument(raw, 0); err != nil {
+	if err := em.emitDocumentIterative(raw); err != nil {
 		return 0, err
 	}
 	return em.total, nil
@@ -121,15 +142,24 @@ func bsonCoreValueExtJSONLenMode(v bsoncore.Value, maxBytes int64, canonical boo
 		limit:     maxBytes,
 		canonical: canonical,
 	}
-	if err := em.emitValue(v, 0); err != nil {
+	if err := em.emitValueIterative(v); err != nil {
 		return 0, err
 	}
 	return em.total, nil
 }
 
+type bsonExtJSONFrame struct {
+	body       []byte
+	closeByte  byte
+	isArray    bool
+	first      bool
+	extraClose byte
+}
+
 // bsonExtJSONEmitter streams MongoDB Extended JSON v2 directly from bsoncore
-// bytes without any internal full-document buffer. In countOnly mode it
-// computes the exact byte length with zero heap allocations.
+// bytes without any internal full-document buffer or recursion depth cutoff.
+// In countOnly mode it computes the exact byte length without copying string
+// payloads.
 type bsonExtJSONEmitter struct {
 	buf       []byte
 	start     int
@@ -141,7 +171,7 @@ type bsonExtJSONEmitter struct {
 }
 
 func (e *bsonExtJSONEmitter) writeByte(b byte) error {
-	if e.total+1 > e.limit {
+	if e.total >= e.limit {
 		return ErrIndexedRawDocBudgetExceeded
 	}
 	e.total++
@@ -175,7 +205,38 @@ func (e *bsonExtJSONEmitter) writeBytes(p []byte) error {
 	return nil
 }
 
-func (e *bsonExtJSONEmitter) writeJSONString(s string) error {
+var utf8ReplacementBytes = []byte(`\ufffd`)
+
+func (e *bsonExtJSONEmitter) writeJSONByteEscaped(b byte) error {
+	const hexDigits = "0123456789abcdef"
+	switch b {
+	case '"':
+		return e.writeString(`\"`)
+	case '\\':
+		return e.writeString(`\\`)
+	case '\b':
+		return e.writeString(`\b`)
+	case '\f':
+		return e.writeString(`\f`)
+	case '\n':
+		return e.writeString(`\n`)
+	case '\r':
+		return e.writeString(`\r`)
+	case '\t':
+		return e.writeString(`\t`)
+	default:
+		if b < 0x20 {
+			esc := [6]byte{'\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f]}
+			return e.writeBytes(esc[:])
+		}
+		if b >= utf8.RuneSelf {
+			return e.writeBytes(utf8ReplacementBytes)
+		}
+		return e.writeByte(b)
+	}
+}
+
+func (e *bsonExtJSONEmitter) writeJSONStringBytes(s []byte) error {
 	if err := e.writeByte('"'); err != nil {
 		return err
 	}
@@ -189,7 +250,7 @@ func (e *bsonExtJSONEmitter) writeJSONString(s string) error {
 				continue
 			}
 			if segStart < i {
-				if err := e.writeString(s[segStart:i]); err != nil {
+				if err := e.writeBytes(s[segStart:i]); err != nil {
 					return err
 				}
 			}
@@ -220,91 +281,245 @@ func (e *bsonExtJSONEmitter) writeJSONString(s string) error {
 			segStart = i
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
+		r, size := utf8.DecodeRune(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if segStart < i {
+				if err := e.writeBytes(s[segStart:i]); err != nil {
+					return err
+				}
+			}
+			if err := e.writeBytes(utf8ReplacementBytes); err != nil {
+				return err
+			}
+			i++
+			segStart = i
+			continue
+		}
 		i += size
 	}
 	if segStart < len(s) {
-		if err := e.writeString(s[segStart:]); err != nil {
+		if err := e.writeBytes(s[segStart:]); err != nil {
 			return err
 		}
 	}
 	return e.writeByte('"')
 }
 
-func (e *bsonExtJSONEmitter) emitDocument(raw []byte, depth int) error {
-	if depth > maxBSONExtJSONDepth {
-		return errors.New("collections: BSON nesting depth exceeded")
+// writeRegexOptionsBytes sorts BSON regex option bytes using a fixed-size
+// stack histogram (zero heap allocation regardless of input size) and checks
+// budget before scanning.
+func (e *bsonExtJSONEmitter) writeRegexOptionsBytes(opts []byte) error {
+	// Even unescaped, quoted options require at least len(opts)+2 bytes.
+	if int64(len(opts))+2 > e.limit-e.total {
+		return ErrIndexedRawDocBudgetExceeded
 	}
-	if len(raw) < 5 {
-		return errors.New("collections: invalid BSON document")
+	if len(opts) <= 1 {
+		return e.writeJSONStringBytes(opts)
 	}
-	docLen := int(uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24)
-	if docLen < 5 || docLen > len(raw) || raw[docLen-1] != 0 {
-		return errors.New("collections: invalid BSON document length")
+	var counts [256]int
+	for _, b := range opts {
+		counts[b]++
 	}
-	if err := e.writeByte('{'); err != nil {
+	if err := e.writeByte('"'); err != nil {
 		return err
 	}
-	body := raw[4 : docLen-1]
-	first := true
-	for len(body) > 0 {
-		el, rest, ok := bsoncore.ReadElement(body)
-		if !ok {
-			return errors.New("collections: invalid BSON document element")
+	for b := 0; b < 256; b++ {
+		c := counts[b]
+		if c == 0 {
+			continue
 		}
-		body = rest
-		if !first {
-			if err := e.writeByte(','); err != nil {
+		for k := 0; k < c; k++ {
+			if err := e.writeJSONByteEscaped(byte(b)); err != nil {
 				return err
 			}
 		}
-		first = false
-		if err := e.writeJSONString(el.Key()); err != nil {
-			return err
-		}
-		if err := e.writeByte(':'); err != nil {
-			return err
-		}
-		if err := e.emitValue(el.Value(), depth+1); err != nil {
-			return err
-		}
 	}
-	return e.writeByte('}')
+	return e.writeByte('"')
 }
 
-func (e *bsonExtJSONEmitter) emitArray(raw []byte, depth int) error {
-	if depth > maxBSONExtJSONDepth {
-		return errors.New("collections: BSON nesting depth exceeded")
+func bsonCoreStringBytes(data []byte) ([]byte, bool) {
+	if len(data) < 5 {
+		return nil, false
 	}
+	n32 := binary.LittleEndian.Uint32(data[:4])
+	if n32 == 0 || n32 > uint32(len(data)-4) {
+		return nil, false
+	}
+	n := int(n32)
+	if data[4+n-1] != 0 {
+		return nil, false
+	}
+	return data[4 : 4+n-1], true
+}
+
+func bsonCoreCStringBytes(data []byte) (cstr []byte, rem []byte, ok bool) {
+	idx := bytes.IndexByte(data, 0)
+	if idx < 0 {
+		return nil, nil, false
+	}
+	return data[:idx], data[idx+1:], true
+}
+
+func bsonCoreRegexBytes(data []byte) (pat, opts []byte, ok bool) {
+	pat, rem, ok := bsonCoreCStringBytes(data)
+	if !ok {
+		return nil, nil, false
+	}
+	opts, _, ok = bsonCoreCStringBytes(rem)
+	if !ok {
+		return nil, nil, false
+	}
+	return pat, opts, true
+}
+
+func bsonCoreDBPointerBytes(data []byte) (ns []byte, oid [12]byte, ok bool) {
+	if len(data) < 5+12 {
+		return nil, oid, false
+	}
+	n32 := binary.LittleEndian.Uint32(data[:4])
+	if n32 == 0 || uint64(4)+uint64(n32)+12 > uint64(len(data)) {
+		return nil, oid, false
+	}
+	n := int(n32)
+	if data[4+n-1] != 0 {
+		return nil, oid, false
+	}
+	copy(oid[:], data[4+n:4+n+12])
+	return data[4 : 4+n-1], oid, true
+}
+
+func bsonCoreCodeWithScopeBytes(data []byte) (code []byte, scope []byte, ok bool) {
+	if len(data) < 4+5+5 {
+		return nil, nil, false
+	}
+	totalLen := binary.LittleEndian.Uint32(data[:4])
+	if totalLen < 14 || totalLen > uint32(len(data)) {
+		return nil, nil, false
+	}
+	body := data[4:totalLen]
+	codeLen := binary.LittleEndian.Uint32(body[:4])
+	if codeLen == 0 || uint64(4)+uint64(codeLen)+5 > uint64(len(body)) {
+		return nil, nil, false
+	}
+	n := int(codeLen)
+	if body[4+n-1] != 0 {
+		return nil, nil, false
+	}
+	code = body[4 : 4+n-1]
+	scopeRaw := body[4+n:]
+	scopeLen := binary.LittleEndian.Uint32(scopeRaw[:4])
+	if scopeLen < 5 || scopeLen > uint32(len(scopeRaw)) || scopeRaw[scopeLen-1] != 0 {
+		return nil, nil, false
+	}
+	return code, scopeRaw[:scopeLen], true
+}
+
+func (e *bsonExtJSONEmitter) pushContainer(stack []bsonExtJSONFrame, raw []byte, isArray bool, extraClose byte) ([]bsonExtJSONFrame, error) {
 	if len(raw) < 5 {
-		return errors.New("collections: invalid BSON array")
+		if isArray {
+			return stack, errors.New("collections: invalid BSON array")
+		}
+		return stack, errors.New("collections: invalid BSON document")
 	}
-	docLen := int(uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24)
+	docLen := int(binary.LittleEndian.Uint32(raw[:4]))
 	if docLen < 5 || docLen > len(raw) || raw[docLen-1] != 0 {
-		return errors.New("collections: invalid BSON array length")
+		if isArray {
+			return stack, errors.New("collections: invalid BSON array length")
+		}
+		return stack, errors.New("collections: invalid BSON document length")
 	}
-	if err := e.writeByte('['); err != nil {
+	openByte := byte('{')
+	closeByte := byte('}')
+	if isArray {
+		openByte = '['
+		closeByte = ']'
+	}
+	if err := e.writeByte(openByte); err != nil {
+		return stack, err
+	}
+	// Every open frame must eventually write at least its closing delimiter;
+	// fail closed before growing the stack past what can fit in e.limit.
+	pendingCloses := int64(len(stack) + 1)
+	if extraClose != 0 {
+		pendingCloses++
+	}
+	if pendingCloses > e.limit-e.total {
+		return stack, ErrIndexedRawDocBudgetExceeded
+	}
+	stack = append(stack, bsonExtJSONFrame{
+		body:       raw[4 : docLen-1],
+		closeByte:  closeByte,
+		isArray:    isArray,
+		first:      true,
+		extraClose: extraClose,
+	})
+	return stack, nil
+}
+
+func (e *bsonExtJSONEmitter) emitDocumentIterative(raw []byte) error {
+	var stackBuf [16]bsonExtJSONFrame
+	stack, err := e.pushContainer(stackBuf[:0], raw, false, 0)
+	if err != nil {
 		return err
 	}
-	body := raw[4 : docLen-1]
-	first := true
-	for len(body) > 0 {
-		el, rest, ok := bsoncore.ReadElement(body)
-		if !ok {
-			return errors.New("collections: invalid BSON array element")
+	return e.drainStack(stack)
+}
+
+func (e *bsonExtJSONEmitter) emitValueIterative(v bsoncore.Value) error {
+	var stackBuf [16]bsonExtJSONFrame
+	stack, err := e.emitOneValue(stackBuf[:0], v)
+	if err != nil {
+		return err
+	}
+	return e.drainStack(stack)
+}
+
+func (e *bsonExtJSONEmitter) drainStack(stack []bsonExtJSONFrame) error {
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if len(top.body) == 0 {
+			closeByte := top.closeByte
+			extraClose := top.extraClose
+			stack = stack[:len(stack)-1]
+			if err := e.writeByte(closeByte); err != nil {
+				return err
+			}
+			if extraClose != 0 {
+				if err := e.writeByte(extraClose); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		body = rest
-		if !first {
+		el, rest, ok := bsoncore.ReadElement(top.body)
+		if !ok {
+			if top.isArray {
+				return errors.New("collections: invalid BSON array element")
+			}
+			return errors.New("collections: invalid BSON document element")
+		}
+		top.body = rest
+		if !top.first {
 			if err := e.writeByte(','); err != nil {
 				return err
 			}
 		}
-		first = false
-		if err := e.emitValue(el.Value(), depth+1); err != nil {
+		top.first = false
+		if !top.isArray {
+			if err := e.writeJSONStringBytes(el.KeyBytes()); err != nil {
+				return err
+			}
+			if err := e.writeByte(':'); err != nil {
+				return err
+			}
+		}
+		var err error
+		stack, err = e.emitOneValue(stack, el.Value())
+		if err != nil {
 			return err
 		}
 	}
-	return e.writeByte(']')
+	return nil
 }
 
 func appendBSONFloatString(dst []byte, f float64) []byte {
@@ -322,7 +537,42 @@ func appendBSONFloatString(dst []byte, f float64) []byte {
 	return dst
 }
 
-func (e *bsonExtJSONEmitter) emitValue(v bsoncore.Value, depth int) error {
+func (e *bsonExtJSONEmitter) emitOneValue(stack []bsonExtJSONFrame, v bsoncore.Value) ([]bsonExtJSONFrame, error) {
+	switch v.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		sub, ok := v.DocumentOK()
+		if !ok {
+			return stack, errors.New("collections: invalid BSON embedded document")
+		}
+		return e.pushContainer(stack, sub, false, 0)
+
+	case bsoncore.TypeArray:
+		arr, ok := v.ArrayOK()
+		if !ok {
+			return stack, errors.New("collections: invalid BSON array")
+		}
+		return e.pushContainer(stack, arr, true, 0)
+
+	case bsoncore.TypeCodeWithScope:
+		code, scope, ok := bsonCoreCodeWithScopeBytes(v.Data)
+		if !ok {
+			return stack, errors.New("collections: invalid BSON codeWithScope")
+		}
+		if err := e.writeString(`{"$code":`); err != nil {
+			return stack, err
+		}
+		if err := e.writeJSONStringBytes(code); err != nil {
+			return stack, err
+		}
+		if err := e.writeString(`,"$scope":`); err != nil {
+			return stack, err
+		}
+		return e.pushContainer(stack, scope, false, '}')
+	}
+	return stack, e.emitScalarValue(v)
+}
+
+func (e *bsonExtJSONEmitter) emitScalarValue(v bsoncore.Value) error {
 	switch v.Type {
 	case bsoncore.TypeDouble:
 		f, ok := v.DoubleOK()
@@ -350,25 +600,11 @@ func (e *bsonExtJSONEmitter) emitValue(v bsoncore.Value, depth int) error {
 		return e.writeBytes(num)
 
 	case bsoncore.TypeString:
-		s, ok := v.StringValueOK()
+		s, ok := bsonCoreStringBytes(v.Data)
 		if !ok {
 			return errors.New("collections: invalid BSON string")
 		}
-		return e.writeJSONString(s)
-
-	case bsoncore.TypeEmbeddedDocument:
-		sub, ok := v.DocumentOK()
-		if !ok {
-			return errors.New("collections: invalid BSON embedded document")
-		}
-		return e.emitDocument(sub, depth)
-
-	case bsoncore.TypeArray:
-		arr, ok := v.ArrayOK()
-		if !ok {
-			return errors.New("collections: invalid BSON array")
-		}
-		return e.emitArray(arr, depth)
+		return e.writeJSONStringBytes(s)
 
 	case bsoncore.TypeBinary:
 		subtype, data, ok := v.BinaryOK()
@@ -457,48 +693,33 @@ func (e *bsonExtJSONEmitter) emitValue(v bsoncore.Value, depth int) error {
 		return e.writeString("null")
 
 	case bsoncore.TypeRegex:
-		pat, opts, ok := v.RegexOK()
+		pat, opts, ok := bsonCoreRegexBytes(v.Data)
 		if !ok {
 			return errors.New("collections: invalid BSON regex")
 		}
 		if err := e.writeString(`{"$regularExpression":{"pattern":`); err != nil {
 			return err
 		}
-		if err := e.writeJSONString(pat); err != nil {
+		if err := e.writeJSONStringBytes(pat); err != nil {
 			return err
 		}
 		if err := e.writeString(`,"options":`); err != nil {
 			return err
 		}
-		// Sort ASCII regex option flags without allocating for short option strings.
-		if len(opts) > 1 {
-			var optBuf [16]byte
-			var sorted []byte
-			if len(opts) <= len(optBuf) {
-				sorted = append(optBuf[:0], opts...)
-			} else {
-				sorted = []byte(opts)
-			}
-			sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-			if err := e.writeJSONString(string(sorted)); err != nil {
-				return err
-			}
-		} else {
-			if err := e.writeJSONString(opts); err != nil {
-				return err
-			}
+		if err := e.writeRegexOptionsBytes(opts); err != nil {
+			return err
 		}
 		return e.writeString(`}}`)
 
 	case bsoncore.TypeDBPointer:
-		ns, oid, ok := v.DBPointerOK()
+		ns, oid, ok := bsonCoreDBPointerBytes(v.Data)
 		if !ok {
 			return errors.New("collections: invalid BSON DBPointer")
 		}
 		if err := e.writeString(`{"$dbPointer":{"$ref":`); err != nil {
 			return err
 		}
-		if err := e.writeJSONString(ns); err != nil {
+		if err := e.writeJSONStringBytes(ns); err != nil {
 			return err
 		}
 		if err := e.writeString(`,"$id":{"$oid":"`); err != nil {
@@ -512,46 +733,27 @@ func (e *bsonExtJSONEmitter) emitValue(v bsoncore.Value, depth int) error {
 		return e.writeString(`"}}}`)
 
 	case bsoncore.TypeJavaScript:
-		js, ok := v.JavaScriptOK()
+		js, ok := bsonCoreStringBytes(v.Data)
 		if !ok {
 			return errors.New("collections: invalid BSON JavaScript")
 		}
 		if err := e.writeString(`{"$code":`); err != nil {
 			return err
 		}
-		if err := e.writeJSONString(js); err != nil {
+		if err := e.writeJSONStringBytes(js); err != nil {
 			return err
 		}
 		return e.writeByte('}')
 
 	case bsoncore.TypeSymbol:
-		sym, ok := v.SymbolOK()
+		sym, ok := bsonCoreStringBytes(v.Data)
 		if !ok {
 			return errors.New("collections: invalid BSON symbol")
 		}
 		if err := e.writeString(`{"$symbol":`); err != nil {
 			return err
 		}
-		if err := e.writeJSONString(sym); err != nil {
-			return err
-		}
-		return e.writeByte('}')
-
-	case bsoncore.TypeCodeWithScope:
-		code, scope, ok := v.CodeWithScopeOK()
-		if !ok {
-			return errors.New("collections: invalid BSON codeWithScope")
-		}
-		if err := e.writeString(`{"$code":`); err != nil {
-			return err
-		}
-		if err := e.writeJSONString(code); err != nil {
-			return err
-		}
-		if err := e.writeString(`,"$scope":`); err != nil {
-			return err
-		}
-		if err := e.emitDocument(scope, depth+1); err != nil {
+		if err := e.writeJSONStringBytes(sym); err != nil {
 			return err
 		}
 		return e.writeByte('}')

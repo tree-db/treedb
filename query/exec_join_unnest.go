@@ -700,13 +700,8 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 		}
 		return qv, err
 	}
-	// Reserve wrapper + Extended JSON output BEFORE building and encoding so a
-	// large non-native BSON leaf (e.g. regex pattern) cannot exhaust memory.
-	wrapEst := int64(len(rv.Data)) + 16
-	if err := charge(wrapEst); err != nil {
-		return Value{}, err
-	}
-	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
+	// Encode rv directly via the zero-internal-buffer bsoncore ExtJSON streamer
+	// without allocating any synthetic {"v": ...} BSON wrapper document.
 	var (
 		extJSON []byte
 		mErr    error
@@ -714,27 +709,33 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 	if budget != nil {
 		rem := budget.remBytes()
 		if rem <= 0 {
-			budget.releaseBytes(wrapEst)
 			return Value{}, ErrMemoryLimitExceeded
 		}
-		extJSON, mErr = collections.AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(wrapped), rem)
+		exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(rv, rem)
+		if lErr != nil {
+			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			return Value{}, err
+		}
+		if exactLen > 0 {
+			if cErr := charge(exactLen); cErr != nil {
+				return Value{}, cErr
+			}
+			defer budget.releaseBytes(exactLen)
+			extJSON = make([]byte, 0, int(exactLen))
+		}
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(extJSON, rv, exactLen)
 		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
-			budget.releaseBytes(wrapEst)
 			return Value{}, ErrMemoryLimitExceeded
 		}
 	} else {
-		extJSON, mErr = bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(nil, rv, math.MaxInt64)
 	}
-	budget.releaseBytes(wrapEst)
 	if mErr != nil {
 		return Value{}, err
 	}
-	extJSONCap := int64(cap(extJSON))
-	if err := charge(extJSONCap); err != nil {
-		return Value{}, err
-	}
-	defer budget.releaseBytes(extJSONCap)
-	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
+	raw, dt, _, gErr := jsonparser.Get(extJSON)
 	if gErr != nil {
 		return NullValue(), nil
 	}
@@ -780,17 +781,52 @@ func bsonCoreValueToLookupRawDocValueWithArena(rv bsoncore.Value, arena *ByteAre
 	}
 	// Preserve unsupported BSON leaf types (e.g. fractional Decimal128) as
 	// relaxed Extended JSON in SQL lookup/raw-doc slots without downgrading
-	// sibling native leaves inside the same container.
-	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
-	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	// sibling native leaves inside the same container or building a wrapper doc.
+	var (
+		extJSON []byte
+		mErr    error
+	)
+	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
+		limit := arena.reclaimableRemainingBudgetBytes()
+		if limit < 0 {
+			limit = math.MaxInt64
+		}
+		if limit == 0 {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(rv, limit)
+		if lErr != nil {
+			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			return Value{}, err
+		}
+		if exactLen > 0 {
+			if !arena.reserveHeapBytes(exactLen) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			defer arena.releaseHeapBytes(exactLen)
+			extJSON = make([]byte, 0, int(exactLen))
+		}
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(extJSON, rv, exactLen)
+		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+	} else {
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(nil, rv, math.MaxInt64)
+	}
 	if mErr != nil {
 		return Value{}, err
 	}
-	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
+	raw, dt, _, gErr := jsonparser.Get(extJSON)
 	if gErr != nil {
 		return NullValue(), nil
 	}
-	return parseJSONParserValue(raw, dt, arena)
+	val, pErr := parseJSONParserValue(raw, dt, arena)
+	if pErr != nil {
+		return Value{}, pErr
+	}
+	return detachValueBytesFromExtJSON(val, arena)
 }
 
 func extractLookupStructuredFieldValue(

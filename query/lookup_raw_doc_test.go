@@ -4699,7 +4699,11 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		lkRightTpl, _ := mgr.OpenCollection("ar656655_lk_right_tpl")
 		tplDoc := []byte(fmt.Sprintf(`{"fk":"k1","keep":"ok","pad":%q}`, strings.Repeat("T", 4096)))
-		if _, err := lkRightTpl.Insert([]byte("t1"), tplDoc); err != nil {
+		encTplDoc, encErr := collections.EncodeTemplateV1DocumentJSON(tplDoc)
+		if encErr != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", encErr)
+		}
+		if _, err := lkRightTpl.Insert([]byte("t1"), encTplDoc); err != nil {
 			t.Fatalf("insert lkRightTpl: %v", err)
 		}
 		tplPlan := query.QueryPlan{
@@ -4734,6 +4738,86 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		if len(resTpl.Rows) != 1 || resTpl.Rows[0].Values[0].AsString() != "ok" {
 			t.Fatalf("tplPlan tight rows = %+v, want keep=ok", resTpl.Rows)
+		}
+
+		// PRRT_kwDOWSOVKs7KotfH + cross-file _doc BSON expansion budget check:
+		// 1. After a prior row allocates a 64 KiB arena chunk and Reset() retains
+		//    it empty, a small BSON scalar extraction under MaxMemoryBytes=64KiB
+		//    must reclaim the empty chunk rather than failing prematurely.
+		// 2. Projecting _doc on a BSON document whose relaxed ExtJSON expands
+		//    past MaxMemoryBytes must fail closed with ErrMemoryLimitExceeded.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656676_bson_arena",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656676_bson_arena: %v", err)
+		}
+		bsonArenaCol, _ := mgr.OpenCollection("ar656676_bson_arena")
+		row1Raw, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int32(1)},
+			{Key: "s", Value: strings.Repeat("x", 100)},
+			{Key: "re", Value: bson.Regex{Pattern: "^foo$", Options: "i"}},
+		})
+		row2Raw, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int32(2)},
+			{Key: "s", Value: strings.Repeat("y", 100)},
+			{Key: "re", Value: bson.Regex{Pattern: "^bar$", Options: "im"}},
+		})
+		if _, err := bsonArenaCol.Insert([]byte("a1"), row1Raw); err != nil {
+			t.Fatalf("insert a1: %v", err)
+		}
+		if _, err := bsonArenaCol.Insert([]byte("a2"), row2Raw); err != nil {
+			t.Fatalf("insert a2: %v", err)
+		}
+		arenaResetPlan := query.QueryPlan{
+			CollectionName: "ar656676_bson_arena",
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "pat", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("_doc"), query.Lit(query.StringValue("re")), query.Lit(query.StringValue("$regularExpression")), query.Lit(query.StringValue("pattern")))},
+			},
+		}
+		cpReset, err := query.Compile(bsonArenaCol, mgr, arenaResetPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile arenaResetPlan: %v", err)
+		}
+		if resReset, err := cpReset.Execute(ctx); err != nil || len(resReset.Rows) != 2 {
+			t.Fatalf("arenaResetPlan = (%+v, %v), want 2 rows", resReset.Rows, err)
+		}
+
+		// _doc expansion budget check: 2048B binary BSON (~2070B raw) expands to
+		// ~2775B relaxed ExtJSON; a 2400B MaxMemoryBytes budget must reject it
+		// with ErrMemoryLimitExceeded before allocating the expanded JSON.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656676_bson_expand",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656676_bson_expand: %v", err)
+		}
+		bsonExpandCol, _ := mgr.OpenCollection("ar656676_bson_expand")
+		expandRaw, _ := bson.Marshal(bson.D{
+			{Key: "b", Value: bson.Binary{Subtype: 0x00, Data: []byte(strings.Repeat("\xab", 2048))}},
+		})
+		if _, err := bsonExpandCol.Insert([]byte("e1"), expandRaw); err != nil {
+			t.Fatalf("insert e1: %v", err)
+		}
+		docExpandPlan := query.QueryPlan{
+			CollectionName: "ar656676_bson_expand",
+			PostProject: []query.NamedExpr{
+				{Name: "d", Expr: query.Field("_doc")},
+			},
+		}
+		cpExpandTight, err := query.Compile(bsonExpandCol, mgr, docExpandPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 2400,
+		})
+		if err != nil {
+			t.Fatalf("Compile docExpandPlan: %v", err)
+		}
+		if _, err := cpExpandTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("docExpandPlan tight budget err = %v, want ErrMemoryLimitExceeded", err)
 		}
 	})
 }

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math"
 	"testing"
@@ -103,5 +104,104 @@ func TestBSONExtJSONStreamParityAndBoundedExactLimit(t *testing.T) {
 	}
 	if _, err := BSONCoreValueRelaxedExtJSONLen(val, exactLen-1); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
 		t.Fatalf("BSONCoreValueRelaxedExtJSONLen(limit-1) = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+}
+
+func TestBSONExtJSONStreamEdgeCasesAutoreview6566765466(t *testing.T) {
+	// 1. Invalid UTF-8 (0xff) in both key and string value must emit valid JSON
+	//    with U+FFFD replacement matching bson.MarshalExtJSON.
+	badKey := string([]byte{'k', 0xff, '1'})
+	badVal := string([]byte{'v', 0xff, '2'})
+	badRaw := bsoncore.BuildDocument(nil, bsoncore.AppendStringElement(nil, badKey, badVal))
+	for _, canonical := range []bool{false, true} {
+		want, err := bson.MarshalExtJSON(bson.Raw(badRaw), canonical, false)
+		if err != nil {
+			t.Fatalf("bson.MarshalExtJSON(invalid UTF-8, canonical=%v): %v", canonical, err)
+		}
+		got, err := appendBSONCoreDocExtJSONWithMaxBytesMode(nil, bson.Raw(badRaw), int64(len(want)), canonical)
+		if err != nil {
+			t.Fatalf("appendBSONCoreDocExtJSONWithMaxBytesMode(invalid UTF-8, canonical=%v): %v", canonical, err)
+		}
+		if !json.Valid(got) {
+			t.Fatalf("invalid UTF-8 produced invalid JSON: %q", got)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("invalid UTF-8 mismatch (canonical=%v):\n got: %q\nwant: %q", canonical, got, want)
+		}
+	}
+
+	// 2. Overlapping dst and BSON input must never corrupt output (binary & doc).
+	backing := make([]byte, 256)
+	binPayload := bytes.Repeat([]byte("Z"), 24)
+	rawBinVal := bsoncore.AppendBinary(nil, 0x00, binPayload)
+	copy(backing[:len(rawBinVal)], rawBinVal)
+	overlapVal := bsoncore.Value{Type: bsoncore.TypeBinary, Data: backing[:len(rawBinVal)]}
+	wantBinJSON, err := AppendBSONCoreValueRelaxedExtJSON(nil, overlapVal, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("wantBinJSON: %v", err)
+	}
+	gotOverlapVal, err := AppendBSONCoreValueRelaxedExtJSON(backing[:0], overlapVal, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("overlap value encode: %v", err)
+	}
+	if !bytes.Equal(gotOverlapVal, wantBinJSON) {
+		t.Fatalf("overlap value corrupted:\n got: %s\nwant: %s", gotOverlapVal, wantBinJSON)
+	}
+	docRaw := bsoncore.BuildDocument(nil, bsoncore.AppendBinaryElement(nil, "b", 0x00, binPayload))
+	copy(backing[:len(docRaw)], docRaw)
+	wantDocJSON, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(docRaw), math.MaxInt64)
+	if err != nil {
+		t.Fatalf("wantDocJSON: %v", err)
+	}
+	gotOverlapDoc, err := AppendBSONRelaxedExtJSONWithMaxBytes(backing[:0], bson.Raw(backing[:len(docRaw)]), math.MaxInt64)
+	if err != nil {
+		t.Fatalf("overlap doc encode: %v", err)
+	}
+	if !bytes.Equal(gotOverlapDoc, wantDocJSON) {
+		t.Fatalf("overlap doc corrupted:\n got: %s\nwant: %s", gotOverlapDoc, wantDocJSON)
+	}
+
+	// 3. Deep nesting (>256 levels) succeeds iteratively without an artificial cutoff.
+	deep := bsoncore.BuildDocument(nil, bsoncore.AppendInt32Element(nil, "leaf", 7))
+	for i := 0; i < 300; i++ {
+		deep = bsoncore.BuildDocument(nil, bsoncore.AppendDocumentElement(nil, "a", deep))
+	}
+	gotDeep, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(deep), 1<<20)
+	if err != nil {
+		t.Fatalf("deep nesting (300 levels) failed: %v", err)
+	}
+	if !json.Valid(gotDeep) {
+		t.Fatalf("deep nesting produced invalid JSON")
+	}
+	if _, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(deep), 128); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("deep nesting tight limit err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+
+	// 4. Large regex options string sorted with zero heap allocations during sizing
+	//    and rejected immediately when exceeding tight budget.
+	bigOpts := string(bytes.Repeat([]byte("xmsiu"), 200))
+	reRaw := bsoncore.BuildDocument(nil, bsoncore.AppendRegexElement(nil, "re", "^a", bigOpts))
+	if _, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(reRaw), 64); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("large regex opts tight limit err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	wantRe, err := bson.MarshalExtJSON(bson.Raw(reRaw), false, false)
+	if err != nil {
+		t.Fatalf("bson.MarshalExtJSON(big regex): %v", err)
+	}
+	gotRe, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(reRaw), int64(len(wantRe)))
+	if err != nil || !bytes.Equal(gotRe, wantRe) {
+		t.Fatalf("large regex opts mismatch (err=%v)", err)
+	}
+
+	// 5. Sizing a large BSON string and document key does not allocate string copies.
+	bigStrDoc := bsoncore.BuildDocument(nil, bsoncore.AppendStringElement(nil, string(bytes.Repeat([]byte("k"), 512)), string(bytes.Repeat([]byte("s"), 4096))))
+	bigStrVal := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: bigStrDoc}
+	allocs := testing.AllocsPerRun(20, func() {
+		if _, err := BSONCoreValueRelaxedExtJSONLen(bigStrVal, 1<<20); err != nil {
+			t.Fatalf("BSONCoreValueRelaxedExtJSONLen: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("BSONCoreValueRelaxedExtJSONLen allocs = %v, want 0", allocs)
 	}
 }

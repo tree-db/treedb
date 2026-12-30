@@ -2503,7 +2503,7 @@ func TestCreateAndValidateStagingRoot_BindsEachParentComponentAndRejectsSourceIn
 		}
 		t.Cleanup(func() { afterOpenStagingRootComponentHook = origHook })
 
-		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo)
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2545,7 +2545,7 @@ func TestCreateAndValidateStagingRoot_BindsEachParentComponentAndRejectsSourceIn
 		}
 		t.Cleanup(func() { afterOpenStagingRootComponentHook = origHook })
 
-		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo)
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2573,7 +2573,7 @@ func TestCreateAndValidateStagingRoot_BindsEachParentComponentAndRejectsSourceIn
 		}
 		nestedStage := filepath.Join(realSrc, "nested", "stage")
 
-		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), nestedStage, disjointDir, srcInfo)
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), nestedStage, disjointDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2604,7 +2604,7 @@ func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), realSrc, disjointDir, srcInfo)
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), realSrc, disjointDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2631,7 +2631,7 @@ func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), subDir, disjointDir, srcInfo)
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), subDir, disjointDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2674,7 +2674,7 @@ func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
 		}
 		t.Cleanup(func() { afterOpenValidatedStagingRootDirHook = origHook })
 
-		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo)
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -2716,7 +2716,7 @@ func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
 		}
 		t.Cleanup(func() { afterOpenValidatedStagingRootDirHook = origHook })
 
-		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo)
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo, nil)
 		if rootHandle != nil {
 			_ = rootHandle.Close()
 		}
@@ -3068,5 +3068,210 @@ func TestOpenSourceRegularInRootNoFollow_RejectsInRootParentSymlink(t *testing.T
 	}
 	if !errors.Is(err, errSnapshotSymlink) {
 		t.Fatalf("expected errSnapshotSymlink for in-root parent symlink, got %v", err)
+	}
+}
+
+type checkpointHookStageLiveDB struct {
+	StageLiveDB
+	onCheckpoint func()
+}
+
+func (d *checkpointHookStageLiveDB) Checkpoint() error {
+	if err := d.StageLiveDB.Checkpoint(); err != nil {
+		return err
+	}
+	if d.onCheckpoint != nil {
+		d.onCheckpoint()
+	}
+	return nil
+}
+
+func TestStageSnapshot_ConsolidatesDescendantContainmentScans(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+
+	liveDB := openStagingTestDB(t, dbDir)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = liveDB.Close()
+		}
+	}()
+	if err := liveDB.SetSync([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := liveDB.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	// Create a descendant directory inside dbDir so bind-mount alias checks
+	// have a concrete child directory to match against.
+	descDir := filepath.Join(dbDir, "nested-child")
+	if err := os.MkdirAll(descDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	descInfo, err := os.Stat(descDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var walks int
+	origWalkHook := onStagingDescendantWalkForTest
+	onStagingDescendantWalkForTest = func(_, _ string) {
+		walks++
+	}
+	t.Cleanup(func() { onStagingDescendantWalkForTest = origWalkHook })
+
+	// 1. Existing explicit staging root on live DB (checkpointed): 2 walks
+	// (1 pre-checkpoint + 1 post-checkpoint, down from 5).
+	existingRoot := filepath.Join(base, "stage-existing")
+	if err := os.MkdirAll(existingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	walks = 0
+	dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      liveDB,
+		StagingRoot: existingRoot,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(live, existing explicit root): %v", err)
+	}
+	cleanup()
+	if dir == "" {
+		t.Fatal("expected non-empty stage dir")
+	}
+	if walks != 2 {
+		t.Fatalf("live existing explicit root descendant walks = %d, want 2", walks)
+	}
+
+	// 2. Default temp root on live DB (checkpointed): 2 walks (down from 3).
+	walks = 0
+	dir, cleanup, err = StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB: liveDB,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(live, default temp root): %v", err)
+	}
+	cleanup()
+	if dir == "" {
+		t.Fatal("expected non-empty stage dir")
+	}
+	if walks != 2 {
+		t.Fatalf("live default temp root descendant walks = %d, want 2", walks)
+	}
+
+	// 3. Newly created explicit staging root (len(tail) > 0) on live DB
+	// (checkpointed): 3 walks (1 pre-checkpoint + 1 pre-Mkdir + 1 post-Mkdir,
+	// down from 5).
+	newRoot := filepath.Join(base, "stage-new", "nested")
+	walks = 0
+	dir, cleanup, err = StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      liveDB,
+		StagingRoot: newRoot,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(live, new explicit root): %v", err)
+	}
+	cleanup()
+	if dir == "" {
+		t.Fatal("expected non-empty stage dir")
+	}
+	if walks != 3 {
+		t.Fatalf("live new explicit root descendant walks = %d, want 3", walks)
+	}
+
+	// 4. Bind-mount alias of a DB descendant injected during Checkpoint MUST
+	// still be rejected by post-checkpoint revalidation.
+	aliasDuringCheckpointRoot := filepath.Join(base, "stage-alias-after-checkpoint")
+	if err := os.MkdirAll(aliasDuringCheckpointRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Stat(aliasDuringCheckpointRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasActive := false
+	origSameFile := sameFileFunc
+	sameFileFunc = func(a, b os.FileInfo) bool {
+		if aliasActive && ((origSameFile(a, descInfo) && origSameFile(b, aliasInfo)) || (origSameFile(a, aliasInfo) && origSameFile(b, descInfo))) {
+			return true
+		}
+		return origSameFile(a, b)
+	}
+	t.Cleanup(func() { sameFileFunc = origSameFile })
+
+	wrappedDB := &checkpointHookStageLiveDB{
+		StageLiveDB: liveDB,
+		onCheckpoint: func() {
+			aliasActive = true
+		},
+	}
+	walks = 0
+	_, cleanup, err = StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      wrappedDB,
+		StagingRoot: aliasDuringCheckpointRoot,
+	})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil {
+		t.Fatal("expected bind-mount alias injected during Checkpoint to be rejected")
+	}
+	if !strings.Contains(err.Error(), "must not be equal to or inside source database directory") {
+		t.Fatalf("unexpected error for checkpoint-injected bind-mount alias: %v", err)
+	}
+	if walks != 2 {
+		t.Fatalf("checkpoint-injected alias descendant walks = %d, want 2", walks)
+	}
+	aliasActive = false
+
+	// 5. Pre-existing bind-mount alias of a DB descendant MUST be rejected
+	// before checkpointing (1 walk).
+	aliasActive = true
+	walks = 0
+	checkpointCalled := false
+	wrappedDB.onCheckpoint = func() {
+		checkpointCalled = true
+	}
+	_, cleanup, err = StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      wrappedDB,
+		StagingRoot: aliasDuringCheckpointRoot,
+	})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil {
+		t.Fatal("expected pre-existing bind-mount alias to be rejected")
+	}
+	if !strings.Contains(err.Error(), "must not be equal to or inside source database directory") {
+		t.Fatalf("unexpected error for pre-existing bind-mount alias: %v", err)
+	}
+	if checkpointCalled {
+		t.Fatal("expected pre-existing bind-mount alias to fail before Checkpoint")
+	}
+	if walks != 1 {
+		t.Fatalf("pre-existing alias descendant walks = %d, want 1", walks)
+	}
+	aliasActive = false
+
+	// 6. Existing explicit staging root on closed DB (!checkpointed): 1 walk
+	// (down from 5).
+	if err := liveDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed = true
+	walks = 0
+	dir, cleanup, err = StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: existingRoot,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(closed, existing explicit root): %v", err)
+	}
+	cleanup()
+	if dir == "" {
+		t.Fatal("expected non-empty stage dir")
+	}
+	if walks != 1 {
+		t.Fatalf("closed existing explicit root descendant walks = %d, want 1", walks)
 	}
 }

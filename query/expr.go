@@ -20,7 +20,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1613,9 +1612,8 @@ func detachValueBytesFromExtJSON(v Value, arena *ByteArena) (Value, error) {
 		if len(v.Elems) == 0 {
 			return v, nil
 		}
-		if arena != nil && !arena.reserveHeapBytes(int64(len(v.Elems))*valueElemSize) {
-			return Value{}, ErrMemoryLimitExceeded
-		}
+		// parseJSONParserValueOpts already reserved v.Elems backing storage
+		// against arena; detach elements in place without double-charging.
 		for i := range v.Elems {
 			detached, err := detachValueBytesFromExtJSON(v.Elems[i], arena)
 			if err != nil {
@@ -6779,7 +6777,7 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 				return Value{}, parseErr
 			}
 			if count > 0 {
-				if !arena.reserveHeapBytes(count * int64(unsafe.Sizeof(Value{}))) {
+				if !arena.reserveHeapBytes(count * valueElemSize) {
 					return Value{}, ErrMemoryLimitExceeded
 				}
 				elems = make([]Value, 0, count)
@@ -6819,7 +6817,7 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 				return Value{}, err
 			}
 			if pairCount > 0 {
-				if !arena.reserveHeapBytes(pairCount * 2 * int64(unsafe.Sizeof(Value{}))) {
+				if !arena.reserveHeapBytes(pairCount * 2 * valueElemSize) {
 					return Value{}, ErrMemoryLimitExceeded
 				}
 				kv = make([]Value, 0, pairCount*2)

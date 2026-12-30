@@ -881,18 +881,28 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 	}
 	reconstruct := nativeColumnNeedsReconstruct(&r.meta)
 	var (
-		entry        node.LeafEntry
-		owned        bool
-		copiedToDst  bool
-		inlinePreCap bool
-		err          error
+		entry              node.LeafEntry
+		owned              bool
+		copiedToDst        bool
+		inlinePreCap       bool
+		preChargedRetained int64
+		err                error
 	)
+	if chargeLive != nil {
+		defer func() {
+			if preChargedRetained != 0 {
+				unlock()
+				_ = chargeLive(-preChargedRetained)
+				preChargedRetained = 0
+			}
+		}()
+	}
 	entry, resolved, memErr := r.domain.memoryEntry(id)
 	if resolved {
 		err = memErr
 	} else if r.domain.domain.baseRoot == 0 {
 		return dst[:0], format, false, nil
-	} else if remainingInlineLiveBytes != nil || (!reconstruct && admitInlineLive != nil) {
+	} else if remainingInlineLiveBytes != nil || (!reconstruct && admitInlineLive != nil) || (reconstruct && chargeLive != nil) {
 		// Probe the persisted entry WITHOUT copying its value first so missing
 		// keys, tombstones, and external pointers never invoke the inline
 		// headroom or admission callbacks or fail prematurely on inline budget.
@@ -909,7 +919,7 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 		if entry.Flags&node.FlagPointer == 0 {
 			inlineLen := int64(len(entry.Value))
 			// Confirmed live persisted inline entry: invoke remainingInlineLiveBytes
-			// and admitInlineLive strictly outside r.mu BEFORE copying the inline value.
+			// and live admission strictly outside r.mu BEFORE copying the inline value.
 			unlock()
 			var rem int64
 			if remainingInlineLiveBytes != nil {
@@ -926,6 +936,11 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 				if aErr := admitInlineLive(inlineLen); aErr != nil {
 					return dst[:0], format, false, aErr
 				}
+			} else if reconstruct && chargeLive != nil && inlineLen > 0 {
+				if cErr := chargeLive(inlineLen); cErr != nil {
+					return dst[:0], format, false, cErr
+				}
+				preChargedRetained = inlineLen
 			}
 			r.mu.Lock()
 			locked = true
@@ -1055,7 +1070,7 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 			return dst[:0], format, false, err
 		}
 	} else {
-		if (remainingInlineLiveBytes != nil || (!reconstruct && admitInlineLive != nil)) && !inlinePreCap {
+		if (remainingInlineLiveBytes != nil || (!reconstruct && admitInlineLive != nil) || (reconstruct && chargeLive != nil)) && !inlinePreCap {
 			inlineLen := int64(len(entry.Value))
 			unlock()
 			var rem int64
@@ -1073,6 +1088,11 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 				if aErr := admitInlineLive(inlineLen); aErr != nil {
 					return dst[:0], format, false, aErr
 				}
+			} else if reconstruct && chargeLive != nil && preChargedRetained == 0 && inlineLen > 0 {
+				if cErr := chargeLive(inlineLen); cErr != nil {
+					return dst[:0], format, false, cErr
+				}
+				preChargedRetained = inlineLen
 			}
 			r.mu.Lock()
 			locked = true
@@ -1123,22 +1143,17 @@ func (r *NativeJSONRead) getIntoWithFormatBoundedWithInlineAdmit(
 		// Account for retained payload bytes while both retained and
 		// reconstructed buffers are live, keeping callbacks strictly outside r.mu.
 		retLen := int64(len(out))
-		var retCharged int64
+		retCharged := preChargedRetained
 		maxOutputBytes := maxReconstructBytes
 		maxBlockDecodeBytes := maxExternalDecodeBytes
-		if chargeLive != nil || reconRemFn != nil {
+		if (chargeLive != nil && retCharged == 0 && retLen > 0) || reconRemFn != nil {
 			unlock()
-			if chargeLive != nil && retLen > 0 {
+			if chargeLive != nil && retCharged == 0 && retLen > 0 {
 				if cErr := chargeLive(retLen); cErr != nil {
 					return dst[:0], format, false, cErr
 				}
+				preChargedRetained = retLen
 				retCharged = retLen
-				defer func() {
-					unlock()
-					if retCharged != 0 {
-						_ = chargeLive(-retCharged)
-					}
-				}()
 			}
 			if reconRemFn != nil {
 				rem, remErr := reconRemFn()

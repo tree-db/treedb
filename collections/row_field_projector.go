@@ -72,6 +72,11 @@ type RowFieldProjectorOptions struct {
 	// documents, matching secondary index numeric extraction semantics.
 	NormalizeExtendedJSONNumbers bool
 
+	// DocumentFormatOverride, when non-empty, overrides the collection's stored
+	// document format (e.g., DocumentFormatJSON when projecting reconstructed
+	// column-store TemplateV1 rows that have already been materialized to JSON).
+	DocumentFormatOverride DocumentFormat
+
 	// FullJSONObjectScan disables early exit once all target slots are first
 	// populated when scanning JSON objects so duplicate object keys resolve
 	// with canonical last-key-wins semantics (matching encoding/json and RLS).
@@ -542,7 +547,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	// directly from the compiled RowSchema and defer snapshot/NativeJSONRead
 	// template state lazily (only acquired if a non-matching template ID is
 	// ever seen, forwarding externalNativeRead to preserve tx snapshot isolation).
-	if externalSnap == nil && (externalNativeRead == nil || c.nativeJSON != nil) {
+	if opts.DocumentFormatOverride == "" && externalSnap == nil && (externalNativeRead == nil || c.nativeJSON != nil) {
 		meta := c.currentMeta()
 		if externalNativeRead != nil {
 			meta = externalNativeRead.meta
@@ -563,9 +568,20 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		}
 	}
 
-	format, shared, err := c.acquireProjectorTemplateState(externalNativeRead, externalSnap, externalCatalog)
-	if err != nil {
-		return nil, err
+	var (
+		format DocumentFormat
+		shared *sharedProjectorTemplateState
+	)
+	if opts.DocumentFormatOverride != "" && opts.DocumentFormatOverride != DocumentFormatTemplateV1 {
+		format = opts.DocumentFormatOverride
+	} else {
+		format, shared, err = c.acquireProjectorTemplateState(externalNativeRead, externalSnap, externalCatalog)
+		if err != nil {
+			return nil, err
+		}
+		if opts.DocumentFormatOverride != "" {
+			format = opts.DocumentFormatOverride
+		}
 	}
 
 	var needles []projNeedle

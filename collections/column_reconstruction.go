@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1203,6 +1204,32 @@ func appendBoundedJSONValue(arena []byte, start int, maxBytes int64, reserveTail
 			}
 		}
 		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case json.RawMessage:
+		return appendBoundedCompactJSON(arena, start, maxBytes, reserveTail, v)
+	case []byte:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		encLen := int64(base64.StdEncoding.EncodedLen(len(v)))
+		totalLen := encLen + 2
+		if maxBytes > 0 {
+			used := int64(len(arena) - start)
+			if totalLen > maxBytes-used-reserveTail {
+				return arena, ErrIndexedRawDocBudgetExceeded
+			}
+		}
+		pos := len(arena)
+		if cap(arena)-pos < int(totalLen) {
+			grow := make([]byte, pos+int(totalLen))
+			copy(grow, arena)
+			arena = grow
+		} else {
+			arena = arena[:pos+int(totalLen)]
+		}
+		arena[pos] = '"'
+		base64.StdEncoding.Encode(arena[pos+1:pos+1+int(encLen)], v)
+		arena[pos+1+int(encLen)] = '"'
+		return arena, nil
 	default:
 		valueBytes, mErr := json.Marshal(value)
 		if mErr != nil {
@@ -1210,6 +1237,93 @@ func appendBoundedJSONValue(arena []byte, start int, maxBytes int64, reserveTail
 		}
 		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, valueBytes)
 	}
+}
+
+// appendBoundedCompactJSON validates and compacts raw JSON directly into arena
+// (matching encoding/json's HTML-safe escaping for <, >, &, U+2028, U+2029)
+// while enforcing maxBytes before exceeding the caller's budget.
+func appendBoundedCompactJSON(arena []byte, start int, maxBytes int64, reserveTail int64, raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+	}
+	if !json.Valid(raw) {
+		return arena, errors.New("json: invalid RawMessage")
+	}
+	var err error
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if !inString {
+			switch b {
+			case ' ', '\t', '\r', '\n':
+				i++
+				continue
+			case '"':
+				inString = true
+			}
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail, b); err != nil {
+				return arena, err
+			}
+			i++
+			continue
+		}
+		if escaped {
+			escaped = false
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail, b); err != nil {
+				return arena, err
+			}
+			i++
+			continue
+		}
+		switch b {
+		case '\\':
+			escaped = true
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail, b); err != nil {
+				return arena, err
+			}
+			i++
+		case '"':
+			inString = false
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail, b); err != nil {
+				return arena, err
+			}
+			i++
+		case '<':
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(`\u003c`)); err != nil {
+				return arena, err
+			}
+			i++
+		case '>':
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(`\u003e`)); err != nil {
+				return arena, err
+			}
+			i++
+		case '&':
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(`\u0026`)); err != nil {
+				return arena, err
+			}
+			i++
+		default:
+			if b == 0xe2 && i+2 < len(raw) && raw[i+1] == 0x80 && (raw[i+2] == 0xa8 || raw[i+2] == 0xa9) {
+				if raw[i+2] == 0xa8 {
+					arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(`\u2028`))
+				} else {
+					arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(`\u2029`))
+				}
+				if err != nil {
+					return arena, err
+				}
+				i += 3
+				continue
+			}
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail, b); err != nil {
+				return arena, err
+			}
+			i++
+		}
+	}
+	return arena, nil
 }
 
 func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg ColumnStoreConfig, retained map[string]any, declared []columnReconstructedDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, maxBytes int64) ([]byte, error) {
@@ -1300,7 +1414,39 @@ func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg 
 			written[col.Path] = struct{}{}
 		}
 	}
-	keys := make([]string, 0, len(retained))
+	var keyStack [16]string
+	var keys []string
+	if maxBytes > 0 {
+		selectedCount := 0
+		remBudget := maxBytes - int64(len(arena)-start) - 1 // reserve closing '}'
+		minNeeded := int64(0)
+		firstRetained := first
+		for key := range retained {
+			if _, ok := written[key]; ok {
+				continue
+			}
+			if projectionActive && !projection.wantsPath(key) {
+				continue
+			}
+			selectedCount++
+			if !firstRetained {
+				minNeeded++ // ','
+			}
+			firstRetained = false
+			// Exact JSON-quoted key + ':' + at least 1 byte for value.
+			minNeeded += jsonQuotedStringLen(key) + 2
+			if minNeeded > remBudget {
+				return arena, ErrIndexedRawDocBudgetExceeded
+			}
+		}
+		if selectedCount <= len(keyStack) {
+			keys = keyStack[:0]
+		} else {
+			keys = make([]string, 0, selectedCount)
+		}
+	} else {
+		keys = make([]string, 0, len(retained))
+	}
 	for key := range retained {
 		if _, ok := written[key]; ok {
 			continue

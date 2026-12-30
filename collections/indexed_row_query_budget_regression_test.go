@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -1703,6 +1704,190 @@ func TestAutoreview6565142304_BoundedBSONPackedVectorAndSemanticStream(t *testin
 					t.Fatalf("%s ordered inline live bytes leaked after error: %d", mode, live)
 				}
 			})
+		}
+	})
+
+	t.Run("autoreview6565728688_raw_json_bytes_wide_keys_templatev1_and_close_pin", func(t *testing.T) {
+		// 1. PRRT_kwDOWSOVKs7Km8_w: json.RawMessage and []byte values in
+		//    appendBoundedJSONValue respect maxBytes before marshaling,
+		//    preserve nil []byte as null, and compact/HTML-escape RawMessage.
+		var rawBuf []byte
+		var err error
+		rawBuf, err = appendBoundedJSONValue(nil, 0, 128, 0, json.RawMessage(`{ "a" : "<x&y>" , "b" : [ 1 , 2 ] }`))
+		if err != nil {
+			t.Fatalf("appendBoundedJSONValue(RawMessage) failed: %v", err)
+		}
+		if string(rawBuf) != `{"a":"\u003cx\u0026y\u003e","b":[1,2]}` {
+			t.Fatalf("appendBoundedJSONValue(RawMessage) = %q", string(rawBuf))
+		}
+		if _, err := appendBoundedJSONValue(nil, 0, 16, 0, json.RawMessage(`{"big":"`+strings.Repeat("a", 64)+`"}`)); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("oversized RawMessage err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if gotNil, err := appendBoundedJSONValue(nil, 0, 16, 0, []byte(nil)); err != nil || string(gotNil) != "null" {
+			t.Fatalf("nil []byte = (%q, %v), want (\"null\", nil)", string(gotNil), err)
+		}
+		if gotB64, err := appendBoundedJSONValue(nil, 0, 16, 0, []byte("hi")); err != nil || string(gotB64) != `"aGk="` {
+			t.Fatalf("[]byte(\"hi\") = (%q, %v), want (\"\\\"aGk=\\\"\", nil)", string(gotB64), err)
+		}
+		if _, err := appendBoundedJSONValue(nil, 0, 8, 0, []byte("0123456789")); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("oversized []byte err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+
+		// 2. Cross-file 2: wide retained object fails before allocating sort scratch.
+		wideRetained := make(map[string]any, 200)
+		for i := 0; i < 200; i++ {
+			wideRetained[strings.Repeat("k", 8)+string(rune('a'+i%26))+string(rune('0'+i/26))] = i
+		}
+		cfgWide := ColumnStoreConfig{Enabled: true, Reconstruction: ColumnReconstructionRetainedPayloadAndColumns}
+		if _, err := marshalColumnReconstructedJSONObjectProjectedIntoBounded(nil, cfgWide, wideRetained, nil, nil, nil, 64); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("wide retained object with maxBytes=64 err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+
+		// 3. Cross-file 1 (HIGH): Closing the CollectionReadView inside a visitor
+		//    callback keeps the native snapshot pinned via r.visits so remaining
+		//    rows still complete without ErrClosed.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.ValueLog.PointerThreshold = 64 << 10
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+		meta := &CollectionMeta{
+			Name:    "ar656572_close_pin",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: []IndexDefinition{{Name: "grp", Field: "grp", ValueType: IndexValueString}},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("k1"), []byte("k2"), []byte("k3")},
+			[][]byte{
+				[]byte(`{"grp":"g1","v":1}`),
+				[]byte(`{"grp":"g1","v":2}`),
+				[]byte(`{"grp":"g1","v":3}`),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		seen := 0
+		_, _, err = col.queryNativeReadRowsWithIndexes(context.Background(), view.nativeRead, IndexedRowQueryRequest{
+			Predicates:         []IndexedScalarPredicate{{IndexName: "grp", Op: IndexedPredicateEq, Value: "g1"}},
+			ProjectFields:      []string{"v"},
+			IncludeRawDoc:      true,
+			ChargeLiveRawBytes: func(int64) error { return nil }, // chunkCap=1 so row 2 re-locks r.mu after callback
+		}, IndexedPredicateAnd, nil, []string{"v"}, map[string]int{"v": 0}, nil, nil, func(row IndexedRowResult) (bool, error) {
+			seen++
+			if seen == 1 {
+				// Close view from inside callback: snapshot must stay pinned until query exits.
+				if cErr := view.Close(); cErr != nil {
+					return false, cErr
+				}
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("visitNativeRowsWithIndexes with Close inside callback failed: %v", err)
+		}
+		if seen != 3 {
+			t.Fatalf("seen = %d, want all 3 rows", seen)
+		}
+
+		// 5. PRRT_kwDOWSOVKs7Km8_p: AdmitValueLogScratch admits legacy grouped
+		//    value-log frame scratch separately from the selected-document cap
+		//    (RemainingDecodeBytes), rejecting oversized frames before decode
+		//    while allowing a small selected doc under a sufficient scratch cap.
+		legDir := t.TempDir()
+		legDB := evolveSidecarOpenDB(t, legDir)
+		t.Cleanup(func() { _ = legDB.Close() })
+		legMgr := NewCollectionManager(legDB)
+		t.Cleanup(func() { _ = legMgr.Close() })
+		if _, err := legMgr.CreateCollection(&CollectionMeta{
+			Name:    "ar_grouped_scratch",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: []IndexDefinition{{Name: "idx_g", Field: "g", ValueType: IndexValueString}},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_grouped_scratch: %v", err)
+		}
+		legCol, err := legMgr.OpenCollection("ar_grouped_scratch")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_grouped_scratch: %v", err)
+		}
+		pad := strings.Repeat("S", 2500)
+		ids := make([][]byte, 4)
+		docs := make([][]byte, 4)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("gs_%d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"g":"g1","i":%d,"pad":%q}`, i, pad))
+		}
+		if _, err := legCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch ar_grouped_scratch: %v", err)
+		}
+		if err := legDB.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint ar_grouped_scratch: %v", err)
+		}
+		var scratchLive, scratchPeak int64
+		_, err = legCol.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates:           []IndexedScalarPredicate{{IndexName: "idx_g", Op: IndexedPredicateEq, Value: "g1"}},
+			ProjectFields:        []string{"i"},
+			IncludeRawDoc:        true,
+			RemainingDecodeBytes: func() (int64, error) { return 4096, nil },
+			AdmitValueLogScratch: func(delta int64) error {
+				if scratchLive+delta > 4096 {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				scratchLive += delta
+				return nil
+			},
+		}, func(IndexedRowResult) (bool, error) { return true, nil })
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("tight AdmitValueLogScratch(4096) err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if scratchLive != 0 {
+			t.Fatalf("scratchLive after rejection = %d, want 0", scratchLive)
+		}
+		var scratchVisited int
+		_, err = legCol.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates:           []IndexedScalarPredicate{{IndexName: "idx_g", Op: IndexedPredicateEq, Value: "g1"}},
+			ProjectFields:        []string{"i"},
+			IncludeRawDoc:        true,
+			RemainingDecodeBytes: func() (int64, error) { return 4096, nil }, // fits 2.5KB doc, smaller than ~10KB grouped frame
+			AdmitValueLogScratch: func(delta int64) error {
+				if scratchLive+delta > 32768 {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				scratchLive += delta
+				if scratchLive > scratchPeak {
+					scratchPeak = scratchLive
+				}
+				return nil
+			},
+		}, func(IndexedRowResult) (bool, error) {
+			scratchVisited++
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("sufficient AdmitValueLogScratch(32768) with RemainingDecodeBytes(4096) err = %v", err)
+		}
+		if scratchVisited != 4 || scratchPeak <= 4096 || scratchLive != 0 {
+			t.Fatalf("AdmitValueLogScratch stats: visited=%d peak=%d final=%d, want visited=4 peak>4096 final=0", scratchVisited, scratchPeak, scratchLive)
 		}
 	})
 }

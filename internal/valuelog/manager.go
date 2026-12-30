@@ -2871,7 +2871,16 @@ func (f *File) ReadUnsafeAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) (
 // Returns ErrCOWReadCapacity whenever the stored record or expanded value
 // exceeds maxDecodedBytes.
 func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, maxDecodedBytes int64) ([]byte, error) {
-	if maxDecodedBytes <= 0 {
+	return f.ReadAppendBoundedWithScratchAdmit(ptr, verifyCRC, dst, maxDecodedBytes, nil)
+}
+
+// ReadAppendBoundedWithScratchAdmit behaves like ReadAppendBounded and, when
+// admitScratch is non-nil, additionally admits the stored-record and
+// decoded-frame scratch required by readAtWithDictCipherToScratch BEFORE
+// acquiring decode buffers (and refunds that temporary scratch charge on return),
+// keeping the selected-document maxDecodedBytes limit independent.
+func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bool, dst []byte, maxDecodedBytes int64, admitScratch func(int64) error) ([]byte, error) {
+	if maxDecodedBytes <= 0 && admitScratch == nil {
 		return f.ReadAppend(ptr, verifyCRC, dst)
 	}
 	if f == nil || f.readerAt() == nil {
@@ -2881,7 +2890,10 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		return nil, err
 	}
 	maxInt := uint64(^uint(0) >> 1)
-	valLimit := uint64(maxDecodedBytes)
+	valLimit := maxInt
+	if maxDecodedBytes > 0 {
+		valLimit = uint64(maxDecodedBytes)
+	}
 	// Keep MaxValueBytes tied strictly to the selected-document budget while
 	// bounding grouped-frame stored record and decoded frame scratch separately
 	// against the format's explicit record/frame ceilings (never maxInt and never
@@ -2899,7 +2911,7 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		} else {
 			frameLimit = uint64(page.ValuePtrGroupedMaxRecordLen)
 		}
-		if valLimit > frameLimit {
+		if maxDecodedBytes > 0 && valLimit > frameLimit {
 			frameLimit = valLimit
 		}
 		if frameLimit <= maxInt-HeaderSize && frameLimit+HeaderSize > recordLimit {
@@ -2914,13 +2926,38 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		MaxValueBytes:  valLimit,
 	}
 	oldLen := len(dst)
-	_, inspectErr := f.InspectCOWRecord(ptr, cowLimits)
+	shape, inspectErr := f.InspectCOWRecord(ptr, cowLimits)
 	if inspectErr != nil {
 		if errors.Is(inspectErr, ErrCOWReadCapacity) {
 			return nil, ErrCOWReadCapacity
 		}
 		if !errors.Is(inspectErr, ErrCOWReadUnsupported) {
 			return nil, inspectErr
+		}
+	} else if admitScratch != nil {
+		var scratchNeed uint64
+		switch {
+		case shape.Compressed || shape.Encrypted:
+			scratchNeed = shape.RecordBytes
+			if shape.RawBytes > ^uint64(0)-scratchNeed {
+				return nil, ErrCOWReadCapacity
+			}
+			scratchNeed += shape.RawBytes
+		case verifyCRC:
+			// Uncompressed, unencrypted checksum-verified grouped reads allocate
+			// a single record scratch buffer (RecordBytes) and slice the selected
+			// sub-record directly without a separate decoded-frame buffer.
+			scratchNeed = shape.RecordBytes
+		}
+		if scratchNeed > uint64(math.MaxInt64) {
+			return nil, ErrCOWReadCapacity
+		}
+		if scratchNeed > 0 {
+			n := int64(scratchNeed)
+			if err := admitScratch(n); err != nil {
+				return nil, err
+			}
+			defer func() { _ = admitScratch(-n) }()
 		}
 	}
 	// Apply tightened template decode limits on BOTH successful inspection
@@ -2931,12 +2968,14 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
 	opts := f.templateDecodeOpts
-	limitInt := int(maxDecodedBytes)
-	if maxDecodedBytes > int64(maxInt) {
-		limitInt = int(maxInt)
-	}
-	if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
-		opts.MaxDecodedBytes = limitInt
+	if maxDecodedBytes > 0 {
+		limitInt := int(maxDecodedBytes)
+		if maxDecodedBytes > int64(maxInt) {
+			limitInt = int(maxInt)
+		}
+		if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
+			opts.MaxDecodedBytes = limitInt
+		}
 	}
 	var tail []byte
 	if oldLen <= cap(dst) {
@@ -2949,7 +2988,7 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		}
 		return nil, err
 	}
-	if int64(len(val)) > maxDecodedBytes {
+	if maxDecodedBytes > 0 && int64(len(val)) > maxDecodedBytes {
 		return nil, ErrCOWReadCapacity
 	}
 	if usedDst {

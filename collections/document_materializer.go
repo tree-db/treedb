@@ -333,7 +333,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 	maxReconstructBytes int64,
 	chargeLive func(int64) error,
 ) ([]byte, DocumentFormat, bool, error) {
-	return v.getIntoWithFormatUncheckedBoundedWithInlineAdmit(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, remainingInlineLiveBytes, maxReconstructBytes, chargeLive, nil)
+	return v.getIntoWithFormatUncheckedBoundedWithInlineAdmit(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, remainingInlineLiveBytes, maxReconstructBytes, chargeLive, nil, nil)
 }
 
 func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
@@ -345,6 +345,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 	maxReconstructBytes int64,
 	chargeLive func(int64) error,
 	admitInlineLive func(int64) error,
+	admitValueLogScratch func(int64) error,
 ) ([]byte, DocumentFormat, bool, error) {
 	if len(documentID) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
@@ -369,11 +370,20 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 	format := v.catalog.meta.Options.DocumentFormat
 	reconstruct := columnStoreCanReconstructDocument(v.catalog.meta)
 	var (
-		value []byte
-		found bool
-		err   error
+		value              []byte
+		found              bool
+		err                error
+		preChargedRetained int64
 	)
-	if maxExternalDecodeBytes > 0 || remainingExternalDecodeBytes != nil || remainingInlineLiveBytes != nil || (!reconstruct && admitInlineLive != nil) {
+	if chargeLive != nil {
+		defer func() {
+			if preChargedRetained != 0 {
+				_ = chargeLive(-preChargedRetained)
+				preChargedRetained = 0
+			}
+		}()
+	}
+	if maxExternalDecodeBytes > 0 || remainingExternalDecodeBytes != nil || remainingInlineLiveBytes != nil || admitInlineLive != nil || admitValueLogScratch != nil || (reconstruct && chargeLive != nil) {
 		entry, _, eErr := collectionGetEntryAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID)
 		if eErr != nil {
 			if errors.Is(eErr, tree.ErrKeyNotFound) {
@@ -399,8 +409,12 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 				}
 			}
 			ptr := entry.ValuePtr
-			if extCap > 0 {
-				value, err = readLegacyValueLogPointerBounded(v.snapshot, ptr, dst[:0], extCap)
+			var admitScratch func(int64) error
+			if page.ValuePtrIsGrouped(ptr) && admitValueLogScratch != nil {
+				admitScratch = admitValueLogScratch
+			}
+			if extCap > 0 || admitScratch != nil {
+				value, err = readLegacyValueLogPointerBoundedWithScratch(v.snapshot, ptr, dst[:0], extCap, admitScratch)
 			} else {
 				value, err = v.collection.db.ReadValueLogRecordAppend(ptr, dst[:0])
 			}
@@ -423,6 +437,11 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 				if aErr := admitInlineLive(inlineLen); aErr != nil {
 					return dst[:0], format, false, aErr
 				}
+			} else if reconstruct && chargeLive != nil && inlineLen > 0 {
+				if cErr := chargeLive(inlineLen); cErr != nil {
+					return dst[:0], format, false, cErr
+				}
+				preChargedRetained = inlineLen
 			}
 			value = append(dst[:0], entry.Value...)
 			found = true
@@ -439,17 +458,13 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 	// Account for retained payload bytes while both retained and reconstructed
 	// buffers are live, keeping maxReconstructBytes (e.g. MaxRawDocBytes) separate.
 	retLen := int64(len(value))
-	var retCharged int64
-	if chargeLive != nil && retLen > 0 {
+	retCharged := preChargedRetained
+	if chargeLive != nil && retCharged == 0 && retLen > 0 {
 		if cErr := chargeLive(retLen); cErr != nil {
 			return dst[:0], format, false, cErr
 		}
+		preChargedRetained = retLen
 		retCharged = retLen
-		defer func() {
-			if retCharged != 0 {
-				_ = chargeLive(-retCharged)
-			}
-		}()
 	}
 	maxOutputBytes := maxReconstructBytes
 	maxBlockDecodeBytes := maxExternalDecodeBytes
@@ -499,6 +514,10 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
 // readLegacyValueLogPointerBounded resolves ptr from the pinned snapshot segment
 // while enforcing maxDecodeBytes BEFORE decompressing or expanding templates.
 func readLegacyValueLogPointerBounded(snap *backenddb.Snapshot, ptr page.ValuePtr, dst []byte, maxDecodeBytes int64) ([]byte, error) {
+	return readLegacyValueLogPointerBoundedWithScratch(snap, ptr, dst, maxDecodeBytes, nil)
+}
+
+func readLegacyValueLogPointerBoundedWithScratch(snap *backenddb.Snapshot, ptr page.ValuePtr, dst []byte, maxDecodeBytes int64, admitScratch func(int64) error) ([]byte, error) {
 	f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID)
 	if pinErr != nil {
 		return nil, pinErr
@@ -506,7 +525,7 @@ func readLegacyValueLogPointerBounded(snap *backenddb.Snapshot, ptr page.ValuePt
 	if f == nil {
 		return nil, ErrIndexedRawDocBudgetExceeded
 	}
-	val, err := f.ReadAppendBounded(ptr, true, dst, maxDecodeBytes)
+	val, err := f.ReadAppendBoundedWithScratchAdmit(ptr, true, dst, maxDecodeBytes, admitScratch)
 	if errors.Is(err, valuelog.ErrCOWReadCapacity) {
 		return nil, ErrIndexedRawDocBudgetExceeded
 	}

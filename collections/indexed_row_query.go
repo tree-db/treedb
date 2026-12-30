@@ -196,6 +196,14 @@ type IndexedRowQueryRequest struct {
 	// before invoking the visitor and with matching negative deltas as soon as
 	// that payload is dropped.
 	ChargeLiveRawBytes func(delta int64) error
+	// AdmitValueLogScratch, when non-nil, optionally reserves and releases
+	// temporary storage-layer scratch for legacy grouped value-log frame reads
+	// BEFORE acquiring decode buffers (positive delta on admit, matching
+	// negative delta on release). Kept separate from MaxDecodeBytes,
+	// RemainingDecodeBytes, and ChargeLiveRawBytes (which bound the selected
+	// document and retained query rows, matching native grouped reads admitting
+	// frame scratch against NativeAllocator rather than query MaxMemoryBytes).
+	AdmitValueLogScratch func(delta int64) error
 }
 
 // IndexedRowResult holds one projected row returned by QueryRowsWithIndexes.
@@ -687,11 +695,12 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		r.mu.Unlock()
 		return res, nil, backenddb.ErrClosed
 	}
+	// Hold one visit reference across the entire query so NativeJSONRead.Close
+	// defers capture disposal while r.mu is unlocked for callbacks/projectors.
 	r.visits++
 	locked := true
 	unlockRead := func() {
 		if locked {
-			r.visits--
 			r.mu.Unlock()
 			locked = false
 		}
@@ -701,15 +710,26 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			return nil
 		}
 		r.mu.Lock()
-		if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		if r.capture == nil || r.failure != nil {
 			r.mu.Unlock()
 			return backenddb.ErrClosed
 		}
-		r.visits++
 		locked = true
 		return nil
 	}
-	defer unlockRead()
+	defer func() {
+		if !locked {
+			r.mu.Lock()
+			locked = true
+		}
+		r.visits--
+		closeRequested := r.closing && r.visits == 0
+		r.mu.Unlock()
+		locked = false
+		if closeRequested {
+			resultErr = joinErrors(resultErr, r.Close())
+		}
+	}()
 	if r.collection == nil {
 		return res, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -770,20 +790,26 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	typedMeta := nativeTypedMeta(r.meta)
 	needsReconstruct := nativeColumnNeedsReconstruct(&r.meta)
 	docFmt := normalizedDocumentFormat(r.meta.Options.DocumentFormat)
-	if columnStoreCanReconstructDocument(r.meta) {
+	if needsReconstruct {
 		docFmt = DocumentFormatJSON
 	}
 	physicalVal, hasPhysicalVal := r.capture.(backenddb.NativePhysicalValueReader)
 	valInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 	valBounded, hasValBounded := r.capture.(nativePhysicalValueBoundedReader)
 
-	// Release r.mu before constructing RowFieldProjectors while keeping r open
-	// so template-v1 lookups bind to this exact same MVCC snapshot without
-	// re-entering r.mu.
+	// Release r.mu before constructing RowFieldProjectors while keeping r pinned
+	// via r.visits so template-v1 lookups bind to this exact same MVCC snapshot
+	// without re-entering r.mu.
 	unlockRead()
+	projOpts := RowFieldProjectorOptions{}
+	orderProjOpts := RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}
+	if needsReconstruct {
+		projOpts.DocumentFormatOverride = docFmt
+		orderProjOpts.DocumentFormatOverride = docFmt
+	}
 	var projector *RowFieldProjector
 	if len(allFields) > 0 {
-		projector, err = c.newRowFieldProjectorWithNativeRead(allFields, RowFieldProjectorOptions{}, r)
+		projector, err = c.newRowFieldProjectorWithNativeRead(allFields, projOpts, r)
 		if err != nil {
 			return res, nil, err
 		}
@@ -791,7 +817,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	}
 	var orderProjector *RowFieldProjector
 	if len(orderFields) > 0 {
-		orderProjector, err = c.newRowFieldProjectorWithNativeRead(orderFields, RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}, r)
+		orderProjector, err = c.newRowFieldProjectorWithNativeRead(orderFields, orderProjOpts, r)
 		if err != nil {
 			return res, nil, err
 		}
@@ -1493,12 +1519,23 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		return res, nil, nil
 	}
 
+	needsReconstruct := columnStoreCanReconstructDocument(catalog.meta)
+	docFmt := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
+	if needsReconstruct {
+		docFmt = DocumentFormatJSON
+	}
+	projOpts := RowFieldProjectorOptions{}
+	orderProjOpts := RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}
+	if needsReconstruct {
+		projOpts.DocumentFormatOverride = docFmt
+		orderProjOpts.DocumentFormatOverride = docFmt
+	}
 	var (
 		projector *RowFieldProjector
 		err       error
 	)
 	if len(allFields) > 0 {
-		projector, err = c.newRowFieldProjectorWithSnapshot(allFields, RowFieldProjectorOptions{}, snap, catalog)
+		projector, err = c.newRowFieldProjectorWithSnapshot(allFields, projOpts, snap, catalog)
 		if err != nil {
 			return res, nil, err
 		}
@@ -1506,16 +1543,11 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 	}
 	var orderProjector *RowFieldProjector
 	if len(orderFields) > 0 {
-		orderProjector, err = c.newRowFieldProjectorWithSnapshot(orderFields, RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}, snap, catalog)
+		orderProjector, err = c.newRowFieldProjectorWithSnapshot(orderFields, orderProjOpts, snap, catalog)
 		if err != nil {
 			return res, nil, err
 		}
 		defer func() { _ = orderProjector.Close() }()
-	}
-	needsReconstruct := columnStoreCanReconstructDocument(catalog.meta)
-	docFmt := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
-	if needsReconstruct {
-		docFmt = DocumentFormatJSON
 	}
 
 	// 2. Resolve and project primary entries in bounded chunks at the SAME snapshot.
@@ -1721,8 +1753,12 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				}
 				ptr := docs[di].entry.ValuePtr
 				var val []byte
-				if effectiveDecodeCap > 0 {
-					val, err = readLegacyValueLogPointerBounded(snap, ptr, nil, effectiveDecodeCap)
+				var admitScratch func(int64) error
+				if page.ValuePtrIsGrouped(ptr) && req.AdmitValueLogScratch != nil {
+					admitScratch = req.AdmitValueLogScratch
+				}
+				if effectiveDecodeCap > 0 || admitScratch != nil {
+					val, err = readLegacyValueLogPointerBoundedWithScratch(snap, ptr, nil, effectiveDecodeCap, admitScratch)
 					if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
 						if di > 0 {
 							if di < cut {
@@ -2426,19 +2462,19 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				}
 			}
 			var remInlineCap func() (int64, error)
-			if !reconstructedJSON && (inlinePageCap > 0 || remLiveHeadroom != nil) {
+			if reconstructedJSON {
+				// For column reconstruction, check live headroom BEFORE copying
+				// persisted inline retained payloads while keeping maxReconstructCap
+				// (pageRem) separate for the reconstructed JSON output.
+				remInlineCap = remLiveHeadroom
+			} else if inlinePageCap > 0 {
+				// Enforce remaining page budget on plain inline winners BEFORE
+				// copying without invoking req.RemainingDecodeBytes (which is
+				// scoped to external value-log decodes); live-memory admission
+				// for inline winners is enforced via admitInline (orderedChargeLive).
+				pageCap := inlinePageCap
 				remInlineCap = func() (int64, error) {
-					capBytes := inlinePageCap
-					if remLiveHeadroom != nil {
-						rem, remErr := remLiveHeadroom()
-						if remErr != nil {
-							return 0, remErr
-						}
-						if capBytes <= 0 || rem < capBytes {
-							capBytes = rem
-						}
-					}
-					return capBytes, nil
+					return pageCap, nil
 				}
 			}
 			var preChargedInline int64
@@ -2457,7 +2493,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			// OFFSET/LIMIT. Keep external decode caps, live overlapping-buffer
 			// headroom, and returned-page MaxRawDocBytes separate; admit inline
 			// winners strictly before copying their raw bytes outside read locks.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBoundedWithInlineAdmit(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, remInlineCap, maxReconstructCap, orderedChargeLive, admitInline)
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBoundedWithInlineAdmit(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, remInlineCap, maxReconstructCap, orderedChargeLive, admitInline, req.AdmitValueLogScratch)
 			if gErr != nil {
 				if preChargedInline != 0 {
 					_ = orderedChargeLive(-preChargedInline)

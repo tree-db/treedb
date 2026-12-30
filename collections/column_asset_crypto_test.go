@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -4371,5 +4372,348 @@ func TestPreparedSearchCacheWarmHitUsesStampOnlyZeroAlloc(t *testing.T) {
 	}
 	if builds != 2 || stats2.HNSWSearchPackCacheBuilds != 1 {
 		t.Fatalf("expected rebuild on rotated stamp: builds=%d stats=%+v", builds, stats2)
+	}
+}
+
+func setupOnlineQuantizedTestCollection(t *testing.T, encrypt bool) (*backenddb.DB, *CollectionManager, *Collection, *crypto.FrameCipher, [][]byte) {
+	t.Helper()
+	dir := t.TempDir()
+	rw, mgr, col, _ := openOnlineDeltaQuantizedTestCollection(t, dir, 8, 4096, true)
+	var fc *crypto.FrameCipher
+	if encrypt {
+		fc = testTCAFrameCipher(t, 196, 0x98)
+		RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+		t.Cleanup(func() { UnregisterColumnAssetCipher(rw.ColumnAssetRootDir()) })
+	}
+	docs := make([][]byte, 24)
+	ids := make([][]byte, 24)
+	for i := range docs {
+		vec := vectorBenchmarkEmbedding(i, 8)
+		ids[i] = []byte(fmt.Sprintf("doc-%03d", i))
+		docs[i] = makeOnlineNonColumnDoc(t, string(ids[i]), int64(i+1), "post", "body", vec)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	// Insert one live delta document so online hybrid routes activate.
+	deltaID := []byte("doc-delta-1")
+	deltaDoc := makeOnlineNonColumnDoc(t, string(deltaID), 99, "post", "delta-body", vectorBenchmarkEmbedding(25, 8))
+	if _, err := col.Insert(deltaID, deltaDoc); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("Insert delta: %v", err)
+	}
+	return rw, mgr, col, fc, ids
+}
+
+func TestOnlineBaseQuantizedViewInvalidatedOnCipherPolicyChange(t *testing.T) {
+	rw, mgr, col, fc1, _ := setupOnlineQuantizedTestCollection(t, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	stamp1 := resolveHandleColumnAssetCipherStamp(rw)
+	v1, release1, _, gen1, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquireOnlineBaseQuantizedView(stamp1): %v", err)
+	}
+	if v1 == nil || gen1 != onlineSnap.baseGraphGeneration {
+		t.Fatalf("unexpected initial view=%v gen=%d want=%d", v1, gen1, onlineSnap.baseGraphGeneration)
+	}
+	if v1.cipherStamp != stamp1 || v1.reader.cipherStamp != stamp1 {
+		release1()
+		t.Fatalf("expected view & reader cipherStamp=%+v, got view=%+v reader=%+v", stamp1, v1.cipherStamp, v1.reader.cipherStamp)
+	}
+	release1()
+
+	// Warm hit under same stamp must reuse v1.
+	v1Again, release1Again, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("warm acquireOnlineBaseQuantizedView: %v", err)
+	}
+	if v1Again != v1 {
+		release1Again()
+		t.Fatal("expected warm hit to reuse cached onlineBaseQuantizedView")
+	}
+	release1Again()
+
+	// Re-registering explicit cipher changes the stamp: v1 must NOT be reused
+	// and a fresh view carrying stamp2 must replace it.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc1)
+	stamp2 := resolveHandleColumnAssetCipherStamp(rw)
+	if stamp2 == stamp1 {
+		t.Fatalf("expected distinct cipher stamp after re-registration, got %+v", stamp2)
+	}
+	v2, release2, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquireOnlineBaseQuantizedView(stamp2): %v", err)
+	}
+	if v2 == v1 {
+		release2()
+		t.Fatal("expected stale onlineBaseQuantizedView to be replaced on cipher stamp change")
+	}
+	if v2.cipherStamp != stamp2 || v2.reader.cipherStamp != stamp2 {
+		release2()
+		t.Fatalf("expected replacement view cipherStamp=%+v, got view=%+v reader=%+v", stamp2, v2.cipherStamp, v2.reader.cipherStamp)
+	}
+	release2()
+
+	// Removing the explicit cipher changes stamp again; stale v2 must be
+	// detached/retired and reopen must fail closed (cannot decrypt encrypted assets).
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	if v3, release3, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap); err == nil {
+		if release3 != nil {
+			release3()
+		}
+		t.Fatalf("expected acquireOnlineBaseQuantizedView to fail after removing explicit cipher, got view=%v", v3)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	cs.baseQuantizedRetire.Wait()
+	v2.mu.RLock()
+	v2Closed := v2.closed
+	v2.mu.RUnlock()
+	if !v2Closed {
+		t.Fatal("expected superseded onlineBaseQuantizedView v2 to be closed after cipher removal")
+	}
+}
+
+func TestOnlineBaseQuantizedViewCanceledContextDoesNotCache(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if view, release, _, _, err := col.acquireOnlineBaseQuantizedView(canceledCtx, onlineSnap); !errors.Is(err, context.Canceled) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("expected context.Canceled from acquireOnlineBaseQuantizedView, got view=%v err=%v", view, err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+	st.baseQuantizedMu.Lock()
+	cached := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if cached != nil {
+		t.Fatalf("expected no cached onlineBaseQuantizedView after canceled open, got %v", cached)
+	}
+
+	snap := rw.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if view, _, _, err := col.openOnlineBaseQuantizedViewAtSnapshot(canceledCtx, "embedding_graph", snap, onlineSnap.baseGraphGeneration); !errors.Is(err, context.Canceled) {
+		if view != nil {
+			_ = view.close()
+		}
+		t.Fatalf("expected context.Canceled from openOnlineBaseQuantizedViewAtSnapshot, got view=%v err=%v", view, err)
+	}
+}
+
+func TestFilteredOnlineQuantizedRouteEvictsOnScorePlaneLoadErrorOnly(t *testing.T) {
+	rw, mgr, col, _, ids := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	v1, release1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("warm acquireOnlineBaseQuantizedView: %v", err)
+	}
+	release1()
+
+	allow := NewSortedDocIDSet(ids[:12])
+	query := vectorBenchmarkEmbedding(0, 8)
+
+	// Invalid query option (undeclared quantized index) must fail WITHOUT evicting v1.
+	if _, err := col.SearchVectorIndexFiltered(context.Background(), VectorIndexSearchOptions{
+		IndexName:          "embedding_graph",
+		Query:              query,
+		TopK:               4,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: "undeclared_qidx",
+	}, allow); err == nil {
+		t.Fatal("expected error for undeclared quantized index in filtered online search")
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+	st.baseQuantizedMu.Lock()
+	afterBadOpt := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if afterBadOpt != v1 {
+		t.Fatalf("healthy onlineBaseQuantizedView should not be evicted on invalid query option: got=%v want=%v", afterBadOpt, v1)
+	}
+
+	// Simulate a score-plane load error on the declared quantized index in the cached view.
+	v1.mu.Lock()
+	badStatus := v1.reader.quantizedAssetStatus[testOnlineDeltaQuantizedIndexName]
+	badStatus.Health = columnVectorGraphQuantizedAssetHealthInvalid
+	badStatus.Err = fmt.Errorf("%w: injected score-plane load failure", errColumnVectorGraphQuantizedAssetInvalid)
+	v1.reader.quantizedAssetStatus[testOnlineDeltaQuantizedIndexName] = badStatus
+	v1.mu.Unlock()
+
+	if _, err := col.SearchVectorIndexFiltered(context.Background(), VectorIndexSearchOptions{
+		IndexName:          "embedding_graph",
+		Query:              query,
+		TopK:               4,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}, allow); err == nil {
+		t.Fatal("expected filtered online search to fail on declared score-plane load error")
+	}
+	st.baseQuantizedMu.Lock()
+	afterLoadErr := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if afterLoadErr != nil {
+		t.Fatalf("expected failed onlineBaseQuantizedView to be evicted after score-plane load error, got %v", afterLoadErr)
+	}
+	v1.mu.RLock()
+	v1Closed := v1.closed
+	v1.mu.RUnlock()
+	if !v1Closed {
+		t.Fatal("expected evicted onlineBaseQuantizedView to be closed")
+	}
+
+	// Subsequent filtered quantized search must rebuild a fresh healthy view and succeed.
+	resp, err := col.SearchVectorIndexFiltered(context.Background(), VectorIndexSearchOptions{
+		IndexName:          "embedding_graph",
+		Query:              query,
+		TopK:               4,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}, allow)
+	if err != nil {
+		t.Fatalf("expected filtered online search to recover after eviction, got %v", err)
+	}
+	if len(resp.Results) == 0 {
+		t.Fatal("expected non-empty filtered quantized search results after recovery")
+	}
+}
+
+func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	col := &Collection{db: rw}
+	slot := collectionVectorIndexPreparedSearchCacheSlot{
+		family:             collectionVectorIndexPreparedSearchFamilyQuantized,
+		indexName:          "embedding_graph",
+		quantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}
+	buildFn := func(_ *crypto.FrameCipher, _ bool, _ columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		return &collectionVectorIndexPreparedSearch{
+			family:                 collectionVectorIndexPreparedSearchFamilyQuantized,
+			commitSeq:              1,
+			systemRoot:             1,
+			searcher:               &VectorIndexSearcher{snapshot: rw.AcquireSnapshot()},
+			primaryQuantizedReader: &columnVectorGraphPhysicalRowReader{},
+		}, VectorIndexSearchResponse{}, nil
+	}
+
+	oldPrepared, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		1,
+		1,
+		nativeColumnGraphPreparedIdentity{},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("initial buffered search acquire: %v", err)
+	}
+	// Keep oldPrepared.mu.RLock() pinned (returned by pin=true) to simulate an
+	// active concurrent search while a replacement triggers retirement.
+	pinned := true
+	defer func() {
+		if pinned {
+			oldPrepared.mu.RUnlock()
+		}
+		_ = col.CloseVectorIndexPreparedSearchCache()
+	}()
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, _, err = col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{Context: waitCtx, IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		2, // newer commitSeq forces replacement of oldPrepared
+		2,
+		nativeColumnGraphPreparedIdentity{},
+		false,
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while oldPrepared is pinned, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("non-captured buffered search retirement ignored context deadline (elapsed=%v)", elapsed)
+	}
+
+	// Slot must not remain stuck in building=true after cancellation.
+	col.vectorBufferedSearchMu.RLock()
+	leftover := col.vectorBufferedSearch[slot]
+	col.vectorBufferedSearchMu.RUnlock()
+	if leftover != nil {
+		t.Fatalf("expected canceled building slot to be removed so waiting readers can retry, got %+v", leftover)
+	}
+
+	// Releasing the reader pin lets background retirement finish cleanly and
+	// allows subsequent replacement and cache shutdown to complete.
+	oldPrepared.mu.RUnlock()
+	pinned = false
+	if err := col.waitBufferedSearchClosingContext(context.Background(), slot); err != nil {
+		t.Fatalf("waitBufferedSearchClosingContext after unpin: %v", err)
+	}
+	oldPrepared.mu.RLock()
+	oldClosed := oldPrepared.closed
+	oldPrepared.mu.RUnlock()
+	if !oldClosed {
+		t.Fatal("expected retired non-captured prepared entry to be closed after reader unpinned")
+	}
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		2,
+		2,
+		nativeColumnGraphPreparedIdentity{},
+		false,
+	); err != nil {
+		t.Fatalf("subsequent buffered search acquire after retirement failed: %v", err)
 	}
 }

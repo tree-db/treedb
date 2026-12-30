@@ -398,6 +398,7 @@ type onlineBaseQuantizedView struct {
 	mu                  sync.RWMutex
 	baseGraphGeneration uint64
 	schemaGeneration    uint64
+	cipherStamp         columnAssetCipherStamp
 	reader              *columnVectorGraphPhysicalRowReader
 	lifecyclePin        *ColumnAssetLifecyclePinSet
 	routeStats          vectorIndexSearchRouteStats
@@ -715,14 +716,26 @@ func (s *onlineVectorIndexState) shouldAutoCompactLocked() bool {
 // onlineVectorCollectionState holds per-collection online vector index states
 // and coordinates background compaction lifecycle cleanly on Close.
 type onlineVectorCollectionState struct {
-	mu         sync.RWMutex
-	indexes    map[string]*onlineVectorIndexState
-	compactSem chan struct{}
-	bgMu       sync.Mutex
-	bgCtx      context.Context
-	bgCancel   context.CancelFunc
-	bgWG       sync.WaitGroup
-	closed     atomic.Bool
+	mu                  sync.RWMutex
+	indexes             map[string]*onlineVectorIndexState
+	compactSem          chan struct{}
+	bgMu                sync.Mutex
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	bgWG                sync.WaitGroup
+	baseQuantizedRetire sync.WaitGroup
+	closed              atomic.Bool
+}
+
+func (cs *onlineVectorCollectionState) retireBaseQuantizedView(v *onlineBaseQuantizedView) {
+	if cs == nil || v == nil {
+		return
+	}
+	cs.baseQuantizedRetire.Add(1)
+	go func() {
+		defer cs.baseQuantizedRetire.Done()
+		_ = v.close()
+	}()
 }
 
 func newOnlineVectorCollectionState() *onlineVectorCollectionState {
@@ -786,6 +799,7 @@ func (cs *onlineVectorCollectionState) closeBaseQuantizedViews() error {
 	for _, st := range states {
 		closeErr = errors.Join(closeErr, st.closeBaseQuantizedView())
 	}
+	cs.baseQuantizedRetire.Wait()
 	return closeErr
 }
 
@@ -2464,20 +2478,33 @@ func (c *Collection) openOnlineBaseQuantizedView(ctx context.Context, def Vector
 	if c.db == nil {
 		return nil, VectorIndexStatus{}, 0, errCollectionDBNil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, VectorIndexStatus{}, 0, err
+	}
 	var view *onlineBaseQuantizedView
 	var status VectorIndexStatus
 	var openedGen uint64
 	err := WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		snap := c.db.AcquireSnapshot()
 		if snap == nil {
 			return backenddb.ErrClosed
 		}
 		defer func() { _ = snap.Close() }()
 		var openErr error
-		view, status, openedGen, openErr = c.openOnlineBaseQuantizedViewAtSnapshot(def.Name, snap, wantGen)
+		view, status, openedGen, openErr = c.openOnlineBaseQuantizedViewAtSnapshot(ctx, def.Name, snap, wantGen)
 		return openErr
 	})
 	if err != nil {
+		if view != nil {
+			_ = view.close()
+			view = nil
+		}
 		return nil, status, openedGen, err
 	}
 	return view, status, openedGen, nil
@@ -2488,51 +2515,92 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 	if cs == nil {
 		return nil, nil, VectorIndexStatus{}, 0, errCollectionNil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	st := cs.getOrCreate(onlineSnap.def)
 
-	// Fast path: reuse cached immutable quantized base reader for this generation.
-	st.baseQuantizedMu.Lock()
-	if v := st.baseQuantized; v != nil && v.baseGraphGeneration == onlineSnap.baseGraphGeneration && v.schemaGeneration == onlineSnap.def.SchemaGeneration {
-		v.mu.RLock()
-		if !v.closed {
-			st.baseQuantizedMu.Unlock()
-			return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
+	const maxStampRetries = 4
+	for attempt := 0; attempt < maxStampRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, VectorIndexStatus{}, 0, err
 		}
-		v.mu.RUnlock()
-	}
-	st.baseQuantizedMu.Unlock()
+		wantStamp := resolveHandleColumnAssetCipherStamp(c.db)
 
-	newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
-	if err != nil {
-		return nil, nil, status, openedGen, err
-	}
-	if newView == nil || openedGen != onlineSnap.baseGraphGeneration {
-		return nil, nil, status, openedGen, nil
-	}
-
-	st.baseQuantizedMu.Lock()
-	if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
+		// Fast path: reuse cached immutable quantized base reader only when
+		// generation, schema generation, and handle cipher stamp all match.
+		var stale *onlineBaseQuantizedView
+		st.baseQuantizedMu.Lock()
+		if v := st.baseQuantized; v != nil {
+			if v.baseGraphGeneration == onlineSnap.baseGraphGeneration &&
+				v.schemaGeneration == onlineSnap.def.SchemaGeneration &&
+				v.cipherStamp == wantStamp {
+				v.mu.RLock()
+				if !v.closed {
+					st.baseQuantizedMu.Unlock()
+					return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
+				}
+				v.mu.RUnlock()
+			} else if v.cipherStamp != wantStamp {
+				stale = v
+				st.baseQuantized = nil
+			}
+		}
 		st.baseQuantizedMu.Unlock()
-		_ = newView.close()
-		return nil, nil, status, openedGen, backenddb.ErrClosed
-	}
-	if existing := st.baseQuantized; existing != nil && existing.baseGraphGeneration == newView.baseGraphGeneration && existing.schemaGeneration == newView.schemaGeneration {
-		existing.mu.RLock()
-		if !existing.closed {
+		if stale != nil {
+			cs.retireBaseQuantizedView(stale)
+		}
+
+		newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
+		if err != nil {
+			return nil, nil, status, openedGen, err
+		}
+		if newView == nil || openedGen != onlineSnap.baseGraphGeneration {
+			if newView != nil {
+				_ = newView.close()
+			}
+			return nil, nil, status, openedGen, nil
+		}
+
+		curStamp := resolveHandleColumnAssetCipherStamp(c.db)
+		if newView.cipherStamp != curStamp {
+			_ = newView.close()
+			continue
+		}
+
+		st.baseQuantizedMu.Lock()
+		if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
 			st.baseQuantizedMu.Unlock()
 			_ = newView.close()
-			return existing, existing.mu.RUnlock, status, existing.baseGraphGeneration, nil
+			return nil, nil, status, openedGen, backenddb.ErrClosed
 		}
-		existing.mu.RUnlock()
+		if curStamp = resolveHandleColumnAssetCipherStamp(c.db); newView.cipherStamp != curStamp {
+			st.baseQuantizedMu.Unlock()
+			_ = newView.close()
+			continue
+		}
+		if existing := st.baseQuantized; existing != nil &&
+			existing.baseGraphGeneration == newView.baseGraphGeneration &&
+			existing.schemaGeneration == newView.schemaGeneration &&
+			existing.cipherStamp == newView.cipherStamp {
+			existing.mu.RLock()
+			if !existing.closed {
+				st.baseQuantizedMu.Unlock()
+				_ = newView.close()
+				return existing, existing.mu.RUnlock, status, existing.baseGraphGeneration, nil
+			}
+			existing.mu.RUnlock()
+		}
+		old := st.baseQuantized
+		st.baseQuantized = newView
+		newView.mu.RLock()
+		st.baseQuantizedMu.Unlock()
+		if old != nil {
+			cs.retireBaseQuantizedView(old)
+		}
+		return newView, newView.mu.RUnlock, status, openedGen, nil
 	}
-	old := st.baseQuantized
-	st.baseQuantized = newView
-	newView.mu.RLock()
-	st.baseQuantizedMu.Unlock()
-	if old != nil {
-		_ = old.close()
-	}
-	return newView, newView.mu.RUnlock, status, openedGen, nil
+	return nil, nil, VectorIndexStatus{}, 0, fmt.Errorf("%w: column_graph %q handle cipher policy changed concurrently while opening online quantized view", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
 }
 
 func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onlineBaseQuantizedView) {

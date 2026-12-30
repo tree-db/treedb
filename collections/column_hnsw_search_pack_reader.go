@@ -176,8 +176,12 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAcce
 }
 
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithContextAndSourceAccessAndCipherBound(context.Background(), collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithContextAndSourceAccessAndCipherBound(ctx context.Context, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
 	start := time.Now()
-	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx, collection, cfg, def, graph, state, access, packCipher, packCipherBound)
 	elapsedNanos := time.Since(start).Nanoseconds()
 	if elapsedNanos < 0 {
 		elapsedNanos = 0
@@ -204,6 +208,16 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 }
 
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(context.Background(), collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx context.Context, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
+	}
 	asset, found, err := findColumnHNSWSearchPackStateAsset(state)
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
@@ -242,7 +256,7 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 		if pathErr != nil {
 			return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
 		}
-		if prefErr := prefetchRemoteColumnAssetRange(context.Background(), path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
+		if prefErr := prefetchRemoteColumnAssetRange(ctx, path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
 			return nil, columnHNSWSearchPackPreparedStatusInvalid, prefErr
 		}
 		opts.ResourcePath = path

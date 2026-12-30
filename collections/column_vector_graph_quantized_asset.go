@@ -2712,12 +2712,28 @@ func loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(rootDir, collection
 }
 
 func loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool, cipher *crypto.FrameCipher, cipherBound bool) map[string]columnVectorGraphQuantizedAssetLoadStatus {
+	return loadColumnVectorGraphQuantizedAssetsForReaderWithContextAndCipherBound(context.Background(), rootDir, collection, cfg, def, graph, state, useResourceScalarU8, cipher, cipherBound)
+}
+
+func loadColumnVectorGraphQuantizedAssetsForReaderWithContextAndCipherBound(ctx context.Context, rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool, cipher *crypto.FrameCipher, cipherBound bool) map[string]columnVectorGraphQuantizedAssetLoadStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(def.QuantizedIndexes) == 0 {
 		return nil
 	}
 	byName := columnVectorGraphQuantizedAssetSetsByName(state, def)
 	out := make(map[string]columnVectorGraphQuantizedAssetLoadStatus, len(def.QuantizedIndexes))
 	for _, q := range def.QuantizedIndexes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			status := columnVectorGraphQuantizedAssetLoadStatus{
+				Definition: q,
+				Health:     columnVectorGraphQuantizedAssetHealthInvalid,
+				Err:        ctxErr,
+			}
+			out[q.Name] = status
+			break
+		}
 		status := columnVectorGraphQuantizedAssetLoadStatus{Definition: q}
 		assetSet, ok := byName[q.Name]
 		if !ok || !assetSet.HasCodes {
@@ -2729,7 +2745,7 @@ func loadColumnVectorGraphQuantizedAssetsForReaderWithCipherBound(rootDir, colle
 		status.Asset = assetSet.Codes
 		start := time.Now()
 		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecScaledBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3 || q.Codec == QuantizedVectorCodecSQ4 || q.Codec == rabitq.CodecName || q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan || q.Codec == brq.CodecName) && useResourceScalarU8 {
-			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(context.Background(), rootDir, collection, cfg, def, graph, q, assetSet, nil, cipher, cipherBound)
+			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccessAndCipherBound(ctx, rootDir, collection, cfg, def, graph, q, assetSet, nil, cipher, cipherBound)
 			status = loaded
 			status.OpenNanos = uint64(time.Since(start).Nanoseconds())
 			if err != nil {

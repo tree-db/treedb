@@ -3368,93 +3368,167 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		defer func() { _ = mat.Close() }()
 	}
 
-	// Collect documents while Transaction.Scan holds tx.mu, then release tx.mu
-	// BEFORE evaluating domain defaults or CHECK expressions (which may call
-	// catalog functions like to_regclass that re-acquire tx.mu).
+	// Process bounded pages from the transaction-visible scan so even large
+	// tables avoid full-table temporary buffers. Release tx.mu after each page
+	// BEFORE evaluating defaults or CHECK expressions (which may call catalog
+	// functions like to_regclass that re-acquire tx.mu). Take an internal
+	// savepoint lazily before staging the first modified batch so any later
+	// validation error rolls back all staged writes atomically.
+	const alterDocPageSize = 1024
 	type scannedAlterDoc struct {
 		id      []byte
 		baseDoc []byte
 	}
-	var scannedDocs []scannedAlterDoc
-	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	pageDocs := make([]scannedAlterDoc, 0, alterDocPageSize)
+	batchChanged := make([]collections.DocumentRecord, 0, alterDocPageSize)
+	var (
+		afterID            []byte
+		savepointName      string
+		savedStagedTplJSON map[string][]byte
+	)
+	rollbackStaged := func() {
+		if savepointName != "" {
+			_ = c.activeTx.RollbackToSavepoint(savepointName)
+			_ = c.activeTx.ReleaseSavepoint(savepointName)
+			savepointName = ""
 		}
-		baseDoc := rec.Document
-		if format == collections.DocumentFormatTemplateV1 && mat == nil && !collections.IsStagedTemplateV1Envelope(baseDoc) {
-			if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-				baseDoc = stagedRaw
+		if len(savedStagedTplJSON) > 0 {
+			if c.stagedTemplateJSON == nil {
+				c.stagedTemplateJSON = make(map[string]map[string][]byte)
+			}
+			tblMap := c.stagedTemplateJSON[table]
+			if tblMap == nil {
+				tblMap = make(map[string][]byte, len(savedStagedTplJSON))
+				c.stagedTemplateJSON[table] = tblMap
+			}
+			for k, v := range savedStagedTplJSON {
+				tblMap[k] = v
 			}
 		}
-		scannedDocs = append(scannedDocs, scannedAlterDoc{id: rec.ID, baseDoc: baseDoc})
-		return true, nil
-	})
-	if err != nil {
-		return err
 	}
 
-	var changedRecs []collections.DocumentRecord
-	for _, item := range scannedDocs {
+	for {
 		if err := ctx.Err(); err != nil {
+			rollbackStaged()
 			return err
 		}
-		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, item.baseDoc, colName, isJSONDomainUserType(colUT))
-		if exErr != nil {
-			return exErr
+		pageDocs = pageDocs[:0]
+		truncated, err := c.activeTx.ScanAfter(table, afterID, alterDocPageSize, func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			baseDoc := rec.Document
+			if format == collections.DocumentFormatTemplateV1 && mat == nil && !collections.IsStagedTemplateV1Envelope(baseDoc) {
+				if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+					baseDoc = stagedRaw
+				}
+			}
+			pageDocs = append(pageDocs, scannedAlterDoc{id: rec.ID, baseDoc: baseDoc})
+			return true, nil
+		})
+		if err != nil {
+			rollbackStaged()
+			return err
 		}
-		if exists {
-			coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
-			if err != nil {
+		if len(pageDocs) == 0 {
+			break
+		}
+		afterID = append(afterID[:0], pageDocs[len(pageDocs)-1].id...)
+
+		batchChanged = batchChanged[:0]
+		for _, item := range pageDocs {
+			if err := ctx.Err(); err != nil {
+				rollbackStaged()
 				return err
 			}
-			if needsWrite {
-				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, item.baseDoc, envDoc)
-				if pErr != nil {
-					return pErr
-				}
-				changedRecs = append(changedRecs, collections.DocumentRecord{ID: item.id, Document: patched})
+			exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, item.baseDoc, colName, isJSONDomainUserType(colUT))
+			if exErr != nil {
+				rollbackStaged()
+				return exErr
 			}
-			// Preserve existing field verbatim without retaining a copy or
-			// evaluating/applying default.
-			continue
+			if exists {
+				coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+				if err != nil {
+					rollbackStaged()
+					return err
+				}
+				if needsWrite {
+					patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, item.baseDoc, envDoc)
+					if pErr != nil {
+						rollbackStaged()
+						return pErr
+					}
+					batchChanged = append(batchChanged, collections.DocumentRecord{ID: item.id, Document: patched})
+				}
+				// Preserve existing field verbatim without retaining a copy or
+				// evaluating/applying default.
+				continue
+			}
+			if evalDefault == nil {
+				if colUT != nil && colUT.Kind == UserTypeDomain {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
+						rollbackStaged()
+						return dErr
+					}
+				}
+				if !colDef.Nullable {
+					rollbackStaged()
+					if colDef.AutoIncrement {
+						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+					}
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+				}
+				continue
+			}
+			defaultVal, evalErr := evalDefault()
+			if evalErr != nil {
+				rollbackStaged()
+				return evalErr
+			}
+			if defaultVal.IsNullOrMissing() {
+				continue
+			}
+			// Transaction.ScanAfter already clones rec.ID and rec.Document.
+			patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, item.baseDoc, envDoc)
+			if pErr != nil {
+				rollbackStaged()
+				return pErr
+			}
+			batchChanged = append(batchChanged, collections.DocumentRecord{ID: item.id, Document: patched})
 		}
-		if evalDefault == nil {
-			if colUT != nil && colUT.Kind == UserTypeDomain {
-				if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
-					return dErr
+		if len(batchChanged) > 0 {
+			if savepointName == "" {
+				sp := fmt.Sprintf("__treedb_sql_alter_backfill_%d", alterTempSeq.Add(1))
+				if spErr := c.activeTx.Savepoint(sp); spErr != nil {
+					return spErr
+				}
+				savepointName = sp
+			}
+			if err := c.activeTx.StagePatchDocuments(table, batchChanged); err != nil {
+				rollbackStaged()
+				return err
+			}
+			if format == collections.DocumentFormatTemplateV1 && c.stagedTemplateJSON != nil {
+				for _, rec := range batchChanged {
+					if prev, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+						if savedStagedTplJSON == nil {
+							savedStagedTplJSON = make(map[string][]byte)
+						}
+						savedStagedTplJSON[string(rec.ID)] = prev
+						deleteStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID)
+					}
 				}
 			}
-			if !colDef.Nullable {
-				if colDef.AutoIncrement {
-					return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
-				}
-				return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
-			}
-			continue
 		}
-		defaultVal, evalErr := evalDefault()
-		if evalErr != nil {
-			return evalErr
+		clear(pageDocs)
+		clear(batchChanged)
+		if !truncated {
+			break
 		}
-		if defaultVal.IsNullOrMissing() {
-			continue
-		}
-		// Transaction.Scan already clones rec.ID and rec.Document.
-		patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, item.baseDoc, envDoc)
-		if pErr != nil {
-			return pErr
-		}
-		changedRecs = append(changedRecs, collections.DocumentRecord{ID: item.id, Document: patched})
 	}
-	if len(changedRecs) == 0 {
-		return nil
-	}
-	if err := c.activeTx.StagePatchDocuments(table, changedRecs); err != nil {
-		return err
-	}
-	if format == collections.DocumentFormatTemplateV1 && c.stagedTemplateJSON != nil {
-		for _, rec := range changedRecs {
-			deleteStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID)
+	if savepointName != "" {
+		if err := c.activeTx.ReleaseSavepoint(savepointName); err != nil {
+			return err
 		}
 	}
 	return nil

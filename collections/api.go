@@ -33845,6 +33845,66 @@ func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn
 	return c.scanDocumentsFunc(afterID, maxDocuments, fn, false)
 }
 
+// ScanDocumentsAfterFuncContext is the context- and RLS-aware bounded cursor
+// form of ScanDocumentsAfterFunc.
+func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	p, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !policy.Enabled || bypassRLS {
+		return c.scanDocumentsFunc(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return fn(rec)
+		}, false)
+	}
+	emitted := 0
+	truncated := false
+	curAfter := afterID
+	for {
+		batchCount := 0
+		var lastID []byte
+		pageTrunc, scanErr := c.scanDocumentsFunc(curAfter, maxDocuments, func(rec DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			batchCount++
+			lastID = bytes.Clone(rec.ID)
+			allowed, rErr := c.CheckRLSRead(ctx, p, policy, rec.Document)
+			if rErr != nil {
+				return false, rErr
+			}
+			if !allowed {
+				return true, nil
+			}
+			if emitted >= maxDocuments {
+				truncated = true
+				return false, nil
+			}
+			emitted++
+			return fn(rec)
+		}, false)
+		if scanErr != nil {
+			return false, scanErr
+		}
+		if truncated || !pageTrunc || batchCount == 0 {
+			return truncated, nil
+		}
+		curAfter = lastID
+	}
+}
+
 func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked bool) (bool, error) {
 	return c.scanDocumentsFuncWithVectorMutationState(afterID, maxDocuments, fn, admissionLocked, false)
 }

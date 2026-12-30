@@ -3928,3 +3928,262 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 		}
 	})
 }
+
+func TestAutoreview6562586012_BSONExactJSONDefaultsStreamingAlterAndJSONNullDomain(t *testing.T) {
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. PRRT_kwDOWSOVKs7KhCuG: BSON ADD COLUMN JSON domain defaults preserve
+	//    exact values that round-trip through autocommit and transactional SQL
+	//    reads, and explicitly reject precision-losing literals instead of
+	//    silently rounding to float64.
+	t.Run("bson_exact_json_domain_defaults", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_u64_def AS JSONB DEFAULT '{"u":9223372036854775808,"d":1.5}'`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_u64_def: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_lossy_frac AS JSONB DEFAULT '0.1234567890123456789'`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_lossy_frac: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_lossy_int AS JSONB DEFAULT '18446744073709551617'`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_lossy_int: %v", err)
+		}
+		for _, inTx := range []bool{false, true} {
+			mode := "autocommit"
+			if inTx {
+				mode = "transactional"
+			}
+			tbl := "ar_bson_exact_def_" + mode
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY) ENGINE = document WITH (document_format = 'bson')`, tbl)); err != nil {
+				t.Fatalf("CREATE %s: %v", tbl, err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id) VALUES (1)`, tbl)); err != nil {
+				t.Fatalf("INSERT %s: %v", tbl, err)
+			}
+			execAlter := func(stmt string) error {
+				if !inTx {
+					_, err := db.ExecContext(ctx, stmt)
+					return err
+				}
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+				return tx.Commit()
+			}
+			// Lossy fractional and out-of-range integer literals must be rejected cleanly.
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN bad_frac jdom_lossy_frac`, tbl)); err == nil {
+				t.Fatalf("%s BSON ADD COLUMN lossy fractional default unexpectedly succeeded", mode)
+			}
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN bad_int jdom_lossy_int`, tbl)); err == nil {
+				t.Fatalf("%s BSON ADD COLUMN out-of-range integer default unexpectedly succeeded", mode)
+			}
+			// Exact uint64 (Decimal128) + exact float64 (1.5) succeed and round-trip in BOTH autocommit and transactional SQL reads.
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN ok_def jdom_u64_def`, tbl)); err != nil {
+				t.Fatalf("%s BSON ADD COLUMN exact default: %v", mode, err)
+			}
+			checkReadback := func(label string, queryRow func(string, ...any) *stdsql.Row) {
+				t.Helper()
+				var gotU uint64
+				var gotD float64
+				if err := queryRow(fmt.Sprintf(`SELECT JSON_EXTRACT(ok_def, '$.u'), JSON_EXTRACT(ok_def, '$.d') FROM %s WHERE id = 1`, tbl)).Scan(&gotU, &gotD); err != nil {
+					t.Fatalf("%s %s readback: %v", mode, label, err)
+				}
+				if gotU != 9223372036854775808 || gotD != 1.5 {
+					t.Fatalf("%s %s readback got (%d, %v), want (9223372036854775808, 1.5)", mode, label, gotU, gotD)
+				}
+			}
+			checkReadback("autocommit_select", func(q string, args ...any) *stdsql.Row { return db.QueryRowContext(ctx, q, args...) })
+			rtx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx readback: %v", err)
+			}
+			checkReadback("tx_select", func(q string, args ...any) *stdsql.Row { return rtx.QueryRowContext(ctx, q, args...) })
+			_ = rtx.Rollback()
+		}
+	})
+
+	// 2. Cross-file (sql/domain_ddl_w7.go:1094): JSONB domain with DEFAULT 'null'
+	//    and CHECK (VALUE IS NOT NULL) must reject BOTH backfilled defaults AND
+	//    adopted stored JSON nulls consistently, while preserving the distinction
+	//    between an absent field and a stored JSON null for nullable domains.
+	t.Run("json_null_domain_check_consistency", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_null_nonnull AS JSONB DEFAULT 'null' CHECK (VALUE IS NOT NULL)`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_null_nonnull: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_null_mustnull AS JSONB DEFAULT 'null' CHECK (VALUE IS NULL)`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_null_mustnull: %v", err)
+		}
+		for _, inTx := range []bool{false, true} {
+			mode := "autocommit"
+			if inTx {
+				mode = "transactional"
+			}
+			execAlter := func(stmt string) error {
+				if !inTx {
+					_, err := db.ExecContext(ctx, stmt)
+					return err
+				}
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+				return tx.Commit()
+			}
+			// (a) Backfill path: field absent, DEFAULT 'null' must be rejected by CHECK (VALUE IS NOT NULL).
+			tblBackfill := "ar_jnull_bf_" + mode
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY) ENGINE = document WITH (document_format = 'json')`, tblBackfill)); err != nil {
+				t.Fatalf("CREATE %s: %v", tblBackfill, err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id) VALUES (1)`, tblBackfill)); err != nil {
+				t.Fatalf("INSERT %s: %v", tblBackfill, err)
+			}
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN c jdom_null_nonnull`, tblBackfill)); err == nil {
+				t.Fatalf("%s ADD COLUMN jdom_null_nonnull backfill unexpectedly succeeded; want CHECK (VALUE IS NOT NULL) rejection", mode)
+			}
+			// Nullable CHECK (VALUE IS NULL) accepts DEFAULT 'null' and writes a stored JSON null (not absent).
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN c_ok jdom_null_mustnull`, tblBackfill)); err != nil {
+				t.Fatalf("%s ADD COLUMN jdom_null_mustnull backfill: %v", mode, err)
+			}
+			var rawAfter string
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT CAST(_doc AS TEXT) FROM %s WHERE id = 1`, tblBackfill)).Scan(&rawAfter); err != nil {
+				t.Fatalf("SELECT raw %s: %v", tblBackfill, err)
+			}
+			if !strings.Contains(rawAfter, `"c_ok":null`) {
+				t.Fatalf("%s expected stored JSON null for c_ok, got %s", mode, rawAfter)
+			}
+
+			// (b) Existing stored JSON null path: adopting {"c":null} must also be rejected by CHECK (VALUE IS NOT NULL)
+			//     and accepted by CHECK (VALUE IS NULL).
+			tblAdopt := "ar_jnull_adopt_" + mode
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    tblAdopt,
+				Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", tblAdopt, err)
+			}
+			colAdopt, _ := mgr.OpenCollection(tblAdopt)
+			if _, err := colAdopt.Insert([]byte("k1"), []byte(`{"id":1,"c":null,"c_ok":null}`)); err != nil {
+				t.Fatalf("Insert %s: %v", tblAdopt, err)
+			}
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN c jdom_null_nonnull`, tblAdopt)); err == nil {
+				t.Fatalf("%s ADD COLUMN jdom_null_nonnull adopt existing null unexpectedly succeeded", mode)
+			}
+			if err := execAlter(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN c_ok jdom_null_mustnull`, tblAdopt)); err != nil {
+				t.Fatalf("%s ADD COLUMN jdom_null_mustnull adopt existing null: %v", mode, err)
+			}
+		}
+	})
+
+	// 3. PRRT_kwDOWSOVKs7KhCuJ & PRRT_kwDOWSOVKs7KhCuQ: Multi-batch (>1024 rows)
+	//    streaming ADD COLUMN in both autocommit and transactional paths preserves
+	//    statement atomicity on batch-2 failure and backfills all batches on success.
+	t.Run("streaming_multibatch_add_column_atomicity", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_stream_tag_v1 AS TEXT DEFAULT 'v1'`); err != nil {
+			t.Fatalf("CREATE DOMAIN ar_stream_tag_v1: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_stream_tag_v2 AS TEXT DEFAULT 'v2'`); err != nil {
+			t.Fatalf("CREATE DOMAIN ar_stream_tag_v2: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_stream_int_7 AS INT DEFAULT 7`); err != nil {
+			t.Fatalf("CREATE DOMAIN ar_stream_int_7: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_stream_int_9 AS INT DEFAULT 9`); err != nil {
+			t.Fatalf("CREATE DOMAIN ar_stream_int_9: %v", err)
+		}
+		const totalRows = 1200
+		seedTable := func(t *testing.T, tbl string, failOnLast bool) {
+			t.Helper()
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY) ENGINE = document WITH (document_format = 'json')`, tbl)); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tbl, err)
+			}
+			col, _ := mgr.OpenCollection(tbl)
+			ids := make([][]byte, totalRows)
+			docs := make([][]byte, totalRows)
+			for i := 0; i < totalRows; i++ {
+				ids[i] = []byte(fmt.Sprintf("%08d", i))
+				if failOnLast && i == totalRows-1 {
+					docs[i] = []byte(fmt.Sprintf(`{"id":%d,"bad_col":"not_an_int"}`, i))
+				} else {
+					docs[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+				}
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %s: %v", tbl, err)
+			}
+		}
+
+		// Autocommit success (>1024 rows).
+		seedTable(t, "ar_stream_auto_ok", false)
+		if _, err := db.ExecContext(ctx, `ALTER TABLE ar_stream_auto_ok ADD COLUMN tag ar_stream_tag_v1`); err != nil {
+			t.Fatalf("autocommit streaming ALTER ok: %v", err)
+		}
+		var cnt int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_auto_ok WHERE tag = 'v1'`).Scan(&cnt); err != nil || cnt != totalRows {
+			t.Fatalf("autocommit streaming count = (%d, %v), want (%d, nil)", cnt, err, totalRows)
+		}
+
+		// Autocommit failure on batch 2 leaves live table untouched (no partial swap).
+		seedTable(t, "ar_stream_auto_fail", true)
+		if _, err := db.ExecContext(ctx, `ALTER TABLE ar_stream_auto_fail ADD COLUMN bad_col ar_stream_int_7`); err == nil {
+			t.Fatalf("autocommit streaming ALTER expected failure on batch 2 row")
+		}
+		var untouched int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_auto_fail WHERE bad_col = 7`).Scan(&untouched); err != nil || untouched != 0 {
+			t.Fatalf("autocommit failed ALTER leaked partial backfill: count=(%d, %v)", untouched, err)
+		}
+
+		// Transactional success (>1024 rows) with read-your-own-writes before commit.
+		seedTable(t, "ar_stream_tx_ok", false)
+		txOK, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx ok: %v", err)
+		}
+		if _, err := txOK.ExecContext(ctx, `ALTER TABLE ar_stream_tx_ok ADD COLUMN tag ar_stream_tag_v2`); err != nil {
+			_ = txOK.Rollback()
+			t.Fatalf("tx streaming ALTER ok: %v", err)
+		}
+		if err := txOK.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_tx_ok WHERE tag = 'v2'`).Scan(&cnt); err != nil || cnt != totalRows {
+			_ = txOK.Rollback()
+			t.Fatalf("in-tx streaming count = (%d, %v), want (%d, nil)", cnt, err, totalRows)
+		}
+		if err := txOK.Commit(); err != nil {
+			t.Fatalf("Commit txOK: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_tx_ok WHERE tag = 'v2'`).Scan(&cnt); err != nil || cnt != totalRows {
+			t.Fatalf("post-commit streaming count = (%d, %v), want (%d, nil)", cnt, err, totalRows)
+		}
+
+		// Transactional failure on batch 2 rolls back batch 1 staged writes atomically
+		// inside the STILL-OPEN transaction!
+		seedTable(t, "ar_stream_tx_fail", true)
+		txFail, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx fail: %v", err)
+		}
+		if _, err := txFail.ExecContext(ctx, `ALTER TABLE ar_stream_tx_fail ADD COLUMN bad_col ar_stream_int_9`); err == nil {
+			_ = txFail.Rollback()
+			t.Fatalf("tx streaming ALTER expected failure on batch 2 row")
+		}
+		// Inside the same open transaction, ALL 1200 rows remain intact and
+		// zero rows have leaked batch-1 backfill bad_col = 9!
+		var txTotal, txLeaked int
+		if err := txFail.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_tx_fail`).Scan(&txTotal); err != nil || txTotal != totalRows {
+			_ = txFail.Rollback()
+			t.Fatalf("in-tx total count after failed ALTER = (%d, %v), want (%d, nil)", txTotal, err, totalRows)
+		}
+		if err := txFail.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_tx_fail WHERE bad_col = 9`).Scan(&txLeaked); err != nil || txLeaked != 0 {
+			_ = txFail.Rollback()
+			t.Fatalf("failed tx streaming ALTER leaked batch 1 writes into open tx: count=(%d, %v)", txLeaked, err)
+		}
+		_ = txFail.Rollback()
+	})
+}

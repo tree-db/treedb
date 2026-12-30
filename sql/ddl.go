@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -7036,6 +7037,79 @@ func validateExistingAlterDocFieldValueBase(
 	return nil
 }
 
+// convertJSONNumbersForBSONExact converts decoded json.Number values into exact
+// BSON representations that round-trip through both autocommit and transactional
+// SQL JSON domain reads (int64, exact uint64 Decimal128, and float64 values
+// whose shortest JSON representation matches the original decimal exactly).
+// Values that would silently lose precision are rejected explicitly.
+func convertJSONNumbersForBSONExact(v any) (any, error) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			c, err := convertJSONNumbersForBSONExact(val)
+			if err != nil {
+				return nil, err
+			}
+			x[k] = c
+		}
+		return x, nil
+	case []any:
+		for i, elem := range x {
+			c, err := convertJSONNumbersForBSONExact(elem)
+			if err != nil {
+				return nil, err
+			}
+			x[i] = c
+		}
+		return x, nil
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return i, nil
+			}
+			if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+				d, dErr := bson.ParseDecimal128(s)
+				if dErr != nil {
+					return nil, fmt.Errorf("integer %q cannot be represented exactly in BSON: %w", s, dErr)
+				}
+				return d, nil
+			}
+			return nil, fmt.Errorf("integer %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || len(s) > 128 {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		origRat, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		if origRat.IsInt() {
+			num := origRat.Num()
+			if num.IsInt64() {
+				return num.Int64(), nil
+			}
+			if num.IsUint64() {
+				d, dErr := bson.ParseDecimal128(num.String())
+				if dErr != nil {
+					return nil, fmt.Errorf("number %q cannot be represented exactly in BSON: %w", s, dErr)
+				}
+				return d, nil
+			}
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		formatted := strconv.FormatFloat(f, 'g', -1, 64)
+		roundRat, ok := new(big.Rat).SetString(formatted)
+		if !ok || origRat.Cmp(roundRat) != 0 {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		return f, nil
+	default:
+		return v, nil
+	}
+}
+
 // patchAlterDocWithDefaultValue encodes a non-SQL-NULL defaultVal into rawDoc
 // for ALTER TABLE ADD COLUMN backfill across JSON, BSON, and template-v1.
 func patchAlterDocWithDefaultValue(
@@ -7060,7 +7134,7 @@ func patchAlterDocWithDefaultValue(
 				return nil, cErr
 			}
 			if !isJSONNull {
-				conv, cErr := convertJSONNumbersForBSON(sanitizeForBSON(gv))
+				conv, cErr := convertJSONNumbersForBSONExact(sanitizeForBSON(gv))
 				if cErr != nil {
 					return nil, cErr
 				}
@@ -7198,132 +7272,6 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		}
 	}
 
-	// Read all existing documents from snapReadTx (when available) so the swap
-	// validates freshness against the exact copied snapshot, preserving raw
-	// payloads losslessly across all formats: BSON/JSON bytes are copied
-	// bit-for-bit, and template-v1 stored documents are re-enveloped as
-	// self-contained TD1I+TD1H with their template definitions.
-	var srcRecs []collections.DocumentRecord
-	if snapReadTx != nil {
-		if _, sErr := snapReadTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			// Transaction.Scan already clones rec.ID and rec.Document.
-			srcRecs = append(srcRecs, rec)
-			return true, nil
-		}); sErr != nil {
-			return sErr
-		}
-	} else {
-		cp, err := query.Compile(col, mgr, query.QueryPlan{
-			CollectionName: table,
-			PostProject: []query.NamedExpr{
-				{Name: "_id", Expr: query.Field("_id")},
-			},
-		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-		if err != nil {
-			return err
-		}
-		res, err := cp.Execute(ctx)
-		if err != nil {
-			return err
-		}
-		srcRecs = make([]collections.DocumentRecord, len(res.Rows))
-		for i, r := range res.Rows {
-			idBytes := []byte(r.Values[0].AsString())
-			rawDoc, getErr := col.GetContext(ctx, idBytes)
-			if getErr != nil {
-				return getErr
-			}
-			srcRecs[i] = collections.DocumentRecord{ID: idBytes, Document: rawDoc}
-		}
-	}
-
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
-	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 && len(srcRecs) > 0 {
-		var mErr error
-		mat, mErr = col.NewStoredDocumentJSONMaterializer()
-		if mErr != nil {
-			return mErr
-		}
-		defer func() { _ = mat.Close() }()
-	}
-
-	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != ""
-	savedIDs := make([][]byte, len(srcRecs))
-	savedDocs := make([][]byte, len(srcRecs))
-	for i, src := range srcRecs {
-		idBytes := src.ID
-		rawDoc := src.Document
-		var (
-			rowHasDefault bool
-			rowDefaultVal query.Value
-			existingFound bool
-			envDoc        []byte
-		)
-		if needCheckExisting {
-			exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName, isJSONDomainUserType(colUT))
-			if exErr != nil {
-				return exErr
-			}
-			existingFound = exists
-			envDoc = env
-			if exists {
-				coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
-				if err != nil {
-					return err
-				}
-				if needsWrite {
-					rowHasDefault = true
-					rowDefaultVal = coercedVal
-					existingFound = false
-				}
-			} else if evalDefault != nil {
-				dv, evalErr := evalDefault()
-				if evalErr != nil {
-					return evalErr
-				}
-				if !dv.IsNullOrMissing() {
-					rowHasDefault = true
-					rowDefaultVal = dv
-				}
-			} else {
-				if colUT != nil && colUT.Kind == UserTypeDomain {
-					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
-						return dErr
-					}
-				}
-				if !colDef.Nullable {
-					if colDef.AutoIncrement {
-						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
-					}
-					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
-				}
-			}
-		}
-		if rowHasDefault && !existingFound {
-			patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, rowDefaultVal, rawDoc, envDoc)
-			if pErr != nil {
-				return pErr
-			}
-			rawDoc = patched
-		} else if mat != nil {
-			if len(envDoc) > 0 {
-				rawDoc = envDoc
-			} else {
-				var envErr error
-				rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-				if envErr != nil {
-					return envErr
-				}
-			}
-		}
-		savedIDs[i] = idBytes
-		savedDocs[i] = rawDoc
-	}
-
 	extended := make([]string, len(existingDeclared)+1)
 	copy(extended, existingDeclared)
 	extended[len(existingDeclared)] = colName
@@ -7366,19 +7314,142 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	if policy.Enabled {
 		tempLease.BindTemporaryRLSPolicy(policy)
 	}
-	if len(savedIDs) > 0 {
-		const chunkSize = 1024
-		for start := 0; start < len(savedIDs); start += chunkSize {
-			if err := ctx.Err(); err != nil {
-				return err
+
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 {
+		var mErr error
+		mat, mErr = col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return mErr
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	// Stream bounded pages from snapReadTx (when available) or the source
+	// collection directly into the private staging collection so peak temporary
+	// memory stays O(batchSize) rather than O(tableSize). If validation fails on
+	// any batch, the deferred cleanup drops the staging collection before swap.
+	const alterDocBatchSize = 1024
+	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != ""
+	pageRecs := make([]collections.DocumentRecord, 0, alterDocBatchSize)
+	batchIDs := make([][]byte, 0, alterDocBatchSize)
+	batchDocs := make([][]byte, 0, alterDocBatchSize)
+	var afterID []byte
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageRecs = pageRecs[:0]
+		var (
+			truncated bool
+			sErr      error
+		)
+		if snapReadTx != nil {
+			truncated, sErr = snapReadTx.ScanAfter(table, afterID, alterDocBatchSize, func(rec collections.DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				pageRecs = append(pageRecs, rec)
+				return true, nil
+			})
+		} else {
+			truncated, sErr = col.ScanDocumentsAfterFuncContext(ctx, afterID, alterDocBatchSize, func(rec collections.DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				pageRecs = append(pageRecs, rec)
+				return true, nil
+			})
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if len(pageRecs) == 0 {
+			break
+		}
+		afterID = append(afterID[:0], pageRecs[len(pageRecs)-1].ID...)
+
+		batchIDs = batchIDs[:0]
+		batchDocs = batchDocs[:0]
+		for _, src := range pageRecs {
+			idBytes := src.ID
+			rawDoc := src.Document
+			var (
+				rowHasDefault bool
+				rowDefaultVal query.Value
+				existingFound bool
+				envDoc        []byte
+			)
+			if needCheckExisting {
+				exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName, isJSONDomainUserType(colUT))
+				if exErr != nil {
+					return exErr
+				}
+				existingFound = exists
+				envDoc = env
+				if exists {
+					coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+					if err != nil {
+						return err
+					}
+					if needsWrite {
+						rowHasDefault = true
+						rowDefaultVal = coercedVal
+						existingFound = false
+					}
+				} else if evalDefault != nil {
+					dv, evalErr := evalDefault()
+					if evalErr != nil {
+						return evalErr
+					}
+					if !dv.IsNullOrMissing() {
+						rowHasDefault = true
+						rowDefaultVal = dv
+					}
+				} else {
+					if colUT != nil && colUT.Kind == UserTypeDomain {
+						if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
+							return dErr
+						}
+					}
+					if !colDef.Nullable {
+						if colDef.AutoIncrement {
+							return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+						}
+						return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+					}
+				}
 			}
-			end := start + chunkSize
-			if end > len(savedIDs) {
-				end = len(savedIDs)
+			if rowHasDefault && !existingFound {
+				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, rowDefaultVal, rawDoc, envDoc)
+				if pErr != nil {
+					return pErr
+				}
+				rawDoc = patched
+			} else if mat != nil {
+				if len(envDoc) > 0 {
+					rawDoc = envDoc
+				} else {
+					var envErr error
+					rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+					if envErr != nil {
+						return envErr
+					}
+				}
 			}
-			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return err
-			}
+			batchIDs = append(batchIDs, idBytes)
+			batchDocs = append(batchDocs, rawDoc)
+		}
+		if _, err := tempCol.InsertBatchContext(ctx, batchIDs, batchDocs); err != nil {
+			return err
+		}
+		clear(pageRecs)
+		clear(batchIDs)
+		clear(batchDocs)
+		if !truncated {
+			break
 		}
 	}
 	if hook := testBeforeAutocommitAlterPublishHook.Load(); hook != nil && *hook != nil {

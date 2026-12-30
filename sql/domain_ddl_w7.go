@@ -702,14 +702,25 @@ func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persiste
 		v = query.NullValue()
 	}
 
+	checkVal := v
+	if isJSONDomainUserType(ut) && (v.Kind == query.KindString || v.Kind == query.KindBytes) &&
+		bytes.Equal(bytes.TrimSpace(v.Bytes), []byte("null")) {
+		// Document JSON/JSONB stores JSON literal 'null' as a document null
+		// (matching SQL NULL when read back or adopted by ADD COLUMN). Validate
+		// domain NOT NULL and CHECK constraints against SQL NULL while returning
+		// the original 'null' text so callers preserve the distinction between
+		// an explicit stored JSON null and an absent field.
+		checkVal = query.NullValue()
+	}
+
 	// 2. Enforce domain NOT NULL (SQLSTATE 23502).
-	if ut.NotNull && v.IsNullOrMissing() {
+	if ut.NotNull && checkVal.IsNullOrMissing() {
 		return query.Value{}, typeErr(domainSQLStateNotNullViolation, "domain %s does not allow null values", ut.Name)
 	}
 
 	// 3. Enforce domain CHECK constraints using SQL 3VL (SQLSTATE 23514).
 	for _, chk := range ut.DomainChecks {
-		res, err := evalDomainCheckExprContext(ctx, chk.ExprSQL, v)
+		res, err := evalDomainCheckExprContext(ctx, chk.ExprSQL, checkVal)
 		if err != nil {
 			return query.Value{}, err
 		}

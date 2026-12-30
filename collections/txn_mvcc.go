@@ -5217,6 +5217,13 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 // The callback runs while holding the transaction lock and must not call other
 // methods on the same Transaction.
 func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	return tx.ScanAfter(collectionName, nil, maxDocuments, fn)
+}
+
+// ScanAfter is the bounded cursor form of Scan. It visits visible documents
+// whose IDs sort strictly after afterID (when len(afterID) > 0) in ascending
+// document-ID order, merging snapshot entries with staged writes in this tx.
+func (tx *Transaction) ScanAfter(collectionName string, afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -5250,6 +5257,11 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 	truncated := false
 	stopped := false
 	stagedIdx := 0
+	if len(afterID) > 0 {
+		for stagedIdx < len(staged) && bytes.Compare(staged[stagedIdx].docID, afterID) <= 0 {
+			stagedIdx++
+		}
+	}
 
 	emitRecord := func(id, doc []byte) (bool, error) {
 		if emitted >= maxDocuments {
@@ -5300,7 +5312,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 		return emitRecord(rec.ID, rec.Document)
 	}
 
-	if err := tx.scanViewLocked(st, visitSnapshot); err != nil {
+	if err := tx.scanViewAfterLocked(st, afterID, visitSnapshot); err != nil {
 		return false, err
 	}
 
@@ -10133,14 +10145,18 @@ func (tx *Transaction) readFromViewUncachedLocked(st *txnCollectionState, id, ds
 }
 
 func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(DocumentRecord) (bool, error)) error {
+	return tx.scanViewAfterLocked(st, nil, visit)
+}
+
+func (tx *Transaction) scanViewAfterLocked(st *txnCollectionState, afterID []byte, visit func(DocumentRecord) (bool, error)) error {
 	if st.stagedCreated || st.stagedDropped || st.view == nil {
 		return nil
 	}
 	if st.view.nativeRead != nil {
-		_, err := st.view.nativeRead.scanDocuments(nil, int(^uint(0)>>1), true, visit)
+		_, err := st.view.nativeRead.scanDocuments(afterID, int(^uint(0)>>1), true, visit)
 		return err
 	}
-	it, err := collectionIteratorAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, nil, nil, false)
+	it, err := collectionIteratorAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, afterID, nil, false)
 	if err != nil {
 		return err
 	}
@@ -10148,6 +10164,9 @@ func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(Documen
 		return nil
 	}
 	defer func() { _ = it.Close() }()
+	if len(afterID) > 0 && it.Valid() && bytes.Equal(it.Key(), afterID) {
+		it.Next()
+	}
 	for it.Valid() {
 		id := it.Key()
 		doc := it.Value()

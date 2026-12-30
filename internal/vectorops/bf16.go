@@ -79,11 +79,38 @@ func TryEncodeScaledBFloat16(dst []uint16, vec []float32) (scale float32, lossle
 	}
 	scale = maxAbs
 	losslessExact = true
+	underflowed := false
 	for i, v := range vec {
 		q := float32ToBFloat16One(v / scale)
 		dst[i] = q
+		if v != 0 && (q&0x7fff) == 0 {
+			underflowed = true
+		}
 		if math.Float32bits(bfloat16ToFloat32One(q)*scale) != math.Float32bits(v) {
 			losslessExact = false
+		}
+	}
+	if underflowed {
+		// Try unscaled BF16 (which shares float32's full 8-bit exponent range)
+		// when maxAbs scaling underflows a nonzero component to zero.
+		canUseUnscaled := true
+		for _, v := range vec {
+			q := float32ToBFloat16One(v)
+			if (v != 0 && (q&0x7fff) == 0) || (q&0x7f80) == 0x7f80 {
+				canUseUnscaled = false
+				break
+			}
+		}
+		if canUseUnscaled {
+			scale = 1.0
+			losslessExact = true
+			for i, v := range vec {
+				q := float32ToBFloat16One(v)
+				dst[i] = q
+				if math.Float32bits(bfloat16ToFloat32One(q)) != math.Float32bits(v) {
+					losslessExact = false
+				}
+			}
 		}
 	}
 	return scale, losslessExact

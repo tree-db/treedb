@@ -106,6 +106,24 @@ func TestTryEncodeScaledBFloat16(t *testing.T) {
 		}
 	}
 
+	// Mixed-magnitude finite vectors fall back to unscaled BF16 instead of
+	// underflowing the small component to zero under maxAbs scaling.
+	mixed := []float32{1e30, 1e-20}
+	dstMixed := make([]uint16, len(mixed))
+	scaleMixed, _ := TryEncodeScaledBFloat16(dstMixed, mixed)
+	if scaleMixed != 1.0 {
+		t.Fatalf("mixed scale=%v want 1.0", scaleMixed)
+	}
+	for i, want := range mixed {
+		got := bfloat16ToFloat32One(dstMixed[i]) * scaleMixed
+		if got == 0 || math.IsInf(float64(got), 0) || math.IsNaN(float64(got)) {
+			t.Fatalf("mixed i=%d got=%g want finite nonzero near %g", i, got, want)
+		}
+		if math.Abs(float64(got-want))/math.Abs(float64(want)) > 1e-2 {
+			t.Fatalf("mixed i=%d got=%g want=%g", i, got, want)
+		}
+	}
+
 	// Non-finite inputs return (1.0, false) without dividing by NaN/Inf.
 	for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
 		vec := []float32{1.0001, bad, -0.5}

@@ -2387,11 +2387,17 @@ func accumulateSameDictColPart(
 							}
 						}
 					case dictEvalAggLength:
+						lenVal := runeLen
+						if a.lenMode == dictEvalLenBytes {
+							lenVal = int64(len(rawBytes))
+						} else if a.lenMode == dictEvalLenBits {
+							lenVal = int64(len(rawBytes)) * 8
+						}
 						switch a.op {
 						case AggCount:
 							st.count += cnt
 						case AggSum, AggAvg:
-							hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+							hi, lo := bits.Mul64(uint64(lenVal), uint64(cnt))
 							acc := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 							if err := acc.applyToArenaState(tbl, st, a.op); err != nil {
 								if fastCapture == nil {
@@ -2400,7 +2406,7 @@ func accumulateSameDictColPart(
 								return true, err
 							}
 						case AggMin, AggMax:
-							if err := tbl.updateAggState(st, Int64Value(runeLen)); err != nil {
+							if err := tbl.updateAggState(st, Int64Value(lenVal)); err != nil {
 								if fastCapture == nil {
 									scratch.RowArena.Reset()
 								}

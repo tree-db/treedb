@@ -2065,15 +2065,11 @@ func TestColumnColdExactWillNeedAndStage2Scoping(t *testing.T) {
 		}
 		p.advisePartStage1(0, &rc)
 
-		if len(events) != 2 {
-			t.Fatalf("expected 2 Stage-1 events (prefix + tail), got %d: %+v", len(events), events)
+		if len(events) != 1 {
+			t.Fatalf("expected 1 Stage-1 event (128 KiB prefix only, no obsolete EOF tail), got %d: %+v", len(events), events)
 		}
 		if events[0].off != 0 || events[0].length != columnLookaheadMetaPrefixBytes {
 			t.Fatalf("Stage-1 prefix = %+v, want off=0 len=%d", events[0], columnLookaheadMetaPrefixBytes)
-		}
-		wantTailOff := partLen - columnLookaheadMetaTailBytes
-		if events[1].off != wantTailOff || events[1].length != columnLookaheadMetaTailBytes {
-			t.Fatalf("Stage-1 tail = %+v, want off=%d len=%d", events[1], wantTailOff, columnLookaheadMetaTailBytes)
 		}
 	})
 

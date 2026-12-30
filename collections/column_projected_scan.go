@@ -939,6 +939,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if workers < 1 {
 		workers = 1
 	}
+	uniquePartCount := len(tasks)
 	// Expand eligible multi-granule parts into disjoint [blockStart, blockEnd)
 	// sub-tasks BEFORE clamping workers to len(tasks) and before allocating
 	// per-worker slices (e.g., workerRLSVis).
@@ -959,6 +960,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	if workers > len(tasks) {
 		workers = len(tasks)
+	}
+	partPrefetchCapBytes := currentColumnLookaheadPrefetchBudget(workers, uniquePartCount).perPartCapBytes
+	if partPrefetchCapBytes <= 0 {
+		partPrefetchCapBytes = columnLookaheadMinPerPartBytes
 	}
 
 	if rlsEnforcePushdown && len(rlsBindings) > 0 {
@@ -1600,6 +1605,106 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					nonStringTopKPre = opts.TopKBound
 				}
 				tryStatsBeforeDesc := !hasAlwaysEmptyZonePred && (hasNonStringZonePred || nonStringTopKPre != nil)
+				metaAlreadyDoneInGroup := false
+				if grp != nil && metaCacheable && hasHK && lc == nil {
+					prunedOrErr, keepGoing := func() (bool, bool) {
+						grp.metaMu.Lock()
+						defer grp.metaMu.Unlock()
+						if cancelFlag.Load() || ctx.Err() != nil {
+							if ctx.Err() != nil {
+								setErr(ctx.Err())
+							}
+							return true, false
+						}
+						if grp.partPruned.Load() {
+							return true, true
+						}
+						if columnAssetVerifiedSectionCacheContains(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+							if cachedLC, ok := globalColumnPartHeaderCache.getLayoutChecksums(hk); ok {
+								lc = cachedLC
+							}
+							if snap, ok := globalColumnPartHeaderCache.get(hk); ok {
+								hdrImg = snap.imageHeader
+								hdrImg.Bytes = raw
+								hasHdrImg = true
+							}
+							if lc != nil {
+								return false, true
+							}
+						}
+						var parseErr error
+						hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
+						if parseErr != nil {
+							setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
+							return true, false
+						}
+						hasHdrImg = true
+						if pview.reader != nil && len(pview.reader.mmap) > 0 && grp.metaAdvised.CompareAndSwap(false, true) {
+							adviseColumnPartMetadataBatch(
+								pview.reader.mmap,
+								task.typedRef.Ref,
+								len(raw),
+								hdrImg,
+								tryStatsBeforeDesc,
+								!tryStatsBeforeDesc || genSummary != nil,
+								partPrefetchCapBytes,
+							)
+						}
+						var metaErr error
+						lc, metaErr = verifyColumnPartMetadataSections(&ws.rc, task.typedRef.Ref, pview, hdrImg, !tryStatsBeforeDesc, metaCacheable)
+						if metaErr != nil {
+							setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, metaErr))
+							return true, false
+						}
+						globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+						if tryStatsBeforeDesc && lc != nil {
+							if lc.HasColumnStats {
+								if err := verifyColumnPartColumnStatsSection(&ws.rc, task.typedRef.Ref, pview, hdrImg, lc); err != nil {
+									setErr(fmt.Errorf("collections: columnar scan stats verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+									return true, false
+								}
+								lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+								columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+								statsVerif := columnPartStatsVerification{
+									verified:     true,
+									fileIdentity: pview.fileIdentity,
+									statsOffset:  lc.ColumnStats.Offset,
+									statsLength:  lc.ColumnStats.Length,
+									statsCRC32:   lc.ColumnStats.Checksum,
+								}
+								partStats, hasPartStats, statsErr := lookupOrParseColumnPartStatsCached(cleanRootDir, task.typedRef.Ref, hdrImg, raw, metaCacheable, statsVerif)
+								if statsErr != nil {
+									setErr(fmt.Errorf("collections: columnar scan stats decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, statsErr))
+									return true, false
+								}
+								if hasPartStats {
+									enableBlockPrune := visState == nil && !opts.IncludeDocIDs
+									enableTopKBlockPrune := enableBlockPrune && opts.EnableTopKGranulePruning && nonStringTopKPre != nil && nonStringTopKPre.hasActiveBound()
+									if !columnPartStatsMatchesNonStringZone(partStats, hdrImg.Rows, fieldByName, nonStringZonePreds, nonStringTopKPre, topKNullsLast, enableBlockPrune, enableTopKBlockPrune) {
+										recordPartPruned(columnPartImageGranuleCount(hdrImg))
+										return true, true
+									}
+								}
+							}
+							if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+								setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return true, false
+							}
+							lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+							columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+						} else if lc != nil {
+							if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+								setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return true, false
+							}
+						}
+						metaAlreadyDoneInGroup = true
+						return false, true
+					}()
+					if prunedOrErr {
+						return keepGoing
+					}
+				}
 				if lc == nil {
 					var parseErr error
 					hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
@@ -1608,6 +1713,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return false
 					}
 					hasHdrImg = true
+					if pview.reader != nil && len(pview.reader.mmap) > 0 {
+						adviseColumnPartMetadataBatch(
+							pview.reader.mmap,
+							task.typedRef.Ref,
+							len(raw),
+							hdrImg,
+							tryStatsBeforeDesc,
+							!tryStatsBeforeDesc || genSummary != nil,
+							partPrefetchCapBytes,
+						)
+					}
 					var metaErr error
 					lc, metaErr = verifyColumnPartMetadataSections(&ws.rc, task.typedRef.Ref, pview, hdrImg, !tryStatsBeforeDesc, metaCacheable)
 					if metaErr != nil {
@@ -1618,7 +1734,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						globalColumnPartHeaderCache.putHeader(hk, hdrImg)
 					}
 				}
-				if tryStatsBeforeDesc && lc != nil {
+				if !metaAlreadyDoneInGroup && tryStatsBeforeDesc && lc != nil {
 					if lc.HasColumnStats {
 						if !hasHdrImg {
 							var parseErr error
@@ -1669,7 +1785,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
 					}
 					columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-				} else if lc != nil {
+				} else if !metaAlreadyDoneInGroup && lc != nil {
 					if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
@@ -1914,6 +2030,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			return true
 		}
 
+		var upfrontDataAdvised bool
 		var deferredEarlyDictModes map[string]typedColumnAdapterDictionaryMode
 		verifyAndDecodeDictModes := func(modes map[string]typedColumnAdapterDictionaryMode, phaseLabel string) bool {
 			if len(modes) == 0 {
@@ -2082,6 +2199,43 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 			} else if len(activeDictModes) > 0 {
+				if usedLazy && pview.sectionScoped && lc != nil && pview.reader != nil && len(pview.reader.mmap) > 0 {
+					// Wave B: overlap dictionary index header + requested dicts
+					// + DLEN + surviving phase-1/projected column sections in
+					// ONE coalesced MADV_WILLNEED batch before blocking on dict 0.
+					var earlySkipStack [32]bool
+					if hasAnyPreFilter {
+						if grp == nil || grp.preDataAdvised.CompareAndSwap(false, true) {
+							var earlySkipPre []bool
+							if hasFilterOnlyCols && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) {
+								earlySkipPre = earlySkipStack[:0]
+								for _, zIdxs := range preFilterOnlyZonePreds {
+									earlySkipPre = append(earlySkipPre, len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs))
+								}
+							}
+							adviseColumnPartUpfrontDataBatch(
+								&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+								activeDictModes, len(dictLightReqs) > 0,
+								preNames, earlySkipPre, keepBlock, partPrefetchCapBytes,
+							)
+							upfrontDataAdvised = true
+						}
+					} else if grp == nil || grp.dataAdvised.CompareAndSwap(false, true) {
+						var earlySkipRes []bool
+						if hasFilterOnlyCols && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) {
+							earlySkipRes = earlySkipStack[:0]
+							for _, zIdxs := range resolvedFilterOnlyZonePreds {
+								earlySkipRes = append(earlySkipRes, len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs))
+							}
+						}
+						adviseColumnPartUpfrontDataBatch(
+							&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+							activeDictModes, len(dictLightReqs) > 0,
+							resolvedNames, earlySkipRes, keepBlock, partPrefetchCapBytes,
+						)
+						upfrontDataAdvised = true
+					}
+				}
 				if !verifyAndDecodeDictModes(activeDictModes, "dictionaries") {
 					return false
 				}
@@ -2483,6 +2637,26 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
+		if !upfrontDataAdvised && usedLazy && pview.sectionScoped && lc != nil && pview.reader != nil && len(pview.reader.mmap) > 0 &&
+			(len(deferredEarlyDictModes) > 0 || len(dictLightReqs) > 0) {
+			if hasAnyPreFilter {
+				if grp == nil || grp.preDataAdvised.CompareAndSwap(false, true) {
+					adviseColumnPartUpfrontDataBatch(
+						&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+						deferredEarlyDictModes, len(dictLightReqs) > 0,
+						preNames, skipPre, keepBlock, partPrefetchCapBytes,
+					)
+					upfrontDataAdvised = true
+				}
+			} else if grp == nil || grp.dataAdvised.CompareAndSwap(false, true) {
+				adviseColumnPartUpfrontDataBatch(
+					&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+					deferredEarlyDictModes, len(dictLightReqs) > 0,
+					resolvedNames, skipResolved, keepBlock, partPrefetchCapBytes,
+				)
+				upfrontDataAdvised = true
+			}
+		}
 		if len(deferredEarlyDictModes) > 0 {
 			if !verifyAndDecodeDictModes(deferredEarlyDictModes, "dictionaries") {
 				return false
@@ -2515,24 +2689,97 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var verifyPayloadDictModes func(modes map[string]typedColumnAdapterDictionaryMode) error
 			var resolvePayloadDictLightReqs func() error
 			var payloadBlockVerifier *columnPartBlockVerifyState
+			var payloadPrefetch *projectedPayloadAdaptivePrefetcher
+			preFilterGranuleFn := opts.PreFilterGranule
+			batchVisitFn := fn
 			if len(payloadDictLightReqs) > 0 {
 				resolvePayloadDictLightReqs = func() error {
+					if payloadPrefetch != nil && payloadPrefetch.allowBlockPrefetchWithDict {
+						payloadPrefetch.adviseDictsAndInitialBlocks(nil)
+					}
 					return resolveDictLightReqsErr(payloadDictLightReqs, "payload dict_lengths")
 				}
 			}
 			if usedLazy && pview.sectionScoped && lc != nil {
+				if !upfrontDataAdvised && pview.reader != nil && len(pview.reader.mmap) > 0 &&
+					(grp == nil || grp.preDataAdvised.CompareAndSwap(false, true)) {
+					adviseColumnPartUpfrontDataBatch(
+						&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+						nil, false,
+						preNames, skipPre, keepBlock, partPrefetchCapBytes,
+					)
+				}
+				partNumBlocks := 0
+				var firstColBlocks []typedcolumn.ColumnBlock
+				if firstCol, ok := part.columnByName(preNames[0]); ok {
+					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok {
+						partNumBlocks = len(pc.Blocks)
+						firstColBlocks = pc.Blocks
+					}
+				}
 				preZCVerifyKeepBlock := keepBlock
-				if len(preZCVerifyKeepBlock) > 0 && !typedColumnAdapterCanZeroCopyGranulesColumns(part, preNames, preFields, skipPre, preZCVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+				canZCPre := typedColumnAdapterCanZeroCopyGranulesColumns(part, preNames, preFields, skipPre, preZCVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch)
+				if len(preZCVerifyKeepBlock) > 0 && !canZCPre {
 					preZCVerifyKeepBlock = nil
+				} else if canZCPre && grp != nil && (task.blockStart > 0 || task.blockEnd > 0) && partNumBlocks > 0 {
+					var subMaskStack [64]bool
+					preZCVerifyKeepBlock = sliceKeepBlockForTaskRange(preZCVerifyKeepBlock, partNumBlocks, task.blockStart, task.blockEnd, subMaskStack[:0])
 				}
 				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre, preZCVerifyKeepBlock); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
+				if pview.reader != nil && len(pview.reader.mmap) > 0 &&
+					(len(payloadNames) > 0 || len(payloadDictModes) > 0 || len(payloadDictLightReqs) > 0) {
+					payloadPrefetch = newProjectedPayloadAdaptivePrefetcher(
+						&ws.rc,
+						task.typedRef.Ref,
+						pview,
+						parsed.image,
+						part,
+						lc,
+						payloadNames,
+						skipPayload,
+						keepBlock,
+						task.blockStart,
+						task.blockEnd,
+						firstColBlocks,
+						partPrefetchCapBytes,
+						grp,
+						opts.PartDictFilter == nil && len(opts.GranuleDictColFilterCols) == 0,
+						len(payloadDictLightReqs) > 0,
+					)
+					if payloadPrefetch != nil {
+						origPF := preFilterGranuleFn
+						preFilterGranuleFn = func(wID int, preBatch *ProjectedColumnBatch) (bool, error) {
+							keep, err := origPF(wID, preBatch)
+							if err == nil {
+								if keep {
+									if len(preBatch.GranulePhysicalFirstRows) > 0 {
+										payloadPrefetch.lastMatchedFirstRow = preBatch.GranulePhysicalFirstRows[0]
+									}
+								} else {
+									payloadPrefetch.onGranuleMiss()
+								}
+							}
+							return keep, err
+						}
+						origVisit := batchVisitFn
+						batchVisitFn = func(wID int, batch *ProjectedColumnBatch) error {
+							if len(batch.GranulePhysicalFirstRows) > 0 {
+								payloadPrefetch.onBatchMatched(batch.GranulePhysicalFirstRows[0])
+							}
+							return origVisit(wID, batch)
+						}
+					}
+				}
 				if len(payloadDictModes) > 0 || (opts.PartDictFilter != nil && len(payloadDictLightReqs) > 0) {
 					verifyPayloadDictModes = func(modes map[string]typedColumnAdapterDictionaryMode) error {
 						if len(modes) == 0 {
 							return nil
+						}
+						if payloadPrefetch != nil {
+							payloadPrefetch.adviseDictsAndInitialBlocks(modes)
 						}
 						if vErr := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, modes); vErr != nil {
 							return fmt.Errorf("collections: columnar scan payload dictionaries verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
@@ -2541,12 +2788,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 				if len(payloadNames) > 0 {
-					partNumBlocks := 0
-					if firstCol, ok := part.columnByName(preNames[0]); ok {
-						if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok {
-							partNumBlocks = len(pc.Blocks)
-						}
-					}
 					payloadBlockVerifier = newColumnPartBlockVerifyState(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload, partNumBlocks)
 				}
 			}
@@ -2580,7 +2821,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				workerID,
 				task.blockStart,
 				task.blockEnd,
-				opts.PreFilterGranule,
+				preFilterGranuleFn,
 				opts.PartDictFilter,
 				opts.GranuleDictColFilterCols,
 				opts.GranuleDictColFilter,
@@ -2589,7 +2830,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				nil,
 				resolvePayloadDictLightReqs,
 				payloadBlockVerifier,
-				fn,
+				batchVisitFn,
 			)
 			if zcPreRes.used {
 				if err != nil {
@@ -2997,6 +3238,21 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 
 			// Part survived PreFilter: decode remaining payload dictionaries and columns.
+			if opts.PartDictFilter == nil && usedLazy && pview.sectionScoped && lc != nil &&
+				pview.reader != nil && len(pview.reader.mmap) > 0 &&
+				(len(payloadDictModes) > 0 || len(payloadDictLightReqs) > 0) {
+				var prePartPayloadSkip []bool
+				if partMissingAnyPayload {
+					prePartPayloadSkip = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.physSkipPayload)
+				} else {
+					prePartPayloadSkip = skipPayload
+				}
+				adviseColumnPartUpfrontDataBatch(
+					&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+					payloadDictModes, len(payloadDictLightReqs) > 0,
+					payloadNames, prePartPayloadSkip, payloadKeepBlock, partPrefetchCapBytes,
+				)
+			}
 			if len(payloadDictModes) > 0 || len(payloadDictLightReqs) > 0 {
 				partPayloadOpts := payloadAdapterOpts
 				if partIsPreEvolution && len(payloadDictModes) > 0 {
@@ -3213,15 +3469,31 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			tryZeroCopy := opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved
 			canPruneBatchDecode := len(keepBlock) > 0 && typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, resolvedNames, resolvedFields, effectiveSkipResolved, keepBlock, blockCache, cacheable, &ws.batchScratch)
 			verifiedWholeResolved := false
+			slicedForSubTask := false
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
+				if !upfrontDataAdvised && grp != nil && pview.reader != nil && len(pview.reader.mmap) > 0 &&
+					grp.dataAdvised.CompareAndSwap(false, true) {
+					adviseColumnPartUpfrontDataBatch(
+						&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc,
+						nil, false,
+						resolvedNames, effectiveSkipResolved, keepBlock, partPrefetchCapBytes,
+					)
+				}
 				verifyKeepBlock := keepBlock
-				if len(verifyKeepBlock) > 0 && !canPruneBatchDecode {
-					canZeroCopy := tryZeroCopy && typedColumnAdapterCanZeroCopyGranulesColumns(part, resolvedNames, resolvedFields, effectiveSkipResolved, verifyKeepBlock, blockCache, cacheable, &ws.batchScratch)
-					if !canZeroCopy {
-						verifyKeepBlock = nil
+				canZeroCopy := tryZeroCopy && typedColumnAdapterCanZeroCopyGranulesColumns(part, resolvedNames, resolvedFields, effectiveSkipResolved, verifyKeepBlock, blockCache, cacheable, &ws.batchScratch)
+				if len(verifyKeepBlock) > 0 && !canPruneBatchDecode && !canZeroCopy {
+					verifyKeepBlock = nil
+				}
+				if canZeroCopy && grp != nil && (task.blockStart > 0 || task.blockEnd > 0) {
+					if firstCol, ok := part.columnByName(resolvedNames[0]); ok {
+						if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
+							var subMaskStack [64]bool
+							verifyKeepBlock = sliceKeepBlockForTaskRange(verifyKeepBlock, len(pc.Blocks), task.blockStart, task.blockEnd, subMaskStack[:0])
+							slicedForSubTask = true
+						}
 					}
 				}
-				if len(verifyKeepBlock) == 0 {
+				if len(verifyKeepBlock) == 0 && !slicedForSubTask {
 					verifiedWholeResolved = true
 				}
 				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, verifyKeepBlock); err != nil {
@@ -3288,8 +3560,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				return true
 			}
 			// If ZeroCopyGranules was ineligible and fell back to batch decode
-			// without block pruning, verify whole column sections before decoding.
-			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 && !verifiedWholeResolved && len(keepBlock) > 0 && !canPruneBatchDecode {
+			// without block pruning (or after a sub-task range verification),
+			// verify whole column sections before decoding.
+			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 && !verifiedWholeResolved && ((len(keepBlock) > 0 && !canPruneBatchDecode) || slicedForSubTask) {
 				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, nil); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan fallback verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
@@ -3517,7 +3790,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			scanPrefetcher       *columnPartLookaheadPrefetcher
 			scanPrefetchSeedOnce sync.Once
 		)
-		if len(tasks) > 1 &&
+		if len(tasks) > 0 &&
 			readIntegrity == ColumnAssetReadIntegrityCachedVerify &&
 			!columnProjectedScanForceReadAtFallback.Load() &&
 			!(opts.IncludeDocIDs && hasSortKey) &&
@@ -4158,6 +4431,11 @@ const (
 )
 
 type projectedScanPartGroupState struct {
+	metaMu             sync.Mutex
+	metaAdvised        atomic.Bool
+	preDataAdvised     atomic.Bool
+	dataAdvised        atomic.Bool
+	payloadDictAdvised atomic.Bool
 	remainingSubTasks  atomic.Int32
 	partPruned         atomic.Bool
 	partEmptyVis       atomic.Bool
@@ -5940,4 +6218,587 @@ func runPartDictFilterLazy(
 		return false, lookupErr
 	}
 	return keep, nil
+}
+
+// adviseColumnPartMetadataBatch issues a single coalesced MADV_WILLNEED batch
+// covering LayoutContract + optional ColumnStats + optional Descriptor right
+// after manifest header parsing so cold parts avoid 2-3 serial metadata RTTs.
+func adviseColumnPartMetadataBatch(
+	mapped []byte,
+	ref ColumnAssetRef,
+	rawLen int,
+	hdrImg typedcolumn.ColumnPartImage,
+	includeColumnStats bool,
+	includeDescriptor bool,
+	budgetBytes int64,
+) {
+	if len(mapped) == 0 || rawLen <= 0 {
+		return
+	}
+	var rawRangesStack [4]columnAssetByteRange
+	rawRanges := rawRangesStack[:0]
+	addSec := func(sec typedcolumn.ColumnPartImageSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > rawLen || sec.Length > rawLen-sec.Offset {
+			return
+		}
+		rawRanges = append(rawRanges, columnAssetByteRange{
+			off:    ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+	if sec, err := hdrImg.LayoutContractSection(); err == nil {
+		addSec(sec)
+	}
+	if includeColumnStats {
+		if sec, ok, err := hdrImg.ColumnStatsSection(); err == nil && ok {
+			addSec(sec)
+		}
+	}
+	if includeDescriptor {
+		if sec, ok := findColumnPartImageSection(hdrImg, typedcolumn.ColumnPartImageSectionDescriptor); ok {
+			addSec(sec)
+		}
+	}
+	if len(rawRanges) <= 1 {
+		// Single-section metadata (LayoutContract only) is already advised by
+		// verifyColumnPartMetadataSections directly.
+		return
+	}
+	madviseCoalescedColumnAssetRanges(mapped, rawRanges, budgetBytes)
+}
+
+// sliceKeepBlockForTaskRange intersects keepBlock (or an all-true mask of
+// length numBlocks when keepBlock is empty) with [blockStart, blockEnd) so
+// intra-part sub-tasks verify only their own disjoint slice of blocks.
+func sliceKeepBlockForTaskRange(keepBlock []bool, numBlocks, blockStart, blockEnd int, dst []bool) []bool {
+	if numBlocks <= 0 {
+		return keepBlock
+	}
+	if blockStart < 0 {
+		blockStart = 0
+	}
+	if blockEnd <= 0 || blockEnd > numBlocks {
+		blockEnd = numBlocks
+	}
+	if blockStart == 0 && blockEnd == numBlocks {
+		return keepBlock
+	}
+	if cap(dst) < numBlocks {
+		dst = make([]bool, numBlocks)
+	} else {
+		dst = dst[:numBlocks]
+		clear(dst)
+	}
+	if len(keepBlock) == numBlocks {
+		for bi := blockStart; bi < blockEnd; bi++ {
+			dst[bi] = keepBlock[bi]
+		}
+	} else {
+		for bi := blockStart; bi < blockEnd; bi++ {
+			dst[bi] = true
+		}
+	}
+	return dst
+}
+
+// appendColumnPartDictPrefetchRanges appends unverified dictionary ranges
+// (index header, adapter metadata entry, requested column dicts, and optional
+// DLEN index/data) for a single part.
+func appendColumnPartDictPrefetchRanges(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	dictModes map[string]typedColumnAdapterDictionaryMode,
+	includeDLEN bool,
+	budgetBytes int64,
+	dst []columnAssetByteRange,
+) []columnAssetByteRange {
+	if lc == nil {
+		return dst
+	}
+	rawLen := len(pview.raw)
+	addContractSec := func(sec typedcolumn.ColumnPartLayoutContractSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > rawLen || sec.Length > rawLen-sec.Offset {
+			return
+		}
+		if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
+			return
+		}
+		dst = append(dst, columnAssetByteRange{
+			off:    ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+	if len(dictModes) > 0 {
+		if lc.HasDictIndexHeader {
+			addContractSec(lc.DictionaryIndexHeader)
+			if metaSec, ok := lc.AuxDictionaries[typedColumnAdapterMetadataDictionary]; ok {
+				addContractSec(metaSec)
+			}
+			for colName := range dictModes {
+				physName := colName
+				if part != nil {
+					if col, ok := part.columnByName(colName); ok {
+						physName = col.Definition.Name
+					}
+				}
+				if colLC, ok := lc.Columns[physName]; ok && colLC.HasDictionary {
+					addContractSec(colLC.Dictionary)
+				}
+			}
+		} else if sec, ok := findColumnPartImageSection(image, typedcolumn.ColumnPartImageSectionDictionaries); ok &&
+			sec.Offset >= 0 && sec.Length > 0 && sec.Offset <= rawLen && sec.Length <= rawLen-sec.Offset &&
+			(budgetBytes <= 0 || int64(sec.Length) <= budgetBytes/2) {
+			wholeVerified := false
+			for _, colLC := range lc.Columns {
+				if colLC.HasDictionary &&
+					colLC.Dictionary.Offset == sec.Offset &&
+					colLC.Dictionary.Length == sec.Length &&
+					columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, colLC.Dictionary.Offset, colLC.Dictionary.Length, colLC.Dictionary.Checksum) {
+					wholeVerified = true
+					break
+				}
+			}
+			if !wholeVerified {
+				dst = append(dst, columnAssetByteRange{
+					off:    ref.Offset + int64(sec.Offset),
+					length: int64(sec.Length),
+				})
+			}
+		}
+	}
+	if includeDLEN && lc.HasDictLengths {
+		addContractSec(lc.DictLengthsIndex)
+		addContractSec(lc.DictLengths)
+	}
+	return dst
+}
+
+// appendColumnPartColumnsPrefetchRanges appends unverified column data ranges
+// for colNames (using exact surviving block ranges when keepBlock selects
+// < 70% of an uncompressed v4 block-CRC32 column, else whole column sections).
+func appendColumnPartColumnsPrefetchRanges(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	colNames []string,
+	skipCols []bool,
+	keepBlock []bool,
+	dst []columnAssetByteRange,
+) []columnAssetByteRange {
+	if lc == nil || len(colNames) == 0 {
+		return dst
+	}
+	rawLen := len(pview.raw)
+	addContractSec := func(sec typedcolumn.ColumnPartLayoutContractSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > rawLen || sec.Length > rawLen-sec.Offset {
+			return
+		}
+		if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
+			return
+		}
+		dst = append(dst, columnAssetByteRange{
+			off:    ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+	keptCount := 0
+	for _, keep := range keepBlock {
+		if keep {
+			keptCount++
+		}
+	}
+	selectiveBlocks := len(keepBlock) > 0 && keptCount > 0 && keptCount < len(keepBlock)
+	for i, colName := range colNames {
+		if i < len(skipCols) && skipCols[i] {
+			continue
+		}
+		physName := colName
+		if part != nil {
+			if col, ok := part.columnByName(colName); ok {
+				physName = col.Definition.Name
+			}
+		}
+		colLC, ok := lc.Columns[physName]
+		if !ok {
+			continue
+		}
+		if colLC.HasOffsetsValues {
+			addContractSec(colLC.Offsets)
+			addContractSec(colLC.Values)
+			continue
+		}
+		if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, colLC.Section.Offset, colLC.Section.Length, colLC.Section.Checksum) {
+			continue
+		}
+		if selectiveBlocks && colLC.HasBlockCRC32() && colLC.BlockCount == len(keepBlock) && colLC.Section.Length > 0 {
+			if colSec, okSec := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnData, physName); okSec && colSec.Compression == typedcolumn.CompressionNone {
+				if blocks, okBlocks := lc.ColumnBlocks(physName); okBlocks && len(blocks) == len(keepBlock) {
+					var selBytes int64
+					for bi, keep := range keepBlock {
+						if keep {
+							selBytes += int64(blocks[bi].Length)
+						}
+					}
+					if selBytes*100 < int64(colLC.Section.Length)*columnPartSelectiveBlockCRCMaxPct {
+						for bi, keep := range keepBlock {
+							if !keep {
+								continue
+							}
+							br := blocks[bi]
+							if br.Length == 0 {
+								continue
+							}
+							off := int64(br.Offset)
+							length := int64(br.Length)
+							if off >= 0 && off <= int64(rawLen) && length <= int64(rawLen)-off {
+								dst = append(dst, columnAssetByteRange{
+									off:    ref.Offset + off,
+									length: length,
+								})
+							}
+						}
+						continue
+					}
+				}
+			}
+		}
+		addContractSec(colLC.Section)
+	}
+	return dst
+}
+
+// adviseColumnPartUpfrontDataBatch issues ONE coalesced MADV_WILLNEED batch
+// covering requested dictionaries, DLEN, and surviving column data sections so
+// storage overlaps dictionary reads with column block reads at high queue depth.
+func adviseColumnPartUpfrontDataBatch(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	dictModes map[string]typedColumnAdapterDictionaryMode,
+	includeDLEN bool,
+	colNames []string,
+	skipCols []bool,
+	keepBlock []bool,
+	budgetBytes int64,
+) {
+	if pview.reader == nil || len(pview.reader.mmap) == 0 || lc == nil {
+		return
+	}
+	var rawRangesStack [48]columnAssetByteRange
+	rawRanges := appendColumnPartDictPrefetchRanges(rc, ref, pview, image, part, lc, dictModes, includeDLEN, budgetBytes, rawRangesStack[:0])
+	rawRanges = appendColumnPartColumnsPrefetchRanges(rc, ref, pview, image, part, lc, colNames, skipCols, keepBlock, rawRanges)
+	if len(rawRanges) == 0 {
+		return
+	}
+	madviseCoalescedColumnAssetRanges(pview.reader.mmap, rawRanges, budgetBytes)
+}
+
+const (
+	projectedPayloadPrefetchInitWindowBlocks = 8
+	projectedPayloadPrefetchMaxWindowBlocks  = 64
+	projectedPayloadPrefetchMissResetThresh  = 4
+)
+
+// projectedPayloadAdaptivePrefetcher overlaps payload dictionary reads and
+// adaptive lookahead windows of payload column blocks AFTER PreFilterGranule
+// confirms a surviving granule, eliminating queue-depth-1 per-block EBS stalls
+// while advising zero payload bytes when all granules are rejected.
+type projectedPayloadAdaptivePrefetcher struct {
+	rc                         *columnPhysicalAssetReadCache
+	ref                        ColumnAssetRef
+	pview                      columnPhysicalAssetProjectedView
+	image                      typedcolumn.ColumnPartImage
+	part                       *typedColumnAdapterPart
+	lc                         *columnPartLayoutChecksums
+	payloadNames               []string
+	physNames                  []string
+	skipPayload                []bool
+	wholeColAdvised            []bool
+	keepBlock                  []bool
+	firstColBlocks             []typedcolumn.ColumnBlock
+	blockStart                 int
+	blockEnd                   int
+	budgetBytes                int64
+	advisedBytes               int64
+	grp                        *projectedScanPartGroupState
+	allowBlockPrefetchWithDict bool
+	includeDLEN                bool
+	dlenAdvised                bool
+	lastMatchedFirstRow        int
+	cursorBlock                int
+	advisedUpToBlock           int
+	advisedAnyBlocks           bool
+	windowBlocks               int
+	consecutiveMisses          int
+}
+
+func newProjectedPayloadAdaptivePrefetcher(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	payloadNames []string,
+	skipPayload []bool,
+	keepBlock []bool,
+	blockStart int,
+	blockEnd int,
+	firstColBlocks []typedcolumn.ColumnBlock,
+	budgetBytes int64,
+	grp *projectedScanPartGroupState,
+	allowBlockPrefetchWithDict bool,
+	includeDLEN bool,
+) *projectedPayloadAdaptivePrefetcher {
+	if pview.reader == nil || len(pview.reader.mmap) == 0 || lc == nil {
+		return nil
+	}
+	numBlocks := len(firstColBlocks)
+	if blockStart < 0 {
+		blockStart = 0
+	}
+	if blockEnd <= 0 || blockEnd > numBlocks {
+		blockEnd = numBlocks
+	}
+	if blockStart > blockEnd {
+		blockStart = blockEnd
+	}
+	n := len(payloadNames)
+	physNames := make([]string, n)
+	for i, name := range payloadNames {
+		physName := name
+		if part != nil {
+			if col, ok := part.columnByName(name); ok {
+				physName = col.Definition.Name
+			}
+		}
+		physNames[i] = physName
+	}
+	return &projectedPayloadAdaptivePrefetcher{
+		rc:                         rc,
+		ref:                        ref,
+		pview:                      pview,
+		image:                      image,
+		part:                       part,
+		lc:                         lc,
+		payloadNames:               payloadNames,
+		physNames:                  physNames,
+		skipPayload:                skipPayload,
+		wholeColAdvised:            make([]bool, n),
+		keepBlock:                  keepBlock,
+		firstColBlocks:             firstColBlocks,
+		blockStart:                 blockStart,
+		blockEnd:                   blockEnd,
+		budgetBytes:                budgetBytes,
+		grp:                        grp,
+		allowBlockPrefetchWithDict: allowBlockPrefetchWithDict,
+		includeDLEN:                includeDLEN,
+		lastMatchedFirstRow:        -1,
+		cursorBlock:                blockStart,
+		advisedUpToBlock:           blockStart,
+		windowBlocks:               projectedPayloadPrefetchInitWindowBlocks,
+	}
+}
+
+func (p *projectedPayloadAdaptivePrefetcher) onGranuleMiss() {
+	p.consecutiveMisses++
+	if p.consecutiveMisses >= projectedPayloadPrefetchMissResetThresh {
+		p.windowBlocks = projectedPayloadPrefetchInitWindowBlocks
+	}
+}
+
+func (p *projectedPayloadAdaptivePrefetcher) blockIndexForFirstRow(firstRow int) int {
+	if firstRow < 0 || len(p.firstColBlocks) == 0 {
+		return p.blockStart
+	}
+	bi := p.cursorBlock
+	if bi < p.blockStart {
+		bi = p.blockStart
+	}
+	for bi < p.blockEnd && p.firstColBlocks[bi].Descriptor.FirstRow < firstRow {
+		bi++
+	}
+	if bi < p.blockEnd && p.firstColBlocks[bi].Descriptor.FirstRow == firstRow {
+		p.cursorBlock = bi
+		return bi
+	}
+	return p.cursorBlock
+}
+
+func (p *projectedPayloadAdaptivePrefetcher) appendPayloadBlocks(fromBlock, maxSurviving int, dst []columnAssetByteRange) ([]columnAssetByteRange, int) {
+	if len(p.payloadNames) == 0 || fromBlock >= p.blockEnd || maxSurviving <= 0 {
+		return dst, fromBlock
+	}
+	rawLen := len(p.pview.raw)
+	// Collect up to maxSurviving surviving block indices starting at fromBlock.
+	var blkIdxsStack [64]int
+	blkIdxs := blkIdxsStack[:0]
+	nextBlock := fromBlock
+	for nextBlock < p.blockEnd && len(blkIdxs) < maxSurviving {
+		if len(p.keepBlock) == 0 || (nextBlock < len(p.keepBlock) && p.keepBlock[nextBlock]) {
+			blkIdxs = append(blkIdxs, nextBlock)
+		}
+		nextBlock++
+	}
+	if len(blkIdxs) == 0 {
+		return dst, nextBlock
+	}
+	addContractSec := func(sec typedcolumn.ColumnPartLayoutContractSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > rawLen || sec.Length > rawLen-sec.Offset {
+			return
+		}
+		if columnAssetVerifiedSectionCacheContains(p.rc.rootDir, p.ref, p.pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
+			return
+		}
+		dst = append(dst, columnAssetByteRange{
+			off:    p.ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+	for ci := range p.payloadNames {
+		if (ci < len(p.skipPayload) && p.skipPayload[ci]) || p.wholeColAdvised[ci] {
+			continue
+		}
+		physName := p.physNames[ci]
+		colLC, ok := p.lc.Columns[physName]
+		if !ok {
+			p.wholeColAdvised[ci] = true
+			continue
+		}
+		if colLC.HasOffsetsValues {
+			addContractSec(colLC.Offsets)
+			addContractSec(colLC.Values)
+			p.wholeColAdvised[ci] = true
+			continue
+		}
+		if columnAssetVerifiedSectionCacheContains(p.rc.rootDir, p.ref, p.pview.fileIdentity, colLC.Section.Offset, colLC.Section.Length, colLC.Section.Checksum) {
+			p.wholeColAdvised[ci] = true
+			continue
+		}
+		useBlockRanges := false
+		if colLC.HasBlockCRC32() && colLC.BlockCount == len(p.firstColBlocks) && colLC.Section.Length > 0 {
+			if colSec, okSec := findColumnPartImageColumnSection(p.image, typedcolumn.ColumnPartImageSectionColumnData, physName); okSec && colSec.Compression == typedcolumn.CompressionNone {
+				if blocks, okBlocks := p.lc.ColumnBlocks(physName); okBlocks && len(blocks) == len(p.firstColBlocks) {
+					useBlockRanges = true
+					for _, bi := range blkIdxs {
+						br := blocks[bi]
+						if br.Length == 0 {
+							continue
+						}
+						off := int64(br.Offset)
+						length := int64(br.Length)
+						if off >= 0 && off <= int64(rawLen) && length <= int64(rawLen)-off {
+							dst = append(dst, columnAssetByteRange{
+								off:    p.ref.Offset + off,
+								length: length,
+							})
+						}
+					}
+				}
+			}
+		}
+		if !useBlockRanges {
+			addContractSec(colLC.Section)
+			p.wholeColAdvised[ci] = true
+		}
+	}
+	return dst, nextBlock
+}
+
+func (p *projectedPayloadAdaptivePrefetcher) adviseDictsAndInitialBlocks(modes map[string]typedColumnAdapterDictionaryMode) {
+	if p == nil || p.pview.reader == nil || len(p.pview.reader.mmap) == 0 {
+		return
+	}
+	remBudget := p.budgetBytes - p.advisedBytes
+	if p.budgetBytes > 0 && remBudget <= 0 {
+		return
+	}
+	var rawRangesStack [48]columnAssetByteRange
+	rawRanges := rawRangesStack[:0]
+	wantDLEN := p.includeDLEN && !p.dlenAdvised
+	if len(modes) > 0 || wantDLEN {
+		// When a part is split across intra-part sub-tasks, issue part-wide
+		// dictionary/DLEN advice once across the group unless PartDictFilter
+		// is requesting incremental per-column dicts.
+		shouldAdvisePartDict := p.grp == nil || !p.allowBlockPrefetchWithDict || p.grp.payloadDictAdvised.CompareAndSwap(false, true)
+		if shouldAdvisePartDict {
+			rawRanges = appendColumnPartDictPrefetchRanges(
+				p.rc, p.ref, p.pview, p.image, p.part, p.lc,
+				modes, wantDLEN, remBudget, rawRanges,
+			)
+			if wantDLEN {
+				p.dlenAdvised = true
+			}
+		}
+	}
+	if p.allowBlockPrefetchWithDict && len(p.payloadNames) > 0 && p.advisedUpToBlock < p.blockEnd {
+		startBi := p.blockIndexForFirstRow(p.lastMatchedFirstRow)
+		if startBi < p.advisedUpToBlock {
+			startBi = p.advisedUpToBlock
+		}
+		var nextBi int
+		rawRanges, nextBi = p.appendPayloadBlocks(startBi, p.windowBlocks, rawRanges)
+		if nextBi > p.advisedUpToBlock {
+			p.advisedUpToBlock = nextBi
+			p.advisedAnyBlocks = true
+		}
+	}
+	if len(rawRanges) == 0 {
+		return
+	}
+	p.advisedBytes += madviseCoalescedColumnAssetRanges(p.pview.reader.mmap, rawRanges, remBudget)
+}
+
+func (p *projectedPayloadAdaptivePrefetcher) onBatchMatched(firstRow int) {
+	if p == nil || len(p.payloadNames) == 0 || p.advisedUpToBlock >= p.blockEnd {
+		return
+	}
+	remBudget := p.budgetBytes - p.advisedBytes
+	if p.budgetBytes > 0 && remBudget <= 0 {
+		return
+	}
+	p.consecutiveMisses = 0
+	bi := p.blockIndexForFirstRow(firstRow)
+	nextNeeded := bi + 1
+	if nextNeeded > p.advisedUpToBlock {
+		p.advisedUpToBlock = nextNeeded
+	}
+	if p.advisedUpToBlock >= p.blockEnd {
+		return
+	}
+	inFlightSurviving := 0
+	for b := nextNeeded; b < p.advisedUpToBlock; b++ {
+		if len(p.keepBlock) == 0 || (b < len(p.keepBlock) && p.keepBlock[b]) {
+			inFlightSurviving++
+		}
+	}
+	if inFlightSurviving > p.windowBlocks/2 {
+		return
+	}
+	if p.advisedAnyBlocks && p.windowBlocks < projectedPayloadPrefetchMaxWindowBlocks {
+		p.windowBlocks *= 2
+		if p.windowBlocks > projectedPayloadPrefetchMaxWindowBlocks {
+			p.windowBlocks = projectedPayloadPrefetchMaxWindowBlocks
+		}
+	}
+	var rawRangesStack [48]columnAssetByteRange
+	rawRanges, nextBi := p.appendPayloadBlocks(p.advisedUpToBlock, p.windowBlocks, rawRangesStack[:0])
+	if nextBi > p.advisedUpToBlock {
+		p.advisedUpToBlock = nextBi
+		p.advisedAnyBlocks = true
+	}
+	if len(rawRanges) == 0 {
+		return
+	}
+	p.advisedBytes += madviseCoalescedColumnAssetRanges(p.pview.reader.mmap, rawRanges, remBudget)
 }

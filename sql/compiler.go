@@ -1608,7 +1608,15 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 			if curExpr == nil {
-				if c.isWholeDocumentIdent(id.Path()) {
+				if len(id.Parts) >= 2 && c.isJoinWholeDocumentIdent(id) {
+					if len(firstLink.Path) > 0 {
+						c.requireJoinRawDocField(firstLink.Path[0])
+					} else {
+						c.requireJoinRawDocFull()
+					}
+					curExpr = makeJSONExtractKeysExpr(query.Field(c.joinRawDocAlias()), firstLink.Path)
+					startLink = 1
+				} else if c.isPrimaryWholeDocumentIdent(id) {
 					fullSegs := make([]string, 0, len(firstLink.Path)+len(links))
 					for i := range links {
 						fullSegs = append(fullSegs, links[i].Path...)
@@ -2097,7 +2105,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 					}
 				}
 				if a0.Kind == query.ExprFieldRef && !c.isJoinAliasPath(a0.Path) && !c.isUnnestAliasPath(a0.Path) {
-					return query.Call("COALESCE", query.Field(a0.Path+"."+encodedChildPath), query.Call("JSON_EXTRACT", a0, a1)), nil
+					fullProjPath := a0.Path + "." + encodedChildPath
+					if !c.isJoinAliasPath(fullProjPath) && !c.isUnnestAliasPath(fullProjPath) {
+						return query.Call("COALESCE", query.Field(fullProjPath), query.Call("JSON_EXTRACT", a0, a1)), nil
+					}
 				}
 				return query.Call("JSON_EXTRACT", a0, a1), nil
 			}

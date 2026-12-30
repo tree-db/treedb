@@ -6,6 +6,7 @@ import (
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -5445,6 +5446,111 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 					t.Fatalf("UNNEST(s.a.b) mistakenly inferred BYTEA from s.\"a.b\" column: %+v", f)
 				}
 			}
+		}
+	})
+
+	t.Run("26_json_extract_full_path_join_alias_collision_and_qualified_doc_parity", func(t *testing.T) {
+		// 1. Full projected JSON_EXTRACT path colliding with dotted join alias "payload.child".
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_je_col_l"}); err != nil {
+			t.Fatalf("CreateCollection ar_je_col_l: %v", err)
+		}
+		lCol, err := mgr.OpenCollection("ar_je_col_l")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_je_col_l: %v", err)
+		}
+		if _, err := lCol.Insert([]byte("l1"), []byte(`{"id":1,"payload":{"child":{"x":"from_primary"}}}`)); err != nil {
+			t.Fatalf("insert l1: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_je_col_r"}); err != nil {
+			t.Fatalf("CreateCollection ar_je_col_r: %v", err)
+		}
+		rCol, err := mgr.OpenCollection("ar_je_col_r")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_je_col_r: %v", err)
+		}
+		if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":1,"x":"from_joined"}`)); err != nil {
+			t.Fatalf("insert r1: %v", err)
+		}
+		var gotX string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(l.payload, '$.child.x') FROM ar_je_col_l l JOIN ar_je_col_r "payload.child" ON l.id = "payload.child".id`).Scan(&gotX); err != nil {
+			t.Fatalf("JSON_EXTRACT full path join alias collision: %v", err)
+		}
+		if gotX != "from_primary" {
+			t.Fatalf("JSON_EXTRACT(l.payload, '$.child.x') got %q, want %q", gotX, "from_primary")
+		}
+
+		// 2. Qualified _doc arrow and JSON_EXTRACT parity across native and
+		//    window-forced materialized paths for both JSON and BSON lookups
+		//    with conflicting top-level x=10 and stored _doc.x=20.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_qdoc_json_r"}); err != nil {
+			t.Fatalf("CreateCollection ar_qdoc_json_r: %v", err)
+		}
+		jrCol, err := mgr.OpenCollection("ar_qdoc_json_r")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_qdoc_json_r: %v", err)
+		}
+		if _, err := jrCol.Insert([]byte("j1"), []byte(`{"id":1,"x":10,"_doc":{"x":20}}`)); err != nil {
+			t.Fatalf("insert j1: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_qdoc_bson_r",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_qdoc_bson_r: %v", err)
+		}
+		brCol, err := mgr.OpenCollection("ar_qdoc_bson_r")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_qdoc_bson_r: %v", err)
+		}
+		bRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "x", Value: int64(10)},
+			{Key: "_doc", Value: bson.D{{Key: "x", Value: int64(20)}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal bRaw: %v", err)
+		}
+		if _, err := brCol.Insert([]byte("b1"), bRaw); err != nil {
+			t.Fatalf("insert b1: %v", err)
+		}
+
+		for _, tblName := range []string{"ar_qdoc_json_r", "ar_qdoc_bson_r"} {
+			for _, tc := range []struct {
+				name string
+				sql  string
+			}{
+				{"native_arrow_join", fmt.Sprintf(`SELECT r._doc->>'x' FROM ar_je_col_l l JOIN %s r ON l.id = r.id`, tblName)},
+				{"window_arrow_join", fmt.Sprintf(`SELECT r._doc->>'x', ROW_NUMBER() OVER () FROM ar_je_col_l l JOIN %s r ON l.id = r.id`, tblName)},
+				{"native_extract_join", fmt.Sprintf(`SELECT JSON_EXTRACT(r._doc, '$.x') FROM ar_je_col_l l JOIN %s r ON l.id = r.id`, tblName)},
+				{"window_extract_join", fmt.Sprintf(`SELECT JSON_EXTRACT(r._doc, '$.x'), ROW_NUMBER() OVER () FROM ar_je_col_l l JOIN %s r ON l.id = r.id`, tblName)},
+				{"native_arrow_primary", fmt.Sprintf(`SELECT p._doc->>'x' FROM %s p`, tblName)},
+				{"window_arrow_primary", fmt.Sprintf(`SELECT p._doc->>'x', ROW_NUMBER() OVER () FROM %s p`, tblName)},
+			} {
+				var v string
+				var rn int64
+				var qErr error
+				if strings.HasPrefix(tc.name, "window_") {
+					qErr = db.QueryRow(tc.sql).Scan(&v, &rn)
+				} else {
+					qErr = db.QueryRow(tc.sql).Scan(&v)
+				}
+				if qErr != nil {
+					t.Fatalf("%s/%s: %v", tblName, tc.name, qErr)
+				}
+				if v != "10" {
+					t.Fatalf("%s/%s got %q, want %q (whole-doc x, not stored _doc.x)", tblName, tc.name, v, "10")
+				}
+			}
+		}
+
+		// 3. Derived table with a real `_doc` column (no synthetic doc slot)
+		//    must keep ordinary column binding (returning 20).
+		var dArrow, dExtract string
+		if err := db.QueryRow(`WITH d AS (SELECT '{"x":20}'::jsonb AS _doc) SELECT d._doc->>'x', JSON_EXTRACT(d._doc, '$.x') FROM d`).Scan(&dArrow, &dExtract); err != nil {
+			t.Fatalf("derived real _doc query: %v", err)
+		}
+		if dArrow != "20" || dExtract != "20" {
+			t.Fatalf("derived real _doc got (%q, %q), want (20, 20)", dArrow, dExtract)
 		}
 	})
 }

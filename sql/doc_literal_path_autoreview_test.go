@@ -5304,4 +5304,147 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("23_dotted_unnest_alias_projection_and_join_on_collision", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_dotted_unnest_t"}); err != nil {
+			t.Fatalf("CreateCollection ar_dotted_unnest_t: %v", err)
+		}
+		col, err := mgr.OpenCollection("ar_dotted_unnest_t")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_dotted_unnest_t: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"id":1,"a":{"b":{"c":42,"id":7}},"items":[100]}`)); err != nil {
+			t.Fatalf("insert d1: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_dotted_unnest_r"}); err != nil {
+			t.Fatalf("CreateCollection ar_dotted_unnest_r: %v", err)
+		}
+		rCol, err := mgr.OpenCollection("ar_dotted_unnest_r")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_dotted_unnest_r: %v", err)
+		}
+		if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":7,"label":"hit"}`)); err != nil {
+			t.Fatalf("insert r1: %v", err)
+		}
+		// Projection collision: UNNEST alias "a.b" must not shadow t.a.b.c
+		rows, err := db.Query(`SELECT t.a.b.c, "a.b" FROM ar_dotted_unnest_t t CROSS JOIN UNNEST(t.items) AS "a.b"`)
+		if err != nil {
+			t.Fatalf("dotted unnest alias projection query: %v", err)
+		}
+		defer rows.Close()
+		var gotC, gotElem int64
+		if !rows.Next() {
+			t.Fatalf("expected 1 row for dotted unnest alias projection")
+		}
+		if err := rows.Scan(&gotC, &gotElem); err != nil {
+			t.Fatalf("scan dotted unnest alias projection: %v", err)
+		}
+		if gotC != 42 || gotElem != 100 {
+			t.Fatalf("dotted unnest alias projection got (%d, %d), want (42, 100)", gotC, gotElem)
+		}
+
+		// JOIN ON collision: t.a.b.id = r.id with UNNEST alias "a.b" must route
+		// to extended join executor instead of colliding in CompileSelect.
+		jRows, err := db.Query(`SELECT r.label, "a.b" FROM ar_dotted_unnest_t t CROSS JOIN UNNEST(t.items) AS "a.b" JOIN ar_dotted_unnest_r r ON t.a.b.id = r.id`)
+		if err != nil {
+			t.Fatalf("dotted unnest alias join query: %v", err)
+		}
+		defer jRows.Close()
+		var gotLabel string
+		var gotJElem int64
+		if !jRows.Next() {
+			t.Fatalf("expected 1 row for dotted unnest alias join")
+		}
+		if err := jRows.Scan(&gotLabel, &gotJElem); err != nil {
+			t.Fatalf("scan dotted unnest alias join: %v", err)
+		}
+		if gotLabel != "hit" || gotJElem != 100 {
+			t.Fatalf("dotted unnest alias join got (%q, %d), want (hit, 100)", gotLabel, gotJElem)
+		}
+	})
+
+	t.Run("24_extended_unnest_quoted_literal_vs_nested_and_undeclared_doc_array", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ar_unnest_decl (id BIGINT PRIMARY KEY, payload TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE ar_unnest_decl: %v", err)
+		}
+		col, err := mgr.OpenCollection("ar_unnest_decl")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_unnest_decl: %v", err)
+		}
+		if _, err := col.Insert([]byte("u1"), []byte(`{"id":1,"payload":"ok","a.b":["lit"],"a":{"b":["nest"]},"extra":[9,10]}`)); err != nil {
+			t.Fatalf("insert u1: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ar_unnest_decl_r"}); err != nil {
+			t.Fatalf("CreateCollection ar_unnest_decl_r: %v", err)
+		}
+		rCol, err := mgr.OpenCollection("ar_unnest_decl_r")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_unnest_decl_r: %v", err)
+		}
+		if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":1}`)); err != nil {
+			t.Fatalf("insert r1: %v", err)
+		}
+		// Force extended executor via CTE on r + JOIN so applyMemUnnest &
+		// resolveUnnestIdentParts run directly against declared-column table t.
+		// 1. Quoted literal t."a.b" must return "lit", NOT "nest".
+		var gotLit string
+		if err := db.QueryRow(`WITH r AS (SELECT id FROM ar_unnest_decl_r) SELECT e FROM ar_unnest_decl t JOIN r ON t.id = r.id CROSS JOIN UNNEST(t."a.b") AS e`).Scan(&gotLit); err != nil {
+			t.Fatalf("extended UNNEST t.\"a.b\": %v", err)
+		}
+		if gotLit != "lit" {
+			t.Fatalf("extended UNNEST t.\"a.b\" got %q, want %q", gotLit, "lit")
+		}
+		// 2. Nested t.a.b must return "nest".
+		var gotNest string
+		if err := db.QueryRow(`WITH r AS (SELECT id FROM ar_unnest_decl_r) SELECT e FROM ar_unnest_decl t JOIN r ON t.id = r.id CROSS JOIN UNNEST(t.a.b) AS e`).Scan(&gotNest); err != nil {
+			t.Fatalf("extended UNNEST t.a.b: %v", err)
+		}
+		if gotNest != "nest" {
+			t.Fatalf("extended UNNEST t.a.b got %q, want %q", gotNest, "nest")
+		}
+		// 3. Undeclared array field `extra` on declared-column table must decode synthetic raw doc JSON.
+		rows, err := db.Query(`WITH r AS (SELECT id FROM ar_unnest_decl_r) SELECT e FROM ar_unnest_decl t JOIN r ON t.id = r.id CROSS JOIN UNNEST(t.extra) AS e ORDER BY e`)
+		if err != nil {
+			t.Fatalf("extended UNNEST undeclared t.extra: %v", err)
+		}
+		defer rows.Close()
+		var gotExtra []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("scan extra: %v", err)
+			}
+			gotExtra = append(gotExtra, v)
+		}
+		if len(gotExtra) != 2 || gotExtra[0] != 9 || gotExtra[1] != 10 {
+			t.Fatalf("extended UNNEST undeclared t.extra got %v, want [9 10]", gotExtra)
+		}
+	})
+
+	t.Run("25_ctas_unnest_source_qual_types_preserves_dot_boundary", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ar_ctas_dot_src (id BIGINT PRIMARY KEY, raw_arr BYTEA[], a JSONB)`); err != nil {
+			t.Fatalf("CREATE TABLE ar_ctas_dot_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar_ctas_dot_src (id, raw_arr, a) VALUES (1, ARRAY[E'\\xdead'::bytea], '{"b":[11,22]}'::jsonb)`); err != nil {
+			t.Fatalf("insert ar_ctas_dot_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar_ctas_dot_dst AS WITH s AS (SELECT raw_arr AS "a.b", a FROM ar_ctas_dot_src) SELECT e AS elem FROM s CROSS JOIN UNNEST(s.a.b) AS e`); err != nil {
+			t.Fatalf("CREATE TABLE AS UNNEST(s.a.b): %v", err)
+		}
+		dstCol, err := mgr.OpenCollection("ar_ctas_dot_dst")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_ctas_dot_dst: %v", err)
+		}
+		meta := dstCol.Meta()
+		if meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+			t.Fatalf("UNNEST(s.a.b) mistakenly inferred BSON format from s.\"a.b\" BYTEA[] column")
+		}
+		if meta.Options.RowSchema != nil {
+			for _, f := range meta.Options.RowSchema.Columns {
+				if f.Name == "elem" && strings.EqualFold(string(f.Type), "bytea") {
+					t.Fatalf("UNNEST(s.a.b) mistakenly inferred BYTEA from s.\"a.b\" column: %+v", f)
+				}
+			}
+		}
+	})
 }

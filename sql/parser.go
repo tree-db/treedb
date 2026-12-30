@@ -7159,10 +7159,32 @@ func joinHasLiteralPathSeparatorKey(j *JoinClause) bool {
 	return false
 }
 
+// primaryPathCollidesVirtualAlias reports whether a primary-qualified segment
+// sequence matches or traverses under a virtual alias (including dotted aliases
+// such as `UNNEST(items) AS "a.b"` against `t.a.b.c` or `t."a.b"`).
+func primaryPathCollidesVirtualAlias(parts []string, alias string) bool {
+	if alias == "" || len(parts) == 0 {
+		return false
+	}
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(p)
+		cur := b.String()
+		if cur == alias || strings.HasPrefix(cur, alias+".") {
+			return true
+		}
+	}
+	return false
+}
+
 // joinOnCollidesPrimaryKeyWithUnnest reports whether a JOIN ON equality key
-// explicitly qualifies a primary column whose leading segment collides with
-// stmt.Unnest.Alias (e.g. `FROM t CROSS JOIN UNNEST(t.items) AS e JOIN r ON t.e = r.id`),
-// which requires the extended join executor to keep primary and UNNEST slots distinct.
+// explicitly qualifies a primary column whose leading segment(s) collide with
+// stmt.Unnest.Alias (e.g. `FROM t CROSS JOIN UNNEST(t.items) AS e JOIN r ON t.e = r.id`
+// or `UNNEST(items) AS "a.b" ... ON t.a.b.id = r.id`), which requires the extended
+// join executor to keep primary and UNNEST slots distinct.
 func joinOnCollidesPrimaryKeyWithUnnest(stmt *SelectStmt, j *JoinClause) bool {
 	if stmt == nil || stmt.Unnest == nil || stmt.Unnest.Alias == "" || j == nil {
 		return false
@@ -7172,7 +7194,7 @@ func joinOnCollidesPrimaryKeyWithUnnest(stmt *SelectStmt, j *JoinClause) bool {
 		if id == nil {
 			continue
 		}
-		if primParts, ok := splitPrimarySourceQualifier(id, stmt.From.Alias, stmt.From.Name, j.Alias, stmt.Unnest.Alias); ok && len(primParts) > 0 && primParts[0] == stmt.Unnest.Alias {
+		if primParts, ok := splitPrimarySourceQualifier(id, stmt.From.Alias, stmt.From.Name, j.Alias, stmt.Unnest.Alias); ok && primaryPathCollidesVirtualAlias(primParts, stmt.Unnest.Alias) {
 			return true
 		}
 	}

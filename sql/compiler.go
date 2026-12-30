@@ -1140,7 +1140,7 @@ func (c *selectCompiler) resolveJoinOnIdents(leftID, rightID *IdentExpr) (localF
 	default:
 		return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, leftID.Path(), rightID.Path())
 	}
-	if c.unnestAlias != "" && c.matchesPrimaryQualifier(localID.Parts) && len(localSegs) > 0 && localSegs[0] == c.unnestAlias {
+	if c.unnestAlias != "" && c.matchesPrimaryQualifier(localID.Parts) && primaryPathCollidesVirtualAlias(localSegs, c.unnestAlias) {
 		return "", "", fmt.Errorf("%w: primary-qualified JOIN ON key %s collides with UNNEST alias %q and requires execution via database/sql rather than CompileSelect", ErrUnsupportedSQL, localID.Path(), c.unnestAlias)
 	}
 	if segmentsHavePathSeparator(localSegs) || segmentsHavePathSeparator(foreignSegs) {
@@ -1485,7 +1485,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// shadowed by activeVirtual["rhs"] in query.Compile. Extract directly
 		// from the primary document "_doc" with literal key segments instead.
 		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
-			((c.joinAlias != "" && parts[0] == c.joinAlias) || (c.unnestAlias != "" && parts[0] == c.unnestAlias)) {
+			(primaryPathCollidesVirtualAlias(parts, c.joinAlias) || primaryPathCollidesVirtualAlias(parts, c.unnestAlias)) {
 			baseExpr := makeJSONExtractKeysStrictExpr(query.Field(query.PrimaryRawDocField), parts)
 			if len(parts) == 1 {
 				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {

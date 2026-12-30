@@ -990,45 +990,21 @@ func (t *memTable) resolveUnnestIdentParts(id *IdentExpr) (int, []string, bool) 
 	}
 	if len(id.Parts) >= 3 {
 		if src := id.Parts[0] + "." + id.Parts[1]; t.schemaQualSources[src] && t.rootAliases[src] {
-			parts := id.Parts[2:]
-			if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
-				segs := strings.Split(parts[0], ".")
-				if len(t.qualIndex) > 0 {
-					if slot, exists := t.qualIndex[recordColumn{source: src, field: segs[0]}]; exists {
-						return slot, segs[1:], true
-					}
-				} else if slot, exists := t.colIndex[src+"."+segs[0]]; exists {
-					return slot, segs[1:], true
-				}
-				parts = segs
-			}
 			if docSlot, ok := t.resolveSyntheticDocSlot(src); ok {
-				return docSlot, parts, true
+				return docSlot, id.Parts[2:], true
 			}
 			if docSlot, exists := t.colIndex[src+"._doc"]; exists {
-				return docSlot, parts, true
+				return docSlot, id.Parts[2:], true
 			}
 			return -1, nil, false
 		}
 	}
 	if t.rootAliases[id.Parts[0]] {
-		parts := id.Parts[1:]
-		if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
-			segs := strings.Split(parts[0], ".")
-			if len(t.qualIndex) > 0 {
-				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: segs[0]}]; exists {
-					return slot, segs[1:], true
-				}
-			} else if slot, exists := t.colIndex[id.Parts[0]+"."+segs[0]]; exists {
-				return slot, segs[1:], true
-			}
-			parts = segs
-		}
 		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
-			return docSlot, parts, true
+			return docSlot, id.Parts[1:], true
 		}
 		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
-			return docSlot, parts, true
+			return docSlot, id.Parts[1:], true
 		}
 		return -1, nil, false
 	}
@@ -3921,6 +3897,22 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		}
 		val := row[slot]
 		if len(subParts) > 0 {
+			if slot >= 0 && slot < len(src.syntheticDocCols) && src.syntheticDocCols[slot] {
+				var raw []byte
+				switch val.Kind {
+				case query.KindBytes:
+					raw = val.Bytes
+				case query.KindString:
+					raw = []byte(val.AsString())
+				}
+				if len(raw) > 0 {
+					dec := json.NewDecoder(bytes.NewReader(raw))
+					dec.UseNumber()
+					if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil {
+						val = decoded
+					}
+				}
+			}
 			val = navigateUnnestValueParts(val, subParts)
 		}
 		if val.Kind != query.KindArray {

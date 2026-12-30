@@ -783,6 +783,10 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 }
 
 func writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir, cfg, registry, nil, kind, generation, partID, cipher, cipherBound, writeFn)
+}
+
+func writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, directPayload []byte, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
 	if cfg.AssetManager == nil {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires asset manager")
 	}
@@ -792,8 +796,11 @@ func writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir string, cfg Col
 	if !cfg.AssetManager.IsolatedNamespace {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires isolated namespace")
 	}
-	if writeFn == nil {
+	if directPayload == nil && writeFn == nil {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset stream writer is nil")
+	}
+	if directPayload != nil && len(directPayload) == 0 {
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
 	if generation == 0 || partID == 0 {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires generation and part_id")
@@ -925,7 +932,7 @@ func writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir string, cfg Col
 		return ColumnAssetRef{}, nil, err
 	}
 	clearColumnAssetSegmentDirSyncKnown(assetPath)
-	ref, _, err = writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir, cfg, namespace, assetPath, file, true, true, ref, cipher, cipherBound, writeFn)
+	ref, _, err = writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir, cfg, namespace, assetPath, file, true, true, ref, directPayload, cipher, cipherBound, writeFn)
 	if err != nil {
 		releasePin()
 		return ColumnAssetRef{}, nil, err
@@ -941,16 +948,9 @@ func writeColumnAssetToFreshSegmentWithCipherBound(rootDir string, cfg ColumnSto
 	if len(payload) == 0 {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
-	return writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir, cfg, registry, kind, generation, partID, cipher, cipherBound, func(rw ColumnAssetStreamReadWriter) (int64, error) {
-		n, err := rw.WriteAt(payload, 0)
-		if err != nil {
-			return 0, err
-		}
-		if n != len(payload) {
-			return 0, io.ErrShortWrite
-		}
-		return int64(n), nil
-	})
+	// Pass payload directly so encrypted writes seal payload in-place without
+	// allocating a duplicate plaintext copy in columnAssetMemRW.
+	return writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir, cfg, registry, payload, kind, generation, partID, cipher, cipherBound, nil)
 }
 
 func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, fileID uint32, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
@@ -1013,6 +1013,10 @@ func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig
 }
 
 func writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+	return writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir, cfg, namespace, assetPath, file, needsDirSync, created, ref, nil, cipher, cipherBound, writeFn)
+}
+
+func writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, directPayload []byte, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
 	fileID := ref.FileID
 	kind := ref.Kind
 	var closeStats columnPhysicalAssetSegmentCloseStats
@@ -1072,16 +1076,22 @@ func writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir string, cfg Co
 		fc = columnAssetCipherForRoot(rootDir)
 	}
 	if fc != nil {
-		memRW := &columnAssetMemRW{}
-		plainLen, werr := writeFn(memRW)
-		if werr != nil {
-			return fail(werr)
+		var plain []byte
+		if directPayload != nil {
+			plain = directPayload
+		} else {
+			memRW := &columnAssetMemRW{}
+			plainLen, werr := writeFn(memRW)
+			if werr != nil {
+				return fail(werr)
+			}
+			if plainLen <= 0 || plainLen > int64(len(memRW.buf)) {
+				return fail(errors.New("collections: column physical asset stream payload is empty"))
+			}
+			plain = memRW.buf[:int(plainLen)]
 		}
-		if plainLen <= 0 || plainLen > int64(len(memRW.buf)) {
-			return fail(errors.New("collections: column physical asset stream payload is empty"))
-		}
-		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, memRW.buf[:int(plainLen)])
-		memRW.buf = nil
+		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, plain)
+		plain = nil
 		if sealErr != nil {
 			return fail(sealErr)
 		}
@@ -1094,6 +1104,16 @@ func writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir string, cfg Co
 		}
 		length = int64(len(sealed))
 		checksum = page.Checksum(sealed)
+	} else if directPayload != nil {
+		written, werr := writeColumnAssetSegmentPayload(file, directPayload)
+		if werr != nil {
+			return fail(werr)
+		}
+		if written != len(directPayload) {
+			return fail(io.ErrShortWrite)
+		}
+		length = int64(len(directPayload))
+		checksum = page.Checksum(directPayload)
 	} else {
 		rw := &columnAssetBoundedSegmentRW{file: file, baseOffset: offset}
 		var werr error

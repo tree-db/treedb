@@ -1952,6 +1952,9 @@ func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFi
 		if entry.IsDir() {
 			return nil
 		}
+		if relSlash == validityMarkerFileName {
+			return nil
+		}
 		base := path.Base(relSlash)
 		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
 			return nil

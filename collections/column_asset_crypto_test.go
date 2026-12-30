@@ -4752,3 +4752,198 @@ func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing
 		t.Fatalf("expected builder to run once after retirement completed, got builds=%d", builds)
 	}
 }
+
+func TestQueryReadyDecryptFileRangeWholeFileSentinel(t *testing.T) {
+	dir := t.TempDir()
+	fc := testTCAFrameCipher(t, 197, 0x99)
+	const fileID uint32 = 7
+	assetPath := filepath.Join(dir, fmt.Sprintf("%s%08d%s", columnAssetSegmentFilePrefix, fileID, columnAssetSegmentFileSuffix))
+	plaintext := bytes.Repeat([]byte("query-ready-whole-file-payload-"), 16)
+	sealed, err := SealColumnAssetBlock(fc, fileID, 0, plaintext)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock: %v", err)
+	}
+	if err := os.WriteFile(assetPath, sealed, 0o600); err != nil {
+		t.Fatalf("WriteFile(sealed): %v", err)
+	}
+
+	// Plaintext whole-file sentinel must return (nil, false, nil).
+	plainPath := filepath.Join(dir, fmt.Sprintf("%s%08d%s", columnAssetSegmentFilePrefix, fileID+1, columnAssetSegmentFileSuffix))
+	if err := os.WriteFile(plainPath, plaintext, 0o600); err != nil {
+		t.Fatalf("WriteFile(plain): %v", err)
+	}
+
+	decryptFn := queryReadyDecryptFileRangeFunc(fc, true)
+	if got, handled, err := decryptFn(plainPath, 0, 0); err != nil || handled || got != nil {
+		t.Fatalf("plaintext whole-file sentinel: got=(%v, %t, %v), want (nil, false, nil)", got, handled, err)
+	}
+
+	// Encrypted whole-file sentinel (offset=0, length=0) must resolve file size and decrypt.
+	got, handled, err := decryptFn(assetPath, 0, 0)
+	if err != nil || !handled {
+		t.Fatalf("encrypted whole-file sentinel: handled=%t err=%v", handled, err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Fatalf("decrypted payload mismatch: len=%d want=%d", len(got), len(plaintext))
+	}
+
+	// Per-range limit must be enforced against the resolved whole-file size.
+	origMaxRange := queryReadyMaxEncryptedOpenRangeBytes
+	origMaxTotal := queryReadyMaxEncryptedOpenTotalBytes
+	t.Cleanup(func() {
+		queryReadyMaxEncryptedOpenRangeBytes = origMaxRange
+		queryReadyMaxEncryptedOpenTotalBytes = origMaxTotal
+	})
+
+	queryReadyMaxEncryptedOpenRangeBytes = int64(len(sealed)) - 1
+	rangeLimitedFn := queryReadyDecryptFileRangeFunc(fc, true)
+	if _, handled, err := rangeLimitedFn(assetPath, 0, 0); err == nil || !handled || !strings.Contains(err.Error(), "per-range limit") {
+		t.Fatalf("expected per-range limit error for whole-file sentinel, got handled=%t err=%v", handled, err)
+	}
+
+	// Cumulative limit must be enforced against the resolved whole-file size.
+	queryReadyMaxEncryptedOpenRangeBytes = origMaxRange
+	queryReadyMaxEncryptedOpenTotalBytes = int64(len(sealed))
+	totalLimitedFn := queryReadyDecryptFileRangeFunc(fc, true)
+	if _, handled, err := totalLimitedFn(assetPath, 0, 0); err != nil || !handled {
+		t.Fatalf("first whole-file sentinel within cumulative limit failed: handled=%t err=%v", handled, err)
+	}
+	if _, handled, err := totalLimitedFn(assetPath, 0, 0); err == nil || !handled || !strings.Contains(err.Error(), "cumulative bytes") {
+		t.Fatalf("expected cumulative limit error on second whole-file sentinel read, got handled=%t err=%v", handled, err)
+	}
+}
+
+func TestEncryptedQueryReadyBuildWritesDirectlyWithoutExtraCopyAndEnforcesBudget(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	fc := testTCAFrameCipher(t, 198, 0x9a)
+	cfg := ColumnStoreConfig{
+		Enabled: true,
+		AssetManager: &ColumnAssetManagerConfig{
+			Kind:              ColumnAssetManagerValueLogShaped,
+			Namespace:         "qr_enc_direct",
+			IsolatedNamespace: true,
+		},
+	}
+	payload := bytes.Repeat([]byte("encrypted-query-ready-direct-payload-"), 64)
+	ref, releasePin, err := writeColumnAssetToFreshSegmentWithCipherBound(
+		rw.ColumnAssetRootDir(),
+		cfg,
+		rw.StableResourceIdentityPinRegistry(),
+		payload,
+		ColumnAssetKindQueryReadyDelta,
+		1,
+		1,
+		fc,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("writeColumnAssetToFreshSegmentWithCipherBound: %v", err)
+	}
+	defer releasePin()
+	if ref.Length != int64(len(payload))+columnAssetEncryptedOverhead {
+		t.Fatalf("encrypted ref.Length=%d want %d", ref.Length, int64(len(payload))+columnAssetEncryptedOverhead)
+	}
+
+	got, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(
+		rw.ColumnAssetRootDir(),
+		ref,
+		nil,
+		ColumnAssetReadIntegrityVerify,
+		fc,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("read back encrypted query-ready segment: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decrypted direct-written payload mismatch: len=%d want=%d", len(got), len(payload))
+	}
+
+	// Verify encrypted build estimate reserves plaintext + ciphertext (2x + overhead)
+	// matching the direct seal path (no duplicate columnAssetMemRW copy).
+	req := queryReadyBuildRequest{
+		Kind: queryReadyBuildDelta,
+		Parts: []typedcolumn.QueryReadyBasePartInput{
+			{Image: typedcolumn.ColumnPartImage{Bytes: make([]byte, 4096)}},
+		},
+	}
+	plainEst, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, nil)
+	if err != nil {
+		t.Fatalf("estimateQueryReadyBuildWorkingBytesWithCipher(plain): %v", err)
+	}
+	encEst, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, fc)
+	if err != nil {
+		t.Fatalf("estimateQueryReadyBuildWorkingBytesWithCipher(encrypted): %v", err)
+	}
+	wantEncEst := plainEst + plainEst + columnAssetEncryptedOverhead
+	if encEst != wantEncEst {
+		t.Fatalf("estimateQueryReadyBuildWorkingBytesWithCipher(encrypted)=%d want %d (2*plain+%d)", encEst, wantEncEst, columnAssetEncryptedOverhead)
+	}
+}
+
+func TestQueryReadyEncryptedSourceReadReservesDecryptionWorkspaceBeforeAlloc(t *testing.T) {
+	fc := testTCAFrameCipher(t, 199, 0x9b)
+	const cipherLen int64 = 1024
+	plainUpper := cipherLen - columnAssetEncryptedOverhead
+	wantPeak := cipherLen + plainUpper
+
+	peak, overflow := queryReadySourcePartReadPeakBytes("", ColumnAssetRef{Length: cipherLen}, fc, true)
+	if overflow || peak != wantPeak {
+		t.Fatalf("queryReadySourcePartReadPeakBytes(encrypted) = (%d, %t), want (%d, false)", peak, overflow, wantPeak)
+	}
+	plainPeak, plainOverflow := queryReadySourcePartReadPeakBytes("", ColumnAssetRef{Length: cipherLen}, nil, true)
+	if plainOverflow || plainPeak != cipherLen {
+		t.Fatalf("queryReadySourcePartReadPeakBytes(plain) = (%d, %t), want (%d, false)", plainPeak, plainOverflow, cipherLen)
+	}
+	if _, ov := queryReadySourcePartReadPeakBytes("", ColumnAssetRef{Length: (1 << 62) + columnAssetEncryptedOverhead}, fc, true); !ov {
+		t.Fatal("expected overflow=true for huge encrypted ref length")
+	}
+
+	// Budget strictly between ciphertext length and ciphertext+plaintext peak
+	// must fail closed BEFORE buildQueryReadyAutoDeltaChain opens/reads the part.
+	budget := cipherLen + plainUpper - 1
+	groups := []queryReadyAutoGenGroup{
+		{
+			generation: 1,
+			refs: []columnManifestAssetRefForScan{
+				{
+					Ref: ColumnAssetRef{
+						Kind:       ColumnAssetKindTCS1TypedColumnPart,
+						Namespace:  "nonexistent_ns",
+						Generation: 1,
+						PartID:     1,
+						FileID:     1,
+						Offset:     0,
+						Length:     cipherLen,
+					},
+					Rows: 1,
+				},
+			},
+		},
+	}
+	_, _, _, _, _, err := buildQueryReadyAutoDeltaChain(
+		context.Background(),
+		nil,
+		t.TempDir(), // intentionally missing segment file to prove bound rejects BEFORE read
+		fc,
+		true,
+		[32]byte{},
+		groups,
+		0,
+		nil,
+		budget,
+	)
+	var boundErr *QueryReadyColumnPreparationBoundError
+	if !errors.As(err, &boundErr) {
+		t.Fatalf("expected QueryReadyColumnPreparationBoundError before reading encrypted source part, got %v", err)
+	}
+	if boundErr.RequiredBytes != wantPeak || boundErr.MaxBytes != budget {
+		t.Fatalf("unexpected boundErr=%+v want required=%d max=%d", boundErr, wantPeak, budget)
+	}
+}

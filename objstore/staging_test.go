@@ -1944,3 +1944,34 @@ func TestStageIncrementalSnapshot_CheckpointContextCancellation(t *testing.T) {
 		t.Fatalf("expected no remote objects published on canceled export, got %v", page.Objects)
 	}
 }
+
+func TestStageSnapshot_ExcludesValidityMarkerFromCopyAndBudget(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	// Write a valid local-only .objstore_valid.json padded to ~2 MiB so any
+	// accidental copy or budget charge would immediately exceed MaxBytes=1 MiB.
+	markerBody := `{"snapshot_id":"local-valid","remote_backed":false` + strings.Repeat(" ", 2<<20) + `}`
+	markerPath := filepath.Join(dbDir, validityMarkerFileName)
+	if err := os.WriteFile(markerPath, []byte(markerBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", markerPath, err)
+	}
+
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:   d,
+		MaxBytes: 1 << 20, // 1 MiB: plenty for the tiny DB, strictly below the 2 MiB marker
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir with 2 MiB valid marker and 1 MiB MaxBytes: %v", err)
+	}
+	defer cleanup()
+
+	if _, statErr := os.Lstat(filepath.Join(staged, validityMarkerFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s excluded from staged snapshot dir, lstat err=%v", validityMarkerFileName, statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(staged, "index.db")); statErr != nil {
+		t.Fatalf("expected staged index.db present, stat err=%v", statErr)
+	}
+}

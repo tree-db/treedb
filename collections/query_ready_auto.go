@@ -770,15 +770,10 @@ func buildQueryReadyAutoDeltaChain(
 				cleanup()
 				return nil, nil, nil, 0, stats, fmt.Errorf("collections: query-ready delta source[%d] has invalid length %d", idx, source.Ref.Length)
 			}
-			if preparationBudget > 0 {
-				if source.Ref.Length > preparationBudget || retainedBytes > preparationBudget-source.Ref.Length {
-					required := retainedBytes + source.Ref.Length
-					if source.Ref.Length > math.MaxInt64-retainedBytes {
-						required = math.MaxInt64
-					}
-					cleanup()
-					return nil, nil, nil, 0, stats, &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: preparationBudget}
-				}
+			peakBytes, peakOverflow := queryReadySourcePartReadPeakBytes(assetRootDir, source.Ref, cipher, cipherBound)
+			if err := queryReadyCheckRetainedPlusReadPeak(retainedBytes, peakBytes, peakOverflow, preparationBudget); err != nil {
+				cleanup()
+				return nil, nil, nil, 0, stats, err
 			}
 			readStarted := time.Now()
 			raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, source.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)

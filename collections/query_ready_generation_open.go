@@ -228,11 +228,7 @@ var (
 func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool) func(path string, offset, length int64) ([]byte, bool, error) {
 	var totalRead atomic.Int64
 	return func(path string, offset, length int64) ([]byte, bool, error) {
-		if length <= 0 || offset < 0 {
-			return nil, false, nil
-		}
-		var hdr [columnAssetEncryptedHeaderLen]byte
-		if length < int64(len(hdr)) {
+		if offset < 0 || length < 0 || (length == 0 && offset != 0) {
 			return nil, false, nil
 		}
 		f, err := os.Open(path)
@@ -240,6 +236,20 @@ func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool
 			return nil, false, err
 		}
 		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return nil, false, err
+		}
+		if offset == 0 && length == 0 {
+			length = info.Size()
+		}
+		var hdr [columnAssetEncryptedHeaderLen]byte
+		if length < int64(len(hdr)) {
+			return nil, false, nil
+		}
+		if offset > info.Size() || length > info.Size()-offset {
+			return nil, false, fmt.Errorf("collections: encrypted query-ready range offset=%d length=%d outside size=%d", offset, length, info.Size())
+		}
 		if _, err := f.ReadAt(hdr[:], offset); err != nil {
 			return nil, false, err
 		}
@@ -256,13 +266,6 @@ func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool
 		maxRange := queryReadyMaxEncryptedOpenRangeBytes
 		if maxRange > 0 && length > maxRange {
 			return nil, true, fmt.Errorf("collections: encrypted query-ready range length=%d exceeds per-range limit=%d", length, maxRange)
-		}
-		info, err := f.Stat()
-		if err != nil {
-			return nil, false, err
-		}
-		if offset > info.Size() || length > info.Size()-offset {
-			return nil, false, fmt.Errorf("collections: encrypted query-ready range offset=%d length=%d outside size=%d", offset, length, info.Size())
 		}
 		fileID, err := parseColumnAssetSegmentFileIDFromPath(path)
 		if err != nil {

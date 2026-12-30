@@ -509,7 +509,11 @@ func prepareQueryReadyBaseAssetFromRefs(
 		}
 		source := refs[index]
 		ref := source.Ref
-		reserved := ref.Length
+		peakBytes, peakOverflow := queryReadySourcePartReadPeakBytes(assetRootDir, ref, cipher, cipherBound)
+		if peakOverflow {
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: options.MaxInFlightBytes}}
+		}
+		reserved := peakBytes
 		if err := reservePassOne(reserved); err != nil {
 			return pass1Item{err: err}
 		}
@@ -519,6 +523,10 @@ func prepareQueryReadyBaseAssetFromRefs(
 		readDur := time.Since(readStarted)
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: read query-ready source[%d]: %w", index, err)}
+		}
+		if tempDecrypt := reserved - int64(len(raw)); tempDecrypt > 0 {
+			releasePassOne(tempDecrypt)
+			reserved -= tempDecrypt
 		}
 		decodeStarted := time.Now()
 		image, err := typedcolumn.ParseColumnPartImage(raw)
@@ -679,4 +687,43 @@ func prepareQueryReadyBaseAssetFromRefs(
 		return nil, stats, nil, err
 	}
 	return prepared, stats, primaryBases, nil
+}
+
+// queryReadySourcePartReadPeakBytes computes the peak simultaneous buffer size
+// required to read and (when encrypted) decrypt a source part before allocating
+// either ciphertext or plaintext memory. Encrypted parts hold both ciphertext
+// (ref.Length) and decrypted plaintext (ref.Length - columnAssetEncryptedOverhead)
+// concurrently during OpenColumnAssetBlock.
+func queryReadySourcePartReadPeakBytes(rootDir string, ref ColumnAssetRef, cipher *crypto.FrameCipher, cipherBound bool) (peakBytes int64, overflow bool) {
+	if ref.Length <= 0 {
+		return 0, false
+	}
+	fc := cipher
+	if !cipherBound {
+		fc = columnAssetCipherForRoot(rootDir)
+	}
+	if fc != nil && ref.Length > columnAssetEncryptedOverhead {
+		plainUpper := ref.Length - columnAssetEncryptedOverhead
+		if plainUpper > math.MaxInt64-ref.Length {
+			return math.MaxInt64, true
+		}
+		return ref.Length + plainUpper, false
+	}
+	return ref.Length, false
+}
+
+// queryReadyCheckRetainedPlusReadPeak validates that retainedBytes + peakBytes
+// fits within budget using overflow-checked arithmetic.
+func queryReadyCheckRetainedPlusReadPeak(retainedBytes, peakBytes int64, overflow bool, budget int64) error {
+	if budget <= 0 {
+		return nil
+	}
+	if overflow || peakBytes > budget || retainedBytes > budget-peakBytes {
+		required := int64(math.MaxInt64)
+		if !overflow && peakBytes <= math.MaxInt64-retainedBytes {
+			required = retainedBytes + peakBytes
+		}
+		return &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: budget}
+	}
+	return nil
 }

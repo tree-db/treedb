@@ -382,6 +382,104 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("bulk_stream_mixed_wave_return_threshold_and_trailing_streak", func(t *testing.T) {
+		if !FixedWALCreationSupported() {
+			t.Skip("fixed-container WAL unsupported on this platform")
+		}
+		// (a) Streak one below threshold + [small, large] must return
+		//     ErrCommandWaveFallback pre-LSN without mutating streak or LSNs.
+		dirA := t.TempDir()
+		jA, err := OpenCommandJournal(dirA, CommandJournalOptions{PreferExt4Stream: true})
+		if err != nil {
+			t.Fatalf("open jA: %v", err)
+		}
+		defer func() { _ = jA.Close() }()
+		jA.writer.containerSelection.bulkStream = true
+		jA.writer.fixedBudget = fixedWALDefaultCapacity
+		seed := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)
+		if _, err := jA.AppendCommand(seed[0].Env); err != nil {
+			t.Fatalf("seed jA: %v", err)
+		}
+		if err := jA.Flush(); err != nil {
+			t.Fatalf("flush jA: %v", err)
+		}
+		jA.bulkStreamSmallPointStreak = bulkStreamSmallPointReturnThreshold - 1
+		smallPayload := makeWaveTestPayload(t, 1, 64)
+		largePayload := makeWaveTestPayload(t, 2, fixedWALBulkStreamMinIncoming)
+		mixedA := []CommandWaveItem{
+			{
+				Env: CommandEnvelope{
+					Version:         CommandFrameVersionV2,
+					DurabilityClass: CommandDurabilityRelaxed,
+					Kind:            CommandKindRawKVBatch,
+					Scope:           CommandScopeRawKV,
+					PayloadFormat:   PayloadFormatRawKVBatchV1,
+					Payload:         smallPayload,
+				},
+				TrustedPayload:        true,
+				TrustedNoExternalRIDs: true,
+			},
+			{
+				Env: CommandEnvelope{
+					Version:         CommandFrameVersionV2,
+					DurabilityClass: CommandDurabilityRelaxed,
+					Kind:            CommandKindRawKVBatch,
+					Scope:           CommandScopeRawKV,
+					PayloadFormat:   PayloadFormatRawKVBatchV1,
+					Payload:         largePayload,
+				},
+				TrustedPayload:        true,
+				TrustedNoExternalRIDs: true,
+			},
+		}
+		resA, err := jA.AppendCommandWaveV2(mixedA, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || resA.AssignedCount != 0 {
+			t.Fatalf("expected mixed small+large fallback: res=%+v err=%v", resA, err)
+		}
+		if jA.bulkStreamSmallPointStreak != bulkStreamSmallPointReturnThreshold-1 {
+			t.Fatalf("streak mutated on fallback: got %d want %d", jA.bulkStreamSmallPointStreak, bulkStreamSmallPointReturnThreshold-1)
+		}
+		if got := jA.owner.nextLSNValue(false); got != 2 {
+			t.Fatalf("jA nextLSN = %d, want 2", got)
+		}
+
+		// (a2) deferFixedFlush=true makes relaxed-on-wire non-relaxed for rotation,
+		//      so even with a pending bulk-return ahead slot, threshold falls back.
+		jA.fixedAhead = &fixedWALAheadSlot{fromBulkStream: true, signal: make(chan struct{})}
+		resA2, err := jA.AppendCommandWaveV2(mixedA, true, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || resA2.AssignedCount != 0 {
+			t.Fatalf("expected deferFixedFlush fallback behind pending bulk ahead: res=%+v err=%v", resA2, err)
+		}
+		if jA.fixedAhead.cancelled {
+			t.Fatalf("pending bulk ahead must not be cancelled on pre-LSN fallback")
+		}
+
+		// (b) [large, small, small] succeeds, preserves trailing streak=2, and
+		//     cancels any invalidated bulk-return fixedAhead slot.
+		mixedB := []CommandWaveItem{
+			mixedA[1],
+			mixedA[0],
+			mixedA[0],
+		}
+		jA.bulkStreamSmallPointStreak = 5
+		slot := &fixedWALAheadSlot{fromBulkStream: true, signal: make(chan struct{})}
+		jA.fixedAhead = slot
+		resB, err := jA.AppendCommandWaveV2(mixedB, false, nil)
+		if err != nil {
+			t.Fatalf("AppendCommandWaveV2(large, small, small): %v", err)
+		}
+		if resB.AssignedCount != 3 || resB.FirstLSN != 2 || resB.LastLSN != 4 {
+			t.Fatalf("unexpected resB: %+v", resB)
+		}
+		if jA.bulkStreamSmallPointStreak != 2 {
+			t.Fatalf("trailing streak = %d, want 2", jA.bulkStreamSmallPointStreak)
+		}
+		if !slot.cancelled {
+			t.Fatalf("expected bulk-return fixedAhead slot to be cancelled after large frame")
+		}
+		jA.fixedAhead = nil
+	})
+
 	t.Run("fixed_wal_wave_round_trip_and_capacity_fallback", func(t *testing.T) {
 		if !FixedWALCreationSupported() {
 			t.Skip("fixed-container WAL unsupported on this platform")

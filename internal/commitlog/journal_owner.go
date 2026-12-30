@@ -1967,7 +1967,6 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		frameSizes = make([]int64, len(items))
 	}
 	var totalWaveBytes int64
-	allSmallPoint := true
 	for i := range items {
 		item := items[i]
 		if item.Env.LSN != 0 {
@@ -2005,9 +2004,6 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		frameBytes := int64(segmentHeaderSize) + int64(prepared.total)
 		if totalWaveBytes > int64(1<<63-1)-frameBytes {
 			return CommandJournalWaveResult{}, ErrRecordTooLarge
-		}
-		if frameBytes >= fixedWALBulkStreamMinIncoming {
-			allSmallPoint = false
 		}
 		plans[i] = prepared
 		frameSizes[i] = frameBytes
@@ -2052,13 +2048,35 @@ func (j *CommandJournal) AppendCommandWaveV2(
 			return CommandJournalWaveResult{}, ErrCommandWaveFallback
 		}
 	}
+	bulkStreamActive := j.writer.fixed == nil && j.writer.containerSelection.bulkStream && j.writer.fixedBudget > 0 && FixedWALCreationSupported()
+	nextBulkStreak := j.bulkStreamSmallPointStreak
+	cancelBulkAhead := false
 	if j.writer.fixed != nil {
 		if !j.writer.fixedFitsWave(frameSizes) {
 			return CommandJournalWaveResult{}, ErrCommandWaveFallback
 		}
-	} else if j.writer.containerSelection.bulkStream && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
-		if allSmallPoint && activeBytes > 0 && j.bulkStreamSmallPointStreak+len(plans) >= bulkStreamSmallPointReturnThreshold {
-			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	} else if bulkStreamActive {
+		simActive := activeBytes
+		bulkAheadPending := j.fixedAhead != nil && j.fixedAhead.fromBulkStream && !j.fixedAhead.ready && !j.fixedAhead.done
+		for i, total := range frameSizes {
+			// Match single-frame appendCommandWithFlush: relaxed on the wire is
+			// NOT relaxed for rotation when deferFixedFlush is true.
+			rotationRelaxed := plans[i].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
+			if total < fixedWALBulkStreamMinIncoming {
+				nextBulkStreak++
+				if nextBulkStreak >= bulkStreamSmallPointReturnThreshold && simActive > 0 {
+					if !(rotationRelaxed && bulkAheadPending) {
+						return CommandJournalWaveResult{}, ErrCommandWaveFallback
+					}
+				}
+			} else {
+				nextBulkStreak = 0
+				if j.fixedAhead != nil && j.fixedAhead.fromBulkStream {
+					cancelBulkAhead = true
+					bulkAheadPending = false
+				}
+			}
+			simActive += total
 		}
 	}
 
@@ -2088,11 +2106,10 @@ func (j *CommandJournal) AppendCommandWaveV2(
 			AssignedCount: len(plans),
 		}, err
 	}
-	if j.writer.fixed == nil && j.writer.containerSelection.bulkStream && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
-		if allSmallPoint {
-			j.bulkStreamSmallPointStreak += len(plans)
-		} else {
-			j.bulkStreamSmallPointStreak = 0
+	if bulkStreamActive {
+		j.bulkStreamSmallPointStreak = nextBulkStreak
+		if cancelBulkAhead && j.fixedAhead != nil && j.fixedAhead.fromBulkStream {
+			j.cancelFixedWALAheadLocked()
 		}
 	}
 	for i := range plans {

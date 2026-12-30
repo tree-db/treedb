@@ -15747,6 +15747,88 @@ type radixChunkedDictPreAgg struct {
 	nullAggs     []radixAggState
 }
 
+// admitRadixDictPreAgg reports whether dictLen fits within perWorkerPreAggBudget
+// for plan's dictionary pre-aggregation fast path (and for dictPreAggStr,
+// whether sparse count mode also fits). Shared across the same-column filter
+// dispatcher, chunked accumulator, and partitionBatchRadixWithLUTs so admission
+// and buffer budgeting never diverge.
+func admitRadixDictPreAgg(plan *radixGroupByPlan, dictLen int, perWorkerPreAggBudget int64) (fits bool, allowSparse bool) {
+	if plan == nil || dictLen <= 0 {
+		return false, false
+	}
+	switch {
+	case plan.dictPreAggStr:
+		maxDictBytes := int64(8 << 20)
+		if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+			maxDictBytes = perWorkerPreAggBudget
+		}
+		if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			return true, int64(dictLen)*16 <= maxDictBytes
+		}
+	case plan.dictPreAggStrAggs:
+		numAggs := len(plan.aggs)
+		maxPreAggBytes := int64(16 << 20)
+		if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
+			maxPreAggBytes = perWorkerPreAggBudget
+		}
+		needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
+		if dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
+			return true, true
+		}
+	case plan.dictPreAggStrNoAgg:
+		maxDictBytes := int64(8 << 20)
+		if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+			maxDictBytes = perWorkerPreAggBudget
+		}
+		if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// prepareDictActive ensures w.dictActive has capacity for dictLen active codes
+// without over-allocating beyond dictLen (preventing append growth past the
+// worker's pre-aggregation memory budget when all codes are selected).
+func (w *radixPhase1Worker) prepareDictActive(dictLen int, bounded bool) []uint32 {
+	if cap(w.dictActive) < dictLen || (bounded && cap(w.dictActive) > dictLen) {
+		w.dictActive = make([]uint32, 0, dictLen)
+	} else {
+		w.dictActive = w.dictActive[:0]
+	}
+	return w.dictActive
+}
+
+// prepareDictGenBounded resets or grows w.dictGen for dictLen codes while
+// dropping any oversized retained buffer when bounded so total retained
+// capacity stays strictly within perWorkerPreAggBudget.
+func (w *radixPhase1Worker) prepareDictGenBounded(dictLen int, bounded bool) uint32 {
+	if bounded && cap(w.dictGen) > dictLen {
+		w.dictGen = nil
+	}
+	return w.nextDictGen(dictLen)
+}
+
+// prepareDictCountsDense releases unused sparse buffers (dictGen/dictActive)
+// before ensuring w.dictCounts fits dictLen so worker reuse from sparse to
+// dense batches never exceeds perWorkerPreAggBudget.
+func (w *radixPhase1Worker) prepareDictCountsDense(dictLen int, bounded bool) []int64 {
+	if bounded {
+		w.dictGen = nil
+		w.dictActive = nil
+		if cap(w.dictCounts) > dictLen {
+			w.dictCounts = nil
+		}
+	}
+	if cap(w.dictCounts) < dictLen {
+		w.dictCounts = make([]int64, dictLen)
+	} else {
+		w.dictCounts = w.dictCounts[:dictLen]
+		clear(w.dictCounts)
+	}
+	return w.dictCounts
+}
+
 func initRadixChunkedDictPreAgg(
 	plan *radixGroupByPlan,
 	batch *collections.ProjectedColumnBatch,
@@ -15759,13 +15841,9 @@ func initRadixChunkedDictPreAgg(
 	if plan.dictPreAggStr {
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
-			maxDictBytes := int64(8 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
-				maxDictBytes = perWorkerPreAggBudget
-			}
-			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			if fits, allowSparse := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
 				kind := radixChunkedDictCountDense
-				if int64(dictLen)*16 <= maxDictBytes {
+				if allowSparse {
 					kind = radixChunkedDictCountSparse
 				}
 				return radixChunkedDictPreAgg{
@@ -15783,13 +15861,7 @@ func initRadixChunkedDictPreAgg(
 	if plan.dictPreAggStrAggs {
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
-			numAggs := len(plan.aggs)
-			maxPreAggBytes := int64(16 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
-				maxPreAggBytes = perWorkerPreAggBudget
-			}
-			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
-			if dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
+			if fits, _ := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
 				return radixChunkedDictPreAgg{
 					kind:    radixChunkedDictAggs,
 					plan:    plan,
@@ -15797,7 +15869,7 @@ func initRadixChunkedDictPreAgg(
 					sc:      sc,
 					dictLen: dictLen,
 					w:       w,
-					numAggs: numAggs,
+					numAggs: len(plan.aggs),
 				}
 			}
 		}
@@ -15806,11 +15878,7 @@ func initRadixChunkedDictPreAgg(
 	if plan.dictPreAggStrNoAgg {
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
-			maxDictBytes := int64(8 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
-				maxDictBytes = perWorkerPreAggBudget
-			}
-			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			if fits, _ := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
 				return radixChunkedDictPreAgg{
 					kind:    radixChunkedDictDistinct,
 					plan:    plan,
@@ -15833,34 +15901,39 @@ func (a *radixChunkedDictPreAgg) initOnFirstChunk(firstChunkLen int) {
 	a.initialized = true
 	w := a.w
 	dictLen := a.dictLen
+	bounded := w.oversizeCap > 0
 	if a.kind == radixChunkedDictCountSparse && firstChunkLen >= dictLen/4 {
 		a.kind = radixChunkedDictCountDense
 	}
 	switch a.kind {
 	case radixChunkedDictCountSparse:
-		a.curGen = w.nextDictGen(dictLen)
+		a.curGen = w.prepareDictGenBounded(dictLen, bounded)
+		if bounded && cap(w.dictCounts) > dictLen {
+			w.dictCounts = nil
+		}
 		if cap(w.dictCounts) < dictLen {
 			w.dictCounts = make([]int64, dictLen)
 		} else {
 			w.dictCounts = w.dictCounts[:dictLen]
 		}
-		a.active = w.dictActive[:0]
+		a.active = w.prepareDictActive(dictLen, bounded)
 	case radixChunkedDictCountDense:
-		if cap(w.dictCounts) < dictLen {
-			w.dictCounts = make([]int64, dictLen)
-		} else {
-			w.dictCounts = w.dictCounts[:dictLen]
-			clear(w.dictCounts)
-		}
+		w.prepareDictCountsDense(dictLen, bounded)
 	case radixChunkedDictAggs:
-		a.curGen = w.nextDictGen(dictLen)
+		if bounded {
+			w.dictCounts = nil
+		}
+		a.curGen = w.prepareDictGenBounded(dictLen, bounded)
 		needStates := dictLen * a.numAggs
+		if bounded && cap(w.dictAggs) > needStates {
+			w.dictAggs = nil
+		}
 		if cap(w.dictAggs) < needStates {
 			w.dictAggs = make([]radixAggState, needStates)
 		} else {
 			w.dictAggs = w.dictAggs[:needStates]
 		}
-		a.active = w.dictActive[:0]
+		a.active = w.prepareDictActive(dictLen, bounded)
 		if len(a.plan.aggInputs) <= len(a.hAggStack) {
 			a.hAggs = a.hAggStack[:len(a.plan.aggInputs)]
 		} else {
@@ -15873,8 +15946,12 @@ func (a *radixChunkedDictPreAgg) initOnFirstChunk(firstChunkLen int) {
 			a.nullAggs = make([]radixAggState, a.numAggs)
 		}
 	case radixChunkedDictDistinct:
-		a.curGen = w.nextDictGen(dictLen)
-		a.active = w.dictActive[:0]
+		if bounded {
+			w.dictCounts = nil
+			w.dictAggs = nil
+		}
+		a.curGen = w.prepareDictGenBounded(dictLen, bounded)
+		a.active = w.prepareDictActive(dictLen, bounded)
 	}
 }
 
@@ -16836,34 +16913,34 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 	dictFilterLUT []uint8, // non-nil when all filter preds are dict preds on plan.strKeySlot
 	preparedLUTs *radixBatchComputedLUTs, // optional batch-scoped computed-key dict LUT cache
 ) error {
+	boundedPreAgg := perWorkerPreAggBudget >= 0
 	// Ultra-fast path 1: single dictionary-encoded string key + COUNT(*)-only.
 	// Aggregate per-part dictionary counts in O(dictLen) with zero hashing per
 	// row, then emit only surviving local dictionary entries.
 	if plan.dictPreAggStr {
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
-			maxDictBytes := int64(8 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
-				maxDictBytes = perWorkerPreAggBudget
-			}
-			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			if fits, allowSparse := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
 				var nullCnt int64
 				scValid := sc.Valid
 				scMissing := sc.Missing
 				nullable := scValid != nil || scMissing != nil
 				uDict := uint32(dictLen)
-				useSparse := filtered && dictFilterLUT == nil && len(matched) < dictLen/4 && int64(dictLen)*16 <= maxDictBytes
+				useSparse := filtered && dictFilterLUT == nil && len(matched) < dictLen/4 && allowSparse
 
 				if useSparse {
-					curGen := w.nextDictGen(dictLen)
+					curGen := w.prepareDictGenBounded(dictLen, boundedPreAgg)
 					gen := w.dictGen
+					if boundedPreAgg && cap(w.dictCounts) > dictLen {
+						w.dictCounts = nil
+					}
 					if cap(w.dictCounts) < dictLen {
 						w.dictCounts = make([]int64, dictLen)
 					} else {
 						w.dictCounts = w.dictCounts[:dictLen]
 					}
 					dc := w.dictCounts
-					active := w.dictActive[:0]
+					active := w.prepareDictActive(dictLen, boundedPreAgg)
 					if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
 						active, nullCnt = radixDictPreAggCountSparse(codesU32, scValid, scMissing, nullable, uDict, curGen, gen, dc, active, matched)
 					} else {
@@ -16872,13 +16949,7 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 					w.dictActive = active[:0]
 					return cp.emitRadixDictPreAggCountSparse(ctx, sc, dictLen, w, store, shift, partLimit, active, dc, nullCnt)
 				}
-				if cap(w.dictCounts) < dictLen {
-					w.dictCounts = make([]int64, dictLen)
-				} else {
-					w.dictCounts = w.dictCounts[:dictLen]
-					clear(w.dictCounts)
-				}
-				dc := w.dictCounts
+				dc := w.prepareDictCountsDense(dictLen, boundedPreAgg)
 				if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
 					nullCnt = radixDictPreAggCountDense(codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
 				} else {
@@ -16897,22 +16968,23 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
 			numAggs := len(plan.aggs)
-			maxPreAggBytes := int64(16 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
-				maxPreAggBytes = perWorkerPreAggBudget
-			}
-			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
-			if dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
-				curGen := w.nextDictGen(dictLen)
+			if fits, _ := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
+				if boundedPreAgg {
+					w.dictCounts = nil
+				}
+				curGen := w.prepareDictGenBounded(dictLen, boundedPreAgg)
 				gen := w.dictGen
 				needStates := dictLen * numAggs
+				if boundedPreAgg && cap(w.dictAggs) > needStates {
+					w.dictAggs = nil
+				}
 				if cap(w.dictAggs) < needStates {
 					w.dictAggs = make([]radixAggState, needStates)
 				} else {
 					w.dictAggs = w.dictAggs[:needStates]
 				}
 				dictAggs := w.dictAggs
-				active := w.dictActive[:0]
+				active := w.prepareDictActive(dictLen, boundedPreAgg)
 
 				var hAggStack [8]radixHoistedAggInput
 				var hAggs []radixHoistedAggInput
@@ -16958,14 +17030,14 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 	if plan.dictPreAggStrNoAgg {
 		sc := &batch.Columns[plan.strKeySlot]
 		if dictLen := radixDictLen(sc); dictLen > 0 {
-			maxDictBytes := int64(8 << 20)
-			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
-				maxDictBytes = perWorkerPreAggBudget
-			}
-			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
-				curGen := w.nextDictGen(dictLen)
+			if fits, _ := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget); fits {
+				if boundedPreAgg {
+					w.dictCounts = nil
+					w.dictAggs = nil
+				}
+				curGen := w.prepareDictGenBounded(dictLen, boundedPreAgg)
 				gen := w.dictGen
-				active := w.dictActive[:0]
+				active := w.prepareDictActive(dictLen, boundedPreAgg)
 				nullSeen := false
 				scValid := sc.Valid
 				scMissing := sc.Missing
@@ -16980,6 +17052,70 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 				w.dictActive = active[:0]
 				return cp.emitRadixDictPreAggDistinct(ctx, sc, dictLen, w, store, shift, partLimit, active, nullSeen)
 			}
+		}
+	}
+
+	// If a same-column dictionary filter LUT was deferred for pre-aggregation
+	// but the batch did not enter any pre-agg fast path, apply dictFilterLUT to
+	// row selection before generic row-wise partitioning so the filter is never lost.
+	if dictFilterLUT != nil {
+		sc := &batch.Columns[plan.strKeySlot]
+		lutLen := uint32(len(dictFilterLUT))
+		scValid := sc.Valid
+		scMissing := sc.Missing
+		nullable := scValid != nil || scMissing != nil
+		vis := batch.Visible
+		codesU32 := sc.DictCodesU32
+		codesI64 := sc.DictCodes
+		useU32 := len(codesU32) == batch.Rows
+		sel := w.selRows[:0]
+		if filtered {
+			for _, r := range matched {
+				if nullable && ((scValid != nil && !scValid[r]) || (scMissing != nil && scMissing[r])) {
+					continue
+				}
+				var code uint32
+				if useU32 {
+					code = codesU32[r]
+				} else {
+					c := codesI64[r]
+					if c < 0 {
+						continue
+					}
+					code = uint32(c)
+				}
+				if code < lutLen && dictFilterLUT[code] != 0 {
+					sel = append(sel, r)
+				}
+			}
+		} else {
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if nullable && ((scValid != nil && !scValid[r]) || (scMissing != nil && scMissing[r])) {
+					continue
+				}
+				var code uint32
+				if useU32 {
+					code = codesU32[r]
+				} else {
+					c := codesI64[r]
+					if c < 0 {
+						continue
+					}
+					code = uint32(c)
+				}
+				if code < lutLen && dictFilterLUT[code] != 0 {
+					sel = append(sel, r)
+				}
+			}
+		}
+		w.selRows = sel
+		matched = sel
+		filtered = true
+		if len(matched) == 0 {
+			return nil
 		}
 	}
 
@@ -20458,24 +20594,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 			if sameColDictFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
 				sc := &batch.Columns[plan.strKeySlot]
 				dictLen := radixDictLen(sc)
-				fitsPreAgg := false
-				if dictLen > 0 {
-					switch {
-					case plan.dictPreAggStr, plan.dictPreAggStrNoAgg:
-						maxDictBytes := int64(8 << 20)
-						if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
-							maxDictBytes = perWorkerPreAggBudget
-						}
-						fitsPreAgg = dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes
-					case plan.dictPreAggStrAggs:
-						maxPreAggBytes := int64(16 << 20)
-						if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
-							maxPreAggBytes = perWorkerPreAggBudget
-						}
-						needBytes := int64(dictLen) * (int64(len(plan.aggs))*radixAggStateBytes + 8)
-						fitsPreAgg = dictLen <= 1<<19 && needBytes <= maxPreAggBytes
-					}
-				}
+				fitsPreAgg, _ := admitRadixDictPreAgg(plan, dictLen, perWorkerPreAggBudget)
 				if fitsPreAgg {
 					var luts [][]uint8
 					var order []int

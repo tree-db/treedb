@@ -261,18 +261,23 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 		packHashMask:  true,
 		preAggBit:     1 << 3,
 		keyOffset:     8,
+		aggs:          []radixAggSpec{{op: AggCountStar}},
 	}
 	lp := &radixLocalPreAgg{plan: plan}
 	const totalEntries = 2048
 	lp.entI64I64Dict = make([]radixLocalEntryI64I64Dict, totalEntries)
 	lp.counts = make([]int64, totalEntries)
 	for i := 0; i < totalEntries; i++ {
-		if i%3 == 0 {
+		switch i % 3 {
+		case 0:
 			lp.entI64I64Dict[i] = radixLocalEntryI64I64Dict{k0: int64(i), k1: int64(i * 2), nullMask: 4}
 			lp.counts[i] = 2
-		} else {
+		case 1:
 			lp.entI64I64Dict[i] = radixLocalEntryI64I64Dict{k0: int64(i), k1: int64(i * 2), code: uint32(i % len(dictVals)), nullMask: 0}
 			lp.counts[i] = 1
+		default:
+			lp.entI64I64Dict[i] = radixLocalEntryI64I64Dict{k0: int64(i), k1: int64(i * 2), code: uint32(i % len(dictVals)), nullMask: 0}
+			lp.counts[i] = 5
 		}
 	}
 	lp.count = totalEntries
@@ -286,8 +291,10 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 	}
 
 	seenNull := 0
-	seenDict := 0
-	seenUnalignedDict := 0
+	seenDict32 := 0
+	seenDict40 := 0
+	seenUnalignedDict32 := 0
+	seenUnalignedDict40 := 0
 	var scratchBuf []byte
 	for p := 0; p < numParts; p++ {
 		if err := store.ForEachChunk(p, &scratchBuf, func(chunk []byte) error {
@@ -296,23 +303,44 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 				hdr := binary.LittleEndian.Uint64(chunk[pos : pos+8])
 				hf := uint8(hdr >> 56)
 				if hf&radixDictRefFlag != 0 {
-					if pos+32 > len(chunk) {
-						return fmt.Errorf("truncated compact dict record at part=%d pos=%d len=%d", p, pos, len(chunk))
+					isPreAgg := hf&byte(plan.preAggBit) != 0
+					recLen := 32
+					if isPreAgg {
+						recLen = 40
 					}
-					if pos%8 == 4 {
-						seenUnalignedDict++
+					if pos+recLen > len(chunk) {
+						return fmt.Errorf("truncated compact dict record (len=%d) at part=%d pos=%d chunkLen=%d", recLen, p, pos, len(chunk))
 					}
 					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+8 : pos+16]))
 					k1 := int64(binary.LittleEndian.Uint64(chunk[pos+16 : pos+24]))
-					refCode := binary.LittleEndian.Uint64(chunk[pos+24 : pos+32])
 					if k1 != k0*2 {
 						return fmt.Errorf("corrupted compact record k0=%d k1=%d at pos=%d", k0, k1, pos)
 					}
-					if uint32(refCode) >= uint32(len(dictVals)) {
-						return fmt.Errorf("corrupted compact refCode=%#x at pos=%d", refCode, pos)
+					var refCode uint64
+					if isPreAgg {
+						cnt := int64(binary.LittleEndian.Uint64(chunk[pos+24 : pos+32]))
+						if cnt != 5 {
+							return fmt.Errorf("corrupted 40-byte compact count=%d want 5 at pos=%d", cnt, pos)
+						}
+						refCode = binary.LittleEndian.Uint64(chunk[pos+32 : pos+40])
+						if uint32(refCode) >= uint32(len(dictVals)) {
+							return fmt.Errorf("corrupted 40-byte compact refCode=%#x at pos=%d", refCode, pos)
+						}
+						if pos%8 == 4 {
+							seenUnalignedDict40++
+						}
+						seenDict40++
+					} else {
+						refCode = binary.LittleEndian.Uint64(chunk[pos+24 : pos+32])
+						if uint32(refCode) >= uint32(len(dictVals)) {
+							return fmt.Errorf("corrupted 32-byte compact refCode=%#x at pos=%d", refCode, pos)
+						}
+						if pos%8 == 4 {
+							seenUnalignedDict32++
+						}
+						seenDict32++
 					}
-					seenDict++
-					pos += 32
+					pos += recLen
 				} else {
 					if pos+36 > len(chunk) {
 						return fmt.Errorf("truncated inline record at part=%d pos=%d len=%d", p, pos, len(chunk))
@@ -330,11 +358,11 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 			t.Fatalf("decode partition %d: %v", p, err)
 		}
 	}
-	if seenNull+seenDict != totalEntries || seenNull == 0 || seenDict == 0 {
-		t.Fatalf("record count mismatch: seenNull=%d seenDict=%d want total=%d", seenNull, seenDict, totalEntries)
+	if seenNull+seenDict32+seenDict40 != totalEntries || seenNull == 0 || seenDict32 == 0 || seenDict40 == 0 {
+		t.Fatalf("record count mismatch: seenNull=%d seenDict32=%d seenDict40=%d want total=%d", seenNull, seenDict32, seenDict40, totalEntries)
 	}
-	if seenUnalignedDict == 0 {
-		t.Fatalf("expected at least one compact dict record at pos%%8 == 4 (after odd count of 36-byte inline NULL records), got 0 (seenNull=%d seenDict=%d)", seenNull, seenDict)
+	if seenUnalignedDict32 == 0 || seenUnalignedDict40 == 0 {
+		t.Fatalf("expected unaligned pos%%8 == 4 records for BOTH 32B and 40B compact widths, got 32B=%d 40B=%d", seenUnalignedDict32, seenUnalignedDict40)
 	}
 }
 
@@ -3810,6 +3838,124 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			0, radixOutAll, 0, 0, false, &stats,
 		); !errors.Is(err, ErrMemoryLimitExceeded) {
 			t.Fatalf("26 KiB entry exceeding reclaimed compact cap: err=%v, want ErrMemoryLimitExceeded", err)
+		}
+	})
+
+	// 18. Sparse->dense worker reuse releases unused dictGen/dictActive before
+	//     growing dictCounts, DISTINCT exact-caps dictActive to dictLen when all
+	//     codes are selected, and generic fallback honors dictFilterLUT.
+	t.Run("SparseToDenseBufferReleaseAndExactCappedDistinctActive", func(t *testing.T) {
+		const workerBudget = int64(64 << 10)
+		st := acquireRadixPhase1StagingBounded(8, 1024)
+		w := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     st,
+			bufs:        st.bufs,
+			counts:      st.counts,
+			oversizeCap: 1, // mark bounded
+		}
+		defer w.release()
+		store := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer store.Close()
+
+		// Step A: 4096-entry sparse batch (4096*16 = 64 KiB) retains dictGen + dictActive.
+		makeDictBatch := func(dictLen, rows int) *collections.ProjectedColumnBatch {
+			vals := make([]string, dictLen)
+			codes := make([]uint32, rows)
+			for i := 0; i < dictLen; i++ {
+				vals[i] = fmt.Sprintf("k_%05d", i)
+			}
+			for r := 0; r < rows; r++ {
+				codes[r] = uint32(r % dictLen)
+			}
+			return &collections.ProjectedColumnBatch{
+				Rows: rows,
+				Columns: []collections.ProjectedColumnSlice{{
+					Name:         "k",
+					Kind:         collections.ProjectedColumnString,
+					Dict:         vals,
+					DictCodesU32: codes,
+				}},
+			}
+		}
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+		countPlan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			hasStrKey:     true,
+			strKeySlot:    0,
+			countStarOnly: true,
+			dictPreAggStr: true,
+			packHashMask:  true,
+			keyOffset:     8,
+			fixedBytes:    20,
+			preAggBit:     1 << 3,
+		}
+		bSparse := makeDictBatch(4096, 16)
+		matchedSparse := []int{0, 1, 2, 3}
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), countPlan, bSparse, w, store, 61, 8, false, workerBudget, true, matchedSparse, nil, nil); err != nil {
+			t.Fatalf("sparse batch: %v", err)
+		}
+		if cap(w.dictGen) != 4096 || cap(w.dictActive) != 4096 {
+			t.Fatalf("sparse batch caps: dictGen=%d dictActive=%d, want 4096/4096", cap(w.dictGen), cap(w.dictActive))
+		}
+		// Step B: 8192-entry dense batch (8192*8 = 64 KiB == workerBudget) must
+		// release dictGen and dictActive before growing dictCounts so retained <= 64 KiB.
+		bDense := makeDictBatch(8192, 8192)
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), countPlan, bDense, w, store, 61, 8, false, workerBudget, false, nil, nil, nil); err != nil {
+			t.Fatalf("dense batch: %v", err)
+		}
+		retained := int64(cap(w.dictCounts))*8 + int64(cap(w.dictGen))*4 + int64(cap(w.dictActive))*4
+		if retained > workerBudget {
+			t.Fatalf("sparse->dense retained bytes=%d exceeded workerBudget=%d (counts=%d gen=%d active=%d)",
+				retained, workerBudget, cap(w.dictCounts), cap(w.dictGen), cap(w.dictActive))
+		}
+
+		// Step C: DISTINCT batch selecting ALL 8192 dictionary codes at exact
+		// budget boundary (8192*8 = 64 KiB) must not grow dictActive past 8192.
+		distinctPlan := &radixGroupByPlan{
+			shape:              radixShapeString,
+			hasStrKey:          true,
+			strKeySlot:         0,
+			dictPreAggStrNoAgg: true,
+			packHashMask:       true,
+			keyOffset:          8,
+			fixedBytes:         12,
+		}
+		allMatched := make([]int, 8192)
+		for i := range allMatched {
+			allMatched[i] = i
+		}
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), distinctPlan, bDense, w, store, 61, 8, false, workerBudget, true, allMatched, nil, nil); err != nil {
+			t.Fatalf("distinct all-codes batch: %v", err)
+		}
+		retainedDistinct := int64(cap(w.dictCounts))*8 + int64(cap(w.dictGen))*4 + int64(cap(w.dictActive))*4 + int64(cap(w.dictAggs))*radixAggStateBytes
+		if retainedDistinct > workerBudget || cap(w.dictActive) > 8192 {
+			t.Fatalf("distinct all-codes exceeded budget: retained=%d budget=%d activeCap=%d", retainedDistinct, workerBudget, cap(w.dictActive))
+		}
+
+		// Step D: If dictFilterLUT is supplied when pre-agg budget is 0 (falls
+		// back to generic row-wise partitioning), dictFilterLUT must still filter rows!
+		if err := w.flushAll(store); err != nil {
+			t.Fatalf("flushAll store before Step D: %v", err)
+		}
+		storeLUT := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer storeLUT.Close()
+		bSmall := makeDictBatch(8, 8)
+		lut := make([]uint8, 8)
+		lut[2] = 1
+		lut[5] = 1
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), countPlan, bSmall, w, storeLUT, 61, 8, false, 0, false, nil, lut, nil); err != nil {
+			t.Fatalf("dictFilterLUT generic fallback: %v", err)
+		}
+		if err := w.flushAll(storeLUT); err != nil {
+			t.Fatalf("flushAll storeLUT: %v", err)
+		}
+		var totalRows int64
+		for p := 0; p < 8; p++ {
+			totalRows += storeLUT.PartitionRowCount(p)
+		}
+		if totalRows != 2 {
+			t.Fatalf("dictFilterLUT generic fallback emitted %d rows, want 2", totalRows)
 		}
 	})
 }

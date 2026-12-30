@@ -1918,6 +1918,13 @@ func (c *Collection) emitChangeEvent(op ChangeOperationType, docID, fullDoc []by
 	c.emitChangeEventWithPrior(op, docID, nil, fullDoc, format)
 }
 
+func (c *Collection) emitChangeEvents(drafts []changeEventDraft) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(drafts) == 0 {
+		return
+	}
+	c.manager.emitChangeEvents(drafts)
+}
+
 func (c *Collection) emitChangeEventWithPrior(op ChangeOperationType, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
 	if c == nil || !c.manager.changeStreamEnabled() {
 		return

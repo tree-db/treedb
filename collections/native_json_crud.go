@@ -266,7 +266,7 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, retry, nil, journal)
 		accepted := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && len(csDrafts) > 0 {
-			c.manager.emitChangeEvents(csDrafts)
+			c.emitChangeEvents(csDrafts)
 		}
 		if err != nil {
 			if journal != nil && journal.completion.Installed() {
@@ -641,7 +641,7 @@ func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutatio
 		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && csCaptured && len(results) == 1 && results[0].Modified {
-			c.manager.emitChangeEventWithPrior(ChangeOpUpdate, c.name, id, csPriorDoc, csFullDoc, DocumentFormatJSON)
+			c.emitChangeEventWithPrior(ChangeOpUpdate, id, csPriorDoc, csFullDoc, DocumentFormatJSON)
 		}
 		if err != nil {
 			return false, false, true, err
@@ -770,7 +770,7 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && len(csDrafts) > 0 {
-			c.manager.emitChangeEvents(csDrafts)
+			c.emitChangeEvents(csDrafts)
 		}
 		if err != nil {
 			return nil, false, err
@@ -886,6 +886,16 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
+	capturePrior := c.RLSEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(ids))
+		for _, id := range ids {
+			if current, getErr := tx.Get(id); getErr == nil {
+				priorDocs[string(id)] = bytes.Clone(current)
+			}
+		}
+	}
 	count, err = tx.DeleteBatch(ids)
 	if err != nil {
 		return 0, err
@@ -903,7 +913,15 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 	}
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
-		c.emitDeleteBatchChangeEvents(deletedIDs)
+		if capturePrior {
+			priors := make([][]byte, len(deletedIDs))
+			for i, id := range deletedIDs {
+				priors[i] = priorDocs[string(id)]
+			}
+			c.emitDeleteBatchChangeEventsWithPriors(deletedIDs, priors)
+		} else {
+			c.emitDeleteBatchChangeEvents(deletedIDs)
+		}
 	}
 	if err != nil {
 		return 0, err
@@ -958,7 +976,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		return 0, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
-	capturePrior := c.RLSEnabled() && c.manager.changeStreamEnabled()
+	capturePrior := c.RLSEnabled()
 	var priorDocs map[string][]byte
 	if capturePrior {
 		priorDocs = make(map[string][]byte, len(ids))
@@ -1000,10 +1018,11 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
 		if capturePrior {
-			fmtID := c.currentDocumentFormat()
-			for _, id := range deletedIDs {
-				c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDocs[string(id)], nil, fmtID)
+			priors := make([][]byte, len(deletedIDs))
+			for i, id := range deletedIDs {
+				priors[i] = priorDocs[string(id)]
 			}
+			c.emitDeleteBatchChangeEventsWithPriors(deletedIDs, priors)
 		} else {
 			c.emitDeleteBatchChangeEvents(deletedIDs)
 		}
@@ -2114,10 +2133,10 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		if err != nil || !accepted {
 			return false, err
 		}
-		if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+		if c.RLSEnabled() {
 			priorDoc = bytes.Clone(current)
 		}
-	} else if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+	} else if c.RLSEnabled() {
 		if current, getErr := tx.Get(id); getErr == nil {
 			priorDoc = bytes.Clone(current)
 		}
@@ -2130,7 +2149,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	defer c.manager.exitChangeStreamCommit(csExclusive)
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDoc, nil, c.currentDocumentFormat())
+		c.emitChangeEventWithPrior(ChangeOpDelete, id, priorDoc, nil, c.currentDocumentFormat())
 	}
 	if err != nil {
 		return false, err
@@ -2257,7 +2276,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 				}
 				err := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 				if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-					c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
+					c.emitChangeEventWithPrior(changeOp, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 				}
 				return err
 			}()
@@ -2294,7 +2313,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 				}
 				err := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 				if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-					c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
+					c.emitChangeEventWithPrior(changeOp, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 				}
 				return err
 			}()

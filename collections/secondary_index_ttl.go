@@ -243,6 +243,11 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 		}
 	}
 
+	capturePrior := c.RLSEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(candidateIDs))
+	}
 	stillExpired := make([][]byte, 0, len(candidateIDs))
 	for _, id := range candidateIDs {
 		doc, err := tx.Get(id)
@@ -258,6 +263,9 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 		}
 		if expired {
 			stillExpired = append(stillExpired, id)
+			if capturePrior {
+				priorDocs[string(id)] = bytes.Clone(doc)
+			}
 		}
 	}
 	if len(stillExpired) == 0 {
@@ -280,7 +288,15 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	}
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
-		c.emitDeleteBatchChangeEvents(deletedIDs)
+		if capturePrior {
+			priors := make([][]byte, len(deletedIDs))
+			for i, id := range deletedIDs {
+				priors[i] = priorDocs[string(id)]
+			}
+			c.emitDeleteBatchChangeEventsWithPriors(deletedIDs, priors)
+		} else {
+			c.emitDeleteBatchChangeEvents(deletedIDs)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, rootpublication.ErrResourceConflict) {

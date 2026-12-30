@@ -2848,7 +2848,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID":
+	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID", "NUMERIC", "DECIMAL":
 		return t
 	}
 	return ""

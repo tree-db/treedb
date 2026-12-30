@@ -3261,22 +3261,39 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 		})
 	}
 
-	// 2. PRRT_kwDOWSOVKs7KYxoj: preserve NUMERIC(p,s) and DECIMAL(p,s) precision/scale
-	//    across CREATE TABLE -> SHOW CREATE TABLE -> replay on ENGINE = document.
+	// 2. PRRT_kwDOWSOVKs7KYxoj + bare NUMERIC/DECIMAL: preserve NUMERIC(p,s),
+	//    DECIMAL(p,s), bare NUMERIC, and bare DECIMAL across CREATE TABLE ->
+	//    SHOW CREATE TABLE -> replay and pg_catalog (OID 1700 / numeric) on ENGINE = document.
 	t.Run("show_create_numeric_and_decimal_roundtrip", func(t *testing.T) {
 		_, db, cleanup := openDocAlterTestDB(t, false)
 		defer cleanup()
 		ctx := context.Background()
 
-		if _, err := db.ExecContext(ctx, `CREATE TABLE t_num_rt (id INT PRIMARY KEY, n NUMERIC(8,2), d DECIMAL(6,1)) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_num_rt (id INT PRIMARY KEY, n NUMERIC(8,2), d DECIMAL(6,1), bn NUMERIC, bd DECIMAL) ENGINE = document WITH (document_format = 'json')`); err != nil {
 			t.Fatalf("CREATE TABLE t_num_rt: %v", err)
 		}
 		var tblName, showDDL string
 		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE t_num_rt`).Scan(&tblName, &showDDL); err != nil {
 			t.Fatalf("SHOW CREATE TABLE t_num_rt: %v", err)
 		}
-		if !strings.Contains(showDDL, "NUMERIC(8,2)") || !strings.Contains(showDDL, "DECIMAL(6,1)") {
-			t.Fatalf("SHOW CREATE TABLE lost NUMERIC/DECIMAL modifiers: %s", showDDL)
+		for _, want := range []string{"NUMERIC(8,2)", "DECIMAL(6,1)", "bn NUMERIC", "bd DECIMAL"} {
+			if !strings.Contains(showDDL, want) {
+				t.Fatalf("SHOW CREATE TABLE missing %q: %s", want, showDDL)
+			}
+		}
+		for _, colName := range []string{"n", "d", "bn", "bd"} {
+			var typID int64
+			if err := db.QueryRowContext(ctx, `
+				SELECT a.atttypid
+				FROM pg_catalog.pg_attribute a
+				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+				WHERE c.relname = 't_num_rt' AND a.attname = $1
+			`, colName).Scan(&typID); err != nil {
+				t.Fatalf("pg_attribute lookup for %s: %v", colName, err)
+			}
+			if typID != 1700 {
+				t.Fatalf("pg_attribute atttypid for %s = %d, want 1700 (numeric)", colName, typID)
+			}
 		}
 		if _, err := db.ExecContext(ctx, `DROP TABLE t_num_rt`); err != nil {
 			t.Fatalf("DROP TABLE t_num_rt: %v", err)

@@ -19516,7 +19516,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		primaryValue []byte
 		priorDoc     []byte
 	}
-	captureRLSPriors := !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled()
+	captureRLSPriors := !isReplay && c.RLSEnabled()
 	existing := make([]existingDelete, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if c.writeDomain != nil {
@@ -20019,7 +20019,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			}
 		}
 	}
-	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled() {
+	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() {
 		if entry.Flags&node.FlagPointer != 0 {
 			resolved, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
 			if err != nil {

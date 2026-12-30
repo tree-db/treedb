@@ -5738,3 +5738,271 @@ func TestCreateCollectionWithCommandWALWrappers_RejectPrivateStaging(t *testing.
 		})
 	}
 }
+
+func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T) {
+	// 1. Suppress private staging events on native updates and deletes even after
+	//    PrivateStagingLease.Release() removes the live manager name reservation.
+	t.Run("private_staging_native_update_delete_suppressed_after_lease_release", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, false)
+		defer cleanup()
+
+		watchCtx, cancelWatch := context.WithCancel(WithPrincipal(context.Background(), Principal{AllowBypass: true}))
+		defer cancelWatch()
+		cs, err := mgr.Watch(watchCtx, WatchOptions{BufferSize: 32})
+		if err != nil {
+			t.Fatalf("mgr.Watch: %v", err)
+		}
+		defer cs.Close()
+
+		privCol, _, existed, privLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+			Name:    "priv_emit_suppress",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		})
+		if err != nil || existed || privCol == nil || privLease == nil {
+			t.Fatalf("CreatePrivateStagingCollection = (%v, %v, %v, %v)", privCol, existed, privLease, err)
+		}
+		if _, err := privCol.Insert([]byte("k1"), []byte(`{"v":1,"tenant":"t1"}`)); err != nil {
+			t.Fatalf("privCol.Insert k1: %v", err)
+		}
+		if _, err := privCol.Insert([]byte("k2"), []byte(`{"v":2,"tenant":"t1"}`)); err != nil {
+			t.Fatalf("privCol.Insert k2: %v", err)
+		}
+		// Release the name reservation mid-operation (inside Update callback, after
+		// snapshot/tx open and before commit/emit) on one staging collection and
+		// inside DeleteDocumentIf predicate on a second staging collection:
+		// collection-level emitters must still suppress all update/delete events.
+		var releasedUpdate bool
+		if _, _, err := privCol.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+			if !releasedUpdate {
+				releasedUpdate = true
+				privLease.Release()
+			}
+			return []byte(`{"v":10,"tenant":"t1"}`), true, nil
+		}); err != nil {
+			t.Fatalf("privCol.Update k1: %v", err)
+		}
+
+		privColDel, _, existedDel, privLeaseDel, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+			Name:    "priv_emit_suppress_del",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		})
+		if err != nil || existedDel || privColDel == nil || privLeaseDel == nil {
+			t.Fatalf("CreatePrivateStagingCollection del = (%v, %v, %v, %v)", privColDel, existedDel, privLeaseDel, err)
+		}
+		if _, err := privColDel.Insert([]byte("d1"), []byte(`{"v":1,"tenant":"t1"}`)); err != nil {
+			t.Fatalf("privColDel.Insert d1: %v", err)
+		}
+		var releasedDel bool
+		if deleted, err := privColDel.DeleteDocumentIf([]byte("d1"), func([]byte) (bool, error) {
+			if !releasedDel {
+				releasedDel = true
+				privLeaseDel.Release()
+			}
+			return true, nil
+		}); err != nil || !deleted {
+			t.Fatalf("privColDel.DeleteDocumentIf d1 = (%v, %v), want (true, nil)", deleted, err)
+		}
+
+		// Emit a sentinel event on a public collection to flush change-stream ordering.
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "pub_sentinel",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection pub_sentinel: %v", err)
+		}
+		pubCol, _ := mgr.OpenCollection("pub_sentinel")
+		if _, err := pubCol.Insert([]byte("s1"), []byte(`{"ok":true}`)); err != nil {
+			t.Fatalf("pubCol.Insert: %v", err)
+		}
+
+		evCtx, cancelEv := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelEv()
+		ev, evErr := cs.Next(evCtx)
+		if evErr != nil {
+			t.Fatalf("timed out waiting for sentinel event: %v", evErr)
+		}
+		if ev.Collection != "pub_sentinel" {
+			t.Fatalf("private staging leaked change-stream event: %+v", ev)
+		}
+	})
+
+	// 2. Native TTL purge on an RLS collection preserves pre-images so each tenant
+	//    watcher receives ONLY its own expired document delete events.
+	t.Run("native_ttl_purge_rls_change_stream_priors", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, false)
+		defer cleanup()
+
+		expireSec := int64(1)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "ttl_rls_cs",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: []IndexDefinition{{
+				Name:               "idx_exp",
+				Field:              "exp",
+				ValueType:          IndexValueBSONOrderedV2,
+				ExpireAfterSeconds: &expireSec,
+			}},
+		}); err != nil {
+			t.Fatalf("CreateCollection ttl_rls_cs: %v", err)
+		}
+		mgr.SetCollectionRLSPolicy("ttl_rls_cs", RLSPolicy{Enabled: true, TenantField: "tenant"})
+
+		col, err := mgr.OpenCollection("ttl_rls_cs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		oldTS := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+		ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant_a"})
+		ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tenant_b"})
+		if _, err := col.InsertContext(ctxA, []byte("doc_a"), []byte(fmt.Sprintf(`{"tenant":"tenant_a","exp":%q}`, oldTS))); err != nil {
+			t.Fatalf("Insert doc_a: %v", err)
+		}
+		if _, err := col.InsertContext(ctxB, []byte("doc_b"), []byte(fmt.Sprintf(`{"tenant":"tenant_b","exp":%q}`, oldTS))); err != nil {
+			t.Fatalf("Insert doc_b: %v", err)
+		}
+
+		wCtxA, cancelA := context.WithCancel(ctxA)
+		defer cancelA()
+		wCtxB, cancelB := context.WithCancel(ctxB)
+		defer cancelB()
+		csA, err := mgr.Watch(wCtxA, WatchOptions{Collection: "ttl_rls_cs", BufferSize: 16})
+		if err != nil {
+			t.Fatalf("Watch A: %v", err)
+		}
+		defer csA.Close()
+		csB, err := mgr.Watch(wCtxB, WatchOptions{Collection: "ttl_rls_cs", BufferSize: 16})
+		if err != nil {
+			t.Fatalf("Watch B: %v", err)
+		}
+		defer csB.Close()
+
+		purgeCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+		stats, err := col.PurgeExpiredTTL(purgeCtx, time.Now().UTC(), 100)
+		if err != nil || stats.DocsDeleted != 2 {
+			t.Fatalf("PurgeExpiredTTL = (%+v, %v), want DocsDeleted=2", stats, err)
+		}
+
+		evCtxA, cancelEvA := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelEvA()
+		evA, errA := csA.Next(evCtxA)
+		if errA != nil {
+			t.Fatalf("tenant_a missed its expired TTL delete event: %v", errA)
+		}
+		if evA.OperationType != ChangeOpDelete || string(evA.DocumentID) != "doc_a" {
+			t.Fatalf("tenant_a got unexpected event: op=%s id=%q", evA.OperationType, evA.DocumentID)
+		}
+		evCtxB, cancelEvB := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelEvB()
+		evB, errB := csB.Next(evCtxB)
+		if errB != nil {
+			t.Fatalf("tenant_b missed its expired TTL delete event: %v", errB)
+		}
+		if evB.OperationType != ChangeOpDelete || string(evB.DocumentID) != "doc_b" {
+			t.Fatalf("tenant_b got unexpected event: op=%s id=%q", evB.OperationType, evB.DocumentID)
+		}
+		if extra, ok, exErr := csA.TryNext(); exErr != nil || ok {
+			t.Fatalf("tenant_a leaked cross-tenant event: ev=%+v ok=%v err=%v", extra, ok, exErr)
+		}
+	})
+
+	// 3. RLS delete pre-images are retained even when a change-stream watch activates
+	//    between reading the row and entering the change-stream commit boundary.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("rls_delete_watch_activates_mid_mutation_"+mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "rls_mid_watch_" + mode,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			colName := "rls_mid_watch_" + mode
+			mgr.SetCollectionRLSPolicy(colName, RLSPolicy{Enabled: true, TenantField: "tenant"})
+			col, _ := mgr.OpenCollection(colName)
+			ctxA := WithPrincipal(context.Background(), Principal{TenantID: "ta"})
+			if _, err := col.InsertContext(ctxA, []byte("s1"), []byte(`{"tenant":"ta","v":1}`)); err != nil {
+				t.Fatalf("Insert s1: %v", err)
+			}
+			if _, err := col.InsertContext(ctxA, []byte("b1"), []byte(`{"tenant":"ta","v":2}`)); err != nil {
+				t.Fatalf("Insert b1: %v", err)
+			}
+
+			// Single delete: activate watcher AFTER Delete starts (inside predicate)
+			// when changeStreamEnabled() was false at entry.
+			var csSingle *ChangeStream
+			var cancelSingle context.CancelFunc
+			deleted, err := col.deleteDocumentIfUnchecked([]byte("s1"), func(doc []byte) (bool, error) {
+				if csSingle == nil {
+					var wCtx context.Context
+					wCtx, cancelSingle = context.WithCancel(ctxA)
+					var wErr error
+					csSingle, wErr = mgr.Watch(wCtx, WatchOptions{Collection: colName, BufferSize: 16})
+					if wErr != nil {
+						return false, wErr
+					}
+				}
+				return true, nil
+			})
+			if cancelSingle != nil {
+				defer cancelSingle()
+			}
+			if csSingle != nil {
+				defer csSingle.Close()
+			}
+			if err != nil || !deleted {
+				t.Fatalf("DeleteDocumentIf s1 = (%v, %v), want (true, nil)", deleted, err)
+			}
+			evCtx1, cancelEv1 := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancelEv1()
+			ev1, err1 := csSingle.Next(evCtx1)
+			if err1 != nil {
+				t.Fatalf("single delete missed RLS event when watch activated mid-mutation: %v", err1)
+			}
+			if ev1.OperationType != ChangeOpDelete || string(ev1.DocumentID) != "s1" {
+				t.Fatalf("single delete mid-watch event = %+v, want delete s1", ev1)
+			}
+			csSingle.Close()
+			cancelSingle()
+
+			// Batch delete: activate watcher inside batch predicate when no watcher existed at entry.
+			var csBatch *ChangeStream
+			var cancelBatch context.CancelFunc
+			cnt, err := col.deleteBatchUncheckedWithPredicate([][]byte{[]byte("b1")}, func(doc []byte) (bool, error) {
+				if csBatch == nil {
+					var wCtx context.Context
+					wCtx, cancelBatch = context.WithCancel(ctxA)
+					var wErr error
+					csBatch, wErr = mgr.Watch(wCtx, WatchOptions{Collection: colName, BufferSize: 16})
+					if wErr != nil {
+						return false, wErr
+					}
+				}
+				return true, nil
+			})
+			if cancelBatch != nil {
+				defer cancelBatch()
+			}
+			if csBatch != nil {
+				defer csBatch.Close()
+			}
+			if err != nil || cnt != 1 {
+				t.Fatalf("deleteBatchUncheckedWithPredicate b1 = (%d, %v), want (1, nil)", cnt, err)
+			}
+			evCtx2, cancelEv2 := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancelEv2()
+			ev2, err2 := csBatch.Next(evCtx2)
+			if err2 != nil {
+				t.Fatalf("batch delete missed RLS event when watch activated mid-mutation: %v", err2)
+			}
+			if ev2.OperationType != ChangeOpDelete || string(ev2.DocumentID) != "b1" {
+				t.Fatalf("batch delete mid-watch event = %+v, want delete b1", ev2)
+			}
+		})
+	}
+}

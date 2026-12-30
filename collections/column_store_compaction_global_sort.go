@@ -232,13 +232,32 @@ func unescapeGlobalSortMountInfoPath(s string) string {
 	return b.String()
 }
 
+func splitASCIIFields(s string) []string {
+	var fields []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+			i++
+		}
+		fields = append(fields, s[start:i])
+	}
+	return fields
+}
+
 func parseGlobalSortCgroupMounts(raw string) (v2Mounts, v1MemMounts []globalSortCgroupMount) {
 	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.Trim(line, " \t\r")
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := splitASCIIFields(line)
 		if len(fields) < 7 {
 			continue
 		}
@@ -6087,6 +6106,26 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	return s.rawBuf, true, nil
 }
 
+func (s *globalSortSpillStream) retainedBufferBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	total := saturatingAddInt64(int64(cap(s.rawBuf)), int64(cap(s.compBuf)))
+	if s.br != nil {
+		total = saturatingAddInt64(total, int64(s.br.Size()))
+	}
+	return total
+}
+
+func (s *globalSortSpillStream) releaseBuffers() {
+	if s == nil {
+		return
+	}
+	s.rawBuf = nil
+	s.compBuf = nil
+	s.br = nil
+}
+
 func (s *globalSortSpillStream) close() error {
 	if s == nil {
 		return nil
@@ -6110,9 +6149,17 @@ type externalRunCursor struct {
 	stream        *globalSortSpillStream
 	cols          []ColumnStoreColumn
 	chunk         *compactSortBucket
+	chunkGen      uint64
 	pos           int
 	curKey        []globalSortKeyAtom
 	decodeScratch globalSortSpillDecodeScratch
+}
+
+func (rc *externalRunCursor) retainedBytes() int64 {
+	if rc == nil {
+		return 0
+	}
+	return saturatingAddInt64(rc.chunk.capacityBytes(), rc.stream.retainedBufferBytes())
 }
 
 func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
@@ -6124,8 +6171,11 @@ func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
 		}
 		if !ok {
 			_ = rc.stream.close()
+			rc.stream.releaseBuffers()
 			_ = os.Remove(rc.path)
 			rc.chunk = nil
+			rc.decodeScratch = globalSortSpillDecodeScratch{}
+			rc.chunkGen++
 			return false, nil
 		}
 		if rc.chunk == nil {
@@ -6137,6 +6187,7 @@ func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
 			return false, err
 		}
 		rc.chunk.sealDictionaries()
+		rc.chunkGen++
 		rc.pos = 0
 	}
 	if len(rc.curKey) != len(sortColIdxInAll) {
@@ -6158,7 +6209,10 @@ func (rc *externalRunCursor) closeAndRemove() {
 	}
 	if rc.stream != nil {
 		_ = rc.stream.close()
+		rc.stream.releaseBuffers()
 	}
+	rc.chunk = nil
+	rc.decodeScratch = globalSortSpillDecodeScratch{}
 	if rc.path != "" {
 		_ = os.Remove(rc.path)
 	}
@@ -6210,6 +6264,9 @@ func mergeExternalRunBatchToRunFile(
 			rc.closeAndRemove()
 		}
 	}()
+	var cursorBytes int64
+	cursorCaps := make([]int64, 0, len(batchPaths))
+	cursorIndex := make(map[*externalRunCursor]int, len(batchPaths))
 	h := &externalRunMergeHeap{sortDirs: sortDirs}
 	for _, rp := range batchPaths {
 		rs, err := openGlobalSortSpillStream(rp)
@@ -6227,6 +6284,11 @@ func mergeExternalRunBatchToRunFile(
 		if err != nil {
 			return err
 		}
+		cIdx := len(cursorCaps)
+		cCap := rc.retainedBytes()
+		cursorCaps = append(cursorCaps, cCap)
+		cursorIndex[rc] = cIdx
+		cursorBytes = saturatingAddInt64(cursorBytes, cCap)
 		if hasRow {
 			heap.Push(h, rc)
 		}
@@ -6272,6 +6334,13 @@ func mergeExternalRunBatchToRunFile(
 		return nil
 	}
 
+	minUsefulChunkRows := chunkRows
+	if minUsefulChunkRows > 64 {
+		minUsefulChunkRows = 64
+	}
+	if minUsefulChunkRows < 1 {
+		minUsefulChunkRows = 1
+	}
 	for h.Len() > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -6280,14 +6349,40 @@ func mergeExternalRunBatchToRunFile(
 		if err := chunkBucket.appendRowFrom(rc.chunk, rc.pos); err != nil {
 			return err
 		}
+		prevGen := rc.chunkGen
 		hasMore, err := rc.advance(sortColIdxInAll)
 		if err != nil {
 			return err
 		}
+		if rc.chunkGen != prevGen {
+			cIdx := cursorIndex[rc]
+			newCap := rc.retainedBytes()
+			cursorBytes -= cursorCaps[cIdx]
+			if cursorBytes < 0 {
+				cursorBytes = 0
+			}
+			cursorCaps[cIdx] = newCap
+			cursorBytes = saturatingAddInt64(cursorBytes, newCap)
+		}
 		if hasMore {
 			heap.Push(h, rc)
 		}
-		if chunkBucket.rows >= chunkRows || (chunkBucket.rows > 0 && memBudget > 0 && chunkBucket.estimatedBytes() >= memBudget) {
+		shouldFlush := chunkBucket.rows >= chunkRows
+		if !shouldFlush && chunkBucket.rows > 0 && memBudget > 0 {
+			outEst := chunkBucket.estimatedBytes()
+			if outEst >= memBudget {
+				shouldFlush = true
+			} else if chunkBucket.rows >= minUsefulChunkRows {
+				outRetained := chunkBucket.capacityBytes()
+				if outEst > outRetained {
+					outRetained = outEst
+				}
+				encBufCap := saturatingAddInt64(int64(cap(rawBuf)), int64(cap(compBuf)))
+				total := saturatingAddInt64(cursorBytes, saturatingAddInt64(outRetained, encBufCap))
+				shouldFlush = total >= memBudget
+			}
+		}
+		if shouldFlush {
 			if err := flushChunk(); err != nil {
 				return err
 			}
@@ -6429,7 +6524,15 @@ func processSpillBucketBounded(
 		}
 		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
 		emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
-		if memBudget > 0 && (memBudget == 1 || !compactSortBucketFitsBudget(curBucket.estimatedBytes(), 0, emitScratch, memBudget-1)) {
+		var sortScratch int64
+		if curBucket.rows > 1 {
+			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
+		}
+		retained := curBucket.capacityBytes()
+		if est := curBucket.estimatedBytes(); est > retained {
+			retained = est
+		}
+		if memBudget > 0 && curBucket.rows > 0 && (memBudget == 1 || !compactSortBucketFitsBudget(retained, sortScratch, emitScratch, memBudget-1)) {
 			if err := flushRun(); err != nil {
 				return err
 			}
@@ -6617,7 +6720,7 @@ func mergeSortedExternalRunsToParts(
 			return err
 		}
 		cIdx := len(cursorCaps)
-		cCap := rc.chunk.capacityBytes()
+		cCap := rc.retainedBytes()
 		cursorCaps = append(cursorCaps, cCap)
 		cursorIndex[rc] = cIdx
 		cursorBytes = saturatingAddInt64(cursorBytes, cCap)
@@ -6645,6 +6748,13 @@ func mergeSortedExternalRunsToParts(
 		return err
 	}
 
+	minUsefulBatchRows := targetRows
+	if minUsefulBatchRows > 64 {
+		minUsefulBatchRows = 64
+	}
+	if minUsefulBatchRows < 1 {
+		minUsefulBatchRows = 1
+	}
 	for h.Len() > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -6653,14 +6763,14 @@ func mergeSortedExternalRunsToParts(
 		if err := outBucket.appendRowFrom(rc.chunk, rc.pos); err != nil {
 			return err
 		}
-		prevChunk := rc.chunk
+		prevGen := rc.chunkGen
 		hasMore, err := rc.advance(sortColIdxInAll)
 		if err != nil {
 			return err
 		}
-		if rc.chunk != prevChunk {
+		if rc.chunkGen != prevGen {
 			cIdx := cursorIndex[rc]
-			newCap := rc.chunk.capacityBytes()
+			newCap := rc.retainedBytes()
 			cursorBytes -= cursorCaps[cIdx]
 			if cursorBytes < 0 {
 				cursorBytes = 0
@@ -6673,12 +6783,13 @@ func mergeSortedExternalRunsToParts(
 		}
 		shouldFlush := outBucket.rows >= targetRows
 		if !shouldFlush && outBucket.rows > 0 && memBudget > 0 {
-			if memBudget == 1 {
+			outEst := outBucket.estimatedBytes()
+			if outEst >= memBudget || memBudget == 1 {
 				shouldFlush = true
-			} else {
+			} else if outBucket.rows >= minUsefulBatchRows {
 				outRetained := outBucket.capacityBytes()
-				if est := outBucket.estimatedBytes(); est > outRetained {
-					outRetained = est
+				if outEst > outRetained {
+					outRetained = outEst
 				}
 				retained := saturatingAddInt64(curBucketCap, saturatingAddInt64(cursorBytes, outRetained))
 				emitScratch := estimateCompactSortBucketEmitStagingBytes(outBucket, outBucket.rows, hasDeclaredEmit)
@@ -8909,9 +9020,22 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			}
 			partBuf.resetRefs()
 			curBucket.recomputeEstimatedBytes()
-			if perWorkerBudget > 0 && curBucket.estimatedBytes() >= perWorkerBudget {
-				if err := flushDirectRun(); err != nil {
-					return err
+			if perWorkerBudget > 0 && curBucket.rows > 0 {
+				hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
+				emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+				emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
+				var sortScratch int64
+				if curBucket.rows > 1 {
+					sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
+				}
+				retained := curBucket.capacityBytes()
+				if est := curBucket.estimatedBytes(); est > retained {
+					retained = est
+				}
+				if perWorkerBudget == 1 || !compactSortBucketFitsBudget(retained, sortScratch, emitScratch, perWorkerBudget-1) {
+					if err := flushDirectRun(); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -8950,6 +9074,43 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			return nil
 		}
 		curBucket.sealDictionaries()
+		hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
+		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		var sortScratch int64
+		if curBucket.rows > 1 && curBucket.rows > splitThreshold {
+			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
+		}
+		retained := curBucket.capacityBytes()
+		if est := curBucket.estimatedBytes(); est > retained {
+			retained = est
+		}
+		emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
+		if perWorkerBudget > 0 && !compactSortBucketFitsBudget(retained, sortScratch, emitScratch, perWorkerBudget) {
+			if err := flushDirectRun(); err != nil {
+				return err
+			}
+			curBucket = nil
+			workerState.curBucket = nil
+			return mergeSortedExternalRunsToParts(
+				workCtx,
+				runPaths,
+				&cleanupRuns,
+				groupSpillDir,
+				groupIdx,
+				state.cfg.Columns,
+				rowAssetIdx,
+				sortColIdxInAll,
+				sortDirs,
+				targetRows,
+				runChunkRows,
+				perWorkerBudget,
+				externalMergeMaxFanIn,
+				externalMergeLimiter,
+				hasDeclaredEmit,
+				workerState,
+				emit,
+			)
+		}
 		if curBucket.rows > splitThreshold {
 			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 			if err != nil {

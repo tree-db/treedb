@@ -2749,6 +2749,17 @@ func TestDetectGlobalSortCgroupMemoryLimitBytes_MountInfoSubtree(t *testing.T) {
 		t.Fatalf("v2 trailing-space subtree limit=%d want %d (5 GiB)", got, int64(5<<30))
 	}
 
+	// Literal Unicode non-breaking space (\u00a0) in mount point must not split mountinfo fields.
+	v2NBSP := map[string]string{
+		"/proc/self/mountinfo":                "42 29 0:26 /tenant /sys/fs/cg\u00a0roup rw - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":                   "0::/tenant/job\n",
+		"/sys/fs/cg\u00a0roup/memory.max":     "max\n",
+		"/sys/fs/cg\u00a0roup/job/memory.max": "4294967296\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2NBSP)); got != 4<<30 {
+		t.Fatalf("v2 NBSP mount point limit=%d want %d (4 GiB)", got, int64(4<<30))
+	}
+
 	// Fallback when /proc/self/mountinfo is unavailable still resolves root-/ cgroup v2 hierarchy.
 	v2Fallback := map[string]string{
 		"/proc/self/cgroup":                             "0::/kubepods.slice/pod1\n",
@@ -3034,5 +3045,53 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 	}
 	if mergeBatches < 2 {
 		t.Fatalf("expected external merge to flush early into >=2 batches under tight declared-emit budget, got %d", mergeBatches)
+	}
+
+	// 8. When merge cursors alone fill memBudget, final merge still batches output
+	// (does NOT degenerate into emitting 1 part per row).
+	satDir := t.TempDir()
+	var satRuns []string
+	for r := 0; r < 2; r++ {
+		rp := filepath.Join(satDir, fmt.Sprintf("sat_%d.spill", r))
+		if err := writeSortedExternalRunFile(rp, srcBucket, order, 128, &encScratch); err != nil {
+			t.Fatalf("write sat run %d: %v", r, err)
+		}
+		satRuns = append(satRuns, rp)
+	}
+	var satCleanup []string
+	var satBatches int
+	var satTotalRows int
+	satWS := newGlobalSortBucketWorkerState(cols)
+	if err := mergeSortedExternalRunsToParts(
+		context.Background(),
+		satRuns,
+		&satCleanup,
+		satDir,
+		0,
+		cols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		512,
+		128,
+		16 << 10, // holds >64 rows' outEst, yet far below cursor reader buffers (~2 MiB+)
+		4,
+		nil,
+		true,
+		satWS,
+		func(view *compactBucketRowView, _ *compactBucketBatchScratch) error {
+			satBatches++
+			satTotalRows += view.Len()
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("saturated mergeSortedExternalRunsToParts: %v", err)
+	}
+	if satTotalRows != 2*srcBucket.rows {
+		t.Fatalf("satTotalRows=%d want %d", satTotalRows, 2*srcBucket.rows)
+	}
+	// Must NOT emit 1 row per part (would be 1024 batches); minUsefulBatchRows=64 bounds this.
+	if satBatches > 2*(srcBucket.rows/64+1) {
+		t.Fatalf("saturated merge emitted too many tiny parts: satBatches=%d for %d rows", satBatches, satTotalRows)
 	}
 }

@@ -325,11 +325,14 @@ func TestGroupByTopKHugeLimitNoOverflow(t *testing.T) {
 		name   string
 		offset int
 		limit  int
+		maxMem int64
 		want   int
 	}{
 		{name: "limit_mul4_overflow", offset: 0, limit: 4611686018427387904, want: 1},
 		{name: "limit_max_int", offset: 0, limit: math.MaxInt, want: 1},
 		{name: "offset_plus_limit_overflow", offset: 1, limit: math.MaxInt, want: 0},
+		{name: "limit_max_int_bounded_mem", offset: 0, limit: math.MaxInt, maxMem: 64 << 20, want: 1},
+		{name: "limit_mul4_overflow_bounded_mem", offset: 0, limit: 4611686018427387904, maxMem: 16 << 20, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := QueryPlan{
@@ -341,7 +344,7 @@ func TestGroupByTopKHugeLimitNoOverflow(t *testing.T) {
 				Offset:  tc.offset,
 				Limit:   tc.limit,
 			}
-			cp, err := Compile(col, nil, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+			cp, err := Compile(col, nil, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: tc.maxMem})
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}

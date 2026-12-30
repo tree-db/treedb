@@ -524,6 +524,8 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.size = info.Size()
 	if w.fixed != nil {
 		w.size = w.fixed.logical
+	} else {
+		w.writtenFileBytes = info.Size()
 	}
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
@@ -1792,6 +1794,7 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 	preStoreIDSize := w.size
 	preStoreIDWritten := w.streamStoreIDWritten
 	preStoreIDStreamBytes := w.streamWrittenBytes
+	preFlushBuffered := int64(w.bw.Buffered())
 	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
@@ -1803,6 +1806,14 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 			w.size = preStoreIDSize
 			w.streamWrittenBytes = preStoreIDStreamBytes
 			w.streamStoreIDWritten = false
+		}
+		if preFlushBuffered > 0 {
+			// Also roll back previously buffered (un-flushed) frame bytes so
+			// poisonCommandBuffer never zero-extends past a short flush.
+			rollback := max(int64(0), preStoreIDSize-preFlushBuffered)
+			if rollback < w.size {
+				w.size = rollback
+			}
 		}
 		return err
 	}
@@ -1869,6 +1880,7 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 	preStoreIDSize := w.size
 	preStoreIDWritten := w.streamStoreIDWritten
 	preStoreIDStreamBytes := w.streamWrittenBytes
+	preFlushBuffered := int64(w.bw.Buffered())
 	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
@@ -1880,6 +1892,14 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 			w.size = preStoreIDSize
 			w.streamWrittenBytes = preStoreIDStreamBytes
 			w.streamStoreIDWritten = false
+		}
+		if preFlushBuffered > 0 {
+			// Also roll back previously buffered (un-flushed) frame bytes so
+			// poisonCommandBuffer never zero-extends past a short flush.
+			rollback := max(int64(0), preStoreIDSize-preFlushBuffered)
+			if rollback < w.size {
+				w.size = rollback
+			}
 		}
 		return err
 	}

@@ -6,6 +6,10 @@ import "os"
 
 const nativeWritevSupported = false
 
+// NativeWritevSupported reports whether this platform provides a native
+// scatter-gather writev syscall for stream-wave appends.
+func NativeWritevSupported() bool { return nativeWritevSupported }
+
 type writevStats struct {
 	syscalls uint64
 	bytes    uint64

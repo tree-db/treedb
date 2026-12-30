@@ -134,6 +134,13 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			}
 			return nil
 		})
+		if !NativeWritevSupported() {
+			if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 || jWave.owner.nextLSNValue(false) != 1 {
+				t.Fatalf("!unix expected ErrCommandWaveFallback with 0 LSNs consumed: res=%+v err=%v nextLSN=%d",
+					res, err, jWave.owner.nextLSNValue(false))
+			}
+			return
+		}
 		if err != nil {
 			t.Fatalf("AppendCommandWaveV2: %v", err)
 		}
@@ -198,6 +205,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("stream_iov_max_chunking", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		dir := t.TempDir()
 		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
 		defer func() { _ = j.Close() }()
@@ -239,6 +249,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("stream_partial_writev_truncates_and_poisons", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		dir := t.TempDir()
 		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
 		defer func() { _ = j.Close() }()
@@ -297,6 +310,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("pre_lsn_validation_and_fallbacks", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		dir := t.TempDir()
 		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{
 			SegmentTargetBytes: 1024,
@@ -395,6 +411,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("bulk_stream_mixed_wave_return_threshold_and_trailing_streak", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		if !FixedWALCreationSupported() {
 			t.Skip("fixed-container WAL unsupported on this platform")
 		}
@@ -490,6 +509,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("store_id_header_and_successor_prep_error_and_lookahead", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		// (a) StoreID header (24B) counted on fresh empty stream: two frames
 		//     whose encoded sizes total exactly SegmentTargetBytes must fall back.
 		sidDir := t.TempDir()
@@ -637,6 +659,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("nil_rawkv_payload_discards_caller_crc", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		dir := t.TempDir()
 		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
 		defer func() { _ = j.Close() }()
@@ -778,6 +803,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	})
 
 	t.Run("store_id_partial_flush_no_extend", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
 		dir := t.TempDir()
 		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{StoreID: 42})
 		path := j.Path()
@@ -815,6 +843,60 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		frames, err := ScanCommandFramesV2(path, Options{})
 		if err != nil {
 			t.Fatalf("ScanCommandFramesV2 after partial StoreID rollback: %v", err)
+		}
+		if len(frames) != 0 {
+			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
+		}
+	})
+
+	t.Run("pre_wave_short_flush_no_extend", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		path := j.Path()
+
+		// Inject a short writer beneath w.bw, then buffer a normal command frame
+		// (advancing w.size before bytes reach disk).
+		simErr := errors.New("simulated short pre-wave flush")
+		j.writer.bw = bufio.NewWriterSize(&partialStoreIDWriter{
+			f:     j.writer.f,
+			limit: 16,
+			err:   simErr,
+		}, 4096)
+		prior := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0]
+		priorEnv := prior.Env
+		priorEnv.LSN = 1
+		if err := j.writer.AppendCommandV2(priorEnv); err != nil {
+			t.Fatalf("buffer prior frame: %v", err)
+		}
+		if j.writer.bw.Buffered() == 0 || j.writer.size <= 0 {
+			t.Fatalf("expected prior frame buffered (buffered=%d size=%d)", j.writer.bw.Buffered(), j.writer.size)
+		}
+
+		items := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got res=%+v err=%v", simErr, res, err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("segment size = %d after short pre-wave flush, want 0 (must not zero-extend)", info.Size())
+		}
+		_ = j.Close()
+
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("reopen after short pre-wave flush rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after short pre-wave flush rollback: %v", err)
 		}
 		if len(frames) != 0 {
 			t.Fatalf("expected 0 recovered frames, got %d", len(frames))

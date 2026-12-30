@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -130,6 +131,12 @@ func TestAppendNativeWaveParticipants_PreLSNRejectAndRecoveryParity(t *testing.T
 		intents[i] = makeWaveTestIntent(t, d, fmt.Sprintf("ok-%02d", i))
 	}
 	rng, assigned, err = guard.AppendNativeWaveParticipants(intents, true, false)
+	if !commitlog.NativeWritevSupported() && !commitlog.FixedWALCreationSupported() {
+		if !errors.Is(err, commitlog.ErrCommandWaveFallback) || assigned != 0 || rng.First != 0 {
+			t.Fatalf("unsupported platform expected ErrCommandWaveFallback with assigned=0: rng=%+v assigned=%d err=%v", rng, assigned, err)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("AppendNativeWaveParticipants(m=%d): %v", m, err)
 	}

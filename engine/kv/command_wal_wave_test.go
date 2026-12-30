@@ -190,6 +190,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
 			return guard, nil
 		}
+		nativeWaveSupported := commitlog.NativeWritevSupported() || commitlog.FixedWALCreationSupported()
+		fbCalls := 0
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -214,9 +216,14 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 					recorded[idx] = r
 					return nil
 				},
-				AppendFrame: func(bool) (uint64, error) {
-					t.Fatalf("AppendFrame fallback must not execute for eligible vectored wave")
-					return 0, nil
+				AppendFrame: func(syncOrCap bool) (uint64, error) {
+					if nativeWaveSupported {
+						t.Fatalf("AppendFrame fallback must not execute for eligible vectored wave")
+					}
+					fbCalls++
+					r, err := guard.AppendNativeWaveParticipant(intent, true, syncOrCap)
+					recorded[idx] = r
+					return r.First, err
 				},
 			}
 		}
@@ -248,6 +255,12 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 
 		if assigned != m {
 			t.Fatalf("assigned = %d, want %d", assigned, m)
+		}
+		if nativeWaveSupported && fbCalls != 0 {
+			t.Fatalf("fbCalls = %d, want 0", fbCalls)
+		}
+		if !nativeWaveSupported && fbCalls != m {
+			t.Fatalf("unsupported platform expected fbCalls = %d, got %d", m, fbCalls)
 		}
 		for i := range members {
 			if members[i].Spare.Valid() {
@@ -306,7 +319,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			t.Fatalf("PrepareNativeCommandWAL(fb2): %v", err)
 		}
 		defer fbComp2.ReleaseNativeCommandWAL()
-		fbCalls := 0
+		fbCalls = 0
 		fbMembers := []backenddb.NativeCommandWALWaveMember{
 			{
 				Completion: fbComp,
@@ -385,6 +398,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
 			return guard, nil
 		}
+		nativeWaveSupported := commitlog.NativeWritevSupported() || commitlog.FixedWALCreationSupported()
+		fbCalls := 0
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, false)
 			if err != nil {
@@ -404,9 +419,14 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 					recorded[idx] = r
 					return nil
 				},
-				AppendFrame: func(bool) (uint64, error) {
-					t.Fatalf("all-relaxed wave must NOT fall back to AppendFrame")
-					return 0, nil
+				AppendFrame: func(syncOrCap bool) (uint64, error) {
+					if nativeWaveSupported {
+						t.Fatalf("all-relaxed wave must NOT fall back to AppendFrame")
+					}
+					fbCalls++
+					r, err := guard.AppendNativeWaveParticipant(intent, true, syncOrCap)
+					recorded[idx] = r
+					return r.First, err
 				},
 			}
 		}
@@ -431,6 +451,12 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		releaseWave()
 		if assigned != m {
 			t.Fatalf("assigned = %d, want %d", assigned, m)
+		}
+		if nativeWaveSupported && fbCalls != 0 {
+			t.Fatalf("fbCalls = %d, want 0", fbCalls)
+		}
+		if !nativeWaveSupported && fbCalls != m {
+			t.Fatalf("unsupported platform expected fbCalls = %d, got %d", m, fbCalls)
 		}
 		for i := 0; i < m; i++ {
 			want := backenddb.CommandWALLSNRange{First: firstLSN + uint64(i), Last: firstLSN + uint64(i)}
@@ -727,6 +753,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			heldGuard = g
 			return g, nil
 		}
+		nativeWaveSupported := commitlog.NativeWritevSupported() || commitlog.FixedWALCreationSupported()
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -751,9 +778,13 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 					recorded[idx] = r
 					return nil
 				},
-				AppendFrame: func(bool) (uint64, error) {
-					t.Fatalf("AppendFrame must not run when AcquireGuard succeeds")
-					return 0, nil
+				AppendFrame: func(syncOrCap bool) (uint64, error) {
+					if nativeWaveSupported {
+						t.Fatalf("AppendFrame must not run when AcquireGuard succeeds")
+					}
+					r, err := heldGuard.AppendNativeWaveParticipant(intent, true, syncOrCap)
+					recorded[idx] = r
+					return r.First, err
 				},
 			}
 		}
@@ -1101,7 +1132,8 @@ func BenchmarkNativeWaveCommandWALAppend(b *testing.B) {
 					if err != nil || assigned != m {
 						b.Fatalf("RegisterNativeCommandWALWave: assigned=%d err=%v", assigned, err)
 					}
-					if mode == "vectored" && m >= 2 && fbCalls != 0 {
+					nativeWaveSupported := commitlog.NativeWritevSupported() || commitlog.FixedWALCreationSupported()
+					if mode == "vectored" && m >= 2 && nativeWaveSupported && fbCalls != 0 {
 						b.Fatalf("vectored benchmark unexpectedly hit AppendFrame fallback (%d calls)", fbCalls)
 					}
 					// Reset pending wave state between iterations without fsyncing so

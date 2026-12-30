@@ -6372,5 +6372,134 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if shadowGot != "from_inner" {
 			t.Fatalf("LATERAL inner alias shadow got %q, want from_inner", shadowGot)
 		}
+
+		// 9. Autoreview 655726xxxx regressions (PRRT_kwDOWSOVKs7KXb5C, KXb5H, KXb5L):
+		//    - Indexed raw-doc scan respects MaxMemoryBytes even when residual returns 0 rows.
+		//    - Indexed foreign lookup reuses IncludeRawDoc without extra PrimaryDocsRead under exact MaxScanDocs.
+		//    - Primary BSON binary field colliding with join alias returns []byte (not $binary object).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_raw_budget",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_tag", Field: "tag", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_raw_budget: %v", err)
+		}
+		brbCol, _ := mgr.OpenCollection("ar_bson_raw_budget")
+		for i := 0; i < 4; i++ {
+			raw, _ := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(i + 1)},
+				{Key: "tag", Value: "big"},
+				{Key: "pad", Value: strings.Repeat("z", 16<<10)},
+			})
+			_, _ = brbCol.Insert([]byte(fmt.Sprintf("b%d", i)), raw)
+		}
+		rawBudgetPlan, err := query.Compile(brbCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_raw_budget",
+			Filter: query.And(
+				query.Eq(query.Field("tag"), query.Lit(query.StringValue("big"))),
+				query.Eq(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.id"))), query.Lit(query.Int64Value(9999))),
+			),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 24 << 10})
+		if err != nil {
+			t.Fatalf("compile rawBudgetPlan: %v", err)
+		}
+		if _, err := rawBudgetPlan.Execute(context.Background()); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("indexed raw-doc scan over MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// Indexed foreign lookup needing raw BSON slot fits exact MaxScanDocs (no double read).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_lkp_raw_lhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_lkp_raw_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_lkp_raw_rhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_k", Field: "k", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_lkp_raw_rhs: %v", err)
+		}
+		lrlCol, _ := mgr.OpenCollection("ar_lkp_raw_lhs")
+		lrrCol, _ := mgr.OpenCollection("ar_lkp_raw_rhs")
+		_, _ = lrlCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":"k1"}`))
+		rawLRR, _ := bson.Marshal(bson.D{
+			{Key: "k", Value: "k1"},
+			{Key: "when", Value: bson.DateTime(dtMs)},
+		})
+		_, _ = lrrCol.Insert([]byte("r1"), rawLRR)
+		exactScanDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxScanDocs(2))
+		defer func() { _ = exactScanDB.Close() }()
+		var gotLkpWhen int64
+		if err := exactScanDB.QueryRow(`
+			SELECT JSON_EXTRACT(r, '$.when')
+			FROM ar_lkp_raw_lhs AS l
+			JOIN ar_lkp_raw_rhs AS r ON l.fk = r.k
+		`).Scan(&gotLkpWhen); err != nil {
+			t.Fatalf("indexed lookup raw BSON slot (full obj) with exact MaxScanDocs=2 failed (double read?): %v", err)
+		}
+		if gotLkpWhen != dtMs {
+			t.Fatalf("indexed lookup raw BSON slot got %d, want %d", gotLkpWhen, dtMs)
+		}
+		var gotLkpK string
+		if err := exactScanDB.QueryRow(`
+			SELECT r.k, JSON_EXTRACT(r, '$.when')
+			FROM ar_lkp_raw_lhs AS l
+			JOIN ar_lkp_raw_rhs AS r ON l.fk = r.k
+		`).Scan(&gotLkpK, &gotLkpWhen); err != nil {
+			t.Fatalf("indexed lookup raw BSON slot (projected) with exact MaxScanDocs=2 failed (double read?): %v", err)
+		}
+		if gotLkpK != "k1" || gotLkpWhen != dtMs {
+			t.Fatalf("indexed lookup projected raw BSON slot got (%q, %d), want (k1, %d)", gotLkpK, gotLkpWhen, dtMs)
+		}
+
+		// Primary BSON binary field colliding with join alias returns []byte (matching non-collision read).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bin_col_lhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bin_col_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bin_col_rhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bin_col_rhs: %v", err)
+		}
+		bclCol, _ := mgr.OpenCollection("ar_bin_col_lhs")
+		bcrCol, _ := mgr.OpenCollection("ar_bin_col_rhs")
+		wantBytes := []byte{0xde, 0xad, 0xbe, 0xef}
+		rawBCL, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "rhs", Value: bson.D{{Key: "payload", Value: bson.Binary{Subtype: 0x00, Data: wantBytes}}}},
+		})
+		_, _ = bclCol.Insert([]byte("b1"), rawBCL)
+		_, _ = bcrCol.Insert([]byte("r1"), []byte(`{"id":1}`))
+		var plainBin, collBin []byte
+		if err := db.QueryRow(`SELECT public.rhs.payload FROM ar_bin_col_lhs AS public`).Scan(&plainBin); err != nil {
+			t.Fatalf("plain BSON binary select: %v", err)
+		}
+		if err := db.QueryRow(`SELECT public.rhs.payload FROM ar_bin_col_lhs AS public JOIN ar_bin_col_rhs AS rhs ON public.id = rhs.id`).Scan(&collBin); err != nil {
+			t.Fatalf("alias-collision BSON binary select: %v", err)
+		}
+		if !bytes.Equal(plainBin, wantBytes) || !bytes.Equal(collBin, wantBytes) {
+			t.Fatalf("BSON binary field mismatch: plain=%x collision=%x want=%x", plainBin, collBin, wantBytes)
+		}
 	})
 }

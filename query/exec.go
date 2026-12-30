@@ -2245,6 +2245,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	combinator collections.IndexedPredicateCombinator,
 	residual bool,
 ) ([]Row, error) {
+	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	orderSatisfiedByID := cp.orderByMatchesPrimaryKeyAsc()
 	req := collections.IndexedRowQueryRequest{
 		Predicates:    preds,
@@ -2252,19 +2253,37 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		ProjectFields: cp.projectedFields,
 		IncludeRawDoc: cp.scanNeedsRawDoc,
 	}
+	if req.IncludeRawDoc && maxMem > 0 {
+		req.MaxRawDocBytes = maxMem
+	}
 	if !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
 		req.Offset = cp.plan.Offset
 		req.Limit = cp.plan.Limit
 	}
 	res, err := cp.col.QueryRowsWithIndexes(ctx, req)
 	if err != nil {
+		if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			return nil, ErrMemoryLimitExceeded
+		}
 		return nil, err
 	}
 	stats.IndexCandidates = res.Diagnostics.IndexCandidates
 	stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
 	stats.RowsExamined = res.Diagnostics.RowsFetched
 
-	maxMem := cp.opts.effectiveMaxMemoryBytes()
+	var retainedRawBytes int64
+	if req.IncludeRawDoc {
+		for i := range res.Rows {
+			retainedRawBytes += int64(len(res.Rows[i].RawDoc))
+		}
+	}
+	releaseRowRawDoc := func(i int) {
+		if req.IncludeRawDoc && len(res.Rows[i].RawDoc) > 0 {
+			retainedRawBytes -= int64(len(res.Rows[i].RawDoc))
+			res.Rows[i].RawDoc = nil
+		}
+	}
+
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
 	scratch.EnsureTuple(cp.totalRowSlots)
@@ -2374,6 +2393,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					return nil, err
 				}
 				if !ok {
+					releaseRowRawDoc(i)
 					scratch.RowArena.Reset()
 					continue
 				}
@@ -2388,6 +2408,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			if err := tbl.UpdateRow(scratch.Tuple, meta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
 				return nil, err
 			}
+			releaseRowRawDoc(i)
 			scratch.RowArena.Reset()
 		}
 		stats.GroupsCreated = int64(len(tbl.entries))
@@ -2543,12 +2564,14 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					return nil, err
 				}
 				if !ok {
+					releaseRowRawDoc(i)
 					scratch.RowArena.Reset()
 					continue
 				}
 			}
 			if offsetRemaining > 0 {
 				offsetRemaining--
+				releaseRowRawDoc(i)
 				scratch.RowArena.Reset()
 				continue
 			}
@@ -2594,8 +2617,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					rowBytes += ValueApproxBytes(vals[pi])
 				}
 			}
+			releaseRowRawDoc(i)
 			outMem += rowBytes
-			if maxMem > 0 && outMem > maxMem {
+			if maxMem > 0 && outMem+retainedRawBytes > maxMem {
 				return nil, ErrMemoryLimitExceeded
 			}
 			var rowID []byte

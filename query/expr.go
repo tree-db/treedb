@@ -1528,6 +1528,42 @@ func convertResolvedRawBSONValue(cur bsoncore.Value, suffix []string, arena *Byt
 	return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 }
 
+func extractRawBSONLiteralKeys(rawDoc []byte, keys []string, arena *ByteArena, mongoMode bool) (Value, error) {
+	if len(rawDoc) == 0 {
+		return NullValue(), nil
+	}
+	if err := bson.Raw(rawDoc).Validate(); err != nil {
+		return Value{}, err
+	}
+	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	for _, k := range keys {
+		switch cur.Type {
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err := bsoncore.Document(cur.Data).LookupErr(k)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = rv
+		case bsoncore.TypeArray:
+			if len(k) < 3 || k[0] != '[' || k[len(k)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(k[1 : len(k)-1])
+			if err != nil || idx < 0 {
+				return NullValue(), nil
+			}
+			el, err := bsoncore.Array(cur.Data).IndexErr(uint(idx))
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = el
+		default:
+			return NullValue(), nil
+		}
+	}
+	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+}
+
 func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mongoMode bool) (Value, error) {
 	if len(rawDoc) == 0 {
 		return NullValue(), nil
@@ -3405,6 +3441,24 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 	case fnJSONExtractKeys, fnJSONExtractKeysStrict, fnJSONExtractKeysBaseJSON:
 		if len(ce.args) < 2 {
 			return NullValue(), nil
+		}
+		if ce.fn == fnJSONExtractKeysStrict && ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc &&
+			meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			keys := ce.jsonPath
+			if len(keys) == 0 {
+				keys = make([]string, 0, len(ce.args)-1)
+				for _, a := range ce.args[1:] {
+					kv, err := a.Eval(tuple, meta, arena, semantics)
+					if err != nil {
+						return Value{}, err
+					}
+					if kv.IsNullOrMissing() {
+						return NullValue(), nil
+					}
+					keys = append(keys, kv.AsString())
+				}
+			}
+			return extractRawBSONLiteralKeys(meta.Document, keys, arena, semantics == NullSemanticsMongo)
 		}
 		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 		if err != nil {

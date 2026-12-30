@@ -996,6 +996,15 @@ func (cp *CompiledPlan) applyLookup(
 			for i := start; i < end; i++ {
 				batchVals[i-start] = ValueToAny(uniqueKeys[i])
 			}
+			includeRawDoc := needFullObj || needAnyRaw
+			var maxRawBytes int64
+			if includeRawDoc && maxMem > 0 {
+				rem := maxMem - memUsed
+				if rem <= 0 {
+					return nil, ErrMemoryLimitExceeded
+				}
+				maxRawBytes = rem
+			}
 			res, err := foreignView.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{
 					{
@@ -1004,9 +1013,14 @@ func (cp *CompiledPlan) applyLookup(
 						Values:    batchVals,
 					},
 				},
-				ProjectFields: reqFields,
+				ProjectFields:  reqFields,
+				IncludeRawDoc:  includeRawDoc,
+				MaxRawDocBytes: maxRawBytes,
 			})
 			if err != nil {
+				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+					return nil, ErrMemoryLimitExceeded
+				}
 				return nil, err
 			}
 			stats.IndexCandidates += res.Diagnostics.IndexCandidates
@@ -1014,13 +1028,20 @@ func (cp *CompiledPlan) applyLookup(
 			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
 				return nil, ErrScanLimitExceeded
 			}
-			for _, r := range res.Rows {
+			for ri, r := range res.Rows {
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
 				var rawObj Value
 				if !needFullObj {
 					var docLoaded, docFound bool
 					var rowFmt collections.DocumentFormat
+					var docBytes []byte
+					if includeRawDoc && len(r.RawDoc) > 0 {
+						docBytes = r.RawDoc
+						rowFmt = r.DocFormat
+						docLoaded = true
+						docFound = true
+					}
 					if foreignRLSEnforced {
 						allowed := true
 						needFullRLSCheck := false
@@ -1036,19 +1057,22 @@ func (cp *CompiledPlan) applyLookup(
 							}
 						}
 						if needFullRLSCheck {
-							scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
-							if err != nil {
-								return nil, err
+							if !docLoaded {
+								scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+								if err != nil {
+									return nil, err
+								}
+								stats.PrimaryDocsRead++
+								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+									return nil, ErrScanLimitExceeded
+								}
+								docBytes = scratch.DocBuf
+								docLoaded = true
 							}
-							stats.PrimaryDocsRead++
-							if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
-								return nil, ErrScanLimitExceeded
-							}
-							docLoaded = true
 							if !docFound {
 								allowed = false
 							} else {
-								checkDoc := scratch.DocBuf
+								checkDoc := docBytes
 								if rowFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 									var matErr error
 									checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
@@ -1064,6 +1088,7 @@ func (cp *CompiledPlan) applyLookup(
 							}
 						}
 						if !allowed {
+							res.Rows[ri].RawDoc = nil
 							scratch.RowArena.Reset()
 							continue
 						}
@@ -1081,10 +1106,11 @@ func (cp *CompiledPlan) applyLookup(
 								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
 									return nil, ErrScanLimitExceeded
 								}
+								docBytes = scratch.DocBuf
 								docLoaded = true
 							}
-							if docFound && len(scratch.DocBuf) > 0 {
-								fv, err = extractLookupStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+							if docFound && len(docBytes) > 0 {
+								fv, err = extractLookupStructuredFieldValue(rowFmt, docBytes, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
 									return nil, err
 								}
@@ -1108,14 +1134,16 @@ func (cp *CompiledPlan) applyLookup(
 								return nil, err
 							}
 							stats.PrimaryDocsRead++
+							docBytes = scratch.DocBuf
 							docLoaded = true
 						}
 						if !docFound {
+							res.Rows[ri].RawDoc = nil
 							scratch.RowArena.Reset()
 							continue
 						}
 						if needRawDoc {
-							rawObj, err = decodeLookupRawDoc(rowFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if err != nil {
 								return nil, err
 							}
@@ -1123,31 +1151,43 @@ func (cp *CompiledPlan) applyLookup(
 								stats.FullDocsMaterialized++
 							}
 						}
-						if needRawBSONDoc && rowFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
-							rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
+						if needRawBSONDoc && rowFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
+							rawBSONVal = BytesValue(bytes.Clone(docBytes))
 						}
 					}
+					res.Rows[ri].RawDoc = nil
 					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
 						return nil, err
 					}
 					scratch.RowArena.Reset()
 					continue
 				} else {
-					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
-						return nil, ErrScanLimitExceeded
+					var (
+						found    bool
+						docFmt   collections.DocumentFormat
+						docBytes []byte
+					)
+					if includeRawDoc && len(r.RawDoc) > 0 {
+						docBytes = r.RawDoc
+						docFmt = r.DocFormat
+						found = true
+					} else {
+						if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+							return nil, ErrScanLimitExceeded
+						}
+						scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+						if err != nil {
+							return nil, err
+						}
+						stats.PrimaryDocsRead++
+						docBytes = scratch.DocBuf
 					}
-					var found bool
-					var docFmt collections.DocumentFormat
-					scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
-					if err != nil {
-						return nil, err
-					}
-					stats.PrimaryDocsRead++
 					if !found {
+						res.Rows[ri].RawDoc = nil
 						continue
 					}
 					if foreignRLSEnforced {
-						checkDoc := scratch.DocBuf
+						checkDoc := docBytes
 						if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 							var matErr error
 							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
@@ -1160,24 +1200,26 @@ func (cp *CompiledPlan) applyLookup(
 							return nil, rlsErr
 						}
 						if !allowed {
+							res.Rows[ri].RawDoc = nil
 							scratch.RowArena.Reset()
 							continue
 						}
 					}
-					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					obj, err = decodeDocumentAsObject(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
 					if needRawDoc {
-						rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						rawObj, err = decodeLookupRawDoc(docFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
 					}
 					rawBSONVal := NullValue()
-					if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
-						rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
+					if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
+						rawBSONVal = BytesValue(bytes.Clone(docBytes))
 					}
+					res.Rows[ri].RawDoc = nil
 					stats.FullDocsMaterialized++
 					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
 						return nil, err

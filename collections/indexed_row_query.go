@@ -136,6 +136,10 @@ func UnionSortedDocIDSets(sets ...SortedDocIDSet) SortedDocIDSet {
 	return NewSortedDocIDSet(all)
 }
 
+// ErrIndexedRawDocBudgetExceeded is returned by QueryRowsWithIndexes when
+// retaining requested raw document copies exceeds IndexedRowQueryRequest.MaxRawDocBytes.
+var ErrIndexedRawDocBudgetExceeded = errors.New("collections: indexed raw-document budget exceeded")
+
 // IndexedRowQueryRequest configures Collection.QueryRowsWithIndexes.
 type IndexedRowQueryRequest struct {
 	Predicates     []IndexedScalarPredicate
@@ -146,6 +150,7 @@ type IndexedRowQueryRequest struct {
 	Offset         int
 	Limit          int // 0 = unlimited
 	IncludeRawDoc  bool
+	MaxRawDocBytes int64 // 0 = unlimited; caps total retained RawDoc bytes when IncludeRawDoc is true
 }
 
 // IndexedRowResult holds one projected row returned by QueryRowsWithIndexes.
@@ -1053,6 +1058,7 @@ func projectResolvedPrimaryDocs(
 	for i, f := range req.ProjectFields {
 		outSlots[i] = fieldToSlot[f]
 	}
+	var rawDocBytes int64
 
 	for _, doc := range docs {
 		if req.Limit > 0 && len(res.Rows) >= req.Limit {
@@ -1121,6 +1127,10 @@ func projectResolvedPrimaryDocs(
 			Values: rowVals,
 		}
 		if req.IncludeRawDoc {
+			rawDocBytes += int64(len(doc.rawDoc))
+			if req.MaxRawDocBytes > 0 && rawDocBytes > req.MaxRawDocBytes {
+				return res, nil, ErrIndexedRawDocBudgetExceeded
+			}
 			row.RawDoc = bytes.Clone(doc.rawDoc)
 			row.DocFormat = docFmt
 		}

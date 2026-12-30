@@ -546,13 +546,14 @@ func TestDeltaRebase_DocEngineWhereGuardWaitForFundingCommit(t *testing.T) {
 		t.Fatalf("INSERT: %v", err)
 	}
 
-	// Verify a guarded UPDATE that fails on snapshot waits for an in-flight
-	// funding commit and then succeeds on the refreshed document.
+	// Verify a guarded point UPDATE stays within the initial qualifying set
+	// (matching ordinary UPDATE ... RETURNING semantics): while txFund holds
+	// uncommitted balance=50, txDebit sees balance=0 and affects 0 rows
+	// without waiting or holding a lock (with or without RETURNING).
 	txFund, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatalf("BeginTx fund: %v", err)
 	}
-	// Take an explicit row lock in txFund so txDebit's LockKeyForReadCommittedRefresh waits.
 	if _, err := txFund.ExecContext(ctx, `UPDATE accounts SET balance = 50 WHERE id = 1`); err != nil {
 		_ = txFund.Rollback()
 		t.Fatalf("txFund UPDATE: %v", err)
@@ -563,54 +564,48 @@ func TestDeltaRebase_DocEngineWhereGuardWaitForFundingCommit(t *testing.T) {
 		_ = txFund.Rollback()
 		t.Fatalf("BeginTx debit: %v", err)
 	}
-	// Establish txDebit's initial snapshot seeing balance = 0.
-	var seen int64
-	if err := txDebit.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&seen); err != nil {
+	res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
+	if err != nil {
 		_ = txFund.Rollback()
 		_ = txDebit.Rollback()
-		t.Fatalf("txDebit SELECT: %v", err)
+		t.Fatalf("txDebit Exec: %v", err)
 	}
-	if seen != 0 {
+	if n, err := res.RowsAffected(); err != nil || n != 0 {
 		_ = txFund.Rollback()
 		_ = txDebit.Rollback()
-		t.Fatalf("txDebit initial balance = %d, want 0", seen)
+		t.Fatalf("txDebit RowsAffected = %d err=%v, want 0, nil", n, err)
+	}
+	// Confirm RETURNING agrees (0 rows).
+	rows, err := txDebit.QueryContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10 RETURNING id`)
+	if err != nil {
+		_ = txFund.Rollback()
+		_ = txDebit.Rollback()
+		t.Fatalf("txDebit RETURNING: %v", err)
+	}
+	retCount := 0
+	for rows.Next() {
+		retCount++
+	}
+	_ = rows.Close()
+	if retCount != 0 {
+		_ = txFund.Rollback()
+		_ = txDebit.Rollback()
+		t.Fatalf("txDebit RETURNING count = %d, want 0", retCount)
 	}
 
-	done := make(chan error, 1)
-	var affected atomic.Int64
-	go func() {
-		res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
-		if err != nil {
-			_ = txDebit.Rollback()
-			done <- err
-			return
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			_ = txDebit.Rollback()
-			done <- err
-			return
-		}
-		affected.Store(n)
-		done <- txDebit.Commit()
-	}()
-
-	time.Sleep(50 * time.Millisecond)
 	if err := txFund.Commit(); err != nil {
+		_ = txDebit.Rollback()
 		t.Fatalf("txFund Commit: %v", err)
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("txDebit failed: %v", err)
-	}
-	if affected.Load() != 1 {
-		t.Fatalf("txDebit RowsAffected = %d, want 1", affected.Load())
+	if err := txDebit.Commit(); err != nil {
+		t.Fatalf("txDebit Commit: %v", err)
 	}
 	var finalBal int64
 	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&finalBal); err != nil {
 		t.Fatalf("SELECT final balance: %v", err)
 	}
-	if finalBal != 40 {
-		t.Fatalf("final balance = %d, want 40", finalBal)
+	if finalBal != 50 {
+		t.Fatalf("final balance = %d, want 50", finalBal)
 	}
 }
 
@@ -796,47 +791,25 @@ func TestDeltaRebase_WhereGuardReleasesTempRefreshLock(t *testing.T) {
 		t.Fatalf("BeginTx debit: %v", err)
 	}
 	defer func() { _ = txDebit.Rollback() }()
-	var seen int64
-	if err := txDebit.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&seen); err != nil {
+	// Run synchronously while txFund holds uncommitted writes: txDebit sees
+	// balance=0, rejects the row within its initial qualifying set (0 rows
+	// affected), and retains no lock on id=1.
+	res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
+	if err != nil {
 		_ = txFund.Rollback()
-		t.Fatalf("txDebit SELECT: %v", err)
+		t.Fatalf("txDebit Exec: %v", err)
 	}
-	if seen != 0 {
+	if n, err := res.RowsAffected(); err != nil || n != 0 {
 		_ = txFund.Rollback()
-		t.Fatalf("txDebit initial balance = %d, want 0", seen)
+		t.Fatalf("txDebit RowsAffected = %d err=%v, want 0, nil", n, err)
 	}
 
-	execDone := make(chan error, 1)
-	var affected atomic.Int64
-	go func() {
-		res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
-		if err != nil {
-			execDone <- err
-			return
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			execDone <- err
-			return
-		}
-		affected.Store(n)
-		execDone <- nil
-	}()
-
-	time.Sleep(50 * time.Millisecond)
 	if err := txFund.Commit(); err != nil {
 		t.Fatalf("txFund Commit: %v", err)
 	}
-	if err := <-execDone; err != nil {
-		t.Fatalf("txDebit Exec: %v", err)
-	}
-	if affected.Load() != 1 {
-		t.Fatalf("txDebit RowsAffected = %d, want 1", affected.Load())
-	}
 
-	// While txDebit is STILL open (having staged a guarded delta rebase after
-	// waiting on txFund and refreshing), verify txDebit did NOT retain
-	// RowLockModeUpdate on id=1.
+	// While txDebit is STILL open, verify txDebit did NOT retain any row lock
+	// on id=1.
 	txProbe, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatalf("BeginTx probe: %v", err)
@@ -844,7 +817,7 @@ func TestDeltaRebase_WhereGuardReleasesTempRefreshLock(t *testing.T) {
 	defer func() { _ = txProbe.Rollback() }()
 	var probeID int64
 	if err := txProbe.QueryRowContext(ctx, `SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&probeID); err != nil {
-		t.Fatalf("FOR UPDATE NOWAIT failed (txDebit retained temp refresh lock!): %v", err)
+		t.Fatalf("FOR UPDATE NOWAIT failed (txDebit retained row lock!): %v", err)
 	}
 	_ = txProbe.Rollback()
 
@@ -855,8 +828,8 @@ func TestDeltaRebase_WhereGuardReleasesTempRefreshLock(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&finalBal); err != nil {
 		t.Fatalf("SELECT final balance: %v", err)
 	}
-	if finalBal != 40 {
-		t.Fatalf("final balance = %d, want 40", finalBal)
+	if finalBal != 50 {
+		t.Fatalf("final balance = %d, want 50", finalBal)
 	}
 }
 
@@ -1749,6 +1722,87 @@ func TestDeltaRebase_GuardedValuesJSONPathAliasConflictFallback(t *testing.T) {
 	}
 	if bal != 100 {
 		t.Fatalf("balance = %d, want 100", bal)
+	}
+}
+
+func TestDocEngineDeltaRebase_NullableDocFieldFallsBackPreservingNull(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "null_doc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "n", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: false},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("null_doc")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	pkID, err := collections.EncodeRowPrimaryKeyID(meta.Options.DocumentConstraints.Columns[0].ToRowColumnDef(), collections.RowValue{Int64: 1})
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID: %v", err)
+	}
+	var enc collections.TemplateV1Encoder
+	rawDoc, err := enc.EncodeDocumentJSON([]byte(`{"id":1}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	if _, err := col.Insert(pkID, rawDoc); err != nil {
+		t.Fatalf("col.Insert: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE null_doc SET n = n + v.delta FROM (VALUES (1, 5)) AS v(id, delta) WHERE null_doc.id = v.id`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("nullable DocumentConstraints delta rebase hits = %d, want 0", delta)
+	}
+
+	// Verify explicit null was preserved (matching ordinary UPDATE ... FROM).
+	got, err := col.Get(pkID)
+	if err != nil {
+		t.Fatalf("col.Get: %v", err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+	js, err := mat.StoredDocumentJSON(got)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON: %v", err)
+	}
+	if !strings.Contains(string(js), `"n":null`) {
+		t.Fatalf("expected explicit \"n\":null after nullable fallback update, got %s", string(js))
 	}
 }
 

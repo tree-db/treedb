@@ -4621,7 +4621,7 @@ func isDeltaRebaseOpsEligible(ops []compiledUpdateOp, assignmentCount int, meta 
 		if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
 			return false
 		}
-		if op.RowCol.PrimaryKey || op.RowCol.GeneratedExpr != "" || op.Path != op.RowCol.Name {
+		if op.RowCol.Nullable || op.RowCol.PrimaryKey || op.RowCol.GeneratedExpr != "" || op.Path != op.RowCol.Name {
 			return false
 		}
 		if docConstraintsColumnIndexByName(dc, op.RowCol.Name) < 0 {
@@ -7201,7 +7201,10 @@ func execUpdateInTx(
 									singleGuard: ownedGuard,
 								}
 								var fErr error
-								stageIDs, _, _, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, nil, guardSpec, false)
+								// Keep guarded point updates within the initial qualifying set
+								// (matching ordinary UPDATE ... RETURNING semantics) while keeping
+								// commit-time guard re-evaluation (40001 on concurrent invalidation).
+								stageIDs, _, _, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, nil, guardSpec, true)
 								if fErr != nil {
 									return 0, fErr
 								}

@@ -165,73 +165,109 @@ func TestSupportsConditionalAndETagCapability_ExactAuthoritativeBackend(t *testi
 	}
 }
 
-func TestDeleteAbandonedSnapshotManifest(t *testing.T) {
+func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing.T) {
 	ctx := context.Background()
-	mem := NewMemoryBackend()
-	prefix := "abandoned"
 
-	liveID := "20260101T000001Z-live"
-	abandonedID := "20260101T000002Z-abandoned"
-
-	liveManifest := &SnapshotManifest{
-		SchemaVersion: SnapshotManifestSchemaVersion,
-		SnapshotID:    liveID,
-		CreatedAtUTC:  "2026-01-01T00:00:01Z",
-		MetaFile:      "snapshots/" + liveID + "/meta.tar.zst",
-		MetaSHA256:    strings.Repeat("a", 64),
-		MetaBytes:     4,
-		BlockSize:     64 << 10,
-	}
-	liveJSON, err := marshalManifestJSON(liveManifest)
-	if err != nil {
-		t.Fatalf("marshalManifestJSON(live): %v", err)
-	}
-	if err := mem.Put(ctx, prefix+"/"+DefaultManifestFileName, liveJSON, "application/json"); err != nil {
-		t.Fatalf("Put live pointer: %v", err)
-	}
-	if err := mem.Put(ctx, prefix+"/snapshots/"+liveID+"/"+DefaultManifestFileName, liveJSON, "application/json"); err != nil {
-		t.Fatalf("Put live versioned manifest: %v", err)
-	}
-	if err := mem.Put(ctx, prefix+"/snapshots/"+abandonedID+"/"+DefaultManifestFileName, []byte(`{"abandoned":true}`), "application/json"); err != nil {
-		t.Fatalf("Put abandoned manifest: %v", err)
-	}
-	if err := mem.Put(ctx, prefix+"/snapshots/"+abandonedID+"/meta.tar.zst", []byte("meta"), "application/octet-stream"); err != nil {
-		t.Fatalf("Put abandoned meta: %v", err)
-	}
-	sharedObjKey := prefix + "/objects/aa/" + strings.Repeat("a", 64) + "/seg"
-	if err := mem.Put(ctx, sharedObjKey, []byte("shared"), "application/octet-stream"); err != nil {
-		t.Fatalf("Put shared object: %v", err)
+	putSnap := func(t *testing.T, mem *MemoryBackend, prefix, id, parent, createdUTC string, makeLive bool) {
+		t.Helper()
+		meta := []byte("meta-" + id)
+		metaSHA := sha256HexBytes(meta)
+		m := &SnapshotManifest{
+			SchemaVersion:    SnapshotManifestSchemaVersion,
+			SnapshotID:       id,
+			ParentSnapshotID: parent,
+			CreatedAtUTC:     createdUTC,
+			MetaFile:         "snapshots/" + id + "/meta.tar.zst",
+			MetaSHA256:       metaSHA,
+			MetaBytes:        int64(len(meta)),
+			BlockSize:        64 << 10,
+		}
+		raw, err := marshalManifestJSON(m)
+		if err != nil {
+			t.Fatalf("marshalManifestJSON(%s): %v", id, err)
+		}
+		if err := mem.Put(ctx, prefix+"/snapshots/"+id+"/meta.tar.zst", meta, "application/zstd"); err != nil {
+			t.Fatalf("Put meta(%s): %v", id, err)
+		}
+		if err := mem.Put(ctx, prefix+"/snapshots/"+id+"/"+DefaultManifestFileName, raw, "application/json"); err != nil {
+			t.Fatalf("Put manifest(%s): %v", id, err)
+		}
+		if makeLive {
+			if err := mem.Put(ctx, prefix+"/"+DefaultManifestFileName, raw, "application/json"); err != nil {
+				t.Fatalf("Put live(%s): %v", id, err)
+			}
+		}
 	}
 
-	// Deleting the live snapshot ID must report becameLive=true and keep it intact.
-	becameLive, err := DeleteAbandonedSnapshotManifest(ctx, mem, prefix, liveID)
-	if err != nil || !becameLive {
-		t.Fatalf("DeleteAbandonedSnapshotManifest(liveID) = (%v, %v), want (true, nil)", becameLive, err)
-	}
-	if _, err := mem.Stat(ctx, prefix+"/snapshots/"+liveID+"/"+DefaultManifestFileName); err != nil {
-		t.Fatalf("live versioned manifest unexpectedly removed: %v", err)
-	}
+	t.Run("legacy_upgrade_and_abandoned_not_displacing_committed", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "chain-upgrade"
+		// Legacy S0 -> Legacy S1 -> Chained S2(parent=S1), plus a newer
+		// abandoned CAS attempt S_abandoned(parent=S1) that never became live.
+		putSnap(t, mem, prefix, "snap-0", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-1", "", "2026-01-01T00:00:02Z", false)
+		putSnap(t, mem, prefix, "snap-2", "snap-1", "2026-01-01T00:00:03Z", true)
+		putSnap(t, mem, prefix, "snap-abandoned", "snap-1", "2026-01-01T00:00:04Z", false)
 
-	// Deleting the abandoned snapshot ID removes its snapshot-scoped files only.
-	becameLive, err = DeleteAbandonedSnapshotManifest(ctx, mem, prefix, abandonedID)
-	if err != nil || becameLive {
-		t.Fatalf("DeleteAbandonedSnapshotManifest(abandonedID) = (%v, %v), want (false, nil)", becameLive, err)
-	}
-	if _, err := mem.Stat(ctx, prefix+"/snapshots/"+abandonedID+"/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected abandoned manifest deleted, Stat err=%v", err)
-	}
-	if _, err := mem.Stat(ctx, prefix+"/snapshots/"+abandonedID+"/meta.tar.zst"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected abandoned meta deleted, Stat err=%v", err)
-	}
-	if _, err := mem.Stat(ctx, sharedObjKey); err != nil {
-		t.Fatalf("shared object unexpectedly deleted: %v", err)
-	}
-	// Live pointer must have its temporary GC lease released cleanly.
-	rawLive, _, err := mem.GetWithETag(ctx, prefix+"/"+DefaultManifestFileName)
-	if err != nil {
-		t.Fatalf("GetWithETag live pointer: %v", err)
-	}
-	if strings.Contains(string(rawLive), "gc_lease_id") {
-		t.Fatalf("expected GC lease cleared on live pointer, got %s", rawLive)
-	}
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 3,
+			MinObjectAge:        0,
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-0", "snap-1", "snap-2"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected committed snapshot %q retained, Stat err=%v", keep, err)
+			}
+		}
+		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected abandoned snapshot swept, Stat err=%v", err)
+		}
+	})
+
+	t.Run("root_live_with_abandoned_child_preserves_legacy_sibling", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "root-abandoned"
+		putSnap(t, mem, prefix, "snap-0", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-1", "", "2026-01-01T00:00:02Z", true)
+		putSnap(t, mem, prefix, "snap-abandoned", "snap-1", "2026-01-01T00:00:03Z", false)
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        0,
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-0", "snap-1"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected snapshot %q retained, Stat err=%v", keep, err)
+			}
+		}
+		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected abandoned snapshot swept, Stat err=%v", err)
+		}
+	})
+
+	t.Run("parent_cycle_terminates_cleanly", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "chain-cycle"
+		putSnap(t, mem, prefix, "snap-a", "snap-b", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-b", "snap-a", "2026-01-01T00:00:02Z", true)
+		putSnap(t, mem, prefix, "snap-orphan", "snap-b", "2026-01-01T00:00:03Z", false)
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        0,
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote(cycle): %v", err)
+		}
+		for _, keep := range []string{"snap-a", "snap-b"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected cyclic chain snapshot %q retained, Stat err=%v", keep, err)
+			}
+		}
+		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-orphan/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected orphan snapshot swept, Stat err=%v", err)
+		}
+	})
 }

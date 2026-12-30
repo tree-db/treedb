@@ -1469,7 +1469,8 @@ func TestManager_CASRetryAtFinalPointerWriteGeneratesFreshSnapshotID(t *testing.
 }
 
 type noETagFullBackend struct {
-	inner *objstore.MemoryBackend
+	inner    *objstore.MemoryBackend
+	putCalls atomic.Int64
 }
 
 var (
@@ -1480,6 +1481,7 @@ var (
 )
 
 func (b *noETagFullBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	b.putCalls.Add(1)
 	return b.inner.Put(ctx, key, data, ct)
 }
 func (b *noETagFullBackend) Get(ctx context.Context, key string) ([]byte, error) {
@@ -1504,18 +1506,47 @@ func (b *noETagFullBackend) PutIfMatch(ctx context.Context, key string, data []b
 	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
 }
 
+type noETagNonCondBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+var (
+	_ objstore.Backend       = (*noETagNonCondBackend)(nil)
+	_ objstore.ListBackend   = (*noETagNonCondBackend)(nil)
+	_ objstore.DeleteBackend = (*noETagNonCondBackend)(nil)
+)
+
+func (b *noETagNonCondBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *noETagNonCondBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *noETagNonCondBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *noETagNonCondBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *noETagNonCondBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *noETagNonCondBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, key)
+}
+
 func TestManager_MeteredNonETagBackendSkipsGCAndDirectHiddenConditionalFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	_, dbDir := openTestDB(t)
 
-	t.Run("metered_non_etag_backend_skips_gc_cleanly", func(t *testing.T) {
-		raw := &noETagFullBackend{inner: objstore.NewMemoryBackend()}
+	t.Run("metered_non_conditional_non_etag_backend_skips_gc_cleanly", func(t *testing.T) {
+		raw := &noETagNonCondBackend{inner: objstore.NewMemoryBackend()}
 		wrapped, mb := meter.WrapBackend(raw, meter.Meta{Provider: ProviderCustom, Bucket: "bkt"})
 		if objstore.SupportsAuthoritativeETagReads(wrapped) {
-			t.Fatalf("expected SupportsAuthoritativeETagReads(meter.WrapBackend(noETag)) == false")
+			t.Fatalf("expected SupportsAuthoritativeETagReads(meter.WrapBackend(noETagNonCond)) == false")
 		}
 		if objstore.SupportsFencedGC(wrapped) {
-			t.Fatalf("expected SupportsFencedGC(meter.WrapBackend(noETag)) == false")
+			t.Fatalf("expected SupportsFencedGC(meter.WrapBackend(noETagNonCond)) == false")
 		}
 		mgr, err := NewManager(Options{
 			Backend:             wrapped,
@@ -1532,6 +1563,42 @@ func TestManager_MeteredNonETagBackendSkipsGCAndDirectHiddenConditionalFailsClos
 		sum, err := mgr.RunOnce(ctx, "")
 		if err != nil || sum.TargetsOK != 1 || sum.GCErrors != 0 || sum.Results[0].LastGCError != "" {
 			t.Fatalf("unexpected RunOnce result: sum=%+v err=%v", sum, err)
+		}
+	})
+
+	t.Run("conditional_backend_missing_etag_reads_fails_closed", func(t *testing.T) {
+		for _, metered := range []bool{false, true} {
+			name := "direct"
+			if metered {
+				name = "metered"
+			}
+			t.Run(name, func(t *testing.T) {
+				raw := &noETagFullBackend{inner: objstore.NewMemoryBackend()}
+				var backend objstore.Backend = raw
+				if metered {
+					backend, _ = meter.WrapBackend(raw, meter.Meta{Provider: ProviderCustom, Bucket: "bkt"})
+				}
+				mgr, err := NewManager(Options{
+					Backend:    backend,
+					BasePrefix: "cond-no-etag",
+					TargetsFn: func() []Target {
+						return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewManager: %v", err)
+				}
+				sum, err := mgr.RunOnce(ctx, "")
+				if err != nil {
+					t.Fatalf("RunOnce run-level err: %v", err)
+				}
+				if sum.TargetsFailed != 1 || !strings.Contains(sum.Results[0].LastError, errors.ErrUnsupported.Error()) {
+					t.Fatalf("expected fail-closed ErrUnsupported, got %+v", sum)
+				}
+				if raw.putCalls.Load() != 0 {
+					t.Fatalf("expected 0 unconditional Put calls, got %d", raw.putCalls.Load())
+				}
+			})
 		}
 	})
 
@@ -1972,10 +2039,21 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 		t.Fatalf("could not identify abandoned snapshot ID (seen=%v s3=%q)", rb.seenSnapIDs, s3ID)
 	}
 
-	// Abandoned versioned manifest must be gone, while BOTH S2 and S3 must
-	// remain retained by KeepRecentSnapshots=2 (S1 pruned).
+	// Abandoned versioned manifest must be swept by GC (never displacing S2
+	// from KeepRecentSnapshots=2), while S3 chains back to S2 via ParentSnapshotID.
+	rawPtr, _, err := rb.GetWithETag(ctx, "abandonedgc/db/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("GetWithETag live pointer: %v", err)
+	}
+	var livePtr objstore.SnapshotManifest
+	if err := json.Unmarshal(rawPtr, &livePtr); err != nil {
+		t.Fatalf("Unmarshal live pointer: %v", err)
+	}
+	if livePtr.SnapshotID != s3ID || livePtr.ParentSnapshotID != s2ID {
+		t.Fatalf("live pointer = (id=%q, parent=%q), want (id=%q, parent=%q)", livePtr.SnapshotID, livePtr.ParentSnapshotID, s3ID, s2ID)
+	}
 	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+abandonedID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
-		t.Fatalf("expected abandoned snapshot manifest %q deleted, Stat err=%v", abandonedID, err)
+		t.Fatalf("expected abandoned snapshot manifest %q swept by GC, Stat err=%v", abandonedID, err)
 	}
 	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s2ID+"/"+objstore.DefaultManifestFileName); err != nil {
 		t.Fatalf("expected prior committed snapshot S2 (%q) to remain retained alongside S3, Stat err=%v", s2ID, err)
@@ -1985,5 +2063,88 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 	}
 	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s1ID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("expected oldest snapshot S1 (%q) pruned by KeepRecentSnapshots=2, Stat err=%v", s1ID, err)
+	}
+}
+
+type committedMissingETagBackend struct {
+	*objstore.MemoryBackend
+	pointerKey     string
+	pointerCommits atomic.Int64
+	stagedIDsMu    sync.Mutex
+	stagedIDs      []string
+}
+
+func (b *committedMissingETagBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
+func (b *committedMissingETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	if strings.Contains(key, "/snapshots/") && strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) {
+		var m objstore.SnapshotManifest
+		if json.Unmarshal(data, &m) == nil && m.SnapshotID != "" {
+			b.stagedIDsMu.Lock()
+			b.stagedIDs = append(b.stagedIDs, m.SnapshotID)
+			b.stagedIDsMu.Unlock()
+		}
+	}
+	if key == b.pointerKey {
+		b.pointerCommits.Add(1)
+		// Commit the pointer, then simulate a concurrent writer immediately
+		// superseding the pointer before PublishManifestConditional's ETag
+		// recovery reads it back (so PublishManifestConditional returns an
+		// error wrapping BOTH ErrConditionalPutMissingETag and
+		// ErrPreconditionFailed).
+		if _, err := b.MemoryBackend.PutIfAbsent(ctx, key, data, ct); err != nil {
+			return "", err
+		}
+		if err := b.MemoryBackend.Put(ctx, key, []byte(`{"superseded":true}`), ct); err != nil {
+			return "", err
+		}
+		return "", objstore.ErrConditionalPutMissingETag
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, ct)
+}
+
+func TestManager_CommittedPutMissingETagDoesNotRetryOrDeleteSnapshot(t *testing.T) {
+	ctx := context.Background()
+	_, dbDir := openTestDB(t)
+
+	cb := &committedMissingETagBackend{
+		MemoryBackend: objstore.NewMemoryBackend(),
+		pointerKey:    "missingetag/db/" + objstore.DefaultManifestFileName,
+	}
+	mgr, err := NewManager(Options{
+		Backend:    cb,
+		BasePrefix: "missingetag",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce run-level err: %v", err)
+	}
+	if sum.TargetsFailed != 1 {
+		t.Fatalf("expected target error on missing ETag recovery, got %+v", sum)
+	}
+	if cb.pointerCommits.Load() != 1 {
+		t.Fatalf("expected exactly 1 pointer commit attempt (no retry on ErrConditionalPutMissingETag), got %d", cb.pointerCommits.Load())
+	}
+	cb.stagedIDsMu.Lock()
+	staged := append([]string(nil), cb.stagedIDs...)
+	cb.stagedIDsMu.Unlock()
+	if len(staged) != 1 {
+		t.Fatalf("expected exactly 1 staged snapshot ID (no retry), got %v", staged)
+	}
+	snapID := staged[0]
+	if _, err := cb.Stat(ctx, "missingetag/db/snapshots/"+snapID+"/"+objstore.DefaultManifestFileName); err != nil {
+		t.Fatalf("committed snapshot manifest %q must remain intact, Stat err=%v", snapID, err)
+	}
+	if _, err := cb.Stat(ctx, "missingetag/db/snapshots/"+snapID+"/meta.tar.zst"); err != nil {
+		t.Fatalf("committed snapshot metadata %q must remain intact, Stat err=%v", snapID, err)
 	}
 }

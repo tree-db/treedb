@@ -1373,6 +1373,7 @@ func spoolImmutableCopyFromFile(ctx context.Context, opened *os.File, absPath st
 type SnapshotManifest struct {
 	SchemaVersion       int               `json:"schema_version"`
 	SnapshotID          string            `json:"snapshot_id"`
+	ParentSnapshotID    string            `json:"parent_snapshot_id,omitempty"`
 	CreatedAtUTC        string            `json:"created_at_utc"`
 	MetaFile            string            `json:"meta_file"`
 	MetaSHA256          string            `json:"meta_sha256"`
@@ -1397,6 +1398,12 @@ type PublishOptions struct {
 	// SnapshotID overrides the generated snapshot identifier. When empty, a
 	// deterministic UTC timestamp + metadata-hash suffix is generated.
 	SnapshotID string
+	// ParentSnapshotID optionally records the immediately preceding committed
+	// snapshot identifier observed on the authoritative pointer manifest before
+	// staging. GarbageCollectRemote prioritizes snapshots reachable along the
+	// live/rollback ParentSnapshotID ancestry chain ahead of unlinked or
+	// abandoned manifests when filling KeepRecentSnapshots slots.
+	ParentSnapshotID string
 	// BlockSize records the recommended Range block size in the manifest.
 	// Defaults to DefaultBlockSize (128 KiB).
 	BlockSize int64
@@ -2487,6 +2494,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err := validateSnapshotID(snapID); err != nil {
 		return nil, err
 	}
+	parentSnapID := strings.TrimSpace(opts.ParentSnapshotID)
+	if parentSnapID != "" {
+		if err := validateSnapshotID(parentSnapID); err != nil {
+			return nil, fmt.Errorf("objstore: invalid parent_snapshot_id: %w", err)
+		}
+		if parentSnapID == snapID {
+			return nil, fmt.Errorf("objstore: parent_snapshot_id %q cannot equal snapshot_id", parentSnapID)
+		}
+	}
 
 	var expectedMu sync.Mutex
 	checkExpected := func(rel string, n int64, sha string) error {
@@ -3094,6 +3110,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	manifest := &SnapshotManifest{
 		SchemaVersion:      SnapshotManifestSchemaVersion,
 		SnapshotID:         snapID,
+		ParentSnapshotID:   parentSnapID,
 		CreatedAtUTC:       nowUTC.Format(time.RFC3339),
 		MetaFile:           metaRelKey,
 		MetaSHA256:         metaSHA,
@@ -3908,6 +3925,14 @@ func validateManifest(m *SnapshotManifest) error {
 	}
 	if err := validateSnapshotID(m.SnapshotID); err != nil {
 		return fmt.Errorf("objstore: manifest %w", err)
+	}
+	if m.ParentSnapshotID != "" {
+		if err := validateSnapshotID(m.ParentSnapshotID); err != nil {
+			return fmt.Errorf("objstore: manifest parent %w", err)
+		}
+		if m.ParentSnapshotID == m.SnapshotID {
+			return fmt.Errorf("objstore: manifest parent_snapshot_id %q cannot equal snapshot_id", m.ParentSnapshotID)
+		}
 	}
 	if _, err := validateSafeRelPath(m.MetaFile); err != nil {
 		return fmt.Errorf("objstore: invalid manifest meta_file: %w", err)

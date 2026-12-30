@@ -1033,20 +1033,29 @@ func newUniqueSnapshotID(now time.Time) (string, error) {
 	return fmt.Sprintf("%s-%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(rnd[:])), nil
 }
 
-func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) error {
-	_, okCond := m.opts.Backend.(objstore.ConditionalBackend)
+func (m *Manager) publishMode() (objstore.ConditionalBackend, bool, error) {
+	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
 	authCond := objstore.SupportsConditional(m.opts.Backend)
 	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
+	hasAnyCond := authCond || objstore.SupportsConditionalThroughTransparent(m.opts.Backend) || objstore.SupportsFencedGC(m.opts.Backend)
+	if !hasAnyCond {
+		return nil, false, nil
+	}
 	if !okCond {
-		if objstore.SupportsFencedGC(m.opts.Backend) || objstore.SupportsConditionalThroughTransparent(m.opts.Backend) {
-			return fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
-		}
-		return nil
+		return nil, false, fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
 	}
 	if !authCond || !authETag {
-		if objstore.SupportsFencedGC(m.opts.Backend) {
-			return fmt.Errorf("backup: backend supports fenced GC but cannot perform authoritative CAS publication: %w", errors.ErrUnsupported)
-		}
+		return nil, false, fmt.Errorf("backup: conditional backend requires both ConditionalBackend and authoritative ETag reads: %w", errors.ErrUnsupported)
+	}
+	return cb, true, nil
+}
+
+func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) error {
+	_, useCAS, err := m.publishMode()
+	if err != nil {
+		return err
+	}
+	if !useCAS {
 		return nil
 	}
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
@@ -1099,19 +1108,11 @@ func checkActiveRemoteGCLease(raw []byte, now time.Time) error {
 
 func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
-	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
-	authCond := objstore.SupportsConditional(m.opts.Backend)
-	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
-	if !okCond {
-		if objstore.SupportsFencedGC(m.opts.Backend) || objstore.SupportsConditionalThroughTransparent(m.opts.Backend) {
-			return nil, fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
-		}
-		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
+	cb, useCAS, err := m.publishMode()
+	if err != nil {
+		return nil, err
 	}
-	if !authCond || !authETag {
-		if objstore.SupportsFencedGC(m.opts.Backend) {
-			return nil, fmt.Errorf("backup: backend supports fenced GC but cannot perform authoritative CAS publication: %w", errors.ErrUnsupported)
-		}
+	if !useCAS {
 		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
 	}
 
@@ -1123,6 +1124,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 		var expectedETag string
 		attemptPrev := prev
 		attemptOpts := opts
+		attemptOpts.ParentSnapshotID = ""
 		if attempt > 0 {
 			attemptPrev = nil
 			attemptOpts.VerifyPriorObjects = true
@@ -1139,6 +1141,12 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 				return nil, leaseErr
 			}
 			expectedETag = etag
+			var remotePtr objstore.SnapshotManifest
+			if json.Unmarshal(raw, &remotePtr) == nil {
+				if parentID := strings.TrimSpace(remotePtr.SnapshotID); parentID != "" && parentID != snapID {
+					attemptOpts.ParentSnapshotID = parentID
+				}
+			}
 			if attemptPrev != nil && !prevManifestMatchesRemotePointer(raw, attemptPrev) {
 				// Remote pointer changed (e.g. external writer + GC); discard
 				// cached prevManifest so deleted objects are never reused.
@@ -1159,6 +1167,12 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 			return nil, err
 		}
 		if _, err := objstore.PublishManifestConditional(ctx, cb, fullPrefix, manifest, expectedETag); err != nil {
+			if errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+				// The conditional pointer PUT committed, but ETag recovery
+				// failed (e.g. another writer superseded the pointer). Never
+				// treat this as a rejected CAS or retry with a new snapshot.
+				return nil, err
+			}
 			if errors.Is(err, objstore.ErrPreconditionFailed) {
 				// Re-check whether the conflict was caused by an active GC lease;
 				// if so, fail immediately instead of fighting GC.
@@ -1166,16 +1180,6 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 					if leaseErr := checkActiveRemoteGCLease(curRaw, time.Now().UTC()); leaseErr != nil {
 						return nil, leaseErr
 					}
-				}
-				// Best-effort cleanup of any unpublished versioned manifest
-				// written by this failed attempt so abandoned retries do not
-				// consume GC retention slots.
-				becameLive, cleanErr := objstore.DeleteAbandonedSnapshotManifest(ctx, m.opts.Backend, fullPrefix, manifest.SnapshotID)
-				if cleanErr == nil && becameLive {
-					return manifest, nil
-				}
-				if cleanErr != nil && !errors.Is(cleanErr, errors.ErrUnsupported) && !errors.Is(cleanErr, objstore.ErrPreconditionFailed) {
-					m.safeLogf("backup: cleanup abandoned snapshot %q under %q: %v", manifest.SnapshotID, fullPrefix, cleanErr)
 				}
 				if attempt+1 < maxPublishCASRetries {
 					lastErr = err

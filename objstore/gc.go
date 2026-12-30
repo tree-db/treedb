@@ -330,129 +330,6 @@ func ReadAuthoritativeWithETag(ctx context.Context, backend Backend, key string)
 	return readAuthoritativeBytesWithETag(ctx, auth, nil, key, -1)
 }
 
-// DeleteAbandonedSnapshotManifest removes an unpublished versioned snapshot
-// manifest (snapshots/<snapshotID>/manifest.json and meta.tar.zst) after a
-// failed final pointer CAS so abandoned retries do not consume GC retention
-// slots. It acquires a short fenced GC lease on the authoritative pointer
-// manifest, confirms snapshotID is not referenced by the live pointer, deletes
-// only snapshot-scoped metadata (never shared objects/), and releases the
-// lease. If snapshotID actually became the live pointer snapshot, it performs
-// no deletion and returns becameLive=true, err=nil.
-func DeleteAbandonedSnapshotManifest(ctx context.Context, backend Backend, prefix, snapshotID string) (becameLive bool, retErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if backend == nil {
-		return false, errors.New("objstore: backend is nil")
-	}
-	if err := validateSnapshotID(snapshotID); err != nil {
-		return false, err
-	}
-	canonicalPrefix, err := canonicalizeGCPrefix(prefix)
-	if err != nil {
-		return false, err
-	}
-	authBackend, err := unwrapAuthoritativeBackend(backend)
-	if err != nil {
-		return false, err
-	}
-	db, okDel := authBackend.(DeleteBackend)
-	cb, okCond := authBackend.(ConditionalBackend)
-	if !okDel || !okCond || !canReadAuthoritativeWithETag(authBackend) {
-		return false, errors.ErrUnsupported
-	}
-	gwe, _ := authBackend.(GetWithETagBackend)
-	if !canUseUnroutedFallbackGetter(gwe) {
-		gwe = nil
-	}
-
-	liveManifestKey := joinPrefixKey(canonicalPrefix, DefaultManifestFileName)
-	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, true)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q fetch live manifest %q: %w", snapshotID, liveManifestKey, err)
-	}
-	var liveManifest SnapshotManifest
-	if err := json.Unmarshal(rawLive, &liveManifest); err != nil {
-		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q parse live manifest %q: %w", snapshotID, liveManifestKey, err)
-	}
-	if err := validateManifest(&liveManifest); err != nil {
-		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q validate live manifest %q: %w", snapshotID, liveManifestKey, err)
-	}
-	if liveManifest.SnapshotID == snapshotID {
-		return true, nil
-	}
-	now := time.Now().UTC()
-	if leaseErr := checkActiveGCLease(&liveManifest, now); leaseErr != nil {
-		return false, leaseErr
-	}
-	if liveManifest.GCGeneration == math.MaxUint64 {
-		return false, errors.New("objstore: cleanup abandoned snapshot live manifest gc_generation overflow")
-	}
-
-	world := dst.Or(nil)
-	leaseID := newGCLeaseID(world, now)
-	leaseExpires := now.Add(defaultPublishLeaseTTL)
-	nextGen := liveManifest.GCGeneration + 1
-
-	fencedManifest := liveManifest
-	fencedManifest.GCGeneration = nextGen
-	fencedManifest.GCLeaseID = leaseID
-	fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
-	fencedJSON, err := marshalManifestJSON(&fencedManifest)
-	if err != nil {
-		return false, err
-	}
-	unfencedManifest := liveManifest
-	unfencedManifest.GCGeneration = nextGen
-	unfencedManifest.GCLeaseID = ""
-	unfencedManifest.GCLeaseExpiresAtUTC = ""
-	unfencedJSON, err := marshalManifestJSON(&unfencedManifest)
-	if err != nil {
-		return false, err
-	}
-
-	fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
-	if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
-		fencedETag, fenceErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, gwe, liveManifestKey, fencedJSON)
-		if fenceErr != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			cleanupCommittedLease(cleanupCtx, cb, authBackend, gwe, liveManifestKey, fencedJSON, unfencedJSON)
-			cancel()
-		}
-	}
-	if fenceErr != nil {
-		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q acquire lease on %q: %w", snapshotID, liveManifestKey, fenceErr)
-	}
-	fencedETag = normalizeETag(fencedETag)
-	if fencedETag == "" {
-		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q acquire lease on %q returned empty ETag", snapshotID, liveManifestKey)
-	}
-	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
-			retErr = fmt.Errorf("objstore: cleanup abandoned snapshot %q release lease on %q: %w", snapshotID, liveManifestKey, relErr)
-		}
-	}()
-
-	delCtx := withPrimaryOnlyReads(ctx)
-	versionedManifestKey := joinPrefixKey(canonicalPrefix, "snapshots", snapshotID, DefaultManifestFileName)
-	if err := db.Delete(delCtx, versionedManifestKey); err != nil && !errors.Is(err, ErrNotFound) {
-		return false, fmt.Errorf("objstore: delete abandoned snapshot manifest %q: %w", versionedManifestKey, err)
-	}
-	metaKey := joinPrefixKey(canonicalPrefix, "snapshots", snapshotID, "meta.tar.zst")
-	if err := db.Delete(delCtx, metaKey); err != nil && !errors.Is(err, ErrNotFound) {
-		return false, fmt.Errorf("objstore: delete abandoned snapshot metadata %q: %w", metaKey, err)
-	}
-	return false, nil
-}
-
 func canonicalizeGCPrefix(prefix string) (string, error) {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(prefix, "\\", "/"))
 	trimmed = strings.TrimPrefix(trimmed, "/")
@@ -650,6 +527,9 @@ func verifyLiveMatchesSnapshotManifest(live, snap *SnapshotManifest) error {
 	}
 	if live.SnapshotID != snap.SnapshotID {
 		return fmt.Errorf("snapshot_id mismatch: live=%q snapshot=%q", live.SnapshotID, snap.SnapshotID)
+	}
+	if live.ParentSnapshotID != snap.ParentSnapshotID {
+		return fmt.Errorf("parent_snapshot_id mismatch: live=%q snapshot=%q", live.ParentSnapshotID, snap.ParentSnapshotID)
 	}
 	if live.MetaFile != snap.MetaFile {
 		return fmt.Errorf("meta_file mismatch: live=%q snapshot=%q", live.MetaFile, snap.MetaFile)
@@ -1061,8 +941,79 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	for id := range pinnedSet {
 		retainedIDs[id] = struct{}{}
 	}
-	for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
-		retainedIDs[validSnaps[i].snapID] = struct{}{}
+
+	validSnapByID := make(map[string]snapshotRecord, len(validSnaps))
+	for _, snap := range validSnaps {
+		validSnapByID[snap.snapID] = snap
+	}
+	committedChainOrder := make([]string, 0, len(validSnaps))
+	committedChainSet := make(map[string]struct{}, len(validSnaps))
+	walkCommittedChain := func(start *SnapshotManifest) {
+		cur := start
+		for cur != nil {
+			if cur.SnapshotID != "" {
+				if _, seen := committedChainSet[cur.SnapshotID]; seen {
+					break
+				}
+				committedChainSet[cur.SnapshotID] = struct{}{}
+				committedChainOrder = append(committedChainOrder, cur.SnapshotID)
+			}
+			parentID := strings.TrimSpace(cur.ParentSnapshotID)
+			if parentID == "" {
+				break
+			}
+			parentRec, ok := validSnapByID[parentID]
+			if !ok {
+				break
+			}
+			cur = parentRec.manifest
+		}
+	}
+	walkCommittedChain(&liveManifest)
+	if rollbackSnapID != "" {
+		if rec, ok := validSnapByID[rollbackSnapID]; ok {
+			walkCommittedChain(rec.manifest)
+		}
+	}
+
+	hasParentChain := strings.TrimSpace(liveManifest.ParentSnapshotID) != "" || len(committedChainSet) > 1
+	if !hasParentChain {
+		for _, snap := range validSnaps {
+			if strings.TrimSpace(snap.manifest.ParentSnapshotID) != "" {
+				hasParentChain = true
+				break
+			}
+		}
+	}
+	if hasParentChain {
+		kept := 0
+		for _, id := range committedChainOrder {
+			if kept >= keepRecent {
+				break
+			}
+			if _, exists := validSnapByID[id]; !exists {
+				continue
+			}
+			retainedIDs[id] = struct{}{}
+			kept++
+		}
+		for _, snap := range validSnaps {
+			if kept >= keepRecent {
+				break
+			}
+			if _, inChain := committedChainSet[snap.snapID]; inChain {
+				continue
+			}
+			if strings.TrimSpace(snap.manifest.ParentSnapshotID) != "" {
+				continue
+			}
+			retainedIDs[snap.snapID] = struct{}{}
+			kept++
+		}
+	} else {
+		for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
+			retainedIDs[validSnaps[i].snapID] = struct{}{}
+		}
 	}
 	if opts.MinRetentionAge > 0 {
 		for _, snap := range validSnaps {

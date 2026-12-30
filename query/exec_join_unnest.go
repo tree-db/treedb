@@ -1499,7 +1499,22 @@ func (cp *CompiledPlan) applyLookupWithMem(
 			keyBytes := k.Bytes
 			var found bool
 			var docFmt collections.DocumentFormat
-			scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
+			if maxMem > 0 {
+				remFn := func() (int64, error) {
+					rem := maxMem - memUsed
+					if rem <= 0 {
+						return 0, collections.ErrIndexedRawDocBudgetExceeded
+					}
+					return rem, nil
+				}
+				scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormatBounded(keyBytes, scratch.DocBuf[:0], maxMem, remFn)
+				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+					scratch.DocBuf = nil
+					return nil, 0, ErrMemoryLimitExceeded
+				}
+			} else {
+				scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
+			}
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1511,20 +1526,58 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				scratch.RowArena.Reset()
 				continue
 			}
+			docLiveBytes := int64(len(scratch.DocBuf))
+			if maxMem > 0 && memUsed+docLiveBytes > maxMem {
+				scratch.DocBuf = nil
+				return nil, 0, ErrMemoryLimitExceeded
+			}
 			if foreignRLSEnforced {
 				checkDoc := scratch.DocBuf
-				if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+				var rlsMatCap int64
+				if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 && checkDoc[0] != '{' {
 					var matErr error
-					checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+					if maxMem > 0 {
+						rem := maxMem - memUsed - docLiveBytes
+						if rem <= 0 {
+							scratch.DocBuf = nil
+							return nil, 0, ErrMemoryLimitExceeded
+						}
+						scratch.JSONBuf, matErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], checkDoc, rem)
+						if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
+							scratch.DocBuf = nil
+							scratch.JSONBuf = nil
+							return nil, 0, ErrMemoryLimitExceeded
+						}
+						checkDoc = scratch.JSONBuf
+					} else {
+						checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+					}
 					if matErr != nil {
 						return nil, 0, matErr
 					}
+				} else if maxMem > 0 && docFmt == collections.DocumentFormatTemplateV1 {
+					rem := maxMem - memUsed - docLiveBytes
+					if rem <= 0 {
+						scratch.DocBuf = nil
+						return nil, 0, ErrMemoryLimitExceeded
+					}
+					rlsMatCap = rem
 				}
-				allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+				allowed, rlsErr := foreignCol.CheckRLSReadBounded(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc, rlsMatCap)
+				if maxMem > 0 {
+					scratch.JSONBuf = nil
+				}
+				if errors.Is(rlsErr, collections.ErrIndexedRawDocBudgetExceeded) {
+					scratch.DocBuf = nil
+					return nil, 0, ErrMemoryLimitExceeded
+				}
 				if rlsErr != nil {
 					return nil, 0, rlsErr
 				}
 				if !allowed {
+					if maxMem > 0 {
+						scratch.DocBuf = nil
+					}
 					scratch.RowArena.Reset()
 					continue
 				}
@@ -1536,16 +1589,58 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				if err != nil {
 					return nil, 0, err
 				}
+				var projBudget *lookupMemBudget
+				if maxMem > 0 {
+					rem := maxMem - memUsed - docLiveBytes - int64(len(spec.ForeignFields))*valueElemSize
+					if rem < 0 {
+						scratch.DocBuf = nil
+						return nil, 0, ErrMemoryLimitExceeded
+					}
+					projBudget = &lookupMemBudget{
+						charge: func(n int64) error {
+							if n <= 0 {
+								return nil
+							}
+							rem -= n
+							if rem < 0 {
+								return ErrMemoryLimitExceeded
+							}
+							return nil
+						},
+						release: func(n int64) {
+							if n > 0 {
+								rem += n
+							}
+						},
+						remaining: func() int64 { return rem },
+					}
+				}
 				fVals := make([]Value, len(spec.ForeignFields))
 				for fi, fn := range spec.ForeignFields {
 					var fv Value
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
-						fv, err = extractLookupStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						if projBudget != nil {
+							fv, err = extractLookupStructuredFieldValueBounded(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, projBudget)
+						} else {
+							fv, err = extractLookupStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						}
 						if err != nil {
+							if maxMem > 0 {
+								scratch.DocBuf = nil
+								scratch.JSONBuf = nil
+							}
 							return nil, 0, err
 						}
 					} else {
 						fv = ValueFromProjectedScalar(scratch.Projected[fi])
+						if projBudget != nil {
+							if extra := ValueApproxBytes(fv) - valueElemSize; extra > 0 {
+								if cErr := projBudget.chargeBytes(extra); cErr != nil {
+									scratch.DocBuf = nil
+									return nil, 0, cErr
+								}
+							}
+						}
 					}
 					fVals[fi] = CloneValueOwned(fv)
 				}
@@ -1553,8 +1648,9 @@ func (cp *CompiledPlan) applyLookupWithMem(
 			} else {
 				var rowBudget *lookupMemBudget
 				if maxMem > 0 {
-					rem := maxMem - memUsed
+					rem := maxMem - memUsed - docLiveBytes
 					if rem <= 0 {
+						scratch.DocBuf = nil
 						return nil, 0, ErrMemoryLimitExceeded
 					}
 					rowBudget = &lookupMemBudget{
@@ -1578,13 +1674,18 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				}
 				obj, err = decodeDocumentAsObjectOpts(docFmt, keyBytes, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, true, rowBudget)
 				if err != nil {
+					if maxMem > 0 {
+						scratch.DocBuf = nil
+						scratch.JSONBuf = nil
+					}
 					return nil, 0, err
 				}
 			}
 			var tailBudget *lookupMemBudget
 			if maxMem > 0 {
-				rem := maxMem - memUsed - ValueApproxBytes(obj)
+				rem := maxMem - memUsed - docLiveBytes - ValueApproxBytes(obj)
 				if rem <= 0 {
+					scratch.DocBuf = nil
 					return nil, 0, ErrMemoryLimitExceeded
 				}
 				tailBudget = &lookupMemBudget{
@@ -1604,17 +1705,26 @@ func (cp *CompiledPlan) applyLookupWithMem(
 			if needRawDoc {
 				rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, tailBudget)
 				if err != nil {
+					if maxMem > 0 {
+						scratch.DocBuf = nil
+						scratch.JSONBuf = nil
+					}
 					return nil, 0, err
 				}
 			}
 			rawBSONVal := NullValue()
 			if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
 				if err := tailBudget.chargeBytes(int64(len(scratch.DocBuf)) + 2*valueElemSize); err != nil {
+					scratch.DocBuf = nil
 					return nil, 0, err
 				}
 				rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
 			}
 			stats.FullDocsMaterialized++
+			if maxMem > 0 {
+				scratch.DocBuf = nil
+				scratch.JSONBuf = nil
+			}
 			if err := addForeignMatch(CloneValueOwned(k), obj, rawObj, rawBSONVal); err != nil {
 				return nil, 0, err
 			}

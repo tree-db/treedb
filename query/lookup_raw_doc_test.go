@@ -4052,4 +4052,112 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 			t.Fatalf("decoded BSON array (len=%d, cap=%d), want exact (65, 65)", gotLen, gotCap)
 		}
 	})
+
+	t.Run("bson_binary_literal_null_vs_wrapper_and_direct_foreign_id_lookup_budget", func(t *testing.T) {
+		// Codex PRRT_kwDOWSOVKs7Kjgy5 + Autoreview 6563987368 cross-file:
+		// 1. BSON Binary {"\$binary":null} returns SQL NULL (not $binary wrapper).
+		// 2. Direct foreign _id lookup with small ForeignFields projection rejects
+		//    an oversized foreign doc under tight MaxMemoryBytes.
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65639_bin_null",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection bin_null: %v", err)
+		}
+		bnCol, _ := mgr.OpenCollection("ar65639_bin_null")
+		nullBin := []byte(`{"$binary":null}`)
+		bnDoc, err := bson.Marshal(bson.D{
+			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}},
+			{Key: "wrap", Value: bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}}}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal bnDoc: %v", err)
+		}
+		if _, err := bnCol.Insert([]byte("d1"), bnDoc); err != nil {
+			t.Fatalf("Insert bnDoc: %v", err)
+		}
+		bnPlan := query.QueryPlan{
+			CollectionName: "ar65639_bin_null",
+			PostProject: []query.NamedExpr{
+				{Name: "top_null", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))), query.Lit(query.StringValue("$.$binary")))},
+				{Name: "nested_null", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.bin.$binary")))},
+			},
+		}
+		cpBN, err := query.Compile(bnCol, mgr, bnPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile bnPlan: %v", err)
+		}
+		resBN, err := cpBN.Execute(ctx)
+		if err != nil || len(resBN.Rows) != 1 {
+			t.Fatalf("Execute bnPlan = (rows=%d, err=%v)", len(resBN.Rows), err)
+		}
+		if resBN.Rows[0].Values[0].Kind != query.KindNull || resBN.Rows[0].Values[1].Kind != query.KindNull {
+			t.Fatalf("literal {$binary:null} got (%+v, %+v), want (NULL, NULL)", resBN.Rows[0].Values[0], resBN.Rows[0].Values[1])
+		}
+
+		// Direct foreign _id lookup with small projection on oversized foreign doc.
+		for _, name := range []string{"ar65639_fk_l", "ar65639_fk_r"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    name,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", name, err)
+			}
+		}
+		fkL, _ := mgr.OpenCollection("ar65639_fk_l")
+		fkR, _ := mgr.OpenCollection("ar65639_fk_r")
+		if _, err := fkL.Insert([]byte("l1"), []byte(`{"fk":"r1"}`)); err != nil {
+			t.Fatalf("Insert fkL: %v", err)
+		}
+		bigForeign := []byte(`{"small":"ok","pad":"` + strings.Repeat("F", 12288) + `"}`)
+		if _, err := fkR.Insert([]byte("r1"), bigForeign); err != nil {
+			t.Fatalf("Insert fkR: %v", err)
+		}
+		fkPlan := query.QueryPlan{
+			CollectionName: "ar65639_fk_l",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar65639_fk_r",
+				LocalField:        "fk",
+				ForeignField:      "_id",
+				As:                "r",
+				ForeignFields:     []string{"small"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "small", Expr: query.Field("r.small")},
+			},
+		}
+		cpFKTight, err := query.Compile(fkL, mgr, fkPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile fkTight: %v", err)
+		}
+		if _, err := cpFKTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("direct foreign _id lookup oversized doc tight 4 KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpFKOK, err := query.Compile(fkL, mgr, fkPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile fkOK: %v", err)
+		}
+		resFK, err := cpFKOK.Execute(ctx)
+		if err != nil || len(resFK.Rows) != 1 || resFK.Rows[0].Values[0].AsString() != "ok" {
+			t.Fatalf("direct foreign _id lookup 64 KiB = (rows=%+v, err=%v), want [ok]", resFK.Rows, err)
+		}
+	})
 }

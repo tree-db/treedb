@@ -268,6 +268,58 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 	return append(dst[:0], out...), format, true, nil
 }
 
+// GetIntoWithFormatBounded reads one document by primary ID into dst from this
+// view's pinned snapshot while enforcing RLS and bounding external value-log
+// decodes, inline/reconstructed reads, and TemplateV1 RLS materialization to
+// the caller's remaining live headroom.
+func (v *CollectionReadView) GetIntoWithFormatBounded(
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingLiveBytes func() (int64, error),
+) ([]byte, DocumentFormat, bool, error) {
+	if maxExternalDecodeBytes <= 0 && remainingLiveBytes == nil {
+		return v.GetIntoWithFormat(documentID, dst)
+	}
+	if v == nil || v.collection == nil {
+		return v.getIntoWithFormatUncheckedBounded(documentID, dst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	}
+	policy := v.collection.RLSPolicy()
+	if !policy.Enabled || v.rlsBypass {
+		return v.getIntoWithFormatUncheckedBounded(documentID, dst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	}
+	if !v.rlsEnforce {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
+	}
+	out, format, found, err := v.getIntoWithFormatUncheckedBounded(documentID, nil, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	if err != nil || !found {
+		return dst[:0], format, found, err
+	}
+	var rlsMatCap int64
+	if remainingLiveBytes != nil && (hasTemplateV1Magic(out, templateV1StoredMagic) || hasTemplateV1Magic(out, templateV1InputMagic)) {
+		rem, remErr := remainingLiveBytes()
+		if remErr != nil {
+			return dst[:0], "", false, remErr
+		}
+		avail := rem - int64(len(out))
+		if avail <= 0 {
+			return dst[:0], "", false, ErrIndexedRawDocBudgetExceeded
+		}
+		rlsMatCap = avail
+	}
+	allowed, rlsErr := v.collection.CheckRLSReadBounded(v.rlsCtx, v.rlsPrincipal, policy, out, rlsMatCap)
+	if rlsErr != nil {
+		return dst[:0], format, false, rlsErr
+	}
+	if !allowed {
+		return dst[:0], format, false, nil
+	}
+	if cap(dst) >= len(out) {
+		return append(dst[:0], out...), format, true, nil
+	}
+	return out, format, true, nil
+}
+
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
 	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil, nil, 0, nil)
 }

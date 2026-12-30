@@ -848,6 +848,30 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 	if nr.capture == nil || nr.closing || nr.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
+	if maxBytes > 0 {
+		// Isolate measurement-time lookup admission from render-time admission
+		// so templates are not double-charged across the two passes.
+		var measureLease nativeResizableTempLease
+		if err := measureLease.acquire(nr.capture.NativeAllocator()); err != nil {
+			return nil, err
+		}
+		measureBase := nativeTemplateResolver{probe: nr, tempLease: &measureLease}
+		exactLen, err := templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
+		measureLease.close()
+		if err != nil {
+			return nil, err
+		}
+		if exactLen > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
+		if int64(cap(dst)-len(dst)) < exactLen {
+			grown := make([]byte, len(dst), len(dst)+int(exactLen))
+			copy(grown, dst)
+			dst = grown
+		}
+	} else if dst == nil {
+		dst = make([]byte, 0, len(document)*2+32)
+	}
 	var lease nativeResizableTempLease
 	if err := lease.acquire(nr.capture.NativeAllocator()); err != nil {
 		return nil, err
@@ -864,22 +888,6 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 	wrapped := nativeNoCacheJSONTemplateResolver{
 		base:  &base,
 		admit: lease.admit,
-	}
-	if maxBytes > 0 {
-		exactLen, err := templateV1StoredDocumentJSONLen(document, &wrapped, maxBytes)
-		if err != nil {
-			return nil, err
-		}
-		if exactLen > maxBytes {
-			return nil, ErrIndexedRawDocBudgetExceeded
-		}
-		if int64(cap(dst)-len(dst)) < exactLen {
-			grown := make([]byte, len(dst), len(dst)+int(exactLen))
-			copy(grown, dst)
-			dst = grown
-		}
-	} else if dst == nil {
-		dst = make([]byte, 0, len(document)*2+32)
 	}
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
 }

@@ -860,14 +860,18 @@ func nativeTemplateMaterializationCharge(source uint64) (uint64, error) {
 }
 
 type nativeCachedTemplateResolver struct {
-	read  *NativeJSONRead
-	admit func(uint64) error
+	read        *NativeJSONRead
+	admit       func(uint64) error
+	measureOnly bool
 }
 
 func (c *nativeCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	tpl, err := c.read.cachedTemplateV1Locked(id, c.admit)
 	if err != nil {
 		return nil, err
+	}
+	if c.measureOnly {
+		return tpl, nil
 	}
 	var nameBytes uint64
 	for _, field := range tpl.fields {
@@ -1301,6 +1305,23 @@ func (r *NativeJSONRead) templateJSONAppendWithMaxBytes(dst, document []byte, ma
 	if r.capture == nil || r.closing || r.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
+	// Pass 1 (measurement): use an isolated lease without render-time
+	// field-name charges and release it before rendering so templates are
+	// never double-charged across the length walk and render walk.
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(r.capture.NativeAllocator()); err != nil {
+		return nil, err
+	}
+	measureResolver := nativeCachedTemplateResolver{read: r, admit: measureLease.admit, measureOnly: true}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureResolver, maxBytes)
+	measureLease.close()
+	if err != nil {
+		return nil, err
+	}
+	if exactLen > maxBytes {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	// Pass 2 (render): fresh working-set lease for the render pass only.
 	var lease nativeResizableTempLease
 	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
 		return nil, err
@@ -1313,19 +1334,12 @@ func (r *NativeJSONRead) templateJSONAppendWithMaxBytes(dst, document []byte, ma
 	if err = lease.admit(amount); err != nil {
 		return nil, err
 	}
-	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
-	exactLen, err := templateV1StoredDocumentJSONLen(document, &wrapped, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if exactLen > maxBytes {
-		return nil, ErrIndexedRawDocBudgetExceeded
-	}
 	if int64(cap(dst)-len(dst)) < exactLen {
 		grown := make([]byte, len(dst), len(dst)+int(exactLen))
 		copy(grown, dst)
 		dst = grown
 	}
+	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
 }
 

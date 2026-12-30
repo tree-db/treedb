@@ -1231,6 +1231,27 @@ func TestAutoreview6563384306_RemainingOnlyOverlapZeroCopyDstAndPreCopyInline(t 
 		if err != nil || !found || !bytes.Equal(gotInl, inlDoc) {
 			t.Fatalf("persisted native inline cap=4096 = (found=%v, len=%d, err=%v)", found, len(gotInl), err)
 		}
+		// PRRT_kwDOWSOVKs7Kjnmz: Missing key and persisted tombstone must NOT
+		// invoke remainingLiveBytes or fail with a budget error.
+		if _, err := inlCol.Insert([]byte("tomb1"), []byte(`{"id":"tomb1"}`)); err != nil {
+			t.Fatalf("Insert tomb1: %v", err)
+		}
+		if err := inlCol.Delete([]byte("tomb1")); err != nil {
+			t.Fatalf("Delete tomb1: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint tombstone: %v", err)
+		}
+		for _, missingID := range [][]byte{[]byte("never_existed"), []byte("tomb1")} {
+			cbCalls := 0
+			_, _, f, gErr := inlCol.GetIntoWithFormatBoundedContext(context.Background(), missingID, nil, 0, func() (int64, error) {
+				cbCalls++
+				return 0, errors.New("inline callback must not be called for miss/tombstone")
+			})
+			if gErr != nil || f || cbCalls != 0 {
+				t.Fatalf("bounded get(%s) = (found=%v, calls=%d, err=%v), want (false, 0, nil)", missingID, f, cbCalls, gErr)
+			}
+		}
 
 		// 2. Native pending & persisted typed reconstruction with undersized vs
 		//    sufficient non-nil dst buffers.

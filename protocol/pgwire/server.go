@@ -1242,6 +1242,10 @@ type sessionAdvisoryLockReleaser interface {
 	ReleaseSessionAdvisoryLocks()
 }
 
+type sessionAdvisoryLockInspector interface {
+	HasSessionAdvisoryLocks() bool
+}
+
 type xactAdvisoryLockReleaser interface {
 	ReleaseXactAdvisoryLocks()
 	RollbackXactAdvisoryLocksToTopSavepoint()
@@ -1259,6 +1263,27 @@ func (c *connHandler) hasXactAdvisoryLocks() bool {
 	_ = c.sqlConn.Raw(func(driverConn any) error {
 		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
 			has = r.HasXactAdvisoryLocks()
+		}
+		return nil
+	})
+	return has
+}
+
+func (c *connHandler) hasAnyAdvisoryLocks() bool {
+	if c.directSess != nil {
+		return c.directSess.HasXactAdvisoryLocks() || c.directSess.HasSessionAdvisoryLocks()
+	}
+	if c.sqlConn == nil {
+		return false
+	}
+	has := false
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok && r.HasXactAdvisoryLocks() {
+			has = true
+			return nil
+		}
+		if r, ok := driverConn.(sessionAdvisoryLockInspector); ok && r.HasSessionAdvisoryLocks() {
+			has = true
 		}
 		return nil
 	})
@@ -1642,10 +1667,10 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 
 func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
 	// Active explicit or implicit transactions (and sessions holding
-	// transaction-scoped advisory locks before Sync) may already hold locks
+	// transaction- or session-scoped advisory locks) may already hold locks
 	// that another admitted query is waiting on; bypass the admission queue to
 	// avoid lock-vs-permit deadlocks.
-	if c.srv.admission == nil || c.hasAnyTx() || c.hasXactAdvisoryLocks() || c.txState == 'T' {
+	if c.srv.admission == nil || c.hasAnyTx() || c.hasAnyAdvisoryLocks() || c.txState == 'T' {
 		return nil, nil, nil
 	}
 	if isLightweightAdmissionBypassSQL(sql) {

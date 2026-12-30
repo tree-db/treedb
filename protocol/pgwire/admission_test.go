@@ -1333,3 +1333,107 @@ func TestPGWire_AdmissionControl_XactAdvisoryLockContinuationBeforeSyncNoDeadloc
 		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
 	}
 }
+
+func TestPGWire_AdmissionControl_SessionAdvisoryLockNoDeadlock(t *testing.T) {
+	env := startNativeTestServer(t, Config{MaxConcurrentQueries: 1})
+
+	sessA := dialPG(t, "tcp", env.addr, false)
+	defer sessA.close()
+	sessB := dialPG(t, "tcp", env.addr, false)
+
+	for _, q := range []string{
+		`CREATE TABLE adv_sess_tbl (id BIGINT PRIMARY KEY, val BIGINT) ENGINE=row`,
+		`INSERT INTO adv_sess_tbl (id, val) VALUES (1, 99)`,
+	} {
+		if res := sessA.simpleQuery(q); res.err != nil {
+			sessB.close()
+			t.Fatalf("setup %q: %+v", q, res)
+		}
+	}
+
+	// Session A acquires a session-scoped advisory lock (held across idle time
+	// until explicitly unlocked or disconnected).
+	if res := sessA.simpleQuery(`SELECT pg_advisory_lock(99)`); res.err != nil {
+		sessB.close()
+		t.Fatalf("sessA pg_advisory_lock(99): %+v", res)
+	}
+
+	// Session B runs a table-backed SELECT waiting on pg_advisory_lock(99):
+	// takes the sole admission permit and blocks on Session A's advisory lock.
+	sessBDone := make(chan queryResult, 1)
+	sessBExited := make(chan struct{})
+	go func() {
+		defer close(sessBExited)
+		sessBDone <- sessB.simpleQuery(`SELECT id, pg_advisory_lock(99) FROM adv_sess_tbl WHERE id = 1`)
+	}()
+	defer func() {
+		select {
+		case <-sessBExited:
+		case <-time.After(3 * time.Second):
+			_ = sessB.nc.Close()
+			<-sessBExited
+		}
+		sessB.close()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.srv.admission.sem) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(env.srv.admission.sem) != 1 {
+		t.Fatalf("expected Session B to hold the sole admission permit while waiting on session advisory lock, len(sem)=%d", len(env.srv.admission.sem))
+	}
+	select {
+	case resB := <-sessBDone:
+		t.Fatalf("Session B returned prematurely while Session A held session advisory lock: %+v", resB)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Session A runs a table-backed SELECT while Session B holds the sole
+	// admission permit, then unlocks advisory lock 99. Because Session A holds
+	// a session advisory lock, it bypasses admission without deadlocking.
+	sessADone := make(chan error, 1)
+	go func() {
+		res := sessA.simpleQuery(`SELECT val FROM adv_sess_tbl WHERE id = 1`)
+		if res.err != nil {
+			sessADone <- res.err
+			return
+		}
+		if len(res.rows) != 1 || string(res.rows[0][0]) != "99" {
+			sessADone <- errors.New("unexpected row from adv_sess_tbl")
+			return
+		}
+		if uRes := sessA.simpleQuery(`SELECT pg_advisory_unlock(99)`); uRes.err != nil {
+			sessADone <- uRes.err
+			return
+		}
+		sessADone <- nil
+	}()
+
+	select {
+	case err := <-sessADone:
+		if err != nil {
+			t.Fatalf("Session A table SELECT + unlock failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Session A holding session advisory lock blocked on admission permit held by Session B")
+	}
+
+	select {
+	case resB := <-sessBDone:
+		if resB.err != nil || len(resB.rows) != 1 || string(resB.rows[0][0]) != "1" {
+			t.Fatalf("Session B failed after Session A unlocked advisory lock: %+v", resB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Session B after Session A unlocked advisory lock")
+	}
+	if res := sessB.simpleQuery(`SELECT pg_advisory_unlock(99)`); res.err != nil {
+		t.Fatalf("sessB pg_advisory_unlock(99): %+v", res)
+	}
+	if len(env.srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
+	}
+}

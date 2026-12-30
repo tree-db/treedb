@@ -88,6 +88,18 @@ func checkStagingRootNoReplaceRenameInRoot(stagingRoot *os.Root) error {
 	return errors.New("objstore: failed to probe staging root atomic no-replace rename after name collisions")
 }
 
+func syncRootDir(root *os.Root) error {
+	if root == nil {
+		return errors.New("objstore: nil root handle")
+	}
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return syncDirFDFunc(int(f.Fd()))
+}
+
 func syncDirFD(fd int) error {
 	err := unix.Fsync(fd)
 	if err != nil &&
@@ -1400,6 +1412,28 @@ func removeStageDirContentsThenDirAtFD(parentFD int, parentPath, base, stageDir 
 		}, fmt.Errorf("objstore: stage directory %q changed before final removal (quarantined at %q; restore failed: %v)", stageDir, filepath.Join(reapDirPath, "stage"), restoreErr)
 	}
 	if nonceEntry != "" {
+		// Durably persist both the staging root (for .owner and the rename out
+		// of base) and the quarantine directory (for "stage") BEFORE unlinking
+		// .treedb-stage-nonce, so a crash after nonce unlink always recovers via
+		// .treedb-reap-*.owner.
+		if err := syncDirFDFunc(parentFD); err != nil {
+			_ = unix.Close(reapFD)
+			return stageCleanupResult{
+				removed:     false,
+				reapDir:     reapDirPath,
+				reapEntry:   "stage",
+				reapDirInfo: reapDirInfo,
+			}, err
+		}
+		if err := syncDirFDFunc(reapFD); err != nil {
+			_ = unix.Close(reapFD)
+			return stageCleanupResult{
+				removed:     false,
+				reapDir:     reapDirPath,
+				reapEntry:   "stage",
+				reapDirInfo: reapDirInfo,
+			}, err
+		}
 		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			_ = unix.Close(reapFD)
 			return stageCleanupResult{
@@ -1616,6 +1650,14 @@ func finishQuarantinedStageRemovalAtFD(parentFD int, reapDir, reapBase, reapEntr
 		}
 	}
 	if nonceEntry != "" {
+		// Ensure both the staging root (.owner + quarantine rename) and the
+		// quarantine wrapper ("stage") are synced before unlinking the nonce.
+		if err := syncDirFDFunc(parentFD); err != nil {
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+		}
+		if err := syncDirFDFunc(reapFD); err != nil {
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+		}
 		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
 		}
@@ -2048,6 +2090,12 @@ func finishQuarantinedPendingStageRemovalAtFD(parentFD int, reapDir, reapBase, r
 	case 1:
 		if postEntries[0] != stageNonceFileName {
 			return stageCleanupResult{}, nil
+		}
+		if err := syncDirFDFunc(parentFD); err != nil {
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+		}
+		if err := syncDirFDFunc(reapFD); err != nil {
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
 		}
 		if err := unix.Unlinkat(dirFD, stageNonceFileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err

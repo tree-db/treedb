@@ -144,7 +144,11 @@ type StageDirOptions struct {
 	VerifySnapshot func(ctx context.Context, stageDir string) error
 	// OnCleanupError is an optional callback invoked whenever cleanup() fails
 	// to remove the stage directory (for instance on a transient filesystem
-	// error). Failed cleanup calls remain retryable until removal succeeds.
+	// error). When OnCleanupError is non-nil, failed cleanup calls remain
+	// retryable while holding any sibling owner lock until removal succeeds.
+	// When OnCleanupError is nil on a locked stage, a failed cleanup releases
+	// the sibling owner lock and hands off remaining artifacts so
+	// SweepStaleSnapshotStageDirs can reclaim them in the same process.
 	OnCleanupError func(error)
 	// PrivateClosed asserts that dbDir is an exclusively owned, closed directory
 	// (such as a portable snapshot installed by RestoreSnapshot, which has no
@@ -1700,6 +1704,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			rollbackCand(true)
 			return "", nil, fmt.Errorf("objstore: open snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), openDataErr)
 		}
+		if syncErr := syncRootDir(candRoot); syncErr != nil {
+			_ = dataRoot.Close()
+			rollbackCand(true)
+			return "", nil, fmt.Errorf("objstore: sync snapshot stage wrapper %q: %w", candRootDir, syncErr)
+		}
 		if published, pubErr := publishPendingStageDirInRootFunc(stagingRootHandle, pendingBase, finalBase, candRootInfo); pubErr != nil {
 			_ = dataRoot.Close()
 			if !published {
@@ -1798,20 +1807,34 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	releaseRoot()
 	closeStagingRootHandle()
 	var (
-		cleanupMu   sync.Mutex
-		dirRemoved  bool
-		lockRemoved = !hasSiblingLock
-		reapDir     string
-		reapEntry   string
-		reapDirInfo os.FileInfo
+		cleanupMu          sync.Mutex
+		dirRemoved         bool
+		lockRemoved        = !hasSiblingLock
+		handedOffToSweeper bool
+		reapDir            string
+		reapEntry          string
+		reapDirInfo        os.FileInfo
 	)
 	lockPath := stageOwnerLockPath(stageRootDir)
 	cleanupWithCtx := func(cleanCtx context.Context) {
 		var reportErr error
 		cleanupMu.Lock()
-		if dirRemoved && lockRemoved && reapDir == "" {
+		if handedOffToSweeper || (dirRemoved && lockRemoved && reapDir == "") {
 			cleanupMu.Unlock()
 			return
+		}
+		finishCleanupLocked := func(err error) {
+			done := dirRemoved && lockRemoved && reapDir == ""
+			if done {
+				unlockStage()
+			} else if opts.OnCleanupError == nil && hasSiblingLock {
+				handedOffToSweeper = true
+				unlockStage()
+			}
+			cleanupMu.Unlock()
+			if err != nil && opts.OnCleanupError != nil {
+				opts.OnCleanupError(err)
+			}
 		}
 		if !dirRemoved {
 			var releaseRootCleanup func()
@@ -1836,10 +1859,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					rel, _, rErr = acquireStagingRootLock(cleanCtx, lockRoot, false)
 				}
 				if rErr != nil {
-					cleanupMu.Unlock()
-					if opts.OnCleanupError != nil {
-						opts.OnCleanupError(rErr)
-					}
+					finishCleanupLocked(rErr)
 					return
 				}
 				releaseRootCleanup = rel
@@ -1886,17 +1906,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					if !sameQuarantineWrapper(reapDir, reapDirInfo) {
 						// Retained quarantine wrapper was replaced; preserve the
 						// replacement wrapper, its .owner record, and the owner lock.
-						cleanupMu.Unlock()
-						if opts.OnCleanupError != nil {
-							opts.OnCleanupError(fmt.Errorf("objstore: quarantine wrapper %q changed before retry cleanup", reapDir))
-						}
+						finishCleanupLocked(fmt.Errorf("objstore: quarantine wrapper %q changed before retry cleanup", reapDir))
 						return
 					}
 				} else if !errors.Is(statErr, os.ErrNotExist) {
-					cleanupMu.Unlock()
-					if opts.OnCleanupError != nil {
-						opts.OnCleanupError(statErr)
-					}
+					finishCleanupLocked(statErr)
 					return
 				}
 			}
@@ -1931,10 +1945,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					rel, _, rErr = acquireStagingRootLock(cleanCtx, lockRoot, false)
 				}
 				if rErr != nil {
-					cleanupMu.Unlock()
-					if opts.OnCleanupError != nil {
-						opts.OnCleanupError(rErr)
-					}
+					finishCleanupLocked(rErr)
 					return
 				}
 				releaseRootCleanup = rel
@@ -1951,14 +1962,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				reapDirInfo = nil
 			}
 		}
-		done := dirRemoved && lockRemoved && reapDir == ""
-		if done {
-			unlockStage()
-		}
-		cleanupMu.Unlock()
-		if reportErr != nil && opts.OnCleanupError != nil {
-			opts.OnCleanupError(reportErr)
-		}
+		finishCleanupLocked(reportErr)
 	}
 	stageCleanup := func() { cleanupWithCtx(context.Background()) }
 

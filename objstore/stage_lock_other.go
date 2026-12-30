@@ -37,6 +37,10 @@ func checkStagingRootNoReplaceRenameInRoot(*os.Root) error {
 	return nil
 }
 
+func syncRootDir(*os.Root) error {
+	return nil
+}
+
 func formatStageOwnerMarker(os.FileInfo, string) (string, bool) {
 	return "", false
 }

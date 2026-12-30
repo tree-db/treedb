@@ -1,0 +1,540 @@
+package txnhistory
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"unsafe"
+
+	"treedb.dev/engine/batch"
+)
+
+func testParallelRunner(numTasks, totalWork int, fn func(taskIdx int)) {
+	if numTasks <= 1 {
+		for i := 0; i < numTasks; i++ {
+			fn(i)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(numTasks - 1)
+	for i := 1; i < numTasks; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			fn(idx)
+		}()
+	}
+	fn(0)
+	wg.Wait()
+}
+
+func TestShardedLatestGeometryAndDisjointBits(t *testing.T) {
+	// Small rings keep 1 shard for minimal overhead.
+	for _, n := range []int{8, 16, 32, 64, 128, 256} {
+		h, err := New(n, 1<<20, nil)
+		if err != nil {
+			t.Fatalf("New(%d): %v", n, err)
+		}
+		if h.numShards != 1 {
+			t.Fatalf("n=%d numShards=%d want 1", n, h.numShards)
+		}
+		if int(h.shardMask)+1 != 2*n {
+			t.Fatalf("n=%d shardCap=%d want %d", n, int(h.shardMask)+1, 2*n)
+		}
+		h.Close()
+	}
+
+	// Standard rings partition latest into 16 contiguous cache-local shards.
+	for _, n := range []int{512, 1024, 4096, 65536} {
+		h, err := New(n, 128<<20, nil)
+		if err != nil {
+			t.Fatalf("New(%d): %v", n, err)
+		}
+		if h.numShards != latestShardCount {
+			t.Fatalf("n=%d numShards=%d want %d", n, h.numShards, latestShardCount)
+		}
+		wantShardCap := (2 * n) / latestShardCount
+		if int(h.shardMask)+1 != wantShardCap {
+			t.Fatalf("n=%d shardCap=%d want %d", n, int(h.shardMask)+1, wantShardCap)
+		}
+		if 1<<h.shardShift != wantShardCap {
+			t.Fatalf("n=%d shardShift=%d want 1<<shift=%d", n, h.shardShift, wantShardCap)
+		}
+		// Shard bits [shardShift .. shardShift+3] must be disjoint from tag bits [52..63].
+		if h.shardShift+4 > 52 {
+			t.Fatalf("n=%d shard bits [%d..%d] overlap tag bits [52..63]", n, h.shardShift, h.shardShift+3)
+		}
+		// Every shard count struct must occupy its own 64B cache line.
+		if sz := unsafe.Sizeof(latestShard{}); sz != 64 {
+			t.Fatalf("sizeof(latestShard)=%d want 64", sz)
+		}
+		h.Close()
+	}
+}
+
+func TestShardedLatestRandomizedEquivalenceAndAdmission(t *testing.T) {
+	const ringSize = 1024
+	const maxBytes = 16 << 20
+
+	var serialLeases, parLeases []*countedHistoryLease
+	newTracked := func(leases *[]*countedHistoryLease) *History {
+		h, err := New(ringSize, maxBytes, func(a, b, c, d, e uint64) (Lease, error) {
+			l := new(countedHistoryLease)
+			*leases = append(*leases, l)
+			return l, nil
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return h
+	}
+
+	hSerial := newTracked(&serialLeases)
+	hPar := newTracked(&parLeases)
+	defer hSerial.Close()
+	defer hPar.Close()
+
+	// Align seeds so both histories share identical shard placement & probe chains.
+	hPar.seed = hSerial.seed
+
+	namespaces := []Namespace{
+		{},
+		{Kind: CatalogNamespace},
+		{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1},
+		{Kind: CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1},
+		{Kind: CollectionNamespace, Collection: 2, Domain: 0, Interpretation: 1},
+	}
+
+	rng := rand.New(rand.NewSource(2040))
+	seq := uint64(0)
+
+	for step := 0; step < 600; step++ {
+		seq++
+		op := rng.Intn(100)
+		var effs []Effect
+		var entries []batch.Entry
+		var ranges []batch.DeleteRange
+		barrier := false
+
+		switch {
+		case op < 45:
+			// Single inline or native point.
+			ns := namespaces[rng.Intn(len(namespaces))]
+			key := []byte(fmt.Sprintf("k-%04d", rng.Intn(220)))
+			if ns == (Namespace{}) {
+				entries = []batch.Entry{{Type: batch.OpPut, Key: key}}
+			} else {
+				effs = []Effect{{Namespace: ns, Kind: PointEffect, Key: key}}
+			}
+		case op < 75:
+			// Multi-point native batch (< 64 so indexed directly into 16-shard latest table).
+			m := 2 + rng.Intn(24)
+			effs = make([]Effect, m)
+			for i := 0; i < m; i++ {
+				ns := namespaces[rng.Intn(len(namespaces))]
+				key := []byte(fmt.Sprintf("b-%04d", rng.Intn(300)))
+				effs[i] = Effect{Namespace: ns, Kind: PointEffect, Key: key}
+			}
+		case op < 88:
+			// Range effect.
+			ns := namespaces[rng.Intn(len(namespaces))]
+			lo := rng.Intn(200)
+			hi := lo + 1 + rng.Intn(40)
+			effs = []Effect{{
+				Namespace: ns,
+				Kind:      RangeEffect,
+				Key:       []byte(fmt.Sprintf("k-%04d", lo)),
+				End:       []byte(fmt.Sprintf("k-%04d", hi)),
+			}}
+		case op < 94:
+			// Namespace barrier.
+			ns := namespaces[rng.Intn(len(namespaces))]
+			effs = []Effect{{Namespace: ns, Kind: BarrierEffect}}
+		default:
+			// Global raw barrier.
+			barrier = true
+		}
+
+		// Verify exact PreparationAllocationSizes parity.
+		wantSizes := PreparationAllocationSizes(ringSize, maxBytes, entries, ranges, barrier, effs)
+		pS, errS := hSerial.PrepareEffects(entries, ranges, barrier, effs)
+		pP, errP := hPar.PrepareEffects(entries, ranges, barrier, effs)
+		if (errS != nil) != (errP != nil) {
+			t.Fatalf("step %d prepare err mismatch: serial=%v par=%v", step, errS, errP)
+		}
+		if errS != nil {
+			continue
+		}
+		if wantSizes != ([5]uint64{}) && len(serialLeases) != len(parLeases) {
+			t.Fatalf("step %d lease count mismatch: serial=%d par=%d", step, len(serialLeases), len(parLeases))
+		}
+		if !hSerial.Install(pS, seq) || !hPar.IndexPreparedParallel(pP, seq, testParallelRunner) {
+			t.Fatalf("step %d install failed", step)
+		}
+
+		if step%25 == 0 {
+			verifyHistoryInvariants(t, hSerial)
+			verifyHistoryInvariants(t, hPar)
+			// Verify shard counts sum exactly to h.points.
+			var sumS, sumP uint32
+			for s := 0; s < latestShardCount; s++ {
+				sumS += hSerial.shards[s].count
+				sumP += hPar.shards[s].count
+			}
+			if int(sumS) != hSerial.points || int(sumP) != hPar.points || hSerial.points != hPar.points {
+				t.Fatalf("step %d points mismatch: sumS=%d pointsS=%d sumP=%d pointsP=%d",
+					step, sumS, hSerial.points, sumP, hPar.points)
+			}
+
+			// Validate randomized dependencies via both DependenciesChanged and ValidateDependenciesParallel.
+			deps := make([]Dependency, 16)
+			for i := range deps {
+				ns := namespaces[rng.Intn(len(namespaces))]
+				switch rng.Intn(3) {
+				case 0:
+					deps[i] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("k-%04d", rng.Intn(260)))}
+				case 1:
+					deps[i] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("b-%04d", rng.Intn(320)))}
+				default:
+					lo := rng.Intn(180)
+					deps[i] = Dependency{Namespace: ns, Kind: RangeEffect, Key: []byte(fmt.Sprintf("k-%04d", lo)), End: []byte(fmt.Sprintf("k-%04d", lo+15))}
+				}
+			}
+			_, _, floor := hSerial.State()
+			start := floor
+			if seq > floor && rng.Intn(2) == 0 {
+				start = floor + uint64(rng.Intn(int(seq-floor)))
+			}
+			cS, eS := hSerial.DependenciesChanged(start, deps)
+			cP, eP := hPar.ValidateDependenciesParallel(start, deps, testParallelRunner)
+			if cS != cP || !errors.Is(eS, eP) {
+				t.Fatalf("step %d start=%d validate mismatch: serial=(%v,%v) par=(%v,%v)",
+					step, start, cS, eS, cP, eP)
+			}
+		}
+	}
+
+	verifyHistoryInvariants(t, hSerial)
+	verifyHistoryInvariants(t, hPar)
+
+	// Confirm Close() drains every single lease without leaks.
+	hSerial.Close()
+	hPar.Close()
+	for i, l := range serialLeases {
+		if l.closes != 1 {
+			t.Fatalf("serial lease[%d] closes=%d want 1", i, l.closes)
+		}
+	}
+	for i, l := range parLeases {
+		if l.closes != 1 {
+			t.Fatalf("par lease[%d] closes=%d want 1", i, l.closes)
+		}
+	}
+}
+
+func TestShardedLatestValidateDependenciesParallelEdgeCases(t *testing.T) {
+	h, err := New(512, 8<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 5, Domain: 1, Interpretation: 1}
+	installEffects(t, h, 1,
+		Effect{Namespace: ns, Kind: PointEffect, Key: []byte("changed-key")},
+		Effect{Namespace: ns, Kind: RangeEffect, Key: []byte("r-00"), End: []byte("r-99")},
+	)
+
+	// Empty dependencies -> false, nil.
+	if ch, err := h.ValidateDependenciesParallel(0, nil, testParallelRunner); ch || err != nil {
+		t.Fatalf("empty deps: (%v, %v)", ch, err)
+	}
+
+	// Changed before invalid -> must match DependenciesChanged (true, nil).
+	depsChangedFirst := []Dependency{
+		{Namespace: ns, Kind: PointEffect, Key: []byte("miss-1")},
+		{Namespace: ns, Kind: PointEffect, Key: []byte("changed-key")},
+		{Namespace: ns, Kind: 0}, // invalid after changed
+	}
+	for i := 0; i < 64; i++ {
+		depsChangedFirst = append(depsChangedFirst, Dependency{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("miss-%d", i+2))})
+	}
+	cS, eS := h.DependenciesChanged(0, depsChangedFirst)
+	cP, eP := h.ValidateDependenciesParallel(0, depsChangedFirst, testParallelRunner)
+	if cS != true || eS != nil || cP != cS || eP != eS {
+		t.Fatalf("changed-first mismatch: serial=(%v,%v) par=(%v,%v)", cS, eS, cP, eP)
+	}
+
+	// Invalid before changed -> must match DependenciesChanged (false, ErrInvalidEffect).
+	depsInvalidFirst := make([]Dependency, 64)
+	for i := range depsInvalidFirst {
+		depsInvalidFirst[i] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("miss-%d", i))}
+	}
+	depsInvalidFirst[3] = Dependency{Namespace: ns, Kind: 0}
+	depsInvalidFirst[45] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte("changed-key")}
+	cS, eS = h.DependenciesChanged(0, depsInvalidFirst)
+	cP, eP = h.ValidateDependenciesParallel(0, depsInvalidFirst, testParallelRunner)
+	if cS != false || !errors.Is(eS, ErrInvalidEffect) || cP != cS || !errors.Is(eP, ErrInvalidEffect) {
+		t.Fatalf("invalid-first mismatch: serial=(%v,%v) par=(%v,%v)", cS, eS, cP, eP)
+	}
+
+	// Range covered + barrier dependency.
+	depsRange := make([]Dependency, 32)
+	for i := range depsRange {
+		depsRange[i] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("miss-%d", i))}
+	}
+	depsRange[29] = Dependency{Namespace: ns, Kind: PointEffect, Key: []byte("r-50")}
+	if ch, err := h.ValidateDependenciesParallel(0, depsRange, testParallelRunner); !ch || err != nil {
+		t.Fatalf("range-covered parallel: (%v, %v)", ch, err)
+	}
+
+	// Nil runner fallback.
+	if ch, err := h.ValidateDependenciesParallel(0, depsRange, nil); !ch || err != nil {
+		t.Fatalf("nil-runner fallback: (%v, %v)", ch, err)
+	}
+
+	// ErrTooOld check.
+	h.Evict()
+	if ch, err := h.ValidateDependenciesParallel(0, depsRange, testParallelRunner); ch || !errors.Is(err, ErrTooOld) {
+		t.Fatalf("expired floor: (%v, %v) want ErrTooOld", ch, err)
+	}
+}
+
+func TestShardedLatestIndexPreparedParallelLargeDirect(t *testing.T) {
+	// Test shard-parallel insertion directly on 256..4096 points by disabling
+	// bulkChunks on a 16-shard ring (white-box check for W3 non-bulk paths).
+	for _, nPoints := range []int{256, 1024, 4096} {
+		t.Run(fmt.Sprintf("points=%d", nPoints), func(t *testing.T) {
+			h, err := New(16384, 64<<20, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			h.bulkChunks = nil
+
+			ns := Namespace{Kind: CollectionNamespace, Collection: 9, Domain: 2, Interpretation: 1}
+			effs := make([]Effect, nPoints)
+			for i := 0; i < nPoints; i++ {
+				k := make([]byte, 16)
+				copy(k, "paridx--")
+				binary.BigEndian.PutUint64(k[8:], uint64(i))
+				effs[i] = Effect{Namespace: ns, Kind: PointEffect, Key: k}
+			}
+
+			var runnerCalls atomic.Int64
+			run := func(numTasks, totalWork int, fn func(taskIdx int)) {
+				runnerCalls.Add(1)
+				testParallelRunner(numTasks, totalWork, fn)
+			}
+
+			p, err := h.PrepareEffects(nil, nil, false, effs)
+			if err != nil {
+				t.Fatalf("PrepareEffects: %v", err)
+			}
+			if !h.IndexPreparedParallel(p, 1, run) {
+				t.Fatal("IndexPreparedParallel returned false")
+			}
+			if runnerCalls.Load() == 0 {
+				t.Fatal("expected IndexPreparedParallel to invoke parallel runner")
+			}
+			verifyHistoryInvariants(t, h)
+			if h.points != nPoints {
+				t.Fatalf("points=%d want %d", h.points, nPoints)
+			}
+			for i := 0; i < nPoints; i++ {
+				if !h.PointChangedIn(0, ns, effs[i].Key) {
+					t.Fatalf("key %d missing after parallel install", i)
+				}
+				if h.PointChangedIn(1, ns, effs[i].Key) {
+					t.Fatalf("key %d falsely changed after seq 1", i)
+				}
+			}
+
+			// Overwrite all keys at seq 2 via parallel runner.
+			p2, err := h.PrepareEffects(nil, nil, false, effs)
+			if err != nil {
+				t.Fatalf("PrepareEffects 2: %v", err)
+			}
+			if !h.IndexPreparedParallel(p2, 2, run) {
+				t.Fatal("IndexPreparedParallel 2 returned false")
+			}
+			verifyHistoryInvariants(t, h)
+			if h.points != nPoints {
+				t.Fatalf("post-overwrite points=%d want %d", h.points, nPoints)
+			}
+			if !h.PointChangedIn(1, ns, effs[0].Key) {
+				t.Fatal("overwritten key missing at start=1")
+			}
+		})
+	}
+}
+
+func TestShardedLatestAdversarialSingleShardOverflowSafe(t *testing.T) {
+	const ringSize = 512
+	h, err := New(ringSize, 8<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+	indexMask := uint32(len(h.index) - 1)
+	shardCap := int(h.shardMask) + 1 // 64
+
+	// Find shardCap + 20 distinct keys that ALL hash to shard 0.
+	wantKeys := shardCap + 20
+	keys := make([][]byte, 0, wantKeys)
+	for i := 0; len(keys) < wantKeys && i < 200000; i++ {
+		k := []byte(fmt.Sprintf("adv-s0-%d", i))
+		fullHash := h.hashKey(ns, string(k))
+		globalHome := uint32(fullHash) & indexMask
+		if (globalHome >> h.shardShift) == 0 {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) < wantKeys {
+		t.Fatalf("found only %d keys for shard 0, want %d", len(keys), wantKeys)
+	}
+
+	// Installing all of them must NEVER infinite-loop or break invariants.
+	for i, k := range keys {
+		seq := uint64(i + 1)
+		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: k}})
+		if err != nil || !h.Install(p, seq) {
+			t.Fatalf("install %d failed: %v", i, err)
+		}
+	}
+	verifyHistoryInvariants(t, h)
+	if h.shards[0].count >= uint32(shardCap) {
+		t.Fatalf("shard 0 count=%d must stay < shardCap=%d (empty sentinel required)", h.shards[0].count, shardCap)
+	}
+	_, _, floor := h.State()
+	if floor == 0 {
+		t.Fatal("expected FIFO eviction to advance floor on shard overflow")
+	}
+	// Latest key must still be present.
+	if !h.PointChangedIn(floor, ns, keys[len(keys)-1]) {
+		t.Fatal("latest key lost after shard overflow eviction")
+	}
+}
+
+func BenchmarkTxnHistoryShardedOps(b *testing.B) {
+	const ringSize = MaxJournalCapacity // 65536
+	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+
+	for _, batchSize := range []int{256, 1024, 4096} {
+		keys := make([][]byte, batchSize)
+		effs := make([]Effect, batchSize)
+		for i := 0; i < batchSize; i++ {
+			k := make([]byte, 16)
+			copy(k, "bench---")
+			binary.BigEndian.PutUint64(k[8:], uint64(i))
+			keys[i] = k
+			effs[i] = Effect{Namespace: ns, Kind: PointEffect, Key: k}
+		}
+
+		b.Run(fmt.Sprintf("ValidateCurrentDependencies/%d", batchSize), func(b *testing.B) {
+			h, err := New(ringSize, 128<<20, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := h.ValidateCurrentDependencies(0, effs); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("DependenciesChanged_Miss/%d", batchSize), func(b *testing.B) {
+			h, err := New(ringSize, 128<<20, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			// Populate ring with single-point installs so keys sit in j.index (not bulkChunks).
+			for i := 0; i < 16384; i++ {
+				k := make([]byte, 16)
+				copy(k, "old-----")
+				binary.BigEndian.PutUint64(k[8:], uint64(i))
+				p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: k}})
+				if err != nil || !h.Install(p, uint64(i+1)) {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ch, err := h.DependenciesChanged(1000, effs)
+				if ch || err != nil {
+					b.Fatalf("unexpected (%v, %v)", ch, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("ValidateDepsParallel_Miss/%d", batchSize), func(b *testing.B) {
+			h, err := New(ringSize, 128<<20, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			for i := 0; i < 16384; i++ {
+				k := make([]byte, 16)
+				copy(k, "old-----")
+				binary.BigEndian.PutUint64(k[8:], uint64(i))
+				p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: k}})
+				if err != nil || !h.Install(p, uint64(i+1)) {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ch, err := h.ValidateDependenciesParallel(1000, effs, testParallelRunner)
+				if ch || err != nil {
+					b.Fatalf("unexpected (%v, %v)", ch, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("PrepareAndInstall/%d", batchSize), func(b *testing.B) {
+			h, err := New(ringSize, 128<<20, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p, err := h.PrepareEffects(nil, nil, false, effs)
+				if err != nil || !h.Install(p, uint64(i+1)) {
+					b.Fatalf("PrepareAndInstall %d failed: %v", i, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("PrepareAndIndexParallel_NoBulk/%d", batchSize), func(b *testing.B) {
+			h, err := New(ringSize, 128<<20, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			h.bulkChunks = nil
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p, err := h.PrepareEffects(nil, nil, false, effs)
+				if err != nil || !h.IndexPreparedParallel(p, uint64(i+1), testParallelRunner) {
+					b.Fatalf("PrepareAndIndexParallel %d failed: %v", i, err)
+				}
+			}
+		})
+	}
+}

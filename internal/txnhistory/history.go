@@ -1226,6 +1226,10 @@ type History struct {
 	lease                                        Lease
 	admit                                        Admit
 	barriers                                     BarrierStats
+	shards                                       [latestShardCount]latestShard
+	shardMask                                    uint32
+	numShards                                    uint8
+	shardShift                                   uint8
 	nsInline                                     [16]nsEntry
 	nsTable                                      []nsEntry
 	nsIndex                                      []uint16
@@ -1308,6 +1312,7 @@ func New(n int, maxBytes uint64, admit Admit) (*History, error) {
 		h.nsTable = make([]nsEntry, nsCap)
 		h.nsIndex = make([]uint16, nsIndexCap(nsCap))
 	}
+	h.initLatestShards(n)
 	return h, nil
 }
 func (j *History) clearPending(closeLease bool) {
@@ -1525,28 +1530,38 @@ func (j *History) internNamespace(ns Namespace) (uint16, uint64) {
 
 func (j *History) slot(key string) int { return j.slotIn(Namespace{}, key) }
 func (j *History) slotIn(namespace Namespace, key string) int {
-	mask := uint32(len(j.index) - 1)
+	index := j.index
+	indexMask := uint32(len(index) - 1)
 	nsID, nsHash, ok := j.lookupNamespace(namespace)
 	if !ok {
-		i := int(uint32(j.hashKey(namespace, key)) & mask)
-		for j.index[i].seq != 0 {
-			i = (i + 1) & int(mask)
+		globalHome := uint32(j.hashKey(namespace, key)) & indexMask
+		if index[globalHome].seq == 0 {
+			return int(globalHome)
 		}
-		return i
+		shardMask := j.shardMask
+		base := globalHome &^ shardMask
+		i := base | ((globalHome + 1) & shardMask)
+		for index[i].seq != 0 {
+			i = base | ((i + 1) & shardMask)
+		}
+		return int(i)
 	}
 	fullHash := maphash.String(j.seed, key) ^ nsHash
-	home := uint32(fullHash) & mask
-	wantTagHomeNS := packLatestTagHomeNS(home, fullHash, nsID)
-	i := int(home)
+	globalHome := uint32(fullHash) & indexMask
+	wantTagHomeNS := packLatestTagHomeNS(globalHome, fullHash, nsID)
+	ent := &index[globalHome]
+	if ent.seq == 0 || (ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key) {
+		return int(globalHome)
+	}
+	shardMask := j.shardMask
+	base := globalHome &^ shardMask
+	i := base | ((globalHome + 1) & shardMask)
 	for {
-		ent := &j.index[i]
-		if ent.seq == 0 {
-			return i
+		ent = &index[i]
+		if ent.seq == 0 || (ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key) {
+			return int(i)
 		}
-		if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key {
-			return i
-		}
-		i = (i + 1) & int(mask)
+		i = base | ((i + 1) & shardMask)
 	}
 }
 func (j *History) lookupLatestSeq(namespace Namespace, key string) uint64 {
@@ -1554,35 +1569,49 @@ func (j *History) lookupLatestSeq(namespace Namespace, key string) uint64 {
 	if !ok {
 		return 0
 	}
-	mask := uint32(len(j.index) - 1)
+	index := j.index
+	indexMask := uint32(len(index) - 1)
 	fullHash := maphash.String(j.seed, key) ^ nsHash
-	home := uint32(fullHash) & mask
-	wantTagHomeNS := packLatestTagHomeNS(home, fullHash, nsID)
-	i := int(home)
+	globalHome := uint32(fullHash) & indexMask
+	wantTagHomeNS := packLatestTagHomeNS(globalHome, fullHash, nsID)
+	ent := &index[globalHome]
+	if ent.seq == 0 {
+		return 0
+	}
+	if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key {
+		return ent.seq
+	}
+	shardMask := j.shardMask
+	base := globalHome &^ shardMask
+	i := base | ((globalHome + 1) & shardMask)
 	for {
-		ent := &j.index[i]
+		ent = &index[i]
 		if ent.seq == 0 {
 			return 0
 		}
 		if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key {
 			return ent.seq
 		}
-		i = (i + 1) & int(mask)
+		i = base | ((i + 1) & shardMask)
 	}
 }
 func (j *History) removeSlot(slot int) {
-	mask := uint32(len(j.index) - 1)
-	hole := slot
+	shardMask := j.shardMask
+	index := j.index
+	base := uint32(slot) &^ shardMask
+	shardIdx := base >> j.shardShift
+	hole := uint32(slot) & shardMask
+	j.shards[shardIdx].count--
 	j.points--
-	for k := (hole + 1) & int(mask); j.index[k].seq != 0; k = (k + 1) & int(mask) {
-		h := j.index[k].home()
-		if (uint32(hole)-h)&mask < (uint32(k)-h)&mask {
-			j.index[hole] = j.index[k]
-			j.records[j.index[hole].recordSlot()].indexSlot = int32(hole)
+	for k := (hole + 1) & shardMask; index[base+k].seq != 0; k = (k + 1) & shardMask {
+		h := index[base+k].home() & shardMask
+		if (hole-h)&shardMask < (k-h)&shardMask {
+			index[base+hole] = index[base+k]
+			j.records[index[base+hole].recordSlot()].indexSlot = int32(base + hole)
 			hole = k
 		}
 	}
-	j.index[hole] = latest{}
+	index[base+hole] = latest{}
 }
 
 func (j *History) evictRegularBatch(target int) {
@@ -2285,10 +2314,39 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		if j.count > 0 && (j.logicalCount+1 > len(j.records) || j.count+1 > len(j.records) || j.bytes > j.maxBytes-bytes) {
 			j.evictForInstall(1, 1, bytes, false)
 		}
+		probeKey := j.staging[0].key
+		index := j.index
+		indexMask := uint32(len(index) - 1)
+		shardMask := j.shardMask
+		fullHash := maphash.String(j.seed, probeKey)
+		globalHome := uint32(fullHash) & indexMask
+		base := globalHome &^ shardMask
+		shardIdx := base >> j.shardShift
+		wantTagHomeNS := packLatestTagHomeNS(globalHome, fullHash, 0)
+		i := globalHome
+		var found bool
+		for {
+			ent := &index[i]
+			if ent.seq == 0 {
+				break
+			}
+			if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == probeKey {
+				found = true
+				break
+			}
+			i = base | ((i + 1) & shardMask)
+		}
+		if !found && j.shards[shardIdx].count >= shardMask {
+			j.evictForShardSpace(shardIdx, 0)
+			i = globalHome
+			for index[i].seq != 0 {
+				i = base | ((i + 1) & shardMask)
+			}
+		}
 		recordMask := len(j.records) - 1
 		slot := (j.head + j.count) & recordMask
 		record := &j.records[slot]
-		keyLen := len(j.staging[0].key)
+		keyLen := len(probeKey)
 		*record = mutation{
 			seq:          seq,
 			chunkEnd:     slot,
@@ -2304,24 +2362,13 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		j.count++
 		j.logicalCount++
 		j.bytes += bytes
-		indexMask := uint32(len(j.index) - 1)
-		fullHash := maphash.String(j.seed, key)
-		home := uint32(fullHash) & indexMask
-		wantTagHomeNS := packLatestTagHomeNS(home, fullHash, 0)
-		i := int(home)
-		for {
-			ent := &j.index[i]
-			if ent.seq == 0 {
-				j.points++
-				break
-			}
-			if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key {
-				j.records[ent.recordSlot()].indexSlot = -1
-				break
-			}
-			i = (i + 1) & int(indexMask)
+		if !found {
+			j.shards[shardIdx].count++
+			j.points++
+		} else {
+			j.records[index[i].recordSlot()].indexSlot = -1
 		}
-		j.index[i] = latest{
+		index[i] = latest{
 			key:  key,
 			seq:  seq,
 			meta: packLatestMeta(wantTagHomeNS, int32(slot)),
@@ -2579,6 +2626,8 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		if compact {
 			pb.arenaLeaked.Store(true)
 		}
+		index := j.index
+		shardMask := j.shardMask
 		var cachedNS Namespace
 		var cachedNSID uint16
 		var cachedNSHash uint64
@@ -2590,61 +2639,77 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			} else {
 				e = j.pending.effects[idx]
 			}
-			var nsID uint16
-			var nsHash uint64
-			if !e.barrier && !e.rangeEffect {
-				if !hasCachedNS || e.namespace != cachedNS {
-					cachedNS = e.namespace
-					cachedNSID, cachedNSHash = j.internNamespace(e.namespace)
-					hasCachedNS = true
+			if e.barrier || e.rangeEffect {
+				slot := (j.head + j.count) & recordMask
+				j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
+				j.count++
+				j.logicalCount++
+				if e.barrier {
+					if e.namespace == (Namespace{}) {
+						j.barrierSeq = seq
+					}
+					j.rangeSeq = seq
+					switch e.barrierReason {
+					case barrierEffectCapacity:
+						j.barriers.EffectCapacity++
+					case barrierByteCapacity:
+						j.barriers.ByteCapacity++
+					case barrierLogicalReplacement:
+						j.barriers.LogicalReplacement++
+					}
+				} else {
+					j.ranges++
+					j.rangeSeq = seq
 				}
-				nsID, nsHash = cachedNSID, cachedNSHash
+				continue
+			}
+			if !hasCachedNS || e.namespace != cachedNS {
+				cachedNS = e.namespace
+				cachedNSID, cachedNSHash = j.internNamespace(e.namespace)
+				hasCachedNS = true
+			}
+			fullHash := maphash.String(j.seed, e.key) ^ cachedNSHash
+			globalHome := uint32(fullHash) & indexMask
+			base := globalHome &^ shardMask
+			shardIdx := base >> j.shardShift
+			wantTagHomeNS := packLatestTagHomeNS(globalHome, fullHash, cachedNSID)
+			i := globalHome
+			var found bool
+			for {
+				ent := &index[i]
+				if ent.seq == 0 {
+					break
+				}
+				if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == e.key {
+					found = true
+					break
+				}
+				i = base | ((i + 1) & shardMask)
+			}
+			if !found && j.shards[shardIdx].count >= shardMask {
+				j.evictForShardSpace(shardIdx, idx)
+				i = globalHome
+				for index[i].seq != 0 {
+					i = base | ((i + 1) & shardMask)
+				}
 			}
 			slot := (j.head + j.count) & recordMask
 			record := &j.records[slot]
 			*record = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
 			j.count++
 			j.logicalCount++
-			if e.barrier {
-				if e.namespace == (Namespace{}) {
-					j.barrierSeq = seq
-				}
-				j.rangeSeq = seq
-				switch e.barrierReason {
-				case barrierEffectCapacity:
-					j.barriers.EffectCapacity++
-				case barrierByteCapacity:
-					j.barriers.ByteCapacity++
-				case barrierLogicalReplacement:
-					j.barriers.LogicalReplacement++
-				}
-			} else if e.rangeEffect {
-				j.ranges++
-				j.rangeSeq = seq
+			if !found {
+				j.shards[shardIdx].count++
+				j.points++
 			} else {
-				fullHash := maphash.String(j.seed, e.key) ^ nsHash
-				home := uint32(fullHash) & indexMask
-				wantTagHomeNS := packLatestTagHomeNS(home, fullHash, nsID)
-				i := int(home)
-				for {
-					ent := &j.index[i]
-					if ent.seq == 0 {
-						j.points++
-						break
-					}
-					if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == e.key {
-						j.records[ent.recordSlot()].indexSlot = -1
-						break
-					}
-					i = (i + 1) & int(indexMask)
-				}
-				j.index[i] = latest{
-					key:  e.key,
-					seq:  seq,
-					meta: packLatestMeta(wantTagHomeNS, int32(slot)),
-				}
-				record.indexSlot = int32(i)
+				j.records[index[i].recordSlot()].indexSlot = -1
 			}
+			index[i] = latest{
+				key:  e.key,
+				seq:  seq,
+				meta: packLatestMeta(wantTagHomeNS, int32(slot)),
+			}
+			record.indexSlot = int32(i)
 		}
 	}
 	j.records[end].releaseBytes = j.pending.bytes
@@ -3066,6 +3131,10 @@ func (j *History) Close() {
 	}
 	j.records = nil
 	j.index = nil
+	j.shards = [latestShardCount]latestShard{}
+	j.numShards = 0
+	j.shardShift = 0
+	j.shardMask = 0
 	j.staging = nil
 	j.bulkChunks = nil
 	j.bulkHead = 0

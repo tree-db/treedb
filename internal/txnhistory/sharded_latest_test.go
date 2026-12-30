@@ -478,6 +478,82 @@ func TestShardedLatestSkewedShardConversionNoPrematureEviction(t *testing.T) {
 	verifyHistoryInvariants(t, h)
 }
 
+func TestShardedLatestInlineShardOverflowConversion(t *testing.T) {
+	const ringSize = 512
+	h, err := New(ringSize, 8<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	indexMask := uint32(len(h.index) - 1)
+	shardMask := h.shardMask // 63 (64-slot shard, max occupancy 63)
+	wantKeys := int(shardMask) + 1
+	keys := make([][]byte, 0, wantKeys)
+	for i := 0; len(keys) < wantKeys && i < 200000; i++ {
+		k := []byte(fmt.Sprintf("inl-s0-%d", i))
+		fullHash := h.hashKey(Namespace{}, string(k))
+		if (uint32(fullHash)&indexMask)>>h.shardShift == 0 {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) < wantKeys {
+		t.Fatalf("found only %d short raw keys for shard 0, want %d", len(keys), wantKeys)
+	}
+
+	// Fill shard 0 to exact shardMask occupancy through the inline raw write path.
+	for i := 0; i < int(shardMask); i++ {
+		seq := uint64(i + 1)
+		p, err := h.Prepare([]batch.Entry{{Type: batch.OpPut, Key: keys[i]}}, nil, false)
+		if err != nil {
+			t.Fatalf("Prepare inline %d: %v", i, err)
+		}
+		if !h.pending.inline {
+			t.Fatalf("expected inline preparation for key %q", keys[i])
+		}
+		if !h.Install(p, seq) {
+			t.Fatalf("Install inline %d failed", i)
+		}
+	}
+	if h.numShards != latestShardCount {
+		t.Fatalf("expected %d shards before overflow, got %d", latestShardCount, h.numShards)
+	}
+	if h.shards[0].count != shardMask {
+		t.Fatalf("shard 0 count=%d want %d", h.shards[0].count, shardMask)
+	}
+	if _, _, floor := h.State(); floor != 0 {
+		t.Fatalf("prefill floor=%d want 0", floor)
+	}
+
+	// One more distinct short raw key in shard 0 triggers convertToSingleShard
+	// inside the inline Install path with zero FIFO eviction.
+	p, err := h.Prepare([]batch.Entry{{Type: batch.OpPut, Key: keys[shardMask]}}, nil, false)
+	if err != nil {
+		t.Fatalf("Prepare overflow inline: %v", err)
+	}
+	if !h.pending.inline {
+		t.Fatalf("expected inline preparation for overflow key %q", keys[shardMask])
+	}
+	if !h.Install(p, uint64(wantKeys)) {
+		t.Fatal("Install overflow inline failed")
+	}
+
+	if h.numShards != 1 {
+		t.Fatalf("numShards=%d want 1 after inline shard overflow conversion", h.numShards)
+	}
+	count, _, floor := h.State()
+	if count != wantKeys || floor != 0 {
+		t.Fatalf("state after inline overflow: count=%d want %d, floor=%d want 0", count, wantKeys, floor)
+	}
+	verifyHistoryInvariants(t, h)
+	for i, k := range keys {
+		kSeq := uint64(i + 1)
+		if !h.PointChanged(0, k) || h.PointChanged(kSeq, k) {
+			t.Fatalf("key %d (%q) lookup parity failed at seq=%d", i, k, kSeq)
+		}
+	}
+}
+
 func BenchmarkTxnHistoryShardedOps(b *testing.B) {
 	const ringSize = MaxJournalCapacity // 65536
 	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}

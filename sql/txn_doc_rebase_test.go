@@ -950,6 +950,268 @@ func TestDeltaRebase_RLSEnabledExcluded(t *testing.T) {
 	}
 }
 
+func TestDeltaRebase_GuardedValuesDuplicatePKFallsBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 50)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.amt FROM (VALUES (1, 100), (1, 10)) AS v(id, amt) WHERE accounts.id = v.id AND accounts.balance >= v.amt`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("duplicate VALUES PK delta rebase hits = %d, want 0", delta)
+	}
+	if n != 1 {
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 40 {
+		t.Fatalf("balance = %d, want 40", bal)
+	}
+}
+
+func TestDeltaRebase_MatchRankedSearchRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, hits BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TEXT INDEX docs_body_tidx ON docs (body)`); err != nil {
+		t.Fatalf("CREATE TEXT INDEX: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO docs (id, body, hits) VALUES (1, 'hello world', 0)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE docs SET hits = hits + 1 WHERE id = 1 AND MATCH(body, 'missing term')`)
+	if err != nil {
+		_ = tx.Rollback()
+		// Ranked search in UPDATE WHERE may either fail closed as unsupported or return 0 rows.
+		if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+			t.Fatalf("MATCH guard delta rebase hits = %d, want 0", delta)
+		}
+		var hits int64
+		if qErr := db.QueryRowContext(ctx, `SELECT hits FROM docs WHERE id = 1`).Scan(&hits); qErr != nil {
+			t.Fatalf("SELECT hits: %v", qErr)
+		}
+		if hits != 0 {
+			t.Fatalf("hits = %d, want 0", hits)
+		}
+		return
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("MATCH guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 0 {
+		t.Fatalf("MATCH missing term RowsAffected = %d, want 0", n)
+	}
+	var hits int64
+	if err := db.QueryRowContext(ctx, `SELECT hits FROM docs WHERE id = 1`).Scan(&hits); err != nil {
+		t.Fatalf("SELECT hits: %v", err)
+	}
+	if hits != 0 {
+		t.Fatalf("hits = %d, want 0", hits)
+	}
+}
+
+func TestDeltaRebase_UUIDFromGuardPreservesNonMatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_acc (id INT PRIMARY KEY, token UUID, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uuid_acc (id, token, balance) VALUES (1, '11111111-1111-1111-1111-111111111111', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE uuid_acc SET balance = balance + v.d FROM (VALUES (1, 10, 'not-a-uuid')) AS v(id, d, tok) WHERE uuid_acc.id = v.id AND uuid_acc.token = v.tok`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE uuid_acc non-match should not error: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("UUID FROM guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 0 {
+		t.Fatalf("RowsAffected = %d, want 0", n)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM uuid_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 100 {
+		t.Fatalf("balance = %d, want 100", bal)
+	}
+}
+
+func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "accounts",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 0), (2, 0)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	txFund, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx fund: %v", err)
+	}
+	if _, err := txFund.ExecContext(ctx, `UPDATE accounts SET balance = 50 WHERE id = 1`); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txFund row 1: %v", err)
+	}
+	if _, err := txFund.ExecContext(ctx, `UPDATE accounts SET balance = 50 WHERE id = 2`); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txFund row 2: %v", err)
+	}
+
+	txDebit, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("BeginTx debit: %v", err)
+	}
+	defer func() { _ = txDebit.Rollback() }()
+	// Establish txDebit snapshot seeing balance=0 for both rows.
+	var b1, b2 int64
+	if err := txDebit.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&b1); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit SELECT 1: %v", err)
+	}
+	if err := txDebit.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&b2); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit SELECT 2: %v", err)
+	}
+	if b1 != 0 || b2 != 0 {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit initial balances = (%d, %d), want (0, 0)", b1, b2)
+	}
+
+	// Pass VALUES in reverse key order (2, 1) to also exercise canonical sort.
+	execDone := make(chan error, 1)
+	var affected atomic.Int64
+	go func() {
+		res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.amt FROM (VALUES (2, 10), (1, 10)) AS v(id, amt) WHERE accounts.id = v.id AND accounts.balance >= v.amt`)
+		if err != nil {
+			execDone <- err
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			execDone <- err
+			return
+		}
+		affected.Store(n)
+		execDone <- nil
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := txFund.Commit(); err != nil {
+		t.Fatalf("txFund Commit: %v", err)
+	}
+	if err := <-execDone; err != nil {
+		t.Fatalf("txDebit Exec: %v", err)
+	}
+	if affected.Load() != 2 {
+		t.Fatalf("txDebit RowsAffected = %d, want 2", affected.Load())
+	}
+
+	// Both rows must remain unlocked while txDebit is still open.
+	txProbe, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx probe: %v", err)
+	}
+	defer func() { _ = txProbe.Rollback() }()
+	for _, id := range []int{1, 2} {
+		var probeID int64
+		if err := txProbe.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM accounts WHERE id = %d FOR UPDATE NOWAIT`, id)).Scan(&probeID); err != nil {
+			t.Fatalf("FOR UPDATE NOWAIT row %d failed (txDebit retained temp refresh lock!): %v", id, err)
+		}
+	}
+	_ = txProbe.Rollback()
+
+	if err := txDebit.Commit(); err != nil {
+		t.Fatalf("txDebit Commit: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&b1); err != nil {
+		t.Fatalf("SELECT final 1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&b2); err != nil {
+		t.Fatalf("SELECT final 2: %v", err)
+	}
+	if b1 != 40 || b2 != 40 {
+		t.Fatalf("final balances = (%d, %d), want (40, 40)", b1, b2)
+	}
+}
+
 func BenchmarkDeltaRebaseHotRow(b *testing.B) {
 	cases := []struct {
 		name   string

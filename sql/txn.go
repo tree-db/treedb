@@ -4718,8 +4718,251 @@ func conjoinExprs(exprs []Expr) Expr {
 	return cur
 }
 
-func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta collections.CollectionMeta) bool {
+func isRankedSearchFuncName(name string) bool {
+	upper := strings.TrimPrefix(strings.ToUpper(name), "PG_CATALOG.")
+	switch upper {
+	case "MATCH", "BM25", "BM25_SCORE", "TEXT_SEARCH", "FULLTEXT",
+		"VECTOR_DISTANCE", "VECTOR_SEARCH", "HYBRID_SEARCH", "RRF_SCORE":
+		return true
+	default:
+		return false
+	}
+}
+
+func guardExprHasRankedSearch(expr Expr) bool {
 	if expr == nil {
+		return false
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *BinaryExpr:
+		return guardExprHasRankedSearch(n.Left) || guardExprHasRankedSearch(n.Right)
+	case *UnaryExpr:
+		return guardExprHasRankedSearch(n.Child)
+	case *CastExpr:
+		return guardExprHasRankedSearch(n.Expr)
+	case *FuncExpr:
+		if isRankedSearchFuncName(n.Name) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if guardExprHasRankedSearch(arg) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if guardExprHasRankedSearch(n.Operand) || guardExprHasRankedSearch(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if guardExprHasRankedSearch(w.Cond) || guardExprHasRankedSearch(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return guardExprHasRankedSearch(n.Child) || guardExprHasRankedSearch(n.Low) || guardExprHasRankedSearch(n.High)
+	case *InExpr:
+		if guardExprHasRankedSearch(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if guardExprHasRankedSearch(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return guardExprHasRankedSearch(n.Child) || guardExprHasRankedSearch(n.Pattern)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if guardExprHasRankedSearch(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return guardExprHasRankedSearch(n.Target) || guardExprHasRankedSearch(n.Index)
+	case *JSONPathExpr:
+		return guardExprHasRankedSearch(n.Target)
+	default:
+		// Fail closed on unknown AST nodes.
+		return true
+	}
+}
+
+func exprReferencesUUIDTargetCol(expr Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta) bool {
+	if expr == nil {
+		return false
+	}
+	var uuidCols map[string]struct{}
+	addUUID := func(name, declared string) {
+		if isUUIDDeclaredType(declared) {
+			if uuidCols == nil {
+				uuidCols = make(map[string]struct{}, 2)
+			}
+			uuidCols[name] = struct{}{}
+		}
+	}
+	if schema := meta.Options.RowSchema; schema != nil {
+		for _, c := range schema.Columns {
+			addUUID(c.Name, c.DeclaredType)
+		}
+	} else if dc := meta.Options.DocumentConstraints; dc != nil {
+		for _, c := range dc.Columns {
+			addUUID(c.Name, c.DeclaredType)
+		}
+	}
+	if len(uuidCols) == 0 {
+		return false
+	}
+	found := false
+	exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; isT {
+				if _, isU := uuidCols[id.Parts[1]]; isU {
+					found = true
+				}
+			}
+		case 1:
+			if _, isT := targetColSet[id.Parts[0]]; isT {
+				if _, isU := uuidCols[id.Parts[0]]; isU {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func valuesHasDuplicateJoinKeys(
+	fromRef *TableRef,
+	pkJoinWhere Expr,
+	targetTable string,
+	targetAlias string,
+	pkCol collections.RowColumnDef,
+	targetCols []string,
+	params []ParamValue,
+) (hasDup bool, ok bool) {
+	if fromRef == nil || fromRef.Subquery == nil {
+		return false, false
+	}
+	if len(fromRef.Subquery.Values) <= 1 {
+		return false, true
+	}
+	if len(fromRef.ColumnAliases) == 0 {
+		return false, false
+	}
+	conjuncts, okConj := flattenTopLevelAndConjuncts(pkJoinWhere, maxDeltaRebaseGuardConjuncts)
+	if !okConj {
+		return false, false
+	}
+	targetQuals := buildDMLTargetQuals(targetTable, targetAlias)
+	targetColSet := make(map[string]struct{}, len(targetCols)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+	isTargetPKIdent := func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; isT {
+				return id.Parts[1] == pkCol.Name
+			}
+		case 1:
+			return id.Parts[0] == pkCol.Name
+		}
+		return false
+	}
+	fromColName := ""
+	for _, c := range conjuncts {
+		bin, isBin := c.(*BinaryExpr)
+		if !isBin || bin == nil || bin.Op != query.OpEq {
+			continue
+		}
+		lid, lok := bin.Left.(*IdentExpr)
+		rid, rok := bin.Right.(*IdentExpr)
+		if !lok || !rok {
+			continue
+		}
+		var fid *IdentExpr
+		if isTargetPKIdent(lid) {
+			fid = rid
+		} else if isTargetPKIdent(rid) {
+			fid = lid
+		} else {
+			continue
+		}
+		col := ""
+		if len(fid.Parts) == 2 {
+			if fromRef.Alias != "" && fid.Parts[0] != fromRef.Alias {
+				return false, false
+			}
+			col = fid.Parts[1]
+		} else if len(fid.Parts) == 1 {
+			if _, isT := targetColSet[fid.Parts[0]]; isT {
+				return false, false
+			}
+			col = fid.Parts[0]
+		} else {
+			return false, false
+		}
+		if fromColName != "" && fromColName != col {
+			return false, false
+		}
+		fromColName = col
+	}
+	if fromColName == "" {
+		return false, false
+	}
+	colIdx := -1
+	for i, alias := range fromRef.ColumnAliases {
+		if alias == fromColName || strings.EqualFold(alias, fromColName) {
+			colIdx = i
+			break
+		}
+	}
+	if colIdx < 0 {
+		return false, false
+	}
+	seen := make(map[string]struct{}, len(fromRef.Subquery.Values))
+	var pkBuf [16]byte
+	for _, row := range fromRef.Subquery.Values {
+		if colIdx >= len(row) || row[colIdx] == nil {
+			return false, false
+		}
+		v, err := evalDMLExpr(row[colIdx], params)
+		if err != nil {
+			return false, false
+		}
+		if v.IsNullOrMissing() {
+			continue
+		}
+		enc, encOK := encodePKQueryValueForPushdownInto(pkCol, v, &pkBuf)
+		if !encOK {
+			return false, false
+		}
+		s := string(enc)
+		if _, dup := seen[s]; dup {
+			return true, true
+		}
+		seen[s] = struct{}{}
+	}
+	return false, true
+}
+
+func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta collections.CollectionMeta) bool {
+	if expr == nil || guardExprHasRankedSearch(expr) {
 		return false
 	}
 	targetQuals := buildDMLTargetQuals(tableName, tableAlias)
@@ -4891,7 +5134,7 @@ func splitPureTargetPKJoinAndGuard(
 			}
 			return isPK || isFrom
 		})
-		if !pure {
+		if !pure || guardExprHasRankedSearch(c) {
 			return nil, nil, false
 		}
 		if refsNonPKTarget {
@@ -5315,6 +5558,11 @@ func filterAndLockGuardedCandidates(
 		}
 		keptIDs, keptOps, keptGuards = compact(passedIdx)
 		return keptIDs, keptOps, keptGuards, nil
+	}
+	if len(failedIdx) > 1 {
+		sort.Slice(failedIdx, func(a, b int) bool {
+			return bytes.Compare(candidateIDs[failedIdx[a]], candidateIDs[failedIdx[b]]) < 0
+		})
 	}
 	anyRefreshed := false
 	for _, fi := range failedIdx {
@@ -6127,7 +6375,14 @@ func execUpdateInTx(
 					!isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
 				if needsCustomValuesRebase &&
 					isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, effSchema, meta) {
-					if pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil); okSplit {
+					pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
+					if okSplit && len(guardConjuncts) > 0 {
+						hasDup, dupOK := valuesHasDuplicateJoinKeys(stmt.From, pkJoinWhere, stmt.Table, stmt.Alias, pkCol, schemaColNames, params)
+						if !dupOK || hasDup {
+							okSplit = false
+						}
+					}
+					if okSplit {
 						var docJoinCtx context.Context = joinCtx
 						if len(guardConjuncts) > 0 {
 							docJoinCtx = withMultiDMLOmitDoc(ctx)
@@ -6166,6 +6421,10 @@ func execUpdateInTx(
 									}
 									if !exprReferencesFromIdent(rawGuard, targetQuals, targetColSet) {
 										guardSpec.singleGuard = rawGuard
+									} else if exprReferencesUUIDTargetCol(rawGuard, targetQuals, targetColSet, meta) {
+										// Preserve field-to-field UUID comparison coercion (e.g. non-UUID
+										// VALUES string returning non-match instead of literal syntax error).
+										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
 										perRow := make([]Expr, len(joinRes.matchedIDs))
 										for ri, row := range joinRes.joinedTbl.rows {
@@ -7648,6 +7907,9 @@ func newTxWhereEvaluator(
 	plan, err := sc.buildPlan()
 	if err != nil {
 		return nil, err
+	}
+	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
+		return nil, fmt.Errorf("%w: ranked search is not supported in transactional WHERE evaluation", ErrUnsupportedSQL)
 	}
 	if plan.Filter == nil {
 		return nil, nil

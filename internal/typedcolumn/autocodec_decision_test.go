@@ -355,6 +355,50 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		if spdOverCodec != CompressionNone || spdOverDec.ActualCodec != "raw" || spdOverDec.FallbackReason != "block_exceeds_minlz_limit" || spdOverStats.zstdTrials != 0 {
 			t.Fatalf(">8MiB speed dict must report block_exceeds_minlz_limit (not read_amp_ceiling), got codec=%v dec=%+v stats=%+v", spdOverCodec, spdOverDec, spdOverStats)
 		}
+		// >8 MiB dictionary with an incompressible 4 KiB leading prefix and a
+		// compressible remainder must trigger the bounded multi-offset ZSTD
+		// probe and compress with ZSTD under both Balanced and Density.
+		noisyPrefix := make([]byte, len(over8M))
+		rng := uint64(0x9e3779b97f4a7c15)
+		for i := 0; i < autoCodecDensitySampleBytes; i++ {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			noisyPrefix[i] = byte(rng)
+		}
+		copy(noisyPrefix[autoCodecDensitySampleBytes:], over8M[autoCodecDensitySampleBytes:])
+		for _, prof := range []AutoCodecProfile{AutoCodecBalanced, AutoCodecDensity} {
+			var npStats autoCodecEncodeStats
+			npCodec, npOut, npDec, npErr := encodeAutoBlockWithClassAndDecision(nil, noisyPrefix, AutoCodecOptions{Profile: prof}, compresspolicy.ColumnarBlockDictionary, &npStats)
+			if npErr != nil {
+				t.Fatalf(">8MiB noisy-prefix dict encode (%v): %v", prof, npErr)
+			}
+			minProbes := 1
+			if prof == AutoCodecDensity {
+				minProbes = 2
+			}
+			if npCodec != CompressionZSTD || npStats.zstdProbes < minProbes || npStats.zstdTrials < 1 {
+				t.Fatalf(">8MiB noisy-prefix %v dict expected ZSTD via multi-offset probe (want zstdProbes>=%d), got codec=%v dec=%+v stats=%+v", prof, minProbes, npCodec, npDec, npStats)
+			}
+			if got, decErr := DecodeAutoBlock(nil, npCodec, len(noisyPrefix), npOut, 0); decErr != nil || !bytes.Equal(got, noisyPrefix) {
+				t.Fatalf(">8MiB noisy-prefix %v dict decode failed: err=%v", prof, decErr)
+			}
+		}
+	}
+
+	// TierGen0ColumnL0 with GoalBalanced/GoalAuto (and no explicit BalanceProfile
+	// or MaxReadAmpFactor) preserves the 4.0 hot ceiling on large dictionaries,
+	// skipping ZSTD trials completely even when rowCount == 0.
+	for _, goal := range []compresspolicy.CompressionGoal{compresspolicy.GoalBalanced, compresspolicy.GoalAuto} {
+		var l0Stats autoCodecEncodeStats
+		l0Opts := AutoCodecOptions{HasGoal: true, Goal: goal, Tier: compresspolicy.TierGen0ColumnL0}
+		l0Codec, _, l0Dec, l0Err := encodeAutoBlockWithClassAndDecision(nil, dRaw, l0Opts, compresspolicy.ColumnarBlockDictionary, &l0Stats)
+		if l0Err != nil {
+			t.Fatalf("L0 %v large dict encode: %v", goal, l0Err)
+		}
+		if l0Codec == CompressionZSTD || l0Stats.zstdTrials != 0 || l0Stats.zstdProbes != 0 {
+			t.Fatalf("L0 %v large dict must skip ZSTD under hot 4.0 ceiling, got codec=%v dec=%+v stats=%+v", goal, l0Codec, l0Dec, l0Stats)
+		}
 	}
 
 	// Front-coded dictionary crossing the 256 KiB threshold keeps large_dictionary

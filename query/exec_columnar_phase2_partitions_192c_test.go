@@ -928,6 +928,130 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state")
 		}
 		assertRowsExactMatch(t, "MultiKey_Tight_1MiB", gotRes.Rows, refRes.Rows, true)
+
+		// Regression guard for #1995: pre-grown pooled local tables (still within
+		// releaseMKLocalTable's cap) left by earlier wide/string queries must not
+		// be pulled under a tight 1 MiB budget and starve sibling workers.
+		seeded := make([]*mkLocalTable, 8)
+		for i := range seeded {
+			st := newMKLocalTable(4, 0)
+			st.keyArena = make([]byte, 0, 512<<10)
+			st.strArena = make([]byte, 0, 192<<10)
+			seeded[i] = st
+			mkLocalTablePool.Put(st)
+		}
+		t.Cleanup(func() {
+			var keep []*mkLocalTable
+			for i := 0; i < 64; i++ {
+				p := mkLocalTablePool.Get()
+				if p == nil {
+					break
+				}
+				lt := p.(*mkLocalTable)
+				if cap(lt.keyArena) <= 256<<10 && cap(lt.strArena) <= 128<<10 {
+					keep = append(keep, lt)
+				}
+			}
+			for _, lt := range keep {
+				mkLocalTablePool.Put(lt)
+			}
+		})
+		var obsSeeded mkFlushTestObserver
+		mkFlushObserver.Store(&obsSeeded)
+		beforeSeededHits := multiKeyFastExecHits.Load()
+		seededRes, err := cpTight.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tight with oversized pooled local tables: %v", err)
+		}
+		if multiKeyFastExecHits.Load() <= beforeSeededHits {
+			t.Fatalf("expected tryExecColumnarMultiKeyGroupBy fast path to complete with oversized pooled local tables")
+		}
+		if !obsSeeded.hadPendingLocal.Load() {
+			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state (oversized pool)")
+		}
+		assertRowsExactMatch(t, "MultiKey_Tight_1MiB_OversizedPool", seededRes.Rows, refRes.Rows, true)
+	})
+}
+
+func TestAcquireMKLocalTable_RespectsMaxBudget(t *testing.T) {
+	t.Run("ByteLocalTable", func(t *testing.T) {
+		var keep []*mkLocalTable
+		for {
+			p := mkLocalTablePool.Get()
+			if p == nil {
+				break
+			}
+			keep = append(keep, p.(*mkLocalTable))
+		}
+		t.Cleanup(func() {
+			for _, lt := range keep {
+				mkLocalTablePool.Put(lt)
+			}
+		})
+
+		big := newMKLocalTable(4, 0)
+		big.keyArena = make([]byte, 0, 512<<10)
+		big.strArena = make([]byte, 0, 192<<10)
+		mkLocalTablePool.Put(big)
+
+		got := acquireMKLocalTable(4, 0, 64<<10)
+		if got == big {
+			t.Fatalf("acquireMKLocalTable returned oversized pooled table (%d bytes > %d budget)", got.approxBytes(), 64<<10)
+		}
+		if got.approxBytes() >= big.approxBytes() {
+			t.Fatalf("expected fresh table smaller than oversized pooled table: got %d, big %d", got.approxBytes(), big.approxBytes())
+		}
+		// Drain the rejected oversized table so it does not linger in the pool.
+		for i := 0; i < 8; i++ {
+			p := mkLocalTablePool.Get()
+			if p == nil {
+				break
+			}
+			if p.(*mkLocalTable) == big {
+				break
+			}
+		}
+	})
+
+	t.Run("WordLocalTable", func(t *testing.T) {
+		var keep []*mkWordLocalTable
+		for {
+			p := mkWordLocalTablePool.Get()
+			if p == nil {
+				break
+			}
+			keep = append(keep, p.(*mkWordLocalTable))
+		}
+		t.Cleanup(func() {
+			for _, lt := range keep {
+				mkWordLocalTablePool.Put(lt)
+			}
+		})
+
+		big := &mkWordLocalTable{
+			buckets: make([]uint32, mkWordLocalBuckets),
+			keys:    make([]uint64, 0, mkWordLocalMaxEntries*mkWordMaxKeys),
+			counts:  make([]uint64, 0, mkWordLocalMaxEntries),
+			k:       mkWordMaxKeys,
+		}
+		mkWordLocalTablePool.Put(big)
+
+		got := acquireMKWordLocalTable(2, 160<<10)
+		if got == big {
+			t.Fatalf("acquireMKWordLocalTable returned oversized pooled table (%d bytes > %d budget)", got.approxBytes(), 160<<10)
+		}
+		if got.approxBytes() >= big.approxBytes() {
+			t.Fatalf("expected fresh word local table smaller than oversized pooled table: got %d, big %d", got.approxBytes(), big.approxBytes())
+		}
+		for i := 0; i < 8; i++ {
+			p := mkWordLocalTablePool.Get()
+			if p == nil {
+				break
+			}
+			if p.(*mkWordLocalTable) == big {
+				break
+			}
+		}
 	})
 }
 

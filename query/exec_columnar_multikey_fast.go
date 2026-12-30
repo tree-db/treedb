@@ -5660,15 +5660,18 @@ type mkWordLocalTable struct {
 
 var mkWordLocalTablePool sync.Pool
 
-func acquireMKWordLocalTable(k int) *mkWordLocalTable {
+func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
 	if p := mkWordLocalTablePool.Get(); p != nil {
 		t := p.(*mkWordLocalTable)
-		t.k = k
-		if cap(t.keys) < mkWordLocalMaxEntries*k {
-			t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
+			t.k = k
+			if cap(t.keys) < mkWordLocalMaxEntries*k {
+				t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+			}
+			t.reset()
+			return t
 		}
-		t.reset()
-		return t
+		mkWordLocalTablePool.Put(t)
 	}
 	return &mkWordLocalTable{
 		buckets: make([]uint32, mkWordLocalBuckets),
@@ -6622,24 +6625,27 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 
 var mkLocalTablePool sync.Pool
 
-func acquireMKLocalTable(stride, numStrAggs int) *mkLocalTable {
+func acquireMKLocalTable(stride, numStrAggs int, maxBudget int64) *mkLocalTable {
 	if p := mkLocalTablePool.Get(); p != nil {
 		t := p.(*mkLocalTable)
-		t.stride = stride
-		t.numStrAggs = numStrAggs
-		if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
-			t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
-		}
-		if numStrAggs > 0 {
-			if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
-				t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
+			t.stride = stride
+			t.numStrAggs = numStrAggs
+			if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
+				t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
 			}
-			if cap(t.strArena) == 0 {
-				t.strArena = make([]byte, 0, 32<<10)
+			if numStrAggs > 0 {
+				if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
+					t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+				}
+				if cap(t.strArena) == 0 {
+					t.strArena = make([]byte, 0, 32<<10)
+				}
 			}
+			t.reset()
+			return t
 		}
-		t.reset()
-		return t
+		mkLocalTablePool.Put(t)
 	}
 	return newMKLocalTable(stride, numStrAggs)
 }
@@ -6836,6 +6842,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	// Under tight memory budgets, use smaller 4 KiB slabs to minimize overhead.
 	largeSlabOK := maxMem == 0 || int64(phase1Workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
+	var localPoolBudget int64
+	if maxMem > 0 {
+		localPoolBudget = maxMem / int64(phase1Workers*2)
+		if localPoolBudget < 1 {
+			localPoolBudget = 1
+		}
+	}
 
 	var (
 		scanCount       atomic.Int64
@@ -6930,7 +6943,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 		if planWordCapable && !anyWordFallback.Load() {
 			ws.wordMode = true
-			wlt := acquireMKWordLocalTable(len(plan.keys))
+			wlt := acquireMKWordLocalTable(len(plan.keys), localPoolBudget)
 			wltBytes := wlt.approxBytes()
 			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, wltBytes, maxMem) {
 				wlt.accounted = wltBytes
@@ -6941,7 +6954,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		} else {
 			// Enable adaptive L1 local pre-agg when budget comfortably permits it.
-			lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+			lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs, localPoolBudget)
 			ltBytes := lt.approxBytes()
 			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
 				lt.accounted = ltBytes
@@ -7373,7 +7386,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				return errMultiKeyFallback
 			}
 			if ws.local == nil && !ws.localDisabled {
-				lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+				lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs, localPoolBudget)
 				ltBytes := lt.approxBytes()
 				if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
 					lt.accounted = ltBytes

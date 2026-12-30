@@ -1087,15 +1087,209 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 		}
 		defer func() { _ = view.Close() }()
 
-		if _, _, _, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		if _, _, _, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
 			t.Fatalf("semantic-stream bounded read cap=512 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
 		}
-		got, _, found, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, 8192, nil)
+		got, _, found, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, nil, 8192, nil)
 		if err != nil || !found {
 			t.Fatalf("semantic-stream bounded read cap=8192 = (found=%v, err=%v), want (true, nil)", found, err)
 		}
 		if !bytes.Contains(got, []byte(retPad)) || !bytes.Contains(got, []byte(colPad)) {
 			t.Fatalf("semantic-stream bounded doc missing expected fields: %s", got)
 		}
+	})
+}
+
+func TestAutoreview6563384306_RemainingOnlyOverlapZeroCopyDstAndPreCopyInline(t *testing.T) {
+	t.Run("remaining_decode_only_subtracts_uncharged_retained_payload", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7KifIM: Supplying RemainingDecodeBytes WITHOUT
+		// ChargeLiveRawBytes must subtract uncharged live retained payloads
+		// before deriving reconCap on unordered scan reconstruction.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		dir := t.TempDir()
+		d := evolveSidecarOpenDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar65633_rem_only",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+					},
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		retPad := strings.Repeat("r", 700)
+		colPad := strings.Repeat("c", 900)
+		doc := []byte(`{"grp":"g1","ret":"` + retPad + `","big":"` + colPad + `"}`)
+		if _, err := col.Insert([]byte("d1"), doc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		if _, err := col.CreateIndex(IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+
+		// Retained payload (~720B) + reconstructed (~1650B) = ~2370B > 2000B,
+		// even though reconstructed alone (1650B) < 2000B.
+		_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				return 2000, nil
+			},
+		})
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("RemainingDecodeBytes-only (2000) err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+
+		res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				return 4096, nil
+			},
+		})
+		if err != nil || len(res.Rows) != 1 {
+			t.Fatalf("RemainingDecodeBytes-only (4096) = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+		}
+		if !bytes.Contains(res.Rows[0].RawDoc, []byte(retPad)) || !bytes.Contains(res.Rows[0].RawDoc, []byte(colPad)) {
+			t.Fatalf("reconstructed doc missing expected fields: %s", res.Rows[0].RawDoc)
+		}
+	})
+
+	t.Run("native_undersized_dst_no_duplicate_and_persisted_inline_precap", func(t *testing.T) {
+		// Cross-file 2 & 3:
+		// (a) Native pending & persisted reconstruction return owned bytes
+		//     directly when cap(dst) < len(out), and reuse dst when cap(dst) >= len(out).
+		// (b) Persisted native inline value checks remainingInlineLiveBytes via
+		//     NativeEntryAtRootBounded BEFORE copying the inline value.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.ValueLog.PointerThreshold = 64 << 10
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+
+		// 1. Persisted inline pre-copy cap via GetIntoWithFormatBoundedContext.
+		inlMeta := &CollectionMeta{
+			Name:    "ar65633_persisted_inline",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}
+		if _, err := mgr.CreateCollection(inlMeta); err != nil {
+			t.Fatalf("CreateCollection inline: %v", err)
+		}
+		inlCol, err := mgr.OpenCollection(inlMeta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection inline: %v", err)
+		}
+		inlDoc := []byte(`{"id":"i1","pad":"` + strings.Repeat("X", 1024) + `"}`)
+		if _, err := inlCol.Insert([]byte("i1"), inlDoc); err != nil {
+			t.Fatalf("Insert inline: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		_, _, _, err = inlCol.GetIntoWithFormatBoundedContext(context.Background(), []byte("i1"), make([]byte, 0, 16), 0, func() (int64, error) {
+			return 128, nil
+		})
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("persisted native inline cap=128 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		smallDst := make([]byte, 0, 16)
+		gotInl, _, found, err := inlCol.GetIntoWithFormatBoundedContext(context.Background(), []byte("i1"), smallDst, 0, func() (int64, error) {
+			return 4096, nil
+		})
+		if err != nil || !found || !bytes.Equal(gotInl, inlDoc) {
+			t.Fatalf("persisted native inline cap=4096 = (found=%v, len=%d, err=%v)", found, len(gotInl), err)
+		}
+
+		// 2. Native pending & persisted typed reconstruction with undersized vs
+		//    sufficient non-nil dst buffers.
+		typedMeta := &CollectionMeta{
+			Name: "ar65633_native_typed_dst",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+					Columns: []ColumnStoreColumn{{
+						Name: "big", Path: "big", Owner: TypedStorageOwnerRowAsset,
+						ValueType: ColumnStoreValueString,
+					}},
+				},
+			},
+		}
+		if _, err := mgr.CreateCollection(typedMeta); err != nil {
+			t.Fatalf("CreateCollection typed: %v", err)
+		}
+		typedCol, err := mgr.OpenCollection(typedMeta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection typed: %v", err)
+		}
+		bigVal := strings.Repeat("V", 512)
+		if ids, _, err := typedCol.InsertTypedBatchWithStats(
+			[][]byte{[]byte("t1")},
+			[][]byte{[]byte(`{"id":"t1"}`)},
+			[]TypedColumnBatch{{Name: "big", Strings: []string{bigVal}}},
+		); err != nil || len(ids) != 1 {
+			t.Fatalf("InsertTypedBatchWithStats: ids=%v err=%v", ids, err)
+		}
+		checkDstReuse := func(phase string) {
+			t.Helper()
+			view, err := typedCol.OpenCollectionReadView()
+			if err != nil {
+				t.Fatalf("%s OpenCollectionReadView: %v", phase, err)
+			}
+			defer func() { _ = view.Close() }()
+			tinyDst := make([]byte, 0, 8)
+			gotTiny, _, found, err := view.getIntoWithFormatUncheckedBounded([]byte("t1"), tinyDst, 0, nil, nil, 4096, nil)
+			if err != nil || !found || !bytes.Contains(gotTiny, []byte(bigVal)) {
+				t.Fatalf("%s undersized dst = (found=%v, len=%d, err=%v)", phase, found, len(gotTiny), err)
+			}
+			bigDst := make([]byte, 0, 4096)
+			gotBig, _, found, err := view.getIntoWithFormatUncheckedBounded([]byte("t1"), bigDst, 0, nil, nil, 4096, nil)
+			if err != nil || !found || !bytes.Equal(gotBig, gotTiny) {
+				t.Fatalf("%s sufficient dst = (found=%v, len=%d, err=%v)", phase, found, len(gotBig), err)
+			}
+			if len(gotBig) > 0 && &gotBig[0] != &bigDst[:1][0] {
+				t.Fatalf("%s sufficient dst did not reuse caller backing array", phase)
+			}
+		}
+		checkDstReuse("pending")
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint typed: %v", err)
+		}
+		checkDstReuse("persisted")
 	})
 }

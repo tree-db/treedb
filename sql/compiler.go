@@ -3153,6 +3153,19 @@ func (c *selectCompiler) isPrimaryWholeDocumentIdent(id *IdentExpr) bool {
 	if len(id.Parts) == 1 {
 		return c.isWholeDocumentIdent(id.Parts[0])
 	}
+	if len(id.Parts) == 2 && c.primaryTable != "" {
+		full := id.Parts[0] + "." + id.Parts[1]
+		if !c.isForeignPrefix(id.Parts[0]) && !c.isForeignPrefix(full) &&
+			(c.unnestAlias == "" || (id.Parts[0] != c.unnestAlias && full != c.unnestAlias)) {
+			if strings.Contains(c.primaryTable, ".") {
+				if full == c.primaryTable {
+					return true
+				}
+			} else if strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.primaryTable {
+				return true
+			}
+		}
+	}
 	stripped := c.stripPrimaryParts(id.Parts)
 	return len(stripped) < len(id.Parts) && len(stripped) == 1 && stripped[0] == "_doc"
 }

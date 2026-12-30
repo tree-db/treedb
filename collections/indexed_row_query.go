@@ -1220,17 +1220,26 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						docs[i].chargedBytes = oldLen
 					}
 					// Keep MaxDecodeBytes scoped to external value-log reads;
-					// bound column reconstruction output by live query headroom.
+					// bound column reconstruction output by live query headroom,
+					// subtracting any uncharged live payloads in docs when
+					// ChargeLiveRawBytes is absent.
 					var reconCap int64
 					if req.RemainingDecodeBytes != nil {
 						rem, remErr := req.RemainingDecodeBytes()
 						if remErr != nil {
 							return res, nil, remErr
 						}
-						if rem <= 0 {
+						var unchargedLive int64
+						for j := range docs {
+							if docs[j].chargedBytes == 0 {
+								unchargedLive += int64(len(docs[j].rawDoc))
+							}
+						}
+						avail := rem - unchargedLive
+						if avail <= 0 {
 							return res, nil, ErrIndexedRawDocBudgetExceeded
 						}
-						reconCap = rem
+						reconCap = avail
 					}
 					if lErr := lockRead(); lErr != nil {
 						return res, nil, lErr
@@ -1773,17 +1782,26 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					docs[i].chargedBytes = oldLen
 				}
 				// Keep MaxDecodeBytes scoped to external value-log reads;
-				// bound column reconstruction output by live query headroom.
+				// bound column reconstruction output by live query headroom,
+				// subtracting any uncharged live payloads in docs when
+				// ChargeLiveRawBytes is absent.
 				var reconCap int64
 				if req.RemainingDecodeBytes != nil {
 					rem, remErr := req.RemainingDecodeBytes()
 					if remErr != nil {
 						return res, nil, remErr
 					}
-					if rem <= 0 {
+					var unchargedLive int64
+					for j := range docs {
+						if docs[j].chargedBytes == 0 {
+							unchargedLive += int64(len(docs[j].rawDoc))
+						}
+					}
+					avail := rem - unchargedLive
+					if avail <= 0 {
 						return res, nil, ErrIndexedRawDocBudgetExceeded
 					}
-					reconCap = rem
+					reconCap = avail
 				}
 				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap)
 				if err != nil {
@@ -2362,8 +2380,10 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
 			// OFFSET/LIMIT. Keep external decode caps, live overlapping-buffer
-			// headroom, and returned-page MaxRawDocBytes separate.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, maxReconstructCap, orderedChargeLive)
+			// headroom, and returned-page MaxRawDocBytes separate; pass nil for
+			// remainingInlineLiveBytes so RemainingDecodeBytes is never invoked
+			// on plain inline rows.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, nil, maxReconstructCap, orderedChargeLive)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}

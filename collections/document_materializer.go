@@ -269,14 +269,15 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 }
 
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil, 0, nil)
+	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil, nil, 0, nil)
 }
 
 func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 	documentID []byte,
 	dst []byte,
 	maxExternalDecodeBytes int64,
-	remainingLiveBytes func() (int64, error),
+	remainingExternalDecodeBytes func() (int64, error),
+	remainingInlineLiveBytes func() (int64, error),
 	maxReconstructBytes int64,
 	chargeLive func(int64) error,
 ) ([]byte, DocumentFormat, bool, error) {
@@ -290,7 +291,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 		if columnStoreOmitPrimaryKeyIndex(v.nativeRead.meta) {
 			return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 		}
-		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxExternalDecodeBytes, remainingLiveBytes, maxReconstructBytes, chargeLive)
+		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, remainingInlineLiveBytes, maxReconstructBytes, chargeLive)
 	}
 	if err := v.validateOpen(); err != nil {
 		return dst[:0], "", false, err
@@ -307,7 +308,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 		found bool
 		err   error
 	)
-	if maxExternalDecodeBytes > 0 || remainingLiveBytes != nil {
+	if maxExternalDecodeBytes > 0 || remainingExternalDecodeBytes != nil || remainingInlineLiveBytes != nil {
 		entry, _, eErr := collectionGetEntryAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID)
 		if eErr != nil {
 			if errors.Is(eErr, tree.ErrKeyNotFound) {
@@ -320,8 +321,8 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 		}
 		if entry.Flags&node.FlagPointer != 0 {
 			extCap := maxExternalDecodeBytes
-			if remainingLiveBytes != nil {
-				rem, remErr := remainingLiveBytes()
+			if remainingExternalDecodeBytes != nil {
+				rem, remErr := remainingExternalDecodeBytes()
 				if remErr != nil {
 					return dst[:0], format, false, remErr
 				}
@@ -343,8 +344,8 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 			}
 			found = true
 		} else {
-			if remainingLiveBytes != nil {
-				rem, remErr := remainingLiveBytes()
+			if remainingInlineLiveBytes != nil {
+				rem, remErr := remainingInlineLiveBytes()
 				if remErr != nil {
 					return dst[:0], format, false, remErr
 				}
@@ -380,8 +381,12 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 		}()
 	}
 	reconCap := maxReconstructBytes
-	if remainingLiveBytes != nil {
-		rem, remErr := remainingLiveBytes()
+	reconRemFn := remainingExternalDecodeBytes
+	if reconRemFn == nil {
+		reconRemFn = remainingInlineLiveBytes
+	}
+	if reconRemFn != nil {
+		rem, remErr := reconRemFn()
 		if remErr != nil {
 			return dst[:0], format, false, remErr
 		}
@@ -405,7 +410,12 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
 	if err != nil {
 		return dst[:0], format, false, err
 	}
-	return append(dst[:0], reconstructed...), format, true, nil
+	// Both reconstruction helpers already return owned bytes; reuse dst only
+	// when its existing capacity fits without allocating a second full copy.
+	if cap(dst) >= len(reconstructed) {
+		return append(dst[:0], reconstructed...), format, true, nil
+	}
+	return reconstructed, format, true, nil
 }
 
 // readLegacyValueLogPointerBounded resolves ptr from the pinned snapshot segment

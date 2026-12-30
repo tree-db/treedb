@@ -1516,7 +1516,7 @@ func (c *Collection) GetIntoWithFormatBoundedContext(
 	if !bypass {
 		readDst = nil
 	}
-	val, fmtID, found, err := view.getIntoWithFormatUncheckedBounded(documentID, readDst, maxExternalDecodeBytes, remainingLiveBytes, 0, nil)
+	val, fmtID, found, err := view.getIntoWithFormatUncheckedBounded(documentID, readDst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
 	if err != nil || !found {
 		if !bypass {
 			return dst[:0], fmtID, found, err

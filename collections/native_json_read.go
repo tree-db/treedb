@@ -60,6 +60,10 @@ type nativePhysicalEntryIntoReader interface {
 	NativeEntryAtRootInto(root uint64, key, dst []byte) (node.LeafEntry, error)
 }
 
+type nativePhysicalEntryBoundedReader interface {
+	NativeEntryAtRootBounded(root uint64, key []byte, maxInlineBytes uint64) (node.LeafEntry, error)
+}
+
 type nativePhysicalValueIntoReader interface {
 	NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, admitOutput func(uint64) error) ([]byte, error)
 }
@@ -784,13 +788,14 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 // getIntoWithFormat reads one document into dst using this pinned native read
 // snapshot without acquiring a new capture.
 func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return r.getIntoWithFormatBounded(id, dst, 0, nil, 0, nil)
+	return r.getIntoWithFormatBounded(id, dst, 0, nil, nil, 0, nil)
 }
 
 func (r *NativeJSONRead) getIntoWithFormatBounded(
 	id, dst []byte,
 	maxExternalDecodeBytes int64,
-	remainingLiveBytes func() (int64, error),
+	remainingExternalDecodeBytes func() (int64, error),
+	remainingInlineLiveBytes func() (int64, error),
 	maxReconstructBytes int64,
 	chargeLive func(int64) error,
 ) ([]byte, DocumentFormat, bool, error) {
@@ -811,16 +816,20 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 	}
 	format := r.meta.Options.DocumentFormat
 	typed := nativeTypedMeta(r.meta)
+	reconRemFn := remainingExternalDecodeBytes
+	if reconRemFn == nil {
+		reconRemFn = remainingInlineLiveBytes
+	}
 	if typed {
 		if row, residual, ok := r.lookupPendingTypedLocked(id); ok {
 			if row == nil {
 				return dst[:0], format, false, nil
 			}
 			reconCap := maxReconstructBytes
-			if remainingLiveBytes != nil {
+			if reconRemFn != nil {
 				// Keep caller budget callbacks strictly outside read locks.
 				unlock()
-				rem, remErr := remainingLiveBytes()
+				rem, remErr := reconRemFn()
 				if remErr != nil {
 					return dst[:0], format, false, remErr
 				}
@@ -847,7 +856,12 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 				}
 				return dst[:0], format, false, err
 			}
-			return append(dst[:0], value...), format, true, nil
+			// reconstructPendingTypedBounded returns owned bytes; reuse dst
+			// only when its existing capacity fits without a second copy.
+			if cap(dst) >= len(value) {
+				return append(dst[:0], value...), format, true, nil
+			}
+			return value, format, true, nil
 		}
 	}
 	if r.domain.domain == nil {
@@ -855,17 +869,59 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 	}
 	reconstruct := nativeColumnNeedsReconstruct(&r.meta)
 	var (
-		entry       node.LeafEntry
-		owned       bool
-		copiedToDst bool
-		err         error
+		entry        node.LeafEntry
+		owned        bool
+		copiedToDst  bool
+		inlinePreCap bool
+		err          error
 	)
 	entry, resolved, memErr := r.domain.memoryEntry(id)
 	if resolved {
 		err = memErr
 	} else if r.domain.domain.baseRoot == 0 {
 		return dst[:0], format, false, nil
-	} else if physicalInto, ok := r.capture.(nativePhysicalEntryIntoReader); ok && dst != nil && !reconstruct && remainingLiveBytes == nil {
+	} else if remainingInlineLiveBytes != nil {
+		// Check live headroom strictly outside r.mu BEFORE copying persisted
+		// inline values so an oversized entry is rejected without allocation.
+		unlock()
+		rem, remErr := remainingInlineLiveBytes()
+		if remErr != nil {
+			return dst[:0], format, false, remErr
+		}
+		if rem <= 0 {
+			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+		}
+		r.mu.Lock()
+		locked = true
+		if r.capture == nil || r.failure != nil || r.closing {
+			return dst[:0], format, false, backenddb.ErrClosed
+		}
+		entry, resolved, memErr = r.domain.memoryEntry(id)
+		if resolved {
+			err = memErr
+			if err == nil && entry.Flags&(node.FlagPointer|node.FlagTombstone) == 0 && int64(len(entry.Value)) > rem {
+				return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+			}
+			inlinePreCap = true
+		} else if physicalBounded, ok := r.capture.(nativePhysicalEntryBoundedReader); ok {
+			entry, err = physicalBounded.NativeEntryAtRootBounded(r.domain.domain.baseRoot, id, uint64(rem))
+			if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+				return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+			}
+			if err == nil && entry.Flags&(node.FlagPointer|node.FlagTombstone) == 0 {
+				owned = true
+				inlinePreCap = true
+			}
+		} else {
+			entry, owned, err = r.lookupEntry(id, false)
+			if err == nil && entry.Flags&(node.FlagPointer|node.FlagTombstone) == 0 {
+				if int64(len(entry.Value)) > rem {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+				inlinePreCap = true
+			}
+		}
+	} else if physicalInto, ok := r.capture.(nativePhysicalEntryIntoReader); ok && dst != nil && !reconstruct {
 		entry, err = physicalInto.NativeEntryAtRootInto(r.domain.domain.baseRoot, id, dst[:0])
 		owned = true
 		copiedToDst = true
@@ -884,11 +940,11 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 	var out []byte
 	if entry.Flags&node.FlagPointer != 0 {
 		extCap := maxExternalDecodeBytes
-		if remainingLiveBytes != nil {
+		if remainingExternalDecodeBytes != nil {
 			// Keep the caller's decode-budget hook strictly outside read locks
 			// and invoke it ONLY after identifying an external ValuePtr.
 			unlock()
-			rem, remErr := remainingLiveBytes()
+			rem, remErr := remainingExternalDecodeBytes()
 			if remErr != nil {
 				return dst[:0], format, false, remErr
 			}
@@ -921,7 +977,7 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 					if int64(len(val)) > extCap {
 						return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 					}
-					if dst != nil {
+					if cap(dst) >= len(val) {
 						out = append(dst[:0], val...)
 					} else {
 						out = val
@@ -934,7 +990,11 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 					if int64(len(val)) > extCap {
 						return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 					}
-					out = append(dst[:0], val...)
+					if cap(dst) >= len(val) {
+						out = append(dst[:0], val...)
+					} else {
+						out = val
+					}
 				}
 			}
 		} else if physical, ok := r.capture.(nativePhysicalValueIntoReader); ok {
@@ -943,17 +1003,21 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 			var val []byte
 			val, err = r.readValue(entry.ValuePtr, nil)
 			if err == nil {
-				out = append(dst[:0], val...)
+				if cap(dst) >= len(val) {
+					out = append(dst[:0], val...)
+				} else {
+					out = val
+				}
 			}
 		}
 		if err != nil {
 			return dst[:0], format, false, err
 		}
 	} else {
-		if remainingLiveBytes != nil {
+		if remainingInlineLiveBytes != nil && !inlinePreCap {
 			inlineLen := int64(len(entry.Value))
 			unlock()
-			rem, remErr := remainingLiveBytes()
+			rem, remErr := remainingInlineLiveBytes()
 			if remErr != nil {
 				return dst[:0], format, false, remErr
 			}
@@ -993,8 +1057,12 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 			if out == nil {
 				out = dst[:0]
 			}
-		} else if owned && dst == nil && !reconstruct {
-			out = entry.Value
+		} else if owned && !reconstruct {
+			if cap(dst) >= len(entry.Value) {
+				out = append(dst[:0], entry.Value...)
+			} else {
+				out = entry.Value
+			}
 		} else {
 			out = append(dst[:0], entry.Value...)
 		}
@@ -1005,7 +1073,7 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 		retLen := int64(len(out))
 		var retCharged int64
 		reconCap := maxReconstructBytes
-		if chargeLive != nil || remainingLiveBytes != nil {
+		if chargeLive != nil || reconRemFn != nil {
 			unlock()
 			if chargeLive != nil && retLen > 0 {
 				if cErr := chargeLive(retLen); cErr != nil {
@@ -1019,8 +1087,8 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 					}
 				}()
 			}
-			if remainingLiveBytes != nil {
-				rem, remErr := remainingLiveBytes()
+			if reconRemFn != nil {
+				rem, remErr := reconRemFn()
 				if remErr != nil {
 					return dst[:0], format, false, remErr
 				}
@@ -1045,7 +1113,13 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(
 		if rerr != nil {
 			return dst[:0], format, false, rerr
 		}
-		out = append(dst[:0], reconstructed...)
+		// reconstructColumnDocumentBounded returns owned bytes; reuse dst only
+		// when its existing capacity fits without allocating a second copy.
+		if cap(dst) >= len(reconstructed) {
+			out = append(dst[:0], reconstructed...)
+		} else {
+			out = reconstructed
+		}
 	}
 	return out, format, true, nil
 }

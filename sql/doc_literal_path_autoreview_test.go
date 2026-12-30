@@ -6934,4 +6934,64 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("Commit txGB: %v", err)
 		}
 	})
+
+	t.Run("schema_qualified_whole_doc_vs_nested_field_and_join_shadowing", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7KifID: JSON_EXTRACT(app.items, '$.name') FROM app.items
+		// targets the whole primary document, whereas on another table it targets
+		// the nested field `app.items`, and JOIN alias `app` shadows the prefix.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "app.items",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection app.items: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_nested_other",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_nested_other: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_join_rhs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_join_rhs: %v", err)
+		}
+		appCol, _ := mgr.OpenCollection("app.items")
+		otherCol, _ := mgr.OpenCollection("ar_nested_other")
+		rhsCol, _ := mgr.OpenCollection("ar_join_rhs")
+		if _, err := appCol.Insert([]byte("a1"), []byte(`{"id":"k1","name":"whole_doc_alice"}`)); err != nil {
+			t.Fatalf("Insert app.items: %v", err)
+		}
+		if _, err := otherCol.Insert([]byte("o1"), []byte(`{"id":"k1","app":{"items":{"name":"nested_bob"}}}`)); err != nil {
+			t.Fatalf("Insert ar_nested_other: %v", err)
+		}
+		if _, err := rhsCol.Insert([]byte("r1"), []byte(`{"id":"k1","items":{"name":"joined_carol"}}`)); err != nil {
+			t.Fatalf("Insert ar_join_rhs: %v", err)
+		}
+
+		var gotWhole string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(app.items, '$.name') FROM app.items`).Scan(&gotWhole); err != nil {
+			t.Fatalf("schema-qualified whole-doc query: %v", err)
+		}
+		if gotWhole != "whole_doc_alice" {
+			t.Fatalf("JSON_EXTRACT(app.items, '$.name') FROM app.items = %q, want whole_doc_alice", gotWhole)
+		}
+
+		var gotNested string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(app.items, '$.name') FROM ar_nested_other`).Scan(&gotNested); err != nil {
+			t.Fatalf("nested field app.items query: %v", err)
+		}
+		if gotNested != "nested_bob" {
+			t.Fatalf("JSON_EXTRACT(app.items, '$.name') FROM ar_nested_other = %q, want nested_bob", gotNested)
+		}
+
+		var gotJoin string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(app.items, '$.name') FROM app.items AS t JOIN ar_join_rhs AS app ON t.id = app.id`).Scan(&gotJoin); err != nil {
+			t.Fatalf("join-shadowed app.items query: %v", err)
+		}
+		if gotJoin != "joined_carol" {
+			t.Fatalf("join-shadowed JSON_EXTRACT(app.items, '$.name') = %q, want joined_carol", gotJoin)
+		}
+	})
 }

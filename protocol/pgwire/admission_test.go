@@ -1043,3 +1043,293 @@ func TestPGWire_AdmissionControl_PipelineFlushesBeforeWait(t *testing.T) {
 		t.Fatalf("unexpected pipelined reply 2: %+v", res2)
 	}
 }
+
+func TestPGWire_AdmissionControl_ImplicitTxContinuationBeforeSyncNoDeadlock(t *testing.T) {
+	env := startNativeTestServer(t, Config{MaxConcurrentQueries: 1})
+
+	sessA := dialPG(t, "tcp", env.addr, false)
+	defer sessA.close()
+	sessB := dialPG(t, "tcp", env.addr, false)
+
+	for _, q := range []string{
+		`CREATE TABLE jobs (id BIGINT PRIMARY KEY, status TEXT, val BIGINT) ENGINE=row`,
+		`INSERT INTO jobs (id, status, val) VALUES (1, 'pending', 10)`,
+	} {
+		if res := sessA.simpleQuery(q); res.err != nil {
+			sessB.close()
+			t.Fatalf("setup %q: %+v", q, res)
+		}
+	}
+
+	// Prepare statements before starting the implicit extended-protocol cycle.
+	sessA.parseStmt(t, "a_upd", `UPDATE jobs SET val = 15 WHERE status = 'pending'`, nil)
+	sessA.parseStmt(t, "a_sel", `SELECT val FROM jobs WHERE id = 1`, nil)
+	sessB.parseStmt(t, "b_upd", `UPDATE jobs SET val = 20 WHERE status = 'pending'`, nil)
+
+	// Session A runs an extended-protocol UPDATE with Flush (NO Sync yet):
+	// starts an implicit READ COMMITTED transaction holding the row lock on id=1
+	// until Sync, while releasing the admission permit at the end of Execute.
+	if err := sessA.writeMsg(msgBind, buildBindPayload("pa_upd", "a_upd", nil, nil, nil)); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Bind a_upd: %v", err)
+	}
+	if err := sessA.writeMsg(msgExecute, buildExecutePayload("pa_upd", 0)); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Execute a_upd: %v", err)
+	}
+	if err := sessA.writeMsg(msgFlush, nil); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Flush a_upd: %v", err)
+	}
+	if err := sessA.w.Flush(); err != nil {
+		sessB.close()
+		t.Fatalf("sessA wire Flush: %v", err)
+	}
+	for {
+		typ, payload, err := sessA.readMsg()
+		if err != nil {
+			sessB.close()
+			t.Fatalf("sessA readMsg a_upd: %v", err)
+		}
+		if typ == respError {
+			sessB.close()
+			t.Fatalf("sessA a_upd error: %+v", parseErrorPayload(payload))
+		}
+		if typ == respCommandComplete {
+			break
+		}
+	}
+
+	// Session B starts a conflicting autocommit UPDATE: acquires the sole
+	// admission permit and blocks waiting on Session A's implicit-tx row lock.
+	sessBDone := make(chan queryResult, 1)
+	sessBExited := make(chan struct{})
+	go func() {
+		defer close(sessBExited)
+		if err := sessB.writeMsg(msgBind, buildBindPayload("pb_upd", "b_upd", nil, nil, nil)); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.writeMsg(msgExecute, buildExecutePayload("pb_upd", 0)); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.writeMsg(msgSync, nil); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.w.Flush(); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		sessBDone <- readSimpleQueryResult(sessB)
+	}()
+	defer func() {
+		select {
+		case <-sessBExited:
+		case <-time.After(3 * time.Second):
+			_ = sessB.nc.Close()
+			<-sessBExited
+		}
+		sessB.close()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.srv.admission.sem) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(env.srv.admission.sem) != 1 {
+		t.Fatalf("expected Session B to hold the sole admission permit, len(sem)=%d", len(env.srv.admission.sem))
+	}
+	select {
+	case resB := <-sessBDone:
+		t.Fatalf("Session B returned prematurely while Session A held implicit-tx row lock: %+v", resB)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Session A continues its pre-Sync pipeline with a heavy SELECT and Sync.
+	// Because c.hasAnyTx() is true, Session A bypasses the admission gate and
+	// finishes + commits its implicit tx without deadlocking against Session B.
+	sessADone := make(chan queryResult, 1)
+	go func() {
+		if err := sessA.writeMsg(msgBind, buildBindPayload("pa_sel", "a_sel", nil, nil, nil)); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.writeMsg(msgExecute, buildExecutePayload("pa_sel", 0)); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.writeMsg(msgSync, nil); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.w.Flush(); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		sessADone <- readSimpleQueryResult(sessA)
+	}()
+
+	select {
+	case resA := <-sessADone:
+		if resA.err != nil || len(resA.rows) != 1 || string(resA.rows[0][0]) != "15" {
+			t.Fatalf("Session A continuation failed: %+v", resA)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Session A implicit-tx continuation before Sync blocked on admission permit held by Session B")
+	}
+
+	select {
+	case resB := <-sessBDone:
+		if resB.err != nil {
+			t.Fatalf("Session B UPDATE failed after Session A Sync: %+v", resB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Session B UPDATE after Session A Sync")
+	}
+
+	res := sessA.simpleQuery(`SELECT val FROM jobs WHERE id = 1`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "20" {
+		t.Fatalf("unexpected final row value: %+v", res)
+	}
+	if len(env.srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
+	}
+}
+
+func TestPGWire_AdmissionControl_XactAdvisoryLockContinuationBeforeSyncNoDeadlock(t *testing.T) {
+	env := startNativeTestServer(t, Config{MaxConcurrentQueries: 1})
+
+	sessA := dialPG(t, "tcp", env.addr, false)
+	defer sessA.close()
+	sessB := dialPG(t, "tcp", env.addr, false)
+
+	for _, q := range []string{
+		`CREATE TABLE adv_tbl (id BIGINT PRIMARY KEY, val BIGINT) ENGINE=row`,
+		`INSERT INTO adv_tbl (id, val) VALUES (1, 42)`,
+	} {
+		if res := sessA.simpleQuery(q); res.err != nil {
+			sessB.close()
+			t.Fatalf("setup %q: %+v", q, res)
+		}
+	}
+
+	sessA.parseStmt(t, "a_lock", `SELECT pg_advisory_xact_lock(2054)`, nil)
+	sessA.parseStmt(t, "a_read", `SELECT val FROM adv_tbl WHERE id = 1`, nil)
+
+	// Session A acquires a transaction-scoped advisory lock in an implicit
+	// extended-protocol cycle with Flush (NO Sync yet -> lock held until Sync).
+	if err := sessA.writeMsg(msgBind, buildBindPayload("pa_lock", "a_lock", nil, nil, nil)); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Bind a_lock: %v", err)
+	}
+	if err := sessA.writeMsg(msgExecute, buildExecutePayload("pa_lock", 0)); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Execute a_lock: %v", err)
+	}
+	if err := sessA.writeMsg(msgFlush, nil); err != nil {
+		sessB.close()
+		t.Fatalf("sessA Flush a_lock: %v", err)
+	}
+	if err := sessA.w.Flush(); err != nil {
+		sessB.close()
+		t.Fatalf("sessA wire Flush: %v", err)
+	}
+	for {
+		typ, payload, err := sessA.readMsg()
+		if err != nil {
+			sessB.close()
+			t.Fatalf("sessA readMsg a_lock: %v", err)
+		}
+		if typ == respError {
+			sessB.close()
+			t.Fatalf("sessA a_lock error: %+v", parseErrorPayload(payload))
+		}
+		if typ == respCommandComplete {
+			break
+		}
+	}
+
+	// Session B runs a heavy query (has FROM, so it acquires the sole admission
+	// permit) that blocks waiting on Session A's xact advisory lock 2054.
+	sessBDone := make(chan queryResult, 1)
+	sessBExited := make(chan struct{})
+	go func() {
+		defer close(sessBExited)
+		sessBDone <- sessB.simpleQuery(`SELECT id, pg_advisory_xact_lock(2054) FROM adv_tbl WHERE id = 1`)
+	}()
+	defer func() {
+		select {
+		case <-sessBExited:
+		case <-time.After(3 * time.Second):
+			_ = sessB.nc.Close()
+			<-sessBExited
+		}
+		sessB.close()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.srv.admission.sem) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(env.srv.admission.sem) != 1 {
+		t.Fatalf("expected Session B to hold the sole admission permit while waiting on xact advisory lock, len(sem)=%d", len(env.srv.admission.sem))
+	}
+	select {
+	case resB := <-sessBDone:
+		t.Fatalf("Session B returned prematurely while Session A held xact advisory lock: %+v", resB)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Session A continues its pre-Sync pipeline with a heavy SELECT and Sync.
+	// Because c.hasXactAdvisoryLocks() is true, Session A bypasses the admission
+	// gate, reads val=42, and Sync releases xact advisory lock 2054 for Session B.
+	sessADone := make(chan queryResult, 1)
+	go func() {
+		if err := sessA.writeMsg(msgBind, buildBindPayload("pa_read", "a_read", nil, nil, nil)); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.writeMsg(msgExecute, buildExecutePayload("pa_read", 0)); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.writeMsg(msgSync, nil); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessA.w.Flush(); err != nil {
+			sessADone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		sessADone <- readSimpleQueryResult(sessA)
+	}()
+
+	select {
+	case resA := <-sessADone:
+		if resA.err != nil || len(resA.rows) != 1 || string(resA.rows[0][0]) != "42" {
+			t.Fatalf("Session A xact-advisory continuation failed: %+v", resA)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Session A xact-advisory continuation before Sync blocked on admission permit held by Session B")
+	}
+
+	select {
+	case resB := <-sessBDone:
+		if resB.err != nil || len(resB.rows) != 1 || string(resB.rows[0][0]) != "1" {
+			t.Fatalf("Session B failed after Session A Sync released xact advisory lock: %+v", resB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Session B after Session A Sync")
+	}
+	if len(env.srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
+	}
+}

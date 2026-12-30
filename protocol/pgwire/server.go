@@ -1641,10 +1641,11 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 }
 
 func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
-	// Active explicit transactions may already hold row locks that another
-	// admitted query is waiting on; bypass the admission queue to avoid
-	// lock-vs-permit deadlocks.
-	if c.srv.admission == nil || c.hasExplicitTx() || c.txState == 'T' {
+	// Active explicit or implicit transactions (and sessions holding
+	// transaction-scoped advisory locks before Sync) may already hold locks
+	// that another admitted query is waiting on; bypass the admission queue to
+	// avoid lock-vs-permit deadlocks.
+	if c.srv.admission == nil || c.hasAnyTx() || c.hasXactAdvisoryLocks() || c.txState == 'T' {
 		return nil, nil, nil
 	}
 	if isLightweightAdmissionBypassSQL(sql) {

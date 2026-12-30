@@ -309,6 +309,7 @@ func execUpdateCore(
 	// Multi-table UPDATE ... FROM execution.
 	if stmt.From != nil {
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 		var (
 			joinRes  *multiDMLJoinResult
 			allOps   [][]compiledUpdateOp
@@ -504,6 +505,7 @@ func execDeleteCore(
 	// Multi-table DELETE ... USING execution.
 	if stmt.Using != nil {
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 		joinCtx := ctx
 		if !dmlStatementNeedsDocWithFrom(col.MetaView(), stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 			joinCtx = withMultiDMLOmitDoc(ctx)
@@ -6833,6 +6835,18 @@ func evalMultiDMLJoin(
 	if budget == nil {
 		budget = newMemBudget(qOpts)
 	}
+	if !budget.needRawBSON {
+		if exprNeedsRawBSON(where) || tableRefNeedsRawBSON(fromRef) {
+			budget.needRawBSON = true
+		} else {
+			for _, j := range fromJoins {
+				if joinClauseNeedsRawBSON(j) {
+					budget.needRawBSON = true
+					break
+				}
+			}
+		}
+	}
 	qParams := make([]query.Value, len(params))
 	for i, p := range params {
 		if p.IsVec {
@@ -6915,6 +6929,10 @@ func evalMultiDMLJoin(
 		if err != nil {
 			return nil, err
 		}
+	}
+	if fromAlias == "doc" && fromTbl != nil {
+		fromTbl.explicitDocRootAlias = true
+		fromTbl.docRootIsDeclaredCol = false
 	}
 
 	for idx, j := range fromJoins {
@@ -7070,7 +7088,9 @@ func evalMultiDMLJoin(
 		prefixLen := len(targetAlias) + 1
 		for i, c := range targetTbl.columns {
 			n := prefixLen + len(c)
-			colIdx[packed[off:off+n]] = i
+			if !targetTbl.isSyntheticRawDocCol(i) {
+				colIdx[packed[off:off+n]] = i
+			}
 			off += n
 		}
 		outRoots[targetAlias] = true
@@ -7100,11 +7120,15 @@ func evalMultiDMLJoin(
 		barePrefixLen := len(bareTarget) + 1
 		for i, c := range targetTbl.columns {
 			n := tablePrefixLen + len(c)
-			colIdx[packed[off:off+n]] = i
+			if !targetTbl.isSyntheticRawDocCol(i) {
+				colIdx[packed[off:off+n]] = i
+			}
 			off += n
 			if hasBareTarget {
 				bn := barePrefixLen + len(c)
-				colIdx[packed[off:off+bn]] = i
+				if !targetTbl.isSyntheticRawDocCol(i) {
+					colIdx[packed[off:off+bn]] = i
+				}
 				off += bn
 			}
 		}
@@ -7128,27 +7152,65 @@ func evalMultiDMLJoin(
 
 	// Register unqualified names (target first, then fromTbl if not colliding).
 	for i, c := range targetTbl.columns {
+		if targetTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range fromTbl.columns {
+		if fromTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nTarget + i
 		}
 	}
 
+	joinedSynDocSlots := joinSyntheticDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	joinedSynBSONDocSlots := joinSyntheticBSONDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	if targetAlias == "" && bareTarget != "" && bareTarget != targetTable {
+		if def, ok := targetTbl.syntheticDocSlots[""]; ok {
+			if joinedSynDocSlots == nil {
+				joinedSynDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynDocSlots[bareTarget]; !exists {
+				joinedSynDocSlots[bareTarget] = def
+			}
+		}
+		if def, ok := targetTbl.syntheticBSONDocSlots[""]; ok {
+			if joinedSynBSONDocSlots == nil {
+				joinedSynBSONDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynBSONDocSlots[bareTarget]; !exists {
+				joinedSynBSONDocSlots[bareTarget] = def
+			}
+		}
+	}
+
+	explicitForeignDoc := targetTbl.explicitDocRootAlias || fromTbl.explicitDocRootAlias ||
+		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn())
+	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol || targetTbl.isDeclaredDocColumn() || fromTbl.isDeclaredDocColumn())
+
 	joinedTbl := &memTable{
-		columns:         outCols,
-		scalarTypes:     joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
-		dbTypes:         joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
-		decodedJSONCols: joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
-		hidden:          outHidden,
-		colIndex:        colIdx,
-		rootAliases:     outRoots,
-		databaseName:    DatabaseNameFromContext(ctx),
-		sessionLookup:   SessionParamLookupFromContext(ctx),
-		catalogCtx:      ctx,
+		columns:               outCols,
+		scalarTypes:           joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
+		dbTypes:               joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
+		decodedJSONCols:       joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
+		docBackedCols:         joinColumnMetadata(targetTbl.docBackedCols, fromTbl.docBackedCols, nTarget, nFrom),
+		hidden:                outHidden,
+		syntheticDocCols:      joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots:     joinedSynDocSlots,
+		syntheticBSONDocSlots: joinedSynBSONDocSlots,
+		colIndex:              colIdx,
+		rootAliases:           outRoots,
+		hasDeclaredDocCol:     targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  docRootDeclared,
+		explicitDocRootAlias:  explicitForeignDoc,
+		databaseName:          DatabaseNameFromContext(ctx),
+		sessionLookup:         SessionParamLookupFromContext(ctx),
+		catalogCtx:            ctx,
 	}
 
 	var (

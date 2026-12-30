@@ -117,10 +117,30 @@ func registerReturningTableAliases(tbl *memTable, tableName string) {
 		return
 	}
 	bare := bareTableQualifier(tableName)
+	if tbl.qualIndex == nil {
+		tbl.qualIndex = make(map[recordColumn]int, len(tbl.columns)*2)
+	}
+	if strings.Contains(tableName, ".") {
+		if tbl.schemaQualSources == nil {
+			tbl.schemaQualSources = make(map[string]bool, 1)
+		}
+		tbl.schemaQualSources[tableName] = true
+	}
 	for i, c := range tbl.columns {
+		if tbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		tbl.colIndex[tableName+"."+c] = i
+		tbl.qualIndex[recordColumn{source: tableName, field: c}] = i
 		if bare != "" && bare != tableName {
 			tbl.colIndex[bare+"."+c] = i
+			tbl.qualIndex[recordColumn{source: bare, field: c}] = i
+		}
+	}
+	if def, ok := tbl.syntheticBSONDocSlots[""]; ok {
+		tbl.syntheticBSONDocSlots[tableName] = def
+		if bare != "" && bare != tableName {
+			tbl.syntheticBSONDocSlots[bare] = def
 		}
 	}
 	if tbl.rootAliases == nil {
@@ -130,19 +150,35 @@ func registerReturningTableAliases(tbl *memTable, tableName string) {
 	if bare != "" {
 		tbl.rootAliases[bare] = true
 	}
+	if tbl.isDeclaredDocColumn() && (tableName == "doc" || bare == "doc") {
+		tbl.docRootIsDeclaredCol = true
+	}
 }
 
 func registerReturningTableAlias(tbl *memTable, alias string) {
 	if tbl == nil || alias == "" {
 		return
 	}
+	if tbl.qualIndex == nil {
+		tbl.qualIndex = make(map[recordColumn]int, len(tbl.columns))
+	}
 	for i, c := range tbl.columns {
 		tbl.colIndex[alias+"."+c] = i
+		tbl.qualIndex[recordColumn{source: alias, field: c}] = i
+	}
+	if def, ok := tbl.syntheticDocSlots[""]; ok {
+		tbl.syntheticDocSlots[alias] = def
+	}
+	if def, ok := tbl.syntheticBSONDocSlots[""]; ok {
+		tbl.syntheticBSONDocSlots[alias] = def
 	}
 	if tbl.rootAliases == nil {
 		tbl.rootAliases = make(map[string]bool, 2)
 	}
 	tbl.rootAliases[alias] = true
+	if tbl.isDeclaredDocColumn() && alias == "doc" {
+		tbl.docRootIsDeclaredCol = true
+	}
 }
 
 // attachFromColsForReturning combines the target RETURNING memTable (left,
@@ -178,19 +214,35 @@ func attachFromColsForReturning(
 	}
 
 	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
+	qualIdx := make(map[recordColumn]int, nTarget*2+len(fromTbl.qualIndex)+nFrom)
+	schemaQualSources := make(map[string]bool, len(fromTbl.schemaQualSources)+1)
 	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
 
+	var targetTableName string
 	if targetAlias != "" {
 		for i, c := range targetTbl.columns {
+			if targetTbl.isSyntheticRawDocCol(i) {
+				continue
+			}
 			colIdx[targetAlias+"."+c] = i
+			qualIdx[recordColumn{source: targetAlias, field: c}] = i
 		}
 		outRoots[targetAlias] = true
 	} else {
 		bareTarget := bareTableQualifier(targetTable)
+		targetTableName = bareTarget
+		if strings.Contains(targetTable, ".") {
+			schemaQualSources[targetTable] = true
+		}
 		for i, c := range targetTbl.columns {
+			if targetTbl.isSyntheticRawDocCol(i) {
+				continue
+			}
 			colIdx[targetTable+"."+c] = i
+			qualIdx[recordColumn{source: targetTable, field: c}] = i
 			if bareTarget != "" && bareTarget != targetTable {
 				colIdx[bareTarget+"."+c] = i
+				qualIdx[recordColumn{source: bareTarget, field: c}] = i
 			}
 		}
 		outRoots[targetTable] = true
@@ -206,16 +258,54 @@ func attachFromColsForReturning(
 			}
 		}
 	}
+	for rc, idx := range fromTbl.qualIndex {
+		if _, exists := qualIdx[rc]; !exists {
+			qualIdx[rc] = nTarget + idx
+		}
+	}
+	if len(fromTbl.qualIndex) == 0 {
+		for k, idx := range fromTbl.colIndex {
+			if idx < 0 || idx >= len(fromTbl.columns) {
+				continue
+			}
+			c := fromTbl.columns[idx]
+			if k == c || !strings.HasSuffix(k, "."+c) {
+				continue
+			}
+			src := k[:len(k)-len(c)-1]
+			if src == "" {
+				continue
+			}
+			rc := recordColumn{source: src, field: c}
+			if _, exists := qualIdx[rc]; !exists {
+				qualIdx[rc] = nTarget + idx
+			}
+			if strings.Contains(src, ".") {
+				schemaQualSources[src] = true
+			}
+		}
+	}
+	for s, v := range fromTbl.schemaQualSources {
+		if v {
+			schemaQualSources[s] = true
+		}
+	}
 	for k, v := range fromTbl.rootAliases {
 		outRoots[k] = v
 	}
 
 	for i, c := range targetTbl.columns {
+		if targetTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range fromTbl.columns {
+		if fromTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nTarget + i
 		}
@@ -239,16 +329,50 @@ func attachFromColsForReturning(
 		outRows[i] = row
 	}
 
+	joinedSynDocSlots := joinSyntheticDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	joinedSynBSONDocSlots := joinSyntheticBSONDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	if targetAlias == "" && targetTableName != "" && targetTableName != targetTable {
+		if def, ok := targetTbl.syntheticDocSlots[""]; ok {
+			if joinedSynDocSlots == nil {
+				joinedSynDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynDocSlots[targetTableName]; !exists {
+				joinedSynDocSlots[targetTableName] = def
+			}
+		}
+		if def, ok := targetTbl.syntheticBSONDocSlots[""]; ok {
+			if joinedSynBSONDocSlots == nil {
+				joinedSynBSONDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynBSONDocSlots[targetTableName]; !exists {
+				joinedSynBSONDocSlots[targetTableName] = def
+			}
+		}
+	}
+
+	explicitForeignDoc := targetTbl.explicitDocRootAlias || fromTbl.explicitDocRootAlias ||
+		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn())
+	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol || targetTbl.isDeclaredDocColumn() || fromTbl.isDeclaredDocColumn())
+
 	return &memTable{
-		columns:       outCols,
-		hidden:        outHidden,
-		asPGArrayCols: outAsPGArrayCols,
-		colIndex:      colIdx,
-		rootAliases:   outRoots,
-		databaseName:  targetTbl.databaseName,
-		sessionLookup: targetTbl.sessionLookup,
-		catalogCtx:    targetTbl.catalogCtx,
-		rows:          outRows,
+		columns:               outCols,
+		hidden:                outHidden,
+		syntheticDocCols:      joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots:     joinedSynDocSlots,
+		syntheticBSONDocSlots: joinedSynBSONDocSlots,
+		docBackedCols:         joinColumnMetadata(targetTbl.docBackedCols, fromTbl.docBackedCols, nTarget, nFrom),
+		asPGArrayCols:         outAsPGArrayCols,
+		colIndex:              colIdx,
+		qualIndex:             qualIdx,
+		schemaQualSources:     schemaQualSources,
+		rootAliases:           outRoots,
+		hasDeclaredDocCol:     targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  docRootDeclared,
+		explicitDocRootAlias:  explicitForeignDoc,
+		databaseName:          targetTbl.databaseName,
+		sessionLookup:         targetTbl.sessionLookup,
+		catalogCtx:            targetTbl.catalogCtx,
+		rows:                  outRows,
 	}
 }
 
@@ -280,6 +404,10 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 		}
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		if !hasDoc {
+			tbl.markSyntheticDocSlot(len(cols) - 1)
+		}
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		registerReturningTableAliases(tbl, tableName)
@@ -287,6 +415,8 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 	}
 	cols := []string{"_id", "_doc"}
 	tbl := newMemTable(cols)
+	tbl.markSyntheticDocSlot(1)
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	registerReturningTableAliases(tbl, tableName)
@@ -358,6 +488,9 @@ func buildReturningMemTableFromRowSchema(
 	}
 	tbl := newMemTable(cols)
 	tbl.hidden = hidden
+	if !hasDoc {
+		tbl.markSyntheticDocSlot(len(cols) - 1)
+	}
 	markMemTablePGArrayCols(tbl, schema)
 	tbl.databaseName = dbName
 	registerReturningTableAliases(tbl, tableName)
@@ -441,7 +574,7 @@ func loadReturningMemTableByIDs(
 			}
 			cols = append(cols, cn)
 			hidden = append(hidden, false)
-			expr := query.Field(cn)
+			expr := query.Field(escapeRowFieldProjectorPath(cn))
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
@@ -452,9 +585,31 @@ func loadReturningMemTableByIDs(
 			hidden = append(hidden, true)
 			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 		}
+		wantRawBSON := budget.wantsRawBSON() && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON
+		rawBSONSlot := -1
+		if wantRawBSON {
+			rawBSONSlot = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+			hidden = append(hidden, true)
+			postProj = append(postProj, query.NamedExpr{
+				Name: memTableRawBSONDocCol,
+				Expr: query.Field(query.PrimaryRawBSONDocField),
+			})
+		}
 
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		if !hasDoc {
+			docSlotIdx := len(cols) - 1
+			if rawBSONSlot >= 0 {
+				docSlotIdx = rawBSONSlot - 1
+			}
+			tbl.markSyntheticDocSlot(docSlotIdx)
+		}
+		if rawBSONSlot >= 0 {
+			tbl.markSyntheticBSONDocSlot(rawBSONSlot)
+		}
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
@@ -570,6 +725,11 @@ func loadReturningMemTableByIDs(
 	docFields := make([]map[string]query.Value, 0, len(ids))
 	docIDs := make([]string, 0, len(ids))
 	docPayloads := make([]query.Value, 0, len(ids))
+	var docBSONObjs []query.Value
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
+		docBSONObjs = make([]query.Value, 0, len(ids))
+	}
 
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
@@ -630,6 +790,9 @@ func loadReturningMemTableByIDs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
+		if wantRawBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, ok := colSet[k]; !ok {
@@ -639,6 +802,13 @@ func loadReturningMemTableByIDs(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
+		}
+		if wantRawBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(id))
 		docFields = append(docFields, fields)
@@ -651,8 +821,18 @@ func loadReturningMemTableByIDs(
 		cols = append(cols, "_doc")
 		colSet["_doc"] = docColIdx
 	}
+	bsonDocColIdx := -1
+	if wantRawBSON {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
+	}
 
 	tbl := newMemTable(cols)
+	tbl.markSyntheticDocSlot(docColIdx)
+	if bsonDocColIdx >= 0 {
+		tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
+	}
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
@@ -683,7 +863,14 @@ func loadReturningMemTableByIDs(
 		if docColIdx >= 0 && docColIdx < len(row) && i < len(docPayloads) {
 			row[docColIdx] = docPayloads[i]
 		}
-		if err := budget.addValues(row); err != nil {
+		if bsonDocColIdx >= 0 && bsonDocColIdx < len(row) && i < len(docBSONObjs) {
+			// Charge all row values except the raw BSON copy already reserved
+			// during document collection above, then transfer it into row.
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
+			row[bsonDocColIdx] = docBSONObjs[i]
+		} else if err := budget.addValues(row); err != nil {
 			return nil, err
 		}
 		tbl.rows = append(tbl.rows, row)
@@ -887,6 +1074,11 @@ func buildReturningMemTableFromDocs(
 	docFields := make([]map[string]query.Value, 0, len(ids))
 	docIDs := make([]string, 0, len(ids))
 	docPayloads := make([]query.Value, 0, len(ids))
+	var docBSONObjs []query.Value
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
+		docBSONObjs = make([]query.Value, 0, len(ids))
+	}
 
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
@@ -949,6 +1141,9 @@ func buildReturningMemTableFromDocs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
+		if wantRawBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, ok := colSet[k]; !ok {
@@ -958,6 +1153,13 @@ func buildReturningMemTableFromDocs(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
+		}
+		if wantRawBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(id))
 		docFields = append(docFields, fields)
@@ -970,8 +1172,18 @@ func buildReturningMemTableFromDocs(
 		cols = append(cols, "_doc")
 		colSet["_doc"] = docColIdx
 	}
+	bsonDocColIdx := -1
+	if wantRawBSON {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
+	}
 
 	tbl := newMemTable(cols)
+	tbl.markSyntheticDocSlot(docColIdx)
+	if bsonDocColIdx >= 0 {
+		tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
+	}
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.hidden = make([]bool, len(cols))
@@ -1012,7 +1224,12 @@ func buildReturningMemTableFromDocs(
 		if docColIdx >= 0 && docColIdx < len(row) && i < len(docPayloads) {
 			row[docColIdx] = docPayloads[i]
 		}
-		if err := budget.addValues(row); err != nil {
+		if bsonDocColIdx >= 0 && bsonDocColIdx < len(row) && i < len(docBSONObjs) {
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
+			row[bsonDocColIdx] = docBSONObjs[i]
+		} else if err := budget.addValues(row); err != nil {
 			return nil, err
 		}
 		tbl.rows = append(tbl.rows, row)
@@ -1270,6 +1487,7 @@ func preflightUpdateReturningBudget(
 		return nil, nil
 	}
 	preflightBudget := newMemBudget(qOpts)
+	preflightBudget.needRawBSON = selectItemsNeedRawBSON(items)
 	for _, id := range ids {
 		if err := preflightBudget.addBytes(int64(len(id)) + 24); err != nil {
 			return nil, err
@@ -1283,6 +1501,9 @@ func preflightUpdateReturningBudget(
 	// Stage slots for any newly introduced document fields (top-level or nested
 	// root) before applying update ops and compiling the preflight projection.
 	addedCols := 0
+	var addedColNames []string
+	var existingAssignedColNames []string
+	seenExistingAssigned := make(map[string]struct{})
 	for _, op := range ops {
 		rootCol := op.Path
 		if dot := strings.IndexByte(rootCol, '.'); dot > 0 {
@@ -1292,6 +1513,12 @@ func preflightUpdateReturningBudget(
 			continue
 		}
 		if _, ok := pre.colIndex[rootCol]; ok {
+			if op.Kind != updateOpUnset {
+				if _, seen := seenExistingAssigned[rootCol]; !seen {
+					seenExistingAssigned[rootCol] = struct{}{}
+					existingAssignedColNames = append(existingAssignedColNames, rootCol)
+				}
+			}
 			continue
 		}
 		slot := len(pre.columns)
@@ -1302,9 +1529,22 @@ func preflightUpdateReturningBudget(
 		}
 		pre.hidden = append(pre.hidden, true)
 		addedCols++
+		addedColNames = append(addedColNames, rootCol)
 	}
+	isSchemaless := col != nil && len(collectionDeclaredColumnNames(col.Meta())) == 0
 	if addedCols > 0 {
 		registerReturningTableAliases(pre, tableName)
+		var addedMetaBytes int64
+		if isSchemaless {
+			for _, cn := range addedColNames {
+				// Reserve field-map entry plus both query.Value headers charged
+				// during schemaless collection and row assembly.
+				addedMetaBytes += 48 + int64(len(cn)) + 2*int64(unsafe.Sizeof(query.Value{}))
+			}
+			if err := preflightBudget.addBytes(int64(len(pre.rows)) * addedMetaBytes); err != nil {
+				return nil, err
+			}
+		}
 		for i := range pre.rows {
 			for j := 0; j < addedCols; j++ {
 				pre.rows[i] = append(pre.rows[i], query.NullValue())
@@ -1320,7 +1560,51 @@ func preflightUpdateReturningBudget(
 		genSchema = col.Meta().Options.RowSchema
 	}
 	docSlot, hasDoc := pre.colIndex["_doc"]
+	bsonDocSlot, hasBSONDoc := pre.syntheticBSONDocSlots[""]
+	rowGrowthMult := int64(1)
+	if isSchemaless {
+		// Schemaless loadReturningMemTableByIDs charges decoded field/doc
+		// payloads once during scan and once in budget.addValues(row).
+		rowGrowthMult = 2
+	}
 	for _, row := range pre.rows {
+		if isSchemaless && len(existingAssignedColNames) > 0 {
+			var missingMetaBytes int64
+			for _, cn := range existingAssignedColNames {
+				slot, ok := pre.colIndex[cn]
+				if !ok || slot < 0 || slot >= len(row) {
+					continue
+				}
+				if row[slot].Kind != query.KindNull && row[slot].Kind != query.KindMissing {
+					continue
+				}
+				present := false
+				if hasBSONDoc && bsonDocSlot >= 0 && bsonDocSlot < len(row) && row[bsonDocSlot].Kind == query.KindBytes && len(row[bsonDocSlot].Bytes) > 0 {
+					present = bson.Raw(row[bsonDocSlot].Bytes).Lookup(cn).Type != 0
+				} else if hasDoc && docSlot >= 0 && docSlot < len(row) && (row[docSlot].Kind == query.KindBytes || row[docSlot].Kind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
+					present = returningJSONObjectHasTopLevelKey(row[docSlot].Bytes, cn)
+				}
+				if !present {
+					// Reserve the per-document field-map entry and collection-side
+					// query.Value header that loadReturningMemTableByIDs will
+					// charge once this row gains the already-global column.
+					missingMetaBytes += 48 + int64(len(cn)) + int64(unsafe.Sizeof(query.Value{}))
+				}
+			}
+			if missingMetaBytes > 0 {
+				if err := preflightBudget.addBytes(missingMetaBytes); err != nil {
+					return nil, err
+				}
+			}
+		}
+		var beforeRowBytes, beforeBSONLen int64
+		for ci, v := range row {
+			if hasBSONDoc && ci == bsonDocSlot {
+				beforeBSONLen = int64(len(v.Bytes))
+			} else {
+				beforeRowBytes += estimateValueBytes(v)
+			}
+		}
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
 				row[slot] = applyUpdateOpToQueryValue(row[slot], op)
@@ -1338,52 +1622,108 @@ func preflightUpdateReturningBudget(
 				return nil, err
 			}
 		}
-		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
-			origKind := row[docSlot].Kind
-			var updatedDoc query.Value
-			if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
-				dec := json.NewDecoder(bytes.NewReader(row[docSlot].Bytes))
-				dec.UseNumber()
-				if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil && decoded.Kind == query.KindObject {
-					updatedDoc = decoded
-				}
-			}
-			if updatedDoc.Kind != query.KindObject {
-				elems := make([]query.Value, 0, len(pre.columns)*2)
-				for ci, cn := range pre.columns {
-					if ci == docSlot || (cn == "_id" && pre.isHidden(ci)) {
+		var patchedBSON []byte
+		if hasBSONDoc && bsonDocSlot >= 0 && bsonDocSlot < len(row) && (len(ops) > 0 || genSchema != nil) &&
+			row[bsonDocSlot].Kind == query.KindBytes && len(row[bsonDocSlot].Bytes) > 0 {
+			bsonOps := ops
+			if genSchema != nil {
+				bsonOps = append([]compiledUpdateOp(nil), ops...)
+				for _, sc := range genSchema.Columns {
+					if sc.GeneratedExpr == "" {
 						continue
 					}
-					elems = append(elems, query.StringValue(cn), row[ci])
-				}
-				updatedDoc = query.ObjectValue(elems)
-			} else {
-				for _, op := range ops {
-					updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
-				}
-				if genSchema != nil {
-					for _, sc := range genSchema.Columns {
-						if sc.GeneratedExpr == "" {
-							continue
-						}
-						if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
-							updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
-								Path: sc.Name,
-								Kind: updateOpSet,
-								Val:  row[slot],
-							})
-						}
+					if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+						bsonOps = append(bsonOps, compiledUpdateOp{
+							Path: sc.Name,
+							Kind: updateOpSet,
+							Val:  row[slot],
+						})
 					}
 				}
 			}
-			if origKind == query.KindObject {
-				row[docSlot] = updatedDoc
-			} else if rawDoc, mErr := json.Marshal(returningQueryValueToJSONAny(updatedDoc)); mErr == nil {
-				if origKind == query.KindString {
-					row[docSlot] = query.StringValue(string(rawDoc))
-				} else {
-					row[docSlot] = query.BytesValue(rawDoc)
+			var bErr error
+			patchedBSON, _, bErr = patchBSONDocument(row[bsonDocSlot].Bytes, bsonOps)
+			if bErr != nil {
+				return nil, bErr
+			}
+			row[bsonDocSlot] = query.BytesValue(patchedBSON)
+		}
+		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
+			origKind := row[docSlot].Kind
+			if len(patchedBSON) > 0 {
+				if extJSON, mErr := bson.MarshalExtJSON(bson.Raw(patchedBSON), false, false); mErr == nil {
+					if origKind == query.KindString {
+						row[docSlot] = query.StringValue(string(extJSON))
+					} else {
+						row[docSlot] = query.BytesValue(extJSON)
+					}
 				}
+			} else {
+				var updatedDoc query.Value
+				if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
+					dec := json.NewDecoder(bytes.NewReader(row[docSlot].Bytes))
+					dec.UseNumber()
+					if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil && decoded.Kind == query.KindObject {
+						updatedDoc = decoded
+					}
+				}
+				if updatedDoc.Kind != query.KindObject {
+					elems := make([]query.Value, 0, len(pre.columns)*2)
+					for ci, cn := range pre.columns {
+						if ci == docSlot || (hasBSONDoc && ci == bsonDocSlot) || (cn == "_id" && pre.isHidden(ci)) {
+							continue
+						}
+						elems = append(elems, query.StringValue(cn), row[ci])
+					}
+					updatedDoc = query.ObjectValue(elems)
+				} else {
+					for _, op := range ops {
+						updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+					}
+					if genSchema != nil {
+						for _, sc := range genSchema.Columns {
+							if sc.GeneratedExpr == "" {
+								continue
+							}
+							if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+								updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
+									Path: sc.Name,
+									Kind: updateOpSet,
+									Val:  row[slot],
+								})
+							}
+						}
+					}
+				}
+				if origKind == query.KindObject {
+					row[docSlot] = updatedDoc
+				} else if rawDoc, mErr := json.Marshal(returningQueryValueToJSONAny(updatedDoc)); mErr == nil {
+					if origKind == query.KindString {
+						row[docSlot] = query.StringValue(string(rawDoc))
+					} else {
+						row[docSlot] = query.BytesValue(rawDoc)
+					}
+				}
+			}
+		}
+		var afterRowBytes, afterBSONLen int64
+		for ci, v := range row {
+			if hasBSONDoc && ci == bsonDocSlot {
+				afterBSONLen = int64(len(v.Bytes))
+			} else {
+				afterRowBytes += estimateValueBytes(v)
+			}
+		}
+		var growth int64
+		if afterRowBytes > beforeRowBytes {
+			growth += rowGrowthMult * (afterRowBytes - beforeRowBytes)
+		}
+		if hasBSONDoc && afterBSONLen > beforeBSONLen {
+			growth += afterBSONLen - beforeBSONLen
+		}
+		if growth > 0 {
+			if err := preflightBudget.addBytes(growth); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1412,6 +1752,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
@@ -1836,6 +2177,7 @@ func execUpdateReturning(
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 
 	// Multi-table UPDATE ... FROM ... RETURNING execution.
 	if stmt.From != nil {
@@ -1901,6 +2243,7 @@ func execUpdateReturning(
 		}
 		// Build and project RETURNING rows BEFORE applying mutations so
 		// runtime or budget errors leave zero partial writes.
+		budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 		if err != nil {
 			return nil, stats, err
@@ -1919,6 +2262,11 @@ func execUpdateReturning(
 		}
 		return rows, stats, nil
 	}
+
+	// Single-table RETURNING paths only retain raw BSON when RETURNING needs it,
+	// matching preflightUpdateReturningBudget so preflight and reload reserve
+	// identical representations.
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 
 	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, stats, err
@@ -2183,6 +2531,7 @@ func execDeleteReturning(
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 
 	// Multi-table DELETE ... USING ... RETURNING execution.
 	if stmt.Using != nil {
@@ -2213,6 +2562,7 @@ func execDeleteReturning(
 			origDocs = append(origDocs, cur)
 			rowIndices = append(rowIndices, i)
 		}
+		budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, origDocs, format, budget)
 		if err != nil {
 			return nil, err
@@ -2236,6 +2586,11 @@ func execDeleteReturning(
 		}
 		return rows, nil
 	}
+
+	// Single-table RETURNING paths only retain raw BSON when RETURNING needs it,
+	// matching preflightUpdateReturningBudget so preflight and reload reserve
+	// identical representations.
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 
 	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
@@ -2300,4 +2655,34 @@ func execDeleteReturning(
 	}
 
 	return rows, nil
+}
+
+func returningJSONObjectHasTopLevelKey(raw []byte, target string) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return false
+		}
+		if key == target {
+			return true
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return false
+		}
+	}
+	return false
 }

@@ -2866,6 +2866,323 @@ func (f *File) ReadUnsafeAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) (
 	return f.ReadAppend(ptr, verifyCRC, dst)
 }
 
+// ReadAppendBounded reads ptr into dst while enforcing maxDecodedBytes BEFORE
+// decompressing non-template records or expanding template-encoded payloads.
+// Returns ErrCOWReadCapacity whenever the stored record or expanded value
+// exceeds maxDecodedBytes.
+func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, maxDecodedBytes int64) ([]byte, error) {
+	return f.ReadAppendBoundedWithScratchAdmit(ptr, verifyCRC, dst, maxDecodedBytes, nil)
+}
+
+// ReadAppendBoundedWithScratchAdmit behaves like ReadAppendBounded and, when
+// admitScratch is non-nil, additionally admits the stored-record and
+// decoded-frame scratch required by readAtWithDictCipherToScratch BEFORE
+// acquiring decode buffers (and refunds that temporary scratch charge on return),
+// keeping the selected-document maxDecodedBytes limit independent.
+func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bool, dst []byte, maxDecodedBytes int64, admitScratch func(int64) error) ([]byte, error) {
+	if maxDecodedBytes <= 0 && admitScratch == nil {
+		return f.ReadAppend(ptr, verifyCRC, dst)
+	}
+	if f == nil || f.readerAt() == nil {
+		return nil, errors.New("valuelog: nil file")
+	}
+	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
+		return nil, err
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	valLimit := maxInt
+	if maxDecodedBytes > 0 {
+		valLimit = uint64(maxDecodedBytes)
+	}
+	// Keep MaxValueBytes tied strictly to the selected-document budget while
+	// bounding grouped-frame stored record and decoded frame scratch separately
+	// against the format's explicit record/frame ceilings (never maxInt and never
+	// rejecting a valid pointer in a large multi-record group whose selected
+	// document fits).
+	frameLimit := valLimit
+	recordLimit := maxInt
+	if page.ValuePtrIsGrouped(ptr) {
+		recordLimit = uint64(page.ValuePtrGroupedMaxRecordLen)
+		if limits.MaxRecordSize > 0 && uint64(limits.MaxRecordSize) < recordLimit {
+			recordLimit = uint64(limits.MaxRecordSize)
+		}
+		if limits.MaxRecordSize > 0 {
+			frameLimit = uint64(limits.MaxRecordSize)
+		} else {
+			frameLimit = uint64(page.ValuePtrGroupedMaxRecordLen)
+		}
+		if maxDecodedBytes > 0 && valLimit > frameLimit {
+			frameLimit = valLimit
+		}
+		if frameLimit <= maxInt-HeaderSize && frameLimit+HeaderSize > recordLimit {
+			recordLimit = frameLimit + HeaderSize
+		}
+	} else if frameLimit <= maxInt-HeaderSize {
+		recordLimit = frameLimit + HeaderSize
+	}
+	cowLimits := COWReadLimits{
+		MaxRecordBytes: recordLimit,
+		MaxRawBytes:    frameLimit,
+		MaxValueBytes:  valLimit,
+	}
+	oldLen := len(dst)
+	shape, inspectErr := f.InspectCOWRecord(ptr, cowLimits)
+	var scratchNeed uint64
+	if inspectErr != nil {
+		if errors.Is(inspectErr, ErrCOWReadCapacity) {
+			return nil, ErrCOWReadCapacity
+		}
+		if !errors.Is(inspectErr, ErrCOWReadUnsupported) {
+			return nil, inspectErr
+		}
+		if admitScratch != nil {
+			need, fbErr := f.inspectFallbackRecordScratchBytes(ptr, verifyCRC)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			scratchNeed = need
+		}
+	} else if admitScratch != nil {
+		need, sErr := boundedValueLogScratchNeed(
+			shape.RecordBytes,
+			shape.RawBytes,
+			shape.Compressed,
+			shape.Encrypted,
+			verifyCRC,
+			shape.frame.Flags&FrameFlagHasValuePtrSummary != 0,
+		)
+		if sErr != nil {
+			return nil, sErr
+		}
+		scratchNeed = need
+	}
+	getScratch := f.takeDecodeScratch
+	putScratch := f.releaseDecodeScratch
+	if admitScratch != nil && scratchNeed > 0 {
+		if scratchNeed > uint64(math.MaxInt64) {
+			return nil, ErrCOWReadCapacity
+		}
+		n := int64(scratchNeed)
+		if err := admitScratch(n); err != nil {
+			return nil, err
+		}
+		defer func() { _ = admitScratch(-n) }()
+		// Use exact-capacity scratch buffers when scratch admission is active
+		// so pooled size-class over-allocation can never exceed the admitted charge.
+		getScratch = func(minCap int) []byte {
+			if minCap <= 0 {
+				return nil
+			}
+			return make([]byte, 0, minCap)
+		}
+		putScratch = func([]byte) {}
+	}
+	// Apply tightened template decode limits on BOTH successful inspection
+	// (e.g., compressed grouped template frames whose encoded payload passed
+	// inspection before decompression) and ErrCOWReadUnsupported so template
+	// expansion is always bounded BEFORE allocating output.
+	if verifyCRC {
+		f.noteRecordCRCCheckAt(ptr.Offset)
+	}
+	opts := f.templateDecodeOpts
+	if maxDecodedBytes > 0 {
+		limitInt := int(maxDecodedBytes)
+		if maxDecodedBytes > int64(maxInt) {
+			limitInt = int(maxInt)
+		}
+		if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
+			opts.MaxDecodedBytes = limitInt
+		}
+	}
+	// When scratch admission is active and dst has no capacity, pre-size dst to
+	// the selected value for uncompressed grouped reads so readAtWithDictCipherToScratch
+	// copies out the selected value and releases the full grouped record buffer
+	// instead of returning a sub-slice pinned to the record allocation.
+	if admitScratch != nil && scratchNeed > 0 && oldLen == 0 && cap(dst) == 0 &&
+		inspectErr == nil && !shape.Compressed && !shape.Encrypted &&
+		shape.ValueBytes > 0 && shape.ValueBytes < shape.RecordBytes && shape.ValueBytes <= maxInt {
+		dst = make([]byte, 0, int(shape.ValueBytes))
+	}
+	var tail []byte
+	if oldLen <= cap(dst) {
+		tail = dst[oldLen:cap(dst)]
+	}
+	val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], getScratch, putScratch)
+	if err != nil {
+		if errors.Is(err, templ.ErrDecodedTooLarge) {
+			return nil, ErrCOWReadCapacity
+		}
+		return nil, err
+	}
+	if maxDecodedBytes > 0 && int64(len(val)) > maxDecodedBytes {
+		return nil, ErrCOWReadCapacity
+	}
+	if usedDst {
+		return dst[:oldLen+len(val)], nil
+	}
+	if oldLen == 0 {
+		if admitScratch != nil && scratchNeed > 0 && cap(val) > len(val) {
+			// Detach a sub-slice of a larger grouped record buffer before
+			// returning and refunding scratch admission.
+			cp := make([]byte, len(val))
+			copy(cp, val)
+			return cp, nil
+		}
+		return val, nil
+	}
+	dst = grow(dst, len(val))
+	copy(dst[oldLen:], val)
+	return dst, nil
+}
+
+// frameCipherScratchCap mirrors FrameCipher.GetScratch's power-of-2 pooling
+// ceiling (up to 4 MiB, exact above 4 MiB) so encrypted frame admission bounds
+// the separate decryption buffer capacity conservatively.
+func frameCipherScratchCap(minCap uint64) uint64 {
+	if minCap == 0 {
+		return 0
+	}
+	const maxPooled = 4 << 20
+	if minCap > maxPooled {
+		return minCap
+	}
+	capPow2 := uint64(1)
+	for capPow2 < minCap {
+		capPow2 <<= 1
+	}
+	return capPow2
+}
+
+// boundedValueLogScratchNeed computes the conservative peak capacity of all
+// simultaneously live decode scratch buffers acquired by
+// readAtWithDictCipherToScratch (record buffer + decoded frame buffer with
+// Zstd fast-path slack + separate FrameCipher decryption buffer when encrypted).
+func boundedValueLogScratchNeed(recordBytes, rawBytes uint64, compressed, encrypted, verifyCRC, hasSummary bool) (uint64, error) {
+	addCap := func(total, extra uint64) (uint64, error) {
+		if extra > ^uint64(0)-total {
+			return 0, ErrCOWReadCapacity
+		}
+		return total + extra, nil
+	}
+	if compressed || encrypted {
+		total := recordBytes
+		if compressed {
+			rawCap := rawBytes
+			if rawBytes <= math.MaxUint32 {
+				rawCap = uint64(decodeScratchCapForRawLen(uint32(rawBytes)))
+			}
+			var err error
+			total, err = addCap(total, rawCap)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if encrypted {
+			// For compressed encrypted frames, FrameCipher.GetScratch holds the
+			// decrypted compressed payload alongside both recordBytes and rawCap;
+			// for uncompressed encrypted frames, it holds the decrypted frame.
+			decryptNeed := recordBytes
+			if !compressed && rawBytes > decryptNeed {
+				decryptNeed = rawBytes
+			}
+			var err error
+			total, err = addCap(total, frameCipherScratchCap(decryptNeed))
+			if err != nil {
+				return 0, err
+			}
+		}
+		return total, nil
+	}
+	if verifyCRC || hasSummary {
+		return recordBytes, nil
+	}
+	return 0, nil
+}
+
+// inspectFallbackRecordScratchBytes computes the exact temporary decode scratch
+// readAtWithDictCipherToScratch will acquire when InspectCOWRecord returned
+// ErrCOWReadUnsupported (for example, an uncompressed grouped record whose
+// selected sub-record is template-encoded).
+func (f *File) inspectFallbackRecordScratchBytes(ptr page.ValuePtr, verifyCRC bool) (uint64, error) {
+	if ptr.Offset < 4 || ptr.Offset-4 > math.MaxInt64 {
+		return 0, ErrCorrupt
+	}
+	ra := f.readerAt()
+	if ra == nil {
+		return 0, errors.New("valuelog: nil file")
+	}
+	start := int64(ptr.Offset) - 4
+	var header [HeaderSize]byte
+	if _, err := ra.ReadAt(header[:], start); err != nil {
+		return 0, err
+	}
+	if header[4] != Version {
+		return 0, ErrCorrupt
+	}
+	flags := header[5]
+	valueLen := binary.LittleEndian.Uint32(header[16:20])
+	if recordSizeExceedsMax(valueLen) {
+		return 0, ErrRecordTooLarge
+	}
+	expectedLen := uint32(headerWithoutCRC) + valueLen
+	if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+		return 0, ErrCorrupt
+	}
+	recordBytes := uint64(HeaderSize) + uint64(valueLen)
+	if flags&recordFlagGrouped != 0 && page.ValuePtrIsGrouped(ptr) {
+		if valueLen < FrameHeaderSize {
+			return 0, ErrCorrupt
+		}
+		var fh [FrameHeaderSize]byte
+		if _, err := ra.ReadAt(fh[:], start+HeaderSize); err != nil {
+			return 0, err
+		}
+		if fh[0] != FrameVersion {
+			return 0, ErrCorrupt
+		}
+		k := int(fh[2])
+		if k <= 0 || k > MaxFrameK {
+			return 0, ErrCorrupt
+		}
+		fFlags := fh[1]
+		prefixLen := FrameHeaderSize + k*8 + (k+1)*4
+		if int(valueLen) < prefixLen {
+			return 0, ErrCorrupt
+		}
+		if fFlags&frameFlagEncoded != 0 {
+			var lastOff [4]byte
+			lastOffPos := start + HeaderSize + int64(FrameHeaderSize+k*8+k*4)
+			if _, err := ra.ReadAt(lastOff[:], lastOffPos); err != nil {
+				return 0, err
+			}
+			rawLen := uint64(binary.LittleEndian.Uint32(lastOff[:]))
+			if limits.MaxRecordSize > 0 && rawLen > uint64(limits.MaxRecordSize) {
+				return 0, ErrRecordTooLarge
+			}
+			return boundedValueLogScratchNeed(
+				recordBytes,
+				rawLen,
+				fFlags&FrameFlagCompressed != 0,
+				fFlags&FrameFlagEncrypted != 0,
+				verifyCRC,
+				fFlags&FrameFlagHasValuePtrSummary != 0,
+			)
+		}
+		return boundedValueLogScratchNeed(
+			recordBytes,
+			0,
+			false,
+			false,
+			verifyCRC,
+			fFlags&FrameFlagHasValuePtrSummary != 0,
+		)
+	}
+	if verifyCRC {
+		return recordBytes, nil
+	}
+	return 0, nil
+}
+
 // ReadRIDUnverified reads only the record id metadata for a same-process
 // command-WAL reference. It intentionally skips payload verification.
 func (f *File) ReadRIDUnverified(ptr page.ValuePtr) (uint64, error) {

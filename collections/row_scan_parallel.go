@@ -43,6 +43,17 @@ type ParallelRowScanOptions struct {
 	StartID []byte
 	// EndID is the exclusive upper bound on document IDs (empty means unbounded).
 	EndID []byte
+	// BeforeRLSCheck is invoked on every scanned candidate document BEFORE
+	// RLS evaluation (when RLS is active) so callers can enforce scan limits
+	// even when RLS rejects candidate rows.
+	BeforeRLSCheck func() error
+	// MaxRLSMaterializeBytes bounds TemplateV1 JSON materialization performed
+	// during RLS evaluation (nil means unbounded).
+	MaxRLSMaterializeBytes func() (int64, error)
+	// AdmitRLSMaterializeBytes reserves (+delta) and releases (-delta) shared
+	// memory for each parallel worker's retained RLS materialization scratch
+	// buffer before allocating or growing it.
+	AdmitRLSMaterializeBytes func(delta int64) error
 }
 
 // ScanBorrowedDocumentsParallel scans live primary collection documents in
@@ -99,13 +110,51 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 					defer func() { _ = mat.Close() }()
 				}
 				var jsonScratch []byte
+				var scratchCharged int64
+				defer func() {
+					jsonScratch = nil
+					if scratchCharged > 0 && opts.AdmitRLSMaterializeBytes != nil {
+						_ = opts.AdmitRLSMaterializeBytes(-scratchCharged)
+						scratchCharged = 0
+					}
+				}()
 				filteredNext := func() (BorrowedDocumentRecord, bool, error) {
 					for {
 						rec, ok, err := next()
 						if err != nil || !ok {
 							return rec, ok, err
 						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+						if opts.BeforeRLSCheck != nil {
+							if err := opts.BeforeRLSCheck(); err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						var maxMatBytes int64
+						if opts.MaxRLSMaterializeBytes != nil {
+							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
+							if err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						if opts.AdmitRLSMaterializeBytes != nil && mat != nil && len(rec.Document) > 0 &&
+							(format == DocumentFormatTemplateV1 || hasTemplateV1Magic(rec.Document, templateV1StoredMagic) || hasTemplateV1Magic(rec.Document, templateV1InputMagic)) {
+							exactLen, lenErr := mat.MaterializedJSONLen(rec.Document, maxMatBytes)
+							if lenErr != nil {
+								return BorrowedDocumentRecord{}, false, lenErr
+							}
+							if exactLen > scratchCharged {
+								needDelta := exactLen - scratchCharged
+								if admitErr := opts.AdmitRLSMaterializeBytes(needDelta); admitErr != nil {
+									return BorrowedDocumentRecord{}, false, admitErr
+								}
+								scratchCharged += needDelta
+								jsonScratch = make([]byte, 0, int(exactLen))
+							}
+							if maxMatBytes > 0 && scratchCharged > maxMatBytes {
+								maxMatBytes = scratchCharged
+							}
+						}
+						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
 						if rlsCheckErr != nil {
 							return BorrowedDocumentRecord{}, false, rlsCheckErr
 						}
@@ -219,13 +268,51 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 					defer func() { _ = mat.Close() }()
 				}
 				var jsonScratch []byte
+				var scratchCharged int64
+				defer func() {
+					jsonScratch = nil
+					if scratchCharged > 0 && opts.AdmitRLSMaterializeBytes != nil {
+						_ = opts.AdmitRLSMaterializeBytes(-scratchCharged)
+						scratchCharged = 0
+					}
+				}()
 				filteredNext := func() (BorrowedDocumentRecord, bool, error) {
 					for {
 						rec, ok, err := next()
 						if err != nil || !ok {
 							return rec, ok, err
 						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+						if opts.BeforeRLSCheck != nil {
+							if err := opts.BeforeRLSCheck(); err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						var maxMatBytes int64
+						if opts.MaxRLSMaterializeBytes != nil {
+							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
+							if err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						if opts.AdmitRLSMaterializeBytes != nil && mat != nil && len(rec.Document) > 0 &&
+							(format == DocumentFormatTemplateV1 || hasTemplateV1Magic(rec.Document, templateV1StoredMagic) || hasTemplateV1Magic(rec.Document, templateV1InputMagic)) {
+							exactLen, lenErr := mat.MaterializedJSONLen(rec.Document, maxMatBytes)
+							if lenErr != nil {
+								return BorrowedDocumentRecord{}, false, lenErr
+							}
+							if exactLen > scratchCharged {
+								needDelta := exactLen - scratchCharged
+								if admitErr := opts.AdmitRLSMaterializeBytes(needDelta); admitErr != nil {
+									return BorrowedDocumentRecord{}, false, admitErr
+								}
+								scratchCharged += needDelta
+								jsonScratch = make([]byte, 0, int(exactLen))
+							}
+							if maxMatBytes > 0 && scratchCharged > maxMatBytes {
+								maxMatBytes = scratchCharged
+							}
+						}
+						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
 						if rlsCheckErr != nil {
 							return BorrowedDocumentRecord{}, false, rlsCheckErr
 						}

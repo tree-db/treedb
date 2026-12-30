@@ -1339,6 +1339,7 @@ func execInsertOnConflictInTxWithTargetInner(
 	)
 	if wantReturning {
 		budget = newMemBudget(qOpts)
+		budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 		retIDs = make([][]byte, 0, len(ids))
 		retDocs = make([][]byte, 0, len(ids))
 	}

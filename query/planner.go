@@ -24,13 +24,15 @@ type CompiledPlan struct {
 	totalRowSlots   int
 
 	// Compiled expressions over row tuple.
-	filterExpr         *CompiledExpr
-	preProject         []compiledNamedExpr
-	unnestAliasIdx     int
-	unnestIndexIdx     int
-	lookupLocalIdx     int
-	lookupLocalSubPath []string
-	lookupAsIdx        int
+	filterExpr          *CompiledExpr
+	preProject          []compiledNamedExpr
+	unnestAliasIdx      int
+	unnestIndexIdx      int
+	lookupLocalIdx      int
+	lookupLocalSubPath  []string
+	lookupAsIdx         int
+	lookupRawDocIdx     int
+	lookupRawBSONDocIdx int
 
 	// Compiled GroupBy (input exprs over row tuple; Having/PostProject/OrderBy over group tuple if GroupBy != nil).
 	hasGroupBy   bool
@@ -208,7 +210,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		return nil, fmt.Errorf("%w: negative limit %d", ErrUnsupportedPlan, plan.Limit)
 	}
 	if plan.Unnest != nil {
-		if strings.TrimSpace(plan.Unnest.Path) == "" || strings.TrimSpace(plan.Unnest.Alias) == "" {
+		if (len(plan.Unnest.PathParts) == 0 && strings.TrimSpace(plan.Unnest.Path) == "") || strings.TrimSpace(plan.Unnest.Alias) == "" {
 			return nil, fmt.Errorf("%w: unnest requires non-empty Path and Alias", ErrUnsupportedPlan)
 		}
 	}
@@ -240,18 +242,20 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 
 	cp := &CompiledPlan{
-		col:             col,
-		resolver:        resolver,
-		plan:            plan,
-		opts:            opts,
-		slotIndex:       make(map[string]int),
-		unnestAliasIdx:  -1,
-		unnestIndexIdx:  -1,
-		lookupLocalIdx:  -1,
-		lookupAsIdx:     -1,
-		indexCombinator: collections.IndexedPredicateAnd,
-		rlsReadCheck:    rlsReadCheck,
-		scanNeedsRawDoc: rlsReadCheck != nil,
+		col:                 col,
+		resolver:            resolver,
+		plan:                plan,
+		opts:                opts,
+		slotIndex:           make(map[string]int),
+		unnestAliasIdx:      -1,
+		unnestIndexIdx:      -1,
+		lookupLocalIdx:      -1,
+		lookupAsIdx:         -1,
+		lookupRawDocIdx:     -1,
+		lookupRawBSONDocIdx: -1,
+		indexCombinator:     collections.IndexedPredicateAnd,
+		rlsReadCheck:        rlsReadCheck,
+		scanNeedsRawDoc:     rlsReadCheck != nil,
 	}
 
 	// Track virtual/computed slots that should NOT be requested from RowFieldProjector.
@@ -282,7 +286,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		}
 		switch e.Kind {
 		case ExprFieldRef:
-			if e.Path == "_doc" {
+			if e.Path == "_doc" || e.Path == PrimaryRawDocField || e.Path == PrimaryRawBSONDocField {
 				if retainFullDoc {
 					cp.needsFullDoc = true
 				} else {
@@ -381,10 +385,32 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 
 	// Stage 4: Lookup reads LocalField (from doc/Unnest/PreProject) and produces As.
 	if plan.Lookup != nil {
+		if plan.Lookup.RawDocAs != "" {
+			if plan.Lookup.RawDocAs == plan.Lookup.As {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs %q must differ from As", ErrUnsupportedPlan, plan.Lookup.RawDocAs)
+			}
+			if plan.Lookup.JoinKind != JoinInner && plan.Lookup.JoinKind != JoinLeft {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs is only supported for JoinInner and JoinLeft", ErrUnsupportedPlan)
+			}
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			if plan.Lookup.RawBSONDocAs == plan.Lookup.As || plan.Lookup.RawBSONDocAs == plan.Lookup.RawDocAs {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs %q must differ from As and RawDocAs", ErrUnsupportedPlan, plan.Lookup.RawBSONDocAs)
+			}
+			if plan.Lookup.JoinKind != JoinInner && plan.Lookup.JoinKind != JoinLeft {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs is only supported for JoinInner and JoinLeft", ErrUnsupportedPlan)
+			}
+		}
 		if plan.Lookup.LocalField != "_id" || opts.NullSemantics == NullSemanticsMongo {
 			addRowSlot(plan.Lookup.LocalField)
 		}
 		virtualSlots[plan.Lookup.As] = struct{}{}
+		if plan.Lookup.RawDocAs != "" {
+			virtualSlots[plan.Lookup.RawDocAs] = struct{}{}
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			virtualSlots[plan.Lookup.RawBSONDocAs] = struct{}{}
+		}
 	}
 	if plan.GroupBy != nil {
 		for _, k := range plan.GroupBy.Keys {
@@ -401,7 +427,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		for _, o := range plan.OrderBy {
 			if o.Expr != nil {
 				discoverFields(o.Expr, true)
-			} else if o.Field == "_doc" {
+			} else if o.Field == "_doc" || o.Field == PrimaryRawDocField || o.Field == PrimaryRawBSONDocField {
 				cp.needsFullDoc = true
 			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
 				addRowSlot(o.Field)
@@ -434,11 +460,26 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 	if plan.Lookup != nil {
 		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
+		if plan.Lookup.RawDocAs != "" {
+			if _, exists := cp.slotIndex[plan.Lookup.RawDocAs]; exists {
+				return nil, fmt.Errorf("%w: Lookup RawDocAs %q collides with existing tuple slot", ErrUnsupportedPlan, plan.Lookup.RawDocAs)
+			}
+			cp.lookupRawDocIdx = assignVirtualSlot(plan.Lookup.RawDocAs)
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			if _, exists := cp.slotIndex[plan.Lookup.RawBSONDocAs]; exists {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs %q collides with existing tuple slot", ErrUnsupportedPlan, plan.Lookup.RawBSONDocAs)
+			}
+			cp.lookupRawBSONDocIdx = assignVirtualSlot(plan.Lookup.RawBSONDocAs)
+		}
 	}
 	cp.totalRowSlots = nextSlot
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
+			if path == PrimaryRawDocField || path == PrimaryRawBSONDocField {
+				return -100
+			}
 			if isMetadataField(path) && !(path == "_id" && opts.NullSemantics == NullSemanticsMongo) {
 				if _, exact := active[path]; !exact {
 					return -100
@@ -533,6 +574,12 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 			cp.lookupLocalIdx = idx
 		}
 		activeVirtual[plan.Lookup.As] = struct{}{}
+		if plan.Lookup.RawDocAs != "" {
+			activeVirtual[plan.Lookup.RawDocAs] = struct{}{}
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			activeVirtual[plan.Lookup.RawBSONDocAs] = struct{}{}
+		}
 	}
 
 	resolveRowSlot := makeStageResolver(activeVirtual)
@@ -810,7 +857,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	// RouteIndexedRowScan fetches only Offset+Limit primary documents in a
 	// single pass with zero heap or second-pass refetch (strictly dominating
 	// two-pass RouteLateMaterializedTopN).
-	if len(cp.indexPreds) > 0 && !cp.indexResidual && !cp.hasGroupBy && plan.Lookup == nil && !plan.Distinct && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc && len(plan.OrderBy) > 0 && cp.orderByMatchesPrimaryKeyAsc() {
+	if len(cp.indexPreds) > 0 && !cp.indexResidual && !cp.hasGroupBy && plan.Lookup == nil && !plan.Distinct && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil && len(plan.OrderBy) > 0 && cp.orderByMatchesPrimaryKeyAsc() {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes (order satisfied by primary key)")
 		return nil
@@ -822,7 +869,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 7. Indexed Row Scan.
-	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc {
+	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil && !(cp.indexResidual && cp.scanNeedsRawDoc && cp.opts.MaxScanDocs > 0) {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes")
 		return nil
@@ -1037,7 +1084,44 @@ func flipComparisonOp(op BinaryOp) BinaryOp {
 }
 
 func isMetadataField(path string) bool {
-	return path == "_id" || path == "_score" || path == "_doc"
+	return path == "_id" || path == "_score" || path == "_doc" || path == PrimaryRawDocField || path == PrimaryRawBSONDocField
+}
+
+func extractRawDocSimpleJSONPath(e *Expr, params []Value) (string, bool) {
+	if e == nil || e.Kind != ExprFunc || e.FuncName != "JSON_EXTRACT" || len(e.Args) != 2 {
+		return "", false
+	}
+	if e.Args[0] == nil || e.Args[0].Kind != ExprFieldRef || e.Args[0].Path != PrimaryRawDocField {
+		return "", false
+	}
+	pv, ok := resolveLiteralOrParam(e.Args[1], params)
+	if !ok || pv.Kind != KindString {
+		return "", false
+	}
+	raw := pv.AsString()
+	if raw != strings.TrimSpace(raw) {
+		return "", false
+	}
+	p := raw
+	if strings.HasPrefix(p, "$.") {
+		p = p[2:]
+	} else if strings.HasPrefix(p, "$") {
+		return "", false
+	}
+	if p == "" || strings.ContainsAny(p, "[]*\"'\\") || strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".") || strings.Contains(p, "..") {
+		return "", false
+	}
+	// Do not derive a physical scalar index prefilter for BSON Extended JSON
+	// wrapper paths (e.g. "oid.$oid", "bin.$binary.base64"): BSON evaluation
+	// synthesizes "$..." members on typed BSON values that physical indexes do
+	// not store, so prefiltering on them would exclude matching rows.
+	if strings.Contains(p, ".$") {
+		return "", false
+	}
+	if isMetadataField(p) {
+		return "", false
+	}
+	return p, true
 }
 
 func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
@@ -1063,20 +1147,40 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 					return []fieldConstraint{{field: e.Right.Path, op: flipComparisonOp(e.BinOp), val: v}}, false
 				}
 			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Left, params); ok {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && !v.IsNullOrMissing() {
+					return []fieldConstraint{{field: field, op: e.BinOp, val: v}}, true
+				}
+			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Right, params); ok {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && !v.IsNullOrMissing() {
+					return []fieldConstraint{{field: field, op: flipComparisonOp(e.BinOp), val: v}}, true
+				}
+			}
 		}
 		return nil, true
 
 	case ExprInList:
-		if !e.Negated && e.Child != nil && e.Child.Kind == ExprFieldRef && !isMetadataField(e.Child.Path) && len(e.List) > 0 {
-			allNonNull := true
-			for _, v := range e.List {
-				if v.IsNullOrMissing() {
-					allNonNull = false
-					break
-				}
+		if !e.Negated && e.Child != nil && len(e.List) > 0 {
+			field := ""
+			fromRawDoc := false
+			if e.Child.Kind == ExprFieldRef && !isMetadataField(e.Child.Path) {
+				field = e.Child.Path
+			} else if f, ok := extractRawDocSimpleJSONPath(e.Child, params); ok {
+				field = f
+				fromRawDoc = true
 			}
-			if allNonNull {
-				return []fieldConstraint{{field: e.Child.Path, isIn: true, inVals: e.List}}, false
+			if field != "" {
+				allNonNull := true
+				for _, v := range e.List {
+					if v.IsNullOrMissing() {
+						allNonNull = false
+						break
+					}
+				}
+				if allNonNull {
+					return []fieldConstraint{{field: field, isIn: true, inVals: e.List}}, fromRawDoc
+				}
 			}
 		}
 		return nil, true
@@ -1124,7 +1228,7 @@ func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value
 	}
 	switch e.Kind {
 	case ExprFieldRef:
-		return e.Path == "_doc"
+		return e.Path == "_doc" || e.Path == PrimaryRawDocField || e.Path == PrimaryRawBSONDocField
 	case ExprBinary:
 		return exprNeedsFullDoc(e.Left, docFmt, params) || exprNeedsFullDoc(e.Right, docFmt, params)
 	case ExprUnary, ExprInList, ExprLike:
@@ -1237,11 +1341,11 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		cp.indexResidual = cp.plan.Filter != nil
 		return
 	}
-	if exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
-		cp.indexResidual = true
-		return
+	needsFullDoc := exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params)
+	constraints, residual := extractCoveringConjunctiveConstraints(cp.plan.Filter, cp.opts.Params, meta)
+	if needsFullDoc {
+		residual = true
 	}
-	constraints, residual := extractConjunctiveConstraints(cp.plan.Filter, cp.opts.Params)
 	if len(constraints) == 0 {
 		cp.indexResidual = true
 		return
@@ -2370,6 +2474,61 @@ func exprReferencesMetadata(e *Expr) bool {
 
 // --- Route 5: Covering Index-Only Query (PrimaryDocsRead == 0) ---
 
+func bsonHasCoveringStringEqIndex(meta collections.CollectionMeta, field string) bool {
+	if !strings.EqualFold(string(meta.Options.DocumentFormat), string(collections.DocumentFormatBSON)) {
+		return false
+	}
+	if meta.Options.AllowArrayValuesInIndex || strings.Contains(field, ".") {
+		return false
+	}
+	for _, idx := range meta.Indexes {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey {
+			continue
+		}
+		if idx.ValueType != collections.IndexValueBSONOrderedV2 &&
+			!(idx.ValueType == collections.IndexValueString && meta.Options.RowSchema != nil) {
+			continue
+		}
+		for _, c := range indexComponentFields(idx) {
+			if c == field {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractCoveringConjunctiveConstraints extends extractConjunctiveConstraints
+// strictly for Route 5 (Covering Index-Only COUNT(*)) so top-level BSON
+// JSON_EXTRACT(_doc, '$.field') = '<string>' equalities against a matching
+// non-sparse, non-partial, non-multikey ordered index stay covered without
+// globally clearing residual checks for vector or column-sidecar planners.
+func extractCoveringConjunctiveConstraints(e *Expr, params []Value, meta collections.CollectionMeta) ([]fieldConstraint, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary {
+		if e.BinOp == OpAnd {
+			lc, lr := extractCoveringConjunctiveConstraints(e.Left, params, meta)
+			rc, rr := extractCoveringConjunctiveConstraints(e.Right, params, meta)
+			return append(lc, rc...), lr || rr
+		}
+		if e.BinOp == OpEq {
+			if field, ok := extractRawDocSimpleJSONPath(e.Left, params); ok && bsonHasCoveringStringEqIndex(meta, field) {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && v.Kind == KindString {
+					return []fieldConstraint{{field: field, op: OpEq, val: v}}, false
+				}
+			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Right, params); ok && bsonHasCoveringStringEqIndex(meta, field) {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && v.Kind == KindString {
+					return []fieldConstraint{{field: field, op: OpEq, val: v}}, false
+				}
+			}
+		}
+	}
+	return extractConjunctiveConstraints(e, params)
+}
+
 func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bool {
 	plan := cp.plan
 	if plan.Unnest != nil || plan.Lookup != nil || len(plan.PreProject) > 0 || plan.Having != nil {
@@ -2385,7 +2544,7 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 	var constraints []fieldConstraint
 	if plan.Filter != nil {
 		var residual bool
-		constraints, residual = extractConjunctiveConstraints(plan.Filter, cp.opts.Params)
+		constraints, residual = extractCoveringConjunctiveConstraints(plan.Filter, cp.opts.Params, meta)
 		if residual {
 			return false
 		}
@@ -2944,6 +3103,9 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 	if cp.opts.NullSemantics == NullSemanticsMongo && exprRefsFieldName(plan.Filter, "_id") {
 		return false
 	}
+	if len(cp.indexPreds) > 0 && exprNeedsFullDoc(plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
+		return false
+	}
 
 	postProjectRawExpr := make(map[string]*Expr, len(cp.postProject))
 	for i, p := range cp.postProject {
@@ -2963,7 +3125,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 		} else if ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
 			field = ob.Expr.Path
 		}
-		if field == "" || field == "_id" || field == "_score" || field == "_doc" {
+		if field == "" || field == "_id" || field == "_score" || field == "_doc" || field == PrimaryRawDocField || field == PrimaryRawBSONDocField {
 			return false
 		}
 		orderExprs[i] = Field(field)

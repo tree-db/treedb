@@ -537,7 +537,7 @@ func extractSchemaTupleFromTxDoc(
 	}
 	paths := make([]string, len(schema.Columns))
 	for i, sc := range schema.Columns {
-		paths[i] = sc.Name
+		paths[i] = escapeRowFieldProjectorPath(sc.Name)
 	}
 	tuple := make([]query.Value, len(schema.Columns))
 	if format == collections.DocumentFormatTemplateV1 && hasStagedRaw {

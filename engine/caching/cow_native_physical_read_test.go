@@ -1305,3 +1305,140 @@ func TestCOWReadNativePhysicalLeafByteSplit4(t *testing.T) {
 		t.Fatalf("close leaked budget: %+v", stats)
 	}
 }
+
+// PRRT_kwDOWSOVKs7Kb8Fq: NativeValueAtPointerBounded must cap only the decoded
+// value length (and ungrouped record/raw payload), NOT dictionary admission or
+// cached dictionary-definition limits, so small values compressed with a larger
+// trained dictionary succeed on both cold and warm decoder paths while values
+// exceeding maxValueBytes still fail with ErrCOWReadCapacity.
+func TestCOWNativeValueAtPointerBounded_DictionaryLargerThanMaxValue(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityWALOffRelaxed, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := transactionowner.New()
+	if err := backend.BindPrivateCOWOwner(owner); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(dir, backend, Options{
+		TransactionOwner:                    owner,
+		DisableWAL:                          true,
+		AllowUnsafe:                         true,
+		MemtableMode:                        "cow_btree",
+		FlushThreshold:                      1 << 30,
+		ValueLogPointerThreshold:            1,
+		ValueLogCompression:                 uint8(vlogCompressionDict),
+		ValueLogBlockCodec:                  uint8(backenddb.ValueLogBlockZSTD),
+		ValueLogAutoPolicy:                  uint8(vlogAutoSize),
+		ValueLogDictIncompressibleHoldBytes: -1,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if !db.closing.Load() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := backend.BindNativeSemanticBridge(owner, db); err != nil {
+		t.Fatal(err)
+	}
+
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte(fmt.Sprintf("dict-bounded-sample-%02d-payload-token|", i)), 128)
+	}
+	dictionary, err := zstd.BuildDict(zstd.BuildDictOptions{
+		ID:       91,
+		Contents: samples,
+		History:  append([]byte(nil), samples[0]...),
+		Offsets:  [3]int{1, 4, 8},
+		Level:    zstd.SpeedFastest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := dictdb.Open(dir+"/dictdb", backenddb.Options{ChunkSize: 64 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dictID, err := store.PutDictBytes(context.Background(), dictionary)
+	if err == nil {
+		err = store.SetCurrent(context.Background(), dictID)
+	}
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	db.SetDictStore(store)
+
+	// Small value strictly smaller than the trained dictionary bytes.
+	want := bytes.Repeat([]byte("dict-bounded-sample-00-payload-token|"), 20)
+	if len(want) >= len(dictionary) {
+		t.Fatalf("expected value (%dB) < dictionary (%dB)", len(want), len(dictionary))
+	}
+	if err := db.Set([]byte("p"), want); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.ActivateNativeSemanticOwner(); err != nil {
+		t.Fatal(err)
+	}
+	capRaw, err := backend.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capRaw.Close()
+	capture := capRaw.(*NativeSemanticCapture)
+	token, ok := capture.Snapshot().StateToken()
+	if !ok {
+		t.Fatal("missing physical token")
+	}
+	entry, err := capture.Snapshot().GetEntryAtRoot(token.RootPageID, []byte("p"))
+	if err != nil || entry.Flags&node.FlagPointer == 0 {
+		t.Fatalf("expected pointer entry: %+v %v", entry, err)
+	}
+	ptr := entry.ValuePtr
+	f, _, err := capture.Snapshot().PinnedValueLogFile(ptr.FileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shape, err := valuelog.InspectCOWRecord(f, ptr, db.cow.readLimits())
+	if err != nil || !shape.Compressed || shape.DictID != dictID {
+		t.Fatalf("expected dict-compressed pointer record (dictID=%d), got shape=%+v err=%v", dictID, shape, err)
+	}
+
+	maxValue := uint64(len(want) + 32)
+	if maxValue >= uint64(len(dictionary)) {
+		t.Fatalf("expected maxValue (%d) < len(dictionary) (%d)", maxValue, len(dictionary))
+	}
+
+	// Cold dictionary load under maxValue < len(dictionary) must succeed.
+	gotCold, err := capture.cut.NativeValueAtPointerBounded(ptr, maxValue, nil)
+	if err != nil {
+		t.Fatalf("cold NativeValueAtPointerBounded(max=%d < dict=%d) err = %v", maxValue, len(dictionary), err)
+	}
+	if !bytes.Equal(gotCold, want) {
+		t.Fatalf("cold NativeValueAtPointerBounded mismatch: got %dB want %dB", len(gotCold), len(want))
+	}
+
+	// Warm cached dictionary definition reuse under maxValue < len(dictionary) must also succeed.
+	gotWarm, err := capture.cut.NativeValueAtPointerBounded(ptr, maxValue, nil)
+	if err != nil {
+		t.Fatalf("warm NativeValueAtPointerBounded(max=%d < dict=%d) err = %v", maxValue, len(dictionary), err)
+	}
+	if !bytes.Equal(gotWarm, want) {
+		t.Fatalf("warm NativeValueAtPointerBounded mismatch: got %dB want %dB", len(gotWarm), len(want))
+	}
+
+	// Tight bound below actual decoded value length must fail cleanly.
+	if _, err := capture.cut.NativeValueAtPointerBounded(ptr, uint64(len(want)-1), nil); !errors.Is(err, valuelog.ErrCOWReadCapacity) {
+		t.Fatalf("NativeValueAtPointerBounded(max=%d < value=%d) err = %v, want ErrCOWReadCapacity", len(want)-1, len(want), err)
+	}
+}

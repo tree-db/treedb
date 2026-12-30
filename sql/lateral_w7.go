@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"treedb.dev/collections"
@@ -305,14 +306,19 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		return id
 	}
 	var slot int
-	var subPath string
+	var subParts []string
 	var ok bool
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
 		if localAliases[col] || innerCols[col] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolveIdent(id)
+		slot, subParts, ok = b.left.resolveIdentParts(id)
+		if ok && len(subParts) == 0 &&
+			(b.left.isSyntheticRawDocCol(slot) || (slot >= 0 && slot < len(b.left.syntheticDocCols) && b.left.syntheticDocCols[slot])) &&
+			(innerAliases[col] || (b.foldLocal && innerAliases[id.PostgresPart(0)])) {
+			return id
+		}
 	} else {
 		root := id.Parts[0]
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
@@ -321,7 +327,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolveIdent(id)
+		slot, subParts, ok = b.left.resolveIdentParts(id)
 	}
 	if !ok {
 		return id
@@ -330,10 +336,51 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	if b.row != nil && slot >= 0 && slot < len(b.row) {
 		val = b.row[slot]
 	}
-	if subPath != "" {
-		return &JSONPathExpr{Target: &LiteralExpr{Val: val}, Path: strings.Split(subPath, ".")}
+	if len(subParts) > 0 {
+		isDocBacked := b.left.isDocBackedCol(slot)
+		if (val.Kind == query.KindBytes || (!isDocBacked && val.Kind == query.KindString)) && len(val.Bytes) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(val.Bytes))
+			dec.UseNumber()
+			if parsed, err := decodeOrderedJSONValue(dec); err == nil {
+				val = parsed
+			}
+		}
+		val = lookupOrderedJSONPathPartsWithArray(val, subParts)
 	}
 	return &LiteralExpr{Val: val}
+}
+
+func lookupOrderedJSONPathPartsWithArray(root query.Value, parts []string) query.Value {
+	cur := root
+	for _, p := range parts {
+		if cur.Kind == query.KindArray {
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return query.MissingValue()
+			}
+			u, err := strconv.ParseUint(p[1:len(p)-1], 10, strconv.IntSize)
+			if err != nil || u >= uint64(len(cur.Elems)) {
+				return query.MissingValue()
+			}
+			cur = cur.Elems[int(u)]
+			continue
+		}
+		if cur.Kind != query.KindObject {
+			return query.MissingValue()
+		}
+		found := false
+		var next query.Value
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == p {
+				next = cur.Elems[i+1]
+				found = true
+			}
+		}
+		if !found {
+			return query.MissingValue()
+		}
+		cur = next
+	}
+	return cur
 }
 
 // Keep the columns for each qualifier separate. A field on another join
@@ -395,6 +442,44 @@ func (b *lateralOuterBinding) hasInnerIdent(id *IdentExpr, aliases, columns, loc
 	return columns[root] || localAliases[root] || columns[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)]
 }
 
+func (b *lateralOuterBinding) substituteRawBSONDocIdent(id *IdentExpr, innerAliases, innerCols, localAliases map[string]bool) (*LiteralExpr, bool) {
+	if id == nil || len(id.Parts) == 0 || b.left == nil || b.row == nil || len(b.left.syntheticBSONDocSlots) == 0 {
+		return nil, false
+	}
+	var bsonSlot int
+	var ok bool
+	if len(id.Parts) == 1 {
+		base := id.Parts[0]
+		if localAliases[base] || innerCols[base] || innerAliases[base] ||
+			(b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)] || innerAliases[id.PostgresPart(0)])) {
+			return nil, false
+		}
+		isRoot, isDoc := b.left.resolveMemJSONTarget(base)
+		if isRoot {
+			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(base)
+		} else if isDoc {
+			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot("")
+		}
+	} else if id.Parts[len(id.Parts)-1] == "_doc" {
+		root := id.Parts[0]
+		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
+			root = id.Parts[1]
+		}
+		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
+			return nil, false
+		}
+		bsonSlot, ok = b.left.resolveQualifiedSyntheticBSONDocSlot(id)
+	}
+	if !ok || bsonSlot < 0 || bsonSlot >= len(b.row) {
+		return nil, false
+	}
+	val := b.row[bsonSlot]
+	if val.Kind != query.KindBytes || len(val.Bytes) == 0 {
+		return nil, false
+	}
+	return &LiteralExpr{Val: val}, true
+}
+
 func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ctes map[string]*memTable) Expr {
 	if e == nil || b.err != nil {
 		return e
@@ -444,6 +529,16 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 		cp.Target = rw(n.Target)
 		return &cp
 	case *FuncExpr:
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") && len(n.Args) == 2 {
+			if id, ok := n.Args[0].(*IdentExpr); ok {
+				if rawLit, ok := b.substituteRawBSONDocIdent(id, ia, ic, la); ok {
+					return &FuncExpr{
+						Name: "JSON_EXTRACT_RAW_BSON",
+						Args: []Expr{rawLit, rw(n.Args[1])},
+					}
+				}
+			}
+		}
 		cp := *n
 		cp.Args = rwSlice(n.Args)
 		return &cp
@@ -737,35 +832,79 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	nLeft, nRight := len(left.columns), len(right.columns)
 	outCols := append(append(make([]string, 0, nLeft+nRight), left.columns...), right.columns...)
 	colIdx := make(map[string]int, len(left.colIndex)+(nLeft+nRight)*3)
+	qualIdx := make(map[recordColumn]int, len(left.qualIndex)+len(right.qualIndex)+(nLeft+nRight)*2)
+	for k, idx := range left.qualIndex {
+		qualIdx[k] = idx
+	}
+	for k, idx := range right.qualIndex {
+		if _, exists := qualIdx[k]; !exists {
+			qualIdx[k] = nLeft + idx
+		}
+	}
+	outSchemaQual := make(map[string]bool, len(left.schemaQualSources)+len(right.schemaQualSources)+2)
+	for k, v := range left.schemaQualSources {
+		outSchemaQual[k] = v
+	}
+	for k, v := range right.schemaQualSources {
+		outSchemaQual[k] = v
+	}
+	if strings.Contains(leftTable, ".") && leftTable != leftAlias {
+		outSchemaQual[leftTable] = true
+	}
+	if strings.Contains(rightTable, ".") && rightTable != rightAlias {
+		outSchemaQual[rightTable] = true
+	}
 	for k, idx := range left.colIndex {
 		if strings.Contains(k, ".") {
 			colIdx[k] = idx
 		}
 	}
+	seenLeftCols := make(map[string]bool, len(left.columns))
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) || seenLeftCols[c] {
+			continue
+		}
+		seenLeftCols[c] = true
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
+			qualIdx[recordColumn{source: leftAlias, field: c}] = i
 		}
 		if leftTable != "" && leftTable != leftAlias {
 			colIdx[leftTable+"."+c] = i
+			qualIdx[recordColumn{source: leftTable, field: c}] = i
 		}
 	}
+	seenRightCols := make(map[string]bool, len(right.columns))
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) || seenRightCols[c] {
+			continue
+		}
+		seenRightCols[c] = true
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
+			qualIdx[recordColumn{source: rightAlias, field: c}] = nLeft + i
 		}
 		if rightTable != "" && rightTable != rightAlias {
 			if _, exists := colIdx[rightTable+"."+c]; !exists {
 				colIdx[rightTable+"."+c] = nLeft + i
 			}
+			if _, exists := qualIdx[recordColumn{source: rightTable, field: c}]; !exists {
+				qualIdx[recordColumn{source: rightTable, field: c}] = nLeft + i
+			}
 		}
 	}
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nLeft + i
 		}
@@ -782,20 +921,35 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			outRoots[r] = true
 		}
 	}
+	explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
+		(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
+		rightAlias == "doc"
+	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol || left.isDeclaredDocColumn() || right.isDeclaredDocColumn())
+	unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 	return &memTable{
-		columns:         outCols,
-		populateCols:    joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
-		recordSlots:     joinRecordIndexes(left, right),
-		hidden:          joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
-		asPGArrayCols:   joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
-		asJSONBCols:     joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
-		decodedJSONCols: joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
-		scalarTypes:     joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
-		colIndex:        colIdx,
-		rootAliases:     outRoots,
-		databaseName:    left.databaseName,
-		sessionLookup:   left.sessionLookup,
-		catalogCtx:      left.catalogCtx,
+		columns:               outCols,
+		populateCols:          joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+		recordSlots:           joinRecordIndexes(left, right),
+		hidden:                joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+		syntheticDocCols:      joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
+		syntheticDocSlots:     joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable),
+		syntheticBSONDocSlots: joinSyntheticBSONDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable),
+		unnestAliasSlots:      unnestSlots,
+		asPGArrayCols:         joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+		asJSONBCols:           joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+		decodedJSONCols:       joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
+		docBackedCols:         joinColumnMetadata(left.docBackedCols, right.docBackedCols, nLeft, nRight),
+		scalarTypes:           joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+		colIndex:              colIdx,
+		qualIndex:             qualIdx,
+		schemaQualSources:     outSchemaQual,
+		rootAliases:           outRoots,
+		hasDeclaredDocCol:     left.hasDeclaredDocCol || right.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  docRootDeclared,
+		explicitDocRootAlias:  explicitForeignDoc,
+		databaseName:          left.databaseName,
+		sessionLookup:         left.sessionLookup,
+		catalogCtx:            left.catalogCtx,
 	}
 }
 

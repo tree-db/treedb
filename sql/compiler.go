@@ -44,6 +44,7 @@ type CompiledSelect struct {
 	AsPGArrayCols   []bool
 	AsJSONBCols     []bool
 	DecodedJSONCols []bool
+	DocBackedCols   []bool
 	DocColIdx       int // >= 0 if SELECT * projects _doc that may need JSON materialization
 	DocFormat       collections.DocumentFormat
 	Collection      *collections.Collection
@@ -149,22 +150,22 @@ func compileSelectWithContext(
 		if resolver != nil && stmt.Join.Table != "" {
 			if jcol, jerr := resolver.OpenCollection(stmt.Join.Table); jerr == nil && jcol != nil {
 				c.joinSchema = jcol.Meta().Options.RowSchema
+				c.joinDocFormat = jcol.StorageLayoutSummary().DocumentFormat
 			}
 		}
 	}
-	if stmt.Unnest != nil && stmt.Unnest.Path != "" {
-		uPath := stmt.Unnest.Path
+	if stmt.Unnest != nil && (stmt.Unnest.Path != "" || (stmt.Unnest.PathIdent != nil && len(stmt.Unnest.PathIdent.Parts) > 0)) {
+		isJoin, fieldParts, _ := c.resolveUnnestBinding()
 		var decodeTarget string
-		if c.joinAlias != "" && strings.HasPrefix(uPath, c.joinAlias+".") {
-			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinAlias+".")); ok {
+		if len(fieldParts) == 1 {
+			fieldName := fieldParts[0]
+			if isJoin {
+				if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, fieldName); ok {
+					decodeTarget = strings.TrimSuffix(t, "[]")
+				}
+			} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, fieldName); ok {
 				decodeTarget = strings.TrimSuffix(t, "[]")
 			}
-		} else if c.joinTable != "" && strings.HasPrefix(uPath, c.joinTable+".") {
-			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinTable+".")); ok {
-				decodeTarget = strings.TrimSuffix(t, "[]")
-			}
-		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, c.stripPrimaryPrefix(uPath)); ok {
-			decodeTarget = strings.TrimSuffix(t, "[]")
 		}
 		c.unnestDecodeTarget = decodeTarget
 	}
@@ -200,6 +201,12 @@ func compileSelectWithContext(
 		docFmt = collections.DocumentFormatJSON
 	}
 
+	if len(c.outColumns) > 0 && len(c.docBackedCols) < len(c.outColumns) {
+		grown := make([]bool, len(c.outColumns))
+		copy(grown, c.docBackedCols)
+		c.docBackedCols = grown
+	}
+
 	return &CompiledSelect{
 		Plan:            cp,
 		Explain:         stmt.Explain,
@@ -213,6 +220,7 @@ func compileSelectWithContext(
 		AsPGArrayCols:   c.asPGArrayCols,
 		AsJSONBCols:     c.asJSONBCols,
 		DecodedJSONCols: c.decodedJSONCols,
+		DocBackedCols:   c.docBackedCols,
 		DocColIdx:       c.docColIdx,
 		DocFormat:       docFmt,
 		Collection:      col,
@@ -234,6 +242,7 @@ type selectCompiler struct {
 	joinTable          string
 	joinAlias          string
 	joinSchema         *collections.RowSchema
+	joinDocFormat      collections.DocumentFormat
 	quantifiedTargets  map[int]string
 
 	textSearch            *query.TextSearchSpec
@@ -246,25 +255,36 @@ type selectCompiler struct {
 	aggs     []query.AggSpec
 	aggIndex map[string]string // canonical key -> synthetic agg column name
 
-	limitZero            bool
-	postDistinct         bool
-	postLimit            int
-	postOffset           int
-	joinNeedsFullObj     bool
-	joinFieldsNeeded     []string
-	joinFieldsSeen       map[string]struct{}
-	joinExtracts         []joinFieldExtract
-	asTextCols           []bool
-	asPGArrayCols        []bool
-	asJSONBCols          []bool
-	decodedJSONCols      []bool
-	outColumns           []string
-	outColExprs          []*query.Expr
-	outColIsVecDist      []bool
-	aliasIsVecDist       map[string]bool
-	docColIdx            int
-	aliasToExpr          map[string]*query.Expr
-	ambiguousSelectAlias map[string]bool
+	limitZero                   bool
+	postDistinct                bool
+	postLimit                   int
+	postOffset                  int
+	joinNeedsFullObj            bool
+	joinNeedsRawDoc             bool
+	joinRawDocFull              bool
+	joinRawDocFields            []string
+	joinRawDocFieldsSeen        map[string]struct{}
+	joinGroupNeedsRawDoc        bool
+	joinRawDocName              string
+	joinNeedsRawBSONDoc         bool
+	joinGroupNeedsRawBSONDoc    bool
+	joinRawBSONDocName          string
+	primaryGroupNeedsRawBSONDoc bool
+	joinFieldsNeeded            []string
+	joinFieldsSeen              map[string]struct{}
+	joinExtracts                []joinFieldExtract
+	asTextCols                  []bool
+	asPGArrayCols               []bool
+	asJSONBCols                 []bool
+	decodedJSONCols             []bool
+	docBackedCols               []bool
+	outColumns                  []string
+	outColExprs                 []*query.Expr
+	outColIsVecDist             []bool
+	aliasIsVecDist              map[string]bool
+	docColIdx                   int
+	aliasToExpr                 map[string]*query.Expr
+	ambiguousSelectAlias        map[string]bool
 }
 
 func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
@@ -294,17 +314,25 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	// UNNEST.
 	if c.stmt.Unnest != nil {
-		if c.stmt.Join != nil {
-			if dot := strings.IndexByte(c.stmt.Unnest.Path, '.'); dot >= 0 {
-				first := c.stmt.Unnest.Path[:dot]
-				if c.isForeignPrefix(first) {
-					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
-				}
+		isJoin, parts, hasExplicitParts := c.resolveUnnestBinding()
+		if isJoin {
+			targetName := c.stmt.Unnest.Path
+			if c.stmt.Unnest.PathIdent != nil {
+				targetName = c.stmt.Unnest.PathIdent.Path()
 			}
+			return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, targetName)
 		}
-		plan.Unnest = &query.UnnestSpec{
-			Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
-			Alias: c.stmt.Unnest.Alias,
+		if hasExplicitParts {
+			plan.Unnest = &query.UnnestSpec{
+				Path:      strings.Join(parts, "."),
+				PathParts: parts,
+				Alias:     c.stmt.Unnest.Alias,
+			}
+		} else {
+			plan.Unnest = &query.UnnestSpec{
+				Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
+				Alias: c.stmt.Unnest.Alias,
+			}
 		}
 	}
 
@@ -314,7 +342,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		if j.OnExpr != nil {
 			return plan, fmt.Errorf("%w: general JOIN ON conditions require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
 		}
-		localField, foreignField, err := c.resolveJoinOn(j.LeftField, j.RightField)
+		leftID, rightID := j.equalityKeys()
+		localField, foreignField, err := c.resolveJoinOnIdents(leftID, rightID)
 		if err != nil {
 			return plan, err
 		}
@@ -462,6 +491,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, colName)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					if rowSchemaHasArrayCol(c.meta.Options.RowSchema, colName) {
 						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 					} else if rowSchemaHasJSONBCol(c.meta.Options.RowSchema, colName) {
@@ -537,6 +567,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, sc.label)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					c.outColExprs = append(c.outColExprs, qe)
 					c.outColIsVecDist = append(c.outColIsVecDist, false)
 					if outIdx != srcIdx {
@@ -563,6 +594,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, colName)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					if col, _, ok := docConstraintsColumnByName(c.meta.Options.DocumentConstraints, colName); ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == "" {
 						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 					}
@@ -586,6 +618,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			)
 			c.docColIdx = outIDIdx + 1
 			c.outColumns = append(c.outColumns, "_id", "_doc")
+			markAsPGArrayCol(&c.docBackedCols, outIDIdx)
+			markAsPGArrayCol(&c.docBackedCols, outIDIdx+1)
 			c.outColExprs = append(c.outColExprs, query.Field("_id"), query.Field("_doc"))
 			c.outColIsVecDist = append(c.outColIsVecDist, false, false)
 			if outIDIdx != srcIDIdx {
@@ -605,31 +639,38 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		// Check if this SELECT item is a direct reference to a joined foreign field (e.g. u.name).
 		// When DISTINCT is set, project individual expressions directly so deduplication
 		// compares only visible SQL columns rather than the hidden joined object.
+		// Also skip this fast path when any foreign field segment contains '.' or '\' so
+		// literal dotted/backslash keys flow through lowerExprWithGroup (JSON_EXTRACT_KEYS)
+		// and recordJoinFieldSegments consistently (including ORDER BY alias/position).
 		if c.joinAlias != "" && !c.hasAgg && !c.stmt.Distinct {
-			if fField, ok := c.matchJoinField(item.Expr); ok {
-				if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
-					c.recordJoinField(fField)
-					srcIdx := ensureJoinObjCol()
-					outIdx := len(c.outColumns)
-					c.outColumns = append(c.outColumns, colName)
-					if rowSchemaHasArrayCol(c.joinSchema, fField) {
-						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
-					} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
-						markAsPGArrayCol(&c.asJSONBCols, outIdx)
-						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+			if id, ok := item.Expr.(*IdentExpr); ok {
+				if fSegs, ok := c.matchJoinFieldSegments(id); ok && !segmentsHavePathSeparator(fSegs) {
+					fField := strings.Join(fSegs, ".")
+					if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
+						c.recordJoinField(fField)
+						srcIdx := ensureJoinObjCol()
+						outIdx := len(c.outColumns)
+						c.outColumns = append(c.outColumns, colName)
+						markAsPGArrayCol(&c.docBackedCols, outIdx)
+						if rowSchemaHasArrayCol(c.joinSchema, fField) {
+							markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+						} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
+							markAsPGArrayCol(&c.asJSONBCols, outIdx)
+							markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+						}
+						jExpr := query.Field(c.joinAlias + "." + fField)
+						c.outColExprs = append(c.outColExprs, jExpr)
+						c.outColIsVecDist = append(c.outColIsVecDist, false)
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        fField,
+						})
+						if item.Alias != "" {
+							c.registerSelectAlias(item.Alias, jExpr, false)
+						}
+						continue
 					}
-					jExpr := query.Field(c.joinAlias + "." + fField)
-					c.outColExprs = append(c.outColExprs, jExpr)
-					c.outColIsVecDist = append(c.outColIsVecDist, false)
-					c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
-						OutColIdx:    outIdx,
-						SourceColIdx: srcIdx,
-						Field:        fField,
-					})
-					if item.Alias != "" {
-						c.registerSelectAlias(item.Alias, jExpr, false)
-					}
-					continue
 				}
 			}
 		}
@@ -658,6 +699,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 		if exprIsJSON(item.Expr, c.isDecodedJSONIdent) {
 			markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+		}
+		if _, isIdent := item.Expr.(*IdentExpr); isIdent && isLoweredDocBackedExpr(qe, groupKeyNames) {
+			markAsPGArrayCol(&c.docBackedCols, outIdx)
 		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
@@ -782,6 +826,68 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	if plan.GroupBy != nil {
 		plan.GroupBy.Aggs = c.aggs
 	}
+	if plan.Lookup != nil && c.joinNeedsRawDoc {
+		rawAlias := c.joinRawDocAlias()
+		plan.Lookup.RawDocAs = rawAlias
+		if !c.joinRawDocFull && len(c.joinRawDocFields) > 0 {
+			plan.Lookup.RawDocFields = c.joinRawDocFields
+		}
+		if c.joinGroupNeedsRawDoc && plan.GroupBy != nil {
+			hasRawAgg := false
+			for _, agg := range plan.GroupBy.Aggs {
+				if agg.Name == rawAlias {
+					hasRawAgg = true
+					break
+				}
+			}
+			if !hasRawAgg {
+				// Carry a representative raw document via AggFirst instead of
+				// adding it to GroupBy.Keys so group membership never splits.
+				plan.GroupBy.Aggs = append(plan.GroupBy.Aggs, query.AggSpec{
+					Name: rawAlias,
+					Op:   query.AggFirst,
+					Expr: query.Field(rawAlias),
+				})
+			}
+		}
+	}
+	if plan.Lookup != nil && c.joinNeedsRawBSONDoc {
+		rawBSONAlias := c.joinRawBSONDocAlias()
+		plan.Lookup.RawBSONDocAs = rawBSONAlias
+		if c.joinGroupNeedsRawBSONDoc && plan.GroupBy != nil {
+			hasRawAgg := false
+			for _, agg := range plan.GroupBy.Aggs {
+				if agg.Name == rawBSONAlias {
+					hasRawAgg = true
+					break
+				}
+			}
+			if !hasRawAgg {
+				plan.GroupBy.Aggs = append(plan.GroupBy.Aggs, query.AggSpec{
+					Name: rawBSONAlias,
+					Op:   query.AggFirst,
+					Expr: query.Field(rawBSONAlias),
+				})
+			}
+		}
+	}
+	if c.primaryGroupNeedsRawBSONDoc && plan.GroupBy != nil {
+		rawBSONAlias := c.primaryRawBSONDocAlias()
+		hasRawAgg := false
+		for _, agg := range plan.GroupBy.Aggs {
+			if agg.Name == rawBSONAlias {
+				hasRawAgg = true
+				break
+			}
+		}
+		if !hasRawAgg {
+			plan.GroupBy.Aggs = append(plan.GroupBy.Aggs, query.AggSpec{
+				Name: rawBSONAlias,
+				Op:   query.AggFirst,
+				Expr: query.Field(query.PrimaryRawBSONDocField),
+			})
+		}
+	}
 	plan.PostProject = postProject
 	if plan.Distinct && len(c.asTextCols) > 0 {
 		c.postDistinct = true
@@ -898,24 +1004,116 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 	return path
 }
 
-func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
-	id, ok := e.(*IdentExpr)
-	if !ok || len(id.Parts) < 2 {
-		return "", false
+func segmentsHavePathSeparator(segs []string) bool {
+	for _, s := range segs {
+		if strings.IndexByte(s, '.') >= 0 || strings.IndexByte(s, '\\') >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *selectCompiler) matchesPrimaryQualifier(parts []string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	if c.primaryAlias != "" && parts[0] == c.primaryAlias {
+		return true
+	}
+	if c.joinAlias != "" && parts[0] == c.joinAlias {
+		return false
+	}
+	if c.unnestAlias != "" && parts[0] == c.unnestAlias {
+		return false
+	}
+	if c.primaryTable != "" {
+		if parts[0] == c.primaryTable {
+			return true
+		}
+		if strings.Contains(c.primaryTable, ".") {
+			if len(parts) >= 3 && parts[0]+"."+parts[1] == c.primaryTable {
+				return true
+			}
+		} else if len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.primaryTable {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) {
+	if id == nil || len(id.Parts) < 2 {
+		return nil, false
+	}
+	if c.joinAlias != "" && id.Parts[0] == c.joinAlias {
+		return id.Parts[1:], true
+	}
+	// Explicit primary alias or primary table qualification takes precedence
+	// over falling back to the physical joined table name (e.g. primary aliased
+	// as "public" or self-join SELECT public.t.id FROM t AS l JOIN t AS r).
+	if c.matchesPrimaryQualifier(id.Parts) {
+		return nil, false
 	}
 	if c.isForeignPrefix(id.Parts[0]) {
-		return strings.Join(id.Parts[1:], "."), true
+		return id.Parts[1:], true
 	}
-	return "", false
+	if c.joinTable != "" {
+		if strings.Contains(c.joinTable, ".") {
+			if len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == c.joinTable {
+				return id.Parts[2:], true
+			}
+		} else if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.joinTable {
+			return id.Parts[2:], true
+		}
+	}
+	return nil, false
+}
+
+func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok {
+		return "", false
+	}
+	segs, ok := c.matchJoinFieldSegments(id)
+	if !ok {
+		return "", false
+	}
+	return strings.Join(segs, "."), true
+}
+
+func (c *selectCompiler) recordJoinFieldSegments(segs []string) {
+	if len(segs) == 0 {
+		return
+	}
+	for _, s := range segs {
+		if s == "" || s == "_id" || strings.Contains(s, `\`) {
+			// Foreign "_id" may live only in primary record metadata (JSON/template-v1),
+			// and literal backslash keys cannot be passed unescaped into
+			// Lookup.ForeignFields / NewRowFieldProjector without being interpreted as
+			// path escapes; decode full foreign objects instead.
+			c.joinNeedsFullObj = true
+			return
+		}
+	}
+	enc := encodeProjectorSegments(segs)
+	if c.joinFieldsSeen == nil {
+		c.joinFieldsSeen = make(map[string]struct{})
+	}
+	if _, ok := c.joinFieldsSeen[enc]; !ok {
+		c.joinFieldsSeen[enc] = struct{}{}
+		c.joinFieldsNeeded = append(c.joinFieldsNeeded, enc)
+	}
 }
 
 func (c *selectCompiler) recordJoinField(field string) {
 	if field == "" {
 		return
 	}
-	if field == "_id" {
+	if field == "_id" || strings.Contains(field, `\`) {
 		// Foreign "_id" may live only in primary record metadata (JSON/template-v1),
-		// so decode full foreign objects where decodeDocumentAsObject injects "_id".
+		// and literal backslash keys cannot be passed unescaped into
+		// Lookup.ForeignFields / NewRowFieldProjector without being interpreted as
+		// path escapes; decode full foreign objects instead.
 		c.joinNeedsFullObj = true
 		return
 	}
@@ -928,40 +1126,33 @@ func (c *selectCompiler) recordJoinField(field string) {
 	}
 }
 
-func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignField string, err error) {
-	isForeign := func(path string) (string, bool) {
-		if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
-			return path[len(c.joinAlias)+1:], true
-		}
-		// Check explicit local alias before falling back to physical join table name (self-join support).
-		if c.primaryAlias != "" && strings.HasPrefix(path, c.primaryAlias+".") {
-			return "", false
-		}
-		if c.joinTable != "" {
-			if strings.HasPrefix(path, c.joinTable+".") {
-				return path[len(c.joinTable)+1:], true
-			}
-			if !strings.Contains(c.joinTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
-				rest := path[7:]
-				if strings.HasPrefix(rest, c.joinTable+".") {
-					return rest[len(c.joinTable)+1:], true
-				}
-			}
-		}
-		return "", false
-	}
-	leftFF, leftIsForeign := isForeign(left)
-	rightFF, rightIsForeign := isForeign(right)
+func (c *selectCompiler) resolveJoinOnIdents(leftID, rightID *IdentExpr) (localField, foreignField string, err error) {
+	leftFF, leftIsForeign := c.matchJoinFieldSegments(leftID)
+	rightFF, rightIsForeign := c.matchJoinFieldSegments(rightID)
 	if leftIsForeign && rightIsForeign {
-		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, left, right)
+		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, leftID.Path(), rightID.Path())
 	}
-	if rightIsForeign {
-		return c.stripPrimaryPrefix(left), rightFF, nil
+	var localID *IdentExpr
+	var localSegs, foreignSegs []string
+	switch {
+	case rightIsForeign:
+		localID = leftID
+		localSegs = c.stripPrimaryParts(leftID.Parts)
+		foreignSegs = rightFF
+	case leftIsForeign:
+		localID = rightID
+		localSegs = c.stripPrimaryParts(rightID.Parts)
+		foreignSegs = leftFF
+	default:
+		return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, leftID.Path(), rightID.Path())
 	}
-	if leftIsForeign {
-		return c.stripPrimaryPrefix(right), leftFF, nil
+	if c.unnestAlias != "" && c.matchesPrimaryQualifier(localID.Parts) && primaryPathCollidesVirtualAlias(localSegs, c.unnestAlias) {
+		return "", "", fmt.Errorf("%w: primary-qualified JOIN ON key %s collides with UNNEST alias %q and requires execution via database/sql rather than CompileSelect", ErrUnsupportedSQL, localID.Path(), c.unnestAlias)
 	}
-	return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, left, right)
+	if segmentsHavePathSeparator(localSegs) || segmentsHavePathSeparator(foreignSegs) {
+		return "", "", fmt.Errorf("%w: JOIN ON keys with literal path separators require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
+	}
+	return strings.Join(localSegs, "."), strings.Join(foreignSegs, "."), nil
 }
 
 func (c *selectCompiler) lowerWhere(e Expr) (*query.Expr, error) {
@@ -1213,14 +1404,41 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if inPostGroup && len(n.Parts) > 1 {
 			if groupKeyNames != nil {
 				for k := len(n.Parts) - 1; k >= 1; k-- {
-					prefix := &IdentExpr{Parts: n.Parts[:k]}
+					var qParts []bool
+					if len(n.quotedParts) > 0 {
+						qParts = n.quotedParts[:min(k, len(n.quotedParts))]
+					}
+					prefix := &IdentExpr{Parts: n.Parts[:k], quotedParts: qParts}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						if segmentsHavePathSeparator(n.Parts[k:]) {
+							if key.Expr != nil && key.Expr.Kind == query.ExprFieldRef {
+								return makeJSONExtractKeysStrictExpr(query.Field(key.Name), n.Parts[k:]), nil
+							}
+							return makeJSONExtractKeysExpr(query.Field(key.Name), n.Parts[k:]), nil
+						}
 						return query.Field(key.Name + "." + strings.Join(n.Parts[k:], ".")), nil
 					}
 				}
 			}
 			if c.aliasToExpr != nil && !c.ambiguousSelectAlias[n.Parts[0]] {
 				if aliased, found := c.aliasToExpr[n.Parts[0]]; found {
+					if segmentsHavePathSeparator(n.Parts[1:]) {
+						if aliased.Kind == query.ExprFieldRef {
+							isDocBacked := true
+							if groupKeyNames != nil {
+								for _, gk := range groupKeyNames {
+									if gk.Name == aliased.Path {
+										isDocBacked = gk.Expr != nil && gk.Expr.Kind == query.ExprFieldRef
+										break
+									}
+								}
+							}
+							if isDocBacked {
+								return makeJSONExtractKeysStrictExpr(aliased, n.Parts[1:]), nil
+							}
+						}
+						return makeJSONExtractKeysExpr(aliased, n.Parts[1:]), nil
+					}
 					if aliased.Kind == query.ExprFieldRef {
 						return query.Field(aliased.Path + "." + strings.Join(n.Parts[1:], ".")), nil
 					}
@@ -1228,73 +1446,253 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 		}
-		if fField, ok := c.matchJoinField(n); ok {
-			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); needsDecode {
-				return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue(castTarget))), nil
+		if fParts, ok := c.matchJoinFieldSegments(n); ok {
+			var baseExpr *query.Expr
+			needsLiteralExtract := false
+			for _, p := range fParts {
+				if strings.IndexByte(p, '.') >= 0 || strings.IndexByte(p, '\\') >= 0 {
+					needsLiteralExtract = true
+					break
+				}
+			}
+			if needsLiteralExtract {
+				baseExpr = makeJSONExtractKeysStrictExpr(query.Field(c.joinAlias), fParts)
+			} else {
+				baseExpr = query.Field(c.joinAlias + "." + strings.Join(fParts, "."))
+			}
+			if len(fParts) == 1 {
+				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fParts[0]); needsDecode {
+					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
+				}
+			}
+			return baseExpr, nil
+		}
+		parts := c.stripPrimaryParts(n.Parts)
+		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(n.Parts) == 1 && n.Parts[0] == c.unnestAlias {
+			return query.Call("CAST", query.Field(n.Parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		}
+		if c.unnestAlias != "" && len(n.Parts) >= 2 && n.Parts[0] == c.unnestAlias && !c.matchesPrimaryQualifier(n.Parts) {
+			uParts := n.Parts[1:]
+			needsLiteralExtract := false
+			for _, p := range uParts {
+				if strings.IndexByte(p, '.') >= 0 || strings.IndexByte(p, '\\') >= 0 {
+					needsLiteralExtract = true
+					break
+				}
+			}
+			if needsLiteralExtract {
+				return makeJSONExtractKeysStrictExpr(query.Field(c.unnestAlias), uParts), nil
+			}
+			return query.Field(c.unnestAlias + "." + strings.Join(uParts, ".")), nil
+		}
+		// If an explicitly primary-qualified path starts with the same name as
+		// a Lookup or Unnest virtual alias (e.g. `SELECT public.rhs."a.b" FROM
+		// lhs AS public JOIN rhs`), reading `query.Field("rhs.a\\.b")` would be
+		// shadowed by activeVirtual["rhs"] in query.Compile. Extract directly
+		// from the primary document "_doc" with literal key segments instead.
+		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
+			(primaryPathCollidesVirtualAlias(parts, c.joinAlias) || primaryPathCollidesVirtualAlias(parts, c.unnestAlias)) {
+			baseExpr := makeJSONExtractKeysStrictExpr(query.Field(query.PrimaryRawDocField), parts)
+			if len(parts) == 1 {
+				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
+					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
+				}
+			}
+			return baseExpr, nil
+		}
+		if len(parts) == 1 {
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
+				return query.Call("CAST", query.Field(c.resolveIdentProjectorPath(n)), query.Lit(query.StringValue(castTarget))), nil
 			}
 		}
-		path := c.stripPrimaryPrefix(n.Path())
-		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && path == c.unnestAlias {
-			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
-		}
-		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
-			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(castTarget))), nil
-		}
-		return query.Field(escapeRowFieldProjectorPathForMeta(c.meta, path)), nil
+		return query.Field(c.resolveIdentProjectorPath(n)), nil
 
 	case *JSONPathExpr:
-		for _, seg := range n.Path {
-			if seg == "" || strings.Contains(seg, ".") {
-				return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+		// Collect the contiguous JSON arrow chain once from outermost n inward
+		// (stopping below n at any intermediate ->> operator) so lowering an
+		// n-link chain runs in O(n) rather than re-walking every prefix.
+		links := []*JSONPathExpr{n}
+		baseNode := n.Target
+		for {
+			inner, ok := baseNode.(*JSONPathExpr)
+			if !ok || inner.AsText {
+				break
+			}
+			links = append(links, inner)
+			baseNode = inner.Target
+		}
+		for l, r := 0, len(links)-1; l < r; l, r = l+1, r-1 {
+			links[l], links[r] = links[r], links[l]
+		}
+		for _, link := range links {
+			for _, seg := range link.Path {
+				if seg == "" || strings.Contains(seg, ".") {
+					return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+				}
 			}
 		}
-		// Lower doc->'user'->>'country' or field->'a'->>'b' directly onto dotted Field path
-		// when target is _doc, doc, table alias, or an identifier path.
-		var out *query.Expr
-		if id, ok := n.Target.(*IdentExpr); ok {
+
+		// Resolve the base once and determine whether direct projected field
+		// paths can be incrementally extended along the chain.
+		var curExpr *query.Expr
+		var directPrefix string
+		directEligible := false
+		startLink := 0
+
+		// If inPostGroup, check whether any intermediate JSON arrow prefix
+		// matches a GROUP BY key so post-group projections reuse the grouped
+		// slot (preferring the outermost matching link, matching recursive
+		// lowerExprWithGroup) while preserving O(n) chain lowering.
+		if inPostGroup && len(groupKeyNames) > 0 && len(links) > 1 {
+			maxJPKeyLen := 0
+			for k := range groupKeyNames {
+				if strings.HasPrefix(k, "jp:") && len(k) > maxJPKeyLen {
+					maxJPKeyLen = len(k)
+				}
+			}
+			if maxJPKeyLen > 0 {
+				ck := c.canonicalKey(baseNode)
+				for i := 0; i < len(links)-1 && len(ck) <= maxJPKeyLen; i++ {
+					jp := encodeCanonicalIdentSegments(links[i].Path)
+					ck = fmt.Sprintf("jp:%v:%s:%d:%s", links[i].AsText, ck, len(jp), jp)
+					if key, found := groupKeyNames[ck]; found {
+						curExpr = query.Field(key.Name)
+						startLink = i + 1
+					}
+				}
+			}
+		}
+
+		if curExpr != nil {
+			// Matched an intermediate GROUP BY expression above; lower the
+			// remaining suffix via literal JSON_EXTRACT_KEYS below.
+		} else if id, ok := baseNode.(*IdentExpr); ok {
+			firstLink := links[0]
+			firstEnc := encodeProjectorSegments(firstLink.Path)
 			if inPostGroup && groupKeyNames != nil {
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						base := strings.Join(append([]string{key.Name}, id.Parts[k:]...), ".")
-						full := append([]string{base}, n.Path...)
-						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
+						// When grouping by the join alias itself (GROUP BY r or an
+						// alias rr backed by r), literal JSON arrows on reserved
+						// metadata names must read the raw foreign document slot
+						// rather than the synthetic storage _id injected onto r.
+						if k == 1 && len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+							c.requireJoinRawDocField(firstLink.Path[0])
+							c.joinGroupNeedsRawDoc = true
+							curExpr = query.Field(c.joinRawDocAlias())
+							break
+						}
+						// Post-group slots hold decoded group values rather than
+						// document projector paths, so traverse any remaining
+						// identifier suffix strictly before applying JSON arrow
+						// segments (so JSON text in an intermediate member is not
+						// reparsed as an object during ordinary member access).
+						curExpr = query.Field(key.Name)
+						if k < len(id.Parts) {
+							curExpr = makeJSONExtractKeysStrictExpr(curExpr, id.Parts[k:])
+						}
 						break
 					}
 				}
 			}
-			if out == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
+			if curExpr == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-					suffix := append(append([]string(nil), id.Parts[1:]...), n.Path...)
-					if aliased.Kind == query.ExprFieldRef {
-						full := append([]string{aliased.Path}, suffix...)
-						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(aliased.Path), query.Lit(query.StringValue("$."+strings.Join(suffix, ".")))))
+					if len(id.Parts) == 1 && c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						c.requireJoinRawDocField(firstLink.Path[0])
+						c.joinGroupNeedsRawDoc = true
+						curExpr = makeJSONExtractKeysExpr(query.Field(c.joinRawDocAlias()), firstLink.Path)
+						startLink = 1
 					} else {
-						out = query.Call("JSON_EXTRACT", aliased, query.Lit(query.StringValue("$."+strings.Join(suffix, "."))))
+						curExpr = aliased
+						if len(id.Parts) > 1 {
+							curExpr = makeJSONExtractKeysStrictExpr(curExpr, id.Parts[1:])
+						}
+						curExpr = makeJSONExtractKeysExpr(curExpr, firstLink.Path)
+						startLink = 1
 					}
 				}
 			}
-			if out == nil {
-				base := id.Path()
-				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || (base == "doc" && !c.hasRowSchemaColumn("doc")) || base == c.primaryAlias || base == c.primaryTable) {
-					out = query.Field(strings.Join(n.Path, "."))
+			if curExpr == nil {
+				if len(id.Parts) >= 2 && c.isJoinWholeDocumentIdent(id) {
+					if len(firstLink.Path) > 0 {
+						c.requireJoinRawDocField(firstLink.Path[0])
+					} else {
+						c.requireJoinRawDocFull()
+					}
+					curExpr = makeJSONExtractKeysExpr(query.Field(c.joinRawDocAlias()), firstLink.Path)
+					startLink = 1
+				} else if c.isPrimaryWholeDocumentIdent(id) {
+					fullSegs := make([]string, 0, len(firstLink.Path)+len(links))
+					for i := range links {
+						fullSegs = append(fullSegs, links[i].Path...)
+					}
+					if len(fullSegs) > 0 && (c.mustExtractPrimaryJSONPathFromRawDoc(fullSegs) || hasCombinedBracketPathSegment(firstLink.Path)) {
+						curExpr = makeJSONExtractKeysExpr(query.Field(query.PrimaryRawDocField), firstLink.Path)
+					} else {
+						curExpr = query.Field(firstEnc)
+						directPrefix = firstEnc
+						directEligible = !(inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil))
+					}
+					startLink = 1
 				} else {
-					base = c.stripPrimaryPrefix(base)
-					full := append([]string{base}, n.Path...)
-					out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
+					baseExpr, err := c.lowerExprWithGroup(baseNode, inPostGroup, groupKeyNames)
+					if err != nil {
+						return nil, err
+					}
+					if baseExpr.Kind == query.ExprFieldRef && c.joinAlias != "" && baseExpr.Path == c.joinAlias && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						c.requireJoinRawDocField(firstLink.Path[0])
+						curExpr = query.Field(c.joinRawDocAlias())
+					} else {
+						curExpr = baseExpr
+						if baseExpr.Kind == query.ExprFieldRef && !c.isJoinAliasPath(baseExpr.Path) &&
+							!c.isUnnestAliasPath(baseExpr.Path) &&
+							!(inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil)) {
+							directPrefix = baseExpr.Path
+							directEligible = true
+						}
+					}
 				}
 			}
 		} else {
-			targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+			baseExpr, err := c.lowerExprWithGroup(baseNode, inPostGroup, groupKeyNames)
 			if err != nil {
 				return nil, err
 			}
-			out = query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+			curExpr = baseExpr
+		}
+
+		if startLink < len(links) {
+			totalSegs := 0
+			for i := startLink; i < len(links); i++ {
+				totalSegs += len(links[i].Path)
+			}
+			allKeys := make([]string, 0, totalSegs)
+			for i := startLink; i < len(links); i++ {
+				allKeys = append(allKeys, links[i].Path...)
+			}
+			fallback := makeJSONExtractKeysExpr(curExpr, allKeys)
+			if directEligible {
+				enc := encodeProjectorSegments(allKeys)
+				fullPath := enc
+				if directPrefix != "" {
+					fullPath = directPrefix + "." + enc
+				}
+				if c.isJoinAliasPath(fullPath) || c.isUnnestAliasPath(fullPath) ||
+					(c.joinAlias != "" && (fullPath == c.joinAlias || strings.HasPrefix(c.joinAlias, fullPath+"."))) ||
+					(c.unnestAlias != "" && (fullPath == c.unnestAlias || strings.HasPrefix(c.unnestAlias, fullPath+"."))) {
+					curExpr = fallback
+				} else {
+					curExpr = query.Call("COALESCE", query.Field(fullPath), fallback)
+				}
+			} else {
+				curExpr = fallback
+			}
 		}
 		if n.AsText {
-			return query.Call("JSON_TEXT", out), nil
+			return query.Call("JSON_TEXT", curExpr), nil
 		}
-		return out, nil
+		return curExpr, nil
 
 	case *BinaryExpr:
 		l, err := c.lowerExprWithGroup(n.Left, inPostGroup, groupKeyNames)
@@ -1614,18 +2012,34 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		pv, err := c.evalStaticValue(fn.Args[1])
 		if err == nil && pv.Kind == query.KindString {
-			path := strings.TrimPrefix(pv.AsString(), "$.")
-			path = strings.TrimPrefix(path, "$")
-			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
-				base := id.Path()
+			path := trimJSONRootPrefix(pv.AsString())
+			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") && !strings.HasPrefix(path, ".") && !strings.HasSuffix(path, ".") && !strings.Contains(path, "..") {
+				segs := strings.Split(path, ".")
+				encodedChildPath := encodeProjectorSegments(segs)
 				if inPostGroup && groupKeyNames != nil {
 					if key, found := groupKeyNames[c.canonicalKey(id)]; found {
-						a0 := query.Field(key.Name)
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
 						}
-						return query.Call("COALESCE", query.Field(key.Name+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
+						if len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) {
+							if c.joinIsBSON() {
+								c.joinNeedsRawBSONDoc = true
+								c.joinGroupNeedsRawBSONDoc = true
+								return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
+							}
+							if isReservedJSONMetadataName(segs[0]) {
+								c.requireJoinRawDocField(segs[0])
+								c.joinGroupNeedsRawDoc = true
+								return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+							}
+						}
+						if c.primaryIsBSON() && c.isPrimaryWholeDocGroupKey(key) {
+							c.primaryGroupNeedsRawBSONDoc = true
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.primaryRawBSONDocAlias()), a1), nil
+						}
+						a0 := query.Field(key.Name)
+						return query.Call("JSON_EXTRACT", a0, a1), nil
 					}
 				}
 				if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1634,16 +2048,50 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						if err != nil {
 							return nil, err
 						}
-						if aliased.Kind == query.ExprFieldRef {
-							return query.Call("COALESCE", query.Field(aliased.Path+"."+path), query.Call("JSON_EXTRACT", aliased, a1)), nil
+						if c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) {
+							if c.joinIsBSON() {
+								c.joinNeedsRawBSONDoc = true
+								c.joinGroupNeedsRawBSONDoc = true
+								return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
+							}
+							if isReservedJSONMetadataName(segs[0]) {
+								c.requireJoinRawDocField(segs[0])
+								c.joinGroupNeedsRawDoc = true
+								return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+							}
+						}
+						if c.primaryIsBSON() && c.isPrimaryWholeDocPostGroupExpr(aliased, groupKeyNames) {
+							c.primaryGroupNeedsRawBSONDoc = true
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.primaryRawBSONDocAlias()), a1), nil
 						}
 						return query.Call("JSON_EXTRACT", aliased, a1), nil
 					}
 				}
-				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
-					return query.Field(path), nil
+				if c.isPrimaryWholeDocumentIdent(id) {
+					if c.primaryIsBSON() || c.mustExtractPrimaryJSONPathFromRawDoc(segs) {
+						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), a1), nil
+					}
+					return query.Field(encodedChildPath), nil
 				}
-				base = c.stripPrimaryPrefix(base)
+				if c.isJoinWholeDocumentIdent(id) {
+					a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+					if err != nil {
+						return nil, err
+					}
+					if c.joinIsBSON() {
+						c.joinNeedsRawBSONDoc = true
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
+					}
+					if isReservedJSONMetadataName(segs[0]) || (len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc") {
+						c.requireJoinRawDocField(segs[0])
+						return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+					}
+					return query.Call("JSON_EXTRACT", query.Field(c.joinAlias), a1), nil
+				}
 				a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
 				if err != nil {
 					return nil, err
@@ -1652,25 +2100,83 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				if err != nil {
 					return nil, err
 				}
-				return query.Call("COALESCE", query.Field(base+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
+				if a0.Kind == query.ExprFieldRef && c.joinAlias != "" && a0.Path == c.joinAlias {
+					if c.joinIsBSON() {
+						c.joinNeedsRawBSONDoc = true
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
+					}
+					if isReservedJSONMetadataName(segs[0]) {
+						c.requireJoinRawDocField(segs[0])
+						return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+					}
+				}
+				if a0.Kind == query.ExprFieldRef && !c.isJoinAliasPath(a0.Path) && !c.isUnnestAliasPath(a0.Path) {
+					fullProjPath := a0.Path + "." + encodedChildPath
+					if !c.isJoinAliasPath(fullProjPath) && !c.isUnnestAliasPath(fullProjPath) {
+						return query.Call("COALESCE", query.Field(fullProjPath), query.Call("JSON_EXTRACT", a0, a1)), nil
+					}
+				}
+				return query.Call("JSON_EXTRACT", a0, a1), nil
 			}
 		}
 		var a0 *query.Expr
+		useJoinRawBSON := false
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
 			if inPostGroup && groupKeyNames != nil {
 				if key, found := groupKeyNames[c.canonicalKey(id)]; found {
-					a0 = query.Field(key.Name)
+					if len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) {
+						if c.joinIsBSON() {
+							c.joinNeedsRawBSONDoc = true
+							c.joinGroupNeedsRawBSONDoc = true
+							a0 = query.Field(c.joinRawBSONDocAlias())
+							useJoinRawBSON = true
+						} else {
+							c.requireJoinRawDocFull()
+							c.joinGroupNeedsRawDoc = true
+							a0 = query.Field(c.joinRawDocAlias())
+						}
+					} else if c.primaryIsBSON() && c.isPrimaryWholeDocGroupKey(key) {
+						c.primaryGroupNeedsRawBSONDoc = true
+						a0 = query.Field(c.primaryRawBSONDocAlias())
+						useJoinRawBSON = true
+					} else {
+						a0 = query.Field(key.Name)
+					}
 				}
 			}
 			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-					a0 = aliased
+					if c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) {
+						if c.joinIsBSON() {
+							c.joinNeedsRawBSONDoc = true
+							c.joinGroupNeedsRawBSONDoc = true
+							a0 = query.Field(c.joinRawBSONDocAlias())
+							useJoinRawBSON = true
+						} else {
+							c.requireJoinRawDocFull()
+							c.joinGroupNeedsRawDoc = true
+							a0 = query.Field(c.joinRawDocAlias())
+						}
+					} else if c.primaryIsBSON() && c.isPrimaryWholeDocPostGroupExpr(aliased, groupKeyNames) {
+						c.primaryGroupNeedsRawBSONDoc = true
+						a0 = query.Field(c.primaryRawBSONDocAlias())
+						useJoinRawBSON = true
+					} else {
+						a0 = aliased
+					}
 				}
 			}
-			if a0 == nil {
-				base := id.Path()
-				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
-					a0 = query.Field("_doc")
+			if a0 == nil && c.isPrimaryWholeDocumentIdent(id) {
+				a0 = query.Field(query.PrimaryRawDocField)
+			}
+			if a0 == nil && c.isJoinWholeDocumentIdent(id) {
+				if c.joinIsBSON() {
+					c.joinNeedsRawBSONDoc = true
+					a0 = query.Field(c.joinRawBSONDocAlias())
+					useJoinRawBSON = true
+				} else {
+					c.requireJoinRawDocFull()
+					a0 = query.Field(c.joinRawDocAlias())
 				}
 			}
 		}
@@ -1681,9 +2187,22 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				return nil, err
 			}
 		}
+		if a0.Kind == query.ExprFieldRef && c.joinAlias != "" && a0.Path == c.joinAlias {
+			if c.joinIsBSON() {
+				c.joinNeedsRawBSONDoc = true
+				a0 = query.Field(c.joinRawBSONDocAlias())
+				useJoinRawBSON = true
+			} else {
+				c.requireJoinRawDocFull()
+				a0 = query.Field(c.joinRawDocAlias())
+			}
+		}
 		a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 		if err != nil {
 			return nil, err
+		}
+		if useJoinRawBSON {
+			return query.Call("JSON_EXTRACT_RAW_BSON", a0, a1), nil
 		}
 		return query.Call("JSON_EXTRACT", a0, a1), nil
 
@@ -2310,16 +2829,444 @@ func rowSchemaHasJSONBCol(schema *collections.RowSchema, colName string) bool {
 	return false
 }
 
-func (c *selectCompiler) hasRowSchemaColumn(colName string) bool {
-	if c == nil || c.meta.Options.RowSchema == nil || colName == "" {
+func (c *selectCompiler) hasDeclaredColumn(colName string) bool {
+	if c == nil || colName == "" {
 		return false
 	}
-	for _, col := range c.meta.Options.RowSchema.Columns {
-		if col.Name == colName {
+	return metaHasDeclaredColumn(c.meta, colName)
+}
+
+func (c *selectCompiler) isWholeDocumentIdent(base string) bool {
+	if c == nil || base == "" {
+		return false
+	}
+	if c.isForeignPrefix(base) || (c.unnestAlias != "" && base == c.unnestAlias) {
+		return false
+	}
+	if base == "_doc" {
+		return true
+	}
+	if base == "doc" && c.hasDeclaredColumn("doc") {
+		return false
+	}
+	if base == c.primaryAlias || base == c.primaryTable {
+		return true
+	}
+	if base == "doc" {
+		return true
+	}
+	return false
+}
+
+func (c *selectCompiler) stripPrimaryParts(parts []string) []string {
+	if len(parts) < 2 {
+		return parts
+	}
+	if c.primaryAlias != "" && parts[0] == c.primaryAlias {
+		return parts[1:]
+	}
+	if c.joinAlias != "" && parts[0] == c.joinAlias {
+		return parts
+	}
+	if c.unnestAlias != "" && parts[0] == c.unnestAlias {
+		return parts
+	}
+	if c.primaryTable != "" {
+		if parts[0] == c.primaryTable {
+			return parts[1:]
+		}
+		if strings.Contains(c.primaryTable, ".") {
+			if len(parts) >= 3 && parts[0]+"."+parts[1] == c.primaryTable {
+				return parts[2:]
+			}
+		} else if len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.primaryTable {
+			return parts[2:]
+		}
+	}
+	return parts
+}
+
+func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
+	if id == nil || len(id.Parts) == 0 {
+		return ""
+	}
+	// Single-segment helper: declared columns always escape `.` and `\`;
+	// undeclared dotted identifiers on schemaless collections (e.g. JSONBench
+	// `"commit.collection"`, Parquet `"meta.ts"`, `"user.country"`) intentionally
+	// preserve `.` as a nested JSON path separator per TreeDB's SQL contract,
+	// while a quoted single segment containing `\` (without `.`) escapes `\`.
+	resolveSingle := func(name string, quoted bool) string {
+		if metaHasDeclaredColumn(c.meta, name) {
+			return escapeRowFieldProjectorPath(name)
+		}
+		if quoted && strings.IndexByte(name, '\\') >= 0 && strings.IndexByte(name, '.') < 0 {
+			return escapeRowFieldProjectorPath(name)
+		}
+		return escapeRowFieldProjectorPathForMeta(c.meta, name)
+	}
+	// Bare foreign table/alias or unnest alias reference (e.g. SELECT r FROM l JOIN rhs AS r):
+	// resolve directly to the join/unnest alias before primary column escaping,
+	// without letting an aliased join's physical table name shadow a declared primary column.
+	if len(id.Parts) == 1 {
+		if c.isBareForeignRef(id.Parts[0]) {
+			return c.joinAlias
+		}
+		if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
+			return c.unnestAlias
+		}
+		return resolveSingle(id.Parts[0], len(id.quotedParts) > 0 && id.quotedParts[0])
+	}
+	// Multi-part identifier: resolve table qualification BEFORE stripping the
+	// primary prefix so an explicitly primary-qualified path like l.rhs."a.b"
+	// is never reclassified as a foreign reference after stripping "l".
+	if _, isForeign := c.matchJoinFieldSegments(id); isForeign {
+		return c.stripPrimaryPrefix(id.Path())
+	}
+	if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
+		return c.stripPrimaryPrefix(id.Path())
+	}
+	parts := c.stripPrimaryParts(id.Parts)
+	if len(parts) == 1 {
+		colIdx := len(id.Parts) - 1
+		return resolveSingle(parts[0], len(id.quotedParts) > colIdx && id.quotedParts[colIdx])
+	}
+	return encodeProjectorSegments(parts)
+}
+
+func collectExprIdentNames(e Expr, taken map[string]struct{}) {
+	if e == nil {
+		return
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) > 0 {
+			taken[n.Path()] = struct{}{}
+			for _, p := range n.Parts {
+				taken[p] = struct{}{}
+			}
+		}
+	case *JSONPathExpr:
+		collectExprIdentNames(n.Target, taken)
+	case *BinaryExpr:
+		collectExprIdentNames(n.Left, taken)
+		collectExprIdentNames(n.Right, taken)
+	case *UnaryExpr:
+		collectExprIdentNames(n.Child, taken)
+	case *InExpr:
+		collectExprIdentNames(n.Child, taken)
+		for _, item := range n.List {
+			collectExprIdentNames(item, taken)
+		}
+	case *BetweenExpr:
+		collectExprIdentNames(n.Child, taken)
+		collectExprIdentNames(n.Low, taken)
+		collectExprIdentNames(n.High, taken)
+	case *LikeExpr:
+		collectExprIdentNames(n.Child, taken)
+		collectExprIdentNames(n.Pattern, taken)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			collectExprIdentNames(a, taken)
+		}
+	case *CastExpr:
+		collectExprIdentNames(n.Expr, taken)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			collectExprIdentNames(el, taken)
+		}
+	case *SubscriptExpr:
+		collectExprIdentNames(n.Target, taken)
+		collectExprIdentNames(n.Index, taken)
+	case *CaseExpr:
+		collectExprIdentNames(n.Operand, taken)
+		for _, w := range n.Whens {
+			collectExprIdentNames(w.Cond, taken)
+			collectExprIdentNames(w.Result, taken)
+		}
+		collectExprIdentNames(n.Else, taken)
+	}
+}
+
+func (c *selectCompiler) joinRawDocAlias() string {
+	if c.joinRawDocName != "" {
+		return c.joinRawDocName
+	}
+	taken := make(map[string]struct{})
+	for _, s := range []string{c.primaryTable, c.primaryAlias, c.joinTable, c.joinAlias, c.unnestAlias} {
+		if s != "" {
+			taken[s] = struct{}{}
+		}
+	}
+	if c.meta.Options.RowSchema != nil {
+		for _, col := range c.meta.Options.RowSchema.Columns {
+			taken[col.Name] = struct{}{}
+		}
+	}
+	if c.meta.Options.DeclaredColumns != nil {
+		for _, col := range *c.meta.Options.DeclaredColumns {
+			taken[col] = struct{}{}
+		}
+	}
+	if c.stmt != nil {
+		for _, item := range c.stmt.Select {
+			if item.Alias != "" {
+				taken[item.Alias] = struct{}{}
+			}
+			collectExprIdentNames(item.Expr, taken)
+		}
+		collectExprIdentNames(c.stmt.Where, taken)
+		for _, ge := range c.stmt.GroupBy {
+			collectExprIdentNames(ge, taken)
+		}
+		collectExprIdentNames(c.stmt.Having, taken)
+		for _, ob := range c.stmt.OrderBy {
+			collectExprIdentNames(ob.Expr, taken)
+		}
+	}
+	// Use a NUL-prefixed internal slot name outside the user-addressable SQL
+	// identifier and JSON field namespace so a schemaless primary field (e.g.
+	// l->>'__join_raw_doc_r') can never be shadowed by the hidden raw-doc slot.
+	base := "\x00__join_raw_doc_" + c.joinAlias
+	cand := base
+	for suffix := 1; ; suffix++ {
+		if _, exists := taken[cand]; !exists {
+			c.joinRawDocName = cand
+			return cand
+		}
+		cand = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
+func (c *selectCompiler) isJoinAliasPath(path string) bool {
+	if c == nil || c.joinAlias == "" || path == "" {
+		return false
+	}
+	return path == c.joinAlias || strings.HasPrefix(path, c.joinAlias+".")
+}
+
+func (c *selectCompiler) isUnnestAliasPath(path string) bool {
+	if c == nil || c.unnestAlias == "" || path == "" {
+		return false
+	}
+	return path == c.unnestAlias || strings.HasPrefix(path, c.unnestAlias+".")
+}
+
+func (c *selectCompiler) requireJoinRawDocField(field string) {
+	c.joinNeedsRawDoc = true
+	if field == "" {
+		c.joinRawDocFull = true
+		return
+	}
+	if c.joinRawDocFieldsSeen == nil {
+		c.joinRawDocFieldsSeen = make(map[string]struct{}, 4)
+	}
+	if _, exists := c.joinRawDocFieldsSeen[field]; !exists {
+		c.joinRawDocFieldsSeen[field] = struct{}{}
+		c.joinRawDocFields = append(c.joinRawDocFields, field)
+	}
+}
+
+func (c *selectCompiler) primaryIsBSON() bool {
+	return c != nil && c.col != nil && c.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON
+}
+
+func (c *selectCompiler) joinIsBSON() bool {
+	return c != nil && c.joinDocFormat == collections.DocumentFormatBSON
+}
+
+func (c *selectCompiler) joinRawBSONDocAlias() string {
+	if c.joinRawBSONDocName != "" {
+		return c.joinRawBSONDocName
+	}
+	base := "\x00__join_raw_bson_" + c.joinAlias
+	cand := base
+	for suffix := 1; ; suffix++ {
+		if cand != c.joinRawDocName {
+			c.joinRawBSONDocName = cand
+			return cand
+		}
+		cand = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
+func (c *selectCompiler) requireJoinRawDocFull() {
+	c.joinNeedsRawDoc = true
+	c.joinRawDocFull = true
+}
+
+func (c *selectCompiler) mustExtractPrimaryJSONFromRawDoc(seg string) bool {
+	if isReservedJSONMetadataName(seg) || strings.HasPrefix(seg, "\x00") {
+		return true
+	}
+	if c != nil && ((c.joinAlias != "" && seg == c.joinAlias) || (c.unnestAlias != "" && seg == c.unnestAlias)) {
+		return true
+	}
+	return false
+}
+
+func (c *selectCompiler) mustExtractPrimaryJSONPathFromRawDoc(segs []string) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	if c.mustExtractPrimaryJSONFromRawDoc(segs[0]) {
+		return true
+	}
+	if c == nil || (c.joinAlias == "" && c.unnestAlias == "") {
+		return false
+	}
+	var b strings.Builder
+	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(seg)
+		prefix := b.String()
+		if (c.joinAlias != "" && prefix == c.joinAlias) || (c.unnestAlias != "" && prefix == c.unnestAlias) {
+			return true
+		}
+	}
+	full := b.String()
+	if c.joinAlias != "" && strings.HasPrefix(c.joinAlias, full+".") {
+		return true
+	}
+	if c.unnestAlias != "" && strings.HasPrefix(c.unnestAlias, full+".") {
+		return true
+	}
+	return false
+}
+
+func isReservedJSONMetadataName(seg string) bool {
+	return seg == "_doc" || seg == "_id" || seg == "_score"
+}
+
+func trimJSONRootPrefix(raw string) string {
+	if strings.HasPrefix(raw, "$.") {
+		return raw[2:]
+	}
+	return strings.TrimPrefix(raw, "$")
+}
+
+func (c *selectCompiler) isPrimaryWholeDocumentIdent(id *IdentExpr) bool {
+	if c == nil || id == nil || len(id.Parts) == 0 {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		return c.isWholeDocumentIdent(id.Parts[0])
+	}
+	if len(id.Parts) == 2 && c.primaryTable != "" {
+		full := id.Parts[0] + "." + id.Parts[1]
+		if !c.isForeignPrefix(id.Parts[0]) && !c.isForeignPrefix(full) &&
+			(c.unnestAlias == "" || (id.Parts[0] != c.unnestAlias && full != c.unnestAlias)) {
+			if strings.Contains(c.primaryTable, ".") {
+				if full == c.primaryTable {
+					return true
+				}
+			} else if strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.primaryTable {
+				return true
+			}
+		}
+	}
+	stripped := c.stripPrimaryParts(id.Parts)
+	return len(stripped) < len(id.Parts) && len(stripped) == 1 && stripped[0] == "_doc"
+}
+
+func (c *selectCompiler) isJoinWholeDocumentIdent(id *IdentExpr) bool {
+	if c == nil || c.joinAlias == "" || id == nil || len(id.Parts) == 0 {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		return c.isBareForeignRef(id.Parts[0])
+	}
+	fSegs, ok := c.matchJoinFieldSegments(id)
+	return ok && len(fSegs) == 1 && fSegs[0] == "_doc"
+}
+
+func (c *selectCompiler) primaryRawBSONDocAlias() string {
+	return "\x00__treedb_primary_raw_bson_doc"
+}
+
+func (c *selectCompiler) isPrimaryWholeDocGroupKey(key query.NamedExpr) bool {
+	if key.Expr == nil || key.Expr.Kind != query.ExprFieldRef {
+		return false
+	}
+	if c.unnestAlias != "" && key.Expr.Path == c.unnestAlias {
+		return false
+	}
+	return key.Expr.Path == "_doc" || key.Expr.Path == query.PrimaryRawDocField
+}
+
+func (c *selectCompiler) isPrimaryWholeDocPostGroupExpr(e *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if e == nil || e.Kind != query.ExprFieldRef {
+		return false
+	}
+	if c.unnestAlias != "" && e.Path == c.unnestAlias {
+		return false
+	}
+	if e.Path == "_doc" || e.Path == query.PrimaryRawDocField {
+		return true
+	}
+	for _, gk := range groupKeyNames {
+		if gk.Name == e.Path && c.isPrimaryWholeDocGroupKey(gk) {
 			return true
 		}
 	}
 	return false
+}
+
+func (c *selectCompiler) isJoinLookupGroupKey(key query.NamedExpr) bool {
+	return c.joinAlias != "" && key.Expr != nil && key.Expr.Kind == query.ExprFieldRef && key.Expr.Path == c.joinAlias
+}
+
+func (c *selectCompiler) isJoinLookupPostGroupExpr(e *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if c.joinAlias == "" || e == nil || e.Kind != query.ExprFieldRef {
+		return false
+	}
+	if e.Path == c.joinAlias {
+		return true
+	}
+	for _, gk := range groupKeyNames {
+		if gk.Name == e.Path && c.isJoinLookupGroupKey(gk) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCombinedBracketPathSegment(segs []string) bool {
+	for _, seg := range segs {
+		open := strings.IndexByte(seg, '[')
+		if open > 0 && seg[len(seg)-1] == ']' {
+			return true
+		}
+	}
+	return false
+}
+
+func makeJSONExtractKeysExpr(target *query.Expr, keys []string) *query.Expr {
+	args := make([]*query.Expr, 1+len(keys))
+	args[0] = target
+	for i, k := range keys {
+		args[1+i] = query.Lit(query.StringValue(k))
+	}
+	return query.Call("JSON_EXTRACT_KEYS", args...)
+}
+
+func makeJSONExtractKeysStrictExpr(target *query.Expr, keys []string) *query.Expr {
+	args := make([]*query.Expr, 1+len(keys))
+	args[0] = target
+	for i, k := range keys {
+		args[1+i] = query.Lit(query.StringValue(k))
+	}
+	return query.Call("JSON_EXTRACT_KEYS_STRICT", args...)
+}
+
+func makeJSONExtractKeysBaseJSONExpr(target *query.Expr, keys []string) *query.Expr {
+	args := make([]*query.Expr, 1+len(keys))
+	args[0] = target
+	for i, k := range keys {
+		args[1+i] = query.Lit(query.StringValue(k))
+	}
+	return query.Call("JSON_EXTRACT_KEYS_BASE_JSON", args...)
 }
 
 func (c *selectCompiler) exprTypeScope() ExprTypeScope {
@@ -2900,13 +3847,70 @@ func (c *selectCompiler) isForeignPrefix(name string) bool {
 	return c.joinTable != "" && name == c.joinTable
 }
 
+func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []string, hasExplicitParts bool) {
+	if c.stmt == nil || c.stmt.Unnest == nil {
+		return false, nil, false
+	}
+	if id := c.stmt.Unnest.PathIdent; id != nil && len(id.Parts) > 0 {
+		if len(id.Parts) >= 2 {
+			if primParts, ok := splitPrimarySourceQualifier(id, c.primaryAlias, c.primaryTable, c.joinAlias, c.unnestAlias); ok {
+				return false, primParts, true
+			}
+			if c.stmt.Join != nil {
+				if joinParts, ok := splitPrimarySourceQualifier(id, c.joinAlias, c.stmt.Join.Table, c.primaryAlias, c.unnestAlias); ok {
+					if c.joinAlias != "" && id.Parts[0] != c.joinAlias && metaHasDeclaredColumn(c.meta, id.Parts[0]) {
+						return false, id.Parts, true
+					}
+					return true, joinParts, true
+				}
+			}
+		}
+		return false, id.Parts, true
+	}
+	uPath := c.stmt.Unnest.Path
+	if c.stmt.Join != nil {
+		if dot := strings.IndexByte(uPath, '.'); dot >= 0 {
+			first := uPath[:dot]
+			if first != c.primaryAlias && first != c.primaryTable &&
+				((c.joinAlias != "" && first == c.joinAlias) || (c.joinAlias == "" && c.joinTable != "" && first == c.joinTable)) {
+				return true, []string{uPath[dot+1:]}, false
+			}
+		}
+	}
+	stripped := c.stripPrimaryPrefix(uPath)
+	if stripped == "" {
+		return false, nil, false
+	}
+	return false, []string{stripped}, false
+}
+
+func (c *selectCompiler) isBareForeignRef(name string) bool {
+	if name == "" {
+		return false
+	}
+	if c.joinAlias != "" && name == c.joinAlias {
+		return true
+	}
+	if metaHasDeclaredColumn(c.meta, name) {
+		return false
+	}
+	return c.isForeignPrefix(name)
+}
+
 func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
 	if e == nil || (c.joinAlias == "" && c.joinTable == "") {
 		return false
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0])
+		if len(n.Parts) == 0 {
+			return false
+		}
+		if len(n.Parts) == 1 {
+			return c.isBareForeignRef(n.Parts[0])
+		}
+		_, isForeign := c.matchJoinFieldSegments(n)
+		return isForeign
 	case *JSONPathExpr:
 		return c.exprReferencesForeign(n.Target)
 	case *BinaryExpr:
@@ -2966,48 +3970,30 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		norm := c.stripPrimaryPrefix(n.Path())
-		if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
-			if norm == c.joinAlias {
-				c.joinNeedsFullObj = true
-			} else {
-				c.recordJoinField(norm[len(c.joinAlias)+1:])
-			}
-		} else if len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0]) {
-			if len(n.Parts) == 1 {
-				c.joinNeedsFullObj = true
-			} else {
-				c.recordJoinField(strings.Join(n.Parts[1:], "."))
-			}
+		if fParts, ok := c.matchJoinFieldSegments(n); ok {
+			c.recordJoinFieldSegments(fParts)
+		} else if len(n.Parts) == 1 && c.isBareForeignRef(n.Parts[0]) {
+			c.joinNeedsFullObj = true
 		}
 	case *JSONPathExpr:
 		if id, ok := n.Target.(*IdentExpr); ok {
-			norm := c.stripPrimaryPrefix(id.Path())
-			if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
-				var baseParts []string
-				if norm != c.joinAlias {
-					sub := norm[len(c.joinAlias)+1:]
-					c.recordJoinField(sub)
-					baseParts = strings.Split(sub, ".")
-				}
-				parts := append(baseParts, n.Path...)
-				if len(parts) == 0 {
-					c.joinNeedsFullObj = true
-				} else {
-					c.recordJoinField(strings.Join(parts, "."))
-				}
-				return
-			}
-			if len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
-				if len(id.Parts) > 1 {
-					c.recordJoinField(strings.Join(id.Parts[1:], "."))
-				}
-				parts := append([]string(nil), id.Parts[1:]...)
+			if fParts, ok := c.matchJoinFieldSegments(id); ok {
+				c.recordJoinFieldSegments(fParts)
+				parts := make([]string, 0, len(fParts)+len(n.Path))
+				parts = append(parts, fParts...)
 				parts = append(parts, n.Path...)
 				if len(parts) == 0 {
 					c.joinNeedsFullObj = true
 				} else {
-					c.recordJoinField(strings.Join(parts, "."))
+					c.recordJoinFieldSegments(parts)
+				}
+				return
+			}
+			if len(id.Parts) == 1 && c.isBareForeignRef(id.Parts[0]) {
+				if len(n.Path) == 0 {
+					c.joinNeedsFullObj = true
+				} else {
+					c.recordJoinFieldSegments(n.Path)
 				}
 				return
 			}
@@ -3053,8 +4039,44 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 }
 
+func encodeCanonicalIdentSegments(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 1 {
+		return fmt.Sprintf("%d:%s", len(parts[0]), parts[0])
+	}
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%s", len(p), p)
+	}
+	return b.String()
+}
+
+func (c *selectCompiler) canonicalIdentKey(id *IdentExpr) string {
+	if id == nil || len(id.Parts) == 0 {
+		return ""
+	}
+	if fParts, ok := c.matchJoinFieldSegments(id); ok {
+		segs := make([]string, 0, len(fParts)+1)
+		segs = append(segs, c.joinAlias)
+		segs = append(segs, fParts...)
+		return "join:" + encodeCanonicalIdentSegments(segs)
+	}
+	if len(id.Parts) == 1 && c.isBareForeignRef(id.Parts[0]) {
+		return "join:" + encodeCanonicalIdentSegments([]string{c.joinAlias})
+	}
+	if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias && !c.matchesPrimaryQualifier(id.Parts) {
+		return "unnest:" + encodeCanonicalIdentSegments(id.Parts)
+	}
+	return "primary:" + c.resolveIdentProjectorPath(id)
+}
+
 func (c *selectCompiler) canonicalKey(e Expr) string {
-	return exprCanonicalKeyWith(e, func(id *IdentExpr) string { return c.stripPrimaryPrefix(id.Path()) })
+	return exprCanonicalKeyWith(e, c.canonicalIdentKey)
 }
 
 func exprCanonicalKey(e Expr) string {
@@ -3071,7 +4093,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		if normIdent != nil {
 			p = normIdent(n)
 		} else {
-			p = n.Path()
+			p = encodeCanonicalIdentSegments(n.Parts)
 		}
 		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:
@@ -3079,7 +4101,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 	case *ParamExpr:
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
-		jp := strings.Join(n.Path, ".")
+		jp := encodeCanonicalIdentSegments(n.Path)
 		return fmt.Sprintf("jp:%v:%s:%d:%s", n.AsText, exprCanonicalKeyWith(n.Target, normIdent), len(jp), jp)
 	case *BinaryExpr:
 		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKeyWith(n.Left, normIdent), exprCanonicalKeyWith(n.Right, normIdent))
@@ -3499,6 +4521,27 @@ func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 		}
 	}
 	return true
+}
+
+func isLoweredDocBackedExpr(qe *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if qe == nil {
+		return false
+	}
+	switch qe.Kind {
+	case query.ExprFieldRef:
+		if groupKeyNames != nil {
+			for _, gk := range groupKeyNames {
+				if gk.Name == qe.Path {
+					return isLoweredDocBackedExpr(gk.Expr, nil)
+				}
+			}
+		}
+		return true
+	case query.ExprFunc:
+		return strings.EqualFold(qe.FuncName, "JSON_EXTRACT_KEYS_STRICT")
+	default:
+		return false
+	}
 }
 
 func (c *selectCompiler) registerSelectAlias(alias string, expr *query.Expr, isVecDist bool) {

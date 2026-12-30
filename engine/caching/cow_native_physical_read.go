@@ -23,14 +23,18 @@ func (b *cowBackendBasis) nativeEntryAtRoot(cache *cowCache, provider cowDiction
 }
 
 func (b *cowBackendBasis) nativeEntryAtRootAdmitted(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, admitOutput func(uint64) error) (node.LeafEntry, error) {
-	return b.nativeEntryAtRootWithAdmit(cache, provider, root, key, true, nil, false, admitOutput)
+	return b.nativeEntryAtRootWithAdmit(cache, provider, root, key, true, nil, false, 0, admitOutput)
+}
+
+func (b *cowBackendBasis) nativeEntryAtRootBounded(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, maxInlineBytes uint64) (node.LeafEntry, error) {
+	return b.nativeEntryAtRootWithAdmit(cache, provider, root, key, true, nil, false, maxInlineBytes, nil)
 }
 
 func (b *cowBackendBasis) nativeEntryAtRootInto(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool) (node.LeafEntry, error) {
-	return b.nativeEntryAtRootWithAdmit(cache, provider, root, key, copyValue, dst, useDst, nil)
+	return b.nativeEntryAtRootWithAdmit(cache, provider, root, key, copyValue, dst, useDst, 0, nil)
 }
 
-func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool, admitOutput func(uint64) error) (node.LeafEntry, error) {
+func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool, maxInlineBytes uint64, admitOutput func(uint64) error) (node.LeafEntry, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(key)); ok {
@@ -40,7 +44,7 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 		if err != nil {
 			return node.LeafEntry{}, err
 		}
-		entry, err := b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, admitOutput)
+		entry, err := b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, maxInlineBytes, admitOutput)
 		if err != nil && fresh && *owner == w && w.point == nil && len(w.codecs) == 0 && w.allocations == nil {
 			*owner = nil
 			w.close()
@@ -55,11 +59,11 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 	}
 	w.basis = b.snapshot
 	defer w.close()
-	return b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, admitOutput)
+	return b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, maxInlineBytes, admitOutput)
 }
 
 func (b *cowBackendBasis) readNativeEntryWithWorkspace(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool) (node.LeafEntry, error) {
-	return b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, nil)
+	return b.readNativeEntryWithWorkspaceAdmitted(cache, w, provider, root, key, copyValue, dst, useDst, 0, nil)
 }
 
 func (w *cowReadWorkspace) cachedLeafReadScratch() []byte {
@@ -75,7 +79,7 @@ func (w *cowReadWorkspace) cachedLeafReadScratch() []byte {
 	return nil
 }
 
-func (b *cowBackendBasis) readNativeEntryWithWorkspaceAdmitted(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool, admitOutput func(uint64) error) (node.LeafEntry, error) {
+func (b *cowBackendBasis) readNativeEntryWithWorkspaceAdmitted(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool, maxInlineBytes uint64, admitOutput func(uint64) error) (node.LeafEntry, error) {
 	point, err := w.pointScratch()
 	if err != nil {
 		return node.LeafEntry{}, err
@@ -111,6 +115,9 @@ func (b *cowBackendBasis) readNativeEntryWithWorkspaceAdmitted(cache *cowCache, 
 			value := entry.Value
 			entry.Value = nil
 			if copyValue && entry.Flags&(node.FlagPointer|node.FlagTombstone) == 0 {
+				if maxInlineBytes > 0 && uint64(len(value)) > maxInlineBytes {
+					return valuelog.ErrCOWReadCapacity
+				}
 				if useDst {
 					entry.Value = append(dst[:0], value...)
 				} else {
@@ -147,6 +154,13 @@ func (c *cowReadCut) NativeEntryAtRootInto(root uint64, key, dst []byte) (node.L
 	return c.basis.nativeEntryAtRootInto(c.cache, c.dictionaryProvider(), root, key, true, dst, dst != nil)
 }
 
+func (c *cowReadCut) NativeEntryAtRootBounded(root uint64, key []byte, maxInlineBytes uint64) (node.LeafEntry, error) {
+	if c == nil || c.basis == nil || c.cache == nil {
+		return node.LeafEntry{}, backenddb.ErrClosed
+	}
+	return c.basis.nativeEntryAtRootBounded(c.cache, c.dictionaryProvider(), root, key, maxInlineBytes)
+}
+
 func (c *cowReadCut) NativeValueAtPointer(ptr page.ValuePtr, admitOutput func(uint64) error) ([]byte, error) {
 	if c == nil || c.basis == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed
@@ -159,6 +173,13 @@ func (c *cowReadCut) NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, adm
 		return nil, backenddb.ErrClosed
 	}
 	return c.basis.nativeValueAtPointerInto(c.cache, c.dictionaryProvider(), ptr, dst, dst != nil, admitOutput)
+}
+
+func (c *cowReadCut) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if c == nil || c.basis == nil || c.cache == nil {
+		return nil, backenddb.ErrClosed
+	}
+	return c.basis.nativeValueAtPointerWithMaxValueBytes(c.cache, c.dictionaryProvider(), ptr, maxValueBytes, nil, false, admitOutput)
 }
 
 func (c *cowReadCut) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
@@ -196,6 +217,13 @@ func (c *NativeSemanticCapture) NativeEntryAtRootInto(root uint64, key, dst []by
 	return c.cut.basis.nativeEntryAtRootInto(c.cache, c.dictionary, root, key, true, dst, dst != nil)
 }
 
+func (c *NativeSemanticCapture) NativeEntryAtRootBounded(root uint64, key []byte, maxInlineBytes uint64) (node.LeafEntry, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return node.LeafEntry{}, backenddb.ErrClosed
+	}
+	return c.cut.basis.nativeEntryAtRootBounded(c.cache, c.dictionary, root, key, maxInlineBytes)
+}
+
 func (tx *nativeConditionalTxn) NativeEntryAtRoot(root uint64, key []byte, copyValue bool) (node.LeafEntry, error) {
 	if tx == nil || tx.nativeClosed {
 		return node.LeafEntry{}, backenddb.ErrConditionalTxnClosed
@@ -216,6 +244,17 @@ func (tx *nativeConditionalTxn) NativeEntryAtRootAdmitted(root uint64, key []byt
 	}
 	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeEntryAtRootAdmitted(tx.db.cow, provider, root, key, admitOutput)
+}
+
+func (tx *nativeConditionalTxn) NativeEntryAtRootBounded(root uint64, key []byte, maxInlineBytes uint64) (node.LeafEntry, error) {
+	if tx == nil || tx.nativeClosed {
+		return node.LeafEntry{}, backenddb.ErrConditionalTxnClosed
+	}
+	if err := tx.ensureOpen(); err != nil {
+		return node.LeafEntry{}, err
+	}
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
+	return tx.snap.cowCut.basis.nativeEntryAtRootBounded(tx.db.cow, provider, root, key, maxInlineBytes)
 }
 
 // nativeLeafPage uses lane 0 (basis.readMu / basis.reader) when uncontended to
@@ -557,8 +596,28 @@ func cowNativeValueCheckShapeNoProvider(shape valuelog.COWRecordShape) bool {
 }
 
 func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
+	return b.nativeValueAtPointerWithMaxValueBytes(cache, provider, ptr, 0, dst, useDst, admitOutput)
+}
+
+func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, maxValueBytes uint64, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
-	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	// Keep workspace/dictionary admission on cache-budget limits so a small
+	// document compressed with a larger dictionary is never falsely rejected;
+	// apply the caller's maxValueBytes cap strictly to value inspection/cache checks.
+	cacheLimits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	valLimit := limit
+	if maxValueBytes > 0 && maxValueBytes < valLimit {
+		valLimit = maxValueBytes
+	}
+	recordLimit := limit
+	rawLimit := limit
+	if !page.ValuePtrIsGrouped(ptr) && valLimit < limit {
+		rawLimit = valLimit
+		if valLimit <= limit-valuelog.HeaderSize {
+			recordLimit = valLimit + valuelog.HeaderSize
+		}
+	}
+	inspectLimits := valuelog.COWReadLimits{MaxRecordBytes: recordLimit, MaxRawBytes: rawLimit, MaxValueBytes: valLimit}
 	// Acquire lane 0 first (preserving single-goroutine lane-0 affinity), then
 	// spill to warm/admittable physicalSlots for ALL value-log records (both
 	// block-compressed and dictionary-compressed) so concurrent readers reuse
@@ -566,11 +625,11 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 	if mu, slotReader, ok := cache.tryLockPhysicalLane(cowValuePtrStripe(ptr)); ok {
 		defer mu.Unlock()
 		fresh := *slotReader == nil
-		w, err := cache.physicalWorkspaceSlotLocked(slotReader, limits)
+		w, err := cache.physicalWorkspaceSlotLocked(slotReader, cacheLimits)
 		if err != nil {
 			return nil, err
 		}
-		owned, err := b.readNativeValueWithWorkspace(cache, w, provider, ptr, dst, useDst, admitOutput)
+		owned, err := b.readNativeValueWithWorkspaceLimits(cache, w, inspectLimits, provider, ptr, dst, useDst, admitOutput)
 		if err != nil && fresh && *slotReader == w && len(w.codecs) == 0 && w.allocations == nil {
 			*slotReader = nil
 			w.close()
@@ -584,16 +643,20 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: cacheLimits}
 	defer func() {
 		w.closeValueScratch()
 		w.budget, w.reclaimCache = nil, nil
 		inspectLease.Close()
 	}()
-	return b.readNativeValueWithWorkspace(cache, &w, provider, ptr, dst, useDst, admitOutput)
+	return b.readNativeValueWithWorkspaceLimits(cache, &w, inspectLimits, provider, ptr, dst, useDst, admitOutput)
 }
 
 func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
+	return b.readNativeValueWithWorkspaceLimits(cache, w, w.limits, provider, ptr, dst, useDst, admitOutput)
+}
+
+func (b *cowBackendBasis) readNativeValueWithWorkspaceLimits(cache *cowCache, w *cowReadWorkspace, inspectLimits valuelog.COWReadLimits, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	f, _, err := b.snapshot.PinnedValueLogSegment(ptr.FileID)
 	if err != nil {
 		return nil, err
@@ -604,7 +667,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			checkShape = cowNativeValueCheckShapeNoProvider
 		}
 		if admitOutput == nil {
-			if owned, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, dst, useDst, false); hit {
+			if owned, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, inspectLimits, checkShape, dst, useDst, false); hit {
 				return owned, nil
 			}
 		} else {
@@ -622,7 +685,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			} else {
 				scratch = scratch[:0]
 			}
-			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, scratch, true, true); hit {
+			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, inspectLimits, checkShape, scratch, true, true); hit {
 				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
 					return nil, err
 				}
@@ -635,7 +698,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			}
 		}
 	}
-	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, w.limits, w.cachedLeafReadScratch())
+	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, inspectLimits, w.cachedLeafReadScratch())
 	if err != nil {
 		return nil, err
 	}
@@ -699,6 +762,13 @@ func (c *NativeSemanticCapture) NativeValueAtPointerInto(ptr page.ValuePtr, dst 
 		return nil, backenddb.ErrClosed
 	}
 	return c.cut.basis.nativeValueAtPointerInto(c.cache, c.dictionary, ptr, dst, dst != nil, admitOutput)
+}
+
+func (c *NativeSemanticCapture) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return nil, backenddb.ErrClosed
+	}
+	return c.cut.basis.nativeValueAtPointerWithMaxValueBytes(c.cache, c.dictionary, ptr, maxValueBytes, nil, false, admitOutput)
 }
 
 func (c *NativeSemanticCapture) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
@@ -1047,6 +1117,17 @@ func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOut
 	}
 	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeValueAtPointer(tx.db.cow, provider, ptr, admitOutput)
+}
+
+func (tx *nativeConditionalTxn) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if tx == nil || tx.nativeClosed {
+		return nil, backenddb.ErrConditionalTxnClosed
+	}
+	if err := tx.ensureOpen(); err != nil {
+		return nil, err
+	}
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
+	return tx.snap.cowCut.basis.nativeValueAtPointerWithMaxValueBytes(tx.db.cow, provider, ptr, maxValueBytes, nil, false, admitOutput)
 }
 
 func (tx *nativeConditionalTxn) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {

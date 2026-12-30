@@ -354,7 +354,7 @@ func TestDocConstraintsOmitDoc_TxCreatedTargetNonPKJoinTightBudget(t *testing.T)
 		t.Fatalf("Parse UPDATE: %v", err)
 	}
 	u := updStmt.(*UpdateStmt)
-	joinRes, _, _, err := evalMultiDMLJoinWithRCLock(withMultiDMLOmitDoc(ctx), conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil)
+	joinRes, _, _, err := evalMultiDMLJoinWithRCLock(withMultiDMLOmitDoc(ctx), conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil, false)
 	if err != nil {
 		t.Fatalf("expected tx-created target non-PK join with omitDoc to fit in 32 KiB budget, got: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestDocConstraintsOmitDoc_TxCreatedTargetNonPKJoinTightBudget(t *testing.T)
 	}
 
 	// Control: without omitDoc, materializing _doc pushes memory past 32 KiB.
-	if _, _, _, err := evalMultiDMLJoinWithRCLock(ctx, conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil); err == nil {
+	if _, _, _, err := evalMultiDMLJoinWithRCLock(ctx, conn.mgr, tx, sc.stagedTemplateJSON, u.Table, u.Alias, u.From, u.FromJoins, u.Where, nil, tightOpts, false, nil, false); err == nil {
 		t.Fatal("expected control tx-created target non-PK join WITH _doc to exceed 32 KiB budget")
 	}
 

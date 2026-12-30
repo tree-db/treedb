@@ -860,14 +860,18 @@ func nativeTemplateMaterializationCharge(source uint64) (uint64, error) {
 }
 
 type nativeCachedTemplateResolver struct {
-	read  *NativeJSONRead
-	admit func(uint64) error
+	read        *NativeJSONRead
+	admit       func(uint64) error
+	measureOnly bool
 }
 
 func (c *nativeCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	tpl, err := c.read.cachedTemplateV1Locked(id, c.admit)
 	if err != nil {
 		return nil, err
+	}
+	if c.measureOnly {
+		return tpl, nil
 	}
 	var nameBytes uint64
 	for _, field := range tpl.fields {
@@ -1287,6 +1291,75 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	}
 	if dst == nil {
 		dst = make([]byte, 0, len(document)*2+32)
+	}
+	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
+	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
+}
+
+func (r *NativeJSONRead) templateJSONLenWithMaxBytes(document []byte, maxBytes int64) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(r.capture.NativeAllocator()); err != nil {
+		return 0, err
+	}
+	defer measureLease.close()
+	measureResolver := nativeCachedTemplateResolver{read: r, admit: measureLease.admit, measureOnly: true}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureResolver, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if maxBytes > 0 && exactLen > maxBytes {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	return exactLen, nil
+}
+
+func (r *NativeJSONRead) templateJSONAppendWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return r.templateJSONAppend(dst, document)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	// Pass 1 (measurement): use an isolated lease without render-time
+	// field-name charges and release it before rendering so templates are
+	// never double-charged across the length walk and render walk.
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(r.capture.NativeAllocator()); err != nil {
+		return nil, err
+	}
+	measureResolver := nativeCachedTemplateResolver{read: r, admit: measureLease.admit, measureOnly: true}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureResolver, maxBytes)
+	measureLease.close()
+	if err != nil {
+		return nil, err
+	}
+	if exactLen > maxBytes {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	// Pass 2 (render): fresh working-set lease for the render pass only.
+	var lease nativeResizableTempLease
+	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
+		return nil, err
+	}
+	defer lease.close()
+	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
+	if err != nil {
+		return nil, err
+	}
+	if err = lease.admit(amount); err != nil {
+		return nil, err
+	}
+	if int64(cap(dst)-len(dst)) < exactLen {
+		grown := make([]byte, len(dst), len(dst)+int(exactLen))
+		copy(grown, dst)
+		dst = grown
 	}
 	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)

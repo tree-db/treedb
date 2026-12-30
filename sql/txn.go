@@ -2275,9 +2275,13 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 		return err
 	}
 	for i, path := range paths {
-		v := lookupOrderedJSONPathValue(root, path)
-		if rowSchema != nil {
-			v = coerceRowSchemaQueryValue(rowSchema, path, v)
+		parts, err := splitRowFieldProjectorPath(path)
+		if err != nil {
+			return err
+		}
+		v := lookupOrderedJSONPathParts(root, parts)
+		if rowSchema != nil && len(parts) == 1 {
+			v = coerceRowSchemaQueryValue(rowSchema, parts[0], v)
 		}
 		out[i] = v
 	}
@@ -2408,9 +2412,55 @@ func decodeOrderedJSONToken(dec *json.Decoder, tok json.Token) (query.Value, err
 	}
 }
 
-func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
+func splitRowFieldProjectorPath(rawPath string) ([]string, error) {
+	if rawPath == "" {
+		return nil, errors.New("sql: invalid empty field path")
+	}
+	if strings.IndexByte(rawPath, '\\') < 0 {
+		segs := strings.Split(rawPath, ".")
+		for _, seg := range segs {
+			if seg == "" {
+				return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+			}
+		}
+		return segs, nil
+	}
+	var segs []string
+	var buf strings.Builder
+	buf.Grow(len(rawPath))
+	for i := 0; i < len(rawPath); i++ {
+		c := rawPath[i]
+		switch c {
+		case '.':
+			if buf.Len() == 0 {
+				return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+			}
+			segs = append(segs, buf.String())
+			buf.Reset()
+		case '\\':
+			i++
+			if i >= len(rawPath) {
+				return nil, fmt.Errorf("sql: invalid field path %q: trailing escape", rawPath)
+			}
+			switch rawPath[i] {
+			case '.', '\\':
+				buf.WriteByte(rawPath[i])
+			default:
+				return nil, fmt.Errorf("sql: invalid field path %q: unknown escape \\%c", rawPath, rawPath[i])
+			}
+		default:
+			buf.WriteByte(c)
+		}
+	}
+	if buf.Len() == 0 {
+		return nil, fmt.Errorf("sql: invalid field path %q", rawPath)
+	}
+	segs = append(segs, buf.String())
+	return segs, nil
+}
+
+func lookupOrderedJSONPathParts(root query.Value, parts []string) query.Value {
 	cur := root
-	parts := strings.Split(path, ".")
 	for _, p := range parts {
 		if cur.Kind != query.KindObject {
 			return query.MissingValue()
@@ -2429,6 +2479,18 @@ func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
 		cur = next
 	}
 	return cur
+}
+
+func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
+	return lookupOrderedJSONPathParts(root, strings.Split(path, "."))
+}
+
+func lookupOrderedJSONProjectorPathValue(root query.Value, path string) (query.Value, error) {
+	parts, err := splitRowFieldProjectorPath(path)
+	if err != nil {
+		return query.Value{}, err
+	}
+	return lookupOrderedJSONPathParts(root, parts), nil
 }
 
 func anyToQueryValue(v any) query.Value {
@@ -2534,15 +2596,22 @@ func fillTupleFromScalarsForTx(
 	}
 	for i, s := range scalars {
 		if s.Kind == collections.ProjectedScalarOther {
-			tuple[i] = lookupOrderedJSONPathValue(root, paths[i])
+			v, err := lookupOrderedJSONProjectorPathValue(root, paths[i])
+			if err != nil {
+				return err
+			}
+			tuple[i] = v
 		}
 	}
 	return nil
 }
 
 func lookupBSONPathValue(root any, path string) (query.Value, error) {
+	parts, err := splitRowFieldProjectorPath(path)
+	if err != nil {
+		return query.Value{}, err
+	}
 	var cur any = root
-	parts := strings.Split(path, ".")
 	for _, p := range parts {
 		switch m := cur.(type) {
 		case bson.M:
@@ -3151,6 +3220,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, err
 	}
 	budget := newMemBudget(c.effectiveQueryOptsWithCtx(ctx))
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
@@ -3431,6 +3501,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
@@ -3466,7 +3537,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
 				joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
 			}
-			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning))
 			if err != nil {
 				return nil, err
 			}
@@ -3823,6 +3894,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
@@ -3843,7 +3915,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 		if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
 			joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
 		}
-		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning))
 		if err != nil {
 			return nil, err
 		}
@@ -7071,7 +7143,7 @@ func execUpdateInTx(
 				schemaColNames := collectionDeclaredColumnNames(meta)
 				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
 					isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil) {
-					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, nil)
+					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, nil, dmlNeedsRawBSON(stmt.Assignments, stmt.Where, nil))
 					if jErr != nil {
 						return 0, jErr
 					}
@@ -7177,7 +7249,7 @@ func execUpdateInTx(
 			defer releasePooledStmtRowLockTracker(lockTracker)
 		}
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(stmt.Assignments, stmt.Where, nil))
 		if err != nil {
 			return 0, err
 		}
@@ -8041,7 +8113,7 @@ func execDeleteInTx(
 			joinCtx = withMultiDMLOmitDoc(ctx)
 		}
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(nil, stmt.Where, nil))
 		if err != nil {
 			return 0, err
 		}
@@ -8274,6 +8346,7 @@ func evalMultiDMLJoinWithRCLock(
 	qOpts query.QueryOptions,
 	rcLock bool,
 	lockTracker *stmtRowLockTracker,
+	needRawBSON bool,
 ) (*multiDMLJoinResult, *memBudget, bool, error) {
 	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
@@ -8315,6 +8388,7 @@ func evalMultiDMLJoinWithRCLock(
 			evalCtx = withMultiDMLSkipRCLock(ctx)
 		}
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = needRawBSON || exprNeedsRawBSON(where)
 		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
 			if len(retainedIDChunks) > 0 && lockTracker != nil && lockTracker.len() > 0 {
@@ -8490,7 +8564,7 @@ func newTxWhereEvaluator(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" {
+		if path == "_doc" || path == query.PrimaryRawDocField || path == query.PrimaryRawBSONDocField {
 			needsDoc = true
 			return -1
 		}
@@ -8509,7 +8583,7 @@ func newTxWhereEvaluator(
 	docFmt := docFormatForTx(col, txMeta)
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -9180,37 +9254,65 @@ func escapeRowFieldProjectorPath(name string) string {
 	return b.String()
 }
 
-func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
-	dc := meta.Options.DocumentConstraints
-	if dc == nil || len(dc.Columns) == 0 {
-		return path
+func metaHasDeclaredColumn(meta collections.CollectionMeta, colName string) bool {
+	if colName == "" {
+		return false
 	}
-	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
-		return path
+	if rs := meta.Options.RowSchema; rs != nil {
+		for _, col := range rs.Columns {
+			if col.Name == colName {
+				return true
+			}
+		}
 	}
-	for _, col := range dc.Columns {
-		if col.Name == path {
-			return escapeRowFieldProjectorPath(path)
+	if dc := meta.Options.DocumentConstraints; dc != nil {
+		for _, col := range dc.Columns {
+			if col.Name == colName {
+				return true
+			}
 		}
 	}
 	if meta.Options.DeclaredColumns != nil {
-		for _, colName := range *meta.Options.DeclaredColumns {
-			if colName == path {
-				return escapeRowFieldProjectorPath(path)
+		for _, declared := range *meta.Options.DeclaredColumns {
+			if declared == colName {
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
+	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
+		return path
+	}
+	if metaHasDeclaredColumn(meta, path) {
+		return escapeRowFieldProjectorPath(path)
 	}
 	return path
 }
 
-func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
-	dc := meta.Options.DocumentConstraints
-	if dc == nil || len(dc.Columns) == 0 {
-		return paths
+func encodeProjectorSegments(segs []string) string {
+	if len(segs) == 0 {
+		return ""
 	}
+	if len(segs) == 1 {
+		return escapeRowFieldProjectorPath(segs[0])
+	}
+	var b strings.Builder
+	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(escapeRowFieldProjectorPath(seg))
+	}
+	return b.String()
+}
+
+func escapeLiteralProjectorPaths(paths []string) []string {
 	var escaped []string
 	for i, p := range paths {
-		e := escapeRowFieldProjectorPathForMeta(meta, p)
+		e := escapeRowFieldProjectorPath(p)
 		if e == p {
 			continue
 		}
@@ -9347,23 +9449,24 @@ func loadCollectionToMemTableInTx(
 			docColIdx = len(cols)
 			cols = append(cols, "_doc")
 		}
+		bsonDocColIdx := -1
+		if budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
+			bsonDocColIdx = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+		}
 
 		projPaths := make([]string, 0, len(cols))
 		projectorPaths := make([]string, 0, len(cols))
 		escapeLiteralNames := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 		colToProj := make([]int, len(cols))
 		for i, cn := range cols {
-			if cn == "_id" || cn == "_doc" {
+			if cn == "_id" || cn == "_doc" || i == bsonDocColIdx {
 				colToProj[i] = -1
 				continue
 			}
 			colToProj[i] = len(projPaths)
 			projPaths = append(projPaths, cn)
-			if escapeLiteralNames {
-				projectorPaths = append(projectorPaths, escapeRowFieldProjectorPath(cn))
-			} else {
-				projectorPaths = append(projectorPaths, cn)
-			}
+			projectorPaths = append(projectorPaths, escapeRowFieldProjectorPathForMeta(meta, cn))
 		}
 
 		var proj *collections.RowFieldProjector
@@ -9379,11 +9482,17 @@ func loadCollectionToMemTableInTx(
 		tuple := make([]query.Value, len(projPaths))
 
 		tbl := newMemTable(cols)
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
-		if docColIdx >= 0 || hideSyntheticID {
+		if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
+				tbl.markSyntheticDocSlot(docColIdx)
+			}
+			if bsonDocColIdx >= 0 {
+				tbl.hidden[bsonDocColIdx] = true
+				tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -9406,14 +9515,14 @@ func loadCollectionToMemTableInTx(
 			}
 			if len(projPaths) > 0 {
 				if isStaged {
-					if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractJSONFieldsForTx(rawJSON, projectorPaths, meta.Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				} else if proj != nil {
 					if _, err := proj.Extract(rec.Document, scalars); err != nil {
 						return false, err
 					}
-					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
+					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projectorPaths, scalars, tuple); err != nil {
 						return false, err
 					}
 					if meta.Options.RowSchema != nil {
@@ -9422,7 +9531,7 @@ func loadCollectionToMemTableInTx(
 						}
 					}
 				} else {
-					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projectorPaths, meta.Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -9433,6 +9542,12 @@ func loadCollectionToMemTableInTx(
 					row[i] = query.StringValue(string(rec.ID))
 				} else if cn == "_doc" {
 					row[i] = docVal
+				} else if i == bsonDocColIdx {
+					if len(rec.Document) > 0 {
+						row[i] = rawBSONDocBytesValue(rec.Document)
+					} else {
+						row[i] = query.NullValue()
+					}
 				} else {
 					v := tuple[colToProj[i]]
 					if v.Kind == query.KindMissing {
@@ -9464,6 +9579,11 @@ func loadCollectionToMemTableInTx(
 	var docFields []map[string]query.Value
 	var docIDs []string
 	var docPayloads []query.Value
+	var docBSONObjs []query.Value
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
+		docBSONObjs = make([]query.Value, 0)
+	}
 
 	decodeJSONFields := func(raw []byte) map[string]query.Value {
 		if len(raw) == 0 {
@@ -9512,6 +9632,9 @@ func loadCollectionToMemTableInTx(
 			fields = decodeJSONFields(raw)
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
+		if wantRawBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
@@ -9521,6 +9644,13 @@ func loadCollectionToMemTableInTx(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return false, err
+		}
+		if wantRawBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(rec.ID))
 		docFields = append(docFields, fields)
@@ -9537,15 +9667,27 @@ func loadCollectionToMemTableInTx(
 		sort.Strings(cols[1:])
 	}
 
-	docColIdx := -1
+	docColIdx := len(cols)
 	if _, hasDoc := colSet["_doc"]; !hasDoc {
-		docColIdx = len(cols)
 		cols = append(cols, "_doc")
+	} else {
+		// Preserve the stored "_doc" field as a visible column and carry the
+		// full raw document payload in a separate hidden synthetic slot.
+		cols = append(cols, memTableRawDocCol)
+	}
+	bsonDocColIdx := -1
+	if wantRawBSON {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
 	}
 	tbl := newMemTable(cols)
-	if docColIdx >= 0 {
-		tbl.hidden = make([]bool, len(cols))
-		tbl.hidden[docColIdx] = true
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
+	tbl.hidden = make([]bool, len(cols))
+	tbl.hidden[docColIdx] = true
+	tbl.markSyntheticDocSlot(docColIdx)
+	if bsonDocColIdx >= 0 {
+		tbl.hidden[bsonDocColIdx] = true
+		tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
@@ -9558,6 +9700,8 @@ func loadCollectionToMemTableInTx(
 		for cIdx := 1; cIdx < len(cols); cIdx++ {
 			if cIdx == docColIdx {
 				row[cIdx] = docPayloads[i]
+			} else if cIdx == bsonDocColIdx {
+				row[cIdx] = docBSONObjs[i]
 			} else if val, ok := fields[cols[cIdx]]; ok {
 				row[cIdx] = val
 			} else {
@@ -11279,7 +11423,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			stagedRaw, hasStaged = lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, pointID)
 		}
 		if hasStaged {
-			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, txMeta.Options.RowSchema, nonIDVals); err != nil {
+			if err := extractJSONFieldsForTx(stagedRaw, escapeLiteralProjectorPaths(nonIDCols), txMeta.Options.RowSchema, nonIDVals); err != nil {
 				releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 				return nil, nil, nil, true, err
 			}
@@ -11305,7 +11449,8 @@ func tryExecuteDirectPKPointSelectInTx(
 					nonIDVals[j] = query.ValueFromProjectedScalar(scalars[j])
 				}
 			} else {
-				proj, perr := col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, nonIDCols), collections.RowFieldProjectorOptions{})
+				projCols := escapeLiteralProjectorPaths(nonIDCols)
+				proj, perr := col.NewRowFieldProjector(projCols, collections.RowFieldProjectorOptions{})
 				if perr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, perr
@@ -11316,7 +11461,7 @@ func tryExecuteDirectPKPointSelectInTx(
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, xerr
 				}
-				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, nonIDCols, scalars, nonIDVals); ferr != nil {
+				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, projCols, scalars, nonIDVals); ferr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, ferr
 				}
@@ -11537,7 +11682,7 @@ func executeSelectInTxCoreWithMeta(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" {
+		if path == "_doc" || path == query.PrimaryRawDocField || path == query.PrimaryRawBSONDocField {
 			needsDoc = true
 			return -1
 		}
@@ -11674,7 +11819,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -12844,6 +12989,19 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			}
 			a.best = owned
 		}
+	case query.AggFirst:
+		if a.hasVal || v.IsNullOrMissing() {
+			return nil
+		}
+		if memUsed != nil {
+			addBytes := query.ValueApproxBytes(v)
+			if maxMem > 0 && *memUsed+addBytes > maxMem {
+				return query.ErrMemoryLimitExceeded
+			}
+			*memUsed += addBytes
+		}
+		a.hasVal = true
+		a.best = query.CloneValueOwned(v)
 	}
 	return nil
 }
@@ -12882,7 +13040,7 @@ func (a *txAggAccum) result() query.Value {
 			return query.Float64Value(f / float64(a.count))
 		}
 		return query.Float64Value(float64(a.sumInt) / float64(a.count))
-	case query.AggMin, query.AggMax:
+	case query.AggMin, query.AggMax, query.AggFirst:
 		if !a.hasVal {
 			return query.NullValue()
 		}
@@ -12977,7 +13135,7 @@ func executeGroupedSelectInTx(
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
 		var err error
-		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

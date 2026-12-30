@@ -3,6 +3,7 @@ package template
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/bits"
 )
 
@@ -18,6 +19,7 @@ const (
 
 var (
 	ErrCorrupt         = errors.New("template: corrupt payload")
+	ErrDecodedTooLarge = fmt.Errorf("%w: decoded payload exceeds MaxDecodedBytes", ErrCorrupt)
 	ErrMissingTemplate = errors.New("template: missing template")
 )
 
@@ -161,7 +163,7 @@ func DecodePayloadAppend(dst, payload []byte, lookup func(id uint64) (TemplateDe
 		}
 		decodedLen := len(def.Base)
 		if opts.MaxDecodedBytes > 0 && decodedLen > opts.MaxDecodedBytes {
-			return fail(ErrCorrupt)
+			return fail(ErrDecodedTooLarge)
 		}
 		outStart := len(dst)
 		dst = grow(dst, decodedLen)
@@ -328,7 +330,7 @@ func DecodePayloadAppend(dst, payload []byte, lookup func(id uint64) (TemplateDe
 		}
 		gapLen := int(gapLen64)
 		if maxDecoded > 0 && decodedBytes+gapLen > maxDecoded {
-			return fail(ErrCorrupt)
+			return fail(ErrDecodedTooLarge)
 		}
 		oldLen := len(dst)
 		dst = grow(dst, gapLen)
@@ -339,7 +341,7 @@ func DecodePayloadAppend(dst, payload []byte, lookup func(id uint64) (TemplateDe
 		if i < len(anchors) {
 			a := anchors[i]
 			if maxDecoded > 0 && decodedBytes+len(a) > maxDecoded {
-				return fail(ErrCorrupt)
+				return fail(ErrDecodedTooLarge)
 			}
 			oldLen = len(dst)
 			dst = grow(dst, len(a))

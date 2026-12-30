@@ -2566,6 +2566,9 @@ func canStreamSelectRows(cs *CompiledSelect) bool {
 		cs.PostLimit > 0 || cs.PostOffset > 0 || len(cs.JoinExtracts) > 0 || cs.DocColIdx >= 0 {
 		return false
 	}
+	if cs.Plan != nil && cs.Plan.ScanNeedsRawDoc() && cs.Plan.Explain().Route == query.RouteIndexedRowScan {
+		return false
+	}
 	for _, asText := range cs.AsTextCols {
 		if asText {
 			return false

@@ -2831,6 +2831,400 @@ func templateV1StoredDocumentJSON(raw []byte, resolver templateV1Resolver) ([]by
 	return appendTemplateV1StoredDocumentJSON(dst, raw, resolver)
 }
 
+func jsonQuotedStringLen(s string) int64 {
+	total := int64(2) // surrounding quotes
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if templateV1JSONHTMLSafeSet[b] {
+				total++
+			} else {
+				switch b {
+				case '\\', '"', '\b', '\f', '\n', '\r', '\t':
+					total += 2
+				default:
+					total += 6
+				}
+			}
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if (c == utf8.RuneError && size == 1) || c == '\u2028' || c == '\u2029' {
+			total += 6
+		} else {
+			total += int64(size)
+		}
+		i += size
+	}
+	return total
+}
+
+func jsonQuotedBytesLen(s []byte) int64 {
+	n := len(s)
+	i := 0
+	for i+4 <= n {
+		b0, b1, b2, b3 := s[i], s[i+1], s[i+2], s[i+3]
+		if (b0|b1|b2|b3) < utf8.RuneSelf &&
+			templateV1JSONHTMLSafeSet[b0] &&
+			templateV1JSONHTMLSafeSet[b1] &&
+			templateV1JSONHTMLSafeSet[b2] &&
+			templateV1JSONHTMLSafeSet[b3] {
+			i += 4
+			continue
+		}
+		break
+	}
+	for i < n {
+		b := s[i]
+		if b < utf8.RuneSelf && templateV1JSONHTMLSafeSet[b] {
+			i++
+			continue
+		}
+		break
+	}
+	if i == n {
+		return int64(n) + 2
+	}
+	total := int64(i) + 2
+	for i < n {
+		if b := s[i]; b < utf8.RuneSelf {
+			if templateV1JSONHTMLSafeSet[b] {
+				total++
+			} else {
+				switch b {
+				case '\\', '"', '\b', '\f', '\n', '\r', '\t':
+					total += 2
+				default:
+					total += 6
+				}
+			}
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRune(s[i:])
+		if (c == utf8.RuneError && size == 1) || c == '\u2028' || c == '\u2029' {
+			total += 6
+		} else {
+			total += int64(size)
+		}
+		i += size
+	}
+	return total
+}
+
+func addJSONLenChecked(total *int64, delta, maxBytes int64) error {
+	if delta < 0 || *total > math.MaxInt64-delta {
+		return ErrIndexedRawDocBudgetExceeded
+	}
+	*total += delta
+	if maxBytes > 0 && *total > maxBytes {
+		return ErrIndexedRawDocBudgetExceeded
+	}
+	return nil
+}
+
+// templateV1StoredDocumentJSONLen computes the exact byte length that
+// appendTemplateV1StoredDocumentJSON will emit for raw without allocating an
+// output buffer. When maxBytes > 0 and the running length exceeds maxBytes, it
+// aborts immediately with ErrIndexedRawDocBudgetExceeded.
+func templateV1StoredDocumentJSONLen(raw []byte, resolver templateV1Resolver, maxBytes int64) (int64, error) {
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	if root.slotted {
+		if err := measureTemplateV1SlottedObjectFieldsJSON(root.templateID, root.values, root.wide, resolver, &total, maxBytes); err != nil {
+			return 0, err
+		}
+		return total, nil
+	}
+	pos := 0
+	if err := measureTemplateV1ObjectFieldsJSON(root.templateID, root.values, &pos, resolver, &total, maxBytes); err != nil {
+		return 0, err
+	}
+	if pos != len(root.values) {
+		return 0, errors.New("collections: trailing template-v1 object values")
+	}
+	return total, nil
+}
+
+func measureTemplateV1ObjectFieldsJSON(id uint64, raw []byte, pos *int, resolver templateV1Resolver, total *int64, maxBytes int64) error {
+	if resolver == nil {
+		return errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(id)
+	if err != nil {
+		return err
+	}
+	if len(tpl.fields) == 0 {
+		return addJSONLenChecked(total, 2, maxBytes)
+	}
+	if len(tpl.jsonFieldPrefixes) == len(tpl.fields) {
+		for i, prefix := range tpl.jsonFieldPrefixes {
+			if err := addJSONLenChecked(total, int64(len(prefix)), maxBytes); err != nil {
+				return err
+			}
+			if err := measureTemplateV1ValueJSON(raw, pos, resolver, total, maxBytes); err != nil {
+				if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+					return err
+				}
+				return fmt.Errorf("collections: template-v1 field %q: %w", tpl.fields[i], err)
+			}
+		}
+		return addJSONLenChecked(total, 1, maxBytes)
+	}
+	if err := addJSONLenChecked(total, 1, maxBytes); err != nil {
+		return err
+	}
+	for i, field := range tpl.fields {
+		extra := jsonQuotedStringLen(field) + 1 // key + ':'
+		if i > 0 {
+			extra++ // ','
+		}
+		if err := addJSONLenChecked(total, extra, maxBytes); err != nil {
+			return err
+		}
+		if err := measureTemplateV1ValueJSON(raw, pos, resolver, total, maxBytes); err != nil {
+			if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+				return err
+			}
+			return fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+		}
+	}
+	return addJSONLenChecked(total, 1, maxBytes)
+}
+
+func measureTemplateV1SlottedObjectFieldsJSON(id uint64, body []byte, wide bool, resolver templateV1Resolver, total *int64, maxBytes int64) error {
+	if resolver == nil {
+		return errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(id)
+	if err != nil {
+		return err
+	}
+	table, fieldValues, err := td1sSplitSlottedBody(body, wide, len(tpl.fields))
+	if err != nil {
+		return err
+	}
+	if err := td1sValidateOffsets(table, fieldValues, wide, len(tpl.fields)); err != nil {
+		return err
+	}
+	if len(tpl.fields) == 0 {
+		if len(fieldValues) != 0 {
+			return errors.New("collections: trailing template-v1 object values")
+		}
+		return addJSONLenChecked(total, 2, maxBytes)
+	}
+	pos := 0
+	if len(tpl.jsonFieldPrefixes) == len(tpl.fields) {
+		for i, prefix := range tpl.jsonFieldPrefixes {
+			if i > 0 && pos != td1sReadOffset(table, wide, i-1) {
+				return errors.New("collections: malformed slotted template-v1 offset table")
+			}
+			if err := addJSONLenChecked(total, int64(len(prefix)), maxBytes); err != nil {
+				return err
+			}
+			if err := measureTemplateV1ValueJSON(fieldValues, &pos, resolver, total, maxBytes); err != nil {
+				if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+					return err
+				}
+				return fmt.Errorf("collections: template-v1 field %q: %w", tpl.fields[i], err)
+			}
+		}
+	} else {
+		if err := addJSONLenChecked(total, 1, maxBytes); err != nil {
+			return err
+		}
+		for i, field := range tpl.fields {
+			extra := jsonQuotedStringLen(field) + 1
+			if i > 0 {
+				if pos != td1sReadOffset(table, wide, i-1) {
+					return errors.New("collections: malformed slotted template-v1 offset table")
+				}
+				extra++
+			}
+			if err := addJSONLenChecked(total, extra, maxBytes); err != nil {
+				return err
+			}
+			if err := measureTemplateV1ValueJSON(fieldValues, &pos, resolver, total, maxBytes); err != nil {
+				if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+					return err
+				}
+				return fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			}
+		}
+	}
+	if pos != len(fieldValues) {
+		return errors.New("collections: trailing template-v1 object values")
+	}
+	return addJSONLenChecked(total, 1, maxBytes)
+}
+
+func measureTemplateV1ValueJSON(raw []byte, pos *int, resolver templateV1Resolver, total *int64, maxBytes int64) error {
+	if pos == nil || *pos >= len(raw) {
+		return errors.New("collections: malformed template-v1 value")
+	}
+	p := *pos
+	kind := raw[p]
+	p++
+	*pos = p
+	switch kind {
+	case templateV1KindNull, templateV1KindTrue:
+		return addJSONLenChecked(total, 4, maxBytes)
+	case templateV1KindFalse:
+		return addJSONLenChecked(total, 5, maxBytes)
+	case templateV1KindFloat64:
+		if len(raw)-p < 8 {
+			return errors.New("collections: malformed template-v1 number")
+		}
+		v := math.Float64frombits(binary.BigEndian.Uint64(raw[p:]))
+		*pos = p + 8
+		var buf [64]byte
+		out, err := appendTemplateV1Float64JSON(buf[:0], v)
+		if err != nil {
+			return err
+		}
+		return addJSONLenChecked(total, int64(len(out)), maxBytes)
+	case templateV1KindInt64:
+		if len(raw)-p < 8 {
+			return errors.New("collections: malformed template-v1 int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(raw[p:]))
+		*pos = p + 8
+		var buf [32]byte
+		out := strconv.AppendInt(buf[:0], v, 10)
+		return addJSONLenChecked(total, int64(len(out)), maxBytes)
+	case templateV1KindUint64:
+		if len(raw)-p < 8 {
+			return errors.New("collections: malformed template-v1 uint64")
+		}
+		v := binary.LittleEndian.Uint64(raw[p:])
+		*pos = p + 8
+		var buf [32]byte
+		out := strconv.AppendUint(buf[:0], v, 10)
+		return addJSONLenChecked(total, int64(len(out)), maxBytes)
+	case templateV1KindBytes:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return errors.New("collections: malformed template-v1 bytes")
+		}
+		*pos = p + int(n)
+		return addJSONLenChecked(total, 2+int64(base64.StdEncoding.EncodedLen(int(n))), maxBytes)
+	case templateV1KindJSONNumber:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return errors.New("collections: malformed template-v1 JSON number")
+		}
+		valueEnd := p + int(n)
+		numBytes := raw[p:valueEnd]
+		*pos = valueEnd
+		if len(numBytes) == 0 {
+			return errors.New("collections: empty template-v1 JSON number")
+		}
+		if !isValidTemplateV1JSONNumber(numBytes) {
+			return fmt.Errorf("collections: invalid template-v1 JSON number %q", string(numBytes))
+		}
+		return addJSONLenChecked(total, int64(len(numBytes)), maxBytes)
+	case templateV1KindString:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return errors.New("collections: malformed template-v1 string")
+		}
+		valueEnd := p + int(n)
+		strBytes := raw[p:valueEnd]
+		*pos = valueEnd
+		return addJSONLenChecked(total, jsonQuotedBytesLen(strBytes), maxBytes)
+	case templateV1KindArray:
+		var count uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			count = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			count, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return err
+		}
+		if err := addJSONLenChecked(total, 1, maxBytes); err != nil {
+			return err
+		}
+		for i := uint64(0); i < count; i++ {
+			if i > 0 {
+				if err := addJSONLenChecked(total, 1, maxBytes); err != nil {
+					return err
+				}
+			}
+			if err := measureTemplateV1ValueJSON(raw, pos, resolver, total, maxBytes); err != nil {
+				return err
+			}
+		}
+		return addJSONLenChecked(total, 1, maxBytes)
+	case templateV1KindObject:
+		var id uint64
+		if p < len(raw) && raw[p] > 0 && raw[p] < 0x80 {
+			id = uint64(raw[p])
+			*pos = p + 1
+		} else {
+			var err error
+			id, err = readTemplateV1TemplateID(raw, pos)
+			if err != nil {
+				return fmt.Errorf("collections: malformed template-v1 object: %w", err)
+			}
+		}
+		return measureTemplateV1ObjectFieldsJSON(id, raw, pos, resolver, total, maxBytes)
+	case templateV1KindSlottedObject:
+		ref, err := td1sReadStoredSlottedObject(raw, pos)
+		if err != nil {
+			return err
+		}
+		return measureTemplateV1SlottedObjectFieldsJSON(ref.templateID, ref.values, ref.wide, resolver, total, maxBytes)
+	default:
+		return fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
+	}
+}
+
 func templateV1StoredDocumentObject(raw []byte, resolver templateV1Resolver) (map[string]any, error) {
 	root, err := parseTemplateV1StoredDocument(raw)
 	if err != nil {

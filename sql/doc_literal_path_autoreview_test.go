@@ -4738,5 +4738,149 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if !bytes.Equal(delUnqualBin, wantBin) || !bytes.Equal(delAliasBin, wantBin) {
 			t.Fatalf("DELETE AS t RETURNING binary mismatch: unqual=%x alias=%x want=%x", delUnqualBin, delAliasBin, wantBin)
 		}
+
+		// 8. Three-part nested _doc paths (payload.t._doc and l.r._doc) must NOT
+		//    be rebound to table t's or join alias r's raw BSON slot.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_nested_doc",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_nested_doc: %v", err)
+		}
+		nestedCol, err := mgr.OpenCollection("ar_bson_nested_doc")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_nested_doc: %v", err)
+		}
+		nestedRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "n", Value: int64(1)},
+			{Key: "x", Value: int64(10)},
+			{Key: "_doc", Value: bson.D{{Key: "x", Value: int64(20)}}},
+			{Key: "payload", Value: bson.D{{Key: "t", Value: bson.D{{Key: "_doc", Value: bson.D{{Key: "n", Value: int64(9)}}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal nestedRaw: %v", err)
+		}
+		if _, err := nestedCol.Insert([]byte("n1"), nestedRaw); err != nil {
+			t.Fatalf("insert n1: %v", err)
+		}
+		var gotNestedN, gotRN int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(payload.t._doc, '$.n'), ROW_NUMBER() OVER () FROM ar_bson_nested_doc AS t`).Scan(&gotNestedN, &gotRN); err != nil {
+			t.Fatalf("window JSON_EXTRACT(payload.t._doc, '$.n'): %v", err)
+		}
+		if gotNestedN != 9 {
+			t.Fatalf("JSON_EXTRACT(payload.t._doc, '$.n') = %d, want 9 (must not rebind to t._doc)", gotNestedN)
+		}
+		// Conflicting stored _doc field: qualified t._doc must read whole document
+		// (x=10) in both streaming and window-forced materialized queries.
+		var streamQualX, matQualX int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(t._doc, '$.x') FROM ar_bson_nested_doc AS t`).Scan(&streamQualX); err != nil {
+			t.Fatalf("streaming JSON_EXTRACT(t._doc, '$.x'): %v", err)
+		}
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(t._doc, '$.x'), ROW_NUMBER() OVER () FROM ar_bson_nested_doc AS t`).Scan(&matQualX, &gotRN); err != nil {
+			t.Fatalf("materialized JSON_EXTRACT(t._doc, '$.x'): %v", err)
+		}
+		if streamQualX != 10 || matQualX != 10 {
+			t.Fatalf("qualified t._doc $.x mismatch: stream=%d mat=%d want=10", streamQualX, matQualX)
+		}
+
+		// Join case: l.r._doc must read nested r._doc on l (x=77), NOT BSON source r (x=10),
+		// in both materialized SELECT and UPDATE ... FROM.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_join_left_nested",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_join_left_nested: %v", err)
+		}
+		leftNestedCol, err := mgr.OpenCollection("ar_join_left_nested")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_join_left_nested: %v", err)
+		}
+		if _, err := leftNestedCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":1,"out":0,"r":{"_doc":{"x":77}}}`)); err != nil {
+			t.Fatalf("insert l1: %v", err)
+		}
+		var joinNestedX int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(l.r._doc, '$.x'), ROW_NUMBER() OVER () FROM ar_join_left_nested AS l INNER JOIN ar_bson_nested_doc AS r ON l.fk = r.id`).Scan(&joinNestedX, &gotRN); err != nil {
+			t.Fatalf("join window JSON_EXTRACT(l.r._doc, '$.x'): %v", err)
+		}
+		if joinNestedX != 77 {
+			t.Fatalf("join JSON_EXTRACT(l.r._doc, '$.x') = %d, want 77", joinNestedX)
+		}
+		if _, err := db.Exec(`UPDATE ar_join_left_nested AS l SET out = JSON_EXTRACT(l.r._doc, '$.x') FROM ar_bson_nested_doc AS r WHERE l.fk = r.id AND JSON_EXTRACT(l.r._doc, '$.x') = 77`); err != nil {
+			t.Fatalf("UPDATE FROM JSON_EXTRACT(l.r._doc, '$.x'): %v", err)
+		}
+		var gotOut int64
+		if err := db.QueryRow(`SELECT out FROM ar_join_left_nested WHERE id = 1`).Scan(&gotOut); err != nil {
+			t.Fatalf("SELECT out after UPDATE FROM: %v", err)
+		}
+		if gotOut != 77 {
+			t.Fatalf("UPDATE FROM wrote out=%d, want 77", gotOut)
+		}
+
+		// 9. GROUP BY _doc on BSON must preserve native binary bytes and exact uint64
+		//    Decimal128 values identically to ungrouped SELECT.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_grp",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_grp: %v", err)
+		}
+		grpCol, err := mgr.OpenCollection("ar_bson_grp")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_grp: %v", err)
+		}
+		grpRaw, err := bson.Marshal(bson.D{
+			{Key: "status", Value: "active"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: wantBin}},
+			{Key: "u64", Value: u64Dec},
+		})
+		if err != nil {
+			t.Fatalf("marshal grpRaw: %v", err)
+		}
+		if _, err := grpCol.Insert([]byte("g1"), grpRaw); err != nil {
+			t.Fatalf("insert g1: %v", err)
+		}
+		if _, err := grpCol.Insert([]byte("g2"), grpRaw); err != nil {
+			t.Fatalf("insert g2: %v", err)
+		}
+		var grpBin []byte
+		var grpU64 uint64
+		var grpCnt int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.bin'), JSON_EXTRACT(_doc, '$.u64'), COUNT(*) FROM ar_bson_grp GROUP BY _doc`).Scan(&grpBin, &grpU64, &grpCnt); err != nil {
+			t.Fatalf("GROUP BY _doc BSON native extraction: %v", err)
+		}
+		if !bytes.Equal(grpBin, wantBin) || grpU64 != 9223372036854775809 || grpCnt != 2 {
+			t.Fatalf("GROUP BY _doc BSON mismatch: bin=%x u64=%d cnt=%d", grpBin, grpU64, grpCnt)
+		}
+
+		// 10. Scalar index pushdown on BSON must stay eligible for both independent
+		//     indexed conjuncts alongside raw BSON JSON_EXTRACT and compatible
+		//     simple BSON JSON_EXTRACT equality filters.
+		if _, err := db.Exec(`CREATE INDEX idx_ar_bson_grp_status ON ar_bson_grp (status)`); err != nil {
+			t.Fatalf("CREATE INDEX idx_ar_bson_grp_status: %v", err)
+		}
+		var eng, route, idxs, preds, notes string
+		if err := db.QueryRow(`EXPLAIN SELECT COUNT(*) FROM ar_bson_grp WHERE status = 'active' AND JSON_EXTRACT(_doc, '$.bin') = $1`, wantBin).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+			t.Fatalf("EXPLAIN BSON indexed conjunct + raw JSON_EXTRACT: %v", err)
+		}
+		if !strings.Contains(idxs, "idx_ar_bson_grp_status") {
+			t.Fatalf("expected index idx_ar_bson_grp_status for independent conjunct alongside raw BSON JSON_EXTRACT, got EXPLAIN route=%q idxs=%q preds=%q notes=%q", route, idxs, preds, notes)
+		}
+		if err := db.QueryRow(`EXPLAIN SELECT COUNT(*) FROM ar_bson_grp WHERE JSON_EXTRACT(_doc, '$.status') = 'active'`).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+			t.Fatalf("EXPLAIN BSON direct JSON_EXTRACT indexed equality: %v", err)
+		}
+		if !strings.Contains(idxs, "idx_ar_bson_grp_status") {
+			t.Fatalf("expected index idx_ar_bson_grp_status for simple BSON JSON_EXTRACT equality, got EXPLAIN route=%q idxs=%q preds=%q notes=%q", route, idxs, preds, notes)
+		}
+		var cntConj, cntDirect int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar_bson_grp WHERE status = 'active' AND JSON_EXTRACT(_doc, '$.bin') = $1`, wantBin).Scan(&cntConj); err != nil {
+			t.Fatalf("SELECT BSON indexed conjunct + raw JSON_EXTRACT: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar_bson_grp WHERE JSON_EXTRACT(_doc, '$.status') = 'active'`).Scan(&cntDirect); err != nil {
+			t.Fatalf("SELECT BSON direct JSON_EXTRACT indexed equality: %v", err)
+		}
+		if cntConj != 2 || cntDirect != 2 {
+			t.Fatalf("indexed BSON JSON_EXTRACT counts = (%d, %d), want (2, 2)", cntConj, cntDirect)
+		}
 	})
 }

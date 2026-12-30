@@ -1087,6 +1087,32 @@ func isMetadataField(path string) bool {
 	return path == "_id" || path == "_score" || path == "_doc" || path == PrimaryRawDocField || path == PrimaryRawBSONDocField
 }
 
+func extractRawDocSimpleJSONPath(e *Expr, params []Value) (string, bool) {
+	if e == nil || e.Kind != ExprFunc || e.FuncName != "JSON_EXTRACT" || len(e.Args) != 2 {
+		return "", false
+	}
+	if e.Args[0] == nil || e.Args[0].Kind != ExprFieldRef || e.Args[0].Path != PrimaryRawDocField {
+		return "", false
+	}
+	pv, ok := resolveLiteralOrParam(e.Args[1], params)
+	if !ok || pv.Kind != KindString {
+		return "", false
+	}
+	p := strings.TrimSpace(pv.AsString())
+	if strings.HasPrefix(p, "$.") {
+		p = p[2:]
+	} else if strings.HasPrefix(p, "$") {
+		return "", false
+	}
+	if p == "" || strings.ContainsAny(p, "[]*\"'\\") || strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".") || strings.Contains(p, "..") {
+		return "", false
+	}
+	if isMetadataField(p) {
+		return "", false
+	}
+	return p, true
+}
+
 func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
 	if e == nil {
 		return nil, false
@@ -1110,20 +1136,40 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 					return []fieldConstraint{{field: e.Right.Path, op: flipComparisonOp(e.BinOp), val: v}}, false
 				}
 			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Left, params); ok {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && !v.IsNullOrMissing() {
+					return []fieldConstraint{{field: field, op: e.BinOp, val: v}}, true
+				}
+			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Right, params); ok {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && !v.IsNullOrMissing() {
+					return []fieldConstraint{{field: field, op: flipComparisonOp(e.BinOp), val: v}}, true
+				}
+			}
 		}
 		return nil, true
 
 	case ExprInList:
-		if !e.Negated && e.Child != nil && e.Child.Kind == ExprFieldRef && !isMetadataField(e.Child.Path) && len(e.List) > 0 {
-			allNonNull := true
-			for _, v := range e.List {
-				if v.IsNullOrMissing() {
-					allNonNull = false
-					break
-				}
+		if !e.Negated && e.Child != nil && len(e.List) > 0 {
+			field := ""
+			fromRawDoc := false
+			if e.Child.Kind == ExprFieldRef && !isMetadataField(e.Child.Path) {
+				field = e.Child.Path
+			} else if f, ok := extractRawDocSimpleJSONPath(e.Child, params); ok {
+				field = f
+				fromRawDoc = true
 			}
-			if allNonNull {
-				return []fieldConstraint{{field: e.Child.Path, isIn: true, inVals: e.List}}, false
+			if field != "" {
+				allNonNull := true
+				for _, v := range e.List {
+					if v.IsNullOrMissing() {
+						allNonNull = false
+						break
+					}
+				}
+				if allNonNull {
+					return []fieldConstraint{{field: field, isIn: true, inVals: e.List}}, fromRawDoc
+				}
 			}
 		}
 		return nil, true
@@ -1284,11 +1330,11 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		cp.indexResidual = cp.plan.Filter != nil
 		return
 	}
-	if exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
-		cp.indexResidual = true
-		return
-	}
+	needsFullDoc := exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params)
 	constraints, residual := extractConjunctiveConstraints(cp.plan.Filter, cp.opts.Params)
+	if needsFullDoc {
+		residual = true
+	}
 	if len(constraints) == 0 {
 		cp.indexResidual = true
 		return

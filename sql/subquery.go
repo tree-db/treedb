@@ -1604,6 +1604,45 @@ func (t *memTable) resolveSyntheticBSONDocSlot(prefix string) (int, bool) {
 	return -1, false
 }
 
+func (t *memTable) resolveQualifiedSyntheticBSONDocSlot(id *IdentExpr) (int, bool) {
+	if t == nil || id == nil || len(id.Parts) < 2 || id.Parts[len(id.Parts)-1] != "_doc" || len(t.syntheticBSONDocSlots) == 0 {
+		return -1, false
+	}
+	switch len(id.Parts) {
+	case 2:
+		prefix := id.Parts[0]
+		if t.hasSyntheticDocSlot(prefix) {
+			return t.resolveSyntheticBSONDocSlot(prefix)
+		}
+		return -1, false
+	case 3:
+		schemaQual := id.Parts[0] + "." + id.Parts[1]
+		if t.schemaQualSources[schemaQual] {
+			if t.hasSyntheticDocSlot(schemaQual) {
+				if slot, ok := t.resolveSyntheticBSONDocSlot(schemaQual); ok {
+					return slot, true
+				}
+			}
+			if t.hasSyntheticDocSlot(id.Parts[1]) {
+				return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+			}
+			return -1, false
+		}
+		if strings.EqualFold(id.Parts[0], "public") &&
+			!t.rootAliases[id.Parts[0]] &&
+			!t.rootAliases["public"] &&
+			!t.hasVisibleSource(id.Parts[0]) &&
+			t.hasVisibleSource(id.Parts[1]) {
+			if _, hasCol := t.colIndex[id.Parts[0]]; !hasCol && t.hasSyntheticDocSlot(id.Parts[1]) {
+				return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+			}
+		}
+		return -1, false
+	default:
+		return -1, false
+	}
+}
+
 func rawBSONDocBytesValue(raw []byte) query.Value {
 	if len(raw) == 0 {
 		return query.NullValue()
@@ -9016,18 +9055,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			if tbl != nil {
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
-					prefix := strings.Join(id.Parts[:len(id.Parts)-1], ".")
-					if !tbl.hasSyntheticDocSlot(prefix) && len(id.Parts) == 3 {
-						prefix = id.Parts[1]
-					}
-					if tbl.hasSyntheticDocSlot(prefix) {
-						if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(prefix); ok {
-							a1, err := lowerExprForMem(n.Args[1], tbl, params)
-							if err != nil {
-								return nil, err
-							}
-							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+					if bsonSlot, ok := tbl.resolveQualifiedSyntheticBSONDocSlot(id); ok {
+						a1, err := lowerExprForMem(n.Args[1], tbl, params)
+						if err != nil {
+							return nil, err
 						}
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
 					}
 				}
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {

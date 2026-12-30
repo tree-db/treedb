@@ -247,34 +247,35 @@ type selectCompiler struct {
 	aggs     []query.AggSpec
 	aggIndex map[string]string // canonical key -> synthetic agg column name
 
-	limitZero                bool
-	postDistinct             bool
-	postLimit                int
-	postOffset               int
-	joinNeedsFullObj         bool
-	joinNeedsRawDoc          bool
-	joinRawDocFull           bool
-	joinRawDocFields         []string
-	joinRawDocFieldsSeen     map[string]struct{}
-	joinGroupNeedsRawDoc     bool
-	joinRawDocName           string
-	joinNeedsRawBSONDoc      bool
-	joinGroupNeedsRawBSONDoc bool
-	joinRawBSONDocName       string
-	joinFieldsNeeded         []string
-	joinFieldsSeen           map[string]struct{}
-	joinExtracts             []joinFieldExtract
-	asTextCols               []bool
-	asPGArrayCols            []bool
-	asJSONBCols              []bool
-	decodedJSONCols          []bool
-	outColumns               []string
-	outColExprs              []*query.Expr
-	outColIsVecDist          []bool
-	aliasIsVecDist           map[string]bool
-	docColIdx                int
-	aliasToExpr              map[string]*query.Expr
-	ambiguousSelectAlias     map[string]bool
+	limitZero                   bool
+	postDistinct                bool
+	postLimit                   int
+	postOffset                  int
+	joinNeedsFullObj            bool
+	joinNeedsRawDoc             bool
+	joinRawDocFull              bool
+	joinRawDocFields            []string
+	joinRawDocFieldsSeen        map[string]struct{}
+	joinGroupNeedsRawDoc        bool
+	joinRawDocName              string
+	joinNeedsRawBSONDoc         bool
+	joinGroupNeedsRawBSONDoc    bool
+	joinRawBSONDocName          string
+	primaryGroupNeedsRawBSONDoc bool
+	joinFieldsNeeded            []string
+	joinFieldsSeen              map[string]struct{}
+	joinExtracts                []joinFieldExtract
+	asTextCols                  []bool
+	asPGArrayCols               []bool
+	asJSONBCols                 []bool
+	decodedJSONCols             []bool
+	outColumns                  []string
+	outColExprs                 []*query.Expr
+	outColIsVecDist             []bool
+	aliasIsVecDist              map[string]bool
+	docColIdx                   int
+	aliasToExpr                 map[string]*query.Expr
+	ambiguousSelectAlias        map[string]bool
 }
 
 func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
@@ -850,6 +851,23 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					Expr: query.Field(rawBSONAlias),
 				})
 			}
+		}
+	}
+	if c.primaryGroupNeedsRawBSONDoc && plan.GroupBy != nil {
+		rawBSONAlias := c.primaryRawBSONDocAlias()
+		hasRawAgg := false
+		for _, agg := range plan.GroupBy.Aggs {
+			if agg.Name == rawBSONAlias {
+				hasRawAgg = true
+				break
+			}
+		}
+		if !hasRawAgg {
+			plan.GroupBy.Aggs = append(plan.GroupBy.Aggs, query.AggSpec{
+				Name: rawBSONAlias,
+				Op:   query.AggFirst,
+				Expr: query.Field(query.PrimaryRawBSONDocField),
+			})
 		}
 	}
 	plan.PostProject = postProject
@@ -1969,6 +1987,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 								return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 							}
 						}
+						if c.primaryIsBSON() && c.isPrimaryWholeDocGroupKey(key) {
+							c.primaryGroupNeedsRawBSONDoc = true
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.primaryRawBSONDocAlias()), a1), nil
+						}
 						a0 := query.Field(key.Name)
 						return query.Call("JSON_EXTRACT", a0, a1), nil
 					}
@@ -1991,10 +2013,14 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 								return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 							}
 						}
+						if c.primaryIsBSON() && c.isPrimaryWholeDocPostGroupExpr(aliased, groupKeyNames) {
+							c.primaryGroupNeedsRawBSONDoc = true
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.primaryRawBSONDocAlias()), a1), nil
+						}
 						return query.Call("JSON_EXTRACT", aliased, a1), nil
 					}
 				}
-				if c.isWholeDocumentIdent(id.Path()) {
+				if c.isPrimaryWholeDocumentIdent(id) {
 					if c.primaryIsBSON() || c.mustExtractPrimaryJSONPathFromRawDoc(segs) {
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
@@ -2044,6 +2070,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 							c.joinGroupNeedsRawDoc = true
 							a0 = query.Field(c.joinRawDocAlias())
 						}
+					} else if c.primaryIsBSON() && c.isPrimaryWholeDocGroupKey(key) {
+						c.primaryGroupNeedsRawBSONDoc = true
+						a0 = query.Field(c.primaryRawBSONDocAlias())
+						useJoinRawBSON = true
 					} else {
 						a0 = query.Field(key.Name)
 					}
@@ -2062,12 +2092,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 							c.joinGroupNeedsRawDoc = true
 							a0 = query.Field(c.joinRawDocAlias())
 						}
+					} else if c.primaryIsBSON() && c.isPrimaryWholeDocPostGroupExpr(aliased, groupKeyNames) {
+						c.primaryGroupNeedsRawBSONDoc = true
+						a0 = query.Field(c.primaryRawBSONDocAlias())
+						useJoinRawBSON = true
 					} else {
 						a0 = aliased
 					}
 				}
 			}
-			if a0 == nil && c.isWholeDocumentIdent(id.Path()) {
+			if a0 == nil && c.isPrimaryWholeDocumentIdent(id) {
 				a0 = query.Field(query.PrimaryRawDocField)
 			}
 		}
@@ -3030,6 +3064,41 @@ func trimJSONRootPrefix(raw string) string {
 		return raw[2:]
 	}
 	return strings.TrimPrefix(raw, "$")
+}
+
+func (c *selectCompiler) isPrimaryWholeDocumentIdent(id *IdentExpr) bool {
+	if c == nil || id == nil || len(id.Parts) == 0 {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		return c.isWholeDocumentIdent(id.Parts[0])
+	}
+	stripped := c.stripPrimaryParts(id.Parts)
+	return len(stripped) < len(id.Parts) && len(stripped) == 1 && stripped[0] == "_doc"
+}
+
+func (c *selectCompiler) primaryRawBSONDocAlias() string {
+	return "__treedb_primary_raw_bson_doc"
+}
+
+func (c *selectCompiler) isPrimaryWholeDocGroupKey(key query.NamedExpr) bool {
+	return key.Expr != nil && key.Expr.Kind == query.ExprFieldRef &&
+		(key.Expr.Path == "_doc" || key.Expr.Path == query.PrimaryRawDocField)
+}
+
+func (c *selectCompiler) isPrimaryWholeDocPostGroupExpr(e *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if e == nil || e.Kind != query.ExprFieldRef {
+		return false
+	}
+	if e.Path == "_doc" || e.Path == query.PrimaryRawDocField {
+		return true
+	}
+	for _, gk := range groupKeyNames {
+		if gk.Name == e.Path && c.isPrimaryWholeDocGroupKey(gk) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *selectCompiler) isJoinLookupGroupKey(key query.NamedExpr) bool {

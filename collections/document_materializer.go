@@ -266,10 +266,10 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 }
 
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0)
+	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil)
 }
 
-func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte, dst []byte, maxDecodeBytes int64) ([]byte, DocumentFormat, bool, error) {
+func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error)) ([]byte, DocumentFormat, bool, error) {
 	if len(documentID) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
@@ -280,7 +280,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		if columnStoreOmitPrimaryKeyIndex(v.nativeRead.meta) {
 			return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 		}
-		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxDecodeBytes)
+		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes)
 	}
 	if err := v.validateOpen(); err != nil {
 		return dst[:0], "", false, err
@@ -296,7 +296,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		found bool
 		err   error
 	)
-	if maxDecodeBytes > 0 {
+	if maxExternalDecodeBytes > 0 || remainingExternalDecodeBytes != nil {
 		entry, _, eErr := collectionGetEntryAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID)
 		if eErr != nil {
 			if errors.Is(eErr, tree.ErrKeyNotFound) {
@@ -308,8 +308,25 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 			return dst[:0], format, false, nil
 		}
 		if entry.Flags&node.FlagPointer != 0 {
+			extCap := maxExternalDecodeBytes
+			if remainingExternalDecodeBytes != nil {
+				rem, remErr := remainingExternalDecodeBytes()
+				if remErr != nil {
+					return dst[:0], format, false, remErr
+				}
+				if rem <= 0 {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+				if extCap <= 0 || rem < extCap {
+					extCap = rem
+				}
+			}
 			ptr := entry.ValuePtr
-			value, err = readLegacyValueLogPointerBounded(v.snapshot, ptr, dst[:0], maxDecodeBytes)
+			if extCap > 0 {
+				value, err = readLegacyValueLogPointerBounded(v.snapshot, ptr, dst[:0], extCap)
+			} else {
+				value, err = v.collection.db.ReadValueLogRecordAppend(ptr, dst[:0])
+			}
 			if err != nil {
 				return dst[:0], format, false, err
 			}
@@ -317,9 +334,6 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		} else {
 			value = append(dst[:0], entry.Value...)
 			found = true
-		}
-		if int64(len(value)) > maxDecodeBytes {
-			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 		}
 	} else {
 		value, found, err = collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst[:0])
@@ -338,9 +352,6 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 	}
 	if err != nil {
 		return dst[:0], format, false, err
-	}
-	if maxDecodeBytes > 0 && int64(len(reconstructed)) > maxDecodeBytes {
-		return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 	}
 	return append(dst[:0], reconstructed...), format, true, nil
 }

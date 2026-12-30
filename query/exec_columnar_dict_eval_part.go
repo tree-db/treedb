@@ -2151,7 +2151,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 	numParts, partShift := chooseDictEvalParts(workers, maxMem)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
-	isFastURLHost := isRegexp && plan.keyExpr.fastURLHostExtract
+	var fastCapture *anchoredPrefixCaptureRegexp
+	if isRegexp && plan.keyExpr != nil {
+		fastCapture = plan.keyExpr.fastAnchoredCapture
+	}
+	isFastCapture := fastCapture != nil
 	stride := layout.scalarStride
 	numStr := layout.numStrExt
 	hdrSize := 12 + stride*8 + numStr*4
@@ -2809,11 +2813,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		// Single vectorized '\n' check across the part's flat dictionary arena:
-		// when no entry contains '\n' (typical for URLs), extractURLHostBytesNoNewline
-		// skips per-string path/query scanning entirely.
+		// when (?s) is active or no entry contains '\n', ExtractNoNewline skips
+		// per-string tail scanning entirely.
 		dictNoNewline := false
-		if isFastURLHost && hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
-			dictNoNewline = keyCol.DictHasNoNewline()
+		if isFastCapture {
+			if fastCapture.dotMatchesNL {
+				dictNoNewline = true
+			} else if hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
+				dictNoNewline = keyCol.DictHasNoNewline()
+			}
 		}
 
 		rowArena := &workerRowArenas[workerID]
@@ -2831,16 +2839,16 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 
 			var keyBytes []byte
-			if isFastURLHost {
-				var host []byte
+			if isFastCapture {
+				var capBytes []byte
 				var ok bool
 				if dictNoNewline {
-					host, ok = extractURLHostBytesNoNewline(rawBytes)
+					capBytes, ok = fastCapture.ExtractNoNewline(rawBytes)
 				} else {
-					host, ok = extractURLHostBytes(rawBytes)
+					capBytes, ok = fastCapture.Extract(rawBytes)
 				}
 				if ok {
-					keyBytes = host
+					keyBytes = capBytes
 				} else {
 					keyBytes = rawBytes
 				}
@@ -2869,7 +2877,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			kh := xxh3.Hash(keyBytes)
 			gi, isNew, fits, err := local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
 			if err != nil {
-				if !isFastURLHost {
+				if !isFastCapture {
 					rowArena.Reset()
 				}
 				return err
@@ -2886,12 +2894,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
-					if !isFastURLHost {
+					if !isFastCapture {
 						rowArena.Reset()
 					}
 					return err
 				}
-				if !isFastURLHost {
+				if !isFastCapture {
 					rowArena.Reset()
 				}
 				return nil
@@ -2994,7 +3002,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 			}
-			if !isFastURLHost {
+			if !isFastCapture {
 				rowArena.Reset()
 			}
 			return nil
@@ -3014,19 +3022,19 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
-		} else if isFastURLHost && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
-			// Hoisted Q28 hot loop (both clean and newline-bearing parts, and
-			// both rune-length-cached non-ASCII and byte-length-exact ASCII dicts):
-			// eliminates per-code closure dispatch and adds a 1-entry MRU host
-			// cache (~82.6% consecutive hit rate on sorted Referer dicts),
-			// bypassing xxh3.Hash and local hash-table probes on runs of one host.
+		} else if isFastCapture && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
+			// Hoisted anchored-capture hot loop (both clean and newline-bearing
+			// parts, and both rune-length-cached non-ASCII and byte-length-exact
+			// ASCII dicts): eliminates per-code closure dispatch and adds a
+			// 1-entry MRU key cache on sorted dictionaries, bypassing xxh3.Hash
+			// and local hash-table probes on consecutive runs of one key.
 			sOff := layout.fastSumOff
 			cOff := layout.fastCntOff
 			isMax := layout.fastStrIsMax
 			hasLen := plan.hasLenAgg
 			hasLUT := keyFilterLUT != nil
 			noNL := dictNoNewline
-			var lastHost []byte
+			var lastKey []byte
 			lastGI := -1
 			for ci, cnt := range codeCounts {
 				if cnt == 0 || (hasLUT && keyFilterLUT[ci] == 0) {
@@ -3040,11 +3048,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				rawBytes := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
 				keyBytes := rawBytes
 				if noNL {
-					if host, ok := extractURLHostBytesNoNewline(rawBytes); ok {
-						keyBytes = host
+					if capBytes, ok := fastCapture.ExtractNoNewline(rawBytes); ok {
+						keyBytes = capBytes
 					}
-				} else if host, ok := extractURLHostBytes(rawBytes); ok {
-					keyBytes = host
+				} else if capBytes, ok := fastCapture.Extract(rawBytes); ok {
+					keyBytes = capBytes
 				}
 				var runeLen int64
 				if hasLen {
@@ -3058,7 +3066,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					gi    int
 					isNew bool
 				)
-				if lastGI >= 0 && len(keyBytes) == len(lastHost) && dictEvalBytesEqualSameLen(keyBytes, lastHost) {
+				if lastGI >= 0 && len(keyBytes) == len(lastKey) && dictEvalBytesEqualSameLen(keyBytes, lastKey) {
 					gi = lastGI
 				} else {
 					kh := xxh3.Hash(keyBytes)
@@ -3081,7 +3089,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						lastGI = -1
 						continue
 					}
-					lastHost = keyBytes
+					lastKey = keyBytes
 					lastGI = gi
 				}
 				dstSc := local.scalars[gi*4 : gi*4+4]

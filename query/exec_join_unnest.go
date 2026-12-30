@@ -477,36 +477,47 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 	}
 	switch rv.Type {
 	case bsoncore.TypeArray:
-		arr, _ := rv.ArrayOK()
-		vals, err := arr.Values()
-		if err != nil {
-			return NullValue(), err
+		arr, ok := rv.ArrayOK()
+		if !ok || len(arr) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON array")
 		}
-		if err := charge(int64(len(vals)) * valueElemSize); err != nil {
-			return Value{}, err
-		}
-		elems := make([]Value, len(vals))
-		for i, ev := range vals {
-			qv, err := bsonCoreValueToLookupRawDocValueBounded(ev, arena, decodeExtJSON, rem)
+		// Walk raw BSON bytes without calling arr.Values() so oversized arrays
+		// fail BEFORE allocating any temporary or output element slice.
+		body := arr[4 : len(arr)-1]
+		var elems []Value
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			body = rest
+			if err := charge(valueElemSize); err != nil {
+				return Value{}, err
+			}
+			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), arena, decodeExtJSON, rem)
 			if err != nil {
 				return Value{}, err
 			}
-			elems[i] = qv
+			elems = append(elems, qv)
 		}
 		return ArrayValue(elems), nil
 	case bsoncore.TypeEmbeddedDocument:
-		sub, _ := rv.DocumentOK()
-		elems, err := sub.Elements()
-		if err != nil {
-			return NullValue(), err
+		sub, ok := rv.DocumentOK()
+		if !ok || len(sub) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
 		}
-		if err := charge(int64(len(elems)) * 2 * valueElemSize); err != nil {
-			return Value{}, err
-		}
-		kv := make([]Value, 0, len(elems)*2)
-		for _, el := range elems {
+		// Walk raw BSON bytes without calling sub.Elements() so wide documents
+		// fail BEFORE allocating any temporary or output slice.
+		body := sub[4 : len(sub)-1]
+		var kv []Value
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
 			k := el.Key()
-			if err := charge(int64(len(k))); err != nil {
+			if err := charge(2*valueElemSize + int64(len(k))); err != nil {
 				return Value{}, err
 			}
 			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), arena, decodeExtJSON, rem)
@@ -638,27 +649,29 @@ func decodeDocumentAsObjectOpts(
 ) (Value, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
-		elems, err := bsoncore.Document(doc).Elements()
-		if err != nil {
-			return NullValue(), err
+		if len(doc) < 5 {
+			return ObjectValue(nil), nil
 		}
 		var remBudget *int64
 		if maxBytes > 0 {
-			rem := maxBytes - int64(len(elems)+1)*2*valueElemSize
-			if rem < 0 {
-				return Value{}, ErrMemoryLimitExceeded
-			}
+			rem := maxBytes
 			remBudget = &rem
 		}
-		kv := make([]Value, 0, (len(elems)+1)*2)
+		body := doc[4 : len(doc)-1]
+		var kv []Value
 		hasID := false
-		for _, el := range elems {
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
 			k := el.Key()
 			if k == "_id" {
 				hasID = true
 			}
 			if remBudget != nil {
-				*remBudget -= int64(len(k))
+				*remBudget -= 2*valueElemSize + int64(len(k))
 				if *remBudget < 0 {
 					return Value{}, ErrMemoryLimitExceeded
 				}
@@ -670,6 +683,12 @@ func decodeDocumentAsObjectOpts(
 			kv = append(kv, StringValue(k), qv)
 		}
 		if includeSyntheticID && !hasID && len(id) > 0 {
+			if remBudget != nil {
+				*remBudget -= 2*valueElemSize + int64(len("_id")) + int64(len(id))
+				if *remBudget < 0 {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+			}
 			kv = append(kv, StringValue("_id"), StringValue(string(id)))
 		}
 		return ObjectValue(kv), nil
@@ -1402,6 +1421,9 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							}
 						}
 						if needRawBSONDoc && rowFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
+							if maxMem > 0 && memUsed+int64(len(docBytes))+2*valueElemSize > maxMem {
+								return false, ErrMemoryLimitExceeded
+							}
 							rawBSONVal = BytesValue(bytes.Clone(docBytes))
 						}
 					}
@@ -1482,6 +1504,9 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				}
 				rawBSONVal := NullValue()
 				if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
+					if maxMem > 0 && memUsed+int64(len(docBytes))+2*valueElemSize > maxMem {
+						return false, ErrMemoryLimitExceeded
+					}
 					rawBSONVal = BytesValue(bytes.Clone(docBytes))
 				}
 				stats.FullDocsMaterialized++
@@ -1674,6 +1699,31 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						scratch.RowArena.Reset()
 						continue
 					}
+					// Reserve against shared totalMem before materializing full
+					// objects or cloning RawBSONDocAs so concurrent scan workers
+					// cannot oversubscribe MaxMemoryBytes.
+					var reserved int64
+					reserveShared := func(want int64) error {
+						if maxMem <= 0 || want <= 0 {
+							return nil
+						}
+						for {
+							cur := totalMem.Load()
+							if cur+want > maxMem {
+								return ErrMemoryLimitExceeded
+							}
+							if totalMem.CompareAndSwap(cur, cur+want) {
+								reserved += want
+								return nil
+							}
+						}
+					}
+					releaseReserved := func() {
+						if reserved > 0 {
+							totalMem.Add(-reserved)
+							reserved = 0
+						}
+					}
 					var obj Value
 					if !needFullObj {
 						fVals := make([]Value, len(spec.ForeignFields))
@@ -1682,6 +1732,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
 								fv, err = extractLookupStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
+									releaseReserved()
 									return err
 								}
 							} else {
@@ -1691,8 +1742,21 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						}
 						obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 					} else {
-						obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						if err := reserveShared(int64(len(rec.Document)) + 2*valueElemSize); err != nil {
+							releaseReserved()
+							return err
+						}
+						var decRem int64
+						if maxMem > 0 {
+							decRem = maxMem - totalMem.Load() + reserved
+							if decRem <= 0 {
+								releaseReserved()
+								return ErrMemoryLimitExceeded
+							}
+						}
+						obj, err = decodeDocumentAsObjectOpts(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, true, decRem)
 						if err != nil {
+							releaseReserved()
 							return err
 						}
 						localFullMats++
@@ -1703,11 +1767,13 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						if maxMem > 0 {
 							rem = maxMem - totalMem.Load()
 							if rem <= 0 {
+								releaseReserved()
 								return ErrMemoryLimitExceeded
 							}
 						}
 						rawObj, err = decodeLookupRawDoc(foreignFmt, rec.Document, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rem)
 						if err != nil {
+							releaseReserved()
 							return err
 						}
 						if !needFullObj && len(spec.RawDocFields) == 0 {
@@ -1716,6 +1782,10 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					}
 					rawBSONVal := NullValue()
 					if needRawBSONDoc && foreignFmt == collections.DocumentFormatBSON && len(rec.Document) > 0 {
+						if err := reserveShared(int64(len(rec.Document)) + 2*valueElemSize); err != nil {
+							releaseReserved()
+							return err
+						}
 						rawBSONVal = BytesValue(bytes.Clone(rec.Document))
 					}
 					fkOwned := CloneValueOwned(fk)
@@ -1728,8 +1798,17 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						rawBytes += ValueApproxBytes(rawBSONVal) + valueElemSize
 					}
 					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + rawBytes + int64(len(idCopy)) + 32
-					if maxMem > 0 && totalMem.Add(delta) > maxMem {
-						return ErrMemoryLimitExceeded
+					if maxMem > 0 {
+						diff := delta - reserved
+						if diff > 0 {
+							if err := reserveShared(diff); err != nil {
+								releaseReserved()
+								return err
+							}
+						} else if diff < 0 {
+							totalMem.Add(diff)
+						}
+						reserved = 0
 					}
 					match := rowLookupMatch{
 						docID: idCopy,
@@ -2398,30 +2477,35 @@ func decodeLookupRawDoc(
 	}
 	switch format {
 	case collections.DocumentFormatBSON:
+		if len(rawDoc) < 5 {
+			return ObjectValue(nil), nil
+		}
 		want := make(map[string]struct{}, len(fields))
 		for _, fn := range fields {
 			want[fn] = struct{}{}
 		}
-		elems, err := bsoncore.Document(rawDoc).Elements()
-		if err != nil {
-			return NullValue(), err
-		}
 		var remBudget *int64
 		if maxBytes > 0 {
-			rem := maxBytes - int64(len(want))*2*valueElemSize
-			if rem < 0 {
-				return Value{}, ErrMemoryLimitExceeded
-			}
+			rem := maxBytes
 			remBudget = &rem
 		}
-		kv := make([]Value, 0, len(want)*2)
-		for _, el := range elems {
+		// Walk raw BSON bytes without calling Document.Elements() and charge
+		// every matching occurrence (including repeated keys with null values)
+		// BEFORE appending to kv.
+		body := rawDoc[4 : len(rawDoc)-1]
+		var kv []Value
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
 			k := el.Key()
 			if _, ok := want[k]; !ok {
 				continue
 			}
 			if remBudget != nil {
-				*remBudget -= int64(len(k))
+				*remBudget -= 2*valueElemSize + int64(len(k))
 				if *remBudget < 0 {
 					return Value{}, ErrMemoryLimitExceeded
 				}

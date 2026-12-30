@@ -5728,9 +5728,12 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("tx.Commit: %v", err)
 		}
 
-		// 8. Nested JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') preserves
-		//    BSON wrapper traversal in both streaming and materialized paths without
-		//    changing standalone integer DateTime or JSON-string re-parsing.
+		// 8. PRRT_kwDOWSOVKs7KdUTd: In SQL mode, inline chained
+		//    JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') agrees with
+		//    subquery-projected JSON_EXTRACT(sub.w, '$.$date') (both return NULL
+		//    because inner $.when projects as an epoch-ms Int64), while single-call
+		//    JSON_EXTRACT(_doc, '$.when.$date') still returns the ISO-8601 string
+		//    in both streaming and materialized paths.
 		whenDT := bson.NewDateTimeFromTime(time.Date(2025, 4, 5, 6, 7, 8, 0, time.UTC))
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    "ar_bson_dt",
@@ -5752,7 +5755,18 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if _, err := dtCol.Insert([]byte("d1"), dtRaw); err != nil {
 			t.Fatalf("insert ar_bson_dt: %v", err)
 		}
-		var sNestDate, mNestDate string
+		var sDirectDate, mDirectDate string
+		var mDirectRN int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.when.$date') FROM ar_bson_dt`).Scan(&sDirectDate); err != nil {
+			t.Fatalf("streaming direct JSON_EXTRACT($.when.$date): %v", err)
+		}
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.when.$date') FROM ar_bson_dt`).Scan(&mDirectRN, &mDirectDate); err != nil {
+			t.Fatalf("materialized direct JSON_EXTRACT($.when.$date): %v", err)
+		}
+		if !strings.Contains(sDirectDate, "2025-04-05T06:07:08") || mDirectDate != sDirectDate {
+			t.Fatalf("direct $.when.$date = (%q, %q), want ISO-8601 parity", sDirectDate, mDirectDate)
+		}
+		var sNestDate, mNestDate, projNestDate stdsql.NullString
 		var mNestRN int64
 		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') FROM ar_bson_dt`).Scan(&sNestDate); err != nil {
 			t.Fatalf("streaming nested JSON_EXTRACT($.when, $.$date): %v", err)
@@ -5760,8 +5774,11 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') FROM ar_bson_dt`).Scan(&mNestRN, &mNestDate); err != nil {
 			t.Fatalf("materialized nested JSON_EXTRACT($.when, $.$date): %v", err)
 		}
-		if !strings.Contains(sNestDate, "2025-04-05T06:07:08") || mNestDate != sNestDate {
-			t.Fatalf("nested $.when -> $.$date = (%q, %q), want ISO-8601 parity", sNestDate, mNestDate)
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(sub.w, '$.$date') FROM (SELECT JSON_EXTRACT(_doc, '$.when') AS w FROM ar_bson_dt) AS sub`).Scan(&projNestDate); err != nil {
+			t.Fatalf("projected nested JSON_EXTRACT(sub.w, $.$date): %v", err)
+		}
+		if sNestDate.Valid || mNestDate.Valid || projNestDate.Valid {
+			t.Fatalf("SQL chained $.when -> $.$date = (stream=%+v, mat=%+v, proj=%+v), want all NULL for projection-boundary parity", sNestDate, mNestDate, projNestDate)
 		}
 
 		// 9. Correlated LATERAL JSON_EXTRACT(s._doc, '$.when') returns integer epoch
@@ -6166,7 +6183,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if _, err := bwdCol.Insert([]byte("w1"), rawDyn); err != nil {
 			t.Fatalf("insert ar_bson_wrap_dyn: %v", err)
 		}
-		var dynInner, dynOuter, bracketDate, latDate string
+		var dynInner, dynOuter, latDate stdsql.NullString
+		var bracketDate string
 		var nestedUndef bool
 		if err := db.QueryRow(`
 			SELECT
@@ -6178,8 +6196,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		`).Scan(&dynInner, &dynOuter, &bracketDate, &nestedUndef); err != nil {
 			t.Fatalf("dynamic inner/outer, bracket key, and Undefined BSON wrapper extraction: %v", err)
 		}
-		if dynInner != wantDateISO || dynOuter != wantDateISO || bracketDate != wantDateISO || !nestedUndef {
-			t.Fatalf("BSON wrapper extraction got (dynInner=%q, dynOuter=%q, bracket=%q, undef=%v), want %q and true",
+		if dynInner.Valid || dynOuter.Valid || bracketDate != wantDateISO || !nestedUndef {
+			t.Fatalf("BSON wrapper extraction got (dynInner=%+v, dynOuter=%+v, bracket=%q, undef=%v), want NULL/NULL/%q/true",
 				dynInner, dynOuter, bracketDate, nestedUndef, wantDateISO)
 		}
 		if err := db.QueryRow(`
@@ -6191,8 +6209,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		`).Scan(&latDate); err != nil {
 			t.Fatalf("correlated LATERAL BSON wrapper extraction: %v", err)
 		}
-		if latDate != wantDateISO {
-			t.Fatalf("correlated LATERAL BSON wrapper extraction got %q, want %q", latDate, wantDateISO)
+		if latDate.Valid {
+			t.Fatalf("correlated LATERAL chained BSON DateTime wrapper extraction got %+v, want NULL", latDate)
 		}
 
 		// 7. Autoreview 6557095670 & 6557044xxx regressions:
@@ -6639,6 +6657,9 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		deepRaw, err := bson.Marshal(bson.D{
 			{Key: "a", Value: bson.D{
 				{Key: "ts", Value: bson.DateTime(1700000000000)},
+				{Key: "b", Value: bson.D{
+					{Key: "ts", Value: bson.DateTime(1700000000000)},
+				}},
 			}},
 		})
 		if err != nil {
@@ -6649,13 +6670,23 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		var gotDeepDate string
 		if err := db.QueryRow(`
-			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.ts'), '$.$date')
+			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.b'), '$.ts.$date')
 			FROM ar_deep_bson_extract
 		`).Scan(&gotDeepDate); err != nil {
 			t.Fatalf("3-level nested BSON JSON_EXTRACT failed: %v", err)
 		}
 		if gotDeepDate != "2023-11-14T22:13:20Z" {
 			t.Fatalf("3-level nested BSON JSON_EXTRACT got %q, want 2023-11-14T22:13:20Z", gotDeepDate)
+		}
+		var gotChainedScalarDate stdsql.NullString
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.ts'), '$.$date')
+			FROM ar_deep_bson_extract
+		`).Scan(&gotChainedScalarDate); err != nil {
+			t.Fatalf("3-level chained scalar DateTime JSON_EXTRACT failed: %v", err)
+		}
+		if gotChainedScalarDate.Valid {
+			t.Fatalf("3-level chained scalar DateTime JSON_EXTRACT got %q, want NULL", gotChainedScalarDate.String)
 		}
 		var gotShortCircuit stdsql.NullString
 		if err := db.QueryRow(`

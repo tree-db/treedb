@@ -429,7 +429,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 
 	hostKeyExpr := Call("REGEXP_REPLACE",
 		Field("Referer"),
-		Lit(StringValue(clickBenchURLHostPattern)),
+		Lit(StringValue(testURLHostPattern)),
 		Lit(StringValue(`\1`)),
 	)
 	lenRefExpr := Call("LENGTH", Field("Referer"))
@@ -732,7 +732,7 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 
 	hostKeyExpr := Call("REGEXP_REPLACE",
 		Field("Referer"),
-		Lit(StringValue(clickBenchURLHostPattern)),
+		Lit(StringValue(testURLHostPattern)),
 		Lit(StringValue(`\1`)),
 	)
 	lenRefExpr := Call("LENGTH", Field("Referer"))

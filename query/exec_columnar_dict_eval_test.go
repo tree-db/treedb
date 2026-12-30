@@ -15,7 +15,7 @@ import (
 )
 
 func TestExtractURLHostBytesParity(t *testing.T) {
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 	repl := []byte("${1}")
 
 	edgeCases := [][]byte{
@@ -74,7 +74,7 @@ func TestExtractURLHostBytesParity(t *testing.T) {
 	checkOne := func(src []byte) {
 		t.Helper()
 		want := re.ReplaceAll(src, repl)
-		host, matched := extractURLHostBytes(src)
+		host, matched := testURLHostCapture.Extract(src)
 		var got []byte
 		if matched {
 			got = host
@@ -82,7 +82,7 @@ func TestExtractURLHostBytesParity(t *testing.T) {
 			got = src
 		}
 		if !bytes.Equal(got, want) {
-			t.Fatalf("extractURLHostBytes(%q): got %q (matched=%v), want %q", src, got, matched, want)
+			t.Fatalf("Extract(%q): got %q (matched=%v), want %q", src, got, matched, want)
 		}
 	}
 
@@ -113,28 +113,28 @@ func TestExtractURLHostBytesParity(t *testing.T) {
 
 func TestCompiledRegexpReplaceURLHostFastPathAndArenaBudget(t *testing.T) {
 	ce, err := CompileExpr(
-		Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+		Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 		func(path string) int { return 0 },
 		nil,
 	)
 	if err != nil {
 		t.Fatalf("CompileExpr: %v", err)
 	}
-	if !ce.fastURLHostExtract {
-		t.Fatalf("expected fastURLHostExtract=true for exact Q28 pattern")
+	if ce.fastAnchoredCapture == nil {
+		t.Fatalf("expected fastAnchoredCapture!=nil for URL host pattern")
 	}
 
-	// Non-matching replacement ($1 becomes literal $$1) must NOT activate fastURLHostExtract.
+	// Non-matching replacement ($1 becomes literal $$1) must NOT activate fastAnchoredCapture.
 	ceLiteralDollar, err := CompileExpr(
-		Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`$1`))),
+		Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`$1`))),
 		func(path string) int { return 0 },
 		nil,
 	)
 	if err != nil {
 		t.Fatalf("CompileExpr literal dollar: %v", err)
 	}
-	if ceLiteralDollar.fastURLHostExtract {
-		t.Fatalf("expected fastURLHostExtract=false for literal $1 replacement")
+	if ceLiteralDollar.fastAnchoredCapture != nil {
+		t.Fatalf("expected fastAnchoredCapture=nil for literal $1 replacement")
 	}
 
 	arena := NewByteArena(64)
@@ -566,7 +566,7 @@ func TestColumnarDictEvalEndToEndParity(t *testing.T) {
 	mgr, rowCol, colCol, cleanup := openDictEvalFixtures(t)
 	defer cleanup()
 
-	q28KeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	q28KeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 
 	cases := []struct {
 		name string
@@ -832,7 +832,7 @@ func TestColumnarDictCountDistinctLimitsAndEmpty(t *testing.T) {
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{{
 				Name: "k",
-				Expr: Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+				Expr: Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 			}},
 			Aggs: []AggSpec{
 				{Name: "l", Op: AggAvg, Expr: Call("LENGTH", Field("Referer"))},
@@ -863,7 +863,7 @@ func BenchmarkExtractURLHostVsRE2(b *testing.B) {
 		[]byte("http://пример.рф/путь"),
 		[]byte(""),
 	}
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 	repl := []byte("${1}")
 
 	b.Run("RE2", func(b *testing.B) {
@@ -882,7 +882,7 @@ func BenchmarkExtractURLHostVsRE2(b *testing.B) {
 		var sink int
 		for i := 0; i < b.N; i++ {
 			s := samples[i%len(samples)]
-			if host, ok := extractURLHostBytes(s); ok {
+			if host, ok := testURLHostCapture.Extract(s); ok {
 				sink += len(host)
 			} else {
 				sink += len(s)

@@ -773,15 +773,22 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 // getIntoWithFormat reads one document into dst using this pinned native read
 // snapshot without acquiring a new capture.
 func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return r.getIntoWithFormatBounded(id, dst, 0)
+	return r.getIntoWithFormatBounded(id, dst, 0, nil)
 }
 
-func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes int64) ([]byte, DocumentFormat, bool, error) {
+func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error)) ([]byte, DocumentFormat, bool, error) {
 	if r == nil {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			r.mu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
 	if r.capture == nil || r.failure != nil || r.closing {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
@@ -796,9 +803,6 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes
 		}
 		if value == nil {
 			return dst[:0], format, false, nil
-		}
-		if maxDecodeBytes > 0 && int64(len(value)) > maxDecodeBytes {
-			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 		}
 		return append(dst[:0], value...), format, true, nil
 	}
@@ -835,20 +839,44 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes
 	}
 	var out []byte
 	if entry.Flags&node.FlagPointer != 0 {
-		if maxDecodeBytes > 0 {
+		extCap := maxExternalDecodeBytes
+		if remainingExternalDecodeBytes != nil {
+			// Keep the caller's decode-budget hook strictly outside read locks
+			// and invoke it ONLY after identifying an external ValuePtr.
+			unlock()
+			rem, remErr := remainingExternalDecodeBytes()
+			if remErr != nil {
+				return dst[:0], format, false, remErr
+			}
+			if rem <= 0 {
+				return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+			}
+			if extCap <= 0 || rem < extCap {
+				extCap = rem
+			}
+			r.mu.Lock()
+			locked = true
+			if r.capture == nil || r.failure != nil || r.closing {
+				return dst[:0], format, false, backenddb.ErrClosed
+			}
+		}
+		if extCap > 0 {
 			admit := func(n uint64) error {
-				if n > memtable.COWAllocationCharge(uint64(maxDecodeBytes)) {
+				if n > memtable.COWAllocationCharge(uint64(extCap)) {
 					return ErrIndexedRawDocBudgetExceeded
 				}
 				return nil
 			}
 			if valBounded, ok := r.capture.(nativePhysicalValueBoundedReader); ok {
 				var val []byte
-				val, err = valBounded.NativeValueAtPointerBounded(entry.ValuePtr, uint64(maxDecodeBytes), admit)
+				val, err = valBounded.NativeValueAtPointerBounded(entry.ValuePtr, uint64(extCap), admit)
 				if errors.Is(err, valuelog.ErrCOWReadCapacity) {
 					err = ErrIndexedRawDocBudgetExceeded
 				}
 				if err == nil {
+					if int64(len(val)) > extCap {
+						return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+					}
 					if dst != nil {
 						out = append(dst[:0], val...)
 					} else {
@@ -859,6 +887,9 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes
 				var val []byte
 				val, err = r.readValue(entry.ValuePtr, admit)
 				if err == nil {
+					if int64(len(val)) > extCap {
+						return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+					}
 					out = append(dst[:0], val...)
 				}
 			}
@@ -884,16 +915,10 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes
 	} else {
 		out = append(dst[:0], entry.Value...)
 	}
-	if maxDecodeBytes > 0 && int64(len(out)) > maxDecodeBytes {
-		return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
-	}
 	if reconstruct {
 		reconstructed, rerr := r.reconstructColumnDocument(id, out)
 		if rerr != nil {
 			return dst[:0], format, false, rerr
-		}
-		if maxDecodeBytes > 0 && int64(len(reconstructed)) > maxDecodeBytes {
-			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 		}
 		out = append(dst[:0], reconstructed...)
 	}

@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"unicode/utf8"
 
@@ -1447,14 +1448,81 @@ func bsonExtJSONAccumDoc(raw []byte, isArray bool, maxBytes int64, total *int64)
 					return true
 				}
 			}
+		case bsoncore.TypeInt32:
+			if v, _, ok := bsoncore.ReadInt32(val.Data); ok {
+				var numBuf [16]byte
+				n := len(strconv.AppendInt(numBuf[:0], int64(v), 10))
+				*total += int64(len(`{"$numberInt":""}`)) + int64(n)
+			}
+		case bsoncore.TypeInt64:
+			if v, _, ok := bsoncore.ReadInt64(val.Data); ok {
+				var numBuf [24]byte
+				n := len(strconv.AppendInt(numBuf[:0], v, 10))
+				*total += int64(len(`{"$numberLong":""}`)) + int64(n)
+			}
+		case bsoncore.TypeDouble:
+			if f, _, ok := bsoncore.ReadDouble(val.Data); ok {
+				var numLen int
+				switch {
+				case math.IsNaN(f):
+					numLen = len("NaN")
+				case math.IsInf(f, 1):
+					numLen = len("Infinity")
+				case math.IsInf(f, -1):
+					numLen = len("-Infinity")
+				default:
+					var numBuf [32]byte
+					b := strconv.AppendFloat(numBuf[:0], f, 'g', -1, 64)
+					numLen = len(b)
+					if !bytes.ContainsAny(b, ".eE") {
+						numLen += 2 // canonical ExtJSON appends ".0" to integral doubles
+					}
+				}
+				*total += int64(len(`{"$numberDouble":""}`)) + int64(numLen)
+			}
+		case bsoncore.TypeDecimal128:
+			if h, l, _, ok := bsoncore.ReadDecimal128(val.Data); ok {
+				d := bson.NewDecimal128(h, l)
+				*total += int64(len(`{"$numberDecimal":""}`)) + int64(len(d.String()))
+			}
+		case bsoncore.TypeDateTime:
+			if dt, _, ok := bsoncore.ReadDateTime(val.Data); ok {
+				var numBuf [24]byte
+				n := len(strconv.AppendInt(numBuf[:0], dt, 10))
+				*total += int64(len(`{"$date":{"$numberLong":""}}`)) + int64(n)
+			}
+		case bsoncore.TypeTimestamp:
+			if tSec, iInc, _, ok := bsoncore.ReadTimestamp(val.Data); ok {
+				var numBuf [16]byte
+				nt := len(strconv.AppendUint(numBuf[:0], uint64(tSec), 10))
+				ni := len(strconv.AppendUint(numBuf[:0], uint64(iInc), 10))
+				*total += int64(len(`{"$timestamp":{"t":,"i":}}`)) + int64(nt) + int64(ni)
+			}
 		case bsoncore.TypeObjectID:
 			*total += int64(len(`{"$oid":"000000000000000000000000"}`))
 		case bsoncore.TypeBoolean:
-			*total += 4 // "true" (minimum)
+			if b, _, ok := bsoncore.ReadBoolean(val.Data); ok && !b {
+				*total += 5 // "false"
+			} else {
+				*total += 4 // "true"
+			}
 		case bsoncore.TypeNull:
 			*total += 4 // "null"
+		case bsoncore.TypeUndefined:
+			*total += int64(len(`{"$undefined":true}`))
+		case bsoncore.TypeMinKey:
+			*total += int64(len(`{"$minKey":1}`))
+		case bsoncore.TypeMaxKey:
+			*total += int64(len(`{"$maxKey":1}`))
+		case bsoncore.TypeDBPointer:
+			if ns, _, _, ok := bsoncore.ReadDBPointer(val.Data); ok {
+				*total += int64(len(`{"$dbPointer":{"$ref":,"$id":{"$oid":"000000000000000000000000"}}}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(ns), maxBytes, total) {
+					return true
+				}
+			}
 		default:
-			// Conservative lower bound (canonical ExtJSON wrappers are always >= 1 byte).
+			// Conservative lower bound for any remaining legacy type.
 			*total++
 		}
 		if *total > maxBytes {

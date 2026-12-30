@@ -873,19 +873,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if req.Limit > 0 && emitted >= req.Limit {
 			break
 		}
-		effectiveDecodeCap := req.MaxDecodeBytes
-		if req.RemainingDecodeBytes != nil {
-			rem, remErr := req.RemainingDecodeBytes()
-			if remErr != nil {
-				return res, nil, remErr
-			}
-			if rem <= 0 {
-				return res, nil, ErrIndexedRawDocBudgetExceeded
-			}
-			if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
-				effectiveDecodeCap = rem
-			}
-		}
 		if err := lockRead(); err != nil {
 			return res, nil, err
 		}
@@ -998,6 +985,23 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		// rounded limits before enforcing exact decoded lengths.
 		cut := len(docs)
 		if len(ptrIndices) > 0 {
+			effectiveDecodeCap := req.MaxDecodeBytes
+			if req.RemainingDecodeBytes != nil {
+				unlockRead()
+				rem, remErr := req.RemainingDecodeBytes()
+				if remErr != nil {
+					return res, nil, remErr
+				}
+				if rem <= 0 {
+					return res, nil, ErrIndexedRawDocBudgetExceeded
+				}
+				if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
+					effectiveDecodeCap = rem
+				}
+				if err := lockRead(); err != nil {
+					return res, nil, err
+				}
+			}
 			sort.Slice(ptrIndices, func(i, j int) bool {
 				a := docs[ptrIndices[i]].entry.ValuePtr
 				b := docs[ptrIndices[j]].entry.ValuePtr
@@ -1384,19 +1388,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if req.Limit > 0 && emitted >= req.Limit {
 			break
 		}
-		effectiveDecodeCap := req.MaxDecodeBytes
-		if req.RemainingDecodeBytes != nil {
-			rem, remErr := req.RemainingDecodeBytes()
-			if remErr != nil {
-				return res, nil, remErr
-			}
-			if rem <= 0 {
-				return res, nil, ErrIndexedRawDocBudgetExceeded
-			}
-			if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
-				effectiveDecodeCap = rem
-			}
-		}
 		docs = docs[:0]
 		ptrIndices = ptrIndices[:0]
 		var chunkRawBytes int64
@@ -1470,6 +1461,19 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		// (FileID, Offset) for sequential/grouped frame reuse.
 		cut := len(docs)
 		if len(ptrIndices) > 0 {
+			effectiveDecodeCap := req.MaxDecodeBytes
+			if req.RemainingDecodeBytes != nil {
+				rem, remErr := req.RemainingDecodeBytes()
+				if remErr != nil {
+					return res, nil, remErr
+				}
+				if rem <= 0 {
+					return res, nil, ErrIndexedRawDocBudgetExceeded
+				}
+				if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
+					effectiveDecodeCap = rem
+				}
+			}
 			sort.Slice(ptrIndices, func(i, j int) bool {
 				a := docs[ptrIndices[i]].entry.ValuePtr
 				b := docs[ptrIndices[j]].entry.ValuePtr
@@ -2035,22 +2039,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			if err := ctx.Err(); err != nil {
 				return IndexedRowQueryResult{}, err
 			}
-			decodeCap := req.MaxDecodeBytes
-			if req.RemainingDecodeBytes != nil {
-				rem, remErr := req.RemainingDecodeBytes()
-				if remErr != nil {
-					return IndexedRowQueryResult{}, remErr
-				}
-				// Earlier winners remain live in page; subtract their retained bytes
-				// from the live decode headroom before admitting the next read.
-				rem -= pageRawBytes
-				if rem <= 0 {
-					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
-				}
-				if decodeCap <= 0 || rem < decodeCap {
-					decodeCap = rem
-				}
-			}
+			maxExtDecodeCap := req.MaxDecodeBytes
 			if req.MaxRawDocBytes > 0 {
 				pageRem := req.MaxRawDocBytes - pageRawBytes
 				if pageRem <= 0 {
@@ -2059,15 +2048,27 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				// Keep stored-value decode admission separate from the returned-page
 				// budget when column reconstruction is enabled (a stored semantic-stream
 				// locator can be larger than the reconstructed JSON returned in RawDoc).
-				if !reconstructedJSON && (decodeCap <= 0 || pageRem < decodeCap) {
-					decodeCap = pageRem
+				if !reconstructedJSON && (maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap) {
+					maxExtDecodeCap = pageRem
+				}
+			}
+			var remExternalDecode func() (int64, error)
+			if req.RemainingDecodeBytes != nil {
+				remExternalDecode = func() (int64, error) {
+					rem, remErr := req.RemainingDecodeBytes()
+					if remErr != nil {
+						return 0, remErr
+					}
+					// Earlier winners remain live in page; subtract their retained bytes
+					// from the live decode headroom before admitting the next external read.
+					return rem - pageRawBytes, nil
 				}
 			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
-			// OFFSET/LIMIT. Read directly from the same pinned view while enforcing
-			// combined decode headroom before decompression.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, decodeCap)
+			// OFFSET/LIMIT. Apply external decode caps ONLY to external pointer
+			// reads so inline documents remain bounded by MaxRawDocBytes.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remExternalDecode)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}

@@ -267,7 +267,7 @@ func TestSameDictLocalGroupTable_RegexpCollapseParityConcurrent(t *testing.T) {
 		}
 		raw := dictBytes[codes[r]]
 		kBytes := raw
-		if host, ok := extractURLHostBytes(raw); ok {
+		if host, ok := testURLHostCapture.Extract(raw); ok {
 			kBytes = host
 		}
 		k := string(kBytes)
@@ -304,7 +304,7 @@ func TestSameDictLocalGroupTable_RegexpCollapseParityConcurrent(t *testing.T) {
 	plan := columnarDictEvalPlan{
 		keyKind:     dictEvalKeyRegexpReplace,
 		keySlot:     0,
-		keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+		keyExpr:     &CompiledExpr{fastAnchoredCapture: testURLHostCapture},
 		sameColOnly: true,
 		hasLenAgg:   true,
 		aggs: []dictEvalAggSpec{
@@ -456,7 +456,7 @@ func TestSameDictLocalGroupTable_BudgetPreCheck(t *testing.T) {
 	plan := columnarDictEvalPlan{
 		keyKind:     dictEvalKeyRegexpReplace,
 		keySlot:     0,
-		keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+		keyExpr:     &CompiledExpr{fastAnchoredCapture: testURLHostCapture},
 		sameColOnly: true,
 		aggs:        []dictEvalAggSpec{{op: AggCountStar, kind: dictEvalAggCountStar}},
 	}
@@ -505,7 +505,7 @@ func BenchmarkDictEvalSameDictRegexpCollapse(b *testing.B) {
 	plan := columnarDictEvalPlan{
 		keyKind:     dictEvalKeyRegexpReplace,
 		keySlot:     0,
-		keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+		keyExpr:     &CompiledExpr{fastAnchoredCapture: testURLHostCapture},
 		sameColOnly: true,
 		hasLenAgg:   true,
 		aggs: []dictEvalAggSpec{

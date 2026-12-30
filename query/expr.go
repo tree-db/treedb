@@ -739,24 +739,24 @@ type CompiledExpr struct {
 	fn                  funcID
 	customFunc          CustomScalarFunc
 	args                []*CompiledExpr
-	jsonPath            []string          // pre-split path for JSON_EXTRACT when constant
-	rawBSONExtractChain []*CompiledExpr   // pre-unwound innermost->outermost chain when rooted at raw BSON _doc or fnJSONExtractRawBSON
-	rawBSONExtractRoot  *CompiledExpr     // non-nil when rooted at fnJSONExtractRawBSON; nil with non-empty chain means specialSlotDoc
-	dateUnit            dateTruncUnit     // pre-parsed unit for DATE_TRUNC when constant
-	extractField        extractFieldKind  // pre-parsed field for EXTRACT when constant
-	replBytes           []byte            // pre-translated replacement bytes for REGEXP_REPLACE when constant
-	hasConstRepl        bool              // true when replBytes is pre-translated from a constant literal
-	fastURLHostExtract  bool              // true for exact Q28 ^https?://(?:www\.)?([^/]+)/.*$ -> \1 fast path
-	mongoTypeMask       uint32            // pre-parsed BSON type bitmask for MONGO_TYPE
-	mongoRawSegs        []string          // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
-	mongoRawFromDoc     bool              // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
-	modDivisor          int64             // pre-parsed divisor for MONGO_MOD
-	modRemainder        int64             // pre-parsed remainder for MONGO_MOD
-	hasConstMod         bool              // true when modDivisor/modRemainder are constant
-	mongoModScalarOnly  bool              // true when MONGO_MOD must not descend into array elements
-	mongoElemDocOnly    bool              // true when MONGO_ELEM_MATCH requires KindObject elements
-	mongoElemNeedsTuple bool              // true when scalar-mode raw BSON MONGO_ELEM_MATCH predicate reads tuple slot 0
-	mongoElemKeyTree    *elemMatchKeyNode // referenced $elem path tree for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
+	jsonPath            []string                     // pre-split path for JSON_EXTRACT when constant
+	rawBSONExtractChain []*CompiledExpr              // pre-unwound innermost->outermost chain when rooted at raw BSON _doc or fnJSONExtractRawBSON
+	rawBSONExtractRoot  *CompiledExpr                // non-nil when rooted at fnJSONExtractRawBSON; nil with non-empty chain means specialSlotDoc
+	dateUnit            dateTruncUnit                // pre-parsed unit for DATE_TRUNC when constant
+	extractField        extractFieldKind             // pre-parsed field for EXTRACT when constant
+	replBytes           []byte                       // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl        bool                         // true when replBytes is pre-translated from a constant literal
+	fastAnchoredCapture *anchoredPrefixCaptureRegexp // compiled anchored prefix+delimiter capture fast path for REGEXP_REPLACE
+	mongoTypeMask       uint32                       // pre-parsed BSON type bitmask for MONGO_TYPE
+	mongoRawSegs        []string                     // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
+	mongoRawFromDoc     bool                         // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
+	modDivisor          int64                        // pre-parsed divisor for MONGO_MOD
+	modRemainder        int64                        // pre-parsed remainder for MONGO_MOD
+	hasConstMod         bool                         // true when modDivisor/modRemainder are constant
+	mongoModScalarOnly  bool                         // true when MONGO_MOD must not descend into array elements
+	mongoElemDocOnly    bool                         // true when MONGO_ELEM_MATCH requires KindObject elements
+	mongoElemNeedsTuple bool                         // true when scalar-mode raw BSON MONGO_ELEM_MATCH predicate reads tuple slot 0
+	mongoElemKeyTree    *elemMatchKeyNode            // referenced $elem path tree for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
 // PrimaryRawDocField is an internal metadata field reference that always binds
@@ -1196,8 +1196,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					ce.hasConstRepl = true
 				}
 			}
-			if ce.re != nil && ce.hasConstRepl && isClickBenchURLHostRegexp(args[1].lit.AsString(), ce.replBytes) {
-				ce.fastURLHostExtract = true
+			if ce.re != nil && ce.hasConstRepl {
+				ce.fastAnchoredCapture = compileAnchoredPrefixCaptureRegexp(args[1].lit.AsString(), ce.replBytes)
 			}
 		}
 		return ce, nil
@@ -1791,6 +1791,33 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		if strings.HasPrefix(stepPath[0], "$") {
 			switch cur.Type {
 			case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+			case bsoncore.TypeDateTime, bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
+				// In SQL mode, an intermediate JSON_EXTRACT of a DateTime/int/bool
+				// yields a native SQL scalar (e.g. epoch-ms Int64), not an Extended JSON
+				// wrapper object; match projected-slot evaluation by returning NULL.
+				if mongoMode {
+					val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
+					if err != nil {
+						return Value{}, err
+					}
+					haveVal = true
+					continue
+				}
+				return NullValue(), nil
+			case bsoncore.TypeDouble:
+				// Finite doubles project as native SQL Float64 (no $numberDouble wrapper),
+				// whereas non-finite doubles (NaN/Inf) project as relaxed ExtJSON wrappers.
+				if !mongoMode {
+					if f, ok := cur.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+						return NullValue(), nil
+					}
+				}
+				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				haveVal = true
+				continue
 			default:
 				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
 				if err != nil {
@@ -7658,8 +7685,8 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 	if sv.Kind != KindString && sv.Kind != KindBytes {
 		return NullValue(), nil
 	}
-	if ce.fastURLHostExtract {
-		return evalFastURLHostRegexpReplace(sv.Bytes, arena)
+	if ce.fastAnchoredCapture != nil {
+		return evalAnchoredPrefixCaptureRegexpReplace(ce.fastAnchoredCapture, sv.Bytes, arena)
 	}
 
 	re := ce.re

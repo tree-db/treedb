@@ -2203,25 +2203,25 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 
 		// (s) PRRT_kwDOWSOVKs7KbbEq: context cancellation during ordered IncludeRawDoc
-		//     refetch aborts with context.Canceled instead of returning success.
-		cancelCtx, cancel := context.WithCancel(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"}))
+		//     external-pointer refetch aborts with context.Canceled instead of returning success.
+		cancelCtx, cancel := context.WithCancel(ctx)
 		var cancelRemCalls int
-		if _, err := ordCol.QueryRowsWithIndexes(cancelCtx, collections.IndexedRowQueryRequest{
+		if _, err := col.QueryRowsWithIndexes(cancelCtx, collections.IndexedRowQueryRequest{
 			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
 			ProjectFields: []string{"id"},
 			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
 			IncludeRawDoc: true,
 			RemainingDecodeBytes: func() (int64, error) {
 				cancelRemCalls++
-				// Pass 1 evaluates 3 candidates; cancel during pass 2 page refetch.
-				if cancelRemCalls == 4 {
+				// Pass 1 reads 4 external-pointer candidates; cancel during pass 2 page refetch.
+				if cancelRemCalls == 5 {
 					cancel()
 					return 1 << 20, nil
 				}
 				return 1 << 20, nil
 			},
 		}); !errors.Is(err, context.Canceled) {
-			t.Fatalf("ordered IncludeRawDoc canceled during refetch err = %v, want context.Canceled", err)
+			t.Fatalf("ordered IncludeRawDoc canceled during refetch err = %v (cancelRemCalls=%d), want context.Canceled", err, cancelRemCalls)
 		}
 		cancel()
 
@@ -2936,6 +2936,192 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		if _, err := cpMG.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("JoinLeftArray missing foreign + GROUP BY under 5KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (am) PRRT_kwDOWSOVKs7KdUTd: SQL chained JSON_EXTRACT(JSON_EXTRACT(_doc, '$.ts'), '$.$date')
+		//      returns NULL (matching projected-slot scalar evaluation), while single-call
+		//      JSON_EXTRACT(_doc, '$.ts.$date') still returns the ISO timestamp string.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_chained_ts",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_chained_ts: %v", err)
+		}
+		tsCol, _ := mgr.OpenCollection("ar_bson_chained_ts")
+		tsVal := bson.DateTime(1781526600000) // 2026-06-15T12:30:00Z
+		tsDoc, _ := bson.Marshal(bson.D{{Key: "id", Value: int64(1)}, {Key: "ts", Value: tsVal}})
+		if _, err := tsCol.Insert([]byte("t1"), tsDoc); err != nil {
+			t.Fatalf("Insert ar_bson_chained_ts: %v", err)
+		}
+		tsPlan := query.QueryPlan{
+			CollectionName: "ar_bson_chained_ts",
+			PostProject: []query.NamedExpr{
+				{
+					Name: "chained",
+					Expr: query.Call("JSON_EXTRACT",
+						query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.ts"))),
+						query.Lit(query.StringValue("$.$date")),
+					),
+				},
+				{
+					Name: "direct",
+					Expr: query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.ts.$date"))),
+				},
+			},
+		}
+		cpTS, err := query.Compile(tsCol, mgr, tsPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile tsPlan: %v", err)
+		}
+		resTS, err := cpTS.Execute(ctx)
+		if err != nil || len(resTS.Rows) != 1 {
+			t.Fatalf("Execute tsPlan got (rows=%d, err=%v), want (1, nil)", len(resTS.Rows), err)
+		}
+		if resTS.Rows[0].Values[0].Kind != query.KindNull {
+			t.Fatalf("SQL chained JSON_EXTRACT(JSON_EXTRACT(_doc,'$.ts'),'$.$date') = %+v, want NULL", resTS.Rows[0].Values[0])
+		}
+		if resTS.Rows[0].Values[1].Kind != query.KindString || !strings.HasPrefix(resTS.Rows[0].Values[1].AsString(), "2026-06-15T12:30:00") {
+			t.Fatalf("SQL direct JSON_EXTRACT(_doc,'$.ts.$date') = %+v, want ISO timestamp", resTS.Rows[0].Values[1])
+		}
+
+		// (an) PRRT_kwDOWSOVKs7KdUTm & PRRT_kwDOWSOVKs7KdUT-: MaxDecodeBytes and
+		//      RemainingDecodeBytes apply ONLY to external value-log pointer reads,
+		//      never to inline documents whose size exceeds MaxDecodeBytes while
+		//      staying within MaxRawDocBytes (both unordered and ordered).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_inline_decode_cap",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_inline_decode_cap: %v", err)
+		}
+		inlCol, _ := mgr.OpenCollection("ar_inline_decode_cap")
+		if _, err := inlCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex inlCol: %v", err)
+		}
+		inlPayload := fmt.Sprintf(`{"id":1,"grp":"g","pad":%q}`, strings.Repeat("a", 300))
+		if _, err := inlCol.Insert([]byte("i1"), []byte(inlPayload)); err != nil {
+			t.Fatalf("Insert inlCol: %v", err)
+		}
+		for _, ordered := range []bool{false, true} {
+			var remCalled int
+			req := collections.IndexedRowQueryRequest{
+				Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+				ProjectFields:  []string{"id"},
+				IncludeRawDoc:  true,
+				MaxDecodeBytes: 64,
+				MaxRawDocBytes: 4096,
+				RemainingDecodeBytes: func() (int64, error) {
+					remCalled++
+					return 32, nil
+				},
+			}
+			if ordered {
+				req.OrderBy = []collections.SortSpec{{Field: "id", Desc: false}}
+				req.Limit = 1
+			}
+			resInl, err := inlCol.QueryRowsWithIndexes(ctx, req)
+			if err != nil || len(resInl.Rows) != 1 || len(resInl.Rows[0].RawDoc) != len(inlPayload) {
+				t.Fatalf("inline QueryRowsWithIndexes(ordered=%v) got (rows=%d, err=%v), want 1 full row", ordered, len(resInl.Rows), err)
+			}
+			if remCalled != 0 {
+				t.Fatalf("inline QueryRowsWithIndexes(ordered=%v) invoked RemainingDecodeBytes %d times, want 0", ordered, remCalled)
+			}
+		}
+
+		// (ao) PRRT_kwDOWSOVKs7KdUT2: Filtered BSON lookup with repeated null
+		//      occurrences of a requested key charges memory for every occurrence
+		//      and fails with ErrMemoryLimitExceeded before over-allocating.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_dup_null_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_dup_null_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_dup_null_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_dup_null_right: %v", err)
+		}
+		dnLeft, _ := mgr.OpenCollection("ar_bson_dup_null_left")
+		dnRight, _ := mgr.OpenCollection("ar_bson_dup_null_right")
+		if _, err := dnRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueBSONOrderedV2}); err != nil {
+			t.Fatalf("CreateIndex dnRight: %v", err)
+		}
+		dnLDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
+		_, _ = dnLeft.Insert([]byte("l1"), dnLDoc)
+		dupElems := make(bson.D, 0, 260)
+		dupElems = append(dupElems, bson.E{Key: "fk", Value: "k1"})
+		for i := 0; i < 250; i++ {
+			dupElems = append(dupElems, bson.E{Key: "x", Value: nil})
+		}
+		dnRDoc, _ := bson.Marshal(dupElems)
+		_, _ = dnRight.Insert([]byte("r1"), dnRDoc)
+		dnPlan := query.QueryPlan{
+			CollectionName: "ar_bson_dup_null_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_bson_dup_null_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				ForeignFields:     []string{"fk"},
+				RawDocFields:      []string{"x"},
+				As:                "r",
+				RawDocAs:          "raw",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+		}
+		cpDN, err := query.Compile(dnLeft, mgr, dnPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile dnPlan: %v", err)
+		}
+		if _, err := cpDN.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("filtered BSON lookup with repeated null keys under 6KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (ap) Cross-file 6560532375: Scan-based full-object BSON lookup (unindexed
+		//      foreign collection with ForeignFields empty) enforces MaxMemoryBytes
+		//      before materializing large nested arrays.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_scan_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_scan_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_scan_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_scan_lk_right: %v", err)
+		}
+		scLeft, _ := mgr.OpenCollection("ar_bson_scan_lk_left")
+		scRight, _ := mgr.OpenCollection("ar_bson_scan_lk_right")
+		scLDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
+		_, _ = scLeft.Insert([]byte("l1"), scLDoc)
+		_, _ = scRight.Insert([]byte("r1"), baRDoc)
+		scPlan := query.QueryPlan{
+			CollectionName: "ar_bson_scan_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_bson_scan_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+		}
+		cpSC, err := query.Compile(scLeft, mgr, scPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 8 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile scPlan: %v", err)
+		}
+		if _, err := cpSC.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("scan-based full-object BSON lookup under 8KiB err = %v, want ErrMemoryLimitExceeded", err)
 		}
 	})
 }

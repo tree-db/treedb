@@ -8371,7 +8371,49 @@ func (tx *Transaction) canUseRebaseCommitLockLocked(colName string, st *txnColle
 		return false
 	}
 	meta, ok := m.CachedMeta(colName)
-	return ok && isPrimaryOnlyRebaseMeta(meta)
+	if !ok || !isPrimaryOnlyRebaseMeta(meta) {
+		return false
+	}
+	// Check transaction-wide wave eligibility across all write collections:
+	// total write collections <= nativeMultiPrimaryFastMax, every write
+	// collection is primary-only combinable, and any collection carrying
+	// rebase keys must not co-stage inserts or deletes on that same collection
+	// (so it emits a single UpdateBatchByID member).
+	numWriteCols := 0
+	eligible := true
+	tx.forEachColLocked(func(name string, cst *txnCollectionState) bool {
+		if tx.isColSkippedForDMLCommitLocked(name, cst) {
+			return true
+		}
+		if !cst.hasWrites || cst.staged.writesLen() == 0 {
+			return true
+		}
+		numWriteCols++
+		if numWriteCols > nativeMultiPrimaryFastMax || cst.stagedCreated || cst.stagedDropped || cst.schemaAltered {
+			eligible = false
+			return false
+		}
+		cmeta, ok := m.CachedMeta(name)
+		if !ok || !isPrimaryOnlyRebaseMeta(cmeta) {
+			eligible = false
+			return false
+		}
+		if cst.hasAnyRebases() {
+			cst.staged.forEachWrite(func(docKey string, w txnStagedWrite) bool {
+				b, hasBaseline := cst.staged.getBaselineString(docKey)
+				if w.op != txnOpPut || !hasBaseline || !b.existed {
+					eligible = false
+					return false
+				}
+				return true
+			})
+			if !eligible {
+				return false
+			}
+		}
+		return true
+	})
+	return eligible && numWriteCols > 0
 }
 
 func (tx *Transaction) releaseRebaseCommitLocksLocked() {
@@ -11468,11 +11510,25 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				canSkip = false
 			} else if !canSkip && nonTxnClean && csEvictedMax <= baseSeq {
 				if isRebase {
-					if isColRebaseShareEligible(colName, st) && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit {
-						canSkip = false
-					} else {
-						_, dirty := dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}]
-						canSkip = !dirty
+					_, dirty := dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}]
+					canSkip = !dirty
+					if canSkip && isColRebaseShareEligible(colName, st) && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit {
+						// Re-verify under shard lock only on the !colClean && !dirty
+						// edge so a concurrent rebase that entered after Step 1 and
+						// committed before ntx opened cannot cause a lost update.
+						rk := txnKeyID{collection: colName, docID: docKey}
+						s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+						m.txnCommitMu.RLock()
+						s.mu.Lock()
+						if tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
+							canSkip = false
+						} else if s.inFlightRebase != nil {
+							if entry := s.inFlightRebase[rk]; entry != nil && entry.refs > 1 {
+								canSkip = false
+							}
+						}
+						s.mu.Unlock()
+						m.txnCommitMu.RUnlock()
 					}
 				} else {
 					canSkip = true
@@ -11691,22 +11747,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					mergedIDs = append(mergedIDs, docID)
 					mergedDocs = append(mergedDocs, out.doc)
 					if colRebaseShare && bindingInc != 0 && tx.rowLocks[keyID] == RowLockModeRebaseCommit {
-						if rw.rebaseBatch == nil || (rw.rebaseBatch.onRebaseResolved == nil && rw.rebaseBatch.onCommitCleanup == nil) {
-							var rbFn TxnReadCommittedRebaseFunc
-							if len(st.rebases) > 0 {
-								rbFn = st.rebases[rk]
-							}
-							if rbFn != nil || rw.rebaseBatch != nil {
-								waveRebaseEntries = append(waveRebaseEntries, nativeWaveRebaseEntry{
-									incarnation: bindingInc,
-									key:         docID,
-									stagedDoc:   out.doc,
-									rebaseFn:    rbFn,
-									batch:       rw.rebaseBatch,
-									batchIdx:    rw.rebaseBatchIdx,
-									readOnly:    rw.readOnlyCallback,
-								})
-							}
+						var rbFn TxnReadCommittedRebaseFunc
+						if len(st.rebases) > 0 {
+							rbFn = st.rebases[rk]
+						}
+						if rbFn != nil || rw.rebaseBatch != nil {
+							waveRebaseEntries = append(waveRebaseEntries, nativeWaveRebaseEntry{
+								incarnation: bindingInc,
+								key:         docID,
+								stagedDoc:   out.doc,
+								rebaseFn:    rbFn,
+								batch:       rw.rebaseBatch,
+								batchIdx:    rw.rebaseBatchIdx,
+								readOnly:    rw.readOnlyCallback,
+							})
 						}
 					}
 				}
@@ -11806,6 +11860,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	ntx.waveRebaseEntries = nil
+	if len(waveRebaseEntries) > 0 {
+		// Release any rebaseBatch per-attempt scratch marked inside
+		// RebaseWavePoint even when Step 3 took the rebasedCount == 0 fast path.
+		tx.runRebaseAttemptReleasesLocked()
+	}
 	prep.unlockSeqFence()
 	guards.syncCommitMuFromPrep(prep)
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0

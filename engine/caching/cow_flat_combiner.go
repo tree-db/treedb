@@ -1611,6 +1611,9 @@ func (s *nativeWaveScratch) inspectRebaseKey(
 				if err != nil || !found {
 					return false
 				}
+				if cap(liveDoc) > cap(s.lookupBuf) && cap(liveDoc) <= 16384 {
+					s.lookupBuf = liveDoc[:0]
+				}
 				baseDoc = liveDoc
 			}
 			newDoc, changed, err := rebasePlan.RebaseWavePoint(incarnation, key, baseDoc)

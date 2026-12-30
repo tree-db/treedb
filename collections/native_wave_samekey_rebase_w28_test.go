@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -503,9 +504,454 @@ func TestNativeWaveSameKeyRebase_PartialGuardFailureAndCrashRecovery(t *testing.
 	w28ReopenAndCheckBalances(t, crashDir, "accounts", wantBalances)
 }
 
-func BenchmarkHotKeyRebase_C32(b *testing.B) {
+func TestNativeWaveSameKeyRebase_TemplateV1AndRawJSONFallback(t *testing.T) {
+	t.Run("td1d_coalesces_and_replays", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		pubDB, mgr, _ := openTxnELRTestDBAt(t, dir, "unused", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "tpl_accounts",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("create template-v1 collection: %v", err)
+		}
+		col, err := mgr.OpenCollection("tpl_accounts")
+		if err != nil {
+			t.Fatalf("open template-v1 collection: %v", err)
+		}
+		seedDoc, sErr := EncodeTemplateV1DocumentJSON([]byte(`{"balance":100}`))
+		if sErr != nil {
+			t.Fatalf("encode template-v1 seed: %v", sErr)
+		}
+		if _, err := col.Insert([]byte("acct-1"), seedDoc); err != nil {
+			t.Fatalf("seed acct-1: %v", err)
+		}
+
+		// Confirm the seeded TemplateV1 collection actually carries 2 domains ("primary", "templates").
+		backend, bErr := pubDB.NativeSemanticBackend()
+		if bErr != nil {
+			t.Fatalf("native semantic backend: %v", bErr)
+		}
+		capCut, cErr := backend.CaptureNativeSemanticState()
+		if cErr != nil {
+			t.Fatalf("capture native state: %v", cErr)
+		}
+		ev, ok := capCut.State().(*nativeEngineVersion)
+		if !ok || ev == nil {
+			_ = capCut.Close()
+			t.Fatal("expected *nativeEngineVersion")
+		}
+		named, nok := ev.names.Get("tpl_accounts")
+		_ = capCut.Close()
+		if !nok || named == nil || named.domains.Len() != 2 {
+			t.Fatalf("expected TemplateV1 collection with 2 domains (primary + templates), got nok=%v len=%v", !nok, func() int {
+				if named == nil {
+					return 0
+				}
+				return named.domains.Len()
+			}())
+		}
+
+		const workers = 16
+		mats := make([]*StoredDocumentJSONMaterializer, workers)
+		txns := make([]*Transaction, workers)
+		patches := []TemplateV1FieldPatch{PatchIncInt64("balance", 1)}
+		for i := 0; i < workers; i++ {
+			mat, mErr := col.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				t.Fatalf("materializer %d: %v", i, mErr)
+			}
+			mats[i] = mat
+			defer func(m *StoredDocumentJSONMaterializer) { _ = m.Close() }(mat)
+
+			tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if bErr != nil {
+				t.Fatalf("begin tx %d: %v", i, bErr)
+			}
+			rbFn := func(liveDoc []byte) ([]byte, bool, error) {
+				return mat.PatchTemplateV1Document(liveDoc, patches)
+			}
+			if _, _, sErr := tx.StageReadCommittedRebaseReadOnly("tpl_accounts", []byte("acct-1"), rbFn); sErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("stage template-v1 tx %d: %v", i, sErr)
+			}
+			txns[i] = tx
+		}
+
+		before := pubDB.Stats()
+		beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
+		beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
+
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, cErr := range errs {
+			if cErr != nil {
+				t.Fatalf("template-v1 tx %d commit failed: %v", i, cErr)
+			}
+		}
+
+		wantBal := int64(100 + workers)
+		gotStored, err := col.Get([]byte("acct-1"))
+		if err != nil {
+			t.Fatalf("get acct-1: %v", err)
+		}
+		gotJSON, err := mats[0].MaterializeJSONInto(nil, gotStored)
+		if err != nil {
+			t.Fatalf("materialize acct-1 %q: %v", string(gotStored), err)
+		}
+		if got := decodeRebaseBalance(t, gotJSON); got != wantBal {
+			t.Fatalf("acct-1 balance=%d, want %d", got, wantBal)
+		}
+
+		after := pubDB.Stats()
+		groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+		coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+		t.Logf("template-v1 hot-key rebase wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+		if groupsDelta == 0 || coalescedDelta == 0 {
+			t.Fatalf("expected TemplateV1 same-key rebase coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+		}
+
+		crashDir := t.TempDir()
+		w28CopyDirSkipLock(t, dir, crashDir)
+		reopenDB, rErr := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, crashDir))
+		if rErr != nil {
+			t.Fatalf("reopen template-v1 db: %v", rErr)
+		}
+		defer func() { _ = reopenDB.Close() }()
+		reopenBackend, bErr := reopenDB.NativeSemanticBackend()
+		if bErr != nil {
+			t.Fatalf("reopen template-v1 backend: %v", bErr)
+		}
+		reopenMgr := NewCollectionManager(reopenBackend)
+		defer func() { _ = reopenMgr.Close() }()
+		reopenCol, oErr := reopenMgr.OpenCollection("tpl_accounts")
+		if oErr != nil {
+			t.Fatalf("reopen template-v1 collection: %v", oErr)
+		}
+		reopenMat, rmErr := reopenCol.NewStoredDocumentJSONMaterializer()
+		if rmErr != nil {
+			t.Fatalf("reopen template-v1 materializer: %v", rmErr)
+		}
+		defer func() { _ = reopenMat.Close() }()
+		reopenStored, gErr := reopenCol.Get([]byte("acct-1"))
+		if gErr != nil {
+			t.Fatalf("reopen get acct-1: %v", gErr)
+		}
+		reopenJSON, mErr := reopenMat.MaterializeJSONInto(nil, reopenStored)
+		if mErr != nil {
+			t.Fatalf("reopen materialize acct-1: %v", mErr)
+		}
+		if got := decodeRebaseBalance(t, reopenJSON); got != wantBal {
+			t.Fatalf("after WAL replay reopen tpl_accounts acct-1: balance=%d, want %d", got, wantBal)
+		}
+	})
+
+	t.Run("raw_json_return_falls_back_cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "unused", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "tpl_raw",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("create tpl_raw: %v", err)
+		}
+		col, err := mgr.OpenCollection("tpl_raw")
+		if err != nil {
+			t.Fatalf("open tpl_raw: %v", err)
+		}
+		seedDoc, sErr := EncodeTemplateV1DocumentJSON([]byte(`{"balance":50}`))
+		if sErr != nil {
+			t.Fatalf("encode template-v1 seed: %v", sErr)
+		}
+		if _, err := col.Insert([]byte("acct-1"), seedDoc); err != nil {
+			t.Fatalf("seed acct-1: %v", err)
+		}
+
+		// Return raw JSON (not TD1D) from callback during wave rebase;
+		// RebaseWavePoint must reject it cleanly to standalone fallback.
+		const workers = 4
+		txns := make([]*Transaction, workers)
+		rawJSONFn := func(liveDoc []byte) ([]byte, bool, error) {
+			mat, mErr := col.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				return nil, false, mErr
+			}
+			defer func() { _ = mat.Close() }()
+			if len(liveDoc) >= 4 && string(liveDoc[:4]) == "TD1D" {
+				raw, err := mat.MaterializeJSONInto(nil, liveDoc)
+				if err != nil {
+					return nil, false, err
+				}
+				return rebaseAddDelta(1, 0, nil)(raw)
+			}
+			return rebaseAddDelta(1, 0, nil)(liveDoc)
+		}
+		for i := 0; i < workers; i++ {
+			tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if bErr != nil {
+				t.Fatalf("begin tx %d: %v", i, bErr)
+			}
+			if _, _, sErr := tx.StageReadCommittedRebaseReadOnly("tpl_raw", []byte("acct-1"), rawJSONFn); sErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("stage tx %d: %v", i, sErr)
+			}
+			txns[i] = tx
+		}
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, cErr := range errs {
+			if cErr == nil {
+				t.Fatalf("raw-json fallback tx %d unexpectedly succeeded on TemplateV1 collection", i)
+			}
+			if !strings.Contains(cErr.Error(), "template-v1 insert requires template input envelope") {
+				t.Fatalf("raw-json fallback tx %d unexpected error: %v", i, cErr)
+			}
+		}
+		checkMat, cmErr := col.NewStoredDocumentJSONMaterializer()
+		if cmErr != nil {
+			t.Fatalf("check materializer: %v", cmErr)
+		}
+		defer func() { _ = checkMat.Close() }()
+		gotStored, gErr := col.Get([]byte("acct-1"))
+		if gErr != nil {
+			t.Fatalf("get acct-1: %v", gErr)
+		}
+		gotJSON, mErr := checkMat.MaterializeJSONInto(nil, gotStored)
+		if mErr != nil {
+			t.Fatalf("materialize acct-1: %v", mErr)
+		}
+		if got := decodeRebaseBalance(t, gotJSON); got != 50 {
+			t.Fatalf("acct-1 balance=%d after rejected raw-json callbacks, want 50", got)
+		}
+	})
+}
+
+func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	ctx := context.Background()
-	pubDB, mgr, col := openTxnELRTestDBAt(b, b.TempDir(), "accounts", true)
+	pubDB, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+	const (
+		initialBal = int64(100)
+		workers    = 16
+	)
+	elrMustSeedBalance(t, mgr, "accounts", "acct-1", initialBal)
+
+	before := pubDB.Stats()
+	beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
+	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
+
+	var releaseCount, cleanupCount atomic.Int64
+	ids := [][]byte{[]byte("acct-1")}
+	incFn := func(_ int, doc []byte) ([]byte, bool, error) {
+		return rebaseAddDelta(1, 0, errors.New("unexpected underflow"))(doc)
+	}
+	txns := make([]*Transaction, workers)
+	for i := 0; i < workers; i++ {
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin tx %d: %v", i, err)
+		}
+		if _, err := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+			"accounts",
+			ids,
+			incFn,
+			incFn,
+			func() { releaseCount.Add(1) },
+			func() { cleanupCount.Add(1) },
+		); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage batch tx %d: %v", i, err)
+		}
+		txns[i] = tx
+	}
+
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs[idx] = txns[idx].Commit(ctx)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("batch tx %d commit failed: %v", i, err)
+		}
+	}
+	if got := mustGetRebaseBalance(t, col, "acct-1"); got != initialBal+workers {
+		t.Fatalf("acct-1 balance=%d, want %d", got, initialBal+workers)
+	}
+	if releaseCount.Load() < workers {
+		t.Fatalf("releaseCount=%d, want >= %d", releaseCount.Load(), workers)
+	}
+	if cleanupCount.Load() < workers {
+		t.Fatalf("cleanupCount=%d, want >= %d", cleanupCount.Load(), workers)
+	}
+	after := pubDB.Stats()
+	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+	t.Logf("batch attempt-release wave stats: groups=%d coalesced=%d releases=%d cleanups=%d",
+		groupsDelta, coalescedDelta, releaseCount.Load(), cleanupCount.Load())
+	if groupsDelta == 0 || coalescedDelta == 0 {
+		t.Fatalf("expected multi-row batch wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	}
+}
+
+func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pubDB, mgr, accountsCol := openTxnELRTestDBAt(t, dir, "accounts", true)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+		t.Fatalf("create transfers: %v", err)
+	}
+	transfersCol, err := mgr.OpenCollection("transfers")
+	if err != nil {
+		t.Fatalf("open transfers: %v", err)
+	}
+
+	const (
+		initialBal = int64(1000)
+		workers    = 16
+		delta      = int64(10)
+	)
+	elrMustSeedBalance(t, mgr, "accounts", "acct-1", initialBal)
+
+	before := pubDB.Stats()
+	beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
+	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
+
+	var releaseCount, cleanupCount atomic.Int64
+	ids := [][]byte{[]byte("acct-1")}
+	incFn := func(_ int, doc []byte) ([]byte, bool, error) {
+		return rebaseAddDelta(delta, 0, errors.New("unexpected underflow"))(doc)
+	}
+	txns := make([]*Transaction, workers)
+	for i := 0; i < workers; i++ {
+		tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if bErr != nil {
+			t.Fatalf("begin tx %d: %v", i, bErr)
+		}
+		if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+			"accounts",
+			ids,
+			incFn,
+			incFn,
+			func() { releaseCount.Add(1) },
+			func() { cleanupCount.Add(1) },
+		); sErr != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage accounts tx %d: %v", i, sErr)
+		}
+		txDoc := fmt.Sprintf(`{"balance":%d,"seq":%d}`, delta, i)
+		if _, iErr := tx.Insert("transfers", []byte(fmt.Sprintf("tx-%d", i)), []byte(txDoc)); iErr != nil {
+			_ = tx.Abort()
+			t.Fatalf("insert transfer tx %d: %v", i, iErr)
+		}
+		txns[i] = tx
+	}
+
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs[idx] = txns[idx].Commit(ctx)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, cErr := range errs {
+		if cErr != nil {
+			t.Fatalf("multi-table tx %d commit failed: %v", i, cErr)
+		}
+	}
+
+	wantAcct := initialBal + workers*delta
+	if got := mustGetRebaseBalance(t, accountsCol, "acct-1"); got != wantAcct {
+		t.Fatalf("accounts acct-1 balance=%d, want %d", got, wantAcct)
+	}
+	wantTransfers := make(map[string]int64, workers)
+	for i := 0; i < workers; i++ {
+		id := fmt.Sprintf("tx-%d", i)
+		if got := mustGetRebaseBalance(t, transfersCol, id); got != delta {
+			t.Fatalf("transfers %s balance=%d, want %d", id, got, delta)
+		}
+		wantTransfers[id] = delta
+	}
+	if releaseCount.Load() < workers || cleanupCount.Load() < workers {
+		t.Fatalf("callbacks missed: releases=%d cleanups=%d, want >= %d", releaseCount.Load(), cleanupCount.Load(), workers)
+	}
+	after := pubDB.Stats()
+	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+	t.Logf("multi-table UPDATE+INSERT wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	if groupsDelta == 0 || coalescedDelta == 0 {
+		t.Fatalf("expected multi-table UPDATE+INSERT wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	}
+
+	crashDir := t.TempDir()
+	w28CopyDirSkipLock(t, dir, crashDir)
+	w28ReopenAndCheckBalances(t, crashDir, "accounts", map[string]int64{"acct-1": wantAcct})
+	w28ReopenAndCheckBalances(t, crashDir, "transfers", wantTransfers)
+}
+
+func runBenchmarkHotKeyRebaseC32(b *testing.B, opts treedb.Options) {
+	ctx := context.Background()
+	pubDB, err := treedb.Open(opts)
+	if err != nil {
+		b.Fatalf("open semantic db: %v", err)
+	}
+	defer func() {
+		if closeErr := pubDB.Close(); closeErr != nil {
+			b.Errorf("close db: %v", closeErr)
+		}
+	}()
+	d, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		b.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		if closeErr := mgr.Close(); closeErr != nil {
+			b.Errorf("close manager: %v", closeErr)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "accounts"}); err != nil {
+		b.Fatalf("create accounts: %v", err)
+	}
+	col, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		b.Fatalf("open accounts: %v", err)
+	}
 	elrMustSeedBalance(b, mgr, "accounts", "acct-1", 0)
 
 	const concurrency = 32
@@ -560,4 +1006,15 @@ func BenchmarkHotKeyRebase_C32(b *testing.B) {
 	}
 	b.ReportMetric(float64(groupsDelta), "nativeGroups")
 	b.ReportMetric(float64(coalescedDelta), "nativeCoalescedCommits")
+}
+
+func BenchmarkHotKeyRebase_C32(b *testing.B) {
+	b.Run("Durable", func(b *testing.B) {
+		runBenchmarkHotKeyRebaseC32(b, treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, b.TempDir()))
+	})
+	b.Run("RelaxedSync", func(b *testing.B) {
+		opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, b.TempDir())
+		opts.Durability = treedb.DurabilityWALOnRelaxed
+		runBenchmarkHotKeyRebaseC32(b, opts)
+	})
 }

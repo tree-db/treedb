@@ -4746,4 +4746,93 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)
 		}
 	})
+
+	t.Run("replay_releases_oversized_pass1_metadata_before_decoding_winner", func(t *testing.T) {
+		ascCP := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: false}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		// Large seeded global heap (K=64 small entries -> Pass 1 seeds 64 slots
+		// costing 64 * sizeof(pass1Candidate) ~= 6.6 KiB) with 1 surviving spill
+		// winner whose row payload fits ONLY after Pass 1 metadata is released.
+		const keep = 64
+		initHeap := make([]radixTopKItem, 0, keep)
+		var initPayload int64
+		for i := 0; i < keep; i++ {
+			it := radixTopKItem{
+				orderKeys: []Value{Int64Value(int64(100 + i))},
+				row:       []Value{Int64Value(int64(100 + i)), StringValue("s")},
+				partSeq:   int64(i + 1),
+				entryIdx:  i,
+			}
+			it.memBytes = tupleOwnedBytes(it.orderKeys) + tupleOwnedBytes(it.row)
+			initPayload += it.memBytes
+			initHeap = append(initHeap, it)
+		}
+		// Put worst item (163) at root index 0 so heap root is maximal.
+		initHeap[0], initHeap[keep-1] = initHeap[keep-1], initHeap[0]
+
+		winRowBytes := int(keep*unsafe.Sizeof(radixTopKItem{})) - 512
+		if winRowBytes < 4096 {
+			winRowBytes = 4096
+		}
+		winner := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{Int64Value(1), StringValue(strings.Repeat("W", winRowBytes))},
+			partSeq:   999,
+			entryIdx:  0,
+		}
+		winner.memBytes = tupleOwnedBytes(winner.orderKeys) + tupleOwnedBytes(winner.row)
+
+		spillPath := filepath.Join(t.TempDir(), "release_pass1_meta.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, winner); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode winner: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		initCapMem := int64(cap(initHeap)) * radixTopKItemStructBytes
+		initMem := initPayload + initCapMem
+		// Budget allows Pass 1 seeding (64 pass1Candidate slots + 64 keyPins +
+		// 512B reader buf) AND allows decoding winner AFTER Pass 1 metadata is
+		// released, but CANNOT fit Pass 1 metadata + winner simultaneously!
+		pass1Budget := int64(keep)*128 + int64(keep)*radixTopKKeyPinStructBytes + 1024
+		needHeadroom := max(pass1Budget, winner.memBytes+1024)
+		c := &radixPhase2Collector{
+			cp:             ascCP,
+			mode:           radixOutTopK,
+			keep:           keep,
+			topKHeap:       initHeap,
+			topKHeapCapMem: initCapMem,
+			topKMem:        initMem,
+			maxMem:         initMem + needHeadroom,
+		}
+		c.topKMemAtomic.Store(initMem)
+
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners release pass1 meta: %v", err)
+		}
+		foundWinner := false
+		for i := range c.topKHeap {
+			if c.topKHeap[i].orderKeys[0].I64 == 1 {
+				foundWinner = true
+				break
+			}
+		}
+		if !foundWinner {
+			t.Fatalf("expected spilled winner key=1 in final Top-K heap")
+		}
+		if peak := c.peakMem.Load(); peak > c.maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)
+		}
+		if leaked := c.activeHTMem.Load(); leaked != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", leaked, c.memHolders.Load())
+		}
+	})
 }

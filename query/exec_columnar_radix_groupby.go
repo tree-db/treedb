@@ -15070,18 +15070,70 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	}
 	pass1Heap = pass1Heap[:keepSpill]
 
+	// Carry forward only the compact 8-byte key offsets for the surviving spill
+	// winners (stack-backed for <=64 rows) and immediately release the Pass 1
+	// backing array and pass1CapMem reservation so Pass 2 decoding is never
+	// starved by oversized Pass 1 selection metadata.
+	var (
+		selOffsetStack [64]int64
+		selOffsets     []int64
+		selCapMem      int64
+		selCapHolders  int32
+	)
+	defer func() {
+		selOffsets = nil
+		if selCapHolders > 0 {
+			c.releaseActiveMemHolders(selCapMem, selCapHolders)
+			selCapMem = 0
+			selCapHolders = 0
+		}
+	}()
+	if keepSpill <= len(selOffsetStack) {
+		selOffsets = selOffsetStack[:keepSpill]
+		for i := 0; i < keepSpill; i++ {
+			selOffsets[i] = pass1Heap[i].keysOffset
+		}
+		releasePass1()
+	} else {
+		wantSelBytes := int64(keepSpill) * 8
+		if c.maxMem <= 0 {
+			selOffsets = make([]int64, keepSpill)
+			for i := 0; i < keepSpill; i++ {
+				selOffsets[i] = pass1Heap[i].keysOffset
+			}
+			releasePass1()
+		} else if wantSelBytes < pass1CapMem && acquireReplayMem(wantSelBytes, pass1CapHolders, pass1CapMem) {
+			selCapMem = wantSelBytes
+			selCapHolders = 1
+			selOffsets = make([]int64, keepSpill)
+			for i := 0; i < keepSpill; i++ {
+				selOffsets[i] = pass1Heap[i].keysOffset
+			}
+			releasePass1()
+		} else {
+			selCapMem = pass1CapMem
+			selCapHolders = pass1CapHolders
+		}
+	}
+
 	// Pass 2: replay the selected winners in best-first ranking order by
 	// seeking directly to each selected record's header offset. Replaying
 	// best-first lets smaller higher-ranked winners evict worse entries from
 	// the global heap before wide lower-ranked winners are materialized, so
 	// tight budgets succeed whenever the final Top-K fits.
-	for _, cand := range pass1Heap {
+	for selIdx := 0; selIdx < keepSpill; selIdx++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if _, err := rf.Seek(cand.keysOffset-60, io.SeekStart); err != nil {
+		var keysOff int64
+		if selOffsets != nil {
+			keysOff = selOffsets[selIdx]
+		} else {
+			keysOff = pass1Heap[selIdx].keysOffset
+		}
+		if _, err := rf.Seek(keysOff-60, io.SeekStart); err != nil {
 			return err
 		}
 		if br != nil {
@@ -15091,11 +15143,19 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if hdrErr != nil {
 			return hdrErr
 		}
+		cand := pass1Candidate{
+			partSeq:         hdr.partSeq,
+			entryIdx:        hdr.entryIdx,
+			keysOffset:      keysOff,
+			keyEncodedBytes: hdr.keyEncodedBytes,
+			nKeys:           hdr.nKeys,
+			keysOnDisk:      true,
+		}
 		reclaimedRoot := false
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
 		orderKeys, keyHeld, itemHolders, _, lost, _, keyErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
-			pass1CapHolders, pass1CapMem,
+			selCapHolders, selCapMem,
 			false,
 			0,
 		)
@@ -15141,12 +15201,12 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					break
 				}
 				gr := &c.topKHeap[0]
-				cmp, cmpErr := compareOnDiskToKeys(cand, gr.orderKeys, gr.partSeq, gr.entryIdx, pass1CapHolders+reclaimPreResHolders, pass1CapMem+reclaimPreRes, true, reclaimPreRes)
+				cmp, cmpErr := compareOnDiskToKeys(cand, gr.orderKeys, gr.partSeq, gr.entryIdx, selCapHolders+reclaimPreResHolders, selCapMem+reclaimPreRes, true, reclaimPreRes)
 				if errors.Is(cmpErr, errOnDiskCmpNeedWait) {
 					want := onDiskCmpWaitNeed
 					c.mu.Unlock()
 					releaseReclaimPreRes()
-					if !acquireReplayMem(want, pass1CapHolders, pass1CapMem) {
+					if !acquireReplayMem(want, selCapHolders, selCapMem) {
 						if cErr := ctx.Err(); cErr != nil {
 							return cErr
 						}
@@ -15203,7 +15263,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				var creditUsed int64
 				orderKeys, keyHeld, itemHolders, creditUsed, lost, _, keyErr = decodeKeysIncremental(
 					hdr, hasCutoff, cutKeys, cutPart, cutEntry,
-					pass1CapHolders+reclaimedCreditHolder, pass1CapMem+reclaimedCredit,
+					selCapHolders+reclaimedCreditHolder, selCapMem+reclaimedCredit,
 					false,
 					reclaimedCredit,
 				)
@@ -15255,7 +15315,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if needExtra <= 0 {
 				break
 			}
-			if acquireReplayMem(needExtra, pass1CapHolders+itemHolders, pass1CapMem+keyHeld+extraHeld) {
+			if acquireReplayMem(needExtra, selCapHolders+itemHolders, selCapMem+keyHeld+extraHeld) {
 				extraHeld += needExtra
 				itemHolders++
 				break
@@ -15353,7 +15413,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if missing <= 0 {
 				break
 			}
-			if !acquireReplayMem(missing, pass1CapHolders+itemHolders, pass1CapMem+held) {
+			if !acquireReplayMem(missing, selCapHolders+itemHolders, selCapMem+held) {
 				if err := ctx.Err(); err != nil {
 					pErr = err
 				}

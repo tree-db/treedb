@@ -13280,6 +13280,15 @@ func (c *radixPhase2Collector) topKHeapGrowAllocBytesLocked() (nextCap int, allo
 	return nextCap, int64(nextCap) * radixTopKItemStructBytes
 }
 
+func (c *radixPhase2Collector) topKHeapMinGrowAllocBytesLocked() (nextCap int, allocBytes int64) {
+	h := c.topKHeap
+	if len(h) >= c.keep || len(h) < cap(h) {
+		return 0, 0
+	}
+	nextCap = len(h) + 1
+	return nextCap, int64(nextCap) * radixTopKItemStructBytes
+}
+
 func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	return c.pushGlobalTopKFromReservedLocked(item, nil)
 }
@@ -13306,8 +13315,28 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		addMem := needTotal - transfer
 		c.memWaitMu.Lock()
 		if c.maxMem > 0 && addMem > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+addMem > c.maxMem {
-			c.memWaitMu.Unlock()
-			return ErrMemoryLimitExceeded
+			// Fall back from geometric doubling to minimum len(h)+1 growth
+			// when doubling would exceed maxMem.
+			minCap, minGrowAllocBytes := c.topKHeapMinGrowAllocBytesLocked()
+			if minGrowAllocBytes > 0 && minGrowAllocBytes < growAllocBytes {
+				minNeedTotal := item.memBytes + minGrowAllocBytes
+				minTransfer := int64(0)
+				if preReserved != nil && minNeedTotal > 0 {
+					minTransfer = min(minNeedTotal, *preReserved)
+				}
+				minAddMem := minNeedTotal - minTransfer
+				if minAddMem <= 0 || c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+minAddMem <= c.maxMem {
+					nextCap = minCap
+					growAllocBytes = minGrowAllocBytes
+					transfer = minTransfer
+				} else {
+					c.memWaitMu.Unlock()
+					return ErrMemoryLimitExceeded
+				}
+			} else {
+				c.memWaitMu.Unlock()
+				return ErrMemoryLimitExceeded
+			}
 		}
 		if transfer > 0 {
 			c.activeHTMem.Add(-transfer)
@@ -15692,6 +15721,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			canWinNow := len(c.topKHeap) < c.keep ||
 				c.compareTopK(orderKeys, hdr.partSeq, hdr.entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) < 0
 			_, newGrowBytes := c.topKHeapGrowAllocBytesLocked()
+			_, minGrowBytes := c.topKHeapMinGrowAllocBytesLocked()
 			if !canWinNow {
 				c.mu.Unlock()
 				canWin = false
@@ -15700,6 +15730,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if newGrowBytes < growBytes {
 				c.mu.Unlock()
 				growBytes = newGrowBytes
+				continue
+			}
+			if minGrowBytes < growBytes {
+				c.mu.Unlock()
+				growBytes = minGrowBytes
 				continue
 			}
 			if !reclaimedRoot && len(c.topKHeap) >= c.keep {
@@ -15766,6 +15801,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				break
 			}
 			_, needGrowNow := c.topKHeapGrowAllocBytesLocked()
+			_, minGrowNow := c.topKHeapMinGrowAllocBytesLocked()
 			c.mu.Unlock()
 			availForGrow := held - rw.memBytes
 			if availForGrow < 0 {
@@ -15776,6 +15812,16 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				break
 			}
 			if !acquireReplayMem(missing, selCapHolders+itemHolders, selCapMem+held) {
+				if err := ctx.Err(); err != nil {
+					pErr = err
+					break
+				}
+				minMissing := minGrowNow - availForGrow
+				if minMissing > 0 && minMissing < missing && acquireReplayMem(minMissing, selCapHolders+itemHolders, selCapMem+held) {
+					held += minMissing
+					itemHolders++
+					continue
+				}
 				if err := ctx.Err(); err != nil {
 					pErr = err
 				}
@@ -16152,11 +16198,12 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 		}
 		defer releaseAllLH()
+		var contendedSpillBufRes int64
 		extraHeldFn = func() (int32, int64) {
 			if lhHeld {
-				return 1, lhReserved
+				return 1, lhReserved + contendedSpillBufRes
 			}
-			return 0, lhReserved
+			return 0, lhReserved + contendedSpillBufRes
 		}
 		reserveLH := func(delta int64) bool {
 			if c.maxMem <= 0 || delta <= 0 {
@@ -16528,7 +16575,6 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			contendedSpillFile   *os.File
 			contendedSpillBuf    *bufio.Writer
 			contendedSpillWriter io.Writer
-			contendedSpillBufRes int64
 		)
 		releaseContendedSpillWriter := func() {
 			contendedSpillBuf = nil
@@ -16539,6 +16585,21 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				contendedSpillBufRes = 0
 			}
 		}
+		shedContendedSpillBuf := func() error {
+			if contendedSpillBufRes <= 0 {
+				return nil
+			}
+			var flushErr error
+			if contendedSpillBuf != nil {
+				flushErr = contendedSpillBuf.Flush()
+			}
+			contendedSpillBuf = nil
+			contendedSpillWriter = contendedSpillFile
+			c.releaseActiveMem(contendedSpillBufRes)
+			c.broadcastMemReleased()
+			contendedSpillBufRes = 0
+			return flushErr
+		}
 		defer func() {
 			releaseContendedSpillWriter()
 			if contendedSpillFile != nil {
@@ -16548,7 +16609,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				_ = os.Remove(contendedSpillPath)
 			}
 		}()
-		enterContendedSpill := func(curEntryIdx int, curKeys []Value) error {
+		enterContendedSpill := func(curEntryIdx int, curKeys []Value, curTupFilled bool) error {
 			if c.store == nil {
 				return ErrMemoryLimitExceeded
 			}
@@ -16564,6 +16625,38 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			contendedSpillPath = f.Name()
 			contendedSpillFile = f
+			contendedSpillWriter = f
+			// Spill the current candidate first while curKeys is still backed by
+			// scratch.RowArena (and before reserving an optional bufio buffer so
+			// buffer reservation cannot starve materialization of the current row).
+			gbNow := loadPinnedGlobalBound()
+			if curEntryIdx >= 0 {
+				curBeaten := false
+				if gbNow != nil && len(curKeys) > 0 {
+					cmp := CompareForSort(curKeys[0], gbNow.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+					if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbNow.partSeq) {
+						curBeaten = true
+					}
+				}
+				if !curBeaten {
+					if !curTupFilled {
+						if err := tbl.fillTuple(curEntryIdx, tupScratch, false, &scratch.RowArena); err != nil {
+							return err
+						}
+					}
+					kb := sliceHeaderBytes + orderKeyPayloadBytes(curKeys)
+					if err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
+						orderKeys: curKeys,
+						row:       tupScratch,
+						partSeq:   partSeq,
+						entryIdx:  curEntryIdx,
+						memBytes:  kb + extraBorrowedKeyBytes(curKeys) + tupleOwnedBytes(tupScratch),
+					}); err != nil {
+						return err
+					}
+				}
+				scratch.RowArena.Reset()
+			}
 			writerBufBytes := int64(4096)
 			if c.maxMem > 0 && c.maxMem <= 256<<10 {
 				writerBufBytes = 512
@@ -16574,35 +16667,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				contendedSpillBuf = bufio.NewWriterSize(f, int(writerBufBytes))
 				contendedSpillWriter = contendedSpillBuf
-			} else {
-				contendedSpillWriter = f
 			}
-			// Spill the current candidate first while curKeys is still backed by
-			// scratch.RowArena (fillTuple appends without resetting RowArena).
-			gbNow := loadPinnedGlobalBound()
-			curBeaten := false
-			if gbNow != nil && len(curKeys) > 0 {
-				cmp := CompareForSort(curKeys[0], gbNow.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
-				if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbNow.partSeq) {
-					curBeaten = true
-				}
-			}
-			if !curBeaten {
-				if err := tbl.fillTuple(curEntryIdx, tupScratch, false, &scratch.RowArena); err != nil {
-					return err
-				}
-				kb := sliceHeaderBytes + orderKeyPayloadBytes(curKeys)
-				if err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
-					orderKeys: curKeys,
-					row:       tupScratch,
-					partSeq:   partSeq,
-					entryIdx:  curEntryIdx,
-					memBytes:  kb + extraBorrowedKeyBytes(curKeys) + tupleOwnedBytes(tupScratch),
-				}); err != nil {
-					return err
-				}
-			}
-			scratch.RowArena.Reset()
 			// Spill all previously retained local winners and release lh immediately.
 			for li, item := range lh {
 				if gbNow != nil && len(item.orderKeys) > 0 {
@@ -16614,7 +16679,17 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				if err := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); err != nil {
 					scratch.RowArena.Reset()
-					return err
+					if errors.Is(err, ErrMemoryLimitExceeded) && contendedSpillBufRes > 0 {
+						if flushErr := shedContendedSpillBuf(); flushErr != nil {
+							return flushErr
+						}
+						if retryErr := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); retryErr != nil {
+							scratch.RowArena.Reset()
+							return retryErr
+						}
+					} else {
+						return err
+					}
 				}
 				err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
 					orderKeys: item.orderKeys,
@@ -16999,14 +17074,45 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 			}
 
+		retryEntry:
+			tupFilled := false
 			if cp.havingExpr != nil {
 				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
 					scratch.RowArena.Reset()
+					if errors.Is(err, ErrMemoryLimitExceeded) {
+						if contendedSpill && contendedSpillBufRes > 0 {
+							if flushErr := shedContendedSpillBuf(); flushErr != nil {
+								return flushErr
+							}
+							goto retryEntry
+						}
+						if !contendedSpill && c.store != nil && len(lh) > 0 {
+							if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+								return spillErr
+							}
+							goto retryEntry
+						}
+					}
 					return err
 				}
+				tupFilled = true
 				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, sem)
 				if err != nil {
 					scratch.RowArena.Reset()
+					if errors.Is(err, ErrMemoryLimitExceeded) {
+						if contendedSpill && contendedSpillBufRes > 0 {
+							if flushErr := shedContendedSpillBuf(); flushErr != nil {
+								return flushErr
+							}
+							goto retryEntry
+						}
+						if !contendedSpill && c.store != nil && len(lh) > 0 {
+							if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+								return spillErr
+							}
+							goto retryEntry
+						}
+					}
 					return err
 				}
 				if !ok {
@@ -17020,6 +17126,20 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)
 					if err != nil {
 						scratch.RowArena.Reset()
+						if errors.Is(err, ErrMemoryLimitExceeded) {
+							if contendedSpill && contendedSpillBufRes > 0 {
+								if flushErr := shedContendedSpillBuf(); flushErr != nil {
+									return flushErr
+								}
+								goto retryEntry
+							}
+							if !contendedSpill && c.store != nil && len(lh) > 0 {
+								if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+									return spillErr
+								}
+								goto retryEntry
+							}
+						}
 						return err
 					}
 					keyScratch[oi] = v
@@ -17029,6 +17149,20 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					v, err := tbl.readSlotValue(i, ob.expr.slotIdx, &scratch.RowArena)
 					if err != nil {
 						scratch.RowArena.Reset()
+						if errors.Is(err, ErrMemoryLimitExceeded) {
+							if contendedSpill && contendedSpillBufRes > 0 {
+								if flushErr := shedContendedSpillBuf(); flushErr != nil {
+									return flushErr
+								}
+								goto retryEntry
+							}
+							if !contendedSpill && c.store != nil && len(lh) > 0 {
+								if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+									return spillErr
+								}
+								goto retryEntry
+							}
+						}
 						return err
 					}
 					keyScratch[oi] = v
@@ -17036,12 +17170,41 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			} else {
 				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
 					scratch.RowArena.Reset()
+					if errors.Is(err, ErrMemoryLimitExceeded) {
+						if contendedSpill && contendedSpillBufRes > 0 {
+							if flushErr := shedContendedSpillBuf(); flushErr != nil {
+								return flushErr
+							}
+							goto retryEntry
+						}
+						if !contendedSpill && c.store != nil && len(lh) > 0 {
+							if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+								return spillErr
+							}
+							goto retryEntry
+						}
+					}
 					return err
 				}
+				tupFilled = true
 				for oi, ob := range cp.orderBy {
 					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)
 					if err != nil {
 						scratch.RowArena.Reset()
+						if errors.Is(err, ErrMemoryLimitExceeded) {
+							if contendedSpill && contendedSpillBufRes > 0 {
+								if flushErr := shedContendedSpillBuf(); flushErr != nil {
+									return flushErr
+								}
+								goto retryEntry
+							}
+							if !contendedSpill && c.store != nil && len(lh) > 0 {
+								if spillErr := enterContendedSpill(-1, nil, false); spillErr != nil {
+									return spillErr
+								}
+								goto retryEntry
+							}
+						}
 						return err
 					}
 					keyScratch[oi] = v
@@ -17057,9 +17220,17 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 				if !beaten {
-					if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
-						scratch.RowArena.Reset()
-						return err
+					if !tupFilled {
+						if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+							scratch.RowArena.Reset()
+							if errors.Is(err, ErrMemoryLimitExceeded) && contendedSpillBufRes > 0 {
+								if flushErr := shedContendedSpillBuf(); flushErr != nil {
+									return flushErr
+								}
+								goto retryEntry
+							}
+							return err
+						}
 					}
 					kb := sliceHeaderBytes + orderKeyPayloadBytes(keyScratch)
 					if err := encodeRadixTopKItem(contendedSpillWriter, radixTopKItem{
@@ -17099,7 +17270,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							scratch.RowArena.Reset()
 							return ctx.Err()
 						}
-						if err := enterContendedSpill(i, keyScratch); err != nil {
+						if err := enterContendedSpill(i, keyScratch, tupFilled); err != nil {
 							scratch.RowArena.Reset()
 							return err
 						}
@@ -17119,7 +17290,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						scratch.RowArena.Reset()
 						return ctx.Err()
 					}
-					if err := enterContendedSpill(i, keyScratch); err != nil {
+					if err := enterContendedSpill(i, keyScratch, tupFilled); err != nil {
 						scratch.RowArena.Reset()
 						return err
 					}
@@ -17170,7 +17341,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						scratch.RowArena.Reset()
 						return ctx.Err()
 					}
-					if err := enterContendedSpill(i, keyScratch); err != nil {
+					if err := enterContendedSpill(i, keyScratch, tupFilled); err != nil {
 						scratch.RowArena.Reset()
 						return err
 					}

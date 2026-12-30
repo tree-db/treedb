@@ -2285,11 +2285,12 @@ func TestRadixPhase2Collector_TopKHeapBackingArrayBudgetAndStripRetention(t *tes
 			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: true},
 		},
 	}
-	// Budget allows initial 8-slot backing array + item payloads, but rejects growth to 16 slots.
+	// Budget allows initial 8-slot backing array + item payloads, but rejects
+	// even minimum 8 -> 9 slot growth.
 	const keep = 16
 	const itemPayload = int64(64)
 	initCapBytes := int64(8) * radixTopKItemStructBytes
-	tightMax := initCapBytes + 8*itemPayload + int64(16)*radixTopKItemStructBytes - 1
+	tightMax := initCapBytes + 8*itemPayload + int64(9)*radixTopKItemStructBytes - 1
 
 	c := &radixPhase2Collector{
 		cp:     cp,
@@ -2316,7 +2317,7 @@ func TestRadixPhase2Collector_TopKHeapBackingArrayBudgetAndStripRetention(t *tes
 		t.Fatalf("topKMem=%d want %d", c.topKMem, wantMem)
 	}
 
-	// 9th push would grow backing array from 8 -> 16 slots (exceeding tightMax during growth):
+	// 9th push cannot even fit minimum 8 -> 9 slot growth (exceeding tightMax):
 	// must fail with ErrMemoryLimitExceeded without mutating topKMem or growing topKHeap.
 	it9 := radixTopKItem{
 		orderKeys: []Value{Int64Value(50)},
@@ -2332,12 +2333,12 @@ func TestRadixPhase2Collector_TopKHeapBackingArrayBudgetAndStripRetention(t *tes
 	}
 
 	// Also verify shared-budget enforcement: when activeHTMem + liveChunks leave
-	// too little room for heap growth, pushGlobalTopKLocked fails closed.
+	// too little room even for minimum 8 -> 9 heap growth, pushGlobalTopKLocked fails closed.
 	c2 := &radixPhase2Collector{
 		cp:     cp,
 		mode:   radixOutTopK,
 		keep:   keep,
-		maxMem: initCapBytes + 8*itemPayload + int64(16)*radixTopKItemStructBytes + 512,
+		maxMem: initCapBytes + 8*itemPayload + int64(9)*radixTopKItemStructBytes + 512,
 	}
 	for i := 0; i < 8; i++ {
 		if err := c2.pushGlobalTopKLocked(radixTopKItem{
@@ -5511,6 +5512,170 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
 				t.Fatalf("mode=%v leaked activeHTMem=%d memHolders=%d", mode, c.activeHTMem.Load(), c.memHolders.Load())
 			}
+		}
+	})
+
+	t.Run("topKHeapMinGrowFallbackWhenDoublingExceedsBudget", func(t *testing.T) {
+		// Pre-populate topKHeap with len==cap==8 under keep=16. Geometric
+		// doubling would ask for cap=16 (16*radixTopKItemStructBytes), while
+		// minimum growth needs cap=9 (9*radixTopKItemStructBytes). Set maxMem
+		// between cap=9 and cap=16 so doubling fails and len+1 succeeds.
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: false}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		cap8Bytes := int64(8) * radixTopKItemStructBytes
+		cap9Bytes := int64(9) * radixTopKItemStructBytes
+		cap16Bytes := int64(16) * radixTopKItemStructBytes
+		itemMem := int64(128)
+		existingMem := int64(8)*itemMem + cap8Bytes
+		tightMax := existingMem + itemMem + cap9Bytes + 32
+		if tightMax >= existingMem+itemMem+cap16Bytes {
+			t.Fatalf("invalid test budget: tightMax=%d >= doubling=%d", tightMax, existingMem+itemMem+cap16Bytes)
+		}
+		h := make([]radixTopKItem, 8, 8)
+		for i := range h {
+			h[i] = radixTopKItem{
+				orderKeys: []Value{Int64Value(int64(i + 1))},
+				row:       []Value{Int64Value(int64(i + 1))},
+				partSeq:   1,
+				entryIdx:  i,
+				memBytes:  itemMem,
+			}
+		}
+		c := &radixPhase2Collector{
+			cp:             cp,
+			mode:           radixOutTopK,
+			keep:           16,
+			maxMem:         tightMax,
+			topKHeap:       h,
+			topKHeapCapMem: cap8Bytes,
+			topKMem:        existingMem,
+		}
+		c.topKMemAtomic.Store(existingMem)
+
+		// 1. Direct pushGlobalTopKLocked must fall back to cap=9 and succeed.
+		nextItem := radixTopKItem{
+			orderKeys: []Value{Int64Value(9)},
+			row:       []Value{Int64Value(9)},
+			partSeq:   1,
+			entryIdx:  8,
+			memBytes:  itemMem,
+		}
+		c.mu.Lock()
+		err := c.pushGlobalTopKLocked(nextItem)
+		c.mu.Unlock()
+		if err != nil {
+			t.Fatalf("pushGlobalTopKLocked min-grow fallback failed: %v", err)
+		}
+		if len(c.topKHeap) != 9 || cap(c.topKHeap) != 9 {
+			t.Fatalf("expected len=9 cap=9 after min-grow fallback, got len=%d cap=%d", len(c.topKHeap), cap(c.topKHeap))
+		}
+
+		// 2. replaySpilledTopKWinners must also fall back to len+1 (cap=10) when
+		//    doubling (cap=16) exceeds maxMem.
+		cap10Bytes := int64(10) * radixTopKItemStructBytes
+		c.maxMem = c.topKMem + 1024 + cap10Bytes
+		if c.maxMem >= c.topKMem+cap16Bytes {
+			c.maxMem = c.topKMem + cap10Bytes + 256
+		}
+		spillFile := filepath.Join(t.TempDir(), "replay_min_grow.bin")
+		f, err := os.Create(spillFile)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, radixTopKItem{
+			orderKeys: []Value{Int64Value(10)},
+			row:       []Value{Int64Value(10)},
+			partSeq:   2,
+			entryIdx:  0,
+			memBytes:  itemMem,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("encodeRadixTopKItem: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill file: %v", err)
+		}
+		if err := c.replaySpilledTopKWinners(context.Background(), spillFile, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners min-grow fallback failed: %v", err)
+		}
+		if len(c.topKHeap) != 10 {
+			t.Fatalf("expected len=10 after replay min-grow fallback, got len=%d", len(c.topKHeap))
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+	})
+
+	t.Run("contendedSpillReusesMaterializedTupleAndShedsOptionalBufAndSpillsLHOnSortKeyOOM", func(t *testing.T) {
+		// Build a radixPartTable with a non-direct ORDER BY expression (LOWER(k))
+		// that allocates strings in RowArena. Under a tight maxMem budget:
+		//  - Once lh holds early entries, evaluating LOWER(k) for a later entry
+		//    hits ErrMemoryLimitExceeded, spills lh via enterContendedSpill(-1, nil, false),
+		//    sheds the optional 512B contended spill write buffer if needed,
+		//    reuses tupScratch without a duplicate fillTuple, and completes cleanly.
+		store := newRadixSpillStore(2, 64<<10, t.TempDir())
+		defer store.Close()
+		plan := &radixGroupByPlan{
+			shape:       radixShapeString,
+			origKeyRole: []uint8{radixKeyRoleStr},
+		}
+		wide := strings.Repeat("Z", 1024)
+		var strArena []byte
+		var entStr []radixEntryStr
+		var counts []int64
+		for i := 0; i < 6; i++ {
+			k := fmt.Sprintf("%s-%02d", wide, i)
+			off := uint64(len(strArena))
+			strArena = append(strArena, k...)
+			entStr = append(entStr, radixEntryStr{off: off, length: uint32(len(k))})
+			counts = append(counts, 1)
+		}
+		tbl := &radixPartTable{
+			plan:     plan,
+			count:    len(entStr),
+			counts:   counts,
+			strArena: strArena,
+			entStr:   entStr,
+		}
+		orderCE, err := CompileExpr(
+			Call("LOWER", Field("k")),
+			func(path string) int { return 0 },
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("CompileExpr ORDER BY: %v", err)
+		}
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{expr: orderCE, desc: false}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		// Budget large enough for 2-3 winners in topK + 1 RowArena chunk (1027B)
+		// when lh is spilled and optional 512B spill buffer is shed, but tight
+		// enough that holding lh + evaluating the next row's LOWER(k) triggers
+		// sort-key ErrMemoryLimitExceeded -> enterContendedSpill(-1, nil, false)
+		// and buffer shedding!
+		c := &radixPhase2Collector{
+			cp:     cp,
+			store:  store,
+			mode:   radixOutTopK,
+			keep:   3,
+			maxMem: 4800,
+		}
+		scratch := AcquireExecutorScratch(c.maxMem)
+		defer scratch.Release()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.harvestTableWithRelease(ctx, tbl, 1, scratch, nil, 0, 0); err != nil {
+			t.Fatalf("harvestTableWithRelease under tight sort-key budget failed: %v", err)
+		}
+		if len(c.topKHeap) != 3 {
+			t.Fatalf("expected 3 top-K winners, got %d", len(c.topKHeap))
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
 		}
 	})
 }

@@ -156,9 +156,23 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 				return err
 			}
 			if plan.Reprepare != nil {
-				prepared, prepareErr := plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				var (
+					prepared   backenddb.NativeFinalizedPublication
+					prepareErr error
+				)
+				if wr, ok := plan.Reprepare.(backenddb.NativeLogicalPlanWithReclaimer); ok {
+					prepared, prepareErr = wr.PrepareNativePublicationWithReclaimer(c.cut.semanticRootSet, c.cut.basis.snapshot, c)
+				} else {
+					prepared, prepareErr = plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				}
 				plan.State, plan.Projections = prepared.State, prepared.Projections
 				if prepareErr != nil {
+					if errors.Is(prepareErr, memtable.ErrCOWCapacity) {
+						// Never retry a one-shot native plan after call 1 may have
+						// consumed borrowed custody; reclaim idle workers so the
+						// caller's retry/reconstruction starts with freed headroom.
+						c.releaseIdleWaveWorkers()
+					}
 					return prepareErr
 				}
 				if plan.State == nil {
@@ -169,13 +183,24 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			if plan.Basis != c.cut.semanticRootSet {
 				return backenddb.ErrRootPublicationBasisMismatch
 			}
+			reclaimGen := c.reclaimGen()
 			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
 				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+					mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
+				}
 			} else {
 				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+					mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+				}
 			}
 		} else {
+			reclaimGen := c.reclaimGen()
 			mutation, err = c.journal.Prepare(b.entries, nil, false)
+			if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+				mutation, err = c.journal.Prepare(b.entries, nil, false)
+			}
 		}
 		if err != nil {
 			return err
@@ -207,7 +232,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 	}
 	reusePrediction := len(b.shardCnts) == shards && len(b.cowState.predictionGroups) == shards && len(b.cowState.predictionStorage) == n
 	bytes := cowPreparationScratchCharge(shards, n, pointerCount, reusePrediction)
-	lease, err := c.budget.AcquireExternal(bytes)
+	lease, err := c.acquireExternal(bytes)
 	if err != nil {
 		return err
 	}
@@ -310,7 +335,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			for _, id := range p.dictionaries[i] {
 				ownerBytes := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowLiveResource{}))) + memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
-				ownerLease, e := c.budget.AcquireExternal(ownerBytes)
+				ownerLease, e := c.acquireExternal(ownerBytes)
 				if e != nil {
 					return e
 				}

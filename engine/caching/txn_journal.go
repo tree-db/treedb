@@ -68,7 +68,7 @@ func (c *cowCache) ensureTxnJournal() error {
 			}
 			charge += part
 		}
-		return c.budget.AcquireExternal(charge)
+		return c.acquireExternal(charge)
 	})
 	if err == nil && c.journal != nil {
 		c.journalReady.Store(true)

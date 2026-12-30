@@ -36,7 +36,7 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(key)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return node.LeafEntry{}, err
 		}
@@ -49,7 +49,7 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 	}
 	// All basis read lanes are busy: admit a bounded per-call temporary
 	// workspace so concurrent readers never serialize.
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return node.LeafEntry{}, err
 	}
@@ -253,7 +253,7 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 	if b.readMu.TryLock() {
 		defer b.readMu.Unlock()
 		fresh := b.reader == nil
-		w, err := b.physicalWorkspaceLocked(cache.budget, limits)
+		w, err := b.physicalWorkspaceLockedWithCache(cache, cache.budget, limits)
 		if err != nil {
 			return nil, err
 		}
@@ -266,14 +266,14 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 	}
 	// Lane 0 is busy: admit a bounded per-call temporary workspace on the stack
 	// and refund its lease immediately after copy-out into caller dst.
-	lease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	lease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{basis: b.snapshot, budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{basis: b.snapshot, budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.basis, w.budget = nil, nil
+		w.basis, w.budget, w.reclaimCache = nil, nil, nil
 		lease.Close()
 	}()
 	return b.readNativePhysicalLeafWithWorkspace(cache, &w, provider, ptr, dst)
@@ -288,7 +288,7 @@ func (b *cowBackendBasis) nativeSeekLiveKeyAtRoot(cache *cowCache, provider cowD
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return nil, false, err
 		}
@@ -299,7 +299,7 @@ func (b *cowBackendBasis) nativeSeekLiveKeyAtRoot(cache *cowCache, provider cowD
 		}
 		return key, found, err
 	}
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return nil, false, err
 	}
@@ -373,7 +373,7 @@ func (b *cowBackendBasis) nativeScanLiveKeysAtRoot(cache *cowCache, provider cow
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return err
 		}
@@ -384,7 +384,7 @@ func (b *cowBackendBasis) nativeScanLiveKeysAtRoot(cache *cowCache, provider cow
 		}
 		return err
 	}
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return err
 	}
@@ -580,14 +580,14 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 	// All retained physical lanes are busy (or budget headroom is tight for
 	// admitting a new spillover slot): admit a bounded per-call temporary
 	// workspace on the stack and refund its lease immediately after copy-out.
-	inspectLease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	inspectLease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.budget = nil
+		w.budget, w.reclaimCache = nil, nil
 		inspectLease.Close()
 	}()
 	return b.readNativeValueWithWorkspace(cache, &w, provider, ptr, dst, useDst, admitOutput)
@@ -758,7 +758,7 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	if basis == nil || cache == nil {
 		return nil
 	}
-	selfLease, err := cache.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{}))))
+	selfLease, err := cache.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{}))))
 	if err != nil {
 		return nil
 	}
@@ -811,7 +811,7 @@ func (cur *cowGroupedValueCursor) admitDetachedCurrentSlot(capBytes uint64) bool
 			return false
 		}
 	}
-	lease, err := cur.cache.budget.AcquireExternalValue(charge)
+	lease, err := cur.cache.acquireExternalValue(charge)
 	if err != nil {
 		// Global COWBudget is tight; release any other detached pins held by
 		// this cursor and retry admission once before falling back cleanly.
@@ -822,7 +822,7 @@ func (cur *cowGroupedValueCursor) admitDetachedCurrentSlot(capBytes uint64) bool
 					cur.releaseSlot(idx)
 				}
 			}
-			lease, err = cur.cache.budget.AcquireExternalValue(charge)
+			lease, err = cur.cache.acquireExternalValue(charge)
 		}
 		if err != nil {
 			return false
@@ -998,14 +998,14 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 		}
 		return val, handled, err
 	}
-	inspectLease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	inspectLease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, false, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.budget = nil
+		w.budget, w.reclaimCache = nil, nil
 		inspectLease.Close()
 	}()
 	return b.readNativeGroupedValueWithWorkspaceAndPin(cache, &w, provider, f, ptr, checkShape, admitDetached, dst)

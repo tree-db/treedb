@@ -560,7 +560,28 @@ func (tx *nativeConditionalTxn) AdmitNativeBytes(bytes uint64) (backenddb.Native
 	if err := tx.ensureOpen(); err != nil {
 		return nil, err
 	}
-	return tx.db.cow.budget.AdmitNativeBytes(bytes)
+	return tx.db.cow.admitNativeBytes(bytes)
+}
+func (tx *nativeConditionalTxn) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	if tx == nil || tx.nativeClosed {
+		return memtable.COWExternalLease{}, backenddb.ErrConditionalTxnClosed
+	}
+	if err := tx.ensureOpen(); err != nil {
+		return memtable.COWExternalLease{}, err
+	}
+	return tx.db.cow.acquireExternalResizableValue(bytes)
+}
+func (tx *nativeConditionalTxn) WaveWorkerReclaimGen() uint64 {
+	if tx == nil || tx.nativeClosed || tx.closed || tx.db == nil {
+		return 0
+	}
+	return tx.db.cow.reclaimGen()
+}
+func (tx *nativeConditionalTxn) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	if tx == nil || tx.nativeClosed || tx.closed || tx.db == nil {
+		return false
+	}
+	return tx.db.cow.releaseIdleWaveWorkersSince(gen)
 }
 func (tx *nativeConditionalTxn) NativeAllocator() backenddb.NativeSemanticAllocator {
 	if tx == nil || tx.nativeClosed || tx.closed || tx.db == nil {

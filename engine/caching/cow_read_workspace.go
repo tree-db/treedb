@@ -52,6 +52,7 @@ type cowPointScratch struct {
 
 type cowReadWorkspace struct {
 	snapshot        *Snapshot
+	reclaimCache    *cowCache
 	basis           *backenddb.Snapshot // borrowed from the original basis owner, never retained here
 	budget          *memtable.COWBudget
 	limits          valuelog.COWReadLimits
@@ -96,13 +97,26 @@ func newCOWReadWorkspace(s *Snapshot) (*cowReadWorkspace, error) {
 			w.codecs = w.inlineCodecs[:1:len(w.inlineCodecs)]
 		}
 		w.snapshot = s
+		w.reclaimCache = s.cowCache
 		w.poolable = false
 		w.limits = s.cowCache.readLimits()
 		return w, nil
 	}
-	w, err := admitCOWReadWorkspace(s.cowCache.budget, s.cowCache.readLimits())
+	w, err := admitCOWReadWorkspaceReclaim(s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 	if err == nil {
 		w.snapshot = s
+	}
+	return w, err
+}
+
+func admitCOWReadWorkspaceReclaim(c *cowCache, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
+	gen := c.reclaimGen()
+	w, err := admitCOWReadWorkspace(budget, limits)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
+		w, err = admitCOWReadWorkspace(budget, limits)
+	}
+	if err == nil && c != nil {
+		w.reclaimCache = c
 	}
 	return w, err
 }
@@ -201,13 +215,26 @@ func (c *cowCache) tryReleaseIdleGenericReadScratch() bool {
 			slot.mu.Unlock()
 		}
 	}
+	if c.releaseIdleWaveWorkers() {
+		released = true
+	}
 	return released
+}
+
+func (w *cowReadWorkspace) acquireExternal(bytes uint64) (*memtable.COWExternalLease, error) {
+	if w.reclaimCache != nil {
+		return w.reclaimCache.acquireExternal(bytes)
+	}
+	if w.snapshot != nil && w.snapshot.cowCache != nil {
+		return w.snapshot.cowCache.acquireExternal(bytes)
+	}
+	return w.budget.AcquireExternal(bytes)
 }
 
 // Point traversal needs page scratch; a winning cached pointer does not.
 func (w *cowReadWorkspace) pointScratch() (*cowPointScratch, error) {
 	if w.point == nil {
-		lease, err := w.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPointScratch{}))))
+		lease, err := w.acquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPointScratch{}))))
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +253,7 @@ func (w *cowReadWorkspace) addCodecSlot() (int, error) {
 	if len(w.codecs) == cap(w.codecs) {
 		capacity := min(max(1, 2*cap(w.codecs)), limit)
 		bytes := memtable.COWAllocationCharge(uint64(capacity)*uint64(unsafe.Sizeof((*cowReadCodec)(nil)))) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowReadAllocation{})))
-		lease, err := w.budget.AcquireExternal(bytes)
+		lease, err := w.acquireExternal(bytes)
 		if err != nil {
 			return 0, err
 		}
@@ -262,7 +289,7 @@ func (w *cowReadWorkspace) grow(input, output uint64) error {
 		out = cowReadCapacity(output)
 		bytes += memtable.COWAllocationCharge(out)
 	}
-	lease, err := w.budget.AcquireExternal(bytes)
+	lease, err := w.acquireExternal(bytes)
 	if err != nil {
 		return err
 	}
@@ -437,7 +464,12 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 		memtable.COWAllocationCharge(sizes.OwnerWrapper) + memtable.COWAllocationCharge(sizes.DefinitionCopy) +
 		memtable.COWAllocationCharge(sizes.RawBacking) + memtable.COWAllocationCharge(sizes.InputBacking) +
 		memtable.COWAllocationCharge(sizes.SequenceBacking) + uint64(sizes.FixedAllocationCount)*memtable.COWAllocationCharge(sizes.FixedAllocationBytes)
-	lease, err := w.budget.AcquireExternal(bytes)
+	reclaimCache := w.cowCache()
+	if reclaimCache == nil && independent != nil {
+		reclaimCache = independent.cache
+	}
+	reclaimGen := reclaimCache.reclaimGen()
+	lease, err := w.acquireExternal(bytes)
 	if errors.Is(err, memtable.ErrCOWCapacity) && !blockOnly {
 		// A borrowed reader or active physical lane still owns its own decoder.
 		// Before refusing admission, refund only idle cache scratch across other
@@ -450,6 +482,8 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 			scratchCache = independent.cache
 		}
 		if scratchCache != nil && scratchCache.tryReleaseIdleGenericReadScratch() {
+			lease, err = w.budget.AcquireExternal(bytes)
+		} else if reclaimCache != nil && reclaimCache.releaseIdleWaveWorkersSince(reclaimGen) {
 			lease, err = w.budget.AcquireExternal(bytes)
 		}
 	}
@@ -551,6 +585,8 @@ func (w *cowReadWorkspace) releaseSnapshotScratchWithView(view *memtable.COWView
 			leases[2], kept.lease = kept.lease, nil
 		}
 		var parked bool
+		reclaimCache := w.reclaimCache
+		w.reclaimCache = nil
 		if view != nil {
 			parked = view.CloseAndPutIdleReadScratch3(w, leases)
 			view = nil
@@ -560,6 +596,7 @@ func (w *cowReadWorkspace) releaseSnapshotScratchWithView(view *memtable.COWView
 		if parked {
 			return
 		}
+		w.reclaimCache = reclaimCache
 		w.lease = leases[0]
 		if w.point != nil {
 			w.point.lease = leases[1]
@@ -577,7 +614,7 @@ func (w *cowReadWorkspace) releaseSnapshotScratchWithView(view *memtable.COWView
 func (w *cowReadWorkspace) admitProjection(rawBytes uint64) error {
 	charge := memtable.COWAllocationCharge(rawBytes)
 	if w.projectionLease == nil {
-		lease, err := w.budget.AcquireExternal(charge)
+		lease, err := w.acquireExternal(charge)
 		if err != nil {
 			return err
 		}
@@ -586,8 +623,25 @@ func (w *cowReadWorkspace) admitProjection(rawBytes uint64) error {
 	}
 	// If both ordinary and primary layouts are ever initialized in the same
 	// workspace, grow the projection receipt to cover both.
+	rc := w.cowCache()
+	gen := rc.reclaimGen()
 	if err := w.projectionLease.Resize(2 * charge); err != nil {
-		return err
+		if !errors.Is(err, memtable.ErrCOWCapacity) || !rc.releaseIdleWaveWorkersSince(gen) {
+			return err
+		}
+		if retryErr := w.projectionLease.Resize(2 * charge); retryErr != nil {
+			return retryErr
+		}
+	}
+	return nil
+}
+
+func (w *cowReadWorkspace) cowCache() *cowCache {
+	if w.reclaimCache != nil {
+		return w.reclaimCache
+	}
+	if w.snapshot != nil {
+		return w.snapshot.cowCache
 	}
 	return nil
 }
@@ -606,6 +660,7 @@ func (w *cowReadWorkspace) close() {
 	if w == nil {
 		return
 	}
+	w.reclaimCache = nil
 	w.closeProjection()
 	if w.point != nil {
 		point := w.point
@@ -1150,7 +1205,7 @@ func readInspectedPhysicalLeaf(c *cowCache, w *cowReadWorkspace, ptr page.LeafLo
 			// for admitting a new spillover slot): admit a bounded per-call
 			// temporary decoder workspace and release it immediately after
 			// copy-out so concurrent readers never serialize or retain overflow leases.
-			temp, workspaceErr := admitCOWReadWorkspace(c.budget, w.limits)
+			temp, workspaceErr := admitCOWReadWorkspaceReclaim(c, c.budget, w.limits)
 			if workspaceErr != nil {
 				if shape.DictID != 0 && errors.Is(workspaceErr, memtable.ErrCOWCapacity) {
 					return nil, noProof, &cowPhysicalDictionaryCapacity{cause: workspaceErr}
@@ -1458,7 +1513,7 @@ func (s *Snapshot) cowViewCopyCached(key []byte, result *cowViewResult, cache *t
 	}
 	if result.lease == nil || len(result.value) != len(value) {
 		result.close()
-		lease, err := s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(len(value))))
+		lease, err := s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(len(value))))
 		if err != nil {
 			return false, err
 		}

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"errors"
 	"strings"
 	"unsafe"
 
@@ -43,38 +44,64 @@ func validateNativeDomainPrepareArgs(base *nativeDomainState, name string, baseR
 }
 
 func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
+	return prepareNativeDomainRootParallel(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk, nil)
+}
+
+func prepareNativeDomainRootParallel(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, runParallel func(tasks, work int, fn func(int))) (*memtable.COWRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, err
 	}
 	prepareOpts := memtable.COWPrepareOptions{
 		KnownBrandNewKeys: knownBrandNewKeys,
 		PrebuiltBulk:      prebuiltBulk,
+		RunParallel:       runParallel,
 	}
+	reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
 	if base != nil && base.pending != nil {
-		return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		var gen uint64
+		if hasReclaimer {
+			gen = reclaimer.WaveWorkerReclaimGen()
+		}
+		root, err := base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+			root, err = base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		}
+		return root, err
 	}
-	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
-	if err != nil {
-		return nil, err
+	prepareCold := func() (*memtable.COWRoot, error) {
+		writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if writer != nil {
+				retirement := writer.Close()
+				writer = nil
+				retirement.Drain()
+			}
+		}()
+		var prepared *memtable.COWPrepared
+		if reportProjection {
+			prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
+		} else {
+			prepared, err = writer.Prepare(entries, prepareOpts)
+		}
+		if err != nil {
+			return nil, err
+		}
+		root := prepared.Publish()
+		prepared = nil
+		return root, nil
 	}
-	var prepared *memtable.COWPrepared
-	if reportProjection {
-		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
-	} else {
-		prepared, err = writer.Prepare(entries, prepareOpts)
+	var gen uint64
+	if hasReclaimer {
+		gen = reclaimer.WaveWorkerReclaimGen()
 	}
-	if err != nil {
-		retirement := writer.Close()
-		writer = nil
-		retirement.Drain()
-		return nil, err
+	root, err := prepareCold()
+	if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		root, err = prepareCold()
 	}
-	root := prepared.Publish()
-	prepared = nil
-	retirement := writer.Close()
-	writer = nil
-	retirement.Drain()
-	return root, nil
+	return root, err
 }
 
 func newNativeDomainStateFromPreparedRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, root *memtable.COWRoot, refund *cowbtree.OwnedMapRefund) *nativeDomainState {
@@ -208,6 +235,10 @@ func publishStagedNativeWarmRoots(head *stagedNativeWarmRoot) {
 //     draining the private generation on metadata refusal). Returns
 //     (domain_with_live_pending, nil, nil).
 func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, *stagedNativeWarmRoot, error) {
+	return stageNativeDomainUpdateObservedWithAdmitParallel(base, name, baseRoot, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk, nil)
+}
+
+func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, runParallel func(tasks, work int, fn func(int))) (*nativeDomainState, *stagedNativeWarmRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, nil, err
 	}
@@ -236,13 +267,29 @@ func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name stri
 			stagingLeasePtr: leasePtr,
 			hasStagingVal:   hasVal,
 		}
+		stagedCommitted := false
+		defer func() {
+			if !stagedCommitted {
+				staged.cancel()
+			}
+		}()
 		prepareOpts := memtable.COWPrepareOptions{
 			KnownBrandNewKeys: knownBrandNewKeys,
 			PrebuiltBulk:      prebuiltBulk,
+			RunParallel:       runParallel,
+		}
+		reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
+		var gen uint64
+		if hasReclaimer {
+			gen = reclaimer.WaveWorkerReclaimGen()
 		}
 		if err := base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection); err != nil {
-			staged.closeLease()
-			return nil, nil, err
+			if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+				err = base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		staged.active = true
 		// Warm root is now staged in DeferredBytes (out of ReservedBytes /
@@ -250,18 +297,18 @@ func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name stri
 		// with the root's in-flight preparation peak.
 		refund, err := admitNativeDomainStateRefund(name, allocator, admit)
 		if err != nil {
-			staged.cancel()
 			return nil, nil, err
 		}
 		domain := newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, nil, refund)
 		staged.domain = domain
+		stagedCommitted = true
 		return domain, staged, nil
 	}
 	// Cold root: prepare and publish into a fresh private generation and close
 	// its writer first so temporary preparation peak bytes are shed before
 	// admitting domain metadata. Release+Drain on metadata refusal drops the
 	// private generation refcount to 0 and refunds 100% of its bytes.
-	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	root, err := prepareNativeDomainRootParallel(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk, runParallel)
 	if err != nil {
 		return nil, nil, err
 	}

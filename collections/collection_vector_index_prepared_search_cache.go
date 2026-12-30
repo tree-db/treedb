@@ -546,6 +546,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		acquireStats.HNSWSearchPackCacheBuilds++
 		c.vectorBufferedSearchMu.Unlock()
 
+		var retireWaitErr error
 		if oldPrepared != nil && (oldCloseDone != nil || oldSlotCloseDone != nil) {
 			done := oldCloseDone
 			if done == nil {
@@ -559,24 +560,27 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 				col.finishCapturedBaseClosing(closeDone)
 			}(c, oldPrepared, done)
 			oldPrepared = nil
-			var waitErr error
 			if oldCloseDone != nil {
-				waitErr = c.waitCapturedBaseClosingContext(opts.Context, oldCloseBase)
+				retireWaitErr = c.waitCapturedBaseClosingContext(opts.Context, oldCloseBase)
 			} else {
-				waitErr = c.waitBufferedSearchClosingContext(opts.Context, slot)
+				retireWaitErr = c.waitBufferedSearchClosingContext(opts.Context, slot)
 			}
-			if waitErr != nil {
-				c.vectorBufferedSearchMu.Lock()
-				if c.vectorBufferedSearch[slot] == entry {
-					delete(c.vectorBufferedSearch, slot)
-					c.vectorBufferedSearchErrors++
-				}
-				entry.err = waitErr
-				entry.building = false
-				close(entry.ready)
-				c.vectorBufferedSearchMu.Unlock()
-				return nil, response, acquireStats, waitErr
+		} else if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase {
+			// Wait cancelably for any pending asynchronous retirement on this
+			// slot from a previously canceled replacement before building.
+			retireWaitErr = c.waitBufferedSearchClosingContext(opts.Context, slot)
+		}
+		if retireWaitErr != nil {
+			c.vectorBufferedSearchMu.Lock()
+			if c.vectorBufferedSearch[slot] == entry {
+				delete(c.vectorBufferedSearch, slot)
+				c.vectorBufferedSearchErrors++
 			}
+			entry.err = retireWaitErr
+			entry.building = false
+			close(entry.ready)
+			c.vectorBufferedSearchMu.Unlock()
+			return nil, response, acquireStats, retireWaitErr
 		}
 
 		callCollectionVectorIndexPreparedSearchBuildHookForTest(opts.IndexName)

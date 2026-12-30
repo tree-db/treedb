@@ -2795,3 +2795,48 @@ func TestStageSnapshot_AllocationAndLocksStayBoundWhenStagingRootSwapped(t *test
 		t.Fatalf("expected root lock to be opened inside original bound stagingRoot handle")
 	}
 }
+
+func TestStageSnapshot_RejectsInRootRootLockSymlinkBeforeStageAlloc(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(stagingRoot, "in-root-target.txt")
+	const sentinel = "do-not-follow-in-root-symlink\n"
+	if err := os.WriteFile(targetPath, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootLockLink := filepath.Join(stagingRoot, stagingRootLockFileName)
+	if err := os.Symlink("in-root-target.txt", rootLockLink); err != nil {
+		t.Fatal(err)
+	}
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+	})
+	if err == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected StageSnapshotDir to reject in-root root-lock symlink, got staged=%q", staged)
+	}
+	got, readErr := os.ReadFile(targetPath)
+	if readErr != nil || string(got) != sentinel {
+		t.Fatalf("in-root symlink target was modified: got=(%q, %v), want %q", got, readErr, sentinel)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("StageSnapshotDir allocated stage dir %q despite in-root root-lock symlink", entry.Name())
+		}
+	}
+}

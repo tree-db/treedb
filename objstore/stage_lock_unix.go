@@ -164,8 +164,31 @@ func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (r
 	return flockStagingRootFile(ctx, f, exclusive)
 }
 
+// openFileInRootNoFollow opens a single-component file directly inside root
+// via kernel openat(..., O_NOFOLLOW) so Go's os.Root in-root symlink resolver
+// cannot follow an in-root symlink at name.
+func openFileInRootNoFollow(root *os.Root, name string, flags int, perm uint32) (*os.File, error) {
+	if root == nil {
+		return nil, errors.New("objstore: nil root handle")
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return nil, fmt.Errorf("objstore: invalid in-root file name %q", name)
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	fd, err := unix.Openat(int(dirFile.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
 // acquireStagingRootLockInRoot acquires the staging root lock strictly inside
-// the validated staging root handle so path swaps cannot redirect lock opens.
+// the validated staging root handle so path swaps cannot redirect lock opens
+// and in-root symlinks at the lock name are rejected atomically by O_NOFOLLOW.
 func acquireStagingRootLockInRoot(ctx context.Context, rootHandle *os.Root, exclusive bool) (release func(), acquired bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -176,7 +199,7 @@ func acquireStagingRootLockInRoot(ctx context.Context, rootHandle *os.Root, excl
 	if rootHandle == nil {
 		return func() {}, true, nil
 	}
-	f, err := rootHandle.OpenFile(stagingRootLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := openFileInRootNoFollow(rootHandle, stagingRootLockFileName, unix.O_RDWR|unix.O_CREAT, 0o600)
 	if err != nil {
 		return nil, false, err
 	}
@@ -301,7 +324,7 @@ func acquireStageDirLockInRoot(stagingRoot *os.Root, stageBase string, candRoot 
 	if !ok {
 		return "", nil, nil, nil, fmt.Errorf("objstore: cannot read directory identity for %q", stageBase)
 	}
-	nf, err := candRoot.OpenFile(stageNonceFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	nf, err := openFileInRootNoFollow(candRoot, stageNonceFileName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -322,8 +345,9 @@ func acquireStageDirLockInRoot(stagingRoot *os.Root, stageBase string, candRoot 
 
 	lockBase := stageBase + ".lock"
 	// Always create a brand-new sibling lock file inside stagingRoot with
-	// O_CREATE|O_EXCL so an existing file is never truncated or overwritten.
-	f, err := stagingRoot.OpenFile(lockBase, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	// O_CREAT|O_EXCL|O_NOFOLLOW so an existing file or in-root symlink is
+	// never followed, truncated, or overwritten.
+	f, err := openFileInRootNoFollow(stagingRoot, lockBase, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if err != nil {
 		_ = candRoot.Remove(stageNonceFileName)
 		return "", nil, nil, nil, err

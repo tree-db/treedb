@@ -4630,7 +4630,9 @@ func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing
 		indexName:          "embedding_graph",
 		quantizedIndexName: testOnlineDeltaQuantizedIndexName,
 	}
+	var builds int
 	buildFn := func(_ *crypto.FrameCipher, _ bool, _ columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		builds++
 		return &collectionVectorIndexPreparedSearch{
 			family:                 collectionVectorIndexPreparedSearchFamilyQuantized,
 			commitSeq:              1,
@@ -4652,6 +4654,9 @@ func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing
 	)
 	if err != nil {
 		t.Fatalf("initial buffered search acquire: %v", err)
+	}
+	if builds != 1 {
+		t.Fatalf("expected 1 initial build, got %d", builds)
 	}
 	// Keep oldPrepared.mu.RLock() pinned (returned by pin=true) to simulate an
 	// active concurrent search while a replacement triggers retirement.
@@ -4691,6 +4696,33 @@ func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing
 		t.Fatalf("expected canceled building slot to be removed so waiting readers can retry, got %+v", leftover)
 	}
 
+	// A second miss while the prior retirement is still pending (oldPrepared
+	// still pinned) must wait cancelably and MUST NOT invoke buildFn.
+	waitCtx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	_, _, _, err = col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{Context: waitCtx2, IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		2,
+		2,
+		nativeColumnGraphPreparedIdentity{},
+		false,
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected second miss to return context.DeadlineExceeded while retirement is still pending, got %v", err)
+	}
+	if builds != 1 {
+		t.Fatalf("builder must not run while prior slot retirement is still pending: builds=%d want 1", builds)
+	}
+	col.vectorBufferedSearchMu.RLock()
+	leftover2 := col.vectorBufferedSearch[slot]
+	col.vectorBufferedSearchMu.RUnlock()
+	if leftover2 != nil {
+		t.Fatalf("expected second canceled building slot to be removed, got %+v", leftover2)
+	}
+
 	// Releasing the reader pin lets background retirement finish cleanly and
 	// allows subsequent replacement and cache shutdown to complete.
 	oldPrepared.mu.RUnlock()
@@ -4715,5 +4747,8 @@ func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing
 		false,
 	); err != nil {
 		t.Fatalf("subsequent buffered search acquire after retirement failed: %v", err)
+	}
+	if builds != 2 {
+		t.Fatalf("expected builder to run once after retirement completed, got builds=%d", builds)
 	}
 }

@@ -501,6 +501,9 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 			pressureRolloverUsed = true
 		}
 		if pressure && c.releaseIdleWaveWorkersSince(rolloverGen) {
+			if st.canSkipPointRolloverLocked(db, shard, entry) {
+				break
+			}
 			rollover, pressure, pressureRollover, rollErr = st.owner.batch.cowGenerationRollover(!pressureRolloverUsed)
 			if pressureRollover {
 				pressureRolloverUsed = true

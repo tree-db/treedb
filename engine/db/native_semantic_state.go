@@ -359,6 +359,19 @@ type NativeFinalizedPublication struct {
 	Projections []rootpublication.ParticipantProjection
 }
 
+// NativeDeferredRootPublisher is optionally implemented by a
+// NativeSemanticState whose warm COW root preparations remain staged
+// (cancellable) until the combiner commits past journal admission, cut
+// admission, and WAL LSN assignment. CommitDeferredRoots and
+// CancelDeferredRoots are idempotent and infallible. Calling
+// CancelDeferredRoots synchronously before standalone fallback (or releasing
+// the state without calling CommitDeferredRoots) cancels all staged warm
+// roots, leaving live-generation history unchanged on pre-LSN fallback.
+type NativeDeferredRootPublisher interface {
+	CommitDeferredRoots()
+	CancelDeferredRoots()
+}
+
 // NativeAllocationReceipt is an independently admitted accounting authority.
 // It has no native state/resource backpointer and is completed after final use.
 type NativeAllocationReceipt interface{ Close() }

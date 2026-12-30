@@ -16,6 +16,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 )
 
 func waitForGoroutinesAtMost(t *testing.T, want int, timeout time.Duration) int {
@@ -1074,6 +1075,12 @@ func TestWritePrivateCOWInlinePoint_ReclaimsIdleWaveWorkersOnCapacity(t *testing
 		}
 	}()
 
+	// Warm the shard and txn journal once so c.successors[shard].writer and
+	// c.journal are already allocated before measuring tight headroom.
+	if handled, err := cache.WritePrivateCOWInlinePoint(cache.cow.txnOwner, []byte("pt-reclaim-k"), nil, false); !handled || err != nil {
+		t.Fatalf("seed inline point: handled=%v err=%v", handled, err)
+	}
+
 	cache.cow.runWave(4, 64, func(int) {})
 	p := cache.cow.waveWorkers.Load()
 	if p == nil || p.spawnedCount() == 0 {
@@ -1081,35 +1088,24 @@ func TestWritePrivateCOWInlinePoint_ReclaimsIdleWaveWorkersOnCapacity(t *testing
 	}
 	poolAndWorkersCharge := cowWaveWorkerPoolStructCharge() + cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
 
-	// Compute exact inline point write demand so the write hits in-flight
-	// pressure while idle waveWorkers are held, then succeeds after reclaim.
-	st := cache.cow.pointStaging
+	// Compute the exact byte bound checked by canSkipPointRolloverLocked so
+	// WritePrivateCOWInlinePoint hits pressure while idle waveWorkers are held,
+	// reclaims them, and passes canSkipPointRolloverLocked + PrepareInto across
+	// every GOMAXPROCS (2, 4, 8, 16).
 	entry := batch.Entry{Type: batch.OpDelete, Key: []byte("pt-reclaim-k"), Revision: page.LegacyEntryRevision}
 	shard := cache.shardIndex(entry.Key)
-	cache.cow.writerMu.Lock()
-	st.bindLocked(cache, shard, entry)
-	groups, n, pointers := st.owner.batch.cowPopulatePredictionGroups(false, nil, false)
-	control, err := st.owner.batch.cowKnownControlChargeWithPreflight(groups, n, pointers, 0, false)
-	if err != nil {
-		st.clearLocked(shard)
-		cache.cow.writerMu.Unlock()
-		t.Fatal(err)
+	m := memtable.COWMutation{Key: entry.Key, Flags: node.FlagTombstone}
+	bound, valid := cache.cow.writers[shard].RawPointPredictionUpperBound(m)
+	if !valid {
+		t.Fatal("expected valid RawPointPredictionUpperBound for inline delete")
 	}
-	need := control
-	for i, g := range groups {
-		if len(g) == 0 {
-			continue
-		}
-		est, estErr := cache.cow.writers[i].Estimate(g, memtable.COWPrepareOptions{})
-		if estErr != nil {
-			st.clearLocked(shard)
-			cache.cow.writerMu.Unlock()
-			t.Fatal(estErr)
-		}
-		need += est.Total()
-	}
-	st.clearLocked(shard)
-	cache.cow.writerMu.Unlock()
+	control := cowWriteCutCharge(len(cache.cow.writers))
+	need := control + bound.Total()
+	// Note: WritePrivateCOWInlinePoint's rollover check (line 422) triggers
+	// when ReservedBytes >= MaxInFlightBytes, and canSkipPointRolloverLocked
+	// passes once free >= need. Setting targetFree = need - min(need/2, pool/2)
+	// guarantees pressure before reclaim and headroom >= need after reclaim!
+	_ = control
 
 	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
 	used := cache.cow.budget.Stats().ReservedBytes

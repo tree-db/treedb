@@ -673,3 +673,157 @@ func TestNativeCOWFlatCombiner_ZeroAllocRecordAssigned(t *testing.T) {
 
 // Verify err sentinel usage stays clean across platforms.
 var _ = errors.Is
+
+type w28DeferredSemanticState struct {
+	*testSemanticState
+	committed *atomic.Bool
+	cancelled *atomic.Bool
+}
+
+func (s *w28DeferredSemanticState) CommitDeferredRoots() {
+	s.committed.Store(true)
+}
+
+func (s *w28DeferredSemanticState) CancelDeferredRoots() {
+	s.cancelled.Store(true)
+}
+
+var _ backenddb.NativeDeferredRootPublisher = (*w28DeferredSemanticState)(nil)
+
+func TestNativeCOWFlatCombiner_DeferredRootsUnchangedOnPreLSNFailure(t *testing.T) {
+	t.Run("happy_path_commits_deferred_roots", func(t *testing.T) {
+		cache, backend := nativeBridgeFixture(t, true)
+		defer func() { _ = cache.Close() }()
+		w10_5_SeedSemanticRoot(t, cache, backend)
+
+		var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+		var committed, cancelled, released atomic.Bool
+		const m = 8
+		const keysPerTxn = 8
+
+		onParallel := func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error) {
+			runParallel(2, 64, func(int) {})
+			lease, err := cache.cow.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+			if err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
+			}
+			base := newTestSemanticState(func() error { released.Store(true); return nil })
+			base.refund = lease
+			return backenddb.NativeFinalizedPublication{State: &w28DeferredSemanticState{testSemanticState: base, committed: &committed, cancelled: &cancelled}}, nil
+		}
+
+		txs := make([]backenddb.NativeConditionalTxn, m)
+		pubs := make([]*backenddb.NativePreparedPublication, m)
+		intents := make([]*backenddb.CommandWALIntent, m)
+		for i := 0; i < m; i++ {
+			tx, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs[i] = tx
+			pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallel)
+			intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-def-ok-%02d", i))
+		}
+
+		cache.cow.writerMu.Lock()
+		var wg sync.WaitGroup
+		errs := make([]error, m)
+		for i := 0; i < m; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				defer txs[idx].Close()
+				_, errs[idx] = txs[idx].CommitNative(pubs[idx], intents[idx], false)
+			}(i)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		cache.cow.writerMu.Unlock()
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("member %d failed: %v", i, err)
+			}
+		}
+		if !committed.Load() {
+			t.Fatal("expected CommitDeferredRoots() to be invoked once wave passed WAL assignment")
+		}
+		if cancelled.Load() {
+			t.Fatal("expected CancelDeferredRoots() NOT to run on committed wave")
+		}
+	})
+
+	t.Run("zero_assignment_failure_cancels_without_commit", func(t *testing.T) {
+		cache, backend := nativeBridgeFixture(t, true)
+		defer func() { _ = cache.Close() }()
+		w10_5_SeedSemanticRoot(t, cache, backend)
+
+		var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+		var committed, cancelled, released atomic.Bool
+		const m = 8
+		const keysPerTxn = 8
+
+		onParallel := func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error) {
+			runParallel(2, 64, func(int) {})
+			lease, err := cache.cow.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+			if err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
+			}
+			base := newTestSemanticState(func() error { released.Store(true); return nil })
+			base.refund = lease
+			return backenddb.NativeFinalizedPublication{State: &w28DeferredSemanticState{testSemanticState: base, committed: &committed, cancelled: &cancelled}}, memtable.ErrCOWCapacity
+		}
+
+		txs := make([]backenddb.NativeConditionalTxn, m)
+		pubs := make([]*backenddb.NativePreparedPublication, m)
+		intents := make([]*backenddb.CommandWALIntent, m)
+		for i := 0; i < m; i++ {
+			tx, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs[i] = tx
+			pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallel)
+			intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-def-fail-%02d", i))
+		}
+
+		cache.cow.writerMu.Lock()
+		var wg sync.WaitGroup
+		errs := make([]error, m)
+		for i := 0; i < m; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				defer txs[idx].Close()
+				_, errs[idx] = txs[idx].CommitNative(pubs[idx], intents[idx], false)
+			}(i)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		cache.cow.writerMu.Unlock()
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("fallback member %d failed: %v", i, err)
+			}
+		}
+		if err := cache.joinSemanticCleanupFrontier(); err != nil {
+			t.Fatal(err)
+		}
+		if committed.Load() {
+			t.Fatal("expected CommitDeferredRoots() NOT to run on pre-LSN fallback")
+		}
+		if !cancelled.Load() {
+			t.Fatal("expected CancelDeferredRoots() to run synchronously before pre-LSN fallback")
+		}
+		if !released.Load() {
+			t.Fatal("expected deferred state to be released via semanticCleanupLoop")
+		}
+	})
+}

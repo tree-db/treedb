@@ -2025,7 +2025,17 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			mutation = txnMutationOwner{}
 			c.updateTxnStats()
 		}
+		if pendingState != nil {
+			if deferred, ok := pendingState.(backenddb.NativeDeferredRootPublisher); ok {
+				deferred.CancelDeferredRoots()
+			}
+		}
 		if combinedCut != nil && !combinedCut.consumed {
+			if combinedCut.next != nil && combinedCut.next.semanticRootSet != nil {
+				if deferred, ok := combinedCut.next.semanticRootSet.(backenddb.NativeDeferredRootPublisher); ok {
+					deferred.CancelDeferredRoots()
+				}
+			}
 			combinedCut.cancel()
 		}
 		if !leaderReleased {
@@ -2292,6 +2302,17 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	m := acceptedCount
 	failPreLSNFallback := func() {
+		// Synchronously cancel any deferred warm root preparations before
+		// standalone fallback retries against the live shared generation.
+		if pendingState != nil {
+			if deferred, ok := pendingState.(backenddb.NativeDeferredRootPublisher); ok {
+				deferred.CancelDeferredRoots()
+			}
+		} else if combinedCut != nil && combinedCut.next != nil && combinedCut.next.semanticRootSet != nil {
+			if deferred, ok := combinedCut.next.semanticRootSet.(backenddb.NativeDeferredRootPublisher); ok {
+				deferred.CancelDeferredRoots()
+			}
+		}
 		fc.nativeFallbacks.Add(uint64(m))
 		for i := 0; i < m; i++ {
 			scratch.accepted[i].fallbackStandalone = true
@@ -2696,6 +2717,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 
 	nextSeq := curVisibleSeq + uint64(m)
+	if deferred, ok := combinedCut.next.semanticRootSet.(backenddb.NativeDeferredRootPublisher); ok {
+		deferred.CommitDeferredRoots()
+	}
 	combinedCut.next.logicalSeq = nextSeq
 	if mutation.Valid() {
 		c.journal.Install(mutation, nextSeq)

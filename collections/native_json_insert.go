@@ -335,10 +335,10 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 }
 
 func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64) (*nativeEngineVersion, *nativeCollectionState, error) {
-	return prepareNativeSinglePrimaryUpdateWithDeltaParallel(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, genDelta, nil)
+	return prepareNativeSinglePrimaryUpdateWithDeltaParallel(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, genDelta, nil, false)
 }
 
-func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64, runParallel func(tasks, work int, fn func(int))) (*nativeEngineVersion, *nativeCollectionState, error) {
+func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64, runParallel func(tasks, work int, fn func(int)), deferWarmRoot bool) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -462,10 +462,15 @@ func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion
 			return next, nil, err
 		}
 	}
-	// Commit point: every structural/map admission has succeeded. Infallibly
-	// publish the staged warm root so no prior failure could leak live history.
+	// Commit point: every structural/map admission has succeeded. Either defer
+	// the staged warm root onto next.deferredSingleWarm (combined wave path)
+	// or infallibly publish it now.
 	if stagedWarm != nil {
-		stagedWarm.publish()
+		if deferWarmRoot {
+			next.deferredSingleWarm = stagedWarm
+		} else {
+			stagedWarm.publish()
+		}
 		stagedWarm = nil
 	}
 	return next, replacement, nil
@@ -1038,7 +1043,7 @@ func unwindNativeMultiPrimaryStaging(
 // the stack, and guarantees exact refcount and COWExternalLease cleanup on
 // every failure path.
 func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
-	return prepareNativeMultiPrimaryUpdatesParallel(base, changes, reportProjection, false, nil)
+	return prepareNativeMultiPrimaryUpdatesParallel(base, changes, reportProjection, false, nil, false)
 }
 
 func prepareNativeMultiPrimaryUpdatesParallel(
@@ -1047,6 +1052,7 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 	reportProjection bool,
 	sortAndCheck bool,
 	runParallel func(tasks, work int, fn func(int)),
+	deferWarmRoots bool,
 ) (*nativeEngineVersion, error) {
 	count := len(changes)
 	if count == 0 || count > nativeMultiPrimaryFastMax {
@@ -1706,12 +1712,61 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 	}
 
 	// Commit point: every primary root and every structural/map admission has
-	// succeeded. Transfer cold roots and infallibly publish staged warm roots.
+	// succeeded. Transfer cold roots. When deferWarmRoots is true (combined
+	// wave path), keep warm root preparations staged on next.deferredWarm so
+	// journal admission, cut admission, and zero-assignment WAL failures can
+	// cancel them without charging live-generation history.
 	for i := 0; i < count; i++ {
 		if coldRoots[i] != nil {
 			p.ownedDomains[i].pending = coldRoots[i]
 			coldRoots[i] = nil
-		} else if slot := warmSlotIdx[i]; slot >= 0 {
+		}
+	}
+	if deferWarmRoots && nextWarmSlot > 0 {
+		dwCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDeferredWarmRoots{})))
+		var (
+			dwLeaseVal memtable.COWExternalLease
+			dwLeasePtr *memtable.COWExternalLease
+			dwHasVal   bool
+			dwErr      error
+		)
+		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+			dwLeaseVal, dwErr = valAlloc.AcquireExternalValue(dwCharge)
+			dwHasVal = true
+		} else {
+			dwLeasePtr, dwErr = allocator.AdmitNativeBytes(dwCharge)
+		}
+		if dwErr != nil {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+			return next, dwErr
+		}
+		dw := &nativeDeferredWarmRoots{
+			buf:             warmStagingBuf,
+			count:           nextWarmSlot,
+			slots:           count,
+			hasStagingVal:   hasStagingVal,
+			stagingLeaseVal: stagingLeaseVal,
+			stagingLeasePtr: stagingLeasePtr,
+			hasSelfVal:      dwHasVal,
+			selfLeaseVal:    dwLeaseVal,
+			selfLeasePtr:    dwLeasePtr,
+		}
+		for i := 0; i < count; i++ {
+			dw.slotIdx[i] = warmSlotIdx[i]
+			if warmSlotIdx[i] >= 0 {
+				dw.domains[i] = p.ownedDomains[i]
+			}
+		}
+		next.deferredWarm = dw
+		warmStagingBuf = nil
+		nextWarmSlot = 0
+		hasStagingVal = false
+		stagingLeaseVal = memtable.COWExternalLease{}
+		stagingLeasePtr = nil
+		return next, nil
+	}
+	for i := 0; i < count; i++ {
+		if slot := warmSlotIdx[i]; slot >= 0 {
 			p.ownedDomains[i].pending = warmStagingBuf[slot].Publish()
 		}
 	}
@@ -1921,13 +1976,14 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 				nil,
 				changes[0].generationDelta,
 				runParallel,
+				base.noPendingTyped,
 			)
 		}
 	} else if runParallel != nil {
 		// Defer per-collection sort + dup-key check into the parallel barrier
 		// so sorting, root preparation, and caller-supplied sibling work
 		// (e.g. txnhistory.PrepareEffects) overlap across cores.
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel)
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel, base.noPendingTyped)
 	} else {
 		for k := 0; k < numCols; k++ {
 			entries := changes[k].entries
@@ -1940,19 +1996,14 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 				}
 			}
 		}
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil)
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, base.noPendingTyped)
 	}
 	if err != nil {
-		if next != nil {
-			ferr := finishPrivateNative(next.Release())
-			return backenddb.NativeFinalizedPublication{}, errors.Join(err, ferr)
-		}
-		return backenddb.NativeFinalizedPublication{}, err
+		return backenddb.NativeFinalizedPublication{State: next}, err
 	}
 	if !next.noPendingTyped {
 		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-			ferr := finishPrivateNative(next.Release())
-			return backenddb.NativeFinalizedPublication{}, errors.Join(err, ferr)
+			return backenddb.NativeFinalizedPublication{State: next}, err
 		}
 	}
 	return backenddb.NativeFinalizedPublication{State: next}, nil

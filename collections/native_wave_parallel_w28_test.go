@@ -103,7 +103,7 @@ func TestPrepareNativeMultiPrimary_ParallelUnwindZeroBudgetLeak(t *testing.T) {
 		wg.Wait()
 	}
 
-	next, prepErr := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, true, runPar)
+	next, prepErr := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, true, runPar, false)
 	if !errors.Is(prepErr, backenddb.ErrConcurrentModification) || next != nil {
 		t.Fatalf("expected ErrConcurrentModification with nil next, got next=%v err=%v", next, prepErr)
 	}
@@ -402,6 +402,7 @@ func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) 
 		nil,
 		1,
 		nil,
+		false,
 	)
 	if err != nil {
 		t.Fatalf("seed warmBase: %v", err)
@@ -441,6 +442,7 @@ func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) 
 				panics.Add(1)
 				panic("single warm runner panic")
 			},
+			false,
 		)
 	}()
 	if panics.Load() != 1 {
@@ -555,6 +557,7 @@ func TestPrepareNativeMultiPrimary_TwoColLargeRunnerPanicZeroBudgetLeak(t *testi
 					fn(i)
 				}
 			},
+			false,
 		)
 	}()
 	if calls.Load() != 2 {
@@ -679,7 +682,7 @@ func TestPrepareNativeMultiPrimary_ParallelCapacityRetrySerial(t *testing.T) {
 		wg.Wait()
 	}
 
-	next, err := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, true, runPar)
+	next, err := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, true, runPar, false)
 	if err != nil || next == nil {
 		t.Fatalf("expected serial retry to succeed after forced ErrCOWCapacity, got next=%v err=%v", next, err)
 	}
@@ -710,5 +713,116 @@ func TestPrepareNativeMultiPrimary_ParallelCapacityRetrySerial(t *testing.T) {
 	}
 	if cerr := finishPrivateNative(next.Release()); cerr != nil {
 		t.Fatalf("release next: %v", cerr)
+	}
+}
+
+func TestPrepareNativeMultiPrimary_DeferredWarmRootsCancelLeavesHistoryUnchanged(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "w28_dw_accounts", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "w28_dw_transfers", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	owner, _, cols, _ := w7_1381_openFixture(t, metas)
+	initDoc := w7_1381_marshalDoc(t, "bal", 100)
+	for i := range cols {
+		if _, err := cols[i].Insert([]byte("k0"), initDoc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture(metas[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer isoBudget.Close()
+
+	seedChanges := make([]nativeJSONPrimaryChange, len(metas))
+	for i, m := range metas {
+		col, ok := coldBase.names.Get(m.Name)
+		if !ok {
+			t.Fatalf("missing %s", m.Name)
+		}
+		seedChanges[i] = nativeJSONPrimaryChange{
+			collection: col,
+			entries:    []memtable.COWMutation{{Key: []byte("k1"), Value: initDoc, Flags: node.FlagInline}},
+		}
+	}
+	warmBase, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(coldBase, isoBudget), seedChanges, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := finishPrivateNative(warmBase.Release()); cerr != nil {
+			t.Fatalf("release warmBase: %v", cerr)
+		}
+	}()
+
+	beforeStats := isoBudget.Stats()
+	changes := make([]nativeJSONPrimaryChange, len(metas))
+	for i, m := range metas {
+		col, ok := warmBase.names.Get(m.Name)
+		if !ok {
+			t.Fatalf("missing warm %s", m.Name)
+		}
+		changes[i] = nativeJSONPrimaryChange{
+			collection: col,
+			entries:    []memtable.COWMutation{{Key: []byte("k2"), Value: initDoc, Flags: node.FlagInline}},
+		}
+	}
+
+	// 1. Releasing without CommitDeferredRoots cancels staged warm roots and
+	// leaves live-generation HistoryBytes completely unchanged.
+	deferred1, err := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, false, nil, true)
+	if err != nil || deferred1 == nil {
+		t.Fatalf("prepare deferred1: next=%v err=%v", deferred1, err)
+	}
+	if deferred1.deferredWarm == nil {
+		t.Fatal("expected deferredWarm to be populated when deferWarmRoots=true")
+	}
+	if got := isoBudget.Stats().HistoryBytes; got != beforeStats.HistoryBytes {
+		t.Fatalf("HistoryBytes changed before CommitDeferredRoots: got=%d want=%d", got, beforeStats.HistoryBytes)
+	}
+	if cerr := finishPrivateNative(deferred1.Release()); cerr != nil {
+		t.Fatalf("release deferred1: %v", cerr)
+	}
+	afterCancel := isoBudget.Stats()
+	if afterCancel.HistoryBytes != beforeStats.HistoryBytes {
+		t.Fatalf("HistoryBytes changed after cancelling deferred warm roots: got=%d want=%d", afterCancel.HistoryBytes, beforeStats.HistoryBytes)
+	}
+	if afterCancel.ReservedBytes != beforeStats.ReservedBytes || afterCancel.DeferredBytes != beforeStats.DeferredBytes || afterCancel.ExternalLeases != beforeStats.ExternalLeases {
+		t.Fatalf("budget leaked after cancelling deferred warm roots: before=%+v after=%+v", beforeStats, afterCancel)
+	}
+
+	// 2. Calling CommitDeferredRoots publishes all warm roots and clears deferredWarm.
+	deferred2, err := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, false, nil, true)
+	if err != nil || deferred2 == nil {
+		t.Fatalf("prepare deferred2: next=%v err=%v", deferred2, err)
+	}
+	deferred2.CommitDeferredRoots()
+	if deferred2.deferredWarm != nil {
+		t.Fatal("expected deferredWarm cleared after CommitDeferredRoots")
+	}
+	for _, m := range metas {
+		col, ok := deferred2.names.Get(m.Name)
+		if !ok {
+			t.Fatalf("missing deferred2 %s", m.Name)
+		}
+		dom, _ := col.domains.Get("primary")
+		if dom == nil || dom.pending == nil {
+			t.Fatalf("expected published pending root for %s after CommitDeferredRoots", m.Name)
+		}
+		if _, found := dom.pending.Get([]byte("k2")); !found {
+			t.Fatalf("missing k2 in %s after CommitDeferredRoots", m.Name)
+		}
+	}
+	if cerr := finishPrivateNative(deferred2.Release()); cerr != nil {
+		t.Fatalf("release deferred2: %v", cerr)
 	}
 }

@@ -2521,6 +2521,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			requireSnapshotFresh: isSchemaAlter,
 		})
 	}
+	atomicSwappedTypeBindings := make(map[string]bool)
 	finalizePossiblyPublishedMeta := func(includeBindings bool) error {
 		for _, nt := range newTempOwners {
 			c.trackTempTable(nt.name, nt.token)
@@ -2530,7 +2531,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		var metaErr error
 		for tbl, cols := range typeBindings {
-			if droppedSet[tbl] || len(cols) == 0 {
+			if droppedSet[tbl] || len(cols) == 0 || atomicSwappedTypeBindings[tbl] {
 				continue
 			}
 			if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
@@ -2588,6 +2589,34 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
 					hasOtherCommittedWork = true
 					break
+				}
+			}
+		}
+		// Stage domain/user-type column bindings for swapped tables directly into
+		// tx so they publish atomically in the same storage transaction as the
+		// collection swaps (no window where ALTER ADD COLUMN commits without its
+		// domain binding).
+		for tbl, cols := range typeBindings {
+			if droppedSet[tbl] || !swappedTargetNames[tbl] {
+				continue
+			}
+			key := []byte("col:" + tbl)
+			if len(cols) == 0 {
+				if _, err := tx.Delete(reservedTypesCollection, key); err == nil {
+					atomicSwappedTypeBindings[tbl] = true
+				}
+				continue
+			}
+			payload, mErr := json.Marshal(persistedTableTypeBindings{Table: tbl, Columns: cols})
+			if mErr != nil {
+				return errors.Join(mErr, cleanupStagedTemps(), runUndo())
+			}
+			replaced, rErr := tx.Replace(reservedTypesCollection, key, payload)
+			if rErr == nil && replaced {
+				atomicSwappedTypeBindings[tbl] = true
+			} else if rErr == nil {
+				if _, iErr := tx.Insert(reservedTypesCollection, key, payload); iErr == nil {
+					atomicSwappedTypeBindings[tbl] = true
 				}
 			}
 		}
@@ -2759,6 +2788,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	for tbl, cols := range typeBindings {
+		if atomicSwappedTypeBindings[tbl] {
+			continue
+		}
 		if droppedSet[tbl] || len(cols) == 0 {
 			_ = deleteTableColumnUserTypes(ctx, mgr, tbl)
 			continue

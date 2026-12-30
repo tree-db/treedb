@@ -1373,6 +1373,28 @@ func loadAndBuildLegacySwapEntries(
 				return nil, nil, nil, false, err
 			}
 			item.targetIncarnation = bytes.Clone(item.targetIncarnation)
+			if !isReplay {
+				var curTargetInc uint64
+				if item.hasTargetInc {
+					if v, incErr := nativeCatalogIdentityValue(item.targetIncarnation, false); incErr == nil {
+						curTargetInc = v
+					}
+				}
+				if curTargetInc == 0 {
+					if spec.FenceBackupPrivateStaging {
+						return nil, nil, nil, false, fmt.Errorf("%w: cannot fence legacy backup %q for target %q without a persisted incarnation", ErrRenameCollectionUnsupported, spec.Backup, spec.Target)
+					}
+					var bakPol RLSPolicy
+					if spec.BackupRLSPolicy != nil {
+						bakPol = *spec.BackupRLSPolicy
+					} else if spec.PreserveTargetRLSOnBackup {
+						bakPol = m.CollectionRLSPolicy(spec.Target)
+					}
+					if bakPol.Enabled {
+						return nil, nil, nil, false, fmt.Errorf("%w: cannot bind temporary RLS policy to legacy backup %q for target %q without a persisted incarnation", ErrRenameCollectionUnsupported, spec.Backup, spec.Target)
+					}
+				}
+			}
 			if len(targetCat.meta.VectorIndexes) > 0 {
 				item.targetVecVers = make(map[string][]byte, len(targetCat.meta.VectorIndexes))
 				for _, vidx := range targetCat.meta.VectorIndexes {

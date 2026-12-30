@@ -5115,6 +5115,8 @@ func TestQueryReadyEncryptedSourceReadReservesDecryptionWorkspaceBeforeAlloc(t *
 		t.TempDir(), // intentionally missing segment file to prove bound rejects BEFORE read
 		fc,
 		true,
+		fc,
+		true,
 		[32]byte{},
 		groups,
 		0,
@@ -5392,4 +5394,241 @@ func TestQueryReadyAutoCacheStaleScanViewDoesNotReplaceNewerCipherStamp(t *testi
 			t.Fatalf("expected published auto state to match post-change stamp=%+v, got valid=%t stamp=%+v", wantStamp, gotValid, gotStamp)
 		}
 	})
+
+	// Subtest 3: cipher stamp changes AFTER pre-open check and RIGHT BEFORE
+	// openCollectionQueryReadyGenerationForIdentityWithPolicy. The opener must
+	// validate using the captured read policy, avoid polluting the live cache
+	// entry, return errQueryReadyAutoCipherStampChanged, and retry cleanly.
+	t.Run("cipher_change_before_open_validates_with_captured_policy_and_retries", func(t *testing.T) {
+		if err := col.CloseQueryReadyColumnGenerationCache(); err != nil {
+			t.Fatalf("CloseQueryReadyColumnGenerationCache: %v", err)
+		}
+		fc := testTCAFrameCipher(t, 203, 0x9f)
+		RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+		regActive := true
+		defer func() {
+			if regActive {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+			}
+		}()
+
+		var hookOnce sync.Once
+		origOpenHook := queryReadyAutoBeforeOpenForTest
+		queryReadyAutoBeforeOpenForTest = func() {
+			hookOnce.Do(func() {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+				regActive = false
+			})
+		}
+		defer func() { queryReadyAutoBeforeOpenForTest = origOpenHook }()
+
+		if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+			t.Fatalf("EnsureQueryReadyColumnGeneration across pre-open cipher change: %v", err)
+		}
+		wantStamp := resolveHandleColumnAssetCipherStamp(rw)
+		state := queryReadyAutoStateFor(col)
+		state.mu.Lock()
+		gotStamp := state.cipherStamp
+		gotValid := state.valid
+		state.mu.Unlock()
+		if !gotValid || gotStamp != wantStamp {
+			t.Fatalf("expected auto state to retry and publish post-change stamp=%+v, got valid=%t stamp=%+v", wantStamp, gotValid, gotStamp)
+		}
+		col.queryReadyGenerationMu.Lock()
+		openEntry := col.queryReadyGenerationEntry
+		col.queryReadyGenerationMu.Unlock()
+		if openEntry == nil || openEntry.cipherStamp != wantStamp {
+			t.Fatalf("expected open cache entry to carry post-change stamp=%+v, got %+v", wantStamp, openEntry)
+		}
+	})
+}
+
+func TestOnlineBaseQuantizedViewDoesNotEvictNewerStampWithStalePreLockCheck(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	fcA := testTCAFrameCipher(t, 211, 0xaa)
+	fcB := testTCAFrameCipher(t, 212, 0xbb)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcA)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+	entered := make(chan struct{})
+	releaseA := make(chan struct{})
+	var hookMu sync.Mutex
+	hooked := false
+	origHook := onlineBaseQuantizedBeforeLockHookForTest
+	onlineBaseQuantizedBeforeLockHookForTest = func() {
+		hookMu.Lock()
+		first := !hooked
+		hooked = true
+		hookMu.Unlock()
+		if first {
+			close(entered)
+			<-releaseA
+		}
+	}
+	defer func() { onlineBaseQuantizedBeforeLockHookForTest = origHook }()
+
+	type res struct {
+		v   *onlineBaseQuantizedView
+		rel func()
+		err error
+	}
+	resA := make(chan res, 1)
+	go func() {
+		v, rel, _, _, e := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+		resA <- res{v: v, rel: rel, err: e}
+	}()
+
+	<-entered
+
+	// Switch live handle policy from fcA to fcB and warm st.baseQuantized with vB.
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcB)
+	stampB := resolveHandleColumnAssetCipherStamp(rw)
+	vB, relB, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		close(releaseA)
+		t.Fatalf("caller B acquireOnlineBaseQuantizedView: %v", err)
+	}
+	if vB.cipherStamp != stampB {
+		relB()
+		close(releaseA)
+		t.Fatalf("expected vB stamp=%+v, got %+v", stampB, vB.cipherStamp)
+	}
+
+	// Resume caller A: it must resolve wantStamp under baseQuantizedMu, see stampB,
+	// and reuse vB directly without evicting or closing vB.
+	close(releaseA)
+	gotA := <-resA
+	if gotA.err != nil {
+		relB()
+		t.Fatalf("caller A acquireOnlineBaseQuantizedView: %v", gotA.err)
+	}
+	if gotA.v != vB {
+		gotA.rel()
+		relB()
+		t.Fatalf("delayed caller A evicted/replaced newer vB: got=%v want=%v", gotA.v, vB)
+	}
+	gotA.rel()
+	relB()
+
+	vB.mu.RLock()
+	closedB := vB.closed
+	vB.mu.RUnlock()
+	if closedB {
+		t.Fatal("newer vB must remain open and cached")
+	}
+}
+
+func TestQueryReadyAutoDeltaChainUsesCapturedWritePolicyAcrossLiveChange(t *testing.T) {
+	rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars: %v", err)
+	}
+	defer closeView()
+
+	if len(view.TypedColumnPartRefs) == 0 {
+		t.Fatal("expected at least 1 typed-column part ref")
+	}
+	identity, ok := columnStoreCacheIdentity(view.Catalog, view.SystemRoot, view.CommitSeq)
+	if !ok {
+		t.Fatal("columnStoreCacheIdentity returned !ok")
+	}
+	key, ok := collectionQueryReadyGenerationOpenKey(identity)
+	if !ok {
+		t.Fatal("collectionQueryReadyGenerationOpenKey returned !ok")
+	}
+	groups := groupQueryReadyAutoRefsByGeneration(view.TypedColumnPartRefs)
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{
+		MaxWorkers:       1,
+		MaxInFlightBytes: defaultQueryReadyColumnPreparationInFlightBytes,
+	})
+	if err != nil {
+		t.Fatalf("newQueryReadyBuildCoordinator: %v", err)
+	}
+	fc := testTCAFrameCipher(t, 213, 0xcc)
+
+	// 1. Live policy is encrypted (fc), but caller captured plaintext
+	// (writeCipher=nil, writeCipherBound=true): delta output MUST be plaintext.
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	assetsPlain, filesPlain, _, _, _, err := buildQueryReadyAutoDeltaChain(
+		context.Background(),
+		coordinator,
+		view.ColumnAssetRootDir,
+		nil,
+		true,
+		nil,
+		true,
+		key.Identity.SchemaHash,
+		groups,
+		0,
+		nil,
+		0,
+	)
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	if err != nil {
+		t.Fatalf("buildQueryReadyAutoDeltaChain(captured plaintext): %v", err)
+	}
+	defer func() {
+		for _, a := range assetsPlain {
+			_ = a.release()
+		}
+	}()
+	if len(filesPlain) != 1 {
+		t.Fatalf("expected 1 plaintext delta file, got %d", len(filesPlain))
+	}
+	_, encryptedPlain, err := queryReadyDecryptFileRangeFunc(nil, true)(filesPlain[0].Path, filesPlain[0].Offset, filesPlain[0].Length)
+	if err != nil {
+		t.Fatalf("expected delta written under captured plaintext policy to read without cipher: %v", err)
+	}
+	if encryptedPlain {
+		t.Fatal("captured plaintext write policy unexpectedly wrote encrypted delta asset")
+	}
+
+	// 2. Live policy is plaintext (unregistered), but caller captured encrypted
+	// (writeCipher=fc, writeCipherBound=true): delta output MUST be encrypted with fc.
+	assetsEnc, filesEnc, _, _, _, err := buildQueryReadyAutoDeltaChain(
+		context.Background(),
+		coordinator,
+		view.ColumnAssetRootDir,
+		nil,
+		true,
+		fc,
+		true,
+		key.Identity.SchemaHash,
+		groups,
+		0,
+		nil,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("buildQueryReadyAutoDeltaChain(captured encrypted): %v", err)
+	}
+	defer func() {
+		for _, a := range assetsEnc {
+			_ = a.release()
+		}
+	}()
+	if len(filesEnc) != 1 {
+		t.Fatalf("expected 1 encrypted delta file, got %d", len(filesEnc))
+	}
+	if _, encNoKey, err := queryReadyDecryptFileRangeFunc(nil, true)(filesEnc[0].Path, filesEnc[0].Offset, filesEnc[0].Length); !encNoKey || !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected delta written under captured encrypted policy to require key ring, got encrypted=%t err=%v", encNoKey, err)
+	}
+	if plain, encWithKey, err := queryReadyDecryptFileRangeFunc(fc, true)(filesEnc[0].Path, filesEnc[0].Offset, filesEnc[0].Length); err != nil || !encWithKey || len(plain) == 0 {
+		t.Fatalf("expected delta written under captured encrypted policy to decrypt with fc, got len=%d encrypted=%t err=%v", len(plain), encWithKey, err)
+	}
 }

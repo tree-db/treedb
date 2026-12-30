@@ -220,6 +220,7 @@ var (
 	errQueryReadyAutoCipherStampChanged = errors.New("collections: query-ready auto cipher policy stamp changed")
 	queryReadyAutoBeforeLockHookForTest func()
 	queryReadyAutoBeforeInstallForTest  func()
+	queryReadyAutoBeforeOpenForTest     func()
 )
 
 func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions, pin bool, skipFlush bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
@@ -325,9 +326,11 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 	// and capture the matching write cipher from the exact same policy snapshot.
 	explicitColumnAssetCiphersMu.RLock()
 	curStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
-	var writeCipher *crypto.FrameCipher
+	writeCipher := view.cipher
+	writeCipherBound := view.cipherBound
 	if view.cipherStamp == curStamp && c.db != nil {
 		writeCipher = resolveHandleColumnAssetWriteCipherFromIdentityLocked(c.db.FrameCipher(), c.db.ColumnAssetRootDir(), c.db.Dir())
+		writeCipherBound = true
 	}
 	explicitColumnAssetCiphersMu.RUnlock()
 	if view.cipherStamp != curStamp {
@@ -386,7 +389,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 				len(state.deltas)+len(groups) <= maxDeltaGens &&
 				state.deltaPartCount+len(newRefs) <= defaults.MaxAccumulatedDeltaParts {
 				newAssets, newFiles, newDescs, nextPrimaryID, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil, preparationBudget,
+					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, writeCipher, writeCipherBound, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil, preparationBudget,
 				)
 				if deltaErr == nil {
 					allDeltas := append(append([]*queryReadySharedAsset(nil), state.deltas...), newAssets...)
@@ -394,7 +397,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 					allDeltaDescs := append(append([]typedcolumn.QueryReadyGenerationFile(nil), state.deltaDescriptors...), newDescs...)
 					deltaStats.TotalTime = time.Since(started)
 					files, err := c.installQueryReadyAutoSnapshotLocked(
-						state, identity, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
+						state, identity, view.cipher, view.cipherBound, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
 						allDeltas, allDeltaFiles, allDeltaDescs, state.deltaPartCount+len(newRefs), identity.ManifestGeneration, nextPrimaryID, false, deltaStats,
 					)
 					if err == nil {
@@ -427,12 +430,12 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 			tombstones, resolveErr := resolveQueryReadyAutoTombstones(view, state.baseParts, tailRanges, identity.ManifestGeneration)
 			if resolveErr == nil {
 				newAssets, newFiles, newDescs, _, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones, preparationBudget,
+					ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, writeCipher, writeCipherBound, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones, preparationBudget,
 				)
 				if deltaErr == nil {
 					deltaStats.TotalTime = time.Since(started)
 					files, err := c.installQueryReadyAutoSnapshotLocked(
-						state, identity, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
+						state, identity, view.cipher, view.cipherBound, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
 						newAssets, newFiles, newDescs, len(tailRefs), identity.ManifestGeneration, nextPrimaryID, true, deltaStats,
 					)
 					if err == nil {
@@ -474,7 +477,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 		applyQueryReadyBuildStats(&stats, prepared.Stats)
 		stats.TotalTime = time.Since(started)
 		files, err := c.installQueryReadyAutoSnapshotLocked(
-			state, identity, view.cipherStamp, key, identity, identity.ManifestGeneration, baseAsset, baseFile, baseDesc, baseParts, nextPrimaryID,
+			state, identity, view.cipher, view.cipherBound, view.cipherStamp, key, identity, identity.ManifestGeneration, baseAsset, baseFile, baseDesc, baseParts, nextPrimaryID,
 			nil, nil, nil, 0, 0, nextPrimaryID, false, stats,
 		)
 		if err != nil {
@@ -522,7 +525,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 	}
 	groups := []queryReadyAutoGenGroup{{generation: identity.ManifestGeneration, refs: deltaRefs}}
 	deltaAssets, deltaFiles, deltaDescs, _, deltaStats, err := buildQueryReadyAutoDeltaChain(
-		ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
+		ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, writeCipher, writeCipherBound, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
 	)
 	if err != nil {
 		_ = baseAsset.release()
@@ -542,7 +545,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 	stats.BuildTime += deltaStats.BuildTime
 	stats.TotalTime = time.Since(started)
 	files, err := c.installQueryReadyAutoSnapshotLocked(
-		state, identity, view.cipherStamp, key, identity, baseGen, baseAsset, baseFile, baseDesc, baseParts, baseNextPrimaryID,
+		state, identity, view.cipher, view.cipherBound, view.cipherStamp, key, identity, baseGen, baseAsset, baseFile, baseDesc, baseParts, baseNextPrimaryID,
 		deltaAssets, deltaFiles, deltaDescs, len(deltaRefs), identity.ManifestGeneration, nextPrimaryID, true, stats,
 	)
 	if err != nil {
@@ -562,6 +565,8 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 func (c *Collection) installQueryReadyAutoSnapshotLocked(
 	state *queryReadyAutoCacheState,
 	identity ColumnStoreCacheIdentity,
+	readCipher *crypto.FrameCipher,
+	readCipherBound bool,
 	cipherStamp columnAssetCipherStamp,
 	key typedcolumn.QueryReadyGenerationOpenKey,
 	baseIdentity ColumnStoreCacheIdentity,
@@ -596,10 +601,16 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 	if cipherStamp != curStamp {
 		return QueryReadyColumnGenerationFiles{}, errQueryReadyAutoCipherStampChanged
 	}
+	if hook := queryReadyAutoBeforeOpenForTest; hook != nil {
+		hook()
+	}
 	openStarted := time.Now()
-	openLease, err := c.openCollectionQueryReadyGenerationForIdentity(identity, selectedFiles)
+	openLease, err := c.openCollectionQueryReadyGenerationForIdentityWithPolicy(identity, selectedFiles, readCipher, readCipherBound, cipherStamp)
 	stats.GenerationOpenTime = time.Since(openStarted)
 	if err != nil {
+		if resolveHandleColumnAssetCipherStamp(c.db) != cipherStamp {
+			return QueryReadyColumnGenerationFiles{}, errQueryReadyAutoCipherStampChanged
+		}
 		return QueryReadyColumnGenerationFiles{}, err
 	}
 	if err := openLease.Close(); err != nil {
@@ -817,6 +828,8 @@ func buildQueryReadyAutoDeltaChain(
 	assetRootDir string,
 	cipher *crypto.FrameCipher,
 	cipherBound bool,
+	writeCipher *crypto.FrameCipher,
+	writeCipherBound bool,
 	schemaHash [32]byte,
 	groups []queryReadyAutoGenGroup,
 	startPrimaryID int64,
@@ -890,10 +903,6 @@ func buildQueryReadyAutoDeltaChain(
 		var tombstones []typedcolumn.Tombstone
 		if groupIdx == len(groups)-1 {
 			tombstones = finalTombstones
-		}
-		writeCipher, writeCipherBound := cipher, cipherBound
-		if coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
-			writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(coordinator.collection.db)
 		}
 		req := queryReadyBuildRequest{
 			Kind:               queryReadyBuildDelta,

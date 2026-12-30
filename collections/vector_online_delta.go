@@ -2572,6 +2572,8 @@ func (c *Collection) openOnlineBaseQuantizedView(ctx context.Context, def Vector
 	return view, status, openedGen, nil
 }
 
+var onlineBaseQuantizedBeforeLockHookForTest func()
+
 func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineSnap *onlineVectorIndexSnapshot) (*onlineBaseQuantizedView, func(), VectorIndexStatus, uint64, error) {
 	cs := c.getOnlineVectorCollectionState()
 	if cs == nil {
@@ -2587,15 +2589,20 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 		if err := ctx.Err(); err != nil {
 			return nil, nil, VectorIndexStatus{}, 0, err
 		}
-		wantStamp := resolveHandleColumnAssetCipherStamp(c.db)
+		if hook := onlineBaseQuantizedBeforeLockHookForTest; hook != nil {
+			hook()
+		}
 
 		// Fast path: reuse cached immutable quantized base reader only when
 		// generation, schema generation, and handle cipher stamp all match.
+		// Resolve wantStamp under st.baseQuantizedMu so a delayed caller with a
+		// stale pre-lock stamp can never evict a view installed under a newer stamp.
 		var (
 			stale       *onlineBaseQuantizedView
 			staleFinish func()
 		)
 		st.baseQuantizedMu.Lock()
+		wantStamp := resolveHandleColumnAssetCipherStamp(c.db)
 		if v := st.baseQuantized; v != nil {
 			if v.baseGraphGeneration == onlineSnap.baseGraphGeneration &&
 				v.schemaGeneration == onlineSnap.def.SchemaGeneration &&

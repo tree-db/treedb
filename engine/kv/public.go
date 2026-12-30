@@ -844,6 +844,19 @@ func (db *DB) Dir() string {
 	return db.dir
 }
 
+// DirInfo returns the open-time os.FileInfo captured for the backend directory
+// backing db, or nil when db is nil or closed.
+func (db *DB) DirInfo() os.FileInfo {
+	if db == nil {
+		return nil
+	}
+	_, backend, err := db.captureReadOwners()
+	if err != nil || backend == nil {
+		return nil
+	}
+	return backend.DirInfo()
+}
+
 // FrameCipher returns the backend AEAD frame cipher configured on db, or nil
 // when db is unencrypted, nil, or closed.
 func (db *DB) FrameCipher() *crypto.FrameCipher {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -225,6 +226,7 @@ type DB struct {
 	ghostManager     *indexGhostManager
 
 	dir                                string
+	dirInfo                            os.FileInfo
 	storeID                            uint64
 	commandWALDir                      string
 	columnAssetRootDir                 string
@@ -3637,8 +3639,12 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err := cleanupLeafGenerationPackStagingDirs(resolveStorageLayout(opts.Dir).leafVLogDir); err != nil {
 		return nil, err
 	}
+	dirInfo, err := statOpenDirInfo(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
 
-	db := &DB{dir: opts.Dir, lock: lock, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
+	db := &DB{dir: opts.Dir, dirInfo: dirInfo, lock: lock, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
 	gen, err := newStartupIndexGeneration(db, lock)
 	if err != nil {
 		return nil, err
@@ -3832,6 +3838,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		flushApplyWorkerPool:               flushApplyWorkerPool,
 		releaseFlushApplyWorkerPool:        releaseFlushApplyWorkerPool,
 		dir:                                opts.Dir,
+		dirInfo:                            dirInfo,
 		allowHybridRemoteReadWrite:         opts.ValueLog.AllowHybridRemoteReadWrite,
 		commandWALDir:                      layout.walDir,
 		columnAssetRootDir:                 layout.columnAssetDir,

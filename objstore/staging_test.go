@@ -22,11 +22,25 @@ import (
 
 type checkpointHookDB struct {
 	dir        string
+	dirInfo    os.FileInfo
 	checkpoint func() error
 }
 
 func (c checkpointHookDB) Dir() string       { return c.dir }
 func (c checkpointHookDB) Checkpoint() error { return c.checkpoint() }
+func (c checkpointHookDB) DirInfo() os.FileInfo {
+	if c.dirInfo != nil {
+		return c.dirInfo
+	}
+	if c.dir == "" {
+		return nil
+	}
+	info, err := os.Stat(c.dir)
+	if err != nil {
+		return nil
+	}
+	return info
+}
 
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
 	t.Helper()
@@ -1711,6 +1725,11 @@ func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassificatio
 	if err := d.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
+	dDir := d.Dir()
+	dInfo := d.DirInfo()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	idxPath := filepath.Join(dbDir, "index.db")
 	idxBackup := filepath.Join(base, "index.db.backup")
@@ -1722,6 +1741,12 @@ func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassificatio
 			_ = os.Rename(idxBackup, idxPath)
 		}
 	}()
+	if renErr := os.Rename(idxPath, idxBackup); renErr != nil {
+		t.Fatal(renErr)
+	}
+	if err := os.WriteFile(readyPath, []byte("swap-in-progress"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	origCheck := checkUnfinishedIndexSwapForStage
 	defer func() { checkUnfinishedIndexSwapForStage = origCheck }()
@@ -1744,12 +1769,10 @@ func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassificatio
 	stageDir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
 		LiveDB: checkpointHookDB{
-			dir: d.Dir(),
+			dir:     dDir,
+			dirInfo: dInfo,
 			checkpoint: func() error {
-				if renErr := os.Rename(idxPath, idxBackup); renErr != nil {
-					return renErr
-				}
-				return os.WriteFile(readyPath, []byte("swap-in-progress"), 0o600)
+				return nil
 			},
 		},
 	})
@@ -1811,11 +1834,25 @@ func TestStageSnapshot_ChecksRebindSupportBeforeCheckpointOrCopy(t *testing.T) {
 
 type contextCheckpointHookDB struct {
 	dir               string
+	dirInfo           os.FileInfo
 	checkpointContext func(ctx context.Context) error
 	legacyCalled      bool
 }
 
 func (c *contextCheckpointHookDB) Dir() string { return c.dir }
+func (c *contextCheckpointHookDB) DirInfo() os.FileInfo {
+	if c.dirInfo != nil {
+		return c.dirInfo
+	}
+	if c.dir == "" {
+		return nil
+	}
+	info, err := os.Stat(c.dir)
+	if err != nil {
+		return nil
+	}
+	return info
+}
 func (c *contextCheckpointHookDB) Checkpoint() error {
 	c.legacyCalled = true
 	return errors.New("legacy Checkpoint should not be called for ContextCheckpointDB")
@@ -2235,5 +2272,200 @@ func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *t
 	}
 	if _, statErr := os.Stat(filepath.Join(staged, "index.db")); statErr != nil {
 		t.Fatalf("expected staged index.db present after retry, stat err=%v", statErr)
+	}
+}
+
+type noDirInfoCheckpointDB struct {
+	dir string
+}
+
+func (c noDirInfoCheckpointDB) Dir() string       { return c.dir }
+func (c noDirInfoCheckpointDB) Checkpoint() error { return nil }
+
+type nilDirInfoCheckpointDB struct {
+	dir string
+}
+
+func (c nilDirInfoCheckpointDB) Dir() string          { return c.dir }
+func (c nilDirInfoCheckpointDB) Checkpoint() error    { return nil }
+func (c nilDirInfoCheckpointDB) DirInfo() os.FileInfo { return nil }
+
+func TestStageSnapshot_RejectsLiveDBReplacedDirectoryBeforeStaging(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming open database directory is not supported on Windows")
+	}
+	base := t.TempDir()
+	dirA := filepath.Join(base, "db-a")
+	dirB := filepath.Join(base, "db-b")
+	movedA := filepath.Join(base, "db-a-moved")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	db1 := openStagingTestDB(t, dirA)
+	defer func() { _ = db1.Close() }()
+	if err := db1.SetSync([]byte("owner"), []byte("db1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2 := openStagingTestDB(t, dirB)
+	if err := db2.SetSync([]byte("owner"), []byte("db2-replacement")); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Checkpoint(); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace dirA with dirB at the exact same pathname before staging.
+	if err := os.Rename(dirA, movedA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dirB, dirA); err != nil {
+		_ = os.Rename(movedA, dirA)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(movedA)
+	})
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dirA, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      db1,
+	})
+	if err == nil {
+		cleanup()
+		t.Fatalf("expected StageSnapshotDir to reject replaced LiveDB directory, got staged=%q", staged)
+	}
+	if !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("expected open DB directory mismatch error, got %v", err)
+	}
+}
+
+func TestStageSnapshot_RejectsLiveDBWithoutOpenTimeDirIdentity(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	t.Run("missing_DirInfo_method", func(t *testing.T) {
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      noDirInfoCheckpointDB{dir: dbDir},
+		})
+		if err == nil {
+			cleanup()
+			t.Fatalf("expected failure when LiveDB omits DirInfo(), got staged=%q", staged)
+		}
+		if !strings.Contains(err.Error(), "DirInfo") {
+			t.Fatalf("expected DirInfo error, got %v", err)
+		}
+	})
+
+	t.Run("nil_DirInfo", func(t *testing.T) {
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      nilDirInfoCheckpointDB{dir: dbDir},
+		})
+		if err == nil {
+			cleanup()
+			t.Fatalf("expected failure when LiveDB.DirInfo() returns nil, got staged=%q", staged)
+		}
+		if !strings.Contains(err.Error(), "DirInfo") {
+			t.Fatalf("expected DirInfo error, got %v", err)
+		}
+	})
+}
+
+func TestStageSnapshot_LiveCopyStaysBoundToOriginalSourceOnPathSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming open database directory is not supported on Windows")
+	}
+	base := t.TempDir()
+	dirA := filepath.Join(base, "db-a")
+	dirB := filepath.Join(base, "db-b")
+	movedA := filepath.Join(base, "db-a-moved")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	db1 := openStagingTestDB(t, dirA)
+	defer func() { _ = db1.Close() }()
+	if err := db1.SetSync([]byte("which"), []byte("from-db1-original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2 := openStagingTestDB(t, dirB)
+	if err := db2.SetSync([]byte("which"), []byte("from-db2-swapped")); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Checkpoint(); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	origHook := liveSnapshotStageAttemptHook
+	liveSnapshotStageAttemptHook = func(attempt int) func() {
+		if !swapped {
+			swapped = true
+			if err := os.Rename(dirA, movedA); err != nil {
+				t.Errorf("rename dirA aside: %v", err)
+				return nil
+			}
+			if err := os.Rename(dirB, dirA); err != nil {
+				t.Errorf("rename dirB into dirA: %v", err)
+			}
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		liveSnapshotStageAttemptHook = origHook
+		_ = os.RemoveAll(movedA)
+	})
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dirA, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      db1,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	defer cleanup()
+
+	// Verify the staged copy came exclusively from db1's bound srcRoot (never dirB).
+	roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, staged)
+	roOpts.ReadOnly = true
+	opened, err := treedb.Open(roOpts)
+	if err != nil {
+		t.Fatalf("open staged snapshot: %v", err)
+	}
+	defer func() { _ = opened.Close() }()
+	got, err := opened.Get([]byte("which"))
+	if err != nil {
+		t.Fatalf("Get(which): %v", err)
+	}
+	if string(got) != "from-db1-original" {
+		t.Fatalf("staged snapshot read from swapped replacement! got=%q want=%q", string(got), "from-db1-original")
 	}
 }

@@ -76,8 +76,13 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		_ = lock.Close()
 		return nil, err
 	}
+	dirInfo, err := statOpenDirInfo(opts.Dir)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
 
-	db := &DB{dir: opts.Dir, readOnly: true, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
+	db := &DB{dir: opts.Dir, dirInfo: dirInfo, readOnly: true, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
 	gen, err := newStartupIndexGeneration(db, lock)
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
@@ -209,6 +214,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		piggybackCompaction:                !opts.DisablePiggybackCompaction,
 		maintenanceOpsPerCoalesce:          opts.MaintenanceOpsPerCoalesce,
 		dir:                                opts.Dir,
+		dirInfo:                            dirInfo,
 		columnAssetRootDir:                 layout.columnAssetDir,
 		deferColumnAssetOpenChecksumVerify: opts.DeferColumnAssetOpenChecksumVerify,
 		remoteColumnAssets:                 remoteColAssets,
@@ -450,8 +456,12 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if _, err := os.Stat(idxPath); err != nil {
 		return nil, err
 	}
+	dirInfo, err := statOpenDirInfo(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
 
-	db := &DB{dir: opts.Dir, readOnly: true, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
+	db := &DB{dir: opts.Dir, dirInfo: dirInfo, readOnly: true, valueLogIdentityPins: valueLogIdentityPins, ownedFinishGuardV6: &OwnedCallbackCloseGuard{}}
 	gen, err := newStartupIndexGeneration(db, lock)
 	if err != nil {
 		return nil, err
@@ -582,6 +592,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 		piggybackCompaction:                !opts.DisablePiggybackCompaction,
 		maintenanceOpsPerCoalesce:          opts.MaintenanceOpsPerCoalesce,
 		dir:                                opts.Dir,
+		dirInfo:                            dirInfo,
 		columnAssetRootDir:                 layout.columnAssetDir,
 		deferColumnAssetOpenChecksumVerify: opts.DeferColumnAssetOpenChecksumVerify,
 		remoteColumnAssets:                 remoteColAssets,

@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"treedb.dev/internal/lockfile"
 )
 
 const (
@@ -105,17 +107,47 @@ func removeStageOwnerLockBound(lockPath string, expectedInfo os.FileInfo) error 
 	return nil
 }
 
-func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo, error) {
-	if relSlash == "" || relSlash[0] == '/' {
+func acquireSharedSourceLockInRoot(srcRoot *os.Root, resolvedDir string, srcDirInfo os.FileInfo, lockName string) (release func(), locked bool, missing bool, err error) {
+	if srcRoot == nil {
+		return nil, false, false, errors.New("objstore: nil source root handle")
+	}
+	if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+		return nil, false, false, err
+	}
+	if linfo, statErr := srcRoot.Lstat(lockName); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, false, true, nil
+		}
+		return nil, false, false, statErr
+	} else if !linfo.Mode().IsRegular() {
+		return nil, false, false, fmt.Errorf("objstore: source lock %q is not a regular file", lockName)
+	}
+	lf, lockErr := lockfile.AcquireShared(filepath.Join(resolvedDir, lockName))
+	if lockErr != nil {
+		if errors.Is(lockErr, lockfile.ErrLocked) {
+			return nil, false, false, nil
+		}
+		if errors.Is(lockErr, os.ErrNotExist) {
+			return nil, false, true, nil
+		}
+		return nil, false, false, lockErr
+	}
+	if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+		_ = lf.Close()
+		return nil, false, false, err
+	}
+	return func() { _ = lf.Close() }, true, false, nil
+}
+
+func openSourceRegularInRootNoFollow(srcRoot *os.Root, relSlash string) (*os.File, os.FileInfo, error) {
+	if srcRoot == nil {
+		return nil, nil, errors.New("objstore: nil source root handle")
+	}
+	if relSlash == "" || relSlash[0] == '/' || strings.Contains(relSlash, "\\") {
 		return nil, nil, fmt.Errorf("objstore: invalid snapshot relative path %q", relSlash)
 	}
-	root, err := os.OpenRoot(srcRoot)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
 	relOS := filepath.FromSlash(relSlash)
-	linfo, err := root.Lstat(relOS)
+	linfo, err := srcRoot.Lstat(relOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -125,7 +157,7 @@ func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo,
 	if !linfo.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("objstore: snapshot source %q is not a regular file", relSlash)
 	}
-	f, err := root.Open(relOS)
+	f, err := srcRoot.Open(relOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,6 +171,48 @@ func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo,
 		return nil, nil, fmt.Errorf("%w: snapshot source %q changed during open", errSnapshotSourceChanged, relSlash)
 	}
 	return f, finfo, nil
+}
+
+func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo, error) {
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	return openSourceRegularInRootNoFollow(root, relSlash)
+}
+
+func openOptionalRegularFileInRoot(root *os.Root, name string) (*os.File, bool, error) {
+	if root == nil {
+		return nil, false, errors.New("objstore: nil root handle")
+	}
+	linfo, err := root.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("objstore: %q is not a regular file", name)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("objstore: %q changed during read", name)
+	}
+	return f, true, nil
 }
 
 func openOptionalRegularFile(path string) (*os.File, bool, error) {

@@ -21,7 +21,6 @@ import (
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/crypto"
-	"treedb.dev/internal/lockfile"
 )
 
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
@@ -66,7 +65,10 @@ const (
 )
 
 // CheckpointDB is a live database handle bound to the source directory being
-// staged by StageSnapshotDir. *db.DB satisfies this interface directly.
+// staged by StageSnapshotDir. *db.DB and *kv.DB satisfy this interface directly
+// and expose open-time directory identity via DirInfo() os.FileInfo.
+// StageSnapshotDir requires LiveDB to expose DirInfo() os.FileInfo so a
+// replaced directory at the same pathname is rejected fail-closed.
 // Implementations that also satisfy ContextCheckpointDB receive the caller's
 // context during checkpointing; legacy implementations fall back to Checkpoint.
 type CheckpointDB interface {
@@ -828,12 +830,62 @@ func isSameOrWithinDirCtx(ctx context.Context, baseDir, targetDir string) (bool,
 var checkUnfinishedIndexSwapForStage = checkNoUnfinishedIndexSwap
 
 func checkNoUnfinishedIndexSwap(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return checkNoUnfinishedIndexSwapInRoot(root)
+}
+
+func checkNoUnfinishedIndexSwapInRoot(srcRoot *os.Root) error {
+	if srcRoot == nil {
+		return errors.New("objstore: nil source root handle")
+	}
 	for _, name := range indexSwapArtifactNames {
-		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+		if _, err := srcRoot.Lstat(name); err == nil {
 			return fmt.Errorf("%w: %s", errUnfinishedIndexSwap, name)
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+	}
+	return nil
+}
+
+func openBoundSourceRoot(resolvedDir string) (*os.Root, os.FileInfo, error) {
+	linfo, err := os.Lstat(resolvedDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("objstore: stat snapshot source %q: %w", resolvedDir, err)
+	}
+	if !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("objstore: snapshot source %q is not a real directory", resolvedDir)
+	}
+	root, err := os.OpenRoot(resolvedDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("objstore: open snapshot source %q: %w", resolvedDir, err)
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("objstore: stat snapshot source %q: %w", resolvedDir, err)
+	}
+	if !info.IsDir() || !sameFileFunc(linfo, info) {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("%w: snapshot source %q changed during open", errSnapshotSourceChanged, resolvedDir)
+	}
+	return root, info, nil
+}
+
+func verifySourceDirIdentity(resolvedDir string, expectedInfo os.FileInfo) error {
+	if expectedInfo == nil {
+		return errors.New("objstore: missing expected snapshot source identity")
+	}
+	cur, err := os.Lstat(resolvedDir)
+	if err != nil {
+		return fmt.Errorf("objstore: verify snapshot source %q: %w", resolvedDir, err)
+	}
+	if !cur.IsDir() || cur.Mode()&os.ModeSymlink != 0 || !sameFileFunc(cur, expectedInfo) {
+		return fmt.Errorf("%w: snapshot source %q was replaced during staging", errSnapshotSourceChanged, resolvedDir)
 	}
 	return nil
 }
@@ -1014,7 +1066,16 @@ func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
 }
 
 func checkLocalMaterializedSnapshot(dir string) error {
-	f, exists, err := openOptionalRegularFile(filepath.Join(dir, validityMarkerFileName))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
+	}
+	defer root.Close()
+	return checkLocalMaterializedSnapshotInRoot(root, dir)
+}
+
+func checkLocalMaterializedSnapshotInRoot(srcRoot *os.Root, dir string) error {
+	f, exists, err := openOptionalRegularFileInRoot(srcRoot, validityMarkerFileName)
 	if err != nil {
 		return fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
 	}
@@ -1037,12 +1098,17 @@ func checkLocalMaterializedSnapshot(dir string) error {
 	return nil
 }
 
-func checkNoUnrecoveredWAL(dir string) error {
+func checkNoUnrecoveredWALInRoot(srcRoot *os.Root, dir string, srcDirInfo os.FileInfo) error {
+	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
+		return err
+	}
 	if err := collectionwal.RequireCleanForOfflineMaintenance(dir); err != nil {
 		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files: %w", dir, err)
 	}
-	walDir := filepath.Join(dir, "wal")
-	info, err := os.Lstat(walDir)
+	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
+		return err
+	}
+	info, err := srcRoot.Lstat("wal")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -1056,19 +1122,11 @@ func checkNoUnrecoveredWAL(dir string) error {
 		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files (wal)", dir)
 	}
 	var found string
-	walkErr := filepath.WalkDir(walDir, func(p string, entry fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if p == walDir || entry.IsDir() {
+	walkErr := walkRootEntries(context.Background(), srcRoot, "wal", func(relSlash string, entry fs.DirEntry) error {
+		if entry.IsDir() {
 			return nil
 		}
-		rel, rErr := filepath.Rel(dir, p)
-		if rErr != nil {
-			found = filepath.Base(p)
-		} else {
-			found = filepath.ToSlash(rel)
-		}
+		found = relSlash
 		return fs.SkipAll
 	})
 	if walkErr != nil {
@@ -1119,7 +1177,7 @@ func liveDBEncryptionKeyRing(d CheckpointDB) crypto.KeyRing {
 	return fc.Ring()
 }
 
-func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
+func verifyLiveDBDirMatches(d CheckpointDB, localDir string, srcDirInfo os.FileInfo) error {
 	if d == nil {
 		return nil
 	}
@@ -1129,15 +1187,18 @@ func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
 	}
 	cleanDBDir := filepath.Clean(dbDir)
 	cleanLocalDir := filepath.Clean(localDir)
-	dbInfo, err := os.Stat(cleanDBDir)
-	if err != nil {
-		return fmt.Errorf("objstore: stat open DB directory %q: %w", cleanDBDir, err)
+	if srcDirInfo == nil || !srcDirInfo.IsDir() {
+		return fmt.Errorf("objstore: missing bound directory identity for localDir %q", cleanLocalDir)
 	}
-	localInfo, err := os.Stat(cleanLocalDir)
-	if err != nil {
-		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	withDirInfo, ok := d.(interface{ DirInfo() os.FileInfo })
+	if !ok {
+		return fmt.Errorf("objstore: open DB %q does not expose open-time directory identity (DirInfo)", cleanDBDir)
 	}
-	if !os.SameFile(dbInfo, localInfo) {
+	liveDirInfo := withDirInfo.DirInfo()
+	if liveDirInfo == nil || !liveDirInfo.IsDir() {
+		return fmt.Errorf("objstore: open DB %q returned nil or non-directory DirInfo", cleanDBDir)
+	}
+	if !sameFileFunc(liveDirInfo, srcDirInfo) {
 		return fmt.Errorf("objstore: localDir %q does not match open DB directory %q", cleanLocalDir, cleanDBDir)
 	}
 	return nil
@@ -1218,23 +1279,30 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
+	srcRoot, srcDirInfo, err := openBoundSourceRoot(resolvedDir)
+	if err != nil {
+		return "", nil, err
+	}
+	defer srcRoot.Close()
+
 	checkpointed := false
 	if opts.LiveDB != nil {
-		if err := verifyLiveDBDirMatches(opts.LiveDB, resolvedDir); err != nil {
+		if err := verifyLiveDBDirMatches(opts.LiveDB, resolvedDir, srcDirInfo); err != nil {
 			return "", nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
-		// Probe LOCK_SH before creating any staging directory: read-only
-		// handles do not hold LOCK_EX and skip checkpointing, while exclusive
-		// live writers checkpoint before createAndValidateStagingRoot so any
-		// symlink redirect or cancellation during Checkpoint leaves no stage dir.
-		sharedLock, lockErr := lockfile.AcquireShared(filepath.Join(resolvedDir, snapshotStageLockFileName))
-		if sharedLock != nil {
-			_ = sharedLock.Close()
+		// Probe LOCK_SH strictly via srcRoot before creating any staging
+		// directory: read-only handles do not hold LOCK_EX and skip
+		// checkpointing, while exclusive live writers checkpoint before
+		// createAndValidateStagingRoot so any symlink redirect or cancellation
+		// during Checkpoint leaves no stage dir.
+		relProbe, locked, missing, lockErr := acquireSharedSourceLockInRoot(srcRoot, resolvedDir, srcDirInfo, snapshotStageLockFileName)
+		if relProbe != nil {
+			relProbe()
 		}
-		if errors.Is(lockErr, lockfile.ErrLocked) {
+		if lockErr == nil && !locked && !missing {
 			if err := checkpointLiveDB(ctx, opts.LiveDB); err != nil {
 				return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
 			}
@@ -1676,75 +1744,99 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 	}()
 
-	if err := checkLocalMaterializedSnapshot(resolvedDir); err != nil {
+	if err := checkLocalMaterializedSnapshotInRoot(srcRoot, resolvedDir); err != nil {
 		return "", nil, err
 	}
 
 	budget := newStagingByteBudget(opts.MaxBytes)
 
-	// Fast/verified path when the source LOCK can be acquired shared (closed,
-	// externally read-only, or in-process read-only stores). If a matching
-	// keyed LiveDB handle is provided, reuse its handle-owned key ring for
-	// VerifyOnly source inspection under the shared lock without checkpointing
-	// read-only handles; keyless handles and closed stores remain fail-closed.
-	// If a live index swap finishes between PrepareSnapshot's index.db check
-	// and our fallback swap-artifact check, retry PrepareSnapshot within a
-	// bounded loop.
+	// Fast/verified path when the bound source LOCK can be acquired shared
+	// (closed, externally read-only, or in-process read-only stores). Acquire
+	// LOCK_SH strictly via srcRoot first so a live RW store (LOCK_EX) skips
+	// pathname-based db.PrepareSnapshot and falls straight through to the
+	// srcRoot-bound live retry loop. If LOCK_SH succeeds, hold it across
+	// db.PrepareSnapshot + Stage and verify resolvedDir still refers to
+	// srcDirInfo before, during, and after PrepareSnapshot.
 	var (
 		prepErr               error
 		missingDuringLiveSwap bool
 	)
 	sourceKeyRing := liveDBEncryptionKeyRing(opts.LiveDB)
-	for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
-		if prepAttempt > 0 {
-			if err := clearRootContents(stageDirRoot); err != nil {
-				return "", nil, err
-			}
-		}
-		_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
-			VerifyOnly:        true,
-			ReadOnlySource:    true,
-			EncryptionKeyRing: sourceKeyRing,
-			Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
-				return populateSnapshotStageOnceInRootWithHookAndSharedBudget(stageCtx, resolvedDir, stageDirRoot, budget, nil)
-			},
-		})
-		if prepErr == nil {
-			if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
-				return "", nil, err
-			}
-			closeStageDirRoot()
-			handedOff = true
-			return stageDir, stageCleanup, nil
-		}
-		if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) {
-			// Classify the missing index.db with a single swap-artifact check
-			// per attempt so a swap finishing between checks cannot lose the
-			// live-fallback decision and return a stale ENOENT.
-			if errors.Is(checkUnfinishedIndexSwapForStage(resolvedDir), errUnfinishedIndexSwap) {
-				missingDuringLiveSwap = true
-				break
-			}
-			if _, idxErr := os.Stat(filepath.Join(resolvedDir, "index.db")); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
-				if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
-					return "", nil, sleepErr
+	relSrcLock, srcLocked, srcLockMissing, srcLockErr := acquireSharedSourceLockInRoot(srcRoot, resolvedDir, srcDirInfo, snapshotStageLockFileName)
+	switch {
+	case srcLockErr != nil:
+		return "", nil, srcLockErr
+	case srcLockMissing:
+		prepErr = &fs.PathError{Op: "open", Path: filepath.Join(resolvedDir, snapshotStageLockFileName), Err: os.ErrNotExist}
+	case !srcLocked:
+		prepErr = db.ErrLocked
+	default:
+		defer relSrcLock()
+		for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
+			if prepAttempt > 0 {
+				if err := clearRootContents(stageDirRoot); err != nil {
+					return "", nil, err
 				}
-				continue
 			}
+			if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+				return "", nil, err
+			}
+			_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
+				VerifyOnly:        true,
+				ReadOnlySource:    true,
+				EncryptionKeyRing: sourceKeyRing,
+				Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
+					if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+						return err
+					}
+					return populateSnapshotStageOnceFromRootWithHookAndSharedBudget(stageCtx, srcRoot, stageDirRoot, budget, nil)
+				},
+			})
+			if prepErr == nil {
+				if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+					return "", nil, err
+				}
+				relSrcLock()
+				if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
+					return "", nil, err
+				}
+				closeStageDirRoot()
+				handedOff = true
+				return stageDir, stageCleanup, nil
+			}
+			if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) {
+				// Classify the missing index.db with a single swap-artifact check
+				// per attempt so a swap finishing between checks cannot lose the
+				// live-fallback decision and return a stale ENOENT.
+				if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
+					return "", nil, err
+				}
+				if errors.Is(checkUnfinishedIndexSwapForStage(resolvedDir), errUnfinishedIndexSwap) {
+					missingDuringLiveSwap = true
+					break
+				}
+				if _, idxErr := srcRoot.Stat("index.db"); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
+					if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
+						return "", nil, sleepErr
+					}
+					continue
+				}
+			}
+			break
 		}
-		break
+		relSrcLock()
 	}
 	if errors.Is(prepErr, crypto.ErrMissingKeyRing) {
 		return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.LiveDB for live staging): %w", prepErr)
 	}
 	if opts.PrivateClosed && isMissingLockErr(prepErr) {
-		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
+		if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
 			return "", nil, err
 		}
-		if err := checkNoUnrecoveredWAL(resolvedDir); err != nil {
+		if err := checkNoUnrecoveredWALInRoot(srcRoot, resolvedDir, srcDirInfo); err != nil {
 			return "", nil, err
 		}
-		if err := populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx, resolvedDir, stageDirRoot, budget, nil); err != nil {
+		if err := populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, stageDirRoot, budget, nil); err != nil {
 			return "", nil, err
 		}
 		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
@@ -1772,9 +1864,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 
 	// Live RW stores hold LOCK_EX via flock, so retry metadata-verified staging
-	// until all metadata files (including index.db) and immutable inventories
-	// match before and after staging. Share one byte budget across all retries
-	// so cumulative copied bytes never exceed opts.MaxBytes.
+	// strictly from srcRoot until all metadata files (including index.db) and
+	// immutable inventories match before and after staging. Share one byte
+	// budget across all retries so cumulative copied bytes never exceed opts.MaxBytes.
 	var lastErr error
 	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -1789,7 +1881,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if liveSnapshotStageAttemptHook != nil {
 			beforeCopyMeta = liveSnapshotStageAttemptHook(attempt)
 		}
-		if err := populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx, resolvedDir, stageDirRoot, budget, beforeCopyMeta); err == nil {
+		if err := populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, stageDirRoot, budget, beforeCopyMeta); err == nil {
 			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.VerifySnapshot)
 			if verifyErr == nil {
 				closeStageDirRoot()
@@ -2030,18 +2122,30 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 }
 
 func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context, srcDir string, dstRoot *os.Root, budget *stagingByteBudget, beforeCopyMeta func()) error {
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer srcRoot.Close()
+	return populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, dstRoot, budget, beforeCopyMeta)
+}
+
+func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Context, srcRoot, dstRoot *os.Root, budget *stagingByteBudget, beforeCopyMeta func()) error {
+	if srcRoot == nil {
+		return errors.New("objstore: nil stage source root")
+	}
 	if dstRoot == nil {
 		return errors.New("objstore: nil stage destination root")
 	}
-	if err := checkNoUnfinishedIndexSwap(srcDir); err != nil {
+	if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
 		return err
 	}
-	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
+	metaFiles, immutableFiles, err := walkSnapshotFilesInRoot(ctx, srcRoot)
 	if err != nil {
 		return err
 	}
 	if len(metaFiles) == 0 {
-		if swapErr := checkNoUnfinishedIndexSwap(srcDir); swapErr != nil {
+		if swapErr := checkNoUnfinishedIndexSwapInRoot(srcRoot); swapErr != nil {
 			return swapErr
 		}
 		return fmt.Errorf("%w: snapshot source has no metadata files", errSnapshotSourceChanged)
@@ -2054,7 +2158,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		}
 	}
 	if !hasIndex {
-		if swapErr := checkNoUnfinishedIndexSwap(srcDir); swapErr != nil {
+		if swapErr := checkNoUnfinishedIndexSwapInRoot(srcRoot); swapErr != nil {
 			return swapErr
 		}
 		return fmt.Errorf("%w: snapshot source is missing index.db", errSnapshotSourceChanged)
@@ -2064,7 +2168,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		rem := budget.remaining()
 		var estimated int64
 		for _, rel := range metaFiles {
-			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+			info, err := srcRoot.Stat(filepath.FromSlash(rel))
 			if err != nil {
 				return fmt.Errorf("objstore: stat metadata %q: %w", rel, wrapSourceOpenErr(err))
 			}
@@ -2075,7 +2179,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 			estimated += sz
 		}
 		for _, rel := range immutableFiles {
-			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+			info, err := srcRoot.Stat(filepath.FromSlash(rel))
 			if err != nil {
 				return fmt.Errorf("objstore: stat immutable %q: %w", rel, wrapSourceOpenErr(err))
 			}
@@ -2108,7 +2212,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d, err := copyFileWithDigestInRoot(ctx, srcDir, rel, dstRoot, buf, budget)
+		d, err := copyFileWithDigestFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
 		if err != nil {
 			return fmt.Errorf("objstore: copy metadata %q: %w", rel, err)
 		}
@@ -2120,7 +2224,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		info, err := stageImmutableFileInRoot(ctx, srcDir, rel, dstRoot, buf, budget)
+		info, err := stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
 		if err != nil {
 			return fmt.Errorf("objstore: stage immutable %q: %w", rel, err)
 		}
@@ -2131,10 +2235,10 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 	// 1. No unfinished index swap artifacts appeared during staging.
 	// 2. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
 	// 3. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
-	if err := checkNoUnfinishedIndexSwap(srcDir); err != nil {
+	if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
 		return err
 	}
-	postMetaFiles, postImmFiles, err := walkSnapshotFiles(ctx, srcDir)
+	postMetaFiles, postImmFiles, err := walkSnapshotFilesInRoot(ctx, srcRoot)
 	if err != nil {
 		return err
 	}
@@ -2146,7 +2250,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		if !ok {
 			return fmt.Errorf("%w: metadata file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
 		}
-		got, err := digestFile(ctx, srcDir, rel, buf)
+		got, err := digestFileFromRoot(ctx, srcRoot, rel, buf)
 		if err != nil {
 			return fmt.Errorf("objstore: re-hash metadata %q: %w", rel, err)
 		}
@@ -2162,7 +2266,7 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		if !ok {
 			return fmt.Errorf("%w: immutable file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
 		}
-		f, got, err := openSourceRegularNoFollow(srcDir, rel)
+		f, got, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 		if err != nil {
 			return fmt.Errorf("objstore: re-stat immutable %q: %w", rel, wrapSourceOpenErr(err))
 		}
@@ -2174,32 +2278,92 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 	return nil
 }
 
-func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFiles []string, err error) {
-	err = filepath.WalkDir(root, func(absPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if absPath != root && errors.Is(walkErr, os.ErrNotExist) {
-				return fmt.Errorf("%w: %w", errSnapshotSourceChanged, walkErr)
-			}
-			return walkErr
+func walkRootEntries(ctx context.Context, root *os.Root, relDirSlash string, fn func(relSlash string, entry fs.DirEntry) error) error {
+	err := walkRootEntriesRec(ctx, root, relDirSlash, fn)
+	if errors.Is(err, fs.SkipAll) {
+		return nil
+	}
+	return err
+}
+
+func walkRootEntriesRec(ctx context.Context, root *os.Root, relDirSlash string, fn func(relSlash string, entry fs.DirEntry) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	openPath := "."
+	if relDirSlash != "" {
+		openPath = filepath.FromSlash(relDirSlash)
+	}
+	dirFile, err := root.Open(openPath)
+	if err != nil {
+		if relDirSlash != "" && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %w", errSnapshotSourceChanged, err)
 		}
+		return err
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		if relDirSlash != "" && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %w", errSnapshotSourceChanged, err)
+		}
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if absPath == root {
-			return nil
+		name := entry.Name()
+		relSlash := name
+		if relDirSlash != "" {
+			relSlash = relDirSlash + "/" + name
 		}
-		rel, err := filepath.Rel(root, absPath)
-		if err != nil {
-			return err
+		cbErr := fn(relSlash, entry)
+		if cbErr != nil {
+			if errors.Is(cbErr, fs.SkipDir) {
+				continue
+			}
+			if errors.Is(cbErr, fs.SkipAll) {
+				return fs.SkipAll
+			}
+			return cbErr
 		}
-		relSlash := filepath.ToSlash(rel)
+		if entry.Type().IsDir() {
+			if subErr := walkRootEntriesRec(ctx, root, relSlash, fn); subErr != nil {
+				if errors.Is(subErr, fs.SkipAll) {
+					return fs.SkipAll
+				}
+				return subErr
+			}
+		}
+	}
+	return nil
+}
+
+func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFiles []string, err error) {
+	srcRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer srcRoot.Close()
+	return walkSnapshotFilesInRoot(ctx, srcRoot)
+}
+
+func walkSnapshotFilesInRoot(ctx context.Context, srcRoot *os.Root) (metaFiles, immutableFiles []string, err error) {
+	err = walkRootEntries(ctx, srcRoot, "", func(relSlash string, entry fs.DirEntry) error {
 		if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
-			if entry.IsDir() {
-				return filepath.SkipDir
+			if entry.Type().IsDir() {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if entry.IsDir() {
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
+		}
+		if entry.Type().IsDir() {
 			return nil
 		}
 		if relSlash == validityMarkerFileName {
@@ -2208,9 +2372,6 @@ func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFi
 		base := path.Base(relSlash)
 		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
 			return nil
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
 		}
 		if !entry.Type().IsRegular() {
 			return nil
@@ -2222,7 +2383,7 @@ func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFi
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.SkipAll) {
 		return nil, nil, err
 	}
 	sort.Strings(metaFiles)
@@ -2249,7 +2410,16 @@ func ensureRelParentInRoot(dstRoot *os.Root, relOS string) error {
 }
 
 func copyFileWithDigestInRoot(ctx context.Context, srcDir, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (metaDigest, error) {
-	in, info, err := openSourceRegularNoFollow(srcDir, rel)
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return metaDigest{}, err
+	}
+	defer srcRoot.Close()
+	return copyFileWithDigestFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
+}
+
+func copyFileWithDigestFromRoot(ctx context.Context, srcRoot *os.Root, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (metaDigest, error) {
+	in, info, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
 		return metaDigest{}, wrapSourceOpenErr(err)
 	}
@@ -2303,7 +2473,16 @@ func copyFileWithDigestInRoot(ctx context.Context, srcDir, rel string, dstRoot *
 }
 
 func digestFile(ctx context.Context, srcDir, rel string, buf []byte) (metaDigest, error) {
-	in, _, err := openSourceRegularNoFollow(srcDir, rel)
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return metaDigest{}, err
+	}
+	defer srcRoot.Close()
+	return digestFileFromRoot(ctx, srcRoot, rel, buf)
+}
+
+func digestFileFromRoot(ctx context.Context, srcRoot *os.Root, rel string, buf []byte) (metaDigest, error) {
+	in, _, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
 		return metaDigest{}, wrapSourceOpenErr(err)
 	}
@@ -2330,7 +2509,16 @@ func digestFile(ctx context.Context, srcDir, rel string, buf []byte) (metaDigest
 }
 
 func stageImmutableFileInRoot(ctx context.Context, srcDir, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
-	in, preInfo, err := openSourceRegularNoFollow(srcDir, rel)
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	defer srcRoot.Close()
+	return stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
+}
+
+func stageImmutableFileFromRoot(ctx context.Context, srcRoot *os.Root, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
+	in, preInfo, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
 		return nil, wrapSourceOpenErr(err)
 	}
@@ -2349,7 +2537,7 @@ func stageImmutableFileInRoot(ctx context.Context, srcDir, rel string, dstRoot *
 		_ = dstRoot.Remove(relOS)
 		return nil, cpErr
 	}
-	postF, postInfo, err := openSourceRegularNoFollow(srcDir, rel)
+	postF, postInfo, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
 		_ = dstRoot.Remove(relOS)
 		return nil, wrapSourceOpenErr(err)

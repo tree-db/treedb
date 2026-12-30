@@ -31,7 +31,10 @@ type ColumnStoreCompactOptions struct {
 	// into bounded-memory merged generations even when there are no mutation parts.
 	MergeInsertOnlyParts bool
 	// TargetMergedPartRows targets this many rows per merged generation when
-	// MergeInsertOnlyParts is enabled. Zero defaults to DefaultTargetMergedPartRows.
+	// MergeInsertOnlyParts is enabled. Zero selects an automatic scale-,
+	// schema-, and memory-aware target (starting at DefaultTargetMergedPartRows
+	// and scaling up smoothly on high-memory hosts for large tables while
+	// remaining conservative on memory-constrained machines).
 	TargetMergedPartRows int
 	// MaxWindowsPerCommit bounds how many insert-only merge windows are
 	// combined into a single atomic root-publication commit wave. Zero defaults

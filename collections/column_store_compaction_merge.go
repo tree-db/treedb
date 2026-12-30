@@ -181,9 +181,30 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 }
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
+	targetRows := opts.TargetMergedPartRows
+	if targetRows <= 0 {
+		totalRows := 0
+		for _, rec := range state.records {
+			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+				continue
+			}
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil {
+				return nil, false, err
+			}
+			if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+				if totalRows > math.MaxInt-part.Rows {
+					totalRows = math.MaxInt
+				} else {
+					totalRows += part.Rows
+				}
+			}
+		}
+		targetRows = resolveAutoTargetMergedPartRows(totalRows, state.cfg.Columns, opts.WindowMemoryBudgetBytes)
+	}
 	plan := resolveCompactionCompressionPlan(state.cfg, opts)
 	if !plan.forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
-		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+		return planInsertOnlyCompactionMergeWindows(state.records, targetRows, false)
 	}
 	prepCfg := plan.prepCfg
 	allowCompactionZSTD := plan.allowCompactionZSTD
@@ -206,7 +227,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
 	if len(fields) == 0 {
-		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+		return planInsertOnlyCompactionMergeWindows(state.records, targetRows, false)
 	}
 	sortKey, err := typedColumnPartPublicationSortKey(prepCfg, fields)
 	if err != nil {
@@ -304,7 +325,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		}
 		return false, nil
 	}
-	return planInsertOnlyCompactionMergeWindowsWithRecompress(state.records, opts.TargetMergedPartRows, true, needsRecompress)
+	return planInsertOnlyCompactionMergeWindowsWithRecompress(state.records, targetRows, true, needsRecompress)
 }
 
 func readTypedColumnPartImageManifestForCompaction(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef) (typedcolumn.ColumnPartImage, error) {

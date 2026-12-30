@@ -2499,14 +2499,10 @@ func fillTupleFromScalarsForTx(
 	var rawJSON []byte
 	switch docFmt {
 	case collections.DocumentFormatTemplateV1:
-		mat, err := col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = mat.Close() }()
-		rawJSON, err = mat.MaterializeJSONInto(nil, doc)
-		if err != nil {
-			return err
+		var mErr error
+		rawJSON, mErr = materializeTemplateV1DocJSON(doc, nil, false, nil, col, nil)
+		if mErr != nil {
+			return mErr
 		}
 	case collections.DocumentFormatBSON:
 		var docD bson.D
@@ -7337,20 +7333,10 @@ func loadCollectionToMemTableInTx(
 				return raw, query.NullValue(), false, nil
 			}
 			if len(raw) > 0 && raw[0] != '{' {
-				if mat != nil {
-					var mErr error
-					matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-					if mErr != nil {
-						return nil, query.Value{}, false, mErr
-					}
-					raw = matBuf
-				} else if collections.IsStagedTemplateV1Envelope(raw) {
-					var mErr error
-					matBuf, mErr = collections.MaterializeStagedTemplateV1JSON(raw)
-					if mErr != nil {
-						return nil, query.Value{}, false, mErr
-					}
-					raw = matBuf
+				var mErr error
+				raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+				if mErr != nil {
+					return nil, query.Value{}, false, mErr
 				}
 			}
 			if len(raw) > 0 {

@@ -1748,14 +1748,9 @@ func loadCollectionRowsByIDsWithOptions(
 					docVal = query.NullValue()
 				}
 			} else if needDoc {
-				if len(raw) > 0 && raw[0] != '{' && mat != nil {
-					matBuf, err = mat.MaterializeJSONInto(matBuf[:0], raw)
-					if err != nil {
-						return nil, err
-					}
-					rawJSON = matBuf
-				} else {
-					rawJSON = raw
+				rawJSON, err = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+				if err != nil {
+					return nil, err
 				}
 				if len(rawJSON) > 0 {
 					start := len(docSlab)

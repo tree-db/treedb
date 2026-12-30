@@ -3055,3 +3055,96 @@ func TestDocAlter_AmbiguousCombinedCommit_PreservesPublishedBackupRLS(t *testing
 		})
 	}
 }
+
+func TestDocAlter_SameTxDropCreateTemplateV1BackfillPKJoinReadsDoc(t *testing.T) {
+	_, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Committed predecessor qualifies the PK-join point lookup path even after
+	// same-transaction DROP + CREATE recreates the table as staged-created.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN tv1_rc_tag_dom AS TEXT DEFAULT 'bf_tag'`); err != nil {
+		t.Fatalf("CREATE DOMAIN tv1_rc_tag_dom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tv1_recreate_join (id INT PRIMARY KEY, name TEXT) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		t.Fatalf("CREATE predecessor tv1_recreate_join: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tv1_recreate_join (id, name) VALUES (1, 'old')`); err != nil {
+		t.Fatalf("INSERT predecessor: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tv1_join_src (id INT PRIMARY KEY, note TEXT) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		t.Fatalf("CREATE tv1_join_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tv1_join_src (id, note) VALUES (1, 'from_src'), (2, 'from_src_2')`); err != nil {
+		t.Fatalf("INSERT tv1_join_src: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE tv1_recreate_join`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("DROP tv1_recreate_join: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE tv1_recreate_join (id INT PRIMARY KEY, name TEXT, out_val TEXT) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("recreate tv1_recreate_join: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_recreate_join (id, name) VALUES (1, 'new_one'), (2, 'new_two')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT recreated tv1_recreate_join: %v", err)
+	}
+	// Backfill stages TD1I/TD1H envelopes and deletes stagedTemplateJSON overlays.
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE tv1_recreate_join ADD COLUMN tag tv1_rc_tag_dom`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER ADD COLUMN tag tv1_rc_tag_dom: %v", err)
+	}
+
+	// PK-join UPDATE ... FROM reading _doc from the recreated backfilled table.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tv1_recreate_join AS t
+		SET out_val = JSON_EXTRACT(t._doc, '$.tag') || ':' || s.note
+		FROM tv1_join_src AS s
+		WHERE t.id = s.id AND JSON_EXTRACT(t._doc, '$.tag') = 'bf_tag'
+	`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE FROM PK join reading _doc: %v", err)
+	}
+
+	var gotOut1, gotOut2 string
+	if err := tx.QueryRowContext(ctx, `SELECT out_val FROM tv1_recreate_join WHERE id = 1`).Scan(&gotOut1); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT out_val FROM tv1_recreate_join WHERE id = 2`).Scan(&gotOut2); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if gotOut1 != "bf_tag:from_src" || gotOut2 != "bf_tag:from_src_2" {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE FROM PK join got (%q, %q), want (bf_tag:from_src, bf_tag:from_src_2)", gotOut1, gotOut2)
+	}
+
+	// Also verify PK-join DELETE ... USING reading _doc from the recreated table.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM tv1_recreate_join AS t
+		USING tv1_join_src AS s
+		WHERE t.id = s.id AND t.id = 2 AND JSON_EXTRACT(t._doc, '$.tag') = 'bf_tag'
+	`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("DELETE USING PK join reading _doc: %v", err)
+	}
+	var rem int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tv1_recreate_join`).Scan(&rem); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT COUNT: %v", err)
+	}
+	if rem != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("remaining rows after DELETE USING = %d, want 1", rem)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+}

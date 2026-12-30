@@ -700,6 +700,28 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		// anyDurable here would falsely force ErrCommandWaveFallback on every
 		// all-relaxed wave.
 		lsnRange, waveAssigned, waveErr := sharedGuard.AppendNativeWaveParticipants(intents, true, false)
+		if waveAssigned > 0 && lsnRange.First != 0 {
+			defer func() {
+				if returned {
+					return
+				}
+				// RecordAssigned panicked (or exited via runtime.Goexit) after WAL
+				// LSNs were already assigned: fail closed while public gates are
+				// still held, without re-entering RecordAssigned or swallowing panic.
+				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
+				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
+				for i := 0; i < waveAssigned && i < len(members); i++ {
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+				}
+				for i := range comps {
+					comps[i].withdrawIntent()
+				}
+				poisonGroup(backenddb.ErrCommandWALRejected)
+				_ = cancelRemainingSpares()
+			}()
+		}
 		if errors.Is(waveErr, commitlog.ErrCommandWaveFallback) && waveAssigned == 0 {
 			// Pre-LSN fallback (cipher, segment boundary, compression, external
 			// deps, mixed hooks, or pool): drop into the sequential AppendFrame

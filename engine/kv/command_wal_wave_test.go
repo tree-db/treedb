@@ -575,6 +575,110 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 	})
 
+	t.Run("record_assigned_panic_poisons_group_and_cancels_spares", func(t *testing.T) {
+		if !commitlog.NativeWritevSupported() && !commitlog.FixedWALCreationSupported() {
+			t.Skip("vectored command WAL wave unsupported on this platform")
+		}
+		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 64 << 20
+		opts.ValueLog.PointerThreshold = 1 << 30
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = database.Close() }()
+
+		backend, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		guard, err := backend.LockPrivateCOWStagingGuard(database.txnOwner)
+		if err != nil {
+			t.Fatalf("LockPrivateCOWStagingGuard: %v", err)
+		}
+		defer guard.Release()
+
+		prefix, _, err := backend.PrivateCOWAcceptedPrefix(database.txnOwner)
+		if err != nil {
+			t.Fatalf("PrivateCOWAcceptedPrefix: %v", err)
+		}
+
+		const m = 4
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard, nil
+		}
+		var recCalls int
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			defer c.ReleaseNativeCommandWAL()
+			sp, err := prefix.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("rec-panic-%d", i), 64)
+			idx := i
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
+				RecordAssigned: func(backenddb.CommandWALLSNRange, error) error {
+					recCalls++
+					if idx == 1 {
+						panic("injected RecordAssigned panic")
+					}
+					return nil
+				},
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("AppendFrame must not run")
+					return 0, nil
+				},
+			}
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _, _ = comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion).RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
+		}()
+		if recovered != "injected RecordAssigned panic" {
+			t.Fatalf("panic = %v, want injected RecordAssigned panic", recovered)
+		}
+		if recCalls != 2 {
+			t.Fatalf("RecordAssigned calls = %d, want 2 (must not re-enter after panic)", recCalls)
+		}
+		// Verify public gates were released cleanly on unwind.
+		database.commandWALPublicOperationGate.Lock()
+		database.commandWALPublicPublishMu.Lock()
+		database.commandWALPublicPublishMu.Unlock()
+		database.commandWALPublicOperationGate.Unlock()
+
+		for i := range members {
+			if members[i].Spare.Valid() {
+				t.Fatalf("members[%d].Spare still valid after post-assign RecordAssigned panic", i)
+			}
+		}
+		database.commandWALGroupCommit.mu.Lock()
+		termErr := database.commandWALGroupCommit.terminalErr
+		database.commandWALGroupCommit.mu.Unlock()
+		if !errors.Is(termErr, backenddb.ErrCommandWALRejected) {
+			t.Fatalf("group.terminalErr = %v, want %v", termErr, backenddb.ErrCommandWALRejected)
+		}
+		for i, c := range comps {
+			res, cerr := c.CompleteNativeCommandWAL(nil)
+			if cerr == nil || res.PhysicalCompleted {
+				t.Fatalf("member %d expected fail-closed error after panic, got res=%+v err=%v", i, res, cerr)
+			}
+		}
+	})
+
 	t.Run("cross_db_guard_rejected_fail_closed", func(t *testing.T) {
 		opts1 := OptionsFor(ProfileCommandWALDurable, t.TempDir())
 		opts1.MemtableMode = "cow_btree"

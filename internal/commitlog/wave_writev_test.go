@@ -981,6 +981,39 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
 		}
 	})
+
+	t.Run("stream_wave_scratch_purged_when_idle", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		defer func() { _ = j.Close() }()
+
+		items := makeWaveTestItems(t, 4, 128, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if err != nil || res.AssignedCount != 4 {
+			t.Fatalf("AppendCommandWaveV2: res=%+v err=%v", res, err)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if cap(j.writer.waveHdrScratch) == 0 || cap(j.writer.wavePartsScratch) == 0 {
+			t.Fatalf("expected retained wave scratch before purge (hdrCap=%d partsCap=%d)",
+				cap(j.writer.waveHdrScratch), cap(j.writer.wavePartsScratch))
+		}
+		if !j.writer.HasRetainedIdleBuffers() {
+			t.Fatal("expected HasRetainedIdleBuffers() == true when wave scratch is retained")
+		}
+		j.writer.PurgeIdleBuffers()
+		if cap(j.writer.waveHdrScratch) != 0 || cap(j.writer.wavePartsScratch) != 0 {
+			t.Fatalf("expected wave scratch purged (hdrCap=%d partsCap=%d)",
+				cap(j.writer.waveHdrScratch), cap(j.writer.wavePartsScratch))
+		}
+		if j.writer.HasRetainedIdleBuffers() {
+			t.Fatal("expected HasRetainedIdleBuffers() == false after PurgeIdleBuffers()")
+		}
+	})
 }
 
 type partialStoreIDWriter struct {

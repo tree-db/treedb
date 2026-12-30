@@ -3399,6 +3399,8 @@ func (w *Writer) HasRetainedIdleBuffers() bool {
 		cap(w.pendingBatch) > 0 ||
 		cap(w.cipherPlainScratch) > 0 ||
 		cap(w.cipherOutScratch) > 0 ||
+		cap(w.waveHdrScratch) > 0 ||
+		cap(w.wavePartsScratch) > 0 ||
 		w.hasOversizedStreamBufio()
 }
 
@@ -3426,6 +3428,8 @@ func (w *Writer) PurgeIdleBuffers() {
 	w.pendingBatch = nil
 	w.cipherPlainScratch = nil
 	w.cipherOutScratch = nil
+	w.waveHdrScratch = nil
+	w.wavePartsScratch = nil
 	if w.hasOversizedStreamBufio() {
 		releaseWriterBufio(w.bw, w.bwPooledSize)
 		w.streamWrittenBytes = 0

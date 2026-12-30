@@ -7672,10 +7672,41 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 		}
 		if err := t.checkBudget(int64(newCap)); err != nil {
 			if newCap > minCap {
-				if err2 := t.checkBudget(int64(minCap)); err2 == nil {
-					newCap = minCap
-				} else {
-					return err
+				// When 2x doubling exceeds the budget, converge geometrically
+				// toward the remaining available budget (midpoint between
+				// minCap and avail) so subsequent distinct short strings do
+				// not trigger O(N^2) single-string copies while still leaving
+				// headroom for entry/aggregate slices; fall back to minCap if
+				// shared-budget contention rejects the midpoint.
+				curMem := t.memBytes()
+				availCap := int64(newCap)
+				if t.budgetBytes > 0 {
+					if bAvail := t.budgetBytes - curMem; bAvail < availCap {
+						availCap = bAvail
+					}
+				}
+				if t.sharedBudget != nil && t.sharedBudget.maxMem > 0 {
+					sAvail := t.sharedBudget.currentHeadroomBytes() + (t.sharedReserved - curMem)
+					if sAvail < availCap {
+						availCap = sAvail
+					}
+				}
+				fitted := false
+				if availCap > int64(minCap) {
+					midCap := minCap + int((availCap-int64(minCap))/2)
+					if midCap > minCap && midCap < newCap {
+						if t.checkBudget(int64(midCap)) == nil {
+							newCap = midCap
+							fitted = true
+						}
+					}
+				}
+				if !fitted {
+					if err2 := t.checkBudget(int64(minCap)); err2 == nil {
+						newCap = minCap
+					} else {
+						return err
+					}
 				}
 			} else {
 				return err

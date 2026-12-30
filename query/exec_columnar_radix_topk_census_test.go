@@ -6077,4 +6077,39 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("topKHeap len = %d, want 2", len(c.topKHeap))
 		}
 	})
+
+	t.Run("strArena_tight_budget_midpoint_growth_avoids_quadratic_copies", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			hasStrKey:     true,
+			countStarOnly: true,
+		}
+		// Budget (32 KiB) rejects 2x doubling of the 10 KiB strArena (12.6 + 20 = 32.6 KiB > 32 KiB)
+		// while midpoint geometric convergence allocates ~15 KiB in one resize and
+		// absorbs 150 short distinct keys without O(N^2) single-key copying.
+		const budget = int64(32 << 10)
+		tbl, err := newRadixPartTableWithSharedBudget(plan, 1, 64, 0, budget, NullSemanticsSQL, false, false, false, nil)
+		if err != nil {
+			t.Fatalf("newRadixPartTableWithSharedBudget: %v", err)
+		}
+		defer releaseRadixPartTable(tbl)
+		if _, _, err := tbl.findOrInsertStrExWithHash(bytes.Repeat([]byte("a"), 10<<10), 0, radixHashString(bytes.Repeat([]byte("a"), 10<<10), false, 1), 0, false); err != nil {
+			t.Fatalf("insert 10 KiB seed: %v", err)
+		}
+		resizes := 0
+		prevCap := cap(tbl.strArena)
+		for i := 0; i < 150; i++ {
+			k := []byte(fmt.Sprintf("short_distinct_key_%04d", i))
+			if _, _, err := tbl.findOrInsertStrExWithHash(k, 0, radixHashString(k, false, 1), 0, false); err != nil {
+				t.Fatalf("insert short key %d (cap=%d len=%d mem=%d budget=%d): %v", i, cap(tbl.strArena), len(tbl.strArena), tbl.memBytes(), budget, err)
+			}
+			if c := cap(tbl.strArena); c != prevCap {
+				resizes++
+				prevCap = c
+			}
+		}
+		if resizes > 8 {
+			t.Fatalf("strArena resized %d times for 150 short keys under tight budget, want <= 8 (logarithmic)", resizes)
+		}
+	})
 }

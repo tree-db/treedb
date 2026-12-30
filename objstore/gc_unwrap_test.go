@@ -237,13 +237,13 @@ func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing
 		}
 	}
 
-	t.Run("legacy_upgrade_and_abandoned_not_displacing_committed", func(t *testing.T) {
+	t.Run("chained_committed_snapshots_prioritized_over_abandoned_fork", func(t *testing.T) {
 		mem := NewMemoryBackend()
 		prefix := "chain-upgrade"
-		// Legacy S0 -> Legacy S1 -> Chained S2(parent=S1), plus a newer
-		// abandoned CAS attempt S_abandoned(parent=S1) that never became live.
+		// Committed chain S0 -> S1 -> S2(live), plus a newer abandoned CAS
+		// attempt S_abandoned(parent=S1) that never became live.
 		putSnap(t, mem, prefix, "snap-0", "", "2026-01-01T00:00:01Z", false)
-		putSnap(t, mem, prefix, "snap-1", "", "2026-01-01T00:00:02Z", false)
+		putSnap(t, mem, prefix, "snap-1", "snap-0", "2026-01-01T00:00:02Z", false)
 		putSnap(t, mem, prefix, "snap-2", "snap-1", "2026-01-01T00:00:03Z", true)
 		putSnap(t, mem, prefix, "snap-abandoned", "snap-1", "2026-01-01T00:00:04Z", false)
 
@@ -260,6 +260,29 @@ func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing
 		}
 		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("expected abandoned snapshot swept, Stat err=%v", err)
+		}
+	})
+
+	t.Run("rollback_live_pointer_preserves_forward_snapshot_in_open_slot", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "rollback-forward"
+		// Committed chain A -> B -> C, then live pointer rolled back from C to B
+		// with KeepRecentSnapshots=3: live chain [B, A] fills 2 slots and C fills
+		// the remaining open 3rd slot so roll-forward to C stays possible.
+		putSnap(t, mem, prefix, "snap-a", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-b", "snap-a", "2026-01-01T00:00:02Z", true)
+		putSnap(t, mem, prefix, "snap-c", "snap-b", "2026-01-01T00:00:03Z", false)
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 3,
+			MinObjectAge:        0,
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-a", "snap-b", "snap-c"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected snapshot %q retained for roll-forward, Stat err=%v", keep, err)
+			}
 		}
 	})
 

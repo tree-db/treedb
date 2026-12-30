@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/objstore"
@@ -232,7 +233,13 @@ type Manager struct {
 	gcSkipLogged bool
 	attemptSeq   uint64
 	targets      map[string]*targetState
+
+	cleanupMu       sync.Mutex
+	needsSweep      bool
+	pendingCleanups []func() bool
 }
+
+const maxPendingLocklessCleanups = 16
 
 // NewManager validates opts and constructs a Manager without starting any
 // background goroutine.
@@ -437,12 +444,66 @@ func (m *Manager) Stop() {
 	if runDone != nil {
 		<-runDone
 	}
+	m.drainPendingStageCleanups()
 
 	m.lifeMu.Lock()
 	m.stopping = false
 	m.stopDone = nil
 	close(sd)
 	m.lifeMu.Unlock()
+}
+
+func (m *Manager) enqueuePendingLocklessCleanup(fn func() bool) {
+	if fn == nil {
+		return
+	}
+	m.cleanupMu.Lock()
+	if len(m.pendingCleanups) >= maxPendingLocklessCleanups {
+		copy(m.pendingCleanups, m.pendingCleanups[1:])
+		m.pendingCleanups[len(m.pendingCleanups)-1] = fn
+	} else {
+		m.pendingCleanups = append(m.pendingCleanups, fn)
+	}
+	m.cleanupMu.Unlock()
+}
+
+func (m *Manager) drainPendingStageCleanups() {
+	if m.opts.StagingRoot != "" {
+		m.cleanupMu.Lock()
+		need := m.needsSweep
+		m.needsSweep = false
+		m.cleanupMu.Unlock()
+		if need {
+			if _, err := objstore.SweepStaleSnapshotStageDirs(m.opts.StagingRoot); err != nil {
+				m.logf("backup: sweep stale staging dirs in %q: %v", m.opts.StagingRoot, err)
+				m.cleanupMu.Lock()
+				m.needsSweep = true
+				m.cleanupMu.Unlock()
+			}
+		}
+	}
+	m.cleanupMu.Lock()
+	pending := m.pendingCleanups
+	m.pendingCleanups = nil
+	m.cleanupMu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	var stillPending []func() bool
+	for _, fn := range pending {
+		if !fn() {
+			stillPending = append(stillPending, fn)
+		}
+	}
+	if len(stillPending) > 0 {
+		m.cleanupMu.Lock()
+		combined := append(stillPending, m.pendingCleanups...)
+		if len(combined) > maxPendingLocklessCleanups {
+			combined = combined[len(combined)-maxPendingLocklessCleanups:]
+		}
+		m.pendingCleanups = combined
+		m.cleanupMu.Unlock()
+	}
 }
 
 func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
@@ -557,6 +618,7 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 		return summary, err
 	}
 	m.reconcileTargetStates(allTargets)
+	m.drainPendingStageCleanups()
 
 	targets := m.selectTargets(allTargets, onlyTarget)
 	if filter := strings.TrimSpace(onlyTarget); filter != "" && len(targets) == 0 {
@@ -1083,18 +1145,40 @@ func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Ta
 		return stagedDir, nil, cl, nil
 	}
 	if target.LiveDB != nil {
+		var cleanupFailed atomic.Bool
 		stagedDir, cl, stageErr := objstore.StageSnapshotDir(ctx, target.LocalDir, objstore.StageDirOptions{
-			StagingRoot:    m.opts.StagingRoot,
-			MaxBytes:       m.opts.StagingMaxBytes,
-			LiveDB:         target.LiveDB,
-			VerifySnapshot: target.VerifySnapshot,
+			StagingRoot:               m.opts.StagingRoot,
+			MaxBytes:                  m.opts.StagingMaxBytes,
+			LiveDB:                    target.LiveDB,
+			VerifySnapshot:            target.VerifySnapshot,
+			ReleaseLockOnCleanupError: m.opts.StagingRoot != "",
 			OnSourceIdentities: func(ids *objstore.StagedSourceIdentities) {
 				stagedIDs = ids
 			},
 			OnCleanupError: func(err error) {
+				cleanupFailed.Store(true)
 				m.logf("backup: target %q stage cleanup error: %v", name, err)
+				if m.opts.StagingRoot != "" {
+					m.cleanupMu.Lock()
+					m.needsSweep = true
+					m.cleanupMu.Unlock()
+				}
 			},
 		})
+		if cl != nil {
+			rawCleanup := cl
+			cl = func() {
+				cleanupFailed.Store(false)
+				rawCleanup()
+				if cleanupFailed.Load() {
+					m.enqueuePendingLocklessCleanup(func() bool {
+						cleanupFailed.Store(false)
+						rawCleanup()
+						return !cleanupFailed.Load()
+					})
+				}
+			}
+		}
 		if stageErr != nil {
 			if cl != nil {
 				cl()
@@ -1183,38 +1267,27 @@ func (m *Manager) captureAndPublishTarget(ctx context.Context, name string, targ
 				return nil, false, fmt.Errorf("publish snapshot: %w", stageErr)
 			}
 
-			curETag := preETag
-			for casTry := 0; casTry < maxPublishCASRetries; casTry++ {
-				if _, pubErr := objstore.PublishManifestConditional(ctx, cb, fullPrefix, stagedManifest, curETag); pubErr != nil {
-					if errors.Is(pubErr, objstore.ErrConditionalPutMissingETag) {
-						// The conditional pointer PUT committed, but ETag recovery
-						// failed (e.g. another writer superseded the pointer). Never
-						// treat this as a rejected CAS or retry with a new snapshot.
-						return nil, false, fmt.Errorf("publish snapshot: %w", pubErr)
-					}
-					if errors.Is(pubErr, objstore.ErrPreconditionFailed) {
-						postSnapID, postETag, postExists, _, rErr := m.readRemotePointerForCAS(ctx, fullPrefix)
-						if rErr != nil {
-							return nil, false, fmt.Errorf("publish snapshot: %w", rErr)
-						}
-						// If ONLY a GC lease (or pointer metadata refresh) changed
-						// the ETag while the committed snapshot identity is
-						// unchanged, retry CAS with the refreshed ETag reusing this
-						// staged cut without re-capturing.
-						if postExists == preExists && postSnapID == preSnapID && postETag != curETag && casTry+1 < maxPublishCASRetries {
-							curETag = postETag
-							continue
-						}
-						// Otherwise a competing writer committed a new snapshot (or
-						// CAS conflicted without an ETag refresh): exit to the outer
-						// loop to clean up this cut and recapture fresh local state.
-						return nil, true, fmt.Errorf("publish snapshot: %w", pubErr)
-					}
+			if _, pubErr := objstore.PublishManifestConditional(ctx, cb, fullPrefix, stagedManifest, preETag); pubErr != nil {
+				if errors.Is(pubErr, objstore.ErrConditionalPutMissingETag) {
+					// The conditional pointer PUT committed, but ETag recovery
+					// failed (e.g. another writer superseded the pointer). Never
+					// treat this as a rejected CAS or retry with a new snapshot.
 					return nil, false, fmt.Errorf("publish snapshot: %w", pubErr)
 				}
-				return stagedManifest, false, nil
+				if errors.Is(pubErr, objstore.ErrPreconditionFailed) {
+					// Fail fast if a remote GC lease is currently active; otherwise
+					// always exit to the outer retry loop so local state is
+					// recaptured and restaged with VerifyPriorObjects=true (an
+					// intervening GC with MinObjectAge=0 may have deleted newly
+					// staged unreferenced objects even if SnapshotID did not change).
+					if _, _, _, _, rErr := m.readRemotePointerForCAS(ctx, fullPrefix); rErr != nil {
+						return nil, false, fmt.Errorf("publish snapshot: %w", rErr)
+					}
+					return nil, true, fmt.Errorf("publish snapshot: %w", pubErr)
+				}
+				return nil, false, fmt.Errorf("publish snapshot: %w", pubErr)
 			}
-			return nil, true, fmt.Errorf("publish snapshot: %w", objstore.ErrPreconditionFailed)
+			return stagedManifest, false, nil
 		}()
 		if attemptErr == nil {
 			return manifest, nil

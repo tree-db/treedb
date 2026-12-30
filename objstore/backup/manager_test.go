@@ -2337,15 +2337,15 @@ func TestManager_PreCapturePointerBindingAndRecapture(t *testing.T) {
 		}
 	})
 
-	t.Run("gc_lease_only_etag_change_retries_without_restaging", func(t *testing.T) {
+	t.Run("gc_with_zero_min_age_during_publish_restages_and_restores_cleanly", func(t *testing.T) {
 		mem := objstore.NewMemoryBackend()
-		prefix := "gconly/db"
+		prefix := "gcmin0/db"
 		d, dbDir := openTestDB(t)
-		writeWaveAndCheckpoint(t, d, "seed", 3)
+		writeWaveAndCheckpoint(t, d, "seed", 5)
 
 		mgrSeed, err := NewManager(Options{
 			Backend:    mem,
-			BasePrefix: "gconly",
+			BasePrefix: "gcmin0",
 			TargetsFn: func() []Target {
 				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
 			},
@@ -2359,27 +2359,47 @@ func TestManager_PreCapturePointerBindingAndRecapture(t *testing.T) {
 		}
 		seedID := sumSeed.Results[0].LastSnapshotID
 
-		var stageCalls atomic.Int64
+		// Advance DB with new data so attempt 0 stages new unreferenced objects.
+		writeWaveAndCheckpoint(t, d, "postgc", 10)
+
+		var (
+			stageCalls atomic.Int64
+			runGCOnce  atomic.Bool
+		)
+		runGCOnce.Store(true)
+		pointerKey := prefix + "/" + objstore.DefaultManifestFileName
+		gcRacingBackend := &casHookBackend{
+			MemoryBackend: mem,
+			pointerKey:    pointerKey,
+			onPutIfMatch: func(hctx context.Context, key string, data []byte) error {
+				// Trigger GarbageCollectRemote(MinObjectAge: 0) right AFTER
+				// attempt 0 finished StageIncrementalSnapshot and BEFORE its
+				// PublishManifestConditional acquires the publish lease!
+				// This deletes the newly uploaded unreferenced meta.tar.zst and
+				// segments while leaving SnapshotID unchanged and advancing the
+				// pointer ETag.
+				if key == pointerKey && runGCOnce.CompareAndSwap(true, false) {
+					if _, gcErr := objstore.GarbageCollectRemote(hctx, mem, prefix, objstore.GCOptions{
+						KeepRecentSnapshots: 2,
+						MinObjectAge:        0,
+					}); gcErr != nil {
+						return gcErr
+					}
+				}
+				return nil
+			},
+		}
+
 		mgr, err := NewManager(Options{
-			Backend:    mem,
-			BasePrefix: "gconly",
+			Backend:    gcRacingBackend,
+			BasePrefix: "gcmin0",
 			TargetsFn: func() []Target {
 				return []Target{{
 					Name:     "db",
 					Prefix:   "db",
 					LocalDir: dbDir,
-					StageDir: func(sctx context.Context) (string, func(), error) {
-						call := stageCalls.Add(1)
-						if call == 1 {
-							// Simulate a GC cycle completing during local staging:
-							// bumps GCGeneration & pointer ETag while keeping the
-							// exact same committed SnapshotID.
-							if _, gcErr := objstore.GarbageCollectRemote(sctx, mem, prefix, objstore.GCOptions{
-								KeepRecentSnapshots: 2,
-							}); gcErr != nil {
-								return "", nil, gcErr
-							}
-						}
+					StageDir: func(context.Context) (string, func(), error) {
+						stageCalls.Add(1)
 						return dbDir, nil, nil
 					},
 				}}
@@ -2392,10 +2412,10 @@ func TestManager_PreCapturePointerBindingAndRecapture(t *testing.T) {
 		if err != nil || sum.TargetsOK != 1 {
 			t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
 		}
-		if stageCalls.Load() != 1 {
-			t.Fatalf("stageCalls = %d, want 1 (GC lease-only ETag refresh must reuse staged cut)", stageCalls.Load())
+		if stageCalls.Load() != 2 {
+			t.Fatalf("stageCalls = %d, want 2 (must recapture and restage after intervening GC ETag change)", stageCalls.Load())
 		}
-		rawPtr, _, err := mem.GetWithETag(ctx, prefix+"/"+objstore.DefaultManifestFileName)
+		rawPtr, _, err := mem.GetWithETag(ctx, pointerKey)
 		if err != nil {
 			t.Fatalf("GetWithETag: %v", err)
 		}
@@ -2405,6 +2425,12 @@ func TestManager_PreCapturePointerBindingAndRecapture(t *testing.T) {
 		}
 		if ptr.ParentSnapshotID != seedID {
 			t.Fatalf("ParentSnapshotID = %q, want %q", ptr.ParentSnapshotID, seedID)
+		}
+		// Committed snapshot MUST restore 100% cleanly (proving restage re-uploaded
+		// all objects swept by the intervening MinObjectAge=0 GC).
+		restoreDir := t.TempDir()
+		if _, _, err := objstore.RestoreSnapshot(ctx, mem, prefix, restoreDir); err != nil {
+			t.Fatalf("RestoreSnapshot after intervening MinObjectAge=0 GC failed: %v", err)
 		}
 	})
 }
@@ -2578,5 +2604,108 @@ func TestManager_LiveDBStagedSourceIdentitiesReuseAndInodeReplace(t *testing.T) 
 	}
 	if m3.RemoteSegments[0].SHA256 == cachedPrev.RemoteSegments[0].SHA256 {
 		t.Fatalf("expected new SHA256 after same-size same-mtime inode replacement, got unchanged %s", m3.RemoteSegments[0].SHA256)
+	}
+}
+
+func TestManager_FailedLockedStageCleanupLogsReleasesLockAndSweeps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod-based transient cleanup failure test is skipped on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0500 permission restrictions")
+	}
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	d, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, d, "cleanup-sweep", 5)
+
+	stagingRoot := t.TempDir()
+	var (
+		logMu      sync.Mutex
+		logs       []string
+		wrapperMu  sync.Mutex
+		lockedWrap string
+		breakOnce  atomic.Bool
+	)
+	breakOnce.Store(true)
+
+	mgr, err := NewManager(Options{
+		Backend:     mem,
+		BasePrefix:  "sweepfail",
+		StagingRoot: stagingRoot,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db",
+				Prefix:   "db",
+				LocalDir: dbDir,
+				LiveDB:   d,
+				VerifySnapshot: func(_ context.Context, stageDir string) error {
+					if breakOnce.CompareAndSwap(true, false) {
+						// Make the stage wrapper dir read-only so cleanup() fails
+						// transiently when attempting to delete its children.
+						wrapDir := filepath.Dir(stageDir)
+						wrapperMu.Lock()
+						lockedWrap = wrapDir
+						wrapperMu.Unlock()
+						return os.Chmod(wrapDir, 0o500)
+					}
+					return nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		wrapperMu.Lock()
+		w := lockedWrap
+		wrapperMu.Unlock()
+		if w != "" {
+			_ = os.Chmod(w, 0o700)
+		}
+	}()
+
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum.TargetsOK != 1 {
+		t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
+	}
+
+	// (a) Verify OnCleanupError logged the transient cleanup error.
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "stage cleanup error") {
+		t.Fatalf("expected stage cleanup error to be logged, got logs:\n%s", joinedLogs)
+	}
+
+	// Restore permissions on the leftover stage wrapper directory.
+	wrapperMu.Lock()
+	wrapDir := lockedWrap
+	wrapperMu.Unlock()
+	if wrapDir == "" {
+		t.Fatalf("expected VerifySnapshot to capture wrapper dir")
+	}
+	if err := os.Chmod(wrapDir, 0o700); err != nil {
+		t.Fatalf("restore chmod 0700 on %q: %v", wrapDir, err)
+	}
+
+	// (b) & (c) Verify owner lock was released (not held forever) and follow-up
+	// sweep during Stop() reclaims the leftover stage directory cleanly.
+	mgr.Stop()
+
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", stagingRoot, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "treedb-snap-") {
+			t.Fatalf("expected stale stage artifact %q to be reclaimed after lock release and sweep, remaining=%v", entry.Name(), entries)
+		}
 	}
 }

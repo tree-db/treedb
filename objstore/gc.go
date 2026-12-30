@@ -1025,16 +1025,6 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if _, inChain := liveChainSet[snap.snapID]; inChain {
 				continue
 			}
-			// Skip only provably abandoned CAS forks: snapshots that forked off
-			// an ancestor on the committed live chain and never became part of it.
-			// Legacy parentless snapshots and older unreachable chains are kept
-			// conservatively when filling remaining retention slots.
-			parentID := strings.TrimSpace(snap.manifest.ParentSnapshotID)
-			if parentID != "" {
-				if _, forkedFromLiveChain := liveChainSet[parentID]; forkedFromLiveChain {
-					continue
-				}
-			}
 			retainedIDs[snap.snapID] = struct{}{}
 			kept++
 		}

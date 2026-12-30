@@ -159,12 +159,18 @@ type StageDirOptions struct {
 	VerifySnapshot func(ctx context.Context, stageDir string) error
 	// OnCleanupError is an optional callback invoked whenever cleanup() fails
 	// to remove the stage directory (for instance on a transient filesystem
-	// error). When OnCleanupError is non-nil, failed cleanup calls remain
-	// retryable while holding any sibling owner lock until removal succeeds.
-	// When OnCleanupError is nil on a locked stage, a failed cleanup releases
-	// the sibling owner lock and hands off remaining artifacts so
+	// error). When OnCleanupError is non-nil and ReleaseLockOnCleanupError is
+	// false, failed cleanup calls remain retryable while holding any sibling
+	// owner lock until removal succeeds. When OnCleanupError is nil (or
+	// ReleaseLockOnCleanupError is true) on a locked stage, a failed cleanup
+	// releases the sibling owner lock and hands off remaining artifacts so
 	// SweepStaleSnapshotStageDirs can reclaim them in the same process.
 	OnCleanupError func(error)
+	// ReleaseLockOnCleanupError releases any sibling owner lock and hands off
+	// remaining stage artifacts to SweepStaleSnapshotStageDirs on cleanup
+	// failure even when OnCleanupError is set (while still invoking
+	// OnCleanupError for logging/observability).
+	ReleaseLockOnCleanupError bool
 	// OnSourceIdentities is an optional callback invoked when staging succeeds,
 	// receiving verified source-file identities for immutable files (.log
 	// segments and .tca column assets). Pass the value to
@@ -2036,7 +2042,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			done := dirRemoved && lockRemoved && reapDir == "" && len(orphanWrappers) == 0
 			if done {
 				unlockStage()
-			} else if opts.OnCleanupError == nil && hasSiblingLock {
+			} else if hasSiblingLock && (opts.OnCleanupError == nil || opts.ReleaseLockOnCleanupError) {
 				handedOffToSweeper = true
 				unlockStage()
 			}

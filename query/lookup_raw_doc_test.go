@@ -3525,11 +3525,14 @@ func TestAutoreview6563010547_LateMaterializedTopNBoundsWinnerReadsAndTemplateV1
 		{name: "template_v1", format: collections.DocumentFormatTemplateV1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := treedb.Open(treedb.Options{Dir: t.TempDir()})
+			d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
 			if err != nil {
-				t.Fatalf("treedb.Open: %v", err)
+				t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
 			}
-			defer func() { _ = d.Close() }()
+			defer func() {
+				_ = d.Close()
+				cleanup()
+			}()
 			mgr := collections.NewCollectionManager(d)
 			defer func() { _ = mgr.Close() }()
 
@@ -3569,7 +3572,7 @@ func TestAutoreview6563010547_LateMaterializedTopNBoundsWinnerReadsAndTemplateV1
 			plan := query.QueryPlan{
 				CollectionName: colName,
 				Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
-				Sort:           []query.SortField{{Field: "rank", Desc: false}},
+				OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
 				Limit:          2,
 				PostProject: []query.NamedExpr{
 					{Name: "rank", Expr: query.Field("rank")},

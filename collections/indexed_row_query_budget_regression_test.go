@@ -842,12 +842,22 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 
 	t.Run("inline_residual_admits_before_clone_and_refunds_on_drop", func(t *testing.T) {
 		// PRRT_kwDOWSOVKs7Khx2e: Inline primary rows must check live raw-byte
-		// headroom BEFORE cloning even when Residual is set, and refund bytes
-		// when Residual drops the row.
+		// headroom BEFORE cloning even when ResidualFilter is set, and refund
+		// bytes when ResidualFilter drops the row.
 		dir := t.TempDir()
-		d := evolveSidecarOpenDB(t, dir)
-		defer func() { _ = d.Close() }()
-		mgr := NewCollectionManager(d)
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.ValueLog.PointerThreshold = 64 << 10
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
 		defer func() { _ = mgr.Close() }()
 
 		meta := &CollectionMeta{
@@ -929,11 +939,11 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 		}
 	})
 
-	t.Run("ordered_pass2_overlap_headroom_and_semantic_stream_bounded", func(t *testing.T) {
-		// PRRT_kwDOWSOVKs7Khx2Z + PRRT_kwDOWSOVKs7Khx2U + Cross-file 1:
+	t.Run("ordered_pass2_overlap_headroom_and_row_locator", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Khx2Z + PRRT_kwDOWSOVKs7Khx2U:
 		// Ordered pass-2 reconstruction reserves retained payload while both
-		// retained and reconstructed buffers are live, and semantic-stream
-		// retained payload feeds directly into bounded reconstruction.
+		// retained and reconstructed buffers are live, and preserves the
+		// legacy row-locator fast path when maxReconstructBytes > 0.
 		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 		dir := t.TempDir()
 		d := evolveSidecarOpenDB(t, dir)
@@ -951,7 +961,7 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 						{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
 					},
 					RetainedPayload:         ColumnRetainedPayloadNonColumn,
-					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
 					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
 				},
 			},
@@ -973,11 +983,12 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 			t.Fatalf("CreateIndex: %v", err)
 		}
 
-		// Reconstructed doc is ~1660B; retained payload is ~730B (or compact
-		// semantic-stream locator); tight liveMax=1000 must reject before full
-		// output allocation, while generous liveMax=4096 succeeds and matches.
+		// Retained payload is ~730B and reconstructed doc is ~1660B; combined
+		// peak during reconstruction is ~2390B. A liveMax of 2000B exceeds
+		// reconstructed alone (1660B) yet MUST fail because retained+reconstructed
+		// overlap simultaneously while live.
 		var live int64
-		const tightLiveMax = 1000
+		const overlapLiveMax = 2000
 		_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
 			Predicates: []IndexedScalarPredicate{
 				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
@@ -986,10 +997,10 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 			Limit:         1,
 			IncludeRawDoc: true,
 			RemainingDecodeBytes: func() (int64, error) {
-				return tightLiveMax - live, nil
+				return overlapLiveMax - live, nil
 			},
 			ChargeLiveRawBytes: func(delta int64) error {
-				if live+delta > tightLiveMax {
+				if live+delta > overlapLiveMax {
 					return ErrIndexedRawDocBudgetExceeded
 				}
 				live += delta
@@ -997,7 +1008,7 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 			},
 		})
 		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
-			t.Fatalf("ordered semantic-stream recon exceeding liveMax=1000 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+			t.Fatalf("ordered recon exceeding overlapping liveMax=2000 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
 		}
 		if live != 0 {
 			t.Fatalf("ordered recon leaked live bytes on error: got %d, want 0", live)
@@ -1024,10 +1035,67 @@ func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanti
 			},
 		})
 		if err != nil || len(res.Rows) != 1 {
-			t.Fatalf("ordered semantic-stream recon generous budget = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+			t.Fatalf("ordered recon generous budget = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
 		}
 		if !bytes.Contains(res.Rows[0].RawDoc, []byte(retPad)) || !bytes.Contains(res.Rows[0].RawDoc, []byte(colPad)) {
-			t.Fatalf("reconstructed semantic-stream doc missing expected fields: %s", res.Rows[0].RawDoc)
+			t.Fatalf("reconstructed doc missing expected fields: %s", res.Rows[0].RawDoc)
+		}
+	})
+
+	t.Run("semantic_stream_bounded_reconstruction", func(t *testing.T) {
+		// Cross-file 1: Semantic-stream retained payloads decode directly to
+		// map[string]any and stream into the bounded reconstruction writer
+		// without an intermediate json.Marshal allocation.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		dir := t.TempDir()
+		d := evolveSidecarOpenDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar6563_semstream_recon",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+					},
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		retPad := strings.Repeat("s", 700)
+		colPad := strings.Repeat("t", 900)
+		doc := []byte(`{"ret":"` + retPad + `","big":"` + colPad + `"}`)
+		if _, err := col.Insert([]byte("d1"), doc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		defer func() { _ = view.Close() }()
+
+		if _, _, _, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("semantic-stream bounded read cap=512 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		got, _, found, err := view.getIntoWithFormatUncheckedBounded([]byte("d1"), nil, 0, nil, 8192, nil)
+		if err != nil || !found {
+			t.Fatalf("semantic-stream bounded read cap=8192 = (found=%v, err=%v), want (true, nil)", found, err)
+		}
+		if !bytes.Contains(got, []byte(retPad)) || !bytes.Contains(got, []byte(colPad)) {
+			t.Fatalf("semantic-stream bounded doc missing expected fields: %s", got)
 		}
 	})
 }

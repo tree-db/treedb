@@ -70,7 +70,8 @@ func TestBytesLeafCursorSingleLeaf(t *testing.T) {
 
 func TestBytesLeafCursorMultiLevelParityAndZeroAlloc(t *testing.T) {
 	// Test both standard degree-32 tree (>4000 keys, 3 levels) and degree-2
-	// deep tree (height > bytesLeafCursorMaxDepth to exercise stack-cap fallback).
+	// deep tree (> bytesLeafCursorMaxDepth internal levels to exercise
+	// stack-cap fallback).
 	cases := []struct {
 		name   string
 		degree int
@@ -79,7 +80,7 @@ func TestBytesLeafCursorMultiLevelParityAndZeroAlloc(t *testing.T) {
 	}{
 		{"deg32_4500", 32, 4500, "shared-prefix-0123456789/"},
 		{"deg32_short", 32, 2000, ""},
-		{"deg2_deep", 2, 1200, "p/"},
+		{"deg2_deep", 2, 1600, "p/"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,6 +91,16 @@ func TestBytesLeafCursorMultiLevelParityAndZeroAlloc(t *testing.T) {
 				m.Set(k, v)
 			}
 			sealed := m.SealOwned()
+			if tc.name == "deg2_deep" {
+				internalDepth := 0
+				for n := sealed.root; n != nil && !n.leaf(); n = (*n.children)[0] {
+					internalDepth++
+				}
+				if internalDepth <= bytesLeafCursorMaxDepth {
+					t.Fatalf("deg2_deep internalDepth=%d, want > %d to exercise stack-cap fallback",
+						internalDepth, bytesLeafCursorMaxDepth)
+				}
+			}
 
 			var cur BytesLeafCursor[string]
 			cur.Init(sealed)

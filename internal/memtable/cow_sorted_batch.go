@@ -45,6 +45,10 @@ type COWSortedBatchCursor struct {
 }
 
 // Init binds c to an immutable COWRoot and resets all layer cursor state.
+// COWSortedBatchCursor borrows root without retaining a reference; the caller
+// must keep the enclosing cut/view alive while using c or any records returned
+// by LookupRaw/Get (including ValuePtr resolution). Pass Init(nil) to clear
+// the root binding (Reset keeps the binding).
 func (c *COWSortedBatchCursor) Init(root *COWRoot) {
 	c.root = root
 	c.resetLayers()
@@ -63,7 +67,8 @@ func (c *COWSortedBatchCursor) Init(root *COWRoot) {
 	}
 }
 
-// Reset clears all layer cursor state while keeping the bound COWRoot.
+// Reset clears all layer cursor state while keeping the borrowed COWRoot
+// binding. Call Init(nil) to release the binding.
 func (c *COWSortedBatchCursor) Reset() {
 	c.resetLayers()
 	c.hasPrev = false
@@ -138,7 +143,9 @@ func (c *COWSortedBatchCursor) Get(key []byte) (COWRecord, bool) {
 // LookupRaw resolves key across L0 > L1 > bulk.runs[len-1..0] > tree and
 // preserves node.FlagTombstone records as (rec, true) with
 // rec.Flags&node.FlagTombstone != 0, distinguishing logical tombstones from
-// absent misses (COWRecord{}, false).
+// absent misses (COWRecord{}, false). Returned COWRecord strings are
+// generation-owned borrowed aliases valid only while the caller retains the
+// enclosing cut/view.
 func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 	r := c.root
 	if r == nil {

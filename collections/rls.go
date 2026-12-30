@@ -266,10 +266,11 @@ func (s *rlsPolicySlot) load() RLSPolicy {
 }
 
 type swapBackupRLSBinding struct {
-	token       uint64
-	incarnation uint64
-	prev        RLSPolicy
-	hadSlot     bool
+	token                uint64
+	incarnation          uint64
+	prev                 RLSPolicy
+	hadSlot              bool
+	prevExplicitDisabled bool
 }
 
 type swapBackupRLSKey struct {
@@ -395,18 +396,24 @@ func lookupDBSwapBackupRLSPolicy(db *backenddb.DB, name string) (RLSPolicy, bool
 	return cur.policy, true
 }
 
-func hasDBSwapBackupRLSForScope(db *backenddb.DB, exact, prefix string) bool {
+func hasDBSwapBackupRLSForScopeExcluding(db *backenddb.DB, exact, prefix string, excluded map[string]struct{}) bool {
 	if db == nil || dbSwapBackupRLSCount.Load() == 0 {
 		return false
 	}
 	dbSwapBackupRLSMu.RLock()
 	defer dbSwapBackupRLSMu.RUnlock()
 	if exact != "" {
+		if _, off := excluded[exact]; off {
+			return false
+		}
 		cur, ok := dbSwapBackupRLS[dbSwapBackupRLSNameKey{db: db, name: exact}]
 		return ok && cur.policy.Enabled
 	}
 	for k, cur := range dbSwapBackupRLS {
 		if k.db != db || !cur.policy.Enabled {
+			continue
+		}
+		if _, off := excluded[k.name]; off {
 			continue
 		}
 		if prefix == "" || strings.HasPrefix(k.name, prefix) {
@@ -650,7 +657,52 @@ func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPo
 	m.recomputeRLSAnyEnabledLocked()
 }
 
+func (m *CollectionManager) setExplicitRLSDisabledLocked(name string, disabled bool) {
+	if disabled {
+		if m.rlsExplicitDisabled == nil {
+			m.rlsExplicitDisabled = make(map[string]struct{})
+		}
+		if _, exists := m.rlsExplicitDisabled[name]; !exists {
+			m.rlsExplicitDisabled[name] = struct{}{}
+			m.rlsExplicitDisabledCount.Add(1)
+		}
+		return
+	}
+	if _, exists := m.rlsExplicitDisabled[name]; exists {
+		delete(m.rlsExplicitDisabled, name)
+		m.rlsExplicitDisabledCount.Add(-1)
+	}
+}
+
+func (m *CollectionManager) isRLSExplicitlyDisabled(name string) bool {
+	if m == nil || name == "" || m.rlsExplicitDisabledCount.Load() == 0 {
+		return false
+	}
+	m.rlsMu.RLock()
+	_, off := m.rlsExplicitDisabled[name]
+	m.rlsMu.RUnlock()
+	return off
+}
+
+func (m *CollectionManager) snapshotExplicitRLSDisabled() map[string]struct{} {
+	if m == nil || m.rlsExplicitDisabledCount.Load() == 0 {
+		return nil
+	}
+	m.rlsMu.RLock()
+	if len(m.rlsExplicitDisabled) == 0 {
+		m.rlsMu.RUnlock()
+		return nil
+	}
+	out := make(map[string]struct{}, len(m.rlsExplicitDisabled))
+	for name := range m.rlsExplicitDisabled {
+		out[name] = struct{}{}
+	}
+	m.rlsMu.RUnlock()
+	return out
+}
+
 func (m *CollectionManager) restoreSwapBackupRLSBindingLocked(name string, b swapBackupRLSBinding) {
+	m.setExplicitRLSDisabledLocked(name, b.prevExplicitDisabled)
 	if b.hadSlot {
 		m.setCollectionRLSPolicyLocked(name, b.prev)
 		return
@@ -678,21 +730,28 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 	m.rlsMu.Lock()
 	var prev RLSPolicy
 	var hadSlot bool
+	var prevExplicitDisabled bool
 	if existing, ok := m.swapBackupRLS[name]; ok {
 		if incarnation != 0 && existing.incarnation == incarnation {
 			prev = existing.prev
 			hadSlot = existing.hadSlot
+			prevExplicitDisabled = existing.prevExplicitDisabled
 		} else {
 			oldInc = existing.incarnation
+			_, prevExplicitDisabled = m.rlsExplicitDisabled[name]
 			if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
 				prev = slot.load()
 				hadSlot = true
 			}
 		}
-	} else if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
-		prev = slot.load()
-		hadSlot = true
+	} else {
+		_, prevExplicitDisabled = m.rlsExplicitDisabled[name]
+		if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+			prev = slot.load()
+			hadSlot = true
+		}
 	}
+	m.setExplicitRLSDisabledLocked(name, false)
 	m.setCollectionRLSPolicyLocked(name, norm)
 	m.swapBackupRLSSeq++
 	tok := m.swapBackupRLSSeq
@@ -700,10 +759,11 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		m.swapBackupRLS = make(map[string]swapBackupRLSBinding)
 	}
 	m.swapBackupRLS[name] = swapBackupRLSBinding{
-		token:       tok,
-		incarnation: incarnation,
-		prev:        prev,
-		hadSlot:     hadSlot,
+		token:                tok,
+		incarnation:          incarnation,
+		prev:                 prev,
+		hadSlot:              hadSlot,
+		prevExplicitDisabled: prevExplicitDisabled,
 	}
 	m.rlsMu.Unlock()
 	m.rlsBitmapCache.InvalidateCollection(name)
@@ -712,8 +772,14 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		deleteDBSwapBackupRLSPolicy(db, name, oldInc)
 	}
 	if incarnation != 0 {
-		registerSwapBackupRLSManager(db, name, incarnation, m)
-		setDBSwapBackupRLSPolicy(db, name, incarnation, norm)
+		if norm.Enabled {
+			registerSwapBackupRLSManager(db, name, incarnation, m)
+			setDBSwapBackupRLSPolicy(db, name, incarnation, norm)
+		} else {
+			// On a disabled rebind for the same lease incarnation, clear the
+			// matching backend entry while keeping restoration state intact.
+			deleteDBSwapBackupRLSPolicy(db, name, incarnation)
+		}
 	}
 	return tok
 }
@@ -784,6 +850,7 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 		delete(m.swapBackupRLS, name)
 	}
 	m.setCollectionRLSPolicyLocked(name, norm)
+	m.setExplicitRLSDisabledLocked(name, !norm.Enabled)
 	if oldInc != 0 {
 		unregisterSwapBackupRLSManager(db, name, oldInc, m)
 	}
@@ -821,6 +888,9 @@ func (m *CollectionManager) CollectionRLSPolicy(name string) RLSPolicy {
 	if m == nil || name == "" || !m.hasAnyRLSEnabled() {
 		return RLSPolicy{}
 	}
+	if m.isRLSExplicitlyDisabled(name) {
+		return RLSPolicy{}
+	}
 	if m.rlsAnyEnabled.Load() {
 		m.rlsMu.RLock()
 		slot := m.rlsPolicies[name]
@@ -841,6 +911,9 @@ func (m *CollectionManager) rlsEnabledForCollection(name string) bool {
 	if m == nil || name == "" || !m.hasAnyRLSEnabled() {
 		return false
 	}
+	if m.isRLSExplicitlyDisabled(name) {
+		return false
+	}
 	if m.rlsAnyEnabled.Load() {
 		m.rlsMu.RLock()
 		slot := m.rlsPolicies[name]
@@ -855,6 +928,9 @@ func (m *CollectionManager) rlsEnabledForCollection(name string) bool {
 
 func (m *CollectionManager) rlsEnabledForScope(exact, prefix string) bool {
 	if m == nil || !m.hasAnyRLSEnabled() {
+		return false
+	}
+	if exact != "" && m.isRLSExplicitlyDisabled(exact) {
 		return false
 	}
 	if m.rlsAnyEnabled.Load() {
@@ -879,7 +955,7 @@ func (m *CollectionManager) rlsEnabledForScope(exact, prefix string) bool {
 			m.rlsMu.RUnlock()
 		}
 	}
-	return hasDBSwapBackupRLSForScope(m.rawBackendDB(), exact, prefix)
+	return hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), exact, prefix, m.snapshotExplicitRLSDisabled())
 }
 
 // SetRLSPolicy configures engine-level Row-Level Security for this collection.

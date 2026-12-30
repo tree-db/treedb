@@ -7444,3 +7444,92 @@ func TestTransactionCollectionScan_CursorAliasingAndCallbackErrorRetry(t *testin
 		}
 	}
 }
+
+func TestAutoreview6563692057_BackupRLSExplicitDisableAndLeaseRebind(t *testing.T) {
+	dir := t.TempDir()
+	db := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db.Close() }()
+	m1 := NewCollectionManager(db)
+	defer func() { _ = m1.Close() }()
+	m2 := NewCollectionManager(db)
+	defer func() { _ = m2.Close() }()
+
+	// 1. PRRT_kwDOWSOVKs7KjD87: Explicitly disabling a swap-backup RLS policy on
+	//    m1 must make CollectionRLSPolicy / rlsEnabledForCollection /
+	//    rlsEnabledForScope return disabled on m1, keep RequiresRLS fail-closed
+	//    on m1, and preserve the shared backend backup policy on sibling m2.
+	pol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+	m1.SetCollectionRLSPolicy("rls_src", pol)
+	if _, err := m1.CreateCollection(&CollectionMeta{Name: "rls_src"}); err != nil {
+		t.Fatalf("CreateCollection rls_src: %v", err)
+	}
+	if _, err := m1.CreateCollection(&CollectionMeta{Name: "rls_repl"}); err != nil {
+		t.Fatalf("CreateCollection rls_repl: %v", err)
+	}
+	if _, err := m1.SwapCollections([]CollectionSwapSpec{{
+		Target:      "rls_src",
+		Replacement: "rls_repl",
+		Backup:      "rls_bak",
+	}}); err != nil {
+		t.Fatalf("SwapCollections: %v", err)
+	}
+	if !m1.CollectionRLSPolicy("rls_bak").Enabled || !m2.CollectionRLSPolicy("rls_bak").Enabled {
+		t.Fatalf("expected backup RLS policy enabled on both m1 and m2 after swap")
+	}
+
+	// Explicitly disable rls_bak on m1 only.
+	m1.SetCollectionRLSPolicy("rls_bak", RLSPolicy{})
+	if m1.CollectionRLSPolicy("rls_bak").Enabled {
+		t.Fatalf("m1.CollectionRLSPolicy(rls_bak) still enabled after explicit disable")
+	}
+	if m1.rlsEnabledForCollection("rls_bak") {
+		t.Fatalf("m1.rlsEnabledForCollection(rls_bak) still true after explicit disable")
+	}
+	if m1.rlsEnabledForScope("rls_bak", "") {
+		t.Fatalf("m1.rlsEnabledForScope(exact=rls_bak) still true after explicit disable")
+	}
+	if m1.rlsEnabledForScope("", "rls_bak") {
+		t.Fatalf("m1.rlsEnabledForScope(prefix=rls_bak) still true after explicit disable")
+	}
+	// Persisted RequiresRLS must fail closed when m1 has no enabled policy.
+	if _, openErr := m1.OpenCollection("rls_bak"); !errors.Is(openErr, ErrCollectionNotFound) {
+		t.Fatalf("m1.OpenCollection(rls_bak) with disabled override err = %v, want ErrCollectionNotFound", openErr)
+	}
+	// Sibling manager m2 must still see the shared backend backup policy.
+	if !m2.CollectionRLSPolicy("rls_bak").Enabled || !m2.rlsEnabledForCollection("rls_bak") {
+		t.Fatalf("sibling m2 lost shared backup RLS policy after m1 explicit disable")
+	}
+
+	// 2. PRRT_kwDOWSOVKs7KjD9G: Rebinding a staging lease to a disabled policy
+	//    after an enabled one must clear BOTH local and backend entries while
+	//    preserving restoration state on lease release.
+	priorPol := RLSPolicy{Enabled: true, TenantField: "prior_tenant"}
+	m1.SetCollectionRLSPolicy("stg_rebind", priorPol)
+	_, _, _, lease, err := m1.CreatePrivateStagingCollection(CollectionMeta{Name: "stg_rebind"})
+	if err != nil {
+		t.Fatalf("CreatePrivateStagingCollection: %v", err)
+	}
+	defer func() { _, _ = lease.Drop() }()
+	lease.BindTemporaryRLSPolicy(RLSPolicy{Enabled: true, TenantField: "temp_tenant"})
+	if got := m1.CollectionRLSPolicy("stg_rebind"); !got.Enabled || got.TenantField != "temp_tenant" {
+		t.Fatalf("after enabled bind got %+v, want temp_tenant", got)
+	}
+	if got := m2.CollectionRLSPolicy("stg_rebind"); !got.Enabled || got.TenantField != "temp_tenant" {
+		t.Fatalf("sibling m2 after enabled bind got %+v, want temp_tenant", got)
+	}
+	// Rebind same lease to disabled policy: clears local AND backend registry.
+	lease.BindTemporaryRLSPolicy(RLSPolicy{})
+	if got := m1.CollectionRLSPolicy("stg_rebind"); got.Enabled {
+		t.Fatalf("m1 after disabled rebind still enabled: %+v", got)
+	}
+	if got := m2.CollectionRLSPolicy("stg_rebind"); got.Enabled {
+		t.Fatalf("sibling m2 after disabled rebind still enabled: %+v", got)
+	}
+	// Dropping lease must restore m1's prior explicit policy ("prior_tenant").
+	if _, err := lease.Drop(); err != nil {
+		t.Fatalf("lease.Drop: %v", err)
+	}
+	if got := m1.CollectionRLSPolicy("stg_rebind"); !got.Enabled || got.TenantField != "prior_tenant" {
+		t.Fatalf("after lease.Drop restored policy = %+v, want prior_tenant", got)
+	}
+}

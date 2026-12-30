@@ -544,21 +544,23 @@ type CollectionManager struct {
 	txnMinActiveSeq     atomic.Uint64
 	txnActiveRecomputes atomic.Uint64
 
-	changeStreamActive   atomic.Bool
-	changeStreamCommitMu sync.RWMutex
-	rlsAnyEnabled        atomic.Bool
-	rlsMu                sync.RWMutex
-	rlsPolicies          map[string]*rlsPolicySlot
-	swapBackupRLS        map[string]swapBackupRLSBinding
-	swapBackupRLSSeq     uint64
-	stagingMu            sync.RWMutex
-	privateStaging       map[string]privateStagingReservation
-	privateStagingSeq    atomic.Uint64
-	rlsBitmapCache       rlsTenantBitmapCache
-	changeStreamInitMu   sync.Mutex
-	changeStreams        *changeStreamHub
-	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
-	changeStreamOwner    atomic.Uint64
+	changeStreamActive       atomic.Bool
+	changeStreamCommitMu     sync.RWMutex
+	rlsAnyEnabled            atomic.Bool
+	rlsMu                    sync.RWMutex
+	rlsPolicies              map[string]*rlsPolicySlot
+	swapBackupRLS            map[string]swapBackupRLSBinding
+	swapBackupRLSSeq         uint64
+	rlsExplicitDisabled      map[string]struct{}
+	rlsExplicitDisabledCount atomic.Int64
+	stagingMu                sync.RWMutex
+	privateStaging           map[string]privateStagingReservation
+	privateStagingSeq        atomic.Uint64
+	rlsBitmapCache           rlsTenantBitmapCache
+	changeStreamInitMu       sync.Mutex
+	changeStreams            *changeStreamHub
+	changeStreamShared       atomic.Pointer[sharedChangeStreamState]
+	changeStreamOwner        atomic.Uint64
 }
 
 type collectionManagerOptions struct {
@@ -6314,7 +6316,12 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 					err = errors.Join(err, dropErr)
 				}
 			} else {
-				_, _ = m.dropOwnedPrivateStagingIfIncarnation(name, installedInc)
+				if dropped, dropErr := m.dropOwnedPrivateStagingIfIncarnation(name, installedInc); dropErr != nil || !dropped {
+					if dbCoord := collectionDBSchemaCoordinatorForDB(m.rawBackendDB()); dbCoord != nil {
+						dbCoord.stagingReclaimGen.Add(1)
+					}
+					err = errors.Join(err, dropErr)
+				}
 			}
 		} else if lease != nil {
 			lease.Release()

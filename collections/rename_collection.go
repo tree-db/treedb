@@ -461,7 +461,15 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		}
 	}()
 	if publishErr != nil {
-		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
+		if backenddb.CommitPublicationAccepted(publishErr) {
+			invalidateCounts()
+			if oldToIncVal != 0 {
+				restoreSwapBackupRLSPolicyForDBIncarnation(m.db, to, oldToIncVal)
+			}
+			if fromIncVal != 0 {
+				moveSwapBackupRLSPolicyForDBIncarnation(m.db, from, fromIncVal, to, fromIncVal)
+			}
+		} else if errors.Is(publishErr, ErrCommitAmbiguous) {
 			invalidateCounts()
 		}
 		return publishErr
@@ -822,6 +830,16 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		}
 	}
 	if err != nil {
+		if result.LogicalInstalled {
+			m.openCache.Delete(from)
+			m.openCache.Delete(to)
+			if target != nil && target.incarnation != 0 {
+				restoreSwapBackupRLSPolicyForDBIncarnation(m.db, to, target.incarnation)
+			}
+			if existing.incarnation != 0 {
+				moveSwapBackupRLSPolicyForDBIncarnation(m.db, from, existing.incarnation, to, existing.incarnation)
+			}
+		}
 		if result.Assigned || result.LogicalInstalled {
 			return false, true, err
 		}

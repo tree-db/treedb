@@ -5071,6 +5071,9 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if err := store.AppendChunk(0, frame1, 1); err != nil {
 			t.Fatalf("AppendChunk frame1: %v", err)
 		}
+		if err := store.evictToTarget(0); err != nil {
+			t.Fatalf("evictToTarget(0): %v", err)
+		}
 		if err := store.AppendChunk(0, frame2, 1); err != nil {
 			t.Fatalf("AppendChunk frame2: %v", err)
 		}
@@ -5223,8 +5226,14 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if err := store.AppendChunk(0, payload, 1); err != nil {
 			t.Fatalf("AppendChunk: %v", err)
 		}
+		if err := store.EnsureMaxLiveBytes(0); err != nil {
+			t.Fatalf("EnsureMaxLiveBytes(0): %v", err)
+		}
 		if err := store.SealForRead(); err != nil {
 			t.Fatalf("SealForRead: %v", err)
+		}
+		if !store.parts[0].spilled {
+			t.Fatalf("expected partition 0 to be spilled")
 		}
 		minRead := store.PartitionSpillMinReadMemBytes(0)
 		if !c.acquireActiveMemWait(context.Background(), 512, 0, 0) {

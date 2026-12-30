@@ -1081,6 +1081,7 @@ func (t *memTable) inheritColumnMetadata(src *memTable) {
 	t.asPGArrayCols = src.asPGArrayCols
 	t.asJSONBCols = src.asJSONBCols
 	t.decodedJSONCols = src.decodedJSONCols
+	t.docBackedCols = src.docBackedCols
 }
 
 // Both ordinary and lateral joins append the right slots after all left
@@ -3301,7 +3302,11 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	tbl.asPGArrayCols = cs.AsPGArrayCols
 	tbl.asJSONBCols = cs.AsJSONBCols
 	tbl.decodedJSONCols = cs.DecodedJSONCols
-	tbl.markNativeProjectionDocBackedCols(stmt)
+	if len(cs.DocBackedCols) > 0 {
+		tbl.docBackedCols = cs.DocBackedCols
+	} else {
+		tbl.markNativeProjectionDocBackedCols(stmt)
+	}
 	tbl.markNativeProjectionScalarTypes(stmt, schema)
 	return tbl, nil
 }
@@ -7847,6 +7852,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			if src.isDecodedJSON(slot) {
 				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
+			}
+			if src.isDocBackedCol(slot) {
+				markAsPGArrayCol(&grpTbl.docBackedCols, i)
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))

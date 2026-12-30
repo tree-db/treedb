@@ -1098,7 +1098,11 @@ func extractRawDocSimpleJSONPath(e *Expr, params []Value) (string, bool) {
 	if !ok || pv.Kind != KindString {
 		return "", false
 	}
-	p := strings.TrimSpace(pv.AsString())
+	raw := pv.AsString()
+	if raw != strings.TrimSpace(raw) {
+		return "", false
+	}
+	p := raw
 	if strings.HasPrefix(p, "$.") {
 		p = p[2:]
 	} else if strings.HasPrefix(p, "$") {
@@ -3037,7 +3041,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 	if cp.opts.NullSemantics == NullSemanticsMongo && exprRefsFieldName(plan.Filter, "_id") {
 		return false
 	}
-	if exprNeedsFullDoc(plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
+	if len(cp.indexPreds) > 0 && exprNeedsFullDoc(plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
 		return false
 	}
 

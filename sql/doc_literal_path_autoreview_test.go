@@ -4899,5 +4899,103 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if cntConj != 2 || cntDirect != 2 {
 			t.Fatalf("indexed BSON JSON_EXTRACT counts = (%d, %d), want (2, 2)", cntConj, cntDirect)
 		}
+
+		// 11. Trailing whitespace JSON_EXTRACT path ('$.name ') must NOT trim to
+		//     an index on 'name' and drop matching rows with key "name ".
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_ws_key",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_ws_key: %v", err)
+		}
+		wsCol, err := mgr.OpenCollection("ar_bson_ws_key")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_ws_key: %v", err)
+		}
+		wsRaw, err := bson.Marshal(bson.D{
+			{Key: "name", Value: "plain"},
+			{Key: "name ", Value: "spaced"},
+		})
+		if err != nil {
+			t.Fatalf("marshal wsRaw: %v", err)
+		}
+		if _, err := wsCol.Insert([]byte("w1"), wsRaw); err != nil {
+			t.Fatalf("insert w1: %v", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX idx_ar_bson_ws_name ON ar_bson_ws_key (name)`); err != nil {
+			t.Fatalf("CREATE INDEX idx_ar_bson_ws_name: %v", err)
+		}
+		var wsCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar_bson_ws_key WHERE JSON_EXTRACT(_doc, '$.name ') = 'spaced'`).Scan(&wsCnt); err != nil {
+			t.Fatalf("SELECT trailing-whitespace JSON_EXTRACT with index: %v", err)
+		}
+		if wsCnt != 1 {
+			t.Fatalf("trailing-whitespace JSON_EXTRACT count = %d, want 1", wsCnt)
+		}
+
+		// 12. Document-backed opaque JSON strings must never be reparsed as objects
+		//     across mixed star subqueries, CTE/derived column lists, LATERAL joins,
+		//     DELETE ... USING predicates, and GROUP BY dotted quoted keys.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_opaque_docs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_opaque_docs: %v", err)
+		}
+		opCol, err := mgr.OpenCollection("ar_opaque_docs")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_opaque_docs: %v", err)
+		}
+		if _, err := opCol.Insert([]byte("o1"), []byte(`{"id":1,"a":"{\"b\":1,\"b.c\":1,\"x\":7}"}`)); err != nil {
+			t.Fatalf("insert o1: %v", err)
+		}
+		if _, err := opCol.Insert([]byte("o2"), []byte(`{"id":2,"a":{"b":1,"b.c":1,"x":7}}`)); err != nil {
+			t.Fatalf("insert o2: %v", err)
+		}
+		checkOpaquePair := func(label, q string) {
+			t.Helper()
+			rows, err := db.Query(q)
+			if err != nil {
+				t.Fatalf("%s: %v", label, err)
+			}
+			defer func() { _ = rows.Close() }()
+			got := map[int]stdsql.NullInt64{}
+			for rows.Next() {
+				var id int
+				var v stdsql.NullInt64
+				if err := rows.Scan(&id, &v); err != nil {
+					t.Fatalf("%s scan: %v", label, err)
+				}
+				got[id] = v
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s rows.Err: %v", label, err)
+			}
+			if len(got) != 2 || got[1].Valid || !got[2].Valid || got[2].Int64 != 1 {
+				t.Fatalf("%s got %+v, want {1:NULL, 2:1}", label, got)
+			}
+		}
+		checkOpaquePair("mixed_star_subquery", `SELECT s.id, s.payload.b FROM (SELECT *, id, a AS payload FROM ar_opaque_docs) AS s ORDER BY s.id`)
+		checkOpaquePair("cte_col_list", `WITH s(id, payload) AS (SELECT id, a FROM ar_opaque_docs) SELECT s.id, s.payload.b FROM s ORDER BY s.id`)
+		checkOpaquePair("derived_col_list", `SELECT s.id, s.payload.b FROM (SELECT id, a FROM ar_opaque_docs) AS s(id, payload) ORDER BY s.id`)
+		checkOpaquePair("lateral_join", `SELECT l.id, lat.s.b FROM ar_opaque_docs AS l CROSS JOIN LATERAL (SELECT a AS s FROM ar_opaque_docs AS r WHERE r.id = l.id) AS lat ORDER BY l.id`)
+		checkOpaquePair("group_by_quoted_dot", `SELECT MIN(id), a."b.c" FROM ar_opaque_docs GROUP BY a ORDER BY MIN(id)`)
+
+		if _, err := db.Exec(`CREATE TABLE ar_opaque_del_target (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("CREATE ar_opaque_del_target: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar_opaque_del_target (id) VALUES (1), (2)`); err != nil {
+			t.Fatalf("INSERT ar_opaque_del_target: %v", err)
+		}
+		if _, err := db.Exec(`DELETE FROM ar_opaque_del_target USING ar_opaque_docs AS u WHERE ar_opaque_del_target.id = u.id AND u.a.x = 7`); err != nil {
+			t.Fatalf("DELETE USING opaque string: %v", err)
+		}
+		var remDelID int
+		if err := db.QueryRow(`SELECT id FROM ar_opaque_del_target`).Scan(&remDelID); err != nil {
+			t.Fatalf("SELECT remaining ar_opaque_del_target: %v", err)
+		}
+		if remDelID != 1 {
+			t.Fatalf("DELETE USING left id=%d, want 1 (opaque string row must not match u.a.x = 7)", remDelID)
+		}
 	})
 }

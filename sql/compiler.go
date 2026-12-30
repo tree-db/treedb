@@ -44,6 +44,7 @@ type CompiledSelect struct {
 	AsPGArrayCols   []bool
 	AsJSONBCols     []bool
 	DecodedJSONCols []bool
+	DocBackedCols   []bool
 	DocColIdx       int // >= 0 if SELECT * projects _doc that may need JSON materialization
 	DocFormat       collections.DocumentFormat
 	Collection      *collections.Collection
@@ -213,6 +214,7 @@ func compileSelectWithContext(
 		AsPGArrayCols:   c.asPGArrayCols,
 		AsJSONBCols:     c.asJSONBCols,
 		DecodedJSONCols: c.decodedJSONCols,
+		DocBackedCols:   c.docBackedCols,
 		DocColIdx:       c.docColIdx,
 		DocFormat:       docFmt,
 		Collection:      col,
@@ -269,6 +271,7 @@ type selectCompiler struct {
 	asPGArrayCols               []bool
 	asJSONBCols                 []bool
 	decodedJSONCols             []bool
+	docBackedCols               []bool
 	outColumns                  []string
 	outColExprs                 []*query.Expr
 	outColIsVecDist             []bool
@@ -482,6 +485,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, colName)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					if rowSchemaHasArrayCol(c.meta.Options.RowSchema, colName) {
 						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 					} else if rowSchemaHasJSONBCol(c.meta.Options.RowSchema, colName) {
@@ -557,6 +561,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, sc.label)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					c.outColExprs = append(c.outColExprs, qe)
 					c.outColIsVecDist = append(c.outColIsVecDist, false)
 					if outIdx != srcIdx {
@@ -583,6 +588,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, colName)
+					markAsPGArrayCol(&c.docBackedCols, outIdx)
 					if col, _, ok := docConstraintsColumnByName(c.meta.Options.DocumentConstraints, colName); ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == "" {
 						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 					}
@@ -606,6 +612,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			)
 			c.docColIdx = outIDIdx + 1
 			c.outColumns = append(c.outColumns, "_id", "_doc")
+			markAsPGArrayCol(&c.docBackedCols, outIDIdx)
+			markAsPGArrayCol(&c.docBackedCols, outIDIdx+1)
 			c.outColExprs = append(c.outColExprs, query.Field("_id"), query.Field("_doc"))
 			c.outColIsVecDist = append(c.outColIsVecDist, false, false)
 			if outIDIdx != srcIDIdx {
@@ -637,6 +645,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						srcIdx := ensureJoinObjCol()
 						outIdx := len(c.outColumns)
 						c.outColumns = append(c.outColumns, colName)
+						markAsPGArrayCol(&c.docBackedCols, outIdx)
 						if rowSchemaHasArrayCol(c.joinSchema, fField) {
 							markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 						} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
@@ -684,6 +693,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 		if exprIsJSON(item.Expr, c.isDecodedJSONIdent) {
 			markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+		}
+		if _, isIdent := item.Expr.(*IdentExpr); isIdent {
+			markAsPGArrayCol(&c.docBackedCols, outIdx)
 		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
@@ -1393,6 +1405,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 					prefix := &IdentExpr{Parts: n.Parts[:k], quotedParts: qParts}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
 						if segmentsHavePathSeparator(n.Parts[k:]) {
+							if key.Expr != nil && key.Expr.Kind == query.ExprFieldRef {
+								return makeJSONExtractKeysStrictExpr(query.Field(key.Name), n.Parts[k:]), nil
+							}
 							return makeJSONExtractKeysExpr(query.Field(key.Name), n.Parts[k:]), nil
 						}
 						return query.Field(key.Name + "." + strings.Join(n.Parts[k:], ".")), nil
@@ -1402,6 +1417,20 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if c.aliasToExpr != nil && !c.ambiguousSelectAlias[n.Parts[0]] {
 				if aliased, found := c.aliasToExpr[n.Parts[0]]; found {
 					if segmentsHavePathSeparator(n.Parts[1:]) {
+						if aliased.Kind == query.ExprFieldRef {
+							isDocBacked := true
+							if groupKeyNames != nil {
+								for _, gk := range groupKeyNames {
+									if gk.Name == aliased.Path {
+										isDocBacked = gk.Expr != nil && gk.Expr.Kind == query.ExprFieldRef
+										break
+									}
+								}
+							}
+							if isDocBacked {
+								return makeJSONExtractKeysStrictExpr(aliased, n.Parts[1:]), nil
+							}
+						}
 						return makeJSONExtractKeysExpr(aliased, n.Parts[1:]), nil
 					}
 					if aliased.Kind == query.ExprFieldRef {

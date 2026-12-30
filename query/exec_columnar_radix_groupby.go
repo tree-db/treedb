@@ -7067,7 +7067,6 @@ func acquireRadixPartTableWithSharedBudget(
 					return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared)
 				}
 			}
-			t.resetForNextPartitionInternal(seed, estRows, estTotalBytes, budgetBytes, zeroCopyChunks, exactPreSize)
 			if n := plan.phase2TableValScratchLen(); n > cap(t.valBufScratch) {
 				t.valBufScratch = nil
 				t.valBufScratch = make([]uint64, n)
@@ -7080,6 +7079,7 @@ func acquireRadixPartTableWithSharedBudget(
 			} else if n > len(t.aggStateScratch) {
 				t.aggStateScratch = t.aggStateScratch[:n]
 			}
+			t.resetForNextPartitionInternal(seed, estRows, estTotalBytes, budgetBytes, zeroCopyChunks, exactPreSize)
 			postMem := t.memBytes()
 			if (budgetBytes <= 0 || postMem <= budgetBytes) && t.ensureSharedBudget(postMem) == nil {
 				t.shrinkSharedBudget(postMem)

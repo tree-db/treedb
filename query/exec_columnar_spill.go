@@ -696,10 +696,19 @@ func (s *radixSpillStore) releaseScratchMem(delta int64) {
 }
 
 func (s *radixSpillStore) maybeRestoreSpillWriterBufLocked(p *radixPartition) {
-	if p.spillBuf == nil && p.spillFile != nil && s.spillWriterBufBytes > 0 && s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
-		p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
-		p.spillBufBytes = int64(s.spillWriterBufBytes)
+	if p.spillBuf != nil || p.spillFile == nil || s.spillWriterBufBytes <= 0 {
+		return
 	}
+	bufBytes := int64(s.spillWriterBufBytes)
+	if !s.tryReservePhase1Mem(bufBytes) {
+		return
+	}
+	if !s.chargeSharedLive(bufBytes) {
+		s.liveMemBytes.Add(-bufBytes)
+		return
+	}
+	p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+	p.spillBufBytes = bufBytes
 }
 
 func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {

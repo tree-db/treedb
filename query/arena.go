@@ -90,13 +90,20 @@ func (a *ByteArena) UsedBytes() int64 {
 	return total
 }
 
+// hasEmptyRetainedChunk reports in O(1) whether Reset() left behind a single
+// empty retained chunk with allocated backing storage. Reset retains at most
+// one empty chunk and Alloc fills each new chunk before returning.
+func (a *ByteArena) hasEmptyRetainedChunk() bool {
+	return len(a.chunks) == 1 && len(a.cur) == 0 && a.allocatedBytes > 0
+}
+
 // maxContiguousAlloc returns the largest single Alloc(n) that can currently
 // succeed within the arena's maxBytes budget (-1 if unlimited).
 func (a *ByteArena) maxContiguousAlloc() int64 {
 	if a == nil || a.maxBytes <= 0 {
 		return -1
 	}
-	if a.allocatedBytes > 0 && a.UsedBytes() == 0 {
+	if a.hasEmptyRetainedChunk() {
 		return a.maxBytes
 	}
 	curFree := int64(cap(a.cur) - len(a.cur))
@@ -111,7 +118,7 @@ func (a *ByteArena) ensureChunk(minCap int) error {
 	// If Reset() retained an empty first chunk that is too small for minCap,
 	// release it (including its shared-budget charge) before reserving a larger
 	// replacement chunk so an empty retained chunk cannot cause spurious OOM.
-	if a.allocatedBytes > 0 && a.UsedBytes() == 0 {
+	if a.hasEmptyRetainedChunk() {
 		a.Release()
 	}
 	if len(a.chunks) == 0 && minCap <= defaultByteArenaChunkSize {

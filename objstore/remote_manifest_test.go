@@ -9230,3 +9230,192 @@ func TestCachedRangeReaderAt_DirectWeakETagDriftAndRemovalRejected(t *testing.T)
 		})
 	}
 }
+
+func TestCachedRangeReaderAt_SharedRAMCacheEvictionRespectsRepeatGuard(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	dataA := make([]byte, 2*blockSize)
+	dataB := make([]byte, 2*blockSize)
+	for i := range dataA {
+		dataA[i] = byte((i*17 + 1) & 0xff)
+		dataB[i] = byte((i*29 + 5) & 0xff)
+	}
+	shaA := sha256HexBytes(dataA)
+	shaB := sha256HexBytes(dataB)
+
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow_repeated_%v", allow), func(t *testing.T) {
+			// Shared RAMCache fits object A (2 blocks) but reading object B (2 blocks)
+			// evicts all of object A's blocks from the shared LRU.
+			sharedRAM := NewSharedRangeBlockCache(2 * blockSize)
+			primaryA := &countingGatedBaseBackend{data: dataA, etag: ""}
+			fbA, err := NewFailoverBackend(primaryA, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
+			if err != nil {
+				t.Fatalf("NewFailoverBackend A: %v", err)
+			}
+			rA, err := NewCachedRangeReaderAt(fbA, "a.log", shaA, int64(len(dataA)), RangeReaderOptions{
+				BlockSize:                     blockSize,
+				RAMCache:                      sharedRAM,
+				AllowRepeatedFullObjectVerify: allow,
+				Context:                       ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt A: %v", err)
+			}
+			defer func() { _ = rA.Close() }()
+
+			// First read populates sharedRAM with both blocks of A.
+			gotA0 := make([]byte, 32)
+			if _, err := rA.ReadAt(gotA0, 0); err != nil {
+				t.Fatalf("rA ReadAt block 0: %v", err)
+			}
+			if !bytes.Equal(gotA0, dataA[:32]) {
+				t.Fatalf("rA block 0 mismatch")
+			}
+			// While still resident in sharedRAM, block 1 is served from cache with 0 extra downloads.
+			gotA1 := make([]byte, 32)
+			if _, err := rA.ReadAt(gotA1, blockSize); err != nil {
+				t.Fatalf("rA ReadAt block 1 (cache hit): %v", err)
+			}
+			if !bytes.Equal(gotA1, dataA[blockSize:blockSize+32]) {
+				t.Fatalf("rA block 1 mismatch")
+			}
+			if primaryA.rangeCalls.Load() != 1 {
+				t.Fatalf("expected 1 download before eviction, got %d", primaryA.rangeCalls.Load())
+			}
+
+			// Reader B fills sharedRAM and evicts A's blocks.
+			memB := NewMemoryBackend()
+			if err := memB.Put(ctx, "b.log", dataB, "application/octet-stream"); err != nil {
+				t.Fatalf("Put B: %v", err)
+			}
+			rB, err := NewCachedRangeReaderAt(memB, "b.log", shaB, int64(len(dataB)), RangeReaderOptions{
+				BlockSize: blockSize,
+				RAMCache:  sharedRAM,
+				Context:   ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt B: %v", err)
+			}
+			defer func() { _ = rB.Close() }()
+			if _, err := rB.ReadAt(make([]byte, 32), 0); err != nil {
+				t.Fatalf("rB ReadAt block 0: %v", err)
+			}
+			if _, err := rB.ReadAt(make([]byte, 32), blockSize); err != nil {
+				t.Fatalf("rB ReadAt block 1: %v", err)
+			}
+
+			// Now A's blocks are evicted from sharedRAM:
+			// allow=false must fail closed with ErrUnsupported and zero 2nd download;
+			// allow=true re-verifies cleanly.
+			gotAfter := make([]byte, 32)
+			_, err = rA.ReadAt(gotAfter, blockSize)
+			if !allow {
+				if !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("rA post-eviction ReadAt err=%v, want ErrUnsupported", err)
+				}
+				if primaryA.rangeCalls.Load() != 1 {
+					t.Fatalf("eviction bypassed repeat guard: rangeCalls=%d, want 1", primaryA.rangeCalls.Load())
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("rA post-eviction ReadAt allow=true err=%v", err)
+				}
+				if !bytes.Equal(gotAfter, dataA[blockSize:blockSize+32]) {
+					t.Fatalf("rA post-eviction bytes mismatch")
+				}
+				if primaryA.rangeCalls.Load() != 2 {
+					t.Fatalf("expected 2 downloads with allow=true, got %d", primaryA.rangeCalls.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestCachedRangeReaderAt_DirectWeakETagConcurrentFullSpanSerialized(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*37 + 13) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	var (
+		rangeCalls  atomic.Int64
+		bytesServed atomic.Int64
+		firstHit    = make(chan struct{})
+		release     = make(chan struct{})
+		hitOnce     sync.Once
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeCalls.Add(1)
+		hitOnce.Do(func() { close(firstHit) })
+		<-release
+		w.Header().Set("ETag", `W/"weak-concurrent-1"`)
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			var start, end int64
+			if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(want)) {
+				if end >= int64(len(want)) {
+					end = int64(len(want)) - 1
+				}
+				slice := want[start : end+1]
+				bytesServed.Add(int64(len(slice)))
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(want)))
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(slice)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+	r, err := NewCachedRangeReaderAt(hb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize:        blockSize,
+		DisableDataCache: true,
+		Context:          ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	const workers = 4
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			buf := make([]byte, len(want))
+			_, rerr := r.ReadAt(buf, 0)
+			if rerr == nil && !bytes.Equal(buf, want) {
+				rerr = errors.New("payload mismatch")
+			}
+			errs <- rerr
+		}()
+	}
+
+	<-firstHit
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+
+	okCount, unsupCount := 0, 0
+	for i := 0; i < workers; i++ {
+		e := <-errs
+		switch {
+		case e == nil:
+			okCount++
+		case errors.Is(e, errors.ErrUnsupported):
+			unsupCount++
+		default:
+			t.Fatalf("unexpected concurrent direct weak-ETag err: %v", e)
+		}
+	}
+	if okCount != 1 || unsupCount != workers-1 {
+		t.Fatalf("outcomes: ok=%d unsup=%d, want (1, %d)", okCount, unsupCount, workers-1)
+	}
+	if rangeCalls.Load() != 1 || bytesServed.Load() != int64(len(want)) {
+		t.Fatalf("expected exactly 1 full-object download, got calls=%d bytes=%d", rangeCalls.Load(), bytesServed.Load())
+	}
+}

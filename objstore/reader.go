@@ -510,10 +510,11 @@ type rangeSource struct {
 	disableDataCache        bool
 	allowRepeatedFullVerify bool
 
-	etagMu      sync.Mutex
-	replicaPins map[string]string
-	weakETag    string
-	mode        rangeReadMode
+	etagMu                  sync.Mutex
+	replicaPins             map[string]string
+	weakETag                string
+	directEmptyETagObserved bool
+	mode                    rangeReadMode
 
 	baseVerifyMu         sync.Mutex
 	baseVerifyFlights    map[string]*baseVerifyFlight
@@ -641,16 +642,17 @@ func (r *rangeSource) onVerified(spool *verifiedSpool) bool {
 		return false
 	}
 	// If the entire object fits in RAMCache without self-eviction, populate
-	// RAMCache directly (keeping DiskRangeBlockCache strictly demand-driven)
-	// and release the temporary buffer/spool immediately.
+	// RAMCache as best-effort caching (keeping DiskRangeBlockCache strictly
+	// demand-driven) and release the temporary buffer/spool immediately.
+	// Because another reader can evict entries from the shared LRU at any
+	// time, report retained=false so callers record the completed unretained
+	// pass while still serving cache hits via tryCache before the repeat guard.
 	if r.ramCache != nil && spool.size <= r.ramCache.MaxBytes() {
-		populatedAll := true
 		for blkIdx, off := int64(0), int64(0); off < spool.size; blkIdx, off = blkIdx+1, off+r.blockSize {
 			blkLen := min(r.blockSize, spool.size-off)
 			buf := make([]byte, blkLen)
 			n, err := spool.readAt(buf, off)
 			if (err != nil && !errors.Is(err, io.EOF)) || int64(n) != blkLen {
-				populatedAll = false
 				break
 			}
 			r.ramCache.Put(remotereader.BlockKey{
@@ -660,7 +662,7 @@ func (r *rangeSource) onVerified(spool *verifiedSpool) bool {
 			}, buf)
 		}
 		spool.release()
-		return populatedAll
+		return false
 	}
 	// Otherwise retain the bounded verified spool on this reader until Close()
 	// so sequential reads over objects larger than RAMCache (or readers with
@@ -876,6 +878,179 @@ func (r *rangeSource) readDirectWeakETagVerified(ctx context.Context, startOff, 
 	return data, nil
 }
 
+// readDirectUnpinnedFullSpan coordinates concurrent full-span origin reads on
+// an unpinned direct verified-range reader before it is known whether the
+// server returns a strong, empty, or weak ETag. This prevents concurrent
+// full-object reads from bypassing the verification flight and repeat guard
+// when the server returns a weak validator with DisableDataCache enabled.
+// When handled is false and err is nil, the caller re-reads ETag state and
+// continues normal dispatch.
+func (r *rangeSource) readDirectUnpinnedFullSpan(ctx context.Context, startOff, fetchLen int64) ([]byte, bool, error, error) {
+	const replicaPath = ""
+	for {
+		r.etagMu.Lock()
+		hasStrong := r.replicaPins[""] != ""
+		weakETag := r.weakETag
+		emptyObserved := r.directEmptyETagObserved
+		r.etagMu.Unlock()
+		if hasStrong || weakETag != "" || emptyObserved {
+			return nil, false, nil, nil
+		}
+		if r.canRetain() {
+			if cached, ok := r.tryCache(startOff, fetchLen); ok {
+				return cached, true, nil, nil
+			}
+		}
+		if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+			return nil, true, nil, err
+		}
+		fl, isLeader := r.acquire(replicaPath)
+		if !isLeader {
+			select {
+			case <-fl.done:
+			case <-ctx.Done():
+				return nil, true, nil, ctx.Err()
+			}
+			if fl.err != nil && !fl.callerCanceled {
+				return nil, true, nil, fl.err
+			}
+			continue
+		}
+
+		r.etagMu.Lock()
+		hasStrong = r.replicaPins[""] != ""
+		weakETag = r.weakETag
+		emptyObserved = r.directEmptyETagObserved
+		r.etagMu.Unlock()
+		if hasStrong || weakETag != "" || emptyObserved {
+			r.finish(replicaPath, fl, nil, false, "")
+			return nil, false, nil, nil
+		}
+		if r.canRetain() {
+			if cached, ok := r.tryCache(startOff, fetchLen); ok {
+				r.finish(replicaPath, fl, nil, false, "")
+				return cached, true, nil, nil
+			}
+		}
+		if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+			r.finish(replicaPath, fl, err, false, "")
+			return nil, true, nil, err
+		}
+
+		var (
+			res       RangeResponse
+			verr      error
+			routedErr error
+			gotResp   bool
+		)
+		if r.routedVerified != nil {
+			res, verr = r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, "")
+			if !errors.Is(verr, errors.ErrUnsupported) {
+				gotResp = true
+			} else {
+				routedErr = verr
+			}
+		}
+		if !gotResp && r.verified != nil {
+			res, verr = r.verified.GetRangeVerified(ctx, r.key, startOff, fetchLen, r.size, "")
+			gotResp = true
+		}
+		if !gotResp {
+			r.finish(replicaPath, fl, nil, false, "")
+			return nil, false, routedErr, nil
+		}
+		if verr != nil {
+			r.finish(replicaPath, fl, verr, ctx.Err() != nil, "")
+			return nil, true, routedErr, verr
+		}
+
+		raw := res.Data
+		normRespETag := normalizeETag(res.ETag)
+		if normRespETag != "" && !isStrongETag(normRespETag) {
+			if int64(len(raw)) != r.size || sha256HexBytes(raw) != r.sha {
+				staleErr := fmt.Errorf("%w: direct weak-ETag sha256 mismatch for %q", ErrRemoteSnapshotStale, r.key)
+				r.finish(replicaPath, fl, staleErr, false, "")
+				return nil, true, routedErr, staleErr
+			}
+			r.etagMu.Lock()
+			if r.mode == rangeModeRaw {
+				r.etagMu.Unlock()
+				r.finish(replicaPath, fl, errors.ErrUnsupported, false, "")
+				return nil, true, routedErr, errors.ErrUnsupported
+			}
+			if r.replicaPins[""] != "" {
+				pinned := r.replicaPins[""]
+				r.etagMu.Unlock()
+				staleErr := fmt.Errorf("%w: weak ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, normRespETag, pinned, r.key)
+				r.finish(replicaPath, fl, staleErr, false, "")
+				return nil, true, routedErr, staleErr
+			}
+			if r.weakETag != "" && r.weakETag != normRespETag {
+				prev := r.weakETag
+				r.etagMu.Unlock()
+				staleErr := fmt.Errorf("%w: weak ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, prev, normRespETag, r.key)
+				r.finish(replicaPath, fl, staleErr, false, "")
+				return nil, true, routedErr, staleErr
+			}
+			r.weakETag = normRespETag
+			r.mode = rangeModeVerified
+			r.etagMu.Unlock()
+
+			retained := false
+			if r.canRetain() {
+				if sp := r.prepareSpool(r.size); sp != nil {
+					if sp.appendChunk(raw) && sp.valid() {
+						retained = r.onVerified(sp)
+					} else {
+						sp.release()
+					}
+				}
+			}
+			if !retained {
+				r.markUnretainedFullVerify(replicaPath)
+			}
+			r.finish(replicaPath, fl, nil, false, "")
+			return raw, true, routedErr, nil
+		}
+
+		if int64(len(raw)) == fetchLen {
+			r.etagMu.Lock()
+			if r.mode == rangeModeRaw {
+				r.etagMu.Unlock()
+				r.finish(replicaPath, fl, errors.ErrUnsupported, false, "")
+				return nil, true, routedErr, errors.ErrUnsupported
+			}
+			if r.weakETag != "" {
+				prev := r.weakETag
+				r.etagMu.Unlock()
+				staleErr := fmt.Errorf("%w: weak ETag %q replaced by %q for %q", ErrRemoteSnapshotStale, prev, normRespETag, r.key)
+				r.finish(replicaPath, fl, staleErr, false, "")
+				return nil, true, routedErr, staleErr
+			}
+			if normRespETag != "" {
+				pinned := r.replicaPins[""]
+				if pinned == "" {
+					if r.replicaPins == nil {
+						r.replicaPins = make(map[string]string, 2)
+					}
+					r.replicaPins[""] = normRespETag
+				} else if !etagsMatch(normRespETag, pinned) {
+					r.etagMu.Unlock()
+					staleErr := fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, normRespETag, r.key)
+					r.finish(replicaPath, fl, staleErr, false, "")
+					return nil, true, routedErr, staleErr
+				}
+			} else {
+				r.directEmptyETagObserved = true
+			}
+			r.mode = rangeModeVerified
+			r.etagMu.Unlock()
+		}
+		r.finish(replicaPath, fl, nil, false, normRespETag)
+		return raw, true, routedErr, nil
+	}
+}
+
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.replicaPins[""]
@@ -940,6 +1115,19 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		handled = true
 		verifiedOK = verified
 	}
+	if !handled && expectedETag == "" && expectedWeakETag == "" && startOff == 0 && fetchLen == r.size && (r.routedVerified != nil || r.verified != nil) {
+		data, done, rErr, verr := r.readDirectUnpinnedFullSpan(ctx, startOff, fetchLen)
+		if done {
+			return data, verr
+		}
+		if rErr != nil {
+			routedErr = rErr
+		}
+		r.etagMu.Lock()
+		expectedETag = r.replicaPins[""]
+		expectedWeakETag = r.weakETag
+		r.etagMu.Unlock()
+	}
 	if !handled && expectedETag == "" && expectedWeakETag != "" && (r.routedVerified != nil || r.verified != nil) {
 		data, verr := r.readDirectWeakETagVerified(ctx, startOff, fetchLen, expectedWeakETag)
 		if !errors.Is(verr, errors.ErrUnsupported) || errors.Is(verr, errRepeatedFullVerifyUnsupported) {
@@ -950,7 +1138,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		}
 		routedErr = verr
 	}
-	if !handled && r.routedVerified != nil {
+	if !handled && routedErr == nil && r.routedVerified != nil {
 		res, verr := r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if !errors.Is(verr, errors.ErrUnsupported) {
 			if verr != nil {
@@ -965,7 +1153,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			routedErr = verr
 		}
 	}
-	if !handled && r.verified != nil {
+	if !handled && routedErr == nil && r.verified != nil {
 		res, verr := r.verified.GetRangeVerified(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if verr != nil {
 			// Never populate RAM or Disk cache on verification failure.

@@ -36,8 +36,10 @@ type FailoverOptions struct {
 	PrimaryTimeout time.Duration
 
 	// FallbackOnNotFound, when true, falls back to the secondary backend when
-	// primary returns ErrNotFound (without tripping the circuit). Defaults to
-	// false so genuine missing keys return ErrNotFound immediately.
+	// primary returns ErrNotFound (without tripping the circuit). For
+	// GetRangeVerified, it also allows an unsupported base-only primary to
+	// route to a verified-range mirror. Defaults to false so genuine missing
+	// keys return ErrNotFound immediately.
 	FallbackOnNotFound bool
 
 	// Now overrides time.Now for deterministic tests.
@@ -515,7 +517,13 @@ func (f *FailoverBackend) tryPrimaryGetRange(ctx context.Context, key string, of
 
 // GetRangeVerified reads a verified byte range from primary, failing over to
 // fallback on primary transient/AZ errors unless ctx requires primary-only
-// reads (e.g. staging). On failover, expectedSize is still strictly verified
+// reads (e.g. staging). It requires a routing-safe VerifiedRangeBackend on the
+// selected route and returns errors.ErrUnsupported for base-only replicas
+// (non-atomic Stat+GetRange fallback is disabled). When FallbackOnNotFound is
+// enabled, an unsupported primary routes to a verified mirror. Callers needing
+// verified reads over base-only replicas should migrate to a routing-safe
+// verifier or use CachedRangeReaderAt, which validates bytes via full SHA-256
+// digest verification. On failover, expectedSize is still strictly verified
 // while expectedETag and the returned fallback ETag are cleared because
 // mirrored objects in S3 Express and S3 Standard may carry distinct ETags for
 // identical content-addressed bytes.

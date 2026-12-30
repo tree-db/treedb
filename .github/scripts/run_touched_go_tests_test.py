@@ -824,11 +824,19 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
             [s.name for s in run_touched_go_tests.parse_go_test_functions(src)],
             ["TestEmptyResults"],
         )
-        # Verify empty-result-list test is actually executed (not compile-only) and fails.
+        # Verify empty-result-list test is actually executed (not compile-only) and
+        # runs to its t.Fatal failure (keep Testé out of the executed Go package so
+        # `go vet` does not fail the build before TestEmptyResults runs).
+        exec_src = '''package sample
+
+import "testing"
+
+func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
+'''
         with tempfile.TemporaryDirectory() as tmp:
             _init_repo(tmp)
             _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
-            _write(tmp, "pkg/empty_res_test.go", src)
+            _write(tmp, "pkg/empty_res_test.go", exec_src)
             _git(tmp, "add", "-A")
             _git(tmp, "commit", "-m", "init")
             base_sha = _git(tmp, "rev-parse", "HEAD")
@@ -837,7 +845,7 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
             _write(
                 tmp,
                 "pkg/empty_res_test.go",
-                src.replace("must run and fail", "must run and fail v2"),
+                exec_src.replace("must run and fail", "must run and fail v2"),
             )
             _git(tmp, "add", "-A")
             _git(tmp, "commit", "-m", "edit empty-result-list test")

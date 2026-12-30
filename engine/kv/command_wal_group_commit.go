@@ -549,6 +549,7 @@ func (tdb *DB) unlockPublicCommandWALNativeWaveGates() {
 func (tdb *DB) registerPublicCommandWALNativeWave(
 	comps []*nativePublicCommandWALCompletion,
 	members []backenddb.NativeCommandWALWaveMember,
+	acquireGuard func() (*backenddb.CommandWALStagingGuardV1, error),
 ) (assignedCount int, unlock func(), err error) {
 	cancelRemainingSpares := func() error {
 		var cerr error
@@ -664,18 +665,18 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		}
 	}()
 
-	useVectored := len(members) >= 2 && members[0].Intent != nil && members[0].AcquireGuard != nil
+	useVectored := acquireGuard != nil && len(members) >= 2 && members[0].Intent != nil && members[0].SharesGuard
 	if useVectored {
 		durableHomogeneous := comps[0].durable
 		for i := 1; i < len(members); i++ {
-			if members[i].Intent == nil || members[i].AcquireGuard == nil || comps[i].durable != durableHomogeneous {
+			if members[i].Intent == nil || !members[i].SharesGuard || comps[i].durable != durableHomogeneous {
 				useVectored = false
 				break
 			}
 		}
 	}
 	if useVectored {
-		sharedGuard, acqErr := members[0].AcquireGuard()
+		sharedGuard, acqErr := acquireGuard()
 		if acqErr != nil {
 			returned = true
 			return 0, unlockFn, acqErr

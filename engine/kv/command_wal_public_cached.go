@@ -2028,9 +2028,19 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 	return err
 }
 
-var _ db.NativeCommandWALWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
+var (
+	_ db.NativeCommandWALWaveCompletion         = (*nativePublicCommandWALCompletion)(nil)
+	_ db.NativeCommandWALVectoredWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
+)
 
 func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members []db.NativeCommandWALWaveMember) (int, func(), error) {
+	return c.RegisterNativeCommandWALWaveWithGuard(members, nil)
+}
+
+func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWaveWithGuard(
+	members []db.NativeCommandWALWaveMember,
+	acquireGuard func() (*db.CommandWALStagingGuardV1, error),
+) (int, func(), error) {
 	if c == nil || c.db == nil || !c.db.commandWALCached || c.db.backend == nil || len(members) == 0 {
 		return 0, nil, ErrClosed
 	}
@@ -2054,7 +2064,7 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members 
 		}
 		comps[i] = mc
 	}
-	return tdb.registerPublicCommandWALNativeWave(comps, members)
+	return tdb.registerPublicCommandWALNativeWave(comps, members, acquireGuard)
 }
 func (c *nativePublicCommandWALCompletion) NativeCommandWALTicket() uint64 {
 	if c == nil {

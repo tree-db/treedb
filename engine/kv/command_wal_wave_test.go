@@ -95,6 +95,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		const badM = 4
 		badComps := make([]backenddb.NativeCommandWALCompletion, badM)
 		badMembers := make([]backenddb.NativeCommandWALWaveMember, badM)
+		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard, nil
+		}
 		for i := 0; i < badM; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -108,12 +111,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("bad-%d", i), 64)
 			badComps[i] = c
 			badMembers[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				AcquireGuard: func() (*backenddb.CommandWALStagingGuardV1, error) {
-					return guard, nil
-				},
-				Intent: intent,
-				Spare:  sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame should not run on non-fallback validation error")
 					return 0, nil
@@ -126,8 +127,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 		recordTestAcceptedRange(t, prefix, preRng.First, preRng.Last)
 
-		waveComp := badComps[0].(backenddb.NativeCommandWALWaveCompletion)
-		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(badMembers)
+		waveComp := badComps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(badMembers, acquireGuard)
 		releaseGuard()
 		if unlock != nil {
 			unlock()
@@ -202,10 +203,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion:   c,
-				AcquireGuard: acquireGuard,
-				Intent:       intent,
-				Spare:        sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
 					if rerr != nil {
 						return fmt.Errorf("unexpected append err for member %d: %w", idx, rerr)
@@ -219,8 +220,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 				},
 			}
 		}
-		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
-		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
 		waveUnlock := unlock
 		releaseWave := func() {
 			releaseGuard()
@@ -393,9 +394,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion:   c,
-				AcquireGuard: acquireGuard,
-				Intent:       intent,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
 				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
 					if rerr != nil {
 						return rerr
@@ -409,8 +410,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 				},
 			}
 		}
-		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
-		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
 		waveUnlock := unlock
 		releaseWave := func() {
 			releaseGuard()
@@ -497,10 +498,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion:   c,
-				AcquireGuard: acquireGuard,
-				Intent:       intent,
-				Spare:        sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				RecordAssigned: func(backenddb.CommandWALLSNRange, error) error {
 					calls++
 					if idx == 2 {
@@ -514,8 +515,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 				},
 			}
 		}
-		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
-		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
 		releaseGuard()
 		if unlock != nil {
 			unlock()
@@ -606,10 +607,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			intent := makeKVWaveIntent(t, b1, fmt.Sprintf("xdb-%d", i), 64)
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion:   c,
-				AcquireGuard: acquireGuard2,
-				Intent:       intent,
-				Spare:        sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame must not run on cross-DB guard mismatch")
 					return 0, nil
@@ -617,8 +618,8 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			}
 		}
 
-		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
-		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard2)
 		if unlock != nil {
 			unlock()
 		}
@@ -680,19 +681,22 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("acq-err-%d", i), 64)
 			errComps[i] = c
 			errMembers[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				AcquireGuard: func() (*backenddb.CommandWALStagingGuardV1, error) {
-					return nil, acqErr
-				},
-				Intent: intent,
-				Spare:  sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame must not run on AcquireGuard error")
 					return 0, nil
 				},
 			}
 		}
-		assigned, unlock, err := errComps[0].(backenddb.NativeCommandWALWaveCompletion).RegisterNativeCommandWALWave(errMembers)
+		assigned, unlock, err := errComps[0].(backenddb.NativeCommandWALVectoredWaveCompletion).RegisterNativeCommandWALWaveWithGuard(
+			errMembers,
+			func() (*backenddb.CommandWALStagingGuardV1, error) {
+				return nil, acqErr
+			},
+		)
 		if unlock != nil {
 			unlock()
 		}
@@ -736,10 +740,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion:   c,
-				AcquireGuard: acquire,
-				Intent:       intent,
-				Spare:        sp,
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: true,
+				Spare:       sp,
 				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
 					if rerr != nil {
 						return rerr
@@ -753,7 +757,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 				},
 			}
 		}
-		assigned, unlock, err = comps[0].(backenddb.NativeCommandWALWaveCompletion).RegisterNativeCommandWALWave(members)
+		assigned, unlock, err = comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion).RegisterNativeCommandWALWaveWithGuard(members, acquire)
 		waveUnlock := unlock
 		releaseWave := func() {
 			if heldGuard != nil {
@@ -786,6 +790,95 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			res, cerr := comps[i].CompleteNativeCommandWAL(nil)
 			if cerr != nil || !res.PhysicalCompleted {
 				t.Fatalf("CompleteNativeCommandWAL[%d]: res=%+v err=%v", i, res, cerr)
+			}
+		}
+	})
+
+	t.Run("missing_shares_guard_falls_back_sequential", func(t *testing.T) {
+		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 64 << 20
+		opts.ValueLog.PointerThreshold = 1 << 30
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = database.Close() }()
+
+		backend, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		prefix, _, err := backend.PrivateCOWAcceptedPrefix(database.txnOwner)
+		if err != nil {
+			t.Fatalf("PrivateCOWAcceptedPrefix: %v", err)
+		}
+		guard, err := backend.LockPrivateCOWStagingGuard(database.txnOwner)
+		if err != nil {
+			t.Fatalf("LockPrivateCOWStagingGuard: %v", err)
+		}
+		guardReleased := false
+		releaseGuard := func() {
+			if !guardReleased {
+				guardReleased = true
+				guard.Release()
+			}
+		}
+		defer releaseGuard()
+
+		const m = 2
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		fbCalls := 0
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			sp, err := prefix.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("nog-%d", i), 64)
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion:  c,
+				Intent:      intent,
+				SharesGuard: i == 0, // member 1 does NOT declare shared guard membership
+				Spare:       sp,
+				AppendFrame: func(bool) (uint64, error) {
+					fbCalls++
+					r, err := guard.AppendNativeWaveParticipant(intent, true, false)
+					return r.First, err
+				},
+			}
+		}
+		assigned, unlock, err := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion).RegisterNativeCommandWALWaveWithGuard(
+			members,
+			func() (*backenddb.CommandWALStagingGuardV1, error) {
+				t.Fatalf("acquireGuard must NOT be called when member lacks SharesGuard membership")
+				return nil, nil
+			},
+		)
+		waveUnlock := unlock
+		releaseWave := func() {
+			releaseGuard()
+			if waveUnlock != nil {
+				fn := waveUnlock
+				waveUnlock = nil
+				fn()
+			}
+		}
+		defer releaseWave()
+		if err != nil || assigned != m || fbCalls != m {
+			t.Fatalf("expected sequential fallback: assigned=%d fbCalls=%d err=%v", assigned, fbCalls, err)
+		}
+		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
+		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
+		releaseWave()
+		for i := 0; i < m; i++ {
+			if _, cerr := comps[i].CompleteNativeCommandWAL(nil); cerr != nil {
+				t.Fatalf("CompleteNativeCommandWAL[%d]: %v", i, cerr)
 			}
 		}
 	})
@@ -850,10 +943,10 @@ func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *tes
 		intent := makeKVWaveIntent(t, backend, fmt.Sprintf("poison-%d", i), 64)
 		comps[i] = c
 		members[i] = backenddb.NativeCommandWALWaveMember{
-			Completion:   c,
-			AcquireGuard: acquireGuard,
-			Intent:       intent,
-			Spare:        sp,
+			Completion:  c,
+			Intent:      intent,
+			SharesGuard: true,
+			Spare:       sp,
 			AppendFrame: func(bool) (uint64, error) {
 				t.Fatalf("AppendFrame must not run")
 				return 0, nil
@@ -861,8 +954,8 @@ func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *tes
 		}
 	}
 
-	waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
-	assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+	waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+	assigned, unlock, err := waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
 	if unlock != nil {
 		unlock()
 	}
@@ -985,13 +1078,22 @@ func BenchmarkNativeWaveCommandWALAppend(b *testing.B) {
 							},
 						}
 						if mode == "vectored" {
-							members[i].AcquireGuard = acquireGuard
 							members[i].Intent = intent
+							members[i].SharesGuard = true
 						}
 					}
-					waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
 					b.StartTimer()
-					assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+					var (
+						assigned int
+						unlock   func()
+					)
+					if mode == "vectored" {
+						waveComp := comps[0].(backenddb.NativeCommandWALVectoredWaveCompletion)
+						assigned, unlock, err = waveComp.RegisterNativeCommandWALWaveWithGuard(members, acquireGuard)
+					} else {
+						waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
+						assigned, unlock, err = waveComp.RegisterNativeCommandWALWave(members)
+					}
 					if unlock != nil {
 						unlock()
 					}

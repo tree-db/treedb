@@ -435,6 +435,9 @@ func TestShardedLatestIndexPreparedParallelLargeDirect(t *testing.T) {
 			h.bulkChunks = nil
 
 			ns := Namespace{Kind: CollectionNamespace, Collection: 9, Domain: 2, Interpretation: 1}
+			// Pre-intern ns so IndexPreparedParallel takes the parallel shard path
+			// instead of falling back to serial Install for a brand-new namespace.
+			h.internNamespace(ns)
 			effs := make([]Effect, nPoints)
 			for i := 0; i < nPoints; i++ {
 				k := make([]byte, 16)
@@ -657,6 +660,99 @@ func TestShardedLatestSkewedShardConversionNoPrematureEviction(t *testing.T) {
 		t.Fatalf("post-conversion IndexPreparedParallel failed: %v", err)
 	}
 	verifyHistoryInvariants(t, h)
+}
+
+func TestShardedLatestIndexPreparedParallelNamespaceSaturationParity(t *testing.T) {
+	// At nsTableCap(n) == latestNSMask (32767), an uninterned namespace in a
+	// batch triggers namespace compaction and FIFO eviction. Because
+	// IndexPreparedParallel uses a read-only lookupNamespace pre-pass and falls
+	// back directly to serial Install, both histories must match identically.
+	const ringSize = 65536
+	const maxBytes = 128 << 20
+	nsCap := nsTableCap(ringSize) // latestNSMask (32767)
+
+	hSerial, err := New(ringSize, maxBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hSerial.Close()
+	hPar, err := New(ringSize, maxBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hPar.Close()
+	hPar.seed = hSerial.seed
+
+	nsFor := func(id uint64) Namespace {
+		return Namespace{Kind: CollectionNamespace, Collection: id, Domain: 1, Interpretation: 1}
+	}
+
+	var eff [1]Effect
+	key := []byte("ns-sat-k")
+	for seq := uint64(1); seq <= uint64(nsCap); seq++ {
+		eff[0] = Effect{Namespace: nsFor(seq), Kind: PointEffect, Key: key}
+		pS, errS := hSerial.PrepareEffects(nil, nil, false, eff[:])
+		if errS != nil || !hSerial.Install(pS, seq) {
+			t.Fatalf("serial prefill seq=%d: %v", seq, errS)
+		}
+		pP, errP := hPar.PrepareEffects(nil, nil, false, eff[:])
+		if errP != nil || !hPar.Install(pP, seq) {
+			t.Fatalf("par prefill seq=%d: %v", seq, errP)
+		}
+	}
+	if hSerial.nsLen != nsCap || hPar.nsLen != nsCap {
+		t.Fatalf("expected saturated ns tables: serial=%d par=%d want=%d", hSerial.nsLen, hPar.nsLen, nsCap)
+	}
+
+	// Point 0 refreshes namespace 1 (whose prior record sits in the first
+	// eviction chunk); point 1 introduces a brand-new uninterned namespace.
+	nextSeq := uint64(nsCap + 1)
+	batchEff := []Effect{
+		{Namespace: nsFor(1), Kind: PointEffect, Key: []byte("refresh-ns-1")},
+		{Namespace: nsFor(uint64(nsCap + 1)), Kind: PointEffect, Key: []byte("new-ns")},
+	}
+	pS, err := hSerial.PrepareEffects(nil, nil, false, batchEff)
+	if err != nil || !hSerial.Install(pS, nextSeq) {
+		t.Fatalf("serial install: %v", err)
+	}
+	pP, err := hPar.PrepareEffects(nil, nil, false, batchEff)
+	if err != nil || !hPar.IndexPreparedParallel(pP, nextSeq, testParallelRunner) {
+		t.Fatalf("parallel install: %v", err)
+	}
+
+	cntS, bytesS, floorS := hSerial.State()
+	cntP, bytesP, floorP := hPar.State()
+	if cntS != cntP || bytesS != bytesP || floorS != floorP {
+		t.Fatalf("state mismatch: serial=(%d,%d,%d) par=(%d,%d,%d)", cntS, bytesS, floorS, cntP, bytesP, floorP)
+	}
+	if floorS == 0 {
+		t.Fatal("expected namespace saturation eviction to advance floor")
+	}
+	if hSerial.nsLen != hPar.nsLen || hSerial.nsCompactions != hPar.nsCompactions {
+		t.Fatalf("ns metadata mismatch: serial=(len=%d,comp=%d) par=(len=%d,comp=%d)",
+			hSerial.nsLen, hSerial.nsCompactions, hPar.nsLen, hPar.nsCompactions)
+	}
+	for _, probe := range []struct {
+		ns  Namespace
+		key []byte
+	}{
+		{nsFor(1), []byte("refresh-ns-1")},
+		{nsFor(uint64(nsCap + 1)), []byte("new-ns")},
+		{nsFor(uint64(nsCap)), key},
+		{nsFor(floorS + 1), key},
+	} {
+		if hSerial.PointChangedIn(floorS, probe.ns, probe.key) != hPar.PointChangedIn(floorS, probe.ns, probe.key) {
+			t.Fatalf("lookup parity mismatch for ns=%+v key=%q", probe.ns, probe.key)
+		}
+	}
+	if !hPar.PointChangedIn(floorS, nsFor(1), []byte("refresh-ns-1")) {
+		t.Fatal("refreshed namespace 1 missing after saturation fallback")
+	}
+	if !hPar.PointChangedIn(floorS, nsFor(uint64(nsCap+1)), []byte("new-ns")) {
+		t.Fatal("new namespace missing after saturation fallback")
+	}
+	verifyHistoryInvariants(t, hSerial)
+	verifyHistoryInvariants(t, hPar)
 }
 
 func BenchmarkTxnHistoryShardedOps(b *testing.B) {

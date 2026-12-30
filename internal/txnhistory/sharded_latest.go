@@ -223,10 +223,6 @@ func (j *History) IndexPreparedParallel(p Prepared, seq uint64, run ParallelRunn
 		return j.Install(p, seq)
 	}
 
-	if j.count > 0 && (j.logicalCount+totalEffects > len(j.records) || j.count+totalEffects > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes) {
-		j.evictForInstall(totalEffects, totalEffects, j.pending.bytes, false)
-	}
-
 	pb := j.pending.prebuilt
 	compact := pb != nil && pb.compactPoints != nil
 
@@ -260,43 +256,40 @@ func (j *History) IndexPreparedParallel(p Prepared, seq uint64, run ParallelRunn
 	shardCap := int(shardMask) + 1
 	var shardCounts [latestShardCount]uint32
 
-	// Serial pre-pass: intern namespaces before writing records (internNamespace
-	// may compact namespaces or evict oldest FIFO records when saturated).
-	// If compaction ran mid-pass, re-encode items so every tagHomeNS carries the
-	// post-compaction nsID.
-	for attempt := 0; ; attempt++ {
-		clear(shardCounts[:])
-		compBefore := j.nsCompactions
-		var cachedNS Namespace
-		var cachedNSID uint16
-		var cachedNSHash uint64
-		hasCachedNS := false
-		for idx := 0; idx < pointCount; idx++ {
-			var e effect
-			if compact {
-				e = pb.effectAt(idx)
-			} else {
-				e = j.pending.effects[idx]
-			}
-			if !hasCachedNS || e.namespace != cachedNS {
-				cachedNS = e.namespace
-				cachedNSID, cachedNSHash = j.internNamespace(e.namespace)
-				hasCachedNS = true
-			}
-			fullHash := maphash.String(j.seed, e.key) ^ cachedNSHash
-			globalHome := uint32(fullHash) & indexMask
-			shardIdx := globalHome >> shardShift
-			shardCounts[shardIdx]++
-			items[idx] = latestParallelItem{
-				tagHomeNS: packLatestTagHomeNS(globalHome, fullHash, cachedNSID),
-			}
+	// Read-only namespace pre-pass before any eviction: if any point introduces
+	// an uninterned namespace, fall back directly to serial Install so
+	// namespace compaction and FIFO eviction execute in exact serial order.
+	var cachedNS Namespace
+	var cachedNSID uint16
+	var cachedNSHash uint64
+	hasCachedNS := false
+	for idx := 0; idx < pointCount; idx++ {
+		var e effect
+		if compact {
+			e = pb.effectAt(idx)
+		} else {
+			e = j.pending.effects[idx]
 		}
-		if j.nsCompactions == compBefore {
-			break
+		if !hasCachedNS || e.namespace != cachedNS {
+			var ok bool
+			cachedNS = e.namespace
+			cachedNSID, cachedNSHash, ok = j.lookupNamespace(e.namespace)
+			if !ok {
+				return j.Install(p, seq)
+			}
+			hasCachedNS = true
 		}
-		if attempt >= 1 {
-			return j.Install(p, seq)
+		fullHash := maphash.String(j.seed, e.key) ^ cachedNSHash
+		globalHome := uint32(fullHash) & indexMask
+		shardIdx := globalHome >> shardShift
+		shardCounts[shardIdx]++
+		items[idx] = latestParallelItem{
+			tagHomeNS: packLatestTagHomeNS(globalHome, fullHash, cachedNSID),
 		}
+	}
+
+	if j.count > 0 && (j.logicalCount+totalEffects > len(j.records) || j.count+totalEffects > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes) {
+		j.evictForInstall(totalEffects, totalEffects, j.pending.bytes, false)
 	}
 
 	// Never speculatively evict based on the conservative count+shardCounts

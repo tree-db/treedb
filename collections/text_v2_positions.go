@@ -821,15 +821,31 @@ func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *t
 		flatStart := int(partition.flatStart)
 		flatEnd := flatStart + int(partition.flatCount)
 		slice := v.flat[flatStart:flatEnd]
+		extraFieldWords := 0
+		var inlineProbe textV2SearchPostingValue
+		for _, c := range slice {
+			if c.flags&textV2PosFlagMultiField != 0 {
+				if fc := int(v.fieldArena[int(c.payload)]); fc > len(inlineProbe.inlineFields) {
+					extraFieldWords += fc
+				}
+			}
+		}
+		var fieldCopy []uint32
+		if extraFieldWords > 0 {
+			// Allocate one spill-owned buffer for all >4-field frequency slices
+			// so spilled map entries never alias v.fieldArena or create one heap
+			// allocation per posting.
+			fieldCopy = make([]uint32, 0, extraFieldWords)
+		}
 		firstMultiOff := len(v.fieldArena)
 		multiWords := 0
 		hasMulti := false
 		for _, c := range slice {
 			decoded := v.decodeCompact(c)
 			if len(decoded.fields) > 0 {
-				// Copy >4-field frequency slices out of v.fieldArena so spilled
-				// map entries never alias or retain the arena backing array.
-				decoded.fields = append([]uint32(nil), decoded.fields...)
+				start := len(fieldCopy)
+				fieldCopy = append(fieldCopy, decoded.fields...)
+				decoded.fields = fieldCopy[start:len(fieldCopy):len(fieldCopy)]
 			}
 			if c.flags&textV2PosFlagMultiField != 0 {
 				off := int(c.payload)

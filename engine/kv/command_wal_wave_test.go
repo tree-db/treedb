@@ -221,11 +221,18 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
 		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
-		if err != nil {
+		waveUnlock := unlock
+		releaseWave := func() {
 			releaseGuard()
-			if unlock != nil {
-				unlock()
+			if waveUnlock != nil {
+				fn := waveUnlock
+				waveUnlock = nil
+				fn()
 			}
+		}
+		defer releaseWave()
+		if err != nil {
+			releaseWave()
 			t.Fatalf("RegisterNativeCommandWALWave(m=%d): %v", m, err)
 		}
 		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
@@ -236,8 +243,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			}
 		}
 		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
-		releaseGuard()
-		unlock()
+		releaseWave()
 
 		if assigned != m {
 			t.Fatalf("assigned = %d, want %d", assigned, m)
@@ -405,17 +411,23 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
 		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
-		if err != nil {
+		waveUnlock := unlock
+		releaseWave := func() {
 			releaseGuard()
-			if unlock != nil {
-				unlock()
+			if waveUnlock != nil {
+				fn := waveUnlock
+				waveUnlock = nil
+				fn()
 			}
+		}
+		defer releaseWave()
+		if err != nil {
+			releaseWave()
 			t.Fatalf("RegisterNativeCommandWALWave(relaxed m=%d): %v", m, err)
 		}
 		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
 		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
-		releaseGuard()
-		unlock()
+		releaseWave()
 		if assigned != m {
 			t.Fatalf("assigned = %d, want %d", assigned, m)
 		}
@@ -742,19 +754,27 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			}
 		}
 		assigned, unlock, err = comps[0].(backenddb.NativeCommandWALWaveCompletion).RegisterNativeCommandWALWave(members)
-		if err != nil {
+		waveUnlock := unlock
+		releaseWave := func() {
 			if heldGuard != nil {
-				heldGuard.Release()
+				g := heldGuard
+				heldGuard = nil
+				g.Release()
 			}
-			if unlock != nil {
-				unlock()
+			if waveUnlock != nil {
+				fn := waveUnlock
+				waveUnlock = nil
+				fn()
 			}
+		}
+		defer releaseWave()
+		if err != nil {
+			releaseWave()
 			t.Fatalf("RegisterNativeCommandWALWave(AcquireGuard): %v", err)
 		}
 		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
 		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
-		heldGuard.Release()
-		unlock()
+		releaseWave()
 		if assigned != m || acqCalls != 1 {
 			t.Fatalf("assigned=%d acqCalls=%d, want %d and 1", assigned, acqCalls, m)
 		}

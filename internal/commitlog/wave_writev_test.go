@@ -535,12 +535,16 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		}
 
 		// (c) Accepted wave on bulkStream crossing ahead-start threshold triggers
-		//     bulk-return lookahead (maybeStartFixedWALAheadLocked).
+		//     bulk-return lookahead (maybeStartFixedWALAheadLocked), including when
+		//     ActiveBytes() < SegmentTargetBytes <= ActiveBytes()+lastTotal (no
+		//     double-counting of the final frame).
 		if !FixedWALCreationSupported() {
 			return
 		}
 		laDir := t.TempDir()
-		jLA := openStreamCommandJournalForTest(t, laDir, CommandJournalOptions{})
+		jLA := openStreamCommandJournalForTest(t, laDir, CommandJournalOptions{
+			SegmentTargetBytes: exactWave + 1,
+		})
 		defer func() {
 			jLA.mu.Lock()
 			if jLA.fixedAhead != nil {

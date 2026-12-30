@@ -412,6 +412,7 @@ type w10_5_WaveBridge struct {
 	wavePreLSNFail         error
 	wavePreLSNFailOnce     atomic.Bool
 	waveCalls              atomic.Int64
+	waveSawVectored        atomic.Bool
 	standaloneSpareCalls   atomic.Int64
 	standaloneNoSpareCalls atomic.Int64
 }
@@ -450,6 +451,9 @@ func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWithSpare(appendFrame func
 
 func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWave(members []backenddb.NativeCommandWALWaveMember) (int, func(), error) {
 	r.bridge.waveCalls.Add(1)
+	if len(members) > 0 && members[0].AcquireGuard != nil && members[0].Intent != nil {
+		r.bridge.waveSawVectored.Store(true)
+	}
 	r.bridge.mu.Lock()
 	unlocked := false
 	defer func() {
@@ -519,6 +523,7 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 		{name: "bridged_mid_step_c_panic", mode: "mid_panic"},
 		{name: "bridged_after_assign_panic", mode: "after_assign_panic"},
 		{name: "bridged_assigned0_fallback_preserves_barrier_spare", mode: "assigned0_spare_preserve"},
+		{name: "bridged_vectored_pre_lsn_reject_falls_back_standalone", mode: "vectored_pre_lsn_reject"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache, backend := nativeBridgeFixture(t, true)
@@ -551,6 +556,8 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 				}
 			case "assigned0_spare_preserve":
 				bridge.wavePreLSNFail = memtable.ErrCOWCapacity
+			case "vectored_pre_lsn_reject":
+				bridge.wavePreLSNFail = commitlog.ErrRecordTooLarge
 			}
 
 			const workers = 4
@@ -609,9 +616,12 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 				t.Fatal("expected RegisterNativeCommandWALWave to be called")
 			}
 
-			if tc.mode == "assigned0_spare_preserve" {
+			if tc.mode == "assigned0_spare_preserve" || tc.mode == "vectored_pre_lsn_reject" {
+				if tc.mode == "vectored_pre_lsn_reject" && !bridge.waveSawVectored.Load() {
+					t.Fatal("expected vectored wave (AcquireGuard != nil && Intent != nil)")
+				}
 				if cache.cowCombiner.poisoned.Load() {
-					t.Fatal("assignedCount==0 ErrCOWCapacity must NOT poison combiner")
+					t.Fatalf("assignedCount==0 %v must NOT poison combiner", bridge.wavePreLSNFail)
 				}
 				for i := 0; i < workers; i++ {
 					if errs[i] != nil || !results[i].LogicalInstalled || !results[i].Assigned || results[i].Uncertain {

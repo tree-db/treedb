@@ -2428,7 +2428,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			waveMembersActive = 0
 			cancelNewlyReserved()
-			if !scratch.activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
+			if allowVectored || (!scratch.activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity)) {
 				failPreLSNFallback()
 				return
 			}

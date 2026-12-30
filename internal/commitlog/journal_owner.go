@@ -2135,7 +2135,7 @@ func (j *CommandJournal) AppendCommandWaveV2(
 			}, err
 		}
 	}
-	if lastTotal := frameSizes[len(frameSizes)-1]; j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+lastTotal < j.segmentTargetBytes {
+	if lastTotal := frameSizes[len(frameSizes)-1]; j.segmentTargetBytes <= 0 || j.writer.ActiveBytes() < j.segmentTargetBytes {
 		lastRelaxed := plans[len(plans)-1].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
 		if err := j.maybeStartFixedWALAheadLocked(lastTotal, lastRelaxed); err != nil {
 			err = j.writer.poisonCommandBuffer(err)

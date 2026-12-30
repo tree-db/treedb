@@ -963,14 +963,19 @@ def execute_plans(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                 )
-                output_lines: list[str] = []
+                skipped: list[str] = []
+                seen_skipped: set[str] = set()
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     sys.stdout.write(line)
                     sys.stdout.flush()
-                    output_lines.append(line)
+                    m = SKIP_LINE_RE.match(line)
+                    if m:
+                        name = m.group(1)
+                        if name not in seen_skipped:
+                            seen_skipped.add(name)
+                            skipped.append(name)
                 rc = proc.wait()
-                skipped = parse_skipped_tests("".join(output_lines))
                 if skipped:
                     _report_short_skips(plan.module_dir, plan.package, skipped, run_regex)
                 if rc != 0:

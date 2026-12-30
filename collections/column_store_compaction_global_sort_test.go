@@ -2661,6 +2661,7 @@ func TestGlobalSortMergeExternalFanInAndFDBudget(t *testing.T) {
 		1<<20,
 		2,
 		blockedLimiter,
+		false,
 		nil,
 		func(*compactBucketRowView, *compactBucketBatchScratch) error { return nil },
 	)
@@ -2736,6 +2737,16 @@ func TestDetectGlobalSortCgroupMemoryLimitBytes_MountInfoSubtree(t *testing.T) {
 	}
 	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v1Subtree)); got != 3<<30 {
 		t.Fatalf("v1 escaped subtree limit=%d want %d (3 GiB)", got, int64(3<<30))
+	}
+
+	// Subtree cgroup v2 mount whose escaped root name ends in a trailing space (\040).
+	v2TrailingSpace := map[string]string{
+		"/proc/self/mountinfo":      "42 29 0:26 /tenant\\040 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":         "0::/tenant \n",
+		"/sys/fs/cgroup/memory.max": "5368709120\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2TrailingSpace)); got != 5<<30 {
+		t.Fatalf("v2 trailing-space subtree limit=%d want %d (5 GiB)", got, int64(5<<30))
 	}
 
 	// Fallback when /proc/self/mountinfo is unavailable still resolves root-/ cgroup v2 hierarchy.
@@ -2857,5 +2868,171 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 	}
 	if !sawDistinctMergeBucket {
 		t.Fatalf("expected zero-run fast path to spill into external run merge when input+emitScratch exceeds memBudget")
+	}
+
+	// 5. Sorted output slice with skewed string payload does NOT prorate string bytes
+	// by row count and charges full-dictionary remap scratch (usedCodes/used/packedLens/bucketToFinal).
+	strCols := []ColumnStoreColumn{
+		{Name: "s", Path: "s", ValueType: ColumnStoreValueString},
+	}
+	skewBucket := newCompactSortBucket(strCols, 100)
+	skewBucket.cols[0].strDict.init()
+	bigStr := strings.Repeat("x", 64<<10)
+	for i := 0; i < 100; i++ {
+		if len(skewBucket.idOffsets) == 0 {
+			skewBucket.idOffsets = append(skewBucket.idOffsets, 0)
+		}
+		id := fmt.Sprintf("k-%03d", i)
+		skewBucket.idArena = append(skewBucket.idArena, id...)
+		skewBucket.idOffsets = append(skewBucket.idOffsets, uint32(len(skewBucket.idArena)))
+		s := fmt.Sprintf("s%02d", i)
+		if i == 0 {
+			s = bigStr
+		}
+		code, _, err := skewBucket.cols[0].strDict.intern([]byte(s))
+		if err != nil {
+			t.Fatalf("intern string: %v", err)
+		}
+		skewBucket.cols[0].codes = append(skewBucket.cols[0].codes, code)
+		skewBucket.rows++
+	}
+	skewBucket.recomputeEstimatedBytes()
+	skewSliceEst := estimateCompactSortBucketEmitStagingBytes(skewBucket, 1, false)
+	minExpected := int64(len(skewBucket.cols[0].strDict.arena)) + int64(skewBucket.cols[0].strDict.count())*17
+	if skewSliceEst < minExpected {
+		t.Fatalf("skewed sorted 1-row slice emitEst=%d want >= %d (full string arena + dict scratch)", skewSliceEst, minExpected)
+	}
+
+	// 6. Reused spill worker curBucket charges retained capacityBytes() (not just estimatedBytes())
+	// in the zero-run fast path after processing a larger bucket.
+	reuseDir := t.TempDir()
+	bigSpillPath := filepath.Join(reuseDir, "bucket_big.spill")
+	bigBucket := makeBucket(2048)
+	bigOrder := make([]uint32, bigBucket.rows)
+	for i := range bigOrder {
+		bigOrder[i] = uint32(i)
+	}
+	if err := writeSortedExternalRunFile(bigSpillPath, bigBucket, bigOrder, bigBucket.rows, &encScratch); err != nil {
+		t.Fatalf("write big spill bucket: %v", err)
+	}
+	smallSpillPath := filepath.Join(reuseDir, "bucket_small.spill")
+	smallBucket := makeBucket(64)
+	smallOrder := make([]uint32, smallBucket.rows)
+	for i := range smallOrder {
+		smallOrder[i] = uint32(i)
+	}
+	if err := writeSortedExternalRunFile(smallSpillPath, smallBucket, smallOrder, smallBucket.rows, &encScratch); err != nil {
+		t.Fatalf("write small spill bucket: %v", err)
+	}
+	reuseWS := newGlobalSortBucketWorkerState(cols)
+	// First bucket grows reuseWS.curBucket retained capacity.
+	if err := processSpillBucketBounded(
+		context.Background(),
+		bigSpillPath,
+		reuseDir,
+		0,
+		cols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		2048,
+		10000,
+		16<<20,
+		bigBucket.rows,
+		4,
+		nil,
+		false,
+		reuseWS,
+		func(*compactBucketRowView, *compactBucketBatchScratch) error { return nil },
+	); err != nil {
+		t.Fatalf("process big spill bucket: %v", err)
+	}
+	retainedAfterBig := reuseWS.curBucket.capacityBytes()
+	smallEmit := estimateCompactSortBucketEmitStagingBytes(smallBucket, smallBucket.rows, false)
+	// Budget holds small estimatedBytes()+smallEmit, but NOT retainedAfterBig+smallEmit.
+	if retainedAfterBig <= smallBucket.estimatedBytes() {
+		t.Fatalf("expected retained capacity %d > small estimatedBytes %d", retainedAfterBig, smallBucket.estimatedBytes())
+	}
+	capTightBudget := retainedAfterBig + smallEmit/2
+	var smallSpilled bool
+	var smallEmittedRows int
+	if err := processSpillBucketBounded(
+		context.Background(),
+		smallSpillPath,
+		reuseDir,
+		1,
+		cols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		64,
+		10000,
+		capTightBudget,
+		smallBucket.rows,
+		4,
+		nil,
+		false,
+		reuseWS,
+		func(view *compactBucketRowView, _ *compactBucketBatchScratch) error {
+			smallEmittedRows += view.Len()
+			if view.bucket != reuseWS.curBucket || view.order != nil {
+				smallSpilled = true
+			}
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("process small spill bucket: %v", err)
+	}
+	if smallEmittedRows != smallBucket.rows {
+		t.Fatalf("smallEmittedRows=%d want %d", smallEmittedRows, smallBucket.rows)
+	}
+	if !smallSpilled {
+		t.Fatalf("expected small bucket with large retained curBucket capacity (%d) to spill under budget %d", retainedAfterBig, capTightBudget)
+	}
+	if reuseWS.curBucket != nil {
+		t.Fatalf("expected curBucket to be released before entering external merge")
+	}
+
+	// 7. mergeSortedExternalRunsToParts flushes early when outBucket+emitScratch approaches memBudget.
+	mergeDir := t.TempDir()
+	mergeRunPath := filepath.Join(mergeDir, "run_0000.spill")
+	if err := writeSortedExternalRunFile(mergeRunPath, srcBucket, order, srcBucket.rows, &encScratch); err != nil {
+		t.Fatalf("write merge run: %v", err)
+	}
+	var mergeCleanup []string
+	var mergeBatches int
+	var mergeTotalRows int
+	mergeWS := newGlobalSortBucketWorkerState(cols)
+	// Choose a budget well below targetRows (512) with declared output staging enabled.
+	if err := mergeSortedExternalRunsToParts(
+		context.Background(),
+		[]string{mergeRunPath},
+		&mergeCleanup,
+		mergeDir,
+		0,
+		cols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		512,
+		512,
+		20<<10, // forces multiple smaller batches when declared emit staging is charged
+		4,
+		nil,
+		true,
+		mergeWS,
+		func(view *compactBucketRowView, _ *compactBucketBatchScratch) error {
+			mergeBatches++
+			mergeTotalRows += view.Len()
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("mergeSortedExternalRunsToParts: %v", err)
+	}
+	if mergeTotalRows != srcBucket.rows {
+		t.Fatalf("mergeTotalRows=%d want %d", mergeTotalRows, srcBucket.rows)
+	}
+	if mergeBatches < 2 {
+		t.Fatalf("expected external merge to flush early into >=2 batches under tight declared-emit budget, got %d", mergeBatches)
 	}
 }

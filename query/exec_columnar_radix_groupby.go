@@ -13527,7 +13527,7 @@ func (k *radixHoistedIntKey) readStrBytes(r int) ([]byte, bool) {
 		} else {
 			code = k.dictCodes[r]
 		}
-		if uint64(code)+1 >= uint64(len(k.dictOffsets)) {
+		if len(k.dictOffsets) < 2 || uint64(code) >= uint64(len(k.dictOffsets)-1) {
 			return nil, true
 		}
 		return k.dictArena[k.dictOffsets[code]:k.dictOffsets[code+1]], false
@@ -13674,7 +13674,7 @@ func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr
 		} else {
 			code = s.dictCodes[r]
 		}
-		if uint64(code) >= uint64(len(s.dictOffsets)-1) {
+		if len(s.dictOffsets) < 2 || uint64(code) >= uint64(len(s.dictOffsets)-1) {
 			return nil, "", false, 0, false, true
 		}
 		if uint64(code) < uint64(len(s.dictHashes)) {

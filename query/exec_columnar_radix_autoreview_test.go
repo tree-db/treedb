@@ -4708,5 +4708,30 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		if sharedExtra.Load() != 0 || sharedStore.phase1ScratchMem.Load() != 0 {
 			t.Fatalf("leaked shared mem after release: extra=%d scratch=%d", sharedExtra.Load(), sharedStore.phase1ScratchMem.Load())
 		}
+
+		// 5. Negative flat-dictionary code (-1) and empty dictOffsets must return
+		//    NULL cleanly without uint64(-1)+1 wraparound panic on dictOffsets[-1].
+		hoistedInt := &radixHoistedIntKey{
+			strKind:     1,
+			dictCodes:   []int64{-1, 0, 1},
+			dictArena:   []byte("ab"),
+			dictOffsets: []uint32{0, 2},
+		}
+		if b, isNull := hoistedInt.readStrBytes(0); !isNull || b != nil {
+			t.Fatalf("hoistedInt.readStrBytes(code=-1) = (%q, %v), want (nil, true)", string(b), isNull)
+		}
+		if b, isNull := hoistedInt.readStrBytes(1); isNull || string(b) != "ab" {
+			t.Fatalf("hoistedInt.readStrBytes(code=0) = (%q, %v), want (\"ab\", false)", string(b), isNull)
+		}
+		if b, isNull := hoistedInt.readStrBytes(2); !isNull || b != nil {
+			t.Fatalf("hoistedInt.readStrBytes(code=1 OOB) = (%q, %v), want (nil, true)", string(b), isNull)
+		}
+		hoistedEmpty := &radixHoistedIntKey{
+			strKind:   1,
+			dictCodes: []int64{-1, 0},
+		}
+		if b, isNull := hoistedEmpty.readStrBytes(0); !isNull || b != nil {
+			t.Fatalf("hoistedEmpty.readStrBytes(code=-1) = (%q, %v), want (nil, true)", string(b), isNull)
+		}
 	})
 }

@@ -186,41 +186,6 @@ func ordinalSetToU32Map(s *ordinalset.Set) map[uint32]struct{} {
 	return out
 }
 
-func ordinalSetFromU32Map(m map[uint32]struct{}) (*ordinalset.Set, error) {
-	if len(m) == 0 {
-		return ordinalset.Empty(), nil
-	}
-	var b ordinalset.Builder
-	for id := range m {
-		b.AddU32(id)
-	}
-	return b.Build()
-}
-
-func mergeU32SegmentMapsViaOrdinalSet(a, b map[uint32]struct{}) (map[uint32]struct{}, error) {
-	if len(a) == 0 && len(b) == 0 {
-		return make(map[uint32]struct{}), nil
-	}
-	sa, err := ordinalSetFromU32Map(a)
-	if err != nil {
-		return nil, err
-	}
-	defer ordinalset.ReleaseSet(sa)
-	sb, err := ordinalSetFromU32Map(b)
-	if err != nil {
-		return nil, err
-	}
-	defer ordinalset.ReleaseSet(sb)
-	merged := ordinalset.Or(nil, sa, sb)
-	defer ordinalset.ReleaseSet(merged)
-	out := make(map[uint32]struct{}, int(merged.Count()))
-	merged.ForEach(func(v uint64) bool {
-		out[uint32(v)] = struct{}{}
-		return true
-	})
-	return out, nil
-}
-
 type maintenanceReachabilityResult struct {
 	valueLogRefCounts                 map[uint32]uint64
 	countRecords                      valueLogRefCounts
@@ -813,9 +778,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return nil
 		}
 		if entry.leafFileIDs != nil && !entry.leafFileIDs.IsEmpty() {
-			if err := leafFileSet.mergeSet(entry.leafFileIDs); err != nil {
-				return err
-			}
+			entry.leafFileIDs.ForEach(func(v uint64) bool {
+				leafFileSet.add(uint32(v))
+				return true
+			})
 		}
 		entry.leafFilesRecorded = true
 		memo[pageID] = entry
@@ -992,6 +958,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 		entry := memoEntry{valueLogComplete: valueLogProjection, leafFilesRecorded: recordLeafFiles}
 		var entryLeafFiles u32SegmentSet
+		var hasEntryLeafFiles bool
 		defer entryLeafFiles.reset()
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
@@ -1082,6 +1049,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 						} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
 							entryLeafFiles.add(fileID)
+							hasEntryLeafFiles = true
 						}
 					}
 					return nil
@@ -1102,6 +1070,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								}
 							} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
 								entryLeafFiles.add(ptr.FileID)
+								hasEntryLeafFiles = true
 							}
 						}
 						if streamDirect {
@@ -1192,11 +1161,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return nil, nil
 		}
 		if useMemo {
-			taken, takeErr := entryLeafFiles.takeSet()
-			if takeErr != nil {
-				return nil, takeErr
+			if hasEntryLeafFiles {
+				taken, takeErr := entryLeafFiles.takeSet()
+				if takeErr != nil {
+					return nil, takeErr
+				}
+				entry.leafFileIDs = taken
 			}
-			entry.leafFileIDs = taken
 			memo[pageID] = entry
 		} else {
 			leafMemo[pageID] = entry.leafTotals

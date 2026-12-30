@@ -734,13 +734,10 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions, sta
 							}
 							return stats, err
 						}
-						merged, mergeErr := mergeU32SegmentMapsViaOrdinalSet(refs, recoverableReferenced)
-						if mergeErr != nil {
-							recoverableRoots.Release()
-							recoverableRoots = nil
-							return stats, mergeErr
+						referenced = refs
+						for fileID := range recoverableReferenced {
+							referenced[fileID] = struct{}{}
 						}
-						referenced = merged
 						scannedSeq = seq
 						runValueLogGCPostScanHook()
 						if opts.DryRun {
@@ -1024,11 +1021,12 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions, sta
 		if err != nil {
 			return stats, err
 		}
-		merged, mergeErr := mergeU32SegmentMapsViaOrdinalSet(referenced, recoverableReferenced)
-		if mergeErr != nil {
-			return stats, mergeErr
+		if referenced == nil {
+			referenced = make(map[uint32]struct{}, len(recoverableReferenced))
 		}
-		referenced = merged
+		for fileID := range recoverableReferenced {
+			referenced[fileID] = struct{}{}
+		}
 
 		if !opts.DryRun {
 			if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {

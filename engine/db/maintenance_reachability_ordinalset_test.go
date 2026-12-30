@@ -48,22 +48,6 @@ func TestMaintenanceReachability_OrdinalSetMultiRootParity(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("multi-root segment set mismatch: got=%d want=%d", len(got), len(want))
 	}
-
-	// Verify mergeU32SegmentMapsViaOrdinalSet preserves parity across lane boundaries
-	// without mutating input maps.
-	a := map[uint32]struct{}{1: {}, 7: {}, leafLaneBitU32 | 3: {}}
-	b := map[uint32]struct{}{7: {}, 42: {}, leafLaneBitU32 | 99: {}}
-	merged, err := mergeU32SegmentMapsViaOrdinalSet(a, b)
-	if err != nil {
-		t.Fatalf("mergeU32SegmentMapsViaOrdinalSet: %v", err)
-	}
-	if len(a) != 3 || len(b) != 3 {
-		t.Fatalf("input maps mutated: len(a)=%d len(b)=%d", len(a), len(b))
-	}
-	wantMerged := map[uint32]struct{}{1: {}, 7: {}, 42: {}, leafLaneBitU32 | 3: {}, leafLaneBitU32 | 99: {}}
-	if !reflect.DeepEqual(merged, wantMerged) {
-		t.Fatalf("merged=%v want=%v", merged, wantMerged)
-	}
 }
 
 func BenchmarkMaintenanceReachabilityMultiRootUnion(b *testing.B) {

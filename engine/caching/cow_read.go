@@ -338,30 +338,37 @@ func (s *Snapshot) buildCOWIteratorLocked(start, end []byte, reverse bool) (merg
 	} else {
 		owner := &cowPhysicalMergeIterator{
 			cowMergeIterator: cowMergeIterator{snapshot: s, lease: lease},
-			storage:          cowReadWorkspace{snapshot: s, budget: s.cowCache.budget, limits: s.cowCache.readLimits()},
+			storage:          cowReadWorkspace{snapshot: s, reclaimCache: s.cowCache, budget: s.cowCache.budget, limits: s.cowCache.readLimits()},
 		}
 		it = &owner.cowMergeIterator
 		it.workspace = &owner.storage
 	}
-	sources, err := s.cowIteratorSources(start, end, queue, count, empty, it, reverse)
+	openSources := func() ([]merging.IteratorSource, error) {
+		sources, err := s.cowIteratorSources(start, end, queue, count, empty, it, reverse)
+		if err != nil {
+			return nil, err
+		}
+		for i := range sources {
+			if err = sources[i].Iter.Error(); err != nil {
+				for j := range sources {
+					_ = sources[j].Iter.Close()
+				}
+				return nil, err
+			}
+		}
+		return sources, nil
+	}
+	reclaimGen := s.cowCache.reclaimGen()
+	sources, err := openSources()
+	if errors.Is(err, memtable.ErrCOWCapacity) && s.cowCache.releaseIdleWaveWorkersSince(reclaimGen) {
+		sources, err = openSources()
+	}
 	if err != nil {
 		it.workspace.close()
 		it.workspace = nil
 		it.snapshot = nil
 		lease.Close()
 		return nil, err
-	}
-	for i := range sources {
-		if err = sources[i].Iter.Error(); err != nil {
-			for j := range sources {
-				_ = sources[j].Iter.Close()
-			}
-			it.workspace.close()
-			it.workspace = nil
-			it.snapshot = nil
-			lease.Close()
-			return nil, err
-		}
 	}
 	if reverse {
 		it.Iterator = merging.NewReverseMergingIteratorWithFixedHeap(sources, start, end)

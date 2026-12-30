@@ -1426,3 +1426,139 @@ func TestCOWTxnOpenReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 		t.Fatalf("expected idle workers reclaimed during initOwnedCOWTxnWithOptions, got %+v", p)
 	}
 }
+
+func fillCOWBudgetToTargetFree(t *testing.T, budget *memtable.COWBudget, targetFree uint64) func() {
+	t.Helper()
+	maxInFlight := budget.Limits().MaxInFlightBytes
+	var fillers []memtable.COWExternalLease
+	for {
+		used := budget.Stats().ReservedBytes
+		if used >= maxInFlight {
+			break
+		}
+		free := maxInFlight - used
+		if free <= targetFree {
+			break
+		}
+		want := free - targetFree
+		if want > 1<<20 {
+			want = 1 << 20
+		}
+		if want > 1024 {
+			want -= want / 16
+		}
+		if want == 0 {
+			break
+		}
+		fl, ferr := budget.AcquireExternalValue(want)
+		if ferr != nil {
+			if want <= 256 {
+				break
+			}
+			want = 256
+			fl, ferr = budget.AcquireExternalValue(want)
+			if ferr != nil {
+				break
+			}
+		}
+		fillers = append(fillers, fl)
+	}
+	return func() {
+		for i := range fillers {
+			fillers[i].Close()
+		}
+	}
+}
+
+func TestCOWSnapshotIteratorAndFrozenMergeReclaimIdleWaveWorkersOnCapacity(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
+	t.Run("snapshot_iterator_reclaims_idle_workers", func(t *testing.T) {
+		cache, _ := nativeBridgeFixture(t, false)
+		defer func() { _ = cache.Close() }()
+		if err := cache.Set([]byte("it-k1"), []byte("v1")); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		cache.cow.runWave(4, 64, func(int) {})
+		p := cache.cow.waveWorkers.Load()
+		if p == nil || p.spawnedCount() == 0 {
+			t.Fatal("expected spawned wave workers")
+		}
+		// Leave headroom below the iterator+cursor charge so opening the
+		// iterator reclaims idle workers and succeeds on the pinned snapshot.
+		snap := cache.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		defer func() { _ = snap.Close() }()
+		releaseFillers := fillCOWBudgetToTargetFree(t, cache.cow.budget, 128)
+		defer releaseFillers()
+
+		it, err := snap.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator failed instead of reclaiming idle waveWorkers: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+		if !it.Valid() || string(it.Key()) != "it-k1" {
+			t.Fatalf("unexpected iterator state: valid=%v key=%q", it.Valid(), string(it.Key()))
+		}
+		if p := cache.cow.waveWorkers.Load(); p != nil {
+			t.Fatalf("expected idle waveWorkers reclaimed during Iterator(), got %+v", p)
+		}
+	})
+
+	t.Run("open_frozen_merge_reclaims_idle_workers", func(t *testing.T) {
+		cache, _ := nativeBridgeFixture(t, false)
+		defer func() { _ = cache.Close() }()
+		c := cache.cow
+
+		makeTable := func(k string) cowTable {
+			w, err := c.budget.NewNativeCOWWriter(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWWriter{}))))
+			if err != nil {
+				t.Fatalf("NewNativeCOWWriter: %v", err)
+			}
+			prep, err := w.Prepare([]memtable.COWMutation{{Key: []byte(k), Value: []byte("v"), Flags: node.FlagInline}}, memtable.COWPrepareOptions{})
+			if err != nil {
+				ret := w.Close()
+				ret.Drain()
+				t.Fatalf("Prepare: %v", err)
+			}
+			root := prep.Publish()
+			ret := w.Close()
+			ret.Drain()
+			return cowTable{root: root}
+		}
+		sources := []cowTable{makeTable("fm-a"), makeTable("fm-b")}
+		defer func() {
+			for i := range sources {
+				ret := sources[i].root.Release()
+				ret.Drain()
+			}
+		}()
+
+		c.runWave(4, 64, func(int) {})
+		p := c.waveWorkers.Load()
+		if p == nil || p.spawnedCount() == 0 {
+			t.Fatal("expected spawned wave workers")
+		}
+
+		// Fill budget down to 128B free so openCOWFrozenMerge must reclaim
+		// idle waveWorkers to admit the merge lease and both source cursors.
+		releaseFillers := fillCOWBudgetToTargetFree(t, c.budget, 128)
+		defer releaseFillers()
+
+		merge, err := openCOWFrozenMerge(c, sources)
+		if err != nil {
+			t.Fatalf("openCOWFrozenMerge failed: %v", err)
+		}
+		defer func() { _ = merge.close() }()
+		if merge.cursors == nil {
+			t.Fatal("expected openCOWFrozenMerge to reclaim idle workers instead of falling back")
+		}
+		if p := c.waveWorkers.Load(); p != nil {
+			t.Fatalf("expected idle waveWorkers reclaimed during openCOWFrozenMerge, got %+v", p)
+		}
+	})
+}

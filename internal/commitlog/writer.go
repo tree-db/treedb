@@ -264,6 +264,7 @@ type Writer struct {
 	dsyncUnsupported       bool
 	writebackHintOffset    int64
 	writtenFileBytes       int64
+	lastCompleteRecordEnd  int64
 	compress               bool
 	enc                    *zstd.Encoder
 	cipher                 *crypto.FrameCipher
@@ -526,6 +527,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		w.size = w.fixed.logical
 	} else {
 		w.writtenFileBytes = info.Size()
+		w.lastCompleteRecordEnd = info.Size()
 	}
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
@@ -1250,6 +1252,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	w.cleanEmptySynced = syncCurrent && size == 0
 	w.dirSyncPending = created && !syncCurrent && (state == nil || !syncPreparedParent)
 	w.writtenFileBytes = size
+	w.lastCompleteRecordEnd = size
 	w.writebackHintOffset = size
 	if state != nil && oldFixed == nil {
 		w.syncFn = syncWALData
@@ -1792,7 +1795,7 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 		return err
 	}
 	if err := w.flushStreamBufioWithRollback(); err != nil {
-		return err
+		return w.poisonCommandBuffer(err)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
@@ -1834,6 +1837,7 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 		return w.poisonCommandBuffer(err)
 	}
 	w.size += int64(segmentHeaderSize + plan.total)
+	w.lastCompleteRecordEnd = w.size
 	return nil
 }
 
@@ -1892,6 +1896,7 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 	}
 	w.cleanEmptySynced = false
 	w.size += totalBytes
+	w.lastCompleteRecordEnd = w.size
 	return nil
 }
 
@@ -2587,6 +2592,7 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 			return w.poisonCommandBuffer(err)
 		}
 		w.size += int64(segmentHeaderSize + size)
+		w.lastCompleteRecordEnd = w.size
 		return nil
 	}
 	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
@@ -2688,6 +2694,7 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	}
 	w.scratch = scratch[:0]
 	w.size += int64(segmentHeaderSize + size)
+	w.lastCompleteRecordEnd = w.size
 	return nil
 }
 
@@ -2726,6 +2733,7 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 			return w.poisonCommandBuffer(err)
 		}
 		w.size += int64(segmentHeaderSize + size)
+		w.lastCompleteRecordEnd = w.size
 		return nil
 	}
 	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
@@ -2865,6 +2873,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 				return w.poisonCommandBuffer(err)
 			}
 			w.size += int64(segmentHeaderSize) + int64(len(sealed))
+			w.lastCompleteRecordEnd = w.size
 			off = frameEnd
 		}
 		w.trimCommandBufferAfterFlush()
@@ -2896,30 +2905,26 @@ func (w *Writer) flushBufferedCommandFrames() error {
 		return w.poisonCommandBuffer(err)
 	}
 	w.size += int64(flushed)
+	w.lastCompleteRecordEnd = w.size
 	w.trimCommandBufferAfterFlush()
 	return nil
 }
 
 // flushStreamBufioWithRollback ensures the stream StoreID header (if needed)
-// and flushes w.bw. On error it rolls back uncommitted StoreID metadata and any
-// previously buffered (un-flushed) frame bytes from w.size so
-// poisonCommandBuffer truncates back to the last complete flushed boundary
-// instead of zero-extending a short write.
+// and flushes w.bw. On error it rolls back uncommitted StoreID metadata and
+// clamps w.size to w.lastCompleteRecordEnd so poisonCommandBuffer truncates
+// strictly back to the last complete on-disk record boundary even if bufio
+// previously auto-flushed a prefix of an in-progress record.
 func (w *Writer) flushStreamBufioWithRollback() error {
-	preStoreIDSize := w.size
 	preStoreIDWritten := w.streamStoreIDWritten
 	preStoreIDStreamBytes := w.streamWrittenBytes
-	preFlushBuffered := int64(w.bw.Buffered())
 	rollback := func() {
 		if !preStoreIDWritten && w.streamStoreIDWritten {
-			w.size = preStoreIDSize
 			w.streamWrittenBytes = preStoreIDStreamBytes
 			w.streamStoreIDWritten = false
 		}
-		if preFlushBuffered > 0 {
-			if target := max(int64(0), preStoreIDSize-preFlushBuffered); target < w.size {
-				w.size = target
-			}
+		if w.fixed == nil && w.lastCompleteRecordEnd < w.size {
+			w.size = w.lastCompleteRecordEnd
 		}
 	}
 	if err := w.ensureStreamStoreIDHeader(); err != nil {
@@ -2929,6 +2934,9 @@ func (w *Writer) flushStreamBufioWithRollback() error {
 	if err := w.bw.Flush(); err != nil {
 		rollback()
 		return err
+	}
+	if w.fixed == nil {
+		w.lastCompleteRecordEnd = w.size
 	}
 	return nil
 }
@@ -3056,6 +3064,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 			return err
 		}
 		w.size += int64(segmentHeaderSize) + int64(storedLen)
+		w.lastCompleteRecordEnd = w.size
 		return nil
 	}
 
@@ -3161,6 +3170,7 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 			return err
 		}
 		w.size += int64(segmentHeaderSize) + int64(storedLen)
+		w.lastCompleteRecordEnd = w.size
 		return nil
 	}
 
@@ -3223,6 +3233,9 @@ func (w *Writer) Flush() error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	if w.fixed == nil {
+		w.lastCompleteRecordEnd = w.size
+	}
 	return w.flushFixed()
 }
 
@@ -3258,6 +3271,9 @@ func (w *Writer) Sync() error {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		if w.fixed == nil {
+			w.lastCompleteRecordEnd = w.size
+		}
 		if w.dirSyncPending {
 			if err := syncWorldDir(w, filepath.Dir(worldFileName(w.dstFile))); err != nil {
 				return err
@@ -3276,6 +3292,9 @@ func (w *Writer) Sync() error {
 	}
 	if err := w.bw.Flush(); err != nil {
 		return err
+	}
+	if w.fixed == nil {
+		w.lastCompleteRecordEnd = w.size
 	}
 	if fused, err := w.tryFlushFixedDSync(); err != nil {
 		return err

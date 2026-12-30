@@ -1014,6 +1014,164 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatal("expected HasRetainedIdleBuffers() == false after PurgeIdleBuffers()")
 		}
 	})
+
+	t.Run("split_record_across_bufio_short_flush_rolls_back_to_complete_record", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		path := j.Path()
+
+		// Frame 1 fits cleanly inside a 128B bufio buffer and is flushed completely.
+		sw := &failOnWriteWriter{f: j.writer.f}
+		j.writer.bw = bufio.NewWriterSize(sw, 128)
+		frame1 := makeWaveTestItems(t, 1, 16, CommandDurabilityRelaxed)[0]
+		f1Env := frame1.Env
+		f1Env.LSN = 1
+		if err := j.writer.AppendCommandV2(f1Env); err != nil {
+			t.Fatalf("AppendCommandV2(frame1): %v", err)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("Flush(frame1): %v", err)
+		}
+		frame1End := j.writer.size
+		if frame1End <= 0 || j.writer.lastCompleteRecordEnd != frame1End {
+			t.Fatalf("expected lastCompleteRecordEnd=%d == size=%d", j.writer.lastCompleteRecordEnd, frame1End)
+		}
+
+		// Split frame 2 across the 128B bufio buffer so a prefix of frame 2 is
+		// auto-flushed onto disk while its suffix remains buffered. Arm sw to
+		// fail partway through the suffix flush inside AppendCommandWaveV2.
+		simErr := errors.New("simulated short suffix flush")
+		sw.failWriteNum = sw.writes + 2 // write +1 is the auto-flush prefix; +2 is the suffix flush
+		sw.limit = 8
+		sw.err = simErr
+		frame2 := makeWaveTestItems(t, 1, 200, CommandDurabilityRelaxed)[0]
+		f2Env := frame2.Env
+		f2Env.LSN = 2
+		plan2, err := prepareCommandFrameV2EncodingWithTrustOptions(f2Env, frame2.TrustedPayload, frame2.TrustedNoExternalRIDs)
+		if err != nil {
+			t.Fatalf("prepare frame2: %v", err)
+		}
+		raw2 := make([]byte, segmentHeaderSize+plan2.total)
+		binary.LittleEndian.PutUint32(raw2[0:4], uint32(plan2.total))
+		plan2.encodeHeaderTo(raw2[segmentHeaderSize : segmentHeaderSize+commandFrameHeaderSize])
+		copy(raw2[segmentHeaderSize+commandFrameHeaderSize:], plan2.env.Payload)
+		if _, err := j.writer.bw.Write(raw2[:128]); err != nil {
+			t.Fatalf("write frame2 prefix: %v", err)
+		}
+		if _, err := j.writer.bw.Write(raw2[128:220]); err != nil {
+			t.Fatalf("write frame2 split: %v", err)
+		}
+		j.writer.size += int64(len(raw2))
+		if sw.writes == 0 || j.writer.bw.Buffered() == 0 {
+			t.Fatalf("expected split frame2 (writes=%d buffered=%d)", sw.writes, j.writer.bw.Buffered())
+		}
+		if j.writer.lastCompleteRecordEnd != frame1End {
+			t.Fatalf("lastCompleteRecordEnd advanced mid-record: got %d want %d", j.writer.lastCompleteRecordEnd, frame1End)
+		}
+
+		wave := makeWaveTestItems(t, 2, 32, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(wave, false, nil)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got res=%+v err=%v", simErr, res, err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != frame1End {
+			t.Fatalf("segment size = %d after split-record short flush, want %d (lastCompleteRecordEnd)", info.Size(), frame1End)
+		}
+		_ = j.Close()
+
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("reopen after split-record rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after split-record rollback: %v", err)
+		}
+		if len(frames) != 1 || frames[0].LSN != 1 {
+			t.Fatalf("expected 1 recovered frame (LSN=1), got %d frames", len(frames))
+		}
+	})
+
+	t.Run("direct_append_store_id_short_flush_poisons_and_truncates", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{StoreID: 42})
+		path := j.Path()
+
+		simErr := errors.New("simulated short direct StoreID flush")
+		j.writer.bw = bufio.NewWriterSize(&partialStoreIDWriter{
+			f:     j.writer.f,
+			limit: segmentHeaderSize + len(fixedWALStoreIDMagic), // 16B: header + magic, missing 8B StoreID
+			err:   simErr,
+		}, 64)
+
+		item := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0]
+		env := item.Env
+		env.LSN = 1
+		plan, err := prepareCommandFrameV2EncodingWithTrustOptions(env, item.TrustedPayload, item.TrustedNoExternalRIDs)
+		if err != nil {
+			t.Fatalf("prepare direct plan: %v", err)
+		}
+		err = j.writer.appendStreamCommandV2Direct(plan)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got %v", simErr, err)
+		}
+		if j.writer.commandErr == nil {
+			t.Fatal("expected writer to be poisoned after failed direct preliminary flush")
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("segment size = %d after direct partial StoreID flush, want 0", info.Size())
+		}
+		_ = j.Close()
+
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{StoreID: 42})
+		if err != nil {
+			t.Fatalf("reopen after direct StoreID rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after direct StoreID rollback: %v", err)
+		}
+		if len(frames) != 0 {
+			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
+		}
+	})
+}
+
+type failOnWriteWriter struct {
+	f            *os.File
+	writes       int
+	failWriteNum int
+	limit        int
+	err          error
+}
+
+func (w *failOnWriteWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.failWriteNum > 0 && w.writes >= w.failWriteNum {
+		n := len(p)
+		if w.limit > 0 && n > w.limit {
+			n = w.limit
+		}
+		written, _ := w.f.Write(p[:n])
+		return written, w.err
+	}
+	return w.f.Write(p)
 }
 
 type partialStoreIDWriter struct {

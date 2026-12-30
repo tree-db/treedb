@@ -557,6 +557,87 @@ func TestRadixQ18Class_WaveSentinel_L2Census_SharedLUT_And_Int64ExtractParity(t 
 			t.Fatalf("expected 0 census mem fallbacks on wave sentinel path, got %d", mf)
 		}
 		assertQ32Q18TopKParity(t, "wave_sentinel", gotRes, refRes, fullRes, 3, 3)
+
+		// Tight budgets with 200k rows and forcePartitions=2 deterministically
+		// trigger the wave restart path after discarding the census heap, pass
+		// the original partBudget, and preserve exact row-by-row tie-break order.
+		colBig, mgrBig, cleanupBig := buildQ32Q18RealisticFixture(t, 1, 200000, false)
+		defer cleanupBig()
+		radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+		cpFullBig, err := Compile(colBig, mgrBig, fullPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+		if err != nil {
+			radixTestHooks.Store(nil)
+			t.Fatalf("compile full big: %v", err)
+		}
+		fullBigRes, err := cpFullBig.Execute(ctx)
+		radixTestHooks.Store(nil)
+		if err != nil {
+			t.Fatalf("exec full big: %v", err)
+		}
+		radixTestHooks.Store(&radixSpillTestHooks{forcePartitions: 2})
+		defer radixTestHooks.Store(nil)
+		defer radixTopKCensusWaveRestartHook.Store(nil)
+		for _, budgetMB := range []int64{4, 8} {
+			// Use Workers: 1 so Phase-1 chunk append order (and thus entryIdx
+			// tie-breaks) is deterministic across the ref and got runs.
+			tightOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: budgetMB << 20}
+			radixTopKCensusForceDisable.Store(true)
+			cpTightRef, err := Compile(colBig, mgrBig, plan, tightOpts)
+			if err != nil {
+				radixTopKCensusForceDisable.Store(false)
+				t.Fatalf("compile tight ref (%dMiB): %v", budgetMB, err)
+			}
+			tightRefRes, err := cpTightRef.Execute(ctx)
+			radixTopKCensusForceDisable.Store(false)
+			if err != nil {
+				t.Fatalf("exec tight ref (%dMiB): %v", budgetMB, err)
+			}
+			var (
+				sawWaveRestart bool
+				gotTopKMem     int64 = -1
+				gotUseBudget   int64
+				gotOrigBudget  int64
+			)
+			waveHook := func(topKMemAfterReset, useBudget, origPartBudget int64) {
+				sawWaveRestart = true
+				gotTopKMem = topKMemAfterReset
+				gotUseBudget = useBudget
+				gotOrigBudget = origPartBudget
+			}
+			radixTopKCensusWaveRestartHook.Store(&waveHook)
+			mfTight0 := radixTopKCensusLastMemFallbacks.Load()
+			cpTightGot, err := Compile(colBig, mgrBig, plan, tightOpts)
+			if err != nil {
+				radixTopKCensusWaveRestartHook.Store(nil)
+				t.Fatalf("compile tight got (%dMiB): %v", budgetMB, err)
+			}
+			tightGotRes, err := cpTightGot.Execute(ctx)
+			radixTopKCensusWaveRestartHook.Store(nil)
+			if err != nil {
+				t.Fatalf("exec tight got (%dMiB): %v", budgetMB, err)
+			}
+			if mf := radixTopKCensusLastMemFallbacks.Load() - mfTight0; mf != 0 {
+				t.Fatalf("budget=%dMiB: expected 0 census mem fallbacks on tight wave sentinel path, got %d", budgetMB, mf)
+			}
+			if !sawWaveRestart {
+				t.Fatalf("budget=%dMiB: expected tight-budget run to enter wave restart path", budgetMB)
+			}
+			if gotTopKMem != 0 || gotUseBudget != gotOrigBudget {
+				t.Fatalf("budget=%dMiB: wave restart budget mismatch: topKMemAfterReset=%d useBudget=%d origPartBudget=%d",
+					budgetMB, gotTopKMem, gotUseBudget, gotOrigBudget)
+			}
+			assertQ32Q18TopKParity(t, fmt.Sprintf("wave_sentinel_tight_%dMiB", budgetMB), tightGotRes, tightRefRes, fullBigRes, 3, 3)
+			if len(tightGotRes.Rows) != len(tightRefRes.Rows) {
+				t.Fatalf("budget=%dMiB: row count=%d want %d", budgetMB, len(tightGotRes.Rows), len(tightRefRes.Rows))
+			}
+			for i := range tightRefRes.Rows {
+				gotRow := canonicalRowsKey(tightGotRes.Rows[i])
+				wantRow := canonicalRowsKey(tightRefRes.Rows[i])
+				if gotRow != wantRow {
+					t.Fatalf("budget=%dMiB: rank %d mismatch:\n  got:  %s\n  want: %s", budgetMB, i, gotRow, wantRow)
+				}
+			}
+		}
 	})
 
 	t.Run("l2_subbucket_census_parity_all_shapes", func(t *testing.T) {

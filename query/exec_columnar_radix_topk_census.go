@@ -44,6 +44,7 @@ var (
 	radixTopKCensusLastMemFallbacks     atomic.Int64
 	radixTopKCensusLastParallelFallback atomic.Int64
 	radixTopKCensusLastVerifyAttempts   atomic.Int64
+	radixTopKCensusWaveRestartHook      atomic.Pointer[func(topKMemAfterReset, useBudget, origPartBudget int64)]
 )
 
 // radixFlatK64Slot is a 16-byte direct-addressed hash slot for Phase-2a
@@ -4819,16 +4820,6 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							}
 							nw++
 						}
-						capBudget := partBudget
-						if partBudget > 0 {
-							remLegacy := collector.maxMem - store.LiveMemBytes() - collector.topKMem
-							if remLegacy < capBudget {
-								capBudget = remLegacy
-							}
-							if capBudget < 4096 {
-								capBudget = 4096
-							}
-						}
 						resetCollectorForCleanRestart()
 						verifyChunkScratch.release(mem)
 						if reusableTbl != nil {
@@ -4909,9 +4900,13 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							if added == 0 {
 								continue
 							}
+							useBudget := partBudget
+							if hook := radixTopKCensusWaveRestartHook.Load(); hook != nil {
+								(*hook)(collector.topKMem, useBudget, partBudget)
+							}
 							if err := runParallelPartitionsWithBudget(func(p int) bool {
 								return waveMask[p>>6]&(1<<uint(p&63)) != 0
-							}, capBudget); err != nil {
+							}, useBudget); err != nil {
 								return err
 							}
 						}

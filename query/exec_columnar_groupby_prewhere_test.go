@@ -146,8 +146,12 @@ func TestPairFlatSetAndDictPairCacheUnit(t *testing.T) {
 		t.Fatalf("unbounded w=4 layout=(%d,%d,%d) want (%d,%d,%d)", np, sc, cc, pairL2DefaultParts, pairL2DefaultStage, pairL2DefaultChunk)
 	}
 	np192, sc192, cc192 := choosePairL2Layout(192, 0)
-	if np192 != pairL2MaxParts || sc192 != pairL2DefaultStage || cc192 != pairL2DefaultChunk {
-		t.Fatalf("unbounded w=192 layout=(%d,%d,%d) want (%d,%d,%d)", np192, sc192, cc192, pairL2MaxParts, pairL2DefaultStage, pairL2DefaultChunk)
+	if np192 != pairL2DefaultParts || sc192 != pairL2DefaultStage || cc192 != pairL2DefaultChunk {
+		t.Fatalf("unbounded w=192 layout=(%d,%d,%d) want (%d,%d,%d)", np192, sc192, cc192, pairL2DefaultParts, pairL2DefaultStage, pairL2DefaultChunk)
+	}
+	np512, sc512, cc512 := choosePairL2Layout(512, 0)
+	if np512 != pairL2MaxParts || sc512 != pairL2DefaultStage || cc512 != pairL2DefaultChunk {
+		t.Fatalf("unbounded w=512 layout=(%d,%d,%d) want (%d,%d,%d)", np512, sc512, cc512, pairL2MaxParts, pairL2DefaultStage, pairL2DefaultChunk)
 	}
 	npTight, scTight, ccTight := choosePairL2Layout(4, 64<<10)
 	if npTight > 64 || int64(4*npTight*scTight*16) > 64<<10 {

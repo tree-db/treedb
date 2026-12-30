@@ -323,7 +323,7 @@ func execUpdateCore(
 			allOps = pf.perRowOps
 		} else {
 			joinCtx := ctx
-			if !dmlStatementNeedsDoc(meta, stmt.Alias, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+			if !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 				joinCtx = withMultiDMLOmitDoc(ctx)
 			}
 			joinRes, err = evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
@@ -507,7 +507,7 @@ func execDeleteCore(
 		budget := newMemBudget(qOpts)
 		budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 		joinCtx := ctx
-		if !dmlStatementNeedsDoc(col.MetaView(), stmt.Alias, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+		if !dmlStatementNeedsDocWithFrom(col.MetaView(), stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 			joinCtx = withMultiDMLOmitDoc(ctx)
 		}
 		joinRes, err := evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
@@ -6369,6 +6369,61 @@ func dmlTargetAlias(table, alias string) string {
 	return dmlImplicitAlias(table)
 }
 
+type multiDMLScanOmitDocKey struct{}
+
+// withMultiDMLScanOmitDoc marks ctx strictly for an individual target scan
+// call inside loadTargetTableOmitDoc. Never attach this key to ec.ctx or
+// multi-table join contexts, because FROM/USING source loaders forward ec.ctx
+// to loadCollectionToMemTableInTx.
+func withMultiDMLScanOmitDoc(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLScanOmitDocKey{}, true)
+}
+
+func multiDMLScanOmitDocFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLScanOmitDocKey{}).(bool)
+	return v
+}
+
+type multiDMLTargetOmitDocOnlyKey struct{}
+
+// withMultiDMLTargetOmitDocOnly marks a multi-table DML context (such as
+// RETURNING) so target loaders omit _doc without enabling slab/buffer pooling
+// and without omitting _doc from FROM/USING source table loads.
+func withMultiDMLTargetOmitDocOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLTargetOmitDocOnlyKey{}, true)
+}
+
+func multiDMLTargetOmitDocOnlyFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLTargetOmitDocOnlyKey{}).(bool)
+	return v
+}
+
+// multiDMLShouldOmitTargetDoc reports whether target loaders may omit the
+// synthetic hidden _doc JSON column (either with pooling via
+// withMultiDMLOmitDoc, or scan-only without pooling via
+// withMultiDMLTargetOmitDocOnly for RETURNING paths).
+func multiDMLShouldOmitTargetDoc(ctx context.Context) bool {
+	return multiDMLOmitDocFromCtx(ctx) || multiDMLTargetOmitDocOnlyFromCtx(ctx)
+}
+
+func buildDMLFromQuals(from *TableRef) map[string]struct{} {
+	if from == nil {
+		return nil
+	}
+	if from.Alias != "" {
+		return map[string]struct{}{from.Alias: {}}
+	}
+	if from.Name != "" {
+		q := make(map[string]struct{}, 2)
+		q[from.Name] = struct{}{}
+		if bare := bareTableQualifier(from.Name); bare != "" {
+			q[bare] = struct{}{}
+		}
+		return q
+	}
+	return nil
+}
+
 // dmlStatementNeedsDoc reports whether a DML statement may require the
 // materialized synthetic _doc JSON column on loaded target rows.
 // It is strictly conservative: it returns false ONLY when every expression in
@@ -6382,12 +6437,35 @@ func dmlStatementNeedsDoc(
 	returning []SelectItem,
 	hasTriggers bool,
 ) bool {
+	return dmlStatementNeedsDocWithFrom(meta, targetAlias, nil, nil, assignments, where, returning, hasTriggers)
+}
+
+func dmlStatementNeedsDocWithFrom(
+	meta collections.CollectionMeta,
+	targetAlias string,
+	from *TableRef,
+	fromJoins []*JoinClause,
+	assignments []Assignment,
+	where Expr,
+	returning []SelectItem,
+	hasTriggers bool,
+) bool {
 	if hasTriggers {
 		return true
 	}
 	schema := meta.Options.RowSchema
+	isDocConstraints := false
 	if schema == nil {
-		return true
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			if len(fromJoins) > 0 {
+				return true
+			}
+			schema = docConstraintsAsTempRowSchema(meta)
+			isDocConstraints = true
+		}
+		if schema == nil {
+			return true
+		}
 	}
 	if len(schema.CheckConstraints) > 0 || rowSchemaHasGeneratedCols(schema) {
 		return true
@@ -6398,8 +6476,12 @@ func dmlStatementNeedsDoc(
 		}
 	}
 	targetQuals := buildDMLTargetQuals(meta.Name, targetAlias)
+	var fromQuals map[string]struct{}
+	if isDocConstraints {
+		fromQuals = buildDMLFromQuals(from)
+	}
 	checkExpr := func(e Expr) bool {
-		return dmlExprReferencesDocForSchema(e, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(e, targetQuals, fromQuals, schema, isDocConstraints)
 	}
 	for _, a := range assignments {
 		if strings.EqualFold(a.Column, "_doc") || strings.HasPrefix(strings.ToLower(a.Column), "_doc.") || strings.ContainsRune(a.Column, '.') {
@@ -6426,10 +6508,10 @@ func dmlStatementNeedsDoc(
 // dmlExprReferencesDoc conservatively reports whether expr might reference the
 // synthetic _doc column or a whole-row / JSON-document / opaque expression.
 func dmlExprReferencesDoc(e Expr) bool {
-	return dmlExprReferencesDocForSchema(e, nil, nil)
+	return dmlExprReferencesDocForSchema(e, nil, nil, nil, false)
 }
 
-func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, schema *collections.RowSchema) bool {
+func dmlExprReferencesDocForSchema(e Expr, targetQuals, fromQuals map[string]struct{}, schema *collections.RowSchema, isDocConstraints bool) bool {
 	if e == nil {
 		return false
 	}
@@ -6445,61 +6527,76 @@ func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, sche
 				return true
 			}
 		}
-		if len(n.Parts) == 2 && schema != nil {
-			if _, isTarget := targetQuals[n.Parts[0]]; isTarget {
-				col := n.Parts[1]
-				if col != "_id" && !rowSchemaHasColumn(schema, col) {
-					// memTable.resolvePath falls back to <target>._doc for undeclared fields.
-					return true
+		if schema != nil {
+			if len(n.Parts) == 1 {
+				if isDocConstraints {
+					col := n.Parts[0]
+					if col != "_id" && !rowSchemaHasColumn(schema, col) {
+						// DocumentConstraints rows can carry undeclared fields resolved via _doc.
+						return true
+					}
+				}
+			} else if len(n.Parts) == 2 {
+				if _, isTarget := targetQuals[n.Parts[0]]; isTarget {
+					col := n.Parts[1]
+					if col != "_id" && !rowSchemaHasColumn(schema, col) {
+						// memTable.resolvePath falls back to <target>._doc for undeclared fields.
+						return true
+					}
+				} else if isDocConstraints {
+					if _, isFrom := fromQuals[n.Parts[0]]; !isFrom {
+						// Unknown qualifier may resolve to a nested undeclared field on target._doc.
+						return true
+					}
 				}
 			}
 		}
 		return false
 	case *BinaryExpr:
-		return dmlExprReferencesDocForSchema(n.Left, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Right, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Left, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Right, targetQuals, fromQuals, schema, isDocConstraints)
 	case *UnaryExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints)
 	case *CastExpr:
-		return dmlExprReferencesDocForSchema(n.Expr, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Expr, targetQuals, fromQuals, schema, isDocConstraints)
 	case *BetweenExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Low, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.High, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Low, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.High, targetQuals, fromQuals, schema, isDocConstraints)
 	case *LikeExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Pattern, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Pattern, targetQuals, fromQuals, schema, isDocConstraints)
 	case *InExpr:
-		if dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) {
+		if dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) {
 			return true
 		}
 		for _, item := range n.List {
-			if dmlExprReferencesDocForSchema(item, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(item, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		return false
 	case *CaseExpr:
-		if dmlExprReferencesDocForSchema(n.Operand, targetQuals, schema) {
+		if dmlExprReferencesDocForSchema(n.Operand, targetQuals, fromQuals, schema, isDocConstraints) {
 			return true
 		}
 		for _, w := range n.Whens {
-			if dmlExprReferencesDocForSchema(w.Cond, targetQuals, schema) ||
-				dmlExprReferencesDocForSchema(w.Result, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(w.Cond, targetQuals, fromQuals, schema, isDocConstraints) ||
+				dmlExprReferencesDocForSchema(w.Result, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
-		return dmlExprReferencesDocForSchema(n.Else, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Else, targetQuals, fromQuals, schema, isDocConstraints)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
-			if dmlExprReferencesDocForSchema(el, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(el, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		return false
 	case *SubscriptExpr:
-		return dmlExprReferencesDocForSchema(n.Target, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Index, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Target, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Index, targetQuals, fromQuals, schema, isDocConstraints)
 	case *JSONPathExpr:
 		// JSON path operators on root aliases / _doc / doc can read _doc.
 		return true
@@ -6515,17 +6612,17 @@ func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, sche
 			return true
 		}
 		for _, arg := range n.Args {
-			if dmlExprReferencesDocForSchema(arg, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(arg, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		for _, o := range n.OrderBy {
-			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		for _, o := range n.WithinGroup {
-			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
@@ -6901,7 +6998,11 @@ func evalMultiDMLJoin(
 		if fromTbl != nil {
 			fromTbl.detachPooledSlabToExact()
 		}
-		targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		if multiDMLShouldOmitTargetDoc(ctx) {
+			targetTbl, err = ec.loadTargetTableOmitDoc(targetTable, effTargetAlias)
+		} else {
+			targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		}
 		if err != nil {
 			return nil, err
 		}

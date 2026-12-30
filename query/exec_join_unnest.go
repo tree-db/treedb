@@ -18,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
+	"treedb.dev/internal/ordinalset"
 )
 
 const lookupIndexBatchSize = 512
@@ -1774,7 +1775,7 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 || spec.RawDocAs != "" || spec.RawBSONDocAs != "" {
 		return nil, false, nil
 	}
-	if len(uniqueKeys) == 0 || len(uniqueKeys) > 64 {
+	if len(uniqueKeys) == 0 {
 		return nil, false, nil
 	}
 	if foreignRLSEnforced && foreignRLSRes.RowCheckRequired {
@@ -1798,6 +1799,24 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 		if uniqueKeys[i].Kind != firstKind {
 			return nil, false, nil
 		}
+	}
+	// Above 64 keys, only int64 domains whose span fits in uint32 use the
+	// columnar path (via Int64DomainSet + O(1) [min, max] zone predicates).
+	var domainSet *ordinalset.Int64DomainSet
+	if len(uniqueKeys) > 64 {
+		if firstKind != KindInt64 {
+			return nil, false, nil
+		}
+		intKeys := make([]int64, len(uniqueKeys))
+		for i, k := range uniqueKeys {
+			intKeys[i] = k.I64
+		}
+		var ok bool
+		domainSet, ok = ordinalset.NewInt64DomainSet(intKeys)
+		if !ok {
+			return nil, false, nil
+		}
+		defer domainSet.Release()
 	}
 
 	layout, err := collections.ResolveTypedStorageLayout(foreignMeta)
@@ -1879,21 +1898,30 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 		colNames[i+1] = name
 	}
 
-	zp := collections.ColumnZonePredicate{
-		Column: colNames[0],
-		Op:     collections.ColumnZoneOpIn,
-	}
-	if firstKind == KindString {
-		zp.IsString = true
-		zp.StrSet = make([]string, len(uniqueKeys))
-		for i, k := range uniqueKeys {
-			zp.StrSet[i] = string(k.Bytes)
+	var zonePreds []collections.ColumnZonePredicate
+	if domainSet != nil {
+		zonePreds = []collections.ColumnZonePredicate{
+			{Column: colNames[0], Op: collections.ColumnZoneOpGte, IntVal: domainSet.MinKey()},
+			{Column: colNames[0], Op: collections.ColumnZoneOpLte, IntVal: domainSet.MaxKey()},
 		}
 	} else {
-		zp.IntSet = make([]int64, len(uniqueKeys))
-		for i, k := range uniqueKeys {
-			zp.IntSet[i] = k.I64
+		zp := collections.ColumnZonePredicate{
+			Column: colNames[0],
+			Op:     collections.ColumnZoneOpIn,
 		}
+		if firstKind == KindString {
+			zp.IsString = true
+			zp.StrSet = make([]string, len(uniqueKeys))
+			for i, k := range uniqueKeys {
+				zp.StrSet[i] = string(k.Bytes)
+			}
+		} else {
+			zp.IntSet = make([]int64, len(uniqueKeys))
+			for i, k := range uniqueKeys {
+				zp.IntSet[i] = k.I64
+			}
+		}
+		zonePreds = []collections.ColumnZonePredicate{zp}
 	}
 
 	var (
@@ -1902,11 +1930,18 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 		workerTuples  = make([][]Value, workers)
 		workerMatches = make([][]columnarLookupMatch, workers)
 	)
-	totalMem.Store(baseMem)
+	initialMem := baseMem
+	if domainSet != nil {
+		initialMem += int64(domainSet.MemBytes())
+		if maxMem > 0 && initialMem > maxMem {
+			return nil, false, ErrMemoryLimitExceeded
+		}
+	}
+	totalMem.Store(initialMem)
 
 	scanStats, err := foreignCol.ScanProjectedColumnsParallel(ctx, colNames, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
-		ZonePredicates:                []collections.ColumnZonePredicate{zp},
+		ZonePredicates:                zonePreds,
 		EnforceRLS:                    true,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
@@ -1939,10 +1974,20 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
 			}
-			fillTupleFromColumnBatch(tuple[:1], batch.Columns[:1], r)
-			fk := tuple[0]
-			if fk.IsNullOrMissing() || !checkKeyNeeded(fk) {
-				continue
+			if domainSet != nil && batch.Columns[0].Kind == collections.ProjectedColumnInt64 {
+				fkCol := &batch.Columns[0]
+				if (fkCol.Missing != nil && fkCol.Missing[r]) || (fkCol.Valid != nil && !fkCol.Valid[r]) || r >= len(fkCol.Int64s) {
+					continue
+				}
+				if !domainSet.ContainsInt64(fkCol.Int64s[r]) {
+					continue
+				}
+			} else {
+				fillTupleFromColumnBatch(tuple[:1], batch.Columns[:1], r)
+				fk := tuple[0]
+				if fk.IsNullOrMissing() || !checkKeyNeeded(fk) {
+					continue
+				}
 			}
 			fillTupleFromColumnBatch(tuple, batch.Columns, r)
 			fkOwned := CloneValueOwned(tuple[0])

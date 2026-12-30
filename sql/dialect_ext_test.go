@@ -303,9 +303,9 @@ func TestSQLDialect_Subqueries(t *testing.T) {
 		t.Fatalf("scalar subquery in WHERE: got (%q, %v), want alice", topUser, err)
 	}
 
-	// 7. Fail-closed boundaries: correlated scalar, correlated IN, non-equality correlated EXISTS.
+	// 7. Fail-closed boundaries: non-aggregate correlated scalar, correlated IN, non-equality correlated EXISTS.
 	failClosed := []string{
-		`SELECT u.name, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) FROM users u`,
+		`SELECT u.name, (SELECT o.amount FROM orders o WHERE o.user_id = u.id) FROM users u`,
 		`SELECT u.name FROM users u WHERE u.tier IN (SELECT o.amount FROM orders o WHERE o.user_id = u.id)`,
 		`SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount > u.tier)`,
 	}

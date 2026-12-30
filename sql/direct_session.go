@@ -813,6 +813,15 @@ func (s *DirectSession) HasXactAdvisoryLocks() bool {
 	return s.conn.HasXactAdvisoryLocks()
 }
 
+// HasSessionAdvisoryLocks reports whether this session currently holds any
+// session-scoped advisory locks.
+func (s *DirectSession) HasSessionAdvisoryLocks() bool {
+	if s == nil || s.closed || s.conn == nil {
+		return false
+	}
+	return s.conn.HasSessionAdvisoryLocks()
+}
+
 // ReleaseXactAdvisoryLocks releases all transaction-scoped advisory locks.
 func (s *DirectSession) ReleaseXactAdvisoryLocks() {
 	if s == nil || s.closed || s.conn == nil {

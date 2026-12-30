@@ -495,10 +495,10 @@ func runNativeScalarForwardOptionalRefusalAndBound(t *testing.T, observeCleanup 
 	localIDs := q.ids
 	localIDs.forwardPlan = nil
 	localIDs.delete("a")
-	ordinal := q.forward.sorted[0]
-	q.forward.sorted[0] = 999
-	delete(q.forward.ordinals, ordinal)
-	if !cached.ids.contains("a") || cached.forward.sorted[0] == 999 || len(cached.forward.ordinals) != 1 {
+	origOrd := q.forward.forward[0].ordinal
+	q.forward.forward[0].ordinal = 999
+	q.forward.forward[0].documentID = "mutated"
+	if !cached.ids.contains("a") || cached.forward.forward[0].ordinal != origOrd || len(cached.forward.forward) != 1 || cached.forward.forward[0].documentID == "mutated" {
 		t.Fatal("retained composite aliases operation backing")
 	}
 	// Observe the original admission without changing its result or replacing
@@ -617,17 +617,12 @@ func runNativeScalarForwardOptionalRefusalAndBound(t *testing.T, observeCleanup 
 			t.Fatal("uncached forward changed later original refusal", uncachedErr, admissionErr)
 		}
 	} else {
-		if uncached == nil || uncached == &cached.forward || uncached.count != cached.forward.count || uncached.all != cached.forward.all || len(uncached.ordinals) != len(cached.forward.ordinals) || len(uncached.sorted) != len(cached.forward.sorted) {
+		if uncached == nil || uncached == &cached.forward || uncached.count != cached.forward.count || uncached.all != cached.forward.all || len(uncached.forward) != len(cached.forward.forward) || uncached.set.Count() != cached.forward.set.Count() {
 			t.Fatal("uncached forward changed successful original construction")
 		}
-		for i, ordinal := range cached.forward.sorted {
-			if uncached.sorted[i] != ordinal {
-				t.Fatal("uncached forward changed validated ordinal order", i)
-			}
-		}
-		for ordinal, identity := range cached.forward.ordinals {
-			if got, ok := uncached.ordinals[ordinal]; !ok || got != identity {
-				t.Fatal("uncached forward disagrees with retained validated identities", ordinal)
+		for i, entry := range cached.forward.forward {
+			if uncached.forward[i] != entry {
+				t.Fatal("uncached forward disagrees with retained validated identities", i, entry.ordinal)
 			}
 		}
 	}
@@ -825,8 +820,9 @@ func TestNativeScalarForwardHeldParentRefusal(t *testing.T) {
 	q := &nativeScalarForwardPlan{
 		textIndex: "content", ids: nativeScalarIDs(local), status: status,
 		forward: textV2SearchOrdinalAllowSet{
-			ordinals: map[uint64]textV2SearchForwardIdentity{0: {documentID: "a"}},
-			sorted:   []uint64{0}, count: 1,
+			set:     selectedSidecarOrdinals(0).set,
+			forward: []textV2SearchForwardIdentityEntry{{ordinal: 0, documentID: "a"}},
+			count:   1,
 		},
 	}
 	owner := &nativeCollectionState{}
@@ -896,7 +892,7 @@ func TestNativeScalarForwardHeldParentRefusal(t *testing.T) {
 	if got, err := newTextV2SearchOrdinalAllowSet(nil, catalog, ctx, published.ids); got != nil || err != originalErr || !errors.Is(err, memtable.ErrCOWCapacity) || calls != 1 || requested != want || charged != 0 || budget.Stats() != full {
 		t.Fatal("uncached forward did not preserve real original capacity refusal", got, err, originalErr, calls, requested, want, charged)
 	}
-	if !published.ids.contains("a") || published.forward.count != 1 || published.forward.sorted[0] != 0 {
+	if !published.ids.contains("a") || published.forward.count != 1 || published.forward.forward[0].ordinal != 0 {
 		t.Fatal("real parent refusal changed retained borrower")
 	}
 	// The original request receipt remains usable: after releasing exactly the

@@ -7,17 +7,22 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"treedb.dev/internal/ordinalset"
 )
 
 func selectedSidecarOrdinals(ordinals ...uint64) *textV2SearchOrdinalAllowSet {
-	s := &textV2SearchOrdinalAllowSet{ordinals: make(map[uint64]textV2SearchForwardIdentity)}
-	for _, ordinal := range ordinals {
-		s.ordinals[ordinal] = textV2SearchForwardIdentity{}
-		s.sorted = append(s.sorted, ordinal)
+	sorted := slices.Clone(ordinals)
+	slices.Sort(sorted)
+	var b ordinalset.Builder
+	for _, ordinal := range sorted {
+		b.Add(ordinal)
 	}
-	slices.Sort(s.sorted)
-	s.count = len(s.sorted)
-	return s
+	set, err := b.Build()
+	if err != nil {
+		panic(err)
+	}
+	return &textV2SearchOrdinalAllowSet{set: set, count: len(sorted)}
 }
 
 func TestTextV2SelectedSidecarRetention(t *testing.T) {
@@ -42,6 +47,12 @@ func TestTextV2SelectedSidecarRetention(t *testing.T) {
 	strict := selectedSidecarOrdinals(ordinals...)
 	all := selectedSidecarOrdinals(1)
 	all.all = true // Includes historical ordinals absent from the explicit map.
+	if all.intersects(2, 10) {
+		t.Fatal("all-live filter must still prune stale-only posting block ranges absent from set")
+	}
+	if !all.intersects(1, 10) {
+		t.Fatal("all-live filter must intersect range containing live ordinal 1")
+	}
 	for _, tc := range []struct {
 		name string
 		set  *textV2SearchOrdinalAllowSet
@@ -188,7 +199,7 @@ func TestTextV2SelectedSidecarSparseDifferential(t *testing.T) {
 		// manufacture records or disturb the next block's immutable selection.
 		allowed = append(allowed, start+128)
 		set := selectedSidecarOrdinals(allowed...)
-		before := slices.Clone(set.sorted)
+		beforeCount := set.set.Count()
 		nraw, draw := encodeTextV2NormBlockValue(norm), encodeTextV2DocMapBlockValue(docmap)
 		n, err := decodeTextV2SearchNormBlockSelected(nraw, set)
 		if err != nil {
@@ -201,14 +212,14 @@ func TestTextV2SelectedSidecarSparseDifferential(t *testing.T) {
 		var wantN []textV2SearchNormEntry
 		var wantD []textV2SearchDocMapEntry
 		for i, entry := range norm.Entries {
-			if _, ok := set.ordinals[entry.Ordinal]; !ok {
+			if !set.contains(entry.Ordinal) {
 				continue
 			}
 			wantN = append(wantN, textV2SearchNormEntry{Ordinal: entry.Ordinal, Generation: entry.Generation, Flags: entry.Flags, FieldLengths: entry.FieldLengths})
 			doc := docmap.Entries[i]
 			wantD = append(wantD, textV2SearchDocMapEntry{Ordinal: doc.Ordinal, Generation: doc.Generation, Flags: doc.Flags, DocumentID: doc.DocumentID})
 		}
-		if !reflect.DeepEqual(n.Entries, wantN) || !reflect.DeepEqual(d.Entries, wantD) || !slices.Equal(set.sorted, before) {
+		if !reflect.DeepEqual(n.Entries, wantN) || !reflect.DeepEqual(d.Entries, wantD) || set.set.Count() != beforeCount {
 			t.Fatalf("sparse selected decode differs at block %d", start)
 		}
 		// Overflowing blocks retain the original full decoder's rejection;

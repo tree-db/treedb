@@ -28,6 +28,9 @@ type StaticOptions struct {
 	// PublicFiles opts into mode 0644 on newly published files. The caller
 	// manages directory traversal and permissions on any preexisting files.
 	PublicFiles bool
+	// TempDir overrides the scratch directory used for immutable staging temp
+	// files (defaults to os.TempDir() when empty).
+	TempDir string
 }
 
 // ExportStaticWithOptions is ExportStatic with explicit serving permissions.
@@ -125,7 +128,7 @@ func ExportStaticWithOptions(ctx context.Context, source, output string, opts St
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	m, err := StageSnapshot(ctx, nil, src, fs, "", PublishOptions{SnapshotID: rand.Text(), Inventory: opts.Inventory})
+	m, err := StageSnapshot(ctx, nil, src, fs, "", PublishOptions{SnapshotID: rand.Text(), Inventory: opts.Inventory, TempDir: opts.TempDir})
 	if err != nil {
 		return nil, err
 	}

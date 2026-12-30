@@ -78,6 +78,24 @@ func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSea
 	n.servingRecordHighWater = [8]uint64{}
 	n.servingCopyHighWater = [8]uint64{}
 	n.servingTopIDHighWater = 0
+	n.servingNormSlotsCharged = 0
+	return nil
+}
+
+// admitNormBlockSlot charges one flat norm-cache slot lazily on first
+// population instead of reserving all 32 slots up front.
+func (n *nativeTextCatalog) admitNormBlockSlot() error {
+	if n == nil || !n.servingStreaming {
+		return nil
+	}
+	charge, err := nativeTextStreamingNormRecordCharge(n.singleTermFields)
+	if err != nil {
+		return err
+	}
+	if err := n.admit(charge); err != nil {
+		return err
+	}
+	n.servingNormSlotsCharged++
 	return nil
 }
 
@@ -141,8 +159,8 @@ func nativeTextForwardIdentityCharge(ids hybridScalarIDs, paths uint64) (uint64,
 	for path := uint64(0); path < paths; path++ {
 		charge.array(1, uint64(unsafe.Sizeof(textV2SearchOrdinalAllowSet{})))
 		charge.array(count, uint64(unsafe.Sizeof(string(""))))
+		charge.array(count, uint64(unsafe.Sizeof(textV2SearchForwardIdentityEntry{})))
 		charge.array(count, uint64(unsafe.Sizeof(uint64(0))))
-		charge.mapEntries(count, uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchForwardIdentity{})))
 		for id := range ids.all {
 			length := uint64(len(id))
 			if length > ^uint64(0)-2 {
@@ -221,11 +239,26 @@ func (n *nativeTextCatalog) servingHighWaterSlots(family textV2RootFamily) uint6
 			return n.servingTerms
 		}
 		return 1
-	case textV2RootFamilyNormBlocks, textV2RootFamilyDocMap:
-		return 4 // evict-before-decode caps live blocks to maxBlocks (4) with native norm pool disabled
+	case textV2RootFamilyNormBlocks:
+		if n.servingMaxNormBlocks > 0 {
+			return n.servingMaxNormBlocks
+		}
+		return textV2SearchMaxNormBlocks // direct-indexed 128-slot flat norm blocks capped at maxNormBlocks (32)
+	case textV2RootFamilyDocMap:
+		return textV2SearchDefaultDocMapMaxBlocks // evict-before-decode caps live docmap blocks to maxBlocks (4)
 	default:
 		return 1
 	}
+}
+
+// servingSourceSlots bounds simultaneously live raw source buffers for family.
+// Norm blocks are decoded synchronously inside withRecord into owned flat
+// arrays, so only 1 raw source record is ever live at once.
+func (n *nativeTextCatalog) servingSourceSlots(family textV2RootFamily) uint64 {
+	if family == textV2RootFamilyNormBlocks {
+		return 1
+	}
+	return n.servingHighWaterSlots(family)
 }
 
 func (n *nativeTextCatalog) admitServingCopyHighWater(root string, key []byte, size uint64) error {
@@ -248,7 +281,7 @@ func (n *nativeTextCatalog) admitServingSourceHighWater(family textV2RootFamily,
 	if int(family) >= len(n.servingSourceHighWater) {
 		return n.admit(srcCharge)
 	}
-	slots := n.servingHighWaterSlots(family)
+	slots := n.servingSourceSlots(family)
 	if srcCharge > ^uint64(0)/slots {
 		return memtable.ErrCOWCapacity
 	}
@@ -270,11 +303,18 @@ func (n *nativeTextCatalog) admitServingRecordClassified(family textV2RootFamily
 	)
 	if n.servingStreaming && !isFormat && family == textV2RootFamilyPostingBlocks {
 		charge, err = nativeTextStreamingPostingRecordCharge(size, n.singleTermFields)
+	} else if n.servingStreaming && !isFormat && family == textV2RootFamilyNormBlocks {
+		charge, err = nativeTextStreamingNormRecordCharge(n.singleTermFields)
 	} else {
 		charge, err = nativeTextServingRecordCharge(family, isFormat, size, n.singleTermFields)
 	}
 	if err != nil {
 		return err
+	}
+	if n.servingStreaming && !isFormat && family == textV2RootFamilyNormBlocks {
+		// Flat norm-cache slots are admitted lazily per populated slot via
+		// admitNormBlockSlot so sparse queries do not pre-charge all 32 slots.
+		return nil
 	}
 	if n.servingStreaming && !isFormat && int(family) < len(n.servingRecordHighWater) {
 		slots := n.servingHighWaterSlots(family)
@@ -365,6 +405,26 @@ func nativeTextStreamingPostingRecordCharge(b, fields uint64) (uint64, error) {
 	if fields > 4 {
 		s.add(p, memtable.COWAllocationCharge(4*fields))
 	}
+	if s.bad {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return s.total, nil
+}
+
+// nativeTextStreamingNormRecordCharge bounds one cached direct-indexed
+// 128-ordinal flat norm block on streaming Block-Max V2 paths.
+func nativeTextStreamingNormRecordCharge(fields uint64) (uint64, error) {
+	if fields == 0 || fields > uint64(textV2PostingBlockMaxFieldCount) {
+		return 0, memtable.ErrCOWCapacity
+	}
+	var s nativeTextAdmissionSum
+	s.array(1, uint64(unsafe.Sizeof(textV2SearchFlatNormBlock{})))
+	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint32(0))))
+	// Account for the transient len16 arena held alongside len32 during promotion.
+	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint16(0))))
+	// Account for the per-slot retained field-minimum summary array.
+	s.array(fields, uint64(unsafe.Sizeof(uint32(0))))
+	s.mapEntries(1, uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchNormBlock{})))
 	if s.bad {
 		return 0, memtable.ErrCOWCapacity
 	}

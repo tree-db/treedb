@@ -298,6 +298,7 @@ const (
 	fnConcatWS
 	fnLeft
 	fnRight
+	fnSubstring
 	fnLPad
 	fnRPad
 	fnRepeat
@@ -548,6 +549,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnLeft, true
 	case "RIGHT":
 		return fnRight, true
+	case "SUBSTR", "SUBSTRING":
+		return fnSubstring, true
 	case "LPAD":
 		return fnLPad, true
 	case "RPAD":
@@ -564,7 +567,7 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnSplitPart, true
 	case "INITCAP":
 		return fnInitcap, true
-	case "BTRIM":
+	case "TRIM", "BTRIM":
 		return fnBTrim, true
 	case "LTRIM":
 		return fnLTrim, true
@@ -3477,7 +3480,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		fnExp, fnPi, fnDegrees, fnRadians, fnSin, fnCos, fnTan, fnDiv:
 		return ce.evalPGMathFunc(tuple, meta, arena, semantics)
 
-	case fnConcatWS, fnLeft, fnRight, fnLPad, fnRPad, fnRepeat, fnReverse,
+	case fnConcatWS, fnLeft, fnRight, fnSubstring, fnLPad, fnRPad, fnRepeat, fnReverse,
 		fnReplace, fnStrpos, fnSplitPart, fnInitcap, fnBTrim, fnLTrim, fnRTrim,
 		fnAscii, fnChr, fnMD5, fnOctetLength, fnBitLength:
 		return ce.evalPGStringFunc(tuple, meta, arena, semantics)
@@ -4154,6 +4157,53 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		}
 		return scalarStringResult(out, arena)
 
+	case fnSubstring:
+		if len(ce.args) < 2 || len(ce.args) > 3 {
+			return Value{}, fmt.Errorf("substring requires 2 or 3 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		startV, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if startV.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		start, ok := scalarValueAsInt64(startV)
+		if !ok {
+			return NullValue(), nil
+		}
+		var length int64
+		hasLen := len(ce.args) == 3
+		if hasLen {
+			lenV, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if lenV.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			length, ok = scalarValueAsInt64(lenV)
+			if !ok {
+				return NullValue(), nil
+			}
+		}
+		out := fastSubstringString(s, start, length, hasLen)
+		if len(out) == 0 {
+			return StringBytesValue(nil), nil
+		}
+		return scalarStringResult(out, arena)
+
 	case fnLPad, fnRPad:
 		if len(ce.args) < 2 || len(ce.args) > 3 {
 			return Value{}, fmt.Errorf("lpad/rpad requires 2 or 3 arguments")
@@ -4647,13 +4697,39 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 			cutset = cs
 		}
 		var out string
-		switch ce.fn {
-		case fnBTrim:
-			out = strings.Trim(s, cutset)
-		case fnLTrim:
-			out = strings.TrimLeft(s, cutset)
-		case fnRTrim:
-			out = strings.TrimRight(s, cutset)
+		if cutset == " " {
+			switch ce.fn {
+			case fnBTrim:
+				start, end := 0, len(s)
+				for start < end && s[start] == ' ' {
+					start++
+				}
+				for end > start && s[end-1] == ' ' {
+					end--
+				}
+				out = s[start:end]
+			case fnLTrim:
+				start := 0
+				for start < len(s) && s[start] == ' ' {
+					start++
+				}
+				out = s[start:]
+			case fnRTrim:
+				end := len(s)
+				for end > 0 && s[end-1] == ' ' {
+					end--
+				}
+				out = s[:end]
+			}
+		} else {
+			switch ce.fn {
+			case fnBTrim:
+				out = strings.Trim(s, cutset)
+			case fnLTrim:
+				out = strings.TrimLeft(s, cutset)
+			case fnRTrim:
+				out = strings.TrimRight(s, cutset)
+			}
 		}
 		return scalarStringResult(out, arena)
 
@@ -5077,6 +5153,8 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return Value{}, err
 		}
 		return StringBytesValue(b), nil
+	case "DATE":
+		return evalDateCastValue(v, arena)
 	case "NAME":
 		b, err := FormatValueString(v, arena)
 		if err != nil {
@@ -5131,6 +5209,147 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		}
 	default:
 		return NullValue(), nil
+	}
+}
+
+func formatDateCastTime(t time.Time, arena *ByteArena) (Value, error) {
+	y := t.Year()
+	if y >= 1 && y <= 9999 {
+		var tmp [16]byte
+		out := t.AppendFormat(tmp[:0], "2006-01-02")
+		if arena != nil {
+			cp, err := arena.CopyBytes(out)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(bytes.Clone(out)), nil
+	}
+	return scalarStringResult(pgFormatDatePartW7(y, int(t.Month()), t.Day()), arena)
+}
+
+func evalDateCastValue(v Value, arena *ByteArena) (Value, error) {
+	switch v.Kind {
+	case KindDateTime:
+		return formatDateCastTime(time.Unix(v.I64, 0).UTC(), arena)
+	case KindInt64:
+		if v.tsUnit == tsUnitMicro {
+			return formatDateCastTime(time.UnixMicro(v.I64).UTC(), arena)
+		}
+		return Value{}, pgCastErr("42846", "cannot cast type %s to date", v.Kind)
+	case KindString, KindBytes:
+		raw := v.AsStringUnsafe()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+		}
+		// Fast path for canonical ISO date "YYYY-MM-DD" and timestamp "YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DDTHH:MM:SS".
+		if len(trimmed) == len(v.Bytes) {
+			if len(v.Bytes) == 10 {
+				if y, _, _, ok := parseASCIIDate(v.Bytes); ok && y != 0 {
+					if arena != nil {
+						cp, err := arena.CopyBytes(v.Bytes)
+						if err != nil {
+							return Value{}, err
+						}
+						return StringBytesValue(cp), nil
+					}
+					if v.Kind == KindString {
+						return v, nil
+					}
+					return StringBytesValue(bytes.Clone(v.Bytes)), nil
+				}
+			} else if len(v.Bytes) == 19 {
+				if y, _, _, _, _, _, _, ok := parseASCIIDateTimePrefix(v.Bytes); ok && y != 0 {
+					if arena != nil {
+						cp, err := arena.CopyBytes(v.Bytes[:10])
+						if err != nil {
+							return Value{}, err
+						}
+						return StringBytesValue(cp), nil
+					}
+					return StringBytesValue(bytes.Clone(v.Bytes[:10])), nil
+				}
+			}
+		}
+		switch strings.ToLower(trimmed) {
+		case "infinity", "+infinity":
+			return scalarStringResult("infinity", arena)
+		case "-infinity":
+			return scalarStringResult("-infinity", arena)
+		case "now", "today":
+			return formatDateCastTime(time.Now().UTC(), arena)
+		case "tomorrow":
+			return formatDateCastTime(time.Now().UTC().AddDate(0, 0, 1), arena)
+		case "yesterday":
+			return formatDateCastTime(time.Now().UTC().AddDate(0, 0, -1), arena)
+		}
+		for _, layout := range [...]string{
+			"2006-01-02",
+			"2006/01/02",
+			"20060102",
+			"Jan 2, 2006",
+			"January 2, 2006",
+			"2 Jan 2006",
+			"02-Jan-2006",
+		} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				if t.Year() == 0 {
+					return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+				}
+				return formatDateCastTime(t, arena)
+			}
+		}
+		// PostgreSQL MAX_TZDISP_HOUR = 15 (src/include/datatype/timestamp.h): ±15:59:59.
+		const maxPGTZOffsetSec = 15*3600 + 59*60 + 59
+		for _, layout := range [...]string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05.999999999Z07:00:00",
+			"2006-01-02 15:04:05.999999999Z07:00:00",
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05.999999999-07:00",
+			"2006-01-02 15:04:05.999999999-0700",
+			"2006-01-02 15:04:05.999999999-07",
+			"2006-01-02 15:04:05Z07:00:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02 15:04:05-07:00",
+			"2006-01-02 15:04:05-0700",
+			"2006-01-02 15:04:05-07",
+			"2006-01-02T15:04:05.999999999-0700",
+			"2006-01-02T15:04:05-0700",
+			"2006-01-02T15:04:05.999999999-07",
+			"2006-01-02T15:04:05-07",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02T15:04:05",
+		} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				if t.Year() == 0 || !pgHasValidTZOffsetSyntax(trimmed) {
+					return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+				}
+				_, offSec := t.Zone()
+				if offSec < -maxPGTZOffsetSec || offSec > maxPGTZOffsetSec {
+					return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+				}
+				return formatDateCastTime(t, arena)
+			}
+		}
+		if t, ok := parseExtendedYearTimestamp(trimmed); ok && t.Year() != 0 {
+			if !pgHasValidTZOffsetSyntax(trimmed) {
+				return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+			}
+			_, offSec := t.Zone()
+			if offSec < -maxPGTZOffsetSec || offSec > maxPGTZOffsetSec {
+				return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+			}
+			return formatDateCastTime(t, arena)
+		}
+		return Value{}, pgCastErr("22007", "invalid input syntax for type date: %q", v.AsString())
+	default:
+		return Value{}, pgCastErr("42846", "cannot cast type %s to date", v.Kind)
 	}
 }
 

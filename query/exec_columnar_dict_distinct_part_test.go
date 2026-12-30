@@ -21,8 +21,12 @@ func TestDictDistinctPart_UnitPhase2LazyPromotionAndCompaction(t *testing.T) {
 		t.Fatalf("unbounded w=16 layout=(%d,%d) want (%d,57)", np, sh, dictDistinctDefaultParts)
 	}
 	np192, sh192 := chooseDictDistinctParts(192, 0)
-	if np192 != dictDistinctMaxParts || sh192 != 54 {
-		t.Fatalf("unbounded w=192 layout=(%d,%d) want (%d,54)", np192, sh192, dictDistinctMaxParts)
+	if np192 != 512 || sh192 != 55 {
+		t.Fatalf("unbounded w=192 layout=(%d,%d) want (512,55)", np192, sh192)
+	}
+	np512, sh512 := chooseDictDistinctParts(512, 0)
+	if np512 != dictDistinctMaxParts || sh512 != 54 {
+		t.Fatalf("unbounded w=512 layout=(%d,%d) want (%d,54)", np512, sh512, dictDistinctMaxParts)
 	}
 	npTight, shTight := chooseDictDistinctParts(8, 32<<10)
 	if npTight > 16 || shTight < 60 {

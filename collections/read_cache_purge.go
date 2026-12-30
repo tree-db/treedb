@@ -34,6 +34,12 @@ func collectionBackendColumnAssetRootDir(backend *backenddb.DB) string {
 // mmap / part-header caches for this manager's root currently retain unpinned
 // read-cache memory.
 func (m *CollectionManager) HasRetainedReadCaches() bool {
+	if m == nil || m.closing.Load() {
+		return false
+	}
+	if m.rlsBitmapCache.Len() > 0 {
+		return true
+	}
 	backend := m.readCacheBackendDB()
 	if backend == nil {
 		return false
@@ -47,6 +53,10 @@ func (m *CollectionManager) HasRetainedReadCaches() bool {
 // typed column asset mmap / part-header cache entries for this manager's root
 // while keeping the collection manager open for serving.
 func (m *CollectionManager) PurgeReadCaches() {
+	if m == nil {
+		return
+	}
+	m.rlsBitmapCache.Purge()
 	backend := m.readCacheBackendDB()
 	if backend == nil {
 		return

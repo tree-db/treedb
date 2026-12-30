@@ -51,8 +51,9 @@ import (
 //          zero bytes, then hands surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	dictEvalDefaultParts     = 64                   // default L2-resident partitions for <= 16 workers (64 L1d write streams)
-	dictEvalMaxParts         = 1024                 // upper partition cap for 192+ core hosts (5.33 parts/worker at 192c)
+	dictEvalDefaultParts     = 64                   // default L2-resident partitions for <= 32 workers (64 L1d write streams)
+	dictEvalMaxParts         = 1024                 // upper partition cap for 256+ core hosts
+	phase1ScatterMaxWorkers  = 48                   // cap Phase-1 scatter concurrency so p1Workers*numParts stays L3-resident while Phase 2 uses all cores
 	maxPhase2PartTiers       = 11                   // power-of-2 pool tiers covering 1..1024 partitions
 	dictEvalMaxGroupsPerTbl  = 1 << 24              // 24-bit group index in 4-byte packed bucket
 	dictEvalStrUnset         = math.MaxUint32       // sentinel for NULL/unset string MIN/MAX
@@ -74,17 +75,32 @@ func partTierIndex(numParts int) int {
 	return bits.TrailingZeros(uint(numParts))
 }
 
-// phase2TargetParts returns max(defaultParts, nextPow2(workers*4)) capped at
-// maxParts, preserving defaultParts on small hosts while providing >= 4
-// partitions per worker on high-core-count machines (64–192+ cores).
+// phase1ScatterWorkers caps Phase-1 scan/scatter concurrency on high-core hosts
+// (e.g. 192 vCPU Graviton4) so the Phase-1 scatter matrix (p1Workers * numParts)
+// stays L3/TLB-resident with larger zero-copy slabs and 4x smaller Phase-2
+// fan-in, while Phase 2 still runs with up to min(workers, nonEmptyParts) cores.
+func phase1ScatterWorkers(workers int) int {
+	if workers < 1 {
+		return 1
+	}
+	if workers > phase1ScatterMaxWorkers {
+		return phase1ScatterMaxWorkers
+	}
+	return workers
+}
+
+// phase2TargetParts returns max(defaultParts, nextPow2(workers*2)) capped at
+// maxParts, preserving defaultParts on <= 32-core hosts while providing >= 2
+// partitions per Phase-2 core on 64–192+ core machines (e.g. 512 parts for
+// 192 cores = 2.67 parts/core) without blowing out Phase-1 L1d/L3/TLB budgets.
 func phase2TargetParts(workers, defaultParts, maxParts int) int {
 	if workers < 1 {
 		workers = 1
 	}
-	if workers >= maxParts/4 {
+	if workers >= maxParts/2 {
 		return maxParts
 	}
-	target := workers * 4
+	target := workers * 2
 	if target <= defaultParts {
 		return defaultParts
 	}
@@ -95,15 +111,16 @@ func chooseDictEvalParts(workers int, maxMem int64) (numParts int, partShift uin
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, dictEvalDefaultParts, dictEvalMaxParts)
 	if maxMem > 0 {
 		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+		for numParts > 16 && int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts) > budget/512 {
+		if int64(p1Workers)*int64(numParts) > budget/512 {
 			numParts = 16
-			if int64(workers)*16 > budget/256 {
+			if int64(p1Workers)*16 > budget/256 {
 				numParts = 1
 			}
 		}
@@ -2130,6 +2147,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	if workers < 1 {
 		workers = 1
 	}
+	phase1Workers := phase1ScatterWorkers(workers)
 
 	numParts, partShift := chooseDictEvalParts(workers, maxMem)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
@@ -2143,7 +2161,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	// steady-state pooled slabs stay warm with zero growth memmove.
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
-	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
+	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, numParts, maxMem)
 
 	var (
 		scanCount                 atomic.Int64
@@ -2151,16 +2169,16 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		peakMem                   atomic.Int64
 		totalNullRows             atomic.Int64
 		fallbackNeeded            atomic.Bool
-		workerParts               = make([]*dictEvalWorkerParts, workers)
-		workerCompTbls            = make([]*dictEvalPhase2Table, workers)
-		workerLocals              = make([]*dictEvalLocalTable, workers)
-		workerCodeCounts          = make([][]int64, workers)
-		workerCodeCountsDirtyLen  = make([]int, workers)
-		workerCodeCountsZeroedCap = make([]int, workers)
-		workerActiveCodes         = make([][]uint32, workers)
-		workerSelRows             = make([][]int, workers)
-		workerPartLUTs            = make([]columnarPartLUTCache, workers)
-		workerRowArenas           = make([]ByteArena, workers)
+		workerParts               = make([]*dictEvalWorkerParts, phase1Workers)
+		workerCompTbls            = make([]*dictEvalPhase2Table, phase1Workers)
+		workerLocals              = make([]*dictEvalLocalTable, phase1Workers)
+		workerCodeCounts          = make([][]int64, phase1Workers)
+		workerCodeCountsDirtyLen  = make([]int, phase1Workers)
+		workerCodeCountsZeroedCap = make([]int, phase1Workers)
+		workerActiveCodes         = make([][]uint32, phase1Workers)
+		workerSelRows             = make([][]int, phase1Workers)
+		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
+		workerRowArenas           = make([]ByteArena, phase1Workers)
 	)
 
 	maxWarmSlabCap := dictSlabTier2Size
@@ -2169,9 +2187,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
-		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
+		perWorkerPoolCap = max(maxMem/(int64(phase1Workers)*2), 1)
 	}
-	for w := 0; w < workers; w++ {
+	for w := 0; w < phase1Workers; w++ {
 		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
 	}
 	getWorkerParts := func(workerID int) *dictEvalWorkerParts {
@@ -2237,7 +2255,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		var capBudget int64
 		if maxMem > 0 {
-			capBudget = max(maxMem/int64(workers*4), 1)
+			capBudget = max(maxMem/int64(phase1Workers*4), 1)
 		}
 		t := acquireDictEvalPhase2Table(64, stride, numStr, capBudget)
 		initBytes := t.approxBytes()
@@ -2432,7 +2450,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	var preFilter *columnarPreFilterSpec
 	preFilterIsSubset := false
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 		// When fastFilter touches every projected column (e.g. WHERE intCol = X AND dictStr <> ''),
 		// extract any non-dict (int64) conjuncts as a conservative PreFilterGranule so
 		// filtered-out granules skip decoding the string payload and its dictionary.
@@ -2444,7 +2462,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if len(intOnly) > 0 && len(intOnly) < len(fastFilter) {
-				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, intOnly, cp.opts.NullSemantics, workers, false)
+				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, intOnly, cp.opts.NullSemantics, phase1Workers, false)
 				if preFilter != nil {
 					preFilterIsSubset = true
 				}
@@ -2457,7 +2475,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -2474,7 +2492,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
-		if workerID < 0 || workerID >= workers {
+		if workerID < 0 || workerID >= phase1Workers {
 			fallbackNeeded.Store(true)
 			return collections.ErrColumnQueryPlanUnsupported
 		}
@@ -2531,7 +2549,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if lutErr != nil {
 					return lutErr
 				}
-				if buildDictPredLUT(keyCol, &fastFilter[0], lut) == 0 {
+				if buildDictPredLUTWithBudget(keyCol, &fastFilter[0], lut, workerPartLUTs[workerID].curMem, workerPartLUTs[workerID].maxMem) == 0 {
 					return nil
 				}
 				if len(fastFilter) > 1 {
@@ -2540,7 +2558,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return tmpErr
 					}
 					for pi := 1; pi < len(fastFilter); pi++ {
-						if buildDictPredLUT(keyCol, &fastFilter[pi], tmp) == 0 {
+						if buildDictPredLUTWithBudget(keyCol, &fastFilter[pi], tmp, workerPartLUTs[workerID].curMem, workerPartLUTs[workerID].maxMem) == 0 {
 							return nil
 						}
 						anyHit := false
@@ -2768,7 +2786,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			initCap := min(dictLen, 16384)
 			var localBudget int64
 			if maxMem > 0 {
-				localBudget = max(maxMem/int64(workers*2), 1)
+				localBudget = max(maxMem/int64(phase1Workers*2), 1)
 			}
 			if tinyBudget {
 				local = newDictEvalLocalTable(initCap, stride, numStr, localBudget)
@@ -3237,7 +3255,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 	// Only compact/shrink Phase-1 buffers when actually under memory pressure.
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			if wp := workerParts[w]; wp != nil {
 				_ = compactAllWorkerParts(w, wp, -1)
 			}
@@ -3245,7 +3263,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 
 	var initWorkers int64
-	for w := 0; w < workers; w++ {
+	for w := 0; w < phase1Workers; w++ {
 		if workerParts[w] != nil {
 			initWorkers++
 		}
@@ -3270,7 +3288,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	nonEmptyCount := 0
 	for p := 0; p < numParts; p++ {
 		cnt, bs := 0, 0
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			wp := workerParts[w]
 			if wp == nil {
 				continue
@@ -3576,7 +3594,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 
 			// Stream every worker's chunked slabs for partition p zero-copy into tbl.
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				wp := workerParts[w]
 				if wp == nil {
 					continue
@@ -3717,7 +3735,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			clear(tbl.zeroCopyChunks)
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				wp := workerParts[w]
 				if wp == nil {
 					continue

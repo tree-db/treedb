@@ -292,16 +292,16 @@ func newPublishLeaseID(now time.Time) string {
 }
 
 func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend, key string, needETag bool) ([]byte, string, error) {
+	ctx = withPrimaryOnlyReads(ctx)
 	if !needETag {
 		raw, err := authBackend.Get(ctx, key)
 		return raw, "", err
 	}
-	gwe, ok := authBackend.(GetWithETagBackend)
-	if !ok {
-		return nil, "", fmt.Errorf("objstore: gc authoritative backend does not implement GetWithETagBackend: %w", errors.ErrUnsupported)
-	}
-	raw, etag, err := gwe.GetWithETag(ctx, key)
+	raw, etag, err := readAuthoritativeBytesWithETag(ctx, authBackend, nil, key, -1)
 	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			return nil, "", fmt.Errorf("objstore: gc authoritative backend does not implement route-safe GetWithETagBackend: %w", errors.ErrUnsupported)
+		}
 		return nil, "", err
 	}
 	etag = normalizeETag(etag)
@@ -505,7 +505,11 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires a backend implementing both ListBackend and DeleteBackend")
 	}
 	cb, okCond := authBackend.(ConditionalBackend)
-	_, okGetWithETag := authBackend.(GetWithETagBackend)
+	okGetWithETag := canReadAuthoritativeWithETag(authBackend)
+	gwe, _ := authBackend.(GetWithETagBackend)
+	if !canUseUnroutedFallbackGetter(gwe) {
+		gwe = nil
+	}
 	if !opts.DryRun && !opts.AllowUnfenced {
 		if !okCond {
 			return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
@@ -571,6 +575,10 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	liveManifestKey := joinPrefixKey(canonicalPrefix, cleanManifestRel)
 	needFence := !opts.DryRun && okCond && okGetWithETag
 	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, needFence)
+	if err != nil && needFence && opts.AllowUnfenced && errors.Is(err, errors.ErrUnsupported) {
+		needFence = false
+		rawLive, liveETag, err = readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, false)
+	}
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc fetch live manifest %q: %w", liveManifestKey, err)
 	}
@@ -625,6 +633,14 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 
 		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
+		if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
+			fencedETag, fenceErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, gwe, liveManifestKey, fencedJSON)
+			if fenceErr != nil {
+				cleanupCtx, cancel := dst.WithTimeout(world, context.WithoutCancel(ctx), 10*time.Second)
+				cleanupCommittedLease(cleanupCtx, cb, authBackend, gwe, liveManifestKey, fencedJSON, unfencedJSON)
+				cancel()
+			}
+		}
 		if fenceErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
 		}
@@ -639,7 +655,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			}
 			releaseCtx, cancel := dst.WithTimeout(world, context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
+			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
 				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
 			}
 		}()
@@ -651,7 +667,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		rollbackRaw     []byte
 	)
 	if rollbackKey != "" {
-		rawRollback, getErr := authBackend.Get(ctx, rollbackKey)
+		rawRollback, getErr := authBackend.Get(withPrimaryOnlyReads(ctx), rollbackKey)
 		if getErr != nil && !errors.Is(getErr, ErrNotFound) {
 			return GCStats{}, fmt.Errorf("objstore: gc fetch rollback pointer %q: %w", rollbackKey, getErr)
 		}
@@ -747,12 +763,13 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	fetchedSnapIDs := make(map[string]struct{}, len(manifestKeys))
 	sawLiveInSnapshots := false
 
+	primaryCtx := withPrimaryOnlyReads(ctx)
 	for _, mKey := range manifestKeys {
 		snapID, _ := parseSnapshotManifestKey(snapshotsPrefix, mKey)
 		entry := objectsByKey[mKey]
 		stats.SnapshotsScanned++
 
-		raw, getErr := authBackend.Get(ctx, mKey)
+		raw, getErr := authBackend.Get(primaryCtx, mKey)
 		if getErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc fetch snapshot manifest %q: %w", mKey, getErr)
 		}
@@ -928,7 +945,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	// deletion and fail closed if it appeared, disappeared, or changed since
 	// the initial read.
 	if rollbackKey != "" && (len(expiredManifestCandidates) > 0 || len(unreferencedKeys) > 0) {
-		recheckRaw, recheckErr := authBackend.Get(ctx, rollbackKey)
+		recheckRaw, recheckErr := authBackend.Get(withPrimaryOnlyReads(ctx), rollbackKey)
 		if !rollbackPresent {
 			if recheckErr == nil {
 				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q appeared during sweep: %w", rollbackKey, ErrPreconditionFailed)

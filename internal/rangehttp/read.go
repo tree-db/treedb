@@ -12,8 +12,12 @@ import (
 )
 
 var (
-	ErrStale       = errors.New("objstore: remote snapshot stale")
-	ErrUnavailable = errors.New("remote range unavailable")
+	ErrStale           = errors.New("objstore: remote snapshot stale")
+	ErrNotFound        = fmt.Errorf("%w: not found", ErrStale)
+	ErrMissingETag     = fmt.Errorf("%w: missing ETag", ErrStale)
+	ErrRangeIgnored    = fmt.Errorf("%w: expected HTTP 206, got 200", ErrStale)
+	ErrContentEncoding = fmt.Errorf("%w: unexpected content encoding", ErrStale)
+	ErrUnavailable     = errors.New("remote range unavailable")
 )
 
 type Result struct {
@@ -57,7 +61,13 @@ func Read(ctx context.Context, offset, length, size int64, etag string, fetch Fe
 		if server {
 			return Result{}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
 		}
-		if status != 206 {
+		if status == http.StatusOK {
+			return Result{}, ErrRangeIgnored
+		}
+		if status == http.StatusNotFound {
+			return Result{}, fmt.Errorf("%w: expected HTTP 206, got %d", ErrNotFound, status)
+		}
+		if status != http.StatusPartialContent {
 			return Result{}, fmt.Errorf("%w: expected HTTP 206, got %d", ErrStale, status)
 		}
 		return validate(resp, offset, end, size, etag)
@@ -66,7 +76,7 @@ func Read(ctx context.Context, offset, length, size int64, etag string, fetch Fe
 
 func validate(resp *http.Response, offset, end, size int64, etag string) (Result, error) {
 	if enc := resp.Header.Get("Content-Encoding"); resp.Uncompressed || enc != "" && !strings.EqualFold(enc, "identity") {
-		return Result{}, fmt.Errorf("%w: unexpected encoding %q", ErrStale, enc)
+		return Result{}, fmt.Errorf("%w: %q", ErrContentEncoding, enc)
 	}
 	start, last, total, err := parseContentRange(resp.Header.Get("Content-Range"))
 	if err != nil {
@@ -76,8 +86,13 @@ func validate(resp *http.Response, offset, end, size int64, etag string) (Result
 		return Result{}, fmt.Errorf("%w: unexpected Content-Range %d-%d/%d for %d-%d size %d", ErrStale, start, last, total, offset, end, size)
 	}
 	actual := strings.TrimSpace(resp.Header.Get("ETag"))
-	if etag != "" && actual != etag {
-		return Result{}, fmt.Errorf("%w: ETag %q != expected %q", ErrStale, actual, etag)
+	if etag != "" {
+		if actual == "" {
+			return Result{}, fmt.Errorf("%w: expected %q", ErrMissingETag, etag)
+		}
+		if actual != etag {
+			return Result{}, fmt.Errorf("%w: ETag %q != expected %q", ErrStale, actual, etag)
+		}
 	}
 	n := last - start + 1
 	if n == math.MaxInt64 {

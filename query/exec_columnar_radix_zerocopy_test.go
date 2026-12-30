@@ -366,7 +366,9 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 	defer radixTestHooks.Store(nil)
 
 	t.Run("PartitionLayoutHighCoreAndSmallHostParity", func(t *testing.T) {
-		// High-core hosts (>= 64 workers) scale unbounded and >= 4 GiB layouts to 1024 parts.
+		// Small hosts (< 64 workers) keep 512 unbounded and 1024 at >= 4 GiB.
+		// High-core hosts (>= 64 workers) cap at 512 parts (2.67 parts/core at 192c)
+		// to keep workers*numParts L3-resident and avoid 196K-stream slab fragmentation.
 		for _, tc := range []struct {
 			name      string
 			workers   int
@@ -376,16 +378,16 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 		}{
 			{"small_16w_unbounded", 16, 0, 512, 4096},
 			{"boundary_63w_unbounded", 63, 0, 512, 4096},
-			{"high_64w_unbounded", 64, 0, 1024, 4096},
-			{"high_65w_unbounded", 65, 0, 1024, 4096},
-			{"high_128w_unbounded", 128, 0, 1024, 4096},
-			{"high_192w_unbounded", 192, 0, 1024, 4096},
+			{"high_64w_unbounded", 64, 0, 512, 4096},
+			{"high_65w_unbounded", 65, 0, 512, 4096},
+			{"high_128w_unbounded", 128, 0, 512, 4096},
+			{"high_192w_unbounded", 192, 0, 512, 4096},
 			{"small_16w_3GiB", 16, 3 << 30, 512, 4096},
 			{"small_16w_4GiB", 16, 4 << 30, 1024, 4096},
 			{"small_16w_16MiB", 16, 16 << 20, 256, 1024},
 			{"high_192w_3GiB", 192, 3 << 30, 512, 4096},
-			{"high_192w_4GiB", 192, 4 << 30, 1024, 4096},
-			{"high_192w_64GiB", 192, 64 << 30, 1024, 4096},
+			{"high_192w_4GiB", 192, 4 << 30, 512, 4096},
+			{"high_192w_64GiB", 192, 64 << 30, 512, 4096},
 		} {
 			gotParts, gotBuf := chooseRadixPartitionLayout(tc.workers, tc.maxMem)
 			if gotParts != tc.wantParts || gotBuf != tc.wantBuf {
@@ -394,7 +396,8 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			}
 		}
 
-		// Tight budget with 192 workers must shrink numParts and workerBufBytes safely.
+		// Tight budget with 192 workers must shrink numParts and workerBufBytes safely
+		// for the capped Phase-1 worker count (phase1ScatterWorkers(192)).
 		parts, buf := chooseRadixPartitionLayout(192, 16<<20)
 		if parts < radixMinPartitions || parts&(parts-1) != 0 {
 			t.Fatalf("192w@16MiB: invalid parts=%d", parts)
@@ -402,8 +405,9 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 		if parts >= radixDefaultPartitions {
 			t.Fatalf("192w@16MiB: expected numParts to shrink below %d, got %d", radixDefaultPartitions, parts)
 		}
-		if int64(192)*int64(parts)*int64(buf) > (16<<20)/4 {
-			t.Fatalf("192w@16MiB: staging=%d exceeds maxMem/4=%d", int64(192)*int64(parts)*int64(buf), (16<<20)/4)
+		p1w := phase1ScatterWorkers(192)
+		if int64(p1w)*int64(parts)*int64(buf) > (16<<20)/4 {
+			t.Fatalf("192w@16MiB: staging=%d exceeds maxMem/4=%d", int64(p1w)*int64(parts)*int64(buf), (16<<20)/4)
 		}
 	})
 

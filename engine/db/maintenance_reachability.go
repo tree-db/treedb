@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"os"
 	"runtime"
@@ -16,6 +15,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/ordinalset"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
@@ -82,6 +82,108 @@ type maintenanceReachabilityScanOptions struct {
 type valueLogGroupedFrameLive struct {
 	liveRefs  uint32
 	recordLen uint32
+}
+
+type u32SegmentSet struct {
+	b   ordinalset.Builder
+	set *ordinalset.Set
+}
+
+func (s *u32SegmentSet) add(id uint32) {
+	s.b.AddU32(id)
+}
+
+func (s *u32SegmentSet) mergeSet(other *ordinalset.Set) error {
+	if other == nil || other.IsEmpty() {
+		return nil
+	}
+	cur, err := s.snapshot()
+	if err != nil {
+		return err
+	}
+	merged := ordinalset.Or(nil, cur, other)
+	if cur != nil && cur != s.set {
+		ordinalset.ReleaseSet(cur)
+	}
+	if s.set != nil && s.set != merged {
+		ordinalset.ReleaseSet(s.set)
+	}
+	s.set = merged
+	s.b.Reset()
+	return nil
+}
+
+func (s *u32SegmentSet) snapshot() (*ordinalset.Set, error) {
+	built, err := s.b.Build()
+	if err != nil {
+		return nil, err
+	}
+	if built == nil || built.IsEmpty() {
+		return s.set, nil
+	}
+	s.b.Reset()
+	if s.set == nil || s.set.IsEmpty() {
+		s.set = built
+		return s.set, nil
+	}
+	merged := ordinalset.Or(nil, s.set, built)
+	ordinalset.ReleaseSet(built)
+	ordinalset.ReleaseSet(s.set)
+	s.set = merged
+	return s.set, nil
+}
+
+func (s *u32SegmentSet) takeSet() (*ordinalset.Set, error) {
+	snap, err := s.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	s.set = nil
+	s.b.Reset()
+	return snap, nil
+}
+
+func (s *u32SegmentSet) cloneSet() (*ordinalset.Set, error) {
+	snap, err := s.snapshot()
+	if err != nil || snap == nil || snap.IsEmpty() {
+		return ordinalset.Empty(), err
+	}
+	return snap.Clone(), nil
+}
+
+func (s *u32SegmentSet) reset() {
+	s.b.Reset()
+	if s.set != nil {
+		ordinalset.ReleaseSet(s.set)
+		s.set = nil
+	}
+}
+
+func (s *u32SegmentSet) memBytes() uint64 {
+	if s == nil || s.set == nil {
+		return 0
+	}
+	return s.set.MemBytes()
+}
+
+func (s *u32SegmentSet) toMap() (map[uint32]struct{}, error) {
+	snap, err := s.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return ordinalSetToU32Map(snap), nil
+}
+
+func ordinalSetToU32Map(s *ordinalset.Set) map[uint32]struct{} {
+	if s == nil || s.IsEmpty() {
+		return nil
+	}
+	out := make(map[uint32]struct{}, int(s.Count()))
+	s.ForEach(func(v uint64) bool {
+		out[uint32(v)] = struct{}{}
+		return true
+	})
+	return out
 }
 
 type maintenanceReachabilityResult struct {
@@ -246,6 +348,22 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			result.countRecords.metadata = opts.CountMetadata
 		}
 	}
+	var valueLogRefSet u32SegmentSet
+	defer valueLogRefSet.reset()
+	var leafFileSet u32SegmentSet
+	defer leafFileSet.reset()
+	var baseLeafFileSet *ordinalset.Set
+	defer func() {
+		if baseLeafFileSet != nil {
+			ordinalset.ReleaseSet(baseLeafFileSet)
+		}
+	}()
+	var memoLeafFileSets []*ordinalset.Set
+	defer func() {
+		for _, s := range memoLeafFileSets {
+			ordinalset.ReleaseSet(s)
+		}
+	}()
 	if collectRefs || collectSegments {
 		result.valueLogReferencedSegments = make(map[uint32]struct{})
 	}
@@ -298,7 +416,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 			}
 		}
-		result.valueLogReferencedSegments[fileID] = struct{}{}
+		valueLogRefSet.add(fileID)
 		return nil
 	}
 	var leafScan *leafGenerationScanContext
@@ -371,7 +489,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		children          []uint64
 		valueLogTallies   map[uint32]valueLogSegmentTally
 		groupedRecords    map[uint32][]uint64
-		leafFileIDs       []uint32
+		leafFileIDs       *ordinalset.Set
 		valueLogComplete  bool
 		leafFilesRecorded bool
 	}
@@ -484,12 +602,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		pendingOuterLeaves = append(pendingOuterLeaves, item)
 	}
 	var flushPendingOuterLeaves func(runValueLog bool) error
-	var activeRootSegments map[uint32]struct{}
+	var activeRootSet u32SegmentSet
+	defer activeRootSet.reset()
 	recordActiveRootSegment := func(fileID uint32) {
-		if activeRootSegments == nil {
-			activeRootSegments = make(map[uint32]struct{}, 4)
-		}
-		activeRootSegments[fileID] = struct{}{}
+		activeRootSet.add(fileID)
 	}
 	collectDirectGroupedFrames := directValueLogProjection && collectLive && opts.CollectGroupedFrameCounts
 	var directGroupedFrames map[uint32]map[uint64]valueLogGroupedFrameLive
@@ -661,20 +777,26 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		})
 	}
 
-	var recordMemoLeafFiles func(uint64)
-	recordMemoLeafFiles = func(pageID uint64) {
+	var recordMemoLeafFiles func(uint64) error
+	recordMemoLeafFiles = func(pageID uint64) error {
 		entry, ok := memo[pageID]
 		if !ok || entry.leafFilesRecorded {
-			return
+			return nil
 		}
-		for _, id := range entry.leafFileIDs {
-			result.leafFileIDs[id] = struct{}{}
+		if entry.leafFileIDs != nil && !entry.leafFileIDs.IsEmpty() {
+			entry.leafFileIDs.ForEach(func(v uint64) bool {
+				leafFileSet.add(uint32(v))
+				return true
+			})
 		}
 		entry.leafFilesRecorded = true
 		memo[pageID] = entry
 		for _, childID := range entry.children {
-			recordMemoLeafFiles(childID)
+			if err := recordMemoLeafFiles(childID); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
 
 	_, hasDeadline := ctx.Deadline()
@@ -738,7 +860,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if resumeGC {
 			if ids, ok := opts.resumeSession.loadGC(snap.idx, pageID); ok {
 				for _, id := range ids {
-					result.leafFileIDs[id] = struct{}{}
+					leafFileSet.add(id)
 				}
 				if depth > 0 {
 					parentIdx := min(depth-1, maxLeafGenerationResumeDepth)
@@ -757,7 +879,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						return nil, fmt.Errorf("maintenance reachability: value-log projection reached protected-only memo page %d", pageID)
 					}
 					if recordLeafFiles && !entry.leafFilesRecorded {
-						recordMemoLeafFiles(pageID)
+						if err := recordMemoLeafFiles(pageID); err != nil {
+							return nil, err
+						}
 					}
 					if resumeGC && depth > 0 {
 						resumeIncomplete[min(depth-1, maxLeafGenerationResumeDepth)] = true
@@ -839,6 +963,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 
 		entry := memoEntry{valueLogComplete: valueLogProjection, leafFilesRecorded: recordLeafFiles}
+		var entryLeafFiles u32SegmentSet
+		var hasEntryLeafFiles bool
+		defer entryLeafFiles.reset()
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
 			if streamDirect {
@@ -921,13 +1048,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					if fileID != 0 {
 						if recordLeafFiles {
-							result.leafFileIDs[fileID] = struct{}{}
+							leafFileSet.add(fileID)
 							if resumeGC {
 								idx := min(depth, maxLeafGenerationResumeDepth)
 								resumeFileIDStacks[idx] = append(resumeFileIDStacks[idx], fileID)
 							}
 						} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
-							entry.leafFileIDs = append(entry.leafFileIDs, fileID)
+							entryLeafFiles.add(fileID)
+							hasEntryLeafFiles = true
 						}
 					}
 					return nil
@@ -941,13 +1069,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						ptr := ptrs[i]
 						if collectLeafFiles && ptr.FileID != 0 {
 							if recordLeafFiles {
-								result.leafFileIDs[ptr.FileID] = struct{}{}
+								leafFileSet.add(ptr.FileID)
 								if resumeGC {
 									idx := min(depth, maxLeafGenerationResumeDepth)
 									resumeFileIDStacks[idx] = append(resumeFileIDStacks[idx], ptr.FileID)
 								}
 							} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
-								entry.leafFileIDs = append(entry.leafFileIDs, ptr.FileID)
+								entryLeafFiles.add(ptr.FileID)
+								hasEntryLeafFiles = true
 							}
 						}
 						if streamDirect {
@@ -1038,6 +1167,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return nil, nil
 		}
 		if useMemo {
+			if hasEntryLeafFiles {
+				taken, takeErr := entryLeafFiles.takeSet()
+				if takeErr != nil {
+					return nil, takeErr
+				}
+				if taken != nil {
+					memoLeafFileSets = append(memoLeafFileSets, taken)
+				}
+				entry.leafFileIDs = taken
+			}
 			memo[pageID] = entry
 		} else {
 			leafMemo[pageID] = entry.leafTotals
@@ -1939,12 +2078,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 	for i, root := range roots {
 		if collectLeafFiles && hasExtraProtectedRoots && i == baseRootCount {
-			result.baseLeafFileIDs = maps.Clone(result.leafFileIDs)
+			var cloneErr error
+			baseLeafFileSet, cloneErr = leafFileSet.cloneSet()
+			if cloneErr != nil {
+				return result, cloneErr
+			}
 		}
 		isExtraProtectedRoot = i >= baseRootCount
 		valueLogProjection := i < valueLogRootCount
 		if valueLogProjection {
-			activeRootSegments = nil
+			activeRootSet.reset()
 		}
 		activeRootHasLeafRef = false
 		activeRootHasNonLeafRef = false
@@ -1966,14 +2109,42 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 		}
 		if valueLogProjection {
-			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
+			rootMap, mapErr := activeRootSet.toMap()
+			if mapErr != nil {
+				return result, mapErr
+			}
+			result.valueLogReferencedSegmentsByRoot[root.rootID] = rootMap
 		}
 		if streamDirect && (!sharedSubtrees || i < baseRootCount) && !activeRootSkippedShared {
 			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
 	}
-	if collectLeafFiles && !hasExtraProtectedRoots {
-		result.baseLeafFileIDs = result.leafFileIDs
+	if collectRefs || collectSegments {
+		refMap, mapErr := valueLogRefSet.toMap()
+		if mapErr != nil {
+			return result, mapErr
+		}
+		if refMap == nil {
+			refMap = make(map[uint32]struct{})
+		}
+		result.valueLogReferencedSegments = refMap
+	}
+	if collectLeafFiles {
+		leafMap, mapErr := leafFileSet.toMap()
+		if mapErr != nil {
+			return result, mapErr
+		}
+		if leafMap == nil {
+			leafMap = make(map[uint32]struct{})
+		}
+		result.leafFileIDs = leafMap
+		if !hasExtraProtectedRoots {
+			result.baseLeafFileIDs = result.leafFileIDs
+		} else if baseLeafFileSet != nil && !baseLeafFileSet.IsEmpty() {
+			result.baseLeafFileIDs = ordinalSetToU32Map(baseLeafFileSet)
+		} else {
+			result.baseLeafFileIDs = make(map[uint32]struct{})
+		}
 	}
 	for fileID, tally := range segmentTallies {
 

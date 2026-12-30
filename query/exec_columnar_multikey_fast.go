@@ -66,25 +66,86 @@ const (
 	mkWordSlabLargeWords  = 8192 // 64 KiB
 )
 
+type mkFlushTestObserver struct {
+	activeWorkers           atomic.Int64
+	hadPendingLocal         atomic.Bool
+	serialByBudgetGuard     atomic.Bool
+	rejectedLocalTables     atomic.Int64
+	rejectedWordLocalTables atomic.Int64
+}
+
+var mkFlushObserver atomic.Pointer[mkFlushTestObserver]
+
+func decideMultiKeyParallelFlush(
+	activeWorkers []*mkPhase1Worker,
+	numParts int,
+	wordModePhase2 bool,
+	planWordCapable bool,
+	largeSlabOK bool,
+	maxMem int64,
+	curMemBytes int64,
+) (canParallelFlush bool, hadPendingLocal bool, serialByBudgetGuard bool, worstDestBytes int64) {
+	canParallelFlush = len(activeWorkers) > 1
+	byteSlabUnit := int64(mkSlabSmallCap)
+	wordSlabUnit := int64(mkWordSlabSmallWords * 8)
+	if largeSlabOK {
+		byteSlabUnit = int64(mkSlabLargeCap)
+		wordSlabUnit = int64(mkWordSlabLargeWords * 8)
+	}
+	for _, ws := range activeWorkers {
+		workerHasWork := false
+		if ws.wordLocal != nil && ws.wordLocal.accounted > 0 {
+			worstDestBytes += ws.wordLocal.accounted * 2
+			workerHasWork = true
+			hadPendingLocal = true
+		}
+		if ws.local != nil && ws.local.accounted > 0 {
+			worstDestBytes += ws.local.accounted * 2
+			workerHasWork = true
+			hadPendingLocal = true
+		}
+		if !wordModePhase2 && planWordCapable {
+			for p := 0; p < numParts; p++ {
+				if p < len(ws.wordParts) && ws.wordParts[p].accounted > 0 {
+					worstDestBytes += ws.wordParts[p].accounted * 2
+					workerHasWork = true
+				}
+			}
+		}
+		if workerHasWork && maxMem > 0 {
+			// Conservatively cover a full slab allocation or rollover per
+			// destination partition (both cur and curSingle in word mode).
+			if wordModePhase2 {
+				worstDestBytes += int64(numParts) * wordSlabUnit * 2
+			} else {
+				worstDestBytes += int64(numParts) * byteSlabUnit
+			}
+		}
+	}
+	if canParallelFlush && maxMem > 0 {
+		headroom := maxMem - curMemBytes
+		if headroom <= 0 || headroom < worstDestBytes {
+			canParallelFlush = false
+			serialByBudgetGuard = true
+		}
+	}
+	return canParallelFlush, hadPendingLocal, serialByBudgetGuard, worstDestBytes
+}
+
 func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
-		// Slabs are allocated lazily on demand and strictly guarded by runtime
-		// mkTryReserveMem checks; size partitions using conservative per-slot
-		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
-		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
-		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+		// Account for actual first-slab occupancy (mkSlabSmallCap = 4 KiB per
+		// active worker-partition slot) within maxMem/2 so well-distributed
+		// workloads stay on the fast path without exhausting maxMem; keep halving
+		// all the way down to 1 under tight budgets (e.g. 16 workers at 192 KiB).
+		slabBudget := maxMem / 2
+		for numParts > 1 && int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
 			numParts >>= 1
-		}
-		if int64(workers)*int64(numParts) > budget/512 {
-			numParts = 16
-			if int64(workers)*16 > budget/256 {
-				numParts = 1
-			}
 		}
 	}
 	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
@@ -5601,15 +5662,51 @@ type mkWordLocalTable struct {
 
 var mkWordLocalTablePool sync.Pool
 
-func acquireMKWordLocalTable(k int) *mkWordLocalTable {
-	if p := mkWordLocalTablePool.Get(); p != nil {
-		t := p.(*mkWordLocalTable)
-		t.k = k
-		if cap(t.keys) < mkWordLocalMaxEntries*k {
-			t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+func mkWordLocalTableFreshBytes(k int) int64 {
+	return int64(mkWordLocalBuckets)*4 +
+		int64(mkWordLocalMaxEntries*k)*8 +
+		int64(mkWordLocalMaxEntries)*8
+}
+
+func (t *mkWordLocalTable) approxBytesAfterGrow(k int) int64 {
+	keysCap := cap(t.keys)
+	if keysCap < mkWordLocalMaxEntries*k {
+		keysCap = mkWordLocalMaxEntries * k
+	}
+	return int64(len(t.buckets))*4 +
+		int64(keysCap)*8 +
+		int64(cap(t.counts))*8
+}
+
+func tryReuseMKWordLocalTable(t *mkWordLocalTable, k int, maxBudget int64) bool {
+	if t == nil {
+		return false
+	}
+	if maxBudget > 0 {
+		limit := max(maxBudget, mkWordLocalTableFreshBytes(k))
+		if t.approxBytesAfterGrow(k) > limit {
+			return false
 		}
-		t.reset()
-		return t
+	}
+	t.k = k
+	if cap(t.keys) < mkWordLocalMaxEntries*k {
+		t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+	}
+	t.reset()
+	return true
+}
+
+func acquireMKWordLocalTableWithCandidate(p any, k int, maxBudget int64) *mkWordLocalTable {
+	if p != nil {
+		t := p.(*mkWordLocalTable)
+		if tryReuseMKWordLocalTable(t, k, maxBudget) {
+			return t
+		}
+		// Drop oversized candidate instead of returning it to the calling P's
+		// private sync.Pool slot where it would block compatible reuse.
+		if obs := mkFlushObserver.Load(); obs != nil {
+			obs.rejectedWordLocalTables.Add(1)
+		}
 	}
 	return &mkWordLocalTable{
 		buckets: make([]uint32, mkWordLocalBuckets),
@@ -5617,6 +5714,10 @@ func acquireMKWordLocalTable(k int) *mkWordLocalTable {
 		counts:  make([]uint64, 0, mkWordLocalMaxEntries),
 		k:       k,
 	}
+}
+
+func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
+	return acquireMKWordLocalTableWithCandidate(mkWordLocalTablePool.Get(), k, maxBudget)
 }
 
 func releaseMKWordLocalTable(t *mkWordLocalTable) {
@@ -6563,26 +6664,88 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 
 var mkLocalTablePool sync.Pool
 
-func acquireMKLocalTable(stride, numStrAggs int) *mkLocalTable {
-	if p := mkLocalTablePool.Get(); p != nil {
+func mkLocalTableFreshBytes(stride, numStrAggs int) int64 {
+	bytes := int64(mkLocalBuckets)*4 +
+		int64(mkLocalMaxEntries)*8 +
+		int64(mkLocalMaxEntries+1)*8 +
+		int64(32<<10)
+	if stride > 0 {
+		bytes += int64(mkLocalMaxEntries*stride) * 8
+	}
+	if numStrAggs > 0 {
+		bytes += int64(mkLocalMaxEntries*numStrAggs)*mkStrAggSlotSize + int64(32<<10)
+	}
+	return bytes
+}
+
+func (t *mkLocalTable) approxBytesAfterGrow(stride, numStrAggs int) int64 {
+	bytes := int64(len(t.buckets))*4 +
+		int64(cap(t.hashes))*8 +
+		int64(cap(t.keyOffs))*8 +
+		int64(cap(t.keyArena))
+	aggWordsCap := cap(t.aggWords)
+	if stride > 0 && aggWordsCap < mkLocalMaxEntries*stride {
+		aggWordsCap = mkLocalMaxEntries * stride
+	}
+	bytes += int64(aggWordsCap) * 8
+	strAggsCap := cap(t.strAggs)
+	strArenaCap := cap(t.strArena)
+	if numStrAggs > 0 {
+		if strAggsCap < mkLocalMaxEntries*numStrAggs {
+			strAggsCap = mkLocalMaxEntries * numStrAggs
+		}
+		if strArenaCap == 0 {
+			strArenaCap = 32 << 10
+		}
+	}
+	bytes += int64(strAggsCap)*mkStrAggSlotSize + int64(strArenaCap)
+	return bytes
+}
+
+func tryReuseMKLocalTable(t *mkLocalTable, stride, numStrAggs int, maxBudget int64) bool {
+	if t == nil {
+		return false
+	}
+	if maxBudget > 0 {
+		limit := max(maxBudget, mkLocalTableFreshBytes(stride, numStrAggs))
+		if t.approxBytesAfterGrow(stride, numStrAggs) > limit {
+			return false
+		}
+	}
+	t.stride = stride
+	t.numStrAggs = numStrAggs
+	if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
+		t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
+	}
+	if numStrAggs > 0 {
+		if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
+			t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+		}
+		if cap(t.strArena) == 0 {
+			t.strArena = make([]byte, 0, 32<<10)
+		}
+	}
+	t.reset()
+	return true
+}
+
+func acquireMKLocalTableWithCandidate(p any, stride, numStrAggs int, maxBudget int64) *mkLocalTable {
+	if p != nil {
 		t := p.(*mkLocalTable)
-		t.stride = stride
-		t.numStrAggs = numStrAggs
-		if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
-			t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
+		if tryReuseMKLocalTable(t, stride, numStrAggs, maxBudget) {
+			return t
 		}
-		if numStrAggs > 0 {
-			if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
-				t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
-			}
-			if cap(t.strArena) == 0 {
-				t.strArena = make([]byte, 0, 32<<10)
-			}
+		// Drop oversized candidate instead of returning it to the calling P's
+		// private sync.Pool slot where it would block compatible reuse.
+		if obs := mkFlushObserver.Load(); obs != nil {
+			obs.rejectedLocalTables.Add(1)
 		}
-		t.reset()
-		return t
 	}
 	return newMKLocalTable(stride, numStrAggs)
+}
+
+func acquireMKLocalTable(stride, numStrAggs int, maxBudget int64) *mkLocalTable {
+	return acquireMKLocalTableWithCandidate(mkLocalTablePool.Get(), stride, numStrAggs, maxBudget)
 }
 
 func releaseMKLocalTable(t *mkLocalTable) {
@@ -6739,6 +6902,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if workers < 1 {
 		workers = 1
 	}
+	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, partShift := chooseMKParts(workers, maxMem)
 
 	var filterOnlyCols []bool
@@ -6766,7 +6930,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 	}
 
 	// Always prefer zero-copy granule decoding: PreFilterGranule when preFilter
@@ -6775,14 +6939,21 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	useZeroCopyGranules := preFilter == nil
 
 	// Under tight memory budgets, use smaller 4 KiB slabs to minimize overhead.
-	largeSlabOK := maxMem == 0 || int64(workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
+	largeSlabOK := maxMem == 0 || int64(phase1Workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
+	var localPoolBudget int64
+	if maxMem > 0 {
+		localPoolBudget = maxMem / int64(phase1Workers*2)
+		if localPoolBudget < 1 {
+			localPoolBudget = 1
+		}
+	}
 
 	var (
 		scanCount       atomic.Int64
 		curMem          atomic.Int64
 		peakMem         atomic.Int64
 		anyWordFallback atomic.Bool
-		workerState     = make([]*mkPhase1Worker, workers)
+		workerState     = make([]*mkPhase1Worker, phase1Workers)
 	)
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
@@ -6870,7 +7041,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 		if planWordCapable && !anyWordFallback.Load() {
 			ws.wordMode = true
-			wlt := acquireMKWordLocalTable(len(plan.keys))
+			wlt := acquireMKWordLocalTable(len(plan.keys), localPoolBudget)
 			wltBytes := wlt.approxBytes()
 			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, wltBytes, maxMem) {
 				wlt.accounted = wltBytes
@@ -6881,7 +7052,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		} else {
 			// Enable adaptive L1 local pre-agg when budget comfortably permits it.
-			lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+			lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs, localPoolBudget)
 			ltBytes := lt.approxBytes()
 			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
 				lt.accounted = ltBytes
@@ -6912,7 +7083,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -7313,7 +7484,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				return errMultiKeyFallback
 			}
 			if ws.local == nil && !ws.localDisabled {
-				lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+				lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs, localPoolBudget)
 				ltBytes := lt.approxBytes()
 				if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
 					lt.accounted = ltBytes
@@ -7579,7 +7750,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
 
 	// Flush all remaining worker-local pre-agg tables into their partition
-	// buffers and seal open chunks.
+	// buffers and seal open chunks in parallel across active Phase-1 workers.
 	var partCountsStack [mkDefaultParts]int64
 	partCounts := partCountsStack[:]
 	if numParts > mkDefaultParts {
@@ -7587,14 +7758,22 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	} else {
 		partCounts = partCounts[:numParts]
 	}
-	if wordModePhase2 {
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
+	activeWorkers := make([]*mkPhase1Worker, 0, len(workerState))
+	for _, ws := range workerState {
+		if ws != nil {
+			activeWorkers = append(activeWorkers, ws)
+		}
+	}
+	var flushFallback atomic.Bool
+	flushWorker := func(ws *mkPhase1Worker) {
+		if flushFallback.Load() {
+			return
+		}
+		if wordModePhase2 {
 			if ws.wordLocal != nil {
 				if !ws.wordLocal.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
+					flushFallback.Store(true)
+					return
 				}
 				if ws.wordLocal.accounted > 0 {
 					curMem.Add(-ws.wordLocal.accounted)
@@ -7606,49 +7785,102 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			ws.syncWordPartCurAll(len(plan.keys))
 			for p := 0; p < numParts; p++ {
 				ws.wordParts[p].sealCur()
+			}
+			return
+		}
+		var drainBuf []byte
+		if ws.wordLocal != nil {
+			var ok bool
+			drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.wordLocal.accounted > 0 {
+				curMem.Add(-ws.wordLocal.accounted)
+				ws.wordLocal.accounted = 0
+			}
+			releaseMKWordLocalTable(ws.wordLocal)
+			ws.wordLocal = nil
+		}
+		if planWordCapable {
+			ws.syncWordPartCurAll(len(plan.keys))
+			var ok bool
+			drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+		}
+		if ws.local != nil {
+			if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.local.accounted > 0 {
+				curMem.Add(-ws.local.accounted)
+				ws.local.accounted = 0
+			}
+			releaseMKLocalTable(ws.local)
+			ws.local = nil
+		}
+		for p := 0; p < numParts; p++ {
+			ws.parts[p].sealCur()
+		}
+	}
+	// Parallelize post-Phase-1 flush when memory is unbounded or headroom
+	// conservatively covers worst-case concurrent destination-slab allocations
+	// (including local-table payloads, word-to-byte drains, and per-partition
+	// first-slab or rollover allocations under largeSlabOK) before source local
+	// tables are released; under tighter finite budgets, flush serially so each
+	// worker releases its local table before the next worker allocates slabs.
+	flushObs := mkFlushObserver.Load()
+	canParallelFlush, hadPendingLocal, serialByBudgetGuard, _ := decideMultiKeyParallelFlush(
+		activeWorkers,
+		numParts,
+		wordModePhase2,
+		planWordCapable,
+		largeSlabOK,
+		maxMem,
+		curMem.Load(),
+	)
+	if flushObs != nil {
+		flushObs.activeWorkers.Store(int64(len(activeWorkers)))
+		flushObs.hadPendingLocal.Store(hadPendingLocal)
+		flushObs.serialByBudgetGuard.Store(serialByBudgetGuard)
+	}
+	if !canParallelFlush {
+		for _, ws := range activeWorkers {
+			flushWorker(ws)
+			if flushFallback.Load() {
+				break
+			}
+		}
+	} else {
+		var flushWG sync.WaitGroup
+		flushWG.Add(len(activeWorkers) - 1)
+		for i := 1; i < len(activeWorkers); i++ {
+			ws := activeWorkers[i]
+			go func() {
+				defer flushWG.Done()
+				flushWorker(ws)
+			}()
+		}
+		flushWorker(activeWorkers[0])
+		flushWG.Wait()
+	}
+	if flushFallback.Load() {
+		return nil, false, nil
+	}
+	if wordModePhase2 {
+		for _, ws := range activeWorkers {
+			for p := 0; p < numParts; p++ {
 				partCounts[p] += ws.wordParts[p].count
 			}
 		}
 	} else {
-		var drainBuf []byte
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
-			if ws.wordLocal != nil {
-				var ok bool
-				drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-				if ws.wordLocal.accounted > 0 {
-					curMem.Add(-ws.wordLocal.accounted)
-					ws.wordLocal.accounted = 0
-				}
-				releaseMKWordLocalTable(ws.wordLocal)
-				ws.wordLocal = nil
-			}
-			if planWordCapable {
-				ws.syncWordPartCurAll(len(plan.keys))
-				var ok bool
-				drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-			}
-			if ws.local != nil {
-				if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
-				}
-				if ws.local.accounted > 0 {
-					curMem.Add(-ws.local.accounted)
-					ws.local.accounted = 0
-				}
-				releaseMKLocalTable(ws.local)
-				ws.local = nil
-			}
+		for _, ws := range activeWorkers {
 			for p := 0; p < numParts; p++ {
-				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
 		}
@@ -8090,7 +8322,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				wantGroups := int(min(partCounts[p], int64((wantBuckets*7)/10)))
 				wtbl.preSizeEmpty(wantBuckets, wantGroups, maxMem, &curMem, &peakMem)
 
-				for w := 0; w < workers; w++ {
+				for w := 0; w < phase1Workers; w++ {
 					ws := workerState[w]
 					if ws == nil || ws.wordParts[p].count == 0 {
 						continue
@@ -8247,7 +8479,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 			// Stream all workers' sealed chunks for partition p into tbl, releasing
 			// each partition buffer immediately after consumption.
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				ws := workerState[w]
 				if ws == nil || ws.parts[p].count == 0 {
 					continue

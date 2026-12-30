@@ -22,6 +22,8 @@ import (
 
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/internal/dictdb"
+	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/template"
 )
 
@@ -829,15 +831,81 @@ func runVlogGC(dir string, args []string) {
 }
 
 func openBackendForVlogGC(dir string) (*treedbdb.DB, func() error, error) {
-	backendDir := resolveMainDBDir(dir)
-	opts := treedbdb.Options{Dir: backendDir, ReadOnly: false}
-	applyPersistedFormatConfig(dir, &opts)
-
-	backend, err := treedbdb.Open(opts)
+	rootDir := resolveTreeDBRootDir(dir)
+	backendDir := resolveMainDBDir(rootDir)
+	opts := treedb.Options{Dir: rootDir, ReadOnly: false}
+	cfg, ok, err := treedbdb.LoadFormatConfig(backendDir)
 	if err != nil {
 		return nil, nil, err
 	}
-	return backend, backend.Close, nil
+	if ok {
+		switch cfg.DurabilityProfile {
+		case treedb.ProfileBenchUnsafe:
+			treedb.ApplyBenchmarkProfile(&opts, cfg.DurabilityProfile)
+		case "":
+			// Preserve compatibility for valid profile-less low-level backend
+			// stores while still enforcing external-recovery refusal, INIT.LOCK
+			// ownership, strict format config loading, and dictdb callbacks.
+			if err := refuseVlogGCExternalRecovery(rootDir); err != nil {
+				return nil, nil, err
+			}
+			lockPath := filepath.Join(rootDir, "INIT.LOCK")
+			if err := treedbdb.EnsureStorageLayoutDirsForOpen(0o755, lockPath, rootDir); err != nil {
+				return nil, nil, err
+			}
+			lock, err := lockfile.Acquire(lockPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := refuseVlogGCExternalRecovery(rootDir); err != nil {
+				_ = lock.Close()
+				return nil, nil, err
+			}
+			// Re-load format.json under INIT.LOCK so intervening compression
+			// or profile updates are never overwritten by a stale pre-lock read.
+			lockedCfg, lockedOK, err := treedbdb.LoadFormatConfig(backendDir)
+			if err != nil {
+				_ = lock.Close()
+				return nil, nil, err
+			}
+			if !lockedOK || lockedCfg.DurabilityProfile != "" {
+				_ = lock.Close()
+				if lockedOK && lockedCfg.DurabilityProfile == treedb.ProfileBenchUnsafe {
+					treedb.ApplyBenchmarkProfile(&opts, lockedCfg.DurabilityProfile)
+				}
+				return treedb.OpenBackend(opts)
+			}
+			defer func() { _ = lock.Close() }()
+			opts.Dir = backendDir
+			opts.CommandWAL = opts.CommandWAL || lockedCfg.RequiresCommandWALV1()
+			lockedCfg.ApplyToOptions(&opts)
+			backend, err := treedbdb.Open(opts)
+			if err != nil {
+				return nil, nil, err
+			}
+			store := dictdb.New(backend)
+			backend.SetDictCallbacks(
+				nil,
+				store.GetCurrentForClass,
+				store.GetLeafPayloadMode,
+				store.PutDictBytes,
+				store.SetCurrentForClass,
+				store.SetLeafPayloadMode,
+				store.PublishRewriteLeafDict,
+			)
+			return backend, backend.Close, nil
+		}
+	}
+	return treedb.OpenBackend(opts)
+}
+
+func refuseVlogGCExternalRecovery(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, "external-recovery.json")); err == nil {
+		return treedb.ErrExternalRecovery
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func resolveMainDBDir(dir string) string {

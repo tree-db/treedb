@@ -65,6 +65,10 @@ type Options struct {
 	// ReadRange returns exactly length already-verified bytes, or an error.
 	// The reader never mutates them. The origin must not reuse their storage.
 	ReadRange func(ctx context.Context, offset, length int64) ([]byte, error)
+
+	// OnClose, when non-nil, is invoked once during Close after all in-flight
+	// operations have drained.
+	OnClose func() error
 }
 
 // Stats reports atomic counters for a Reader.
@@ -103,6 +107,10 @@ type Reader struct {
 	// Closing marks the high bit. The low bits count accepted reads.
 	lifecycle atomic.Uint64
 	drained   chan struct{}
+
+	onClose     func() error
+	onCloseOnce sync.Once
+	onCloseErr  error
 
 	rangeCalls      atomic.Int64
 	ramHits         atomic.Int64
@@ -155,6 +163,7 @@ func New(key, sha256 string, size int64, opts Options) *Reader {
 		diskCache:           diskCache,
 		ctx:                 ctx,
 		drained:             make(chan struct{}),
+		onClose:             opts.OnClose,
 		inflight:            make(map[BlockKey]*inflightBlock),
 	}
 }
@@ -230,6 +239,12 @@ func (r *Reader) Close() error {
 			close(r.drained)
 		}
 		<-r.drained
+	}
+	if r.onClose != nil {
+		r.onCloseOnce.Do(func() {
+			r.onCloseErr = r.onClose()
+		})
+		return r.onCloseErr
 	}
 	return nil
 }

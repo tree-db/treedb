@@ -2660,7 +2660,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	if rowSliceIdx >= 0 {
 		p.litArena.retainRowSlice(rowSliceIdx, stmt.Rows)
 	}
-	if p.isIdentWord("UNION") {
+	if p.atSetOperation() {
 		sel, err := p.parseInsertValuesUnion(stmt.Rows)
 		if err != nil {
 			return nil, err
@@ -3149,6 +3149,51 @@ func (p *parser) parseNot() (Expr, error) {
 	return p.parseComparison()
 }
 
+// parenStartsQuery reports whether "(" at the cursor begins a parenthesized
+// query (SELECT / WITH / VALUES / TABLE), skipping any nested leading "(".
+func (p *parser) parenStartsQuery() bool {
+	if p.cur.Kind != TokLParen {
+		return false
+	}
+	saved := *p
+	defer func() { *p = saved }()
+	for depth := 0; p.cur.Kind == TokLParen && depth < maxParenthesizedSelectDepth; depth++ {
+		p.advance()
+	}
+	return p.isQueryStart()
+}
+
+// parenStartsSetOpSubquery reports whether "(" at the cursor begins a
+// parenthesized query followed after its matching ")" by a set operation or
+// query modifier (or, when allowClosingRParen is true, directly by ")").
+func (p *parser) parenStartsSetOpSubquery(allowClosingRParen bool) bool {
+	if !p.parenStartsQuery() {
+		return false
+	}
+	saved := *p
+	defer func() { *p = saved }()
+	depth := 0
+	for p.cur.Kind != TokEOF {
+		if p.cur.Kind == TokLParen {
+			depth++
+		} else if p.cur.Kind == TokRParen {
+			depth--
+			if depth == 0 {
+				p.advance()
+				break
+			}
+		}
+		p.advance()
+	}
+	if depth != 0 {
+		return false
+	}
+	if allowClosingRParen && p.cur.Kind == TokRParen {
+		return true
+	}
+	return p.atSetOperation() || p.cur.Kind == TokOrder || p.cur.Kind == TokLimit || p.cur.Kind == TokOffset || p.isIdentWord("FOR")
+}
+
 func (p *parser) parseExists(negated bool) (Expr, error) {
 	if _, err := p.expect(TokExists); err != nil {
 		return nil, err
@@ -3156,7 +3201,7 @@ func (p *parser) parseExists(negated bool) (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}
-	if !p.isQueryStart() {
+	if !p.isQueryStart() && !p.parenStartsQuery() {
 		return nil, fmt.Errorf("%w: EXISTS requires a SELECT subquery at offset %d", ErrSyntax, p.cur.Pos)
 	}
 	sub, err := p.parseQueryWithSetOps()
@@ -3272,7 +3317,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		} else if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
 		}
-		if closeTok == TokRParen && p.isQueryStart() {
+		if closeTok == TokRParen && (p.isQueryStart() || p.parenStartsSetOpSubquery(true)) {
 			sub, err := p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
@@ -3727,7 +3772,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 	case TokLParen:
 		p.advance()
-		if p.isQueryStart() {
+		if p.isQueryStart() || p.parenStartsSetOpSubquery(false) {
 			sub, err := p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
@@ -3942,6 +3987,70 @@ func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 				arg,
 			},
 		}, nil
+	}
+	if name == "SUBSTRING" && p.cur.Kind != TokRParen && p.cur.Kind != TokStar && p.cur.Kind != TokDistinct {
+		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+			return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+		}
+		firstArg, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokFrom || p.isIdentWord("FOR") {
+			var args []Expr
+			if p.cur.Kind == TokFrom {
+				p.advance()
+				if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+					return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+				}
+				fromArg, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				args = []Expr{firstArg, fromArg}
+				if p.isIdentWord("FOR") {
+					p.advance()
+					if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+						return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+					}
+					forArg, err := p.parseExpr()
+					if err != nil {
+						return nil, err
+					}
+					args = append(args, forArg)
+				}
+			} else {
+				p.advance() // FOR
+				if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+					return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+				}
+				forArg, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				args = []Expr{firstArg, p.allocLiteral(query.Int64Value(1)), forArg}
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+			return &FuncExpr{Name: "SUBSTRING", Args: args}, nil
+		}
+		fn := &FuncExpr{Name: name, Args: []Expr{firstArg}}
+		for p.cur.Kind == TokComma {
+			p.advance()
+			if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+				return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+			}
+			arg, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			fn.Args = append(fn.Args, arg)
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		return fn, nil
 	}
 	fn := &FuncExpr{Name: name}
 	if p.cur.Kind == TokStar {

@@ -13944,7 +13944,11 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 		return nil
 	}
 	if tx.manager.nativeJSON != nil {
-		liveRead, err := tx.manager.nativeJSON.Capture(name)
+		// Use internal catalog capture (allowRequiresRLS=true) for freshness
+		// checks so authorized transactional ALTER on a RequiresRLS collection
+		// compares live incarnation/generation/schema rather than failing closed
+		// with ErrTxnConflict while still preserving private-staging guards.
+		liveRead, err := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
 		if err != nil {
 			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict
@@ -14588,7 +14592,11 @@ func (tx *Transaction) CheckCollectionSnapshotFresh(name string) error {
 	}
 
 	if tx.manager.nativeJSON != nil {
-		liveRead, err := tx.manager.nativeJSON.Capture(name)
+		// Use internal catalog capture (allowRequiresRLS=true) for freshness
+		// checks so authorized transactional ALTER on a RequiresRLS collection
+		// compares live incarnation/generation/schema rather than failing closed
+		// with ErrTxnConflict while still preserving private-staging guards.
+		liveRead, err := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
 		if err != nil {
 			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict

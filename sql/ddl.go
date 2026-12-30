@@ -6525,10 +6525,11 @@ func execAlterDocumentTableAddColumn(
 	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, table, ColumnDef{Name: colName, Nullable: true}, mappedSQLColumnType{}, nil, "", meta.Options.DocumentConstraints, nil)
 }
 
-// extractFirstJSONPathField decodes the FIRST occurrence along a dot-separated
-// path in jsonBytes (matching patchJSONDocumentSetField and normal JSON SELECT
-// semantics when a JSON object contains duplicate keys), returning both the
-// decoded query.Value and the exact trimmed raw JSON bytes of the matched value.
+// extractFirstJSONPathField decodes the unique occurrence along a dot-separated
+// path in jsonBytes, rejecting ambiguous duplicate JSON members at any segment
+// along the path so validation, SELECT, ordered lookup, RLS full scan, and
+// backfill all agree on the exact same value. It returns both the decoded
+// query.Value and the exact trimmed raw JSON bytes of the matched value.
 func extractFirstJSONPathField(jsonBytes []byte, parts []string) (val query.Value, rawJSON []byte, exists bool, err error) {
 	if len(parts) == 0 {
 		return query.Value{}, nil, false, nil
@@ -6544,7 +6545,7 @@ func extractFirstJSONPathField(jsonBytes []byte, parts []string) (val query.Valu
 			return query.Value{}, nil, false, nil
 		}
 		var matched json.RawMessage
-		found := false
+		matchCount := 0
 		for dec.More() {
 			keyTok, kErr := dec.Token()
 			if kErr != nil {
@@ -6558,13 +6559,15 @@ func extractFirstJSONPathField(jsonBytes []byte, parts []string) (val query.Valu
 			if vErr := dec.Decode(&rawVal); vErr != nil {
 				return query.Value{}, nil, false, vErr
 			}
-			if k == targetKey && !found {
+			if k == targetKey {
+				matchCount++
+				if matchCount > 1 {
+					return query.Value{}, nil, false, fmt.Errorf("treedb/sql: ambiguous duplicate JSON key %q at altered column path", targetKey)
+				}
 				matched = rawVal
-				found = true
-				break
 			}
 		}
-		if !found {
+		if matchCount == 0 {
 			return query.Value{}, nil, false, nil
 		}
 		trimmed := bytes.TrimSpace(matched)

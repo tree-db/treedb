@@ -55,17 +55,21 @@ func SetPhase4CommitHookForTest(fn func(ctx context.Context, tx *collections.Tra
 	}
 }
 
-// TestExtractExistingDocFieldForAlter_DottedPathParity verifies PRRT_kwDOWSOVKs7Kc1Lv:
-// JSON lookup and backfill use identical dot-separated path semantics with
-// first-match behavior at each segment so existing nested fields survive backfill.
+// TestExtractExistingDocFieldForAlter_DottedPathParity verifies PRRT_kwDOWSOVKs7Kc1Lv
+// and PRRT_kwDOWSOVKs7KdVUx: JSON lookup and backfill use identical dot-separated
+// path semantics and reject ambiguous duplicate JSON keys along the altered path.
 func TestExtractExistingDocFieldForAlter_DottedPathParity(t *testing.T) {
-	existingDoc := []byte(`{"id":1,"a":{"b":7,"b":999}}`)
+	existingDoc := []byte(`{"id":1,"a":{"b":7}}`)
 	val, exists, _, err := extractExistingDocFieldForAlter(collections.DocumentFormatJSON, nil, existingDoc, "a.b", false)
 	if err != nil {
 		t.Fatalf("extractExistingDocFieldForAlter existing: %v", err)
 	}
 	if !exists || val.Kind != query.KindInt64 || val.I64 != 7 {
 		t.Fatalf("extractExistingDocFieldForAlter(\"a.b\") = (val=%+v, exists=%v), want (7, true)", val, exists)
+	}
+	dupDoc := []byte(`{"id":1,"a":{"b":7,"b":999}}`)
+	if _, _, _, err := extractExistingDocFieldForAlter(collections.DocumentFormatJSON, nil, dupDoc, "a.b", false); err == nil {
+		t.Fatalf("extractExistingDocFieldForAlter(\"a.b\") unexpectedly accepted duplicate JSON key")
 	}
 	missingDoc := []byte(`{"id":2}`)
 	_, existsMissing, _, err := extractExistingDocFieldForAlter(collections.DocumentFormatJSON, nil, missingDoc, "a.b", false)

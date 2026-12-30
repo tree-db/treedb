@@ -3498,11 +3498,14 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 		})
 	}
 
-	// 5. CodeRabbit 652b3baf regressions:
-	//    - PRRT_kwDOWSOVKs7KabJN: duplicate JSON keys validate the FIRST occurrence matching SELECT.
+	// 5. CodeRabbit 652b3baf + treedb-autoreview 6560540431 regressions:
+	//    - PRRT_kwDOWSOVKs7KdVUx: reject ambiguous duplicate JSON keys at the
+	//      altered column path across autocommit and transactional ALTER so
+	//      validation, SELECT, ordered lookup, RLS full scan, and backfill all
+	//      agree on the exact same value.
 	//    - PRRT_kwDOWSOVKs7KabJW: JSON domain default returning a JSON string preserves string type.
 	//    - PRRT_kwDOWSOVKs7KabJb: AllowBypass DDL in a tx does NOT leak bypass to later SELECTs.
-	t.Run("duplicate_json_keys_match_select_first_occurrence", func(t *testing.T) {
+	t.Run("duplicate_json_keys_rejected_consistently", func(t *testing.T) {
 		for _, inTx := range []bool{false, true} {
 			mode := "autocommit"
 			if inTx {
@@ -3516,17 +3519,18 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 				if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_i AS INT CHECK (VALUE > 0)`); err != nil {
 					t.Fatalf("CREATE DOMAIN pos_i: %v", err)
 				}
-				if _, err := db.ExecContext(ctx, `CREATE TABLE t_dup_ok (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
-					t.Fatalf("CREATE TABLE t_dup_ok: %v", err)
+				for _, tbl := range []string{"t_dup_first_ok", "t_dup_first_bad", "t_unambig_ok"} {
+					if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INT) ENGINE = document WITH (document_format = 'json')`, tbl)); err != nil {
+						t.Fatalf("CREATE TABLE %s: %v", tbl, err)
+					}
 				}
-				if _, err := db.ExecContext(ctx, `CREATE TABLE t_dup_bad (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
-					t.Fatalf("CREATE TABLE t_dup_bad: %v", err)
-				}
-				okCol, _ := mgr.OpenCollection("t_dup_ok")
-				badCol, _ := mgr.OpenCollection("t_dup_bad")
-				// First occurrence is 7 (> 0) for t_dup_ok; first occurrence is -1 (<= 0) for t_dup_bad.
-				_, _ = okCol.Insert([]byte("k1"), []byte(`{"id":1,"x":7,"x":-1}`))
-				_, _ = badCol.Insert([]byte("k1"), []byte(`{"id":1,"x":-1,"x":7}`))
+				firstOkCol, _ := mgr.OpenCollection("t_dup_first_ok")
+				firstBadCol, _ := mgr.OpenCollection("t_dup_first_bad")
+				unambigCol, _ := mgr.OpenCollection("t_unambig_ok")
+				// Both duplicate-key orders are ambiguous across first-match vs last-match SQL read paths and must be rejected.
+				_, _ = firstOkCol.Insert([]byte("k1"), []byte(`{"id":1,"x":7,"x":-1}`))
+				_, _ = firstBadCol.Insert([]byte("k1"), []byte(`{"id":1,"x":-1,"x":7}`))
+				_, _ = unambigCol.Insert([]byte("k1"), []byte(`{"id":1,"tenant":"t1","x":7}`))
 
 				runAlter := func(tbl string) error {
 					q := "ALTER TABLE " + tbl + " ADD COLUMN x pos_i"
@@ -3544,11 +3548,24 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 					}
 					return tx.Commit()
 				}
-				if err := runAlter("t_dup_ok"); err != nil {
-					t.Fatalf("%s ALTER t_dup_ok (first x=7) failed: %v", mode, err)
+				if err := runAlter("t_dup_first_ok"); err == nil {
+					t.Fatalf("%s ALTER t_dup_first_ok (x=7, x=-1) unexpectedly succeeded", mode)
 				}
-				if err := runAlter("t_dup_bad"); err == nil {
-					t.Fatalf("%s ALTER t_dup_bad (first x=-1) unexpectedly succeeded", mode)
+				if err := runAlter("t_dup_first_bad"); err == nil {
+					t.Fatalf("%s ALTER t_dup_first_bad (x=-1, x=7) unexpectedly succeeded", mode)
+				}
+				if err := runAlter("t_unambig_ok"); err != nil {
+					t.Fatalf("%s ALTER t_unambig_ok (x=7) failed: %v", mode, err)
+				}
+				var got int64
+				if err := db.QueryRowContext(ctx, `SELECT x FROM t_unambig_ok WHERE id = 1`).Scan(&got); err != nil || got != 7 {
+					t.Fatalf("%s SELECT x from t_unambig_ok = (%d, %v), want (7, nil)", mode, got, err)
+				}
+				mgr.SetCollectionRLSPolicy("t_unambig_ok", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+				tenantCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+				var gotRLS int64
+				if err := db.QueryRowContext(tenantCtx, `SELECT x FROM t_unambig_ok WHERE id = 1`).Scan(&gotRLS); err != nil || gotRLS != 7 {
+					t.Fatalf("%s RLS SELECT x from t_unambig_ok = (%d, %v), want (7, nil)", mode, gotRLS, err)
 				}
 			})
 		}
@@ -3746,6 +3763,82 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 		gotOk, err := okCol.Get([]byte("ok1"))
 		if err != nil || string(gotOk) != `{"id":1,"v":1}` {
 			t.Fatalf("ALTER ADD COLUMN v jdom_eq_one rewrote existing doc: %q err=%v", string(gotOk), err)
+		}
+
+		// 4. PRRT_kwDOWSOVKs7KdVU3: Transactional ALTER on a native RequiresRLS
+		//    collection commits cleanly when unchanged and still conflicts when
+		//    mutated concurrently.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN d_rls_tag AS TEXT DEFAULT 'ok'`); err != nil {
+			t.Fatalf("CREATE DOMAIN d_rls_tag: %v", err)
+		}
+		rlsCols := []string{"id", "tenant"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:        "t_native_rls_tx",
+			RequiresRLS: true,
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &rlsCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_native_rls_tx: %v", err)
+		}
+		mgr.SetCollectionRLSPolicy("t_native_rls_tx", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+		if meta, ok := mgr.CachedMeta("t_native_rls_tx"); !ok || !meta.RequiresRLS {
+			t.Fatalf("expected RequiresRLS=true on t_native_rls_tx, meta=%+v ok=%v", meta, ok)
+		}
+
+		bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+		tenant1Ctx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+		tenant2Ctx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t2"})
+		rlsCol, err := mgr.OpenCollection("t_native_rls_tx")
+		if err != nil {
+			t.Fatalf("OpenCollection t_native_rls_tx: %v", err)
+		}
+		if _, err := rlsCol.InsertContext(tenant1Ctx, []byte("r1"), []byte(`{"id":1,"tenant":"t1"}`)); err != nil {
+			t.Fatalf("InsertContext t1: %v", err)
+		}
+		if _, err := rlsCol.InsertContext(tenant2Ctx, []byte("r2"), []byte(`{"id":2,"tenant":"t2"}`)); err != nil {
+			t.Fatalf("InsertContext t2: %v", err)
+		}
+
+		// Unchanged native RequiresRLS collection must commit cleanly.
+		txOK, err := db.BeginTx(bypassCtx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx native RLS OK: %v", err)
+		}
+		if _, err := txOK.ExecContext(bypassCtx, `ALTER TABLE t_native_rls_tx ADD COLUMN tag d_rls_tag`); err != nil {
+			_ = txOK.Rollback()
+			t.Fatalf("txOK ALTER native RLS: %v", err)
+		}
+		if err := txOK.Commit(); err != nil {
+			t.Fatalf("txOK Commit on unchanged native RequiresRLS collection failed: %v", err)
+		}
+		var tagVal string
+		if err := db.QueryRowContext(tenant1Ctx, `SELECT tag FROM t_native_rls_tx WHERE id = 1`).Scan(&tagVal); err != nil || tagVal != "ok" {
+			t.Fatalf("tenant1 SELECT tag = (%q, %v), want (\"ok\", nil)", tagVal, err)
+		}
+
+		// Concurrently mutated native RequiresRLS collection must still conflict on commit.
+		txConflict, err := db.BeginTx(bypassCtx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx native RLS conflict: %v", err)
+		}
+		if _, err := txConflict.ExecContext(bypassCtx, `ALTER TABLE t_native_rls_tx ADD COLUMN tag2 d_rls_tag`); err != nil {
+			_ = txConflict.Rollback()
+			t.Fatalf("txConflict ALTER native RLS: %v", err)
+		}
+		rlsColAfter, err := mgr.OpenCollection("t_native_rls_tx")
+		if err != nil {
+			_ = txConflict.Rollback()
+			t.Fatalf("reopen t_native_rls_tx: %v", err)
+		}
+		if _, err := rlsColAfter.InsertContext(tenant1Ctx, []byte("r3"), []byte(`{"id":3,"tenant":"t1","tag":"concurrent"}`)); err != nil {
+			_ = txConflict.Rollback()
+			t.Fatalf("concurrent InsertContext on native RLS collection: %v", err)
+		}
+		if err := txConflict.Commit(); err == nil {
+			t.Fatalf("txConflict Commit unexpectedly succeeded after concurrent mutation on native RequiresRLS collection")
 		}
 	})
 }

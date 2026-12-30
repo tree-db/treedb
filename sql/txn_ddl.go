@@ -3133,6 +3133,20 @@ func stageTxTableReplacement(
 		}
 	}()
 
+	// Attach the original RLS policy as a temporary incarnation-bound binding
+	// on the private staging collection prior to staging writes so it is
+	// protected before publication and automatically restored when the swap
+	// consumes tempInc or cleanup drops it.
+	if policy.Enabled {
+		privLease.BindTemporaryRLSPolicy(policy)
+	}
+	stageCtx := ctx
+	if policy.Enabled || finalMeta.RequiresRLS {
+		// Transactional DDL already authorized AllowBypass when the statement
+		// executed; driver.Tx.Commit() runs without a caller principal context.
+		stageCtx = collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+	}
+
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
 		if err != nil {
@@ -3144,7 +3158,7 @@ func stageTxTableReplacement(
 				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(ids))
-			if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
+			if _, err := tempCol.InsertRowBatchContext(stageCtx, ids[start:end], rows[start:end]); err != nil {
 				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
@@ -3195,7 +3209,7 @@ func stageTxTableReplacement(
 				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(savedIDs))
-			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+			if _, err := tempCol.InsertBatchContext(stageCtx, savedIDs[start:end], savedDocs[start:end]); err != nil {
 				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
@@ -3206,13 +3220,6 @@ func stageTxTableReplacement(
 	// than conflicting against a deferred flush during commit.
 	if err := tempCol.Flush(); err != nil {
 		return "", 0, collections.CollectionFreshnessToken{}, nil, err
-	}
-
-	// Attach the original RLS policy as a temporary incarnation-bound binding
-	// on the private staging collection so it is protected prior to publication
-	// and automatically restored when the swap consumes tempInc or cleanup drops it.
-	if policy.Enabled {
-		privLease.BindTemporaryRLSPolicy(policy)
 	}
 
 	tempFresh, fErr := privLease.CaptureFreshness()

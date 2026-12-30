@@ -2437,11 +2437,11 @@ func TestStageSnapshot_OwnerLockFailureDoesNotRemoveReplacedDir(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			origAcquire := acquireStageDirLockFunc
+			origAcquire := acquireStageDirLockInRootFunc
 			var replacedPath string
 			var renamedAside string
 			injectedOnce := false
-			acquireStageDirLockFunc = func(dir string) (string, os.FileInfo, os.FileInfo, func(), error) {
+			acquireStageDirLockInRootFunc = func(stagingRootHandle *os.Root, stageBase string, candRoot *os.Root, dir string) (string, os.FileInfo, os.FileInfo, func(), error) {
 				if !injectedOnce {
 					injectedOnce = true
 					replacedPath = dir
@@ -2457,10 +2457,10 @@ func TestStageSnapshot_OwnerLockFailureDoesNotRemoveReplacedDir(t *testing.T) {
 					}
 					return "", nil, nil, nil, tc.injectErr
 				}
-				return origAcquire(dir)
+				return origAcquire(stagingRootHandle, stageBase, candRoot, dir)
 			}
 			t.Cleanup(func() {
-				acquireStageDirLockFunc = origAcquire
+				acquireStageDirLockInRootFunc = origAcquire
 				if renamedAside != "" {
 					_ = os.RemoveAll(renamedAside)
 				}
@@ -2602,4 +2602,196 @@ func TestStageSnapshot_BoundWritesRefuseSymlinkAndDetectReplacedStageDuringVerif
 			t.Fatalf("replacement directory was modified or deleted during verify/rollback: got=%q err=%v", got, readErr)
 		}
 	})
+}
+
+func TestAcquireStageDirLockInRoot_RefusesExistingNonceAndBoundRollback(t *testing.T) {
+	t.Run("existing_nonce_refused_without_truncation", func(t *testing.T) {
+		base := t.TempDir()
+		stageBase := "treedb-snap-existing-nonce"
+		stageDir := filepath.Join(base, stageBase)
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		noncePath := filepath.Join(stageDir, stageNonceFileName)
+		const existingNonce = "pre-existing-nonce-sentinel\n"
+		if err := os.WriteFile(noncePath, []byte(existingNonce), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rootHandle, err := os.OpenRoot(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rootHandle.Close()
+		candRoot, err := rootHandle.OpenRoot(stageBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer candRoot.Close()
+
+		_, _, _, unlock, err := acquireStageDirLockInRoot(rootHandle, stageBase, candRoot)
+		if err == nil {
+			unlock()
+			t.Fatal("expected acquireStageDirLockInRoot to reject existing nonce file")
+		}
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist, got %v", err)
+		}
+		got, readErr := os.ReadFile(noncePath)
+		if readErr != nil || string(got) != existingNonce {
+			t.Fatalf("existing nonce file was modified: got=(%q, %v), want %q", got, readErr, existingNonce)
+		}
+		if _, statErr := os.Lstat(stageOwnerLockPath(stageDir)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no sibling owner lock created when nonce already exists, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("replaced_stage_dir_nonce_and_rollback_stay_bound", func(t *testing.T) {
+		base := t.TempDir()
+		stageBase := "treedb-snap-bound-nonce"
+		stageDir := filepath.Join(base, stageBase)
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := stageOwnerLockPath(stageDir)
+		const existingLock = "collision-owner-lock\n"
+		if err := os.WriteFile(lockPath, []byte(existingLock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rootHandle, err := os.OpenRoot(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rootHandle.Close()
+		candRoot, err := rootHandle.OpenRoot(stageBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer candRoot.Close()
+
+		// Swap stageDir pathname to a replacement directory containing its own
+		// nonce file; candRoot remains bound to the original directory.
+		origMoved := stageDir + ".orig"
+		if err := os.Rename(stageDir, origMoved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		replacementNoncePath := filepath.Join(stageDir, stageNonceFileName)
+		const replacementNonce = "replacement-dir-nonce\n"
+		if err := os.WriteFile(replacementNoncePath, []byte(replacementNonce), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, _, unlock, err := acquireStageDirLockInRoot(rootHandle, stageBase, candRoot)
+		if err == nil {
+			unlock()
+			t.Fatal("expected acquireStageDirLockInRoot to fail on colliding owner lock")
+		}
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist, got %v", err)
+		}
+		gotRepl, readErr := os.ReadFile(replacementNoncePath)
+		if readErr != nil || string(gotRepl) != replacementNonce {
+			t.Fatalf("replacement directory nonce was damaged: got=(%q, %v), want %q", gotRepl, readErr, replacementNonce)
+		}
+		if _, statErr := os.Lstat(filepath.Join(origMoved, stageNonceFileName)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected bound nonce rollback inside original dir, statErr=%v", statErr)
+		}
+		gotLock, lockReadErr := os.ReadFile(lockPath)
+		if lockReadErr != nil || string(gotLock) != existingLock {
+			t.Fatalf("existing owner lock was modified: got=(%q, %v), want %q", gotLock, lockReadErr, existingLock)
+		}
+	})
+}
+
+func TestStageSnapshot_AllocationAndLocksStayBoundWhenStagingRootSwapped(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origMoved := stagingRoot + ".orig"
+
+	origHook := afterValidateStagingRootHook
+	swapped := false
+	afterValidateStagingRootHook = func(validatedRoot string) {
+		if swapped {
+			return
+		}
+		swapped = true
+		if err := os.Rename(validatedRoot, origMoved); err != nil {
+			t.Errorf("rename validatedRoot: %v", err)
+			return
+		}
+		if err := os.Mkdir(validatedRoot, 0o700); err != nil {
+			t.Errorf("mkdir swapped stagingRoot: %v", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(validatedRoot, "sentinel.txt"), []byte("swapped-root-keep"), 0o600); err != nil {
+			t.Errorf("write sentinel: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		afterValidateStagingRootHook = origHook
+		_ = os.RemoveAll(origMoved)
+	})
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+	})
+	if err == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected StageSnapshotDir to fail when stagingRoot is swapped after validation, got staged=%q", staged)
+	}
+	if !errors.Is(err, errSnapshotStageDirChanged) {
+		t.Fatalf("expected errSnapshotStageDirChanged, got %v", err)
+	}
+
+	// Swapped stagingRoot must contain ONLY sentinel.txt (no root lock, owner lock, or stage dir).
+	swappedEntries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(swappedEntries) != 1 || swappedEntries[0].Name() != "sentinel.txt" {
+		names := make([]string, 0, len(swappedEntries))
+		for _, e := range swappedEntries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("swapped stagingRoot was touched: entries=%v, want [sentinel.txt]", names)
+	}
+	gotSentinel, err := os.ReadFile(filepath.Join(stagingRoot, "sentinel.txt"))
+	if err != nil || string(gotSentinel) != "swapped-root-keep" {
+		t.Fatalf("swapped sentinel damaged: got=(%q, %v)", gotSentinel, err)
+	}
+
+	// Original validated stagingRoot should have received the bound root lock
+	// and had the allocated stage dir + owner lock rolled back cleanly.
+	origEntries, err := os.ReadDir(origMoved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawRootLock := false
+	for _, entry := range origEntries {
+		name := entry.Name()
+		if name == stagingRootLockFileName {
+			sawRootLock = true
+			continue
+		}
+		if strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasPrefix(name, stageReapDirPrefix) {
+			t.Fatalf("original stagingRoot leaked stage artifact %q after rollback", name)
+		}
+	}
+	if !sawRootLock {
+		t.Fatalf("expected root lock to be opened inside original bound stagingRoot handle")
+	}
 }

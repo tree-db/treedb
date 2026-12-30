@@ -94,27 +94,7 @@ func flockRetryEINTR(fd int, how int) error {
 	}
 }
 
-// acquireStagingRootLock acquires a shared (for snapshot staging) or
-// non-blocking exclusive (for stale-directory sweeping) flock on
-// <root>/.treedb-objstore-staging.root.lock. Shared locks let concurrent
-// captures run in parallel while serializing MkdirTemp+LOCK creation against
-// sweepers. Shared waits poll with LOCK_SH|LOCK_NB and honor ctx cancellation;
-// exclusive acquisitions are always non-blocking.
-func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (release func(), acquired bool, err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	if root == "" {
-		return func() {}, true, nil
-	}
-	lockPath := filepath.Join(root, stagingRootLockFileName)
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, false, err
-	}
+func flockStagingRootFile(ctx context.Context, f *os.File, exclusive bool) (release func(), acquired bool, err error) {
 	if exclusive {
 		if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			_ = f.Close()
@@ -160,6 +140,58 @@ func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (r
 	}, true, nil
 }
 
+// acquireStagingRootLock acquires a shared (for snapshot staging) or
+// non-blocking exclusive (for stale-directory sweeping) flock on
+// <root>/.treedb-objstore-staging.root.lock. Shared locks let concurrent
+// captures run in parallel while serializing stage allocation + owner-lock
+// creation against sweepers. Shared waits poll with LOCK_SH|LOCK_NB and honor
+// ctx cancellation; exclusive acquisitions are always non-blocking.
+func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (release func(), acquired bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if root == "" {
+		return func() {}, true, nil
+	}
+	lockPath := filepath.Join(root, stagingRootLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	return flockStagingRootFile(ctx, f, exclusive)
+}
+
+// acquireStagingRootLockInRoot acquires the staging root lock strictly inside
+// the validated staging root handle so path swaps cannot redirect lock opens.
+func acquireStagingRootLockInRoot(ctx context.Context, rootHandle *os.Root, exclusive bool) (release func(), acquired bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if rootHandle == nil {
+		return func() {}, true, nil
+	}
+	f, err := rootHandle.OpenFile(stagingRootLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	fi, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, false, statErr
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("objstore: staging root lock %q is not a regular file", stagingRootLockFileName)
+	}
+	return flockStagingRootFile(ctx, f, exclusive)
+}
+
 func tryAcquireStagingRootLockShared(root string) (release func(), acquired bool, err error) {
 	if root == "" {
 		return func() {}, true, nil
@@ -201,7 +233,63 @@ func acquireStageDirLock(dir string) (string, os.FileInfo, func(), error) {
 }
 
 func acquireStageDirLockWithInfo(dir string) (string, os.FileInfo, os.FileInfo, func(), error) {
-	dirInfo, err := os.Lstat(dir)
+	cleanDir := filepath.Clean(dir)
+	parentDir := filepath.Dir(cleanDir)
+	base := filepath.Base(cleanDir)
+	if base == "" || base == "." || base == ".." {
+		return "", nil, nil, nil, fmt.Errorf("objstore: invalid stage directory %q", dir)
+	}
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	defer parentRoot.Close()
+	candRoot, err := parentRoot.OpenRoot(base)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	defer candRoot.Close()
+	return acquireStageDirLockInRoot(parentRoot, base, candRoot)
+}
+
+func removeStageOwnerLockInRoot(stagingRoot *os.Root, lockBase string, expectedInfo os.FileInfo) error {
+	if stagingRoot == nil {
+		return nil
+	}
+	if lockBase == "" || lockBase == "." || lockBase == ".." || strings.ContainsAny(lockBase, "/\\") {
+		return fmt.Errorf("objstore: refusing to unlink invalid stage lock name %q", lockBase)
+	}
+	curInfo, err := stagingRoot.Lstat(lockBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !curInfo.Mode().IsRegular() {
+		return nil
+	}
+	if expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo) {
+		return nil
+	}
+	if err := stagingRoot.Remove(lockBase); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// acquireStageDirLockInRoot creates the per-stage cryptographic nonce strictly
+// inside candRoot with O_CREATE|O_EXCL and creates+locks the sibling owner file
+// strictly inside stagingRoot with O_CREATE|O_EXCL. Any rollback removes only
+// the handle-bound nonce and identity-matched owner lock file.
+func acquireStageDirLockInRoot(stagingRoot *os.Root, stageBase string, candRoot *os.Root) (string, os.FileInfo, os.FileInfo, func(), error) {
+	if stagingRoot == nil || candRoot == nil {
+		return "", nil, nil, nil, errors.New("objstore: nil staging or candidate root handle")
+	}
+	if stageBase == "" || stageBase == "." || stageBase == ".." || strings.ContainsAny(stageBase, "/\\") {
+		return "", nil, nil, nil, fmt.Errorf("objstore: invalid stage directory base %q", stageBase)
+	}
+	dirInfo, err := candRoot.Stat(".")
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -211,49 +299,55 @@ func acquireStageDirLockWithInfo(dir string) (string, os.FileInfo, os.FileInfo, 
 	}
 	marker, ok := formatStageOwnerMarker(dirInfo, nonce)
 	if !ok {
-		return "", nil, nil, nil, fmt.Errorf("objstore: cannot read directory identity for %q", dir)
+		return "", nil, nil, nil, fmt.Errorf("objstore: cannot read directory identity for %q", stageBase)
 	}
-	noncePath := filepath.Join(dir, stageNonceFileName)
-	nf, err := os.OpenFile(noncePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	nf, err := candRoot.OpenFile(stageNonceFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
 	if _, err := nf.WriteString(nonce + "\n"); err != nil {
 		_ = nf.Close()
-		_ = os.Remove(noncePath)
+		_ = candRoot.Remove(stageNonceFileName)
+		return "", nil, nil, nil, err
+	}
+	if err := nf.Sync(); err != nil {
+		_ = nf.Close()
+		_ = candRoot.Remove(stageNonceFileName)
 		return "", nil, nil, nil, err
 	}
 	if err := nf.Close(); err != nil {
-		_ = os.Remove(noncePath)
+		_ = candRoot.Remove(stageNonceFileName)
 		return "", nil, nil, nil, err
 	}
 
-	lockPath := stageOwnerLockPath(dir)
-	// Always create a brand-new sibling lock file with O_CREATE|O_EXCL so an
-	// existing file at the same name is never truncated or overwritten.
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	lockBase := stageBase + ".lock"
+	// Always create a brand-new sibling lock file inside stagingRoot with
+	// O_CREATE|O_EXCL so an existing file is never truncated or overwritten.
+	f, err := stagingRoot.OpenFile(lockBase, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		_ = os.Remove(noncePath)
+		_ = candRoot.Remove(stageNonceFileName)
 		return "", nil, nil, nil, err
+	}
+	lockInfo, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		_ = stagingRoot.Remove(lockBase)
+		_ = candRoot.Remove(stageNonceFileName)
+		return "", nil, nil, nil, statErr
 	}
 	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		_ = os.Remove(lockPath)
-		_ = os.Remove(noncePath)
+		_ = removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
+		_ = candRoot.Remove(stageNonceFileName)
 		return "", nil, nil, nil, err
 	}
 	cleanupFail := func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
-		_ = os.Remove(lockPath)
-		_ = os.Remove(noncePath)
+		_ = removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
+		_ = candRoot.Remove(stageNonceFileName)
 	}
 	if _, err := f.WriteString(marker); err != nil {
-		cleanupFail()
-		return "", nil, nil, nil, err
-	}
-	lockInfo, err := f.Stat()
-	if err != nil {
 		cleanupFail()
 		return "", nil, nil, nil, err
 	}
@@ -628,6 +722,18 @@ func checkStagingRootReadableForCleanup(dir string) error {
 		return fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", dir, err)
 	}
 	_ = unix.Close(fd)
+	return nil
+}
+
+func checkStagingRootReadableForCleanupInRoot(rootHandle *os.Root, dir string) error {
+	if rootHandle == nil {
+		return checkStagingRootReadableForCleanup(dir)
+	}
+	f, err := rootHandle.Open(".")
+	if err != nil {
+		return fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", dir, err)
+	}
+	_ = f.Close()
 	return nil
 }
 

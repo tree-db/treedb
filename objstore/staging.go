@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,13 +28,16 @@ import (
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
 
 var (
-	errSnapshotSymlink           = errors.New("objstore: symlink is not supported in snapshot staging")
-	errUnfinishedIndexSwap       = errors.New("objstore: unfinished index swap artifact present")
-	errSnapshotStageDirChanged   = errors.New("objstore: snapshot stage directory changed")
-	sameFileFunc                 = os.SameFile
-	stageDirLstatFunc            = os.Lstat
-	acquireStageDirLockFunc      = acquireStageDirLockWithInfo
+	errSnapshotSymlink            = errors.New("objstore: symlink is not supported in snapshot staging")
+	errUnfinishedIndexSwap        = errors.New("objstore: unfinished index swap artifact present")
+	errSnapshotStageDirChanged    = errors.New("objstore: snapshot stage directory changed")
+	sameFileFunc                  = os.SameFile
+	stageDirLstatFunc             = os.Lstat
+	acquireStageDirLockInRootFunc = func(stagingRoot *os.Root, stageBase string, candRoot *os.Root, _ string) (string, os.FileInfo, os.FileInfo, func(), error) {
+		return acquireStageDirLockInRoot(stagingRoot, stageBase, candRoot)
+	}
 	removeStageOwnerLockFunc     = removeStageOwnerLockBound
+	afterValidateStagingRootHook func(stagingRoot string)
 	liveSnapshotStageAttemptHook func(attempt int) func()
 	beforeVerifyPrivateStageHook func(stageRootDir, stageDir string)
 	maxValidityMarkerBytes       = int64(64 << 20)
@@ -292,17 +296,13 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	return removed, errors.Join(errs...)
 }
 
-func isSameAsOSTempDir(dir string) (bool, error) {
-	if dir == "" {
-		return false, errors.New("objstore: staging root is empty")
+func isSameAsOSTempDirInfo(dirInfo os.FileInfo) (bool, error) {
+	if dirInfo == nil {
+		return false, errors.New("objstore: staging root info is nil")
 	}
 	tmp := os.TempDir()
 	if tmp == "" {
 		return false, errors.New("objstore: os.TempDir returned empty path")
-	}
-	dirInfo, errDir := os.Stat(dir)
-	if errDir != nil {
-		return false, fmt.Errorf("objstore: stat snapshot staging root %q: %w", dir, errDir)
 	}
 	tmpInfo, errTmp := os.Stat(tmp)
 	if errTmp != nil {
@@ -311,108 +311,279 @@ func isSameAsOSTempDir(dir string) (bool, error) {
 		}
 		return false, fmt.Errorf("objstore: stat os.TempDir() %q: %w", tmp, errTmp)
 	}
-	return os.SameFile(dirInfo, tmpInfo), nil
+	return sameFileFunc(dirInfo, tmpInfo), nil
 }
 
-func createAndValidateStagingRoot(ctx context.Context, stagingRoot, resolvedDir string) (string, error) {
+func isSameAsOSTempDir(dir string) (bool, error) {
+	if dir == "" {
+		return false, errors.New("objstore: staging root is empty")
+	}
+	dirInfo, errDir := os.Stat(dir)
+	if errDir != nil {
+		return false, fmt.Errorf("objstore: stat snapshot staging root %q: %w", dir, errDir)
+	}
+	return isSameAsOSTempDirInfo(dirInfo)
+}
+
+func createAndValidateStagingRoot(ctx context.Context, stagingRoot, resolvedDir string) (string, *os.Root, os.FileInfo, error) {
 	stagingRoot = filepath.Clean(stagingRoot)
 	candidateResolved, err := resolvePathWithMissingTail(stagingRoot)
 	if err != nil {
-		return "", fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
+		return "", nil, nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
 	}
 	if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, candidateResolved); relErr != nil {
-		return "", fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
+		return "", nil, nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
 	} else if inside {
-		return "", fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		return "", nil, nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
 	}
 	abs, err := filepath.Abs(stagingRoot)
 	if err != nil {
-		return "", fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
+		return "", nil, nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
 	}
 	var tail []string
 	cur := abs
 	var existingInfo os.FileInfo
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", nil, nil, err
 		}
 		info, statErr := os.Stat(cur)
 		if statErr == nil {
 			if !info.IsDir() {
-				return "", fmt.Errorf("objstore: snapshot staging root ancestor %q is not a directory", cur)
+				return "", nil, nil, fmt.Errorf("objstore: snapshot staging root ancestor %q is not a directory", cur)
 			}
 			existingInfo = info
 			break
 		}
 		if !errors.Is(statErr, os.ErrNotExist) {
-			return "", fmt.Errorf("objstore: stat snapshot staging root %q: %w", cur, statErr)
+			return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", cur, statErr)
 		}
 		if linfo, lstatErr := os.Lstat(cur); lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("objstore: snapshot staging root contains dangling symlink %q", cur)
+			return "", nil, nil, fmt.Errorf("objstore: snapshot staging root contains dangling symlink %q", cur)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", fmt.Errorf("objstore: stat snapshot staging root %q: %w", cur, statErr)
+			return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", cur, statErr)
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
 	resolvedExisting, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		return "", fmt.Errorf("objstore: resolve snapshot staging root %q: %w", cur, err)
+		return "", nil, nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", cur, err)
 	}
 	if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedExisting); relErr != nil {
-		return "", fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
+		return "", nil, nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
 	} else if inside {
-		return "", fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		return "", nil, nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
 	}
+	var (
+		rootHandle *os.Root
+		rootInfo   os.FileInfo
+	)
 	if len(tail) > 0 {
-		root, err := os.OpenRoot(resolvedExisting)
+		baseRoot, err := os.OpenRoot(resolvedExisting)
 		if err != nil {
-			return "", fmt.Errorf("objstore: open snapshot staging root base %q: %w", resolvedExisting, err)
+			return "", nil, nil, fmt.Errorf("objstore: open snapshot staging root base %q: %w", resolvedExisting, err)
 		}
-		defer root.Close()
-		rootInfo, err := root.Stat(".")
+		defer baseRoot.Close()
+		baseRootInfo, err := baseRoot.Stat(".")
 		if err != nil {
-			return "", fmt.Errorf("objstore: stat snapshot staging root base %q: %w", resolvedExisting, err)
+			return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root base %q: %w", resolvedExisting, err)
 		}
-		if !sameFileFunc(existingInfo, rootInfo) {
-			return "", fmt.Errorf("objstore: snapshot staging root base %q changed during validation", resolvedExisting)
+		if !sameFileFunc(existingInfo, baseRootInfo) {
+			return "", nil, nil, fmt.Errorf("objstore: snapshot staging root base %q changed during validation", resolvedExisting)
 		}
 		rel := ""
 		for i := len(tail) - 1; i >= 0; i-- {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", nil, nil, err
 			}
 			if rel == "" {
 				rel = tail[i]
 			} else {
 				rel = filepath.Join(rel, tail[i])
 			}
-			if err := root.Mkdir(rel, 0o700); err != nil {
+			if err := baseRoot.Mkdir(rel, 0o700); err != nil {
 				if !errors.Is(err, os.ErrExist) {
-					return "", fmt.Errorf("objstore: create snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), err)
+					return "", nil, nil, fmt.Errorf("objstore: create snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), err)
 				}
-				entryInfo, lstatErr := root.Lstat(rel)
+				entryInfo, lstatErr := baseRoot.Lstat(rel)
 				if lstatErr != nil {
-					return "", fmt.Errorf("objstore: stat snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), lstatErr)
+					return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), lstatErr)
 				}
 				if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 {
-					return "", fmt.Errorf("objstore: snapshot staging root component %q is not a real directory", filepath.Join(resolvedExisting, rel))
+					return "", nil, nil, fmt.Errorf("objstore: snapshot staging root component %q is not a real directory", filepath.Join(resolvedExisting, rel))
 				}
 			}
+		}
+		rootHandle, err = baseRoot.OpenRoot(rel)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return "", nil, nil, fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", filepath.Join(resolvedExisting, rel), err)
+			}
+			return "", nil, nil, fmt.Errorf("objstore: open snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), err)
+		}
+		rootInfo, err = rootHandle.Stat(".")
+		if err != nil {
+			_ = rootHandle.Close()
+			return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", filepath.Join(resolvedExisting, rel), err)
+		}
+	} else {
+		rootHandle, err = os.OpenRoot(resolvedExisting)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return "", nil, nil, fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", resolvedExisting, err)
+			}
+			return "", nil, nil, fmt.Errorf("objstore: open snapshot staging root %q: %w", resolvedExisting, err)
+		}
+		rootInfo, err = rootHandle.Stat(".")
+		if err != nil {
+			_ = rootHandle.Close()
+			return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", resolvedExisting, err)
+		}
+		if !sameFileFunc(existingInfo, rootInfo) {
+			_ = rootHandle.Close()
+			return "", nil, nil, fmt.Errorf("objstore: snapshot staging root %q changed during validation", resolvedExisting)
 		}
 	}
 	resolvedStageRoot, err := canonicalizeStagingRoot(stagingRoot)
 	if err != nil {
-		return "", err
+		_ = rootHandle.Close()
+		return "", nil, nil, err
 	}
 	if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedStageRoot); relErr != nil {
-		return "", fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
+		_ = rootHandle.Close()
+		return "", nil, nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
 	} else if inside {
-		return "", fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		_ = rootHandle.Close()
+		return "", nil, nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
 	}
-	return resolvedStageRoot, nil
+	linfo, lerr := os.Lstat(resolvedStageRoot)
+	if lerr != nil {
+		_ = rootHandle.Close()
+		return "", nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", resolvedStageRoot, lerr)
+	}
+	if !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 || !sameFileFunc(linfo, rootInfo) {
+		_ = rootHandle.Close()
+		return "", nil, nil, fmt.Errorf("objstore: snapshot staging root %q changed during validation", resolvedStageRoot)
+	}
+	return resolvedStageRoot, rootHandle, rootInfo, nil
+}
+
+func openValidatedStagingRoot(ctx context.Context, resolvedRoot, resolvedDir string) (*os.Root, os.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	linfo, err := os.Lstat(resolvedRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", resolvedRoot, err)
+	}
+	if !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("objstore: snapshot staging root %q is not a real directory", resolvedRoot)
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, nil, fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", resolvedRoot, err)
+		}
+		return nil, nil, fmt.Errorf("objstore: open snapshot staging root %q: %w", resolvedRoot, err)
+	}
+	rootInfo, err := rootHandle.Stat(".")
+	if err != nil {
+		_ = rootHandle.Close()
+		return nil, nil, fmt.Errorf("objstore: stat snapshot staging root %q: %w", resolvedRoot, err)
+	}
+	if !sameFileFunc(linfo, rootInfo) {
+		_ = rootHandle.Close()
+		return nil, nil, fmt.Errorf("objstore: snapshot staging root %q changed during validation", resolvedRoot)
+	}
+	if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedRoot); relErr != nil {
+		_ = rootHandle.Close()
+		return nil, nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", resolvedRoot, relErr)
+	} else if inside {
+		_ = rootHandle.Close()
+		return nil, nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", resolvedRoot, resolvedDir)
+	}
+	return rootHandle, rootInfo, nil
+}
+
+func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedInfo os.FileInfo) error {
+	if stagingRoot == nil || stageBase == "" {
+		return nil
+	}
+	curInfo, err := stagingRoot.Lstat(stageBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !curInfo.IsDir() || curInfo.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo) {
+		return nil
+	}
+	if err := stagingRoot.Remove(stageBase); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase string, candRoot *os.Root, expectedInfo os.FileInfo, lockInfo os.FileInfo) {
+	if candRoot != nil {
+		_ = clearRootContents(candRoot)
+		_ = candRoot.Close()
+	}
+	if stagingRoot != nil && stageBase != "" {
+		_ = removeEmptyStageDirInRoot(stagingRoot, stageBase, expectedInfo)
+		if lockInfo != nil {
+			_ = removeStageOwnerLockInRoot(stagingRoot, stageBase+".lock", lockInfo)
+		}
+	}
+}
+
+func allocStageDirInRoot(stagingRoot *os.Root, prefix string) (string, *os.Root, os.FileInfo, error) {
+	if stagingRoot == nil {
+		return "", nil, nil, errors.New("objstore: nil staging root handle")
+	}
+	var raw [8]byte
+	for attempt := 0; attempt < 64; attempt++ {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", nil, nil, err
+		}
+		base := prefix + hex.EncodeToString(raw[:])
+		if err := stagingRoot.Mkdir(base, 0o700); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return "", nil, nil, err
+		}
+		linfo, lerr := stagingRoot.Lstat(base)
+		if lerr != nil {
+			return "", nil, nil, lerr
+		}
+		if !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 {
+			return "", nil, nil, fmt.Errorf("objstore: allocated snapshot stage entry %q is not a directory", base)
+		}
+		candRoot, openErr := stagingRoot.OpenRoot(base)
+		if openErr != nil {
+			_ = removeEmptyStageDirInRoot(stagingRoot, base, linfo)
+			return "", nil, nil, openErr
+		}
+		openedInfo, statErr := candRoot.Stat(".")
+		if statErr != nil || !sameFileFunc(openedInfo, linfo) {
+			_ = candRoot.Close()
+			_ = removeEmptyStageDirInRoot(stagingRoot, base, linfo)
+			if statErr != nil {
+				return "", nil, nil, statErr
+			}
+			return "", nil, nil, fmt.Errorf("objstore: snapshot stage dir %q changed during allocation", base)
+		}
+		return base, candRoot, openedInfo, nil
+	}
+	return "", nil, nil, errors.New("objstore: failed to allocate unique snapshot stage directory name")
 }
 
 func resolvePathWithMissingTail(p string) (string, error) {
@@ -935,12 +1106,25 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			checkpointed = true
 		}
 	}
+	var (
+		stagingRootHandle *os.Root
+		stagingRootInfo   os.FileInfo
+	)
+	closeStagingRootHandle := func() {
+		if stagingRootHandle != nil {
+			_ = stagingRootHandle.Close()
+			stagingRootHandle = nil
+		}
+	}
+	defer closeStagingRootHandle()
 	if stagingRoot != "" {
-		resolvedStageRoot, err := createAndValidateStagingRoot(ctx, stagingRoot, resolvedDir)
+		resolvedStageRoot, rootHandle, rootInfo, err := createAndValidateStagingRoot(ctx, stagingRoot, resolvedDir)
 		if err != nil {
 			return "", nil, err
 		}
 		stagingRoot = resolvedStageRoot
+		stagingRootHandle = rootHandle
+		stagingRootInfo = rootInfo
 	}
 	mktempRoot := stagingRoot
 	if mktempRoot == "" {
@@ -948,94 +1132,80 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err != nil {
 			return "", nil, err
 		}
-		if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedTmp); relErr != nil {
-			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", effectiveRoot, relErr)
-		} else if inside {
-			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", effectiveRoot, resolvedDir)
+		rootHandle, rootInfo, err := openValidatedStagingRoot(ctx, resolvedTmp, resolvedDir)
+		if err != nil {
+			return "", nil, err
 		}
 		mktempRoot = resolvedTmp
+		stagingRootHandle = rootHandle
+		stagingRootInfo = rootInfo
 	}
-	// Verify the staging root can be opened with cleanup's exact flags
-	// (O_RDONLY|O_DIRECTORY|O_NOFOLLOW on Unix) before creating any lockfile
-	// or stage directory (e.g., reject owned mode-0300 roots early).
-	if err := checkStagingRootReadableForCleanup(mktempRoot); err != nil {
+	// Verify the validated staging root handle can be opened readable for
+	// cleanup before creating any lockfile or stage directory (e.g., reject
+	// owned mode-0300 roots early).
+	if err := checkStagingRootReadableForCleanupInRoot(stagingRootHandle, mktempRoot); err != nil {
 		return "", nil, err
 	}
-	// Hold shared staging-root lock around MkdirTemp + sibling owner lock
-	// creation so sweepers (which take exclusive root lock) never observe an
-	// unowned dir. Skip both locks and the wrapper layout on platforms without
-	// staging directory locks or whenever the resolved root is the OS temp
-	// directory (implicit, explicit, or symlink alias), matching
+	if afterValidateStagingRootHook != nil {
+		afterValidateStagingRootHook(mktempRoot)
+	}
+	// Hold shared staging-root lock around stage allocation + sibling owner
+	// lock creation so sweepers (which take exclusive root lock) never observe
+	// an unowned dir. Skip both locks and the wrapper layout on platforms
+	// without staging directory locks or whenever the resolved root is the OS
+	// temp directory (implicit, explicit, or symlink alias), matching
 	// SweepStaleSnapshotStageDirs and avoiding cross-user 0600 root lock
 	// conflicts in shared temp directories. If os.TempDir() cannot be resolved
 	// or stat'd on a lock-capable platform with an explicit root, fail closed
 	// instead of silently creating an unsweepable lockless stage.
 	useLocks := false
 	if stageDirLockSupported && stagingRoot != "" {
-		sameAsTmp, err := isSameAsOSTempDir(stagingRoot)
+		sameAsTmp, err := isSameAsOSTempDirInfo(stagingRootInfo)
 		if err != nil {
 			return "", nil, err
 		}
 		useLocks = !sameAsTmp
 	}
 	lockRoot := ""
+	var lockRootHandle *os.Root
 	if useLocks {
 		lockRoot = stagingRoot
+		lockRootHandle = stagingRootHandle
 	}
-	releaseRoot, _, rootErr := acquireStagingRootLock(ctx, lockRoot, false)
+	releaseRoot, _, rootErr := acquireStagingRootLockInRoot(ctx, lockRootHandle, false)
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
 	hasSiblingLock := useLocks
 	var (
+		stageRootBase     string
 		stageRootDir      string
 		stageDir          string
 		stageNonce        string
 		allocatedRootInfo os.FileInfo
 		stageLockInf      os.FileInfo
+		stageWrapperRoot  *os.Root
 		stageDirRoot      *os.Root
 		unlockStage       = func() {}
 	)
 	for allocAttempt := 0; allocAttempt < maxStageDirAllocAttempts; allocAttempt++ {
-		candRootDir, mkErr := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
+		candBase, candRoot, candRootInfo, mkErr := allocStageDirInRoot(stagingRootHandle, snapshotStageDirPrefix)
 		if mkErr != nil {
 			releaseRoot()
 			return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", mkErr)
 		}
-		// Capture the allocated directory's identity BEFORE acquiring the owner
-		// lock so any rollback on owner-lock failure is strictly identity-bound
-		// and never deletes a replacement directory.
-		candRootInfo, allocStatErr := os.Lstat(candRootDir)
-		if allocStatErr != nil {
-			releaseRoot()
-			return "", nil, fmt.Errorf("objstore: stat allocated snapshot stage dir %q: %w", candRootDir, allocStatErr)
-		}
+		candRootDir := filepath.Join(mktempRoot, candBase)
 		if !hasSiblingLock {
-			candRoot, openErr := os.OpenRoot(candRootDir)
-			if openErr != nil {
-				_, _ = removeStageDirContentsThenDirState(candRootDir, candRootInfo, "", "", "", nil, nil)
-				releaseRoot()
-				return "", nil, fmt.Errorf("objstore: open snapshot stage dir %q: %w", candRootDir, openErr)
-			}
-			openedInfo, openStatErr := candRoot.Stat(".")
-			if openStatErr != nil || !sameFileFunc(openedInfo, candRootInfo) {
-				_ = candRoot.Close()
-				_, _ = removeStageDirContentsThenDirState(candRootDir, candRootInfo, "", "", "", nil, nil)
-				releaseRoot()
-				if openStatErr != nil {
-					return "", nil, fmt.Errorf("objstore: stat opened snapshot stage dir %q: %w", candRootDir, openStatErr)
-				}
-				return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed during allocation", candRootDir)
-			}
+			stageRootBase = candBase
 			allocatedRootInfo = candRootInfo
 			stageRootDir = candRootDir
 			stageDir = candRootDir
 			stageDirRoot = candRoot
 			break
 		}
-		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockFunc(candRootDir)
+		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockInRootFunc(stagingRootHandle, candBase, candRoot, candRootDir)
 		if lockErr != nil {
-			_, _ = removeStageDirContentsThenDirState(candRootDir, candRootInfo, "", "", "", nil, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, candBase, candRoot, candRootInfo, nil)
 			if errors.Is(lockErr, os.ErrExist) {
 				// Existing sibling owner file collided; leave it untouched and allocate a new name.
 				continue
@@ -1044,14 +1214,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", candRootDir, lockErr)
 		}
 		rollbackCand := func() {
-			lockPath := stageOwnerLockPath(candRootDir)
-			rmOwnerLock := func() error {
-				return removeStageOwnerLockFunc(lockPath, lockInfo)
-			}
-			res, rmErr := removeStageDirContentsThenDirState(candRootDir, candRootInfo, nonce, "", "", nil, rmOwnerLock)
-			if rmErr == nil && res.absent && !res.lockRemoved {
-				_ = rmOwnerLock()
-			}
+			rollbackAllocatedStageInRoot(stagingRootHandle, candBase, candRoot, candRootInfo, lockInfo)
 			releaseRoot()
 			unlock()
 		}
@@ -1059,36 +1222,22 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			rollbackCand()
 			return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed while acquiring owner lock", candRootDir)
 		}
-		candRoot, openRootErr := os.OpenRoot(candRootDir)
-		if openRootErr != nil {
-			rollbackCand()
-			return "", nil, fmt.Errorf("objstore: open snapshot stage dir %q: %w", candRootDir, openRootErr)
-		}
-		openedRootInfo, openedRootStatErr := candRoot.Stat(".")
-		if openedRootStatErr != nil || !sameFileFunc(openedRootInfo, candRootInfo) {
-			_ = candRoot.Close()
-			rollbackCand()
-			if openedRootStatErr != nil {
-				return "", nil, fmt.Errorf("objstore: stat opened snapshot stage dir %q: %w", candRootDir, openedRootStatErr)
-			}
-			return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed during open", candRootDir)
-		}
 		if mkDataErr := candRoot.Mkdir("data", 0o700); mkDataErr != nil {
-			_ = candRoot.Close()
 			rollbackCand()
 			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), mkDataErr)
 		}
 		dataRoot, openDataErr := candRoot.OpenRoot("data")
-		_ = candRoot.Close()
 		if openDataErr != nil {
 			rollbackCand()
 			return "", nil, fmt.Errorf("objstore: open snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), openDataErr)
 		}
+		stageRootBase = candBase
 		stageRootDir = candRootDir
 		stageDir = filepath.Join(candRootDir, "data")
 		stageNonce = nonce
 		allocatedRootInfo = dirInfo
 		stageLockInf = lockInfo
+		stageWrapperRoot = candRoot
 		stageDirRoot = dataRoot
 		unlockStage = unlock
 		break
@@ -1097,6 +1246,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		releaseRoot()
 		return "", nil, fmt.Errorf("objstore: failed to allocate unique snapshot stage dir and owner lock after %d attempts", maxStageDirAllocAttempts)
 	}
+	closeStageWrapperRoot := func() {
+		if stageWrapperRoot != nil {
+			_ = stageWrapperRoot.Close()
+			stageWrapperRoot = nil
+		}
+	}
 	closeStageDirRoot := func() {
 		if stageDirRoot != nil {
 			_ = stageDirRoot.Close()
@@ -1104,21 +1259,25 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 	}
 	rollbackAllocatedStage := func() {
-		// Close open *os.Root handle before removing directories (required on Windows).
-		closeStageDirRoot()
-		var rmOwnerLock func() error
-		if hasSiblingLock {
-			lockPath := stageOwnerLockPath(stageRootDir)
-			rmOwnerLock = func() error {
-				return removeStageOwnerLockFunc(lockPath, stageLockInf)
-			}
-		}
-		res, rmErr := removeStageDirContentsThenDirState(stageRootDir, allocatedRootInfo, stageNonce, "", "", nil, rmOwnerLock)
-		if rmErr == nil && hasSiblingLock && res.absent && !res.lockRemoved {
-			_ = rmOwnerLock()
+		// Close open *os.Root handles before removing directories (required on Windows).
+		if stageWrapperRoot != nil {
+			closeStageDirRoot()
+			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageWrapperRoot, allocatedRootInfo, stageLockInf)
+			stageWrapperRoot = nil
+		} else {
+			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageDirRoot, allocatedRootInfo, nil)
+			stageDirRoot = nil
 		}
 		releaseRoot()
+		closeStagingRootHandle()
 		unlockStage()
+	}
+	if curStagingRoot, rootStatErr := stageDirLstatFunc(mktempRoot); rootStatErr != nil {
+		rollbackAllocatedStage()
+		return "", nil, fmt.Errorf("%w: stat %q: %w", errSnapshotStageDirChanged, mktempRoot, rootStatErr)
+	} else if !curStagingRoot.IsDir() || !sameFileFunc(curStagingRoot, stagingRootInfo) {
+		rollbackAllocatedStage()
+		return "", nil, fmt.Errorf("%w: staging root %q replaced during allocation", errSnapshotStageDirChanged, mktempRoot)
 	}
 	stageRootInfo, statErr := stageDirLstatFunc(stageRootDir)
 	if statErr != nil {
@@ -1144,7 +1303,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 		return "", nil, fmt.Errorf("objstore: snapshot stage data dir %q changed during allocation", stageDir)
 	}
+	closeStageWrapperRoot()
 	releaseRoot()
+	closeStagingRootHandle()
 	var (
 		cleanupMu   sync.Mutex
 		dirRemoved  bool
@@ -1325,7 +1486,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			},
 		})
 		if prepErr == nil {
-			if err := verifyPrivateStagedCopy(ctx, stageDirRoot, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
+			if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
 				return "", nil, err
 			}
 			closeStageDirRoot()
@@ -1362,7 +1523,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx, resolvedDir, stageDirRoot, budget, nil); err != nil {
 			return "", nil, err
 		}
-		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
+		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
 			return "", nil, err
 		}
 		closeStageDirRoot()
@@ -1405,7 +1566,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			beforeCopyMeta = liveSnapshotStageAttemptHook(attempt)
 		}
 		if err := populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx, resolvedDir, stageDirRoot, budget, beforeCopyMeta); err == nil {
-			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.VerifySnapshot)
+			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.VerifySnapshot)
 			if verifyErr == nil {
 				closeStageDirRoot()
 				handedOff = true
@@ -1441,7 +1602,16 @@ type verifierCallbackError struct {
 func (e *verifierCallbackError) Error() string { return e.err.Error() }
 func (e *verifierCallbackError) Unwrap() error { return e.err }
 
-func verifyStageDirIdentity(stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo) error {
+func verifyStageDirIdentity(stagingRoot string, stagingRootInfo os.FileInfo, stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo) error {
+	if stagingRoot != "" && stagingRootInfo != nil {
+		curStagingRoot, err := stageDirLstatFunc(stagingRoot)
+		if err != nil {
+			return fmt.Errorf("%w: stat %q: %w", errSnapshotStageDirChanged, stagingRoot, err)
+		}
+		if !curStagingRoot.IsDir() || !sameFileFunc(curStagingRoot, stagingRootInfo) {
+			return fmt.Errorf("%w: staging root %q replaced before handoff", errSnapshotStageDirChanged, stagingRoot)
+		}
+	}
 	if stageRootInfo != nil {
 		curRoot, err := stageDirLstatFunc(stageRootDir)
 		if err != nil {
@@ -1484,11 +1654,11 @@ func clearRootContents(root *os.Root) error {
 	return nil
 }
 
-func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo, budget *stagingByteBudget, label string, verifyFn func(context.Context, string) error) error {
+func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stagingRoot string, stagingRootInfo os.FileInfo, stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo, budget *stagingByteBudget, label string, verifyFn func(context.Context, string) error) error {
 	if beforeVerifyPrivateStageHook != nil {
 		beforeVerifyPrivateStageHook(stageRootDir, stageDir)
 	}
-	if err := verifyStageDirIdentity(stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
+	if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
 		return err
 	}
 	// Charge exact bytes before each rebind copy, format.json backup copy, and
@@ -1506,7 +1676,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stageRo
 	if err := db.RebindDurableRootSnapshotPrivateStageBoundV1(ctx, stageDirRoot, stageDir, stageDirInfo, charge); err != nil {
 		return fmt.Errorf("objstore: verify %s copy: %w", label, err)
 	}
-	if err := verifyStageDirIdentity(stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
+	if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
 		return err
 	}
 	if verifyFn != nil {
@@ -1518,7 +1688,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stageRo
 				return err
 			}
 		}
-		return verifyStageDirIdentity(stageRootDir, stageRootInfo, stageDir, stageDirInfo)
+		return verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo)
 	}
 	// Verify the staged copy is openable by the engine using a temporary LOCK
 	// created strictly inside stageDirRoot (never touching the source or any
@@ -1528,7 +1698,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stageRo
 		return fmt.Errorf("objstore: create temporary verification lock in %s dir: %w", label, lockErr)
 	}
 	_ = lockFile.Close()
-	if err := verifyStageDirIdentity(stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
+	if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
 		_ = stageDirRoot.Remove(snapshotStageLockFileName)
 		return err
 	}
@@ -1546,7 +1716,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stageRo
 	if rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
 		return fmt.Errorf("objstore: remove temporary verification lock in %s dir: %w", label, rmLockErr)
 	}
-	return verifyStageDirIdentity(stageRootDir, stageRootInfo, stageDir, stageDirInfo)
+	return verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo)
 }
 
 type metaDigest struct {

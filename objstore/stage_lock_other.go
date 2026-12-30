@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -37,11 +38,50 @@ func acquireStagingRootLock(ctx context.Context, _ string, _ bool) (func(), bool
 	return func() {}, true, nil
 }
 
+func acquireStagingRootLockInRoot(ctx context.Context, _ *os.Root, _ bool) (func(), bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	return func() {}, true, nil
+}
+
 func tryAcquireStagingRootLockShared(string) (func(), bool, error) {
 	return func() {}, true, nil
 }
 
 func checkStagingRootReadableForCleanup(string) error {
+	return nil
+}
+
+func checkStagingRootReadableForCleanupInRoot(*os.Root, string) error {
+	return nil
+}
+
+func removeStageOwnerLockInRoot(stagingRoot *os.Root, lockBase string, expectedInfo os.FileInfo) error {
+	if stagingRoot == nil {
+		return nil
+	}
+	if lockBase == "" || lockBase == "." || lockBase == ".." || strings.ContainsAny(lockBase, "/\\") {
+		return fmt.Errorf("objstore: refusing to unlink invalid stage lock name %q", lockBase)
+	}
+	curInfo, err := stagingRoot.Lstat(lockBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !curInfo.Mode().IsRegular() {
+		return nil
+	}
+	if expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo) {
+		return nil
+	}
+	if err := stagingRoot.Remove(lockBase); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
@@ -166,7 +206,19 @@ func acquireStageDirLock(string) (string, os.FileInfo, func(), error) {
 }
 
 func acquireStageDirLockWithInfo(dir string) (string, os.FileInfo, os.FileInfo, func(), error) {
-	dirInfo, err := os.Lstat(dir)
+	candRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	defer candRoot.Close()
+	return acquireStageDirLockInRoot(nil, filepath.Base(filepath.Clean(dir)), candRoot)
+}
+
+func acquireStageDirLockInRoot(_ *os.Root, _ string, candRoot *os.Root) (string, os.FileInfo, os.FileInfo, func(), error) {
+	if candRoot == nil {
+		return "", nil, nil, nil, errors.New("objstore: nil stage directory root")
+	}
+	dirInfo, err := candRoot.Stat(".")
 	if err != nil {
 		return "", nil, nil, nil, err
 	}

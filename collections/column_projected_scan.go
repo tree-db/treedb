@@ -806,6 +806,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if readIntegrity == "" {
 		readIntegrity = ColumnAssetReadIntegrityCachedVerify
 	}
+	if _, err := columnAssetReadIntegrityVerifyChecksum(readIntegrity); err != nil {
+		return ColumnarBatchScanStats{}, err
+	}
 
 	var visState *typedColumnLatestVisibilityState
 	if view.MutationParts != 0 {

@@ -481,10 +481,59 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 		if stage2Target >= len(p.partRefs) {
 			stage2Target = len(p.partRefs) - 1
 		}
-		if slot, ok := p.claimReadyStage2Slot(curSlot+1, stage2Target); ok {
-			p.advisePartStage2Claimed(slot, rc)
+		if slot, cachedSnap, ok := p.claimReadyCachedStage2Slot(curSlot+1, stage2Target); ok {
+			p.advisePartStage2ClaimedWithHeader(slot, rc, cachedSnap)
 		}
 	}
+}
+
+func (p *columnPartLookaheadPrefetcher) claimReadyCachedStage2Slot(minSlot, maxSlot int) (int, *columnPartHeaderCacheSnapshot, bool) {
+	if minSlot > maxSlot || !p.allowHeaderCache || p.cleanRootDir == "" {
+		return 0, nil, false
+	}
+	start := int(p.stage2Frontier.Load())
+	if start < minSlot {
+		start = minSlot
+	}
+	seenGap := false
+	for s := start; s <= maxSlot; s++ {
+		if p.isPartReleased(s) || p.stage2Done[s].Load() {
+			if !seenGap {
+				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			}
+			continue
+		}
+		if !p.stage1Ready[s].Load() {
+			seenGap = true
+			continue
+		}
+		ref := p.partRefs[s]
+		if ref.Length <= 0 {
+			seenGap = true
+			continue
+		}
+		hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref)
+		if !ok {
+			seenGap = true
+			continue
+		}
+		snap, hit := globalColumnPartHeaderCache.get(hk)
+		if !hit {
+			// Header is still cold: skip without consuming stage2Done or
+			// advancing stage2Frontier so a later warm candidate can be advised
+			// and this slot stays eligible once its header is cached.
+			seenGap = true
+			continue
+		}
+		if p.stage2Done[s].CompareAndSwap(false, true) {
+			if !seenGap && s == start {
+				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			}
+			return s, &snap, true
+		}
+		seenGap = true
+	}
+	return 0, nil, false
 }
 
 func (p *columnPartLookaheadPrefetcher) claimReadyStage2Slot(minSlot, maxSlot int) (int, bool) {
@@ -669,6 +718,30 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	if ref.Length <= 0 {
 		return
 	}
+	// Keep speculative Stage 2 off uncached header parsing on scan workers:
+	// only proceed when the parsed header is already cached.
+	if !p.allowHeaderCache || p.cleanRootDir == "" {
+		return
+	}
+	hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref)
+	if !ok {
+		return
+	}
+	cachedSnap, hit := globalColumnPartHeaderCache.get(hk)
+	if !hit {
+		return
+	}
+	p.advisePartStage2ClaimedWithHeader(slot, rc, &cachedSnap)
+}
+
+func (p *columnPartLookaheadPrefetcher) advisePartStage2ClaimedWithHeader(slot int, rc *columnPhysicalAssetReadCache, cachedSnap *columnPartHeaderCacheSnapshot) {
+	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) || cachedSnap == nil {
+		return
+	}
+	ref := p.partRefs[slot]
+	if ref.Length <= 0 {
+		return
+	}
 	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref, true)
 	if !ok || !pview.sectionScoped {
 		if releaseView != nil {
@@ -682,7 +755,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	}
 
 	var rangesBuf [24]columnAssetByteRange
-	ranges := collectColumnPartStage2PrefetchRanges(
+	ranges := collectColumnPartStage2PrefetchRangesWithCachedHeader(
 		specRC,
 		ref,
 		pview,
@@ -691,6 +764,8 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 		p.budget.perPartCapBytes,
 		p.cleanRootDir,
 		p.allowHeaderCache,
+		cachedSnap,
+		true,
 		rangesBuf[:0],
 	)
 	if len(ranges) == 0 {
@@ -2100,6 +2175,40 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
+	// Pre-charge the fixed summary header + per-part overhead before allocating
+	// staging slices or opening any segment readers, then track variable stats
+	// and newly seen column names incrementally during extraction.
+	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
+	perPartOverhead := int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48
+	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	baseBytes := int64(unsafe.Sizeof(ColumnGenerationSummary{}))
+	partCount := int64(len(view.TypedColumnPartRefs))
+	if maxDecodedBytes < baseBytes || partCount > (maxDecodedBytes-baseBytes)/perPartOverhead {
+		return false, nil
+	}
+	var (
+		budgetMu       sync.Mutex
+		budgetBytes    = baseBytes + partCount*perPartOverhead
+		budgetColSeen  = make(map[string]struct{}, 64)
+		budgetExceeded atomic.Bool
+	)
+	chargeExtractedPart := func(ep *extractedColumnGenPart) bool {
+		budgetMu.Lock()
+		defer budgetMu.Unlock()
+		budgetBytes += int64(len(ep.intStats)) * perStatBytes
+		for colName := range ep.intStats {
+			if _, seen := budgetColSeen[colName]; !seen {
+				budgetColSeen[colName] = struct{}{}
+				budgetBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+			}
+		}
+		if budgetBytes > maxDecodedBytes {
+			budgetExceeded.Store(true)
+			return false
+		}
+		return true
+	}
+
 	extracted := make([]extractedColumnGenPart, len(view.TypedColumnPartRefs))
 	missingIndices := make([]int, 0, len(view.TypedColumnPartRefs))
 
@@ -2111,7 +2220,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				for j, cIdx := range reused.intColIndices {
 					m[prevSummary.ColNames[cIdx]] = reused.intColStats[j]
 				}
-				extracted[i] = extractedColumnGenPart{
+				ep := extractedColumnGenPart{
 					ref:              ref,
 					rows:             reused.Rows,
 					granules:         reused.Granules,
@@ -2121,6 +2230,10 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 					sortKeyMax:       reused.SortKeyMax,
 					intStats:         m,
 				}
+				if !chargeExtractedPart(&ep) {
+					return false, nil
+				}
+				extracted[i] = ep
 				continue
 			}
 		}
@@ -2128,21 +2241,53 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 
 	if len(missingIndices) > 0 {
+		// Group missing parts by segment FileID so each worker opens a segment
+		// reader once, extracts all its parts, and closes it immediately.
+		sort.Slice(missingIndices, func(a, b int) bool {
+			ra := view.TypedColumnPartRefs[missingIndices[a]].Ref
+			rb := view.TypedColumnPartRefs[missingIndices[b]].Ref
+			if ra.FileID != rb.FileID {
+				return ra.FileID < rb.FileID
+			}
+			return ra.Offset < rb.Offset
+		})
+		type segmentGroup struct {
+			start int
+			end   int
+		}
+		maxWorkers := runtime.GOMAXPROCS(0)
+		if maxWorkers > 16 {
+			maxWorkers = 16
+		}
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
+		maxGroupParts := len(missingIndices)
+		if len(missingIndices) >= 4 && maxWorkers > 1 {
+			maxGroupParts = (len(missingIndices) + maxWorkers - 1) / maxWorkers
+			if maxGroupParts < 1 {
+				maxGroupParts = 1
+			}
+		}
+		groups := make([]segmentGroup, 0, len(missingIndices))
+		for i := 0; i < len(missingIndices); {
+			fid := view.TypedColumnPartRefs[missingIndices[i]].Ref.FileID
+			j := i + 1
+			for j < len(missingIndices) && j-i < maxGroupParts && view.TypedColumnPartRefs[missingIndices[j]].Ref.FileID == fid {
+				j++
+			}
+			groups = append(groups, segmentGroup{start: i, end: j})
+			i = j
+		}
 		workers := 1
-		if len(missingIndices) >= 4 {
-			workers = runtime.GOMAXPROCS(0)
-			if workers > len(missingIndices) {
-				workers = len(missingIndices)
-			}
-			if workers > 16 {
-				workers = 16
-			}
-			if workers < 1 {
-				workers = 1
+		if len(groups) >= 2 {
+			workers = maxWorkers
+			if workers > len(groups) {
+				workers = len(groups)
 			}
 		}
 		var (
-			nextIdx    atomic.Int64
+			nextGroup  atomic.Int64
 			firstErr   error
 			errOnce    sync.Once
 			cancelFlag atomic.Bool
@@ -2155,16 +2300,43 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				})
 			}
 		}
-		extractWorker := func() {
+		extractSegmentGroup := func(grp segmentGroup) bool {
 			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
 			if rcErr != nil {
 				setErr(rcErr)
-				return
+				return false
 			}
 			rc.returnViews = true
 			defer func() { _ = rc.close() }()
 
+			// Keep rawScratch strictly scoped to this segment cache because
+			// ReadAt fallbacks can alias rc.scratch, which rc.close returns to
+			// the shared pool.
 			var rawScratch []byte
+			for mi := grp.start; mi < grp.end; mi++ {
+				if cancelFlag.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setErr(ctx.Err())
+					}
+					return false
+				}
+				partIdx := missingIndices[mi]
+				ref := view.TypedColumnPartRefs[partIdx].Ref
+				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
+				if extractErr != nil {
+					setErr(extractErr)
+					return false
+				}
+				rawScratch = nextScratch
+				if !chargeExtractedPart(&ep) {
+					cancelFlag.Store(true)
+					return false
+				}
+				extracted[partIdx] = ep
+			}
+			return true
+		}
+		extractWorker := func() {
 			for {
 				if cancelFlag.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
@@ -2172,19 +2344,13 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 					}
 					return
 				}
-				mi := int(nextIdx.Add(1) - 1)
-				if mi >= len(missingIndices) {
+				gi := int(nextGroup.Add(1) - 1)
+				if gi >= len(groups) {
 					return
 				}
-				partIdx := missingIndices[mi]
-				ref := view.TypedColumnPartRefs[partIdx].Ref
-				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
-				if extractErr != nil {
-					setErr(extractErr)
+				if !extractSegmentGroup(groups[gi]) {
 					return
 				}
-				rawScratch = nextScratch
-				extracted[partIdx] = ep
 			}
 		}
 		if workers == 1 {
@@ -2202,6 +2368,9 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 		if firstErr != nil {
 			return false, firstErr
+		}
+		if budgetExceeded.Load() {
+			return false, nil
 		}
 	}
 

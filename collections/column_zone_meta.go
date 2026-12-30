@@ -5916,18 +5916,53 @@ func collectColumnPartStage2PrefetchRanges(
 	allowHeaderCache bool,
 	dst []columnAssetByteRange,
 ) []columnAssetByteRange {
+	return collectColumnPartStage2PrefetchRangesWithCachedHeader(
+		rc,
+		ref,
+		pview,
+		projectedCols,
+		includeDict,
+		perPartCapBytes,
+		cleanRootDir,
+		allowHeaderCache,
+		nil,
+		false,
+		dst,
+	)
+}
+
+func collectColumnPartStage2PrefetchRangesWithCachedHeader(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	projectedCols []string,
+	includeDict bool,
+	perPartCapBytes int64,
+	cleanRootDir string,
+	allowHeaderCache bool,
+	cachedSnap *columnPartHeaderCacheSnapshot,
+	cachedHeaderOnly bool,
+	dst []columnAssetByteRange,
+) []columnAssetByteRange {
 	var (
 		img    typedcolumn.ColumnPartImage
 		hasImg bool
 		lc     *columnPartLayoutChecksums
 	)
 	metaVerified := columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+	if cachedSnap != nil {
+		img = cachedSnap.imageHeader
+		img.Bytes = pview.raw
+		hasImg = true
+	}
 	if allowHeaderCache && cleanRootDir != "" {
 		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref); ok {
-			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
-				img = snap.imageHeader
-				img.Bytes = pview.raw
-				hasImg = true
+			if !hasImg {
+				if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
+					img = snap.imageHeader
+					img.Bytes = pview.raw
+					hasImg = true
+				}
 			}
 			if metaVerified {
 				if cachedLC, hitLC := globalColumnPartHeaderCache.getLayoutChecksums(hk); hitLC {
@@ -5937,6 +5972,9 @@ func collectColumnPartStage2PrefetchRanges(
 		}
 	}
 	if !hasImg {
+		if cachedHeaderOnly {
+			return dst[:0]
+		}
 		parsed, parseErr := typedcolumn.ParseColumnPartImage(pview.raw)
 		if parseErr != nil {
 			// Best-effort advisory only; real worker will fail closed on corrupt header.

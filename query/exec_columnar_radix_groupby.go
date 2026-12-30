@@ -20721,7 +20721,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
 	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
-		zonePreds = nil
+		zonePreds = cp.extractLeadingSafeZonePredicates()
 		fastFilter = nil
 		residualFilter = nil
 	}

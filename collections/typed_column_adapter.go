@@ -12149,23 +12149,44 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 				}
 				return typedColumnAdapterLookupDictCode(col, target)
 			}
-			pruneAll := func() ([]bool, int, int, bool) {
+			blockHasNullOrDef := func(blk typedcolumn.ColumnBlock) bool {
+				return col.Field.Nullable && (blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0)
+			}
+			pruneAll := func() bool {
+				if pred.RequireNoNullsToPrune && col.Field.Nullable {
+					allPruned := true
+					for bi, blk := range pc.Blocks {
+						if !blockHasNullOrDef(blk) {
+							keepBlock[bi] = false
+						} else if keepBlock[bi] {
+							allPruned = false
+						}
+					}
+					return allPruned
+				}
 				for i := range keepBlock {
 					keepBlock[i] = false
 				}
-				return keepBlock, 0, totalBlocks, true
+				return true
 			}
 			switch op {
 			case ColumnZoneOpEq:
 				code, exists := lookupCode(pred.StrVal)
 				if !exists {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12193,14 +12214,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					continue
 				}
 				if lb == 0 {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				lb64 := int64(lb)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12221,14 +12249,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					ub++
 				}
 				if ub == 0 {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				ub64 := int64(ub)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12249,14 +12284,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					ub++
 				}
 				if ub >= n {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				ub64 := int64(ub)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12273,14 +12315,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					continue
 				}
 				if lb >= n {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				lb64 := int64(lb)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12300,13 +12349,20 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 				}
 				if !neg {
 					if len(codes) == 0 {
-						return pruneAll()
+						if pruneAll() {
+							return keepBlock, 0, totalBlocks, true
+						}
+						continue
 					}
 					for bi, blk := range pc.Blocks {
 						if !keepBlock[bi] {
 							continue
 						}
-						if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						if pred.RequireNoNullsToPrune {
+							if blockHasNullOrDef(blk) {
+								continue
+							}
+						} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 							keepBlock[bi] = false
 							continue
 						}
@@ -12369,7 +12425,11 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 			if !keepBlock[bi] {
 				continue
 			}
-			if colMeta.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+			if pred.RequireNoNullsToPrune {
+				if colMeta.Field.Nullable && (blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0) {
+					continue
+				}
+			} else if colMeta.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 				keepBlock[bi] = false
 				continue
 			}
@@ -17131,6 +17191,22 @@ func typedColumnAdapterPartMatchesZone(
 			if col.Field.Nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 				continue
 			}
+			if pred.RequireNoNullsToPrune && col.Field.Nullable {
+				pc, hasPC := part.Part.Columns[col.Definition.Name]
+				if !hasPC || len(pc.Blocks) == 0 {
+					continue
+				}
+				hasNullOrDef := false
+				for _, blk := range pc.Blocks {
+					if blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0 {
+						hasNullOrDef = true
+						break
+					}
+				}
+				if hasNullOrDef {
+					continue
+				}
+			}
 			if !evalStringColumnZonePredicate(col, pred) {
 				return false
 			}
@@ -17162,7 +17238,11 @@ func typedColumnAdapterPartMatchesZone(
 		if !ok {
 			continue
 		}
-		if st.allNull {
+		if pred.RequireNoNullsToPrune {
+			if st.allNull || (colMeta.Field.Nullable && st.nullOrDefCnt > 0) {
+				continue
+			}
+		} else if st.allNull {
 			switch op {
 			case ColumnZoneOpEq, ColumnZoneOpLt, ColumnZoneOpLte, ColumnZoneOpGt, ColumnZoneOpGte:
 				return false
@@ -18974,6 +19054,9 @@ func ZoneMapPredicateFromColumnZonePredicates(preds []ColumnZonePredicate) *type
 	}
 	children := make([]*typedcolumn.ZoneMapPredicate, 0, len(preds))
 	for _, pred := range preds {
+		if pred.RequireNoNullsToPrune {
+			continue
+		}
 		var leaf *typedcolumn.ZoneMapPredicate
 		if pred.IsString {
 			switch pred.Op {

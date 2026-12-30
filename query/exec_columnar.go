@@ -74,7 +74,50 @@ func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZone
 }
 
 func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) []collections.ColumnZonePredicate {
-	if cp.plan.Filter == nil {
+	return cp.extractColumnarZonePredicatesFromExpr(cp.plan.Filter, fields, cols)
+}
+
+// extractLeadingSafeZonePredicates retains only leading infallible AND
+// conjuncts strictly before the first fallible conjunct, marking each predicate
+// with RequireNoNullsToPrune so zone pruning skips a part/granule only when
+// metadata proves the leading conjunct evaluates to FALSE (never NULL) for
+// every skipped row under SQL left-to-right AND short-circuiting.
+func (cp *CompiledPlan) extractLeadingSafeZonePredicates() []collections.ColumnZonePredicate {
+	return cp.extractLeadingSafeZonePredicatesFor(cp.projectedFields, cp.columnarFields, cp.filterExpr)
+}
+
+func (cp *CompiledPlan) extractLeadingSafeZonePredicatesFor(fields, cols []string, compiledFilter *CompiledExpr) []collections.ColumnZonePredicate {
+	if cp.plan.Filter == nil || compiledFilter == nil || cp.opts.NullSemantics != NullSemanticsSQL {
+		return nil
+	}
+	var out []collections.ColumnZonePredicate
+	var walk func(planE *Expr, compE *CompiledExpr) bool
+	walk = func(planE *Expr, compE *CompiledExpr) bool {
+		if planE == nil || compE == nil {
+			return true
+		}
+		if planE.Kind == ExprBinary && planE.BinOp == OpAnd && compE.kind == ExprBinary && compE.binOp == OpAnd {
+			if !walk(planE.Left, compE.left) {
+				return false
+			}
+			return walk(planE.Right, compE.right)
+		}
+		if !isInfallibleRadixExpr(compE) {
+			return false
+		}
+		preds := cp.extractColumnarZonePredicatesFromExpr(planE, fields, cols)
+		for i := range preds {
+			preds[i].RequireNoNullsToPrune = true
+		}
+		out = append(out, preds...)
+		return true
+	}
+	walk(cp.plan.Filter, compiledFilter)
+	return out
+}
+
+func (cp *CompiledPlan) extractColumnarZonePredicatesFromExpr(root *Expr, fields, cols []string) []collections.ColumnZonePredicate {
+	if root == nil {
 		return nil
 	}
 	sqlSemantics := cp.opts.NullSemantics == NullSemanticsSQL
@@ -227,7 +270,7 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			}
 		}
 	}
-	walk(cp.plan.Filter)
+	walk(root)
 	return out
 }
 
@@ -2302,7 +2345,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
 	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
-		zonePreds = nil
+		zonePreds = cp.extractLeadingSafeZonePredicates()
 		fastFilter = nil
 		residualFilter = nil
 	}
@@ -2827,7 +2870,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	emptyMeta := RowMeta{}
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
 	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
-		zonePreds = nil
+		zonePreds = cp.extractLeadingSafeZonePredicates()
 		fastFilter = nil
 		residualFilter = nil
 	}
@@ -3382,6 +3425,8 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 				}
 			}
 		}
+	} else if cp.lateMatFilter != nil {
+		zonePreds = cp.extractLeadingSafeZonePredicatesFor(cp.lateMatScanFields, cp.lateMatColumnarCols, cp.lateMatFilter)
 	}
 	if len(fastPreds) > 0 {
 		bindColumnarFastPredsToZone(fastPreds, cp.lateMatColumnarCols, zonePreds)

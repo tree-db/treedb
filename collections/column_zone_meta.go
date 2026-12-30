@@ -90,6 +90,11 @@ type ColumnZonePredicate struct {
 	StrSet          []string
 	CaseInsensitive bool
 	Negated         bool
+	// RequireNoNullsToPrune requires zone pruning to skip a part or granule
+	// only when metadata proves the predicate evaluates to FALSE (never NULL)
+	// for every skipped row. Used for leading conjuncts ahead of a fallible
+	// residual predicate under SQL three-valued AND short-circuiting.
+	RequireNoNullsToPrune bool
 }
 
 // ColumnTopKBound is a thread-safe dynamic threshold shared across workers

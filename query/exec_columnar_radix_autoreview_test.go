@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -195,11 +196,14 @@ func TestRadixTwoPassScatter_LazyL1Rec4StageNoConsecutiveDup(t *testing.T) {
 	store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
 	defer store.Close()
 
+	var oversizeMem atomic.Int64
 	staging := acquireRadixPhase1Staging(numParts, 4096)
 	w := &radixPhase1Worker{
-		staging: staging,
-		bufs:    staging.bufs,
-		counts:  staging.counts,
+		staging:     staging,
+		bufs:        staging.bufs,
+		counts:      staging.counts,
+		oversizeMem: &oversizeMem,
+		oversizeCap: 400 << 10,
 	}
 	defer w.release()
 
@@ -209,6 +213,9 @@ func TestRadixTwoPassScatter_LazyL1Rec4StageNoConsecutiveDup(t *testing.T) {
 	}
 	if len(w.l1StageWords) != 8192*5 {
 		t.Fatalf("expected l1StageWords to be used for 5U64 pair stage (%d words), got len=%d", 8192*5, len(w.l1StageWords))
+	}
+	if got := oversizeMem.Load(); got != 8192*5*8 {
+		t.Fatalf("expected exact 320KiB direct L1 pair stage charge, got %d", got)
 	}
 }
 
@@ -4919,5 +4926,120 @@ func TestRadixPhase1SampledPlainIntSkipsUnusedPreAggReserve(t *testing.T) {
 	}
 	if !radixPhase1NeedsScratch(computedInt, true) {
 		t.Fatalf("sampled computed-key LUT plan must retain Phase-1 scratch reserve")
+	}
+}
+
+func TestColumnarLeadingSafeZonePruningWithFallibleResidual(t *testing.T) {
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "id", "path": "id", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "x", "path": "x", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal options: %v", err)
+	}
+
+	makeCol := func(name string, includeNullID bool) *collections.Collection {
+		meta := collections.CollectionMeta{Name: name, Options: colOpts}
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection %s: %v", name, err)
+		}
+		const nRows = 64
+		ids := make([][]byte, nRows)
+		docs := make([][]byte, nRows)
+		for i := 0; i < nRows; i++ {
+			ids[i] = []byte(fmt.Sprintf("r%04d", i))
+			if includeNullID && i == 0 {
+				docs[i] = []byte(fmt.Sprintf(`{"id":null,"x":%d}`, math.MaxInt64))
+			} else {
+				docs[i] = []byte(fmt.Sprintf(`{"id":%d,"x":%d}`, 100+i, math.MaxInt64))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %s: %v", name, err)
+		}
+		return col
+	}
+
+	fallibleMul := Gt(&Expr{Kind: ExprBinary, BinOp: OpMul, Left: Field("x"), Right: Field("x")}, Lit(Int64Value(0)))
+	leadEq := Eq(Field("id"), Lit(Int64Value(42)))
+
+	// 1. Prunable non-null range: id in [100..163] with NullCount==0 and
+	//    filter `id = 42 AND x * x > 0` must prune the part via leading zone
+	//    predicate so it returns 0 rows without triggering overflow or
+	//    hitting MaxScanDocs=1.
+	colNoNull := makeCol("zone_lead_nonnull", false)
+	cpPrune, err := Compile(colNoNull, mgr, QueryPlan{
+		CollectionName: "zone_lead_nonnull",
+		Filter:         And(leadEq, fallibleMul),
+		PostProject:    []NamedExpr{{Name: "id", Expr: Field("id")}},
+	}, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		MaxScanDocs:   1,
+	})
+	if err != nil {
+		t.Fatalf("Compile prunable non-null: %v", err)
+	}
+	resPrune, err := cpPrune.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute prunable non-null range should prune part (got err=%v)", err)
+	}
+	if len(resPrune.Rows) != 0 {
+		t.Fatalf("prunable non-null range got %d rows, want 0", len(resPrune.Rows))
+	}
+
+	// 2. NULL leading value: `id = 42 AND x * x > 0` when a row has id=NULL
+	//    must NOT prune the part because NULL AND (x*x > 0) must still
+	//    evaluate the fallible RHS and return an overflow error.
+	colWithNull := makeCol("zone_lead_withnull", true)
+	cpNull, err := Compile(colWithNull, mgr, QueryPlan{
+		CollectionName: "zone_lead_withnull",
+		Filter:         And(leadEq, fallibleMul),
+		PostProject:    []NamedExpr{{Name: "id", Expr: Field("id")}},
+	}, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+	})
+	if err != nil {
+		t.Fatalf("Compile null leading: %v", err)
+	}
+	if _, err := cpNull.Execute(context.Background()); err == nil {
+		t.Fatalf("NULL leading value with fallible RHS must NOT prune; expected overflow error, got nil")
+	}
+
+	// 3. Reversed conjunct order: `x * x > 0 AND id = 42` on non-null range
+	//    must NOT push `id = 42` ahead of the fallible LHS; expected overflow error.
+	cpRev, err := Compile(colNoNull, mgr, QueryPlan{
+		CollectionName: "zone_lead_nonnull",
+		Filter:         And(fallibleMul, leadEq),
+		PostProject:    []NamedExpr{{Name: "id", Expr: Field("id")}},
+	}, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+	})
+	if err != nil {
+		t.Fatalf("Compile reversed order: %v", err)
+	}
+	if _, err := cpRev.Execute(context.Background()); err == nil {
+		t.Fatalf("reversed conjunct order `x * x > 0 AND id = 42` must NOT prune; expected overflow error, got nil")
 	}
 }

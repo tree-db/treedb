@@ -1513,8 +1513,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 
-	// Pre-load decorrelation fast path: rewrite single-table WHERE EXISTS / NOT EXISTS
-	// into native columnar predicates so large tables skip memTable materialization.
+	// Pre-load decorrelation fast path: rewrite single-table WHERE EXISTS / NOT EXISTS,
+	// uncorrelated IN / NOT IN, and uncorrelated scalar subqueries into native
+	// columnar predicates so large tables skip memTable materialization.
 	var preResolvedWhere Expr
 	if !zeroRowMode && ec.loadTable == nil && stmt.HasExtended {
 		tbl, resolvedWhere, handled, dErr := ec.tryExecNativeDecorrelatedWhere(stmt, outer)

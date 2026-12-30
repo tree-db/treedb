@@ -44,6 +44,16 @@ type ByteArena struct {
 	cur            []byte
 	allocatedBytes int64
 	maxBytes       int64
+	onReserve      func(delta int64) bool
+	onRelease      func(delta int64)
+}
+
+// SetBudgetHooks installs optional reserve/release callbacks for charging
+// backing-chunk allocations against a shared query memory budget before they
+// are allocated and releasing freed capacity on Reset/Release.
+func (a *ByteArena) SetBudgetHooks(onReserve func(delta int64) bool, onRelease func(delta int64)) {
+	a.onReserve = onReserve
+	a.onRelease = onRelease
 }
 
 // NewByteArena creates a ByteArena with an optional hard memory cap (<= 0 means unlimited).
@@ -92,11 +102,52 @@ func (a *ByteArena) ensureChunk(minCap int) error {
 			if chunkCap < minCap {
 				return ErrMemoryLimitExceeded
 			}
+			if a.onReserve != nil {
+				if !a.onReserve(int64(chunkCap)) {
+					if minCap < chunkCap && a.onReserve(int64(minCap)) {
+						chunkCap = minCap
+					} else {
+						return ErrMemoryLimitExceeded
+					}
+				}
+			}
 			buf := make([]byte, 0, chunkCap)
 			a.chunks = append(a.chunks, buf)
 			a.cur = buf
 			a.allocatedBytes += int64(cap(buf))
 			return nil
+		}
+		if a.onReserve != nil {
+			if a.onReserve(int64(defaultByteArenaChunkSize)) {
+				ptr := byteChunkPool.Get().(*[]byte)
+				buf := (*ptr)[:0]
+				actual := int64(cap(buf))
+				if actual > int64(defaultByteArenaChunkSize) {
+					if !a.onReserve(actual - int64(defaultByteArenaChunkSize)) {
+						byteChunkPool.Put(ptr)
+						buf = make([]byte, 0, defaultByteArenaChunkSize)
+						a.chunks = append(a.chunks, buf)
+						a.cur = buf
+						a.allocatedBytes += int64(cap(buf))
+						return nil
+					}
+				} else if actual < int64(defaultByteArenaChunkSize) && a.onRelease != nil {
+					a.onRelease(int64(defaultByteArenaChunkSize) - actual)
+				}
+				a.pooledFirst = ptr
+				a.chunks = append(a.chunks, buf)
+				a.cur = buf
+				a.allocatedBytes += actual
+				return nil
+			}
+			if minCap < defaultByteArenaChunkSize && a.onReserve(int64(minCap)) {
+				buf := make([]byte, 0, minCap)
+				a.chunks = append(a.chunks, buf)
+				a.cur = buf
+				a.allocatedBytes += int64(cap(buf))
+				return nil
+			}
+			return ErrMemoryLimitExceeded
 		}
 		ptr := byteChunkPool.Get().(*[]byte)
 		buf := (*ptr)[:0]
@@ -117,6 +168,15 @@ func (a *ByteArena) ensureChunk(minCap int) error {
 			chunkCap = minCap
 		} else {
 			return ErrMemoryLimitExceeded
+		}
+	}
+	if a.onReserve != nil {
+		if !a.onReserve(int64(chunkCap)) {
+			if minCap < chunkCap && a.onReserve(int64(minCap)) {
+				chunkCap = minCap
+			} else {
+				return ErrMemoryLimitExceeded
+			}
 		}
 	}
 	buf := make([]byte, 0, chunkCap)
@@ -173,9 +233,13 @@ func (a *ByteArena) CopyString(s string) ([]byte, error) {
 // Reset clears the arena for reuse while retaining only the first chunk if its
 // capacity is within maxPooledArenaChunkBytes (<= 1 MiB).
 func (a *ByteArena) Reset() {
+	oldAlloc := a.allocatedBytes
 	if len(a.chunks) == 0 {
 		a.cur = nil
 		a.allocatedBytes = 0
+		if oldAlloc > 0 && a.onRelease != nil {
+			a.onRelease(oldAlloc)
+		}
 		return
 	}
 	first := a.chunks[0]
@@ -194,11 +258,15 @@ func (a *ByteArena) Reset() {
 		a.allocatedBytes = 0
 		a.pooledFirst = nil
 	}
+	if freed := oldAlloc - a.allocatedBytes; freed > 0 && a.onRelease != nil {
+		a.onRelease(freed)
+	}
 }
 
 // Release returns the initial pooled chunk (if <= 1 MiB) to sync.Pool and
 // drops all oversized or secondary chunks.
 func (a *ByteArena) Release() {
+	oldAlloc := a.allocatedBytes
 	if a.pooledFirst != nil {
 		buf := *a.pooledFirst
 		if cap(buf) > 0 && cap(buf) <= maxPooledArenaChunkBytes {
@@ -213,6 +281,9 @@ func (a *ByteArena) Release() {
 	a.chunks = a.chunks[:0]
 	a.cur = nil
 	a.allocatedBytes = 0
+	if oldAlloc > 0 && a.onRelease != nil {
+		a.onRelease(oldAlloc)
+	}
 }
 
 const valueElemSize = int64(unsafe.Sizeof(Value{}))
@@ -406,6 +477,7 @@ func (s *ExecutorScratch) Release() {
 	s.Bytes.Release()
 	s.Values.Release()
 	s.RowArena.Release()
+	s.RowArena.SetBudgetHooks(nil, nil)
 	if cap(s.Projected) > 4096 {
 		s.Projected = nil
 	} else {

@@ -13726,6 +13726,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return openErr
 	}
 	defer func() { _ = rf.Close() }()
+	fi, statErr := rf.Stat()
+	if statErr != nil {
+		return statErr
+	}
+	spillSize := fi.Size()
 	const spillWinnerReaderMaxBytes = 4096
 	spillWinnerReaderBytes := int64(spillWinnerReaderMaxBytes)
 	if c.maxMem > 0 && c.maxMem <= 256<<10 {
@@ -13791,7 +13796,14 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					return err
 				}
 			}
-			_, err := rf.Seek(n, io.SeekCurrent)
+			cur, err := rf.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return err
+			}
+			if cur < 0 || cur > spillSize || n > spillSize-cur {
+				return io.ErrUnexpectedEOF
+			}
+			_, err = rf.Seek(n, io.SeekCurrent)
 			return err
 		}
 		const maxStep = int64(64 << 10)
@@ -15804,6 +15816,64 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 	if n == 0 {
 		return nil
 	}
+	var (
+		arenaHeldBytes int64
+		arenaHeldFlag  bool
+		extraHeldFn    func() (int32, int64)
+	)
+	if c.maxMem > 0 && scratch != nil {
+		scratch.RowArena.Release()
+		scratch.RowArena.SetBudgetHooks(
+			func(delta int64) bool {
+				if delta <= 0 {
+					return true
+				}
+				curH, curB := selfHolders, selfHeldBytes
+				if extraHeldFn != nil {
+					eh, eb := extraHeldFn()
+					curH += eh
+					curB += eb
+				}
+				if !arenaHeldFlag {
+					if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, curH, curB) {
+						arenaHeldFlag = true
+						arenaHeldBytes += delta
+						return true
+					}
+					return false
+				}
+				if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, curH+1, curB+arenaHeldBytes) {
+					arenaHeldBytes += delta
+					return true
+				}
+				return false
+			},
+			func(delta int64) {
+				if delta <= 0 {
+					return
+				}
+				if delta >= arenaHeldBytes {
+					rem := arenaHeldBytes
+					arenaHeldBytes = 0
+					if arenaHeldFlag {
+						arenaHeldFlag = false
+						c.releaseActiveMemHolder(rem)
+					} else if rem > 0 {
+						c.releaseActiveMem(rem)
+						c.broadcastMemReleased()
+					}
+					return
+				}
+				arenaHeldBytes -= delta
+				c.releaseActiveMem(delta)
+				c.broadcastMemReleased()
+			},
+		)
+		defer func() {
+			scratch.RowArena.Release()
+			scratch.RowArena.SetBudgetHooks(nil, nil)
+		}()
+	}
 	c.totalGroups.Add(int64(n))
 	if tbl.plan.hasDerivedKeys && !tbl.plan.derivedKeysInfallible {
 		if err := tbl.validateDerivedKeys(ctx, &scratch.RowArena); err != nil {
@@ -16072,19 +16142,29 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 		}
 		defer releaseAllLH()
+		extraHeldFn = func() (int32, int64) {
+			if lhHeld {
+				return 1, lhReserved
+			}
+			return 0, lhReserved
+		}
 		reserveLH := func(delta int64) bool {
 			if c.maxMem <= 0 || delta <= 0 {
 				return true
 			}
+			aHolders := int32(0)
+			if arenaHeldFlag {
+				aHolders = 1
+			}
 			if !lhHeld {
-				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders, selfHeldBytes) {
+				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
 					lhHeld = true
 					lhReserved += delta
 					return true
 				}
 				return false
 			}
-			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+1, selfHeldBytes+lhReserved) {
+			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+lhReserved) {
 				lhReserved += delta
 				return true
 			}
@@ -17144,6 +17224,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			if onTableDone != nil {
 				selfHolders, selfHeldBytes = onTableDone()
 			}
+			if scratch != nil {
+				scratch.RowArena.Release()
+			}
 			unpinGlobalBound()
 			return c.replaySpilledTopKWinners(ctx, contendedSpillPath, selfHolders, selfHeldBytes)
 		}
@@ -17489,6 +17572,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					// Release tbl and consumed partition chunks BEFORE streaming
 					// winners back, refreshing remaining selfHolders/selfHeldBytes.
 					selfHolders, selfHeldBytes = onTableDone()
+					if scratch != nil {
+						scratch.RowArena.Release()
+					}
 					unpinGlobalBound()
 					return c.replaySpilledTopKWinners(ctx, spillPath, selfHolders, selfHeldBytes)
 				}
@@ -17527,6 +17613,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							return cErr
 						}
 						spillFile = nil
+						if scratch != nil {
+							scratch.RowArena.Release()
+						}
 						unpinGlobalBound()
 						return c.replaySpilledTopKWinners(ctx, spillPath, selfHolders, selfHeldBytes)
 					}

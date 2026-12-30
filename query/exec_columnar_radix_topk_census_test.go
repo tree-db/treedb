@@ -5292,4 +5292,133 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("expected 1 chunk, got %d", seen)
 		}
 	})
+
+	t.Run("direct_replay_rejects_truncated_last_losing_record", func(t *testing.T) {
+		// Seed global Top-K with a better winner (key0=1) so the spilled record
+		// (key0=999) is rejected as a loser in Pass 1 and its payload is skipped.
+		// Force direct replay (br == nil) by consuming all activeMem headroom,
+		// and truncate the last losing record inside its skipped payload.
+		spillPath := filepath.Join(t.TempDir(), "truncated_loser.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		loserPayload := bytes.Repeat([]byte("L"), 512)
+		if err := encodeRadixTopKItem(f, radixTopKItem{
+			orderKeys: []Value{Int64Value(999)},
+			row:       []Value{Int64Value(999), BytesValue(loserPayload)},
+			partSeq:   2,
+			entryIdx:  0,
+			memBytes:  640,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode loser: %v", err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("stat spill: %v", err)
+		}
+		// Truncate 100 bytes off the end of the losing record's row payload.
+		if err := f.Truncate(fi.Size() - 100); err != nil {
+			_ = f.Close()
+			t.Fatalf("truncate spill: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		c := &radixPhase2Collector{
+			cp:     cp,
+			keep:   1,
+			maxMem: 4096,
+			topKHeap: []radixTopKItem{{
+				orderKeys: []Value{Int64Value(1)},
+				row:       []Value{Int64Value(1)},
+				partSeq:   1,
+				entryIdx:  0,
+				memBytes:  64,
+			}},
+			topKMem: 64,
+		}
+		c.topKMemAtomic.Store(64)
+		// Consume remaining activeMem so replaySpilledTopKWinners cannot reserve
+		// a buffered reader (br == nil -> direct Seek skip path).
+		if !c.tryReserveActiveMemHeld(4032) {
+			t.Fatalf("reserve activeMem failed")
+		}
+		defer c.releaseActiveMemHolder(4032)
+
+		err = c.replaySpilledTopKWinners(context.Background(), spillPath, 1, 4032)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("direct replay of truncated last losing record err=%v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("phase2_row_arena_and_nonascii_lower_charged_to_shared_budget", func(t *testing.T) {
+		// Verify ByteArena budget hooks charge before allocation, retain first
+		// chunk across Reset, release on Release, and non-ASCII LOWER/UPPER
+		// writes directly into the budgeted arena without exceeding maxMem.
+		var curHeld, peakHeld atomic.Int64
+		const capLimit = int64(8 << 10)
+		arena := NewByteArena(capLimit)
+		arena.SetBudgetHooks(
+			func(delta int64) bool {
+				for {
+					prev := curHeld.Load()
+					if prev+delta > capLimit {
+						return false
+					}
+					if curHeld.CompareAndSwap(prev, prev+delta) {
+						for {
+							p := peakHeld.Load()
+							if prev+delta <= p || peakHeld.CompareAndSwap(p, prev+delta) {
+								break
+							}
+						}
+						return true
+					}
+				}
+			},
+			func(delta int64) {
+				curHeld.Add(-delta)
+			},
+		)
+
+		lowerExpr, err := CompileExpr(Call("LOWER", Field("s")), func(path string) int { return 0 }, nil)
+		if err != nil {
+			t.Fatalf("CompileExpr LOWER: %v", err)
+		}
+		// Non-ASCII UTF-8 input (~2 KiB) that fits inside 8 KiB budget.
+		wideNonASCII := strings.Repeat("ÜÄÖÉ", 256)
+		v, err := lowerExpr.Eval([]Value{StringValue(wideNonASCII)}, RowMeta{}, arena, NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("Eval non-ASCII LOWER within budget: %v", err)
+		}
+		if v.AsString() != strings.ToLower(wideNonASCII) {
+			t.Fatalf("non-ASCII LOWER output mismatch")
+		}
+		if curHeld.Load() <= 0 || peakHeld.Load() > capLimit {
+			t.Fatalf("unexpected arena charge: curHeld=%d peakHeld=%d cap=%d", curHeld.Load(), peakHeld.Load(), capLimit)
+		}
+		// Reset retains the first chunk and keeps its capacity charged.
+		arena.Reset()
+		if curHeld.Load() != arena.AllocatedBytes() || curHeld.Load() == 0 {
+			t.Fatalf("after Reset expected retained first chunk charged: curHeld=%d alloc=%d", curHeld.Load(), arena.AllocatedBytes())
+		}
+		// A string larger than the shared budget must be rejected before allocation.
+		tooWide := strings.Repeat("Ü", int(capLimit))
+		if _, err := lowerExpr.Eval([]Value{StringValue(tooWide)}, RowMeta{}, arena, NullSemanticsSQL); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("oversize non-ASCII LOWER err=%v, want ErrMemoryLimitExceeded", err)
+		}
+		// Release must return 100% of retained arena capacity to the shared budget.
+		arena.Release()
+		if curHeld.Load() != 0 || arena.AllocatedBytes() != 0 {
+			t.Fatalf("after Release expected zero charge: curHeld=%d alloc=%d", curHeld.Load(), arena.AllocatedBytes())
+		}
+	})
 }

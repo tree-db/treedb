@@ -1437,3 +1437,49 @@ func TestPGWire_AdmissionControl_SessionAdvisoryLockNoDeadlock(t *testing.T) {
 		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
 	}
 }
+
+func TestPGWire_AdmissionControl_MaxConcurrent1_PressureTrimRaceFree(t *testing.T) {
+	drv := &disconnectTestDriver{
+		onQuery: func(ctx context.Context, query string) (driver.Rows, error) {
+			return &disconnectStaticRows{vals: []string{"ok"}}, nil
+		},
+	}
+	srv, addr := startAdmissionTestServer(t, drv, 1)
+
+	const (
+		clients          = 4
+		queriesPerClient = 8
+	)
+	errCh := make(chan error, clients)
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c := dialPG(t, "tcp", addr, false)
+			defer c.close()
+			for q := 0; q < queriesPerClient; q++ {
+				res := c.simpleQuery("SELECT ok FROM small_host_pressure_tbl")
+				if res.err != nil {
+					errCh <- res.err
+					return
+				}
+				if len(res.rows) != 1 || string(res.rows[0][0]) != "ok" {
+					errCh <- errors.New("unexpected row from small_host_pressure_tbl")
+					return
+				}
+			}
+			errCh <- nil
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent heavy query under MaxConcurrentQueries=1 failed: %v", err)
+		}
+	}
+	if len(srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))
+	}
+}

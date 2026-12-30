@@ -1557,13 +1557,14 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 }
 
 type compactSortBucket struct {
-	rows        int
-	approxBytes int64
-	idArena     []byte
-	idOffsets   []uint32
-	cols        []compactBucketColumn
-	colByPath   map[string]int
-	colByName   map[string]int
+	rows                 int
+	approxBytes          int64
+	declaredStrCopyBytes int64
+	idArena              []byte
+	idOffsets            []uint32
+	cols                 []compactBucketColumn
+	colByPath            map[string]int
+	colByName            map[string]int
 }
 
 func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
@@ -1723,6 +1724,7 @@ func (b *compactSortBucket) reset(maxRetainBytes int64) {
 		return
 	}
 	b.rows = 0
+	b.declaredStrCopyBytes = 0
 	b.idArena = b.idArena[:0]
 	b.idOffsets = append(b.idOffsets[:0], 0)
 	for i := range b.cols {
@@ -3154,18 +3156,25 @@ func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows in
 			dictScratch = saturatingAddInt64(dictScratch, saturatingMulInt64(int64(col.strDict.count()), dictEntryScratchBytes))
 			if declaredEmit && col.strDict.count() > 0 && len(col.codes) > 0 {
 				if emitRows == b.rows {
-					limit := b.rows
-					if len(col.codes) < limit {
-						limit = len(col.codes)
-					}
-					for r := 0; r < limit; r++ {
-						if col.flags != nil && r < len(col.flags) && col.flags[r] != compactFlagPresent {
-							continue
+					// Use incrementally tracked sum when available (O(1) in merge loops);
+					// fall back to scanning only if bucket rows were populated directly
+					// without calling appendRowFrom/recomputeEstimatedBytes.
+					if b.declaredStrCopyBytes > 0 {
+						declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, b.declaredStrCopyBytes)
+					} else {
+						limit := b.rows
+						if len(col.codes) < limit {
+							limit = len(col.codes)
 						}
-						code := int(col.codes[r])
-						if code >= 0 && code+1 < len(col.strDict.offsets) {
-							entryLen := int64(col.strDict.offsets[code+1] - col.strDict.offsets[code])
-							declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, entryLen)
+						for r := 0; r < limit; r++ {
+							if col.flags != nil && r < len(col.flags) && col.flags[r] != compactFlagPresent {
+								continue
+							}
+							code := int(col.codes[r])
+							if code >= 0 && code+1 < len(col.strDict.offsets) {
+								entryLen := int64(col.strDict.offsets[code+1] - col.strDict.offsets[code])
+								declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, entryLen)
+							}
 						}
 					}
 				} else {
@@ -4928,6 +4937,7 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		return 0
 	}
 	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*4
+	var declStrSum int64
 	for i := range b.cols {
 		c := &b.cols[i]
 		total += int64(len(c.flags))
@@ -4945,8 +4955,24 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		total += int64(len(c.codes)) * 4
 		total += c.strDict.estimatedBytes()
 		total += c.fallbackBytes
+		if c.spec.ValueType == ColumnStoreValueString && c.strDict.count() > 0 && len(c.codes) > 0 {
+			limit := b.rows
+			if len(c.codes) < limit {
+				limit = len(c.codes)
+			}
+			for r := 0; r < limit; r++ {
+				if c.flags != nil && r < len(c.flags) && c.flags[r] != compactFlagPresent {
+					continue
+				}
+				code := int(c.codes[r])
+				if code >= 0 && code+1 < len(c.strDict.offsets) {
+					declStrSum = saturatingAddInt64(declStrSum, int64(c.strDict.offsets[code+1]-c.strDict.offsets[code]))
+				}
+			}
+		}
 	}
 	b.approxBytes = total
+	b.declaredStrCopyBytes = declStrSum
 	return total
 }
 
@@ -5045,12 +5071,14 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) er
 		case ColumnStoreValueBool:
 			dstCol.bools = append(dstCol.bools, srcCol.bools[rowIdx])
 		case ColumnStoreValueString:
+			sBytes := srcCol.strDict.bytesAt(srcCol.codes[rowIdx])
 			beforeBytes := dstCol.strDict.estimatedBytes()
-			code, _, err := dstCol.strDict.intern(srcCol.strDict.bytesAt(srcCol.codes[rowIdx]))
+			code, _, err := dstCol.strDict.intern(sBytes)
 			if err != nil {
 				return err
 			}
 			b.approxBytes += dstCol.strDict.estimatedBytes() - beforeBytes
+			b.declaredStrCopyBytes = saturatingAddInt64(b.declaredStrCopyBytes, int64(len(sBytes)))
 			dstCol.codes = append(dstCol.codes, code)
 		}
 	}
@@ -6030,6 +6058,44 @@ func writeCompactBucketSpillFrames(
 	return rawBuf, framesWritten, nil
 }
 
+func resolveGlobalSortMergeMemoryAwareFanIn(fdMaxFanIn int, memBudget int64) int {
+	if fdMaxFanIn < 2 {
+		fdMaxFanIn = 2
+	}
+	if memBudget <= 0 {
+		return fdMaxFanIn
+	}
+	// Reserve half of the worker budget for output accumulation + staging;
+	// size cursor fan-in against the reader buffer footprint (min 2 so
+	// multi-pass external merges always make forward progress).
+	cursorPoolBudget := memBudget / 2
+	memMaxFanIn := int(cursorPoolBudget / globalSortSpillReadBufBytes)
+	if memMaxFanIn < 2 {
+		memMaxFanIn = 2
+	}
+	if memMaxFanIn < fdMaxFanIn {
+		return memMaxFanIn
+	}
+	return fdMaxFanIn
+}
+
+func resolveGlobalSortPerCursorFrameBudget(memBudget int64, fanIn int) int64 {
+	defaultMax := resolveGlobalSortSpillMaxFramePayloadBytes()
+	if memBudget <= 0 || fanIn <= 0 {
+		return defaultMax
+	}
+	// Share half of the worker budget across concurrently open run cursors.
+	allowance := memBudget / (2 * int64(fanIn))
+	const minFrameAllowance int64 = 64 << 10
+	if allowance < minFrameAllowance {
+		allowance = minFrameAllowance
+	}
+	if allowance < defaultMax {
+		return allowance
+	}
+	return defaultMax
+}
+
 func writeSortedExternalRunFile(
 	path string,
 	bucket *compactSortBucket,
@@ -6037,10 +6103,23 @@ func writeSortedExternalRunFile(
 	chunkRows int,
 	encodeScratch *globalSortSpillEncodeScratch,
 ) error {
+	return writeSortedExternalRunFileWithMaxFrame(path, bucket, order, chunkRows, resolveGlobalSortSpillMaxFramePayloadBytes(), encodeScratch)
+}
+
+func writeSortedExternalRunFileWithMaxFrame(
+	path string,
+	bucket *compactSortBucket,
+	order []uint32,
+	chunkRows int,
+	maxFramePayload int64,
+	encodeScratch *globalSortSpillEncodeScratch,
+) error {
 	if chunkRows <= 0 {
 		chunkRows = globalSortExternalRunChunkRows
 	}
-	maxFramePayload := resolveGlobalSortSpillMaxFramePayloadBytes()
+	if maxFramePayload <= 0 {
+		maxFramePayload = resolveGlobalSortSpillMaxFramePayloadBytes()
+	}
 	fh, err := os.Create(path)
 	if err != nil {
 		return err
@@ -6210,6 +6289,19 @@ func (rc *externalRunCursor) retainedBytes() int64 {
 	return saturatingAddInt64(total, saturatingMulInt64(int64(cap(rc.decodeScratch.remap)), 4))
 }
 
+func (rc *externalRunCursor) curKeyBytes() int64 {
+	if rc == nil {
+		return 0
+	}
+	var total int64
+	for i := range rc.curKey {
+		if rc.curKey[i].isString {
+			total = saturatingAddInt64(total, int64(len(rc.curKey[i].str)))
+		}
+	}
+	return total
+}
+
 func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
 	rc.pos++
 	for rc.chunk == nil || rc.pos >= rc.chunk.rows {
@@ -6222,6 +6314,7 @@ func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
 			rc.stream.releaseBuffers()
 			_ = os.Remove(rc.path)
 			rc.chunk = nil
+			rc.curKey = nil
 			rc.decodeScratch = globalSortSpillDecodeScratch{}
 			rc.chunkGen++
 			return false, nil
@@ -6260,6 +6353,7 @@ func (rc *externalRunCursor) closeAndRemove() {
 		rc.stream.releaseBuffers()
 	}
 	rc.chunk = nil
+	rc.curKey = nil
 	rc.decodeScratch = globalSortSpillDecodeScratch{}
 	if rc.path != "" {
 		_ = os.Remove(rc.path)
@@ -6313,7 +6407,9 @@ func mergeExternalRunBatchToRunFile(
 		}
 	}()
 	var cursorBytes int64
+	var cursorKeyBytes int64
 	cursorCaps := make([]int64, 0, len(batchPaths))
+	cursorKeyCaps := make([]int64, 0, len(batchPaths))
 	cursorIndex := make(map[*externalRunCursor]int, len(batchPaths))
 	h := &externalRunMergeHeap{sortDirs: sortDirs}
 	for _, rp := range batchPaths {
@@ -6334,9 +6430,12 @@ func mergeExternalRunBatchToRunFile(
 		}
 		cIdx := len(cursorCaps)
 		cCap := rc.retainedBytes()
+		kCap := rc.curKeyBytes()
 		cursorCaps = append(cursorCaps, cCap)
+		cursorKeyCaps = append(cursorKeyCaps, kCap)
 		cursorIndex[rc] = cIdx
 		cursorBytes = saturatingAddInt64(cursorBytes, cCap)
+		cursorKeyBytes = saturatingAddInt64(cursorKeyBytes, kCap)
 		if hasRow {
 			heap.Push(h, rc)
 		}
@@ -6354,7 +6453,7 @@ func mergeExternalRunBatchToRunFile(
 		}
 	}()
 	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
-	maxFramePayload := resolveGlobalSortSpillMaxFramePayloadBytes()
+	maxFramePayload := resolveGlobalSortPerCursorFrameBudget(memBudget, len(batchPaths))
 	var rawBuf []byte
 	var compBuf []byte
 	var orderBuf []uint32
@@ -6402,8 +6501,8 @@ func mergeExternalRunBatchToRunFile(
 		if err != nil {
 			return err
 		}
+		cIdx := cursorIndex[rc]
 		if rc.chunkGen != prevGen {
-			cIdx := cursorIndex[rc]
 			newCap := rc.retainedBytes()
 			cursorBytes -= cursorCaps[cIdx]
 			if cursorBytes < 0 {
@@ -6411,6 +6510,15 @@ func mergeExternalRunBatchToRunFile(
 			}
 			cursorCaps[cIdx] = newCap
 			cursorBytes = saturatingAddInt64(cursorBytes, newCap)
+		}
+		newKeyCap := rc.curKeyBytes()
+		if newKeyCap != cursorKeyCaps[cIdx] {
+			cursorKeyBytes -= cursorKeyCaps[cIdx]
+			if cursorKeyBytes < 0 {
+				cursorKeyBytes = 0
+			}
+			cursorKeyCaps[cIdx] = newKeyCap
+			cursorKeyBytes = saturatingAddInt64(cursorKeyBytes, newKeyCap)
 		}
 		if hasMore {
 			heap.Push(h, rc)
@@ -6425,8 +6533,21 @@ func mergeExternalRunBatchToRunFile(
 				if outEst > outRetained {
 					outRetained = outEst
 				}
-				encBufCap := saturatingAddInt64(int64(cap(rawBuf)), int64(cap(compBuf)))
-				total := saturatingAddInt64(cursorBytes, saturatingAddInt64(outRetained, encBufCap))
+				pendingEnc := outEst
+				if pendingEnc > maxFramePayload {
+					pendingEnc = maxFramePayload
+				}
+				estRawCap := int64(cap(rawBuf))
+				if pendingEnc > estRawCap {
+					estRawCap = pendingEnc
+				}
+				estCompCap := int64(cap(compBuf))
+				if pendingEnc > estCompCap {
+					estCompCap = pendingEnc
+				}
+				encBufCap := saturatingAddInt64(estRawCap, estCompCap)
+				inputTotal := saturatingAddInt64(cursorBytes, cursorKeyBytes)
+				total := saturatingAddInt64(inputTotal, saturatingAddInt64(outRetained, encBufCap))
 				shouldFlush = total >= memBudget
 			}
 		}
@@ -6547,7 +6668,8 @@ func processSpillBucketBounded(
 			return err
 		}
 		runPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_run_%04d.spill", bucketIdx, len(runPaths)))
-		if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows, &workerState.encodeScratch); err != nil {
+		runMaxFrame := resolveGlobalSortPerCursorFrameBudget(memBudget, resolveGlobalSortMergeMemoryAwareFanIn(externalMergeMaxFanIn, memBudget))
+		if err := writeSortedExternalRunFileWithMaxFrame(runPath, curBucket, order, runChunkRows, runMaxFrame, &workerState.encodeScratch); err != nil {
 			return err
 		}
 		runPaths = append(runPaths, runPath)
@@ -6707,13 +6829,15 @@ func mergeSortedExternalRunsToParts(
 		}
 	}
 
-	// Cap simultaneously open run files using multi-pass intermediate merges so
-	// heavily skewed collections stay well under ordinary file-descriptor limits.
+	// Cap simultaneously open run files using both the file-descriptor budget
+	// and the worker memory budget so wide/high-fan-in merges stay bounded
+	// before opening cursors.
 	if globalSortMergeMaxFanInOverride >= 2 {
 		maxFanIn = globalSortMergeMaxFanInOverride
 	} else if maxFanIn < 2 {
 		maxFanIn = globalSortMergeMaxFanIn
 	}
+	maxFanIn = resolveGlobalSortMergeMemoryAwareFanIn(maxFanIn, memBudget)
 	for mergePass := 1; len(runPaths) > maxFanIn; mergePass++ {
 		nextRuns := make([]string, 0, (len(runPaths)+maxFanIn-1)/maxFanIn)
 		for start := 0; start < len(runPaths); start += maxFanIn {
@@ -6748,7 +6872,9 @@ func mergeSortedExternalRunsToParts(
 		curBucketCap = workerState.curBucket.capacityBytes()
 	}
 	var cursorBytes int64
+	var cursorKeyBytes int64
 	cursorCaps := make([]int64, 0, len(runPaths))
+	cursorKeyCaps := make([]int64, 0, len(runPaths))
 	cursorIndex := make(map[*externalRunCursor]int, len(runPaths))
 	h := &externalRunMergeHeap{sortDirs: sortDirs}
 	for _, rp := range runPaths {
@@ -6769,9 +6895,12 @@ func mergeSortedExternalRunsToParts(
 		}
 		cIdx := len(cursorCaps)
 		cCap := rc.retainedBytes()
+		kCap := rc.curKeyBytes()
 		cursorCaps = append(cursorCaps, cCap)
+		cursorKeyCaps = append(cursorKeyCaps, kCap)
 		cursorIndex[rc] = cIdx
 		cursorBytes = saturatingAddInt64(cursorBytes, cCap)
+		cursorKeyBytes = saturatingAddInt64(cursorKeyBytes, kCap)
 		if hasRow {
 			heap.Push(h, rc)
 		}
@@ -6816,8 +6945,8 @@ func mergeSortedExternalRunsToParts(
 		if err != nil {
 			return err
 		}
+		cIdx := cursorIndex[rc]
 		if rc.chunkGen != prevGen {
-			cIdx := cursorIndex[rc]
 			newCap := rc.retainedBytes()
 			cursorBytes -= cursorCaps[cIdx]
 			if cursorBytes < 0 {
@@ -6825,6 +6954,15 @@ func mergeSortedExternalRunsToParts(
 			}
 			cursorCaps[cIdx] = newCap
 			cursorBytes = saturatingAddInt64(cursorBytes, newCap)
+		}
+		newKeyCap := rc.curKeyBytes()
+		if newKeyCap != cursorKeyCaps[cIdx] {
+			cursorKeyBytes -= cursorKeyCaps[cIdx]
+			if cursorKeyBytes < 0 {
+				cursorKeyBytes = 0
+			}
+			cursorKeyCaps[cIdx] = newKeyCap
+			cursorKeyBytes = saturatingAddInt64(cursorKeyBytes, newKeyCap)
 		}
 		if hasMore {
 			heap.Push(h, rc)
@@ -6834,14 +6972,28 @@ func mergeSortedExternalRunsToParts(
 			outEst := outBucket.estimatedBytes()
 			if outEst >= memBudget || memBudget == 1 {
 				shouldFlush = true
-			} else if outBucket.rows >= minUsefulBatchRows {
+			} else {
+				inputBaseline := saturatingAddInt64(curBucketCap, saturatingAddInt64(cursorBytes, cursorKeyBytes))
 				outRetained := outBucket.capacityBytes()
 				if outEst > outRetained {
 					outRetained = outEst
 				}
-				retained := saturatingAddInt64(curBucketCap, saturatingAddInt64(cursorBytes, outRetained))
 				emitScratch := estimateCompactSortBucketEmitStagingBytes(outBucket, outBucket.rows, hasDeclaredEmit)
-				shouldFlush = !compactSortBucketFitsBudget(retained, 0, emitScratch, memBudget-1)
+				if inputBaseline < memBudget {
+					retained := saturatingAddInt64(inputBaseline, outRetained)
+					shouldFlush = !compactSortBucketFitsBudget(retained, 0, emitScratch, memBudget-1)
+				} else {
+					// If memBudget cannot even hold one minimum pooled declared slab,
+					// flushing below minUsefulBatchRows wastes the already-rounded slab
+					// and creates 1-row L1 parts without reducing peak allocation.
+					minSlabBytes := int64(0)
+					if hasDeclaredEmit && len(cols) > 0 {
+						minSlabBytes = saturatingMulInt64(int64(columnDeclaredValueSlabAllocCap(len(cols))), int64(unsafe.Sizeof(columnDeclaredValue{})))
+					}
+					if outBucket.rows >= minUsefulBatchRows || (minSlabBytes < memBudget && saturatingAddInt64(outEst, emitScratch) >= memBudget) {
+						shouldFlush = true
+					}
+				}
 			}
 		}
 		if shouldFlush {
@@ -8949,7 +9101,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				return err
 			}
 			runPath := filepath.Join(groupSpillDir, fmt.Sprintf("direct_%04d_run_%04d.spill", groupIdx, len(runPaths)))
-			if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows, &workerState.encodeScratch); err != nil {
+			runMaxFrame := resolveGlobalSortPerCursorFrameBudget(perWorkerBudget, resolveGlobalSortMergeMemoryAwareFanIn(externalMergeMaxFanIn, perWorkerBudget))
+			if err := writeSortedExternalRunFileWithMaxFrame(runPath, curBucket, order, runChunkRows, runMaxFrame, &workerState.encodeScratch); err != nil {
 				return err
 			}
 			runPaths = append(runPaths, runPath)

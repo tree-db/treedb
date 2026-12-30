@@ -3147,3 +3147,89 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 		t.Fatalf("cursor remap retainedBytes before=%d after=%d, want both >= 4096 and equal", beforeShrink, afterShrink)
 	}
 }
+
+func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
+	// 1. Memory-aware fan-in clamps FD cap when memory budget is tighter than descriptors.
+	if got := resolveGlobalSortMergeMemoryAwareFanIn(64, 16<<20); got != 8 {
+		t.Fatalf("fanIn(fd=64, mem=16MiB)=%d want 8", got)
+	}
+	if got := resolveGlobalSortMergeMemoryAwareFanIn(64, 256<<10); got != 2 {
+		t.Fatalf("fanIn(fd=64, mem=256KiB)=%d want floor 2", got)
+	}
+	if got := resolveGlobalSortMergeMemoryAwareFanIn(16, 0); got != 16 {
+		t.Fatalf("fanIn(fd=16, unbounded)=%d want 16", got)
+	}
+	if got := resolveGlobalSortMergeMemoryAwareFanIn(4, 256<<20); got != 4 {
+		t.Fatalf("fanIn(fd=4, mem=256MiB)=%d want fd cap 4", got)
+	}
+
+	// 2. Per-cursor frame allowance shares half the worker budget across active fan-in (min 64 KiB).
+	if got := resolveGlobalSortPerCursorFrameBudget(16<<20, 8); got != 1<<20 {
+		t.Fatalf("frameBudget(16MiB, fanIn=8)=%d want 1 MiB", got)
+	}
+	if got := resolveGlobalSortPerCursorFrameBudget(256<<10, 8); got != 64<<10 {
+		t.Fatalf("frameBudget(256KiB, fanIn=8)=%d want floor 64 KiB", got)
+	}
+
+	// 3. Single oversize row larger than frame allowance still writes and reads back intact.
+	cols := []ColumnStoreColumn{{Name: "s", Path: "s", ValueType: ColumnStoreValueString}}
+	src := newCompactSortBucket(cols, 1)
+	src.cols[0].strDict.init()
+	bigVal := strings.Repeat("z", 128<<10)
+	code, _, err := src.cols[0].strDict.intern([]byte(bigVal))
+	if err != nil {
+		t.Fatalf("intern bigVal: %v", err)
+	}
+	src.idOffsets = append(src.idOffsets[:0], 0, 2)
+	src.idArena = append(src.idArena[:0], "k0"...)
+	src.cols[0].codes = append(src.cols[0].codes, code)
+	src.rows = 1
+	src.recomputeEstimatedBytes()
+	if src.declaredStrCopyBytes != int64(len(bigVal)) {
+		t.Fatalf("declaredStrCopyBytes=%d want %d", src.declaredStrCopyBytes, len(bigVal))
+	}
+
+	dir := t.TempDir()
+	runPath := filepath.Join(dir, "oversize_row.spill")
+	var enc globalSortSpillEncodeScratch
+	if err := writeSortedExternalRunFileWithMaxFrame(runPath, src, []uint32{0}, 16, 64<<10, &enc); err != nil {
+		t.Fatalf("write oversize row run: %v", err)
+	}
+
+	// 4. Incremental declaredStrCopyBytes tracks appendRowFrom and resets cleanly.
+	dst := newCompactSortBucket(cols, 2)
+	if err := dst.appendRowFrom(src, 0); err != nil {
+		t.Fatalf("appendRowFrom 0: %v", err)
+	}
+	if err := dst.appendRowFrom(src, 0); err != nil {
+		t.Fatalf("appendRowFrom 1: %v", err)
+	}
+	if dst.declaredStrCopyBytes != int64(2*len(bigVal)) {
+		t.Fatalf("dst declaredStrCopyBytes=%d want %d", dst.declaredStrCopyBytes, 2*len(bigVal))
+	}
+	dst.reset(0)
+	if dst.declaredStrCopyBytes != 0 {
+		t.Fatalf("after reset declaredStrCopyBytes=%d want 0", dst.declaredStrCopyBytes)
+	}
+
+	// 5. externalRunCursor.curKeyBytes tracks copied string key bytes and clears on EOF.
+	rs, err := openGlobalSortSpillStream(runPath)
+	if err != nil {
+		t.Fatalf("open spill stream: %v", err)
+	}
+	rc := &externalRunCursor{path: runPath, stream: rs, cols: cols, pos: -1}
+	hasRow, err := rc.advance([]int{0})
+	if err != nil || !hasRow {
+		t.Fatalf("advance first row: hasRow=%v err=%v", hasRow, err)
+	}
+	if got := rc.curKeyBytes(); got != int64(len(bigVal)) {
+		t.Fatalf("curKeyBytes=%d want %d", got, len(bigVal))
+	}
+	hasMore, err := rc.advance([]int{0})
+	if err != nil || hasMore {
+		t.Fatalf("advance EOF: hasMore=%v err=%v", hasMore, err)
+	}
+	if rc.curKey != nil || rc.curKeyBytes() != 0 {
+		t.Fatalf("expected curKey cleared at EOF, got len=%d bytes=%d", len(rc.curKey), rc.curKeyBytes())
+	}
+}

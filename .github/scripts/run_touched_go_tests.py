@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -862,7 +863,11 @@ def _report_short_skips(
     if not skipped:
         return
     names = ", ".join(skipped)
-    rerun_cmd = f"go test -race -count=1 {pkg_arg} -run '{run_regex}'"
+    base_cmd = f"go test -race -count=1 {pkg_arg} -run '{run_regex}'"
+    if module_dir not in ("", "."):
+        rerun_cmd = f"(cd {shlex.quote(module_dir)} && {base_cmd})"
+    else:
+        rerun_cmd = base_cmd
     print(
         f"[warn-short-skip] module={module_dir} pkg={pkg_arg}: "
         f"{len(skipped)} selected test(s) called t.Skip under -short: {names}; "

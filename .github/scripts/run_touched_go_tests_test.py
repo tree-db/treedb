@@ -1050,6 +1050,30 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
                 self.assertIn("TestSkippedUnderShort", summary)
                 self.assertIn("go test -race -count=1 ./pkg -run '^(TestSkippedUnderShort)$'", summary)
 
+    def test_nested_module_short_skip_rerun_command_changes_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_path = os.path.join(tmp, "summary.md")
+            old_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = summary_path
+            try:
+                run_touched_go_tests._report_short_skips(
+                    "sub/mod with space",
+                    ".",
+                    ["TestNestedSkip"],
+                    "^(TestNestedSkip)$",
+                )
+            finally:
+                if old_summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = old_summary
+            with open(summary_path, "r", encoding="utf-8") as fh:
+                summary = fh.read()
+            self.assertIn(
+                "(cd 'sub/mod with space' && go test -race -count=1 . -run '^(TestNestedSkip)$')",
+                summary,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

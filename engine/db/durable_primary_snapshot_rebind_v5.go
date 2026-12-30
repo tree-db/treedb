@@ -25,10 +25,20 @@ import (
 // directory; the snapshot installer never publishes it without successful rebind.
 func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, rebindDir snapshotRebindDir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher, privateStage bool, charge func(int64) error) error {
 	dir := rebindDir.dir
+	if err := rebindDir.rejectWALInBoundMode(); err != nil {
+		return err
+	}
 	names := [2]string{indexFileName, primaryIndexFileName}
 	var copies [2]string
+	var copyFiles [2]*os.File
 	var sizes [2]int64
 	defer func() {
+		for i, f := range copyFiles {
+			if f != nil {
+				_ = f.Close()
+				copyFiles[i] = nil
+			}
+		}
 		for _, name := range copies {
 			if name != "" {
 				_ = rebindDir.remove(name)
@@ -36,38 +46,34 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, rebindDir snapsho
 		}
 	}()
 	for i, name := range names {
-		if charge != nil {
-			if info, statErr := rebindDir.stat(name); statErr == nil {
-				if err := charge(info.Size()); err != nil {
-					return err
-				}
-			}
-		}
-		copyName, size, err := copyPrimarySnapshotIndexV5(ctx, rebindDir, name)
+		copyName, copyFile, size, err := copyPrimarySnapshotIndexV5(ctx, rebindDir, name, charge)
 		if err != nil {
 			return err
 		}
-		copies[i], sizes[i] = copyName, size
+		copies[i], copyFiles[i], sizes[i] = copyName, copyFile, size
 	}
 	if err := rebindDir.verifyIdentity(); err != nil {
 		return err
 	}
-	oldStoreID, newStoreID, err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, rebindDir.path(copies[0]), rebindDir.path(copies[1]), remotePaths)
+	oldStoreID, newStoreID, err := rebindDurablePrimarySnapshotFilesV5(ctx, rebindDir, sideRoot, copies[0], copies[1], copyFiles[0], copyFiles[1], remotePaths)
 	if err != nil {
 		return err
 	}
 	if err := rebindDir.verifyIdentity(); err != nil {
 		return err
 	}
-	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID, fc)
-	if err != nil {
-		return err
-	}
-	for i, copyName := range copies {
-		file, err := rebindDir.openRW(copyName)
+	var retainedWALs []snapshotRetainedWAL
+	if rebindDir.root != nil {
+		if err := rebindDir.rejectWALInBoundMode(); err != nil {
+			return err
+		}
+	} else {
+		retainedWALs, err = validateSnapshotRetainedWALStoreIDs(dir, oldStoreID, fc)
 		if err != nil {
 			return err
 		}
+	}
+	for i, file := range copyFiles {
 		stat, err := file.Stat()
 		if err == nil && stat.Size() < sizes[i] {
 			err = errors.New("treedb: rebound primary snapshot unexpectedly shrank")
@@ -78,6 +84,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, rebindDir snapsho
 		if err == nil {
 			err = rootpublication.SyncStableFile(file)
 		}
+		copyFiles[i] = nil
 		if err = errors.Join(err, file.Close()); err != nil {
 			return err
 		}
@@ -160,9 +167,9 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, rebindDir snapsho
 		return errors.Join(walErr, rollback)
 	}
 	if newStoreID != 0 {
-		if err = rebindDir.updateFormatConfigStoreID(newStoreID, charge); err != nil {
+		if committed, err := rebindDir.updateFormatConfigStoreID(newStoreID, charge); err != nil {
 			var formatRollbackErr error
-			if formatBackup != nil && atomicfile.ReplacementMayHaveCommitted(err) {
+			if formatBackup != nil && (committed || atomicfile.ReplacementMayHaveCommitted(err)) {
 				formatRollbackErr = formatBackup.restore()
 				formatBackup = nil
 			}
@@ -198,51 +205,83 @@ func syncPrimarySnapshotNamespaceV5(dir string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(syncSnapshotRebindNamespace(parent), parent.Close())
+	return errors.Join(snapshotRebindSyncNamespaceFn(parent), parent.Close())
 }
-func copyPrimarySnapshotIndexV5(ctx context.Context, rebindDir snapshotRebindDir, srcName string) (name string, size int64, result error) {
+
+func copyPrimarySnapshotIndexV5(ctx context.Context, rebindDir snapshotRebindDir, srcName string, charge func(int64) error) (name string, target *os.File, size int64, result error) {
 	source, err := rebindDir.open(srcName)
 	if err != nil {
-		return "", 0, err
+		return "", nil, 0, err
 	}
 	defer func() { result = errors.Join(result, source.Close()) }()
 	stat, err := source.Stat()
 	if err != nil {
-		return "", 0, err
+		return "", nil, 0, err
+	}
+	if !stat.Mode().IsRegular() {
+		return "", nil, 0, fmt.Errorf("treedb: primary snapshot source %q is not a regular file", srcName)
 	}
 	if stat.Size() <= 0 || stat.Size()%page.PageSize != 0 {
-		return "", 0, rootpublication.ErrDurableRootRecordFormat
+		return "", nil, 0, rootpublication.ErrDurableRootRecordFormat
 	}
-	copyName, target, err := rebindDir.createTemp(".primary-root-rebind-*", stat.Mode().Perm())
+	if charge != nil {
+		if err := charge(stat.Size()); err != nil {
+			return "", nil, 0, err
+		}
+	}
+	copyName, copyFile, err := rebindDir.createTemp(".primary-root-rebind-*", stat.Mode().Perm())
 	if err != nil {
-		return "", 0, err
+		return "", nil, 0, err
 	}
-	name, size = copyName, stat.Size()
+	name, target, size = copyName, copyFile, stat.Size()
 	defer func() {
-		result = errors.Join(result, target.Close())
 		if result != nil {
-			_ = rebindDir.remove(name)
+			if target != nil {
+				result = errors.Join(result, target.Close())
+				target = nil
+			}
+			if name != "" {
+				_ = rebindDir.remove(name)
+				name = ""
+			}
 		}
 	}()
 	var buffer [64 * 1024]byte
-	for offset := int64(0); offset < size; {
+	lr := io.LimitReader(source, size)
+	var copied int64
+	for {
 		if err = ctx.Err(); err != nil {
-			return name, size, err
+			return name, target, size, err
 		}
-		n := min(int64(len(buffer)), size-offset)
-		if _, err = source.ReadAt(buffer[:n], offset); err != nil {
-			return name, size, err
+		n, rErr := lr.Read(buffer[:])
+		if n > 0 {
+			written, wErr := target.Write(buffer[:n])
+			if wErr != nil {
+				return name, target, size, wErr
+			}
+			if written != n {
+				return name, target, size, io.ErrShortWrite
+			}
+			copied += int64(written)
 		}
-		written, err := target.Write(buffer[:n])
-		if err != nil {
-			return name, size, err
+		if rErr == io.EOF {
+			break
 		}
-		if int64(written) != n {
-			return name, size, io.ErrShortWrite
+		if rErr != nil {
+			return name, target, size, rErr
 		}
-		offset += n
 	}
-	return name, size, rootpublication.SyncStableFile(target)
+	if copied != size {
+		return name, target, size, fmt.Errorf("treedb: primary snapshot source %q size changed during copy (copied %d of %d bytes)", srcName, copied, size)
+	}
+	postStat, err := source.Stat()
+	if err != nil {
+		return name, target, size, err
+	}
+	if postStat.Size() != size {
+		return name, target, size, fmt.Errorf("treedb: primary snapshot source %q size changed during copy (%d -> %d)", srcName, size, postStat.Size())
+	}
+	return name, target, size, rootpublication.SyncStableFile(target)
 }
 
 type primarySnapshotBankStoreV5 struct{ local *snapshotIndexPageStoreV1 }
@@ -305,17 +344,10 @@ func (s *primaryRebindScratchV5) digest(id uint64) ([32]byte, bool) {
 	}
 	return [32]byte{}, false
 }
-func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (oldStoreID uint64, newStoreID uint64, resultErr error) {
-	dataFile, err := os.OpenFile(dataPath, os.O_RDWR, 0)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, dataFile.Close()) }()
-	bankFile, err := os.OpenFile(bankPath, os.O_RDWR, 0)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, bankFile.Close()) }()
+func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, rebindDir snapshotRebindDir, sideRoot, dataName, bankName string, dataFile, bankFile *os.File, remotePaths map[string]struct{}) (oldStoreID uint64, newStoreID uint64, resultErr error) {
+	dir := rebindDir.dir
+	dataPath := rebindDir.path(dataName)
+	bankPath := rebindDir.path(bankName)
 	dataStore, err := newSnapshotIndexPageStoreV1(dataFile)
 	if err != nil {
 		return 0, 0, err
@@ -325,12 +357,23 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		return 0, 0, err
 	}
 	dataStore.ctx, bankStore.ctx = ctx, ctx
-	dataPager, err := pager.Open(dataPath, 64<<20)
+	dataPagerFile, err := rebindDir.openRW(dataName)
 	if err != nil {
 		return 0, 0, err
 	}
-	arena, err := primaryarena.OpenExisting(bankPath, false)
+	dataPager, err := pager.OpenOwnedFileWithOptions(dataPagerFile, dataPath, 64<<20, pager.OpenOptions{})
 	if err != nil {
+		return 0, 0, err
+	}
+	bankArenaFile, err := rebindDir.openRW(bankName)
+	if err != nil {
+		return 0, 0, errors.Join(err, dataPager.Close())
+	}
+	arena, err := primaryarena.OpenExistingOwnedFile(bankArenaFile, bankPath, false)
+	if err != nil {
+		if arena != nil {
+			return 0, 0, errors.Join(err, arena.Close(), dataPager.Close())
+		}
 		return 0, 0, errors.Join(err, dataPager.Close())
 	}
 	closeWith := func(err error) (uint64, uint64, error) {
@@ -343,7 +386,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		return closeWith(err)
 	}
 	if arena.CapsuleFormatV6() {
-		oldSID, sid, capsuleErr := rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths)
+		oldSID, sid, capsuleErr := rebindPrimaryCapsuleSnapshotV6(ctx, rebindDir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths)
 		if closeErr := errors.Join(capsuleErr, dataPager.Close(), arena.Close()); closeErr != nil {
 			return 0, 0, closeErr
 		}
@@ -356,7 +399,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 	}
 	oldStoreID = selected.Record.StoreID
 	if oldStoreID == 0 {
-		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+		if persisted, ok, err := rebindDir.loadPersistedStoreID(); err == nil && ok {
 			oldStoreID = persisted
 		}
 	}

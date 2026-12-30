@@ -71,6 +71,53 @@ func OpenExisting(path string, readOnly bool) (*Arena, error) {
 	}
 }
 
+// OpenExistingOwnedFile admits the actual header format from an already-opened
+// file handle without reopening diagnosticPath, consuming file immediately
+// (including on failure).
+func OpenExistingOwnedFile(file *os.File, diagnosticPath string, readOnly bool) (*Arena, error) {
+	if file == nil {
+		return nil, ErrFormat
+	}
+	var header [26]byte
+	if _, err := file.ReadAt(header[:], 0); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	var capsule bool
+	switch string(header[16:24]) {
+	case "TDPRCAPB":
+		capsule = true
+	case "TDPRBANK":
+		capsule = false
+	default:
+		_ = file.Close()
+		return nil, ErrFormat
+	}
+	var (
+		p   *pager.Pager
+		err error
+	)
+	if readOnly {
+		p, _, _, err = pager.OpenReadOnlyOwnedFileWithMetadata(file, diagnosticPath, chunkBanks*page.PageSize, pager.OpenOptions{}, nil)
+	} else {
+		p, err = pager.OpenOwnedFileWithMetadata(file, diagnosticPath, chunkBanks*page.PageSize, pager.OpenOptions{}, nil, 0)
+	}
+	if p == nil {
+		return nil, err
+	}
+	a := newFileArena(p, capsule)
+	if err == nil {
+		err = initializeFileArena(a, readOnly)
+	}
+	if err != nil {
+		if closeErr := a.Close(); closeErr != nil {
+			return a, errors.Join(err, closeErr)
+		}
+		return nil, err
+	}
+	return a, nil
+}
+
 func (a *Arena) CapsuleFormatV6() bool { return a != nil && a.capsuleFormat }
 
 // PrepareReadRootV6 creates one private immutable read-root owner. Its RAM-only

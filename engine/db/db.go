@@ -6669,11 +6669,7 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		}
 	}
 
-	if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
-		return err
-	}
-	if err := db.checkWriteAdmissionLocked(); err != nil {
-		db.writeMu.Unlock()
+	if err := db.acquireWriteAdmissionContext(ctx); err != nil {
 		return err
 	}
 	if err := db.commandWALPoisonedError(); err != nil {

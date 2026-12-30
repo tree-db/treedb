@@ -214,6 +214,50 @@ func (d snapshotRebindDir) remove(name string) error {
 	return os.Remove(d.path(name))
 }
 
+var snapshotRebindSyncNamespaceFn = syncSnapshotRebindNamespace
+
+func (d snapshotRebindDir) rejectWALInBoundMode() error {
+	if d.root == nil {
+		return nil
+	}
+	if _, err := d.root.Lstat("wal"); err == nil {
+		return errors.New("treedb: bound private-stage rebind rejects staged wal entry")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("treedb: inspect staged wal entry in bound rebind: %w", err)
+	}
+	return nil
+}
+
+func (d snapshotRebindDir) loadPersistedStoreID() (uint64, bool, error) {
+	if d.root == nil {
+		return LoadPersistedStoreID(d.dir)
+	}
+	formatName := filepath.Base(formatConfigPath(d.dir))
+	f, err := d.root.Open(formatName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	raw, readErr := io.ReadAll(f)
+	closeErr := f.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return 0, false, err
+	}
+	if len(raw) == 0 {
+		return 0, false, nil
+	}
+	cfg, err := decodeFormatConfigBytes(raw, formatName)
+	if err != nil {
+		return 0, false, err
+	}
+	if cfg.StoreID == 0 {
+		return 0, false, nil
+	}
+	return cfg.StoreID, true, nil
+}
+
 func (d snapshotRebindDir) syncNamespace() error {
 	var (
 		parent *os.File
@@ -227,36 +271,37 @@ func (d snapshotRebindDir) syncNamespace() error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(syncSnapshotRebindNamespace(parent), parent.Close())
+	return errors.Join(snapshotRebindSyncNamespaceFn(parent), parent.Close())
 }
 
-func (d snapshotRebindDir) updateFormatConfigStoreID(newStoreID uint64, charge func(int64) error) error {
+func (d snapshotRebindDir) updateFormatConfigStoreID(newStoreID uint64, charge func(int64) error) (bool, error) {
 	if d.root == nil {
-		return updateFormatConfigStoreIDWithCharge(d.dir, newStoreID, charge)
+		err := updateFormatConfigStoreIDWithCharge(d.dir, newStoreID, charge)
+		return atomicfile.ReplacementMayHaveCommitted(err), err
 	}
 	formatName := filepath.Base(formatConfigPath(d.dir))
 	f, err := d.root.Open(formatName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	raw, readErr := io.ReadAll(f)
 	closeErr := f.Close()
 	if err := errors.Join(readErr, closeErr); err != nil {
-		return err
+		return false, err
 	}
 	if len(raw) == 0 {
-		return nil
+		return false, nil
 	}
 	cfg, err := decodeFormatConfigBytes(raw, formatName)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cfg.StoreID = newStoreID
 	if cfg.DurabilityProfile != "" && !cfg.DurabilityProfile.Valid() {
-		return fmt.Errorf("treedb: unsupported durability_profile %q", cfg.DurabilityProfile)
+		return false, fmt.Errorf("treedb: unsupported durability_profile %q", cfg.DurabilityProfile)
 	}
 	if cfg.StoreID != 0 {
 		cfg.Version = formatConfigStoreIDVersion
@@ -265,22 +310,22 @@ func (d snapshotRebindDir) updateFormatConfigStoreID(newStoreID uint64, charge f
 	} else if len(cfg.RequiredFeatures) != 0 {
 		cfg.Version = formatConfigRequiredFeaturesVersion
 	} else if cfg.Version >= formatConfigDurabilityProfileVersion {
-		return fmt.Errorf("treedb: format version %d requires durability_profile", formatConfigDurabilityProfileVersion)
+		return false, fmt.Errorf("treedb: format version %d requires durability_profile", formatConfigDurabilityProfileVersion)
 	} else if cfg.Version == 0 {
 		cfg.Version = formatConfigVersion
 	}
 	data, err := marshalFormatConfigWithIntegrity(cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if charge != nil {
 		if err := charge(int64(len(data))); err != nil {
-			return err
+			return false, err
 		}
 	}
 	tmpName, tmpFile, err := d.createTemp(".format.json.tmp-*", 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cleanupTmp := true
 	defer func() {
@@ -290,20 +335,23 @@ func (d snapshotRebindDir) updateFormatConfigStoreID(newStoreID uint64, charge f
 	}()
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
-		return err
+		return false, err
 	}
 	if err := rootpublication.SyncStableFile(tmpFile); err != nil {
 		_ = tmpFile.Close()
-		return err
+		return false, err
 	}
 	if err := tmpFile.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := d.rename(tmpName, formatName); err != nil {
-		return err
+		return false, err
 	}
 	cleanupTmp = false
-	return d.syncNamespace()
+	if err := d.syncNamespace(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // CheckDurableRootSnapshotRebindSupported reports whether the current platform
@@ -332,6 +380,9 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, rebindDir
 	if err := rebindDir.verifyIdentity(); err != nil {
 		return err
 	}
+	if err := rebindDir.rejectWALInBoundMode(); err != nil {
+		return err
+	}
 	var fc *crypto.FrameCipher
 	if ring != nil {
 		var cipherErr error
@@ -355,6 +406,10 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, rebindDir
 		_ = source.Close()
 		return fmt.Errorf("treedb: stat snapshot index for durable-root rebind copy: %w", statErr)
 	}
+	if !info.Mode().IsRegular() {
+		_ = source.Close()
+		return fmt.Errorf("treedb: snapshot index %q is not a regular file", indexFileName)
+	}
 	if charge != nil {
 		if err := charge(info.Size()); err != nil {
 			_ = source.Close()
@@ -366,9 +421,12 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, rebindDir
 		_ = source.Close()
 		return fmt.Errorf("treedb: create snapshot index durable-root rebind copy: %w", err)
 	}
-	temporaryPath := rebindDir.path(temporaryName)
 	cleanupTemporary := true
+	closeTemporary := true
 	defer func() {
+		if closeTemporary && temporary != nil {
+			_ = temporary.Close()
+		}
 		if cleanupTemporary {
 			_ = rebindDir.remove(temporaryName)
 		}
@@ -397,45 +455,50 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, rebindDir
 	if copyErr == nil {
 		copyErr = rootpublication.SyncStableFile(temporary)
 	}
-	copyErr = errors.Join(copyErr, temporary.Close(), source.Close())
+	copyErr = errors.Join(copyErr, source.Close())
 	if copyErr != nil {
 		return fmt.Errorf("treedb: create stable snapshot index durable-root rebind copy: %w", copyErr)
 	}
 	if err := rebindDir.verifyIdentity(); err != nil {
 		return err
 	}
-	oldStoreID, newStoreID, err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths)
+	oldStoreID, newStoreID, err := rebindDurableRootSnapshotFileWithContextV1(ctx, rebindDir, sideRoot, temporaryName, temporary, remotePaths)
 	if err != nil {
 		return err
 	}
 	if err := rebindDir.verifyIdentity(); err != nil {
 		return err
 	}
-	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID, fc)
-	if err != nil {
-		return err
+	var retainedWALs []snapshotRetainedWAL
+	if rebindDir.root != nil {
+		if err := rebindDir.rejectWALInBoundMode(); err != nil {
+			return err
+		}
+	} else {
+		retainedWALs, err = validateSnapshotRetainedWALStoreIDs(dir, oldStoreID, fc)
+		if err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Writable pager opening rounds its private mmap backing up to chunk size.
 	// Rebinding replaces fixed-width fields only; it does not allocate pages.
-	// Drop that padding after every mapping closes, before installing the copy.
-	rebound, err := rebindDir.openRW(temporaryName)
-	if err != nil {
-		return err
-	}
-	reboundInfo, extentErr := rebound.Stat()
+	// Drop that padding on the already-open handle after the pager mapping
+	// closes, and close the handle before rename (required on Windows).
+	reboundInfo, extentErr := temporary.Stat()
 	if extentErr == nil && reboundInfo.Size() < info.Size() {
 		extentErr = errors.New("treedb: rebound snapshot unexpectedly shrank")
 	}
 	if extentErr == nil {
-		extentErr = rebound.Truncate(info.Size())
+		extentErr = temporary.Truncate(info.Size())
 	}
 	if extentErr == nil {
-		extentErr = rootpublication.SyncStableFile(rebound)
+		extentErr = rootpublication.SyncStableFile(temporary)
 	}
-	if err := errors.Join(extentErr, rebound.Close()); err != nil {
+	closeTemporary = false
+	if err := errors.Join(extentErr, temporary.Close()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -482,9 +545,9 @@ func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, rebindDir
 		return errors.Join(walErr, rbErr)
 	}
 	if newStoreID != 0 {
-		if err := rebindDir.updateFormatConfigStoreID(newStoreID, charge); err != nil {
+		if committed, err := rebindDir.updateFormatConfigStoreID(newStoreID, charge); err != nil {
 			var formatRollbackErr error
-			if formatBackup != nil && atomicfile.ReplacementMayHaveCommitted(err) {
+			if formatBackup != nil && (committed || atomicfile.ReplacementMayHaveCommitted(err)) {
 				formatRollbackErr = formatBackup.restore()
 				formatBackup = nil
 			}
@@ -692,23 +755,24 @@ func rollbackSnapshotRetainedWALStoreIDs(updated []snapshotRetainedWAL) error {
 	return err
 }
 
-func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) (uint64, uint64, error) {
-	file, err := os.OpenFile(indexPath, os.O_RDWR, 0)
-	if err != nil {
-		return 0, 0, fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
-	}
+func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, rebindDir snapshotRebindDir, sideRoot, indexName string, file *os.File, remotePaths map[string]struct{}) (uint64, uint64, error) {
+	dir := rebindDir.dir
+	indexPath := rebindDir.path(indexName)
 	store, err := newSnapshotIndexPageStoreV1(file)
 	if err != nil {
-		_ = file.Close()
 		return 0, 0, err
 	}
 	store.ctx = ctx
-	indexPager, err := pager.Open(indexPath, 64<<20)
+	pagerFile, err := rebindDir.openRW(indexName)
 	if err != nil {
-		return 0, 0, errors.Join(err, file.Close())
+		return 0, 0, fmt.Errorf("treedb: open snapshot index pager for durable-root rebind: %w", err)
+	}
+	indexPager, err := pager.OpenOwnedFileWithOptions(pagerFile, indexPath, 64<<20, pager.OpenOptions{})
+	if err != nil {
+		return 0, 0, err
 	}
 	closeWith := func(operationErr error) (uint64, uint64, error) {
-		return 0, 0, errors.Join(operationErr, indexPager.Close(), file.Close())
+		return 0, 0, errors.Join(operationErr, indexPager.Close())
 	}
 
 	selected, err := selectDurableRootV1(store, store.pageCount, nil, dependencyDirectoryStructureValidatorWithContextV2(ctx, indexPager))
@@ -720,7 +784,7 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 	}
 	oldStoreID := selected.Record.StoreID
 	if oldStoreID == 0 {
-		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+		if persisted, ok, err := rebindDir.loadPersistedStoreID(); err == nil && ok {
 			oldStoreID = persisted
 		}
 	}
@@ -866,7 +930,7 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 			return closeWith(fmt.Errorf("treedb: rebound snapshot slot %d commit=%d, want %d", plan.slot, rebound.SlotCommits[plan.slot], plan.meta.CommitSeq))
 		}
 	}
-	if closeErr := errors.Join(indexPager.Close(), file.Close()); closeErr != nil {
+	if closeErr := indexPager.Close(); closeErr != nil {
 		return 0, 0, closeErr
 	}
 	return oldStoreID, newStoreID, nil

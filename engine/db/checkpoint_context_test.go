@@ -452,3 +452,52 @@ func (p *blockingPreparePublisher) Prepare(_ context.Context, _ *rootpublication
 func (p *blockingPreparePublisher) Publish(_ context.Context, _ *rootpublication.PreparedRootCandidate) rootpublication.PublishResult {
 	return rootpublication.PublishResult{Outcome: rootpublication.PublishSucceeded}
 }
+
+func TestCheckpointContextCancelsDuringVacuumCutoverWriteAdmission(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveFormatConfig(dir, FormatConfig{
+		RequiredFeatures: []string{RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	gate := make(chan struct{})
+	d.vacuumCutoverGateMu.Lock()
+	d.vacuumCutoverDone = gate
+	d.vacuumCutoverInProgress.Store(true)
+	d.vacuumCutoverGateMu.Unlock()
+	defer func() {
+		d.vacuumCutoverGateMu.Lock()
+		d.vacuumCutoverInProgress.Store(false)
+		d.vacuumCutoverDone = nil
+		d.vacuumCutoverGateMu.Unlock()
+		close(gate)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded during CheckpointContext vacuum cutover wait, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CheckpointContext blocked on vacuum cutover write admission after deadline")
+	}
+
+	if !d.writeMu.TryLock() {
+		t.Fatal("writeMu remained locked after CheckpointContext vacuum cutover cancellation")
+	}
+	d.writeMu.Unlock()
+}

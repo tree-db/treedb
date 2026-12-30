@@ -18,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -6129,10 +6130,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					return dv, nil
 				}
 			}
-			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, evalRowDefault); err != nil {
-				return err
-			}
-			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
+			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, col, meta, stmt.Table, colDef, nextDC, evalRowDefault)
 		}
 	}
 
@@ -6389,16 +6387,14 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return hErr
 		}
 	}
-	if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{{
+	swapSpec := collections.CollectionSwapSpec{
 		Target:                         stmt.Table,
 		Replacement:                    tempName,
 		ExpectedReplacementIncarnation: tempInc,
 		ReplacementLease:               tempLease,
 		ClearReplacementRLSIncarnation: tempInc,
-	}}); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
+	}
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, stmt.Table, &colDef, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6409,9 +6405,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
-	}
-	if err := addTableColumnUserType(ctx, mgr, stmt.Table, colDef); err != nil {
-		return err
 	}
 	return nil
 }
@@ -6488,19 +6481,20 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, meta.Options.DocumentConstraints, nil)
+	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, col, meta, table, ColumnDef{Name: colName}, meta.Options.DocumentConstraints, nil)
 }
 
-func execAlterDocumentTableAddColumnWithDefault(
+func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	meta collections.CollectionMeta,
 	table string,
-	colName string,
+	colDef ColumnDef,
 	nextDC *collections.DocumentConstraints,
 	evalDefault func() (query.Value, error),
 ) error {
+	colName := colDef.Name
 	if documentColumnExistsInMeta(meta, colName) {
 		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
 	}
@@ -6713,16 +6707,18 @@ func execAlterDocumentTableAddColumnWithDefault(
 			return hErr
 		}
 	}
-	if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{{
+	swapSpec := collections.CollectionSwapSpec{
 		Target:                         table,
 		Replacement:                    tempName,
 		ExpectedReplacementIncarnation: tempInc,
 		ReplacementLease:               tempLease,
 		ClearReplacementRLSIncarnation: tempInc,
-	}}); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
+	}
+	var bindCol *ColumnDef
+	if colDef.TypeName != "" {
+		bindCol = &colDef
+	}
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, table, bindCol, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6730,6 +6726,98 @@ func execAlterDocumentTableAddColumnWithDefault(
 		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
+	}
+	return nil
+}
+
+// publishAutocommitAlterSwapWithUserType atomically publishes a private-staging
+// ALTER TABLE collection swap together with any domain/user-type column binding
+// in reservedTypesCollection using CommitWithCollectionSwaps so the schema and
+// domain binding are either both published or both absent.
+func publishAutocommitAlterSwapWithUserType(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	table string,
+	colDef *ColumnDef,
+	swapSpec collections.CollectionSwapSpec,
+) error {
+	var utName string
+	if colDef != nil && colDef.TypeName != "" {
+		if _, err := mapSQLColumnType(*colDef); err != nil {
+			ut, ok, lErr := lookupUserType(mgr, colDef.TypeName)
+			if lErr != nil {
+				return lErr
+			}
+			if ok {
+				utName = ut.Name
+			}
+		}
+	}
+	if utName == "" {
+		if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{swapSpec}); err != nil {
+			if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+			}
+			return err
+		}
+		return nil
+	}
+
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := openOrCreateTypesCollection(mgr); err != nil {
+		return err
+	}
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Abort() }()
+	// Observe the target table in tx's snapshot so CommitWithCollectionSwaps
+	// validates target freshness and atomically co-commits the swap with the
+	// domain/user-type binding update in reservedTypesCollection.
+	if _, gErr := tx.Get(table, []byte{0}); gErr != nil {
+		return gErr
+	}
+	key := []byte("col:" + table)
+	rec := persistedTableTypeBindings{
+		Table:   table,
+		Columns: map[string]string{colDef.Name: utName},
+	}
+	if raw, gErr := tx.Get(reservedTypesCollection, key); gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+		return gErr
+	} else if len(raw) > 0 {
+		var existing persistedTableTypeBindings
+		if json.Unmarshal(raw, &existing) == nil && existing.Columns != nil {
+			existing.Columns[colDef.Name] = utName
+			rec.Columns = existing.Columns
+		}
+	}
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	replaced, err := tx.Replace(reservedTypesCollection, key, payload)
+	if err != nil {
+		return err
+	}
+	if !replaced {
+		if _, err := tx.Insert(reservedTypesCollection, key, payload); err != nil {
+			return err
+		}
+	}
+	swapRes, swapErr := tx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec})
+	if swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
+		invalidateTypesCatalogCache()
+	}
+	if swapErr != nil {
+		if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+		}
+		return swapErr
 	}
 	return nil
 }

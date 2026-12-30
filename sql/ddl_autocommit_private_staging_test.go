@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -174,6 +175,27 @@ func TestAutocommitAlterAddColumn_PrivateStagingInvisibilityAndCrashReclaim(t *t
 			}
 			if gotSum != tc.wantVal {
 				t.Fatalf("reopened SUM(n) = %d, want %d", gotSum, tc.wantVal)
+			}
+			// Atomic domain binding check: column n (published in phase 1) MUST have
+			// its domain binding durably persisted, while column n2 (crashed before
+			// swap in phase 2) MUST have neither schema nor domain binding present.
+			typesCol, tErr := mgr2.OpenCollection(reservedTypesCollection)
+			if tErr != nil {
+				t.Fatalf("OpenCollection(%s): %v", reservedTypesCollection, tErr)
+			}
+			rawBinding, gErr := typesCol.Get([]byte("col:" + tc.table))
+			if gErr != nil || len(rawBinding) == 0 {
+				t.Fatalf("Get(%s) domain binding: raw=%q err=%v", tc.table, string(rawBinding), gErr)
+			}
+			var persisted persistedTableTypeBindings
+			if err := json.Unmarshal(rawBinding, &persisted); err != nil {
+				t.Fatalf("unmarshal domain binding: %v", err)
+			}
+			if persisted.Columns["n"] != "nn_stage_dom" {
+				t.Fatalf("expected atomic domain binding for n=nn_stage_dom on %s, got %v", tc.table, persisted.Columns)
+			}
+			if _, leaked := persisted.Columns["n2"]; leaked {
+				t.Fatalf("crashed phase-2 ALTER leaked domain binding for n2 on %s: %v", tc.table, persisted.Columns)
 			}
 		})
 	}

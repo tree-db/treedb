@@ -948,6 +948,61 @@ func TestSQLTxnDDL_AlterAddColumnDomainDefault_VolatileAndNotNull(t *testing.T) 
 		t.Fatalf("expected in-tx ADD COLUMN no_def_dom NOT NULL on populated row table to fail")
 	}
 	_ = txBad.Rollback()
+
+	// 5. Populated document table — in-tx ALTER TABLE ADD COLUMN with nullable
+	//    domain DEFAULT NULL must preserve all existing documents (RYOW and post-commit).
+	if _, err := db.Exec(`CREATE DOMAIN null_def_dom AS TEXT DEFAULT NULL`); err != nil {
+		t.Fatalf("CREATE DOMAIN null_def_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE doc_tx_null_dom (id BIGINT, label TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE doc_tx_null_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_tx_null_dom (_id, id, label) VALUES ('d1', 1, 'alpha'), ('d2', 2, 'beta')`); err != nil {
+		t.Fatalf("INSERT doc_tx_null_dom: %v", err)
+	}
+	txNullDom, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin doc_tx_null_dom: %v", err)
+	}
+	if _, err := txNullDom.Exec(`ALTER TABLE doc_tx_null_dom ADD COLUMN opt null_def_dom`); err != nil {
+		_ = txNullDom.Rollback()
+		t.Fatalf("tx ALTER TABLE doc_tx_null_dom ADD COLUMN opt null_def_dom: %v", err)
+	}
+	checkNullDomRows := func(label string, q interface {
+		Query(string, ...any) (*stdsql.Rows, error)
+	}) {
+		t.Helper()
+		rows, qErr := q.Query(`SELECT _id, id, label, opt FROM doc_tx_null_dom ORDER BY id`)
+		if qErr != nil {
+			t.Fatalf("%s query: %v", label, qErr)
+		}
+		defer func() { _ = rows.Close() }()
+		type rowRec struct {
+			docID string
+			id    int64
+			lbl   string
+			opt   stdsql.NullString
+		}
+		var got []rowRec
+		for rows.Next() {
+			var r rowRec
+			if sErr := rows.Scan(&r.docID, &r.id, &r.lbl, &r.opt); sErr != nil {
+				t.Fatalf("%s scan: %v", label, sErr)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+		if len(got) != 2 || got[0].docID != "d1" || got[0].lbl != "alpha" || got[0].opt.Valid || got[1].docID != "d2" || got[1].lbl != "beta" || got[1].opt.Valid {
+			t.Fatalf("%s rows mismatch: got=%+v", label, got)
+		}
+	}
+	checkNullDomRows("RYOW", txNullDom)
+	if err := txNullDom.Commit(); err != nil {
+		t.Fatalf("Commit doc_tx_null_dom: %v", err)
+	}
+	checkNullDomRows("post-commit", db)
 }
 
 func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {

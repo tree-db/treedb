@@ -3201,10 +3201,35 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		if evalErr != nil {
 			return false, evalErr
 		}
+		idCopy := append([]byte(nil), rec.ID...)
 		if defaultVal.IsNullOrMissing() {
+			switch format {
+			case collections.DocumentFormatTemplateV1:
+				if mat != nil {
+					env, pErr := mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
+					if pErr != nil {
+						return false, pErr
+					}
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: env})
+				} else {
+					var jsonDoc []byte
+					if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+						jsonDoc = append([]byte(nil), stagedRaw...)
+					} else {
+						jsonDoc = append([]byte(nil), rec.Document...)
+					}
+					encoded, err := tplEnc.EncodeDocumentJSON(jsonDoc)
+					if err != nil {
+						return false, err
+					}
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
+					rawJSONs = append(rawJSONs, jsonDoc)
+				}
+			default:
+				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
+			}
 			return true, nil
 		}
-		idCopy := append([]byte(nil), rec.ID...)
 		switch format {
 		case collections.DocumentFormatBSON:
 			goDefault := queryValueToGo(defaultVal)

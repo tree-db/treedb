@@ -170,6 +170,18 @@ func TestAutocommitAlterAddColumn_PrivateStagingInvisibilityAndCrashReclaim(t *t
 			if _, err := mgr2.OpenCollection(crashedTemp); err == nil {
 				t.Fatalf("abandoned staging collection %q remained openable after reopen", crashedTemp)
 			}
+			// Verify the persisted PrivateStaging catalog entry was actually reclaimed
+			// (not merely hidden by ListCollections/OpenCollection filters): creating a
+			// fresh collection under crashedTemp must report existed=false.
+			if _, existed, cErr := mgr2.CreateCollectionWithStatus(collections.CollectionMeta{
+				Name:    crashedTemp,
+				Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatJSON},
+			}); cErr != nil || existed {
+				t.Fatalf("reclamation probe CreateCollectionWithStatus(%q) = (existed=%v, err=%v), want (false, nil)", crashedTemp, existed, cErr)
+			}
+			if _, dErr := mgr2.DropCollection(crashedTemp); dErr != nil {
+				t.Fatalf("cleanup reclamation probe %q: %v", crashedTemp, dErr)
+			}
 			if err := db2.QueryRow(tc.checkSQL).Scan(&gotSum); err != nil {
 				t.Fatalf("reopened checkSQL: %v", err)
 			}

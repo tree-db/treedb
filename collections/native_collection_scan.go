@@ -29,7 +29,7 @@ func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, docum
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if err != nil {
 		return false, err
 	}
@@ -160,7 +160,7 @@ func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments in
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if err != nil {
 		return false, err
 	}
@@ -427,7 +427,7 @@ func (c *Collection) nativeScanDocumentIDsPhysical(maxEntries int, fn func([]byt
 	if c.manager.isClosing() {
 		return 0, false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if err != nil {
 		return 0, false, err
 	}
@@ -527,7 +527,7 @@ func (c *Collection) nativeNoColumnLogicalState(ctx context.Context) (resultErr 
 	if c.manager.isClosing() {
 		return backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if err != nil {
 		return err
 	}

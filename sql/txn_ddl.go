@@ -1802,6 +1802,34 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	// Clear obsolete domain/user-type bindings for any retyped or dropped columns
+	// so SHOW CREATE (in-tx and post-commit) reflects the new SQL column type.
+	if len(typeChangedCols) > 0 || len(newCols) < len(oldCols) {
+		if c.txTypeBindings == nil {
+			c.txTypeBindings = make(map[string]map[string]string)
+		}
+		curBindings, staged := c.txTypeBindings[stmt.Table]
+		if !staged {
+			persisted, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+			if len(persisted) > 0 {
+				curBindings = make(map[string]string, len(persisted))
+				for k, v := range persisted {
+					curBindings[k] = v
+				}
+			}
+		}
+		if len(curBindings) > 0 {
+			for colName := range typeChangedCols {
+				delete(curBindings, colName)
+			}
+			for colName := range curBindings {
+				if _, stillExists := newColByName[colName]; !stillExists {
+					delete(curBindings, colName)
+				}
+			}
+			c.txTypeBindings[stmt.Table] = curBindings
+		}
+	}
 	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	return driver.RowsAffected(0), nil
 }
@@ -2658,7 +2686,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		var metaErr error
 		for tbl, cols := range typeBindings {
-			if droppedSet[tbl] || len(cols) == 0 || atomicSwappedTypeBindings[tbl] {
+			if droppedSet[tbl] || atomicSwappedTypeBindings[tbl] {
 				continue
 			}
 			if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
@@ -3340,9 +3368,14 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		defer func() { _ = mat.Close() }()
 	}
 
-	var (
-		changedRecs []collections.DocumentRecord
-	)
+	// Collect documents while Transaction.Scan holds tx.mu, then release tx.mu
+	// BEFORE evaluating domain defaults or CHECK expressions (which may call
+	// catalog functions like to_regclass that re-acquire tx.mu).
+	type scannedAlterDoc struct {
+		id      []byte
+		baseDoc []byte
+	}
+	var scannedDocs []scannedAlterDoc
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -3353,58 +3386,65 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				baseDoc = stagedRaw
 			}
 		}
-		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, baseDoc, colName, isJSONDomainUserType(colUT))
-		if exErr != nil {
-			return false, exErr
-		}
-		if exists {
-			coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
-			if err != nil {
-				return false, err
-			}
-			if needsWrite {
-				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, baseDoc, envDoc)
-				if pErr != nil {
-					return false, pErr
-				}
-				changedRecs = append(changedRecs, collections.DocumentRecord{ID: rec.ID, Document: patched})
-				return true, nil
-			}
-			// Preserve existing field verbatim without retaining a copy or
-			// evaluating/applying default.
-			return true, nil
-		}
-		if evalDefault == nil {
-			if colUT != nil && colUT.Kind == UserTypeDomain {
-				if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
-					return false, dErr
-				}
-			}
-			if !colDef.Nullable {
-				if colDef.AutoIncrement {
-					return false, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
-				}
-				return false, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
-			}
-			return true, nil
-		}
-		defaultVal, evalErr := evalDefault()
-		if evalErr != nil {
-			return false, evalErr
-		}
-		if defaultVal.IsNullOrMissing() {
-			return true, nil
-		}
-		// Transaction.Scan already clones rec.ID and rec.Document.
-		patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, baseDoc, envDoc)
-		if pErr != nil {
-			return false, pErr
-		}
-		changedRecs = append(changedRecs, collections.DocumentRecord{ID: rec.ID, Document: patched})
+		scannedDocs = append(scannedDocs, scannedAlterDoc{id: rec.ID, baseDoc: baseDoc})
 		return true, nil
 	})
 	if err != nil {
 		return err
+	}
+
+	var changedRecs []collections.DocumentRecord
+	for _, item := range scannedDocs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, item.baseDoc, colName, isJSONDomainUserType(colUT))
+		if exErr != nil {
+			return exErr
+		}
+		if exists {
+			coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+			if err != nil {
+				return err
+			}
+			if needsWrite {
+				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, item.baseDoc, envDoc)
+				if pErr != nil {
+					return pErr
+				}
+				changedRecs = append(changedRecs, collections.DocumentRecord{ID: item.id, Document: patched})
+			}
+			// Preserve existing field verbatim without retaining a copy or
+			// evaluating/applying default.
+			continue
+		}
+		if evalDefault == nil {
+			if colUT != nil && colUT.Kind == UserTypeDomain {
+				if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
+					return dErr
+				}
+			}
+			if !colDef.Nullable {
+				if colDef.AutoIncrement {
+					return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+				}
+				return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+			}
+			continue
+		}
+		defaultVal, evalErr := evalDefault()
+		if evalErr != nil {
+			return evalErr
+		}
+		if defaultVal.IsNullOrMissing() {
+			continue
+		}
+		// Transaction.Scan already clones rec.ID and rec.Document.
+		patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, item.baseDoc, envDoc)
+		if pErr != nil {
+			return pErr
+		}
+		changedRecs = append(changedRecs, collections.DocumentRecord{ID: item.id, Document: patched})
 	}
 	if len(changedRecs) == 0 {
 		return nil

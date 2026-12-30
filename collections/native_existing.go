@@ -477,7 +477,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	}
 	var stats CollectionInsertStats
 	if len(ids) == 0 {
-		read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 		if err != nil {
 			return nil, err
 		}
@@ -686,7 +686,10 @@ func (c *Collection) nativeGetIntoWithFormat(id, dst []byte) ([]byte, DocumentFo
 	if len(id) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
-	value, format, err := c.nativeJSON.getIntoWithFormatAndLease(c.name, id, dst, c.privateStagingLease)
+	value, format, err := c.nativeJSON.getIntoWithFormatAndLeaseAndRLS(c.name, id, dst, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+	if errors.Is(err, ErrRLSMissingPrincipal) {
+		return dst[:0], format, false, ErrRLSMissingPrincipal
+	}
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return dst[:0], format, false, nil
 	}
@@ -1124,7 +1127,7 @@ func (c *Collection) nativeGetManyViewCapture(
 	rlsP Principal,
 	rlsPolicy RLSPolicy,
 ) (format DocumentFormat, resultErr error) {
-	read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		if c.nativeIncarnation != 0 {
 			return "", fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
@@ -1194,7 +1197,7 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 		ctx = context.Background()
 	}
 	for {
-		read, err := c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 		if err != nil {
 			return nil, err
 		}

@@ -4368,7 +4368,15 @@ func prepareInsertDocsWithMgr(
 						continue
 					}
 				}
-				v, err := evalDMLExprContext(ctx, row[ci], params, mgr)
+				var (
+					v   query.Value
+					err error
+				)
+				if ut, isEnum := enumCols[colName]; isEnum && isJSONDomainUserType(ut) {
+					v, err = evalDMLExprForDocJSON(ctx, row[ci], params, mgr)
+				} else {
+					v, err = evalDMLExprContext(ctx, row[ci], params, mgr)
+				}
 				if err != nil {
 					return nil, nil, err
 				}

@@ -154,14 +154,20 @@ func (c *Collection) nativeImportVectorPartitionSourceChunkV2(ownership sourcepa
 	if c.manager.isClosing() {
 		return out, backenddb.ErrClosed
 	}
+	if c.RLSEnabled() {
+		return out, ErrRLSMissingPrincipal
+	}
 	if len(ids) == 0 || len(ids) > vectorpartition.MaxSourceChunkRowsV2 || len(retained) != len(ids) || len(input.DocumentRevisions) != len(ids) || (len(input.LegacyOrigins) != 0 && len(input.LegacyOrigins) != len(ids)) {
 		return out, errors.New("collections: source import row bounds")
 	}
 	if err := sourceImportInputBoundsV2(ids, retained, columns); err != nil {
 		return out, err
 	}
-	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.begin(c.name, nil, false, false, c.privateStagingLease, c.privateStagingLease != nil, false)
 	if err != nil {
+		if errors.Is(err, ErrRLSMissingPrincipal) {
+			return out, ErrRLSMissingPrincipal
+		}
 		return out, fmt.Errorf("collections: native source begin: %w", err)
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()

@@ -3054,34 +3054,36 @@ type lockedReadSpan struct {
 }
 
 type txnCollectionState struct {
-	name                   string
-	col                    *Collection
-	view                   *CollectionReadView
-	meta                   CollectionMeta
-	origMeta               CollectionMeta
-	nativeIncarnation      uint64
-	snapNativeIncarnation  uint64
-	nativeDocGen           uint64
-	nativeSchemaHash       [32]byte
-	nativeSchemaHashValid  bool
-	legacyPrimaryRoot      uint64
-	legacyCatalogHash      [32]byte
-	legacyCatalogHashValid bool
-	snapLegacyIncarnation  uint64
-	legacyDomain           *collectionWriteDomain
-	writes                 map[string]txnStagedWrite
-	rebases                map[string]TxnReadCommittedRebaseFunc
-	indexedRebaseCount     int
-	rebaseBatches          []*txnRebaseBatchHandle
-	reads                  map[string]struct{}
-	scanned                bool
-	snapBaseline           map[string]txnSnapBaseline // cached snapshot existence, baseSeq, and doc bytes for written/read keys
-	lockedReadCache        map[string]lockedReadSpan  // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
-	lockedReadArena        []byte                     // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
-	lockedReadCacheBytes   int                        // live bytes appended into lockedReadArena since last clear
-	lockedReadKeySlab      []byte                     // dedicated chunked key slab for lockedReadCache keys (never aliases lockedReadArena)
-	lockedReadKeyOff       int
-	hasWrites              bool
+	name                       string
+	col                        *Collection
+	view                       *CollectionReadView
+	meta                       CollectionMeta
+	origMeta                   CollectionMeta
+	nativeIncarnation          uint64
+	snapNativeIncarnation      uint64
+	nativeDocGen               uint64
+	trackedReadNativeDocGen    uint64
+	trackedReadNativeDocGenSet bool
+	nativeSchemaHash           [32]byte
+	nativeSchemaHashValid      bool
+	legacyPrimaryRoot          uint64
+	legacyCatalogHash          [32]byte
+	legacyCatalogHashValid     bool
+	snapLegacyIncarnation      uint64
+	legacyDomain               *collectionWriteDomain
+	writes                     map[string]txnStagedWrite
+	rebases                    map[string]TxnReadCommittedRebaseFunc
+	indexedRebaseCount         int
+	rebaseBatches              []*txnRebaseBatchHandle
+	reads                      map[string]struct{}
+	scanned                    bool
+	snapBaseline               map[string]txnSnapBaseline // cached snapshot existence, baseSeq, and doc bytes for written/read keys
+	lockedReadCache            map[string]lockedReadSpan  // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
+	lockedReadArena            []byte                     // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
+	lockedReadCacheBytes       int                        // live bytes appended into lockedReadArena since last clear
+	lockedReadKeySlab          []byte                     // dedicated chunked key slab for lockedReadCache keys (never aliases lockedReadArena)
+	lockedReadKeyOff           int
+	hasWrites                  bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
 	stagedCreated    bool
@@ -3102,6 +3104,14 @@ type txnCollectionState struct {
 	pooledLockedReadCache   map[string]lockedReadSpan
 	pooledLockedReadArena   []byte
 	pooledLockedReadKeySlab []byte
+}
+
+func (st *txnCollectionState) recordTrackedRead(key string) {
+	if !st.trackedReadNativeDocGenSet {
+		st.trackedReadNativeDocGen = st.nativeDocGen
+		st.trackedReadNativeDocGenSet = true
+	}
+	st.reads[key] = struct{}{}
 }
 
 func (st *txnCollectionState) hasAnyRebases() bool {
@@ -3549,27 +3559,29 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 }
 
 type txnSavepointCollection struct {
-	writes                 map[string]txnStagedWrite
-	rebases                map[string]TxnReadCommittedRebaseFunc
-	indexedRebaseCount     int
-	rebaseBatches          []*txnRebaseBatchHandle
-	snapBaseline           map[string]txnSnapBaseline
-	hasWrites              bool
-	meta                   CollectionMeta
-	nativeIncarnation      uint64
-	snapNativeIncarnation  uint64
-	nativeDocGen           uint64
-	nativeSchemaHash       [32]byte
-	nativeSchemaHashValid  bool
-	legacyPrimaryRoot      uint64
-	legacyCatalogHash      [32]byte
-	legacyCatalogHashValid bool
-	snapLegacyIncarnation  uint64
-	stagedCreated          bool
-	stagedDropped          bool
-	schemaAltered          bool
-	indexAltered           bool
-	existedInSnap          bool
+	writes                     map[string]txnStagedWrite
+	rebases                    map[string]TxnReadCommittedRebaseFunc
+	indexedRebaseCount         int
+	rebaseBatches              []*txnRebaseBatchHandle
+	snapBaseline               map[string]txnSnapBaseline
+	hasWrites                  bool
+	meta                       CollectionMeta
+	nativeIncarnation          uint64
+	snapNativeIncarnation      uint64
+	nativeDocGen               uint64
+	trackedReadNativeDocGen    uint64
+	trackedReadNativeDocGenSet bool
+	nativeSchemaHash           [32]byte
+	nativeSchemaHashValid      bool
+	legacyPrimaryRoot          uint64
+	legacyCatalogHash          [32]byte
+	legacyCatalogHashValid     bool
+	snapLegacyIncarnation      uint64
+	stagedCreated              bool
+	stagedDropped              bool
+	schemaAltered              bool
+	indexAltered               bool
+	existedInSnap              bool
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -5533,7 +5545,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		}
 
 		if trackReads {
-			st.reads[key] = struct{}{}
+			st.recordTrackedRead(key)
 		}
 		if captureBaseline {
 			if _, captured := st.snapBaseline[key]; !captured {
@@ -5828,7 +5840,7 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 		key := unsafeStringFromBytes(ownedID)
 
 		if trackReads {
-			st.reads[key] = struct{}{}
+			st.recordTrackedRead(key)
 		}
 		if p.needBaseline {
 			if _, captured := st.snapBaseline[key]; !captured {
@@ -7682,7 +7694,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					}
 					tx.hasRowLocks = true
 					st.ensureReadsMap(remaining)
-					st.reads[docKey] = struct{}{}
+					st.recordTrackedRead(docKey)
 					if tx.rowLocks[key] == RowLockModeUpdate && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered {
 						tx.setLockedReadCacheLocked(st, docKey, doc)
 					}
@@ -7704,7 +7716,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				tx.hasRowLocks = true
 				st.ensureReadsMap(remaining)
 				if _, seenRead := st.reads[docKey]; !seenRead {
-					st.reads[docKey] = struct{}{}
+					st.recordTrackedRead(docKey)
 					if !st.stagedCreated && !st.stagedDropped {
 						st.ensureSnapBaselineMap(remaining)
 						if _, captured := st.snapBaseline[docKey]; !captured {
@@ -9768,17 +9780,28 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	return tx.ensureCollectionWithModeLocked(name, false)
 }
 
+func (tx *Transaction) hasRLSBypassLocked(name string) bool {
+	if _, ok := tx.authorizedRLSBypass[name]; ok {
+		return true
+	}
+	if tx.scopedDataRLSBypass[name] > 0 {
+		return true
+	}
+	return false
+}
+
 func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool) (*txnCollectionState, error) {
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
-		_, permBypassed := tx.authorizedRLSBypass[name]
-		scopedBypassed := tx.scopedDataRLSBypass[name] > 0
-		if !permBypassed && !scopedBypassed {
+		if !tx.hasRLSBypassLocked(name) {
 			return nil, ErrRLSMissingPrincipal
 		}
 	}
 	if st := tx.lookupColLocked(name); st != nil {
 		if st.stagedDropped {
 			return nil, ErrCollectionNotFound
+		}
+		if tx.manager != nil && !tx.hasRLSBypassLocked(name) && (st.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(st.meta)) {
+			return nil, ErrRLSMissingPrincipal
 		}
 		if !forRead && st.readOnlySnapOnly {
 			var (
@@ -9797,7 +9820,7 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 				return nil, err
 			}
 			if tx.manager.nativeJSON != nil {
-				liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+				liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
 				if liveErr != nil {
 					if errors.Is(liveErr, ErrCollectionNotFound) || errors.Is(liveErr, tree.ErrKeyNotFound) {
 						return nil, ErrTxnConflict
@@ -9895,6 +9918,11 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 			if errors.Is(err, tree.ErrKeyNotFound) {
 				view = nil
 			}
+			if view != nil && view.nativeRead != nil && !tx.hasRLSBypassLocked(name) &&
+				(view.nativeRead.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(view.nativeRead.meta)) {
+				_ = view.releasePooled()
+				return nil, ErrRLSMissingPrincipal
+			}
 		}
 		if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
 			existedInSnap = true
@@ -9913,7 +9941,7 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 		if !readOnlySnapOnly && nativeIncarnation == 0 {
 			// Bind live handle identity ONLY for DML commit routing. Do NOT
 			// set existedInSnap or snapNativeIncarnation from the live catalog.
-			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+			liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
 			if liveErr != nil {
 				if view != nil {
 					_ = view.releasePooled()
@@ -9978,6 +10006,9 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 			}
 			if !allowed {
 				return nil, ErrTxnConflict
+			}
+			if !tx.hasRLSBypassLocked(name) && (catalog.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(catalog.meta)) {
+				return nil, ErrRLSMissingPrincipal
 			}
 			existedInSnap = true
 			snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
@@ -10203,7 +10234,7 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 func (tx *Transaction) recordReadWithKeyLocked(st *txnCollectionState, id []byte, key string) {
 	st.ensureReadsMap(4)
 	if _, ok := st.reads[key]; !ok {
-		st.reads[key] = struct{}{}
+		st.recordTrackedRead(key)
 		if len(st.reads) > txnCollectionStatePoolMaxMapLen {
 			st.oversizedMaps |= txnStateOversizedReads
 		}
@@ -10648,7 +10679,10 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	sort.Strings(colNames)
 
 	if m.nativeJSON != nil {
-		ntx, err := m.nativeJSON.Begin(colNames[0], colNames[1:]...)
+		// Internal read-only conflict validation on already-authorized
+		// transaction collections admits RequiresRLS while keeping public
+		// NativeJSONManager.Begin fail-closed.
+		ntx, err := m.nativeJSON.begin(colNames[0], colNames[1:], false, false, nil, false, true)
 		if err != nil {
 			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict
@@ -14019,6 +14053,7 @@ type txnCollectionFreshnessExpectation struct {
 	commitState               *txnCommitShardTable
 	nativeIncarnation         uint64
 	nativeDocGen              uint64
+	trackedReadNativeDocGen   uint64
 	nativeSchemaHash          [32]byte
 	nativeSchemaHashValid     bool
 	viewNativeSchemaHash      [32]byte
@@ -14294,6 +14329,10 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 			}
 		}
 	}
+	trackedReadDocGen := st.nativeDocGen
+	if st.trackedReadNativeDocGenSet {
+		trackedReadDocGen = st.trackedReadNativeDocGen
+	}
 	return txnCollectionFreshnessExpectation{
 		active:                    true,
 		name:                      name,
@@ -14301,6 +14340,7 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		commitState:               tx.getCommitState(),
 		nativeIncarnation:         st.snapNativeIncarnation,
 		nativeDocGen:              st.nativeDocGen,
+		trackedReadNativeDocGen:   trackedReadDocGen,
 		nativeSchemaHash:          st.nativeSchemaHash,
 		nativeSchemaHashValid:     st.nativeSchemaHashValid,
 		viewNativeSchemaHash:      viewSchemaHash,
@@ -14361,7 +14401,7 @@ func (e txnCollectionFreshnessExpectation) checkNativePointReads(
 		return false, ErrTxnConflict
 	}
 	if nativeColumnNeedsReconstruct(live.schema.meta) || nativeTypedMeta(*live.schema.meta) {
-		if live.documentGeneration != e.nativeDocGen {
+		if live.documentGeneration != e.trackedReadNativeDocGen {
 			return false, ErrTxnConflict
 		}
 		return false, nil

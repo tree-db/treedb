@@ -1385,7 +1385,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			return nil, tree.ErrKeyNotFound
 		}
 		if !allowRequiresRLS && c.schema.meta.RequiresRLS {
-			return nil, tree.ErrKeyNotFound
+			return nil, errNativeRequiresRLS
 		}
 		if c.pendingTextBackfill != nil {
 			return nil, errNativePendingTextBackfill{pending: c.pendingTextBackfill}

@@ -72,6 +72,16 @@ type nativePhysicalGroupedValueCursorOpener interface {
 	OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor
 }
 
+type nativeRequiresRLSError struct{}
+
+func (nativeRequiresRLSError) Error() string { return ErrRLSMissingPrincipal.Error() }
+
+func (nativeRequiresRLSError) Is(target error) bool {
+	return target == ErrRLSMissingPrincipal || target == tree.ErrKeyNotFound
+}
+
+var errNativeRequiresRLS error = nativeRequiresRLSError{}
+
 func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, resultErr error) {
 	return m.captureWithPrivateLeaseAndRLS(name, nil, false)
 }
@@ -175,7 +185,7 @@ func (m *NativeJSONManager) newReadFromCaptureWithLeaseAndRLS(capture backenddb.
 		return nil, tree.ErrKeyNotFound
 	}
 	if !allowRequiresRLS && c.schema.meta.RequiresRLS {
-		return nil, tree.ErrKeyNotFound
+		return nil, errNativeRequiresRLS
 	}
 	r.meta = *c.schema.meta
 	d, ok := c.domains.Get("primary")
@@ -193,7 +203,7 @@ func (c *Collection) captureNativeRead() (*NativeJSONRead, error) {
 	if c == nil || c.nativeJSON == nil {
 		return nil, backenddb.ErrClosed
 	}
-	return c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+	return c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 }
 
 // Static adapter avoids a newly allocated callback closure on every capture.
@@ -332,7 +342,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	if !allowRequiresRLS && meta.RequiresRLS {
-		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
+		return nil, "", true, joinReleaseErr(errNativeRequiresRLS, cut.Release())
 	}
 	format = meta.Options.DocumentFormat
 	var typed bool
@@ -446,7 +456,7 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, pr
 		return nil, "", tree.ErrKeyNotFound
 	}
 	if !allowRequiresRLS && meta.RequiresRLS {
-		return nil, "", tree.ErrKeyNotFound
+		return nil, "", errNativeRequiresRLS
 	}
 	format = meta.Options.DocumentFormat
 	typed := nativeTypedMeta(*meta)

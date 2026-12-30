@@ -3840,5 +3840,91 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 		if err := txConflict.Commit(); err == nil {
 			t.Fatalf("txConflict Commit unexpectedly succeeded after concurrent mutation on native RequiresRLS collection")
 		}
+
+		// 5. PRRT_kwDOWSOVKs7Kdfr0: Transactional ALTER ADD COLUMN with a domain
+		//    default calling to_regclass('...') must NOT deadlock on tx.mu.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_regclass_doc (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE t_regclass_doc: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO t_regclass_doc (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT t_regclass_doc: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN d_regclass AS TEXT DEFAULT to_regclass('t_regclass_doc')`); err != nil {
+			t.Fatalf("CREATE DOMAIN d_regclass: %v", err)
+		}
+		txReg, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx t_regclass_doc: %v", err)
+		}
+		if _, err := txReg.ExecContext(ctx, `ALTER TABLE t_regclass_doc ADD COLUMN rel d_regclass`); err != nil {
+			_ = txReg.Rollback()
+			t.Fatalf("txReg ALTER ADD COLUMN d_regclass: %v", err)
+		}
+		if err := txReg.Commit(); err != nil {
+			t.Fatalf("txReg Commit: %v", err)
+		}
+		var relVal string
+		if err := db.QueryRowContext(ctx, `SELECT rel FROM t_regclass_doc WHERE id = 1`).Scan(&relVal); err != nil || relVal == "" {
+			t.Fatalf("SELECT rel = (%q, %v), want non-empty OID string from to_regclass", relVal, err)
+		}
+
+		// 6. PRRT_kwDOWSOVKs7Kdfrn: Transactional ALTER COLUMN TYPE clears stale
+		//    domain bindings so SHOW CREATE emits TEXT both in-tx and post-commit.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN d_retype_int AS INT`); err != nil {
+			t.Fatalf("CREATE DOMAIN d_retype_int: %v", err)
+		}
+		txRetype, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx retype: %v", err)
+		}
+		if _, err := txRetype.ExecContext(ctx, `CREATE TABLE t_retype_dom (id INT PRIMARY KEY, v d_retype_int) ENGINE = row`); err != nil {
+			_ = txRetype.Rollback()
+			t.Fatalf("CREATE TABLE t_retype_dom: %v", err)
+		}
+		if _, err := txRetype.ExecContext(ctx, `ALTER TABLE t_retype_dom ALTER COLUMN v TYPE TEXT`); err != nil {
+			_ = txRetype.Rollback()
+			t.Fatalf("ALTER COLUMN v TYPE TEXT: %v", err)
+		}
+		var showInTxTbl, showInTxSQL string
+		if err := txRetype.QueryRowContext(ctx, `SHOW CREATE TABLE t_retype_dom`).Scan(&showInTxTbl, &showInTxSQL); err != nil {
+			_ = txRetype.Rollback()
+			t.Fatalf("in-tx SHOW CREATE t_retype_dom: %v", err)
+		}
+		if strings.Contains(showInTxSQL, "d_retype_int") || !strings.Contains(showInTxSQL, "TEXT") {
+			_ = txRetype.Rollback()
+			t.Fatalf("in-tx SHOW CREATE kept stale domain binding: %s", showInTxSQL)
+		}
+		if err := txRetype.Commit(); err != nil {
+			t.Fatalf("txRetype Commit: %v", err)
+		}
+		var showPostTbl, showPostSQL string
+		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE t_retype_dom`).Scan(&showPostTbl, &showPostSQL); err != nil {
+			t.Fatalf("post-commit SHOW CREATE t_retype_dom: %v", err)
+		}
+		if strings.Contains(showPostSQL, "d_retype_int") || !strings.Contains(showPostSQL, "TEXT") {
+			t.Fatalf("post-commit SHOW CREATE kept stale domain binding: %s", showPostSQL)
+		}
+
+		// 7. PRRT_kwDOWSOVKs7Kdfru: Explicit JSON_EXTRACT string inserted into
+		//    JSON-domain column on unconstrained document table preserves string provenance.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_plain AS JSON`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_plain: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_jdom_ins (id INT, j jdom_plain) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE t_jdom_ins: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO t_jdom_ins (id, j) VALUES (1, JSON_EXTRACT('{"x":"123"}', '$.x')), (2, JSON_EXTRACT('{"x":"hello"}', '$.x'))`); err != nil {
+			t.Fatalf("INSERT explicit JSON_EXTRACT into JSON domain: %v", err)
+		}
+		var doc1, doc2 string
+		if err := db.QueryRowContext(ctx, `SELECT CAST(_doc AS TEXT) FROM t_jdom_ins WHERE id = 1`).Scan(&doc1); err != nil {
+			t.Fatalf("SELECT doc1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT CAST(_doc AS TEXT) FROM t_jdom_ins WHERE id = 2`).Scan(&doc2); err != nil {
+			t.Fatalf("SELECT doc2: %v", err)
+		}
+		if !strings.Contains(doc1, `"j":"123"`) || !strings.Contains(doc2, `"j":"hello"`) {
+			t.Fatalf("explicit JSON_EXTRACT INSERT into JSON domain lost string provenance: doc1=%s doc2=%s", doc1, doc2)
+		}
 	})
 }

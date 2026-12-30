@@ -2398,6 +2398,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 	}
 	if prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 || journalErr != nil {
+		if errors.Is(prepErr, memtable.ErrCOWCapacity) || errors.Is(journalErr, memtable.ErrCOWCapacity) {
+			c.waveWorkers.ReleaseIdle()
+		}
 		cancelNewlyReserved()
 		failPreLSNFallback()
 		return

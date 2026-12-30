@@ -157,6 +157,17 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			if plan.Reprepare != nil {
 				prepared, prepareErr := plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				if errors.Is(prepareErr, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+					if prepared.State != nil {
+						record := prepared.State.Release()
+						c.semanticMu.Lock()
+						c.enqueueSemanticLocked(record)
+						c.semanticMu.Unlock()
+						c.wakeSemanticCleanup()
+						prepared = backenddb.NativeFinalizedPublication{}
+					}
+					prepared, prepareErr = plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				}
 				plan.State, plan.Projections = prepared.State, prepared.Projections
 				if prepareErr != nil {
 					return prepareErr

@@ -323,6 +323,45 @@ func (p *cowWaveWorkerPool) workerLoop(idx int) {
 	}
 }
 
+// ReleaseIdle stops idle worker goroutines and refunds their retained
+// workersLease while keeping poolLease alive so the pool can lazily restart on
+// a later large wave. It uses TryLock so it never blocks an active wave or
+// deadlocks if invoked re-entrantly.
+func (p *cowWaveWorkerPool) ReleaseIdle() bool {
+	if p == nil || p.closedAtomic.Load() {
+		return false
+	}
+	if !p.runMu.TryLock() {
+		return false
+	}
+	if p.closed || p.stopCh == nil {
+		p.runMu.Unlock()
+		return false
+	}
+	close(p.stopCh)
+	p.wg.Wait()
+	p.stopCh = nil
+	p.doneCh = nil
+	p.workers = nil
+	p.spawned = 0
+	p.spawnedAtomic.Store(0)
+	var (
+		lease    memtable.COWExternalLease
+		hasLease bool
+	)
+	if p.hasWorkersLease {
+		lease = p.workersLease
+		p.workersLease = memtable.COWExternalLease{}
+		p.hasWorkersLease = false
+		hasLease = true
+	}
+	p.runMu.Unlock()
+	if hasLease {
+		lease.Close()
+	}
+	return true
+}
+
 // Close idempotently stops and joins all spawned worker goroutines and refunds
 // any COWBudget leases retained by the pool. Any subsequent Run calls execute
 // synchronously on the caller goroutine.

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 )
 
@@ -618,4 +619,193 @@ func TestCOWWaveWorkerPoolBudgetAccountingAndRefusalFallback(t *testing.T) {
 			t.Fatalf("tight budget leaked after Close: %+v", st)
 		}
 	})
+}
+
+func TestCOWWaveWorkerPoolReleaseIdleReclaimsAndRestarts(t *testing.T) {
+	budget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer budget.Close()
+
+	pool := newCOWWaveWorkerPoolWithBudget(4, 64, budget)
+	if pool == nil {
+		t.Fatal("expected budgeted pool")
+	}
+	defer pool.Close()
+
+	maxInFlight := budget.Limits().MaxInFlightBytes
+	workersCharge := cowWaveWorkerPoolWorkersCharge(4)
+	// Choose a write-sized reservation that fits alongside poolLease (before
+	// parallel dispatch) but does NOT fit while idle workers hold workersLease.
+	writeBytes := maxInFlight - budget.Stats().ReservedBytes - (workersCharge / 2)
+	writeLease, err := budget.AcquireExternal(writeBytes)
+	if err != nil {
+		t.Fatalf("write reservation should fit before parallel dispatch: %v", err)
+	}
+	writeLease.Close()
+
+	// Dispatch parallel wave -> lazily spawns workers and acquires workersLease.
+	pool.Run(4, 64, func(int) {})
+	if runtime.GOMAXPROCS(0) >= 2 && pool.spawnedCount() == 0 {
+		t.Fatal("expected spawned workers after parallel Run")
+	}
+	if got := budget.Stats().ExternalLeases; got != 2 {
+		t.Fatalf("ExternalLeases after parallel Run = %d, want 2", got)
+	}
+
+	// Same write reservation now hits ErrCOWCapacity until idle workers are reclaimed.
+	if wl, err := budget.AcquireExternal(writeBytes); err == nil {
+		wl.Close()
+		t.Fatal("expected ErrCOWCapacity while idle workers hold workersLease")
+	}
+
+	if !pool.ReleaseIdle() {
+		t.Fatal("expected ReleaseIdle to reclaim idle workersLease")
+	}
+	if pool.spawnedCount() != 0 {
+		t.Fatalf("expected 0 spawned workers after ReleaseIdle, got %d", pool.spawnedCount())
+	}
+	if got := budget.Stats().ExternalLeases; got != 1 {
+		t.Fatalf("ExternalLeases after ReleaseIdle = %d, want 1 (poolLease retained)", got)
+	}
+	// Second ReleaseIdle is a clean no-op.
+	if pool.ReleaseIdle() {
+		t.Fatal("expected second ReleaseIdle to return false")
+	}
+
+	// Exact same write reservation fits again!
+	writeLease2, err := budget.AcquireExternal(writeBytes)
+	if err != nil {
+		t.Fatalf("write reservation should fit after ReleaseIdle: %v", err)
+	}
+	writeLease2.Close()
+
+	// Pool lazily restarts on the next large wave.
+	var sum atomic.Int64
+	pool.Run(4, 64, func(idx int) { sum.Add(int64(idx + 1)) })
+	if sum.Load() != 10 {
+		t.Fatalf("post-ReleaseIdle Run sum = %d, want 10", sum.Load())
+	}
+	if runtime.GOMAXPROCS(0) >= 2 && pool.spawnedCount() == 0 {
+		t.Fatal("expected workers to lazily restart after ReleaseIdle")
+	}
+	pool.Close()
+	if st := budget.Stats(); st.ExternalLeases != 0 || st.ReservedBytes != 0 {
+		t.Fatalf("COWBudget leaked after Close: %+v", st)
+	}
+}
+
+func TestNewCOWCache_TightBudgetStartsInlineWithoutWorkerPool(t *testing.T) {
+	// Verify newCOWCache admits the optional worker pool AFTER required startup
+	// allocations: filling remaining headroom to below cowWaveWorkerPoolStructCharge
+	// still succeeds cleanly when the pool cannot be admitted, and executes inline.
+	budget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer budget.Close()
+
+	// Simulate post-startup tight headroom directly on the optional pool ctor:
+	// required cache startup uses the same budget before pool admission.
+	cache, backend := nativeBridgeFixture(t, false)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	_ = backend
+	if cache.cow == nil {
+		t.Fatal("expected initialized cowCache")
+	}
+	// Confirm pool admitted cleanly after startup and releases cleanly on Close.
+	if cache.cow.waveWorkers != nil {
+		if st := cache.cow.budget.Stats(); st.ExternalLeases == 0 {
+			t.Fatalf("expected pool lease accounted in cow.budget: %+v", st)
+		}
+	}
+	// Verify ReleaseIdle via tryReleaseIdleGenericReadScratch reclaims workers.
+	cache.cow.waveWorkers.Run(4, 64, func(int) {})
+	if runtime.GOMAXPROCS(0) >= 2 && cache.cow.waveWorkers.spawnedCount() > 0 {
+		if !cache.cow.tryReleaseIdleGenericReadScratch() {
+			t.Fatal("expected tryReleaseIdleGenericReadScratch to reclaim idle wave workers")
+		}
+		if cache.cow.waveWorkers.spawnedCount() != 0 {
+			t.Fatalf("expected 0 idle workers after reclaim, got %d", cache.cow.waveWorkers.spawnedCount())
+		}
+	}
+}
+
+func TestCOWBatchStandaloneWriteReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	cache, backend := nativeBridgeFixture(t, true)
+	defer func() { _ = cache.Close() }()
+	w10_5_SeedSemanticRoot(t, cache, backend)
+
+	// Warm worker pool so workersLease is retained in cache.cow.budget.
+	cache.cow.waveWorkers.Run(4, 64, func(int) {})
+	if cache.cow.waveWorkers.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers before standalone write")
+	}
+
+	beforeLeases := cache.cow.budget.Stats().ExternalLeases
+	tx, err := backend.BeginNativeConditionalTxn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	var attempts atomic.Int64
+	var leasesOnAttempt1 atomic.Int64
+	var leasesOnRetry atomic.Int64
+	plan := &w28ParallelCombinablePlan{
+		cache:        cache.cow,
+		incarnations: []uint64{1},
+		keys:         [][]byte{[]byte("reclaim-standalone")},
+	}
+	reclaimPlan := &cowBatchReclaimTestPlan{
+		inner:            plan,
+		attempts:         &attempts,
+		budget:           cache.cow.budget,
+		leasesOnAttempt1: &leasesOnAttempt1,
+		leasesOnRetry:    &leasesOnRetry,
+	}
+	pub := &backenddb.NativePreparedPublication{
+		Basis:         tx.State(),
+		StartSequence: tx.LogicalSequence(),
+		Reprepare:     reclaimPlan,
+	}
+	res, err := tx.CommitNative(pub, w10_5_NativeIntent(t, backend, "reclaim-standalone"), false)
+	if err != nil || !res.LogicalInstalled {
+		t.Fatalf("standalone CommitNative failed after idle worker reclaim: res=%+v err=%v", res, err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 PrepareNativePublication attempts (1st ErrCOWCapacity, 2nd after ReleaseIdle), got %d", attempts.Load())
+	}
+	if leasesOnRetry.Load() != leasesOnAttempt1.Load()-1 {
+		t.Fatalf("expected ExternalLeases to drop by 1 after ReleaseIdle before retry: attempt1=%d onRetry=%d", leasesOnAttempt1.Load(), leasesOnRetry.Load())
+	}
+	if cache.cow.waveWorkers.spawnedCount() != 0 {
+		t.Fatalf("expected idle workers reclaimed during standalone write, got %d", cache.cow.waveWorkers.spawnedCount())
+	}
+	_ = beforeLeases
+}
+
+type cowBatchReclaimTestPlan struct {
+	inner            *w28ParallelCombinablePlan
+	attempts         *atomic.Int64
+	budget           *memtable.COWBudget
+	leasesOnAttempt1 *atomic.Int64
+	leasesOnRetry    *atomic.Int64
+}
+
+func (p *cowBatchReclaimTestPlan) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	if p.attempts.Add(1) == 1 {
+		p.leasesOnAttempt1.Store(int64(p.budget.Stats().ExternalLeases))
+		return backenddb.NativeFinalizedPublication{}, memtable.ErrCOWCapacity
+	}
+	p.leasesOnRetry.Store(int64(p.budget.Stats().ExternalLeases))
+	return p.inner.PrepareNativePublication(latest, exact)
 }

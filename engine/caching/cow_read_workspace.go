@@ -201,6 +201,9 @@ func (c *cowCache) tryReleaseIdleGenericReadScratch() bool {
 			slot.mu.Unlock()
 		}
 	}
+	if c.waveWorkers.ReleaseIdle() {
+		released = true
+	}
 	return released
 }
 

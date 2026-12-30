@@ -2,6 +2,7 @@ package caching
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -732,7 +733,7 @@ func newCOWCacheMode(provider backendSnapshotProvider, shards int, limits memtab
 		}
 		return nil, joinCOWCleanupError(err, cleanupErr)
 	}
-	c := &cowCache{ordered: ordered, budget: budget, maintenance: maintenance, writers: make([]*memtable.COWWriter, shards), successors: make([]cowRawSuccessor, shards), lease: cacheLease, closeRetired: make([]memtable.COWRetirement, shards), pointStaging: newCOWPointStaging(shards), waveWorkers: newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, budget)}
+	c := &cowCache{ordered: ordered, budget: budget, maintenance: maintenance, writers: make([]*memtable.COWWriter, shards), successors: make([]cowRawSuccessor, shards), lease: cacheLease, closeRetired: make([]memtable.COWRetirement, shards), pointStaging: newCOWPointStaging(shards)}
 	c.semanticCond.L = &c.semanticMu
 	cut := &cowReadCut{basis: admitted, lease: cutLease, cache: c}
 	cut.refs.Store(1)
@@ -793,6 +794,10 @@ func newCOWCacheMode(provider backendSnapshotProvider, shards int, limits memtab
 		return nil, err
 	}
 	cut.buildDomains()
+	// Admit the optional wave worker pool only after all required startup
+	// allocations and metadata producer activation have succeeded so it can
+	// never starve startup capacity or leak on startup failure.
+	c.waveWorkers = newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, budget)
 	c.activeCuts.Store(1)
 	c.cut = cut
 	c.liveCut.Store(cut)
@@ -1105,6 +1110,9 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 			}
 		}
 		staged, err := c.writers[i].Prepare(groups[i], opts[i])
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+			staged, err = c.writers[i].Prepare(groups[i], opts[i])
+		}
 		if err != nil {
 			p.cancel()
 			return p, err

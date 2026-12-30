@@ -1913,6 +1913,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	closeStageWrapperRoot()
 	releaseRoot()
 	closeStagingRootHandle()
+	type orphanQuarantineWrapper struct {
+		dir  string
+		info os.FileInfo
+	}
 	var (
 		cleanupMu          sync.Mutex
 		dirRemoved         bool
@@ -1921,17 +1925,18 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		reapDir            string
 		reapEntry          string
 		reapDirInfo        os.FileInfo
+		orphanWrappers     []orphanQuarantineWrapper
 	)
 	lockPath := stageOwnerLockPath(stageRootDir)
 	cleanupWithCtx := func(cleanCtx context.Context) {
 		var reportErr error
 		cleanupMu.Lock()
-		if handedOffToSweeper || (dirRemoved && lockRemoved && reapDir == "") {
+		if handedOffToSweeper || (dirRemoved && lockRemoved && reapDir == "" && len(orphanWrappers) == 0) {
 			cleanupMu.Unlock()
 			return
 		}
 		finishCleanupLocked := func(err error) {
-			done := dirRemoved && lockRemoved && reapDir == ""
+			done := dirRemoved && lockRemoved && reapDir == "" && len(orphanWrappers) == 0
 			if done {
 				unlockStage()
 			} else if opts.OnCleanupError == nil && hasSiblingLock {
@@ -1943,6 +1948,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				opts.OnCleanupError(err)
 			}
 		}
+		priorOrphans := len(orphanWrappers)
 		if !dirRemoved {
 			var releaseRootCleanup func()
 			if hasSiblingLock {
@@ -1991,6 +1997,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			reapDir = res.reapDir
 			reapEntry = res.reapEntry
 			reapDirInfo = res.reapDirInfo
+			if res.orphanWrapperDir != "" {
+				orphanWrappers = append(orphanWrappers, orphanQuarantineWrapper{
+					dir:  res.orphanWrapperDir,
+					info: res.orphanWrapperInfo,
+				})
+			}
 			if rmErr != nil {
 				if res.removed || res.absent {
 					// Stage directory is gone; record whether owner lock is
@@ -2069,6 +2081,41 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				reapDirInfo = nil
 			}
 		}
+		if priorOrphans > 0 {
+			var releaseRootOrphans func()
+			var rootOrphanErr error
+			if hasSiblingLock {
+				var (
+					rel func()
+					acq bool
+				)
+				if cleanCtx.Err() != nil {
+					rel, acq, rootOrphanErr = tryAcquireStagingRootLockShared(lockRoot)
+					if rootOrphanErr == nil && !acq {
+						rootOrphanErr = cleanCtx.Err()
+					}
+				} else {
+					rel, _, rootOrphanErr = acquireStagingRootLock(cleanCtx, lockRoot, false)
+				}
+				releaseRootOrphans = rel
+			}
+			if rootOrphanErr != nil {
+				reportErr = errors.Join(reportErr, rootOrphanErr)
+			} else {
+				remaining := make([]orphanQuarantineWrapper, 0, len(orphanWrappers))
+				for _, w := range orphanWrappers[:priorOrphans] {
+					if rmWrapErr := removeQuarantineWrapperAndOwner(w.dir, w.info); rmWrapErr != nil {
+						reportErr = errors.Join(reportErr, rmWrapErr)
+						remaining = append(remaining, w)
+					}
+				}
+				remaining = append(remaining, orphanWrappers[priorOrphans:]...)
+				orphanWrappers = remaining
+				if releaseRootOrphans != nil {
+					releaseRootOrphans()
+				}
+			}
+		}
 		finishCleanupLocked(reportErr)
 	}
 	stageCleanup := func() { cleanupWithCtx(context.Background()) }
@@ -2084,7 +2131,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		closeStageDirRoot()
 		cleanupWithCtx(ctx)
 		cleanupMu.Lock()
-		stillDirty := !(dirRemoved && lockRemoved && reapDir == "")
+		stillDirty := !(dirRemoved && lockRemoved && reapDir == "" && len(orphanWrappers) == 0)
 		cleanupMu.Unlock()
 		if stillDirty && !hasSiblingLock {
 			return stageCleanup

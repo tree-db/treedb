@@ -230,13 +230,20 @@ func verifyStageDirNonceRoot(root *os.Root, expectedNonce string) (stageNonceSta
 }
 
 type stageCleanupResult struct {
-	removed     bool
-	absent      bool
-	lockRemoved bool
-	reapDir     string
-	reapEntry   string
-	reapDirInfo os.FileInfo
+	removed           bool
+	absent            bool
+	lockRemoved       bool
+	reapDir           string
+	reapEntry         string
+	reapDirInfo       os.FileInfo
+	orphanWrapperDir  string
+	orphanWrapperInfo os.FileInfo
 }
+
+var (
+	removeQuarantineWrapperOtherFunc = removeQuarantineWrapperAndOwnerDefault
+	renameStageOtherFunc             = os.Rename
+)
 
 func sameQuarantineWrapper(reapDir string, expectedReapInfo os.FileInfo) bool {
 	if reapDir == "" {
@@ -253,6 +260,10 @@ func sameQuarantineWrapper(reapDir string, expectedReapInfo os.FileInfo) bool {
 }
 
 func removeQuarantineWrapperAndOwner(reapDir string, expectedReapInfo os.FileInfo) error {
+	return removeQuarantineWrapperOtherFunc(reapDir, expectedReapInfo)
+}
+
+func removeQuarantineWrapperAndOwnerDefault(reapDir string, expectedReapInfo os.FileInfo) error {
 	if reapDir == "" {
 		return nil
 	}
@@ -320,6 +331,36 @@ func sweepOrphanedStageOwnerLockInRootUnix(*os.Root, string, string) (bool, erro
 }
 
 func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, existingReapDirInfo os.FileInfo, removeOwnerLock func() error) (stageCleanupResult, error) {
+	finishQuarantined := func(stageRemoved bool, curReapDir, curReapEntry string, curReapDirInfo os.FileInfo) (stageCleanupResult, error) {
+		if removeOwnerLock != nil {
+			if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+				return stageCleanupResult{
+					removed:     stageRemoved,
+					absent:      !stageRemoved,
+					lockRemoved: false,
+					reapDir:     curReapDir,
+					reapEntry:   curReapEntry,
+					reapDirInfo: curReapDirInfo,
+				}, lockErr
+			}
+		}
+		if rmWrapErr := removeQuarantineWrapperOtherFunc(curReapDir, curReapDirInfo); rmWrapErr != nil {
+			return stageCleanupResult{
+				removed:     stageRemoved,
+				absent:      !stageRemoved,
+				lockRemoved: true,
+				reapDir:     curReapDir,
+				reapEntry:   curReapEntry,
+				reapDirInfo: curReapDirInfo,
+			}, rmWrapErr
+		}
+		return stageCleanupResult{
+			removed:     stageRemoved,
+			absent:      !stageRemoved,
+			lockRemoved: true,
+		}, nil
+	}
+
 	targetDir := stageDir
 	reapDir := existingReapDir
 	reapEntry := existingReapEntry
@@ -345,13 +386,7 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if linfo, err := os.Lstat(targetDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if existingReapDir != "" {
-				if removeOwnerLock != nil {
-					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-					}
-				}
-				removeQuarantineWrapperAndOwner(existingReapDir, reapDirInfo)
-				return stageCleanupResult{absent: true, lockRemoved: true}, nil
+				return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
 			}
 			return stageCleanupResult{absent: true}, nil
 		}
@@ -363,13 +398,7 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if existingReapDir != "" {
-				if removeOwnerLock != nil {
-					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-					}
-				}
-				removeQuarantineWrapperAndOwner(existingReapDir, reapDirInfo)
-				return stageCleanupResult{absent: true, lockRemoved: true}, nil
+				return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
 			}
 			return stageCleanupResult{absent: true}, nil
 		}
@@ -379,6 +408,10 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	openedInfo, err := root.Stat(".")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			_ = root.Close()
+			if existingReapDir != "" {
+				return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
+			}
 			return stageCleanupResult{absent: true}, nil
 		}
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
@@ -411,13 +444,7 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if existingReapDir != "" && existingReapEntry != "" {
 		if curInfo, statErr := os.Lstat(targetDir); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				if removeOwnerLock != nil {
-					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-					}
-				}
-				removeQuarantineWrapperAndOwner(existingReapDir, reapDirInfo)
-				return stageCleanupResult{lockRemoved: true}, nil
+				return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
 			}
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, statErr
 		} else if !curInfo.IsDir() || !os.SameFile(curInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(curInfo, expectedInfo)) {
@@ -425,23 +452,11 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		}
 		if err := os.Remove(targetDir); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				if removeOwnerLock != nil {
-					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-					}
-				}
-				removeQuarantineWrapperAndOwner(existingReapDir, reapDirInfo)
-				return stageCleanupResult{lockRemoved: true}, nil
+				return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
 			}
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
 		}
-		if removeOwnerLock != nil {
-			if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-				return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-			}
-		}
-		removeQuarantineWrapperAndOwner(existingReapDir, reapDirInfo)
-		return stageCleanupResult{removed: true, lockRemoved: true}, nil
+		return finishQuarantined(true, reapDir, reapEntry, reapDirInfo)
 	}
 	if expectedInfo != nil {
 		curInfo, statErr := os.Lstat(stageDir)
@@ -463,15 +478,33 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	_ = os.Chmod(reapDir, 0o700)
 	reapDirInfo, err = os.Lstat(reapDir)
 	if err != nil {
-		_ = os.Remove(reapDir)
+		if rmErr := os.Remove(reapDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return stageCleanupResult{orphanWrapperDir: reapDir}, errors.Join(err, rmErr)
+		}
 		return stageCleanupResult{}, err
 	}
 	reapEntry = "stage"
 	movedPath := filepath.Join(reapDir, reapEntry)
-	if err := os.Rename(stageDir, movedPath); err != nil {
-		removeQuarantineWrapperAndOwner(reapDir, reapDirInfo)
+	if err := renameStageOtherFunc(stageDir, movedPath); err != nil {
+		rmWrapErr := removeQuarantineWrapperOtherFunc(reapDir, reapDirInfo)
 		if errors.Is(err, os.ErrNotExist) {
-			return stageCleanupResult{absent: true}, nil
+			if _, stErr := os.Lstat(stageDir); errors.Is(stErr, os.ErrNotExist) {
+				if rmWrapErr != nil {
+					return stageCleanupResult{
+						absent:      true,
+						reapDir:     reapDir,
+						reapEntry:   reapEntry,
+						reapDirInfo: reapDirInfo,
+					}, rmWrapErr
+				}
+				return stageCleanupResult{absent: true}, nil
+			}
+		}
+		if rmWrapErr != nil {
+			return stageCleanupResult{
+				orphanWrapperDir:  reapDir,
+				orphanWrapperInfo: reapDirInfo,
+			}, errors.Join(err, rmWrapErr)
 		}
 		return stageCleanupResult{}, err
 	}
@@ -494,23 +527,11 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	}
 	if err := os.Remove(movedPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if removeOwnerLock != nil {
-				if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-					return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-				}
-			}
-			removeQuarantineWrapperAndOwner(reapDir, reapDirInfo)
-			return stageCleanupResult{lockRemoved: true}, nil
+			return finishQuarantined(false, reapDir, reapEntry, reapDirInfo)
 		}
 		// Never plain-rename back over a possible replacement at stageDir;
 		// retain the quarantine location so retryable cleanup() finishes it.
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
 	}
-	if removeOwnerLock != nil {
-		if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
-			return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, lockErr
-		}
-	}
-	removeQuarantineWrapperAndOwner(reapDir, reapDirInfo)
-	return stageCleanupResult{removed: true, lockRemoved: true}, nil
+	return finishQuarantined(true, reapDir, reapEntry, reapDirInfo)
 }

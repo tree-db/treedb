@@ -35,14 +35,15 @@ var (
 	removeQuarantineOwnerAtFunc = func(parentFD int, name string) error {
 		return unix.Unlinkat(parentFD, name, 0)
 	}
-	renameatNoReplaceFunc     = renameatNoReplace
-	syncDirFDFunc             = syncDirFD
-	readQuarantineOwnerAtFunc = readOptionalRegularFileAt
-	beforeFinalReapMove       func(parentFD int, base string)
-	afterFinalReapMove        func(parentFD int, base string)
-	beforePendingReapMove     func(parentFD int, pendingBase string)
-	errOptionalFileNotRegular = errors.New("objstore: file is not a regular file")
-	errOptionalFileOversized  = errors.New("objstore: file exceeds maximum size")
+	renameStageToQuarantineAtFunc = unix.Renameat
+	renameatNoReplaceFunc         = renameatNoReplace
+	syncDirFDFunc                 = syncDirFD
+	readQuarantineOwnerAtFunc     = readOptionalRegularFileAt
+	beforeFinalReapMove           func(parentFD int, base string)
+	afterFinalReapMove            func(parentFD int, base string)
+	beforePendingReapMove         func(parentFD int, pendingBase string)
+	errOptionalFileNotRegular     = errors.New("objstore: file is not a regular file")
+	errOptionalFileOversized      = errors.New("objstore: file exceeds maximum size")
 )
 
 func checkSnapshotStagingPlatformSupported() error {
@@ -1063,12 +1064,14 @@ func restoreStageDirNonceFD(dirFD int, nonce string) error {
 }
 
 type stageCleanupResult struct {
-	removed     bool
-	absent      bool
-	lockRemoved bool
-	reapDir     string
-	reapEntry   string
-	reapDirInfo os.FileInfo
+	removed           bool
+	absent            bool
+	lockRemoved       bool
+	reapDir           string
+	reapEntry         string
+	reapDirInfo       os.FileInfo
+	orphanWrapperDir  string
+	orphanWrapperInfo os.FileInfo
 }
 
 func sameQuarantineWrapper(reapDir string, expectedReapInfo os.FileInfo) bool {
@@ -1438,7 +1441,12 @@ func removeStageDirContentsThenDirAtFD(parentFD int, parentPath, base, stageDir 
 			nonce:     expectedNonce,
 		}
 		if err := writeStageReapOwnerAt(parentFD, reapDirName, rec); err != nil {
-			_ = cleanupReapDir(false)
+			if rmWrapErr := cleanupReapDir(false); rmWrapErr != nil {
+				return stageCleanupResult{
+					orphanWrapperDir:  reapDirPath,
+					orphanWrapperInfo: reapDirInfo,
+				}, errors.Join(err, rmWrapErr)
+			}
 			return stageCleanupResult{}, err
 		}
 		ownerWritten = true
@@ -1446,7 +1454,7 @@ func removeStageDirContentsThenDirAtFD(parentFD int, parentPath, base, stageDir 
 	if beforeFinalReapMove != nil {
 		beforeFinalReapMove(parentFD, base)
 	}
-	if err := unix.Renameat(parentFD, base, reapFD, "stage"); err != nil {
+	if err := renameStageToQuarantineAtFunc(parentFD, base, reapFD, "stage"); err != nil {
 		rmWrapErr := cleanupReapDir(ownerWritten)
 		if errors.Is(err, unix.ENOENT) {
 			// Distinguish the stage disappearing from the quarantine wrapper vanishing.
@@ -1463,7 +1471,13 @@ func removeStageDirContentsThenDirAtFD(parentFD int, parentPath, base, stageDir 
 				return stageCleanupResult{absent: true}, nil
 			}
 		}
-		return stageCleanupResult{}, errors.Join(err, rmWrapErr)
+		if rmWrapErr != nil {
+			return stageCleanupResult{
+				orphanWrapperDir:  reapDirPath,
+				orphanWrapperInfo: reapDirInfo,
+			}, errors.Join(err, rmWrapErr)
+		}
+		return stageCleanupResult{}, err
 	}
 	if afterFinalReapMove != nil {
 		afterFinalReapMove(parentFD, base)

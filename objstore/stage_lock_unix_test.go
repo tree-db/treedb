@@ -4825,3 +4825,88 @@ func TestSweepOrphanedQuarantineOwnerAndUnlinkErrorPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestStageSnapshot_OrphanWrapperRetainedAndRetriedOnRenameAndWrapperFailure(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	var cleanupErrs []error
+	// Use os.TempDir() (lockless stage) so retry cleanup is solely responsible
+	// for reclaiming both the stage directory and any orphaned quarantine wrapper.
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: os.TempDir(),
+		LiveDB:      d,
+		OnCleanupError: func(e error) {
+			cleanupErrs = append(cleanupErrs, e)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	resolvedTmp, err := canonicalizeStagingRoot(os.TempDir())
+	if err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+
+	origRename := renameStageToQuarantineAtFunc
+	origRmWrap := removeQuarantineWrapperAtFunc
+	t.Cleanup(func() {
+		renameStageToQuarantineAtFunc = origRename
+		removeQuarantineWrapperAtFunc = origRmWrap
+	})
+
+	renameErr := errors.New("injected quarantine rename failure")
+	wrapErr := errors.New("injected orphan wrapper rmdir failure")
+	failRename := true
+	failOrphanWrap := true
+	var orphanWrapBase string
+
+	renameStageToQuarantineAtFunc = func(olddirfd int, oldpath string, newdirfd int, newpath string) error {
+		if failRename {
+			failRename = false
+			return renameErr
+		}
+		return origRename(olddirfd, oldpath, newdirfd, newpath)
+	}
+	removeQuarantineWrapperAtFunc = func(parentFD int, name string) error {
+		if failOrphanWrap {
+			failOrphanWrap = false
+			orphanWrapBase = name
+			return wrapErr
+		}
+		return origRmWrap(parentFD, name)
+	}
+
+	// First cleanup fails rename AND wrapper removal: stage remains pending and
+	// the orphaned quarantine wrapper is retained separately.
+	cleanup()
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], renameErr) || !errors.Is(cleanupErrs[0], wrapErr) {
+		t.Fatalf("expected joined rename+wrapper errors on first cleanup, got %v", cleanupErrs)
+	}
+	if orphanWrapBase == "" {
+		t.Fatal("expected injected orphan wrapper rmdir hook to fire")
+	}
+	orphanWrapPath := filepath.Join(resolvedTmp, orphanWrapBase)
+	if _, statErr := os.Lstat(staged); statErr != nil {
+		t.Fatalf("expected stage dir %q still present after rename failure, statErr=%v", staged, statErr)
+	}
+	if _, statErr := os.Lstat(orphanWrapPath); statErr != nil {
+		t.Fatalf("expected orphaned wrapper %q still present before retry, statErr=%v", orphanWrapPath, statErr)
+	}
+
+	// Second cleanup removes the stage AND retries the orphaned wrapper,
+	// removing both cleanly with zero errors.
+	cleanup()
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected second cleanup to succeed without additional errors, got %v", cleanupErrs)
+	}
+	if _, statErr := os.Lstat(staged); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stage dir %q removed on retry, statErr=%v", staged, statErr)
+	}
+	if _, statErr := os.Lstat(orphanWrapPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphaned wrapper %q removed on retry, statErr=%v", orphanWrapPath, statErr)
+	}
+}

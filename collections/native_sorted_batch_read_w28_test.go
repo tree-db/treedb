@@ -734,6 +734,138 @@ func TestSortedBatch_ReviewFixes(t *testing.T) {
 			t.Fatalf("saw=%d want %d", saw, total)
 		}
 	})
+
+	t.Run("rls_denied_and_error_leave_caller_dst_untouched", func(t *testing.T) {
+		_, _, col, ids, expected := openSortedBatchFixture(t, DocumentFormatJSON, 16, false, 0)
+		sentinelErr := errors.New("rls predicate boom")
+		var failRLS atomic.Bool
+		col.SetRLSPolicy(RLSPolicy{
+			Enabled: true,
+			ReadPredicate: func(_ context.Context, p Principal, doc []byte) (bool, error) {
+				if failRLS.Load() {
+					return false, sentinelErr
+				}
+				return p.TenantID == "allow" && bytes.Contains(doc, []byte(`"id":0,`)), nil
+			},
+		})
+		sentinel := bytes.Repeat([]byte{0xA5}, 256)
+
+		// Denied reads must not write document bytes into caller-owned dst.
+		denyCtx := WithPrincipal(context.Background(), Principal{TenantID: "deny"})
+		denyView, err := col.OpenCollectionReadViewContext(denyCtx)
+		if err != nil {
+			t.Fatalf("OpenCollectionReadViewContext(deny): %v", err)
+		}
+		defer func() { _ = denyView.Close() }()
+		denyDst := append([]byte(nil), sentinel...)
+		if err := denyView.VisitSortedBatch(ids[:4], denyDst[:0], func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+			if found || len(doc) != 0 {
+				return fmt.Errorf("denied row %d leaked: found=%v doc=%q", idx, found, doc)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("VisitSortedBatch(deny): %v", err)
+		}
+		if !bytes.Equal(denyDst, sentinel) {
+			t.Fatalf("denied VisitSortedBatch mutated caller dst backing array: got=%x", denyDst[:32])
+		}
+
+		// RLS errors must also leave caller-owned dst untouched.
+		failRLS.Store(true)
+		errDst := append([]byte(nil), sentinel...)
+		err = denyView.VisitSortedBatch(ids[:4], errDst[:0], func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+			return fmt.Errorf("unexpected visit on RLS error: idx=%d", idx)
+		})
+		if !errors.Is(err, sentinelErr) {
+			t.Fatalf("expected %v on RLS error, got %v", sentinelErr, err)
+		}
+		if !bytes.Equal(errDst, sentinel) {
+			t.Fatalf("errored VisitSortedBatch mutated caller dst backing array: got=%x", errDst[:32])
+		}
+		failRLS.Store(false)
+
+		// Allowed read copies only the allowed document into caller dst.
+		allowCtx := WithPrincipal(context.Background(), Principal{TenantID: "allow"})
+		allowView, err := col.OpenCollectionReadViewContext(allowCtx)
+		if err != nil {
+			t.Fatalf("OpenCollectionReadViewContext(allow): %v", err)
+		}
+		defer func() { _ = allowView.Close() }()
+		allowDst := append([]byte(nil), sentinel...)
+		var allowedCount int
+		if err := allowView.VisitSortedBatch(ids[:4], allowDst[:0], func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+			if idx == 0 {
+				if !found || !bytes.Equal(doc, expected[string(ids[0])]) {
+					return fmt.Errorf("allowed row 0 mismatch: found=%v doc=%q", found, doc)
+				}
+				allowedCount++
+			} else if found || len(doc) != 0 {
+				return fmt.Errorf("non-matching row %d leaked: found=%v doc=%q", idx, found, doc)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("VisitSortedBatch(allow): %v", err)
+		}
+		if allowedCount != 1 {
+			t.Fatalf("allowedCount=%d want 1", allowedCount)
+		}
+	})
+
+	t.Run("precanceled_ctx_on_inline_paths", func(t *testing.T) {
+		_, mgr, col, ids, _ := openSortedBatchFixture(t, DocumentFormatJSON, 300, false, 0)
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		defer func() { _ = view.Close() }()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// CollectionReadView inline path with pre-canceled ctx must not invoke workerFn.
+		called := false
+		err = view.RunSortedBatchRanges(canceledCtx, ids[:16], 1, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, DocumentFormat, bool) error) error) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || called {
+			t.Fatalf("readView pre-canceled inline: err=%v called=%v, want context.Canceled and called=false", err, called)
+		}
+
+		// Transaction inline path (staged-created collection) with pre-canceled ctx.
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+		if err := tx.StageCreateCollection(CollectionMeta{Name: "staged_inline_cancel"}); err != nil {
+			t.Fatalf("StageCreateCollection(staged): %v", err)
+		}
+		called = false
+		err = tx.RunSortedBatchRanges(canceledCtx, "staged_inline_cancel", ids[:16], 1, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || called {
+			t.Fatalf("tx pre-canceled inline: err=%v called=%v, want context.Canceled and called=false", err, called)
+		}
+
+		// Mid-batch cancellation on CollectionReadView inline path polls ctx.Err().
+		midCtx, midCancel := context.WithCancel(context.Background())
+		visited := 0
+		err = view.RunSortedBatchRanges(midCtx, ids[:300], 1, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, DocumentFormat, bool) error) error) error {
+			return readSub(nil, func(localIdx int, id, doc []byte, format DocumentFormat, found bool) error {
+				visited++
+				if localIdx == 0 {
+					midCancel()
+				}
+				return nil
+			})
+		})
+		if !errors.Is(err, context.Canceled) || visited >= 300 {
+			t.Fatalf("readView mid-batch cancel: err=%v visited=%d, want context.Canceled and visited<300", err, visited)
+		}
+	})
 }
 
 func BenchmarkSortedBatchRead(b *testing.B) {

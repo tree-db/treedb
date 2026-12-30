@@ -90,7 +90,18 @@ func (v *CollectionReadView) VisitSortedBatch(
 	if !v.rlsEnforce {
 		return ErrRLSMissingPrincipal
 	}
-	return v.visitSortedBatchUnchecked(ids, dst, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+	var (
+		useDst  = dst != nil
+		curDst  = dst
+		privDst []byte
+	)
+	if useDst {
+		// Read into private scratch and copy into caller's dst only after
+		// CheckRLSRead allows the document so denied/errored bytes never leak
+		// into caller-owned memory.
+		privDst = make([]byte, 0, 256)
+	}
+	return v.visitSortedBatchUnchecked(ids, privDst, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
 		if !found {
 			return visit(idx, id, nil, format, false)
 		}
@@ -101,7 +112,17 @@ func (v *CollectionReadView) VisitSortedBatch(
 		if !allowed {
 			return visit(idx, id, nil, format, false)
 		}
-		return visit(idx, id, doc, format, true)
+		out := doc
+		if useDst {
+			out = append(curDst[:0], doc...)
+			if out == nil {
+				out = []byte{}
+			}
+			if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+				curDst = out[:0]
+			}
+		}
+		return visit(idx, id, out, format, true)
 	})
 }
 
@@ -154,9 +175,22 @@ func (v *CollectionReadView) RunSortedBatchRanges(
 	if len(ids) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if workers <= 1 || v == nil || v.nativeRead == nil || v.rlsEnforce {
 		return workerFn(0, 0, len(ids), func(dst []byte, visit func(localIdx int, id, doc []byte, format DocumentFormat, found bool) error) error {
-			return v.VisitSortedBatch(ids, dst, visit)
+			return v.VisitSortedBatch(ids, dst, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+				if idx&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				return visit(idx, id, doc, format, found)
+			})
 		})
 	}
 	if v.closed {
@@ -310,6 +344,12 @@ func (tx *Transaction) RunSortedBatchRanges(
 	if len(ids) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -336,6 +376,11 @@ func (tx *Transaction) RunSortedBatchRanges(
 		return workerFn(0, 0, len(ids), func(dst []byte, visit func(localIdx int, id, doc []byte, found bool) error) error {
 			curDst := dst
 			for i, id := range ids {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				if overlay != nil {
 					switch overlay[i].kind {
 					case txnOverlayDelete:

@@ -678,7 +678,8 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	if !ok {
 		return
 	}
-	if _, hit := globalColumnPartHeaderCache.get(hk); !hit {
+	cachedSnap, hit := globalColumnPartHeaderCache.get(hk)
+	if !hit {
 		return
 	}
 	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref, true)
@@ -694,7 +695,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	}
 
 	var rangesBuf [24]columnAssetByteRange
-	ranges := collectColumnPartStage2PrefetchRanges(
+	ranges := collectColumnPartStage2PrefetchRangesWithCachedHeader(
 		specRC,
 		ref,
 		pview,
@@ -703,6 +704,8 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 		p.budget.perPartCapBytes,
 		p.cleanRootDir,
 		p.allowHeaderCache,
+		&cachedSnap,
+		true,
 		rangesBuf[:0],
 	)
 	if len(ranges) == 0 {
@@ -2223,40 +2226,43 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				})
 			}
 		}
-		extractSegmentGroup := func(grp segmentGroup, rawScratch []byte) ([]byte, bool) {
+		extractSegmentGroup := func(grp segmentGroup) bool {
 			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
 			if rcErr != nil {
 				setErr(rcErr)
-				return rawScratch, false
+				return false
 			}
 			rc.returnViews = true
 			defer func() { _ = rc.close() }()
 
+			// Keep rawScratch strictly scoped to this segment cache because
+			// ReadAt fallbacks can alias rc.scratch, which rc.close returns to
+			// the shared pool.
+			var rawScratch []byte
 			for mi := grp.start; mi < grp.end; mi++ {
 				if cancelFlag.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
 						setErr(ctx.Err())
 					}
-					return rawScratch, false
+					return false
 				}
 				partIdx := missingIndices[mi]
 				ref := view.TypedColumnPartRefs[partIdx].Ref
 				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
 				if extractErr != nil {
 					setErr(extractErr)
-					return nextScratch, false
+					return false
 				}
 				rawScratch = nextScratch
 				if !chargeExtractedPart(&ep) {
 					cancelFlag.Store(true)
-					return rawScratch, false
+					return false
 				}
 				extracted[partIdx] = ep
 			}
-			return rawScratch, true
+			return true
 		}
 		extractWorker := func() {
-			var rawScratch []byte
 			for {
 				if cancelFlag.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
@@ -2268,9 +2274,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				if gi >= len(groups) {
 					return
 				}
-				var ok bool
-				rawScratch, ok = extractSegmentGroup(groups[gi], rawScratch)
-				if !ok {
+				if !extractSegmentGroup(groups[gi]) {
 					return
 				}
 			}
@@ -2288,11 +2292,11 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			}
 			wg.Wait()
 		}
-		if budgetExceeded.Load() {
-			return false, nil
-		}
 		if firstErr != nil {
 			return false, firstErr
+		}
+		if budgetExceeded.Load() {
+			return false, nil
 		}
 	}
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -65,6 +66,46 @@ func formatStageOwnerMarker(info os.FileInfo, nonce string) (string, bool) {
 		return "", false
 	}
 	return header + nonce + "\n", true
+}
+
+// parseStageOwnerMarker strictly parses the exact owner marker produced by
+// formatStageOwnerMarker:
+//
+//	treedb-objstore-stage-v1\n
+//	dir=<uint64>:<uint64>\n
+//	nonce=<32-lowercase-hex>\n
+func parseStageOwnerMarker(raw string) (dev uint64, ino uint64, nonce string, ok bool) {
+	if !strings.HasPrefix(raw, stageOwnerMarkerPrefix) || !strings.HasSuffix(raw, "\n") {
+		return 0, 0, "", false
+	}
+	rest := strings.TrimPrefix(raw, stageOwnerMarkerPrefix)
+	lines := strings.Split(strings.TrimSuffix(rest, "\n"), "\n")
+	if len(lines) != 2 {
+		return 0, 0, "", false
+	}
+	if !strings.HasPrefix(lines[0], "dir=") || !strings.HasPrefix(lines[1], "nonce=") {
+		return 0, 0, "", false
+	}
+	devStr, inoStr, hasColon := strings.Cut(strings.TrimPrefix(lines[0], "dir="), ":")
+	if !hasColon {
+		return 0, 0, "", false
+	}
+	d, err := strconv.ParseUint(devStr, 10, 64)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	i, err := strconv.ParseUint(inoStr, 10, 64)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	n := strings.TrimPrefix(lines[1], "nonce=")
+	if !isValidStageNonce(n) {
+		return 0, 0, "", false
+	}
+	if raw != fmt.Sprintf("%sdir=%d:%d\nnonce=%s\n", stageOwnerMarkerPrefix, d, i, n) {
+		return 0, 0, "", false
+	}
+	return d, i, n, true
 }
 
 func isValidStageNonce(nonce string) bool {
@@ -1145,16 +1186,20 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	return res.removed, err
 }
 
-func removeStageDirContentsThenDirInRoot(stagingRoot *os.Root, stageDir, base string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
+func removeStageDirContentsThenDirStateInRoot(stagingRoot *os.Root, stageDir, base string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (stageCleanupResult, error) {
 	if stagingRoot == nil {
-		return removeStageDirContentsThenDir(stageDir, expectedInfo, expectedNonce, removeOwnerLock)
+		return removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "", nil, removeOwnerLock)
 	}
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
-		return false, err
+		return stageCleanupResult{}, err
 	}
 	defer parentFile.Close()
-	res, rmErr := removeStageDirContentsThenDirAtFD(int(parentFile.Fd()), filepath.Dir(stageDir), base, stageDir, expectedInfo, expectedNonce, removeOwnerLock)
+	return removeStageDirContentsThenDirAtFD(int(parentFile.Fd()), filepath.Dir(stageDir), base, stageDir, expectedInfo, expectedNonce, removeOwnerLock)
+}
+
+func removeStageDirContentsThenDirInRoot(stagingRoot *os.Root, stageDir, base string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
+	res, rmErr := removeStageDirContentsThenDirStateInRoot(stagingRoot, stageDir, base, expectedInfo, expectedNonce, removeOwnerLock)
 	return res.removed, rmErr
 }
 
@@ -1806,46 +1851,48 @@ func sweepQuarantineDirInRootUnix(stagingRootHandle *os.Root, stagingRootPath, r
 
 // publishPendingStageDirInRoot atomically renames an allocated pending stage
 // directory to its final published treedb-snap-* name inside stagingRoot
-// without replacing any existing destination entry.
-func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) error {
+// without replacing any existing destination entry. It reports published=true
+// once the rename has succeeded, even if the subsequent parent-directory Sync
+// returns an error.
+func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) (bool, error) {
 	if stagingRoot == nil {
-		return errors.New("objstore: nil staging root handle")
+		return false, errors.New("objstore: nil staging root handle")
 	}
 	for _, name := range []string{pendingBase, finalBase} {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-			return fmt.Errorf("objstore: invalid stage directory name %q", name)
+			return false, fmt.Errorf("objstore: invalid stage directory name %q", name)
 		}
 	}
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer parentFile.Close()
 	parentFD := int(parentFile.Fd())
 
 	var st unix.Stat_t
 	if err := unix.Fstatat(parentFD, pendingBase, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
+		return false, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || (expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo)) {
-		return fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
+		return false, fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
 	}
 	if err := renameatNoReplace(parentFD, pendingBase, parentFD, finalBase); err != nil {
 		if errors.Is(err, errors.ErrUnsupported) {
 			var dstSt unix.Stat_t
 			if dstErr := unix.Fstatat(parentFD, finalBase, &dstSt, unix.AT_SYMLINK_NOFOLLOW); dstErr == nil {
-				return os.ErrExist
+				return false, os.ErrExist
 			} else if !errors.Is(dstErr, unix.ENOENT) {
-				return dstErr
+				return false, dstErr
 			}
 			if renErr := unix.Renameat(parentFD, pendingBase, parentFD, finalBase); renErr != nil {
-				return renErr
+				return false, renErr
 			}
 		} else {
 			if errors.Is(err, unix.EEXIST) {
-				return &os.PathError{Op: "rename", Path: finalBase, Err: os.ErrExist}
+				return false, &os.PathError{Op: "rename", Path: finalBase, Err: os.ErrExist}
 			}
-			return err
+			return false, err
 		}
 	}
 	if err := parentFile.Sync(); err != nil &&
@@ -1854,21 +1901,34 @@ func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase s
 		!errors.Is(err, syscall.ENOTSUP) &&
 		!errors.Is(err, syscall.EOPNOTSUPP) &&
 		!errors.Is(err, syscall.EBADF) {
-		return err
+		return true, err
 	}
-	return nil
+	return true, nil
 }
 
 // removePendingStageDirInRoot removes an abandoned treedb-snap-pending-*
 // directory strictly inside stagingRoot while the caller holds LOCK_EX on the
-// staging root lock.
-func removePendingStageDirInRoot(stagingRoot *os.Root, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
+// staging root lock. It requires durable two-way ownership evidence (matching
+// unlocked sibling treedb-snap-<id>.lock bound to dev:ino+nonce AND matching
+// .treedb-stage-nonce inside pendingBase) and only removes the known pending
+// scaffold non-recursively (optional empty data/ subdir and nonce file).
+// Unmarked, actively locked, or unexpectedly populated directories are left
+// untouched.
+func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
 	if stagingRoot == nil {
 		return false, errors.New("objstore: nil staging root handle")
 	}
-	if pendingBase == "" || pendingBase == "." || pendingBase == ".." || strings.ContainsAny(pendingBase, "/\\") {
+	if !strings.HasPrefix(pendingBase, snapshotStagePendingDirPrefix) || strings.ContainsAny(pendingBase, "/\\") {
 		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
 	}
+	id := strings.TrimPrefix(pendingBase, snapshotStagePendingDirPrefix)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return false, nil
+	}
+	finalBase := snapshotStageDirPrefix + id
+	lockBase := finalBase + ".lock"
+	lockPath := filepath.Join(stagingRootPath, lockBase)
+
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
 		return false, err
@@ -1883,46 +1943,122 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, pendingBase string, expec
 		}
 		return false, err
 	}
+	defer func() {
+		if dirFD >= 0 {
+			_ = unix.Close(dirFD)
+		}
+	}()
+
 	var st unix.Stat_t
 	if err := unix.Fstat(dirFD, &st); err != nil {
-		_ = unix.Close(dirFD)
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
 		}
 		return false, err
 	}
 	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
-		_ = unix.Close(dirFD)
 		return false, nil
 	}
+
+	// Require durable two-way ownership evidence: unlocked sibling .lock bound
+	// to this directory's exact (dev, ino) AND matching .treedb-stage-nonce.
+	lockNonce, lockInfo, release, locked, _, lockErr := tryLockExistingStageDirForSweepWithIDInRoot(stagingRoot, finalBase, uint64(st.Dev), uint64(st.Ino))
+	if lockErr != nil {
+		return false, lockErr
+	}
+	if !locked {
+		return false, nil
+	}
+	defer release()
+
+	nonceStatus, nonceErr := verifyStageDirNonceFD(dirFD, lockNonce)
+	if nonceErr != nil {
+		return false, nonceErr
+	}
+	if nonceStatus != stageNonceMatch {
+		return false, nil
+	}
+
 	entries, err := readDirNamesFromFD(dirFD)
 	if err != nil {
-		_ = unix.Close(dirFD)
 		return false, err
 	}
+	hasNonce := false
+	hasData := false
 	for _, child := range entries {
-		if err := removeEntryTreeAt(dirFD, child); err != nil {
-			_ = unix.Close(dirFD)
-			return false, err
+		switch child {
+		case stageNonceFileName:
+			hasNonce = true
+		case "data":
+			hasData = true
+		default:
+			// Never delete arbitrary or unexpected entries in a pending dir.
+			return false, nil
 		}
 	}
-	_ = unix.Close(dirFD)
+	if !hasNonce {
+		return false, nil
+	}
+	if hasData {
+		var dataSt unix.Stat_t
+		if err := unix.Fstatat(dirFD, "data", &dataSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if !errors.Is(err, unix.ENOENT) {
+				return false, err
+			}
+		} else {
+			if dataSt.Mode&unix.S_IFMT != unix.S_IFDIR {
+				return false, nil
+			}
+			// Strictly non-recursive: if data/ contains unexpected files, leave
+			// nonce, pendingBase, and lockBase untouched.
+			if rmDataErr := unix.Unlinkat(dirFD, "data", unix.AT_REMOVEDIR); rmDataErr != nil && !errors.Is(rmDataErr, unix.ENOENT) {
+				if errors.Is(rmDataErr, unix.ENOTEMPTY) || errors.Is(rmDataErr, unix.EEXIST) {
+					return false, nil
+				}
+				return false, rmDataErr
+			}
+		}
+	}
+
+	// Re-check that only the nonce file remains before unlinking it.
+	postEntries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		return false, err
+	}
+	if len(postEntries) != 1 || postEntries[0] != stageNonceFileName {
+		return false, nil
+	}
+	if err := unix.Unlinkat(dirFD, stageNonceFileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return false, err
+	}
 
 	var curSt unix.Stat_t
 	if err := unix.Fstatat(parentFD, pendingBase, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
+			_ = unix.Close(dirFD)
+			dirFD = -1
+			if rmLockErr := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+				return false, rmLockErr
+			}
 			return false, nil
 		}
+		_ = restoreStageDirNonceFD(dirFD, lockNonce)
 		return false, err
 	}
 	if curSt.Mode&unix.S_IFMT != unix.S_IFDIR || curSt.Dev != st.Dev || curSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&curSt, expectedInfo)) {
+		_ = restoreStageDirNonceFD(dirFD, lockNonce)
 		return false, nil
 	}
-	if err := unix.Unlinkat(parentFD, pendingBase, unix.AT_REMOVEDIR); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, err
+	if rmErr := removeStageDirAtFunc(parentFD, pendingBase); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
+		// Restore nonce and preserve lockBase so a later sweep still sees
+		// valid two-way ownership.
+		_ = restoreStageDirNonceFD(dirFD, lockNonce)
+		return false, rmErr
+	}
+	_ = unix.Close(dirFD)
+	dirFD = -1
+	if rmLockErr := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+		return true, rmLockErr
 	}
 	return true, nil
 }
@@ -1948,10 +2084,11 @@ func readQuarantineStageBaseInRootUnix(stagingRoot *os.Root, reapBase string) (s
 }
 
 // sweepOrphanedStageOwnerLockInRootUnix removes an unlocked orphaned
-// treedb-snap-*.lock file (including empty or partially written markers left by
-// a crash before pending stage publication) when its corresponding stage
-// directory does not exist and no retained quarantine wrapper references it.
-// Unrelated non-marker regular files and symlinks are never deleted.
+// treedb-snap-*.lock file ONLY when it contains a complete valid owner marker
+// produced by formatStageOwnerMarker, neither its final nor pending stage
+// directory exists, and no retained quarantine wrapper references it.
+// Unmarked, empty, partial, malformed, actively locked, and non-regular files
+// are never deleted.
 func sweepOrphanedStageOwnerLockInRootUnix(stagingRoot *os.Root, lockPath, lockBase string) (bool, error) {
 	if stagingRoot == nil {
 		return false, errors.New("objstore: nil staging root handle")
@@ -1965,6 +2102,12 @@ func sweepOrphanedStageOwnerLockInRootUnix(stagingRoot *os.Root, lockPath, lockB
 	}
 	if _, statErr := stagingRoot.Lstat(stageBase); !errors.Is(statErr, os.ErrNotExist) {
 		return false, nil
+	}
+	if strings.HasPrefix(stageBase, snapshotStageDirPrefix) {
+		pendingBase := snapshotStagePendingDirPrefix + strings.TrimPrefix(stageBase, snapshotStageDirPrefix)
+		if _, statErr := stagingRoot.Lstat(pendingBase); !errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
 	}
 	f, err := openFileInRootNoFollow(stagingRoot, lockBase, unix.O_RDWR, 0)
 	if err != nil {
@@ -2003,11 +2146,7 @@ func sweepOrphanedStageOwnerLockInRootUnix(stagingRoot *os.Root, lockPath, lockB
 	if len(buf) > maxStageOwnerRecordBytes {
 		return false, nil
 	}
-	raw := string(buf)
-	isStageMarkerOrPartial := len(raw) == 0 ||
-		strings.HasPrefix(stageOwnerMarkerPrefix, raw) ||
-		strings.HasPrefix(raw, stageOwnerMarkerPrefix)
-	if !isStageMarkerOrPartial {
+	if _, _, _, ok := parseStageOwnerMarker(string(buf)); !ok {
 		return false, nil
 	}
 	if err := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, fdInfo); err != nil && !errors.Is(err, os.ErrNotExist) {

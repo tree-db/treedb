@@ -363,30 +363,37 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	return res.removed, err
 }
 
+func removeStageDirContentsThenDirStateInRoot(_ *os.Root, stageDir, _ string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (stageCleanupResult, error) {
+	return removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "", nil, removeOwnerLock)
+}
+
 func removeStageDirContentsThenDirInRoot(_ *os.Root, stageDir, _ string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
 	return removeStageDirContentsThenDir(stageDir, expectedInfo, expectedNonce, removeOwnerLock)
 }
 
-func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) error {
+func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) (bool, error) {
 	if stagingRoot == nil {
-		return errors.New("objstore: nil staging root handle")
+		return false, errors.New("objstore: nil staging root handle")
 	}
 	curInfo, err := stagingRoot.Lstat(pendingBase)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !curInfo.IsDir() || (expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo)) {
-		return fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
+		return false, fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
 	}
 	if _, dstErr := stagingRoot.Lstat(finalBase); dstErr == nil {
-		return os.ErrExist
+		return false, os.ErrExist
 	} else if !errors.Is(dstErr, os.ErrNotExist) {
-		return dstErr
+		return false, dstErr
 	}
-	return stagingRoot.Rename(pendingBase, finalBase)
+	if err := stagingRoot.Rename(pendingBase, finalBase); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func removePendingStageDirInRoot(*os.Root, string, os.FileInfo) (bool, error) {
+func removePendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, error) {
 	return false, nil
 }
 

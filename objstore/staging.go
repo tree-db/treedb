@@ -40,11 +40,12 @@ var (
 	removeStageOwnerLockInRootFunc = func(stagingRoot *os.Root, _ string, lockBase string, expectedInfo os.FileInfo) error {
 		return removeStageOwnerLockInRoot(stagingRoot, lockBase, expectedInfo)
 	}
-	afterValidateStagingRootHook  func(stagingRoot string)
-	afterSweepAcquireRootLockHook func(stagingRoot string)
-	liveSnapshotStageAttemptHook  func(attempt int) func()
-	beforeVerifyPrivateStageHook  func(stageRootDir, stageDir string)
-	maxValidityMarkerBytes        = int64(64 << 20)
+	publishPendingStageDirInRootFunc = publishPendingStageDirInRoot
+	afterValidateStagingRootHook     func(stagingRoot string)
+	afterSweepAcquireRootLockHook    func(stagingRoot string)
+	liveSnapshotStageAttemptHook     func(attempt int) func()
+	beforeVerifyPrivateStageHook     func(stageRootDir, stageDir string)
+	maxValidityMarkerBytes           = int64(64 << 20)
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -291,7 +292,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			if statErr != nil || !preInfo.IsDir() || preInfo.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
-			removedPending, rmErr := removePendingStageDirInRoot(stagingRootHandle, name, preInfo)
+			removedPending, rmErr := removePendingStageDirInRoot(stagingRootHandle, stagingRoot, name, preInfo)
 			if rmErr != nil {
 				errs = append(errs, fmt.Errorf("objstore: remove pending stage dir %q: %w", filepath.Join(stagingRoot, name), rmErr))
 				continue
@@ -609,16 +610,55 @@ func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedI
 	return nil
 }
 
-func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, lockInfo os.FileInfo) {
+func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) {
 	if candRoot != nil {
-		_ = clearRootContents(candRoot)
+		if lockInfo != nil {
+			// Clear non-nonce scaffold first, then remove nonce right before rmdir.
+			_ = candRoot.RemoveAll("data")
+			_ = candRoot.Remove(stageNonceFileName)
+		} else {
+			_ = clearRootContents(candRoot)
+		}
 		_ = candRoot.Close()
 	}
 	if stagingRoot != nil && stageBase != "" {
-		_ = removeEmptyStageDirInRoot(stagingRoot, stageBase, expectedInfo)
+		rmErr := removeEmptyStageDirInRoot(stagingRoot, stageBase, expectedInfo)
+		if rmErr != nil {
+			// Retain sibling owner lock and best-effort restore nonce so
+			// SweepStaleSnapshotStageDirs can still verify two-way ownership.
+			if lockInfo != nil && nonce != "" {
+				if reopen, openErr := stagingRoot.OpenRoot(stageBase); openErr == nil {
+					if info, statErr := reopen.Stat("."); statErr == nil && (expectedInfo == nil || sameFileFunc(info, expectedInfo)) {
+						if nf, createErr := reopen.OpenFile(stageNonceFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); createErr == nil {
+							_, _ = nf.WriteString(nonce + "\n")
+							_ = nf.Sync()
+							_ = nf.Close()
+						}
+					}
+					_ = reopen.Close()
+				}
+			}
+			return
+		}
 		if lockInfo != nil && lockBase != "" {
 			_ = removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
 		}
+	}
+}
+
+func rollbackPublishedStageInRoot(stagingRoot *os.Root, stageDir, stageBase, lockBase string, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) {
+	if stagingRoot == nil || stageBase == "" {
+		return
+	}
+	var rmOwnerLock func() error
+	if lockInfo != nil && lockBase != "" {
+		rmOwnerLock = func() error {
+			return removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
+		}
+	}
+	res, rmErr := removeStageDirContentsThenDirStateInRoot(stagingRoot, stageDir, stageBase, expectedInfo, nonce, rmOwnerLock)
+	if rmErr == nil && res.absent && !res.lockRemoved && rmOwnerLock != nil {
+		_ = rmOwnerLock()
 	}
 }
 
@@ -1306,16 +1346,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		pendingRootDir := filepath.Join(mktempRoot, pendingBase)
 		candRootDir := filepath.Join(mktempRoot, finalBase)
 		if _, existsErr := stagingRootHandle.Lstat(finalBase); existsErr == nil {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
 			continue
 		} else if !errors.Is(existsErr, os.ErrNotExist) {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
 			releaseRoot()
 			return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", candRootDir, existsErr)
 		}
 		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockInRootFunc(stagingRootHandle, finalBase, candRoot, pendingRootDir)
 		if lockErr != nil {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
 			if errors.Is(lockErr, os.ErrExist) {
 				// Existing sibling owner file collided; leave it untouched and allocate a new name.
 				continue
@@ -1324,7 +1364,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", candRootDir, lockErr)
 		}
 		rollbackCand := func(releaseRootLock bool) {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, lockBase, candRoot, candRootInfo, lockInfo)
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, lockBase, candRoot, candRootInfo, nonce, lockInfo)
 			if releaseRootLock {
 				releaseRoot()
 			}
@@ -1343,13 +1383,22 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			rollbackCand(true)
 			return "", nil, fmt.Errorf("objstore: open snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), openDataErr)
 		}
-		if pubErr := publishPendingStageDirInRoot(stagingRootHandle, pendingBase, finalBase, candRootInfo); pubErr != nil {
+		if published, pubErr := publishPendingStageDirInRootFunc(stagingRootHandle, pendingBase, finalBase, candRootInfo); pubErr != nil {
 			_ = dataRoot.Close()
-			if errors.Is(pubErr, os.ErrExist) {
-				rollbackCand(false)
-				continue
+			if !published {
+				if errors.Is(pubErr, os.ErrExist) {
+					rollbackCand(false)
+					continue
+				}
+				rollbackCand(true)
+				return "", nil, fmt.Errorf("objstore: publish snapshot stage dir %q: %w", candRootDir, pubErr)
 			}
-			rollbackCand(true)
+			// Rename succeeded before Sync failed: roll back finalBase with
+			// identity verification and retain ownership evidence if removal fails.
+			_ = candRoot.Close()
+			rollbackPublishedStageInRoot(stagingRootHandle, candRootDir, finalBase, lockBase, dirInfo, nonce, lockInfo)
+			releaseRoot()
+			unlock()
 			return "", nil, fmt.Errorf("objstore: publish snapshot stage dir %q: %w", candRootDir, pubErr)
 		}
 		stageRootBase = finalBase
@@ -1383,10 +1432,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		// Close open *os.Root handles before removing directories (required on Windows).
 		if stageWrapperRoot != nil {
 			closeStageDirRoot()
-			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageRootBase+".lock", stageWrapperRoot, allocatedRootInfo, stageLockInf)
-			stageWrapperRoot = nil
+			closeStageWrapperRoot()
+			if hasSiblingLock && stageNonce != "" && stageRootBase != "" {
+				rollbackPublishedStageInRoot(stagingRootHandle, stageRootDir, stageRootBase, stageRootBase+".lock", allocatedRootInfo, stageNonce, stageLockInf)
+			} else {
+				rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageRootBase+".lock", nil, allocatedRootInfo, stageNonce, stageLockInf)
+			}
 		} else {
-			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, "", stageDirRoot, allocatedRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, "", stageDirRoot, allocatedRootInfo, "", nil)
 			stageDirRoot = nil
 		}
 		releaseRoot()

@@ -3204,27 +3204,78 @@ func TestSweepStaleSnapshotStageDirs_StaysBoundToLockedStagingRootOnPathSwap(t *
 	}
 }
 
-func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *testing.T) {
-	t.Run("interrupted_before_sibling_lock_creation", func(t *testing.T) {
+func TestSweepStaleSnapshotStageDirs_PendingDirOwnershipAndNonRecursive(t *testing.T) {
+	createOwnedPending := func(t *testing.T, stagingRoot, id string, withEmptyData bool) (pendingDir, lockPath string, unlock func()) {
+		t.Helper()
+		rootHandle, err := os.OpenRoot(stagingRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rootHandle.Close()
+		pendingBase := snapshotStagePendingDirPrefix + id
+		finalBase := snapshotStageDirPrefix + id
+		if err := rootHandle.Mkdir(pendingBase, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		candRoot, err := rootHandle.OpenRoot(pendingBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer candRoot.Close()
+		_, _, _, unlock, err = acquireStageDirLockInRoot(rootHandle, finalBase, candRoot)
+		if err != nil {
+			t.Fatalf("acquireStageDirLockInRoot(%q): %v", finalBase, err)
+		}
+		if withEmptyData {
+			if err := candRoot.Mkdir("data", 0o700); err != nil {
+				unlock()
+				t.Fatal(err)
+			}
+		}
+		return filepath.Join(stagingRoot, pendingBase), filepath.Join(stagingRoot, finalBase+".lock"), unlock
+	}
+
+	t.Run("reclaims_owned_pending_dir_with_optional_empty_data_and_lock", func(t *testing.T) {
 		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Simulate crash right after creating treedb-snap-pending-<id> (and
-		// optionally writing its nonce) before sibling .lock creation.
-		pendingDir := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"ab12cd34")
-		if err := os.MkdirAll(filepath.Join(pendingDir, "data"), 0o700); err != nil {
+		p1, l1, u1 := createOwnedPending(t, stagingRoot, "nodata", false)
+		u1()
+		p2, l2, u2 := createOwnedPending(t, stagingRoot, "emptydata", true)
+		u2()
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != 2 {
+			t.Fatalf("expected 2 owned pending dirs reclaimed, got %d", removed)
+		}
+		for _, gone := range []string{p1, l1, p2, l2} {
+			if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
+				t.Fatalf("expected %q reclaimed, statErr=%v", gone, statErr)
+			}
+		}
+	})
+
+	t.Run("preserves_unmarked_pending_dirs_empty_and_populated", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(pendingDir, stageNonceFileName), []byte("0123456789abcdef0123456789abcdef\n"), 0o600); err != nil {
+		emptyUnmarked := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"empty")
+		if err := os.MkdirAll(emptyUnmarked, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Unmarked final treedb-snap-* directory without .lock must still be preserved.
-		unmarkedFinal := filepath.Join(stagingRoot, snapshotStageDirPrefix+"unmarked")
-		if err := os.MkdirAll(unmarkedFinal, 0o700); err != nil {
+		userUnmarked := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"userdata")
+		if err := os.MkdirAll(userUnmarked, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Symlink with pending prefix must never be followed or removed.
+		userFile := filepath.Join(userUnmarked, "keep.txt")
+		if err := os.WriteFile(userFile, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		outsideDir := t.TempDir()
 		pendingSymlink := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"symlink")
 		if err := os.Symlink(outsideDir, pendingSymlink); err != nil {
@@ -3235,59 +3286,254 @@ func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *te
 		if err != nil {
 			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
 		}
-		if removed != 1 {
-			t.Fatalf("expected 1 interrupted pending dir removed, got %d", removed)
+		if removed != 0 {
+			t.Fatalf("expected 0 unmarked pending dirs removed, got %d", removed)
 		}
-		if _, statErr := os.Lstat(pendingDir); !os.IsNotExist(statErr) {
-			t.Fatalf("expected pending dir %q reclaimed, statErr=%v", pendingDir, statErr)
-		}
-		if _, statErr := os.Lstat(unmarkedFinal); statErr != nil {
-			t.Fatalf("expected unmarked final dir preserved, statErr=%v", statErr)
-		}
-		if _, statErr := os.Lstat(pendingSymlink); statErr != nil {
-			t.Fatalf("expected pending symlink preserved, statErr=%v", statErr)
-		}
-		if _, statErr := os.Lstat(outsideDir); statErr != nil {
-			t.Fatalf("expected outside symlink target untouched, statErr=%v", statErr)
+		for _, kept := range []string{emptyUnmarked, userUnmarked, userFile, pendingSymlink, outsideDir} {
+			if _, statErr := os.Lstat(kept); statErr != nil {
+				t.Fatalf("expected %q preserved, statErr=%v", kept, statErr)
+			}
 		}
 	})
 
-	t.Run("interrupted_before_marker_write_completes_or_publish", func(t *testing.T) {
+	t.Run("preserves_owned_pending_dir_with_unexpected_entries_or_nonempty_data", func(t *testing.T) {
 		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			t.Fatal(err)
 		}
-
-		cases := []struct {
-			id          string
-			lockContent string
-		}{
-			{id: "empty-lock", lockContent: ""},
-			{id: "partial-prefix", lockContent: stageOwnerMarkerPrefix[:8]},
-			{id: "partial-marker", lockContent: stageOwnerMarkerPrefix + "dir=1:2\nnon"},
-			{id: "complete-unpub", lockContent: stageOwnerMarkerPrefix + "dir=1:2\nnonce=0123456789abcdef0123456789abcdef\n"},
-		}
-		var shouldBeGone []string
-		for _, tc := range cases {
-			pDir := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+tc.id)
-			if err := os.MkdirAll(pDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			lPath := filepath.Join(stagingRoot, snapshotStageDirPrefix+tc.id+".lock")
-			if err := os.WriteFile(lPath, []byte(tc.lockContent), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			shouldBeGone = append(shouldBeGone, pDir, lPath)
-		}
-		// Unrelated user file with .lock suffix must NOT be deleted.
-		unrelatedLock := filepath.Join(stagingRoot, snapshotStageDirPrefix+"custom.lock")
-		if err := os.WriteFile(unrelatedLock, []byte("unrelated-user-file\n"), 0o600); err != nil {
+		pExtra, lExtra, uExtra := createOwnedPending(t, stagingRoot, "extra", false)
+		uExtra()
+		extraFile := filepath.Join(pExtra, "unexpected.txt")
+		if err := os.WriteFile(extraFile, []byte("keep-extra"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Actively flock'd orphaned .lock must NOT be deleted while locked.
+
+		pData, lData, uData := createOwnedPending(t, stagingRoot, "nonemptydata", true)
+		uData()
+		dataFile := filepath.Join(pData, "data", "keep.txt")
+		if err := os.WriteFile(dataFile, []byte("keep-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != 0 {
+			t.Fatalf("expected 0 unexpectedly populated pending dirs removed, got %d", removed)
+		}
+		for _, kept := range []string{
+			pExtra, extraFile, filepath.Join(pExtra, stageNonceFileName), lExtra,
+			pData, dataFile, filepath.Join(pData, stageNonceFileName), lData,
+		} {
+			if _, statErr := os.Lstat(kept); statErr != nil {
+				t.Fatalf("expected %q preserved (no recursive delete), statErr=%v", kept, statErr)
+			}
+		}
+	})
+
+	t.Run("preserves_actively_flocked_pending_dir", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pBusy, lBusy, uBusy := createOwnedPending(t, stagingRoot, "busy", true)
+		defer uBusy()
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != 0 {
+			t.Fatalf("expected 0 actively flocked pending dirs removed, got %d", removed)
+		}
+		for _, kept := range []string{pBusy, lBusy} {
+			if _, statErr := os.Lstat(kept); statErr != nil {
+				t.Fatalf("expected actively flocked %q preserved, statErr=%v", kept, statErr)
+			}
+		}
+	})
+}
+
+func TestStageSnapshot_PostRenamePublishSyncFailureRollback(t *testing.T) {
+	t.Run("rolls_back_final_dir_and_lock", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		origPub := publishPendingStageDirInRootFunc
+		syncErr := errors.New("injected parent dir sync failure after rename")
+		publishPendingStageDirInRootFunc = func(stagingRootHandle *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) (bool, error) {
+			published, err := origPub(stagingRootHandle, pendingBase, finalBase, expectedInfo)
+			if err != nil {
+				return published, err
+			}
+			return true, syncErr
+		}
+		t.Cleanup(func() { publishPendingStageDirInRootFunc = origPub })
+
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		})
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected StageSnapshotDir to fail on publish sync error, got staged=%q", staged)
+		}
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("expected syncErr, got %v", err)
+		}
+		entries, readErr := os.ReadDir(stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasPrefix(name, stageReapDirPrefix) {
+				t.Fatalf("expected clean rollback after post-rename sync failure, leaked %q", name)
+			}
+		}
+	})
+
+	t.Run("retains_ownership_on_rollback_failure_and_sweep_recovers", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		origPub := publishPendingStageDirInRootFunc
+		syncErr := errors.New("injected parent dir sync failure with failing rollback")
+		var publishedFinalBase string
+		publishPendingStageDirInRootFunc = func(stagingRootHandle *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) (bool, error) {
+			published, err := origPub(stagingRootHandle, pendingBase, finalBase, expectedInfo)
+			if err != nil {
+				return published, err
+			}
+			publishedFinalBase = finalBase
+			return true, syncErr
+		}
+		t.Cleanup(func() { publishPendingStageDirInRootFunc = origPub })
+
+		origRmDir := removeStageDirAtFunc
+		failOnce := true
+		removeStageDirAtFunc = func(parentFD int, name string) error {
+			if failOnce {
+				failOnce = false
+				return errors.New("injected rollback rmdir failure")
+			}
+			return origRmDir(parentFD, name)
+		}
+		t.Cleanup(func() { removeStageDirAtFunc = origRmDir })
+
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		})
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected StageSnapshotDir to fail, got staged=%q", staged)
+		}
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("expected syncErr, got %v", err)
+		}
+		if publishedFinalBase == "" {
+			t.Fatal("expected publish hook to record finalBase")
+		}
+		// Sibling owner lock must still be retained while rollback did not finish.
+		lockPath := filepath.Join(stagingRoot, publishedFinalBase+".lock")
+		if _, statErr := os.Lstat(lockPath); statErr != nil {
+			t.Fatalf("expected sibling owner lock retained after failed rollback, statErr=%v", statErr)
+		}
+
+		// Subsequent sweeper pass must recover everything cleanly.
+		removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+		if sweepErr != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", sweepErr)
+		}
+		if removed != 1 {
+			t.Fatalf("expected sweeper to recover 1 published stage, got %d", removed)
+		}
+		entries, readErr := os.ReadDir(stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasPrefix(name, stageReapDirPrefix) {
+				t.Fatalf("expected sweeper to clean all artifacts, remaining %q", name)
+			}
+		}
+	})
+}
+
+func TestSweepStaleSnapshotStageDirs_OrphanLockRequiresValidMarker(t *testing.T) {
+	t.Run("preserves_empty_partial_malformed_and_unrelated_locks", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		preserved := map[string]string{
+			snapshotStageDirPrefix + "empty.lock":     "",
+			snapshotStageDirPrefix + "onebyte.lock":   "t",
+			snapshotStageDirPrefix + "partial.lock":   "treedb-objstore-stage",
+			snapshotStageDirPrefix + "malformed.lock": stageOwnerMarkerPrefix + "dir=1:2\nnon",
+			snapshotStageDirPrefix + "extra.lock":     stageOwnerMarkerPrefix + "dir=1:2\nnonce=0123456789abcdef0123456789abcdef\nextra\n",
+			snapshotStageDirPrefix + "unrelated.lock": "unrelated-user-file\n",
+		}
+		for name, body := range preserved {
+			if err := os.WriteFile(filepath.Join(stagingRoot, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != 0 {
+			t.Fatalf("expected 0 removed, got %d", removed)
+		}
+		for name, wantBody := range preserved {
+			got, readErr := os.ReadFile(filepath.Join(stagingRoot, name))
+			if readErr != nil || string(got) != wantBody {
+				t.Fatalf("expected %q preserved intact, got=(%q, %v)", name, string(got), readErr)
+			}
+		}
+	})
+
+	t.Run("reclaims_complete_valid_orphan_lock_when_no_dir_exists", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		validMarker := stageOwnerMarkerPrefix + "dir=1:2\nnonce=0123456789abcdef0123456789abcdef\n"
+		orphanLock := filepath.Join(stagingRoot, snapshotStageDirPrefix+"orphan.lock")
+		if err := os.WriteFile(orphanLock, []byte(validMarker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Actively flocked valid orphan lock must remain preserved.
 		busyLock := filepath.Join(stagingRoot, snapshotStageDirPrefix+"busy.lock")
 		busyF, err := os.OpenFile(busyLock, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := busyF.WriteString(validMarker); err != nil {
+			_ = busyF.Close()
 			t.Fatal(err)
 		}
 		if err := syscall.Flock(int(busyF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -3299,23 +3545,14 @@ func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *te
 			_ = busyF.Close()
 		}()
 
-		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
-		if err != nil {
+		if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
 			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
 		}
-		if removed != len(cases) {
-			t.Fatalf("expected %d pending dirs reclaimed, got %d", len(cases), removed)
-		}
-		for _, gone := range shouldBeGone {
-			if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
-				t.Fatalf("expected interrupted allocation artifact %q reclaimed, statErr=%v", gone, statErr)
-			}
-		}
-		if _, statErr := os.Lstat(unrelatedLock); statErr != nil {
-			t.Fatalf("expected unrelated user .lock file preserved, statErr=%v", statErr)
+		if _, statErr := os.Lstat(orphanLock); !os.IsNotExist(statErr) {
+			t.Fatalf("expected unlocked valid orphan lock removed, statErr=%v", statErr)
 		}
 		if _, statErr := os.Lstat(busyLock); statErr != nil {
-			t.Fatalf("expected actively flocked .lock file preserved, statErr=%v", statErr)
+			t.Fatalf("expected actively flocked lock preserved, statErr=%v", statErr)
 		}
 	})
 
@@ -3343,7 +3580,6 @@ func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *te
 		if !strings.HasPrefix(stageBase, snapshotStageDirPrefix) || strings.HasPrefix(stageBase, snapshotStagePendingDirPrefix) {
 			t.Fatalf("expected published final stage name, got %q", stageBase)
 		}
-		// Zero pending entries left in stagingRoot.
 		entries, err := os.ReadDir(stagingRoot)
 		if err != nil {
 			t.Fatal(err)
@@ -3353,7 +3589,6 @@ func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *te
 				t.Fatalf("unexpected pending stage artifact %q left after publish", e.Name())
 			}
 		}
-		// Ownership metadata in sibling .lock must bind published stageRootDir's dev:ino and nonce.
 		stageInfo, err := os.Lstat(stageRootDir)
 		if err != nil {
 			t.Fatal(err)

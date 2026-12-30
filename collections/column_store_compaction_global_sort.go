@@ -3539,6 +3539,67 @@ func scaleCeilInt64(total int64, num, den int) int64 {
 	return part
 }
 
+// globalSortMaxEstimatedDictSectionBytes is a conservative ceiling below the
+// 256 MiB typedcolumn DICT v2 section raw-byte limit. Above-target skewed
+// buckets (targetRows < rows <= splitThreshold) are split into targetRows
+// parts when their estimated uncompressed dictionary section reaches this
+// threshold so extreme high-cardinality string columns cannot exceed the codec
+// limit, while low-cardinality skewed buckets stay unsplit.
+const globalSortMaxEstimatedDictSectionBytes int64 = 224 << 20
+
+func estimateCompactSortBucketDictSectionBytes(b *compactSortBucket) int64 {
+	if b == nil || b.rows <= 0 {
+		return 0
+	}
+	// DICT v2 header: magic(4) + version(2) + reserved(2) + count(4).
+	var est int64 = 12
+	for i := range b.cols {
+		col := &b.cols[i]
+		if col.spec.ValueType != ColumnStoreValueString {
+			continue
+		}
+		entries := int64(col.strDict.count())
+		if entries <= 0 {
+			continue
+		}
+		// Table entry: strLen(4) + name + entryCount(4) + flags(2) + codec(2) + offset(8) + compLen(8) + rawLen(8).
+		est = saturatingAddInt64(est, saturatingAddInt64(36, int64(len(col.spec.Name))))
+		// Dense block upper bound: 4-byte length prefix per entry + arena bytes.
+		est = saturatingAddInt64(est, saturatingAddInt64(saturatingMulInt64(entries, 4), int64(len(col.strDict.arena))))
+	}
+	return est
+}
+
+func compactSortBucketShouldSplitWithLimit(b *compactSortBucket, splitThreshold, targetRows int, maxDictBytes int64) bool {
+	if b == nil || b.rows <= 0 {
+		return false
+	}
+	if b.rows > splitThreshold {
+		return true
+	}
+	if maxDictBytes > 0 && targetRows > 0 && b.rows > targetRows && estimateCompactSortBucketDictSectionBytes(b) >= maxDictBytes {
+		return true
+	}
+	return false
+}
+
+func compactSortBucketShouldSplit(b *compactSortBucket, splitThreshold, targetRows int) bool {
+	return compactSortBucketShouldSplitWithLimit(b, splitThreshold, targetRows, globalSortMaxEstimatedDictSectionBytes)
+}
+
+func compactSortBucketEmitRowsForBucket(b *compactSortBucket, splitThreshold, targetRows int) int {
+	if b == nil || b.rows <= 0 {
+		return 0
+	}
+	if !compactSortBucketShouldSplit(b, splitThreshold, targetRows) {
+		return b.rows
+	}
+	if targetRows > 0 && targetRows < b.rows {
+		return targetRows
+	}
+	return b.rows
+}
+
 func compactSortBucketEmitRows(bucketRows, splitThreshold, targetRows int) int {
 	if bucketRows <= 0 {
 		return 0
@@ -3734,10 +3795,10 @@ func resolveGlobalSortInMemWorkers(
 		if b.rows <= 0 {
 			continue
 		}
-		emitRows := compactSortBucketEmitRows(b.rows, splitThreshold, targetRows)
+		emitRows := compactSortBucketEmitRowsForBucket(b, splitThreshold, targetRows)
 		emitScratch := estimateCompactSortBucketEmitStagingBytes(b, emitRows, declaredEmit)
 		var sortScratch int64
-		if b.rows > 1 && b.rows > splitThreshold {
+		if b.rows > 1 && compactSortBucketShouldSplit(b, splitThreshold, targetRows) {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(b, sortColIdxInAll)
 		}
 		workerScratch := saturatingAddInt64(emitScratch, sortScratch)
@@ -7164,7 +7225,7 @@ func processSpillBucketBounded(
 		if err := decodeGlobalSortSpillChunkIntoBucket(raw, curBucket, &workerState.decodeScratch); err != nil {
 			return err
 		}
-		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 		emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
 		var sortScratch int64
 		if curBucket.rows > 1 {
@@ -7189,9 +7250,10 @@ func processSpillBucketBounded(
 			return nil
 		}
 		curBucket.sealDictionaries()
-		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		shouldSplit := compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows)
+		emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 		var sortScratch int64
-		if curBucket.rows > 1 && curBucket.rows > splitThreshold {
+		if curBucket.rows > 1 && shouldSplit {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
 		}
 		retained := curBucket.capacityBytes()
@@ -7204,7 +7266,7 @@ func processSpillBucketBounded(
 				return err
 			}
 		} else {
-			if curBucket.rows > splitThreshold {
+			if shouldSplit {
 				order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 				if err != nil {
 					return err
@@ -9715,7 +9777,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			curBucket.recomputeEstimatedBytes()
 			if perWorkerBudget > 0 && curBucket.rows > 0 {
 				hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
-				emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+				emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 				emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
 				var sortScratch int64
 				if curBucket.rows > 1 {
@@ -9768,9 +9830,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 		curBucket.sealDictionaries()
 		hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
-		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		shouldSplit := compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows)
+		emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 		var sortScratch int64
-		if curBucket.rows > 1 && curBucket.rows > splitThreshold {
+		if curBucket.rows > 1 && shouldSplit {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
 		}
 		retained := curBucket.capacityBytes()
@@ -9804,7 +9867,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				emit,
 			)
 		}
-		if curBucket.rows > splitThreshold {
+		if shouldSplit {
 			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 			if err != nil {
 				return err
@@ -9904,7 +9967,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			defer curBucket.reset(0)
 			curBucket.sealDictionaries()
 			emit := emitPartForBucket(workCtx, b)
-			if curBucket.rows > splitThreshold {
+			if compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows) {
 				order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 				if err != nil {
 					return err

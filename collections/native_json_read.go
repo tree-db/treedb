@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"unsafe"
@@ -1789,5 +1790,355 @@ func (r *NativeJSONRead) releasePooled() error {
 	r.mu.Unlock()
 	*r = NativeJSONRead{}
 	nativeJSONReadPool.Put(r)
+	return nil
+}
+
+// nativeSortedBatchSubReader owns a private stack-local NativeJSONRead clone
+// sharing the parent's pinned immutable capture/cut (protected by parent.visits)
+// without sharing mutable r.mu, physicalScratch, or templateCache state.
+type nativeSortedBatchSubReader struct {
+	parent *NativeJSONRead
+	child  NativeJSONRead
+}
+
+func (r *NativeJSONRead) initSortedBatchSubReader(dst *nativeSortedBatchSubReader) error {
+	if r == nil || dst == nil {
+		return backenddb.ErrClosed
+	}
+	r.mu.Lock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		r.mu.Unlock()
+		return backenddb.ErrClosed
+	}
+	r.visits++
+	dst.parent = r
+	dst.child.meta = r.meta
+	dst.child.database = r.database
+	dst.child.capture = r.capture
+	dst.child.borrowedCapture = true
+	dst.child.domain = r.domain
+	dst.child.collection = r.collection
+	dst.child.engine = r.engine
+	dst.child.oneShot = true
+	r.mu.Unlock()
+	return nil
+}
+
+func (s *nativeSortedBatchSubReader) release() error {
+	parent := s.parent
+	if parent == nil {
+		return nil
+	}
+	s.parent = nil
+	s.child.domain = nativeDomainRead{}
+	scratchLease := s.child.detachScratch()
+	templateCacheLease := s.child.clearTemplateCacheFieldsLocked()
+	clearTemplateCacheVal := templateCacheLease == &s.child.templateCacheLeaseVal
+	s.child.meta = CollectionMeta{}
+	s.child.database = nil
+	s.child.collection = nil
+	s.child.engine = nil
+	s.child.capture = nil
+	if scratchLease != nil {
+		scratchLease.Close()
+	}
+	if templateCacheLease != nil {
+		templateCacheLease.Close()
+	}
+	if clearTemplateCacheVal {
+		s.child.templateCacheLeaseVal = memtable.COWExternalLease{}
+	}
+	s.child.scratch = nil
+	s.child.scratchLease = nil
+	s.child.scratchPooled = false
+	s.child.scratchLeaseVal = memtable.COWExternalLease{}
+	s.child.borrowedCapture = false
+	s.child.oneShot = false
+
+	parent.mu.Lock()
+	if parent.visits > 0 {
+		parent.visits--
+	}
+	closeRequested := parent.closing && parent.visits == 0
+	parent.mu.Unlock()
+	if closeRequested {
+		return parent.Close()
+	}
+	return nil
+}
+
+// VisitSortedBatch resolves ids (expected in monotonically non-decreasing byte
+// order; out-of-order inputs safely reset cursors) against this pinned read cut.
+// It uses a stack-allocated memtable.COWSortedBatchCursor on d.pending (preserving
+// tombstone shadowing over d.baseRoot) and stateful outer-leaf pinning via
+// SeekGEEntryWithFixedScratch + NativePhysicalLeafReader.NativeLeafPage
+// (explicitly bypassing stateless single-key NativeEntryAtRoot).
+//
+// The doc slice passed to visit may alias dst (when non-nil) and is valid only
+// until visit returns. Callers must NOT retain doc across callbacks.
+func (r *NativeJSONRead) VisitSortedBatch(
+	ids [][]byte,
+	dst []byte,
+	admitOutput func(uint64) error,
+	visit func(idx int, id, doc []byte, format DocumentFormat, found bool) error,
+) error {
+	var sub nativeSortedBatchSubReader
+	if err := r.initSortedBatchSubReader(&sub); err != nil {
+		return err
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = sub.release()
+		}
+	}()
+	visitErr := sub.child.visitSortedBatchOnChild(ids, dst, admitOutput, true, visit)
+	released = true
+	return joinReleaseErr(visitErr, sub.release())
+}
+
+const maxSortedBatchReusedDstCap = 256 << 10
+
+func (r *NativeJSONRead) visitSortedBatchOnChild(
+	ids [][]byte,
+	dst []byte,
+	admitOutput func(uint64) error,
+	usePendingCursor bool,
+	visit func(idx int, id, doc []byte, format DocumentFormat, found bool) error,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	format := r.meta.Options.DocumentFormat
+	typed := nativeTypedMeta(r.meta)
+	reconstruct := nativeColumnNeedsReconstruct(&r.meta)
+	d := r.domain.domain
+	if d == nil {
+		for i, id := range ids {
+			if err := visit(i, id, nil, format, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var (
+		pendingCur    memtable.COWSortedBatchCursor
+		pendingActive bool
+		hasPending    = d.pending != nil && d.pending.Len() > 0
+	)
+	if hasPending && usePendingCursor {
+		pendingCur.Init(d.pending)
+		pendingActive = true
+	}
+
+	var (
+		scratch           *nativeDomainReadScratch
+		leafBatchOn       bool
+		reconstructRawBuf []byte
+	)
+	endLeafBatch := func() {
+		if leafBatchOn && scratch != nil {
+			scratch.successor.EndLeafBatch()
+			leafBatchOn = false
+		}
+	}
+	defer endLeafBatch()
+	readLeaf := r.readLeaf
+	useDst := dst != nil
+	curDst := dst
+	if useDst {
+		curDst = dst[:0]
+	}
+	hasBase := r.domain.hasBase && d.baseRoot != 0
+	hasCaptured := d.captured != nil
+	physicalValInto, hasPhysicalValInto := r.capture.(nativePhysicalValueIntoReader)
+
+	for i, id := range ids {
+		if typed {
+			endLeafBatch()
+			if value, handled, err := r.pendingTypedValueLocked(id, typed, admitOutput); handled {
+				if err != nil {
+					if errors.Is(err, tree.ErrKeyNotFound) {
+						if vErr := visit(i, id, nil, format, false); vErr != nil {
+							return vErr
+						}
+						continue
+					}
+					return err
+				}
+				if value == nil {
+					if vErr := visit(i, id, nil, format, false); vErr != nil {
+						return vErr
+					}
+					continue
+				}
+				out := value
+				if useDst {
+					out = append(curDst[:0], value...)
+					if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+						curDst = out[:0]
+					}
+				}
+				if vErr := visit(i, id, out, format, true); vErr != nil {
+					return vErr
+				}
+				continue
+			}
+		}
+
+		var (
+			entry    node.LeafEntry
+			resolved bool
+		)
+		if hasPending {
+			var (
+				row memtable.COWRecord
+				ok  bool
+			)
+			if pendingActive {
+				row, ok = pendingCur.LookupRaw(id)
+			} else {
+				row, ok = d.pending.Get(id)
+			}
+			if ok {
+				entry, resolved = nativeDomainRecordEntry(row), true
+			}
+		}
+		if !resolved && hasCaptured {
+			if row, ok := d.captured.get(id); ok {
+				entry, resolved = nativeDomainRecordEntry(row), true
+			}
+		}
+		if !resolved {
+			if !hasBase {
+				if vErr := visit(i, id, nil, format, false); vErr != nil {
+					return vErr
+				}
+				continue
+			}
+			if scratch == nil {
+				var sErr error
+				scratch, sErr = r.physicalScratch()
+				if sErr != nil {
+					return sErr
+				}
+			}
+			if !leafBatchOn {
+				scratch.successor.BeginLeafBatch()
+				leafBatchOn = true
+			}
+			cand, found, err := r.domain.base.SeekGEEntryWithFixedScratch(
+				id, nil, scratch.key[:], scratch.leaf[:], &scratch.successor, readLeaf,
+			)
+			if err != nil {
+				return err
+			}
+			if !found || !bytes.Equal(cand.Key, id) {
+				if vErr := visit(i, id, nil, format, false); vErr != nil {
+					return vErr
+				}
+				continue
+			}
+			entry = cand
+		}
+
+		if entry.Flags&node.FlagTombstone != 0 {
+			if vErr := visit(i, id, nil, format, false); vErr != nil {
+				return vErr
+			}
+			continue
+		}
+
+		var (
+			out []byte
+			err error
+		)
+		if entry.Flags&node.FlagPointer != 0 {
+			if useDst && !reconstruct && hasPhysicalValInto {
+				out, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, curDst[:0], admitOutput)
+				if err == nil && cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+					curDst = out[:0]
+				}
+			} else if useDst && !reconstruct {
+				var val []byte
+				val, err = r.readValue(entry.ValuePtr, admitOutput)
+				if err == nil {
+					out = append(curDst[:0], val...)
+					if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+						curDst = out[:0]
+					}
+				}
+			} else {
+				out, err = r.readValue(entry.ValuePtr, admitOutput)
+			}
+			if err != nil {
+				return err
+			}
+			if reconstruct {
+				endLeafBatch()
+				out, err = r.reconstructColumnDocument(id, out)
+				if err != nil {
+					return err
+				}
+				if useDst {
+					out = append(curDst[:0], out...)
+					if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+						curDst = out[:0]
+					}
+				}
+			}
+		} else if reconstruct {
+			endLeafBatch()
+			if admitOutput != nil {
+				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+					return err
+				}
+			}
+			// Detach inline outer-leaf bytes before reconstruction so nested
+			// side-root reads (e.g., sourceReadRecordsV2) that reuse scratch.leaf
+			// cannot overwrite entry.Value before reconstruction consumes it.
+			reconstructRawBuf = append(reconstructRawBuf[:0], entry.Value...)
+			if len(reconstructRawBuf) > 0 && cap(reconstructRawBuf) > maxSortedBatchReusedDstCap {
+				raw := reconstructRawBuf
+				reconstructRawBuf = nil
+				out, err = r.reconstructColumnDocument(id, raw)
+			} else {
+				out, err = r.reconstructColumnDocument(id, reconstructRawBuf)
+			}
+			if err != nil {
+				return err
+			}
+			if useDst {
+				out = append(curDst[:0], out...)
+				if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+					curDst = out[:0]
+				}
+			} else if len(out) > 0 && len(reconstructRawBuf) > 0 && &out[0] == &reconstructRawBuf[0] {
+				out = bytes.Clone(out)
+			}
+		} else if useDst {
+			if admitOutput != nil {
+				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+					return err
+				}
+			}
+			out = append(curDst[:0], entry.Value...)
+			if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
+				curDst = out[:0]
+			}
+		} else {
+			if admitOutput != nil {
+				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+					return err
+				}
+			}
+			out = make([]byte, len(entry.Value))
+			copy(out, entry.Value)
+		}
+		if vErr := visit(i, id, out, format, true); vErr != nil {
+			return vErr
+		}
+	}
 	return nil
 }

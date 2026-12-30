@@ -156,6 +156,9 @@ func ExportSnapshotCut(
 		return nil, "", err
 	}
 	supportsCond := objstore.SupportsConditional(backend)
+	if !supportsCond && objstore.SupportsConditionalThroughTransparent(backend) {
+		return nil, "", fmt.Errorf("replication: backend wrapper hides ConditionalBackend over a conditional store: %w", errors.ErrUnsupported)
+	}
 	if strings.TrimSpace(opts.ExpectedETag) != "" && !supportsCond {
 		return nil, "", fmt.Errorf("replication: ExpectedETag fencing requires objstore.ConditionalBackend: %w", errors.ErrUnsupported)
 	}

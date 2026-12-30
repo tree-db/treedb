@@ -48,13 +48,13 @@ func (radixSpillReadBudgetDeniedError) Unwrap() error { return ErrMemoryLimitExc
 var errRadixSpillReadBudgetDenied error = radixSpillReadBudgetDeniedError{}
 
 type radixSpillTestHooks struct {
-	forcePartitions       int // if > 0 and power-of-two, override partition count
-	forceSampleParts      int // if > 0, override sampled-partition count M for unordered LIMIT
-	forceL2SubParts       int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
-	forceDisable          bool
-	onSpillDir            func(dir string)
-	onComplete            func(stats radixExecTelemetry)
-	onCombinedLUTFallback func()
+	forcePartitions         int // if > 0 and power-of-two, override partition count
+	forceSampleParts        int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceL2SubParts         int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
+	forceDisable            bool
+	onSpillDir              func(dir string)
+	onComplete              func(stats radixExecTelemetry)
+	onCombinedLUTFallback   func()
 	onComputedLUTBuild      func()
 	onComputedLUTCacheBuild func(isI8, cached bool)
 	onSelectionChunk        func()
@@ -155,7 +155,10 @@ type radixPartition struct {
 	spillBufBytes      int64
 	diskBytes          int64
 	maxSpillChunkBytes int64
+	_                  [32]byte // pad to 256 bytes (4x 64-byte cache lines) to avoid false sharing across adjacent partition mutexes
 }
+
+const radixPhase1FastBudgetMinCap = 32 << 20 // 32 MiB minimum effective cap to enable lock-free headroom fast path
 
 // radixSpillStore manages P hash-disjoint partitions of packed binary tuples
 // with bounded in-memory buffering and automatic disk spilling under os.TempDir().
@@ -169,14 +172,18 @@ type radixSpillStore struct {
 	spillTrigger        int64
 	spillWriterBufBytes int
 	spillReaderBufBytes int
+	phase1Cap           int64
+	phase1ExtraMem      *atomic.Int64
+	phase1StrictMode    atomic.Bool
 
-	liveMemBytes     atomic.Int64
+	_            [64]byte // isolate hot liveMemBytes atomic from read-mostly fields & phase1BudgetMu
+	liveMemBytes atomic.Int64
+	_            [56]byte
+
 	phase1BudgetMu   sync.Mutex
 	phase1BudgetCond *sync.Cond
 	phase1BudgetGen  uint64
-	phase1ExtraMem   *atomic.Int64
 	phase1ScratchMem atomic.Int64
-	phase1Cap        int64
 	spillMu          sync.Mutex
 	spillDir         string
 	parentDir        string
@@ -622,6 +629,7 @@ func (s *radixSpillStore) setPhase1SharedBudget(extraMem *atomic.Int64, capBytes
 	s.phase1BudgetMu.Lock()
 	s.phase1ExtraMem = extraMem
 	s.phase1Cap = capBytes
+	s.phase1StrictMode.Store(false)
 	s.phase1BudgetMu.Unlock()
 }
 
@@ -637,6 +645,7 @@ func (s *radixSpillStore) readPhase1BudgetGen() uint64 {
 	if s == nil {
 		return 0
 	}
+	s.phase1StrictMode.Store(true)
 	s.phase1BudgetMu.Lock()
 	gen := s.phase1BudgetGen
 	s.phase1BudgetMu.Unlock()
@@ -674,10 +683,16 @@ func (s *radixSpillStore) tryReserveScratchMem(delta int64) bool {
 	}
 	s.phase1BudgetMu.Lock()
 	defer s.phase1BudgetMu.Unlock()
-	if s.liveMemBytes.Load()+s.phase1ExtraMem.Load()+delta > s.phase1Cap {
+	// Publish phase1ExtraMem increment BEFORE reading liveMemBytes so any
+	// concurrent lock-free tryReservePhase1MemFast (which publishes
+	// liveMemBytes before reading phase1ExtraMem) forms a Dekker pair and
+	// cannot mutually overshoot phase1Cap.
+	newExtra := s.phase1ExtraMem.Add(delta)
+	if s.liveMemBytes.Load()+newExtra > s.phase1Cap {
+		s.phase1ExtraMem.Add(-delta)
+		s.phase1StrictMode.Store(true)
 		return false
 	}
-	s.phase1ExtraMem.Add(delta)
 	s.phase1ScratchMem.Add(delta)
 	return true
 }
@@ -712,40 +727,96 @@ func (s *radixSpillStore) maybeRestoreSpillWriterBufLocked(p *radixPartition) {
 	p.spillBufBytes = bufBytes
 }
 
-func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {
-	if delta <= 0 {
-		return true
+// tryReservePhase1MemFast attempts a lock-free liveMemBytes reservation when
+// the effective Phase-1 cap has ample headroom (>= 32 MiB cap, usage <= 75%,
+// and strict mutex mode has not been latched).
+//
+// Correctness (zero overshoot):
+//   - Fast path publishes liveMemBytes.Add(addLive) FIRST, then checks
+//     phase1StrictMode and phase1ExtraMem.Load() against capBytes; on any
+//     violation it rolls back liveMemBytes.Add(-addLive) and falls back to the
+//     exact phase1BudgetMu slow path.
+//   - All phase1ExtraMem reservation paths (tryReserveExtraMem and
+//     tryReserveScratchMem) publish phase1ExtraMem.Add(delta) BEFORE reading
+//     liveMemBytes.Load() and latch phase1StrictMode=true on failure, before
+//     any caller (e.g. reserveOversizeBuf) can acquire phase1BudgetMu directly.
+//   - All slow-path liveMemBytes increments also publish liveMemBytes.Add
+//     before checking capBytes and roll back on failure.
+//
+// Together these guarantee liveMemBytes + phase1ExtraMem <= capBytes under all
+// concurrent interleavings with zero global mutex traffic in the common case.
+func (s *radixSpillStore) tryReservePhase1MemFast(addLive int64) (ok bool, live int64, handled bool) {
+	if addLive <= 0 || s.phase1StrictMode.Load() {
+		return false, 0, false
 	}
-	s.phase1BudgetMu.Lock()
-	defer s.phase1BudgetMu.Unlock()
 	capBytes := s.effectivePhase1CapLocked()
 	if capBytes <= 0 {
-		s.liveMemBytes.Add(delta)
-		return true
+		return true, s.liveMemBytes.Add(addLive), true
 	}
+	if capBytes < radixPhase1FastBudgetMinCap {
+		return false, 0, false
+	}
+	fastCap := capBytes - (capBytes >> 2) // 75% headroom threshold (leaves >= 8 MiB buffer)
 	var extra int64
 	if s.phase1ExtraMem != nil {
 		extra = s.phase1ExtraMem.Load()
 	}
-	if s.liveMemBytes.Load()+extra+delta > capBytes {
-		return false
+	if s.liveMemBytes.Load()+extra+addLive > fastCap {
+		return false, 0, false
 	}
-	s.liveMemBytes.Add(delta)
-	return true
+	newLive := s.liveMemBytes.Add(addLive)
+	if !s.phase1StrictMode.Load() {
+		var extraAfter int64
+		if s.phase1ExtraMem != nil {
+			extraAfter = s.phase1ExtraMem.Load()
+		}
+		if newLive+extraAfter <= capBytes {
+			return true, newLive, true
+		}
+	}
+	s.liveMemBytes.Add(-addLive)
+	return false, 0, false
+}
+
+func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	ok, _ := s.tryTransferExtraToPhase1MemLive(0, delta)
+	return ok
 }
 
 func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int64) bool {
+	ok, _ := s.tryTransferExtraToPhase1MemLive(releaseExtra, addLive)
+	return ok
+}
+
+func (s *radixSpillStore) tryTransferExtraToPhase1MemLive(releaseExtra, addLive int64) (bool, int64) {
+	if releaseExtra <= 0 && addLive > 0 {
+		if ok, live, handled := s.tryReservePhase1MemFast(addLive); handled {
+			return ok, live
+		}
+	}
 	s.phase1BudgetMu.Lock()
 	defer s.phase1BudgetMu.Unlock()
 	capBytes := s.effectivePhase1CapLocked()
 	if capBytes <= 0 {
+		var live int64
+		if addLive > 0 {
+			live = s.liveMemBytes.Add(addLive)
+		} else {
+			live = s.liveMemBytes.Load()
+		}
 		if releaseExtra > 0 && s.phase1ExtraMem != nil {
 			s.phase1ExtraMem.Add(-releaseExtra)
 		}
-		if addLive > 0 {
-			s.liveMemBytes.Add(addLive)
-		}
-		return true
+		return true, live
+	}
+	var live int64
+	if addLive > 0 {
+		live = s.liveMemBytes.Add(addLive)
+	} else {
+		live = s.liveMemBytes.Load()
 	}
 	var extra int64
 	if s.phase1ExtraMem != nil {
@@ -755,16 +826,17 @@ func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int6
 	if postExtra < 0 {
 		postExtra = 0
 	}
-	if s.liveMemBytes.Load()+postExtra+addLive > capBytes {
-		return false
+	if live+postExtra > capBytes {
+		if addLive > 0 {
+			s.liveMemBytes.Add(-addLive)
+		}
+		s.phase1StrictMode.Store(true)
+		return false, 0
 	}
 	if releaseExtra > 0 && s.phase1ExtraMem != nil {
 		s.phase1ExtraMem.Add(-releaseExtra)
 	}
-	if addLive > 0 {
-		s.liveMemBytes.Add(addLive)
-	}
-	return true
+	return true, live
 }
 
 func (s *radixSpillStore) tryReserveExtraMem(delta int64) bool {
@@ -773,10 +845,12 @@ func (s *radixSpillStore) tryReserveExtraMem(delta int64) bool {
 	}
 	s.phase1BudgetMu.Lock()
 	defer s.phase1BudgetMu.Unlock()
-	if s.liveMemBytes.Load()+s.phase1ExtraMem.Load()+delta > s.phase1Cap {
+	newExtra := s.phase1ExtraMem.Add(delta)
+	if s.liveMemBytes.Load()+newExtra > s.phase1Cap {
+		s.phase1ExtraMem.Add(-delta)
+		s.phase1StrictMode.Store(true)
 		return false
 	}
-	s.phase1ExtraMem.Add(delta)
 	return true
 }
 
@@ -1021,12 +1095,9 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 
 	addedMem := int64(cap(chunk))
 	if s.phase1Cap > 0 {
-		reserved := s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem)
+		reserved, live := s.tryTransferExtraToPhase1MemLive(releaseExtra, addedMem)
 		if !reserved {
-			capBytes := s.spillTrigger
-			if capBytes <= 0 || s.phase1Cap < capBytes {
-				capBytes = s.phase1Cap
-			}
+			capBytes := s.effectivePhase1CapLocked()
 			var extra int64
 			if s.phase1ExtraMem != nil {
 				extra = s.phase1ExtraMem.Load()
@@ -1081,7 +1152,8 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 					return nil
 				}
 			}
-			if !s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem) {
+			reserved, live = s.tryTransferExtraToPhase1MemLive(releaseExtra, addedMem)
+			if !reserved {
 				p.mu.Unlock()
 				err := s.spillAndWriteDirect(partIdx, chunk)
 				releaseExtraIfAny()
@@ -1094,7 +1166,6 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 		p.appendChunkLocked(chunk)
 		p.memBytes += addedMem
 		p.memBytesAtomic.Store(p.memBytes)
-		live := s.liveMemBytes.Load()
 		p.mu.Unlock()
 		if hadReleaseExtra {
 			// Notify parked Phase-1 waiters ONLY after the chunk is published

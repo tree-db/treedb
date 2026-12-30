@@ -844,6 +844,13 @@ func (b *MeteredBackend) verifyObjectSHA256Routed(ctx context.Context, key strin
 // by WrapBackend (never promoted when a caller embeds *MeteredBackend). It
 // independently checks RoutedGetWithETagBackend even when inner does not
 // implement GetWithETagBackend, and falls back to built-in GetWithETag.
+func (b *MeteredBackend) supportsAuthoritativeETagReads() bool {
+	if b == nil || b.inner == nil {
+		return false
+	}
+	return objstore.SupportsAuthoritativeETagReads(b.inner)
+}
+
 func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	if rgwe, ok := b.inner.(objstore.RoutedGetWithETagBackend); ok {
 		start := time.Now()

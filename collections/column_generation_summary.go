@@ -37,14 +37,21 @@ const (
 	columnAssetMadviseCoalesceGapBytes    int64 = 8 << 10
 	columnAssetMadviseCoalesceMaxRunBytes int64 = 2 << 20
 
-	// Stage 1 zero-fault metadata prefix + tail LayoutContract suffix sizes.
-	// Modern v4 parts place Manifest + Descriptor in the leading ~100-128 KiB
-	// (followed by ColumnStats + PrimaryIDLocators) and LayoutContract at EOF.
-	// Keep the speculative tail tight (32 KiB) so narrow/medium parts do not
-	// overshoot LayoutContract into part_dict_lengths; verifyColumnPartMetadataSections
-	// issues an exact-range MADV_WILLNEED for the full LayoutContract section.
+	// Stage 1 zero-fault metadata prefix size.
+	// Modern v3/v4 parts place Manifest + Descriptor in the leading ~100-128 KiB
+	// and colocate LayoutContract near the front (not at EOF); exact-range
+	// MADV_WILLNEED for LayoutContract/ColumnStats/Descriptor is issued right
+	// after manifest header parsing without wasting an EOF seek per part.
 	columnLookaheadMetaPrefixBytes int64 = 128 << 10
-	columnLookaheadMetaTailBytes   int64 = 32 << 10
+	// Deprecated: kept for compilation compatibility with legacy test assertions
+	// until Stage-1 prefix-only test updates land.
+	columnLookaheadMetaTailBytes int64 = 32 << 10
+
+	// When a selective query prunes down to <= 16 candidate parts, seed Stage-1
+	// metadata hints across all surviving parts in parallel up front so small
+	// part counts saturate block-storage queue depth immediately.
+	columnLookaheadSelectiveAllPartsMax = 16
+	columnLookaheadSeedParallelMax      = 8
 
 	columnLookaheadMinInFlightBytes int64 = 4 << 20
 	columnLookaheadMaxInFlightBytes int64 = 64 << 20
@@ -181,6 +188,29 @@ func coalesceColumnAssetMadviseRanges(
 	return out
 }
 
+// madviseCoalescedColumnAssetRanges coalesces rawRanges under the standard
+// gap/run/budget policy and issues MADV_WILLNEED for each resulting run,
+// returning the total bytes advised. Input rawRanges may be reordered in place.
+func madviseCoalescedColumnAssetRanges(mapped []byte, rawRanges []columnAssetByteRange, budgetBytes int64) int64 {
+	if len(mapped) == 0 || len(rawRanges) == 0 {
+		return 0
+	}
+	var coalescedStack [32]columnAssetByteRange
+	coalesced := coalesceColumnAssetMadviseRanges(
+		rawRanges,
+		columnAssetMadviseCoalesceGapBytes,
+		columnAssetMadviseCoalesceMaxRunBytes,
+		budgetBytes,
+		coalescedStack[:0],
+	)
+	var advised int64
+	for _, r := range coalesced {
+		madviseColumnAssetWillNeedMinWithHook(mapped, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
+		advised += r.length
+	}
+	return advised
+}
+
 type columnLookaheadPrefetchBudget struct {
 	windowParts      int
 	maxInFlightBytes int64
@@ -192,7 +222,7 @@ type columnLookaheadPrefetchBudget struct {
 // budget so small-RAM hosts (e.g. 2 GiB / 4 GiB VMs) never thrash page cache
 // while high-memory multi-core hosts saturate deep storage queues.
 func resolveColumnLookaheadPrefetchBudget(hostMemBytes, blockCacheMaxBytes int64, workers, numParts int) columnLookaheadPrefetchBudget {
-	if numParts <= 1 {
+	if numParts <= 0 {
 		return columnLookaheadPrefetchBudget{}
 	}
 	if workers < 1 {
@@ -240,7 +270,15 @@ func resolveColumnLookaheadPrefetchBudget(hostMemBytes, blockCacheMaxBytes int64
 		win = numParts
 	}
 	perPart := maxInFlight / 2
-	if perPart > columnLookaheadMaxPerPartBytes {
+	if numParts <= 4 {
+		// When only 1..4 candidate parts survive pruning, divide the total
+		// in-flight budget fairly across the surviving parts so wide 20-32 MiB
+		// parts on large-RAM hosts aren't truncated at 16 MiB while small-RAM
+		// hosts remain strictly bounded by maxInFlightBytes.
+		if fairShare := maxInFlight / int64(numParts); fairShare > perPart {
+			perPart = fairShare
+		}
+	} else if perPart > columnLookaheadMaxPerPartBytes {
 		perPart = columnLookaheadMaxPerPartBytes
 	}
 	if perPart < columnLookaheadMinPerPartBytes {
@@ -298,7 +336,7 @@ func newColumnPartLookaheadPrefetcher(
 	cleanRootDir string,
 	allowHeaderCache bool,
 ) *columnPartLookaheadPrefetcher {
-	if len(taskRefs) <= 1 {
+	if len(taskRefs) == 0 {
 		return nil
 	}
 	// Deduplicate consecutive or repeated refs (e.g. intra-part granule splits)
@@ -316,7 +354,7 @@ func newColumnPartLookaheadPrefetcher(
 		uniqueRefs = append(uniqueRefs, ref)
 		partSlotByTask[i] = slot
 	}
-	if len(uniqueRefs) <= 1 {
+	if len(uniqueRefs) == 0 {
 		return nil
 	}
 	budget := currentColumnLookaheadPrefetchBudget(workers, len(uniqueRefs))
@@ -430,21 +468,52 @@ func (p *columnPartLookaheadPrefetcher) onTaskDone(taskIdx int) {
 }
 
 // seedInitial issues zero-fault async Stage-1 metadata MADV_WILLNEED across the
-// initial sliding window of parts before workers begin faulting on part 0.
+// initial sliding window of parts (or all surviving parts in parallel when a
+// selective scan prunes down to <= 16 parts) before workers begin faulting on
+// part 0.
 func (p *columnPartLookaheadPrefetcher) seedInitial(rc *columnPhysicalAssetReadCache) {
 	if p == nil || rc == nil {
 		return
 	}
 	limit := p.budget.windowParts
+	if len(p.partRefs) <= columnLookaheadSelectiveAllPartsMax &&
+		p.budget.maxInFlightBytes >= int64(len(p.partRefs))*columnLookaheadMetaPrefixBytes*2 {
+		limit = len(p.partRefs)
+	}
 	if limit > len(p.partRefs) {
 		limit = len(p.partRefs)
 	}
-	for slot := 0; slot < limit; slot++ {
-		if p.isBudgetFull() {
-			break
+	if limit <= 1 {
+		if limit == 1 && !p.isBudgetFull() {
+			p.advisePartStage1(0, rc)
 		}
-		p.advisePartStage1(slot, rc)
+		p.advanceFrontierMonotonic(&p.stage1Frontier, int64(limit))
+		return
 	}
+	fanout := limit
+	if fanout > columnLookaheadSeedParallelMax {
+		fanout = columnLookaheadSeedParallelMax
+	}
+	var nextSlot atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(fanout)
+	for g := 0; g < fanout; g++ {
+		go func() {
+			defer wg.Done()
+			for {
+				if p.isBudgetFull() {
+					return
+				}
+				slot := int(nextSlot.Add(1) - 1)
+				if slot >= limit {
+					return
+				}
+				p.advisePartStage1(slot, rc)
+			}
+		}()
+	}
+	wg.Wait()
+	p.advanceFrontierMonotonic(&p.stage1Frontier, int64(limit))
 }
 
 // onTaskStart advances Stage 1 (zero-fault metadata prefix + tail) and Stage 2
@@ -658,20 +727,12 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 		return
 	}
 
-	var rawRanges [2]columnAssetByteRange
-	nRanges := 0
-	if ref.Length <= columnLookaheadMetaPrefixBytes+columnLookaheadMetaTailBytes+columnAssetMadviseCoalesceGapBytes {
-		rawRanges[0] = columnAssetByteRange{off: ref.Offset, length: ref.Length}
-		nRanges = 1
-	} else {
-		rawRanges[0] = columnAssetByteRange{off: ref.Offset, length: columnLookaheadMetaPrefixBytes}
-		rawRanges[1] = columnAssetByteRange{off: ref.Offset + ref.Length - columnLookaheadMetaTailBytes, length: columnLookaheadMetaTailBytes}
-		nRanges = 2
+	prefixLen := columnLookaheadMetaPrefixBytes
+	if ref.Length < prefixLen {
+		prefixLen = ref.Length
 	}
-	var want int64
-	for i := 0; i < nRanges; i++ {
-		want += rawRanges[i].length
-	}
+	rawRanges := [1]columnAssetByteRange{{off: ref.Offset, length: prefixLen}}
+	want := prefixLen
 	if want > p.budget.perPartCapBytes {
 		want = p.budget.perPartCapBytes
 	}
@@ -683,7 +744,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	}
 	var coalescedBuf [4]columnAssetByteRange
 	coalesced := coalesceColumnAssetMadviseRanges(
-		rawRanges[:nRanges],
+		rawRanges[:],
 		columnAssetMadviseCoalesceGapBytes,
 		columnAssetMadviseCoalesceMaxRunBytes,
 		granted,

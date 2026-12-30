@@ -13832,11 +13832,17 @@ func typedColumnAdapterDecodeGranuleMiss(
 			if err != nil {
 				return nil, err
 			}
-			scratch.i64Scratch = vals
 			if len(vals) != block.Descriptor.RowCount {
+				scratch.i64Scratch = vals
 				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, len(vals))
 			}
-			entry = newColumnBlockCachedInt64GranuleFromScratch(vals, nil, nil, cache.shouldCompact32Bit())
+			var took bool
+			entry, took = newColumnBlockCachedInt64GranuleFromScratchOrTake(vals, nil, nil, cache.shouldCompact32Bit())
+			if took {
+				scratch.i64Scratch = nil
+			} else {
+				scratch.i64Scratch = vals
+			}
 
 		case ColumnStoreValueString:
 			codes, err := scratch.reader.DecodeLowCardinalityCodesInto(scratch.u32Scratch[:0], partCol.Definition, granule)

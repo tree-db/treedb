@@ -67,9 +67,11 @@ const (
 )
 
 type mkFlushTestObserver struct {
-	activeWorkers       atomic.Int64
-	hadPendingLocal     atomic.Bool
-	serialByBudgetGuard atomic.Bool
+	activeWorkers           atomic.Int64
+	hadPendingLocal         atomic.Bool
+	serialByBudgetGuard     atomic.Bool
+	rejectedLocalTables     atomic.Int64
+	rejectedWordLocalTables atomic.Int64
 }
 
 var mkFlushObserver atomic.Pointer[mkFlushTestObserver]
@@ -5694,13 +5696,17 @@ func tryReuseMKWordLocalTable(t *mkWordLocalTable, k int, maxBudget int64) bool 
 	return true
 }
 
-func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
-	if p := mkWordLocalTablePool.Get(); p != nil {
+func acquireMKWordLocalTableWithCandidate(p any, k int, maxBudget int64) *mkWordLocalTable {
+	if p != nil {
 		t := p.(*mkWordLocalTable)
 		if tryReuseMKWordLocalTable(t, k, maxBudget) {
 			return t
 		}
-		mkWordLocalTablePool.Put(t)
+		// Drop oversized candidate instead of returning it to the calling P's
+		// private sync.Pool slot where it would block compatible reuse.
+		if obs := mkFlushObserver.Load(); obs != nil {
+			obs.rejectedWordLocalTables.Add(1)
+		}
 	}
 	return &mkWordLocalTable{
 		buckets: make([]uint32, mkWordLocalBuckets),
@@ -5708,6 +5714,10 @@ func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
 		counts:  make([]uint64, 0, mkWordLocalMaxEntries),
 		k:       k,
 	}
+}
+
+func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
+	return acquireMKWordLocalTableWithCandidate(mkWordLocalTablePool.Get(), k, maxBudget)
 }
 
 func releaseMKWordLocalTable(t *mkWordLocalTable) {
@@ -6719,15 +6729,23 @@ func tryReuseMKLocalTable(t *mkLocalTable, stride, numStrAggs int, maxBudget int
 	return true
 }
 
-func acquireMKLocalTable(stride, numStrAggs int, maxBudget int64) *mkLocalTable {
-	if p := mkLocalTablePool.Get(); p != nil {
+func acquireMKLocalTableWithCandidate(p any, stride, numStrAggs int, maxBudget int64) *mkLocalTable {
+	if p != nil {
 		t := p.(*mkLocalTable)
 		if tryReuseMKLocalTable(t, stride, numStrAggs, maxBudget) {
 			return t
 		}
-		mkLocalTablePool.Put(t)
+		// Drop oversized candidate instead of returning it to the calling P's
+		// private sync.Pool slot where it would block compatible reuse.
+		if obs := mkFlushObserver.Load(); obs != nil {
+			obs.rejectedLocalTables.Add(1)
+		}
 	}
 	return newMKLocalTable(stride, numStrAggs)
+}
+
+func acquireMKLocalTable(stride, numStrAggs int, maxBudget int64) *mkLocalTable {
+	return acquireMKLocalTableWithCandidate(mkLocalTablePool.Get(), stride, numStrAggs, maxBudget)
 }
 
 func releaseMKLocalTable(t *mkLocalTable) {

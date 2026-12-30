@@ -2070,7 +2070,7 @@ func SealedSegmentsSince(localDir string, prev *SnapshotManifest) (SealedSegment
 		relSlash := filepath.ToSlash(rel)
 		base := path.Base(relSlash)
 		if entry.IsDir() {
-			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") || isReservedLeafPackCopyDirRelPath(relSlash) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -2363,26 +2363,23 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				return err
 			}
 
-			if expected != nil && skipSnapshotPath(relSlash) {
-				if entry.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
 			if entry.IsDir() {
-				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") || isReservedLeafPackCopyDirRelPath(relSlash) {
+				if (expected != nil && skipSnapshotPath(relSlash)) || relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") || isReservedLeafPackCopyDirRelPath(relSlash) {
 					return fs.SkipDir
 				}
-				return nil
-			}
-			base := path.Base(relSlash)
-			if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
 				return nil
 			}
 			if !entry.Type().IsRegular() {
 				if expected != nil {
 					return fmt.Errorf("objstore: nonregular snapshot file %q", relSlash)
 				}
+				return nil
+			}
+			if expected != nil && skipSnapshotPath(relSlash) {
+				return nil
+			}
+			base := path.Base(relSlash)
+			if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
 				return nil
 			}
 

@@ -46,7 +46,19 @@ func (i SnapshotInventory) CheckLimits(maxFiles int, maxFileBytes int64) error {
 	return nil
 }
 
+func isReservedLeafPackCopyRelPath(relSlash string) bool {
+	rest, ok := strings.CutPrefix(relSlash, "leaf_vlog/")
+	if !ok {
+		return false
+	}
+	first, _, _ := strings.Cut(rest, "/")
+	return strings.HasPrefix(first, ".leaf-pack-copy-")
+}
+
 func skipSnapshotPath(rel string) bool {
+	if isReservedLeafPackCopyRelPath(rel) {
+		return true
+	}
 	for _, part := range strings.Split(rel, "/") {
 		lower := strings.ToLower(part)
 		if part == "wal" || part == "LOCK" || part == validityMarkerFileName || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".lock") {

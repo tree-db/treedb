@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -133,5 +134,110 @@ func TestSnapshotInventory(t *testing.T) {
 	check(backend.Put(ctx, ref.ObjectKey, corrupt, "application/octet-stream"))
 	if _, err := stage(); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("accepted corrupt reuse: %v", err)
+	}
+}
+
+func TestSnapshotInventoryAndPublishExcludeLeafPackCopyScratch(t *testing.T) {
+	ctx := context.Background()
+	src, dst := t.TempDir(), t.TempDir()
+
+	d, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileNoWALFast, src))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	val := bytes.Repeat([]byte("leaf-pack-inventory-"), 128)
+	if err := d.SetSync([]byte("k1"), val); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Add a leftover engine leaf-pack scratch subtree directly under leaf_vlog/.
+	packLeafDir := filepath.Join(src, "leaf_vlog", ".leaf-pack-copy-12345", "leaf_vlog")
+	if err := os.MkdirAll(packLeafDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(packLeafDir, "value-l255-999999.log"), bytes.Repeat([]byte("s"), 64<<10), 0o600); err != nil {
+		t.Fatalf("WriteFile scratch log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "leaf_vlog", ".leaf-pack-copy-12345", "scratch.meta"), []byte("scratch"), 0o600); err != nil {
+		t.Fatalf("WriteFile scratch meta: %v", err)
+	}
+
+	// 1. CaptureSnapshotInventory excludes .leaf-pack-copy-* and SealedSegmentsSince skips it too.
+	inventory, err := objstore.CaptureSnapshotInventory(ctx, src)
+	if err != nil {
+		t.Fatalf("CaptureSnapshotInventory: %v", err)
+	}
+	for _, f := range inventory.Files {
+		if strings.Contains(f.Path, ".leaf-pack-copy-") {
+			t.Fatalf("CaptureSnapshotInventory captured leaf-pack scratch file %q", f.Path)
+		}
+	}
+	delta, err := objstore.SealedSegmentsSince(src, nil)
+	if err != nil {
+		t.Fatalf("SealedSegmentsSince: %v", err)
+	}
+	for _, seg := range delta.NewSegments {
+		if strings.Contains(seg, ".leaf-pack-copy-") {
+			t.Fatalf("SealedSegmentsSince captured leaf-pack scratch segment %q", seg)
+		}
+	}
+
+	// 2. Inventory-backed publishing (both ExportStaticWithOptions and StageSnapshot)
+	// succeeds cleanly on the unchanged snapshot containing the leftover scratch dir.
+	mStatic, err := objstore.ExportStaticWithOptions(ctx, src, dst, objstore.StaticOptions{Inventory: &inventory})
+	if err != nil {
+		t.Fatalf("ExportStaticWithOptions with leaf-pack scratch: %v", err)
+	}
+	for _, ref := range mStatic.RemoteSegments {
+		if strings.Contains(ref.Path, ".leaf-pack-copy-") {
+			t.Fatalf("ExportStaticWithOptions published leaf-pack scratch segment %q", ref.Path)
+		}
+	}
+	backend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	mStage, err := objstore.StageSnapshot(ctx, nil, src, backend, "prefix", objstore.PublishOptions{Inventory: &inventory})
+	if err != nil {
+		t.Fatalf("StageSnapshot with leaf-pack scratch: %v", err)
+	}
+	if mStage.MetaSHA256 != mStatic.MetaSHA256 {
+		t.Fatalf("inventory-backed static vs stage meta sha mismatch: %s vs %s", mStatic.MetaSHA256, mStage.MetaSHA256)
+	}
+
+	// 3. A forged inventory listing a .leaf-pack-copy-* path fails CheckLimits.
+	forged := inventory
+	forged.Files = append(slices.Clone(inventory.Files), objstore.SnapshotFile{
+		Path:   "leaf_vlog/.leaf-pack-copy-12345/leaf_vlog/value-l255-999999.log",
+		Bytes:  16,
+		SHA256: strings.Repeat("a", 64),
+	})
+	if err := forged.CheckLimits(0, 0); err == nil {
+		t.Fatal("expected CheckLimits to reject forged inventory containing .leaf-pack-copy-*")
+	}
+
+	// 4. A symlink at leaf_vlog/.leaf-pack-copy-sym is STILL rejected as a
+	// nonregular file by BOTH CaptureSnapshotInventory and inventory-backed StageSnapshot.
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		symPath := filepath.Join(src, "leaf_vlog", ".leaf-pack-copy-sym")
+		if err := os.Symlink(outside, symPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(symPath) })
+		if _, err := objstore.CaptureSnapshotInventory(ctx, src); err == nil || !strings.Contains(err.Error(), "nonregular snapshot file") {
+			t.Fatalf("expected nonregular snapshot file error from CaptureSnapshotInventory on symlink, got: %v", err)
+		}
+		if _, err := objstore.StageSnapshot(ctx, nil, src, backend, "prefix-sym", objstore.PublishOptions{Inventory: &inventory}); err == nil || !strings.Contains(err.Error(), "nonregular snapshot file") {
+			t.Fatalf("expected nonregular snapshot file error from inventory-backed StageSnapshot on symlink, got: %v", err)
+		}
 	}
 }

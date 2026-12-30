@@ -2956,9 +2956,38 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		nextUpper int64
 		distinct  int64
 	}
+	// resetCollectorForCleanRestart discards all census-populated collector
+	// state (including heap capacity) so runParallelPartitions(nil) restarts
+	// from the exact same original Phase 2 input, headroom, and worker layout
+	// as the census-disabled path. Only valid when no partition has been
+	// released from store yet.
+	resetCollectorForCleanRestart := func() {
+		for i := range collector.topKHeap {
+			if collector.topKHeap[i].keyPin != nil {
+				collector.topKHeap[i].keyPin.heapIdx = -1
+			}
+			collector.topKHeap[i] = radixTopKItem{}
+		}
+		collector.topKHeap = nil
+		collector.totalGroups.Store(0)
+		collector.foundGroups.Store(0)
+		collector.globalBound.Store(nil)
+		collector.hasHeapGlobalBound.Store(false)
+		collector.memWaitMu.Lock()
+		collector.topKHeapCapMem = 0
+		collector.topKMem = 0
+		collector.topKMemAtomic.Store(0)
+		if collector.memWaitCond != nil {
+			collector.memWaitCond.Broadcast()
+		}
+		collector.memWaitMu.Unlock()
+		mem.topKMem.Store(0)
+	}
+
 	outsBytes := int64(activeParts) * int64(unsafe.Sizeof(partCensusOut{}))
 	if !mem.tryReserve(outsBytes) {
 		radixTopKCensusLastMemFallbacks.Add(1)
+		resetCollectorForCleanRestart()
 		mem.releaseAll()
 		return runParallelPartitions(nil)
 	}
@@ -3097,6 +3126,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	if censusMemExceeded.Load() {
 		radixTopKCensusLastMemFallbacks.Add(1)
 		outs = nil
+		resetCollectorForCleanRestart()
 		mem.releaseAll()
 		return runParallelPartitions(nil)
 	}
@@ -3121,6 +3151,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		if !mem.tryReserve(kthHeapBytes) {
 			radixTopKCensusLastMemFallbacks.Add(1)
 			outs = nil
+			resetCollectorForCleanRestart()
 			mem.releaseAll()
 			return runParallelPartitions(nil)
 		}
@@ -3243,6 +3274,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		if fullAggParts >= max(2, nonEmptyParts/2) {
 			radixTopKCensusLastParallelFallback.Add(1)
 			outs = nil
+			resetCollectorForCleanRestart()
 			mem.releaseAll()
 			return runParallelPartitions(nil)
 		}
@@ -3257,6 +3289,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	if !mem.tryReserve(heapBytes + trackBytes) {
 		radixTopKCensusLastMemFallbacks.Add(1)
 		outs = nil
+		resetCollectorForCleanRestart()
 		mem.releaseAll()
 		return runParallelPartitions(nil)
 	}
@@ -3381,34 +3414,6 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			collector.globalBound.Store(nil)
 		}
 		mem.topKMem.Store(collector.topKMem)
-	}
-
-	// resetCollectorForCleanRestart discards all census-populated collector
-	// state (including heap capacity) so runParallelPartitions(nil) restarts
-	// from the exact same original Phase 2 input, headroom, and worker layout
-	// as the census-disabled path. Only valid when no partition has been
-	// released from store yet.
-	resetCollectorForCleanRestart := func() {
-		for i := range collector.topKHeap {
-			if collector.topKHeap[i].keyPin != nil {
-				collector.topKHeap[i].keyPin.heapIdx = -1
-			}
-			collector.topKHeap[i] = radixTopKItem{}
-		}
-		collector.topKHeap = nil
-		collector.totalGroups.Store(0)
-		collector.foundGroups.Store(0)
-		collector.globalBound.Store(nil)
-		collector.hasHeapGlobalBound.Store(false)
-		collector.memWaitMu.Lock()
-		collector.topKHeapCapMem = 0
-		collector.topKMem = 0
-		collector.topKMemAtomic.Store(0)
-		if collector.memWaitCond != nil {
-			collector.memWaitCond.Broadcast()
-		}
-		collector.memWaitMu.Unlock()
-		mem.topKMem.Store(0)
 	}
 
 	stripPartitionsFromTopK := func(stripSet []bool) {

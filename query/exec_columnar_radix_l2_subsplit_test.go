@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"testing"
 	"unsafe"
@@ -1113,14 +1114,18 @@ func TestRadixTopK_ContendedLocalHeapSpillsAndReplaysWithoutAbort(t *testing.T) 
 	if len(collector.topKHeap) != 8 {
 		t.Fatalf("topKHeap len = %d, want 8", len(collector.topKHeap))
 	}
-	// Top 8 counts across [101..132] and [201..232] must be 225..232.
-	minTop := int64(1 << 60)
-	for _, item := range collector.topKHeap {
-		if v := item.row[1].I64; v < minTop {
-			minTop = v
-		}
+	// Top 8 key/count pairs across [101..132] and [201..232] must be keys 224..231 with counts 225..232.
+	type kcPair struct{ key, cnt int64 }
+	gotPairs := make([]kcPair, len(collector.topKHeap))
+	for i, item := range collector.topKHeap {
+		gotPairs[i] = kcPair{key: item.row[0].I64, cnt: item.row[1].I64}
 	}
-	if minTop != 225 {
-		t.Fatalf("minTop = %d, want 225 (exact top-8 preserved across contention spill+replay)", minTop)
+	sort.Slice(gotPairs, func(i, j int) bool { return gotPairs[i].key < gotPairs[j].key })
+	for i := 0; i < 8; i++ {
+		wantKey := int64(224 + i)
+		wantCnt := int64(225 + i)
+		if gotPairs[i].key != wantKey || gotPairs[i].cnt != wantCnt {
+			t.Fatalf("top-8 pair[%d] = %+v, want {key:%d cnt:%d} (all=%+v)", i, gotPairs[i], wantKey, wantCnt, gotPairs)
+		}
 	}
 }

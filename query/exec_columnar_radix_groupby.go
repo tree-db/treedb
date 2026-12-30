@@ -26,7 +26,17 @@ var (
 	errRadixFallback           = errors.New("query: radix groupby fallback")
 	errRadixPartitionTooLarge  = errors.New("query: radix partition exceeds memory budget")
 	errRadixSharedBudgetDenied = errors.New("query: radix shared memory budget denied")
-	errRadixL2BudgetExceeded   = errors.New("query: radix L2 sub-split exceeds budget")
+)
+
+type radixSharedBudgetDeniedError struct {
+	needBytes int64
+}
+
+func (e radixSharedBudgetDeniedError) Error() string { return errRadixSharedBudgetDenied.Error() }
+func (e radixSharedBudgetDeniedError) Unwrap() error { return errRadixSharedBudgetDenied }
+
+var (
+	errRadixL2BudgetExceeded = errors.New("query: radix L2 sub-split exceeds budget")
 )
 
 type radixKeyShape uint8
@@ -5132,11 +5142,11 @@ func (t *radixPartTable) ensureSharedBudget(targetBytes int64) error {
 	delta := targetBytes - t.sharedReserved
 	if t.sharedReserved == 0 {
 		if !t.sharedBudget.tryReserveActiveMemHeld(delta) {
-			return errRadixSharedBudgetDenied
+			return radixSharedBudgetDeniedError{needBytes: targetBytes}
 		}
 	} else {
 		if !t.sharedBudget.tryReserveActiveMem(delta) {
-			return errRadixSharedBudgetDenied
+			return radixSharedBudgetDeniedError{needBytes: targetBytes}
 		}
 	}
 	t.sharedReserved = targetBytes
@@ -5581,13 +5591,13 @@ func newRadixPartTableWithPreReservedBudget(
 		if shared != nil && shared.maxMem > 0 {
 			if reserved == 0 {
 				if !shared.tryReserveActiveMemHeld(initBytes) {
-					return nil, errRadixSharedBudgetDenied
+					return nil, radixSharedBudgetDeniedError{needBytes: initBytes}
 				}
 				reserved = initBytes
 			} else if initBytes > reserved {
 				if !shared.tryReserveActiveMem(initBytes - reserved) {
 					releasePreReserved()
-					return nil, errRadixSharedBudgetDenied
+					return nil, radixSharedBudgetDeniedError{needBytes: initBytes}
 				}
 				reserved = initBytes
 			}
@@ -5655,14 +5665,14 @@ func newRadixPartTableWithPreReservedBudget(
 			} else if estInit > bucketBytes && shared.tryReserveActiveMemHeld(bucketBytes) {
 				preReserved = bucketBytes
 			} else {
-				return nil, errRadixSharedBudgetDenied
+				return nil, radixSharedBudgetDeniedError{needBytes: bucketBytes}
 			}
 		} else if bucketBytes > preReserved {
 			if shared.tryReserveActiveMem(bucketBytes - preReserved) {
 				preReserved = bucketBytes
 			} else {
 				releasePreReserved()
-				return nil, errRadixSharedBudgetDenied
+				return nil, radixSharedBudgetDeniedError{needBytes: bucketBytes}
 			}
 		} else if estInit > preReserved && shared.tryReserveActiveMem(estInit-preReserved) {
 			preReserved = estInit
@@ -24841,6 +24851,39 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					collector.l2SubSplits.Add(1)
 					collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 
+					// Precompute suffix-max sub-table requirement for remaining
+					// unprocessed sub-partitions so neither per-sub-partition
+					// shrinking nor Top-K release callbacks can ever drop the
+					// reservation floor below a later larger sub-partition.
+					var suffixMaxNeedBuf [16]int64
+					var suffixMaxNeed []int64
+					if l2SubParts <= len(suffixMaxNeedBuf) {
+						suffixMaxNeed = suffixMaxNeedBuf[:l2SubParts]
+					} else {
+						suffixMaxNeed = make([]int64, l2SubParts)
+					}
+					if collector.maxMem > 0 && maxSubTblNeed > 0 {
+						var runningMax int64
+						for sp := l2SubParts - 1; sp >= 0; sp-- {
+							sc := splitter.counts[sp]
+							if sc > 0 {
+								sbLen := int64(len(splitter.bufs[sp]))
+								canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
+								n := plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) + radixSubTableDecodeScratchBytes(plan, splitter.bufs[sp])
+								if n > maxSubTblNeed {
+									n = maxSubTblNeed
+								}
+								if n < 1024 {
+									n = 1024
+								}
+								if n > runningMax {
+									runningMax = n
+								}
+							}
+							suffixMaxNeed[sp] = runningMax
+						}
+					}
+
 					var subBudget int64
 					if effBudget > 0 {
 						subBudget = effBudget - subBufMem
@@ -24856,6 +24899,21 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							collector.releaseActiveMemHolder(subTblReserved)
 							subTblReserved = 0
 							subTblHeld = false
+						}
+					}
+					shrinkSubTblChargeToFloor := func(floor int64) {
+						if !subTblHeld {
+							return
+						}
+						if floor <= 0 {
+							releaseSubTblCharge()
+							return
+						}
+						if subTblReserved > floor {
+							excess := subTblReserved - floor
+							collector.releaseActiveMem(excess)
+							collector.broadcastMemReleased()
+							subTblReserved = floor
 						}
 					}
 					var firstErr error
@@ -24888,9 +24946,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						firstSub = false
 
-						// Recompute and resize the L2 sub-table reservation on every
-						// non-empty sub-partition so a smaller post-replay reservation
-						// never starves a subsequent larger sub-partition.
+						// Keep the sub-table reservation at or above the suffix-max
+						// floor of this and all remaining sub-partitions so
+						// subsequent larger sub-partitions never lose headroom.
 						if collector.maxMem > 0 && maxSubTblNeed > 0 {
 							need := plan.worstCasePhase2TableBytes(initCnt, initTB, canSubZC) + radixSubTableDecodeScratchBytes(plan, subBuf)
 							if need > maxSubTblNeed {
@@ -24898,6 +24956,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							}
 							if need < 1024 {
 								need = 1024
+							}
+							if floor := suffixMaxNeed[sp]; floor > need {
+								need = floor
 							}
 							splitterHolders := int32(0)
 							if splitter.heldHolder {
@@ -24926,10 +24987,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								}
 								subTblReserved = need
 							} else if need < subTblReserved {
-								excess := subTblReserved - need
-								collector.releaseActiveMem(excess)
-								collector.broadcastMemReleased()
-								subTblReserved = need
+								shrinkSubTblChargeToFloor(need)
 							}
 						}
 						curSubBudget := subBudget
@@ -24962,7 +25020,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						if err != nil {
 							releaseRadixPartTable(subTbl)
-							if errors.Is(err, errRadixPartitionTooLarge) {
+							if errors.Is(err, errRadixPartitionTooLarge) || errors.Is(err, errRadixSharedBudgetDenied) {
 								firstErr = ErrMemoryLimitExceeded
 							} else {
 								firstErr = err
@@ -24980,6 +25038,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if subTblHeld {
 							l2SelfHolders++
 						}
+						nextFloor := int64(0)
+						if sp+1 < l2SubParts {
+							nextFloor = suffixMaxNeed[sp+1]
+						}
 						var onSubTblDone func() (int32, int64)
 						if collector.maxMem > 0 && mode == radixOutTopK {
 							onSubTblDone = func() (int32, int64) {
@@ -24993,14 +25055,17 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 									subTbl.zeroCopyChunks = false
 									releaseRadixPartTable(subTbl)
 									subTbl = nil
-									releaseSubTblCharge()
+									shrinkSubTblChargeToFloor(nextFloor)
 									splitter.releaseSubBuf(sp)
 								}
-								remSplitterHolders := int32(0)
+								remHolders := int32(0)
 								if splitter.heldHolder {
-									remSplitterHolders = 1
+									remHolders++
 								}
-								return remSplitterHolders, splitter.chargedBytes + curHeldBytes()
+								if subTblHeld {
+									remHolders++
+								}
+								return remHolders, splitter.chargedBytes + subTblReserved + curHeldBytes()
 							}
 						}
 						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders, splitter.chargedBytes+subTblReserved+curHeldBytes())
@@ -25176,6 +25241,8 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						jointPreReservedRead = minReadNeed
 					}
 					jointPreReservedTbl = minTblNeed
+					spillReadNeed = minReadNeed
+					forceDirectRead = true
 					sharedCap := collector.currentHeadroomBytes() + jointPreReservedTbl
 					if effBudget > 0 && effBudget-minReadNeed >= 4096 && effBudget-minReadNeed < sharedCap {
 						sharedCap = effBudget - minReadNeed
@@ -25184,30 +25251,41 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						sharedCap = minTblNeed
 					}
 					tblBudget = sharedCap
-					forceDirectRead = true
 					continue
 				}
 				break
 			}
 			if errors.Is(err, errRadixSharedBudgetDenied) {
-				waitNeed := minTblNeed + minReadNeed
+				failedTblNeed := minTblNeed
+				var deniedErr radixSharedBudgetDeniedError
+				if errors.As(err, &deniedErr) && deniedErr.needBytes > failedTblNeed {
+					failedTblNeed = deniedErr.needBytes
+				}
+				// If table growth was denied while holding a buffered spill
+				// reader, switch to an unbuffered direct reader and recompute
+				// table headroom using only the largest frame reservation.
+				if st.parts[partIdx].spilled && !forceDirectRead && spillReadNeed > minReadNeed {
+					forceDirectRead = true
+					spillReadNeed = minReadNeed
+				}
+				activeReadNeed := spillReadNeed
+				if forceDirectRead {
+					activeReadNeed = minReadNeed
+				}
+				waitNeed := failedTblNeed + activeReadNeed
 				if collector.waitSharedBudgetProgress(wCtx, waitNeed, 0, curHeldBytes()) {
 					remAvail := collector.currentHeadroomBytes()
-					if minReadNeed > 0 {
-						if spillReadNeed+4096 > remAvail {
-							spillReadNeed = minReadNeed
+					if activeReadNeed > 0 {
+						if !forceDirectRead && activeReadNeed+failedTblNeed > remAvail && activeReadNeed > minReadNeed {
 							forceDirectRead = true
-						}
-						sharedCap := remAvail - spillReadNeed
-						if sharedCap < minTblNeed && spillReadNeed > minReadNeed {
 							spillReadNeed = minReadNeed
-							forceDirectRead = true
-							sharedCap = remAvail - minReadNeed
+							activeReadNeed = minReadNeed
 						}
-						if effBudget > 0 && effBudget-spillReadNeed >= 4096 && effBudget-spillReadNeed < sharedCap {
-							sharedCap = effBudget - spillReadNeed
+						sharedCap := remAvail - activeReadNeed
+						if effBudget > 0 && effBudget-activeReadNeed >= 4096 && effBudget-activeReadNeed < sharedCap {
+							sharedCap = effBudget - activeReadNeed
 						}
-						if sharedCap >= minTblNeed {
+						if sharedCap >= failedTblNeed {
 							tblBudget = sharedCap
 							continue
 						}
@@ -25216,7 +25294,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						if effBudget > 0 && effBudget < sharedCap {
 							sharedCap = effBudget
 						}
-						if sharedCap >= minTblNeed {
+						if sharedCap >= failedTblNeed {
 							tblBudget = sharedCap
 							continue
 						}
@@ -25234,6 +25312,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				sharedCap := collector.currentHeadroomBytes() - minReadNeed
 				if sharedCap >= 4096 && (sharedCap > tblBudget || spillReadNeed > minReadNeed) {
 					tblBudget = sharedCap
+					spillReadNeed = minReadNeed
 					forceDirectRead = true
 					continue
 				}

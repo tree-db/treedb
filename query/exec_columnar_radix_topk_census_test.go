@@ -4793,12 +4793,24 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			aggs:          []radixAggSpec{{op: AggCountStar}},
 		}
 		const tightMaxMem = int64(24 << 10)
+		// Pre-seed a grown empty backing slice + matching charge so the test
+		// proves resetCollectorForCleanRestart discards nonzero pre-fallback
+		// heap capacity and topKMemAtomic before restarting all partitions.
+		seedHeap := make([]radixTopKItem, 0, keep)
+		seedCapMem := int64(cap(seedHeap)) * radixTopKItemStructBytes
 		collector := &radixPhase2Collector{
-			cp:     cp,
-			mode:   radixOutTopK,
-			keep:   keep,
-			maxMem: tightMaxMem,
-			store:  store,
+			cp:             cp,
+			mode:           radixOutTopK,
+			keep:           keep,
+			maxMem:         tightMaxMem,
+			store:          store,
+			topKHeap:       seedHeap,
+			topKHeapCapMem: seedCapMem,
+			topKMem:        seedCapMem,
+		}
+		collector.topKMemAtomic.Store(seedCapMem)
+		if cap(collector.topKHeap) == 0 || collector.topKMemAtomic.Load() != seedCapMem {
+			t.Fatalf("precondition failed: cap=%d topKMem=%d", cap(collector.topKHeap), collector.topKMemAtomic.Load())
 		}
 		var seenParts [numParts]atomic.Int32
 		var firstCheckDone atomic.Bool
@@ -4929,8 +4941,26 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			initPayload += it.memBytes
 			initHeap = append(initHeap, it)
 		}
-		// Put worst item (163) at root index 0 so heap root is maximal.
-		initHeap[0], initHeap[keep-1] = initHeap[keep-1], initHeap[0]
+		// Build a valid max-heap (worst/largest key at root index 0) so replay
+		// sift-down operates on an invariant-preserving heap.
+		for idx := len(initHeap)/2 - 1; idx >= 0; idx-- {
+			i := idx
+			for {
+				l := 2*i + 1
+				if l >= len(initHeap) {
+					break
+				}
+				worst := l
+				if r := l + 1; r < len(initHeap) && initHeap[r].orderKeys[0].I64 > initHeap[l].orderKeys[0].I64 {
+					worst = r
+				}
+				if initHeap[i].orderKeys[0].I64 >= initHeap[worst].orderKeys[0].I64 {
+					break
+				}
+				initHeap[i], initHeap[worst] = initHeap[worst], initHeap[i]
+				i = worst
+			}
+		}
 
 		winRowBytes := int(keep*unsafe.Sizeof(radixTopKItem{})) - 512
 		if winRowBytes < 4096 {
@@ -4978,15 +5008,22 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
 			t.Fatalf("replaySpilledTopKWinners release pass1 meta: %v", err)
 		}
-		foundWinner := false
-		for i := range c.topKHeap {
-			if c.topKHeap[i].orderKeys[0].I64 == 1 {
-				foundWinner = true
-				break
-			}
+		if len(c.topKHeap) != keep {
+			t.Fatalf("final Top-K heap len=%d, want %d", len(c.topKHeap), keep)
 		}
-		if !foundWinner {
-			t.Fatalf("expected spilled winner key=1 in final Top-K heap")
+		gotKeys := make([]int64, len(c.topKHeap))
+		for i := range c.topKHeap {
+			gotKeys[i] = c.topKHeap[i].orderKeys[0].I64
+		}
+		sort.Slice(gotKeys, func(i, j int) bool { return gotKeys[i] < gotKeys[j] })
+		if gotKeys[0] != 1 {
+			t.Fatalf("expected spilled winner key=1 at rank 0, got %v", gotKeys[:min(5, len(gotKeys))])
+		}
+		for i := 1; i < keep; i++ {
+			want := int64(100 + i - 1)
+			if gotKeys[i] != want {
+				t.Fatalf("final Top-K key[%d]=%d, want %d", i, gotKeys[i], want)
+			}
 		}
 		if peak := c.peakMem.Load(); peak > c.maxMem {
 			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)

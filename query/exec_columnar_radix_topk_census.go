@@ -3338,14 +3338,27 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				i = best
 			}
 		}
-		collector.topKHeap = h
-		collector.memWaitMu.Lock()
-		collector.topKMem = newMem + collector.topKHeapCapMem
-		collector.topKMemAtomic.Store(collector.topKMem)
-		if collector.memWaitCond != nil {
-			collector.memWaitCond.Broadcast()
+		if len(h) == 0 {
+			collector.topKHeap = nil
+			collector.hasHeapGlobalBound.Store(false)
+			collector.memWaitMu.Lock()
+			collector.topKHeapCapMem = 0
+			collector.topKMem = 0
+			collector.topKMemAtomic.Store(0)
+			if collector.memWaitCond != nil {
+				collector.memWaitCond.Broadcast()
+			}
+			collector.memWaitMu.Unlock()
+		} else {
+			collector.topKHeap = h
+			collector.memWaitMu.Lock()
+			collector.topKMem = newMem + collector.topKHeapCapMem
+			collector.topKMemAtomic.Store(collector.topKMem)
+			if collector.memWaitCond != nil {
+				collector.memWaitCond.Broadcast()
+			}
+			collector.memWaitMu.Unlock()
 		}
-		collector.memWaitMu.Unlock()
 		if len(h) == collector.keep && len(h[0].orderKeys) > 0 {
 			collector.globalBound.Store(&radixGlobalTopKBound{
 				key0:    h[0].orderKeys[0],
@@ -3409,6 +3422,39 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	}
 
 	fallbackRemainingParallel := func(includeAll bool, minUpper int64, isMemFallback bool) error {
+		if includeAll {
+			anyReleased := false
+			for p := 0; p < activeParts; p++ {
+				if sentineled[p] {
+					anyReleased = true
+					break
+				}
+			}
+			if !anyReleased {
+				resetCollectorForCleanRestart()
+				verifyChunkScratch.release(mem)
+				if reusableTbl != nil {
+					releaseRadixPartTable(reusableTbl)
+					reusableTbl = nil
+				}
+				if l2Split != nil {
+					releaseRadixL2SubSplitter(l2Split)
+					l2Split = nil
+				}
+				outs = nil
+				candHeap = nil
+				verifiedPart = nil
+				partMaxTiedCount = nil
+				sentineled = nil
+				mem.releaseAll()
+				if isMemFallback {
+					radixTopKCensusLastMemFallbacks.Add(1)
+				} else {
+					radixTopKCensusLastParallelFallback.Add(1)
+				}
+				return runParallelPartitions(nil)
+			}
+		}
 		useStackMask := activeParts <= 512
 		var runMask [8]uint64
 		anyStrip := false

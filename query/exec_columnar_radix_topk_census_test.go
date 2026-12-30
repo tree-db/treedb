@@ -4753,6 +4753,88 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		}
 	})
 
+	t.Run("full_memory_fallback_resets_grown_heap_capacity_before_restart", func(t *testing.T) {
+		ctx := context.Background()
+		const numParts = 4
+		const keep = 16
+		// Spill store with very low spillTrigger so partitions spill to disk.
+		store := newRadixSpillStore(numParts, 256, t.TempDir())
+		defer store.Close()
+		// Partition 0 has 16 high-count groups so census verification populates
+		// and grows collector.topKHeap (charging topKHeapCapMem in topKMemAtomic).
+		if err := store.AppendChunk(0, makeCensusInlineStrChunk(1, 16, 100, 12), 16); err != nil {
+			t.Fatalf("AppendChunk(0): %v", err)
+		}
+		// Partition 1 has many larger groups so census verification hits memory
+		// fallback (before any serial sentinel releases a partition).
+		if err := store.AppendChunk(1, makeCensusInlineStrChunk(1000, 200, 10, 48), 200); err != nil {
+			t.Fatalf("AppendChunk(1): %v", err)
+		}
+		for p := 2; p < numParts; p++ {
+			if err := store.AppendChunk(p, makeCensusInlineStrChunk(uint64(p*10000+1), 2, 5, 12), 2); err != nil {
+				t.Fatalf("AppendChunk(%d): %v", p, err)
+			}
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}, desc: true},
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		plan := &radixGroupByPlan{
+			dictPreAggStr: true,
+			hasStrKey:     true,
+			shape:         radixShapeString,
+			origKeyRole:   []uint8{radixKeyRoleStr},
+			aggs:          []radixAggSpec{{op: AggCountStar}},
+		}
+		const tightMaxMem = int64(24 << 10)
+		collector := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   keep,
+			maxMem: tightMaxMem,
+			store:  store,
+		}
+		var seenParts [numParts]atomic.Int32
+		var firstCheckDone atomic.Bool
+		var heapCapAtRestart atomic.Int64
+		var topKMemAtRestart atomic.Int64
+		err := cp.execDictPreAggTopKCensus(ctx, plan, store, 0, nil, numParts, 1, tightMaxMem, keep, collector,
+			func(wCtx context.Context, st *radixSpillStore, partIdx int, partSeq int64, depth int, seed uint64, budget int64, reusableTbl **radixPartTable, l2Split **radixL2SubSplitter, chunkScratch *[]byte, scratch *ExecutorScratch) error {
+				if firstCheckDone.CompareAndSwap(false, true) {
+					collector.mu.Lock()
+					heapCapAtRestart.Store(int64(cap(collector.topKHeap)))
+					topKMemAtRestart.Store(collector.topKMemAtomic.Load())
+					collector.mu.Unlock()
+				}
+				seenParts[partIdx].Add(1)
+				collector.totalGroups.Add(1)
+				return nil
+			})
+		if err != nil {
+			t.Fatalf("execDictPreAggTopKCensus full memory fallback: %v", err)
+		}
+		if !firstCheckDone.Load() {
+			t.Fatalf("expected memory fallback to invoke runParallelPartitions")
+		}
+		if gotCap := heapCapAtRestart.Load(); gotCap != 0 {
+			t.Fatalf("expected topKHeap backing array discarded on full memory fallback restart, got cap=%d", gotCap)
+		}
+		if gotMem := topKMemAtRestart.Load(); gotMem != 0 {
+			t.Fatalf("expected topKMemAtomic==0 on full memory fallback restart, got %d", gotMem)
+		}
+		for p := 0; p < numParts; p++ {
+			if got := seenParts[p].Load(); got != 1 {
+				t.Fatalf("expected full memory fallback to run all partitions, part %d seen %d times", p, got)
+			}
+		}
+	})
+
 	t.Run("replay_best_first_order_fits_wide_winner_under_tight_budget", func(t *testing.T) {
 		ascCP := &CompiledPlan{
 			orderBy: []compiledOrderBy{{desc: false}},

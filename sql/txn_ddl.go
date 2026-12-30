@@ -3322,7 +3322,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				baseDoc = stagedRaw
 			}
 		}
-		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, baseDoc, colName)
+		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, baseDoc, colName, isJSONDomainUserType(colUT))
 		if exErr != nil {
 			return false, exErr
 		}

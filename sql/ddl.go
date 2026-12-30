@@ -6530,6 +6530,7 @@ func extractExistingDocFieldForAlter(
 	mat *collections.StoredDocumentJSONMaterializer,
 	rawDoc []byte,
 	colName string,
+	preserveRawJSONNum bool,
 ) (val query.Value, exists bool, envDoc []byte, err error) {
 	doc := rawDoc
 	docFmt := format
@@ -6551,6 +6552,31 @@ func extractExistingDocFieldForAlter(
 	}
 	if out[0].Kind == query.KindMissing {
 		return query.Value{}, false, envDoc, nil
+	}
+	if preserveRawJSONNum && out[0].Kind == query.KindFloat64 {
+		var jsonBytes []byte
+		switch format {
+		case collections.DocumentFormatJSON:
+			jsonBytes = rawDoc
+		case collections.DocumentFormatTemplateV1:
+			if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
+				if materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil); mErr == nil {
+					jsonBytes = materialized
+				}
+			} else {
+				jsonBytes = rawDoc
+			}
+		}
+		if len(jsonBytes) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+			dec.UseNumber()
+			var obj map[string]any
+			if dErr := dec.Decode(&obj); dErr == nil {
+				if num, ok := obj[colName].(json.Number); ok {
+					return query.StringValue(num.String()), true, envDoc, nil
+				}
+			}
+		}
 	}
 	return out[0], true, envDoc, nil
 }
@@ -6620,6 +6646,12 @@ func validateExistingAlterDocFieldValue(
 		castVal, err := evalUserTypeCastValueContext(ctx, val, colUT)
 		if err != nil {
 			return query.Value{}, false, err
+		}
+		// JSON/JSONB domains validate NOT NULL and CHECK constraints without
+		// coercing existing document encodings (preserving exact JSON numbers
+		// outside int64/uint64 and exact BSON Decimal128/uint64 values).
+		if isJSONDomainUserType(colUT) {
+			return query.Value{}, false, nil
 		}
 		if !alterDomainValuesIdentical(val, castVal) {
 			return castVal, true, nil
@@ -6992,7 +7024,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 			envDoc        []byte
 		)
 		if needCheckExisting {
-			exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName)
+			exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName, isJSONDomainUserType(colUT))
 			if exErr != nil {
 				return exErr
 			}

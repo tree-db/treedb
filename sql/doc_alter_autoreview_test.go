@@ -3292,4 +3292,112 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 			t.Fatalf("SHOW CREATE round-trip mismatch:\n first: %s\nsecond: %s", showDDL, showDDL2)
 		}
 	})
+
+	// 3. PRRT_kwDOWSOVKs7KZXFo & PRRT_kwDOWSOVKs7KZXFw:
+	//    - Adding a JSON/JSONB domain preserves exact JSON numbers outside int64/uint64
+	//      (e.g. 18446744073709551617) without float64 round-trip corruption.
+	//    - Adding a JSON/JSONB domain accepts and preserves exact BSON Decimal128
+	//      integers above MaxInt64 (e.g. 9223372036854775808).
+	for _, inTx := range []bool{false, true} {
+		mode := "autocommit"
+		if inTx {
+			mode = "transactional"
+		}
+		t.Run("json_domain_preserves_exact_json_and_bson_numbers_"+mode, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, false)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_big AS JSON CHECK (VALUE = '18446744073709551617')`); err != nil {
+				t.Fatalf("CREATE DOMAIN jdom_big: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_u64 AS JSON CHECK (VALUE = '9223372036854775808')`); err != nil {
+				t.Fatalf("CREATE DOMAIN jdom_u64: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE t_json_exact (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE TABLE t_json_exact: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE t_bson_exact (id INT) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+				t.Fatalf("CREATE TABLE t_bson_exact: %v", err)
+			}
+			jCol, err := mgr.OpenCollection("t_json_exact")
+			if err != nil {
+				t.Fatalf("OpenCollection t_json_exact: %v", err)
+			}
+			if _, err := jCol.Insert([]byte("j1"), []byte(`{"id":1,"big":18446744073709551617}`)); err != nil {
+				t.Fatalf("Insert t_json_exact: %v", err)
+			}
+			bCol, err := mgr.OpenCollection("t_bson_exact")
+			if err != nil {
+				t.Fatalf("OpenCollection t_bson_exact: %v", err)
+			}
+			dec128, err := bson.ParseDecimal128("9223372036854775808")
+			if err != nil {
+				t.Fatalf("ParseDecimal128: %v", err)
+			}
+			rawBSON, err := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(1)},
+				{Key: "big", Value: dec128},
+			})
+			if err != nil {
+				t.Fatalf("bson.Marshal: %v", err)
+			}
+			if _, err := bCol.Insert([]byte("b1"), rawBSON); err != nil {
+				t.Fatalf("Insert t_bson_exact: %v", err)
+			}
+
+			if inTx {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE t_json_exact ADD COLUMN big jdom_big`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx ALTER t_json_exact: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE t_bson_exact ADD COLUMN big jdom_u64`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx ALTER t_bson_exact: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("tx Commit: %v", err)
+				}
+			} else {
+				if _, err := db.ExecContext(ctx, `ALTER TABLE t_json_exact ADD COLUMN big jdom_big`); err != nil {
+					t.Fatalf("autocommit ALTER t_json_exact: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `ALTER TABLE t_bson_exact ADD COLUMN big jdom_u64`); err != nil {
+					t.Fatalf("autocommit ALTER t_bson_exact: %v", err)
+				}
+			}
+
+			// Verify original JSON bytes still hold exact 18446744073709551617 (not 1.8446744073709552e+19).
+			jCol2, err := mgr.OpenCollection("t_json_exact")
+			if err != nil {
+				t.Fatalf("reopen t_json_exact: %v", err)
+			}
+			gotJSON, found, err := jCol2.GetInto([]byte("j1"), nil)
+			if err != nil || !found {
+				t.Fatalf("GetInto j1: found=%v err=%v", found, err)
+			}
+			if !strings.Contains(string(gotJSON), "18446744073709551617") {
+				t.Fatalf("%s ALTER corrupted exact JSON number: got %s", mode, string(gotJSON))
+			}
+
+			// Verify original BSON Decimal128 value is still preserved intact.
+			bCol2, err := mgr.OpenCollection("t_bson_exact")
+			if err != nil {
+				t.Fatalf("reopen t_bson_exact: %v", err)
+			}
+			gotBSON, found, err := bCol2.GetInto([]byte("b1"), nil)
+			if err != nil || !found {
+				t.Fatalf("GetInto b1: found=%v err=%v", found, err)
+			}
+			rv := bson.Raw(gotBSON).Lookup("big")
+			gotDec, ok := rv.Decimal128OK()
+			if !ok || gotDec.String() != "9223372036854775808" {
+				t.Fatalf("%s ALTER did not preserve BSON Decimal128: type=%v val=%q", mode, rv.Type, gotDec.String())
+			}
+		})
+	}
 }

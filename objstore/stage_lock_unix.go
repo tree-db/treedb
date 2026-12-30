@@ -156,15 +156,6 @@ func newStageNonce() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func flockRetryEINTR(fd int, how int) error {
-	for {
-		err := syscall.Flock(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
 func flockStagingRootFile(ctx context.Context, f *os.File, exclusive bool) (release func(), acquired bool, err error) {
 	if exclusive {
 		if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -233,28 +224,6 @@ func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (r
 		return nil, false, err
 	}
 	return flockStagingRootFile(ctx, f, exclusive)
-}
-
-// openFileInRootNoFollow opens a single-component file directly inside root
-// via kernel openat(..., O_NOFOLLOW) so Go's os.Root in-root symlink resolver
-// cannot follow an in-root symlink at name.
-func openFileInRootNoFollow(root *os.Root, name string, flags int, perm uint32) (*os.File, error) {
-	if root == nil {
-		return nil, errors.New("objstore: nil root handle")
-	}
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-		return nil, fmt.Errorf("objstore: invalid in-root file name %q", name)
-	}
-	dirFile, err := root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer dirFile.Close()
-	fd, err := unix.Openat(int(dirFile.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, perm)
-	if err != nil {
-		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
-	}
-	return os.NewFile(uintptr(fd), name), nil
 }
 
 // acquireStagingRootLockInRoot acquires the staging root lock strictly inside
@@ -814,196 +783,6 @@ func removeStageOwnerLockBound(lockPath string, expectedInfo os.FileInfo) error 
 	return nil
 }
 
-// acquireSharedSourceLockInRoot acquires a non-blocking shared flock on
-// lockName strictly inside srcRoot (using kernel openat+O_NOFOLLOW) so a
-// concurrent replacement of resolvedDir cannot redirect the source lock.
-// Returns (release, true, false, nil) when LOCK_SH was acquired,
-// (nil, false, true, nil) when lockName does not exist, and
-// (nil, false, false, nil) when LOCK_EX is held by a live writer.
-func acquireSharedSourceLockInRoot(srcRoot *os.Root, _ string, _ os.FileInfo, lockName string) (release func(), locked bool, missing bool, err error) {
-	if srcRoot == nil {
-		return nil, false, false, errors.New("objstore: nil source root handle")
-	}
-	f, err := openFileInRootNoFollow(srcRoot, lockName, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) {
-			return nil, false, true, nil
-		}
-		return nil, false, false, err
-	}
-	fi, statErr := f.Stat()
-	if statErr != nil {
-		_ = f.Close()
-		return nil, false, false, statErr
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, false, false, fmt.Errorf("objstore: source lock %q is not a regular file", lockName)
-	}
-	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, false, nil
-		}
-		return nil, false, false, err
-	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			_ = f.Close()
-		})
-	}, true, false, nil
-}
-
-func openSourceRegularInRootNoFollow(srcRoot *os.Root, relSlash string) (*os.File, os.FileInfo, error) {
-	if srcRoot == nil {
-		return nil, nil, errors.New("objstore: nil source root handle")
-	}
-	if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\\") {
-		return nil, nil, fmt.Errorf("objstore: invalid snapshot relative path %q", relSlash)
-	}
-	parts := strings.Split(relSlash, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return nil, nil, fmt.Errorf("objstore: invalid snapshot relative path %q", relSlash)
-		}
-	}
-	rootFile, err := srcRoot.Open(".")
-	if err != nil {
-		return nil, nil, err
-	}
-	var fd int
-	if len(parts) == 1 {
-		fd, err = unix.Openat(int(rootFile.Fd()), parts[0], unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		_ = rootFile.Close()
-	} else {
-		curFD, openErr := openDirAtNoFollow(int(rootFile.Fd()), parts[0])
-		_ = rootFile.Close()
-		if openErr != nil {
-			if errors.Is(openErr, unix.ELOOP) {
-				return nil, nil, fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
-			}
-			return nil, nil, openErr
-		}
-		for _, dirPart := range parts[1 : len(parts)-1] {
-			nextFD, nextErr := openDirAtNoFollow(curFD, dirPart)
-			_ = unix.Close(curFD)
-			if nextErr != nil {
-				if errors.Is(nextErr, unix.ELOOP) {
-					return nil, nil, fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
-				}
-				return nil, nil, nextErr
-			}
-			curFD = nextFD
-		}
-		leaf := parts[len(parts)-1]
-		fd, err = unix.Openat(curFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		_ = unix.Close(curFD)
-	}
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			return nil, nil, fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
-		}
-		return nil, nil, err
-	}
-	f := os.NewFile(uintptr(fd), filepath.FromSlash(relSlash))
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("objstore: snapshot source %q is not a regular file", relSlash)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return f, info, nil
-}
-
-func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo, error) {
-	root, err := os.OpenRoot(srcRoot)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
-	return openSourceRegularInRootNoFollow(root, relSlash)
-}
-
-func openOptionalRegularFileInRoot(root *os.Root, name string) (*os.File, bool, error) {
-	if root == nil {
-		return nil, false, errors.New("objstore: nil root handle")
-	}
-	f, err := openFileInRootNoFollow(root, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		_ = f.Close()
-		return nil, false, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("objstore: %q is not a regular file", name)
-	}
-	return f, true, nil
-}
-
-func openOptionalRegularFile(path string) (*os.File, bool, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = f.Close()
-		return nil, false, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("objstore: %q is not a regular file", path)
-	}
-	return f, true, nil
-}
-
-func readOptionalRegularFile(path string, maxBytes int64) ([]byte, bool, error) {
-	f, exists, err := openOptionalRegularFile(path)
-	if err != nil || !exists {
-		return nil, exists, err
-	}
-	defer f.Close()
-	if maxBytes > 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
-			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
-		}
-		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-		if err != nil {
-			return nil, false, err
-		}
-		if int64(len(data)) > maxBytes {
-			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
-		}
-		return data, true, nil
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, false, err
-	}
-	return data, true, nil
-}
-
 func readOptionalRegularFileAt(parentFD int, name, displayPath string, maxBytes int64) ([]byte, bool, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
 		return nil, false, fmt.Errorf("objstore: invalid file name %q", name)
@@ -1067,10 +846,6 @@ func checkStagingRootReadableForCleanupInRoot(rootHandle *os.Root, dir string) e
 	}
 	_ = f.Close()
 	return nil
-}
-
-func openDirAtNoFollow(parentFD int, name string) (int, error) {
-	return unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }
 
 func sameStatFileInfo(st *unix.Stat_t, info os.FileInfo) bool {

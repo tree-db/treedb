@@ -5,6 +5,7 @@ package objstore
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -4245,4 +4246,87 @@ func TestSweepPendingStageSyncFailurePreservesNonceAndLockUntilRetry(t *testing.
 			t.Fatalf("expected %q removed after sweep 2, statErr=%v", gone, statErr)
 		}
 	}
+}
+
+func TestWalkRootEntries_RejectsChildReplacedWithFIFOOrSymlinkWithoutBlocking(t *testing.T) {
+	t.Run("child_replaced_with_fifo", func(t *testing.T) {
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "sub")
+		if err := os.MkdirAll(subDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "leaf.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- walkRootEntries(context.Background(), root, "", func(relSlash string, entry fs.DirEntry) error {
+				if relSlash == "sub" {
+					if rmErr := os.RemoveAll(subDir); rmErr != nil {
+						return rmErr
+					}
+					if mkErr := unix.Mkfifo(subDir, 0o600); mkErr != nil {
+						return mkErr
+					}
+				}
+				return nil
+			})
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errSnapshotSourceChanged) {
+				t.Fatalf("expected errSnapshotSourceChanged for FIFO child replacement, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("walkRootEntries blocked on FIFO child directory replacement")
+		}
+	})
+
+	t.Run("child_replaced_with_symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "sub")
+		otherDir := filepath.Join(dir, "other")
+		if err := os.MkdirAll(subDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(otherDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, "secret.txt"), []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		visitedSecret := false
+		err = walkRootEntries(context.Background(), root, "", func(relSlash string, entry fs.DirEntry) error {
+			if relSlash == "sub" {
+				if rmErr := os.RemoveAll(subDir); rmErr != nil {
+					return rmErr
+				}
+				if symErr := os.Symlink(otherDir, subDir); symErr != nil {
+					return symErr
+				}
+			}
+			if relSlash == "sub/secret.txt" {
+				visitedSecret = true
+			}
+			return nil
+		})
+		if !errors.Is(err, errSnapshotSymlink) {
+			t.Fatalf("expected errSnapshotSymlink for symlink child replacement, got %v", err)
+		}
+		if visitedSecret {
+			t.Fatal("walkRootEntries traversed into replaced symlink child")
+		}
+	})
 }

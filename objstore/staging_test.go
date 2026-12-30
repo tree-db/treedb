@@ -3040,3 +3040,33 @@ func TestStageIncrementalSnapshot_StaysBoundToOriginalDirAfterCheckpointPathSwap
 		t.Fatalf("restored k-large came from swapped dir2 instead of bound srcRoot")
 	}
 }
+
+func TestOpenSourceRegularInRootNoFollow_RejectsInRootParentSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating directory symlinks requires elevated privileges on Windows")
+	}
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "secret.txt"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(dir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	f, _, err := openSourceRegularInRootNoFollow(root, "linkdir/secret.txt")
+	if f != nil {
+		_ = f.Close()
+	}
+	if !errors.Is(err, errSnapshotSymlink) {
+		t.Fatalf("expected errSnapshotSymlink for in-root parent symlink, got %v", err)
+	}
+}

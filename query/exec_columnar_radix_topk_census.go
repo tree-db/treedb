@@ -1653,6 +1653,47 @@ func (t *radixCensusL2SubTable) consumeL2SubBucket(raw []uint64, pre []radixFlat
 	return nil
 }
 
+func (t *radixCensusL2SubTable) add(key uint64, cnt uint64, budget int64) error {
+	if cnt == 0 {
+		return nil
+	}
+	if cnt >= math.MaxUint32-1 {
+		return errCensusWide64
+	}
+	ucnt := uint32(cnt)
+	mask := t.mask
+	keys := t.keys
+	counts := t.counts
+	s := key & mask
+	for {
+		c := counts[s]
+		if c == 0 {
+			if t.count >= t.growAt {
+				if !t.grow(budget) {
+					if t.memExceeded {
+						return errCensusMemExceeded
+					}
+					return errCensusOverflow
+				}
+				return t.add(key, cnt, budget)
+			}
+			keys[s] = key
+			counts[s] = ucnt
+			t.count++
+			return nil
+		}
+		if keys[s] == key {
+			sum := uint64(c) + uint64(ucnt)
+			if sum >= math.MaxUint32-1 {
+				return errCensusWide64
+			}
+			counts[s] = uint32(sum)
+			return nil
+		}
+		s = (s + 1) & mask
+	}
+}
+
 func (t *radixCensusL2SubTable) mergeTopKInto(keep int, top *[]radixFlatK64Slot, nextU *uint64) {
 	if t.count == 0 || keep <= 0 {
 		return
@@ -1725,6 +1766,1573 @@ func (t *radixCensusL2SubTable) mergeTopKInto(keep int, top *[]radixFlatK64Slot,
 	}
 	*top = h
 	*nextU = nu
+}
+
+const (
+	radixCensusBitFilterMinBits = 1 << 18 // 262,144 bits = 32 KiB per bitset (64 KiB total)
+	radixCensusBitFilterMaxBits = 1 << 21 // 2,097,152 bits = 256 KiB per bitset (512 KiB total)
+)
+
+// radixCensusBitFilter implements a 2-pass L2-resident exact duplicate filter
+// for large in-memory partitions (rc >= 32K).
+//
+// Pass 1 sets seen1[h & mask] on first occurrence and seen2[h & mask] on any
+// collision or pre-aggregated record (rowCnt > 1), touching only a 256 KiB
+// private-L2-resident bitset (zero DRAM scatter writes).
+//
+// Pass 2 skips every record with seen2[h & mask] == 0 (100% mathematically
+// proven exact COUNT(*)=1 singleton!) and inserts only seen2==1 candidates
+// into a compact L2-resident radixCensusL2SubTable pre-sized from seen2Bits.
+// If seen2Bits == 0 after Pass 1, Pass 2 is skipped completely.
+type radixCensusBitFilter struct {
+	seen1        []uint64
+	seen2        []uint64
+	bitMask      uint64
+	seen2Bits    int64
+	seen2Dirty   bool
+	singletonCnt int64
+	totalRows    int64
+	wordsScratch []uint64
+	reserved     int64
+}
+
+var radixCensusBitFilterPool = sync.Pool{
+	New: func() any {
+		return &radixCensusBitFilter{}
+	},
+}
+
+func acquireRadixCensusBitFilter() *radixCensusBitFilter {
+	bf := radixCensusBitFilterPool.Get().(*radixCensusBitFilter)
+	bf.reserved = 0
+	return bf
+}
+
+func releaseRadixCensusBitFilter(bf *radixCensusBitFilter, mem *radixCensusMemTracker) {
+	if bf == nil {
+		return
+	}
+	if bf.reserved > 0 && mem != nil {
+		mem.release(bf.reserved)
+	}
+	bf.reserved = 0
+	const maxPoolWords = radixCensusBitFilterMaxBits >> 6
+	if cap(bf.seen1) > maxPoolWords {
+		bf.seen1 = nil
+	}
+	if cap(bf.seen2) > maxPoolWords {
+		bf.seen2 = nil
+		bf.seen2Dirty = false
+	}
+	if cap(bf.wordsScratch) > 1<<18 {
+		bf.wordsScratch = nil
+	} else {
+		bf.wordsScratch = bf.wordsScratch[:0]
+	}
+	radixCensusBitFilterPool.Put(bf)
+}
+
+func (bf *radixCensusBitFilter) release(mem *radixCensusMemTracker) {
+	if bf == nil {
+		return
+	}
+	bf.seen1 = nil
+	bf.seen2 = nil
+	bf.wordsScratch = nil
+	bf.seen2Dirty = false
+	if bf.reserved > 0 && mem != nil {
+		mem.release(bf.reserved)
+	}
+	bf.reserved = 0
+}
+
+func (bf *radixCensusBitFilter) prepare(rc int64, budget int64, mem *radixCensusMemTracker) bool {
+	numBits := uint64(radixCensusBitFilterMinBits)
+	target := uint64(rc) * 8
+	for numBits < target && numBits < radixCensusBitFilterMaxBits {
+		numBits <<= 1
+	}
+	if budget > 0 {
+		for numBits > radixCensusBitFilterMinBits && int64(numBits>>3)*2+(256<<10) > budget {
+			numBits >>= 1
+		}
+		if int64(numBits>>3)*2+(256<<10) > budget {
+			bf.release(mem)
+			return false
+		}
+	}
+	numWords := int(numBits >> 6)
+	wantPairBytes := int64(numWords) * 16
+
+	var wordsBytes int64
+	if cap(bf.wordsScratch) > 0 {
+		if budget > 0 && int64(cap(bf.wordsScratch))*8 > budget/4 {
+			bf.wordsScratch = nil
+		} else {
+			wordsBytes = int64(cap(bf.wordsScratch)) * 8
+		}
+	}
+
+	reuse := cap(bf.seen1) >= numWords && cap(bf.seen2) >= numWords &&
+		(budget <= 0 || int64(cap(bf.seen1)+cap(bf.seen2))*8 <= wantPairBytes*2)
+	var pairNeedBytes int64
+	if reuse {
+		pairNeedBytes = int64(cap(bf.seen1)+cap(bf.seen2)) * 8
+	} else {
+		bf.seen1 = nil
+		bf.seen2 = nil
+		bf.seen2Dirty = false
+		pairNeedBytes = wantPairBytes
+	}
+	totalNeed := pairNeedBytes + wordsBytes
+	if budget > 0 && totalNeed+(256<<10) > budget {
+		bf.wordsScratch = nil
+		wordsBytes = 0
+		if reuse && pairNeedBytes+(256<<10) > budget {
+			bf.seen1 = nil
+			bf.seen2 = nil
+			bf.seen2Dirty = false
+			reuse = false
+			pairNeedBytes = wantPairBytes
+		}
+		totalNeed = pairNeedBytes
+		if totalNeed+(256<<10) > budget {
+			bf.release(mem)
+			return false
+		}
+	}
+	if mem != nil {
+		if totalNeed > bf.reserved {
+			if !mem.tryReserve(totalNeed - bf.reserved) {
+				bf.release(mem)
+				return false
+			}
+			bf.reserved = totalNeed
+		} else if totalNeed < bf.reserved {
+			mem.release(bf.reserved - totalNeed)
+			bf.reserved = totalNeed
+		}
+	}
+	if reuse {
+		bf.seen1 = bf.seen1[:numWords]
+		bf.seen2 = bf.seen2[:numWords]
+		clear(bf.seen1)
+		if bf.seen2Dirty {
+			clear(bf.seen2)
+		}
+	} else {
+		bf.seen1 = make([]uint64, numWords)
+		bf.seen2 = make([]uint64, numWords)
+	}
+	bf.bitMask = numBits - 1
+	bf.seen2Bits = 0
+	bf.seen2Dirty = false
+	bf.singletonCnt = 0
+	bf.totalRows = 0
+	return true
+}
+
+func (bf *radixCensusBitFilter) markChunkInt64Pair(
+	ctx context.Context,
+	chunk []byte,
+	fixedW int,
+	preFlag byte,
+	preFixedW int,
+	allowPackedI32 bool,
+	keep int,
+	samples *[]uint64,
+	mem *radixCensusMemTracker,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	words, err := chunkAsUint64WordsBudgeted(chunk, &bf.wordsScratch,
+		func(delta int64) error {
+			if mem == nil {
+				return nil
+			}
+			if !mem.tryReserve(delta) {
+				return errCensusMemExceeded
+			}
+			bf.reserved += delta
+			return nil
+		},
+		func(delta int64) {
+			if mem == nil || delta <= 0 {
+				return
+			}
+			mem.release(delta)
+			bf.reserved -= delta
+		},
+	)
+	if err != nil {
+		return err
+	}
+	seen1 := bf.seen1
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	seen2Bits := bf.seen2Bits
+	totalRows := bf.totalRows
+	samp := *samples
+	wn := len(words)
+	wi := 0
+	rowIter := 0
+	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
+	const wantPackedHi = uint64(radixPackedI32PairFlag) << 56
+	for wi < wn {
+		if allowPackedI32 {
+			for wi+8*4 <= wn {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				h0 := words[wi]
+				h1 := words[wi+4]
+				h2 := words[wi+8]
+				h3 := words[wi+12]
+				h4 := words[wi+16]
+				h5 := words[wi+20]
+				h6 := words[wi+24]
+				h7 := words[wi+28]
+				if ((h0^wantPackedHi)|(h1^wantPackedHi)|(h2^wantPackedHi)|(h3^wantPackedHi)|(h4^wantPackedHi)|(h5^wantPackedHi)|(h6^wantPackedHi)|(h7^wantPackedHi))>>56 != 0 {
+					break
+				}
+				rowIter += 8
+				totalRows += 8
+				keys := [8]uint64{
+					h0 & radixHashPayloadMask, h1 & radixHashPayloadMask, h2 & radixHashPayloadMask, h3 & radixHashPayloadMask,
+					h4 & radixHashPayloadMask, h5 & radixHashPayloadMask, h6 & radixHashPayloadMask, h7 & radixHashPayloadMask,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					idx := key & bitMask
+					w := idx >> 6
+					b := uint64(1) << (idx & 63)
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+				wi += 8 * 4
+			}
+		}
+		if fixedW == 5 {
+			for wi+8*5 <= wn {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				h0 := words[wi]
+				h1 := words[wi+5]
+				h2 := words[wi+10]
+				h3 := words[wi+15]
+				h4 := words[wi+20]
+				h5 := words[wi+25]
+				h6 := words[wi+30]
+				h7 := words[wi+35]
+				if (h0|h1|h2|h3|h4|h5|h6|h7)>>56 != 0 {
+					break
+				}
+				rowIter += 8
+				totalRows += 8
+				hdrs := [8]uint64{h0, h1, h2, h3, h4, h5, h6, h7}
+				for k := 0; k < 8; k++ {
+					key := hdrs[k]
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					idx := key & bitMask
+					w := idx >> 6
+					b := uint64(1) << (idx & 63)
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+				wi += 8 * 5
+			}
+		}
+		if wi >= wn {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.seen2Bits = seen2Bits
+				bf.totalRows = totalRows
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		hdr := words[wi]
+		hf := uint8(hdr >> 56)
+		if allowPackedI32 && hf == radixPackedI32PairFlag {
+			_ = words[wi+3]
+			wi += 4
+			key := hdr & radixHashPayloadMask
+			totalRows++
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			idx := key & bitMask
+			w := idx >> 6
+			b := uint64(1) << (idx & 63)
+			v := seen1[w]
+			if v&b == 0 {
+				seen1[w] = v | b
+			} else {
+				v2 := seen2[w]
+				if v2&b == 0 {
+					seen2[w] = v2 | b
+					seen2Bits++
+				}
+			}
+			continue
+		}
+		var rowCnt int64 = 1
+		if preFlag != 0 && hf&preFlag != 0 {
+			_ = words[wi+preFixedW-1]
+			rowCnt = int64(words[wi+3])
+			wi += preFixedW
+		} else {
+			_ = words[wi+fixedW-1]
+			wi += fixedW
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		key := hdr & keyMaskBits
+		totalRows++
+		idx := key & bitMask
+		w := idx >> 6
+		b := uint64(1) << (idx & 63)
+		if rowCnt == 1 {
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			v := seen1[w]
+			if v&b == 0 {
+				seen1[w] = v | b
+			} else {
+				v2 := seen2[w]
+				if v2&b == 0 {
+					seen2[w] = v2 | b
+					seen2Bits++
+				}
+			}
+		} else {
+			seen1[w] |= b
+			v2 := seen2[w]
+			if v2&b == 0 {
+				seen2[w] = v2 | b
+				seen2Bits++
+			}
+		}
+	}
+	bf.seen2Bits = seen2Bits
+	if seen2Bits > 0 {
+		bf.seen2Dirty = true
+	}
+	bf.totalRows = totalRows
+	*samples = samp
+	return nil
+}
+
+func (bf *radixCensusBitFilter) filterChunkInt64Pair(
+	ctx context.Context,
+	chunk []byte,
+	fixedW int,
+	preFlag byte,
+	preFixedW int,
+	allowPackedI32 bool,
+	keep int,
+	samples *[]uint64,
+	subTbl *radixCensusL2SubTable,
+	wideTbl *radixPartCensusTable,
+	budget int64,
+	mem *radixCensusMemTracker,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	words, err := chunkAsUint64WordsBudgeted(chunk, &bf.wordsScratch,
+		func(delta int64) error {
+			if mem == nil {
+				return nil
+			}
+			if !mem.tryReserve(delta) {
+				return errCensusMemExceeded
+			}
+			bf.reserved += delta
+			return nil
+		},
+		func(delta int64) {
+			if mem == nil || delta <= 0 {
+				return
+			}
+			mem.release(delta)
+			bf.reserved -= delta
+		},
+	)
+	if err != nil {
+		return err
+	}
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	singletons := bf.singletonCnt
+	samp := *samples
+	wn := len(words)
+	wi := 0
+	rowIter := 0
+	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
+	const wantPackedHi = uint64(radixPackedI32PairFlag) << 56
+	addKey := func(key uint64, cnt uint64) error {
+		if wideTbl != nil {
+			if !wideTbl.add(key, cnt, budget) {
+				if wideTbl.memExceeded {
+					return errCensusMemExceeded
+				}
+				return errCensusOverflow
+			}
+			return nil
+		}
+		return subTbl.add(key, cnt, budget)
+	}
+	for wi < wn {
+		if allowPackedI32 {
+			for wi+8*4 <= wn {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				h0 := words[wi]
+				h1 := words[wi+4]
+				h2 := words[wi+8]
+				h3 := words[wi+12]
+				h4 := words[wi+16]
+				h5 := words[wi+20]
+				h6 := words[wi+24]
+				h7 := words[wi+28]
+				if ((h0^wantPackedHi)|(h1^wantPackedHi)|(h2^wantPackedHi)|(h3^wantPackedHi)|(h4^wantPackedHi)|(h5^wantPackedHi)|(h6^wantPackedHi)|(h7^wantPackedHi))>>56 != 0 {
+					break
+				}
+				rowIter += 8
+				keys := [8]uint64{
+					h0 & radixHashPayloadMask, h1 & radixHashPayloadMask, h2 & radixHashPayloadMask, h3 & radixHashPayloadMask,
+					h4 & radixHashPayloadMask, h5 & radixHashPayloadMask, h6 & radixHashPayloadMask, h7 & radixHashPayloadMask,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					idx := key & bitMask
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				wi += 8 * 4
+			}
+		}
+		if fixedW == 5 {
+			for wi+8*5 <= wn {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				h0 := words[wi]
+				h1 := words[wi+5]
+				h2 := words[wi+10]
+				h3 := words[wi+15]
+				h4 := words[wi+20]
+				h5 := words[wi+25]
+				h6 := words[wi+30]
+				h7 := words[wi+35]
+				if (h0|h1|h2|h3|h4|h5|h6|h7)>>56 != 0 {
+					break
+				}
+				rowIter += 8
+				hdrs := [8]uint64{h0, h1, h2, h3, h4, h5, h6, h7}
+				for k := 0; k < 8; k++ {
+					key := hdrs[k]
+					idx := key & bitMask
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				wi += 8 * 5
+			}
+		}
+		if wi >= wn {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.singletonCnt = singletons
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		hdr := words[wi]
+		hf := uint8(hdr >> 56)
+		if allowPackedI32 && hf == radixPackedI32PairFlag {
+			_ = words[wi+3]
+			wi += 4
+			key := hdr & radixHashPayloadMask
+			idx := key & bitMask
+			if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+				singletons++
+				if len(samp) < keep {
+					samp = append(samp, key)
+				}
+				continue
+			}
+			if err := addKey(key, 1); err != nil {
+				bf.singletonCnt = singletons
+				*samples = samp
+				return err
+			}
+			continue
+		}
+		var rowCnt int64 = 1
+		if preFlag != 0 && hf&preFlag != 0 {
+			_ = words[wi+preFixedW-1]
+			rowCnt = int64(words[wi+3])
+			wi += preFixedW
+		} else {
+			_ = words[wi+fixedW-1]
+			wi += fixedW
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		key := hdr & keyMaskBits
+		idx := key & bitMask
+		if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			singletons++
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			continue
+		}
+		if err := addKey(key, uint64(rowCnt)); err != nil {
+			bf.singletonCnt = singletons
+			*samples = samp
+			return err
+		}
+	}
+	bf.singletonCnt = singletons
+	*samples = samp
+	return nil
+}
+
+func (bf *radixCensusBitFilter) markChunkI64I64Str(
+	ctx context.Context,
+	chunk []byte,
+	preFlag byte,
+	allowDictRef bool,
+	keep int,
+	samples *[]uint64,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	pos := 0
+	n := len(chunk)
+	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
+	seen1 := bf.seen1
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	seen2Bits := bf.seen2Bits
+	totalRows := bf.totalRows
+	samp := *samples
+	rowIter := 0
+	const keyMaskBits uint64 = 0x07FFFFFFFFFFFFFF
+	dictBit := uint64(radixDictRefFlag) << 56
+	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
+	for pos < n {
+		if allowDictRef && radixNativeLE {
+			for pos+8*32 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 32))
+				h2 := *(*uint64)(unsafe.Add(base, 64))
+				h3 := *(*uint64)(unsafe.Add(base, 96))
+				h4 := *(*uint64)(unsafe.Add(base, 128))
+				h5 := *(*uint64)(unsafe.Add(base, 160))
+				h6 := *(*uint64)(unsafe.Add(base, 192))
+				h7 := *(*uint64)(unsafe.Add(base, 224))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				totalRows += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					idx := key & bitMask
+					w := idx >> 6
+					b := uint64(1) << (idx & 63)
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+				pos += 8 * 32
+			}
+			for preFlag != 0 && pos+8*40 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 40))
+				h2 := *(*uint64)(unsafe.Add(base, 80))
+				h3 := *(*uint64)(unsafe.Add(base, 120))
+				h4 := *(*uint64)(unsafe.Add(base, 160))
+				h5 := *(*uint64)(unsafe.Add(base, 200))
+				h6 := *(*uint64)(unsafe.Add(base, 240))
+				h7 := *(*uint64)(unsafe.Add(base, 280))
+				if (h0&h1&h2&h3&h4&h5&h6&h7)&rawCheckMask != rawCheckMask {
+					break
+				}
+				cnts := [8]int64{
+					*(*int64)(unsafe.Add(base, 24)),
+					*(*int64)(unsafe.Add(base, 64)),
+					*(*int64)(unsafe.Add(base, 104)),
+					*(*int64)(unsafe.Add(base, 144)),
+					*(*int64)(unsafe.Add(base, 184)),
+					*(*int64)(unsafe.Add(base, 224)),
+					*(*int64)(unsafe.Add(base, 264)),
+					*(*int64)(unsafe.Add(base, 304)),
+				}
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				rowIter += 8
+				for k := 0; k < 8; k++ {
+					rc := cnts[k]
+					if rc <= 0 {
+						continue
+					}
+					totalRows++
+					key := keys[k]
+					idx := key & bitMask
+					w := idx >> 6
+					b := uint64(1) << (idx & 63)
+					if rc == 1 {
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						v := seen1[w]
+						if v&b == 0 {
+							seen1[w] = v | b
+						} else {
+							v2 := seen2[w]
+							if v2&b == 0 {
+								seen2[w] = v2 | b
+								seen2Bits++
+							}
+						}
+					} else {
+						seen1[w] |= b
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+				pos += 8 * 40
+			}
+			for pos+40 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				ptr := unsafe.Add(chunkBase, uintptr(pos))
+				hdr := *(*uint64)(ptr)
+				if hdr&dictBit == 0 {
+					break
+				}
+				key := hdr & keyMaskBits
+				idx := key & bitMask
+				w := idx >> 6
+				b := uint64(1) << (idx & 63)
+				if preFlag != 0 && hdr&preBit != 0 {
+					rc := *(*int64)(unsafe.Add(ptr, 24))
+					pos += 40
+					rowIter++
+					if rc <= 0 {
+						continue
+					}
+					totalRows++
+					if rc == 1 {
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						v := seen1[w]
+						if v&b == 0 {
+							seen1[w] = v | b
+						} else {
+							v2 := seen2[w]
+							if v2&b == 0 {
+								seen2[w] = v2 | b
+								seen2Bits++
+							}
+						}
+					} else {
+						seen1[w] |= b
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				} else {
+					pos += 32
+					rowIter++
+					totalRows++
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+			}
+		}
+		if pos >= n {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.seen2Bits = seen2Bits
+				bf.totalRows = totalRows
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		_ = chunk[pos+7]
+		hdr := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+		hf := uint8(hdr >> 56)
+		isPre := preFlag != 0 && hf&preFlag != 0
+		var rowCnt int64 = 1
+		if allowDictRef && hf&radixDictRefFlag != 0 {
+			if isPre {
+				_ = chunk[pos+39]
+				rec := (*[40]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+				rowCnt = int64(binary.LittleEndian.Uint64(rec[24:32]))
+				pos += 40
+			} else {
+				_ = chunk[pos+31]
+				pos += 32
+			}
+		} else if isPre {
+			_ = chunk[pos+35]
+			rec := (*[36]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			rowCnt = int64(binary.LittleEndian.Uint64(rec[24:32]))
+			strLen := int(binary.LittleEndian.Uint32(rec[32:36]))
+			pos += 36 + strLen
+		} else {
+			_ = chunk[pos+27]
+			rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			strLen := int(binary.LittleEndian.Uint32(rec[24:28]))
+			pos += 28 + strLen
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		totalRows++
+		key := hdr & keyMaskBits
+		idx := key & bitMask
+		w := idx >> 6
+		b := uint64(1) << (idx & 63)
+		if rowCnt == 1 {
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			v := seen1[w]
+			if v&b == 0 {
+				seen1[w] = v | b
+			} else {
+				v2 := seen2[w]
+				if v2&b == 0 {
+					seen2[w] = v2 | b
+					seen2Bits++
+				}
+			}
+		} else {
+			seen1[w] |= b
+			v2 := seen2[w]
+			if v2&b == 0 {
+				seen2[w] = v2 | b
+				seen2Bits++
+			}
+		}
+	}
+	bf.seen2Bits = seen2Bits
+	if seen2Bits > 0 {
+		bf.seen2Dirty = true
+	}
+	bf.totalRows = totalRows
+	*samples = samp
+	return nil
+}
+
+func (bf *radixCensusBitFilter) filterChunkI64I64Str(
+	ctx context.Context,
+	chunk []byte,
+	preFlag byte,
+	allowDictRef bool,
+	keep int,
+	samples *[]uint64,
+	subTbl *radixCensusL2SubTable,
+	wideTbl *radixPartCensusTable,
+	budget int64,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	pos := 0
+	n := len(chunk)
+	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	singletons := bf.singletonCnt
+	samp := *samples
+	rowIter := 0
+	const keyMaskBits uint64 = 0x07FFFFFFFFFFFFFF
+	dictBit := uint64(radixDictRefFlag) << 56
+	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
+	addKey := func(key uint64, cnt uint64) error {
+		if wideTbl != nil {
+			if !wideTbl.add(key, cnt, budget) {
+				if wideTbl.memExceeded {
+					return errCensusMemExceeded
+				}
+				return errCensusOverflow
+			}
+			return nil
+		}
+		return subTbl.add(key, cnt, budget)
+	}
+	for pos < n {
+		if allowDictRef && radixNativeLE {
+			for pos+8*32 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 32))
+				h2 := *(*uint64)(unsafe.Add(base, 64))
+				h3 := *(*uint64)(unsafe.Add(base, 96))
+				h4 := *(*uint64)(unsafe.Add(base, 128))
+				h5 := *(*uint64)(unsafe.Add(base, 160))
+				h6 := *(*uint64)(unsafe.Add(base, 192))
+				h7 := *(*uint64)(unsafe.Add(base, 224))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					idx := key & bitMask
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				pos += 8 * 32
+			}
+			for preFlag != 0 && pos+8*40 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 40))
+				h2 := *(*uint64)(unsafe.Add(base, 80))
+				h3 := *(*uint64)(unsafe.Add(base, 120))
+				h4 := *(*uint64)(unsafe.Add(base, 160))
+				h5 := *(*uint64)(unsafe.Add(base, 200))
+				h6 := *(*uint64)(unsafe.Add(base, 240))
+				h7 := *(*uint64)(unsafe.Add(base, 280))
+				if (h0&h1&h2&h3&h4&h5&h6&h7)&rawCheckMask != rawCheckMask {
+					break
+				}
+				cnts := [8]int64{
+					*(*int64)(unsafe.Add(base, 24)),
+					*(*int64)(unsafe.Add(base, 64)),
+					*(*int64)(unsafe.Add(base, 104)),
+					*(*int64)(unsafe.Add(base, 144)),
+					*(*int64)(unsafe.Add(base, 184)),
+					*(*int64)(unsafe.Add(base, 224)),
+					*(*int64)(unsafe.Add(base, 264)),
+					*(*int64)(unsafe.Add(base, 304)),
+				}
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				rowIter += 8
+				for k := 0; k < 8; k++ {
+					rc := cnts[k]
+					if rc <= 0 {
+						continue
+					}
+					key := keys[k]
+					idx := key & bitMask
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, uint64(rc)); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				pos += 8 * 40
+			}
+			for pos+40 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				ptr := unsafe.Add(chunkBase, uintptr(pos))
+				hdr := *(*uint64)(ptr)
+				if hdr&dictBit == 0 {
+					break
+				}
+				key := hdr & keyMaskBits
+				idx := key & bitMask
+				if preFlag != 0 && hdr&preBit != 0 {
+					rc := *(*int64)(unsafe.Add(ptr, 24))
+					pos += 40
+					rowIter++
+					if rc <= 0 {
+						continue
+					}
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, uint64(rc)); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				} else {
+					pos += 32
+					rowIter++
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+			}
+		}
+		if pos >= n {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.singletonCnt = singletons
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		_ = chunk[pos+7]
+		hdr := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+		hf := uint8(hdr >> 56)
+		isPre := preFlag != 0 && hf&preFlag != 0
+		var rowCnt int64 = 1
+		if allowDictRef && hf&radixDictRefFlag != 0 {
+			if isPre {
+				_ = chunk[pos+39]
+				rec := (*[40]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+				rowCnt = int64(binary.LittleEndian.Uint64(rec[24:32]))
+				pos += 40
+			} else {
+				_ = chunk[pos+31]
+				pos += 32
+			}
+		} else if isPre {
+			_ = chunk[pos+35]
+			rec := (*[36]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			rowCnt = int64(binary.LittleEndian.Uint64(rec[24:32]))
+			strLen := int(binary.LittleEndian.Uint32(rec[32:36]))
+			pos += 36 + strLen
+		} else {
+			_ = chunk[pos+27]
+			rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			strLen := int(binary.LittleEndian.Uint32(rec[24:28]))
+			pos += 28 + strLen
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		key := hdr & keyMaskBits
+		idx := key & bitMask
+		if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			singletons++
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			continue
+		}
+		if err := addKey(key, uint64(rowCnt)); err != nil {
+			bf.singletonCnt = singletons
+			*samples = samp
+			return err
+		}
+	}
+	bf.singletonCnt = singletons
+	*samples = samp
+	return nil
+}
+
+func (bf *radixCensusBitFilter) markChunkI64Str(
+	ctx context.Context,
+	chunk []byte,
+	preFlag byte,
+	allowDictRef bool,
+	keep int,
+	samples *[]uint64,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	pos := 0
+	n := len(chunk)
+	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
+	seen1 := bf.seen1
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	seen2Bits := bf.seen2Bits
+	totalRows := bf.totalRows
+	samp := *samples
+	rowIter := 0
+	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
+	dictBit := uint64(radixDictRefFlag) << 56
+	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
+	for pos < n {
+		if allowDictRef && radixNativeLE {
+			for pos+8*24 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 24))
+				h2 := *(*uint64)(unsafe.Add(base, 48))
+				h3 := *(*uint64)(unsafe.Add(base, 72))
+				h4 := *(*uint64)(unsafe.Add(base, 96))
+				h5 := *(*uint64)(unsafe.Add(base, 120))
+				h6 := *(*uint64)(unsafe.Add(base, 144))
+				h7 := *(*uint64)(unsafe.Add(base, 168))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				totalRows += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					idx := key & bitMask
+					w := idx >> 6
+					b := uint64(1) << (idx & 63)
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+				pos += 8 * 24
+			}
+			for pos+32 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.seen2Bits = seen2Bits
+						bf.totalRows = totalRows
+						*samples = samp
+						return err
+					}
+				}
+				ptr := unsafe.Add(chunkBase, uintptr(pos))
+				hdr := *(*uint64)(ptr)
+				if hdr&dictBit == 0 {
+					break
+				}
+				key := hdr & keyMaskBits
+				idx := key & bitMask
+				w := idx >> 6
+				b := uint64(1) << (idx & 63)
+				if preFlag != 0 && hdr&preBit != 0 {
+					rc := *(*int64)(unsafe.Add(ptr, 16))
+					pos += 32
+					rowIter++
+					if rc <= 0 {
+						continue
+					}
+					totalRows++
+					if rc == 1 {
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						v := seen1[w]
+						if v&b == 0 {
+							seen1[w] = v | b
+						} else {
+							v2 := seen2[w]
+							if v2&b == 0 {
+								seen2[w] = v2 | b
+								seen2Bits++
+							}
+						}
+					} else {
+						seen1[w] |= b
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				} else {
+					pos += 24
+					rowIter++
+					totalRows++
+					if len(samp) < keep {
+						samp = append(samp, key)
+					}
+					v := seen1[w]
+					if v&b == 0 {
+						seen1[w] = v | b
+					} else {
+						v2 := seen2[w]
+						if v2&b == 0 {
+							seen2[w] = v2 | b
+							seen2Bits++
+						}
+					}
+				}
+			}
+		}
+		if pos >= n {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.seen2Bits = seen2Bits
+				bf.totalRows = totalRows
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		_ = chunk[pos+7]
+		hdr := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+		hf := uint8(hdr >> 56)
+		isPre := preFlag != 0 && hf&preFlag != 0
+		var rowCnt int64 = 1
+		if allowDictRef && hf&radixDictRefFlag != 0 {
+			if isPre {
+				_ = chunk[pos+31]
+				rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+				rowCnt = int64(binary.LittleEndian.Uint64(rec[16:24]))
+				pos += 32
+			} else {
+				_ = chunk[pos+23]
+				pos += 24
+			}
+		} else if isPre {
+			_ = chunk[pos+27]
+			rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			rowCnt = int64(binary.LittleEndian.Uint64(rec[16:24]))
+			strLen := int(binary.LittleEndian.Uint32(rec[24:28]))
+			pos += 28 + strLen
+		} else {
+			_ = chunk[pos+19]
+			rec := (*[20]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			strLen := int(binary.LittleEndian.Uint32(rec[16:20]))
+			pos += 20 + strLen
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		totalRows++
+		key := hdr & keyMaskBits
+		idx := key & bitMask
+		w := idx >> 6
+		b := uint64(1) << (idx & 63)
+		if rowCnt == 1 {
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			v := seen1[w]
+			if v&b == 0 {
+				seen1[w] = v | b
+			} else {
+				v2 := seen2[w]
+				if v2&b == 0 {
+					seen2[w] = v2 | b
+					seen2Bits++
+				}
+			}
+		} else {
+			seen1[w] |= b
+			v2 := seen2[w]
+			if v2&b == 0 {
+				seen2[w] = v2 | b
+				seen2Bits++
+			}
+		}
+	}
+	bf.seen2Bits = seen2Bits
+	if seen2Bits > 0 {
+		bf.seen2Dirty = true
+	}
+	bf.totalRows = totalRows
+	*samples = samp
+	return nil
+}
+
+func (bf *radixCensusBitFilter) filterChunkI64Str(
+	ctx context.Context,
+	chunk []byte,
+	preFlag byte,
+	allowDictRef bool,
+	keep int,
+	samples *[]uint64,
+	subTbl *radixCensusL2SubTable,
+	wideTbl *radixPartCensusTable,
+	budget int64,
+) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	pos := 0
+	n := len(chunk)
+	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
+	seen2 := bf.seen2
+	bitMask := bf.bitMask
+	singletons := bf.singletonCnt
+	samp := *samples
+	rowIter := 0
+	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
+	dictBit := uint64(radixDictRefFlag) << 56
+	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
+	addKey := func(key uint64, cnt uint64) error {
+		if wideTbl != nil {
+			if !wideTbl.add(key, cnt, budget) {
+				if wideTbl.memExceeded {
+					return errCensusMemExceeded
+				}
+				return errCensusOverflow
+			}
+			return nil
+		}
+		return subTbl.add(key, cnt, budget)
+	}
+	for pos < n {
+		if allowDictRef && radixNativeLE {
+			for pos+8*24 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 24))
+				h2 := *(*uint64)(unsafe.Add(base, 48))
+				h3 := *(*uint64)(unsafe.Add(base, 72))
+				h4 := *(*uint64)(unsafe.Add(base, 96))
+				h5 := *(*uint64)(unsafe.Add(base, 120))
+				h6 := *(*uint64)(unsafe.Add(base, 144))
+				h7 := *(*uint64)(unsafe.Add(base, 168))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					idx := key & bitMask
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				pos += 8 * 24
+			}
+			for pos+32 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+				ptr := unsafe.Add(chunkBase, uintptr(pos))
+				hdr := *(*uint64)(ptr)
+				if hdr&dictBit == 0 {
+					break
+				}
+				key := hdr & keyMaskBits
+				idx := key & bitMask
+				if preFlag != 0 && hdr&preBit != 0 {
+					rc := *(*int64)(unsafe.Add(ptr, 16))
+					pos += 32
+					rowIter++
+					if rc <= 0 {
+						continue
+					}
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, uint64(rc)); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				} else {
+					pos += 24
+					rowIter++
+					if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+						singletons++
+						if len(samp) < keep {
+							samp = append(samp, key)
+						}
+						continue
+					}
+					if err := addKey(key, 1); err != nil {
+						bf.singletonCnt = singletons
+						*samples = samp
+						return err
+					}
+				}
+			}
+		}
+		if pos >= n {
+			break
+		}
+		if rowIter&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				bf.singletonCnt = singletons
+				*samples = samp
+				return err
+			}
+		}
+		rowIter++
+		_ = chunk[pos+7]
+		hdr := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+		hf := uint8(hdr >> 56)
+		isPre := preFlag != 0 && hf&preFlag != 0
+		var rowCnt int64 = 1
+		if allowDictRef && hf&radixDictRefFlag != 0 {
+			if isPre {
+				_ = chunk[pos+31]
+				rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+				rowCnt = int64(binary.LittleEndian.Uint64(rec[16:24]))
+				pos += 32
+			} else {
+				_ = chunk[pos+23]
+				pos += 24
+			}
+		} else if isPre {
+			_ = chunk[pos+27]
+			rec := (*[28]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			rowCnt = int64(binary.LittleEndian.Uint64(rec[16:24]))
+			strLen := int(binary.LittleEndian.Uint32(rec[24:28]))
+			pos += 28 + strLen
+		} else {
+			_ = chunk[pos+19]
+			rec := (*[20]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+			strLen := int(binary.LittleEndian.Uint32(rec[16:20]))
+			pos += 20 + strLen
+		}
+		if rowCnt <= 0 {
+			continue
+		}
+		key := hdr & keyMaskBits
+		idx := key & bitMask
+		if seen2[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			singletons++
+			if len(samp) < keep {
+				samp = append(samp, key)
+			}
+			continue
+		}
+		if err := addKey(key, uint64(rowCnt)); err != nil {
+			bf.singletonCnt = singletons
+			*samples = samp
+			return err
+		}
+	}
+	bf.singletonCnt = singletons
+	*samples = samp
+	return nil
 }
 
 type radixCensusL2Scratch struct {
@@ -4587,7 +6195,11 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			var tbl *radixPartCensusTable
 			var subTbl *radixCensusL2SubTable
 			var l2 *radixCensusL2Scratch
+			var bf *radixCensusBitFilter
 			defer func() {
+				if bf != nil {
+					releaseRadixCensusBitFilter(bf, mem)
+				}
 				if l2 != nil {
 					releaseRadixCensusL2Scratch(l2, mem)
 				}
@@ -4627,6 +6239,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					if l2 != nil {
 						l2Reserved = l2.reserved
 					}
+					if bf != nil {
+						l2Reserved += bf.reserved
+					}
 					avail := collector.maxMem - store.LiveMemBytes() - (mem.reserved.Load() - tblReserved - l2Reserved)
 					if avail < 1024 {
 						triggerMemFallback()
@@ -4639,6 +6254,293 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					if censusPartBudget <= 0 || perW < censusPartBudget {
 						censusPartBudget = perW
 					}
+				}
+
+				// Fast 2-pass L2-resident bitset duplicate filter for large
+				// in-memory partitions (rc >= 32K, e.g., 100M/512 = 195K rows/part):
+				// touches only 256 KiB private-L2 bitsets with zero DRAM scatter
+				// writes, pruning ~85-99% of unique singletons before inserting
+				// only potential duplicates into a compact L2-resident sub-table.
+				if !plan.dictPreAggStr && !store.parts[p].spilled && rc >= radixCensusL2MinRows {
+					if l2 != nil && l2.reserved > 0 {
+						l2.release(mem)
+					}
+					if tbl != nil && tbl.reserved > 0 {
+						releaseRadixPartCensusTable(tbl)
+						tbl = nil
+					}
+					if bf == nil {
+						bf = acquireRadixCensusBitFilter()
+					}
+					if bf.prepare(rc, censusPartBudget, mem) {
+						var stackSamp [16]uint64
+						var samples []uint64
+						var tempSampBytes int64
+						if keep <= len(stackSamp) {
+							samples = stackSamp[:0]
+						} else {
+							tempSampBytes = int64(keep) * 8
+							if !mem.tryReserve(tempSampBytes) {
+								triggerMemFallback()
+								return
+							}
+							samples = make([]uint64, 0, keep)
+						}
+						releaseTempSamp := func() {
+							if tempSampBytes > 0 {
+								mem.release(tempSampBytes)
+								tempSampBytes = 0
+							}
+						}
+						markErr := forEachCensusChunk(store, p, &chunkScratch, mem, func(ch []byte) error {
+							switch plan.shape {
+							case radixShapeInt64String:
+								return bf.markChunkI64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples)
+							case radixShapeInt64Int64String:
+								return bf.markChunkI64I64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples)
+							default:
+								return bf.markChunkInt64Pair(p2Ctx, ch, fixedW, preFlag, preFixedW, allowPackedI32, keep, &samples, mem)
+							}
+						})
+						if errors.Is(markErr, errCensusMemExceeded) {
+							releaseTempSamp()
+							triggerMemFallback()
+							return
+						}
+						if markErr != nil {
+							releaseTempSamp()
+							if !censusMemExceeded.Load() {
+								setErr(markErr)
+							}
+							return
+						}
+						// Fast short-circuit: zero seen2 bits means every key in this
+						// partition appeared exactly once (zero collisions & zero preAgg).
+						if bf.seen2Bits == 0 {
+							var cands []radixCensusCand
+							if len(samples) > 0 {
+								candBytes := int64(len(samples)) * int64(unsafe.Sizeof(radixCensusCand{}))
+								if !mem.tryReserve(candBytes) {
+									releaseTempSamp()
+									triggerMemFallback()
+									return
+								}
+								cands = make([]radixCensusCand, len(samples))
+								for j, sk := range samples {
+									cands[j] = radixCensusCand{partIdx: p, key: sk, upper: 1}
+								}
+							}
+							var nextU int64
+							if bf.totalRows > int64(len(samples)) {
+								nextU = 1
+							}
+							releaseTempSamp()
+							outs[p] = partCensusOut{
+								cands:     cands,
+								nextUpper: nextU,
+								distinct:  bf.totalRows,
+							}
+							continue
+						}
+
+						// Pass 2: insert only seen2==1 candidates into compact L2 sub-table.
+						subBudget := censusPartBudget
+						if subBudget > 0 {
+							subBudget -= bf.reserved
+							if subBudget < 1024 {
+								subBudget = 1024
+							}
+						}
+						estDup := int(bf.seen2Bits*2 + bf.seen2Bits/4 + 64)
+						if int64(estDup) > rc {
+							estDup = int(rc)
+						}
+						if subTbl == nil {
+							var ok bool
+							subTbl, ok = acquireRadixCensusL2SubTableWithMem(estDup, subBudget, mem)
+							if !ok {
+								releaseTempSamp()
+								triggerMemFallback()
+								return
+							}
+						} else if !subTbl.reset(estDup, subBudget) {
+							releaseTempSamp()
+							triggerMemFallback()
+							return
+						}
+
+						samples = samples[:0]
+						bf.singletonCnt = 0
+						overflowed := subTbl.overflow
+						usedWide64 := false
+						if !overflowed {
+							filtErr := forEachCensusChunk(store, p, &chunkScratch, mem, func(ch []byte) error {
+								switch plan.shape {
+								case radixShapeInt64String:
+									return bf.filterChunkI64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples, subTbl, nil, subBudget)
+								case radixShapeInt64Int64String:
+									return bf.filterChunkI64I64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples, subTbl, nil, subBudget)
+								default:
+									return bf.filterChunkInt64Pair(p2Ctx, ch, fixedW, preFlag, preFixedW, allowPackedI32, keep, &samples, subTbl, nil, subBudget, mem)
+								}
+							})
+							if errors.Is(filtErr, errCensusWide64) {
+								// Rare >=MaxUint32-1 count: replay Pass 2 into 64-bit table.
+								usedWide64 = true
+								releaseRadixCensusL2SubTable(subTbl)
+								subTbl = nil
+								var ok bool
+								tbl, ok = acquireRadixPartCensusTableWithMem(estDup, subBudget, mem)
+								if !ok {
+									releaseTempSamp()
+									triggerMemFallback()
+									return
+								}
+								samples = samples[:0]
+								bf.singletonCnt = 0
+								if tbl.overflow {
+									overflowed = true
+								} else {
+									filtErr64 := forEachCensusChunk(store, p, &chunkScratch, mem, func(ch []byte) error {
+										switch plan.shape {
+										case radixShapeInt64String:
+											return bf.filterChunkI64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples, nil, tbl, subBudget)
+										case radixShapeInt64Int64String:
+											return bf.filterChunkI64I64Str(p2Ctx, ch, preFlag, allowDictRef, keep, &samples, nil, tbl, subBudget)
+										default:
+											return bf.filterChunkInt64Pair(p2Ctx, ch, fixedW, preFlag, preFixedW, allowPackedI32, keep, &samples, nil, tbl, subBudget, mem)
+										}
+									})
+									if errors.Is(filtErr64, errCensusMemExceeded) {
+										releaseTempSamp()
+										triggerMemFallback()
+										return
+									}
+									if errors.Is(filtErr64, errCensusOverflow) || tbl.overflow {
+										overflowed = true
+									} else if filtErr64 != nil {
+										releaseTempSamp()
+										if !censusMemExceeded.Load() {
+											setErr(filtErr64)
+										}
+										return
+									}
+								}
+							} else if errors.Is(filtErr, errCensusMemExceeded) {
+								releaseTempSamp()
+								triggerMemFallback()
+								return
+							} else if errors.Is(filtErr, errCensusOverflow) || subTbl.overflow {
+								overflowed = true
+							} else if filtErr != nil {
+								releaseTempSamp()
+								if !censusMemExceeded.Load() {
+									setErr(filtErr)
+								}
+								return
+							}
+						}
+
+						if overflowed {
+							releaseTempSamp()
+							if usedWide64 && tbl != nil {
+								releaseRadixPartCensusTable(tbl)
+								tbl = nil
+							}
+							candBytes := int64(unsafe.Sizeof(radixCensusCand{}))
+							if !mem.tryReserve(candBytes) {
+								triggerMemFallback()
+								return
+							}
+							outs[p] = partCensusOut{
+								cands:     []radixCensusCand{{partIdx: p, upper: math.MaxInt64, isSentinel: true}},
+								nextUpper: math.MaxInt64,
+								distinct:  0,
+							}
+							continue
+						}
+
+						var stackTop [16]radixFlatK64Slot
+						var top []radixFlatK64Slot
+						var tempTopBytes int64
+						if keep <= len(stackTop) {
+							top = stackTop[:0]
+						} else {
+							tempTopBytes = int64(keep) * int64(unsafe.Sizeof(radixFlatK64Slot{}))
+							if !mem.tryReserve(tempTopBytes) {
+								releaseTempSamp()
+								triggerMemFallback()
+								return
+							}
+							top = make([]radixFlatK64Slot, 0, keep)
+						}
+						var nextU uint64
+						var distinct int64
+						if usedWide64 {
+							distinct = int64(tbl.count) + bf.singletonCnt
+							tbl.mergeTopKInto(keep, &top, &nextU)
+							releaseRadixPartCensusTable(tbl)
+							tbl = nil
+						} else {
+							distinct = int64(subTbl.count) + bf.singletonCnt
+							subTbl.mergeTopKInto(keep, &top, &nextU)
+						}
+						for _, sk := range samples {
+							if len(top) < keep {
+								top = append(top, radixFlatK64Slot{key: sk, count: 1})
+								idx := len(top) - 1
+								for idx > 0 {
+									par := (idx - 1) >> 1
+									if top[idx].count >= top[par].count {
+										break
+									}
+									top[idx], top[par] = top[par], top[idx]
+									idx = par
+								}
+							} else {
+								if nextU < 1 {
+									nextU = 1
+								}
+								break
+							}
+						}
+						if bf.singletonCnt > int64(len(samples)) && len(top) == keep && nextU < 1 {
+							nextU = 1
+						}
+						var cands []radixCensusCand
+						if len(top) > 0 {
+							candBytes := int64(len(top)) * int64(unsafe.Sizeof(radixCensusCand{}))
+							if !mem.tryReserve(candBytes) {
+								if tempTopBytes > 0 {
+									mem.release(tempTopBytes)
+								}
+								releaseTempSamp()
+								triggerMemFallback()
+								return
+							}
+							cands = make([]radixCensusCand, len(top))
+							for j, it := range top {
+								cands[j] = radixCensusCand{
+									partIdx: p,
+									key:     it.key,
+									upper:   clampU64ToI64(it.count),
+								}
+							}
+						}
+						if tempTopBytes > 0 {
+							mem.release(tempTopBytes)
+						}
+						releaseTempSamp()
+						outs[p] = partCensusOut{
+							cands:     cands,
+							nextUpper: clampU64ToI64(nextU),
+							distinct:  distinct,
+						}
+						continue
+					}
+				}
+				if bf != nil && bf.reserved > 0 {
+					bf.release(mem)
 				}
 
 				// L2-resident sub-bucketed Phase-2a census for large partitions

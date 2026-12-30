@@ -329,20 +329,6 @@ func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spil
 	if maxMem > 0 {
 		budget = maxMem / 4
 		capBytes := int64(radixMaxZeroCopyWorkerBudgetBytes)
-		if workers > phase1ScatterMaxWorkers && maxMem >= int64(16)<<30 {
-			// On high-core hosts with large memory budgets (>= 16 GiB), allow
-			// zero-copy staging budget to scale up to min(maxMem/16, 1 GiB) so
-			// scaled Phase-1 workers retain 16 KiB slabs instead of fragmenting
-			// into 4 KiB chunks. headroom below still enforces
-			// spillTrigger + reservedBytes + slabBudget <= maxMem.
-			scaledCap := maxMem / 16
-			if maxScaled := int64(1) << 30; scaledCap > maxScaled {
-				scaledCap = maxScaled
-			}
-			if scaledCap > capBytes {
-				capBytes = scaledCap
-			}
-		}
 		if minTinyBudget > capBytes {
 			capBytes = minTinyBudget
 		}
@@ -367,13 +353,6 @@ func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spil
 		}
 	} else {
 		budget = radixUnboundedZeroCopyBudgetBytes
-		if workers > phase1ScatterMaxWorkers &&
-			(goMemLimit < 0 || goMemLimit == math.MaxInt64 || goMemLimit >= int64(8)<<30) &&
-			slots <= math.MaxInt64/radixMemSlabSmallBytes {
-			if minSmallBudget := slots * radixMemSlabSmallBytes; minSmallBudget > budget {
-				budget = minSmallBudget
-			}
-		}
 		if minTinyBudget > budget {
 			budget = minTinyBudget
 		}

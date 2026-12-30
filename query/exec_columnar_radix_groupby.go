@@ -28049,31 +28049,6 @@ func (cp *CompiledPlan) execRadixGroupByPassWithScanCount(
 // staggering starting partition across workers in parallel when >1 worker is
 // active, cancelling siblings on first error, and releasing every worker state
 // before returning.
-const radixPhase1HighCoreMaxWorkers = 128
-
-// radixPhase1ScatterWorkers scales Phase-1 scan/scatter concurrency above
-// phase1ScatterMaxWorkers (48) on high-core hosts (e.g. 192 vCPU Graviton4)
-// when the query memory budget can comfortably hold the wider scatter matrix
-// (maxMem == 0 or >= 4 GiB), while preserving exact <= 48 worker limits on
-// smaller hosts and tight memory budgets.
-func radixPhase1ScatterWorkers(workers int, maxMem int64) int {
-	base := phase1ScatterWorkers(workers)
-	if workers <= phase1ScatterMaxWorkers {
-		return base
-	}
-	if maxMem > 0 && maxMem < int64(4)<<30 {
-		return base
-	}
-	capW := radixPhase1HighCoreMaxWorkers
-	if maxMem > 0 && maxMem < int64(8)<<30 {
-		capW = 96
-	}
-	if workers < capW {
-		return workers
-	}
-	return capW
-}
-
 func flushRadixPhase1Workers(
 	ctx context.Context,
 	wStates []*radixPhase1Worker,
@@ -28081,7 +28056,7 @@ func flushRadixPhase1Workers(
 	scatterShift uint,
 	activeParts int,
 ) error {
-	var activeBuf [radixPhase1HighCoreMaxWorkers]int
+	var activeBuf [phase1ScatterMaxWorkers]int
 	activeWorkers := activeBuf[:0]
 	for i, ws := range wStates {
 		if ws != nil {
@@ -28294,10 +28269,10 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		}
 	}
 
-	// Scale Phase-1 scan/scatter concurrency up to radixPhase1HighCoreMaxWorkers (128)
-	// on high-core hosts with generous memory budgets (unbounded or >= 4 GiB),
-	// keeping phase1ScatterWorkers(workers) (<= 48) on <= 48c hosts and tight budgets.
-	phase1Workers := radixPhase1ScatterWorkers(workers, maxMem)
+	// Cap Phase-1 scan/scatter concurrency at phase1ScatterWorkers(workers) (<= 48)
+	// so the scatter matrix stays L3/TLB-resident with larger zero-copy slabs and
+	// 4x lower Phase-2 chunk fan-in, while Phase 2 uses full workers across partitions.
+	phase1Workers := phase1ScatterWorkers(workers)
 	needsSelection := cp.filterExpr != nil || useLeadingKeySample
 	var selChunkCap int
 	var selMemCap int64

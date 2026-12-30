@@ -3,9 +3,12 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -1183,6 +1186,487 @@ func TestRadixComputedLUTCache_CachedCompactI8RejectionSkipsLocalRebuild(t *test
 			ci8, li8, ci64, li64)
 	}
 	assertQ32Q18TopKParity(t, "bad_ts_cached_i8_reject", gotRes, genRes, fullRes, 3, 3)
+}
+
+func TestRadixQ32Class_WaveRestartBand1PrefixAndHasTiePrunedRestartParity(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "WatchID", "path": "WatchID", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "ClientIP", "path": "ClientIP", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "IsRefresh", "path": "IsRefresh", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ResolutionWidth", "path": "ResolutionWidth", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "q32_wave_hastie", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("q32_wave_hastie")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Build a realistic ClickBench Q32-like distribution: ~24,000 unique
+	// (WatchID, ClientIP) pairs with COUNT(*)=1 plus exactly 4 pairs with
+	// COUNT(*)=2 (so Top-10 counts are 2,2,2,2,1,1,1,1,1,1), plus NULL keys
+	// and int32-overflowing agg payloads to exercise every record encoding.
+	const numParts = 16
+	const shift = uint(64 - 4) // 16 partitions
+	// Pick 4 duplicate keys landing in non-zero partitions (for wave restart)
+	// AND separately test when one duplicate lands in partition 0 (hasTie).
+	findKeyInPart := func(targetPart int, start int64) (int64, int64) {
+		for k0 := start; ; k0++ {
+			k1 := int64(1000 + (k0 % 97))
+			if int(radixHashInt64Pair0(k0, k1)>>shift) == targetPart {
+				return k0, k1
+			}
+		}
+	}
+	var ids, docs [][]byte
+	addRow := func(wNil bool, w int64, ipNil bool, ip int64, ref, width int64) {
+		ids = append(ids, []byte(fmt.Sprintf("r-%06d", len(ids))))
+		ws := fmt.Sprintf("%d", w)
+		if wNil {
+			ws = "null"
+		}
+		ips := fmt.Sprintf("%d", ip)
+		if ipNil {
+			ips = "null"
+		}
+		docs = append(docs, []byte(fmt.Sprintf(
+			`{"WatchID":%s,"ClientIP":%s,"IsRefresh":%d,"ResolutionWidth":%d}`,
+			ws, ips, ref, width,
+		)))
+	}
+	for i := int64(0); i < 24000; i++ {
+		w := int64(1_000_000) + i
+		ip := int64(167772160) + (i % 4096)
+		ref := i & 1
+		width := 800 + (i%5)*160
+		if i == 17 {
+			// Exceed int32 to force 40-byte wide record path alongside 32-byte packed.
+			width = int64(math.MaxInt32) + 42
+		}
+		addRow(false, w, false, ip, ref, width)
+	}
+	// Add 1 NULL WatchID row and 1 NULL ClientIP row.
+	addRow(true, 0, false, 777, 1, 1024)
+	addRow(false, 888, true, 0, 0, 1280)
+	// Add 4 count=2 keys in high partitions (8, 10, 12, 14) so partition 0 has maxUpper=1.
+	for idx, tp := range []int{8, 10, 12, 14} {
+		k0, k1 := findKeyInPart(tp, int64(9_000_000+idx*1000))
+		addRow(false, k0, false, k1, 1, 1920)
+		addRow(false, k0, false, k1, 0, 1080)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	plans := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "SingleOrderBy_Limit10",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+					},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+				Limit:   10,
+			},
+		},
+		{
+			name: "SingleOrderBy_Offset2_Limit8",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+					},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+				Offset:  2,
+				Limit:   8,
+			},
+		},
+		{
+			name: "TieBreakOrderBy_Limit10",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("WatchID"), Desc: false},
+					{Expr: Field("ClientIP"), Desc: false},
+				},
+				Limit: 10,
+			},
+		},
+	}
+
+	radixTestHooks.Store(&radixSpillTestHooks{forcePartitions: numParts})
+	defer radixTestHooks.Store(nil)
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, maxMem := range []int64{0, 64 << 20} {
+				// Workers=1 guarantees deterministic chunk append order so we can
+				// assert exact row-by-row parity (including tie-break order) vs census_disabled.
+				opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: maxMem}
+				radixTopKCensusForceDisable.Store(true)
+				cpRef, err := Compile(col, mgr, tc.plan, opts)
+				if err != nil {
+					radixTopKCensusForceDisable.Store(false)
+					t.Fatalf("compile ref: %v", err)
+				}
+				refRes, err := cpRef.Execute(ctx)
+				radixTopKCensusForceDisable.Store(false)
+				if err != nil {
+					t.Fatalf("exec ref: %v", err)
+				}
+
+				cpGot, err := Compile(col, mgr, tc.plan, opts)
+				if err != nil {
+					t.Fatalf("compile got: %v", err)
+				}
+				gotRes, err := cpGot.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec got: %v", err)
+				}
+				if gotRes.Stats.GroupsCreated != refRes.Stats.GroupsCreated {
+					t.Fatalf("maxMem=%d GroupsCreated got=%d want=%d", maxMem, gotRes.Stats.GroupsCreated, refRes.Stats.GroupsCreated)
+				}
+				if len(gotRes.Rows) != len(refRes.Rows) {
+					t.Fatalf("maxMem=%d rows got=%d want=%d", maxMem, len(gotRes.Rows), len(refRes.Rows))
+				}
+				for i := range refRes.Rows {
+					gr := canonicalRowsKey(gotRes.Rows[i])
+					wr := canonicalRowsKey(refRes.Rows[i])
+					if gr != wr {
+						t.Fatalf("maxMem=%d rank %d mismatch:\n  got:  %s\n  want: %s", maxMem, i, gr, wr)
+					}
+				}
+			}
+		})
+	}
+
+	// Now also add a count=2 key directly in partition 0 so Phase 2b verifies
+	// partition 0 with serialSentinels==0 and enters the hasTie pruned restart.
+	k0p0, k1p0 := findKeyInPart(0, 9_900_000)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("p0-dup-a"), []byte("p0-dup-b")},
+		[][]byte{
+			[]byte(fmt.Sprintf(`{"WatchID":%d,"ClientIP":%d,"IsRefresh":1,"ResolutionWidth":1600}`, k0p0, k1p0)),
+			[]byte(fmt.Sprintf(`{"WatchID":%d,"ClientIP":%d,"IsRefresh":1,"ResolutionWidth":1600}`, k0p0, k1p0)),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch p0 dup: %v", err)
+	}
+	t.Run("HasTie_SerialSentinelsZero_PrunedRestartParity", func(t *testing.T) {
+		for _, maxMem := range []int64{0, 64 << 20} {
+			opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: maxMem}
+			radixTopKCensusForceDisable.Store(true)
+			cpRef, err := Compile(col, mgr, plans[0].plan, opts)
+			if err != nil {
+				radixTopKCensusForceDisable.Store(false)
+				t.Fatalf("compile ref: %v", err)
+			}
+			refRes, err := cpRef.Execute(ctx)
+			radixTopKCensusForceDisable.Store(false)
+			if err != nil {
+				t.Fatalf("exec ref: %v", err)
+			}
+			cpGot, err := Compile(col, mgr, plans[0].plan, opts)
+			if err != nil {
+				t.Fatalf("compile got: %v", err)
+			}
+			gotRes, err := cpGot.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec got: %v", err)
+			}
+			if gotRes.Stats.GroupsCreated != refRes.Stats.GroupsCreated {
+				t.Fatalf("maxMem=%d GroupsCreated got=%d want=%d", maxMem, gotRes.Stats.GroupsCreated, refRes.Stats.GroupsCreated)
+			}
+			for i := range refRes.Rows {
+				if gr, wr := canonicalRowsKey(gotRes.Rows[i]), canonicalRowsKey(refRes.Rows[i]); gr != wr {
+					t.Fatalf("maxMem=%d rank %d mismatch:\n  got:  %s\n  want: %s", maxMem, i, gr, wr)
+				}
+			}
+		}
+	})
+}
+
+func TestRadixCensusL2SubTable_Uint32AndWide64OverflowFallbackParity(t *testing.T) {
+	store := newRadixSpillStore(1, 0, "")
+	defer store.Close()
+	collector := &radixPhase2Collector{maxMem: 4 << 20, store: store}
+	mem := &radixCensusMemTracker{collector: collector, store: store}
+	defer func() {
+		mem.releaseAll()
+		if got := collector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem leak: %d", got)
+		}
+	}()
+
+	raw := make([]uint64, 0, 5000)
+	for i := uint64(1); i <= 4000; i++ {
+		raw = append(raw, i*0x9e3779b97f4a7c15&radixCensusKeyMask)
+	}
+	// Duplicate a few keys so top-K counts are > 1.
+	for rep := 0; rep < 7; rep++ {
+		raw = append(raw, raw[10])
+	}
+	for rep := 0; rep < 4; rep++ {
+		raw = append(raw, raw[20])
+	}
+	pre := []radixFlatK64Slot{
+		{key: raw[30], count: 15},
+		{key: 0x123456789abc, count: 25},
+	}
+
+	subTbl, ok := acquireRadixCensusL2SubTableWithMem(256, 2<<20, mem)
+	if !ok {
+		t.Fatal("acquireRadixCensusL2SubTableWithMem failed")
+	}
+	if err := subTbl.consumeL2SubBucket(raw, pre, 2<<20); err != nil {
+		t.Fatalf("consumeL2SubBucket: %v", err)
+	}
+	var topSub []radixFlatK64Slot
+	var nuSub uint64
+	subTbl.mergeTopKInto(10, &topSub, &nuSub)
+
+	refTbl, ok := acquireRadixPartCensusTableWithMem(256, 2<<20, mem)
+	if !ok {
+		t.Fatal("acquireRadixPartCensusTableWithMem failed")
+	}
+	if err := refTbl.consumeL2SubBucket(raw, pre, 2<<20); err != nil {
+		t.Fatalf("ref consumeL2SubBucket: %v", err)
+	}
+	var topRef []radixFlatK64Slot
+	var nuRef uint64
+	refTbl.mergeTopKInto(10, &topRef, &nuRef)
+
+	if subTbl.count != refTbl.count {
+		t.Fatalf("distinct count mismatch: sub=%d ref=%d", subTbl.count, refTbl.count)
+	}
+	if nuSub != nuRef {
+		t.Fatalf("nextU mismatch: sub=%d ref=%d", nuSub, nuRef)
+	}
+	sort.Slice(topSub, func(i, j int) bool {
+		if topSub[i].count != topSub[j].count {
+			return topSub[i].count > topSub[j].count
+		}
+		return topSub[i].key < topSub[j].key
+	})
+	sort.Slice(topRef, func(i, j int) bool {
+		if topRef[i].count != topRef[j].count {
+			return topRef[i].count > topRef[j].count
+		}
+		return topRef[i].key < topRef[j].key
+	})
+	if len(topSub) != len(topRef) {
+		t.Fatalf("top len mismatch: sub=%d ref=%d", len(topSub), len(topRef))
+	}
+	for i := range topRef {
+		if topSub[i].count != topRef[i].count {
+			t.Fatalf("top[%d] count mismatch: sub=%+v ref=%+v", i, topSub[i], topRef[i])
+		}
+	}
+
+	// Reset must clear counts while safely ignoring stale keys in reused backing slice.
+	if !subTbl.reset(128, 2<<20) {
+		t.Fatal("reset failed")
+	}
+	if err := subTbl.consumeL2SubBucket(raw[:5], nil, 2<<20); err != nil {
+		t.Fatalf("consume after reset: %v", err)
+	}
+	if subTbl.count != 5 {
+		t.Fatalf("count after reset=%d want 5", subTbl.count)
+	}
+
+	// uint32 overflow must return errCensusWide64 cleanly.
+	if !subTbl.reset(64, 2<<20) {
+		t.Fatal("reset for wide64 failed")
+	}
+	widePre := []radixFlatK64Slot{
+		{key: 0xabc1, count: uint64(math.MaxUint32) - 2},
+		{key: 0xabc1, count: 5},
+	}
+	if err := subTbl.consumeL2SubBucket(nil, widePre, 2<<20); !errors.Is(err, errCensusWide64) {
+		t.Fatalf("expected errCensusWide64 on uint32 sum overflow, got %v", err)
+	}
+	if !subTbl.reset(64, 2<<20) {
+		t.Fatal("reset for wide64 direct failed")
+	}
+	if err := subTbl.consumeL2SubBucket(nil, []radixFlatK64Slot{{key: 0xabc2, count: uint64(math.MaxUint32)}}, 2<<20); !errors.Is(err, errCensusWide64) {
+		t.Fatalf("expected errCensusWide64 on uint32 direct overflow, got %v", err)
+	}
+
+	releaseRadixCensusL2SubTable(subTbl)
+	releaseRadixPartCensusTable(refTbl)
+}
+
+func TestRadixCensusL2Scratch_ContiguousBackingAndSkewedGrowMemAccounting(t *testing.T) {
+	store := newRadixSpillStore(1, 0, "")
+	defer store.Close()
+	collector := &radixPhase2Collector{maxMem: 16 << 20, store: store}
+	mem := &radixCensusMemTracker{collector: collector, store: store}
+	l2 := acquireRadixCensusL2Scratch()
+
+	if !l2.prepare(8, 32768, 8<<20, mem) {
+		t.Fatal("l2.prepare failed")
+	}
+	// Force all keys into sub-bucket 0 to trigger multiple grows out of rawBacking.
+	chunk := make([]byte, 0, 20000*32)
+	var rec [32]byte
+	for i := 0; i < 20000; i++ {
+		key := uint64(i) & ((uint64(1) << radixCensusL2SubShift) - 1) // sub-bucket 0
+		hdr := (uint64(radixPackedI32PairFlag) << 56) | key
+		binary.LittleEndian.PutUint64(rec[0:8], hdr)
+		binary.LittleEndian.PutUint64(rec[8:16], uint64(i))
+		binary.LittleEndian.PutUint64(rec[16:24], uint64(i*3))
+		binary.LittleEndian.PutUint64(rec[24:32], 1)
+		chunk = append(chunk, rec[:]...)
+	}
+	if err := l2.scatterChunkInt64Pair(context.Background(), chunk, 5, 0, 0, true, mem); err != nil {
+		t.Fatalf("scatterChunkInt64Pair: %v", err)
+	}
+	if got := len(l2.rawSubs[0]); got != 20000 {
+		t.Fatalf("rawSubs[0] len=%d want 20000", got)
+	}
+	if !l2.rawOwned[0] {
+		t.Fatal("expected skewed sub-bucket 0 to promote to rawOwned")
+	}
+	releaseRadixCensusL2Scratch(l2, mem)
+	if got := collector.activeHTMem.Load(); got != 0 {
+		t.Fatalf("activeHTMem leak after releaseRadixCensusL2Scratch: %d", got)
+	}
+}
+
+func TestRadixPhase1L1StagePoolAndBitFilterCensus(t *testing.T) {
+	// Verify pooled L1 stage words maintain exact budget accounting.
+	var oversize atomic.Int64
+	w := &radixPhase1Worker{oversizeMem: &oversize, oversizeCap: 1 << 20}
+	if !w.tryEnsureL1StageWords(radixL1StageWords32K, nil) {
+		t.Fatal("tryEnsureL1StageWords(32K) failed")
+	}
+	if got := oversize.Load(); got != radixL1StageWords32K*8 {
+		t.Fatalf("oversize=%d want %d", got, radixL1StageWords32K*8)
+	}
+	w.releaseL1StageScratch()
+	if got := oversize.Load(); got != 0 {
+		t.Fatalf("oversize after release=%d want 0", got)
+	}
+
+	// Verify radixCensusBitFilter exact parity on mixed unique + duplicate + preAgg chunks
+	// and exact memory reservation accounting.
+	store := newRadixSpillStore(1, 0, "")
+	defer store.Close()
+	collector := &radixPhase2Collector{maxMem: 8 << 20, store: store}
+	mem := &radixCensusMemTracker{collector: collector, store: store}
+	bf := acquireRadixCensusBitFilter()
+	if !bf.prepare(40000, 4<<20, mem) {
+		t.Fatal("bf.prepare failed")
+	}
+	// Build chunk with 20,000 unique packed Int64Pair records + 5 duplicate keys (counts 2..6).
+	chunk := make([]byte, 0, 20020*32)
+	var rec [32]byte
+	putRec := func(key uint64) {
+		hdr := (uint64(radixPackedI32PairFlag) << 56) | (key & radixHashPayloadMask)
+		binary.LittleEndian.PutUint64(rec[0:8], hdr)
+		binary.LittleEndian.PutUint64(rec[8:16], key)
+		binary.LittleEndian.PutUint64(rec[16:24], key*3)
+		binary.LittleEndian.PutUint64(rec[24:32], 1)
+		chunk = append(chunk, rec[:]...)
+	}
+	var mul uint64 = 0x9e3779b97f4a7c15
+	for i := uint64(1); i <= 20000; i++ {
+		putRec(i * mul)
+	}
+	for rep := 0; rep < 5; rep++ {
+		putRec(100 * mul)
+	}
+	for rep := 0; rep < 2; rep++ {
+		putRec(200 * mul)
+	}
+	var samples []uint64
+	if err := bf.markChunkInt64Pair(context.Background(), chunk, 5, 0, 0, true, 10, &samples, mem); err != nil {
+		t.Fatalf("markChunkInt64Pair: %v", err)
+	}
+	if bf.seen2Bits == 0 {
+		t.Fatal("expected seen2Bits > 0 with duplicates")
+	}
+	subTbl, ok := acquireRadixCensusL2SubTableWithMem(int(bf.seen2Bits*2+64), 2<<20, mem)
+	if !ok {
+		t.Fatal("acquireRadixCensusL2SubTableWithMem failed")
+	}
+	samples = samples[:0]
+	bf.singletonCnt = 0
+	if err := bf.filterChunkInt64Pair(context.Background(), chunk, 5, 0, 0, true, 10, &samples, subTbl, nil, 2<<20, mem); err != nil {
+		t.Fatalf("filterChunkInt64Pair: %v", err)
+	}
+	if got := int64(subTbl.count) + bf.singletonCnt; got != 20000 {
+		t.Fatalf("distinct=%d want 20000 (subTbl=%d singletons=%d)", got, subTbl.count, bf.singletonCnt)
+	}
+	var top []radixFlatK64Slot
+	var nextU uint64
+	subTbl.mergeTopKInto(10, &top, &nextU)
+	var maxCnt uint64
+	for _, it := range top {
+		if it.count > maxCnt {
+			maxCnt = it.count
+		}
+	}
+	if maxCnt != 6 {
+		t.Fatalf("maxCnt=%d want 6", maxCnt)
+	}
+	releaseRadixCensusL2SubTable(subTbl)
+	releaseRadixCensusBitFilter(bf, mem)
+	if got := collector.activeHTMem.Load(); got != 0 {
+		t.Fatalf("activeHTMem leak: %d", got)
+	}
 }
 
 func BenchmarkQ32Q18Realistic_1M(b *testing.B) {

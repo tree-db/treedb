@@ -2307,16 +2307,34 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 			single48GiB, int64(maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes))
 	}
 	// resolveGlobalSortInMemSortWorkers reduces concurrency before spilling when
-	// all 16 concurrent sort scratches exceed the in-memory budget but 4 fit.
+	// all 16 concurrent sort scratches exceed the in-memory budget but 4 fit,
+	// AND skips sort scratch for buckets <= splitThreshold (which Phase 3 never sorts).
 	inMemTestBuckets := make([]*compactSortBucket, 16)
 	for i := range inMemTestBuckets {
 		inMemTestBuckets[i] = &compactSortBucket{rows: 10000} // 10000 * 68 = 680,000 B scratch each
 	}
-	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 3_000_000); gotW != 4 {
-		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=3MB)=%d, want 4", gotW)
+	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 3_000_000, 0); gotW != 4 {
+		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=3MB, split=0)=%d, want 4", gotW)
 	}
-	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 500_000); gotW != 0 {
-		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=500KB)=%d, want 0 (spill)", gotW)
+	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 500_000, 0); gotW != 0 {
+		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=500KB, split=0)=%d, want 0 (spill)", gotW)
+	}
+	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 500_000, 10000); gotW != 16 {
+		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=500KB, split=10000)=%d, want 16 (no sort scratch needed)", gotW)
+	}
+	// resolveGlobalSortDirectWorkersAndBudget reduces concurrency before rejecting
+	// direct compaction when a 250 MiB group exceeds 491.5 MiB/2 at 8 workers but
+	// fits at 7 workers under 7864 MiB raw auto budget (3932 MiB Phase 3 total).
+	int105Cols := make([]ColumnStoreColumn, 105)
+	for i := range int105Cols {
+		int105Cols[i] = ColumnStoreColumn{Name: fmt.Sprintf("i%d", i), Path: fmt.Sprintf("i%d", i), ValueType: ColumnStoreValueInt64}
+	}
+	directW, directB := resolveGlobalSortDirectWorkersAndBudgetWithInputs(
+		0, 8, 250<<20, 16, 0, 7864<<20, int105Cols, 32768,
+	)
+	if directW < 1 || directW >= 8 || directB/2 < (250<<20) {
+		t.Fatalf("direct compaction concurrency reduction got workers=%d budget=%d, want workers in [1,7] with budget/2 >= 250 MiB",
+			directW, directB)
 	}
 	// Constrained host (e.g. GOMEMLIMIT=1GiB -> ~341 MiB raw auto budget) must
 	// drop to 1 worker and stay within the constrained budget.

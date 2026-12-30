@@ -583,16 +583,22 @@ func computeIngestBudgetLimitWithMemoryInputs(
 	hostMemBytes, cgroupMemLimitBytes, goMemLimitBytes int64,
 ) int64 {
 	effHostMem := hostMemBytes
-	effMemLimit := goMemLimitBytes
+	if cgroupMemLimitBytes > 0 && (effHostMem <= 0 || cgroupMemLimitBytes < effHostMem) {
+		effHostMem = cgroupMemLimitBytes
+	}
+	budgetLimit := computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, effHostMem, goMemLimitBytes)
+	// Apply the hard container cgroup quarter-limit as a final clamp without the
+	// 16 MiB batch-size floor used for soft GOMEMLIMIT caps.
 	if cgroupMemLimitBytes > 0 {
-		if effHostMem <= 0 || cgroupMemLimitBytes < effHostMem {
-			effHostMem = cgroupMemLimitBytes
+		cgroupCap := cgroupMemLimitBytes / 4
+		if cgroupCap < 1 {
+			cgroupCap = 1
 		}
-		if effMemLimit <= 0 || effMemLimit == math.MaxInt64 || cgroupMemLimitBytes < effMemLimit {
-			effMemLimit = cgroupMemLimitBytes
+		if budgetLimit > cgroupCap {
+			budgetLimit = cgroupCap
 		}
 	}
-	return computeIngestBudgetLimitWithInputs(normOpts, colCount, canBulkAtomicCommit, effHostMem, effMemLimit)
+	return budgetLimit
 }
 
 func computeIngestBudgetLimitWithInputs(normOpts IngestFilesOptions, colCount int, canBulkAtomicCommit bool, hostMemBytes, goMemLimitBytes int64) int64 {
@@ -2028,6 +2034,38 @@ func (w *ingestWorkerState) ensureDocBatchModeWithCompact(
 	return nil
 }
 
+func compactTSVRowHint(batchSize int, rowHintBatchBytes int64, cols []ColumnStoreColumn) int {
+	rowHint := batchSize
+	if rowHint <= 0 || rowHint > 4096 {
+		rowHint = 4096
+	}
+	if rowHintBatchBytes > 0 {
+		var fixedRowBytes int64 = 16
+		for i := range cols {
+			switch cols[i].ValueType {
+			case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+				fixedRowBytes += 8
+			case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
+				fixedRowBytes += 4
+			case ColumnStoreValueInt16, ColumnStoreValueUint16:
+				fixedRowBytes += 2
+			case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+				fixedRowBytes += 1
+			default:
+				fixedRowBytes += 64
+			}
+		}
+		byBudget := int(rowHintBatchBytes / fixedRowBytes)
+		if byBudget < 1 {
+			byBudget = 1
+		}
+		if byBudget < rowHint {
+			rowHint = byBudget
+		}
+	}
+	return rowHint
+}
+
 func (w *ingestWorkerState) appendCompactTSVRow(
 	ctx context.Context,
 	plan *ingestTSVPlan,
@@ -2035,10 +2073,11 @@ func (w *ingestWorkerState) appendCompactTSVRow(
 ) (parseErr error, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		if w.batchCompactBucket == nil || w.batchCompactBucketSchema != plan.declaredSchemaHash {
-			rowHint := w.opts.BatchSize
-			if rowHint <= 0 || rowHint > 4096 {
-				rowHint = 4096
+			rowHintBatchBytes := w.compactRowHintBatchBytes
+			if rowHintBatchBytes <= 0 {
+				rowHintBatchBytes = w.compactTargetBatchBytes
 			}
+			rowHint := compactTSVRowHint(w.opts.BatchSize, rowHintBatchBytes, plan.declaredCfg.Columns)
 			w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
 			w.batchCompactBucketSchema = plan.declaredSchemaHash
 			w.batchCompactPresorted = true

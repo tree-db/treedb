@@ -5587,6 +5587,28 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 		t.Fatalf("narrow 8-worker 256MiB-cgroup preallocated column backing arrays=%d (rowHint=%d) exceed budget %d",
 			preallocAllWorkers, rowHint, narrow24Budget)
 	}
+	// Sub-64 MiB container cgroup (32 MiB, no GOMEMLIMIT) must clamp strictly to
+	// cgroup/4 = 8 MiB without raising to the 16 MiB soft GOMEMLIMIT floor,
+	// including for single-worker non-bulk ingest.
+	const cgroup32MiB = int64(32) << 20
+	if got := computeIngestBudgetLimitWithMemoryInputs(singleOpts, 8, false, host32GiB, cgroup32MiB, math.MaxInt64); got != 8<<20 {
+		t.Fatalf("single-worker non-bulk 32MiB-cgroup budgetLimit=%d, want %d", got, int64(8<<20))
+	}
+	// Compact TSV row preallocation hint must also respect per-worker byte budget
+	// (32 workers, 105 int64 cols in a 256 MiB cgroup -> 2 MiB/worker -> prealloc <= 64 MiB total).
+	wide105Cols := make([]ColumnStoreColumn, 105)
+	for i := range wide105Cols {
+		wide105Cols[i] = ColumnStoreColumn{Name: fmt.Sprintf("c%d", i), Path: fmt.Sprintf("c%d", i), ValueType: ColumnStoreValueInt64}
+	}
+	w32Opts := defaultOpts
+	w32Opts.Workers = 32
+	w32CgroupBudget := computeIngestBudgetLimitWithMemoryInputs(w32Opts, 105, true, host32GiB, cgroup256MiB, math.MaxInt64)
+	w32CgroupPol := computeIngestCompactMemoryPolicy(w32Opts, 32, 105, w32CgroupBudget)
+	tsvHint := compactTSVRowHint(w32Opts.BatchSize, w32CgroupPol.workerRowHintBatchBytes, wide105Cols)
+	if tsvPrealloc := int64(32) * int64(tsvHint) * int64(105*8); tsvPrealloc > w32CgroupBudget {
+		t.Fatalf("compact TSV 32-worker 256MiB-cgroup prealloc=%d (rowHint=%d) exceeds budget %d",
+			tsvPrealloc, tsvHint, w32CgroupBudget)
+	}
 	singleCgroupOpts := defaultOpts
 	singleCgroupOpts.Workers = 1
 	if got := computeIngestBudgetLimitWithMemoryInputs(singleCgroupOpts, 8, false, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {

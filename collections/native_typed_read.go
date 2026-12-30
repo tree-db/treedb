@@ -308,14 +308,31 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 		}
 		block = entry.Value
 		if entry.Flags&node.FlagPointer != 0 {
-			block, err = r.readValue(entry.ValuePtr, func(n uint64) error {
-				var e error
-				outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
-				return e
-			})
+			if maxBytes > 0 {
+				block, err = r.readValueBounded(entry.ValuePtr, uint64(maxBytes), func(n uint64) error {
+					if n > memtable.COWAllocationCharge(uint64(maxBytes)) {
+						return ErrIndexedRawDocBudgetExceeded
+					}
+					var e error
+					outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
+					return e
+				})
+				if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+					err = ErrIndexedRawDocBudgetExceeded
+				}
+			} else {
+				block, err = r.readValue(entry.ValuePtr, func(n uint64) error {
+					var e error
+					outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
+					return e
+				})
+			}
 			if err != nil {
 				return nil, err
 			}
+		}
+		if maxBytes > 0 && int64(len(block)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
 		}
 		raw := uint64(len(block))
 		magic, compressed := columnRetainedSemanticStreamV1CompressedBlockMagic(block)
@@ -326,6 +343,9 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 			}
 			if raw == 0 || raw > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
 				return nil, backenddb.ErrNativeSemanticUnsupported
+			}
+			if maxBytes > 0 && (raw > uint64(maxBytes) || uint64(len(block))+raw > uint64(maxBytes)) {
+				return nil, ErrIndexedRawDocBudgetExceeded
 			}
 		}
 		amount, err := nativeTypedJSONReadCharge(raw)

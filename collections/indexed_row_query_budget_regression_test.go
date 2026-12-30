@@ -1314,3 +1314,235 @@ func TestAutoreview6563384306_RemainingOnlyOverlapZeroCopyDstAndPreCopyInline(t 
 		checkDstReuse("persisted")
 	})
 }
+
+func TestAutoreview6565142304_BoundedBSONPackedVectorAndSemanticStream(t *testing.T) {
+	t.Run("exact_limit_bson_extjson_nul_bytes_and_undersized_dst", func(t *testing.T) {
+		raw, err := bson.Marshal(bson.D{{Key: "s", Value: strings.Repeat("\x00", 100)}})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		wantCanon, err := bson.MarshalExtJSON(bson.Raw(raw), true, false)
+		if err != nil {
+			t.Fatalf("bson.MarshalExtJSON canonical: %v", err)
+		}
+		wantRelaxed, err := bson.MarshalExtJSON(bson.Raw(raw), false, false)
+		if err != nil {
+			t.Fatalf("bson.MarshalExtJSON relaxed: %v", err)
+		}
+		for _, tc := range []struct {
+			name string
+			want []byte
+			fn   func([]byte, bson.Raw, int64) ([]byte, error)
+		}{
+			{name: "canonical", want: wantCanon, fn: AppendBSONExtJSONWithMaxBytes},
+			{name: "relaxed", want: wantRelaxed, fn: AppendBSONRelaxedExtJSONWithMaxBytes},
+		} {
+			exactLimit := int64(len(tc.want))
+			// 1. Exact limit with nil dst must succeed with exact capacity.
+			gotNil, err := tc.fn(nil, bson.Raw(raw), exactLimit)
+			if err != nil {
+				t.Fatalf("%s nil dst at exact limit %d: %v", tc.name, exactLimit, err)
+			}
+			if !bytes.Equal(gotNil, tc.want) {
+				t.Fatalf("%s nil dst mismatch: len=%d want=%d", tc.name, len(gotNil), len(tc.want))
+			}
+			if int64(cap(gotNil)) != exactLimit {
+				t.Fatalf("%s nil dst cap=%d want %d", tc.name, cap(gotNil), exactLimit)
+			}
+			// 2. Exact limit with undersized reusable dst must also succeed.
+			gotSmall, err := tc.fn(make([]byte, 0, 64), bson.Raw(raw), exactLimit)
+			if err != nil {
+				t.Fatalf("%s undersized dst at exact limit %d: %v", tc.name, exactLimit, err)
+			}
+			if !bytes.Equal(gotSmall, tc.want) {
+				t.Fatalf("%s undersized dst mismatch", tc.name)
+			}
+			if int64(cap(gotSmall)) != exactLimit {
+				t.Fatalf("%s undersized dst cap=%d want %d", tc.name, cap(gotSmall), exactLimit)
+			}
+			// 3. Exact limit with non-empty prefix dst must preserve prefix and exact cap.
+			prefix := []byte("PRE:")
+			gotPrefix, err := tc.fn(append(make([]byte, 0, 16), prefix...), bson.Raw(raw), exactLimit)
+			if err != nil {
+				t.Fatalf("%s prefix dst at exact limit %d: %v", tc.name, exactLimit, err)
+			}
+			if !bytes.HasPrefix(gotPrefix, prefix) || !bytes.Equal(gotPrefix[len(prefix):], tc.want) {
+				t.Fatalf("%s prefix dst content mismatch", tc.name)
+			}
+			if int64(cap(gotPrefix)-len(prefix)) != exactLimit {
+				t.Fatalf("%s prefix dst added cap=%d want %d", tc.name, cap(gotPrefix)-len(prefix), exactLimit)
+			}
+			// 4. exactLimit - 1 must reject with ErrIndexedRawDocBudgetExceeded.
+			if _, err := tc.fn(nil, bson.Raw(raw), exactLimit-1); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+				t.Fatalf("%s limit-1 err=%v want ErrIndexedRawDocBudgetExceeded", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("packed_uint_and_byte_vectors_bounded_zero_scratch", func(t *testing.T) {
+		packedBits := make([]byte, 128) // 1024 1-bit elements -> ~2049 JSON bytes (vs 8192B []int)
+		for i := range packedBits {
+			packedBits[i] = byte(i*37 + 1)
+		}
+		nestedU2 := []byte{0b11_10_01_00, 0b00_11_10_01} // 8 2-bit elements
+		rawBytes := []byte{0, 1, 127, 255}
+		cfg := ColumnStoreConfig{
+			Enabled:        true,
+			Reconstruction: ColumnReconstructionRetainedPayloadAndColumns,
+			Columns: []ColumnStoreColumn{
+				{Name: "bits", Path: "bits", Owner: TypedStorageOwnerRowAsset, ValueType: ColumnStoreValuePackedBitVector, ElementsPerRow: 1024},
+				{Name: "nested_q2", Path: "meta.q2", Owner: TypedStorageOwnerRowAsset, ValueType: ColumnStoreValuePackedUint2Vector, ElementsPerRow: 8},
+				{Name: "raw_bytes", Path: "raw_bytes", Owner: TypedStorageOwnerRowAsset, ValueType: ColumnStoreValueByteVector},
+			},
+		}
+		values := []columnDeclaredValue{
+			{Type: ColumnStoreValuePackedBitVector, Present: true, BitsPerElement: 1, ElementsPerRow: 1024, Bytes: packedBits},
+			{Type: ColumnStoreValuePackedUint2Vector, Present: true, BitsPerElement: 2, ElementsPerRow: 8, Bytes: nestedU2},
+			{Type: ColumnStoreValueByteVector, Present: true, Bytes: rawBytes},
+		}
+		unbounded, err := reconstructColumnJSONDocumentBounded(cfg, []byte(`{"id":"v1"}`), values, 0)
+		if err != nil {
+			t.Fatalf("unbounded reconstruct: %v", err)
+		}
+		exactLimit := int64(len(unbounded))
+		bounded, err := reconstructColumnJSONDocumentBounded(cfg, []byte(`{"id":"v1"}`), values, exactLimit)
+		if err != nil {
+			t.Fatalf("bounded reconstruct at exact limit %d: %v", exactLimit, err)
+		}
+		var wantObj, gotObj map[string]any
+		if err := json.Unmarshal(unbounded, &wantObj); err != nil {
+			t.Fatalf("unmarshal unbounded: %v", err)
+		}
+		if err := json.Unmarshal(bounded, &gotObj); err != nil {
+			t.Fatalf("unmarshal bounded: %v", err)
+		}
+		wantNorm, _ := json.Marshal(wantObj)
+		gotNorm, _ := json.Marshal(gotObj)
+		if !bytes.Equal(gotNorm, wantNorm) {
+			t.Fatalf("bounded JSON mismatch:\ngot:  %s\nwant: %s", gotNorm, wantNorm)
+		}
+		if _, err := reconstructColumnJSONDocumentBounded(cfg, []byte(`{"id":"v1"}`), values, exactLimit-1); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("reconstruct at exactLimit-1 err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+	})
+
+	t.Run("semantic_stream_v1_bounded_blocks_before_decompression", func(t *testing.T) {
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 1 << 30
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.MaxWALBytes = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar656514_semstream_bounded",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+					Columns: []ColumnStoreColumn{{
+						Name: "kind", Path: "kind", Owner: TypedStorageOwnerColumnPart,
+						ValueType: ColumnStoreValueString,
+					}},
+				},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if col.nativeJSON == nil {
+			t.Fatalf("expected nativeJSON to be enabled on NativeSemanticBackend")
+		}
+
+		// Insert a multi-row batch so the retained semantic-stream block is
+		// significantly larger than a single small row while staying within the
+		// default COW native build reservation.
+		const numDocs = 12
+		ids := make([][]byte, numDocs)
+		docs := make([][]byte, numDocs)
+		for i := 0; i < numDocs; i++ {
+			ids[i] = []byte("doc-" + string(rune('a'+i)))
+			docs[i] = []byte(`{"id":"doc-` + string(rune('a'+i)) + `","kind":"post","text":"` + strings.Repeat("semantic-payload-", 8) + `"}`)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		// Native typed read path: tight maxBytes (larger than 1 row ~180B,
+		// smaller than the multi-row semantic-stream block) must fail with
+		// ErrIndexedRawDocBudgetExceeded before decompressing/decoding the block.
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView (native): %v", err)
+		}
+		if _, _, _, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			_ = view.Close()
+			t.Fatalf("native semantic-stream bounded(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		gotNative, _, found, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 1<<20, nil)
+		_ = view.Close()
+		if err != nil || !found || !bytes.Contains(gotNative, []byte("semantic-payload-")) {
+			t.Fatalf("native semantic-stream bounded(1MiB) found=%v len=%d err=%v", found, len(gotNative), err)
+		}
+
+		// Legacy snapshot path (non-native backend): same tight maxBytes must
+		// fail with ErrIndexedRawDocBudgetExceeded before block decode.
+		legacyOpts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+		legacyOpts.DisableBackgroundPrune = true
+		legacyOpts.IndexOuterLeavesInValueLog = true
+		legacyOpts.ValueLog.PointerThreshold = 1
+		legacyDB, legacyCleanup, err := treedb.OpenBackendWithCachedLeafLog(legacyOpts)
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog (legacy): %v", err)
+		}
+		defer func() { _ = legacyCleanup() }()
+		legacyMgr := NewCollectionManager(legacyDB)
+		defer func() { _ = legacyMgr.Close() }()
+		if _, err := legacyMgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection (legacy): %v", err)
+		}
+		legacyCol, err := legacyMgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection (legacy): %v", err)
+		}
+		if _, err := legacyCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch (legacy): %v", err)
+		}
+		legacyView, err := legacyCol.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView (legacy): %v", err)
+		}
+		defer func() { _ = legacyView.Close() }()
+		if _, _, _, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("legacy semantic-stream bounded(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		gotLegacy, _, found, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 1<<20, nil)
+		if err != nil || !found || !bytes.Equal(gotLegacy, gotNative) {
+			t.Fatalf("legacy semantic-stream bounded(1MiB) found=%v len=%d err=%v", found, len(gotLegacy), err)
+		}
+	})
+}

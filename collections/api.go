@@ -33736,6 +33736,42 @@ func collectionGetAppendAtCatalogRoot(snap *backenddb.Snapshot, catalog *collect
 	return out, true, nil
 }
 
+// collectionGetAppendAtCatalogRootBounded reads a value from rootName while
+// enforcing maxBytes (when > 0) before allocating or decompressing external
+// value-log pointers.
+func collectionGetAppendAtCatalogRootBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, key, dst []byte, maxBytes int64) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		return collectionGetAppendAtCatalogRoot(snap, catalog, rootName, key, dst)
+	}
+	entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, rootName, key)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return dst[:0], false, nil
+	}
+	if err != nil {
+		return dst[:0], false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return dst[:0], false, nil
+	}
+	if entry.Flags&node.FlagPointer != 0 {
+		if snap == nil {
+			return dst[:0], false, backenddb.ErrClosed
+		}
+		out, err := readLegacyValueLogPointerBounded(snap, entry.ValuePtr, dst[:0], maxBytes)
+		if err != nil {
+			return dst[:0], false, err
+		}
+		if int64(len(out)) > maxBytes {
+			return dst[:0], false, ErrIndexedRawDocBudgetExceeded
+		}
+		return out, true, nil
+	}
+	if int64(len(entry.Value)) > maxBytes {
+		return dst[:0], false, ErrIndexedRawDocBudgetExceeded
+	}
+	return append(dst[:0], entry.Value...), true, nil
+}
+
 type collectionGetManyRootGuard struct {
 	fn    backenddb.GetManyViewFunc
 	cbErr error

@@ -2494,11 +2494,73 @@ func columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap *backenddb.Snapsh
 	return bytes.Clone(value), true, nil
 }
 
+func checkColumnRetainedSemanticStreamV1BlockBudget(block []byte, maxBytes int64) error {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if int64(len(block)) > maxBytes {
+		return ErrIndexedRawDocBudgetExceeded
+	}
+	magic, compressed := columnRetainedSemanticStreamV1CompressedBlockMagic(block)
+	if !compressed {
+		return nil
+	}
+	raw, _, err := readColumnRetainedSemanticStreamV1Uvarint(block, len(magic), "compressed raw block length")
+	if err != nil {
+		return err
+	}
+	if raw == 0 || raw > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
+		return fmt.Errorf("collections: semantic-stream-v1 compressed raw block length %d out of range", raw)
+	}
+	if raw > uint64(maxBytes) || uint64(len(block))+raw > uint64(maxBytes) {
+		return ErrIndexedRawDocBudgetExceeded
+	}
+	return nil
+}
+
 func resolveColumnRetainedPayloadAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte) ([]byte, error) {
 	return resolveColumnRetainedPayloadAtSnapshotWithCache(snap, catalog, cfg, retained, nil)
 }
 
+func resolveColumnRetainedPayloadAtSnapshotBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return resolveColumnRetainedPayloadAtSnapshot(snap, catalog, cfg, retained)
+	}
+	if !columnStoreRetainedPayloadUsesSemanticStreamV1(&cfg) {
+		return retained, nil
+	}
+	blockKey, row, ok, err := parseColumnRetainedSemanticStreamV1Locator(retained)
+	if err != nil || !ok {
+		return retained, err
+	}
+	if snap == nil || catalog == nil {
+		return nil, errors.New("collections: semantic-stream-v1 retained payload requires snapshot catalog")
+	}
+	block, found, err := collectionGetAppendAtCatalogRootBounded(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), blockKey, nil, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %x missing", blockKey)
+	}
+	if err := checkColumnRetainedSemanticStreamV1BlockBudget(block, maxBytes); err != nil {
+		return nil, err
+	}
+	out, err := decodeColumnRetainedSemanticStreamV1BlockRowJSON(block, row)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	return out, nil
+}
+
 func resolveColumnRetainedPayloadObjectAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte) (map[string]any, bool, error) {
+	return resolveColumnRetainedPayloadObjectAtSnapshotBounded(snap, catalog, cfg, retained, 0)
+}
+
+func resolveColumnRetainedPayloadObjectAtSnapshotBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte, maxBytes int64) (map[string]any, bool, error) {
 	if !columnStoreRetainedPayloadUsesSemanticStreamV1(&cfg) {
 		return nil, false, nil
 	}
@@ -2509,12 +2571,15 @@ func resolveColumnRetainedPayloadObjectAtSnapshot(snap *backenddb.Snapshot, cata
 	if snap == nil || catalog == nil {
 		return nil, false, errors.New("collections: semantic-stream-v1 retained payload requires snapshot catalog")
 	}
-	block, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), blockKey, nil)
+	block, found, err := collectionGetAppendAtCatalogRootBounded(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), blockKey, nil, maxBytes)
 	if err != nil {
 		return nil, false, err
 	}
 	if !found {
 		return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block %x missing", blockKey)
+	}
+	if err := checkColumnRetainedSemanticStreamV1BlockBudget(block, maxBytes); err != nil {
+		return nil, false, err
 	}
 	obj, err := decodeColumnRetainedSemanticStreamV1BlockRowObject(block, row)
 	if err != nil {

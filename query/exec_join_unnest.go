@@ -729,10 +729,11 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 	if mErr != nil {
 		return Value{}, err
 	}
-	if err := charge(int64(len(extJSON))); err != nil {
+	extJSONCap := int64(cap(extJSON))
+	if err := charge(extJSONCap); err != nil {
 		return Value{}, err
 	}
-	defer budget.releaseBytes(int64(len(extJSON)))
+	defer budget.releaseBytes(extJSONCap)
 	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
 	if gErr != nil {
 		return NullValue(), nil

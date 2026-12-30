@@ -2476,7 +2476,7 @@ func (v *CollectionReadView) materializeRetainedTypedDocumentBounded(id, retaine
 	if columnStoreRetainedPayloadUsesSemanticStreamV1(v.catalog.meta.Options.ColumnStore) {
 		cfg := *v.catalog.meta.Options.ColumnStore
 		if cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
-			retainedObj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			retainedObj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshotBounded(v.snapshot, v.catalog, cfg, retained, maxReconstructBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2488,7 +2488,7 @@ func (v *CollectionReadView) materializeRetainedTypedDocumentBounded(id, retaine
 				}()
 			}
 		} else {
-			retained, err = resolveColumnRetainedPayloadAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			retained, err = resolveColumnRetainedPayloadAtSnapshotBounded(v.snapshot, v.catalog, cfg, retained, maxReconstructBytes)
 			if err != nil {
 				return nil, err
 			}

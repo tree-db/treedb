@@ -207,6 +207,31 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			}
 			continue
 		}
+		// Bound concurrent query-ready builds per cachedCollectionHandle across
+		// cipher policy changes (cap = 1): wait cancelably for any in-flight
+		// build under a different key, then resample live policy and retry
+		// without propagating the other key's error.
+		if len(h.qrInflight) > 0 {
+			var activeWait *qrInflightBuild
+			for _, b := range h.qrInflight {
+				activeWait = b
+				break
+			}
+			h.qrMu.Unlock()
+			if staleClose != nil {
+				_ = staleClose.Close()
+			}
+			if ctx != nil {
+				select {
+				case <-activeWait.done:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			} else {
+				<-activeWait.done
+			}
+			continue
+		}
 		build := &qrInflightBuild{
 			key:  curKey,
 			done: make(chan struct{}),
@@ -2798,7 +2823,7 @@ func (h *cachedCollectionHandle) hasPreparedQRBG() bool {
 		return false
 	}
 	h.qrMu.Lock()
-	ok := h.qrEntry != nil && !h.qrRetiring
+	ok := h.qrEntry != nil && !h.qrRetiring && h.col != nil && h.qrEntry.key.cipherStamp == h.col.ColumnAssetCipherPolicyStamp()
 	h.qrMu.Unlock()
 	return ok
 }

@@ -638,10 +638,11 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 		snapshotAssets = append(snapshotAssets, da)
 	}
 	newLifetime := &queryReadyColumnPreparedLifetime{
-		collection: c,
-		identity:   identity,
-		files:      selectedFiles,
-		refs:       1,
+		collection:  c,
+		identity:    identity,
+		cipherStamp: cipherStamp,
+		files:       selectedFiles,
+		refs:        1,
 		onFinalRelease: func() error {
 			var relErr error
 			for _, asset := range snapshotAssets {

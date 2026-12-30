@@ -446,6 +446,29 @@ func (c *Collection) hasCollectionQueryReadyGenerationCache() bool {
 	return c.queryReadyGenerationEntry != nil || len(c.queryReadyPreparedLifetimes) > 0
 }
 
+func (c *Collection) hasWarmCollectionQueryReadyGenerationCache() bool {
+	if c == nil {
+		return false
+	}
+	c.queryReadyGenerationMu.Lock()
+	explicitColumnAssetCiphersMu.RLock()
+	liveStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	warm := false
+	if c.queryReadyGenerationEntry != nil && c.queryReadyGenerationEntry.cipherStamp == liveStamp {
+		warm = true
+	} else {
+		for l := range c.queryReadyPreparedLifetimes {
+			if l != nil && l.cipherStamp == liveStamp {
+				warm = true
+				break
+			}
+		}
+	}
+	explicitColumnAssetCiphersMu.RUnlock()
+	c.queryReadyGenerationMu.Unlock()
+	return warm
+}
+
 func (c *Collection) registerPreparedQueryReadyLifetime(l *queryReadyColumnPreparedLifetime) error {
 	if c == nil || l == nil {
 		return nil

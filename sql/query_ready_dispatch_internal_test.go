@@ -2,12 +2,14 @@ package sql
 
 import (
 	"context"
+	stdsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -180,7 +182,7 @@ func TestSQLQueryReadyAcquireCanceledCallerDoesNotRetryOrReceiveDetachedBuild(t 
 	})
 }
 
-func TestSQLQueryReadyAcquireConcurrentPoliciesStayIndependentlyCoalesced(t *testing.T) {
+func TestSQLQueryReadyAcquireBoundsConcurrentBuildsAcrossCipherChanges(t *testing.T) {
 	dir, h, cleanup := openInternalQRDispatchHandle(t)
 	defer cleanup()
 
@@ -194,7 +196,17 @@ func TestSQLQueryReadyAcquireConcurrentPoliciesStayIndependentlyCoalesced(t *tes
 	releaseB := make(chan struct{})
 
 	var callsA, callsB atomic.Int32
+	var activeBuilds, maxConcurrent atomic.Int32
 	h.qrPrepareHook = func(buildCtx context.Context, opts collections.QueryReadyColumnPreparationOptions) (*collections.QueryReadyColumnPreparedGeneration, error) {
+		curActive := activeBuilds.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if curActive <= prev || maxConcurrent.CompareAndSwap(prev, curActive) {
+				break
+			}
+		}
+		defer activeBuilds.Add(-1)
+
 		cur := h.col.ColumnAssetCipherPolicyStamp()
 		built, err := h.col.PrepareQueryReadyColumnGeneration(buildCtx, opts)
 		if cur == stampA {
@@ -224,94 +236,90 @@ func TestSQLQueryReadyAcquireConcurrentPoliciesStayIndependentlyCoalesced(t *tes
 	}()
 	<-startedA
 
-	// Switch to stampB and launch two concurrent callers B1 & B2.
+	// Switch to stampB while build A is in flight.
 	collections.RegisterColumnAssetCipher(dir, fcB)
 	stampB := h.col.ColumnAssetCipherPolicyStamp()
 	if stampB == stampA {
+		close(releaseA)
 		t.Fatal("expected distinct stampB")
 	}
 
-	resB1 := make(chan res, 1)
-	go func() {
-		p, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
-		resB1 <- res{p, r, e}
-	}()
-	<-startedB
-
-	// Both policy A and policy B must have independent inflight entries.
-	h.qrMu.Lock()
-	inflightCount := len(h.qrInflight)
-	h.qrMu.Unlock()
-	if inflightCount != 2 {
-		close(releaseB)
+	// Caller B1 with a short deadline must wait on build A without launching a
+	// second concurrent build, and return context.DeadlineExceeded promptly.
+	ctxB1, cancelB1 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelB1()
+	if p, r, err := h.acquireQueryReadyPrepared(ctxB1, 0); !errors.Is(err, context.DeadlineExceeded) {
+		if r != nil {
+			r()
+		}
 		close(releaseA)
-		t.Fatalf("expected 2 independent inflight entries (policy A and B), got %d", inflightCount)
+		t.Fatalf("expected B1 to cancel while waiting on in-flight build A, got prep=%v err=%v", p, err)
+	}
+	if callsB.Load() != 0 {
+		close(releaseA)
+		t.Fatalf("policy B must not start concurrently while build A is in flight: callsB=%d", callsB.Load())
 	}
 
-	// B2 must coalesce onto B1's inflight entry.
+	// Caller B2 (uncanceled) waits for build A without starting a concurrent build.
 	resB2 := make(chan res, 1)
 	go func() {
 		p, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
 		resB2 <- res{p, r, e}
 	}()
+	time.Sleep(40 * time.Millisecond)
 
-	close(releaseB)
-	b1 := <-resB1
-	b2 := <-resB2
-	if b1.err != nil || b2.err != nil {
+	h.qrMu.Lock()
+	inflightCount := len(h.qrInflight)
+	h.qrMu.Unlock()
+	if inflightCount != 1 || callsB.Load() != 0 {
 		close(releaseA)
-		t.Fatalf("expected B1 and B2 to succeed: b1=%v b2=%v", b1.err, b2.err)
+		close(releaseB)
+		t.Fatalf("expected bounded concurrency (1 inflight, callsB=0), got inflight=%d callsB=%d", inflightCount, callsB.Load())
 	}
-	if b1.prep != b2.prep {
-		b1.rel()
-		b2.rel()
-		close(releaseA)
-		t.Fatalf("expected B1 and B2 to coalesce to the same prepared generation")
+
+	// Release older build A: A discards its stale stampA build, and A + B2
+	// resample stampB and coalesce into ONE build under stampB.
+	close(releaseA)
+	<-startedB
+	if maxConcurrent.Load() != 1 {
+		close(releaseB)
+		t.Fatalf("expected maxConcurrent builds == 1 across policy transition, got %d", maxConcurrent.Load())
+	}
+	close(releaseB)
+
+	a := <-resA
+	b2 := <-resB2
+	if a.err != nil || b2.err != nil {
+		if a.rel != nil {
+			a.rel()
+		}
+		if b2.rel != nil {
+			b2.rel()
+		}
+		t.Fatalf("expected A and B2 to succeed under stampB: a=%v b2=%v", a.err, b2.err)
+	}
+	defer a.rel()
+	defer b2.rel()
+
+	if a.prep != b2.prep {
+		t.Fatalf("expected A and B2 to share the single published stampB generation")
+	}
+	if a.prep.CipherPolicyStamp() != stampB {
+		t.Fatalf("expected published stampB=%+v, got %+v", stampB, a.prep.CipherPolicyStamp())
 	}
 	if callsB.Load() != 1 {
-		b1.rel()
-		b2.rel()
-		close(releaseA)
-		t.Fatalf("expected policy B callers to coalesce into 1 build, got %d", callsB.Load())
+		t.Fatalf("expected exactly 1 build under stampB, got %d", callsB.Load())
 	}
-
-	// Policy A's inflight entry must still exist until A finishes.
-	h.qrMu.Lock()
-	stillHasA := len(h.qrInflight) == 1
-	publishedB := h.qrEntry
-	h.qrMu.Unlock()
-	if !stillHasA || publishedB == nil || publishedB.key.cipherStamp != stampB {
-		b1.rel()
-		b2.rel()
-		close(releaseA)
-		t.Fatalf("unexpected state while A still running: stillHasA=%t entry=%+v", stillHasA, publishedB)
-	}
-
-	// Release older build A: it must NOT overwrite published entry B, and must
-	// instead retry and receive entry B.
-	close(releaseA)
-	a := <-resA
-	if a.err != nil {
-		b1.rel()
-		b2.rel()
-		t.Fatalf("expected A retry to hit entry B, got %v", a.err)
-	}
-	if a.prep != b1.prep {
-		a.rel()
-		b1.rel()
-		b2.rel()
-		t.Fatalf("older build A must not replace newer published entry B")
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("expected maxConcurrent == 1 throughout, got %d", maxConcurrent.Load())
 	}
 	h.qrMu.Lock()
 	finalEntry := h.qrEntry
 	finalInflight := len(h.qrInflight)
 	h.qrMu.Unlock()
-	if finalEntry != publishedB || finalInflight != 0 {
-		t.Fatalf("expected entry B preserved and inflight empty: entry=%v inflight=%d", finalEntry, finalInflight)
+	if finalEntry == nil || finalEntry.key.cipherStamp != stampB || finalInflight != 0 {
+		t.Fatalf("expected stampB entry published and inflight empty: entry=%+v inflight=%d", finalEntry, finalInflight)
 	}
-	a.rel()
-	b1.rel()
-	b2.rel()
 }
 
 func TestSQLQueryReadyAcquireRejectsTemporaryCipherChangeDuringPreparation(t *testing.T) {
@@ -363,5 +371,147 @@ func TestSQLQueryReadyAcquireRejectsTemporaryCipherChangeDuringPreparation(t *te
 	h.qrMu.Unlock()
 	if published == nil || published.key.cipherStamp != stampA || published.prepared != prep {
 		t.Fatalf("unexpected published entry after temporary cipher flip: %+v", published)
+	}
+}
+
+func TestSQLQueryReadyStaleCipherStampNotTreatedAsWarm(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	opts.ValueLog.PointerThreshold = 128
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = closeDB() }()
+
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var wideOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_00", "path": "extra_00", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_01", "path": "extra_01", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_02", "path": "extra_02", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_03", "path": "extra_03", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_04", "path": "extra_04", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_05", "path": "extra_05", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_06", "path": "extra_06", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_07", "path": "extra_07", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_08", "path": "extra_08", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_09", "path": "extra_09", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_10", "path": "extra_10", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_11", "path": "extra_11", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &wideOpts); err != nil {
+		t.Fatalf("unmarshal wideOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "wide_cipher_hits", Options: wideOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("wide_cipher_hits")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, 30)
+	docs := make([][]byte, 30)
+	groups := []string{"a", "b", "c"}
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("w-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(
+			`{"grp":%q,"val":%d,"extra_00":1,"extra_01":2,"extra_02":3,"extra_03":4,"extra_04":5,"extra_05":6,"extra_06":7,"extra_07":8,"extra_08":9,"extra_09":10,"extra_10":11,"extra_11":12}`,
+			groups[i%len(groups)], i+1,
+		))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	connector := NewConnector(mgr, WithMaxMemoryBytes(1<<30), WithMaxScanDocs(1<<40))
+	db := stdsql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+
+	// Acquire the cached collection handle and warm its QRBG generation under
+	// the initial plaintext policy.
+	_, h, err := connector.acquireCollection("wide_cipher_hits")
+	if err != nil {
+		t.Fatalf("acquireCollection: %v", err)
+	}
+	defer connector.releaseCollectionHandle(h)
+	prep, rel, err := h.acquireQueryReadyPrepared(ctx, 0)
+	if err != nil {
+		t.Fatalf("acquireQueryReadyPrepared(warm): %v", err)
+	}
+	if prep == nil {
+		t.Fatal("expected non-nil prepared generation")
+	}
+	rel()
+
+	if !h.col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected HasPreparedQueryReadyColumnGeneration() == true when warm under matching stamp")
+	}
+	if !h.hasPreparedQRBG() {
+		t.Fatal("expected hasPreparedQRBG() == true when warm under matching stamp")
+	}
+
+	hitsBefore, missesBefore := connector.QueryReadyCacheStats()
+
+	// Change the handle cipher policy without modifying collection data.
+	fc := makeInternalTestFrameCipher(t, 304, 0x44)
+	collections.RegisterColumnAssetCipher(dir, fc)
+	defer collections.UnregisterColumnAssetCipher(dir)
+
+	if h.col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected HasPreparedQueryReadyColumnGeneration() == false after cipher policy change")
+	}
+	if h.hasPreparedQRBG() {
+		t.Fatal("expected hasPreparedQRBG() == false after cipher policy change")
+	}
+
+	// An eligible wide-table query must take the non-QRBG scan path without
+	// triggering a cold QRBG rebuild.
+	const q = `SELECT grp, COUNT(*) AS cnt FROM wide_cipher_hits GROUP BY grp ORDER BY cnt DESC, grp ASC LIMIT 10`
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		t.Fatalf("QueryContext after cipher change: %v", err)
+	}
+	var gotCount int
+	for rows.Next() {
+		var g string
+		var cnt int64
+		if err := rows.Scan(&g, &cnt); err != nil {
+			_ = rows.Close()
+			t.Fatalf("Scan: %v", err)
+		}
+		if cnt != 10 {
+			_ = rows.Close()
+			t.Fatalf("group %q count=%d want 10", g, cnt)
+		}
+		gotCount++
+	}
+	_ = rows.Close()
+	if gotCount != 3 {
+		t.Fatalf("expected 3 groups, got %d", gotCount)
+	}
+	hitsAfter, missesAfter := connector.QueryReadyCacheStats()
+	if hitsAfter != hitsBefore || missesAfter != missesBefore {
+		t.Fatalf("wide-table query after cipher change unexpectedly triggered QRBG cache (before hits=%d misses=%d, after hits=%d misses=%d)",
+			hitsBefore, missesBefore, hitsAfter, missesAfter)
+	}
+	if h.col.HasPreparedQueryReadyColumnGeneration() || h.hasPreparedQRBG() {
+		t.Fatal("wide-table query after cipher change unexpectedly rebuilt QRBG")
 	}
 }

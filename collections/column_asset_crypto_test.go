@@ -5721,3 +5721,39 @@ func TestColumnAssetRewriteUsesCapturedWriteModeAcrossPostCopyPolicyChange(t *te
 		}
 	})
 }
+
+func TestHasPreparedQueryReadyColumnGenerationRespectsCipherStamp(t *testing.T) {
+	rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected cold collection to report HasPreparedQueryReadyColumnGeneration() == false")
+	}
+
+	gen, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
+	}
+	defer func() { _ = gen.Close() }()
+
+	if !col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected warm collection to report HasPreparedQueryReadyColumnGeneration() == true")
+	}
+
+	fc := testTCAFrameCipher(t, 223, 0xd3)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected HasPreparedQueryReadyColumnGeneration() == false after cipher policy change")
+	}
+
+	// Restoring original cipher policy makes the cached generation warm again.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	if !col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatal("expected HasPreparedQueryReadyColumnGeneration() == true after restoring matching cipher policy")
+	}
+}

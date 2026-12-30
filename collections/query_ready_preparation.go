@@ -155,6 +155,7 @@ func (p *QueryReadyColumnPreparedGeneration) Close() error {
 type queryReadyColumnPreparedLifetime struct {
 	collection     *Collection
 	identity       ColumnStoreCacheIdentity
+	cipherStamp    columnAssetCipherStamp
 	files          typedcolumn.QueryReadyGenerationOpenFiles
 	prepared       *queryReadyPreparedGeneration
 	onFinalRelease func() error
@@ -404,7 +405,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	stats.OpenDictionaryBytesDecoded = openStats.PayloadBytesDecoded
 	stats.OpenDomainsConstructed = openStats.DomainsConstructed
 	stats.TotalTime = time.Since(started)
-	lifetime := &queryReadyColumnPreparedLifetime{collection: c, identity: identity, files: selectedFiles, prepared: prepared, refs: 1}
+	lifetime := &queryReadyColumnPreparedLifetime{collection: c, identity: identity, cipherStamp: policyStamp, files: selectedFiles, prepared: prepared, refs: 1}
 	if err := c.registerPreparedQueryReadyLifetime(lifetime); err != nil {
 		retireErr := c.retireCollectionQueryReadyGenerationCache(identity, selectedFiles)
 		return nil, errors.Join(err, retireErr)

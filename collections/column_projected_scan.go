@@ -331,19 +331,23 @@ type ColumnarBatchScanStats struct {
 }
 
 // HasPreparedQueryReadyColumnGeneration reports whether the collection already
-// has a prepared query-ready (QRBG) generation cached in memory. Callers can
-// use this to prefer direct parallel typed_column_part scans over triggering an
-// on-the-fly QRBG build on ad-hoc high-cardinality GROUP BY queries.
+// has a prepared query-ready (QRBG) generation cached in memory for the current
+// handle cipher policy. Callers can use this to prefer direct parallel
+// typed_column_part scans over triggering an on-the-fly QRBG build on ad-hoc
+// high-cardinality GROUP BY queries.
 func (c *Collection) HasPreparedQueryReadyColumnGeneration() bool {
 	if c == nil {
 		return false
 	}
-	if c.hasCollectionQueryReadyGenerationCache() {
+	if c.hasWarmCollectionQueryReadyGenerationCache() {
 		return true
 	}
 	state := queryReadyAutoStateFor(c)
 	state.mu.Lock()
-	ready := state.valid
+	explicitColumnAssetCiphersMu.RLock()
+	liveStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	ready := state.valid && state.cipherStamp == liveStamp
+	explicitColumnAssetCiphersMu.RUnlock()
 	state.mu.Unlock()
 	return ready
 }

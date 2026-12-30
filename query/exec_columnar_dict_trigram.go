@@ -187,7 +187,7 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 		sh.entries[key] = rej
 		sh.order = append(sh.order, key)
 		total := c.totalBytes.Add(rej.memBytes)
-		c.evictShardLocked(sh, &total)
+		c.evictShardLocked(sh, &total, key)
 		sh.mu.Unlock()
 		if total > dictTrigramMaxCacheBytes {
 			c.evictOverflow()
@@ -207,8 +207,9 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	sh.entries[key] = idx
 	sh.order = append(sh.order, key)
 	total := c.totalBytes.Add(idx.memBytes)
-	// Opportunistically evict GC'd entries first, then oldest FIFO if over budget.
-	c.evictShardLocked(sh, &total)
+	// Opportunistically evict GC'd / older entries locally (protecting the
+	// just-inserted key), then sweep other shards if still over budget.
+	c.evictShardLocked(sh, &total, key)
 	sh.mu.Unlock()
 	if total > dictTrigramMaxCacheBytes {
 		c.evictOverflow()
@@ -216,7 +217,7 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	return idx
 }
 
-func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64) {
+func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64, protectKey dictTrigramKey) {
 	if *total <= dictTrigramMaxCacheBytes && len(sh.entries) <= dictTrigramMaxSeenPerShrd {
 		return
 	}
@@ -226,7 +227,7 @@ func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64) 
 		if !exists {
 			continue
 		}
-		if ent.weakArena.Value() == nil {
+		if okKey != protectKey && ent.weakArena.Value() == nil {
 			delete(sh.entries, okKey)
 			*total = c.totalBytes.Add(-ent.memBytes)
 			continue
@@ -234,14 +235,18 @@ func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64) 
 		kept = append(kept, okKey)
 	}
 	sh.order = kept
-	for (*total > dictTrigramMaxCacheBytes || len(sh.entries) > dictTrigramMaxSeenPerShrd) && len(sh.order) > 0 {
-		evKey := sh.order[0]
-		sh.order = sh.order[1:]
-		if ent, exists := sh.entries[evKey]; exists {
-			delete(sh.entries, evKey)
-			*total = c.totalBytes.Add(-ent.memBytes)
+	remaining := sh.order[:0]
+	for _, evKey := range sh.order {
+		if (*total > dictTrigramMaxCacheBytes || len(sh.entries) > dictTrigramMaxSeenPerShrd) && evKey != protectKey {
+			if ent, exists := sh.entries[evKey]; exists {
+				delete(sh.entries, evKey)
+				*total = c.totalBytes.Add(-ent.memBytes)
+				continue
+			}
 		}
+		remaining = append(remaining, evKey)
 	}
+	sh.order = remaining
 }
 
 func (sh *dictTrigramShard) removeOrderKeyLocked(k dictTrigramKey) {

@@ -110,6 +110,7 @@ func TestRemoveStageDirContentsThenDirStateOther_WrapperRemovalAndOrphanRetry(t 
 	})
 
 	t.Run("rename_and_wrapper_failure_retains_orphan_wrapper_and_stage_for_retry", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		base := t.TempDir()
 		dbDir := filepath.Join(base, "db")
 		d := openStagingTestDB(t, dbDir)

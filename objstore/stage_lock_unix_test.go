@@ -4910,3 +4910,109 @@ func TestStageSnapshot_OrphanWrapperRetainedAndRetriedOnRenameAndWrapperFailure(
 		t.Fatalf("expected orphaned wrapper %q removed on retry, statErr=%v", orphanWrapPath, statErr)
 	}
 }
+
+func TestStageSnapshot_CleanupReplacedRetainedQuarantineWrapperReportsAndPreservesIdentity(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+		OnCleanupError: func(e error) {
+			cleanupErrs = append(cleanupErrs, e)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	stageRootDir := filepath.Dir(staged)
+	lockPath := stageOwnerLockPath(stageRootDir)
+
+	// Force the first cleanup to quarantine stageRootDir into .treedb-reap-*
+	// and fail final rmdir so reapDir/reapEntry/reapDirInfo are retained.
+	origRemoveStage := removeStageDirAtFunc
+	t.Cleanup(func() { removeStageDirAtFunc = origRemoveStage })
+	failOnce := true
+	rmdirErr := errors.New("injected quarantined stage rmdir failure")
+	removeStageDirAtFunc = func(parentFD int, name string) error {
+		if failOnce {
+			failOnce = false
+			return rmdirErr
+		}
+		return origRemoveStage(parentFD, name)
+	}
+
+	cleanup()
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], rmdirErr) {
+		t.Fatalf("expected first cleanup to report rmdirErr, got %v", cleanupErrs)
+	}
+
+	// Locate the retained quarantine wrapper directory inside stagingRoot.
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reapDir string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), stageReapDirPrefix) {
+			reapDir = filepath.Join(stagingRoot, e.Name())
+			break
+		}
+	}
+	if reapDir == "" {
+		t.Fatalf("expected retained quarantine wrapper dir under %q", stagingRoot)
+	}
+
+	// Move the real quarantine wrapper aside and place a decoy dir at reapDir.
+	reapMoved := reapDir + ".orig"
+	if err := os.Rename(reapDir, reapMoved); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(reapMoved) }()
+	decoyFile := filepath.Join(reapDir, "keep-quarantine-decoy.txt")
+	if err := os.Mkdir(reapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyFile, []byte("precious-decoy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second cleanup MUST report the replaced quarantine wrapper via
+	// OnCleanupError, leave the decoy and owner lock untouched, and preserve
+	// the saved quarantine identity.
+	cleanup()
+	if len(cleanupErrs) != 2 || !strings.Contains(cleanupErrs[1].Error(), "quarantine wrapper") {
+		t.Fatalf("expected second cleanup to report replaced quarantine wrapper, got %v", cleanupErrs)
+	}
+	if got, readErr := os.ReadFile(decoyFile); readErr != nil || string(got) != "precious-decoy" {
+		t.Fatalf("decoy quarantine wrapper disturbed: got=(%q, %v)", got, readErr)
+	}
+	if _, statErr := os.Lstat(lockPath); statErr != nil {
+		t.Fatalf("expected owner lock preserved when quarantine wrapper replaced, statErr=%v", statErr)
+	}
+
+	// Restore the original quarantine wrapper back to reapDir; third cleanup
+	// still has the preserved identity and removes everything cleanly!
+	decoyMoved := reapDir + ".decoy"
+	if err := os.Rename(reapDir, decoyMoved); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(decoyMoved) }()
+	if err := os.Rename(reapMoved, reapDir); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if len(cleanupErrs) != 2 {
+		t.Fatalf("expected third cleanup after restoring quarantine wrapper to succeed cleanly, got %v", cleanupErrs)
+	}
+	if _, statErr := os.Lstat(reapDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected restored quarantine wrapper removed on third cleanup, statErr=%v", statErr)
+	}
+	if _, statErr := os.Lstat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner lock removed on third cleanup, statErr=%v", statErr)
+	}
+}

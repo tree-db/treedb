@@ -42,6 +42,16 @@ func (c checkpointHookDB) DirInfo() os.FileInfo {
 	return info
 }
 
+func requireSnapshotStagingSupported(t testing.TB) {
+	t.Helper()
+	if err := checkDurableRootSnapshotRebindSupported(); err != nil {
+		t.Skipf("snapshot staging requires durable-root snapshot rebind: %v", err)
+	}
+	if err := checkSnapshotStagingPlatformSupported(); err != nil {
+		t.Skipf("snapshot staging unsupported on this platform: %v", err)
+	}
+}
+
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
 	t.Helper()
 	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dir)
@@ -139,6 +149,7 @@ func TestStageSnapshot_DetectsImmutableSegmentGrowth(t *testing.T) {
 }
 
 func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	realDir := t.TempDir()
 	vlogDir := filepath.Join(realDir, "value_vlog")
@@ -272,6 +283,7 @@ func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) 
 }
 
 func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
@@ -428,6 +440,7 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 }
 
 func TestStageSnapshot_ClosedDBFastPath(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "closed-db")
 	d := openStagingTestDB(t, dbDir)
@@ -467,6 +480,7 @@ func TestStageSnapshot_ClosedDBFastPath(t *testing.T) {
 }
 
 func TestStageSnapshot_LiveLockedDBRequiresCheckpoint(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "live-no-checkpoint")
 	d := openStagingTestDB(t, dbDir)
@@ -494,6 +508,7 @@ func TestStageSnapshot_LiveLockedDBRequiresCheckpoint(t *testing.T) {
 }
 
 func TestStageSnapshot_RejectsSymlinkedStorageDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")
 	d := openStagingTestDB(t, dbDir)
@@ -567,6 +582,7 @@ func TestStageSnapshot_RequiresIndexDB(t *testing.T) {
 }
 
 func TestStageSnapshot_RejectsUnfinishedIndexSwap(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	for _, artifact := range indexSwapArtifactNames {
 		t.Run(artifact, func(t *testing.T) {
@@ -669,6 +685,7 @@ func TestStageSnapshot_DistinctVolumesAndSameFileAncestors(t *testing.T) {
 }
 
 func TestStageSnapshot_PrivateClosedRestoredSnapshotWithoutLock(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	srcDir := filepath.Join(t.TempDir(), "src")
 	d := openStagingTestDB(t, srcDir)
@@ -722,6 +739,7 @@ func TestStageSnapshot_PrivateClosedRestoredSnapshotWithoutLock(t *testing.T) {
 }
 
 func TestStageSnapshot_RejectsRemoteBackedSource(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "remote-meta")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -762,6 +780,7 @@ func TestStageSnapshot_RejectsRemoteBackedSource(t *testing.T) {
 }
 
 func TestStageSnapshot_PrivateClosedRejectsCorruptIndex(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "corrupt-portable")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -795,6 +814,7 @@ func TestStageSnapshot_PrivateClosedRejectsCorruptIndex(t *testing.T) {
 }
 
 func TestStageSnapshot_PrivateClosedRebindBudget(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	srcDir := filepath.Join(t.TempDir(), "src")
 	d := openStagingTestDB(t, srcDir)
@@ -860,6 +880,7 @@ func TestStageSnapshot_PrivateClosedRebindBudget(t *testing.T) {
 }
 
 func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 
 	// (a) Live locked source with corrupt/truncated index.db must fail verification.
@@ -972,6 +993,7 @@ func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T
 }
 
 func TestStageSnapshot_LivePermanentVerifySnapshotErrorNotRetried(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "live-perm-err")
 	d := openStagingTestDB(t, dbDir)
@@ -1043,6 +1065,7 @@ func TestStageSnapshot_LivePermanentVerifySnapshotErrorNotRetried(t *testing.T) 
 }
 
 func TestStageSnapshot_RelativeTMPDIRReturnsAbsoluteAndCleansUpAfterChdir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
@@ -1098,15 +1121,20 @@ func TestStageSnapshot_RelativeTMPDIRReturnsAbsoluteAndCleansUpAfterChdir(t *tes
 }
 
 func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")
 	d := openStagingTestDB(t, dbDir)
 	defer func() { _ = d.Close() }()
 
+	var cleanupErrs []error
 	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
 		LiveDB:      d,
+		OnCleanupError: func(e error) {
+			cleanupErrs = append(cleanupErrs, e)
+		},
 	})
 	if err != nil {
 		t.Fatalf("StageSnapshotDir: %v", err)
@@ -1132,15 +1160,48 @@ func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// cleanup() must NOT delete the replacement decoy directory.
+	// cleanup() must NOT delete the replacement decoy directory or owner lock,
+	// MUST report the mismatch via OnCleanupError, and MUST stay retryable.
 	cleanup()
 	got, err := os.ReadFile(decoyFile)
 	if err != nil || string(got) != "precious" {
 		t.Fatalf("decoy file disturbed by cleanup: got=(%q, %v), want (\"precious\", nil)", got, err)
 	}
+	if len(cleanupErrs) != 1 || !strings.Contains(cleanupErrs[0].Error(), "changed; skipped removal") {
+		t.Fatalf("expected OnCleanupError to report replaced stage dir, got %v", cleanupErrs)
+	}
+	if stageDirLockSupported {
+		if _, statErr := os.Lstat(stageOwnerLockPath(stageRootDir)); statErr != nil {
+			t.Fatalf("expected owner lock preserved when replaced stage dir skipped, statErr=%v", statErr)
+		}
+	}
+
+	// Moving the decoy aside and restoring the original stage dir lets retry
+	// cleanup finish cleanly.
+	decoyMoved := stageRootDir + ".decoy"
+	if err := os.Rename(stageRootDir, decoyMoved); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(decoyMoved) }()
+	if err := os.Rename(movedOriginal, stageRootDir); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected retry cleanup after restoring original stage to succeed without extra errors, got %v", cleanupErrs)
+	}
+	if _, statErr := os.Lstat(stageRootDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected restored original stage dir removed on retry, statErr=%v", statErr)
+	}
+	if stageDirLockSupported {
+		if _, statErr := os.Lstat(stageOwnerLockPath(stageRootDir)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected owner lock removed on retry, statErr=%v", statErr)
+		}
+	}
 }
 
 func TestStageSnapshot_SharedBudgetAcrossLiveRetries(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "live-budget-retry-db")
 	d := openStagingTestDB(t, dbDir)
@@ -1232,6 +1293,7 @@ func TestStageSnapshot_SharedBudgetAcrossLiveRetries(t *testing.T) {
 }
 
 func TestStageSnapshot_VerifySnapshotCancelsCtxReturningNil(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1279,6 +1341,7 @@ func TestStageSnapshot_VerifySnapshotCancelsCtxReturningNil(t *testing.T) {
 }
 
 func TestStageSnapshot_SameProcessReadOnlyHandleWithoutCheckpoint(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "ro-db")
 	rw := openStagingTestDB(t, dbDir)
@@ -1311,6 +1374,7 @@ func TestStageSnapshot_SameProcessReadOnlyHandleWithoutCheckpoint(t *testing.T) 
 }
 
 func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")
 	d := openStagingTestDB(t, dbDir)
@@ -1418,6 +1482,7 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 }
 
 func TestStageSnapshot_RelativeDBDirWithAbsoluteDisjointStagingRoot(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
@@ -1457,6 +1522,7 @@ func TestStageSnapshot_RelativeDBDirWithAbsoluteDisjointStagingRoot(t *testing.T
 }
 
 func TestStageSnapshot_RejectsClosedEncryptedStore(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "enc-db")
 	var key [crypto.AES256KeySize]byte
@@ -1513,6 +1579,7 @@ func TestStageSnapshot_RejectsClosedEncryptedStore(t *testing.T) {
 }
 
 func TestStageSnapshot_SkipsLocksWhenExplicitRootIsOSTempDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")
 	d := openStagingTestDB(t, dbDir)
@@ -1564,6 +1631,7 @@ func TestStageSnapshot_SkipsLocksWhenExplicitRootIsOSTempDir(t *testing.T) {
 }
 
 func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dirA := filepath.Join(t.TempDir(), "db-a")
 	dirB := filepath.Join(t.TempDir(), "db-b")
@@ -1657,6 +1725,7 @@ func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
 }
 
 func TestStageSnapshotDir_CheckpointRedirectedSymlinkCreatesNoDirInsideSource(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require elevated privileges on Windows")
 	}
@@ -1710,6 +1779,7 @@ func TestStageSnapshotDir_CheckpointRedirectedSymlinkCreatesNoDirInsideSource(t 
 }
 
 func TestStageSnapshotDir_IndexSwapFinishingBetweenChecksUsesSingleClassification(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
 	stagingRoot := filepath.Join(base, "staging")
@@ -1817,6 +1887,9 @@ func TestStageSnapshot_ChecksRebindSupportBeforeCheckpointOrCopy(t *testing.T) {
 	if cleanup != nil {
 		cleanup()
 	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected errors.ErrUnsupported, got %v", err)
+	}
 	if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 		t.Fatalf("expected ErrNamespacePersistenceUnsupported, got %v", err)
 	}
@@ -1862,6 +1935,7 @@ func (c *contextCheckpointHookDB) CheckpointContext(ctx context.Context) error {
 }
 
 func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	dbDir := filepath.Join(t.TempDir(), "db")
 	stagingRoot := filepath.Join(t.TempDir(), "stage")
 	d := openStagingTestDB(t, dbDir)
@@ -1930,6 +2004,7 @@ func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
 }
 
 func TestStageSnapshot_ReadOnlyLiveDBDoesNotCheckpoint(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	dbDir := filepath.Join(t.TempDir(), "db")
 	stagingRoot := filepath.Join(t.TempDir(), "stage")
 	d := openStagingTestDB(t, dbDir)
@@ -1984,6 +2059,7 @@ func TestStageIncrementalSnapshot_CheckpointContextCancellation(t *testing.T) {
 }
 
 func TestStageSnapshot_ExcludesValidityMarkerFromCopyAndBudget(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")
 	d := openStagingTestDB(t, dbDir)
@@ -2015,6 +2091,7 @@ func TestStageSnapshot_ExcludesValidityMarkerFromCopyAndBudget(t *testing.T) {
 }
 
 func TestStageSnapshot_EncryptedKeyedReadOnlyLiveDB(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	encDir := filepath.Join(t.TempDir(), "ro-enc-db")
 	var key [crypto.AES256KeySize]byte
@@ -2143,6 +2220,7 @@ func TestStageSnapshot_EncryptedKeyedReadOnlyLiveDB(t *testing.T) {
 }
 
 func TestStageSnapshot_PermanentCopyWriteErrorNotRetriedOrMaskedByBudget(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
 	d := openStagingTestDB(t, dbDir)
@@ -2216,6 +2294,7 @@ func TestStageSnapshot_PermanentCopyWriteErrorNotRetriedOrMaskedByBudget(t *test
 }
 
 func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
 	d := openStagingTestDB(t, dbDir)
@@ -2287,6 +2366,7 @@ func (c customDirInfoStageLiveDB) Checkpoint() error    { return nil }
 func (c customDirInfoStageLiveDB) DirInfo() os.FileInfo { return c.dirInfo }
 
 func TestStageSnapshot_RejectsLiveDBReplacedDirectoryBeforeStaging(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("renaming open database directory is not supported on Windows")
 	}
@@ -2347,6 +2427,7 @@ func TestStageSnapshot_RejectsLiveDBReplacedDirectoryBeforeStaging(t *testing.T)
 }
 
 func TestStageSnapshot_RejectsLiveDBWithoutOpenTimeDirIdentity(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
 	stagingRoot := filepath.Join(base, "stage-root")
@@ -2394,6 +2475,7 @@ func TestStageSnapshot_RejectsLiveDBWithoutOpenTimeDirIdentity(t *testing.T) {
 }
 
 func TestStageSnapshot_LiveCopyStaysBoundToOriginalSourceOnPathSwap(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("renaming open database directory is not supported on Windows")
 	}
@@ -2759,6 +2841,7 @@ func TestCheckNoUnrecoveredWALInRoot_HonorsContextCancellation(t *testing.T) {
 }
 
 func TestStageSnapshot_RejectsRemoteSnapshotAndLegacyMarkersAndSkipsCheckpoint(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	srcDir := filepath.Join(t.TempDir(), "src")
 	d := openStagingTestDB(t, srcDir)
@@ -2886,6 +2969,7 @@ func TestStageSnapshot_RejectsRemoteSnapshotAndLegacyMarkersAndSkipsCheckpoint(t
 }
 
 func TestStageSnapshot_RejectsSymlinkWALInPrivateClosedAndSharedLockModes(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("creating directory symlinks requires elevated privileges on Windows")
 	}
@@ -3087,6 +3171,7 @@ func (d *checkpointHookStageLiveDB) Checkpoint() error {
 }
 
 func TestStageSnapshot_ConsolidatesDescendantContainmentScans(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
@@ -3277,6 +3362,7 @@ func TestStageSnapshot_ConsolidatesDescendantContainmentScans(t *testing.T) {
 }
 
 func TestStageSnapshot_ExcludesLeafPackCopyScratchDir(t *testing.T) {
+	requireSnapshotStagingSupported(t)
 	ctx := context.Background()
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
@@ -3400,5 +3486,87 @@ func TestStageSnapshot_ExcludesLeafPackCopyScratchDir(t *testing.T) {
 		if !errors.Is(symErr, errSnapshotSymlink) {
 			t.Fatalf("expected errSnapshotSymlink for symlink at leaf_vlog/.leaf-pack-copy-sym, got %v", symErr)
 		}
+	}
+}
+
+func TestStageSnapshot_LocklessRollbackFailureReturnsRetryCleanup(t *testing.T) {
+	requireSnapshotStagingSupported(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	origLstat := stageDirLstatFunc
+	origRmEmpty := removeEmptyStageDirInRootFunc
+	t.Cleanup(func() {
+		stageDirLstatFunc = origLstat
+		removeEmptyStageDirInRootFunc = origRmEmpty
+	})
+
+	lstatErr := errors.New("injected post-alloc stage lstat failure")
+	rmErr := errors.New("injected lockless rollback remove failure")
+	var leftoverStageDir string
+	failStageLstat := true
+	failRollbackRemove := true
+
+	stageDirLstatFunc = func(p string) (os.FileInfo, error) {
+		if failStageLstat && strings.HasPrefix(filepath.Base(p), snapshotStageDirPrefix) {
+			failStageLstat = false
+			leftoverStageDir = p
+			return nil, lstatErr
+		}
+		return origLstat(p)
+	}
+	removeEmptyStageDirInRootFunc = func(root *os.Root, name string) error {
+		if failRollbackRemove && strings.HasPrefix(name, snapshotStageDirPrefix) {
+			failRollbackRemove = false
+			return rmErr
+		}
+		return origRmEmpty(root, name)
+	}
+
+	var cleanupErrs []error
+	// Use os.TempDir() so StageSnapshotDir allocates a lockless stage directory.
+	staged, retryCleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: os.TempDir(),
+		LiveDB:      d,
+		OnCleanupError: func(e error) {
+			cleanupErrs = append(cleanupErrs, e)
+		},
+	})
+	if !errors.Is(err, lstatErr) {
+		if retryCleanup != nil {
+			retryCleanup()
+		}
+		t.Fatalf("expected lstatErr from StageSnapshotDir, got staged=%q err=%v", staged, err)
+	}
+	if retryCleanup == nil {
+		t.Fatal("expected non-nil retryCleanup when lockless post-allocation rollback fails")
+	}
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], rmErr) {
+		retryCleanup()
+		t.Fatalf("expected OnCleanupError called with rmErr, got %v", cleanupErrs)
+	}
+	if leftoverStageDir == "" {
+		retryCleanup()
+		t.Fatal("expected leftoverStageDir to be captured")
+	}
+	if _, statErr := os.Lstat(leftoverStageDir); statErr != nil {
+		retryCleanup()
+		t.Fatalf("expected leftover stage dir %q present before retry, statErr=%v", leftoverStageDir, statErr)
+	}
+
+	// Retrying after the transient removal failure clears removes the stage dir.
+	retryCleanup()
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected retryCleanup to succeed cleanly, got %v", cleanupErrs)
+	}
+	if _, statErr := os.Lstat(leftoverStageDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected leftover stage dir %q removed on retry, statErr=%v", leftoverStageDir, statErr)
 	}
 }

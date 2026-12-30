@@ -769,6 +769,10 @@ func openValidatedStagingRoot(ctx context.Context, resolvedRoot, resolvedDir str
 	return canonicalRoot, rootHandle, rootInfo, nil
 }
 
+var removeEmptyStageDirInRootFunc = func(root *os.Root, base string) error {
+	return root.Remove(base)
+}
+
 func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedInfo os.FileInfo) error {
 	if stagingRoot == nil || stageBase == "" {
 		return nil
@@ -786,28 +790,29 @@ func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedI
 	if expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo) {
 		return nil
 	}
-	if err := stagingRoot.Remove(stageBase); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeEmptyStageDirInRootFunc(stagingRoot, stageBase); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stagingRootPath, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) {
+func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stagingRootPath, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) error {
 	if lockInfo != nil && lockBase != "" && nonce != "" && stageDirLockSupported {
 		if candRoot != nil {
 			_ = candRoot.Close()
 		}
 		finalBase := strings.TrimSuffix(lockBase, ".lock")
-		_, _, _ = removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, stageBase, finalBase, expectedInfo, nonce, lockInfo)
-		return
+		_, _, rmErr := removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, stageBase, finalBase, expectedInfo, nonce, lockInfo)
+		return rmErr
 	}
+	var clearErr error
 	if candRoot != nil {
 		if lockInfo != nil {
 			// Clear non-nonce scaffold first, then remove nonce right before rmdir.
 			_ = candRoot.RemoveAll("data")
 			_ = candRoot.Remove(stageNonceFileName)
 		} else {
-			_ = clearRootContents(candRoot)
+			clearErr = clearRootContents(candRoot)
 		}
 		_ = candRoot.Close()
 	}
@@ -828,10 +833,67 @@ func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stagingRootPath, stageBa
 					_ = reopen.Close()
 				}
 			}
-			return
+			return errors.Join(clearErr, rmErr)
 		}
 		if lockInfo != nil && lockBase != "" {
 			_ = removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
+		}
+	}
+	return clearErr
+}
+
+func newLocklessStageRetryCleanup(stageRootDir string, expectedInfo os.FileInfo, onCleanupError func(error)) func() {
+	var (
+		mu   sync.Mutex
+		done bool
+	)
+	return func() {
+		mu.Lock()
+		if done {
+			mu.Unlock()
+			return
+		}
+		var reportErr error
+		linfo, statErr := os.Lstat(stageRootDir)
+		switch {
+		case errors.Is(statErr, os.ErrNotExist):
+			done = true
+		case statErr != nil:
+			reportErr = statErr
+		case !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 || (expectedInfo != nil && !sameFileFunc(linfo, expectedInfo)):
+			// Replaced by an unrelated entry; preserve the replacement and report.
+			reportErr = fmt.Errorf("objstore: stage directory %q changed; skipped removal", stageRootDir)
+		default:
+			parentRoot, openErr := os.OpenRoot(filepath.Dir(stageRootDir))
+			if openErr != nil {
+				if errors.Is(openErr, os.ErrNotExist) {
+					done = true
+				} else {
+					reportErr = openErr
+				}
+			} else {
+				base := filepath.Base(stageRootDir)
+				var clearErr error
+				if candRoot, openCandErr := parentRoot.OpenRoot(base); openCandErr == nil {
+					if candInfo, candStatErr := candRoot.Stat("."); candStatErr == nil && (expectedInfo == nil || sameFileFunc(candInfo, expectedInfo)) {
+						clearErr = clearRootContents(candRoot)
+					}
+					_ = candRoot.Close()
+				} else if !errors.Is(openCandErr, os.ErrNotExist) {
+					clearErr = openCandErr
+				}
+				rmErr := removeEmptyStageDirInRoot(parentRoot, base, expectedInfo)
+				_ = parentRoot.Close()
+				if rmErr != nil || clearErr != nil {
+					reportErr = errors.Join(clearErr, rmErr)
+				} else {
+					done = true
+				}
+			}
+		}
+		mu.Unlock()
+		if reportErr != nil && onCleanupError != nil {
+			onCleanupError(reportErr)
 		}
 	}
 }
@@ -1556,6 +1618,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, fmt.Errorf("objstore: MaxBytes must be >= 0, got %d", opts.MaxBytes)
 	}
 	if err := checkDurableRootSnapshotRebindSupported(); err != nil {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return "", nil, fmt.Errorf("objstore: snapshot staging unsupported: %w: %w", errors.ErrUnsupported, err)
+		}
 		return "", nil, fmt.Errorf("objstore: snapshot staging unsupported: %w", err)
 	}
 	if err := checkSnapshotStagingPlatformSupported(); err != nil {
@@ -1861,54 +1926,64 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			stageDirRoot = nil
 		}
 	}
-	rollbackAllocatedStage := func() {
+	rollbackAllocatedStage := func() func() {
 		// Close open *os.Root handles before removing directories (required on Windows).
+		var rmErr error
 		if stageWrapperRoot != nil {
 			closeStageDirRoot()
 			closeStageWrapperRoot()
 			if hasSiblingLock && stageNonce != "" && stageRootBase != "" {
 				rollbackPublishedStageInRoot(stagingRootHandle, stageRootDir, stageRootBase, stageRootBase+".lock", allocatedRootInfo, stageNonce, stageLockInf)
 			} else {
-				rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, stageRootBase+".lock", nil, allocatedRootInfo, stageNonce, stageLockInf)
+				rmErr = rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, stageRootBase+".lock", nil, allocatedRootInfo, stageNonce, stageLockInf)
 			}
 		} else {
-			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, "", stageDirRoot, allocatedRootInfo, "", nil)
+			rmErr = rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, "", stageDirRoot, allocatedRootInfo, "", nil)
 			stageDirRoot = nil
 		}
 		releaseRoot()
 		closeStagingRootHandle()
 		unlockStage()
+		if rmErr != nil {
+			if opts.OnCleanupError != nil {
+				opts.OnCleanupError(rmErr)
+			}
+			if !hasSiblingLock && stageRootDir != "" {
+				return newLocklessStageRetryCleanup(stageRootDir, allocatedRootInfo, opts.OnCleanupError)
+			}
+		}
+		return nil
 	}
 	if curStagingRoot, rootStatErr := stageDirLstatFunc(mktempRoot); rootStatErr != nil {
-		rollbackAllocatedStage()
-		return "", nil, fmt.Errorf("%w: stat %q: %w", errSnapshotStageDirChanged, mktempRoot, rootStatErr)
+		retryCleanup := rollbackAllocatedStage()
+		return "", retryCleanup, fmt.Errorf("%w: stat %q: %w", errSnapshotStageDirChanged, mktempRoot, rootStatErr)
 	} else if !curStagingRoot.IsDir() || !sameFileFunc(curStagingRoot, stagingRootInfo) {
-		rollbackAllocatedStage()
-		return "", nil, fmt.Errorf("%w: staging root %q replaced during allocation", errSnapshotStageDirChanged, mktempRoot)
+		retryCleanup := rollbackAllocatedStage()
+		return "", retryCleanup, fmt.Errorf("%w: staging root %q replaced during allocation", errSnapshotStageDirChanged, mktempRoot)
 	}
 	stageRootInfo, statErr := stageDirLstatFunc(stageRootDir)
 	if statErr != nil {
-		rollbackAllocatedStage()
-		return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageRootDir, statErr)
+		retryCleanup := rollbackAllocatedStage()
+		return "", retryCleanup, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageRootDir, statErr)
 	}
 	if allocatedRootInfo != nil && !sameFileFunc(stageRootInfo, allocatedRootInfo) {
-		rollbackAllocatedStage()
-		return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed during allocation", stageRootDir)
+		retryCleanup := rollbackAllocatedStage()
+		return "", retryCleanup, fmt.Errorf("objstore: snapshot stage dir %q changed during allocation", stageRootDir)
 	}
 	stageDirInfo := stageRootInfo
 	if stageDir != stageRootDir {
 		stageDirInfo, statErr = stageDirLstatFunc(stageDir)
 		if statErr != nil {
-			rollbackAllocatedStage()
-			return "", nil, fmt.Errorf("objstore: stat snapshot stage data dir %q: %w", stageDir, statErr)
+			retryCleanup := rollbackAllocatedStage()
+			return "", retryCleanup, fmt.Errorf("objstore: stat snapshot stage data dir %q: %w", stageDir, statErr)
 		}
 	}
 	if openedDataInfo, openStatErr := stageDirRoot.Stat("."); openStatErr != nil || !sameFileFunc(openedDataInfo, stageDirInfo) {
-		rollbackAllocatedStage()
+		retryCleanup := rollbackAllocatedStage()
 		if openStatErr != nil {
-			return "", nil, fmt.Errorf("objstore: stat opened snapshot stage data dir %q: %w", stageDir, openStatErr)
+			return "", retryCleanup, fmt.Errorf("objstore: stat opened snapshot stage data dir %q: %w", stageDir, openStatErr)
 		}
-		return "", nil, fmt.Errorf("objstore: snapshot stage data dir %q changed during allocation", stageDir)
+		return "", retryCleanup, fmt.Errorf("objstore: snapshot stage data dir %q changed during allocation", stageDir)
 	}
 	closeStageWrapperRoot()
 	releaseRoot()
@@ -1994,29 +2069,41 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if releaseRootCleanup != nil {
 				releaseRootCleanup()
 			}
-			reapDir = res.reapDir
-			reapEntry = res.reapEntry
-			reapDirInfo = res.reapDirInfo
-			if res.orphanWrapperDir != "" {
-				orphanWrappers = append(orphanWrappers, orphanQuarantineWrapper{
-					dir:  res.orphanWrapperDir,
-					info: res.orphanWrapperInfo,
-				})
-			}
-			if rmErr != nil {
-				if res.removed || res.absent {
-					// Stage directory is gone; record whether owner lock is
-					// also gone while keeping any retained reapDir pending.
+			if rmErr == nil && !res.removed && !res.absent {
+				// Identity mismatch caused cleanup to skip removal of a
+				// replaced stage directory or replaced retained quarantine
+				// wrapper: preserve any saved quarantine identity and owner
+				// lock, keep cleanup retryable, and report the mismatch.
+				if reapDir != "" {
+					reportErr = fmt.Errorf("objstore: quarantine wrapper %q changed before retry cleanup", reapDir)
+				} else {
+					reportErr = fmt.Errorf("objstore: stage directory %q changed; skipped removal", stageRootDir)
+				}
+			} else {
+				reapDir = res.reapDir
+				reapEntry = res.reapEntry
+				reapDirInfo = res.reapDirInfo
+				if res.orphanWrapperDir != "" {
+					orphanWrappers = append(orphanWrappers, orphanQuarantineWrapper{
+						dir:  res.orphanWrapperDir,
+						info: res.orphanWrapperInfo,
+					})
+				}
+				if rmErr != nil {
+					if res.removed || res.absent {
+						// Stage directory is gone; record whether owner lock is
+						// also gone while keeping any retained reapDir pending.
+						dirRemoved = true
+						if !hasSiblingLock || res.lockRemoved {
+							lockRemoved = true
+						}
+					}
+					reportErr = rmErr
+				} else {
 					dirRemoved = true
 					if !hasSiblingLock || res.lockRemoved {
 						lockRemoved = true
 					}
-				}
-				reportErr = rmErr
-			} else {
-				dirRemoved = true
-				if !hasSiblingLock || (!res.removed && !res.absent) || res.lockRemoved {
-					lockRemoved = true
 				}
 			}
 		} else if !lockRemoved {

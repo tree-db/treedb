@@ -705,3 +705,153 @@ func TestSubqueryDecorrelate_ContextCancelMemoryBudgetAndRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSubqueryDecorrelate_ReviewRegressions_NonScalarUUIDAndVolatileInner(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Non-scalar single-key correlation (BYTEA) under EXISTS and NOT EXISTS
+	// on schema-declared tables: must fall through to tuple hash probe instead of
+	// treating non-scalar collectUniqueSingleKeyValues as empty.
+	if _, err := db.Exec(`CREATE TABLE bin_outer (id INT PRIMARY KEY, payload BYTEA)`); err != nil {
+		t.Fatalf("create bin_outer: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE bin_inner (id INT PRIMARY KEY, payload BYTEA)`); err != nil {
+		t.Fatalf("create bin_inner: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_outer VALUES (1, '\xdeadbeef'), (2, '\xcafebabe'), (3, NULL)`); err != nil {
+		t.Fatalf("insert bin_outer: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_inner VALUES (1, '\xdeadbeef'), (2, NULL)`); err != nil {
+		t.Fatalf("insert bin_inner: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT o.id FROM bin_outer o WHERE EXISTS (SELECT 1 FROM bin_inner i WHERE i.payload = o.payload) ORDER BY o.id`)
+	if err != nil {
+		t.Fatalf("BYTEA EXISTS: %v", err)
+	}
+	var gotIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		gotIDs = append(gotIDs, id)
+	}
+	_ = rows.Close()
+	if len(gotIDs) != 1 || gotIDs[0] != 1 {
+		t.Fatalf("BYTEA EXISTS got %v, want [1]", gotIDs)
+	}
+
+	rows, err = db.Query(`SELECT o.id FROM bin_outer o WHERE NOT EXISTS (SELECT 1 FROM bin_inner i WHERE i.payload = o.payload) ORDER BY o.id`)
+	if err != nil {
+		t.Fatalf("BYTEA NOT EXISTS: %v", err)
+	}
+	gotIDs = gotIDs[:0]
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		gotIDs = append(gotIDs, id)
+	}
+	_ = rows.Close()
+	if len(gotIDs) != 2 || gotIDs[0] != 2 || gotIDs[1] != 3 {
+		t.Fatalf("BYTEA NOT EXISTS got %v, want [2 3]", gotIDs)
+	}
+
+	// 2. UUID outer column vs TEXT inner column containing 'not-a-uuid' + a valid matching UUID:
+	// must NOT raise invalid-UUID syntax error on 'not-a-uuid', and must match valid UUID cleanly.
+	const uuidMatch = "550e8400-e29b-41d4-a716-446655440000"
+	const uuidMiss = "550e8400-e29b-41d4-a716-446655440001"
+	if _, err := db.Exec(`CREATE TABLE uuid_outer (id INT PRIMARY KEY, uid UUID)`); err != nil {
+		t.Fatalf("create uuid_outer: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE txt_inner (id INT PRIMARY KEY, raw TEXT)`); err != nil {
+		t.Fatalf("create txt_inner: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`INSERT INTO uuid_outer VALUES (1, '%s'), (2, '%s'), (3, NULL)`, uuidMatch, uuidMiss)); err != nil {
+		t.Fatalf("insert uuid_outer: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`INSERT INTO txt_inner VALUES (1, 'not-a-uuid'), (2, '%s'), (3, NULL)`, uuidMatch)); err != nil {
+		t.Fatalf("insert txt_inner: %v", err)
+	}
+
+	rows, err = db.Query(`SELECT o.id FROM uuid_outer o WHERE EXISTS (SELECT 1 FROM txt_inner i WHERE i.raw = o.uid) ORDER BY o.id`)
+	if err != nil {
+		t.Fatalf("UUID outer vs TEXT inner EXISTS: %v", err)
+	}
+	gotIDs = gotIDs[:0]
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		gotIDs = append(gotIDs, id)
+	}
+	_ = rows.Close()
+	if len(gotIDs) != 1 || gotIDs[0] != 1 {
+		t.Fatalf("UUID outer vs TEXT inner EXISTS got %v, want [1]", gotIDs)
+	}
+
+	rows, err = db.Query(`SELECT o.id FROM uuid_outer o WHERE NOT EXISTS (SELECT 1 FROM txt_inner i WHERE i.raw = o.uid) ORDER BY o.id`)
+	if err != nil {
+		t.Fatalf("UUID outer vs TEXT inner NOT EXISTS: %v", err)
+	}
+	gotIDs = gotIDs[:0]
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		gotIDs = append(gotIDs, id)
+	}
+	_ = rows.Close()
+	if len(gotIDs) != 2 || gotIDs[0] != 2 || gotIDs[1] != 3 {
+		t.Fatalf("UUID outer vs TEXT inner NOT EXISTS got %v, want [2 3]", gotIDs)
+	}
+
+	// 3. Volatile inner correlation key expression (e.g. using random()):
+	// omitting the duplicate IS NOT NULL WHERE predicate evaluates the key once
+	// while still filtering NULLs in hash-set / map construction.
+	if _, err := db.Exec(`CREATE TABLE vol_outer (id INT PRIMARY KEY, k INT)`); err != nil {
+		t.Fatalf("create vol_outer: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE vol_inner (id INT PRIMARY KEY, k INT)`); err != nil {
+		t.Fatalf("create vol_inner: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO vol_outer VALUES (1, 10), (2, 20), (3, NULL)`); err != nil {
+		t.Fatalf("insert vol_outer: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO vol_inner VALUES (1, 10), (2, 10), (3, NULL)`); err != nil {
+		t.Fatalf("insert vol_inner: %v", err)
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`
+		SELECT COUNT(*)
+		FROM vol_outer o
+		WHERE EXISTS (
+			SELECT 1 FROM vol_inner i
+			WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k
+		)
+	`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("volatile inner EXISTS = (%d, %v), want (1, nil)", cnt, err)
+	}
+	if err := db.QueryRow(`
+		SELECT (
+			SELECT COUNT(*) FROM vol_inner i
+			WHERE (CASE WHEN RANDOM() >= 0 THEN i.k ELSE NULL END) = o.k
+		)
+		FROM vol_outer o
+		WHERE o.id = 1
+	`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("volatile inner correlated scalar COUNT(*) = (%d, %v), want (2, nil)", cnt, err)
+	}
+}

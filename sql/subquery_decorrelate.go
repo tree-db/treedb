@@ -176,6 +176,83 @@ func exprHasRootJSONExtract(e Expr, alias, tableName string) bool {
 	return false
 }
 
+func isVolatileDecorrelateFuncName(name string) bool {
+	upper := strings.ToUpper(name)
+	switch upper {
+	case "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+		"NOW", "CURRENT_TIMESTAMP", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
+		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
+		return true
+	}
+	return strings.HasPrefix(upper, "PG_ADVISORY") || strings.HasPrefix(upper, "PG_TRY_ADVISORY")
+}
+
+// exprIsVolatileForDecorrelate reports whether e contains a volatile function
+// or subquery such that duplicating e into an additional IS NOT NULL predicate
+// could observe different values or side effects.
+func exprIsVolatileForDecorrelate(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if isVolatileDecorrelateFuncName(n.Name) {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprIsVolatileForDecorrelate(a) {
+				return true
+			}
+		}
+		return false
+	case *SubqueryExpr, *ExistsExpr, *InSubqueryExpr:
+		return true
+	case *BinaryExpr:
+		return exprIsVolatileForDecorrelate(n.Left) || exprIsVolatileForDecorrelate(n.Right)
+	case *UnaryExpr:
+		return exprIsVolatileForDecorrelate(n.Child)
+	case *CastExpr:
+		return exprIsVolatileForDecorrelate(n.Expr)
+	case *BetweenExpr:
+		return exprIsVolatileForDecorrelate(n.Child) || exprIsVolatileForDecorrelate(n.Low) || exprIsVolatileForDecorrelate(n.High)
+	case *InExpr:
+		if exprIsVolatileForDecorrelate(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprIsVolatileForDecorrelate(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprIsVolatileForDecorrelate(n.Child) || exprIsVolatileForDecorrelate(n.Pattern)
+	case *CaseExpr:
+		if exprIsVolatileForDecorrelate(n.Operand) || exprIsVolatileForDecorrelate(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprIsVolatileForDecorrelate(w.Cond) || exprIsVolatileForDecorrelate(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprIsVolatileForDecorrelate(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprIsVolatileForDecorrelate(n.Target) || exprIsVolatileForDecorrelate(n.Index)
+	case *JSONPathExpr:
+		return exprIsVolatileForDecorrelate(n.Target)
+	default:
+		return false
+	}
+}
+
 // isNativePushdownOuterExpr reports whether outerExpr can safely be duplicated
 // into `outerExpr IS NOT NULL AND outerExpr IN (...)` / `outerExpr IS NULL OR
 // outerExpr NOT IN (...)` for native columnar execution.
@@ -206,13 +283,7 @@ func isNativePushdownOuterExpr(e Expr) bool {
 		}
 		return true
 	case *FuncExpr:
-		switch strings.ToUpper(n.Name) {
-		case "JSON_EXTRACT", "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
-			"NOW", "CURRENT_TIMESTAMP", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
-			"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
-			return false
-		}
-		if strings.HasPrefix(strings.ToUpper(n.Name), "PG_ADVISORY") || strings.HasPrefix(strings.ToUpper(n.Name), "PG_TRY_ADVISORY") {
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") || isVolatileDecorrelateFuncName(n.Name) {
 			return false
 		}
 		for _, a := range n.Args {
@@ -246,6 +317,7 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 	outerCorrExprs []Expr,
 	negated bool,
 	allowNativeInRewrite bool,
+	outerUUIDCol func(*IdentExpr) bool,
 ) (Expr, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
@@ -253,7 +325,8 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 
 	// Project inner correlation keys and push IS NOT NULL + positional GROUP BY
 	// so NULL keys are discarded early and duplicates are collapsed inside the
-	// inner columnar GROUP BY engine.
+	// inner columnar GROUP BY engine. Omit IS NOT NULL for volatile inner key
+	// expressions so they are evaluated once and filtered during hash build.
 	k := len(innerCorrExprs)
 	innerProj := make([]SelectItem, k)
 	innerGroupBy := make([]Expr, k)
@@ -262,7 +335,9 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
-		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+		if !exprIsVolatileForDecorrelate(ie) {
+			whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+		}
 	}
 
 	innerCopy := *sub
@@ -290,15 +365,17 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 	// preserve exact 2-valued SQL EXISTS / NOT EXISTS semantics under all
 	// contexts (WHERE, AND, OR, NOT, NULL outer keys) while enabling TreeDB's
 	// native columnar scan & colPredIntIn / colPredDictIn pushdown.
-	if allowNativeInRewrite && k == 1 && isNativePushdownOuterExpr(outerCorrExprs[0]) {
+	// Skip when outerExpr has UUID type (IN literal compilation enforces strict
+	// UUID syntax on inner TEXT values instead of returning non-match).
+	if allowNativeInRewrite && k == 1 && isNativePushdownOuterExpr(outerCorrExprs[0]) && !isUUIDExpr(outerUUIDCol, outerCorrExprs[0]) {
 		uniq, allScalar, uErr := ec.collectUniqueSingleKeyValues(innerTbl.rows)
 		if uErr != nil {
 			return nil, uErr
 		}
-		if len(uniq) == 0 {
-			return &LiteralExpr{Val: query.BoolValue(negated)}, nil
-		}
 		if allScalar {
+			if len(uniq) == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
 			var extraBytes int64
 			for _, v := range uniq {
 				if v.Kind == query.KindString {
@@ -511,19 +588,19 @@ func exprHasOnlyExistsSubqueries(e Expr) (hasExists bool, ok bool) {
 
 // resolveExistsInWhereForNative replaces ExistsExpr nodes inside e using native
 // IN/NOT IN rewrites when eligible.
-func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerScope) (Expr, error) {
+func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerScope, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 	switch n := e.(type) {
 	case *ExistsExpr:
-		return ec.resolveExistsSubqueryWithMode(n, outer, true)
+		return ec.resolveExistsSubqueryWithMode(n, outer, true, outerUUIDCol)
 	case *BinaryExpr:
-		l, err := ec.resolveExistsInWhereForNative(n.Left, outer)
+		l, err := ec.resolveExistsInWhereForNative(n.Left, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		r, err := ec.resolveExistsInWhereForNative(n.Right, outer)
+		r, err := ec.resolveExistsInWhereForNative(n.Right, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -532,7 +609,7 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
 	case *UnaryExpr:
-		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer)
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -541,22 +618,22 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &UnaryExpr{Op: n.Op, Child: ch}, nil
 	case *CaseExpr:
-		op, err := ec.resolveExistsInWhereForNative(n.Operand, outer)
+		op, err := ec.resolveExistsInWhereForNative(n.Operand, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		el, err := ec.resolveExistsInWhereForNative(n.Else, outer)
+		el, err := ec.resolveExistsInWhereForNative(n.Else, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
 		whens := make([]CaseWhen, len(n.Whens))
 		changed := op != n.Operand || el != n.Else
 		for i, w := range n.Whens {
-			c, err := ec.resolveExistsInWhereForNative(w.Cond, outer)
+			c, err := ec.resolveExistsInWhereForNative(w.Cond, outer, outerUUIDCol)
 			if err != nil {
 				return nil, err
 			}
-			r, err := ec.resolveExistsInWhereForNative(w.Result, outer)
+			r, err := ec.resolveExistsInWhereForNative(w.Result, outer, outerUUIDCol)
 			if err != nil {
 				return nil, err
 			}
@@ -570,15 +647,15 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
 	case *BetweenExpr:
-		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer)
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		lo, err := ec.resolveExistsInWhereForNative(n.Low, outer)
+		lo, err := ec.resolveExistsInWhereForNative(n.Low, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		hi, err := ec.resolveExistsInWhereForNative(n.High, outer)
+		hi, err := ec.resolveExistsInWhereForNative(n.High, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -587,14 +664,14 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
 	case *InExpr:
-		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer)
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
 		changed := ch != n.Child
 		list := make([]Expr, len(n.List))
 		for i, item := range n.List {
-			ri, err := ec.resolveExistsInWhereForNative(item, outer)
+			ri, err := ec.resolveExistsInWhereForNative(item, outer, outerUUIDCol)
 			if err != nil {
 				return nil, err
 			}
@@ -608,11 +685,11 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
 	case *LikeExpr:
-		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer)
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		pat, err := ec.resolveExistsInWhereForNative(n.Pattern, outer)
+		pat, err := ec.resolveExistsInWhereForNative(n.Pattern, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -624,7 +701,7 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		changed := false
 		args := make([]Expr, len(n.Args))
 		for i, a := range n.Args {
-			ra, err := ec.resolveExistsInWhereForNative(a, outer)
+			ra, err := ec.resolveExistsInWhereForNative(a, outer, outerUUIDCol)
 			if err != nil {
 				return nil, err
 			}
@@ -640,7 +717,7 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		cp.Args = args
 		return &cp, nil
 	case *CastExpr:
-		ch, err := ec.resolveExistsInWhereForNative(n.Expr, outer)
+		ch, err := ec.resolveExistsInWhereForNative(n.Expr, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -652,7 +729,7 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		changed := false
 		elems := make([]Expr, len(n.Elements))
 		for i, el := range n.Elements {
-			re, err := ec.resolveExistsInWhereForNative(el, outer)
+			re, err := ec.resolveExistsInWhereForNative(el, outer, outerUUIDCol)
 			if err != nil {
 				return nil, err
 			}
@@ -666,11 +743,11 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &ArrayExpr{Elements: elems}, nil
 	case *SubscriptExpr:
-		t, err := ec.resolveExistsInWhereForNative(n.Target, outer)
+		t, err := ec.resolveExistsInWhereForNative(n.Target, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
-		idx, err := ec.resolveExistsInWhereForNative(n.Index, outer)
+		idx, err := ec.resolveExistsInWhereForNative(n.Index, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -679,7 +756,7 @@ func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerSco
 		}
 		return &SubscriptExpr{Target: t, Index: idx}, nil
 	case *JSONPathExpr:
-		t, err := ec.resolveExistsInWhereForNative(n.Target, outer)
+		t, err := ec.resolveExistsInWhereForNative(n.Target, outer, outerUUIDCol)
 		if err != nil {
 			return nil, err
 		}
@@ -793,7 +870,27 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		curScope.columns[cn] = true
 	}
 
-	resolvedWhere, err := ec.resolveExistsInWhereForNative(stmt.Where, curScope)
+	var outerUUIDCol func(*IdentExpr) bool
+	if schema := meta.Options.RowSchema; schema != nil {
+		bareFrom := bareTableQualifier(stmt.From.Name)
+		outerUUIDCol = func(id *IdentExpr) bool {
+			if id == nil || len(id.Parts) == 0 {
+				return false
+			}
+			if len(id.Parts) == 2 {
+				q := id.Parts[0]
+				if q != primaryAlias && q != stmt.From.Name && q != bareFrom {
+					return false
+				}
+			} else if len(id.Parts) > 2 {
+				return false
+			}
+			colDef, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}
+	}
+
+	resolvedWhere, err := ec.resolveExistsInWhereForNative(stmt.Where, curScope, outerUUIDCol)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -1008,7 +1105,9 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
-		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+		if !exprIsVolatileForDecorrelate(ie) {
+			whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+		}
 	}
 	innerProj[k] = SelectItem{Expr: aggFn, Alias: "__agg_val"}
 

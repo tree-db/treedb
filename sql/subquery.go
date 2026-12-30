@@ -5558,10 +5558,10 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 }
 
 func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerScope) (Expr, error) {
-	return ec.resolveExistsSubqueryWithMode(ex, outer, false)
+	return ec.resolveExistsSubqueryWithMode(ex, outer, false, nil)
 }
 
-func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool) (Expr, error) {
+func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
 	sub := ex.Query
 	scopeCTEs := ec.ctes
 	if len(sub.With) > 0 {
@@ -5786,7 +5786,7 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 		return &LiteralExpr{Val: query.BoolValue(!ex.Negated)}, nil
 	}
 
-	return ec.buildDecorrelatedExistsExpr(sub, innerOnly, innerCorrExprs, outerCorrExprs, ex.Negated, allowNativeInRewrite)
+	return ec.buildDecorrelatedExistsExpr(sub, innerOnly, innerCorrExprs, outerCorrExprs, ex.Negated, allowNativeInRewrite, outerUUIDCol)
 }
 
 // --- In-memory GROUP BY & Aggregates ---

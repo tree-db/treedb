@@ -596,6 +596,7 @@ func TestCachedRangeReaderAt_ConcurrentSingleflightDedup(t *testing.T) {
 	ramCache := objstore.NewSharedRangeBlockCache(1 << 20)
 	rd, err := objstore.NewCachedRangeReaderAt(backend, "objects/sf/seg.log", payloadSHA, int64(len(payload)), objstore.RangeReaderOptions{
 		BlockSize: 4096,
+		ETag:      `"sf-etag"`,
 		RAMCache:  ramCache,
 	})
 	if err != nil {

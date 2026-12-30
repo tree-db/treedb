@@ -1006,12 +1006,14 @@ func (r *rangeSource) readDirectUnpinnedFullSpan(ctx context.Context, startOff, 
 
 		raw := res.Data
 		normRespETag := normalizeETag(res.ETag)
+		// Always verify full-object SHA-256 before adopting the first ETag
+		// (strong, weak, or empty), populating caches, or returning bytes.
+		if int64(len(raw)) != r.size || sha256HexBytes(raw) != r.sha {
+			staleErr := fmt.Errorf("%w: direct unpinned sha256 mismatch for %q", ErrRemoteSnapshotStale, r.key)
+			r.finish(replicaPath, fl, staleErr, false, "")
+			return nil, true, routedErr, staleErr
+		}
 		if !isStrongETag(normRespETag) {
-			if int64(len(raw)) != r.size || sha256HexBytes(raw) != r.sha {
-				staleErr := fmt.Errorf("%w: direct unpinned sha256 mismatch for %q", ErrRemoteSnapshotStale, r.key)
-				r.finish(replicaPath, fl, staleErr, false, "")
-				return nil, true, routedErr, staleErr
-			}
 			r.etagMu.Lock()
 			if r.mode == rangeModeRaw {
 				r.etagMu.Unlock()
@@ -1055,7 +1057,7 @@ func (r *rangeSource) readDirectUnpinnedFullSpan(ctx context.Context, startOff, 
 			return raw, true, routedErr, nil
 		}
 
-		// Strong ETag on full-span read.
+		// Strong ETag on full-span read (digest already verified above).
 		if int64(len(raw)) == fetchLen {
 			r.etagMu.Lock()
 			if r.mode == rangeModeRaw {
@@ -1224,10 +1226,10 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 	}
 	if handled && verifiedOK && r.failover == nil {
 		normRespETag := normalizeETag(respETag)
-		if !isStrongETag(normRespETag) && (normRespETag != "" || expectedETag == "") {
-			// Direct verified-range read returned a weak ETag or omitted ETag
-			// on an unpinned read: reject validator conflicts and verify full
-			// object SHA-256 before returning or caching bytes.
+		if expectedETag == "" || (normRespETag != "" && !isStrongETag(normRespETag)) {
+			// Unpinned direct read (strong, weak, or missing ETag) or weak
+			// response validator: verify full-object SHA-256 before adopting
+			// any ETag pin, populating caches, or returning bytes.
 			r.etagMu.Lock()
 			if r.mode == rangeModeRaw {
 				r.etagMu.Unlock()
@@ -1235,8 +1237,10 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			}
 			if r.replicaPins[""] != "" {
 				pinned := r.replicaPins[""]
-				r.etagMu.Unlock()
-				return nil, fmt.Errorf("%w: ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, normRespETag, pinned, r.key)
+				if !isStrongETag(normRespETag) || !etagsMatch(normRespETag, pinned) {
+					r.etagMu.Unlock()
+					return nil, fmt.Errorf("%w: ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, normRespETag, pinned, r.key)
+				}
 			}
 			if r.weakETag != "" && r.weakETag != normRespETag {
 				prev := r.weakETag
@@ -1253,6 +1257,26 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 				if r.mode == rangeModeRaw {
 					r.etagMu.Unlock()
 					return nil, errors.ErrUnsupported
+				}
+				if isStrongETag(normRespETag) {
+					if r.weakETag != "" {
+						prev := r.weakETag
+						r.etagMu.Unlock()
+						return nil, fmt.Errorf("%w: weak ETag %q replaced by %q for %q", ErrRemoteSnapshotStale, prev, normRespETag, r.key)
+					}
+					pinned := r.replicaPins[""]
+					if pinned == "" {
+						if r.replicaPins == nil {
+							r.replicaPins = make(map[string]string, 2)
+						}
+						r.replicaPins[""] = normRespETag
+					} else if !etagsMatch(normRespETag, pinned) {
+						r.etagMu.Unlock()
+						return nil, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, normRespETag, r.key)
+					}
+					r.mode = rangeModeVerified
+					r.etagMu.Unlock()
+					return raw, nil
 				}
 				if r.replicaPins[""] != "" {
 					pinned := r.replicaPins[""]
@@ -1285,7 +1309,11 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 				}
 				return raw, nil
 			}
-			return r.readDirectDigestVerified(ctx, startOff, fetchLen, normRespETag)
+			expectedWeak := ""
+			if normRespETag != "" && !isStrongETag(normRespETag) {
+				expectedWeak = normRespETag
+			}
+			return r.readDirectDigestVerified(ctx, startOff, fetchLen, expectedWeak)
 		}
 	}
 	if !handled {

@@ -9628,6 +9628,42 @@ func TestFailoverBackend_HTTPPrimaryRangeIgnoredRoutesToVerifiedMirror(t *testin
 	if fb.Stats().FallbackReads != prevFallback {
 		t.Fatalf("primaryOnly touched mirror: before=%d after=%d", prevFallback, fb.Stats().FallbackReads)
 	}
+
+	// Even with FallbackOnNotFound: false on a fresh (unlatched) reader, HTTP 200
+	// ErrRangeIgnored routes to the verified mirror without tripping primary's circuit.
+	fbDefault, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		FallbackOnNotFound: false,
+		FailureThreshold:   1,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend default: %v", err)
+	}
+	rDefault, err := NewCachedRangeReaderAt(fbDefault, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		ETag:      `"primary-200-etag"`,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt default: %v", err)
+	}
+	defer func() { _ = rDefault.Close() }()
+	gotDef := make([]byte, 32)
+	if _, err := rDefault.ReadAt(gotDef, 0); err != nil {
+		t.Fatalf("fresh reader FallbackOnNotFound=false ErrRangeIgnored ReadAt: %v", err)
+	}
+	if !bytes.Equal(gotDef, want[:32]) {
+		t.Fatalf("fresh reader payload mismatch")
+	}
+	if st := fbDefault.Stats(); st.CircuitOpen || st.PrimaryErrors != 0 || st.FallbackReads == 0 {
+		t.Fatalf("unexpected default failover stats: %+v", st)
+	}
+	respDef, err := fbDefault.GetRangeVerified(ctx, "seg.log", 0, 32, int64(len(want)), `"primary-200-etag"`)
+	if err != nil {
+		t.Fatalf("GetRangeVerified FallbackOnNotFound=false ErrRangeIgnored: %v", err)
+	}
+	if !bytes.Equal(respDef.Data, want[:32]) {
+		t.Fatalf("GetRangeVerified default payload mismatch")
+	}
 }
 
 func TestCachedRangeReaderAt_DirectUnpinnedMissingETagVerifiesSHA256(t *testing.T) {
@@ -9927,4 +9963,146 @@ func TestCachedRangeReaderAt_TryCacheWrongLengthDiskBlockDoesNotPoisonRAMCache(t
 	if gotRAM, ok := ramCache.Get(blk0Key); ok && int64(len(gotRAM)) != blockSize {
 		t.Fatalf("RAMCache contains wrong-length entry after reads: len=%d want=%d", len(gotRAM), blockSize)
 	}
+}
+
+func TestCachedRangeReaderAt_DirectUnpinnedStrongETagVerifiesSHA256BeforeAdoption(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*13 + 7) & 0xff)
+	}
+	replaced := make([]byte, len(want))
+	copy(replaced, want)
+	replaced[blockSize+11] ^= 0xff // same size, different bytes in block 1
+	wantSHA := sha256HexBytes(want)
+
+	newStrongETagServer := func(payload []byte, etag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", etag)
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(payload)) {
+					if end >= int64(len(payload)) {
+						end = int64(len(payload)) - 1
+					}
+					slice := payload[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+	}
+
+	// 1. Same-size replacement with a strong ETag MUST be rejected on BOTH
+	//    full-span and partial reads without adopting the ETag or poisoning RAM/Disk caches.
+	for _, fullSpan := range []bool{true, false} {
+		name := "partial_read"
+		if fullSpan {
+			name = "full_span_read"
+		}
+		t.Run("corrupt_strong_etag_"+name, func(t *testing.T) {
+			srv := newStrongETagServer(replaced, `"strong-replaced-v2"`)
+			defer srv.Close()
+
+			ramCache := NewSharedRangeBlockCache(4 << 20)
+			diskCache, err := NewDiskRangeBlockCache(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewDiskRangeBlockCache: %v", err)
+			}
+			opts := RangeReaderOptions{
+				BlockSize: blockSize,
+				RAMCache:  ramCache,
+				DiskCache: diskCache,
+				Context:   ctx,
+			}
+			if fullSpan {
+				// DisableDataCache so ReadAt(len(want), 0) issues a direct full-span origin read.
+				opts.DisableDataCache = true
+			}
+			r, err := NewCachedRangeReaderAt(NewHTTPBackend(srv.URL, srv.Client(), nil), "seg.log", wantSHA, int64(len(want)), opts)
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+
+			readLen := 32
+			if fullSpan {
+				readLen = len(want)
+			}
+			if _, err := r.ReadAt(make([]byte, readLen), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+				t.Fatalf("%s corrupt strong-ETag err=%v, want ErrRemoteSnapshotStale", name, err)
+			}
+			if ramCache.Len() != 0 {
+				t.Fatalf("corrupt bytes poisoned RAMCache: len=%d", ramCache.Len())
+			}
+			for blk := int64(0); blk < 2; blk++ {
+				if _, ok := diskCache.Get(remotereader.BlockKey{SegmentSHA256: wantSHA, BlockSize: blockSize, BlockIdx: blk}); ok {
+					t.Fatalf("corrupt bytes poisoned DiskCache block %d", blk)
+				}
+			}
+		})
+	}
+
+	// 2. Unchanged object with strong ETag verifies digest once on first unpinned
+	//    partial read, latches the strong pin, and serves subsequent misses on the
+	//    fast 1-request pinned path.
+	t.Run("valid_strong_etag_latches_after_digest_verify", func(t *testing.T) {
+		var bytesServed atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", `"strong-valid-v1"`)
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(want)) {
+					if end >= int64(len(want)) {
+						end = int64(len(want)) - 1
+					}
+					slice := want[start : end+1]
+					bytesServed.Add(int64(len(slice)))
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(want)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		r, err := NewCachedRangeReaderAt(NewHTTPBackend(srv.URL, srv.Client(), nil), "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+			BlockSize:        blockSize,
+			DisableDataCache: true,
+			Context:          ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got0 := make([]byte, 32)
+		if _, err := r.ReadAt(got0, 0); err != nil {
+			t.Fatalf("ReadAt block 0: %v", err)
+		}
+		if !bytes.Equal(got0, want[:32]) {
+			t.Fatalf("block 0 mismatch")
+		}
+		afterFirst := bytesServed.Load()
+
+		// Block 1 uses the latched strong pin (downloads only the requested 32 bytes, not full object).
+		got1 := make([]byte, 32)
+		if _, err := r.ReadAt(got1, blockSize); err != nil {
+			t.Fatalf("ReadAt block 1 pinned fast path: %v", err)
+		}
+		if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+			t.Fatalf("block 1 mismatch")
+		}
+		if delta := bytesServed.Load() - afterFirst; delta != 32 {
+			t.Fatalf("block 1 pinned delta=%d, want 32", delta)
+		}
+	})
 }

@@ -81,6 +81,7 @@ func TestCachedRangeReaderAt_DisableDataCache_SingleContiguousRangeGET(t *testin
 	rd, err := objstore.NewCachedRangeReaderAt(backend, "objects/aa/postings.tca", payloadSHA, int64(len(payload)), objstore.RangeReaderOptions{
 		BlockSize:        objstore.DefaultBlockSize,
 		PrefetchBlocks:   4,
+		ETag:             etag,
 		RAMCache:         ramCache,
 		DiskCache:        diskCache,
 		DisableDataCache: true,

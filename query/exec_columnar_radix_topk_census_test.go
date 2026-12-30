@@ -5703,4 +5703,77 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
 		}
 	})
+
+	t.Run("transientPeerContentionWaitsInsteadOfRecursiveSplit", func(t *testing.T) {
+		// Verify persistentHeadroomBytes excludes transient peer activeHTMem
+		// so a partition's local cap does not prematurely trigger
+		// errRadixPartitionTooLarge; instead shared admission returns
+		// errRadixSharedBudgetDenied, waits for the peer to release activeHTMem,
+		// and then acquires the table cleanly without recursive splitting.
+		plan := &radixGroupByPlan{
+			shape:       radixShapeInt64,
+			numIntKeys:  1,
+			origKeyRole: []uint8{radixKeyRoleInt0},
+			aggs:        []radixAggSpec{{op: AggCountStar}},
+		}
+		store := newRadixSpillStore(2, 1<<20, t.TempDir())
+		defer store.Close()
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		const maxMem = int64(64 << 10)
+		const peerBytes = int64(62 << 10)
+		collector := &radixPhase2Collector{
+			cp:     cp,
+			store:  store,
+			mode:   radixOutAll,
+			maxMem: maxMem,
+		}
+		collector.activePhase2Workers.Store(2)
+		if !collector.tryReserveActiveMemHeld(peerBytes) {
+			t.Fatalf("failed to reserve peer activeHTMem")
+		}
+		if gotPersist := collector.persistentHeadroomBytes(); gotPersist != maxMem {
+			t.Fatalf("persistentHeadroomBytes=%d want %d (must exclude transient peer activeHTMem)", gotPersist, maxMem)
+		}
+		if gotCur := collector.currentHeadroomBytes(); gotCur != maxMem-peerBytes {
+			t.Fatalf("currentHeadroomBytes=%d want %d", gotCur, maxMem-peerBytes)
+		}
+
+		// With effBudget derived from persistentHeadroomBytes (64 KiB), acquiring
+		// a table for 1024 int64 rows while peer holds 62 KiB (only 2 KiB free)
+		// must return errRadixSharedBudgetDenied (NOT errRadixPartitionTooLarge).
+		tbl, err := acquireRadixPartTableWithSharedBudget(plan, 0, 1024, 1024*16, collector.persistentHeadroomBytes(), NullSemanticsSQL, false, false, false, collector)
+		if !errors.Is(err, errRadixSharedBudgetDenied) {
+			if tbl != nil {
+				releaseRadixPartTable(tbl)
+			}
+			t.Fatalf("expected errRadixSharedBudgetDenied under peer contention, got %v", err)
+		}
+		var deniedErr radixSharedBudgetDeniedError
+		if !errors.As(err, &deniedErr) || deniedErr.needBytes <= 0 {
+			t.Fatalf("expected radixSharedBudgetDeniedError with positive needBytes, got %v", err)
+		}
+
+		// Release peer asynchronously; waitSharedBudgetProgress must unblock and
+		// subsequent table acquisition must succeed cleanly.
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			collector.releaseActiveMemHolder(peerBytes)
+			collector.activePhase2Workers.Add(-1)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !collector.waitSharedBudgetProgress(ctx, deniedErr.needBytes, 0, 0) {
+			t.Fatalf("waitSharedBudgetProgress failed to unblock after peer released activeHTMem")
+		}
+		tbl, err = acquireRadixPartTableWithSharedBudget(plan, 0, 1024, 1024*16, collector.persistentHeadroomBytes(), NullSemanticsSQL, false, false, false, collector)
+		if err != nil {
+			t.Fatalf("acquireRadixPartTableWithSharedBudget after peer release failed: %v", err)
+		}
+		releaseRadixPartTable(tbl)
+		if collector.activeHTMem.Load() != 0 || collector.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", collector.activeHTMem.Load(), collector.memHolders.Load())
+		}
+	})
 }

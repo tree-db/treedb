@@ -12635,6 +12635,19 @@ func (c *radixPhase2Collector) currentHeadroomBytes() int64 {
 	return rem
 }
 
+func (c *radixPhase2Collector) persistentHeadroomBytes() int64 {
+	if c == nil || c.maxMem <= 0 {
+		return 0
+	}
+	c.memWaitMu.Lock()
+	rem := c.maxMem - c.liveStoreBytes() - c.topKMem - c.collectedMem
+	c.memWaitMu.Unlock()
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (c *radixPhase2Collector) releaseActiveMemHolder(delta int64) {
 	c.releaseActiveMemHolders(delta, 1)
 }
@@ -25011,13 +25024,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		tb := st.PartitionTotalBytes(partIdx)
 
 		// Bound this partition's working table/L2/sub-store budget against the
-		// live remaining shared Phase-2 headroom (which shrinks as topKHeap
-		// fills) so subsequent partitions recursively sub-partition instead of
-		// exceeding maxMem. For radixOutTopK, onTableDone releases tbl before
-		// pushing winners into topKHeap, so no extra table cushion is needed.
+		// live remaining persistent Phase-2 headroom (excluding transient peer
+		// activeHTMem, which live shared admission enforces concurrently so
+		// transient worker contention waits instead of causing recursive splits).
 		effBudget := budget
 		if collector.maxMem > 0 && budget > 0 {
-			rem := collector.maxMem - store.LiveMemBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load() - collector.collectedMemAtomic.Load()
+			rem := collector.persistentHeadroomBytes()
 			if rem < effBudget {
 				effBudget = rem
 			}
@@ -25424,8 +25436,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			spillReadNeed = st.PartitionSpillReadMemBytes(partIdx)
 			minReadNeed := st.PartitionSpillMinReadMemBytes(partIdx)
 			if collector.maxMem > 0 {
-				remAvail := collector.currentHeadroomBytes()
-				if spillReadNeed+4096 > remAvail {
+				if spillReadNeed+4096 > collector.persistentHeadroomBytes() {
 					spillReadNeed = minReadNeed
 					forceDirectRead = true
 				}
@@ -25440,7 +25451,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 			}
 			if collector.maxMem > 0 {
-				remAfterRead := collector.currentHeadroomBytes() - spillReadNeed
+				remAfterRead := collector.persistentHeadroomBytes() - spillReadNeed
 				if remAfterRead < 4096 {
 					remAfterRead = 4096
 				}
@@ -25571,14 +25582,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 				waitNeed := failedTblNeed + activeReadNeed
 				if collector.waitSharedBudgetProgress(wCtx, waitNeed, 0, curHeldBytes()) {
-					remAvail := collector.currentHeadroomBytes()
+					persistRem := collector.persistentHeadroomBytes()
 					if activeReadNeed > 0 {
-						if !forceDirectRead && activeReadNeed+failedTblNeed > remAvail && activeReadNeed > minReadNeed {
+						if !forceDirectRead && activeReadNeed+failedTblNeed > persistRem && activeReadNeed > minReadNeed {
 							forceDirectRead = true
 							spillReadNeed = minReadNeed
 							activeReadNeed = minReadNeed
 						}
-						sharedCap := remAvail - activeReadNeed
+						sharedCap := persistRem - activeReadNeed
 						if effBudget > 0 && effBudget-activeReadNeed >= 4096 && effBudget-activeReadNeed < sharedCap {
 							sharedCap = effBudget - activeReadNeed
 						}
@@ -25587,7 +25598,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							continue
 						}
 					} else {
-						sharedCap := remAvail
+						sharedCap := persistRem
 						if effBudget > 0 && effBudget < sharedCap {
 							sharedCap = effBudget
 						}
@@ -25599,19 +25610,32 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 				break
 			}
-			// Before recursively re-splitting a spilled partition (which cannot
-			// shrink a single wide inline string record), retry once with an
-			// explicitly unbuffered direct spill read and a table cap sized to
-			// current shared headroom after subtracting only the largest frame
-			// and collected output memory.
-			if !retriedDirect && st.parts[partIdx].spilled && errors.Is(err, errRadixPartitionTooLarge) {
+			// Before recursively re-splitting (which cannot shrink a single wide
+			// inline string record and is unnecessary under transient peer
+			// contention), retry once after switching spilled input to unbuffered
+			// direct reads or waiting for reclaimable peer memory to release.
+			if !retriedDirect && errors.Is(err, errRadixPartitionTooLarge) {
 				retriedDirect = true
-				sharedCap := collector.currentHeadroomBytes() - minReadNeed
-				if sharedCap >= 4096 && (sharedCap > tblBudget || spillReadNeed > minReadNeed) {
-					tblBudget = sharedCap
-					spillReadNeed = minReadNeed
-					forceDirectRead = true
-					continue
+				persistRem := collector.persistentHeadroomBytes()
+				if st.parts[partIdx].spilled {
+					sharedCap := persistRem - minReadNeed
+					if sharedCap >= 4096 && (sharedCap > tblBudget || spillReadNeed > minReadNeed) {
+						tblBudget = sharedCap
+						spillReadNeed = minReadNeed
+						forceDirectRead = true
+						continue
+					}
+				} else if collector.activeHTMem.Load() > 0 && persistRem > tblBudget {
+					waitNeed := tblBudget + 1
+					if waitNeed > persistRem {
+						waitNeed = persistRem
+					}
+					if collector.waitSharedBudgetProgress(wCtx, waitNeed, 0, curHeldBytes()) {
+						if persistRem >= 4096 {
+							tblBudget = persistRem
+							continue
+						}
+					}
 				}
 			}
 			break

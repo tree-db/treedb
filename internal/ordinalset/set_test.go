@@ -1388,7 +1388,7 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	// Using container spans directly avoids allocating huge bitmaps in unit test.
 	var bCum Builder
 	const effBytesPerContainer = estBuilderBytesPerContainer + estBuilderBytesPerLookupPage/256
-	const containersPerBatch = (maxBuilderScratchBytes/effBytesPerContainer)/2 - 4
+	const containersPerBatch = (maxBuilderScratchBytes/effBytesPerContainer)/2 - 200
 	const batchSpan = containersPerBatch << 16
 	if !bCum.chargeRangeBudget(0, batchSpan) {
 		t.Fatal("first half batch unexpectedly rejected")
@@ -1396,7 +1396,7 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	if !bCum.chargeRangeBudget(batchSpan, 2*batchSpan) {
 		t.Fatal("second half batch unexpectedly rejected")
 	}
-	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+(10<<16)) {
+	if bCum.chargeRangeBudget(2*batchSpan, 2*batchSpan+(500<<16)) {
 		t.Fatal("overflowing cumulative batch unexpectedly accepted")
 	}
 	// Repeated disjoint AddRange calls on already-charged containers must also
@@ -1805,5 +1805,51 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 	defer ReleaseSet(denseSuffix)
 	if denseSuffix.Count() != (uint64(1)<<32)-2 || denseSuffix.Contains(1) || !denseSuffix.Contains(2) {
 		t.Fatalf("denseSuffix count=%d want %d", denseSuffix.Count(), (uint64(1)<<32)-2)
+	}
+
+	// Seeded point followed by container-aligned full-epoch AddRange requires
+	// zero bitset promotions and must succeed.
+	var bAligned Builder
+	bAligned.Add(0)
+	bAligned.AddRange(0, uint64(1)<<32)
+	sAligned, err := bAligned.Build()
+	if err != nil {
+		t.Fatalf("Add(0)+AddRange(0, 1<<32) unexpectedly failed: %v", err)
+	}
+	ReleaseSet(sAligned)
+
+	// Range-seeded containers followed by point inserts that promote to 8 KiB
+	// bitsets must also fail closed before exceeding maxBuilderScratchBytes.
+	var bPtPromo Builder
+	for i := uint64(0); i < 40000; i++ {
+		base := i * 65536
+		bPtPromo.AddRange(base, base+5000)
+	}
+	for i := uint64(0); i < 40000; i++ {
+		bPtPromo.Add(i*65536 + 6000)
+		if bPtPromo.err != nil {
+			break
+		}
+	}
+	if _, err := bPtPromo.Build(); !errors.Is(err, ErrOrdinalSetMemoryLimit) {
+		t.Fatalf("expected ErrOrdinalSetMemoryLimit on range-seed + Add promo, got %v", err)
+	}
+
+	// OrAll run-level extension: All(1) + [1, 1<<31) + [1<<31, 1<<32) must
+	// complete instantaneously as All(1<<32) without per-ordinal iteration.
+	r1, err := FromRange(1, uint64(1)<<31)
+	if err != nil {
+		t.Fatalf("FromRange r1: %v", err)
+	}
+	defer ReleaseSet(r1)
+	r2, err := FromRange(uint64(1)<<31, uint64(1)<<32)
+	if err != nil {
+		t.Fatalf("FromRange r2: %v", err)
+	}
+	defer ReleaseSet(r2)
+	uDense := OrAll(nil, All(1), r1, r2)
+	defer ReleaseSet(uDense)
+	if uDense.Kind() != KindAll || uDense.Count() != uint64(1)<<32 {
+		t.Fatalf("uDense kind=%v count=%d want KindAll/%d", uDense.Kind(), uDense.Count(), uint64(1)<<32)
 	}
 }

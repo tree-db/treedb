@@ -2753,3 +2753,130 @@ func TestCheckNoUnrecoveredWALInRoot_HonorsContextCancellation(t *testing.T) {
 		t.Fatalf("checkNoUnrecoveredWALInRoot(active) err=%v, want unrecovered WAL error", err)
 	}
 }
+
+func TestStageSnapshot_RejectsRemoteSnapshotAndLegacyMarkersAndSkipsCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	d := openStagingTestDB(t, srcDir)
+	largeVal := bytes.Repeat([]byte("remote-backed-payload-"), 128)
+	if err := d.SetSync([]byte("k-large"), largeVal); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	mem := NewMemoryBackend()
+	if _, err := PublishSnapshot(ctx, d, srcDir, mem, "tenant/remote", PublishOptions{
+		SnapshotID: "snap-remote-test",
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. OpenRemoteSnapshot directory must record remote_backed=true and be rejected by StageSnapshotDir.
+	roSnapDir := filepath.Join(t.TempDir(), "ro-snap")
+	roHandle, err := OpenRemoteSnapshot(ctx, roSnapDir, mem, "tenant/remote", OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot: %v", err)
+	}
+	if marker, ok := readValidityMarker(roSnapDir); !ok || !marker.RemoteBacked || marker.Hybrid {
+		_ = roHandle.Close()
+		t.Fatalf("expected OpenRemoteSnapshot marker RemoteBacked=true Hybrid=false, got ok=%v marker=%+v", ok, marker)
+	}
+	if err := roHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, roSnapDir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected StageSnapshotDir to reject OpenRemoteSnapshot dir, got %q", staged)
+	} else if !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot guidance, got %v", err)
+	}
+
+	// 2. OpenRemoteBackend directory must also be rejected by StageSnapshotDir.
+	roBackendDir := filepath.Join(t.TempDir(), "ro-backend")
+	rbHandle, err := OpenRemoteBackend(ctx, roBackendDir, mem, "tenant/remote", OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteBackend: %v", err)
+	}
+	if err := rbHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, roBackendDir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected StageSnapshotDir to reject OpenRemoteBackend dir, got %q", staged)
+	} else if !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot guidance, got %v", err)
+	}
+
+	// 3. Legacy read-only remote marker (no remote_backed field, non-empty digests) must be rejected.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-remote")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "index.db"), []byte("meta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, validityMarkerFileName), []byte(`{"snapshot_id":"s1","meta_sha256":"abc","manifest_sha256":"def"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, legacyDir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected StageSnapshotDir to reject legacy remote marker dir, got %q", staged)
+	} else if !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot guidance, got %v", err)
+	}
+
+	// 4. Explicit local marker (remote_backed=false) remains accepted.
+	localDir := filepath.Join(t.TempDir(), "local-explicit")
+	localDB := openStagingTestDB(t, localDir)
+	if err := localDB.Checkpoint(); err != nil {
+		_ = localDB.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, validityMarkerFileName), []byte(`{"snapshot_id":"local-valid","remote_backed":false}`), 0o600); err != nil {
+		_ = localDB.Close()
+		t.Fatal(err)
+	}
+	stagedLocal, cleanupLocal, err := StageSnapshotDir(ctx, localDir, StageDirOptions{LiveDB: localDB})
+	if err != nil {
+		_ = localDB.Close()
+		t.Fatalf("expected explicit remote_backed=false marker to be accepted, got %v", err)
+	}
+	cleanupLocal()
+	_ = stagedLocal
+
+	// 5. Remote-backed exclusively-locked LiveDB source must fail BEFORE calling Checkpoint().
+	if err := os.WriteFile(filepath.Join(localDir, validityMarkerFileName), []byte(`{"snapshot_id":"remote-live","remote_backed":true}`), 0o600); err != nil {
+		_ = localDB.Close()
+		t.Fatal(err)
+	}
+	checkpointCalls := 0
+	_, cleanupRemoteLive, err := StageSnapshotDir(ctx, localDir, StageDirOptions{
+		LiveDB: checkpointHookDB{
+			dir: localDB.Dir(),
+			checkpoint: func() error {
+				checkpointCalls++
+				return localDB.Checkpoint()
+			},
+		},
+	})
+	_ = localDB.Close()
+	if cleanupRemoteLive != nil {
+		cleanupRemoteLive()
+	}
+	if err == nil {
+		t.Fatal("expected StageSnapshotDir to reject remote-backed LiveDB source")
+	}
+	if !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot error, got %v", err)
+	}
+	if checkpointCalls != 0 {
+		t.Fatalf("expected 0 Checkpoint calls on remote-backed source, got %d", checkpointCalls)
+	}
+}

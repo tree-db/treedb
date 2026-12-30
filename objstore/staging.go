@@ -1136,66 +1136,130 @@ func checkRemoteMarkerArray(dec *json.Decoder, field string, depth int) (bool, e
 	return nonEmpty, nil
 }
 
-func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
+func inspectValidityMarker(r io.Reader) (remoteBacked bool, hybrid bool, err error) {
 	dec := json.NewDecoder(&cappedReader{r: r, limit: maxValidityMarkerBytes})
 	tok, err := dec.Token()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if tok != json.Delim('{') {
-		return false, fmt.Errorf("expected JSON object, got %v", tok)
+		return false, false, fmt.Errorf("expected JSON object, got %v", tok)
 	}
-	remoteBacked := false
+	var (
+		remoteBackedExplicit  bool
+		remoteBackedVal       bool
+		hybridVal             bool
+		hasRemoteRefs         bool
+		hasLegacyRemoteDigest bool
+	)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return false, fmt.Errorf("expected JSON object key, got %T", keyTok)
+			return false, false, fmt.Errorf("expected JSON object key, got %T", keyTok)
 		}
 		switch {
+		case strings.EqualFold(key, "remote_backed"):
+			valTok, err := dec.Token()
+			if err != nil {
+				return false, false, err
+			}
+			if b, ok := valTok.(bool); ok {
+				remoteBackedExplicit = true
+				if b {
+					remoteBackedVal = true
+				}
+			} else if valTok != nil {
+				return false, false, fmt.Errorf("expected bool for remote_backed, got %T", valTok)
+			}
 		case strings.EqualFold(key, "hybrid"):
 			valTok, err := dec.Token()
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if b, ok := valTok.(bool); ok {
 				if b {
-					remoteBacked = true
+					hybridVal = true
 				}
 			} else if valTok != nil {
-				return false, fmt.Errorf("expected bool for hybrid, got %T", valTok)
+				return false, false, fmt.Errorf("expected bool for hybrid, got %T", valTok)
 			}
 		case strings.EqualFold(key, "remote_segments"), strings.EqualFold(key, "remote_column_assets"):
 			nonEmpty, err := checkRemoteMarkerArray(dec, key, 1)
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if nonEmpty {
-				remoteBacked = true
+				hasRemoteRefs = true
+			}
+		case strings.EqualFold(key, "meta_sha256"), strings.EqualFold(key, "manifest_sha256"):
+			valTok, err := dec.Token()
+			if err != nil {
+				return false, false, err
+			}
+			if s, ok := valTok.(string); ok {
+				if strings.TrimSpace(s) != "" {
+					hasLegacyRemoteDigest = true
+				}
+			} else if valTok != nil {
+				return false, false, fmt.Errorf("expected string for %s, got %T", key, valTok)
 			}
 		default:
 			if err := skipJSONValue(dec, 1); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 	}
 	end, err := dec.Token()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if end != json.Delim('}') {
-		return false, fmt.Errorf("expected }, got %v", end)
+		return false, false, fmt.Errorf("expected }, got %v", end)
 	}
 	if trailing, err := dec.Token(); err != io.EOF {
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		return false, fmt.Errorf("unexpected trailing JSON token %v", trailing)
+		return false, false, fmt.Errorf("unexpected trailing JSON token %v", trailing)
 	}
-	return remoteBacked, nil
+	remoteBacked = remoteBackedVal || hybridVal || hasRemoteRefs || (!remoteBackedExplicit && hasLegacyRemoteDigest)
+	return remoteBacked, hybridVal, nil
+}
+
+func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
+	remoteBacked, _, err := inspectValidityMarker(r)
+	return remoteBacked, err
+}
+
+func inspectLocalValidityMarkerInRoot(srcRoot *os.Root) (exists bool, remoteBacked bool, hybrid bool, err error) {
+	f, exists, err := openOptionalRegularFileInRoot(srcRoot, validityMarkerFileName)
+	if err != nil || !exists {
+		return exists, false, false, err
+	}
+	defer f.Close()
+	if maxValidityMarkerBytes > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxValidityMarkerBytes {
+			return true, false, false, fmt.Errorf("exceeds maximum size %d bytes", maxValidityMarkerBytes)
+		}
+	}
+	remoteBacked, hybrid, err = inspectValidityMarker(f)
+	if err != nil {
+		return true, false, false, err
+	}
+	return true, remoteBacked, hybrid, nil
+}
+
+func inspectLocalValidityMarker(dir string) (exists bool, remoteBacked bool, hybrid bool, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false, false, false, err
+	}
+	defer root.Close()
+	return inspectLocalValidityMarkerInRoot(root)
 }
 
 func checkLocalMaterializedSnapshot(dir string) error {
@@ -1208,22 +1272,12 @@ func checkLocalMaterializedSnapshot(dir string) error {
 }
 
 func checkLocalMaterializedSnapshotInRoot(srcRoot *os.Root, dir string) error {
-	f, exists, err := openOptionalRegularFileInRoot(srcRoot, validityMarkerFileName)
+	exists, remoteBacked, _, err := inspectLocalValidityMarkerInRoot(srcRoot)
 	if err != nil {
 		return fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
 	}
 	if !exists {
 		return nil
-	}
-	defer f.Close()
-	if maxValidityMarkerBytes > 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxValidityMarkerBytes {
-			return fmt.Errorf("objstore: read validity marker in %q: exceeds maximum size %d bytes", dir, maxValidityMarkerBytes)
-		}
-	}
-	remoteBacked, err := checkValidityMarkerRemoteBacked(f)
-	if err != nil {
-		return fmt.Errorf("objstore: decode validity marker in %q: %w", dir, err)
 	}
 	if remoteBacked {
 		return fmt.Errorf("objstore: snapshot source %q is remote-backed; materialize locally via RestoreSnapshot before staging", dir)
@@ -1435,9 +1489,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := verifyLiveDBDirMatches(opts.LiveDB, resolvedDir, srcDirInfo); err != nil {
 			return "", nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return "", nil, err
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if err := checkLocalMaterializedSnapshotInRoot(srcRoot, resolvedDir); err != nil {
+		return "", nil, err
+	}
+	if opts.LiveDB != nil {
 		// Probe LOCK_SH strictly via srcRoot before creating any staging
 		// directory: read-only handles do not hold LOCK_EX and skip
 		// checkpointing, while exclusive live writers checkpoint before

@@ -1640,9 +1640,19 @@ type localValidityMarker struct {
 	SnapshotID         string            `json:"snapshot_id"`
 	MetaSHA256         string            `json:"meta_sha256"`
 	ManifestSHA256     string            `json:"manifest_sha256"`
+	RemoteBacked       bool              `json:"remote_backed,omitempty"`
 	Hybrid             bool              `json:"hybrid,omitempty"`
 	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
 	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+}
+
+func isValidityMarkerRemoteBacked(marker localValidityMarker) bool {
+	return marker.RemoteBacked ||
+		marker.Hybrid ||
+		len(marker.RemoteSegments) > 0 ||
+		len(marker.RemoteColumnAssets) > 0 ||
+		strings.TrimSpace(marker.MetaSHA256) != "" ||
+		strings.TrimSpace(marker.ManifestSHA256) != ""
 }
 
 func joinPrefixKey(prefix string, parts ...string) string {
@@ -1876,7 +1886,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := opts.Inventory.CheckLimits(0, 0); err != nil {
 			return nil, err
 		}
-		if marker, ok := readValidityMarker(localDir); ok && marker.Hybrid {
+		if exists, remoteBacked, _, markerErr := inspectLocalValidityMarker(localDir); markerErr != nil {
+			return nil, fmt.Errorf("objstore: read validity marker in %q: %w", localDir, markerErr)
+		} else if exists && remoteBacked {
 			return nil, errors.New("objstore: inventory requires a fully local snapshot")
 		}
 		expected = make(inventoryCheck, len(opts.Inventory.Files))
@@ -1925,6 +1937,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := verifyDBDirMatches(d, localDir); err != nil {
 			return nil, err
 		}
+	}
+	if exists, remoteBacked, hybrid, markerErr := inspectLocalValidityMarker(localDir); markerErr != nil {
+		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", localDir, markerErr)
+	} else if exists && remoteBacked && !hybrid {
+		return nil, fmt.Errorf("objstore: read-only remote-backed snapshot source %q cannot be published directly; materialize locally via RestoreSnapshot first", localDir)
+	}
+	if d != nil {
 		if err := checkpointLiveDB(ctx, d); err != nil {
 			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
 		}
@@ -4072,6 +4091,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		SnapshotID:     manifest.SnapshotID,
 		MetaSHA256:     wantMetaSHA,
 		ManifestSHA256: manifestSHA,
+		RemoteBacked:   true,
 		Hybrid:         hybrid,
 	}
 	if hybrid {
@@ -4117,7 +4137,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 					return nil, fmt.Errorf("objstore: hybrid localDir %q already initialized for snapshot %q (cannot overwrite with %q)", cleanLocalDir, existing.SnapshotID, wantMarker.SnapshotID)
 				}
 				reusable = true
-				needsMarker = false
+				needsMarker = !existing.RemoteBacked
 			} else if sameSnapshot {
 				// Upgrade an already-hydrated read-only snapshot directory to hybrid mode.
 				reusable = true
@@ -4129,7 +4149,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 			}
 			if sameSnapshot {
 				reusable = true
-				needsMarker = false
+				needsMarker = !existing.RemoteBacked
 			}
 		}
 	}

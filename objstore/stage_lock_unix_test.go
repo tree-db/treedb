@@ -1411,20 +1411,30 @@ func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T)
 	if err := checkLocalMaterializedSnapshot(validDir); err != nil {
 		t.Fatalf("expected clean local validity marker to pass, got %v", err)
 	}
-	// Mixed-case field names matching encoding/json.Unmarshal semantics.
+	// Mixed-case field names matching encoding/json.Unmarshal semantics, plus
+	// explicit remote_backed and legacy read-only remote digest markers.
 	for _, remoteCase := range []string{
 		`{"Hybrid":true}`,
+		`{"Remote_Backed":true}`,
 		`{"Remote_Segments":[{"id":"seg-1"}]}`,
 		`{"Remote_Column_Assets":[{"id":"col-1"}]}`,
+		`{"snapshot_id":"s1","meta_sha256":"abc","manifest_sha256":"def"}`,
+		`{"snapshot_id":"s1","remote_backed":false,"hybrid":true}`,
+		`{"snapshot_id":"s1","remote_backed":false,"remote_segments":[{"id":"seg-1"}]}`,
 	} {
 		writeMarker(remoteCase)
 		if err := checkLocalMaterializedSnapshot(validDir); err == nil {
 			t.Fatalf("expected remote-backed marker %s to fail closed", remoteCase)
 		}
 	}
-	// Wrong JSON types for hybrid / remote_segments / remote_column_assets.
+	// Wrong JSON types for remote_backed / hybrid / meta_sha256 / manifest_sha256 / remote arrays.
 	for _, badTypeCase := range []string{
+		`{"remote_backed":"yes"}`,
+		`{"remote_backed":123}`,
+		`{"remote_backed":{}}`,
 		`{"hybrid":"yes"}`,
+		`{"meta_sha256":123}`,
+		`{"manifest_sha256":true}`,
 		`{"remote_segments":{}}`,
 		`{"remote_segments":"x"}`,
 		`{"remote_segments":123}`,

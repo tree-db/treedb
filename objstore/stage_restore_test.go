@@ -1200,3 +1200,135 @@ func TestRestoreSnapshotWithOptions_RoutedManifestRead(t *testing.T) {
 		t.Fatalf("ETag=%q, want %q", gotETag, wantETag)
 	}
 }
+
+type putCountingBackend struct {
+	*objstore.MemoryBackend
+	puts atomic.Int64
+}
+
+func (b *putCountingBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	b.puts.Add(1)
+	return b.MemoryBackend.Put(ctx, key, data, contentType)
+}
+
+func (b *putCountingBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	b.puts.Add(1)
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func (b *putCountingBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	b.puts.Add(1)
+	return b.MemoryBackend.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func (b *putCountingBackend) PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	b.puts.Add(1)
+	return b.MemoryBackend.PutReader(ctx, key, r, size, contentType)
+}
+
+func TestStageIncrementalSnapshot_RejectsReadOnlyRemoteBackedBeforeUploadAndAllowsHybrid(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	d := openTestStandaloneDB(t, srcDir)
+	largeVal := bytes.Repeat([]byte("stage-inc-remote-payload-"), 128)
+	if err := d.SetSync([]byte("k-large"), largeVal); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	prevManifest, err := objstore.PublishSnapshot(ctx, d, srcDir, mem, "tenant/inc", objstore.PublishOptions{
+		SnapshotID: "snap-base-1",
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. OpenRemoteSnapshot directory must be rejected BEFORE any Put.
+	roSnapDir := filepath.Join(t.TempDir(), "ro-snap")
+	roHandle, err := objstore.OpenRemoteSnapshot(ctx, roSnapDir, mem, "tenant/inc", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot: %v", err)
+	}
+	if err := roHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	spy1 := &putCountingBackend{MemoryBackend: objstore.NewMemoryBackend()}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, roSnapDir, spy1, "tenant/out", nil, objstore.PublishOptions{
+		SnapshotID: "snap-should-fail-1",
+	}); err == nil || !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot error for OpenRemoteSnapshot dir, got %v", err)
+	}
+	if spy1.puts.Load() != 0 {
+		t.Fatalf("expected 0 backend Put calls for rejected OpenRemoteSnapshot dir, got %d", spy1.puts.Load())
+	}
+
+	// 2. OpenRemoteBackend directory must be rejected BEFORE any Put.
+	roBackendDir := filepath.Join(t.TempDir(), "ro-backend")
+	rbHandle, err := objstore.OpenRemoteBackend(ctx, roBackendDir, mem, "tenant/inc", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteBackend: %v", err)
+	}
+	if err := rbHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	spy2 := &putCountingBackend{MemoryBackend: objstore.NewMemoryBackend()}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, roBackendDir, spy2, "tenant/out", nil, objstore.PublishOptions{
+		SnapshotID: "snap-should-fail-2",
+	}); err == nil || !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot error for OpenRemoteBackend dir, got %v", err)
+	}
+	if spy2.puts.Load() != 0 {
+		t.Fatalf("expected 0 backend Put calls for rejected OpenRemoteBackend dir, got %d", spy2.puts.Load())
+	}
+
+	// 3. Legacy read-only remote marker (without remote_backed field) must be rejected BEFORE any Put.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-remote")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "index.db"), []byte("meta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, ".objstore_valid.json"), []byte(`{"snapshot_id":"s1","meta_sha256":"abc","manifest_sha256":"def"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spy3 := &putCountingBackend{MemoryBackend: objstore.NewMemoryBackend()}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, legacyDir, spy3, "tenant/out", nil, objstore.PublishOptions{
+		SnapshotID: "snap-should-fail-3",
+	}); err == nil || !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected RestoreSnapshot error for legacy remote marker dir, got %v", err)
+	}
+	if spy3.puts.Load() != 0 {
+		t.Fatalf("expected 0 backend Put calls for rejected legacy remote marker dir, got %d", spy3.puts.Load())
+	}
+
+	// 4. OpenHybridSnapshot carry-forward publish must continue to succeed.
+	hybridDir := filepath.Join(t.TempDir(), "hybrid")
+	hHandle, err := objstore.OpenHybridSnapshot(ctx, hybridDir, mem, "tenant/inc", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot: %v", err)
+	}
+	if err := hHandle.DB.SetSync([]byte("k-hybrid-new"), []byte("hybrid-value")); err != nil {
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	stagedHybrid, err := objstore.StageIncrementalSnapshot(ctx, hHandle.DB, hybridDir, mem, "tenant/inc", prevManifest, objstore.PublishOptions{
+		SnapshotID: "snap-hybrid-2",
+	})
+	_ = hHandle.Close()
+	if err != nil {
+		t.Fatalf("expected hybrid StageIncrementalSnapshot carry-forward to succeed, got %v", err)
+	}
+	if stagedHybrid == nil || stagedHybrid.SnapshotID != "snap-hybrid-2" {
+		t.Fatalf("unexpected hybrid manifest: %+v", stagedHybrid)
+	}
+}

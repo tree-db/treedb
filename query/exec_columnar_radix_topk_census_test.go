@@ -4456,7 +4456,7 @@ func TestAcquireRadixPartTableWithSharedBudget_PooledResetBudgetAndCapacity(t *t
 	// 1. Incompatible non-flat pooled table (retaining only scratch/chunkRefs
 	//    after flat cleanup) must NOT allocate replacement buckets before
 	//    reserving from shared budget; when shared.maxMem < 16*radixFlatI64SlotBytes
-	//    (256 B), acquire fails closed with errRadixPartitionTooLarge and leaves
+	//    (256 B), acquire fails closed with errRadixSharedBudgetDenied and leaves
 	//    shared.activeHTMem == 0 and peakMem == 0.
 	t.Run("incompatible_pooled_table_reserves_before_allocating", func(t *testing.T) {
 		nonFlat := &radixPartTable{
@@ -4467,11 +4467,11 @@ func TestAcquireRadixPartTableWithSharedBudget_PooledResetBudgetAndCapacity(t *t
 		radixPartTablePool.Put(nonFlat)
 		shared := &radixPhase2Collector{maxMem: 16*radixFlatI64SlotBytes - 1}
 		tbl, err := acquireRadixPartTableWithSharedBudget(flatPlan, 1, 16, 0, 4096, NullSemanticsSQL, false, false, false, shared)
-		if !errors.Is(err, errRadixPartitionTooLarge) || tbl != nil {
+		if !errors.Is(err, errRadixSharedBudgetDenied) || tbl != nil {
 			if tbl != nil {
 				releaseRadixPartTable(tbl)
 			}
-			t.Fatalf("incompatible pooled table under tight shared cap: tbl=%v err=%v, want (nil, errRadixPartitionTooLarge)", tbl != nil, err)
+			t.Fatalf("incompatible pooled table under tight shared cap: tbl=%v err=%v, want (nil, errRadixSharedBudgetDenied)", tbl != nil, err)
 		}
 		if got := shared.activeHTMem.Load(); got != 0 {
 			t.Fatalf("shared.activeHTMem leaked=%d, want 0", got)

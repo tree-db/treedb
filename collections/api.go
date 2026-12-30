@@ -34005,7 +34005,19 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // calls fn for primary collection records until maxDocuments is reached, the
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
-var errScanRLSPolicyChanged = errors.New("collections: rls policy changed during scan capture")
+type scanRLSContext struct {
+	ctx            context.Context
+	maxDocuments   int
+	explicitBypass bool
+	emitted        int
+	truncated      bool
+	p              Principal
+	policy         RLSPolicy
+	bypass         bool
+	docFormat      DocumentFormat
+	mat            *StoredDocumentJSONMaterializer
+	rlsScratch     []byte
+}
 
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	if c.RLSEnabled() {
@@ -34024,10 +34036,18 @@ func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn
 }
 
 // ScanDocumentsAfterFuncContext is the context- and RLS-aware bounded cursor
-// form of ScanDocumentsAfterFunc.
+// form of ScanDocumentsAfterFunc. It pins a single snapshot or native read cut
+// for the entire call, resolves/validates RLS against that exact captured view,
+// and decodes TemplateV1 documents through a materializer bound to that view.
 func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	if c == nil {
 		return false, errCollectionNil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -34035,95 +34055,15 @@ func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	_, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, err
-	}
 	principalFromCtx, hasPrincipal := PrincipalFromContext(ctx)
 	explicitBypass := hasPrincipal && principalFromCtx.AllowBypass
-	if !policy.Enabled || bypassRLS {
-		allowRequiresRLS := c.privateStagingLease != nil || explicitBypass
-		validateCaptured := func(capturedMeta CollectionMeta) error {
-			if explicitBypass || c.privateStagingLease != nil {
-				return nil
-			}
-			_, livePolicy, liveBypass, liveErr := c.resolveRLSPrincipalForMeta(ctx, capturedMeta)
-			if liveErr != nil {
-				return liveErr
-			}
-			if livePolicy.Enabled && !liveBypass {
-				return errScanRLSPolicyChanged
-			}
-			return nil
-		}
-		trunc, scanErr := c.scanDocumentsFuncWithAccess(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			return fn(rec)
-		}, false, false, allowRequiresRLS, validateCaptured)
-		if !errors.Is(scanErr, errScanRLSPolicyChanged) {
-			return trunc, scanErr
-		}
-		// Policy became active concurrently before capture; resolve and enter
-		// the RLS-filtered scan path below without delivering unfiltered rows.
-		_, _, bypassRLS, err = c.ResolveRLSPrincipal(ctx)
-		if err != nil {
-			return false, err
-		}
-		if bypassRLS {
-			return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				return fn(rec)
-			}, false, false, true, nil)
-		}
+	allowRequiresRLS := c.privateStagingLease != nil || explicitBypass || hasPrincipal
+	rlsCtx := &scanRLSContext{
+		ctx:            ctx,
+		maxDocuments:   maxDocuments,
+		explicitBypass: explicitBypass,
 	}
-	emitted := 0
-	truncated := false
-	curAfter := afterID
-	for {
-		batchCount := 0
-		var lastID []byte
-		var activePrincipal Principal
-		var activePolicy RLSPolicy
-		var activeBypass bool
-		validateCaptured := func(capturedMeta CollectionMeta) error {
-			var resolveErr error
-			activePrincipal, activePolicy, activeBypass, resolveErr = c.resolveRLSPrincipalForMeta(ctx, capturedMeta)
-			return resolveErr
-		}
-		pageTrunc, scanErr := c.scanDocumentsFuncWithAccess(curAfter, maxDocuments, func(rec DocumentRecord) (bool, error) {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			batchCount++
-			lastID = bytes.Clone(rec.ID)
-			if !activeBypass && activePolicy.Enabled {
-				allowed, rErr := c.CheckRLSRead(ctx, activePrincipal, activePolicy, rec.Document)
-				if rErr != nil {
-					return false, rErr
-				}
-				if !allowed {
-					return true, nil
-				}
-			}
-			if emitted >= maxDocuments {
-				truncated = true
-				return false, nil
-			}
-			emitted++
-			return fn(rec)
-		}, false, false, true, validateCaptured)
-		if scanErr != nil {
-			return false, scanErr
-		}
-		if truncated || !pageTrunc || batchCount == 0 {
-			return truncated, nil
-		}
-		curAfter = lastID
-	}
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, false, false, allowRequiresRLS, rlsCtx)
 }
 
 func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked bool) (bool, error) {
@@ -34134,12 +34074,12 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, admissionLocked, vectorMutationLocked, true, nil)
 }
 
-func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, validateCaptured func(CollectionMeta) error) (bool, error) {
+func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, rlsCtx *scanRLSContext) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, true, allowRequiresRLS, validateCaptured, fn)
+		return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, true, allowRequiresRLS, rlsCtx, fn)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -34178,9 +34118,68 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 	if catalog == nil {
 		return false, errCollectionNotFound
 	}
-	if validateCaptured != nil {
-		if err := validateCaptured(catalog.meta); err != nil {
-			return false, err
+	effectiveMax := maxDocuments
+	effectiveFn := fn
+	if rlsCtx != nil {
+		if rlsCtx.explicitBypass || c.privateStagingLease != nil {
+			rlsCtx.bypass = true
+		} else {
+			p, policy, bypass, rlsErr := c.resolveRLSPrincipalForMeta(rlsCtx.ctx, catalog.meta)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+			rlsCtx.p = p
+			rlsCtx.policy = policy
+			rlsCtx.bypass = bypass
+		}
+		if rlsCtx.bypass || !rlsCtx.policy.Enabled {
+			effectiveFn = func(rec DocumentRecord) (bool, error) {
+				if err := rlsCtx.ctx.Err(); err != nil {
+					return false, err
+				}
+				return fn(rec)
+			}
+		} else {
+			rlsCtx.docFormat = normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
+			if rlsCtx.docFormat == DocumentFormatTemplateV1 {
+				plannerOptions, planErr := collectionPlannerOptionsForDB(c.db, catalog.meta)
+				if planErr != nil {
+					return false, planErr
+				}
+				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
+				rlsCtx.mat = &StoredDocumentJSONMaterializer{
+					documentFormat:      DocumentFormatTemplateV1,
+					columnReconstructed: columnStoreCanReconstructDocument(catalog.meta),
+					templateResolver:    plannerOptions.templateResolver,
+				}
+			}
+			effectiveMax = maxCollectionInt
+			effectiveFn = func(rec DocumentRecord) (bool, error) {
+				if err := rlsCtx.ctx.Err(); err != nil {
+					return false, err
+				}
+				allowed, checkErr := c.checkRLSReadWithMaterializer(
+					rlsCtx.ctx,
+					rlsCtx.p,
+					rlsCtx.policy,
+					rlsCtx.docFormat,
+					rec.Document,
+					rlsCtx.mat,
+					&rlsCtx.rlsScratch,
+				)
+				if checkErr != nil {
+					return false, checkErr
+				}
+				if !allowed {
+					return true, nil
+				}
+				if rlsCtx.emitted >= rlsCtx.maxDocuments {
+					rlsCtx.truncated = true
+					return false, nil
+				}
+				rlsCtx.emitted++
+				return fn(rec)
+			}
 		}
 	} else if !allowRequiresRLS && c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
@@ -34199,7 +34198,7 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 	reconstructDocuments := columnStoreCanReconstructDocument(catalog.meta)
 	if reconstructDocuments {
 		if len(afterID) == 0 {
-			certified, preflightDiag, preflightRan, err := c.preflightMonotonicColumnReconstruction(snap, catalog, maxDocuments)
+			certified, preflightDiag, preflightRan, err := c.preflightMonotonicColumnReconstruction(snap, catalog, effectiveMax)
 			if err != nil {
 				return false, err
 			}
@@ -34212,11 +34211,19 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 			}
 			if certified {
 				scanStats.CertifiedMonotonicPath = true
-				return c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, maxDocuments, fn, &scanStats)
+				trunc, scanErr := c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, effectiveMax, effectiveFn, &scanStats)
+				if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+					return rlsCtx.truncated, scanErr
+				}
+				return trunc, scanErr
 			}
 		}
 		scanStats.GenericFallback = true
-		return c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, maxDocuments, fn, &scanStats)
+		trunc, scanErr := c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, effectiveMax, effectiveFn, &scanStats)
+		if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+			return rlsCtx.truncated, scanErr
+		}
+		return trunc, scanErr
 	}
 	truncated := false
 	scanned := 0
@@ -34225,7 +34232,7 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 			it.Next()
 			continue
 		}
-		if scanned >= maxDocuments {
+		if scanned >= effectiveMax {
 			truncated = true
 			break
 		}
@@ -34234,17 +34241,23 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 			Document: it.ValueCopy(nil),
 		}
 		scanned++
-		next, err := fn(record)
+		next, err := effectiveFn(record)
 		if err != nil {
 			return false, err
 		}
 		if !next {
+			if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+				return rlsCtx.truncated, nil
+			}
 			return false, nil
 		}
 		it.Next()
 	}
 	if err := it.Error(); err != nil {
 		return false, err
+	}
+	if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+		return rlsCtx.truncated, nil
 	}
 	return truncated, nil
 }

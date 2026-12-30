@@ -23,7 +23,7 @@ func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, docum
 	return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, documents, c.privateStagingLease != nil, nil, fn)
 }
 
-func (c *Collection) nativeScanDocumentsWithAccess(afterID []byte, maxDocuments int, documents, allowRequiresRLS bool, validateCaptured func(CollectionMeta) error, fn func(DocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+func (c *Collection) nativeScanDocumentsWithAccess(afterID []byte, maxDocuments int, documents, allowRequiresRLS bool, rlsCtx *scanRLSContext, fn func(DocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	if maxDocuments <= 0 {
 		return false, errors.New("collections: max documents must be positive")
 	}
@@ -41,11 +41,64 @@ func (c *Collection) nativeScanDocumentsWithAccess(afterID []byte, maxDocuments 
 		return false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
-	if validateCaptured != nil {
-		if err := validateCaptured(read.meta); err != nil {
-			return false, err
+	if rlsCtx != nil {
+		if rlsCtx.explicitBypass || c.privateStagingLease != nil {
+			rlsCtx.bypass = true
+		} else {
+			p, policy, bypass, rlsErr := c.resolveRLSPrincipalForMeta(rlsCtx.ctx, read.meta)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+			rlsCtx.p = p
+			rlsCtx.policy = policy
+			rlsCtx.bypass = bypass
 		}
-	} else if !allowRequiresRLS && c.RLSEnabled() {
+		if rlsCtx.bypass || !rlsCtx.policy.Enabled {
+			return read.scanDocuments(afterID, maxDocuments, documents, func(rec DocumentRecord) (bool, error) {
+				if err := rlsCtx.ctx.Err(); err != nil {
+					return false, err
+				}
+				return fn(rec)
+			})
+		}
+		rlsCtx.docFormat = normalizedDocumentFormat(read.meta.Options.DocumentFormat)
+		if rlsCtx.docFormat == DocumentFormatTemplateV1 {
+			rlsCtx.mat = &StoredDocumentJSONMaterializer{
+				documentFormat:      DocumentFormatTemplateV1,
+				columnReconstructed: columnStoreCanReconstructDocument(read.meta),
+				nativeRead:          read,
+				ownsNativeRead:      false,
+			}
+		}
+		_, scanErr := read.scanDocuments(afterID, maxCollectionInt, documents, func(rec DocumentRecord) (bool, error) {
+			if err := rlsCtx.ctx.Err(); err != nil {
+				return false, err
+			}
+			allowed, checkErr := c.checkRLSReadWithMaterializer(
+				rlsCtx.ctx,
+				rlsCtx.p,
+				rlsCtx.policy,
+				rlsCtx.docFormat,
+				rec.Document,
+				rlsCtx.mat,
+				&rlsCtx.rlsScratch,
+			)
+			if checkErr != nil {
+				return false, checkErr
+			}
+			if !allowed {
+				return true, nil
+			}
+			if rlsCtx.emitted >= rlsCtx.maxDocuments {
+				rlsCtx.truncated = true
+				return false, nil
+			}
+			rlsCtx.emitted++
+			return fn(rec)
+		})
+		return rlsCtx.truncated, scanErr
+	}
+	if !allowRequiresRLS && c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
 	return read.scanDocuments(afterID, maxDocuments, documents, fn)

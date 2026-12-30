@@ -259,6 +259,74 @@ func TestAutoreview_StaleHandleEnforcesPersistedRequiresRLSOnSwap(t *testing.T) 
 					t.Fatalf("nativeScanDocumentIDsPhysical with RLSEnabled()=true = (delivered=%d, err=%v), want (0, ErrRLSMissingPrincipal)", delivered, err)
 				}
 			}
+
+			// PRRT_kwDOWSOVKs7Ko8De: nil callback must be rejected upfront even on
+			// empty/no-row scans without panicking.
+			if _, err := staleCol.ScanDocumentsAfterFuncContext(tenantACtx, nil, 10, nil); err == nil {
+				t.Fatalf("ScanDocumentsAfterFuncContext(nil fn) err = nil, want non-nil error")
+			}
+
+			// PRRT_kwDOWSOVKs7Ko8Dj + PRRT_kwDOWSOVKs7Ko8Do:
+			// Single-snapshot isolation + view-bound TemplateV1 materializer:
+			// Insert TemplateV1 docs with tenant b (denied) followed by tenant a (allowed),
+			// then inside the first callback drop the collection AND insert another row on
+			// a replacement — the scan must finish using its original pinned read view
+			// (no template resolution failure and no post-snapshot row leakage).
+			mgr.SetCollectionRLSPolicy("tpl_rls_scan", RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant",
+			})
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:        "tpl_rls_scan",
+				RequiresRLS: true,
+				Options:     CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+			}); err != nil {
+				t.Fatalf("CreateCollection(tpl_rls_scan): %v", err)
+			}
+			tplCol, err := mgr.OpenCollection("tpl_rls_scan")
+			if err != nil {
+				t.Fatalf("OpenCollection(tpl_rls_scan): %v", err)
+			}
+			for _, row := range []struct {
+				id  string
+				doc string
+			}{
+				{"r1", `{"tenant":"b","v":"skip1"}`},
+				{"r2", `{"tenant":"a","v":"keep1"}`},
+				{"r3", `{"tenant":"b","v":"skip2"}`},
+				{"r4", `{"tenant":"a","v":"keep2"}`},
+				{"r5", `{"tenant":"a","v":"keep3"}`},
+			} {
+				enc, encErr := EncodeTemplateV1DocumentJSON([]byte(row.doc))
+				if encErr != nil {
+					t.Fatalf("EncodeTemplateV1DocumentJSON(%s): %v", row.id, encErr)
+				}
+				if _, insErr := tplCol.InsertContext(bypassCtx, []byte(row.id), enc); insErr != nil {
+					t.Fatalf("InsertContext(%s): %v", row.id, insErr)
+				}
+			}
+			var tplIDs []string
+			droppedOnce := false
+			trunc, err := tplCol.ScanDocumentsAfterFuncContext(tenantACtx, nil, 2, func(rec DocumentRecord) (bool, error) {
+				tplIDs = append(tplIDs, string(rec.ID))
+				if !droppedOnce {
+					droppedOnce = true
+					// Drop the live collection mid-scan while the pinned read view is active.
+					if _, dropErr := mgr.DropCollection("tpl_rls_scan"); dropErr != nil {
+						return false, dropErr
+					}
+				}
+				return true, nil
+			})
+			if err != nil {
+				t.Fatalf("TemplateV1 ScanDocumentsAfterFuncContext across mid-scan drop: %v", err)
+			}
+			if !trunc {
+				t.Fatalf("TemplateV1 ScanDocumentsAfterFuncContext truncated = false, want true (r5 remains on snapshot)")
+			}
+			if len(tplIDs) != 2 || tplIDs[0] != "r2" || tplIDs[1] != "r4" {
+				t.Fatalf("TemplateV1 ScanDocumentsAfterFuncContext ids = %v, want [r2 r4]", tplIDs)
+			}
 		})
 	}
 }

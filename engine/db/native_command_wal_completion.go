@@ -27,10 +27,31 @@ type NativeCommandWALSpareCompletion interface {
 // NativeCommandWALWaveMember describes one wave member's CommandWAL append
 // callback and optional pre-reserved barrier spare ticket for
 // NativeCommandWALWaveCompletion.RegisterNativeCommandWALWave.
+//
+// Intent and SharesGuard optionally enable the zero-copy vectored wave append
+// path when called through
+// NativeCommandWALVectoredWaveCompletion.RegisterNativeCommandWALWaveWithGuard
+// and every member in a wave (len >= 2) supplies a non-nil Intent and sets
+// SharesGuard = true. The wave-level acquireGuard callback is always invoked
+// strictly AFTER acquiring commandWALPublicOperationGate.RLock and
+// commandWALPublicPublishMu.Lock, preventing lock-order inversion and
+// eliminating ignored per-member callbacks by construction. Callers that use
+// RegisterNativeCommandWALWave, pass acquireGuard == nil, or leave any member's
+// Intent nil or SharesGuard false transparently retain the sequential
+// AppendFrame(false) path.
+//
+// RecordAssigned is optionally invoked on the vectored path once per assigned
+// member right after AppendNativeWaveParticipants returns assigned LSNs (with
+// the append error, if any) so callers can record accepted-prefix and receipt
+// state without re-entering AppendFrame. It is not called on the sequential
+// AppendFrame fallback path (where AppendFrame already owns receipt recording).
 type NativeCommandWALWaveMember struct {
-	Completion  NativeCommandWALCompletion
-	AppendFrame func(bool) (uint64, error)
-	Spare       rootpublication.AcceptedTicket
+	Completion     NativeCommandWALCompletion
+	AppendFrame    func(bool) (uint64, error)
+	Spare          rootpublication.AcceptedTicket
+	Intent         *CommandWALIntent
+	RecordAssigned func(CommandWALLSNRange, error) error
+	SharesGuard    bool
 }
 
 // NativeCommandWALWaveCompletion is an optional extension implemented by the
@@ -41,6 +62,13 @@ type NativeCommandWALWaveMember struct {
 // publish-mu then operation-gate in strict LIFO order after atomic cut install.
 type NativeCommandWALWaveCompletion interface {
 	RegisterNativeCommandWALWave(members []NativeCommandWALWaveMember) (assignedCount int, unlock func(), err error)
+}
+
+// NativeCommandWALVectoredWaveCompletion extends
+// NativeCommandWALWaveCompletion with a single wave-level staging-guard
+// acquisition callback for zero-copy vectored wave append.
+type NativeCommandWALVectoredWaveCompletion interface {
+	RegisterNativeCommandWALWaveWithGuard(members []NativeCommandWALWaveMember, acquireGuard func() (*CommandWALStagingGuardV1, error)) (assignedCount int, unlock func(), err error)
 }
 
 // NativeCommandWALTicketProvider optionally exposes the monotonic command-WAL

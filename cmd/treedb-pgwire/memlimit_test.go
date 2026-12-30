@@ -22,11 +22,17 @@ func TestResolveAutoGoMemLimitBytes(t *testing.T) {
 	}{
 		{name: "zero", ram: 0, want: 0},
 		{name: "negative", ram: -16 * GiB, want: 0},
-		{name: "400MiB_below_floor_threshold", ram: 400 * MiB, want: 240 * MiB},
-		{name: "512MiB_above_floor", ram: 512 * MiB, want: (512 * MiB / 100) * 60 + ((512*MiB)%100)*60/100},
-		{name: "1GiB", ram: 1 * GiB, want: (1 * GiB / 100) * 60 + ((1*GiB)%100)*60/100},
-		// 4 GiB * 60% = 2.4 GiB, clamped to 4 GiB - 2 GiB = 2 GiB headroom invariant.
-		{name: "4GiB_headroom_clamped", ram: 4 * GiB, want: 2 * GiB},
+		{name: "400MiB_below_floor_threshold", ram: 400 * MiB, want: 200 * MiB},
+		{name: "512MiB_small_host_50pct_matches_floor", ram: 512 * MiB, want: 256 * MiB},
+		{name: "1GiB_small_host_50pct", ram: 1 * GiB, want: 512 * MiB},
+		// Small hosts (<= 10 GiB) use 50% of RAM for extra OS/pagecache/GC headroom.
+		{name: "2GiB_small_host_50pct", ram: 2 * GiB, want: 1 * GiB},
+		{name: "4GiB_small_host_50pct", ram: 4 * GiB, want: 2 * GiB},
+		{name: "7.55GiB_c6a_xlarge_50pct", ram: (755 * GiB) / 100, want: (((755 * GiB) / 100) / 100) * 50 + ((((755 * GiB) / 100) % 100) * 50) / 100},
+		{name: "8GiB_small_host_50pct", ram: 8 * GiB, want: 4 * GiB},
+		{name: "10GiB_small_host_cutoff_50pct", ram: 10 * GiB, want: 5 * GiB},
+		// Large hosts (> 10 GiB) keep 60% unchanged.
+		{name: "12GiB_large_host_60pct", ram: 12 * GiB, want: (12 * GiB / 100) * 60 + ((12*GiB)%100)*60/100},
 		// 16 GiB * 60% = 9.6 GiB (leaves 6.4 GiB >= 2 GiB).
 		{name: "16GiB", ram: 16 * GiB, want: (16 * GiB / 100) * 60 + ((16*GiB)%100)*60/100},
 		// 32 GiB * 60% = 19.2 GiB.

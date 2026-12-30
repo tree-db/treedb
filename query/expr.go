@@ -3210,18 +3210,49 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			return StringBytesValue(dst), nil
 		}
+		if arena != nil {
+			// Compute exact mapped UTF-8 byte length first so non-ASCII LOWER/UPPER
+			// allocates directly from the budgeted arena without an uncharged
+			// temporary bytes.ToLower/ToUpper heap slice.
+			outLen := 0
+			for i := 0; i < len(v.Bytes); {
+				r, size := utf8.DecodeRune(v.Bytes[i:])
+				var mapped rune
+				if ce.fn == fnLower {
+					mapped = unicode.ToLower(r)
+				} else {
+					mapped = unicode.ToUpper(r)
+				}
+				n := utf8.RuneLen(mapped)
+				if n < 0 {
+					n = utf8.RuneLen(utf8.RuneError)
+				}
+				outLen += n
+				i += size
+			}
+			dst, err := arena.Alloc(outLen)
+			if err != nil {
+				return Value{}, err
+			}
+			pos := 0
+			for i := 0; i < len(v.Bytes); {
+				r, size := utf8.DecodeRune(v.Bytes[i:])
+				var mapped rune
+				if ce.fn == fnLower {
+					mapped = unicode.ToLower(r)
+				} else {
+					mapped = unicode.ToUpper(r)
+				}
+				pos += utf8.EncodeRune(dst[pos:], mapped)
+				i += size
+			}
+			return StringBytesValue(dst[:pos]), nil
+		}
 		var out []byte
 		if ce.fn == fnLower {
 			out = bytes.ToLower(v.Bytes)
 		} else {
 			out = bytes.ToUpper(v.Bytes)
-		}
-		if arena != nil {
-			cp, err := arena.CopyBytes(out)
-			if err != nil {
-				return Value{}, err
-			}
-			return StringBytesValue(cp), nil
 		}
 		return StringBytesValue(out), nil
 

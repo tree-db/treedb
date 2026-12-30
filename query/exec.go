@@ -2267,6 +2267,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 
 	var sharedMem atomic.Int64
 	var peakMem int64
+	var reclaimIdleRowArena func() bool
 	recordPeak := func(v int64) {
 		if v > peakMem {
 			peakMem = v
@@ -2280,10 +2281,15 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			sharedMem.Add(delta)
 			return nil
 		}
+		reclaimed := false
 		for {
 			prev := sharedMem.Load()
 			next := prev + delta
 			if maxMem > 0 && next > maxMem {
+				if !reclaimed && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+					reclaimed = true
+					continue
+				}
 				return ErrMemoryLimitExceeded
 			}
 			if sharedMem.CompareAndSwap(prev, next) {
@@ -2360,9 +2366,22 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	defer scratch.Release()
 	var docBufCharged int64
 	if useVisitor && maxMem > 0 {
-		scratch.RowArena.SetChargeMem(chargeShared)
+		scratch.RowArena.Release()
+		_ = scratch.RowArena.SetBudgetHooks(
+			func(delta int64) bool { return chargeShared(delta) == nil },
+			func(delta int64) { _ = chargeShared(-delta) },
+		)
+		reclaimIdleRowArena = func() bool {
+			if scratch.RowArena.hasEmptyRetainedChunk() {
+				scratch.RowArena.Release()
+				return true
+			}
+			return false
+		}
 		defer func() {
-			scratch.RowArena.ClearChargeMem()
+			reclaimIdleRowArena = nil
+			scratch.RowArena.Release()
+			_ = scratch.RowArena.SetBudgetHooks(nil, nil)
 			if docBufCharged > 0 {
 				_ = chargeShared(-docBufCharged)
 				docBufCharged = 0

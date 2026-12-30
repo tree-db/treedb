@@ -292,10 +292,34 @@ var (
 	swapBackupRLSRegistryMu sync.Mutex
 	swapBackupRLSRegistry   = make(map[swapBackupRLSKey][]*CollectionManager)
 
-	dbSwapBackupRLSMu    sync.RWMutex
-	dbSwapBackupRLS      = make(map[dbSwapBackupRLSNameKey]dbSwapBackupRLSEntry)
-	dbSwapBackupRLSCount atomic.Int64
+	dbSwapBackupRLSMu         sync.RWMutex
+	dbSwapBackupRLS           = make(map[dbSwapBackupRLSNameKey]dbSwapBackupRLSEntry)
+	dbSwapBackupRLSCloseHooks = make(map[*backenddb.DB]struct{})
+	dbSwapBackupRLSCount      atomic.Int64
 )
+
+func clearDBSwapBackupRLSPoliciesForDB(db *backenddb.DB) {
+	if db == nil {
+		return
+	}
+	dbSwapBackupRLSMu.Lock()
+	for k := range dbSwapBackupRLS {
+		if k.db == db {
+			delete(dbSwapBackupRLS, k)
+			dbSwapBackupRLSCount.Add(-1)
+		}
+	}
+	delete(dbSwapBackupRLSCloseHooks, db)
+	dbSwapBackupRLSMu.Unlock()
+
+	swapBackupRLSRegistryMu.Lock()
+	for k := range swapBackupRLSRegistry {
+		if k.db == db {
+			delete(swapBackupRLSRegistry, k)
+		}
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
 
 func setDBSwapBackupRLSPolicy(db *backenddb.DB, name string, incarnation uint64, policy RLSPolicy) {
 	if db == nil || name == "" || incarnation == 0 {
@@ -307,14 +331,41 @@ func setDBSwapBackupRLSPolicy(db *backenddb.DB, name string, incarnation uint64,
 	}
 	key := dbSwapBackupRLSNameKey{db: db, name: name}
 	dbSwapBackupRLSMu.Lock()
-	if _, existed := dbSwapBackupRLS[key]; !existed {
-		dbSwapBackupRLSCount.Add(1)
-	}
-	dbSwapBackupRLS[key] = dbSwapBackupRLSEntry{
-		incarnation: incarnation,
-		policy:      norm,
+	if _, registered := dbSwapBackupRLSCloseHooks[db]; registered {
+		if _, existed := dbSwapBackupRLS[key]; !existed {
+			dbSwapBackupRLSCount.Add(1)
+		}
+		dbSwapBackupRLS[key] = dbSwapBackupRLSEntry{
+			incarnation: incarnation,
+			policy:      norm,
+		}
+		dbSwapBackupRLSMu.Unlock()
+		return
 	}
 	dbSwapBackupRLSMu.Unlock()
+
+	// Register backend-lifetime cleanup atomically with inserting the first
+	// entry for db so closed backends never retain policies or closures while
+	// surviving managers sharing an open backend keep protection intact.
+	_, _ = db.RegisterCloseHookIfOpenAfter(func() bool {
+		dbSwapBackupRLSMu.Lock()
+		defer dbSwapBackupRLSMu.Unlock()
+		if _, existed := dbSwapBackupRLS[key]; !existed {
+			dbSwapBackupRLSCount.Add(1)
+		}
+		dbSwapBackupRLS[key] = dbSwapBackupRLSEntry{
+			incarnation: incarnation,
+			policy:      norm,
+		}
+		if _, registered := dbSwapBackupRLSCloseHooks[db]; registered {
+			return false
+		}
+		dbSwapBackupRLSCloseHooks[db] = struct{}{}
+		return true
+	}, func() error {
+		clearDBSwapBackupRLSPoliciesForDB(db)
+		return nil
+	})
 }
 
 func deleteDBSwapBackupRLSPolicy(db *backenddb.DB, name string, incarnation uint64) {

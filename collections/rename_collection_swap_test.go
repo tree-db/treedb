@@ -6382,6 +6382,29 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 					t.Fatalf("%s authorized Get on renamed backup = (%q, %v), want secret_a", pair.label, got, err)
 				}
 			}
+			// PRRT_kwDOWSOVKs7KbM30: adding and dropping a text index on the protected
+			// backup must preserve persisted RequiresRLS across close and reopen.
+			movedForText, err := mgr1.OpenCollection("cm_bak_moved")
+			if err != nil {
+				t.Fatalf("OpenCollection(cm_bak_moved) for text index: %v", err)
+			}
+			if _, _, err := movedForText.CreateTextIndex(TextIndexDefinition{
+				Name:     "txt_v",
+				Version:  TextIndexVersionV2,
+				Analyzer: TextAnalyzerSimple,
+				Fields:   []TextIndexField{{Field: "v"}},
+			}); err != nil {
+				t.Fatalf("CreateTextIndex on protected backup: %v", err)
+			}
+			if !movedForText.Meta().RequiresRLS {
+				t.Fatalf("CreateTextIndex cleared RequiresRLS on protected backup")
+			}
+			if _, err := movedForText.DropTextIndex("txt_v"); err != nil {
+				t.Fatalf("DropTextIndex on protected backup: %v", err)
+			}
+			if !movedForText.Meta().RequiresRLS {
+				t.Fatalf("DropTextIndex cleared RequiresRLS on protected backup")
+			}
 			// Reusing vacated name cm_bak must NOT inherit stale backup RLS.
 			if mgr1.CollectionRLSPolicy("cm_bak").Enabled || mgr2.CollectionRLSPolicy("cm_bak").Enabled {
 				t.Fatalf("vacated cm_bak retained stale RLS policy: mgr1=%+v mgr2=%+v", mgr1.CollectionRLSPolicy("cm_bak"), mgr2.CollectionRLSPolicy("cm_bak"))
@@ -6402,11 +6425,16 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 
 			_ = mgr2.Close()
 			closeFirst()
+			// PRRT_kwDOWSOVKs7KbM37: closing the backend DB must release its
+			// DB-scoped backup policy entries so closed backends never leak.
+			if _, leaked := lookupDBSwapBackupRLSPolicy(d, "cm_bak_moved"); leaked {
+				t.Fatalf("dbSwapBackupRLS retained entry for closed backend d")
+			}
 
 			// Reopen fresh DB with ZERO in-memory RLS policies configured:
 			// cm_bak_moved has persisted RequiresRLS=true and MUST stay closed
 			// until the opening manager installs an enabled RLS policy.
-			d2, mgrReopen, closeReopen := openMgr()
+			_, mgrReopen, closeReopen := openMgr()
 			defer closeReopen()
 			if _, err := mgrReopen.OpenCollection("cm_bak_moved"); !errors.Is(err, ErrCollectionNotFound) {
 				t.Fatalf("reopened mgr OpenCollection(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
@@ -6438,15 +6466,44 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			if err != nil || len(decWAL.Swaps) != 1 || !decWAL.Swaps[0].RequireBackupRLS {
 				t.Fatalf("DecodeCatalogSwapCollectionsPayload = (%+v, %v), want RequireBackupRLS=true", decWAL, err)
 			}
-			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
-				Name:    "cm_repl2",
-				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
-			}); err != nil {
-				t.Fatalf("CreateCollection cm_repl2: %v", err)
+			// End-to-end Command-WAL replay with RequireBackupRLS=true:
+			// recovered unfenced backup must stay closed until an enabled RLS policy is installed.
+			walDir := t.TempDir()
+			walDB1, err := backenddb.Open(backenddb.Options{
+				Dir:        walDir,
+				Durability: backenddb.DurabilityDurable,
+			})
+			if err != nil {
+				t.Fatalf("backenddb.Open walDir: %v", err)
+			}
+			walMgr1 := NewCollectionManager(walDB1)
+			for _, cname := range []string{"wal_t", "wal_r"} {
+				if _, err := walMgr1.CreateCollection(&CollectionMeta{
+					Name:    cname,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", cname, err)
+				}
+			}
+			walColT, err := walMgr1.OpenCollection("wal_t")
+			if err != nil {
+				t.Fatalf("OpenCollection wal_t: %v", err)
+			}
+			if _, err := walColT.Insert([]byte("s1"), []byte(`{"tenant":"ta","secret":"wal_secret"}`)); err != nil {
+				t.Fatalf("Insert wal_t s1: %v", err)
+			}
+			if err := walMgr1.Close(); err != nil {
+				t.Fatalf("walMgr1.Close: %v", err)
+			}
+			if err := walDB1.Close(); err != nil {
+				t.Fatalf("walDB1.Close: %v", err)
+			}
+			if err := saveCollectionCommandWALFormat(walDir); err != nil {
+				t.Fatalf("saveCollectionCommandWALFormat: %v", err)
 			}
 			replayEnvPayload, err := commitlog.EncodeCatalogSwapCollectionsPayload([]commitlog.CatalogSwapCollectionEntry{{
-				Target:                    "cm_target",
-				Replacement:               "cm_repl2",
+				Target:                    "wal_t",
+				Replacement:               "wal_r",
 				Backup:                    "cm_wal_replayed_bak",
 				AllocateBackupIncarnation: true,
 				RequireBackupRLS:          true,
@@ -6454,16 +6511,24 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			if err != nil {
 				t.Fatalf("encode replay swap: %v", err)
 			}
-			if err := replayCatalogSwapCollectionsCommandWAL(d2, commitlog.CommandEnvelope{
-				Kind:          commitlog.CommandKindCatalogSwapCollections,
-				Scope:         commitlog.CommandScopeCatalog,
-				PayloadFormat: commitlog.PayloadFormatCatalogSwapCollectionsV1,
-				Payload:       replayEnvPayload,
-			}); err != nil {
-				t.Fatalf("replayCatalogSwapCollectionsCommandWAL: %v", err)
-			}
-			if _, err := mgrReopen.OpenCollection("cm_wal_replayed_bak"); !errors.Is(err, ErrCollectionNotFound) {
+			writeCollectionCommandWALFrame(t, walDir, 1, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, replayEnvPayload)
+			walDB2 := openCollectionCommandWALDB(t, walDir)
+			defer func() { _ = walDB2.Close() }()
+			walMgr2 := NewCollectionManager(walDB2)
+			defer func() { _ = walMgr2.Close() }()
+			if _, err := walMgr2.OpenCollection("cm_wal_replayed_bak"); !errors.Is(err, ErrCollectionNotFound) {
 				t.Fatalf("WAL-replayed protected backup OpenCollection without RLS err = %v, want ErrCollectionNotFound", err)
+			}
+			walMgr2.SetCollectionRLSPolicy("cm_wal_replayed_bak", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			walBakCol, err := walMgr2.OpenCollection("cm_wal_replayed_bak")
+			if err != nil {
+				t.Fatalf("WAL-replayed backup OpenCollection after SetCollectionRLSPolicy: %v", err)
+			}
+			if _, err := walBakCol.GetContext(ctxB, []byte("s1")); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("WAL-replayed backup cross-tenant GetContext(tb, s1) err = %v, want ErrNotFound", err)
+			}
+			if got, err := walBakCol.GetContext(ctxA, []byte("s1")); err != nil || !bytes.Contains(got, []byte("wal_secret")) {
+				t.Fatalf("WAL-replayed backup authorized GetContext(ta, s1) = (%q, %v), want wal_secret", got, err)
 			}
 		})
 	}

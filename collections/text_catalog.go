@@ -322,6 +322,7 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
 		Name:           baseMeta.Name,
 		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
 		Options:        baseMeta.Options,
 		Indexes:        baseMeta.Indexes,
 		VectorIndexes:  baseMeta.VectorIndexes,
@@ -480,6 +481,7 @@ func addTextIndexToCollectionMeta(meta CollectionMeta, def TextIndexDefinition) 
 	candidate := CollectionMeta{
 		Name:           meta.Name,
 		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
 		Options:        meta.Options,
 		Indexes:        append([]IndexDefinition(nil), meta.Indexes...),
 		VectorIndexes:  copyVectorIndexDefinitions(meta.VectorIndexes),

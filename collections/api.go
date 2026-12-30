@@ -5405,6 +5405,9 @@ func (m *CollectionManager) CreateCollectionWithStatus(meta CollectionMeta) (*Co
 // normal collection catalog executor while covering a command-WAL frame that
 // was already appended by a deterministic apply layer.
 func (m *CollectionManager) CreateCollectionWithCommandWALIntent(meta CollectionMeta, commandWALIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+	if meta.PrivateStaging {
+		return nil, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.initializationError != nil {
 		return nil, m.initializationError
 	}
@@ -5444,6 +5447,9 @@ func (m *CollectionManager) CreateCollectionWithPreparedCommandWALIntentStatus(m
 // status-returning form of CreateCollectionWithPreparedCommandWALIntent with an
 // extra publish preflight composed after the existing-schema no-op check.
 func (m *CollectionManager) CreateCollectionWithPreparedCommandWALIntentStatusAndPreflight(meta CollectionMeta, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight) (*CollectionMeta, bool, error) {
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.initializationError != nil {
 		return nil, false, m.initializationError
 	}

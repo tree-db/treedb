@@ -5702,3 +5702,38 @@ func TestSwapCollections_AmbiguousNoInstall_RestoresBackupRLSPolicyByToken(t *te
 		})
 	}
 }
+
+func TestCreateCollectionWithCommandWALWrappers_RejectPrivateStaging(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			meta := CollectionMeta{
+				Name:           "priv_bypass_" + mode,
+				PrivateStaging: true,
+				Options:        CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}
+			if _, err := mgr.CreateCollectionWithCommandWALIntent(meta, nil); err == nil {
+				t.Fatalf("CreateCollectionWithCommandWALIntent accepted PrivateStaging=true")
+			}
+			callbackCalled := false
+			if _, _, err := mgr.CreateCollectionWithPreparedCommandWALIntentStatusAndPreflight(meta, func() (*backenddb.CommandWALIntent, error) {
+				callbackCalled = true
+				return nil, nil
+			}, nil); err == nil {
+				t.Fatalf("CreateCollectionWithPreparedCommandWALIntentStatusAndPreflight accepted PrivateStaging=true")
+			}
+			if callbackCalled {
+				t.Fatalf("prepare callback must not run when PrivateStaging=true is rejected")
+			}
+			if _, err := mgr.OpenCollection(meta.Name); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("rejected PrivateStaging collection %q unexpectedly exists: err=%v", meta.Name, err)
+			}
+		})
+	}
+}

@@ -1384,6 +1384,7 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 		c.txStagedCreateRefs = nil
 		c.txStagedSerial = nil
 		c.txTypeBindings = nil
+		c.txTypeSnapshots = nil
 		c.txCompressionProfilesTx = nil
 		c.txCompressionProfiles = nil
 		c.txConstraintMode = nil
@@ -1612,6 +1613,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txStagedCreateRefs:      cloneStringSet(c.txStagedCreateRefs),
 			txStagedSerial:          cloneStagedSerialMap(c.txStagedSerial),
 			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
+			txTypeSnapshots:         cloneTxTypeSnapshots(c.txTypeSnapshots),
 			txCompressionProfilesTx: c.txCompressionProfilesTx,
 			txCompressionProfiles:   cloneCompressionProfiles(c.txCompressionProfiles),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
@@ -1664,6 +1666,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.txStagedCreateRefs = restoredRefs
 				c.txStagedSerial = cloneStagedSerialMap(c.savepoints[i].txStagedSerial)
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
+				c.txTypeSnapshots = cloneTxTypeSnapshots(c.savepoints[i].txTypeSnapshots)
 				c.txCompressionProfilesTx = c.savepoints[i].txCompressionProfilesTx
 				c.txCompressionProfiles = cloneCompressionProfiles(c.savepoints[i].txCompressionProfiles)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)

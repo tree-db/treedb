@@ -3148,3 +3148,59 @@ func TestDocAlter_SameTxDropCreateTemplateV1BackfillPKJoinReadsDoc(t *testing.T)
 		t.Fatalf("tx.Commit: %v", err)
 	}
 }
+
+func TestDocAlter_RejectsCommitWhenBackfillDomainReplacedConcurrently(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine string
+	}{
+		{name: "document", engine: "ENGINE = document WITH (document_format = 'json')"},
+		{name: "row", engine: "ENGINE = row"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db, cleanup := openDocAlterTestDB(t, false)
+			defer cleanup()
+			ctx := context.Background()
+
+			domName := "dom_replace_" + tc.name
+			tblName := "tbl_dom_replace_" + tc.name
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE DOMAIN %s AS INT DEFAULT 1 CHECK (VALUE > 0)`, domName)); err != nil {
+				t.Fatalf("CREATE DOMAIN initial: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY) %s`, tblName, tc.engine)); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id) VALUES (1)`, tblName)); err != nil {
+				t.Fatalf("INSERT seed: %v", err)
+			}
+
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN v %s`, tblName, domName)); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER TABLE ADD COLUMN: %v", err)
+			}
+
+			// Concurrent connection drops and recreates the domain with a stricter
+			// constraint (VALUE > 1) before tx commits its backfilled value of 1.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`DROP DOMAIN %s`, domName)); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("concurrent DROP DOMAIN: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE DOMAIN %s AS INT DEFAULT 2 CHECK (VALUE > 1)`, domName)); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("concurrent CREATE DOMAIN stricter: %v", err)
+			}
+
+			err = tx.Commit()
+			if err == nil {
+				t.Fatalf("expected tx.Commit to fail when domain %q was replaced concurrently, got nil", domName)
+			}
+			if !errors.Is(err, collections.ErrTxnConflict) {
+				t.Fatalf("tx.Commit err = %v, want ErrTxnConflict", err)
+			}
+		})
+	}
+}

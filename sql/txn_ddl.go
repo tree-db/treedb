@@ -714,6 +714,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 		c.txTypeBindings = make(map[string]map[string]string)
 	}
 	c.txTypeBindings[stmt.Name] = nil
+	if c.txTypeSnapshots != nil {
+		delete(c.txTypeSnapshots, stmt.Name)
+	}
 	return driver.RowsAffected(0), nil
 }
 
@@ -954,13 +957,17 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return nil, fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnTypeWithMgr(c.connector.mgr, colDef)
+	mc, colUT, isUserType, err := resolveSQLColumnTypeWithMgr(c.connector.mgr, colDef)
 	if err != nil {
 		return nil, err
 	}
-	colUT, isUserType, uErr := lookupUserTypeForColumnDef(c.connector.mgr, colDef)
-	if uErr != nil {
-		return nil, uErr
+	var colUTFingerprint []byte
+	if isUserType && colUT != nil {
+		var fpErr error
+		colUTFingerprint, fpErr = userTypeDefinitionFingerprint(colUT)
+		if fpErr != nil {
+			return nil, fpErr
+		}
 	}
 	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 		return nil, fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
@@ -1097,6 +1104,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					c.txTypeBindings[stmt.Table] = cp
 				}
 				c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
+				if len(colUTFingerprint) > 0 {
+					if c.txTypeSnapshots == nil {
+						c.txTypeSnapshots = make(map[string]map[string][]byte)
+					}
+					if c.txTypeSnapshots[stmt.Table] == nil {
+						c.txTypeSnapshots[stmt.Table] = make(map[string][]byte)
+					}
+					c.txTypeSnapshots[stmt.Table][colDef.Name] = bytes.Clone(colUTFingerprint)
+				}
 			}
 			return driver.RowsAffected(0), nil
 		}
@@ -1270,6 +1286,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			c.txTypeBindings[stmt.Table] = cp
 		}
 		c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
+		if len(colUTFingerprint) > 0 {
+			if c.txTypeSnapshots == nil {
+				c.txTypeSnapshots = make(map[string]map[string][]byte)
+			}
+			if c.txTypeSnapshots[stmt.Table] == nil {
+				c.txTypeSnapshots[stmt.Table] = make(map[string][]byte)
+			}
+			c.txTypeSnapshots[stmt.Table][colDef.Name] = bytes.Clone(colUTFingerprint)
+		}
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -1881,6 +1906,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedCreateRefs := c.detachTxStagedCreateRefs(tx)
 	stagedSerial := c.txStagedSerial
 	typeBindings := c.txTypeBindings
+	typeSnapshots := c.txTypeSnapshots
 	var compressionProfiles map[string]collections.CompressionBalanceProfile
 	if c.txCompressionProfilesTx == tx {
 		compressionProfiles = c.txCompressionProfiles
@@ -1925,7 +1951,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, compressionProfiles, stagedTemplateJSON)
+	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, typeSnapshots, compressionProfiles, stagedTemplateJSON)
 	c.applySessionUndoSlice(sessionUndo, err == nil || backenddb.CommitPublicationAccepted(err))
 	return err
 }
@@ -1938,6 +1964,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	stagedCreateRefs map[string]struct{},
 	stagedSerial map[string]map[string]int64,
 	typeBindings map[string]map[string]string,
+	typeSnapshots map[string]map[string][]byte,
 	compressionProfiles map[string]collections.CompressionBalanceProfile,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) (retErr error) {
@@ -2038,6 +2065,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
+		_ = tx.Abort()
+		return err
+	}
+	if err := validateReferencedUserTypeSnapshotsMatch(mgr, typeBindings, typeSnapshots, droppedSet); err != nil {
 		releaseStagedRefs()
 		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()

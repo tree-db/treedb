@@ -3238,11 +3238,64 @@ func (w *radixPhase1Worker) releaseDictHashScratch() {
 	w.dictCurGen = 0
 }
 
+const (
+	radixL1StageWords16K = 16384 // 128 KiB (32 * 128 * 4 uint64)
+	radixL1StageWords32K = 32768 // 256 KiB (32 * 256 * 4 uint64)
+	radixL1StageWords40K = 40960 // 320 KiB (32 * 256 * 5 uint64)
+)
+
+var (
+	radixL1Stage16KPool sync.Pool
+	radixL1Stage32KPool sync.Pool
+	radixL1Stage40KPool sync.Pool
+)
+
+func acquireRadixL1StageWords(needWords int) []uint64 {
+	switch needWords {
+	case radixL1StageWords16K:
+		if v := radixL1Stage16KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords16K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords16K]uint64)[:]
+	case radixL1StageWords32K:
+		if v := radixL1Stage32KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords32K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords32K]uint64)[:]
+	case radixL1StageWords40K:
+		if v := radixL1Stage40KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords40K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords40K]uint64)[:]
+	}
+	return make([]uint64, needWords)
+}
+
+func releaseRadixL1StageWords(s []uint64) {
+	switch cap(s) {
+	case radixL1StageWords16K:
+		arr := (*[radixL1StageWords16K]uint64)(s[:radixL1StageWords16K])
+		radixL1Stage16KPool.Put(arr)
+	case radixL1StageWords32K:
+		arr := (*[radixL1StageWords32K]uint64)(s[:radixL1StageWords32K])
+		radixL1Stage32KPool.Put(arr)
+	case radixL1StageWords40K:
+		arr := (*[radixL1StageWords40K]uint64)(s[:radixL1StageWords40K])
+		radixL1Stage40KPool.Put(arr)
+	}
+}
+
 func (w *radixPhase1Worker) releaseL1StageScratch() {
 	if w == nil {
 		return
 	}
-	w.l1StageWords = nil
+	if w.l1StageWords != nil {
+		releaseRadixL1StageWords(w.l1StageWords)
+		w.l1StageWords = nil
+	}
 	if w.l1StageMem > 0 {
 		n := w.l1StageMem
 		w.l1StageMem = 0
@@ -3322,7 +3375,11 @@ func (w *radixPhase1Worker) tryEnsureL1StageWords(needWords int, store *radixSpi
 	if !w.tryReserveL1StageDelta(wantBytes, store) {
 		return false
 	}
-	w.l1StageWords = make([]uint64, needWords)
+	old := w.l1StageWords
+	w.l1StageWords = acquireRadixL1StageWords(needWords)
+	if old != nil {
+		releaseRadixL1StageWords(old)
+	}
 	if oldMem > 0 {
 		w.releaseL1StageDelta(oldMem)
 	}

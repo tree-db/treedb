@@ -270,10 +270,10 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{basis: b.snapshot, budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{basis: b.snapshot, budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.basis, w.budget = nil, nil
+		w.basis, w.budget, w.reclaimCache = nil, nil, nil
 		lease.Close()
 	}()
 	return b.readNativePhysicalLeafWithWorkspace(cache, &w, provider, ptr, dst)
@@ -584,10 +584,10 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.budget = nil
+		w.budget, w.reclaimCache = nil, nil
 		inspectLease.Close()
 	}()
 	return b.readNativeValueWithWorkspace(cache, &w, provider, ptr, dst, useDst, admitOutput)
@@ -1002,10 +1002,10 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 	if err != nil {
 		return nil, false, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, reclaimCache: cache, limits: limits}
 	defer func() {
 		w.closeValueScratch()
-		w.budget = nil
+		w.budget, w.reclaimCache = nil, nil
 		inspectLease.Close()
 	}()
 	return b.readNativeGroupedValueWithWorkspaceAndPin(cache, &w, provider, f, ptr, checkShape, admitDetached, dst)

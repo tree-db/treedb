@@ -2350,11 +2350,11 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublicationWithReclaimer(latest ba
 			}
 			next, replacement, err := prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary, 1, nil, false, alloc)
 			if err != nil {
-				return backenddb.NativeFinalizedPublication{State: next}, err
+				return nativeFinalizedPublication(next), err
 			}
 			if !next.noPendingTyped {
 				if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-					return backenddb.NativeFinalizedPublication{State: next}, err
+					return nativeFinalizedPublication(next), err
 				}
 			}
 			(nativeCollectionLifetime{}).Retain(replacement)
@@ -2389,11 +2389,11 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublicationWithReclaimer(latest ba
 		next, err = prepareNativeCollectionChangesWithAllocator(base, changes[:count], nil, p.reportProjectedGeneration, alloc)
 	}
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{State: next}, err
+		return nativeFinalizedPublication(next), err
 	}
 	if !next.noPendingTyped {
 		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-			return backenddb.NativeFinalizedPublication{State: next}, err
+			return nativeFinalizedPublication(next), err
 		}
 	}
 	if next.preparation != nil && len(next.preparation.ownedCollections) == count {

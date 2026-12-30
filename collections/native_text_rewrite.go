@@ -82,7 +82,7 @@ func (p *nativeTextRewritePublication) PrepareNativePublication(latest backenddb
 		(nativeCollectionLifetime{}).Retain(c)
 		p.custody.adoptCollection(c)
 	}
-	return backenddb.NativeFinalizedPublication{State: next}, err
+	return nativeFinalizedPublication(next), err
 }
 
 func (c *Collection) nativeRewriteTextIndex(ctx context.Context, indexName string, run textV2RewriteRunOptions) (stats TextIndexRewriteStats, before TextIndexStorageStats, reason string, resultErr error) {

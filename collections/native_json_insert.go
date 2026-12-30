@@ -1293,7 +1293,16 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 			unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 		}
 	}()
-	if runParallel != nil && count == 2 && maxEntries >= 512 {
+	useTwoPhase := false
+	if memtable.COWBulkParallelEnabled() && runParallel != nil && count == 2 && maxEntries >= 512 {
+		for i := 0; i < count; i++ {
+			if oldDomains[i] != nil && oldDomains[i].pending != nil && changes[i].prebuiltPrimary == nil && len(changes[i].entries) >= 256 && nativeMutationsNonTombstone(changes[i].entries) {
+				useTwoPhase = true
+				break
+			}
+		}
+	}
+	if useTwoPhase {
 		// Two-phase fan-out for large 2-collection waves (e.g. accounts + transfers):
 		// Phase 1 overlaps both collection sorts/dup-checks with sibling journal prep
 		// and joins, leaving s.stepBInOuter == false.
@@ -2037,14 +2046,30 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, base.noPendingTyped)
 	}
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{State: next}, err
+		return nativeFinalizedPublication(next), err
 	}
 	if !next.noPendingTyped {
 		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-			return backenddb.NativeFinalizedPublication{State: next}, err
+			return nativeFinalizedPublication(next), err
 		}
 	}
-	return backenddb.NativeFinalizedPublication{State: next}, nil
+	return nativeFinalizedPublication(next), nil
+}
+
+func nativeFinalizedPublication(next *nativeEngineVersion) backenddb.NativeFinalizedPublication {
+	if next == nil {
+		return backenddb.NativeFinalizedPublication{}
+	}
+	return backenddb.NativeFinalizedPublication{State: next}
+}
+
+func nativeMutationsNonTombstone(entries []memtable.COWMutation) bool {
+	for i := range entries {
+		if entries[i].Remove {
+			return false
+		}
+	}
+	return true
 }
 
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {

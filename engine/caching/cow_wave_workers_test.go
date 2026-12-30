@@ -799,9 +799,10 @@ func TestCOWWaveWorkerPoolConcurrentReleaseIdleJoinsInFlightReclaim(t *testing.T
 	c.waveWorkersReclaiming.Add(1)
 	c.waveWorkers.Store(nil)
 
+	gen := c.reclaimGen()
 	resultCh := make(chan bool, 1)
 	go func() {
-		resultCh <- c.releaseIdleWaveWorkers()
+		resultCh <- c.releaseIdleWaveWorkersSince(gen)
 	}()
 
 	select {
@@ -1350,20 +1351,76 @@ func TestCOWTxnOpenReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 		t.Fatal("expected spawned wave workers")
 	}
 
-	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
-	workersCharge := cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
-	used := cache.cow.budget.Stats().ReservedBytes
-	txnCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnState{})))
-	freeBefore := maxInFlight - used
-	if freeBefore <= txnCharge+workersCharge {
-		t.Fatalf("unexpectedly tight fixture budget: free=%d txn=%d workers=%d", freeBefore, txnCharge, workersCharge)
+	// Warm journal before measuring free headroom so ensureTxnJournal() does
+	// not consume the constrained budget before acquireExternalResizableValue.
+	cache.cow.writerMu.Lock()
+	if err := cache.cow.ensureTxnJournal(); err != nil {
+		cache.cow.writerMu.Unlock()
+		t.Fatalf("ensureTxnJournal: %v", err)
 	}
-	// Size cowTxnState+extraCharge to (freeBefore + workersCharge/2): fails
-	// with ErrCOWCapacity on attempt 1 while idle workers hold workersLease,
-	// triggers releaseIdleWaveWorkers(), and succeeds on retry inside cow_txn.go:95.
-	extraCharge := freeBefore - txnCharge + (workersCharge / 2)
+	cache.cow.writerMu.Unlock()
+
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	poolCharge := cowWaveWorkerPoolStructCharge()
+	workersCharge := cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
+	txnCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnState{})))
+
+	// Fill headroom down to just below txnCharge (in bounded chunks to avoid
+	// 1.5% large-lease rounding shock) so acquireExternalResizableValue(txnCharge)
+	// fails on attempt 1 while idle workers hold poolLease+workersLease, triggers
+	// releaseIdleWaveWorkers(), and leaves nearly all reclaimed headroom for
+	// snapshot + deferred batch init inside initOwnedCOWTxnWithOptions.
+	var fillers []memtable.COWExternalLease
+	defer func() {
+		for i := range fillers {
+			fillers[i].Close()
+		}
+	}()
+	targetFree := txnCharge - 1
+	for {
+		used := cache.cow.budget.Stats().ReservedBytes
+		if used >= maxInFlight {
+			break
+		}
+		free := maxInFlight - used
+		if free <= targetFree {
+			break
+		}
+		want := free - targetFree
+		if want > 1<<20 {
+			want = 1 << 20
+		}
+		if want > 1024 {
+			// Leave slack for COWAllocationCharge rounding.
+			want -= want / 16
+		}
+		if want == 0 {
+			break
+		}
+		fl, ferr := cache.cow.budget.AcquireExternalValue(want)
+		if ferr != nil {
+			if want <= 256 {
+				break
+			}
+			want = 256
+			fl, ferr = cache.cow.budget.AcquireExternalValue(want)
+			if ferr != nil {
+				break
+			}
+		}
+		fillers = append(fillers, fl)
+	}
+
+	used := cache.cow.budget.Stats().ReservedBytes
+	freeBefore := maxInFlight - used
 	var tx ConditionalTxn
-	_ = cache.initOwnedCOWTxnWithOptions(&tx, cache.cow.txnOwner, false, nil, extraCharge, false, nil, nil)
+	if err := cache.initOwnedCOWTxnWithOptions(&tx, cache.cow.txnOwner, false, nil, 0, true, nil, nil); err != nil {
+		t.Fatalf("initOwnedCOWTxnWithOptions failed after reclaim: %v (freeBefore=%d txn=%d pool=%d workers=%d)", err, freeBefore, txnCharge, poolCharge, workersCharge)
+	}
+	if tx.closed || tx.cow == nil {
+		_ = tx.Close()
+		t.Fatal("expected open COW txn after reclaim")
+	}
 	_ = tx.Close()
 	if p := cache.cow.waveWorkers.Load(); p != nil {
 		t.Fatalf("expected idle workers reclaimed during initOwnedCOWTxnWithOptions, got %+v", p)

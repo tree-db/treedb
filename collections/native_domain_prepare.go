@@ -44,12 +44,17 @@ func validateNativeDomainPrepareArgs(base *nativeDomainState, name string, baseR
 }
 
 func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
+	return prepareNativeDomainRootParallel(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk, nil)
+}
+
+func prepareNativeDomainRootParallel(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, runParallel func(tasks, work int, fn func(int))) (*memtable.COWRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, err
 	}
 	prepareOpts := memtable.COWPrepareOptions{
 		KnownBrandNewKeys: knownBrandNewKeys,
 		PrebuiltBulk:      prebuiltBulk,
+		RunParallel:       runParallel,
 	}
 	reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
 	if base != nil && base.pending != nil {
@@ -68,6 +73,13 @@ func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, int
 		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			if writer != nil {
+				retirement := writer.Close()
+				writer = nil
+				retirement.Drain()
+			}
+		}()
 		var prepared *memtable.COWPrepared
 		if reportProjection {
 			prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
@@ -75,16 +87,10 @@ func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, int
 			prepared, err = writer.Prepare(entries, prepareOpts)
 		}
 		if err != nil {
-			retirement := writer.Close()
-			writer = nil
-			retirement.Drain()
 			return nil, err
 		}
 		root := prepared.Publish()
 		prepared = nil
-		retirement := writer.Close()
-		writer = nil
-		retirement.Drain()
 		return root, nil
 	}
 	var gen uint64
@@ -302,7 +308,7 @@ func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, n
 	// its writer first so temporary preparation peak bytes are shed before
 	// admitting domain metadata. Release+Drain on metadata refusal drops the
 	// private generation refcount to 0 and refunds 100% of its bytes.
-	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	root, err := prepareNativeDomainRootParallel(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk, runParallel)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -14,6 +14,12 @@ const (
 	cowBulkParallelMinChunk   = 64
 )
 
+// COWBulkParallelEnabled reports whether parallel prebuilt bulk encoding is
+// supported in this build configuration.
+func COWBulkParallelEnabled() bool {
+	return bytesToStringZeroCopy
+}
+
 // BuildCOWPrebuiltBulkParallel encodes sorted non-delete entries into immutable
 // key/value arenas and builds the run Bloom filter in parallel across
 // runParallel when len(entries) >= cowBulkParallelMinEntries. Callers must

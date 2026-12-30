@@ -122,6 +122,7 @@ func TestW13_4_PrepareCombinedNativePrimaryUpdates_SingleAndMultiCollectionNoAli
 					t.Fatalf("wave %d prepareCombinedNativePrimaryUpdates: %v", wave, err)
 				}
 				next := pub.State.(*nativeEngineVersion)
+				next.CommitDeferredRoots()
 				// Verify previous wave's version was NOT mutated by pooled buffer reuse!
 				if prevNext != nil {
 					prevColA, _ := prevNext.names.Get(metas[0].Name)

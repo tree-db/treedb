@@ -168,6 +168,10 @@ func w28NewParallelPub(
 
 func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) {
 	t.Run("above_threshold_dispatches_parallel_step_b", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			prev := runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prev)
+		}
 		baseGoroutines := runtime.NumGoroutine()
 		cache, backend := nativeBridgeFixture(t, true)
 		w10_5_SeedSemanticRoot(t, cache, backend)
@@ -307,6 +311,10 @@ func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) 
 }
 
 func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
 	cache, backend := nativeBridgeFixture(t, true)
 	w10_5_SeedSemanticRoot(t, cache, backend)
 	if err := cache.joinSemanticCleanupFrontier(); err != nil {
@@ -417,6 +425,10 @@ func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testi
 }
 
 func TestNativeCOWFlatCombiner_ParallelRetryWaitsForPendingStateRefund(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
 	cache, backend := nativeBridgeFixture(t, true)
 	w10_5_SeedSemanticRoot(t, cache, backend)
 	if err := cache.joinSemanticCleanupFrontier(); err != nil {
@@ -532,6 +544,10 @@ func TestNativeCOWFlatCombiner_ParallelRetryWaitsForPendingStateRefund(t *testin
 }
 
 func TestNativeCOWFlatCombiner_ParallelCapacityNilStateRetriesSerially(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
 	cache, backend := nativeBridgeFixture(t, true)
 	w10_5_SeedSemanticRoot(t, cache, backend)
 	if err := cache.joinSemanticCleanupFrontier(); err != nil {
@@ -692,6 +708,10 @@ var _ backenddb.NativeDeferredRootPublisher = (*w28DeferredSemanticState)(nil)
 
 func TestNativeCOWFlatCombiner_DeferredRootsUnchangedOnPreLSNFailure(t *testing.T) {
 	t.Run("happy_path_commits_deferred_roots", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			prev := runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prev)
+		}
 		cache, backend := nativeBridgeFixture(t, true)
 		defer func() { _ = cache.Close() }()
 		w10_5_SeedSemanticRoot(t, cache, backend)
@@ -757,6 +777,10 @@ func TestNativeCOWFlatCombiner_DeferredRootsUnchangedOnPreLSNFailure(t *testing.
 	})
 
 	t.Run("zero_assignment_failure_cancels_without_commit", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			prev := runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prev)
+		}
 		cache, backend := nativeBridgeFixture(t, true)
 		defer func() { _ = cache.Close() }()
 		w10_5_SeedSemanticRoot(t, cache, backend)
@@ -829,6 +853,10 @@ func TestNativeCOWFlatCombiner_DeferredRootsUnchangedOnPreLSNFailure(t *testing.
 }
 
 func TestNativeCOWFlatCombiner_ParallelCapacityFallbackWaitsForRefundBeforeStandalone(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
 	cache, backend := nativeBridgeFixture(t, true)
 	defer func() { _ = cache.Close() }()
 	w10_5_SeedSemanticRoot(t, cache, backend)

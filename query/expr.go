@@ -1640,7 +1640,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		// Inner extraction resolves to NULL; short-circuit before evaluating outer path.
 		return NullValue(), true, nil
 	}
-	if len(suffix) == 0 && (cur.Type == bsoncore.TypeNull || cur.Type == bsoncore.TypeUndefined) {
+	if len(suffix) == 0 && cur.Type == bsoncore.TypeNull {
 		return NullValue(), true, nil
 	}
 	if len(suffix) > 0 {
@@ -1670,7 +1670,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 	}
 	if len(outerPath) > 0 && strings.HasPrefix(outerPath[0], "$") {
 		switch cur.Type {
-		case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull, bsoncore.TypeUndefined:
+		case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
 		default:
 			v, err := extractRawBSONScalarExtJSON(cur, outerPath, arena)
 			return v, true, err

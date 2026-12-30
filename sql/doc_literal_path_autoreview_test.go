@@ -6149,6 +6149,7 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			{Key: "id", Value: int64(1)},
 			{Key: "when", Value: bson.DateTime(dtMs)},
 			{Key: "[0]", Value: bson.DateTime(dtMs)},
+			{Key: "u", Value: bson.Undefined{}},
 			{Key: "inner_p", Value: "$.when"},
 			{Key: "outer_p", Value: "$.$date"},
 		})
@@ -6159,18 +6160,20 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("insert ar_bson_wrap_dyn: %v", err)
 		}
 		var dynInner, dynOuter, bracketDate, latDate string
+		var nestedUndef bool
 		if err := db.QueryRow(`
 			SELECT
 				JSON_EXTRACT(JSON_EXTRACT(_doc, inner_p), '$.$date'),
 				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), outer_p),
-				JSON_EXTRACT(_doc, '$.[0].$date')
+				JSON_EXTRACT(_doc, '$.[0].$date'),
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.u'), '$.$undefined')
 			FROM ar_bson_wrap_dyn
-		`).Scan(&dynInner, &dynOuter, &bracketDate); err != nil {
-			t.Fatalf("dynamic inner/outer and bracket key BSON wrapper extraction: %v", err)
+		`).Scan(&dynInner, &dynOuter, &bracketDate, &nestedUndef); err != nil {
+			t.Fatalf("dynamic inner/outer, bracket key, and Undefined BSON wrapper extraction: %v", err)
 		}
-		if dynInner != wantDateISO || dynOuter != wantDateISO || bracketDate != wantDateISO {
-			t.Fatalf("BSON wrapper extraction got (dynInner=%q, dynOuter=%q, bracket=%q), want %q",
-				dynInner, dynOuter, bracketDate, wantDateISO)
+		if dynInner != wantDateISO || dynOuter != wantDateISO || bracketDate != wantDateISO || !nestedUndef {
+			t.Fatalf("BSON wrapper extraction got (dynInner=%q, dynOuter=%q, bracket=%q, undef=%v), want %q and true",
+				dynInner, dynOuter, bracketDate, nestedUndef, wantDateISO)
 		}
 		if err := db.QueryRow(`
 			SELECT lat.d

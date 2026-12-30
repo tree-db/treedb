@@ -2733,7 +2733,22 @@ func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target st
 			if col.name != target {
 				continue
 			}
-			blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
+			blockInput := dictionaryBytes[col.offset : col.offset+col.compressedLen]
+			blockScratch := scratch
+			var (
+				blockHolder *[]byte
+				useSepPool  bool
+			)
+			if col.codec != CompressionNone && col.rawLen > 0 && byteSlicesOverlap(scratch, dictionaryBytes) {
+				blockHolder, blockScratch = getDictBlockScratchFor(dictBlockNeededScratchCap(col.codec, col.rawLen))
+				useSepPool = true
+			}
+			blockBytes, nextBlockScratch, err := decompressDictionaryColumnBlockInto(col.name, blockInput, col.codec, col.rawLen, blockScratch)
+			nextScratch := nextBlockScratch
+			if useSepPool {
+				defer putDictBlockScratch(blockHolder, nextBlockScratch)
+				nextScratch = scratch
+			}
 			if err != nil {
 				return nil, nextScratch, false, err
 			}
@@ -4358,15 +4373,103 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 	return out, nil
 }
 
-// dictBlockLargeScratchMaxCap caps buffers stored in dictBlockLargeScratchPool
-// at DefaultAutoCodecMaxDecodeBytes (64 MiB) plus 64 KiB slack so 64 MiB ZSTD
-// dictionary blocks (whose decode buffer rounds rawLen+zstdDecodeFastSlack up
-// to an 8 KiB page) are still reusable across parts.
-const dictBlockLargeScratchMaxCap = DefaultAutoCodecMaxDecodeBytes + 64<<10
+const (
+	// dictBlockLargeScratchMaxCap caps buffers stored in dictBlockLargeScratchPool
+	// at DefaultAutoCodecMaxDecodeBytes (64 MiB) plus 64 KiB slack so 64 MiB ZSTD
+	// dictionary blocks (whose decode buffer rounds rawLen+zstdDecodeFastSlack up
+	// to an 8 KiB page) are still reusable across parts.
+	dictBlockLargeScratchMaxCap = DefaultAutoCodecMaxDecodeBytes + 64<<10
+	// dictBlockLargeScratchPoolMaxBytes bounds aggregate idle bytes retained by
+	// dictBlockLargeScratchPool across all goroutines so wide-core hosts cannot
+	// pin multi-GiB of >8 MiB scratch buffers in an unbounded sync.Pool.
+	dictBlockLargeScratchPoolMaxBytes int64 = 4 * DefaultAutoCodecMaxDecodeBytes
+)
+
+type dictBlockLargeScratchFreelist struct {
+	mu       sync.Mutex
+	maxBytes int64
+	bytes    int64
+	entries  []*[]byte
+}
+
+func (f *dictBlockLargeScratchFreelist) max() int64 {
+	if f.maxBytes > 0 {
+		return f.maxBytes
+	}
+	return dictBlockLargeScratchPoolMaxBytes
+}
+
+func (f *dictBlockLargeScratchFreelist) Get() any {
+	return f.GetFor(0)
+}
+
+func (f *dictBlockLargeScratchFreelist) GetFor(needCap int) any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.entries) == 0 {
+		return nil
+	}
+	pick := -1
+	if needCap > 0 {
+		bestCap := math.MaxInt
+		for i, p := range f.entries {
+			c := cap(*p)
+			if c >= needCap && c < bestCap {
+				bestCap = c
+				pick = i
+			}
+		}
+	}
+	if pick < 0 {
+		bestCap := -1
+		for i, p := range f.entries {
+			c := cap(*p)
+			if c > bestCap {
+				bestCap = c
+				pick = i
+			}
+		}
+	}
+	p := f.entries[pick]
+	last := len(f.entries) - 1
+	f.entries[pick] = f.entries[last]
+	f.entries[last] = nil
+	f.entries = f.entries[:last]
+	f.bytes -= int64(cap(*p))
+	if f.bytes < 0 {
+		f.bytes = 0
+	}
+	return p
+}
+
+func (f *dictBlockLargeScratchFreelist) Put(v any) bool {
+	p, ok := v.(*[]byte)
+	if !ok || p == nil {
+		return false
+	}
+	c := cap(*p)
+	if c <= 0 || c > dictBlockLargeScratchMaxCap {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.bytes+int64(c) > f.max() {
+		return false
+	}
+	f.entries = append(f.entries, p)
+	f.bytes += int64(c)
+	return true
+}
+
+func (f *dictBlockLargeScratchFreelist) totalBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bytes
+}
 
 var (
-	dictBlockScratchPool      sync.Pool // scratch buffers with cap <= zstdDecoderRingMaxMemory (8 MiB)
-	dictBlockLargeScratchPool sync.Pool // scratch buffers with cap in (8 MiB, dictBlockLargeScratchMaxCap]
+	dictBlockScratchPool      sync.Pool                     // scratch buffers with cap <= zstdDecoderRingMaxMemory (8 MiB)
+	dictBlockLargeScratchPool dictBlockLargeScratchFreelist // byte-budgeted freelist for cap in (8 MiB, dictBlockLargeScratchMaxCap]
 )
 
 func dictBlockNeededScratchCap(codec Compression, rawLen int) int {
@@ -4382,7 +4485,7 @@ func getDictBlockScratch() (*[]byte, []byte) {
 
 func getDictBlockScratchFor(needCap int) (*[]byte, []byte) {
 	if needCap > zstdDecoderRingMaxMemory && needCap <= dictBlockLargeScratchMaxCap {
-		if p, ok := dictBlockLargeScratchPool.Get().(*[]byte); ok && p != nil {
+		if p, ok := dictBlockLargeScratchPool.GetFor(needCap).(*[]byte); ok && p != nil {
 			return p, (*p)[:0]
 		}
 		var b []byte

@@ -739,6 +739,46 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 	return domain, nil
 }
 
+type queryReadyDictScratchBudget struct {
+	maxTotal int64
+	inUse    atomic.Int64
+}
+
+func (b *queryReadyDictScratchBudget) cap(scratch []byte, prevRetained int64) ([]byte, int64) {
+	newCap := int64(cap(scratch))
+	if newCap <= 0 {
+		b.release(prevRetained)
+		return nil, 0
+	}
+	if newCap > dictBlockLargeScratchMaxCap {
+		b.release(prevRetained)
+		return nil, 0
+	}
+	if newCap <= prevRetained {
+		if diff := prevRetained - newCap; diff > 0 {
+			b.inUse.Add(-diff)
+		}
+		return scratch, newCap
+	}
+	delta := newCap - prevRetained
+	maxTotal := b.maxTotal
+	if maxTotal <= 0 {
+		maxTotal = dictBlockLargeScratchPoolMaxBytes
+	}
+	if b.inUse.Add(delta) <= maxTotal {
+		return scratch, newCap
+	}
+	b.inUse.Add(-delta)
+	b.release(prevRetained)
+	return nil, 0
+}
+
+func (b *queryReadyDictScratchBudget) release(retained int64) {
+	if retained > 0 {
+		b.inUse.Add(-retained)
+	}
+}
+
 func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
 	numParts := len(reader.partImages)
 	perPart := make([][]dictCodeValue, numParts)
@@ -752,9 +792,14 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 			hasNullable = true
 		}
 	}
+	const maxQueryReadyDictScratchTotalBytes int64 = 64 << 20
+	var dictScratchBudget queryReadyDictScratchBudget
+	dictScratchBudget.maxTotal = maxQueryReadyDictScratchTotalBytes
 	workers := min(runtime.GOMAXPROCS(0), numParts)
 	if workers <= 1 {
 		var scratch []byte
+		var retained int64
+		defer func() { dictScratchBudget.release(retained) }()
 		for partIndex := 0; partIndex < numParts; partIndex++ {
 			var entries []dictCodeValue
 			var found bool
@@ -763,6 +808,7 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 			if err != nil {
 				return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
 			}
+			scratch, retained = dictScratchBudget.cap(scratch, retained)
 			if !found {
 				def := reader.reader.parts[partIndex].Part.Columns[column].Definition
 				if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {
@@ -780,6 +826,8 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 			go func(worker int) {
 				defer wg.Done()
 				var scratch []byte
+				var retained int64
+				defer func() { dictScratchBudget.release(retained) }()
 				for {
 					partIndex := int(nextPart.Add(1) - 1)
 					if partIndex >= numParts {
@@ -793,6 +841,7 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
 						return
 					}
+					scratch, retained = dictScratchBudget.cap(scratch, retained)
 					if !found {
 						def := reader.reader.parts[partIndex].Part.Columns[column].Definition
 						if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {

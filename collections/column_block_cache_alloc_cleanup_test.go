@@ -317,3 +317,95 @@ func TestTypedColumnAdapterDecodeGranuleMiss_Int64AndNullableAllocAndNoAliasing(
 	// Nullable null_str clean block 1: ~32 KiB ([]uint32) + struct overhead (was ~98 KiB/op).
 	checkAllocBound("null_str", 1, 44<<10)
 }
+
+func TestTypedColumnAdapterDecodeGranuleMiss_WideInt64OwnershipTransfer(t *testing.T) {
+	const granuleRows = 8192
+	fields := []TypedStorageField{
+		{Name: "wide_i64", Path: "wide_i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Collection:     "wide_i64_ownership_transfer",
+		Namespace:      "ns",
+		SchemaVersion:  1,
+		PartID:         1,
+		RowsPerGranule: granuleRows,
+		Fields:         fields,
+	}
+	rows := make([]typedColumnAdapterRow, granuleRows*2)
+	for r := range rows {
+		rows[r] = typedColumnAdapterRow{
+			PrimaryID: int64(r + 1),
+			Values: map[string]columnDeclaredValue{
+				"wide_i64": {Type: ColumnStoreValueInt64, Present: true, Int64: (int64(1) << 52) + int64(r)*2654435761},
+			},
+		}
+	}
+	built, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	img, err := typedcolumn.BuildColumnPartImage(built.Part, built.imageOptions())
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	cache := newColumnBlockCache(16 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/wide_i64_ownership", "ns", 1, 0)
+	compactPart := cache.internPartKey(pk)
+
+	parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	col := parsed.part.columnPtrByName("wide_i64")
+	partCol := parsed.part.Part.Columns[col.Definition.Name]
+	colID := cache.internCol(col.Definition.Name)
+
+	// Tightly sized scratch should transfer ownership directly and clear scratch.i64Scratch.
+	tightBuf := make([]int64, 0, granuleRows)
+	tightPtr := &tightBuf[:granuleRows][0]
+	scratch := typedColumnProjectedBatchScratch{i64Scratch: tightBuf}
+	gk0 := columnBlockCompactKey{part: compactPart, colID: colID, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+	e0, err := typedColumnAdapterDecodeGranuleMiss(parsed.part, cache, gk0, col, &partCol, 0, &partCol.Blocks[0], &scratch)
+	if err != nil {
+		t.Fatalf("decode block 0: %v", err)
+	}
+	if scratch.i64Scratch != nil {
+		t.Fatalf("expected ownership transfer to clear scratch.i64Scratch")
+	}
+	if len(e0.int64s) != granuleRows || &e0.int64s[0] != tightPtr {
+		t.Fatalf("expected e0.int64s to take ownership of tightBuf backing array")
+	}
+
+	// Decoding block 1 afterwards must allocate a separate buffer and never alias block 0.
+	gk1 := columnBlockCompactKey{part: compactPart, colID: colID, granuleIdx: 1, kind: columnBlockCacheKindGranule}
+	e1, err := typedColumnAdapterDecodeGranuleMiss(parsed.part, cache, gk1, col, &partCol, 1, &partCol.Blocks[1], &scratch)
+	if err != nil {
+		t.Fatalf("decode block 1: %v", err)
+	}
+	if &e1.int64s[0] == &e0.int64s[0] {
+		t.Fatalf("block 1 aliased block 0 backing array")
+	}
+	for r := 0; r < granuleRows; r++ {
+		want0 := (int64(1) << 52) + int64(r)*2654435761
+		want1 := (int64(1) << 52) + int64(r+granuleRows)*2654435761
+		if e0.int64s[r] != want0 || e1.int64s[r] != want1 {
+			t.Fatalf("row %d mismatch e0=%d (want %d) e1=%d (want %d)", r, e0.int64s[r], want0, e1.int64s[r], want1)
+		}
+	}
+
+	// Oversized scratch (> n + n/4) must copy instead of pinning excess capacity.
+	overBuf := make([]int64, 0, granuleRows*2)
+	overPtr := &overBuf[:granuleRows][0]
+	scratchOver := typedColumnProjectedBatchScratch{i64Scratch: overBuf}
+	eOver, err := typedColumnAdapterDecodeGranuleMiss(parsed.part, cache, gk0, col, &partCol, 0, &partCol.Blocks[0], &scratchOver)
+	if err != nil {
+		t.Fatalf("decode oversized scratch: %v", err)
+	}
+	if scratchOver.i64Scratch == nil {
+		t.Fatalf("oversized scratch should be retained for reuse, not transferred")
+	}
+	if &eOver.int64s[0] == overPtr {
+		t.Fatalf("oversized scratch must not be pinned inside cached granule")
+	}
+}

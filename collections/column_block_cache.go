@@ -1904,7 +1904,23 @@ func newColumnBlockCachedInt64GranuleFromScratch(values []int64, valid, missing 
 	return newColumnBlockCachedInt64GranuleInternal(values, valid, missing, compact32, false)
 }
 
+// newColumnBlockCachedInt64GranuleFromScratchOrTake constructs a compact int64
+// cached granule from a caller-owned scratch slice. When the granule stays full
+// int64 and cap(values) is suitably sized (<= len(values) + len(values)/4),
+// ownership of values is transferred directly to the granule and took is true
+// so the caller must drop its scratch reference to avoid aliasing.
+func newColumnBlockCachedInt64GranuleFromScratchOrTake(values []int64, valid, missing []bool, compact32 bool) (*columnBlockCachedGranule, bool) {
+	g, took := newColumnBlockCachedInt64GranuleWithTake(values, valid, missing, compact32, false, true)
+	return g, took
+}
+
 func newColumnBlockCachedInt64GranuleInternal(values []int64, valid, missing []bool, compact32, takeOwnership bool) *columnBlockCachedGranule {
+	g, _ := newColumnBlockCachedInt64GranuleWithTake(values, valid, missing, compact32, takeOwnership, false)
+	return g
+}
+
+func newColumnBlockCachedInt64GranuleWithTake(values []int64, valid, missing []bool, compact32, takeOwnership, takeWideIfTight bool) (*columnBlockCachedGranule, bool) {
+	took := false
 	g := &columnBlockCachedGranule{
 		kind: ProjectedColumnInt64,
 		rows: len(values),
@@ -2012,9 +2028,10 @@ func newColumnBlockCachedInt64GranuleInternal(values []int64, valid, missing []b
 			g.uint32s = dst
 			approx += int64(cap(dst)) * 4
 		default:
-			if takeOwnership {
+			if takeOwnership || (takeWideIfTight && cap(values) <= n+n/4) {
 				approx += int64(cap(values)) * 8
 				g.int64s = values[:n:n]
+				took = !takeOwnership
 			} else {
 				dst := make([]int64, n)
 				copy(dst, values)
@@ -2032,7 +2049,7 @@ func newColumnBlockCachedInt64GranuleInternal(values []int64, valid, missing []b
 		g.missing = missing[:n:n]
 	}
 	g.approxBytes = approx
-	return g
+	return g, took
 }
 
 // newColumnBlockCachedUint32Granule constructs a compact integer granule

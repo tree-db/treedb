@@ -5565,7 +5565,11 @@ func (b *failGetRangePlainBackend) GetRange(_ context.Context, _ string, offset,
 	if b.rangeErr != nil {
 		return nil, b.rangeErr
 	}
-	return append([]byte(nil), b.data[offset:offset+length]...), nil
+	if offset < 0 || length <= 0 || offset >= int64(len(b.data)) {
+		return nil, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return append([]byte(nil), b.data[offset:end]...), nil
 }
 
 type opaqueEmbeddedBaseFailover struct {
@@ -8507,6 +8511,161 @@ func TestFailoverBackend_OpaquePrimaryRejectsPromotedOptionalForwards(t *testing
 	if _, _, err := fb.GetWithETag(ctx, "k3"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("GetWithETag err=%v, want ErrUnsupported", err)
 	}
+}
+
+type configurableStatBaseBackend struct {
+	statSize int64
+	statETag string
+	data     []byte
+}
+
+func (b *configurableStatBaseBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *configurableStatBaseBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *configurableStatBaseBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{Size: b.statSize, ETag: b.statETag}, nil
+}
+func (b *configurableStatBaseBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	if offset < 0 || length <= 0 || offset >= int64(len(b.data)) {
+		return nil, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return append([]byte(nil), b.data[offset:end]...), nil
+}
+
+type configurableOpaquePromotedVRBackend struct {
+	*FSBackend
+	statSize int64
+	statETag string
+	data     []byte
+}
+
+func (w *configurableOpaquePromotedVRBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (w *configurableOpaquePromotedVRBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), w.data...), nil
+}
+func (w *configurableOpaquePromotedVRBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{Size: w.statSize, ETag: w.statETag}, nil
+}
+func (w *configurableOpaquePromotedVRBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	if offset < 0 || length <= 0 || offset >= int64(len(w.data)) {
+		return nil, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(w.data)))
+	return append([]byte(nil), w.data[offset:end]...), nil
+}
+
+func TestReview6555120572_BaseVerifySizeAndETagEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	want := bytes.Repeat([]byte("review-6555120572-payload-"), 64)
+	wantSHA := sha256HexBytes(want)
+	oversized := append(append([]byte(nil), want...), '!')
+
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	t.Run("failover_unknown_head_size_succeeds_and_oversized_prefix_rejected", func(t *testing.T) {
+		primary := &configurableStatBaseBackend{statSize: -1, statETag: `"pin-v1"`, data: want}
+		fb, err := NewFailoverBackend(primary, &configurableStatBaseBackend{statSize: -1, statETag: `"pin-v1"`, data: want}, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+			ETag:    `"pin-v1"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		got := make([]byte, len(want))
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with unknown HEAD size (-1) failed: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("payload mismatch")
+		}
+
+		// Oversized replacement sharing the exact expectedSize prefix must be
+		// rejected even when Stat returned old expectedSize or unknown -1.
+		for _, statSize := range []int64{int64(len(want)), -1} {
+			pOver := &configurableStatBaseBackend{statSize: statSize, statETag: `"pin-v1"`, data: oversized}
+			fbOver, err := NewFailoverBackend(pOver, &configurableStatBaseBackend{statSize: statSize, statETag: `"pin-v1"`, data: oversized}, FailoverOptions{})
+			if err != nil {
+				t.Fatalf("NewFailoverBackend: %v", err)
+			}
+			rOver, err := NewCachedRangeReaderAt(fbOver, "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+				ETag:    `"pin-v1"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			if _, err := rOver.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+				_ = rOver.Close()
+				t.Fatalf("oversized prefix (statSize=%d) err=%v, want ErrRemoteSnapshotStale", statSize, err)
+			}
+			_ = rOver.Close()
+		}
+	})
+
+	t.Run("direct_opaque_wrapper_unknown_head_size_oversized_and_missing_etag", func(t *testing.T) {
+		// 1. Unknown HEAD size (-1) with matching strong ETag and valid bytes succeeds.
+		wOK := &configurableOpaquePromotedVRBackend{FSBackend: fsb, statSize: -1, statETag: `"pin-v1"`, data: want}
+		rOK, err := NewCachedRangeReaderAt(wOK, "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+			ETag:    `"pin-v1"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		got := make([]byte, len(want))
+		if _, err := rOK.ReadAt(got, 0); err != nil {
+			_ = rOK.Close()
+			t.Fatalf("direct opaque wrapper unknown HEAD size (-1) failed: %v", err)
+		}
+		_ = rOK.Close()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("payload mismatch")
+		}
+
+		// 2. Oversized replacement sharing exact prefix is rejected with ErrRemoteSnapshotStale.
+		wOver := &configurableOpaquePromotedVRBackend{FSBackend: fsb, statSize: int64(len(want)), statETag: `"pin-v1"`, data: oversized}
+		rOver, err := NewCachedRangeReaderAt(wOver, "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+			ETag:    `"pin-v1"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		if _, err := rOver.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			_ = rOver.Close()
+			t.Fatalf("direct opaque wrapper oversized prefix err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		_ = rOver.Close()
+
+		// 3. Stat returning expected size with empty ETag against strong pin is rejected.
+		wNoETag := &configurableOpaquePromotedVRBackend{FSBackend: fsb, statSize: int64(len(want)), statETag: "", data: want}
+		rNoETag, err := NewCachedRangeReaderAt(wNoETag, "seg.log", wantSHA, int64(len(want)), RangeReaderOptions{
+			ETag:    `"pin-v1"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		if _, err := rNoETag.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			_ = rNoETag.Close()
+			t.Fatalf("direct opaque wrapper missing Stat ETag against strong pin err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		_ = rNoETag.Close()
+	})
 }
 
 func TestCachedRangeReaderAt_RepeatedFullObjectVerifyFailClosedAndOptIn(t *testing.T) {

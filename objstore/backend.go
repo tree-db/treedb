@@ -56,6 +56,9 @@ type Backend interface {
 	// queued responses (such as HTTP 202 Accepted) must return an error.
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	Get(ctx context.Context, key string) ([]byte, error)
+	// GetRange returns up to length bytes starting at offset. If offset+length
+	// extends past EOF, implementations clamp the returned slice to EOF
+	// (matching HTTP Range, FSBackend, and MemoryBackend semantics).
 	GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error)
 	Stat(ctx context.Context, key string) (ObjectMeta, error)
 }

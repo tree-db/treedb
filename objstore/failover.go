@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -761,6 +762,22 @@ func verifyCandidateRangeBySHA256(
 		if sha256HexBytes(nil) != expectedSHA {
 			return nil, "", useVerifiedRange, false, fmt.Errorf("%w: failover candidate sha256 mismatch for %q", ErrRemoteSnapshotStale, key)
 		}
+		if !useVerifiedRange {
+			if err := ctx.Err(); err != nil {
+				return nil, "", false, false, err
+			}
+			opCtx, cancel := withPerOpTimeout(ctx, opTimeout)
+			data, err := b.Get(opCtx, key)
+			cancel()
+			ioCounter.add(0, 1, int64(len(data)))
+			if err != nil {
+				return nil, "", false, true, err
+			}
+			if len(data) != 0 {
+				return nil, "", false, true, fmt.Errorf("%w: failover candidate expected empty object for %q (got %d bytes)", ErrRemoteSnapshotStale, key, len(data))
+			}
+			return rangeBytes, "", false, true, nil
+		}
 		return rangeBytes, "", useVerifiedRange, false, nil
 	}
 
@@ -804,9 +821,16 @@ func verifyCandidateRangeBySHA256(
 				return nil, "", true, backendAttempted, fmt.Errorf("%w: verified failover replica ETag drifted across chunks for %q (%q vs %q)", ErrRemoteSnapshotStale, key, gotETag, strongETag)
 			}
 		} else {
+			reqLen := chunkLen
+			if off+chunkLen == expectedSize && off <= math.MaxInt64-chunkLen-1 {
+				// Request one byte past expectedSize on the final chunk so an
+				// oversized replacement sharing the exact prefix returns
+				// chunkLen+1 bytes and fails exact-length validation.
+				reqLen = chunkLen + 1
+			}
 			opCtx, cancel := withPerOpTimeout(ctx, opTimeout)
 			var err error
-			chunkData, err = b.GetRange(opCtx, key, off, chunkLen)
+			chunkData, err = b.GetRange(opCtx, key, off, reqLen)
 			cancel()
 			backendAttempted = true
 			ioCounter.add(0, 1, int64(len(chunkData)))
@@ -815,7 +839,7 @@ func verifyCandidateRangeBySHA256(
 			}
 		}
 		if int64(len(chunkData)) != chunkLen {
-			return nil, "", useVerifiedRange, backendAttempted, fmt.Errorf("%w: failover candidate short range during sha256 verification for %q (got %d, want %d)", ErrRemoteSnapshotStale, key, len(chunkData), chunkLen)
+			return nil, "", useVerifiedRange, backendAttempted, fmt.Errorf("%w: failover candidate unexpected range length during sha256 verification for %q (got %d, want %d)", ErrRemoteSnapshotStale, key, len(chunkData), chunkLen)
 		}
 		_, _ = h.Write(chunkData)
 		chunkEnd := off + chunkLen
@@ -1013,7 +1037,7 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 			callerCanceled = ctx.Err() != nil
 			return cachedFailoverReadResult{servedRP: replicaPath, attempted: true}, err
 		}
-		if req.expectedSize >= 0 && meta.Size != req.expectedSize {
+		if req.expectedSize >= 0 && meta.Size >= 0 && meta.Size != req.expectedSize {
 			retErr = fmt.Errorf("%w: base-only failover size mismatch for %q (got %d, want %d)", ErrRemoteSnapshotStale, req.key, meta.Size, req.expectedSize)
 			return cachedFailoverReadResult{servedRP: replicaPath, attempted: true}, retErr
 		}

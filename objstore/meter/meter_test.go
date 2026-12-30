@@ -4626,7 +4626,11 @@ func (b *plainNoVRStageBackend) GetRange(_ context.Context, key string, offset, 
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), v[offset:offset+length]...), nil
+	if offset < 0 || length <= 0 || offset >= int64(len(v)) {
+		return nil, objstore.ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(v)))
+	return append([]byte(nil), v[offset:end]...), nil
 }
 func (b *plainNoVRStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
 	b.mu.Lock()

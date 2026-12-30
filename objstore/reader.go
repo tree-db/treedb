@@ -869,7 +869,7 @@ func (r *rangeSource) readDirectBaseDigestVerified(ctx context.Context, startOff
 		r.finish(replicaPath, flight, err, ctx.Err() != nil, "")
 		return nil, err
 	}
-	if meta.Size != r.size {
+	if r.size >= 0 && meta.Size >= 0 && meta.Size != r.size {
 		staleErr := fmt.Errorf("%w: size mismatch for %q (got %d, want %d)", ErrRemoteSnapshotStale, r.key, meta.Size, r.size)
 		if spool != nil {
 			spool.release()
@@ -881,13 +881,16 @@ func (r *rangeSource) readDirectBaseDigestVerified(ctx context.Context, startOff
 	pinnedETag := r.replicaPins[""]
 	expectedWeak := r.weakETag
 	r.etagMu.Unlock()
-	if pinnedETag != "" && meta.ETag != "" && !etagsMatch(meta.ETag, pinnedETag) {
-		staleErr := fmt.Errorf("%w: ETag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, meta.ETag, pinnedETag)
-		if spool != nil {
-			spool.release()
+	if pinnedETag != "" {
+		metaETag := normalizeETag(meta.ETag)
+		if metaETag == "" || !etagsMatch(metaETag, pinnedETag) {
+			staleErr := fmt.Errorf("%w: ETag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, metaETag, pinnedETag)
+			if spool != nil {
+				spool.release()
+			}
+			r.finish(replicaPath, flight, staleErr, false, "")
+			return nil, staleErr
 		}
-		r.finish(replicaPath, flight, staleErr, false, "")
-		return nil, staleErr
 	}
 	if expectedWeak != "" && normalizeETag(meta.ETag) != expectedWeak {
 		staleErr := fmt.Errorf("%w: weak ETag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, meta.ETag, expectedWeak)

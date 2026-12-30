@@ -30,12 +30,23 @@ func resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir string) {
 }
 
 func TestCoalesceColumnAssetMadviseRanges(t *testing.T) {
-	t.Run("CoalesceSmallGapsAndKeepLargeGapsSeparate", func(t *testing.T) {
+	if columnAssetMadviseCoalesceGapBytes != 8<<10 {
+		t.Fatalf("columnAssetMadviseCoalesceGapBytes=%d want 8KiB", columnAssetMadviseCoalesceGapBytes)
+	}
+	if columnLookaheadMetaPrefixBytes != 128<<10 {
+		t.Fatalf("columnLookaheadMetaPrefixBytes=%d want 128KiB", columnLookaheadMetaPrefixBytes)
+	}
+	if columnLookaheadMetaTailBytes != 32<<10 {
+		t.Fatalf("columnLookaheadMetaTailBytes=%d want 32KiB", columnLookaheadMetaTailBytes)
+	}
+
+	t.Run("CoalesceSmallGapsAndKeepNeighboringColumnsSeparate", func(t *testing.T) {
 		in := []columnAssetByteRange{
 			{off: 300 << 10, length: 40 << 10}, // [300K, 340K)
 			{off: 10 << 10, length: 50 << 10},  // [10K, 60K)
-			{off: 100 << 10, length: 40 << 10}, // [100K, 140K) gap=40K <= 64K -> merges with [10K, 60K)
-			{off: 140 << 10, length: 20 << 10}, // [140K, 160K) adjacent -> merges
+			{off: 68 << 10, length: 32 << 10},  // [68K, 100K) gap=8K <= 8K -> merges with [10K, 60K)
+			{off: 100 << 10, length: 20 << 10}, // [100K, 120K) adjacent -> merges
+			{off: 132 << 10, length: 20 << 10}, // [132K, 152K) gap=12K > 8K -> stays separate (no bridging)
 			{off: 20 << 10, length: 10 << 10},  // duplicate/contained -> absorbed
 			{off: -5, length: 100},             // invalid -> dropped
 			{off: 500, length: 0},              // empty -> dropped
@@ -47,22 +58,25 @@ func TestCoalesceColumnAssetMadviseRanges(t *testing.T) {
 			columnAssetBatchMadviseMaxBytes,
 			nil,
 		)
-		// [10K, 160K) and [300K, 340K) are separated by 140K > 64K -> 2 runs.
-		if len(got) != 2 {
-			t.Fatalf("got %d runs (%+v), want 2", len(got), got)
+		// [10K, 120K), [132K, 152K), and [300K, 340K) -> 3 separate runs.
+		if len(got) != 3 {
+			t.Fatalf("got %d runs (%+v), want 3", len(got), got)
 		}
-		if got[0].off != 10<<10 || got[0].length != 150<<10 {
-			t.Fatalf("run[0]=%+v want off=%d len=%d", got[0], 10<<10, 150<<10)
+		if got[0].off != 10<<10 || got[0].length != 110<<10 {
+			t.Fatalf("run[0]=%+v want off=%d len=%d", got[0], 10<<10, 110<<10)
 		}
-		if got[1].off != 300<<10 || got[1].length != 40<<10 {
-			t.Fatalf("run[1]=%+v want off=%d len=%d", got[1], 300<<10, 40<<10)
+		if got[1].off != 132<<10 || got[1].length != 20<<10 {
+			t.Fatalf("run[1]=%+v want off=%d len=%d", got[1], 132<<10, 20<<10)
+		}
+		if got[2].off != 300<<10 || got[2].length != 40<<10 {
+			t.Fatalf("run[2]=%+v want off=%d len=%d", got[2], 300<<10, 40<<10)
 		}
 	})
 
 	t.Run("SplitLargeRunsAt2MiBAndRespectStrictBudget", func(t *testing.T) {
 		in := []columnAssetByteRange{
-			{off: 0, length: 5 << 20},                  // 5 MiB contiguous
-			{off: (5 << 20) + 32<<10, length: 1 << 20}, // merges across 32 KiB gap -> 6 MiB + 32 KiB
+			{off: 0, length: 5 << 20},                 // 5 MiB contiguous
+			{off: (5 << 20) + 8<<10, length: 1 << 20}, // merges across 8 KiB gap -> 6 MiB + 8 KiB
 		}
 		got := coalesceColumnAssetMadviseRanges(
 			in,
@@ -2001,6 +2015,342 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		})
 		if badIntegrityErr == nil || !strings.Contains(badIntegrityErr.Error(), "unsupported column asset read integrity") {
 			t.Fatalf("ScanProjectedColumnsParallel (all-pruned, bogus ReadIntegrity) = %v, want unsupported integrity error", badIntegrityErr)
+		}
+	})
+}
+
+func TestColumnColdExactWillNeedAndStage2Scoping(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap MADV_WILLNEED tests require unix platform")
+	}
+	ctx := context.Background()
+
+	t.Run("Stage1LookaheadPrefixUses128KiBNot256KiB", func(t *testing.T) {
+		dir := t.TempDir()
+		ns := "stage1_prefix_ns"
+		const partLen int64 = 1 << 20 // 1 MiB (> 128K + 128K + 8K)
+		ref0 := ColumnAssetRef{Namespace: ns, Kind: ColumnAssetKindTCS1TypedColumnPart, Generation: 1, PartID: 1, FileID: 1, Offset: 0, Length: partLen, Checksum: 11}
+		ref1 := ColumnAssetRef{Namespace: ns, Kind: ColumnAssetKindTCS1TypedColumnPart, Generation: 1, PartID: 2, FileID: 1, Offset: partLen, Length: partLen, Checksum: 22}
+		segPath, err := columnAssetSegmentPath(dir, ref0)
+		if err != nil {
+			t.Fatalf("columnAssetSegmentPath: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(segPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(segPath, make([]byte, partLen*2), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(dir, ns, ColumnAssetReadIntegrityCachedVerify)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+		}
+		defer func() { _ = rc.close() }()
+		rc.returnViews = true
+
+		var mu sync.Mutex
+		var events []columnAssetByteRange
+		fn := func(_ []byte, off, length int64) {
+			mu.Lock()
+			events = append(events, columnAssetByteRange{off: off, length: length})
+			mu.Unlock()
+		}
+		columnAssetMadviseWillNeedHook.Store(&fn)
+		defer columnAssetMadviseWillNeedHook.Store(nil)
+
+		p := newColumnPartLookaheadPrefetcher([]ColumnAssetRef{ref0, ref1}, 2, []string{"c"}, false, false, filepath.Clean(dir), true)
+		if p == nil {
+			t.Fatalf("expected non-nil lookahead prefetcher")
+		}
+		p.advisePartStage1(0, &rc)
+
+		if len(events) != 2 {
+			t.Fatalf("expected 2 Stage-1 events (prefix + tail), got %d: %+v", len(events), events)
+		}
+		if events[0].off != 0 || events[0].length != columnLookaheadMetaPrefixBytes {
+			t.Fatalf("Stage-1 prefix = %+v, want off=0 len=%d", events[0], columnLookaheadMetaPrefixBytes)
+		}
+		wantTailOff := partLen - columnLookaheadMetaTailBytes
+		if events[1].off != wantTailOff || events[1].length != columnLookaheadMetaTailBytes {
+			t.Fatalf("Stage-1 tail = %+v, want off=%d len=%d", events[1], wantTailOff, columnLookaheadMetaTailBytes)
+		}
+	})
+
+	cols := []ColumnStoreColumn{
+		{Name: "filter_str", Path: "filter_str", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "other_str", Path: "other_str", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "payload_big", Path: "payload_big", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "cold_exact_willneed_scoping", cols, nil, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	// Insert 3 parts (> 300 KiB each) with enough distinct strings & ints so
+	// dictionaries, payload sections, and parts exceed Stage-1 prefix+tail thresholds.
+	for p := 0; p < 3; p++ {
+		const n = 4096
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			ids[i] = []byte(fmt.Sprintf("p%d_r%05d", p, i))
+			mix := int64(uint64(p*1000000+i+1)*0x9e3779b97f4a7c15 ^ uint64(i*31+p*17))
+			docs[i] = []byte(fmt.Sprintf(
+				`{"filter_str":"f_%02d_%04d_pad_xxxxxxxxxxxxxxxx","other_str":"o_%02d_%04d_%016x_unrequested_dict_payload_zzzzzzzzzzzz","payload_big":%d}`,
+				p, i%256, p, i, uint64(mix), mix,
+			))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", p, err)
+		}
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	cleanRoot := filepath.Clean(rootDir)
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	defer closeView()
+	if len(view.TypedColumnPartRefs) < 3 {
+		t.Fatalf("expected >= 3 parts, got %d", len(view.TypedColumnPartRefs))
+	}
+
+	t.Run("Stage2IndexedDictAdvisesOnlyRequestedColumnDict", func(t *testing.T) {
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+		ref := view.TypedColumnPartRefs[0].Ref
+		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, view.AssetNamespace, ColumnAssetReadIntegrityCachedVerify)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+		}
+		defer func() { _ = rc.close() }()
+		rc.returnViews = true
+
+		pview, usedLazy, err := rc.acquireProjectedMappedView(ref)
+		if err != nil || !usedLazy || !pview.sectionScoped {
+			t.Fatalf("acquireProjectedMappedView: usedLazy=%v sectionScoped=%v err=%v", usedLazy, pview.sectionScoped, err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(pview.raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		lc, err := verifyColumnPartMetadataSections(&rc, ref, pview, img, true, true)
+		if err != nil || lc == nil || !lc.HasDictIndexHeader {
+			t.Fatalf("expected v3/v4 indexed dict layout contract: lc=%+v err=%v", lc, err)
+		}
+		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRoot, ref); ok {
+			globalColumnPartHeaderCache.putHeader(hk, img)
+		}
+
+		dictSec, okDict := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
+		if !okDict {
+			t.Fatalf("missing dictionaries section")
+		}
+		filterDict := lc.Columns["filter_str"].Dictionary
+		otherDict := lc.Columns["other_str"].Dictionary
+		payloadCol := lc.Columns["payload_big"].Section
+
+		ranges := collectColumnPartStage2PrefetchRanges(&rc, ref, pview, []string{"filter_str"}, true, 8<<20, cleanRoot, true, nil)
+
+		wantFilterDictOff := ref.Offset + int64(filterDict.Offset)
+		wantOtherDictOff := ref.Offset + int64(otherDict.Offset)
+		wantWholeDictOff := ref.Offset + int64(dictSec.Offset)
+		wantPayloadOff := ref.Offset + int64(payloadCol.Offset)
+
+		sawFilterDict := false
+		for _, r := range ranges {
+			if r.off == wantWholeDictOff && r.length == int64(dictSec.Length) {
+				t.Fatalf("Stage 2 must NOT advise monolithic part_dictionaries [%d:%d] when lc.HasDictIndexHeader is true", r.off, r.off+r.length)
+			}
+			if r.off == wantOtherDictOff && r.length == int64(otherDict.Length) {
+				t.Fatalf("Stage 2 must NOT advise unrequested sibling dict other_str [%d:%d]", r.off, r.off+r.length)
+			}
+			if r.off == wantPayloadOff && r.length == int64(payloadCol.Length) {
+				t.Fatalf("Stage 2 must NOT advise unprojected payload_big [%d:%d]", r.off, r.off+r.length)
+			}
+			if r.off == wantFilterDictOff && r.length == int64(filterDict.Length) {
+				sawFilterDict = true
+			}
+		}
+		if !sawFilterDict {
+			t.Fatalf("Stage 2 must advise requested filter_str dict [%d:%d], got ranges=%+v", wantFilterDictOff, wantFilterDictOff+int64(filterDict.Length), ranges)
+		}
+	})
+
+	t.Run("VerifyMetadataAdvisesLayoutContractExactRange", func(t *testing.T) {
+		// Build a multi-block wide part whose layout contract exceeds 4 KiB
+		// (incompressible per-block CRC32 descriptors) so exact-range
+		// MADV_WILLNEED for writer_layout_contract is unconditionally asserted.
+		const wideCols = 24
+		const nRows = 1024
+		fields := make([]TypedStorageField, 0, wideCols)
+		for ci := 0; ci < wideCols; ci++ {
+			name := fmt.Sprintf("w%02d", ci)
+			fields = append(fields, TypedStorageField{
+				Name:      name,
+				Path:      name,
+				ValueType: ColumnStoreValueInt64,
+				Owner:     TypedStorageOwnerColumnPart,
+			})
+		}
+		adapterOpts := typedColumnAdapterOptions{
+			Fields:         fields,
+			SchemaVersion:  1,
+			RowsPerGranule: 64, // 16 blocks * 24 cols = 384 per-block CRC32 descriptors (> 4 KiB)
+		}
+		rowData := make([]typedColumnAdapterRow, nRows)
+		for r := 0; r < nRows; r++ {
+			vals := make(map[string]columnDeclaredValue, wideCols)
+			for ci := 0; ci < wideCols; ci++ {
+				v := int64(uint64(r*997+ci*31+1) * 0x9e3779b97f4a7c15)
+				vals[fields[ci].Name] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: v}
+			}
+			rowData[r] = typedColumnAdapterRow{PrimaryID: int64(r), Values: vals}
+		}
+		built, err := buildTypedColumnAdapterPart(adapterOpts, rowData)
+		if err != nil {
+			t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+		}
+		img, err := typedcolumn.BuildColumnPartImage(built.Part, built.imageOptions())
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage: %v", err)
+		}
+		contractSec, err := img.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
+		}
+		if int64(contractSec.Length) < columnAssetMadvisePrefetchMinBytes {
+			t.Fatalf("expected layout contract len >= 4 KiB for assertion, got %d", contractSec.Length)
+		}
+
+		tmpRoot := t.TempDir()
+		assetPath := filepath.Join(tmpRoot, "wide_contract.tca")
+		if err := os.WriteFile(assetPath, img.Bytes, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		f, err := os.Open(assetPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		mapped, err := mmapColumnPhysicalAssetFile(f)
+		if err != nil {
+			t.Fatalf("mmap: %v", err)
+		}
+		defer func() { _ = munmapColumnPhysicalAssetFile(mapped) }()
+
+		ref := ColumnAssetRef{FileID: 91, Offset: 0, Length: int64(len(mapped))}
+		rc := columnPhysicalAssetReadCache{rootDir: tmpRoot}
+		pview := columnPhysicalAssetProjectedView{
+			raw:           mapped,
+			reader:        &columnPhysicalAssetSegmentReader{mmap: mapped},
+			fileIdentity:  columnAssetVerifiedChecksumFileIdentityFromFile(f),
+			sectionScoped: true,
+		}
+		resetAllColdColumnCachesForRoot(tmpRoot)
+
+		var mu sync.Mutex
+		var events []columnAssetByteRange
+		fn := func(_ []byte, off, length int64) {
+			mu.Lock()
+			events = append(events, columnAssetByteRange{off: off, length: length})
+			mu.Unlock()
+		}
+		columnAssetMadviseWillNeedHook.Store(&fn)
+		defer columnAssetMadviseWillNeedHook.Store(nil)
+
+		if _, err := verifyColumnPartMetadataSections(&rc, ref, pview, img, true, true); err != nil {
+			t.Fatalf("verifyColumnPartMetadataSections: %v", err)
+		}
+		wantOff := ref.Offset + int64(contractSec.Offset)
+		found := false
+		for _, ev := range events {
+			if ev.off == wantOff && ev.length == int64(contractSec.Length) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected exact-range MADV_WILLNEED for layout contract [%d:%d], got events=%+v", wantOff, wantOff+int64(contractSec.Length), events)
+		}
+	})
+
+	t.Run("PreFilterGranuleRejectionNeverAdvisesOrVerifiesPayloadColumn", func(t *testing.T) {
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+
+		// Capture exact payload_big ranges across all parts and pre-warm ONLY
+		// headers so Stage 2 lookahead is eligible to fire during the scan.
+		payloadRanges := make([]columnAssetByteRange, 0, len(view.TypedColumnPartRefs))
+		partImgs := make([]typedcolumn.ColumnPartImage, 0, len(view.TypedColumnPartRefs))
+		{
+			rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, view.AssetNamespace, ColumnAssetReadIntegrityVerify)
+			if err != nil {
+				t.Fatalf("read cache: %v", err)
+			}
+			for _, pr := range view.TypedColumnPartRefs {
+				raw, err := rc.read(pr.Ref, nil)
+				if err != nil {
+					_ = rc.close()
+					t.Fatalf("read part: %v", err)
+				}
+				img, err := typedcolumn.ParseColumnPartImage(raw)
+				if err != nil {
+					_ = rc.close()
+					t.Fatalf("parse part: %v", err)
+				}
+				sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "payload_big")
+				if !ok || sec.Length <= 0 {
+					_ = rc.close()
+					t.Fatalf("missing payload_big section")
+				}
+				partImgs = append(partImgs, img)
+				payloadRanges = append(payloadRanges, columnAssetByteRange{
+					off:    pr.Ref.Offset + int64(sec.Offset),
+					length: int64(sec.Length),
+				})
+			}
+			_ = rc.close()
+		}
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+		for i, pr := range view.TypedColumnPartRefs {
+			if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRoot, pr.Ref); ok {
+				globalColumnPartHeaderCache.putHeader(hk, partImgs[i])
+			}
+		}
+
+		var mu sync.Mutex
+		var advised []columnAssetByteRange
+		fn := func(_ []byte, off, length int64) {
+			mu.Lock()
+			advised = append(advised, columnAssetByteRange{off: off, length: length})
+			mu.Unlock()
+		}
+		columnAssetMadviseWillNeedHook.Store(&fn)
+		defer columnAssetMadviseWillNeedHook.Store(nil)
+
+		stats, err := col.ScanProjectedColumnsParallel(ctx, []string{"filter_str", "payload_big"}, ColumnarBatchScanOptions{
+			Workers:          2,
+			ZeroCopyGranules: true,
+			PreFilterColumns: []string{"filter_str"},
+			PreFilterGranule: func(_ int, _ *ProjectedColumnBatch) (bool, error) {
+				// Reject every granule -> payload_big must never be advised or verified.
+				return false, nil
+			},
+		}, func(_ int, _ *ProjectedColumnBatch) error {
+			t.Fatalf("callback must not fire when PreFilterGranule rejects all granules")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		if stats.PartsPruned != int64(len(view.TypedColumnPartRefs)) {
+			t.Fatalf("expected all %d parts pruned, got stats=%+v", len(view.TypedColumnPartRefs), stats)
+		}
+		for _, pr := range payloadRanges {
+			for _, ev := range advised {
+				if ev.off == pr.off && ev.length == pr.length {
+					t.Fatalf("PreFilterGranule scan must NOT advise payload_big exact range [%d:%d] when rejected", pr.off, pr.off+pr.length)
+				}
+			}
 		}
 	})
 }

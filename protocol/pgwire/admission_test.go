@@ -1595,13 +1595,25 @@ func TestSmallHostPressureReclaimer_ThresholdsAndCooldown(t *testing.T) {
 		t.Fatalf("concurrent reclaim calls within cooldown = %d, want 1", got)
 	}
 
-	// Exercise real runtime/metrics reader without custom runtimeUsedFn.
+	// Exercise real runtime/metrics reader without custom runtimeUsedFn, and
+	// verify the default runtime.GC() + debug.FreeOSMemory() path drops freshly
+	// Put sync.Pool entries (clearing Go's two-generation victim cache).
 	realReader := newSmallHostPressureReclaimer()
 	realReader.mu.Lock()
 	realUsed, ok := realReader.readRuntimeMemUsageLocked()
 	realReader.mu.Unlock()
 	if !ok || realUsed <= 0 {
 		t.Fatalf("real runtime/metrics read failed: used=%d ok=%v", realUsed, ok)
+	}
+	var pool sync.Pool
+	pool.Put(make([]byte, 64<<10))
+	realReader.memLimitFn = func() int64 { return 4 << 30 }
+	realReader.runtimeUsedFn = func() (int64, bool) { return 3 << 30, true }
+	if !realReader.maybeReclaim() {
+		t.Fatal("expected default reclaim path to execute above highWater")
+	}
+	if v := pool.Get(); v != nil {
+		t.Fatalf("expected freshly pooled buffer to be evicted past victim cache, got non-nil len=%d", len(v.([]byte)))
 	}
 }
 

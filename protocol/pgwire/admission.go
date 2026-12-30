@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"math"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"strings"
@@ -15,9 +16,10 @@ import (
 
 const (
 	// smallHostPressureReclaimMaxGoMemLimitBytes gates post-query synchronous
-	// GC + OS page scavenging strictly to small hosts (<= 10 GiB RAM at 50%
-	// auto GOMEMLIMIT, i.e., <= 5 GiB). Larger hosts (>= 16 GiB) never pay
-	// synchronous FreeOSMemory latency.
+	// GC + OS page scavenging strictly to servers with an explicit GOMEMLIMIT
+	// <= 5 GiB (matching <= 10 GiB hosts at 50% auto-limit, as well as
+	// explicitly low-capped instances). Servers with > 5 GiB GOMEMLIMIT or
+	// unlimited GOMEMLIMIT never pay synchronous FreeOSMemory latency.
 	smallHostPressureReclaimMaxGoMemLimitBytes int64 = 5 << 30
 	// smallHostPressureReclaimHighWaterPct matches collections' 65%
 	// GOMEMLIMIT pressure threshold for shedding cold cache entries.
@@ -92,9 +94,10 @@ func (r *smallHostPressureReclaimer) now() time.Time {
 
 // maybeReclaim checks whether an explicit small-host GOMEMLIMIT (<= 5 GiB) is
 // active and Go's runtime memory footprint exceeds 65% of that limit; if so
-// (and outside the cooldown window), it runs debug.FreeOSMemory() so dead
-// query heap, sync.Pool buffers, and freshly evicted block-cache entries are
-// collected and returned to the OS before the next queued query starts.
+// (and outside the cooldown window), it runs runtime.GC() followed by
+// debug.FreeOSMemory() so dead query heap, freshly evicted block-cache
+// entries, and two-generation sync.Pool victim caches are all collected and
+// returned to the OS before the next queued query starts.
 func (r *smallHostPressureReclaimer) maybeReclaim() bool {
 	if r == nil {
 		return false
@@ -120,6 +123,11 @@ func (r *smallHostPressureReclaimer) maybeReclaim() bool {
 	if r.reclaimFn != nil {
 		r.reclaimFn()
 	} else {
+		// Go's sync.Pool retains freshly Put entries in a victim cache across
+		// one GC cycle; running runtime.GC() before debug.FreeOSMemory() (which
+		// runs a second GC + scavenges spans) ensures freshly pooled query
+		// scratch slabs are actually dropped and returned to the OS.
+		runtime.GC()
 		debug.FreeOSMemory()
 	}
 	r.lastReclaimAt = r.now()

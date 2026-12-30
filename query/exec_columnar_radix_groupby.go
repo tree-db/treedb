@@ -2813,8 +2813,7 @@ type radixPhase1Worker struct {
 	lastDictArenaPtr unsafe.Pointer
 	lastDictArenaLen int
 	lastDictRefID    uint32
-	l1PairStage      []radixRec5U64
-	l1Rec4Stage      []radixRec4U64
+	l1StageWords     []uint64
 	l1StageMem       int64
 	ctx              context.Context
 	phase1Store      *radixSpillStore
@@ -3129,8 +3128,7 @@ func (w *radixPhase1Worker) releaseL1StageScratch() {
 	if w == nil {
 		return
 	}
-	w.l1PairStage = nil
-	w.l1Rec4Stage = nil
+	w.l1StageWords = nil
 	if w.l1StageMem > 0 {
 		n := w.l1StageMem
 		w.l1StageMem = 0
@@ -3181,34 +3179,37 @@ func (w *radixPhase1Worker) tryReserveL1StageBytes(wantBytes int64, store *radix
 	}
 }
 
-func (w *radixPhase1Worker) tryAcquireL1PairStage(n int, store *radixSpillStore) ([]radixRec5U64, bool) {
-	if w.l1Rec4Stage != nil {
-		w.releaseL1StageScratch()
+func (w *radixPhase1Worker) tryEnsureL1StageWords(needWords int, store *radixSpillStore) bool {
+	if cap(w.l1StageWords) >= needWords {
+		w.l1StageWords = w.l1StageWords[:needWords]
+		return true
 	}
-	if len(w.l1PairStage) >= n {
-		return w.l1PairStage[:n], true
-	}
-	wantBytes := int64(n) * int64(unsafe.Sizeof(radixRec5U64{}))
+	wantBytes := int64(needWords) * 8
 	if !w.tryReserveL1StageBytes(wantBytes, store) {
+		return false
+	}
+	w.l1StageWords = make([]uint64, needWords)
+	return true
+}
+
+func (w *radixPhase1Worker) tryAcquireL1PairStage(n int, store *radixSpillStore) ([]radixRec5U64, bool) {
+	if n <= 0 {
+		return nil, true
+	}
+	if !w.tryEnsureL1StageWords(n*5, store) {
 		return nil, false
 	}
-	w.l1PairStage = make([]radixRec5U64, n)
-	return w.l1PairStage[:n], true
+	return unsafe.Slice((*radixRec5U64)(unsafe.Pointer(unsafe.SliceData(w.l1StageWords))), n), true
 }
 
 func (w *radixPhase1Worker) tryAcquireL1Rec4Stage(n int, store *radixSpillStore) ([]radixRec4U64, bool) {
-	if w.l1PairStage != nil {
-		w.releaseL1StageScratch()
+	if n <= 0 {
+		return nil, true
 	}
-	if len(w.l1Rec4Stage) >= n {
-		return w.l1Rec4Stage[:n], true
-	}
-	wantBytes := int64(n) * int64(unsafe.Sizeof(radixRec4U64{}))
-	if !w.tryReserveL1StageBytes(wantBytes, store) {
+	if !w.tryEnsureL1StageWords(n*4, store) {
 		return nil, false
 	}
-	w.l1Rec4Stage = make([]radixRec4U64, n)
-	return w.l1Rec4Stage[:n], true
+	return unsafe.Slice((*radixRec4U64)(unsafe.Pointer(unsafe.SliceData(w.l1StageWords))), n), true
 }
 
 func (w *radixPhase1Worker) prepareDictHashes(dictLen int, budget int64) (hashes []uint64, gen []uint32, curGen uint32, ok bool) {

@@ -207,11 +207,8 @@ func TestRadixTwoPassScatter_LazyL1Rec4StageNoConsecutiveDup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scatterDenseInt64Pair5U64RLE: %v", err)
 	}
-	if len(w.l1Rec4Stage) != 0 {
-		t.Fatalf("expected l1Rec4Stage to remain unallocated on no-consecutive-dup batch, got len=%d", len(w.l1Rec4Stage))
-	}
-	if len(w.l1PairStage) == 0 {
-		t.Fatalf("expected l1PairStage to be used on no-consecutive-dup batch")
+	if len(w.l1StageWords) != 8192*5 {
+		t.Fatalf("expected l1StageWords to be used for 5U64 pair stage (%d words), got len=%d", 8192*5, len(w.l1StageWords))
 	}
 }
 
@@ -4556,32 +4553,59 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 				w2.localPreAgg.retainedCapBytes(), w2.dictHashRetainedBytes(), w2.computedLUTRetainedBytes(), total, transBudget)
 		}
 
-		// 3. Two-pass scatter scratch (l1PairStage 320 KiB and l1Rec4Stage 256 KiB)
-		//    must be mutually exclusive, charged to oversizeMem, released on w.release(),
-		//    and skipped under tight caps (< 256 KiB).
+		// 3. Two-pass scatter scratch uses one aligned backing buffer shared across
+		//    40-byte (l1PairStage, 320 KiB) and 32-byte (l1Rec4Stage, 256 KiB) modes:
+		//    alternating modes reuses the same backing storage with zero extra
+		//    allocation, grows only when wider bytes are needed, preserves the 32B
+		//    buffer when growing to 40B fails budget, and releases cleanly.
 		var extraMem atomic.Int64
 		w3 := &radixPhase1Worker{
 			oversizeMem: &extraMem,
-			oversizeCap: 400 << 10, // fits either 320 KiB OR 256 KiB, NOT both (576 KiB)
+			oversizeCap: 400 << 10, // fits 320 KiB once; NOT two separate buffers (576 KiB)
 		}
-		if s5, ok := w3.tryAcquireL1PairStage(8192, nil); !ok || len(s5) != 8192 {
+		s5, ok := w3.tryAcquireL1PairStage(8192, nil)
+		if !ok || len(s5) != 8192 {
 			t.Fatalf("expected l1PairStage(8192) to fit in 400 KiB cap")
 		}
+		basePtr := unsafe.Pointer(unsafe.SliceData(s5))
 		if got := extraMem.Load(); got != 320<<10 {
 			t.Fatalf("after l1PairStage extraMem=%d, want %d", got, 320<<10)
 		}
-		if s4, ok := w3.tryAcquireL1Rec4Stage(8192, nil); !ok || len(s4) != 8192 {
-			t.Fatalf("expected l1Rec4Stage(8192) to release l1PairStage and fit in 400 KiB cap")
+		s4, ok := w3.tryAcquireL1Rec4Stage(8192, nil)
+		if !ok || len(s4) != 8192 {
+			t.Fatalf("expected l1Rec4Stage(8192) to reuse backing buffer")
 		}
-		if w3.l1PairStage != nil {
-			t.Fatalf("expected l1PairStage released when switching to l1Rec4Stage")
+		if unsafe.Pointer(unsafe.SliceData(s4)) != basePtr {
+			t.Fatalf("expected l1Rec4Stage to reuse l1PairStage backing array without reallocating")
 		}
-		if got := extraMem.Load(); got != 256<<10 {
-			t.Fatalf("after l1Rec4Stage extraMem=%d, want %d", got, 256<<10)
+		if got := extraMem.Load(); got != 320<<10 {
+			t.Fatalf("after reusing 320 KiB backing buffer for l1Rec4Stage extraMem=%d, want %d", got, 320<<10)
 		}
 		w3.release()
 		if got := extraMem.Load(); got != 0 {
 			t.Fatalf("after w3.release() extraMem=%d, want 0", got)
+		}
+
+		// Under a 280 KiB cap: 256 KiB (l1Rec4Stage) fits, growing to 320 KiB
+		// (l1PairStage) is denied, and the existing 256 KiB buffer remains intact.
+		wMid := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 280 << 10,
+		}
+		s4Mid, ok := wMid.tryAcquireL1Rec4Stage(8192, nil)
+		if !ok || len(s4Mid) != 8192 {
+			t.Fatalf("expected l1Rec4Stage(8192) to fit in 280 KiB cap")
+		}
+		midPtr := unsafe.Pointer(unsafe.SliceData(s4Mid))
+		if _, ok := wMid.tryAcquireL1PairStage(8192, nil); ok {
+			t.Fatalf("expected l1PairStage(8192) rejected under 280 KiB cap")
+		}
+		if s4Again, ok := wMid.tryAcquireL1Rec4Stage(8192, nil); !ok || unsafe.Pointer(unsafe.SliceData(s4Again)) != midPtr {
+			t.Fatalf("expected existing 256 KiB l1Rec4Stage buffer preserved after wider growth denial")
+		}
+		wMid.release()
+		if got := extraMem.Load(); got != 0 {
+			t.Fatalf("after wMid.release() extraMem=%d, want 0", got)
 		}
 
 		// Tight 128 KiB cap must reject both 2-pass buffers cleanly.

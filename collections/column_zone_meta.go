@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4228,6 +4229,22 @@ func parseColumnPartLayoutChecksumsFast(data []byte) (*columnPartLayoutChecksums
 	}, nil
 }
 
+const columnAssetBatchMadviseMaxBytes int64 = 256 << 20
+
+var columnAssetMadviseWillNeedHook atomic.Pointer[func(mapped []byte, off, length int64)]
+
+type columnPartPendingSectionVerify struct {
+	label string
+	sec   typedcolumn.ColumnPartLayoutContractSection
+}
+
+func madviseColumnAssetWillNeedWithHook(mapped []byte, off, length int64) {
+	if fn := columnAssetMadviseWillNeedHook.Load(); fn != nil {
+		(*fn)(mapped, off, length)
+	}
+	madviseColumnAssetWillNeed(mapped, off, length)
+}
+
 func verifyColumnPartSectionChecksum(
 	rc *columnPhysicalAssetReadCache,
 	ref ColumnAssetRef,
@@ -4242,7 +4259,23 @@ func verifyColumnPartSectionChecksum(
 		return nil
 	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
-		madviseColumnAssetWillNeed(pview.reader.mmap, ref.Offset+int64(sec.Offset), int64(sec.Length))
+		madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(sec.Offset), int64(sec.Length))
+	}
+	return verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, secLabel, sec)
+}
+
+func verifyColumnPartSectionChecksumNoPrefetch(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	secLabel string,
+	sec typedcolumn.ColumnPartLayoutContractSection,
+) error {
+	if sec.Offset < 0 || sec.Length < 0 || sec.Offset > len(pview.raw) || sec.Length > len(pview.raw)-sec.Offset {
+		return fmt.Errorf("collections: column physical asset %s section [%d:%d] outside raw len=%d", secLabel, sec.Offset, sec.Offset+sec.Length, len(pview.raw))
+	}
+	if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
+		return nil
 	}
 	secBytes := pview.raw[sec.Offset : sec.Offset+sec.Length]
 	columnAssetSectionChecksumBytes.Add(int64(len(secBytes)))
@@ -4250,6 +4283,88 @@ func verifyColumnPartSectionChecksum(
 		return fmt.Errorf("collections: column physical asset %s section checksum=%08x does not match layout contract checksum=%08x", secLabel, got, sec.Checksum)
 	}
 	columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum)
+	return nil
+}
+
+// verifyColumnPartSectionChecksumsBatch verifies a batch of layout-contract
+// sections using a 2-pass pattern: Pass 1 validates all bounds, filters out
+// already-verified sections, and issues upfront MADV_WILLNEED across unverified
+// sections (bounded by columnAssetBatchMadviseMaxBytes) so storage I/O pipelines
+// in parallel; Pass 2 runs deterministic CRC32 verification and cache updates.
+func verifyColumnPartSectionChecksumsBatch(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	pending []columnPartPendingSectionVerify,
+) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(pending) == 1 {
+		return verifyColumnPartSectionChecksum(rc, ref, pview, pending[0].label, pending[0].sec)
+	}
+	var unverifiedStack [16]int
+	unverified := unverifiedStack[:0]
+	for i := range pending {
+		sec := pending[i].sec
+		if sec.Offset < 0 || sec.Length < 0 || sec.Offset > len(pview.raw) || sec.Length > len(pview.raw)-sec.Offset {
+			return fmt.Errorf("collections: column physical asset %s section [%d:%d] outside raw len=%d", pending[i].label, sec.Offset, sec.Offset+sec.Length, len(pview.raw))
+		}
+		if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
+			continue
+		}
+		unverified = append(unverified, i)
+	}
+	if len(unverified) == 0 {
+		return nil
+	}
+	var advisedStack [16]bool
+	var advised []bool
+	if len(unverified) <= len(advisedStack) {
+		advised = advisedStack[:len(unverified)]
+	} else {
+		advised = make([]bool, len(unverified))
+	}
+	if pview.reader != nil && len(pview.reader.mmap) > 0 {
+		var advisedBytes int64
+		for ui, idx := range unverified {
+			sec := pending[idx].sec
+			dup := false
+			for prev := 0; prev < ui; prev++ {
+				if !advised[prev] {
+					continue
+				}
+				prevSec := pending[unverified[prev]].sec
+				if prevSec.Offset == sec.Offset && prevSec.Length == sec.Length {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				advised[ui] = true
+				continue
+			}
+			secLen := int64(sec.Length)
+			if advisedBytes > 0 && advisedBytes+secLen > columnAssetBatchMadviseMaxBytes {
+				continue
+			}
+			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(sec.Offset), secLen)
+			advised[ui] = true
+			advisedBytes += secLen
+		}
+	}
+	for ui, idx := range unverified {
+		p := pending[idx]
+		var err error
+		if advised[ui] {
+			err = verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, p.label, p.sec)
+		} else {
+			err = verifyColumnPartSectionChecksum(rc, ref, pview, p.label, p.sec)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -4365,6 +4480,8 @@ func verifyColumnPartProjectedColumnSections(
 	if !pview.sectionScoped || lc == nil || len(colNames) == 0 {
 		return nil
 	}
+	var pendingStack [16]columnPartPendingSectionVerify
+	pending := pendingStack[:0]
 	for i, name := range colNames {
 		if i < len(skipCols) && skipCols[i] {
 			continue
@@ -4396,12 +4513,10 @@ func verifyColumnPartProjectedColumnSections(
 				return fmt.Errorf("collections: column physical asset column %q values section bounds=(%d,%d) do not match layout contract=(%d,%d)",
 					physName, valuesSec.Offset, valuesSec.Length, colLC.values.Offset, colLC.values.Length)
 			}
-			if err := verifyColumnPartSectionChecksum(rc, ref, pview, "column "+physName+" offsets", colLC.offsets); err != nil {
-				return err
-			}
-			if err := verifyColumnPartSectionChecksum(rc, ref, pview, "column "+physName+" values", colLC.values); err != nil {
-				return err
-			}
+			pending = append(pending,
+				columnPartPendingSectionVerify{label: "column " + physName + " offsets", sec: colLC.offsets},
+				columnPartPendingSectionVerify{label: "column " + physName + " values", sec: colLC.values},
+			)
 			continue
 		}
 		colSec, okSec := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnData, physName)
@@ -4412,11 +4527,9 @@ func verifyColumnPartProjectedColumnSections(
 			return fmt.Errorf("collections: column physical asset column %q section bounds=(%d,%d) do not match layout contract=(%d,%d)",
 				physName, colSec.Offset, colSec.Length, colLC.section.Offset, colLC.section.Length)
 		}
-		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "column "+physName, colLC.section); err != nil {
-			return err
-		}
+		pending = append(pending, columnPartPendingSectionVerify{label: "column " + physName, sec: colLC.section})
 	}
-	return nil
+	return verifyColumnPartSectionChecksumsBatch(rc, ref, pview, pending)
 }
 
 func parseVerifiedV2DictIndexEntries(headerBytes []byte, dictSecLen int) (*columnPartV2DictIndexTable, error) {
@@ -4531,15 +4644,12 @@ func verifyColumnPartDictionaryIndexHeader(
 	return dictSec, tbl, nil
 }
 
-func verifyColumnPartV2DictEntry(
-	rc *columnPhysicalAssetReadCache,
-	ref ColumnAssetRef,
-	pview columnPhysicalAssetProjectedView,
+func resolveColumnPartV2DictEntrySection(
 	dictSec typedcolumn.ColumnPartImageSection,
 	idxTable *columnPartV2DictIndexTable,
 	lc *columnPartLayoutChecksums,
 	physName string,
-) error {
+) (typedcolumn.ColumnPartLayoutContractSection, bool, error) {
 	idxRange, inIndex := idxTable.entries[physName]
 	var (
 		contractSec typedcolumn.ColumnPartLayoutContractSection
@@ -4554,18 +4664,34 @@ func verifyColumnPartV2DictEntry(
 	}
 	if !inIndex {
 		if hasContract {
-			return fmt.Errorf("collections: column physical asset dictionary %q present in layout contract but absent from verified v2 index", physName)
+			return typedcolumn.ColumnPartLayoutContractSection{}, false, fmt.Errorf("collections: column physical asset dictionary %q present in layout contract but absent from verified v2 index", physName)
 		}
-		return nil
+		return typedcolumn.ColumnPartLayoutContractSection{}, false, nil
 	}
 	if !hasContract {
-		return fmt.Errorf("collections: column physical asset dictionary %q present in verified v2 index but missing from layout contract", physName)
+		return typedcolumn.ColumnPartLayoutContractSection{}, false, fmt.Errorf("collections: column physical asset dictionary %q present in verified v2 index but missing from layout contract", physName)
 	}
 	wantOff := dictSec.Offset + idxRange.blockOff
 	wantLen := idxRange.compLen
 	if contractSec.Offset != wantOff || contractSec.Length != wantLen {
-		return fmt.Errorf("collections: column physical asset dictionary %q layout contract bounds=(%d,%d) do not match verified v2 index=(%d,%d)",
+		return typedcolumn.ColumnPartLayoutContractSection{}, false, fmt.Errorf("collections: column physical asset dictionary %q layout contract bounds=(%d,%d) do not match verified v2 index=(%d,%d)",
 			physName, contractSec.Offset, contractSec.Length, wantOff, wantLen)
+	}
+	return contractSec, true, nil
+}
+
+func verifyColumnPartV2DictEntry(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	dictSec typedcolumn.ColumnPartImageSection,
+	idxTable *columnPartV2DictIndexTable,
+	lc *columnPartLayoutChecksums,
+	physName string,
+) error {
+	contractSec, present, err := resolveColumnPartV2DictEntrySection(dictSec, idxTable, lc, physName)
+	if err != nil || !present {
+		return err
 	}
 	return verifyColumnPartSectionChecksum(rc, ref, pview, "dictionary "+physName, contractSec)
 }
@@ -4624,6 +4750,8 @@ func verifyColumnPartDictionarySectionIfCompact(
 		if err != nil {
 			return err
 		}
+		var pendingStack [16]columnPartPendingSectionVerify
+		pending := pendingStack[:0]
 		for _, name := range dictColNames {
 			physName := name
 			if part != nil {
@@ -4631,11 +4759,15 @@ func verifyColumnPartDictionarySectionIfCompact(
 					physName = col.Definition.Name
 				}
 			}
-			if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, physName); err != nil {
+			sec, present, err := resolveColumnPartV2DictEntrySection(dictSec, idxTable, lc, physName)
+			if err != nil {
 				return err
 			}
+			if present {
+				pending = append(pending, columnPartPendingSectionVerify{label: "dictionary " + physName, sec: sec})
+			}
 		}
-		return nil
+		return verifyColumnPartSectionChecksumsBatch(rc, ref, pview, pending)
 	}
 	for _, name := range dictColNames {
 		physName := name
@@ -4668,12 +4800,24 @@ func verifyColumnPartDictionaryModesIfCompact(
 		if err != nil {
 			return err
 		}
+		var pendingStack [16]columnPartPendingSectionVerify
+		pending := pendingStack[:0]
 		// Projected dictionary decode automatically reads __treedb_adapter_metadata
 		// alongside requested column dictionaries; bind and verify it once (cached per part).
-		if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, typedColumnAdapterMetadataDictionary); err != nil {
+		if metaSec, present, err := resolveColumnPartV2DictEntrySection(dictSec, idxTable, lc, typedColumnAdapterMetadataDictionary); err != nil {
 			return err
+		} else if present {
+			pending = append(pending, columnPartPendingSectionVerify{label: "dictionary " + typedColumnAdapterMetadataDictionary, sec: metaSec})
 		}
+		var namesStack [16]string
+		names := namesStack[:0]
 		for name := range dictModes {
+			names = append(names, name)
+		}
+		if len(names) > 1 {
+			sort.Strings(names)
+		}
+		for _, name := range names {
 			physName := name
 			if part != nil {
 				if col, ok := part.columnByName(name); ok {
@@ -4683,11 +4827,15 @@ func verifyColumnPartDictionaryModesIfCompact(
 			if physName == typedColumnAdapterMetadataDictionary {
 				continue
 			}
-			if err := verifyColumnPartV2DictEntry(rc, ref, pview, dictSec, idxTable, lc, physName); err != nil {
+			sec, present, err := resolveColumnPartV2DictEntrySection(dictSec, idxTable, lc, physName)
+			if err != nil {
 				return err
 			}
+			if present {
+				pending = append(pending, columnPartPendingSectionVerify{label: "dictionary " + physName, sec: sec})
+			}
 		}
-		return nil
+		return verifyColumnPartSectionChecksumsBatch(rc, ref, pview, pending)
 	}
 	for name := range dictModes {
 		physName := name

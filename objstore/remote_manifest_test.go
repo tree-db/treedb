@@ -455,12 +455,21 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 	if err := bMismatch.Put(context.Background(), fullKey, segData, "application/octet-stream"); err != nil {
 		t.Fatalf("seed mismatch: %v", err)
 	}
+	prevHookMismatch := testKnownVerifiedRangeBackend
+	testKnownVerifiedRangeBackend = func(b Backend) (VerifiedRangeBackend, bool) {
+		if b == bMismatch {
+			return bMismatch, true
+		}
+		return nil, false
+	}
 	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, bMismatch, "pfx", nil, PublishOptions{
 		SnapshotID: "snap-inv-mismatch",
 		Inventory:  inv,
 	}); !errors.Is(err, ErrPreconditionFailed) {
+		testKnownVerifiedRangeBackend = prevHookMismatch
 		t.Fatalf("size mismatch err=%v, want ErrPreconditionFailed", err)
 	}
+	testKnownVerifiedRangeBackend = prevHookMismatch
 	if bMismatch.getCalls != 0 || bMismatch.getRangeCalls != 0 {
 		t.Fatalf("size mismatch must not download bytes: get=%d getRange=%d", bMismatch.getCalls, bMismatch.getRangeCalls)
 	}
@@ -10852,6 +10861,222 @@ func TestFailoverBackend_Review6554455269EdgeCases(t *testing.T) {
 
 		if err := <-errCh; !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled deferred primary retry err=%v, want context.Canceled", err)
+		}
+	})
+
+	// 5. PRRT_kwDOWSOVKs7KSxCa: HTTP 206 with non-identity Content-Encoding (ErrContentEncoding)
+	//    routes to healthy mirror when primary returns encoded 206, retries deferred base-only
+	//    primary when mirror returns encoded 206, and keeps primaryOnlyReads terminal!
+	t.Run("content_encoding_primary_routes_to_mirror_and_primary_only_terminal", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(want)) {
+					if end >= int64(len(want)) {
+						end = int64(len(want)) - 1
+					}
+					slice := want[start : end+1]
+					w.Header().Set("ETag", `"primary-encoded-v1"`)
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(want)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		primary := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		mirror := &customETagVerifiedBackend{data: want, etag: `"mirror-strong-v1"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: false,
+			FailureThreshold:   1,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-encoded-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with Content-Encoding primary: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if st := fb.Stats(); st.CircuitOpen || st.PrimaryErrors != 0 || st.FallbackReads == 0 {
+			t.Fatalf("unexpected failover stats: %+v", st)
+		}
+		// Standalone GetRangeVerified also routes to healthy mirror on ErrContentEncoding.
+		resp, err := fb.GetRangeVerified(ctx, "seg.log", 0, 32, int64(len(want)), `"primary-encoded-v1"`)
+		if err != nil || !bytes.Equal(resp.Data, want[:32]) {
+			t.Fatalf("GetRangeVerified Content-Encoding primary: data=%d err=%v", len(resp.Data), err)
+		}
+		// primaryOnlyReads stays terminal with ErrContentEncoding without touching mirror.
+		prevMirror := mirror.verifiedCalls.Load()
+		if _, err := fb.GetRangeVerified(withPrimaryOnlyReads(ctx), "seg.log", 0, 32, int64(len(want)), `"primary-encoded-v1"`); !errors.Is(err, rangehttp.ErrContentEncoding) {
+			t.Fatalf("primaryOnly GetRangeVerified err=%v, want ErrContentEncoding", err)
+		}
+		if mirror.verifiedCalls.Load() != prevMirror {
+			t.Fatalf("primaryOnly touched mirror: before=%d after=%d", prevMirror, mirror.verifiedCalls.Load())
+		}
+	})
+
+	t.Run("deferred_primary_retries_when_mirror_returns_content_encoding", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(want)) {
+					if end >= int64(len(want)) {
+						end = int64(len(want)) - 1
+					}
+					slice := want[start : end+1]
+					w.Header().Set("ETag", `"mirror-encoded-v1"`)
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(want)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		primary := &countingGatedBaseBackend{data: want, etag: `"primary-base-v1"`}
+		mirror := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-base-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with Content-Encoding mirror: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("expected deferred primary digest retry (calls=%d, want 1)", primary.rangeCalls.Load())
+		}
+	})
+}
+
+type countingBufferedOnlyBackend struct {
+	inner    *MemoryBackend
+	putCalls atomic.Int64
+}
+
+func (b *countingBufferedOnlyBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	b.putCalls.Add(1)
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *countingBufferedOnlyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *countingBufferedOnlyBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *countingBufferedOnlyBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+type opaqueEmbeddedFSNoRoutedBackend struct {
+	*FSBackend
+	prefix   string
+	putCalls atomic.Int64
+}
+
+func (w *opaqueEmbeddedFSNoRoutedBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.FSBackend.Put(ctx, w.prefix+key, data, ct)
+}
+func (w *opaqueEmbeddedFSNoRoutedBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FSBackend.Get(ctx, w.prefix+key)
+}
+func (w *opaqueEmbeddedFSNoRoutedBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.FSBackend.GetRange(ctx, w.prefix+key, off, n)
+}
+func (w *opaqueEmbeddedFSNoRoutedBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.FSBackend.Stat(ctx, w.prefix+key)
+}
+
+func TestStageIncrementalSnapshot_InventoryRejectsUnsupportedBackendBeforeUploads(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-inv-upfront")
+	segData := []byte("seg-inv-upfront-payload")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: sha256HexBytes(segData)},
+		},
+	}
+
+	t.Run("buffered_only_backend_uploads_zero_objects", func(t *testing.T) {
+		b := &countingBufferedOnlyBackend{inner: NewMemoryBackend()}
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-inv-upfront-buf",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("StageIncrementalSnapshot err=%v, want ErrUnsupported", err)
+		}
+		if b.putCalls.Load() != 0 {
+			t.Fatalf("expected 0 Put calls before rejection, got %d", b.putCalls.Load())
+		}
+	})
+
+	t.Run("opaque_key_routing_wrapper_over_fs_is_not_unwrapped", func(t *testing.T) {
+		fsb, err := NewFSBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		w := &opaqueEmbeddedFSNoRoutedBackend{FSBackend: fsb, prefix: "ns/"}
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, w, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-inv-upfront-opaque",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("StageIncrementalSnapshot opaque wrapper err=%v, want ErrUnsupported", err)
+		}
+		if w.putCalls.Load() != 0 {
+			t.Fatalf("expected 0 Put calls before rejection, got %d", w.putCalls.Load())
 		}
 	})
 }

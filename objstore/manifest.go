@@ -2124,9 +2124,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		metaBytes = metaBuf.Bytes()
 		break
 	}
-	if expected != nil && (isFailoverThroughTransparent(backend) || hasPrimarySupportsVerifiedRangeThroughTransparent(backend)) && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
-		if !primarySupportsVerifiedRangeThroughTransparent(backend) {
-			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
+	if expected != nil && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
+		if !supportsInventoryBoundedVerifyThroughTransparent(backend) && !supportsInventoryBoundedVerifyThroughTransparent(authBackend) {
+			return nil, fmt.Errorf("objstore: inventory-backed staging requires a bounded streaming or verified range verifier: %w", errors.ErrUnsupported)
+		}
+		if isFailoverThroughTransparent(backend) || hasPrimarySupportsVerifiedRangeThroughTransparent(backend) {
+			if !primarySupportsVerifiedRangeThroughTransparent(backend) {
+				return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
+			}
 		}
 	}
 	metaSHA := sha256HexBytes(metaBytes)
@@ -3248,6 +3253,85 @@ func canUseUnroutedOptionalMethod(b Backend, ifaceType reflect.Type) bool {
 		return true
 	}
 	return !hasEmbeddedMethod(v.Type(), ifaceType, nil)
+}
+
+// supportsInventoryBoundedVerifyThroughTransparent reports whether b (after
+// unwrapping any transparent forwarding wrappers such as meter.WrapBackend or
+// authoritative failover primaries, without unwrapping opaque key-routing
+// wrappers) exposes a routing-safe bounded verification capability accepted by
+// verifyExistingObjectSHA256Mode.
+func supportsInventoryBoundedVerifyThroughTransparent(b Backend) bool {
+	return supportsInventoryBoundedVerifyWithSeen(b, nil, 0)
+}
+
+func supportsInventoryBoundedVerifyWithSeen(b Backend, seenFailover map[*FailoverBackend]struct{}, transparentDepth int) bool {
+	if b == nil {
+		return false
+	}
+	if fb, ok := b.(*FailoverBackend); ok {
+		if fb == nil || fb.primary == nil {
+			return false
+		}
+		if seenFailover == nil {
+			seenFailover = make(map[*FailoverBackend]struct{})
+		}
+		if _, dup := seenFailover[fb]; dup {
+			return false
+		}
+		seenFailover[fb] = struct{}{}
+		return supportsInventoryBoundedVerifyWithSeen(fb.primary, seenFailover, 0)
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
+	if uw, ok := b.(transparentBackendUnwrapper); ok {
+		if transparentDepth >= maxBackendUnwrapDepth {
+			return false
+		}
+		if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			next := uw.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			return supportsInventoryBoundedVerifyWithSeen(next, seenFailover, transparentDepth+1)
+		}
+		if leafSupportsInventoryBoundedVerify(b) {
+			return true
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		return supportsInventoryBoundedVerifyWithSeen(next, seenFailover, transparentDepth+1)
+	}
+	if leafSupportsInventoryBoundedVerify(b) {
+		return true
+	}
+	if fb := embeddedFailoverBackend(b); fb != nil {
+		return supportsInventoryBoundedVerifyWithSeen(fb, seenFailover, 0)
+	}
+	return false
+}
+
+func leafSupportsInventoryBoundedVerify(b Backend) bool {
+	switch b.(type) {
+	case *HTTPBackend, *FSBackend, *MemoryBackend:
+		return true
+	}
+	if _, ok := b.(RoutedSinglePassVerifier); ok {
+		return true
+	}
+	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		return true
+	}
+	if _, ok := b.(RoutedVerifiedRangeBackend); ok {
+		return true
+	}
+	if _, ok := isVerifiedRangeBackendForVerify(b); ok {
+		return true
+	}
+	return false
 }
 
 func supportsConditionalStreamingPutThroughTransparent(b Backend) bool {

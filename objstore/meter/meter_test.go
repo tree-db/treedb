@@ -5353,3 +5353,62 @@ func TestMeteredFailover_FailedPrimaryFollowedBySpoolHitDoesNotChargeEgress(t *t
 			effectiveReqs, deltaCalls, deltaVerRange, deltaVerCredited)
 	}
 }
+
+type bufferedOnlyNoVerifyMeterBackend struct {
+	inner    *objstore.MemoryBackend
+	putCalls atomic.Int64
+}
+
+func (b *bufferedOnlyNoVerifyMeterBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	b.putCalls.Add(1)
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_MeteredBufferedOnlyInventoryRejectsBeforeUploads(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-metered-buf-only")
+	segData := []byte("seg-metered-buf-only-payload")
+	idxSum := sha256.Sum256(idxData)
+	segSum := sha256.Sum256(segData)
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: hex.EncodeToString(idxSum[:])},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: hex.EncodeToString(segSum[:])},
+		},
+	}
+
+	raw := &bufferedOnlyNoVerifyMeterBackend{inner: objstore.NewMemoryBackend()}
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-buf-only-inv",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot metered buffered-only err=%v, want ErrUnsupported", err)
+	}
+	if raw.putCalls.Load() != 0 {
+		t.Fatalf("expected 0 Put calls before upfront rejection, got %d", raw.putCalls.Load())
+	}
+}

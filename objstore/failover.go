@@ -574,7 +574,7 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 		}
 	}()
 	resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
-	if errors.Is(err, rangehttp.ErrRangeIgnored) || errors.Is(err, rangehttp.ErrMissingETag) {
+	if isRangeCapabilityStaleErr(err) {
 		f.releaseProbe(isProbe)
 		probeHandled = true
 		return RangeResponse{}, f.fallback != nil, err
@@ -599,11 +599,16 @@ var (
 	errPrimaryDeferredToMirror = fmt.Errorf("objstore: base-only primary deferred to verified mirror: %w", errors.ErrUnsupported)
 )
 
+func isRangeCapabilityStaleErr(err error) bool {
+	return errors.Is(err, rangehttp.ErrRangeIgnored) ||
+		errors.Is(err, rangehttp.ErrMissingETag) ||
+		errors.Is(err, rangehttp.ErrContentEncoding)
+}
+
 func isGenuineStaleErr(err error) bool {
 	return errors.Is(err, ErrRemoteSnapshotStale) &&
 		!errors.Is(err, ErrNotFound) &&
-		!errors.Is(err, rangehttp.ErrRangeIgnored) &&
-		!errors.Is(err, rangehttp.ErrMissingETag)
+		!isRangeCapabilityStaleErr(err)
 }
 
 type cachedFailoverReadResult struct {
@@ -1267,8 +1272,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		if !errors.Is(err, errFailoverTryMirror) {
 			allowMirrorOnUnsupported := errors.Is(err, errRepeatedFullVerifyUnsupported) ||
 				errors.Is(err, errPrimaryDeferredToMirror) ||
-				errors.Is(err, rangehttp.ErrRangeIgnored) ||
-				errors.Is(err, rangehttp.ErrMissingETag) ||
+				isRangeCapabilityStaleErr(err) ||
 				(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched))
 			if !(allowMirrorOnUnsupported && f.fallback != nil) {
 				if err == nil && res.attempted {

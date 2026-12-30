@@ -8382,9 +8382,6 @@ func (tx *Transaction) canUseRebaseCommitLockLocked(colName string, st *txnColle
 	numWriteCols := 0
 	eligible := true
 	tx.forEachColLocked(func(name string, cst *txnCollectionState) bool {
-		if tx.isColSkippedForDMLCommitLocked(name, cst) {
-			return true
-		}
 		if !cst.hasWrites || cst.staged.writesLen() == 0 {
 			return true
 		}

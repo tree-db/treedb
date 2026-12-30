@@ -2252,10 +2252,11 @@ type nativeWaveCachedTemplateResolver struct {
 	hasDomain bool
 	localByID [4]*templateV1Template
 	localLen  int
+	overflow  []*templateV1Template
 }
 
 func (r *nativeWaveCachedTemplateResolver) remember(tpl *templateV1Template) {
-	if r == nil || tpl == nil || r.localLen >= len(r.localByID) {
+	if r == nil || tpl == nil {
 		return
 	}
 	for i := 0; i < r.localLen; i++ {
@@ -2263,8 +2264,17 @@ func (r *nativeWaveCachedTemplateResolver) remember(tpl *templateV1Template) {
 			return
 		}
 	}
-	r.localByID[r.localLen] = tpl
-	r.localLen++
+	for _, existing := range r.overflow {
+		if existing.id == tpl.id {
+			return
+		}
+	}
+	if r.localLen < len(r.localByID) {
+		r.localByID[r.localLen] = tpl
+		r.localLen++
+		return
+	}
+	r.overflow = append(r.overflow, tpl)
 }
 
 func (r *nativeWaveCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
@@ -2274,6 +2284,11 @@ func (r *nativeWaveCachedTemplateResolver) lookupTemplateV1(id uint64) (*templat
 	for i := 0; i < r.localLen; i++ {
 		if r.localByID[i].id == id {
 			return r.localByID[i], nil
+		}
+	}
+	for _, tpl := range r.overflow {
+		if tpl.id == id {
+			return tpl, nil
 		}
 	}
 	if r.hasDomain {
@@ -2293,6 +2308,11 @@ func (r *nativeWaveCachedTemplateResolver) lookupTemplateV1ByHash(hash [32]byte)
 			return r.localByID[i], nil
 		}
 	}
+	for _, tpl := range r.overflow {
+		if tpl.hash == hash {
+			return tpl, nil
+		}
+	}
 	if r.hasDomain {
 		if tpl, ok := globalNativeCommittedTemplateCache.lookupHash(r.domainKey, hash); ok {
 			return tpl, nil
@@ -2306,11 +2326,13 @@ func (r *nativeWaveCachedTemplateResolver) nextTemplateV1ID() (uint64, error) {
 }
 
 type nativeWaveRebaseBindingMeta struct {
-	incarnation uint64
-	baseRoot    uint64
-	docFormat   DocumentFormat
-	templates   *nativeWaveCachedTemplateResolver
-	hasRebase   bool
+	incarnation       uint64
+	baseRoot          uint64
+	docFormat         DocumentFormat
+	templates         *nativeWaveCachedTemplateResolver
+	rowSchema         *RowSchema
+	compiledRowSchema *compiledRowSchema
+	hasRebase         bool
 }
 type nativeWaveRebaseEntry struct {
 	incarnation uint64
@@ -2661,6 +2683,11 @@ func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workin
 		if !allStored || vErr != nil {
 			return nil, false, nil
 		}
+		if bm.rowSchema != nil {
+			if sErr := validateTemplateV1DocumentsAgainstRowSchema([][]byte{newDoc}, bm.rowSchema, bm.compiledRowSchema, bm.templates); sErr != nil {
+				return nil, false, nil
+			}
+		}
 	case DocumentFormatJSON:
 		if !json.Valid(newDoc) {
 			return nil, false, nil
@@ -2787,7 +2814,7 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryRebaseBatch(
 }
 
 func isPrimaryOnlyRebaseMeta(meta *CollectionMeta) bool {
-	if meta == nil || meta.PrivateStaging || meta.RequiresRLS {
+	if meta == nil {
 		return false
 	}
 	if len(meta.Indexes) != 0 || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
@@ -2880,6 +2907,25 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 					}
 				}
 				bm.templates = cached
+				if g.probe.meta.Options.RowSchema != nil {
+					var schemaState *nativeSchemaState
+					if g.probe.collection != nil {
+						schemaState = g.probe.collection.schema
+					}
+					planner, pErr := nativeJSONInsertPlannerForSchema(schemaState, g.probe.meta)
+					if pErr != nil {
+						return nil
+					}
+					bm.rowSchema = planner.options.rowSchema
+					bm.compiledRowSchema = planner.options.compiledRowSchema
+					if bm.rowSchema != nil && bm.compiledRowSchema == nil {
+						compiled, cErr := compileRowSchemaCached(bm.rowSchema)
+						if cErr != nil {
+							return nil
+						}
+						bm.compiledRowSchema = compiled
+					}
+				}
 			}
 		}
 		bindingMetas[i] = bm

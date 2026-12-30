@@ -54,6 +54,7 @@ type Config struct {
 	SessionTokenEnv     string `json:"session_token_env,omitempty" toml:"session_token_env,omitempty"`
 	BackupInterval      string `json:"backup_interval,omitempty" toml:"backup_interval,omitempty"`
 	KeepRecentSnapshots int    `json:"keep_recent_snapshots,omitempty" toml:"keep_recent_snapshots,omitempty"`
+	DisableGC           bool   `json:"disable_gc,omitempty" toml:"disable_gc,omitempty"`
 	MinObjectAge        string `json:"min_object_age,omitempty" toml:"min_object_age,omitempty"`
 	VerifyPriorObjects  bool   `json:"verify_prior_objects,omitempty" toml:"verify_prior_objects,omitempty"`
 	MaxTargetsPerRun    int    `json:"max_targets_per_run,omitempty" toml:"max_targets_per_run,omitempty"`
@@ -155,8 +156,13 @@ func (c *Config) EffectiveBackupInterval() (time.Duration, error) {
 	return ParseExtendedDuration(c.BackupInterval)
 }
 
-// EffectiveKeepRecentSnapshots returns KeepRecentSnapshots (default 3 when <= 0).
+// EffectiveKeepRecentSnapshots returns 0 when DisableGC is true,
+// DefaultKeepRecentSnapshots (3) when KeepRecentSnapshots <= 0, or
+// KeepRecentSnapshots otherwise.
 func (c *Config) EffectiveKeepRecentSnapshots() int {
+	if c != nil && c.DisableGC {
+		return 0
+	}
 	if c == nil || c.KeepRecentSnapshots <= 0 {
 		return DefaultKeepRecentSnapshots
 	}
@@ -275,8 +281,12 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("backup.provider: unsupported provider %q (supported: \"s3\", \"r2\", \"minio\", \"gcs\", \"custom\")", c.Provider)
 	}
-	if strings.TrimSpace(c.Bucket) == "" {
+	bucket := strings.TrimSpace(c.Bucket)
+	if bucket == "" {
 		return errors.New("backup.bucket: bucket is required when enabled")
+	}
+	if strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") || bucket == "." || bucket == ".." {
+		return fmt.Errorf("backup.bucket: invalid bucket name %q", c.Bucket)
 	}
 	endpoint := strings.TrimSpace(c.EndpointURL)
 	accountID := strings.TrimSpace(c.AccountID)
@@ -450,7 +460,10 @@ func (c *Config) NewManager(ctx context.Context, opts Options) (*Manager, error)
 	if opts.Interval == 0 {
 		opts.Interval = interval
 	}
-	if opts.KeepRecentSnapshots == 0 {
+	if opts.DisableGC || c.DisableGC {
+		opts.DisableGC = true
+		opts.KeepRecentSnapshots = 0
+	} else if opts.KeepRecentSnapshots == 0 {
 		opts.KeepRecentSnapshots = c.EffectiveKeepRecentSnapshots()
 	}
 	if opts.MinObjectAge == 0 {

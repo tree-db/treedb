@@ -93,6 +93,10 @@ type Options struct {
 	// KeepRecentSnapshots controls remote GC retention. 0 disables GC.
 	KeepRecentSnapshots int
 
+	// DisableGC explicitly disables remote GC (forcing KeepRecentSnapshots to 0
+	// even when Config.NewManager would otherwise apply Config defaults).
+	DisableGC bool
+
 	// MinObjectAge skips deleting GC candidates younger than MinObjectAge.
 	MinObjectAge time.Duration
 
@@ -243,6 +247,9 @@ func NewManager(opts Options) (*Manager, error) {
 	if opts.KeepRecentSnapshots < 0 {
 		return nil, fmt.Errorf("backup: keep_recent_snapshots must be >= 0 (got %d)", opts.KeepRecentSnapshots)
 	}
+	if opts.DisableGC {
+		opts.KeepRecentSnapshots = 0
+	}
 	if opts.MinObjectAge < 0 {
 		return nil, fmt.Errorf("backup: min_object_age must be >= 0 (got %s)", opts.MinObjectAge)
 	}
@@ -313,11 +320,19 @@ func (m *Manager) Start(ctx context.Context) {
 	if shouldSweep {
 		m.swept = true
 	}
+	m.lifeMu.Unlock()
+
+	if shouldSweep {
+		m.sweepStaleStagingDirs()
+	}
+
+	m.lifeMu.Lock()
+	if m.started || m.stopping || m.stopped {
+		m.lifeMu.Unlock()
+		return
+	}
 	if m.opts.Interval <= 0 {
 		m.lifeMu.Unlock()
-		if shouldSweep {
-			m.sweepStaleStagingDirs()
-		}
 		return
 	}
 
@@ -334,9 +349,6 @@ func (m *Manager) Start(ctx context.Context) {
 	m.mu.Unlock()
 	m.lifeMu.Unlock()
 
-	if shouldSweep {
-		m.sweepStaleStagingDirs()
-	}
 	go m.runLoop(runCtx, done, gen)
 }
 
@@ -422,14 +434,14 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
 		m.lifeMu.Unlock()
 	}()
 
-	ticker := time.NewTicker(m.opts.Interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(m.opts.Interval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if ctx.Err() != nil {
 				return
 			}
@@ -442,6 +454,7 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
 			m.mu.Lock()
 			m.nextRunAt = time.Now().UTC().Add(m.opts.Interval)
 			m.mu.Unlock()
+			timer.Reset(m.opts.Interval)
 		}
 	}
 }
@@ -497,6 +510,12 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 		m.running = false
 		m.lastRunAt = completedAt
 		m.mu.Unlock()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			runErr = fmt.Errorf("backup: panic during run: %v", r)
+			m.logf("backup: RunOnce recovered from panic: %v", r)
+		}
 	}()
 
 	var allTargets []Target
@@ -557,7 +576,7 @@ func validateTargetInventory(basePrefix string, targets []Target) error {
 		}
 		seenNames[name] = struct{}{}
 
-		normPrefix, err := validateAndNormalizePrefix(t.Prefix)
+		normPrefix, err := validateTargetPrefix(t.Prefix)
 		if err != nil {
 			return fmt.Errorf("backup: target %q invalid prefix: %w", name, err)
 		}
@@ -607,7 +626,7 @@ func (m *Manager) reconcileTargetStates(allTargets []Target) {
 	active := make(map[string]resolvedTarget, len(allTargets))
 	for _, t := range allTargets {
 		name := strings.TrimSpace(t.Name)
-		normPrefix, err := validateAndNormalizePrefix(t.Prefix)
+		normPrefix, err := validateTargetPrefix(t.Prefix)
 		if err != nil {
 			continue
 		}
@@ -752,7 +771,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	if strings.TrimSpace(target.LocalDir) == "" {
 		return fail(errors.New("backup: target local_dir is empty"))
 	}
-	normPrefix, err := validateAndNormalizePrefix(target.Prefix)
+	normPrefix, err := validateTargetPrefix(target.Prefix)
 	if err != nil {
 		st.Prefix = target.Prefix
 		return fail(fmt.Errorf("backup: invalid target prefix: %w", err))
@@ -817,12 +836,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 		}
 	}
 
-	snapID, err := newUniqueSnapshotID(time.Now().UTC())
-	if err != nil {
-		return fail(fmt.Errorf("publish snapshot: %w", err))
-	}
 	pubOpts := objstore.PublishOptions{
-		SnapshotID:         snapID,
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 		Concurrency:        m.opts.UploadConcurrency,
 		TempDir:            m.opts.TempDir,
@@ -1076,6 +1090,11 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 			attemptPrev = nil
 			attemptOpts.VerifyPriorObjects = true
 		}
+		snapID, idErr := newUniqueSnapshotID(time.Now().UTC())
+		if idErr != nil {
+			return nil, idErr
+		}
+		attemptOpts.SnapshotID = snapID
 
 		raw, etag, getErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
 		if getErr == nil {
@@ -1122,6 +1141,13 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 }
 
 func (m *Manager) publishUnconditional(ctx context.Context, localDir, fullPrefix, pointerKey string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+	if opts.SnapshotID == "" {
+		snapID, err := newUniqueSnapshotID(time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
+		opts.SnapshotID = snapID
+	}
 	if prev != nil {
 		raw, err := m.opts.Backend.Get(ctx, pointerKey)
 		if err != nil {
@@ -1134,6 +1160,23 @@ func (m *Manager) publishUnconditional(ctx context.Context, localDir, fullPrefix
 		}
 	}
 	return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+}
+
+func validateTargetPrefix(raw string) (string, error) {
+	norm, err := validateAndNormalizePrefix(raw)
+	if err != nil {
+		return "", err
+	}
+	if norm == "" {
+		return "", nil
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		switch seg {
+		case "snapshots", "objects", objstore.DefaultManifestFileName:
+			return "", fmt.Errorf("prefix %q must not contain reserved TreeDB namespace component %q", raw, seg)
+		}
+	}
+	return norm, nil
 }
 
 func validateAndNormalizePrefix(raw string) (string, error) {

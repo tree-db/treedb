@@ -1383,3 +1383,309 @@ func TestManager_SameSecondIdenticalMetaDifferentSegments(t *testing.T) {
 		t.Fatalf("published segment = %q, want %q", gotSeg, "segment-payload-version-two")
 	}
 }
+
+type finalPointerCASRaceBackend struct {
+	*objstore.MemoryBackend
+	pointerKey     string
+	failFinalOnce  atomic.Bool
+	sawSecondSnap  atomic.Bool
+	seenSnapIDsMu  sync.Mutex
+	seenSnapIDs    map[string]struct{}
+	putIfMatchHits atomic.Int64
+}
+
+func (b *finalPointerCASRaceBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
+func (b *finalPointerCASRaceBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	if strings.Contains(key, "/snapshots/") && strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) {
+		var m objstore.SnapshotManifest
+		if json.Unmarshal(data, &m) == nil && m.SnapshotID != "" {
+			b.seenSnapIDsMu.Lock()
+			if b.seenSnapIDs == nil {
+				b.seenSnapIDs = make(map[string]struct{})
+			}
+			b.seenSnapIDs[m.SnapshotID] = struct{}{}
+			if len(b.seenSnapIDs) >= 2 {
+				b.sawSecondSnap.Store(true)
+			}
+			b.seenSnapIDsMu.Unlock()
+		}
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, ct)
+}
+
+func (b *finalPointerCASRaceBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	b.putIfMatchHits.Add(1)
+	if key == b.pointerKey {
+		var m objstore.SnapshotManifest
+		// Fail ONLY the final unfenced pointer commit (after the versioned
+		// manifest was already written) and sleep across a UTC second so
+		// CreatedAtUTC changes on the retry.
+		if json.Unmarshal(data, &m) == nil && m.GCLeaseID == "" && b.failFinalOnce.CompareAndSwap(true, false) {
+			time.Sleep(1100 * time.Millisecond)
+			return "", fmt.Errorf("final pointer CAS lost: %w", objstore.ErrPreconditionFailed)
+		}
+	}
+	return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestManager_CASRetryAtFinalPointerWriteGeneratesFreshSnapshotID(t *testing.T) {
+	ctx := context.Background()
+	d, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, d, "final-cas", 5)
+
+	rb := &finalPointerCASRaceBackend{
+		MemoryBackend: objstore.NewMemoryBackend(),
+		pointerKey:    "finalcas/db/" + objstore.DefaultManifestFileName,
+	}
+	mgr, err := NewManager(Options{
+		Backend:    rb,
+		BasePrefix: "finalcas",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if sum, err := mgr.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 1 {
+		t.Fatalf("seed RunOnce: sum=%+v err=%v", sum, err)
+	}
+	rb.seenSnapIDsMu.Lock()
+	rb.seenSnapIDs = make(map[string]struct{})
+	rb.seenSnapIDsMu.Unlock()
+	rb.sawSecondSnap.Store(false)
+	rb.failFinalOnce.Store(true)
+
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("retry RunOnce after final pointer CAS failure: sum=%+v err=%v", sum2, err)
+	}
+	if !rb.sawSecondSnap.Load() {
+		t.Fatalf("expected retry after final pointer CAS conflict to generate a fresh SnapshotID")
+	}
+}
+
+type noETagFullBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+var (
+	_ objstore.Backend            = (*noETagFullBackend)(nil)
+	_ objstore.ConditionalBackend = (*noETagFullBackend)(nil)
+	_ objstore.ListBackend        = (*noETagFullBackend)(nil)
+	_ objstore.DeleteBackend      = (*noETagFullBackend)(nil)
+)
+
+func (b *noETagFullBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *noETagFullBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *noETagFullBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *noETagFullBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *noETagFullBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *noETagFullBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, key)
+}
+func (b *noETagFullBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *noETagFullBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestManager_MeteredNonETagBackendSkipsGCAndDirectHiddenConditionalFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	_, dbDir := openTestDB(t)
+
+	t.Run("metered_non_etag_backend_skips_gc_cleanly", func(t *testing.T) {
+		raw := &noETagFullBackend{inner: objstore.NewMemoryBackend()}
+		wrapped, mb := meter.WrapBackend(raw, meter.Meta{Provider: ProviderCustom, Bucket: "bkt"})
+		if objstore.SupportsAuthoritativeETagReads(wrapped) {
+			t.Fatalf("expected SupportsAuthoritativeETagReads(meter.WrapBackend(noETag)) == false")
+		}
+		if objstore.SupportsFencedGC(wrapped) {
+			t.Fatalf("expected SupportsFencedGC(meter.WrapBackend(noETag)) == false")
+		}
+		mgr, err := NewManager(Options{
+			Backend:             wrapped,
+			Meter:               mb,
+			BasePrefix:          "noetag",
+			KeepRecentSnapshots: 1,
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum.TargetsOK != 1 || sum.GCErrors != 0 || sum.Results[0].LastGCError != "" {
+			t.Fatalf("unexpected RunOnce result: sum=%+v err=%v", sum, err)
+		}
+	})
+
+	t.Run("direct_transparent_wrapper_hiding_conditional_fails_closed", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		w := &transparentHideConditionalWrapper{inner: mem}
+		if !objstore.SupportsConditional(w) {
+			t.Fatalf("expected SupportsConditional(transparent wrapper over MemoryBackend) == true")
+		}
+		mgr, err := NewManager(Options{
+			Backend:    w,
+			BasePrefix: "directwrap",
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil {
+			t.Fatalf("RunOnce run-level err: %v", err)
+		}
+		if sum.TargetsFailed != 1 || !strings.Contains(sum.Results[0].LastError, "ConditionalBackend") {
+			t.Fatalf("expected fail-closed ConditionalBackend error, got %+v", sum)
+		}
+		if w.putCalls.Load() != 0 {
+			t.Fatalf("expected 0 unconditional Put calls, got %d", w.putCalls.Load())
+		}
+	})
+}
+
+func TestManager_ReservedNamespaceComponentsRejectedIndependently(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	dir := t.TempDir()
+
+	for _, badPrefix := range []string{
+		"db/snapshots/archive",
+		"snapshots",
+		"db/objects/ab/ab" + strings.Repeat("0", 62),
+		"objects",
+		"db/" + objstore.DefaultManifestFileName + "/child",
+		objstore.DefaultManifestFileName,
+	} {
+		t.Run(badPrefix, func(t *testing.T) {
+			mgr, err := NewManager(Options{
+				Backend:    mem,
+				BasePrefix: "ns",
+				TargetsFn: func() []Target {
+					return []Target{{Name: "solo", Prefix: badPrefix, LocalDir: dir}}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			if _, err := mgr.RunOnce(ctx, ""); err == nil {
+				t.Fatalf("expected reserved target prefix %q to be rejected", badPrefix)
+			}
+		})
+	}
+}
+
+func TestManager_StopCalledFromStartupSweepLogfDoesNotDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SweepStaleSnapshotStageDirs is a no-op on windows")
+	}
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	// Point StagingRoot at a regular file so SweepStaleSnapshotStageDirs fails
+	// and invokes Logf synchronously during Start().
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var mgr *Manager
+	var stopCalled atomic.Bool
+	var err error
+	mgr, err = NewManager(Options{
+		Backend:     mem,
+		Interval:    10 * time.Millisecond,
+		StagingRoot: notADir,
+		Logf: func(string, ...any) {
+			if stopCalled.CompareAndSwap(false, true) {
+				mgr.Stop()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		mgr.Start(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Start deadlocked when Logf invoked Stop during startup sweep")
+	}
+	if !stopCalled.Load() {
+		t.Fatalf("expected startup sweep Logf to invoke Stop")
+	}
+	if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+		t.Fatalf("RunOnce after Start->Logf->Stop err=%v, want ErrManagerStopped", err)
+	}
+}
+
+func TestManager_TargetsFnPanicRecoveredAndSchedulerKeepsTicking(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	_, dbDir := openTestDB(t)
+
+	var calls atomic.Int64
+	secondSucceeded := make(chan struct{})
+
+	mgr, err := NewManager(Options{
+		Backend:  mem,
+		Interval: 10 * time.Millisecond,
+		TargetsFn: func() []Target {
+			n := calls.Add(1)
+			if n == 1 {
+				panic("transient targets inventory panic")
+			}
+			return []Target{{
+				Name:     "db",
+				Prefix:   "db",
+				LocalDir: dbDir,
+				Checkpoint: func(context.Context) error {
+					select {
+					case <-secondSucceeded:
+					default:
+						close(secondSucceeded)
+					}
+					return nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Stop()
+
+	select {
+	case <-secondSucceeded:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("scheduler did not continue ticking after TargetsFn panic (calls=%d)", calls.Load())
+	}
+}

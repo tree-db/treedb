@@ -154,6 +154,10 @@ func TestConfig_Validate(t *testing.T) {
 	}{
 		{"unsupported_provider", Config{Enabled: true, Provider: "azure", Bucket: "bkt"}},
 		{"missing_bucket", Config{Enabled: true, Provider: ProviderS3}},
+		{"bucket_slash", Config{Enabled: true, Provider: ProviderS3, Bucket: "bad/bkt"}},
+		{"bucket_backslash", Config{Enabled: true, Provider: ProviderS3, Bucket: `bad\bkt`}},
+		{"bucket_dot", Config{Enabled: true, Provider: ProviderS3, Bucket: "."}},
+		{"bucket_dotdot", Config{Enabled: true, Provider: ProviderS3, Bucket: ".."}},
 		{"r2_missing_account_and_endpoint", Config{Enabled: true, Provider: ProviderR2, Bucket: "bkt"}},
 		{"r2_invalid_account_dns_label", Config{Enabled: true, Provider: ProviderR2, Bucket: "bkt", AccountID: "bad.acct"}},
 		{"minio_missing_endpoint", Config{Enabled: true, Provider: ProviderMinIO, Bucket: "bkt", Region: "us-east-1"}},
@@ -411,5 +415,42 @@ func TestConfig_NewManagerScopesKeysUnderPrefix(t *testing.T) {
 	st := mgrAuto.Status()
 	if st.BasePrefix != "tenant-a/prod" || st.Meter == nil || st.IntervalSec != (30*time.Minute).Seconds() || st.KeepRecentSnapshots != 2 {
 		t.Fatalf("unexpected auto Manager status: %+v", st)
+	}
+}
+
+func TestConfig_DisableGC(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	cfgDisabled := &Config{
+		Enabled:             true,
+		Provider:            ProviderS3,
+		Bucket:              "bkt-nogc",
+		KeepRecentSnapshots: 5,
+		DisableGC:           true,
+	}
+	if got := cfgDisabled.EffectiveKeepRecentSnapshots(); got != 0 {
+		t.Fatalf("EffectiveKeepRecentSnapshots(DisableGC=true) = %d, want 0", got)
+	}
+	mgr1, err := cfgDisabled.NewManager(ctx, Options{Backend: mem})
+	if err != nil {
+		t.Fatalf("cfgDisabled.NewManager: %v", err)
+	}
+	if st := mgr1.Status(); st.KeepRecentSnapshots != 0 {
+		t.Fatalf("mgr1 KeepRecentSnapshots = %d, want 0", st.KeepRecentSnapshots)
+	}
+
+	cfgDefault := &Config{
+		Enabled:             true,
+		Provider:            ProviderS3,
+		Bucket:              "bkt-nogc2",
+		KeepRecentSnapshots: 5,
+	}
+	mgr2, err := cfgDefault.NewManager(ctx, Options{Backend: mem, DisableGC: true})
+	if err != nil {
+		t.Fatalf("cfgDefault.NewManager(Options.DisableGC=true): %v", err)
+	}
+	if st := mgr2.Status(); st.KeepRecentSnapshots != 0 {
+		t.Fatalf("mgr2 KeepRecentSnapshots = %d, want 0", st.KeepRecentSnapshots)
 	}
 }

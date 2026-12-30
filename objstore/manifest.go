@@ -3753,20 +3753,23 @@ func hasEmbeddedMethod(t reflect.Type, ifaceType reflect.Type, seen map[reflect.
 	return false
 }
 
-// canReadAuthoritativeWithETag reports whether b supports a route-safe
-// authoritative bytes+ETag read.
+// canReadAuthoritativeWithETag reports whether b's authoritative leaf supports
+// a route-safe bytes+ETag read (unwrapping transparent forwarding wrappers such
+// as meter.WrapBackend and *FailoverBackend primaries without unwrapping opaque
+// key-routing wrappers).
 func canReadAuthoritativeWithETag(b Backend) bool {
-	if b == nil {
+	leaf, err := unwrapAuthoritativeLeaf(b)
+	if err != nil || leaf == nil {
 		return false
 	}
-	if _, ok := b.(RoutedGetWithETagBackend); ok {
+	if _, ok := leaf.(RoutedGetWithETagBackend); ok {
 		return true
 	}
-	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
+	if _, ok := leaf.(RoutedStreamGetWithETagBackend); ok {
 		return true
 	}
-	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
-		_, ok := b.(GetWithETagBackend)
+	if canUseUnroutedOptionalMethod(leaf, getWithETagBackendType) {
+		_, ok := leaf.(GetWithETagBackend)
 		return ok
 	}
 	return false

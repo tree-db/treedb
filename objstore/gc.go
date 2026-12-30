@@ -219,31 +219,76 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 	return lastPrimary, nil
 }
 
-// SupportsConditional reports whether backend's authoritative write target
-// implements ConditionalBackend (unwrapping FailoverBackend wrappers).
+func unwrapAuthoritativeLeaf(b Backend) (Backend, error) {
+	if b == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	cur := b
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return nil, errors.New("objstore: failover primary backend is nil")
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return nil, errors.New("objstore: failover backend cycle detected")
+			}
+			seenFailover[fb] = struct{}{}
+			cur = fb.primary
+			transparentDepth = 0
+			continue
+		}
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return nil, errors.New("objstore: backend unwrap depth exceeded")
+			}
+			inner := uw.UnwrapTransparentBackend()
+			if inner == nil {
+				return nil, errors.New("objstore: backend is nil")
+			}
+			transparentDepth++
+			cur = inner
+			continue
+		}
+		break
+	}
+	if cur == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	return cur, nil
+}
+
+// SupportsConditional reports whether backend's authoritative write leaf
+// implements ConditionalBackend (unwrapping transparent and FailoverBackend
+// wrappers).
 func SupportsConditional(backend Backend) bool {
-	auth, err := unwrapAuthoritativeBackend(backend)
+	leaf, err := unwrapAuthoritativeLeaf(backend)
 	if err != nil {
 		return false
 	}
-	_, ok := auth.(ConditionalBackend)
+	_, ok := leaf.(ConditionalBackend)
 	return ok
 }
 
 // SupportsAuthoritativeETagReads reports whether backend's authoritative
-// primary exposes a routing-safe ETag read capability (RoutedGetWithETagBackend,
-// RoutedStreamGetWithETagBackend, or non-promoted GetWithETagBackend).
+// primary leaf exposes a routing-safe ETag read capability
+// (RoutedGetWithETagBackend, RoutedStreamGetWithETagBackend, or non-promoted
+// GetWithETagBackend).
 func SupportsAuthoritativeETagReads(backend Backend) bool {
-	auth, err := unwrapAuthoritativeBackend(backend)
+	leaf, err := unwrapAuthoritativeLeaf(backend)
 	if err != nil {
 		return false
 	}
-	return canReadAuthoritativeWithETag(auth)
+	return canReadAuthoritativeWithETag(leaf)
 }
 
-// SupportsFencedGC reports whether backend's authoritative primary supports
-// CAS-fenced GarbageCollectRemote (ListBackend, DeleteBackend,
-// ConditionalBackend, and routing-safe ETag reads).
+// SupportsFencedGC reports whether backend supports CAS-fenced
+// GarbageCollectRemote (ListBackend, DeleteBackend, ConditionalBackend on the
+// authoritative backend, and routing-safe ETag reads on its underlying leaf).
 func SupportsFencedGC(backend Backend) bool {
 	auth, err := unwrapAuthoritativeBackend(backend)
 	if err != nil {

@@ -2039,7 +2039,11 @@ func (c *Collection) deferPendingColumnGenerationSummary(ctx context.Context) fu
 			return
 		}
 		if c.writeDomain != nil && c.writeDomain.mutationHeld.Load() {
-			return
+			c.writeDomain.pendingGenSummaryOwner.Store(c)
+			if c.writeDomain.mutationHeld.Load() {
+				return
+			}
+			c.writeDomain.pendingGenSummaryOwner.CompareAndSwap(c, nil)
 		}
 		if c.pendingGenSummaryReady.Load() {
 			c.flushPendingColumnGenerationSummary(ctx)
@@ -2080,6 +2084,12 @@ func (c *Collection) flushPendingColumnGenerationSummary(ctx context.Context) {
 	if c == nil || c.db == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	c.pendingGenSummaryReady.Store(false)
 	cs := c.currentMeta().Options.ColumnStore
 	if cs == nil || !cs.Enabled || cs.PhysicalMutationParts != 0 || cs.ActiveManifest == nil {
@@ -2096,16 +2106,16 @@ func (c *Collection) flushPendingColumnGenerationSummary(ctx context.Context) {
 	if c.pendingGenSummaryGen.Load() != gen || c.pendingGenSummaryChecksum.Load() != checksum {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return
-	}
 	if !c.pendingGenSummaryChecksum.CompareAndSwap(checksum, 0) {
 		return
 	}
-	_, _ = c.buildAndPersistColumnGenerationSummary(ctx, true)
+	if _, err := c.buildAndPersistColumnGenerationSummary(ctx, true); err != nil &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
+		c.pendingGenSummaryGen.Load() == gen {
+		if c.pendingGenSummaryChecksum.CompareAndSwap(0, checksum) {
+			c.pendingGenSummaryReady.Store(true)
+		}
+	}
 }
 
 func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context, syncFile bool) (bool, error) {

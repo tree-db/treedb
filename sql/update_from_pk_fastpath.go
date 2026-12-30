@@ -1460,13 +1460,39 @@ func loadCollectionRowsByIDs(
 
 const maxPooledLoadRowsRawBufCap = 256 << 10 // 256 KiB
 
-var loadRowsRawBufPool sync.Pool
+var (
+	loadRowsRawBufPool         sync.Pool
+	sortedBatchParallelBatches atomic.Int64
+	sortedBatchParallelWorkers atomic.Int64
+)
 
-// loadCollectionRowsByIDsWithOptions is the option-bearing implementation of
-// loadCollectionRowsByIDs. When includeDoc is false and the table does not
-// declare an explicit _doc column, it skips materializing the synthetic hidden
-// _doc JSON payload (populating the hidden _doc slot with NULL while keeping
-// the exact same column layout and indices).
+func sortIDsWithOptionalPerm(ids [][]byte) (sortedIDs [][]byte, perm []int) {
+	if len(ids) <= 1 || isNonDecreasingIDs(ids) {
+		return ids, nil
+	}
+	perm = make([]int, len(ids))
+	for i := range perm {
+		perm[i] = i
+	}
+	slices.SortFunc(perm, func(a, b int) int {
+		if cmp := bytes.Compare(ids[a], ids[b]); cmp != 0 {
+			return cmp
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+	sortedIDs = make([][]byte, len(ids))
+	for i, origIdx := range perm {
+		sortedIDs[i] = ids[origIdx]
+	}
+	return sortedIDs, perm
+}
+
 func loadCollectionRowsByIDsWithOptions(
 	ctx context.Context,
 	col *collections.Collection,
@@ -1556,6 +1582,7 @@ func loadCollectionRowsByIDsWithOptions(
 		return tbl, nil
 	}
 
+	sortedIDs, perm := sortIDsWithOptionalPerm(ids)
 	var mat *collections.StoredDocumentJSONMaterializer
 	if needDoc && docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
@@ -1564,7 +1591,6 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		defer func() { _ = mat.Close() }()
 	}
-	var matBuf []byte
 
 	projPaths := make([]string, 0, len(cols))
 	projRawNames := make([]string, 0, len(cols))
@@ -1593,8 +1619,6 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		defer func() { _ = proj.Close() }()
 	}
-	scalars := make([]collections.ProjectedScalar, len(projPaths))
-	tuple := make([]query.Value, len(projPaths))
 
 	var readView *collections.CollectionReadView
 	if tx == nil && col != nil {
@@ -1606,6 +1630,48 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		defer func() { _ = readView.Close() }()
 	}
+
+	// Adaptive bounded parallel fan-out strictly for large sorted batches
+	// (>= 1024 IDs when GOMAXPROCS >= 2 and global worker tokens are free).
+	// Smaller batches (< 1024) always run strictly inline with 0 goroutine spawns.
+	workers := 0
+	if len(sortedIDs) >= collections.SortedBatchParallelMinIDs && col != nil {
+		if tx != nil || !col.RLSEnabled() {
+			workers = collections.AcquireSortedBatchWorkers(len(sortedIDs))
+		}
+	}
+	if workers > 0 {
+		defer collections.ReleaseSortedBatchWorkers(workers)
+		sortedBatchParallelBatches.Add(1)
+		sortedBatchParallelWorkers.Add(int64(workers))
+		return loadCollectionRowsByIDsParallel(
+			ctx,
+			col,
+			tx,
+			readView,
+			meta,
+			docFmt,
+			stagedTemplateJSON,
+			name,
+			sortedIDs,
+			perm,
+			cols,
+			colToProj,
+			projPaths,
+			idSlotIdx,
+			needDoc,
+			mat,
+			proj,
+			budget,
+			tbl,
+			workers,
+		)
+	}
+
+	var matBuf []byte
+	scalars := make([]collections.ProjectedScalar, len(projPaths))
+	tuple := make([]query.Value, len(projPaths))
+
 	var (
 		rawBuf       []byte
 		rawBufHandle *[]byte
@@ -1615,6 +1681,9 @@ func loadCollectionRowsByIDsWithOptions(
 			rawBufHandle = h
 			rawBuf = (*h)[:0]
 		}
+	}
+	if rawBuf == nil {
+		rawBuf = make([]byte, 0, 512)
 	}
 	defer func() {
 		if cap(rawBuf) == 0 || cap(rawBuf) > maxPooledLoadRowsRawBufCap {
@@ -1653,9 +1722,10 @@ func loadCollectionRowsByIDsWithOptions(
 	var (
 		idChunk        []byte
 		nextIDChunkCap = minIDChunkBytes
+		visibleCount   int
 	)
 	copyBytesOwned := func(src []byte) []byte {
-		if len(tbl.rows) == 0 || len(src) > maxChunkedIDLen {
+		if visibleCount == 0 || len(src) > maxChunkedIDLen {
 			return append([]byte(nil), src...)
 		}
 		if len(idChunk)+len(src) > cap(idChunk) {
@@ -1705,7 +1775,7 @@ func loadCollectionRowsByIDsWithOptions(
 
 	nCols := len(cols)
 	valSize := int64(unsafe.Sizeof(query.Value{}))
-	rowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(ids), nCols)
+	rowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(sortedIDs), nCols)
 	var retainedSlabCharge int64
 	if rowSlab != nil && budget != nil && budget.limit > 0 {
 		// Account for all retained candidate slots in rowSlab upfront so sparse
@@ -1724,33 +1794,27 @@ func loadCollectionRowsByIDsWithOptions(
 	}()
 	rowSlabPos := 0
 
-	if omitDoc {
-		tbl.rows, tbl.pooledRows = getPooledMemTableRows(len(ids))
-	} else {
-		tbl.rows = make([][]query.Value, 0, len(ids))
+	var orderedRows [][]query.Value
+	if perm != nil {
+		orderedRows = make([][]query.Value, len(sortedIDs))
 	}
-	for i, id := range ids {
+	if omitDoc {
+		tbl.rows, tbl.pooledRows = getPooledMemTableRows(len(sortedIDs))
+	} else {
+		tbl.rows = make([][]query.Value, 0, len(sortedIDs))
+	}
+
+	handleRow := func(i int, id, raw []byte, found bool) error {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
 		}
-		var (
-			raw   []byte
-			found bool
-		)
-		if tx != nil {
-			rawBuf, found, err = tx.GetInto(name, id, rawBuf[:0])
-			raw = rawBuf
-		} else {
-			rawBuf, _, found, err = readView.GetIntoWithFormat(id, rawBuf[:0])
-			raw = rawBuf
-		}
-		if err != nil {
-			return nil, err
+		if cap(raw) > cap(rawBuf) && cap(raw) <= maxPooledLoadRowsRawBufCap {
+			rawBuf = raw[:0]
 		}
 		if !found || raw == nil {
-			continue
+			return nil
 		}
 
 		var (
@@ -1774,7 +1838,7 @@ func loadCollectionRowsByIDsWithOptions(
 				if len(raw) > 0 && raw[0] != '{' && mat != nil {
 					matBuf, err = mat.MaterializeJSONInto(matBuf[:0], raw)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					rawJSON = matBuf
 				} else {
@@ -1819,14 +1883,14 @@ func loadCollectionRowsByIDsWithOptions(
 		if len(projPaths) > 0 {
 			if isStaged {
 				if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
-					return nil, err
+					return err
 				}
 			} else if proj != nil {
 				if _, err := proj.Extract(raw, scalars); err != nil {
-					return nil, err
+					return err
 				}
 				if err := fillTupleFromScalarsForTx(col, docFmt, raw, projPaths, scalars, tuple); err != nil {
-					return nil, err
+					return err
 				}
 				if meta.Options.RowSchema != nil {
 					for pi, rawName := range projRawNames {
@@ -1835,7 +1899,7 @@ func loadCollectionRowsByIDsWithOptions(
 				}
 			} else {
 				if err := extractDocFieldsWithoutColForTx(docFmt, raw, projPaths, meta.Options.RowSchema, tuple); err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
@@ -1881,12 +1945,26 @@ func loadCollectionRowsByIDsWithOptions(
 						// exact-size unpooled slice and refund the unused capacity.
 						compact := make([]query.Value, rowSlabPos)
 						copy(compact, rowSlab[:rowSlabPos])
-						for k := range tbl.rows {
-							base := k * nCols
-							tbl.rows[k] = compact[base : base+nCols : base+nCols]
+						if perm != nil {
+							idx := 0
+							for sIdx := range sortedIDs {
+								origIdx := perm[sIdx]
+								if orderedRows[origIdx] != nil {
+									base := idx * nCols
+									orderedRows[origIdx] = compact[base : base+nCols : base+nCols]
+									idx++
+								}
+							}
+							base := idx * nCols
+							row = compact[base : base+nCols : base+nCols]
+						} else {
+							for k := range tbl.rows {
+								base := k * nCols
+								tbl.rows[k] = compact[base : base+nCols : base+nCols]
+							}
+							base := len(tbl.rows) * nCols
+							row = compact[base : base+nCols : base+nCols]
 						}
-						base := len(tbl.rows) * nCols
-						row = compact[base : base+nCols : base+nCols]
 						if unusedSlabBytes > 0 {
 							budget.releaseBytes(unusedSlabBytes)
 							retainedSlabCharge -= unusedSlabBytes
@@ -1897,16 +1975,40 @@ func loadCollectionRowsByIDsWithOptions(
 						}
 						rowSlab = nil
 					} else {
-						return nil, err
+						return err
 					}
 				}
 			} else {
 				if err := budget.addValues(row); err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
-		tbl.rows = append(tbl.rows, row)
+		visibleCount++
+		if perm != nil {
+			orderedRows[perm[i]] = row
+		} else {
+			tbl.rows = append(tbl.rows, row)
+		}
+		return nil
+	}
+
+	if tx != nil {
+		err = tx.VisitSortedBatch(name, sortedIDs, rawBuf[:0], handleRow)
+	} else if readView != nil {
+		err = readView.VisitSortedBatch(sortedIDs, rawBuf[:0], func(i int, id, raw []byte, _ collections.DocumentFormat, found bool) error {
+			return handleRow(i, id, raw, found)
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	if perm != nil {
+		for _, r := range orderedRows {
+			if r != nil {
+				tbl.rows = append(tbl.rows, r)
+			}
+		}
 	}
 	if len(tbl.rows) > 0 && rowSlab != nil && rowSlabHandle == nil && rowSlabPos < len(rowSlab) {
 		// Unpooled sparse lookup slab (e.g. exact-fallback or above-class slab
@@ -1915,9 +2017,27 @@ func loadCollectionRowsByIDsWithOptions(
 		// downstream join stages never inherit dead candidate charges.
 		compact := make([]query.Value, rowSlabPos)
 		copy(compact, rowSlab[:rowSlabPos])
-		for k := range tbl.rows {
-			base := k * nCols
-			tbl.rows[k] = compact[base : base+nCols : base+nCols]
+		if perm != nil {
+			idx := 0
+			for sIdx := range sortedIDs {
+				origIdx := perm[sIdx]
+				if orderedRows[origIdx] != nil {
+					base := idx * nCols
+					orderedRows[origIdx] = compact[base : base+nCols : base+nCols]
+					idx++
+				}
+			}
+			tbl.rows = tbl.rows[:0]
+			for _, r := range orderedRows {
+				if r != nil {
+					tbl.rows = append(tbl.rows, r)
+				}
+			}
+		} else {
+			for k := range tbl.rows {
+				base := k * nCols
+				tbl.rows[k] = compact[base : base+nCols : base+nCols]
+			}
 		}
 		if budget != nil && budget.limit > 0 {
 			unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
@@ -1946,5 +2066,337 @@ func loadCollectionRowsByIDsWithOptions(
 		tbl.releaseOwnedIDChunks()
 	}
 	succeeded = true
+	return tbl, nil
+}
+
+func loadCollectionRowsByIDsParallel(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	readView *collections.CollectionReadView,
+	meta collections.CollectionMeta,
+	docFmt collections.DocumentFormat,
+	stagedTemplateJSON map[string]map[string][]byte,
+	name string,
+	sortedIDs [][]byte,
+	perm []int,
+	cols []string,
+	colToProj []int,
+	projPaths []string,
+	idSlotIdx int,
+	needDoc bool,
+	baseMat *collections.StoredDocumentJSONMaterializer,
+	baseProj *collections.RowFieldProjector,
+	budget *memBudget,
+	tbl *memTable,
+	workers int,
+) (*memTable, error) {
+	if workers > len(sortedIDs) {
+		workers = len(sortedIDs)
+	}
+	mats := make([]*collections.StoredDocumentJSONMaterializer, workers)
+	projs := make([]*collections.RowFieldProjector, workers)
+	mats[0] = baseMat
+	projs[0] = baseProj
+	defer func() {
+		for i := 1; i < workers; i++ {
+			if mats[i] != nil {
+				_ = mats[i].Close()
+			}
+			if projs[i] != nil {
+				_ = projs[i].Close()
+			}
+		}
+	}()
+	for i := 1; i < workers; i++ {
+		if baseMat != nil {
+			m, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			mats[i] = m
+		}
+		if baseProj != nil {
+			p, err := baseProj.Clone()
+			if err != nil {
+				return nil, err
+			}
+			projs[i] = p
+		}
+	}
+
+	nCols := len(cols)
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+	hasBudgetLimit := budget != nil && budget.limit > 0
+	preallocSlabs := budget == nil || budget.canPreallocBytes(len(sortedIDs), nCols, valSize)
+	var parUsed atomic.Int64
+	if hasBudgetLimit {
+		parUsed.Store(budget.used)
+	}
+
+	partRows := make([][][]query.Value, workers)
+	partPos := make([][]int, workers)
+	partBytes := make([]int64, workers)
+
+	runWorker := func(workerID, start, end int, iterate func(dst []byte, emit func(localIdx int, id, raw []byte, found bool) error) error) error {
+		subCount := end - start
+		var (
+			rawBuf  = make([]byte, 0, 512)
+			matBuf  []byte
+			docSlab []byte
+			idChunk []byte
+			scalars []collections.ProjectedScalar
+			tuple   []query.Value
+		)
+		if len(projPaths) > 0 {
+			scalars = make([]collections.ProjectedScalar, len(projPaths))
+			tuple = make([]query.Value, len(projPaths))
+		}
+		localMat := mats[workerID]
+		localProj := projs[workerID]
+		localRows := make([][]query.Value, 0, subCount)
+		var localPos []int
+		if perm != nil {
+			localPos = make([]int, 0, subCount)
+		}
+		var localBytes int64
+		var rowSlab []query.Value
+		if preallocSlabs && subCount > 0 && nCols > 0 {
+			rowSlab = make([]query.Value, subCount*nCols)
+		}
+		rowSlabPos := 0
+
+		const (
+			minIDChunkBytes = 4 << 10
+			maxIDChunkBytes = 64 << 10
+			maxChunkedIDLen = 16 << 10
+		)
+		nextIDChunkCap := minIDChunkBytes
+		copyBytesOwned := func(src []byte) []byte {
+			if len(src) > maxChunkedIDLen {
+				return append([]byte(nil), src...)
+			}
+			if len(idChunk)+len(src) > cap(idChunk) {
+				chunkCap := nextIDChunkCap
+				if chunkCap < len(src) {
+					chunkCap = len(src)
+				}
+				idChunk = make([]byte, 0, chunkCap)
+				if nextIDChunkCap < maxIDChunkBytes {
+					nextIDChunkCap *= 4
+					if nextIDChunkCap > maxIDChunkBytes {
+						nextIDChunkCap = maxIDChunkBytes
+					}
+				}
+			}
+			s := len(idChunk)
+			idChunk = append(idChunk, src...)
+			return idChunk[s:len(idChunk):len(idChunk)]
+		}
+		cloneValOwned := func(v query.Value) query.Value {
+			switch v.Kind {
+			case query.KindString, query.KindBytes, query.KindObjectID:
+				if len(v.Bytes) == 0 {
+					return query.Value{Kind: v.Kind, I64: v.I64}
+				}
+				return query.Value{Kind: v.Kind, I64: v.I64, Bytes: copyBytesOwned(v.Bytes)}
+			case query.KindArray, query.KindObject:
+				return query.CloneValueOwned(v)
+			default:
+				return v
+			}
+		}
+
+		err := iterate(rawBuf[:0], func(localIdx int, id, raw []byte, found bool) error {
+			if !found || raw == nil {
+				return nil
+			}
+			var (
+				rawJSON  []byte
+				docVal   query.Value
+				isStaged bool
+			)
+			if docFmt == collections.DocumentFormatTemplateV1 {
+				if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
+					rawJSON = stagedRaw
+					isStaged = true
+					if needDoc && len(stagedRaw) > 0 {
+						s := len(docSlab)
+						docSlab = append(docSlab, stagedRaw...)
+						docVal = query.BytesValue(docSlab[s:len(docSlab):len(docSlab)])
+					} else {
+						docVal = query.NullValue()
+					}
+				} else if needDoc {
+					if len(raw) > 0 && raw[0] != '{' && localMat != nil {
+						var mErr error
+						matBuf, mErr = localMat.MaterializeJSONInto(matBuf[:0], raw)
+						if mErr != nil {
+							return mErr
+						}
+						rawJSON = matBuf
+					} else {
+						rawJSON = raw
+					}
+					if len(rawJSON) > 0 {
+						s := len(docSlab)
+						docSlab = append(docSlab, rawJSON...)
+						docVal = query.BytesValue(docSlab[s:len(docSlab):len(docSlab)])
+					} else {
+						docVal = query.NullValue()
+					}
+				} else {
+					docVal = query.NullValue()
+				}
+			} else if !needDoc {
+				docVal = query.NullValue()
+			} else if docFmt == collections.DocumentFormatBSON {
+				if len(raw) > 0 {
+					if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
+						docVal = query.BytesValue(extJSON)
+					} else {
+						docVal = query.NullValue()
+					}
+				} else {
+					docVal = query.NullValue()
+				}
+			} else {
+				if len(raw) > 0 {
+					s := len(docSlab)
+					docSlab = append(docSlab, raw...)
+					docVal = query.BytesValue(docSlab[s:len(docSlab):len(docSlab)])
+				} else {
+					docVal = query.NullValue()
+				}
+			}
+
+			if len(projPaths) > 0 {
+				if isStaged {
+					if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+						return err
+					}
+				} else if localProj != nil {
+					if _, err := localProj.Extract(raw, scalars); err != nil {
+						return err
+					}
+					if err := fillTupleFromScalarsForTx(col, docFmt, raw, projPaths, scalars, tuple); err != nil {
+						return err
+					}
+					if meta.Options.RowSchema != nil {
+						for pi, path := range projPaths {
+							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
+						}
+					}
+				} else {
+					if err := extractDocFieldsWithoutColForTx(docFmt, raw, projPaths, meta.Options.RowSchema, tuple); err != nil {
+						return err
+					}
+				}
+			}
+
+			var row []query.Value
+			if rowSlab != nil && rowSlabPos+nCols <= len(rowSlab) {
+				row = rowSlab[rowSlabPos : rowSlabPos+nCols : rowSlabPos+nCols]
+				rowSlabPos += nCols
+			} else {
+				row = make([]query.Value, nCols)
+			}
+			for ci := 0; ci < nCols; ci++ {
+				if pi := colToProj[ci]; pi >= 0 {
+					v := tuple[pi]
+					if v.Kind == query.KindMissing {
+						row[ci] = query.NullValue()
+					} else {
+						row[ci] = cloneValOwned(v)
+					}
+				} else if ci == idSlotIdx {
+					if len(id) == 0 {
+						row[ci] = query.StringValue("")
+					} else {
+						row[ci] = query.StringBytesValue(copyBytesOwned(id))
+					}
+				} else {
+					row[ci] = docVal
+				}
+			}
+			if budget != nil {
+				rowBytes := int64(nCols)*valSize + estimateRowDynamicBytes(row)
+				if hasBudgetLimit && parUsed.Add(rowBytes) > budget.limit {
+					return query.ErrMemoryLimitExceeded
+				}
+				localBytes += rowBytes
+			}
+			localRows = append(localRows, row)
+			if perm != nil {
+				localPos = append(localPos, perm[start+localIdx])
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if hasBudgetLimit && rowSlab != nil && rowSlabPos > 0 && rowSlabPos < len(rowSlab) {
+			compact := make([]query.Value, rowSlabPos)
+			copy(compact, rowSlab[:rowSlabPos])
+			for k := range localRows {
+				base := k * nCols
+				localRows[k] = compact[base : base+nCols : base+nCols]
+			}
+		}
+		partRows[workerID] = localRows
+		partPos[workerID] = localPos
+		partBytes[workerID] = localBytes
+		return nil
+	}
+
+	var err error
+	if tx != nil {
+		err = tx.RunSortedBatchRanges(ctx, name, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
+			return runWorker(workerID, start, end, readSub)
+		})
+	} else {
+		err = readView.RunSortedBatchRanges(ctx, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, collections.DocumentFormat, bool) error) error) error {
+			return runWorker(workerID, start, end, func(dst []byte, emit func(int, []byte, []byte, bool) error) error {
+				return readSub(dst, func(localIdx int, id, raw []byte, _ collections.DocumentFormat, found bool) error {
+					return emit(localIdx, id, raw, found)
+				})
+			})
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	totalRows := 0
+	var totalBytes int64
+	for w := 0; w < workers; w++ {
+		totalRows += len(partRows[w])
+		totalBytes += partBytes[w]
+	}
+	if budget != nil && totalBytes > 0 {
+		if err := budget.addBytes(totalBytes); err != nil {
+			return nil, err
+		}
+	}
+	tbl.rows = make([][]query.Value, 0, totalRows)
+	if perm != nil {
+		ordered := make([][]query.Value, len(sortedIDs))
+		for w := 0; w < workers; w++ {
+			pos := partPos[w]
+			rows := partRows[w]
+			for j, origIdx := range pos {
+				ordered[origIdx] = rows[j]
+			}
+		}
+		for _, r := range ordered {
+			if r != nil {
+				tbl.rows = append(tbl.rows, r)
+			}
+		}
+	} else {
+		for w := 0; w < workers; w++ {
+			tbl.rows = append(tbl.rows, partRows[w]...)
+		}
+	}
 	return tbl, nil
 }

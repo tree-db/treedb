@@ -86,6 +86,7 @@ const maxInsertOnlyMergePublishRetries = 4
 type insertOnlyMergeCandidate struct {
 	generation uint64
 	rows       int
+	inputBytes int64
 	recompress bool
 }
 
@@ -99,10 +100,22 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 	forceRecompress bool,
 	needsRecompress func(gen uint64) (bool, error),
 ) ([][]uint64, bool, error) {
+	return planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(records, targetRows, forceRecompress, needsRecompress, 0, nil)
+}
+
+func planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(
+	records []columnManifestRecord,
+	targetRows int,
+	forceRecompress bool,
+	needsRecompress func(gen uint64) (bool, error),
+	maxWindowMemBytes int64,
+	estimateWindowMem func(rows int, inputAssetBytes int64) int64,
+) ([][]uint64, bool, error) {
 	if targetRows <= 0 {
 		targetRows = DefaultTargetMergedPartRows
 	}
 	genRows := make(map[uint64]int)
+	genInputBytes := make(map[uint64]int64)
 	hasMutation := false
 	for _, rec := range records {
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
@@ -116,8 +129,16 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 			hasMutation = true
 			break
 		}
-		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
+		switch part.AssetRef.Kind {
+		case ColumnAssetKindTCS1PartImage:
 			genRows[part.AssetRef.Generation] += part.Rows
+			if part.AssetRef.Length > 0 {
+				genInputBytes[part.AssetRef.Generation] = saturatingAddNonNegativeInt64(genInputBytes[part.AssetRef.Generation], part.AssetRef.Length)
+			}
+		case ColumnAssetKindTCS1TypedColumnPart:
+			if part.AssetRef.Length > 0 {
+				genInputBytes[part.AssetRef.Generation] = saturatingAddNonNegativeInt64(genInputBytes[part.AssetRef.Generation], part.AssetRef.Length)
+			}
 		}
 	}
 	if hasMutation {
@@ -147,6 +168,7 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 			candidates = append(candidates, insertOnlyMergeCandidate{
 				generation: gen,
 				rows:       rows,
+				inputBytes: genInputBytes[gen],
 				recompress: recompress,
 			})
 		}
@@ -154,6 +176,7 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 	var windows [][]uint64
 	var cur []uint64
 	curRows := 0
+	var curInputBytes int64
 	curNeedsRecompress := false
 	flush := func() {
 		if len(cur) >= 2 || (curNeedsRecompress && len(cur) >= 1) {
@@ -161,18 +184,24 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 		}
 		cur = nil
 		curRows = 0
+		curInputBytes = 0
 		curNeedsRecompress = false
 	}
 	for _, cand := range candidates {
-		if len(cur) > 0 && curRows+cand.rows > targetRows {
+		nextRows := curRows + cand.rows
+		nextInputBytes := saturatingAddNonNegativeInt64(curInputBytes, cand.inputBytes)
+		exceedsRows := nextRows > targetRows
+		exceedsMem := maxWindowMemBytes > 0 && estimateWindowMem != nil && estimateWindowMem(nextRows, nextInputBytes) > maxWindowMemBytes
+		if len(cur) > 0 && (exceedsRows || exceedsMem) {
 			flush()
 		}
 		cur = append(cur, cand.generation)
 		curRows += cand.rows
+		curInputBytes = saturatingAddNonNegativeInt64(curInputBytes, cand.inputBytes)
 		if cand.recompress {
 			curNeedsRecompress = true
 		}
-		if curRows >= targetRows {
+		if curRows >= targetRows || (maxWindowMemBytes > 0 && estimateWindowMem != nil && estimateWindowMem(curRows, curInputBytes) >= maxWindowMemBytes) {
 			flush()
 		}
 	}
@@ -180,10 +209,100 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 	return windows, false, nil
 }
 
+func estimateInsertOnlyDeclaredWindowMemoryBytes(rows, numCols int, inputAssetBytes int64) int64 {
+	if rows <= 0 {
+		return 0
+	}
+	colValSize := int64(unsafe.Sizeof(columnDeclaredValue{}))
+	rowStructSize := int64(unsafe.Sizeof(columnDeclaredRow{}))
+	slabsBytes := saturatingMulNonNegativeInt64(saturatingMulNonNegativeInt64(int64(rows), int64(numCols)), colValSize)
+	rowSliceBytes := saturatingMulNonNegativeInt64(int64(rows), rowStructSize)
+	payloadBytes := saturatingMulNonNegativeInt64(inputAssetBytes, 4)
+	if floor := saturatingMulNonNegativeInt64(int64(rows), 128); payloadBytes < floor {
+		payloadBytes = floor
+	}
+	return saturatingAddNonNegativeInt64(saturatingAddNonNegativeInt64(slabsBytes, rowSliceBytes), payloadBytes)
+}
+
+func estimateInsertOnlyCompactBucketWindowMemoryBytes(rows int, cols []ColumnStoreColumn, inputAssetBytes int64) int64 {
+	if rows <= 0 {
+		return 0
+	}
+	rowBytes := saturatingMulNonNegativeInt64(int64(rows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
+	assetBytes := saturatingMulNonNegativeInt64(inputAssetBytes, 3)
+	return saturatingAddNonNegativeInt64(rowBytes, assetBytes)
+}
+
+func resolveInsertOnlyAutoWindowPlanParamsWithInputs(
+	totalRows int,
+	cols []ColumnStoreColumn,
+	useCompactBucketMerge bool,
+	explicitWindowMemBudget int64,
+	rawAutoTotalBudget int64,
+) (targetRows int, maxWindowMemBytes int64, estimateWindowMem func(rows int, inputAssetBytes int64) int64) {
+	windowMemBudget := explicitWindowMemBudget
+	if windowMemBudget <= 0 {
+		windowMemBudget = rawAutoTotalBudget
+	}
+	if !useCompactBucketMerge {
+		// Fallback insert-only merges materialize full columnDeclaredValue slabs
+		// and cannot split an oversized window even with 1 worker. Retain the
+		// conservative DefaultTargetMergedPartRows cap and bound each automatic
+		// window by the declared-row materializer estimate against the budget.
+		numCols := len(cols)
+		return DefaultTargetMergedPartRows, windowMemBudget, func(rows int, inputAssetBytes int64) int64 {
+			return estimateInsertOnlyDeclaredWindowMemoryBytes(rows, numCols, inputAssetBytes)
+		}
+	}
+	targetRows = resolveAutoTargetMergedPartRowsWithInputs(totalRows, cols, explicitWindowMemBudget, rawAutoTotalBudget)
+	return targetRows, windowMemBudget, func(rows int, inputAssetBytes int64) int64 {
+		return estimateInsertOnlyCompactBucketWindowMemoryBytes(rows, cols, inputAssetBytes)
+	}
+}
+
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
+	targetRows := opts.TargetMergedPartRows
+	var maxWindowMemBytes int64
+	var estimateWindowMem func(rows int, inputAssetBytes int64) int64
+	if targetRows <= 0 {
+		totalRows := 0
+		for _, rec := range state.records {
+			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+				continue
+			}
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil {
+				return nil, false, err
+			}
+			if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+				if totalRows > math.MaxInt-part.Rows {
+					totalRows = math.MaxInt
+				} else {
+					totalRows += part.Rows
+				}
+			}
+		}
+		useCompactBucketMerge := false
+		if len(state.cfg.AggregateMetadata) == 0 && columnStoreHasTypedColumnPartOwners(state.cfg) {
+			if _, expectedRowCols, _, routeErr := state.buildInsertOnlyColumnRoutes(); routeErr == nil && expectedRowCols == 0 {
+				useCompactBucketMerge = true
+			}
+		}
+		var rawAutoTotalBudget int64
+		if opts.WindowMemoryBudgetBytes <= 0 {
+			rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+		}
+		targetRows, maxWindowMemBytes, estimateWindowMem = resolveInsertOnlyAutoWindowPlanParamsWithInputs(
+			totalRows,
+			state.cfg.Columns,
+			useCompactBucketMerge,
+			opts.WindowMemoryBudgetBytes,
+			rawAutoTotalBudget,
+		)
+	}
 	plan := resolveCompactionCompressionPlan(state.cfg, opts)
 	if !plan.forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
-		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+		return planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(state.records, targetRows, false, nil, maxWindowMemBytes, estimateWindowMem)
 	}
 	prepCfg := plan.prepCfg
 	allowCompactionZSTD := plan.allowCompactionZSTD
@@ -206,7 +325,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
 	if len(fields) == 0 {
-		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+		return planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(state.records, targetRows, false, nil, maxWindowMemBytes, estimateWindowMem)
 	}
 	sortKey, err := typedColumnPartPublicationSortKey(prepCfg, fields)
 	if err != nil {
@@ -304,7 +423,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		}
 		return false, nil
 	}
-	return planInsertOnlyCompactionMergeWindowsWithRecompress(state.records, opts.TargetMergedPartRows, true, needsRecompress)
+	return planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(state.records, targetRows, true, needsRecompress, maxWindowMemBytes, estimateWindowMem)
 }
 
 func readTypedColumnPartImageManifestForCompaction(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef) (typedcolumn.ColumnPartImage, error) {

@@ -80,10 +80,44 @@ const maxGlobalSortPhase3AutoTotalBudgetBytes int64 = 2560 << 20
 const maxGlobalSortPhase3HighRAMAutoTotalBudgetBytes int64 = 32 << 30
 
 // maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes caps automatic per-worker
-// Phase 3 budgets when the resolved Phase 3 total budget exceeds
-// maxGlobalSortPhase3AutoTotalBudgetBytes so wide buckets stay in RAM on
-// high-memory hosts without spurious external spill runs.
+// Phase 3 budgets at the 32 GiB host transition (Phase 3 totalBudget = 4 GiB)
+// so wide buckets stay in RAM on high-memory hosts without spurious external
+// spill runs.
 const maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes int64 = 2 << 30
+
+// maxGlobalSortPhase3VeryHighRAMPerWorkerBudgetBytes caps automatic per-worker
+// Phase 3 budgets on > 32 GiB hosts (Phase 3 totalBudget > 4 GiB) so large
+// consolidated wide buckets (2M-4M rows) stay in RAM without spurious external
+// spill runs or early part splits.
+const maxGlobalSortPhase3VeryHighRAMPerWorkerBudgetBytes int64 = 8 << 30
+
+const (
+	// globalSortAutoTargetDesiredParts is the target L1 part count for large
+	// tables when TargetMergedPartRows is left automatic (0) and host/cgroup
+	// memory allows larger consolidated parts: few enough parts to avoid cold
+	// file-open and dictionary duplication overhead, while preserving fine
+	// sort-key zone-map pruning and multi-core scan parallelism.
+	globalSortAutoTargetDesiredParts = 32
+
+	// globalSortAutoTargetMaxRows caps automatic merged part row targets so
+	// single-part dictionary/arena footprints remain bounded and point-lookup
+	// zone-map selectivity stays high (exact multiple of 8192-row granules).
+	globalSortAutoTargetMaxRows = 4_096_000
+
+	// globalSortAutoTargetLowRAMMaxRows caps automatic target rows on
+	// memory-constrained hosts/cgroups (effective auto budget <= 2 GiB, i.e.
+	// <= 8 GiB RAM) so small instances never build oversized in-memory parts.
+	globalSortAutoTargetLowRAMMaxRows = 512_000
+
+	// globalSortAutoTargetLowRAMBudgetBytes is the raw auto budget threshold
+	// (host/cgroup RAM / 4 = 2 GiB => 8 GiB RAM) at or below which automatic
+	// target sizing stays conservatively capped by globalSortAutoTargetLowRAMMaxRows.
+	globalSortAutoTargetLowRAMBudgetBytes int64 = 2 << 30
+
+	// globalSortAutoTargetGranuleAlignRows aligns automatic targets above
+	// DefaultTargetMergedPartRows to typed-column granule boundaries.
+	globalSortAutoTargetGranuleAlignRows = 8192
+)
 
 // globalSortCgroupUnlimitedBytes treats cgroup v1/v2 memory limits at or above
 // 1 EiB (e.g. Linux cgroup v1 unlimited sentinels near math.MaxInt64) as unbounded.
@@ -628,9 +662,142 @@ func resolveGlobalSortScatterWorkersWithInputs(
 	return workers
 }
 
+func estimateGlobalSortAutoTargetRowWorkingBytes(cols []ColumnStoreColumn) int64 {
+	var fixedRowBytes int64 = 16
+	var stringCols int64
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			fixedRowBytes += 8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			fixedRowBytes += 4
+		case ColumnStoreValueString:
+			fixedRowBytes += 4
+			stringCols++
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			fixedRowBytes += 2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			fixedRowBytes += 1
+		default:
+			fixedRowBytes += 64
+		}
+	}
+	// Conservatively account for live bucket storage + concurrent emitter
+	// staging (~2.5x fixed row width), sort index scratch (~68B/row), and
+	// amortized per-string-column dictionary/arena staging (~24B/col/row).
+	working := saturatingAddInt64((fixedRowBytes*5)/2+68, saturatingMulInt64(stringCols, 24))
+	if working < 128 {
+		working = 128
+	}
+	return working
+}
+
+func resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(totalBudget int64) int64 {
+	maxPerWorker := int64(defaultGlobalSortMergeMemoryBudgetBytes)
+	if totalBudget <= maxGlobalSortPhase3AutoTotalBudgetBytes {
+		return maxPerWorker
+	}
+	// Smoothly ramp the automatic per-worker ceiling with slope 1 from
+	// 512 MiB at totalBudget = 2.5 GiB (20 GiB host) to 2 GiB at
+	// totalBudget = 4 GiB (32 GiB host), preserving full 2 GiB direct-
+	// compaction and per-worker eligibility on all >= 32 GiB hosts without
+	// a 4x jump across 2.5 GiB.
+	const highRAMTransitionTotalBytes = maxGlobalSortPhase3AutoTotalBudgetBytes +
+		(maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes - defaultGlobalSortMergeMemoryBudgetBytes)
+	if totalBudget <= highRAMTransitionTotalBytes {
+		return maxPerWorker + (totalBudget - maxGlobalSortPhase3AutoTotalBudgetBytes)
+	}
+	// Above 4 GiB Phase 3 totalBudget (> 32 GiB host RAM), continue ramping
+	// continuously at totalBudget/2 (2 GiB -> 4 GiB at 64 GiB RAM -> 8 GiB at
+	// >= 128 GiB RAM) so consolidated wide parts (2M-4M rows) stay in RAM
+	// without spurious external spills or early part splits.
+	scaled := totalBudget / 2
+	if scaled > maxGlobalSortPhase3VeryHighRAMPerWorkerBudgetBytes {
+		scaled = maxGlobalSortPhase3VeryHighRAMPerWorkerBudgetBytes
+	}
+	return scaled
+}
+
+func resolveAutoTargetMergedPartRows(totalRows int, cols []ColumnStoreColumn, explicitMemBudget int64) int {
+	var rawAutoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveAutoTargetMergedPartRowsWithInputs(totalRows, cols, explicitMemBudget, rawAutoTotalBudget)
+}
+
+func resolveAutoTargetMergedPartRowsWithInputs(
+	totalRows int,
+	cols []ColumnStoreColumn,
+	explicitMemBudget int64,
+	rawAutoTotalBudget int64,
+) int {
+	if totalRows <= DefaultTargetMergedPartRows {
+		return DefaultTargetMergedPartRows
+	}
+	scaleTarget := (int64(totalRows)-1)/globalSortAutoTargetDesiredParts + 1
+	if scaleTarget < DefaultTargetMergedPartRows {
+		scaleTarget = DefaultTargetMergedPartRows
+	}
+	if scaleTarget > globalSortAutoTargetMaxRows {
+		scaleTarget = globalSortAutoTargetMaxRows
+	}
+
+	var (
+		partBudget int64
+		lowRAM     bool
+	)
+	if explicitMemBudget > 0 {
+		partBudget = explicitMemBudget / 2
+		lowRAM = explicitMemBudget <= globalSortAutoTargetLowRAMBudgetBytes
+	} else {
+		if rawAutoTotalBudget <= 0 {
+			return DefaultTargetMergedPartRows
+		}
+		phase3Budget := resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget)
+		maxPerWorker := resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(phase3Budget)
+		partBudget = phase3Budget / 2
+		if partBudget > maxPerWorker {
+			partBudget = maxPerWorker
+		}
+		lowRAM = rawAutoTotalBudget <= globalSortAutoTargetLowRAMBudgetBytes
+	}
+	if partBudget <= 0 {
+		return DefaultTargetMergedPartRows
+	}
+
+	rowWorking := estimateGlobalSortAutoTargetRowWorkingBytes(cols)
+	memCapRows := partBudget / rowWorking
+	target := scaleTarget
+	if memCapRows < target {
+		target = memCapRows
+	}
+	if lowRAM && target > globalSortAutoTargetLowRAMMaxRows {
+		target = globalSortAutoTargetLowRAMMaxRows
+	}
+	if target <= DefaultTargetMergedPartRows {
+		return DefaultTargetMergedPartRows
+	}
+	aligned := (target / globalSortAutoTargetGranuleAlignRows) * globalSortAutoTargetGranuleAlignRows
+	if aligned >= DefaultTargetMergedPartRows {
+		target = aligned
+	}
+	if target > globalSortAutoTargetMaxRows {
+		target = globalSortAutoTargetMaxRows
+	}
+	return int(target)
+}
+
 func estimateGlobalSortBucketWorkerPeakBytes(cols []ColumnStoreColumn, targetRows int) int64 {
+	return estimateGlobalSortBucketWorkerPeakBytesWithCap(cols, targetRows, maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes)
+}
+
+func estimateGlobalSortBucketWorkerPeakBytesWithCap(cols []ColumnStoreColumn, targetRows int, capBytes int64) int64 {
 	if len(cols) == 0 || targetRows <= 0 {
 		return globalSortMergeAutoPerWorkerTargetBytes
+	}
+	if capBytes < globalSortMergeAutoPerWorkerTargetBytes {
+		capBytes = globalSortMergeAutoPerWorkerTargetBytes
 	}
 	var fixedRowBytes int64 = 16
 	for i := range cols {
@@ -650,18 +817,29 @@ func estimateGlobalSortBucketWorkerPeakBytes(cols []ColumnStoreColumn, targetRow
 	// Each Phase 3 bucket worker concurrently retains curBucket, batchScratch,
 	// and the in-flight ColumnPartImage builder (plus dictionary / AutoCodec
 	// scratch for wide string-heavy schemas).
-	const maxAutoPerWorkerTargetBytes int64 = 2 << 30
 	rowScale := fixedRowBytes * 2
 	var rowBytes int64
-	if int64(targetRows) > maxAutoPerWorkerTargetBytes/rowScale {
-		rowBytes = maxAutoPerWorkerTargetBytes
+	if int64(targetRows) > capBytes/rowScale {
+		rowBytes = capBytes
 	} else {
 		rowBytes = int64(targetRows) * rowScale
 	}
 	colBytes := int64(len(cols)) * (4 << 20)
 	est := rowBytes + colBytes
-	if est < rowBytes || est > maxAutoPerWorkerTargetBytes {
-		return maxAutoPerWorkerTargetBytes
+	if est < rowBytes || est > capBytes {
+		est = capBytes
+	}
+	if capBytes > maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes {
+		// On > 32 GiB hosts where per-worker budgets can exceed 2 GiB, align
+		// the per-worker reservation with the auto target working-set estimate
+		// so consolidated wide buckets stay in RAM without early spill splits.
+		workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
+		if workingEst > capBytes {
+			workingEst = capBytes
+		}
+		if workingEst > est {
+			est = workingEst
+		}
 	}
 	if est < globalSortMergeAutoPerWorkerTargetBytes {
 		return globalSortMergeAutoPerWorkerTargetBytes
@@ -702,13 +880,19 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 	if explicitMemBudget <= 0 {
 		autoTotalBudget = resolveGlobalSortPhase3AutoTotalBudgetBytes(rawAutoTotalBudget)
 	}
+	peakCap := maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
+	if explicitMemBudget <= 0 {
+		if highCap := resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(autoTotalBudget); highCap > peakCap {
+			peakCap = highCap
+		}
+	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		explicitMemBudget,
 		nonEmptyBuckets,
 		maxProcs,
 		workersOverride,
 		autoTotalBudget,
-		estimateGlobalSortBucketWorkerPeakBytes(cols, targetRows),
+		estimateGlobalSortBucketWorkerPeakBytesWithCap(cols, targetRows, peakCap),
 	)
 }
 
@@ -804,10 +988,128 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		} else {
 			maxPerWorker += excess
 		}
+		// Only expand above 2 GiB on > 32 GiB hosts when the schema+targetRows
+		// working-set estimate (autoPerWorkerTargetBytes) actually needs it,
+		// capped by resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(totalBudget).
+		if autoPerWorkerTargetBytes > maxPerWorker {
+			highCap := resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(totalBudget)
+			if autoPerWorkerTargetBytes < highCap {
+				maxPerWorker = autoPerWorkerTargetBytes
+			} else if highCap > maxPerWorker {
+				maxPerWorker = highCap
+			}
+		}
 	}
 	if perWorkerBudget > maxPerWorker {
 		perWorkerBudget = maxPerWorker
 	}
+	if perWorkerBudget < 1 {
+		perWorkerBudget = 1
+	}
+	return workers, perWorkerBudget
+}
+
+func estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols []ColumnStoreColumn, targetRows int) int64 {
+	if len(cols) == 0 || targetRows <= 0 {
+		return globalSortMergeMinPerWorkerBudgetBytes
+	}
+	var fixedRowBytes int64 = 16
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			fixedRowBytes += 8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
+			fixedRowBytes += 4
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			fixedRowBytes += 2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			fixedRowBytes += 1
+		default:
+			fixedRowBytes += 64
+		}
+	}
+	rowBytes := saturatingMulInt64(int64(targetRows), fixedRowBytes*2)
+	colBytes := saturatingMulInt64(int64(len(cols)), 4<<20)
+	est := saturatingAddInt64(rowBytes, colBytes)
+	workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
+	if workingEst > est {
+		est = workingEst
+	}
+	if est < globalSortMergeMinPerWorkerBudgetBytes {
+		return globalSortMergeMinPerWorkerBudgetBytes
+	}
+	return est
+}
+
+func resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchema(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	cols []ColumnStoreColumn,
+	targetRows int,
+	autoTarget bool,
+) (int, int64) {
+	var rawAutoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		explicitMemBudget,
+		nonEmptyBuckets,
+		runtime.GOMAXPROCS(0),
+		globalSortMergeBucketWorkersOverride,
+		rawAutoTotalBudget,
+		cols,
+		targetRows,
+		autoTarget,
+	)
+}
+
+func resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	maxProcs int,
+	workersOverride int,
+	rawAutoTotalBudget int64,
+	cols []ColumnStoreColumn,
+	targetRows int,
+	autoTarget bool,
+) (int, int64) {
+	if explicitMemBudget <= 0 || !autoTarget || workersOverride > 0 {
+		return resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+			explicitMemBudget,
+			nonEmptyBuckets,
+			maxProcs,
+			workersOverride,
+			rawAutoTotalBudget,
+			cols,
+			targetRows,
+		)
+	}
+	if nonEmptyBuckets <= 0 {
+		return 1, defaultGlobalSortMergeMemoryBudgetBytes
+	}
+	if maxProcs < 1 {
+		maxProcs = 1
+	}
+	workers := maxProcs
+	if workers > globalSortMergeMaxBucketWorkers {
+		workers = globalSortMergeMaxBucketWorkers
+	}
+	if workers > nonEmptyBuckets {
+		workers = nonEmptyBuckets
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	perWorkerTarget := estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols, targetRows)
+	maxByMem := explicitMemBudget / perWorkerTarget
+	if maxByMem < 1 {
+		maxByMem = 1
+	}
+	if maxByMem < int64(workers) {
+		workers = int(maxByMem)
+	}
+	perWorkerBudget := explicitMemBudget / int64(workers)
 	if perWorkerBudget < 1 {
 		perWorkerBudget = 1
 	}
@@ -8444,9 +8746,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 
+	autoTarget := opts.TargetMergedPartRows <= 0
 	targetRows := opts.TargetMergedPartRows
-	if targetRows <= 0 {
-		targetRows = DefaultTargetMergedPartRows
+	if autoTarget {
+		targetRows = resolveAutoTargetMergedPartRows(totalRows, state.cfg.Columns, opts.GlobalSortMergeMemoryBudgetBytes)
 	}
 	numBuckets := (totalRows + targetRows - 1) / targetRows
 	if numBuckets < 1 {
@@ -8899,12 +9202,20 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 
-	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+	var (
+		bucketWorkers   int
+		perWorkerBudget int64
+	)
 	if len(directGroups) > 0 && directWorkers > 0 {
 		bucketWorkers = directWorkers
 		perWorkerBudget = directBudget
-	} else if len(inMemBuckets) > 0 && inMemSortWorkers > 0 && inMemSortWorkers < bucketWorkers {
-		bucketWorkers = inMemSortWorkers
+	} else if len(inMemBuckets) > 0 {
+		bucketWorkers, perWorkerBudget = resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+		if inMemSortWorkers > 0 && inMemSortWorkers < bucketWorkers {
+			bucketWorkers = inMemSortWorkers
+		}
+	} else {
+		bucketWorkers, perWorkerBudget = resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows, autoTarget)
 	}
 	externalMergeMaxFanIn, externalMergeMaxConcurrency := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
 		bucketWorkers,
@@ -10202,7 +10513,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
-		go func() {
+		go func(workerID int) {
 			defer wg.Done()
 			readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 			if err != nil {
@@ -10416,7 +10727,9 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 				}
 
 				partEstBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + estimateGlobalSortRowAssetValsBytes(rowAssetVals) + int64(len(partIDs.arena))
-				for b, refs := range perBucketRefs {
+				for step := 0; step < bucketCount; step++ {
+					b := (workerID + step) % bucketCount
+					refs := perBucketRefs[b]
 					if len(refs) == 0 {
 						continue
 					}
@@ -10443,7 +10756,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 				}
 				partBuf.resetRefs()
 			}
-		}()
+		}(w)
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -11446,7 +11759,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
-		go func() {
+		go func(workerID int) {
 			defer wg.Done()
 			readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 			if err != nil {
@@ -11724,7 +12037,9 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					return
 				}
 
-				for b, refs := range perBucketRefs {
+				for step := 0; step < bucketCount; step++ {
+					b := (workerID + step) % bucketCount
+					refs := perBucketRefs[b]
 					if len(refs) == 0 {
 						continue
 					}
@@ -11767,7 +12082,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 				}
 				partBuf.resetRefs()
 			}
-		}()
+		}(w)
 	}
 	wg.Wait()
 	if firstErr != nil {

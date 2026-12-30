@@ -2469,3 +2469,258 @@ func TestStageSnapshot_LiveCopyStaysBoundToOriginalSourceOnPathSwap(t *testing.T
 		t.Fatalf("staged snapshot read from swapped replacement! got=%q want=%q", string(got), "from-db1-original")
 	}
 }
+
+func TestCreateAndValidateStagingRoot_BindsEachParentComponentAndRejectsSourceInode(t *testing.T) {
+	t.Run("rejects_symlink_child_component", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("creating directory symlinks requires elevated privileges on Windows")
+		}
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "db")
+		outsideDir := filepath.Join(base, "outside")
+		if err := os.MkdirAll(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentPath := filepath.Join(base, "parent")
+		targetRoot := filepath.Join(parentPath, "child", "leaf")
+
+		origHook := afterOpenStagingRootComponentHook
+		afterOpenStagingRootComponentHook = func(curPath string) {
+			if filepath.Base(curPath) == "parent" {
+				_ = os.Symlink(outsideDir, filepath.Join(curPath, "child"))
+			}
+		}
+		t.Cleanup(func() { afterOpenStagingRootComponentHook = origHook })
+
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected symlink child component to be rejected")
+		}
+		if !strings.Contains(err.Error(), "not a real directory") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(outsideDir, "leaf")); !os.IsNotExist(statErr) {
+			t.Fatalf("child directory was created inside symlink target! statErr=%v", statErr)
+		}
+	})
+
+	t.Run("binds_parent_handle_on_path_swap", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("renaming open directory / creating symlinks is not supported on Windows")
+		}
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "db")
+		if err := os.MkdirAll(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentPath := filepath.Join(base, "parent")
+		movedParent := filepath.Join(base, "parent-moved")
+		targetRoot := filepath.Join(parentPath, "child")
+
+		origHook := afterOpenStagingRootComponentHook
+		afterOpenStagingRootComponentHook = func(curPath string) {
+			if filepath.Base(curPath) == "parent" {
+				if renameErr := os.Rename(curPath, movedParent); renameErr == nil {
+					_ = os.Symlink(srcDir, curPath)
+				}
+			}
+		}
+		t.Cleanup(func() { afterOpenStagingRootComponentHook = origHook })
+
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), targetRoot, srcDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected swapped parent path to fail validation")
+		}
+		if _, statErr := os.Lstat(filepath.Join(srcDir, "child")); !os.IsNotExist(statErr) {
+			t.Fatalf("child directory was created inside source directory after parent swap! statErr=%v", statErr)
+		}
+	})
+
+	t.Run("rejects_base_matching_source_inode", func(t *testing.T) {
+		base := t.TempDir()
+		realSrc := filepath.Join(base, "real-src")
+		disjointDir := filepath.Join(base, "disjoint-src")
+		if err := os.MkdirAll(realSrc, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(disjointDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(realSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nestedStage := filepath.Join(realSrc, "nested", "stage")
+
+		_, rootHandle, _, err := createAndValidateStagingRoot(context.Background(), nestedStage, disjointDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected staging root under matching source inode to be rejected")
+		}
+		if !strings.Contains(err.Error(), "must not be equal to or inside source database directory") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(realSrc, "nested")); !os.IsNotExist(statErr) {
+			t.Fatalf("nested child directory was created inside source inode! statErr=%v", statErr)
+		}
+	})
+}
+
+func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
+	t.Run("rejects_matching_source_inode", func(t *testing.T) {
+		base := t.TempDir()
+		realSrc := filepath.Join(base, "real-src")
+		disjointDir := filepath.Join(base, "disjoint-src")
+		if err := os.MkdirAll(realSrc, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(disjointDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(realSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), realSrc, disjointDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected default staging root matching source inode to be rejected")
+		}
+		if !strings.Contains(err.Error(), "must not be equal to or inside source database directory") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects_ancestor_matching_source_inode", func(t *testing.T) {
+		base := t.TempDir()
+		realSrc := filepath.Join(base, "real-src")
+		subDir := filepath.Join(realSrc, "sub")
+		disjointDir := filepath.Join(base, "disjoint-src")
+		if err := os.MkdirAll(subDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(disjointDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(realSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), subDir, disjointDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected default staging root nested inside source inode to be rejected")
+		}
+		if !strings.Contains(err.Error(), "must not be equal to or inside source database directory") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects_path_swap_after_open", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("renaming open directory handle is not supported on Windows")
+		}
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "db")
+		stageRoot := filepath.Join(base, "stage-root")
+		otherDir := filepath.Join(base, "other-dir")
+		movedStage := filepath.Join(base, "stage-root-moved")
+		for _, d := range []string{srcDir, stageRoot, otherDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srcInfo, err := os.Lstat(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalStage, err := canonicalizeStagingRoot(stageRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origHook := afterOpenValidatedStagingRootDirHook
+		afterOpenValidatedStagingRootDirHook = func(resolvedRoot string) {
+			if renameErr := os.Rename(resolvedRoot, movedStage); renameErr == nil {
+				_ = os.Rename(otherDir, resolvedRoot)
+			}
+		}
+		t.Cleanup(func() { afterOpenValidatedStagingRootDirHook = origHook })
+
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected swapped default staging root to be rejected")
+		}
+		if !strings.Contains(err.Error(), "changed during validation") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects_self_symlink_swap_after_open", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("renaming open directory handle / creating symlinks is not supported on Windows")
+		}
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "db")
+		stageRoot := filepath.Join(base, "stage-root")
+		movedStage := filepath.Join(base, "stage-root-moved")
+		for _, d := range []string{srcDir, stageRoot} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srcInfo, err := os.Lstat(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalStage, err := canonicalizeStagingRoot(stageRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origHook := afterOpenValidatedStagingRootDirHook
+		afterOpenValidatedStagingRootDirHook = func(resolvedRoot string) {
+			if renameErr := os.Rename(resolvedRoot, movedStage); renameErr == nil {
+				_ = os.Symlink(movedStage, resolvedRoot)
+			}
+		}
+		t.Cleanup(func() { afterOpenValidatedStagingRootDirHook = origHook })
+
+		_, rootHandle, _, err := openValidatedStagingRoot(context.Background(), canonicalStage, srcDir, srcInfo)
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+		if err == nil {
+			t.Fatal("expected self-symlink-swapped default staging root to be rejected")
+		}
+		if !strings.Contains(err.Error(), "changed during validation") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}

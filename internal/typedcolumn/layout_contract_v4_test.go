@@ -183,14 +183,14 @@ func TestInt64StatsZeroCountCorruptAndLegacyCompat(t *testing.T) {
 		Min:          0,
 		Max:          5,
 		HasZeroCount: true,
-		ZeroCount:    3,
+		ZeroCount:    4,
 		Blocks: []Int64BlockStats{
-			{Index: 0, FirstRow: 0, RowCount: 5, NullCount: 2, VisibleCount: 5, ValueCount: 3, Sum: 0, SumValid: true, HasSum128: true, HasMinMax: true, Min: 0, Max: 0, HasZeroCount: true, ZeroCount: 2},
+			{Index: 0, FirstRow: 0, RowCount: 5, NullCount: 2, VisibleCount: 5, ValueCount: 3, Sum: 0, SumValid: true, HasSum128: true, HasMinMax: true, Min: 0, Max: 0, HasZeroCount: true, ZeroCount: 3},
 			{Index: 1, FirstRow: 5, RowCount: 5, NullCount: 2, VisibleCount: 5, ValueCount: 3, Sum: 5, SumValid: true, HasSum128: true, Sum128Lo: 5, HasMinMax: true, Min: 0, Max: 5, HasZeroCount: true, ZeroCount: 1},
 		},
 	}
 
-	// Valid roundtrip (nullable-style counts: 4 nulls + 3 zeros + 3 non-zero).
+	// Valid roundtrip (nullable-style counts: 4 nulls + 4 zeros + 2 non-zero).
 	raw, err := encodeInt64StatsPayload(base)
 	if err != nil {
 		t.Fatalf("encodeInt64StatsPayload: %v", err)
@@ -202,7 +202,7 @@ func TestInt64StatsZeroCountCorruptAndLegacyCompat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decodeInt64StatsPayload: %v", err)
 	}
-	if !got.HasZeroCount || got.ZeroCount != 3 || got.Blocks[0].ZeroCount != 2 || got.Blocks[1].ZeroCount != 1 {
+	if !got.HasZeroCount || got.ZeroCount != 4 || got.Blocks[0].ZeroCount != 3 || got.Blocks[1].ZeroCount != 1 {
 		t.Fatalf("decoded=%+v", got)
 	}
 	if err := ValidateInt64ColumnStatsBlockTotals(got); err != nil {
@@ -253,7 +253,7 @@ func TestInt64StatsZeroCountCorruptAndLegacyCompat(t *testing.T) {
 
 	// Fail-closed: block sum mismatch.
 	badSum := cloneInt64ColumnStats(base)
-	badSum.ZeroCount = 4 // blocks sum to 3
+	badSum.ZeroCount = 5 // blocks sum to 4
 	if err := ValidateInt64ColumnStatsBlockTotals(badSum); err == nil {
 		t.Fatalf("expected error when ZeroCount != sum(block.ZeroCount)")
 	}
@@ -274,6 +274,80 @@ func TestInt64StatsZeroCountCorruptAndLegacyCompat(t *testing.T) {
 	badFlag.ZeroCount = 1
 	if err := ValidateInt64ColumnStatsBlockTotals(badFlag); err == nil {
 		t.Fatalf("expected error when HasZeroCount=false with ZeroCount > 0")
+	}
+
+	// Fail-closed extrema bounds (both block and column levels):
+	makeSingleBlock := func(nonNull int, minVal, maxVal int64, zeros uint32) Int64ColumnStats {
+		return Int64ColumnStats{
+			Envelope:     ColumnStatsEnvelope{ColumnName: "ext"},
+			Count:        nonNull,
+			VisibleCount: nonNull,
+			ValueCount:   nonNull,
+			Sum:          minVal + maxVal,
+			SumValid:     true,
+			HasMinMax:    true,
+			Min:          minVal,
+			Max:          maxVal,
+			HasZeroCount: true,
+			ZeroCount:    uint64(zeros),
+			Blocks: []Int64BlockStats{{
+				Index: 0, FirstRow: 0, RowCount: nonNull, VisibleCount: nonNull, ValueCount: nonNull,
+				Sum: minVal + maxVal, SumValid: true, HasMinMax: true, Min: minVal, Max: maxVal,
+				HasZeroCount: true, ZeroCount: zeros,
+			}},
+		}
+	}
+	// (min=0, max=7, zeroCount=0) -> rejected (must have >=1 zero).
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, 0, 7, 0)); err == nil {
+		t.Fatalf("expected error for min=0 max=7 zeroCount=0")
+	}
+	// (min=0, max=7, zeroCount=nonNull) -> rejected (no room for observed max=7).
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, 0, 7, 5)); err == nil {
+		t.Fatalf("expected error for min=0 max=7 zeroCount=nonNull")
+	}
+	// (min=-7, max=0, zeroCount=0) -> rejected.
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, -7, 0, 0)); err == nil {
+		t.Fatalf("expected error for min=-7 max=0 zeroCount=0")
+	}
+	// (min=-7, max=0, zeroCount=nonNull) -> rejected.
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, -7, 0, 5)); err == nil {
+		t.Fatalf("expected error for min=-7 max=0 zeroCount=nonNull")
+	}
+	// (min=-3, max=7, zeroCount=nonNull-1) -> rejected (must leave room for both -3 and +7).
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, -3, 7, 4)); err == nil {
+		t.Fatalf("expected error for min=-3 max=7 zeroCount=nonNull-1")
+	}
+	// (min=-3, max=7, zeroCount=nonNull-2) -> valid!
+	if err := ValidateInt64ColumnStatsBlockTotals(makeSingleBlock(5, -3, 7, 3)); err != nil {
+		t.Fatalf("expected valid for min=-3 max=7 zeroCount=nonNull-2, got err=%v", err)
+	}
+	// Column-level check independently catches contradiction even if blocks are omitted/synthetic.
+	colOnly := makeSingleBlock(5, 0, 7, 0)
+	colOnly.Blocks = nil
+	if err := validateInt64StatsZeroCounts(colOnly); err == nil {
+		t.Fatalf("expected column-level error for min=0 max=7 zeroCount=0")
+	}
+	// Block-level check catches contradiction inside block 1 even when column min/max/zeros are valid.
+	twoBlk := Int64ColumnStats{
+		Envelope:     ColumnStatsEnvelope{ColumnName: "ext2"},
+		Count:        10,
+		VisibleCount: 10,
+		ValueCount:   10,
+		Sum:          7,
+		SumValid:     true,
+		HasMinMax:    true,
+		Min:          0,
+		Max:          7,
+		HasZeroCount: true,
+		ZeroCount:    5,
+		Blocks: []Int64BlockStats{
+			{Index: 0, FirstRow: 0, RowCount: 5, VisibleCount: 5, ValueCount: 5, Sum: 0, SumValid: true, HasMinMax: true, Min: 0, Max: 0, HasZeroCount: true, ZeroCount: 5},
+			// Block 1 claims min=0, max=7, zeroCount=0 -> impossible!
+			{Index: 1, FirstRow: 5, RowCount: 5, VisibleCount: 5, ValueCount: 5, Sum: 7, SumValid: true, HasMinMax: true, Min: 0, Max: 7, HasZeroCount: true, ZeroCount: 0},
+		},
+	}
+	if err := ValidateInt64ColumnStatsBlockTotals(twoBlk); err == nil {
+		t.Fatalf("expected block-level error when block 1 has min=0 max=7 zeroCount=0")
 	}
 }
 
@@ -599,5 +673,119 @@ func TestLayoutContractV4NoStatsNoDictsAndOffsetsList(t *testing.T) {
 	}
 	if !fast.Columns["id"].HasBlockCRC32() {
 		t.Fatalf("scalar id fast column should report HasBlockCRC32=true")
+	}
+}
+
+func TestLayoutContractV4RejectsTruncatedTableOnlyDLEN(t *testing.T) {
+	part, dicts := buildWideMetadataTestPart(t, 2, 128, 64)
+	opts := ColumnPartImageOptions{
+		Dictionaries:              dicts,
+		PerColumnDictionaryBlocks: true,
+		EnableLayoutContractV4:    true,
+	}
+	img, err := BuildColumnPartImage(part, opts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	dlenSec, ok, err := img.DictLengthsSection()
+	if err != nil || !ok {
+		t.Fatalf("DictLengthsSection ok=%v err=%v", ok, err)
+	}
+	dlenRaw := img.sectionBytes(dlenSec)
+	idx, err := ParseDictLengthsIndexFull(dlenRaw)
+	if err != nil {
+		t.Fatalf("ParseDictLengthsIndexFull: %v", err)
+	}
+	if int(idx.TableBytes) >= len(dlenRaw) {
+		t.Fatalf("test fixture expected non-empty DLEN payload, got table=%d total=%d", idx.TableBytes, len(dlenRaw))
+	}
+	tableOnly := append([]byte(nil), dlenRaw[:idx.TableBytes]...)
+
+	// 1. Contract encoding MUST reject a truncated table-only DLEN section with declared payloads.
+	builder := columnPartImageBuilder{part: part, opts: opts, sectionAlignment: columnPartImageSectionAlignment}
+	if err := builder.encodeSections(); err != nil {
+		t.Fatalf("encodeSections: %v", err)
+	}
+	replaced := false
+	for i := range builder.sections {
+		if builder.sections[i].section.Kind == ColumnPartImageSectionDictLengths {
+			builder.sections[i].data = tableOnly
+			builder.sections[i].section.Length = len(tableOnly)
+			builder.sections[i].section.RawBytes = len(tableOnly)
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		t.Fatalf("builder missing part_dict_lengths section")
+	}
+	if _, err := encodeColumnPartLayoutContract(part, opts, builder.sections, img.ManifestBytes); err == nil {
+		t.Fatalf("expected encodeColumnPartLayoutContract to reject truncated table-only DLEN")
+	}
+
+	// 2. Certification MUST reject an image whose part_dict_lengths section is truncated to tableOnly
+	// even if the layout contract's DictLengths/DictLengthsIndex lengths and CRCs match tableOnly!
+	lcSec, err := img.LayoutContractSection()
+	if err != nil {
+		t.Fatalf("LayoutContractSection: %v", err)
+	}
+	contract, err := DecodeColumnPartLayoutContractImageSection(lcSec, img.sectionBytes(lcSec))
+	if err != nil {
+		t.Fatalf("DecodeColumnPartLayoutContractImageSection: %v", err)
+	}
+	contract.DictLengths.Length = len(tableOnly)
+	contract.DictLengths.Checksum = crc.Checksum(tableOnly)
+	contract.DictLengthsIndex.Length = len(tableOnly)
+	contract.DictLengthsIndex.Checksum = crc.Checksum(tableOnly)
+
+	// Re-encode contract with tampered tableOnly DictLengths metadata.
+	var enc columnPartImageEncoder
+	enc.u16(contract.Version)
+	enc.u16(0)
+	enc.u64(contract.PartID)
+	enc.i64(int64(contract.Rows))
+	enc.u16(contract.ImageVersion)
+	enc.u16(0)
+	enc.i64(int64(contract.ManifestBytes))
+	encodeColumnPartLayoutContractSection(&enc, contract.Descriptor)
+	encodeColumnPartLayoutContractSection(&enc, contract.DictionaryIndexHeader)
+	enc.u32(uint32(len(contract.AuxDictionaries)))
+	for _, aux := range contract.AuxDictionaries {
+		enc.str(aux.Name)
+		encodeColumnPartLayoutContractSection(&enc, aux.Section)
+	}
+	encodeColumnPartLayoutContractSection(&enc, contract.ColumnStats)
+	encodeColumnPartLayoutContractSection(&enc, contract.DictLengths)
+	encodeColumnPartLayoutContractSection(&enc, contract.DictLengthsIndex)
+	enc.u32(uint32(len(contract.Columns)))
+	for _, col := range contract.Columns {
+		if err := encodeColumnPartLayoutContractColumnWithVersion(&enc, col, contract.Version); err != nil {
+			t.Fatalf("encode column %s: %v", col.Name, err)
+		}
+	}
+	rewrittenContract := enc.bytes()
+
+	badImg := cloneColumnPartImageBytes(img)
+	for i := range badImg.Sections {
+		if badImg.Sections[i].Kind == ColumnPartImageSectionDictLengths {
+			badImg.Sections[i].Length = len(tableOnly)
+			badImg.Sections[i].RawBytes = len(tableOnly)
+		}
+		if badImg.Sections[i].Kind == ColumnPartImageSectionLayoutContract {
+			badImg.Sections[i].Length = len(rewrittenContract)
+			badImg.Sections[i].RawBytes = len(rewrittenContract)
+		}
+	}
+	descSec, err := badImg.singleSection(ColumnPartImageSectionDescriptor)
+	if err != nil {
+		t.Fatalf("descriptor section: %v", err)
+	}
+	descRaw := badImg.sectionBytes(descSec)
+	desc, cols, err := DecodeColumnPartDescriptorImageSection(descSec, descRaw)
+	if err != nil {
+		t.Fatalf("DecodeColumnPartDescriptorImageSection: %v", err)
+	}
+	if _, err := CertifyColumnPartLayoutContract(badImg, desc, cols, descRaw, rewrittenContract); err == nil {
+		t.Fatalf("expected CertifyColumnPartLayoutContract to reject truncated table-only DLEN")
 	}
 }

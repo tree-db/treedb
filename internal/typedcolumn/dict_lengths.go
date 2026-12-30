@@ -19,6 +19,10 @@ const (
 
 	dictLengthsMinCompressBytes = 64
 
+	// maxDictLengthsDecodedBytes bounds the combined decoded RuneLens + ByteLens
+	// byte allocation for a single column (accounting for aliasing when AllASCII).
+	maxDictLengthsDecodedBytes uint64 = 256 << 20
+
 	DictLengthsFlagAllASCII        uint8 = 1 << 0
 	DictLengthsFlagValidUTF8       uint8 = 1 << 1
 	DictLengthsFlagHasByteDiff     uint8 = 1 << 2
@@ -492,8 +496,20 @@ func appendWidthEncodedUint32s(dst []byte, values []uint32, isConst bool, maxVal
 // ParseDictLengthsIndex parses and validates ONLY the DLEN v1 header and column
 // directory. sectionBytes may be either the exact index prefix of length
 // TableBytes (e.g., from a cold range-read verified against LayoutContract v4's
-// DictLengthsIndex checksum) or the full part_dict_lengths section.
+// DictLengthsIndex checksum) or the full part_dict_lengths section. Full-section
+// callers that must reject missing payloads should use ParseDictLengthsIndexFull.
 func ParseDictLengthsIndex(sectionBytes []byte) (*DictLengthsIndex, error) {
+	return parseDictLengthsIndex(sectionBytes, false)
+}
+
+// ParseDictLengthsIndexFull parses and validates the DLEN v1 header, column
+// directory, and exact full-section payload coverage, rejecting truncated
+// table-only inputs whenever any entry declares non-empty payload bytes.
+func ParseDictLengthsIndexFull(sectionBytes []byte) (*DictLengthsIndex, error) {
+	return parseDictLengthsIndex(sectionBytes, true)
+}
+
+func parseDictLengthsIndex(sectionBytes []byte, requireFull bool) (*DictLengthsIndex, error) {
 	if len(sectionBytes) < dictLengthsHeaderBytes {
 		return nil, fmt.Errorf("typedcolumn: truncated dict lengths header len=%d", len(sectionBytes))
 	}
@@ -525,7 +541,7 @@ func ParseDictLengthsIndex(sectionBytes []byte) (*DictLengthsIndex, error) {
 
 	cols := make([]DictLengthsColumnMeta, 0, int(colCount))
 	off := dictLengthsHeaderBytes
-	hasFullSection := len(sectionBytes) > int(tableBytes)
+	checkPayloadBounds := requireFull || len(sectionBytes) > int(tableBytes)
 	payloadAreaLen := uint64(len(sectionBytes)) - uint64(tableBytes)
 	var expectedPayloadOff uint64
 
@@ -593,7 +609,7 @@ func ParseDictLengthsIndex(sectionBytes []byte) (*DictLengthsIndex, error) {
 			return nil, fmt.Errorf("typedcolumn: dict lengths column %q payload range overflows uint32", colName)
 		}
 		expectedPayloadOff += uint64(payloadLen)
-		if hasFullSection && expectedPayloadOff > payloadAreaLen {
+		if checkPayloadBounds && expectedPayloadOff > payloadAreaLen {
 			return nil, fmt.Errorf("typedcolumn: dict lengths column %q payload [%d:%d] exceeds section payload bytes=%d", colName, payloadOff, uint64(payloadOff)+uint64(payloadLen), payloadAreaLen)
 		}
 		cols = append(cols, meta)
@@ -601,7 +617,7 @@ func ParseDictLengthsIndex(sectionBytes []byte) (*DictLengthsIndex, error) {
 	if off != int(tableBytes) {
 		return nil, fmt.Errorf("typedcolumn: dict lengths table consumed=%d want table_bytes=%d", off, tableBytes)
 	}
-	if hasFullSection && expectedPayloadOff != payloadAreaLen {
+	if checkPayloadBounds && expectedPayloadOff != payloadAreaLen {
 		return nil, fmt.Errorf("typedcolumn: dict lengths payload bytes=%d want %d", payloadAreaLen, expectedPayloadOff)
 	}
 
@@ -638,8 +654,14 @@ func validateDictLengthsColumnMeta(m DictLengthsColumnMeta) error {
 	if m.EmptyCode < -1 || (m.EmptyCode >= 0 && uint64(m.EmptyCode) >= uint64(m.EntryCount)) {
 		return fmt.Errorf("typedcolumn: dict lengths column %q empty_code=%d out of range for entry_count=%d", m.ColumnName, m.EmptyCode, m.EntryCount)
 	}
-	if m.EmptyCode >= 0 && (m.MinRuneLen != 0 || m.MinByteLen != 0) {
-		return fmt.Errorf("typedcolumn: dict lengths column %q has empty_code=%d with non-zero min lengths (%d,%d)", m.ColumnName, m.EmptyCode, m.MinRuneLen, m.MinByteLen)
+	hasEmpty := m.EmptyCode >= 0
+	if (m.MinByteLen == 0) != hasEmpty || (m.MinRuneLen == 0) != hasEmpty {
+		return fmt.Errorf("typedcolumn: dict lengths column %q empty_code=%d inconsistent with min lengths rune=%d byte=%d", m.ColumnName, m.EmptyCode, m.MinRuneLen, m.MinByteLen)
+	}
+	if m.MaxByteLen == 0 || m.MaxRuneLen == 0 {
+		if m.EntryCount != 1 || m.EmptyCode != 0 || m.MaxByteLen != 0 || m.MaxRuneLen != 0 {
+			return fmt.Errorf("typedcolumn: dict lengths column %q zero max lengths rune=%d byte=%d require entry_count=1 and empty_code=0, got entry_count=%d empty_code=%d", m.ColumnName, m.MaxRuneLen, m.MaxByteLen, m.EntryCount, m.EmptyCode)
+		}
 	}
 	if m.MinRuneLen > m.MaxRuneLen || m.MinByteLen > m.MaxByteLen {
 		return fmt.Errorf("typedcolumn: dict lengths column %q inverted min/max rune=(%d,%d) byte=(%d,%d)", m.ColumnName, m.MinRuneLen, m.MaxRuneLen, m.MinByteLen, m.MaxByteLen)
@@ -685,11 +707,11 @@ func validateDictLengthsColumnMeta(m DictLengthsColumnMeta) error {
 	return nil
 }
 
-// DecodeDictLengthsColumn parses the DLEN v1 index, locates colName, verifies
-// its per-column PayloadCRC32, decompresses if compressed, and decodes its
-// rune and byte length arrays.
+// DecodeDictLengthsColumn parses the full DLEN v1 section, locates colName,
+// verifies its per-column PayloadCRC32, decompresses if compressed, and decodes
+// its rune and byte length arrays.
 func DecodeDictLengthsColumn(sectionBytes []byte, colName string) (DictColumnLengths, error) {
-	idx, err := ParseDictLengthsIndex(sectionBytes)
+	idx, err := ParseDictLengthsIndexFull(sectionBytes)
 	if err != nil {
 		return DictColumnLengths{}, err
 	}
@@ -709,11 +731,33 @@ func DecodeDictLengthsColumn(sectionBytes []byte, colName string) (DictColumnLen
 	return DecodeDictLengthsColumnPayload(entry, payload)
 }
 
+func checkDictLengthsDecodedMemoryBudget(entry DictLengthsColumnMeta) error {
+	if entry.EntryCount == 0 {
+		return nil
+	}
+	arrays := uint64(2) // separate RuneLens and ByteLens arrays
+	if entry.ConstantRuneLen() && entry.ConstantByteLen() {
+		if entry.AllASCII() || entry.MinByteLen == entry.MinRuneLen {
+			arrays = 1 // ByteLens aliases RuneLens
+		}
+	} else if !entry.HasByteDiff() {
+		arrays = 1 // ByteLens aliases RuneLens
+	}
+	bytesPerEntry := arrays * 4 // 4 bytes per uint32
+	if uint64(entry.EntryCount) > maxDictLengthsDecodedBytes/bytesPerEntry {
+		return fmt.Errorf("typedcolumn: dict lengths column %q decoded arrays (%d entries x %d bytes) exceed max decoded budget=%d", entry.ColumnName, entry.EntryCount, bytesPerEntry, maxDictLengthsDecodedBytes)
+	}
+	return nil
+}
+
 // DecodeDictLengthsColumnPayload verifies PayloadCRC32, decompresses, and
 // decodes a single column's DLEN payload slice (ideal for cold range-reads of
 // one column after verifying the DLEN index header).
 func DecodeDictLengthsColumnPayload(entry DictLengthsColumnMeta, payload []byte) (DictColumnLengths, error) {
 	if err := validateDictLengthsColumnMeta(entry); err != nil {
+		return DictColumnLengths{}, err
+	}
+	if err := checkDictLengthsDecodedMemoryBudget(entry); err != nil {
 		return DictColumnLengths{}, err
 	}
 	if uint64(len(payload)) != uint64(entry.PayloadLen) {
@@ -738,9 +782,6 @@ func DecodeDictLengthsColumnPayload(entry DictLengthsColumnMeta, payload []byte)
 	}
 
 	if entry.ConstantRuneLen() && entry.ConstantByteLen() {
-		if uint64(n) > uint64(maxCompressedImageSectionRawBytes) {
-			return DictColumnLengths{}, fmt.Errorf("typedcolumn: dict lengths column %q entry_count=%d exceeds safety bound", entry.ColumnName, entry.EntryCount)
-		}
 		runeLens := make([]uint32, n)
 		for i := range runeLens {
 			runeLens[i] = entry.MinRuneLen
@@ -878,6 +919,9 @@ func DecodeDictLengthsColumnPayload(entry DictLengthsColumnMeta, payload []byte)
 }
 
 func decodeWidthEncodedUint32s(raw []byte, off int, n int, constVal uint32, colName string, kind string) ([]uint32, int, error) {
+	if n < 0 || uint64(n) > maxDictLengthsDecodedBytes/4 {
+		return nil, off, fmt.Errorf("typedcolumn: dict lengths column %q %s count=%d exceeds decoded byte budget=%d", colName, kind, n, maxDictLengthsDecodedBytes)
+	}
 	if off >= len(raw) {
 		return nil, off, fmt.Errorf("typedcolumn: dict lengths column %q truncated %s width tag", colName, kind)
 	}
@@ -885,9 +929,6 @@ func decodeWidthEncodedUint32s(raw []byte, off int, n int, constVal uint32, colN
 	off++
 	switch width {
 	case dictLengthsWidthConstant:
-		if uint64(n) > uint64(maxCompressedImageSectionRawBytes) {
-			return nil, off, fmt.Errorf("typedcolumn: dict lengths column %q %s constant count=%d exceeds safety bound", colName, kind, n)
-		}
 		out := make([]uint32, n)
 		for i := range out {
 			out[i] = constVal

@@ -415,3 +415,169 @@ func TestDictLengthsV1CorruptionFailsClosed(t *testing.T) {
 		t.Fatalf("expected error on compressed outer part_dict_lengths section")
 	}
 }
+
+func TestDictLengthsV1DecodedMemoryBudgetFailsClosed(t *testing.T) {
+	// 1. Constant-length ASCII (1 array, 4 bytes/entry): 1 entry above 256 MiB budget must fail closed.
+	hugeASCII := DictLengthsColumnMeta{
+		ColumnName: "huge_ascii",
+		EntryCount: uint32(maxDictLengthsDecodedBytes/4 + 1),
+		Flags:      DictLengthsFlagAllASCII | DictLengthsFlagValidUTF8 | DictLengthsFlagConstantRuneLen | DictLengthsFlagConstantByteLen,
+		Codec:      CompressionNone,
+		EmptyCode:  -1,
+		MinRuneLen: 5,
+		MaxRuneLen: 5,
+		MinByteLen: 5,
+		MaxByteLen: 5,
+	}
+	if _, err := DecodeDictLengthsColumnPayload(hugeASCII, nil); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("huge constant ASCII err=%v want decoded budget rejection", err)
+	}
+
+	// 2. Constant-length non-ASCII (2 arrays, 8 bytes/entry): above 256 MiB/8 must fail closed.
+	hugeUTF8Const := DictLengthsColumnMeta{
+		ColumnName: "huge_utf8_const",
+		EntryCount: uint32(maxDictLengthsDecodedBytes/8 + 1),
+		Flags:      DictLengthsFlagValidUTF8 | DictLengthsFlagConstantRuneLen | DictLengthsFlagConstantByteLen,
+		Codec:      CompressionNone,
+		EmptyCode:  -1,
+		MinRuneLen: 2,
+		MaxRuneLen: 2,
+		MinByteLen: 4,
+		MaxByteLen: 4,
+	}
+	if _, err := DecodeDictLengthsColumnPayload(hugeUTF8Const, nil); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("huge constant UTF-8 err=%v want decoded budget rejection", err)
+	}
+
+	// 3. Variable-length UTF-8 (2 arrays, 8 bytes/entry): above 256 MiB/8 must fail closed before decompression/allocation.
+	hugeUTF8Var := DictLengthsColumnMeta{
+		ColumnName:   "huge_utf8_var",
+		EntryCount:   uint32(maxDictLengthsDecodedBytes/8 + 1),
+		Flags:        DictLengthsFlagValidUTF8 | DictLengthsFlagHasByteDiff,
+		Codec:        CompressionZSTD,
+		EmptyCode:    -1,
+		MinRuneLen:   1,
+		MaxRuneLen:   10,
+		MinByteLen:   1,
+		MaxByteLen:   20,
+		PayloadLen:   16,
+		RawBytes:     64,
+		PayloadCRC32: 0x12345678,
+	}
+	if _, err := DecodeDictLengthsColumnPayload(hugeUTF8Var, make([]byte, 16)); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("huge variable UTF-8 err=%v want decoded budget rejection", err)
+	}
+}
+
+func TestDictLengthsV1EmptyCodeConsistencyFailsClosed(t *testing.T) {
+	// 1. EmptyCode == -1 with MinByteLen == 0 & MinRuneLen == 0 must fail closed.
+	badNoEmptyCode := DictLengthsColumnMeta{
+		ColumnName: "bad_no_empty",
+		EntryCount: 3,
+		Flags:      DictLengthsFlagAllASCII | DictLengthsFlagValidUTF8,
+		Codec:      CompressionNone,
+		EmptyCode:  -1,
+		MinRuneLen: 0,
+		MaxRuneLen: 5,
+		MinByteLen: 0,
+		MaxByteLen: 5,
+		PayloadLen: 4,
+		RawBytes:   4,
+	}
+	if err := validateDictLengthsColumnMeta(badNoEmptyCode); err == nil || !strings.Contains(err.Error(), "empty_code") {
+		t.Fatalf("EmptyCode=-1 with min=0 err=%v want empty_code rejection", err)
+	}
+
+	// 2. Constant-zero length with EntryCount > 1 must fail closed (at most one "" per dictionary).
+	badMultiZero := DictLengthsColumnMeta{
+		ColumnName: "bad_multi_zero",
+		EntryCount: 2,
+		Flags:      DictLengthsFlagAllASCII | DictLengthsFlagValidUTF8 | DictLengthsFlagConstantRuneLen | DictLengthsFlagConstantByteLen,
+		Codec:      CompressionNone,
+		EmptyCode:  0,
+		MinRuneLen: 0,
+		MaxRuneLen: 0,
+		MinByteLen: 0,
+		MaxByteLen: 0,
+	}
+	if err := validateDictLengthsColumnMeta(badMultiZero); err == nil || !strings.Contains(err.Error(), "entry_count=1") {
+		t.Fatalf("constant-zero with EntryCount=2 err=%v want entry_count=1 rejection", err)
+	}
+
+	// 3. Single constant-zero entry with EmptyCode == 0 is valid.
+	validSingleZero := badMultiZero
+	validSingleZero.EntryCount = 1
+	if err := validateDictLengthsColumnMeta(validSingleZero); err != nil {
+		t.Fatalf("valid single constant-zero err=%v", err)
+	}
+	if _, err := DecodeDictLengthsColumnPayload(validSingleZero, nil); err != nil {
+		t.Fatalf("decode valid single constant-zero err=%v", err)
+	}
+
+	// 4. Mismatched zero minima (MinRuneLen=1, MinByteLen=0) fails closed.
+	badHalfZero := DictLengthsColumnMeta{
+		ColumnName: "bad_half_zero",
+		EntryCount: 2,
+		Flags:      DictLengthsFlagValidUTF8 | DictLengthsFlagHasByteDiff,
+		Codec:      CompressionNone,
+		EmptyCode:  0,
+		MinRuneLen: 1,
+		MaxRuneLen: 2,
+		MinByteLen: 0,
+		MaxByteLen: 4,
+		PayloadLen: 4,
+		RawBytes:   4,
+	}
+	if err := validateDictLengthsColumnMeta(badHalfZero); err == nil {
+		t.Fatalf("expected error on mismatched MinRuneLen=1 MinByteLen=0")
+	}
+}
+
+func TestDictLengthsV1FullSectionRejectsTruncatedTableOnly(t *testing.T) {
+	dicts := map[string]map[string]int64{
+		"a_var": denseDictFromSlice([]string{"", "one", "three"}),
+	}
+	part := buildDictLengthsTestPart(t, []string{"a_var"}, 16)
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{Dictionaries: dicts})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	dlenSec, ok, err := img.DictLengthsSection()
+	if err != nil || !ok {
+		t.Fatalf("DictLengthsSection ok=%v err=%v", ok, err)
+	}
+	dlenRaw := img.sectionBytes(dlenSec)
+	idx, err := ParseDictLengthsIndexFull(dlenRaw)
+	if err != nil {
+		t.Fatalf("ParseDictLengthsIndexFull(full): %v", err)
+	}
+	tableOnly := dlenRaw[:idx.TableBytes]
+	// Index-only prefix parsing succeeds for cold range readers.
+	if _, err := ParseDictLengthsIndex(tableOnly); err != nil {
+		t.Fatalf("ParseDictLengthsIndex(tableOnly): %v", err)
+	}
+	// Full-section parsing and DecodeDictLengthsColumn MUST reject truncated table-only input.
+	if _, err := ParseDictLengthsIndexFull(tableOnly); err == nil {
+		t.Fatalf("expected ParseDictLengthsIndexFull to reject truncated table-only DLEN")
+	}
+	if _, err := DecodeDictLengthsColumn(tableOnly, "a_var"); err == nil {
+		t.Fatalf("expected DecodeDictLengthsColumn to reject truncated table-only DLEN")
+	}
+
+	// Constant-only DLEN (0 declared payload bytes) passes ParseDictLengthsIndexFull cleanly.
+	constDicts := map[string]map[string]int64{
+		"c_only": denseDictFromSlice([]string{"aaa", "bbb"}),
+	}
+	cPart := buildDictLengthsTestPart(t, []string{"c_only"}, 16)
+	cImg, err := BuildColumnPartImage(cPart, ColumnPartImageOptions{Dictionaries: constDicts})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage(const): %v", err)
+	}
+	cSec, ok, err := cImg.DictLengthsSection()
+	if err != nil || !ok {
+		t.Fatalf("DictLengthsSection(const) ok=%v err=%v", ok, err)
+	}
+	if _, err := ParseDictLengthsIndexFull(cImg.sectionBytes(cSec)); err != nil {
+		t.Fatalf("ParseDictLengthsIndexFull(const): %v", err)
+	}
+}

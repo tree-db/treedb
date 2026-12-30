@@ -543,7 +543,7 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 				return cert, fmt.Errorf("typedcolumn: layout contract dict_lengths_index offset/length=(%d,%d) invalid for part_dict_lengths section (%d,%d)", contract.DictLengthsIndex.Offset, contract.DictLengthsIndex.Length, dlenSection.Offset, dlenSection.Length)
 			}
 			if dlenRaw != nil {
-				dlenIdx, err := ParseDictLengthsIndex(dlenRaw)
+				dlenIdx, err := ParseDictLengthsIndexFull(dlenRaw)
 				if err != nil {
 					return cert, err
 				}
@@ -729,7 +729,7 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 			if len(dictLengthsData.chunks) > 0 {
 				dlenBytes = dictLengthsData.appendPayloadTo(nil)
 			}
-			dlenIdx, err := ParseDictLengthsIndex(dlenBytes)
+			dlenIdx, err := ParseDictLengthsIndexFull(dlenBytes)
 			if err != nil {
 				return nil, fmt.Errorf("typedcolumn: layout contract v4 dict_lengths index: %w", err)
 			}

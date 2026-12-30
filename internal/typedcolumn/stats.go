@@ -1269,6 +1269,34 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 	return nil
 }
 
+func validateZeroCountAgainstExtrema(label string, zeroCount uint64, nonNull int, defaultCount int, hasMinMax bool, minVal, maxVal int64) error {
+	if !hasMinMax || nonNull <= 0 {
+		return nil
+	}
+	switch {
+	case minVal > 0 || maxVal < 0:
+		if zeroCount != 0 {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d: %s", label, zeroCount, minVal, maxVal, ColumnStatsReasonMinMaxMismatch)
+		}
+	case minVal == 0 && maxVal == 0:
+		if zeroCount == 0 {
+			return fmt.Errorf("typedcolumn: %s zero_count=0 inconsistent with min=0 max=0 non_null=%d: %s", label, nonNull, ColumnStatsReasonMinMaxMismatch)
+		}
+		if defaultCount == 0 && zeroCount != uint64(nonNull) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d want %d for all-zero min/max: %s", label, zeroCount, nonNull, ColumnStatsReasonRowCountMismatch)
+		}
+	case (minVal == 0 && maxVal > 0) || (minVal < 0 && maxVal == 0):
+		if nonNull < 2 || zeroCount < 1 || zeroCount > uint64(nonNull-1) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d non_null=%d (want 1..%d): %s", label, zeroCount, minVal, maxVal, nonNull, nonNull-1, ColumnStatsReasonMinMaxMismatch)
+		}
+	case minVal < 0 && maxVal > 0:
+		if nonNull < 2 || zeroCount > uint64(nonNull-2) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d non_null=%d (want 0..%d): %s", label, zeroCount, minVal, maxVal, nonNull, nonNull-2, ColumnStatsReasonMinMaxMismatch)
+		}
+	}
+	return nil
+}
+
 func validateInt64StatsZeroCounts(stats Int64ColumnStats) error {
 	if !stats.HasZeroCount && stats.ZeroCount != 0 {
 		return fmt.Errorf("typedcolumn: column stats %s zero_count=%d with has_zero_count=false: %s", stats.Envelope.ColumnName, stats.ZeroCount, ColumnStatsReasonRowCountMismatch)
@@ -1278,11 +1306,8 @@ func validateInt64StatsZeroCounts(stats Int64ColumnStats) error {
 		if nonNull < 0 || stats.ZeroCount > uint64(nonNull) || stats.ZeroCount > uint64(stats.Count) {
 			return fmt.Errorf("typedcolumn: column stats %s zero_count=%d exceeds non_null=%d rows=%d: %s", stats.Envelope.ColumnName, stats.ZeroCount, nonNull, stats.Count, ColumnStatsReasonRowCountMismatch)
 		}
-		if stats.HasMinMax && stats.ZeroCount > 0 && (stats.Min > 0 || stats.Max < 0) {
-			return fmt.Errorf("typedcolumn: column stats %s zero_count=%d inconsistent with min=%d max=%d: %s", stats.Envelope.ColumnName, stats.ZeroCount, stats.Min, stats.Max, ColumnStatsReasonMinMaxMismatch)
-		}
-		if stats.HasMinMax && stats.Min == 0 && stats.Max == 0 && stats.NullCount == 0 && stats.DefaultCount == 0 && stats.ZeroCount != uint64(stats.Count) {
-			return fmt.Errorf("typedcolumn: column stats %s zero_count=%d want %d for all-zero min/max: %s", stats.Envelope.ColumnName, stats.ZeroCount, stats.Count, ColumnStatsReasonRowCountMismatch)
+		if err := validateZeroCountAgainstExtrema("column stats "+stats.Envelope.ColumnName, stats.ZeroCount, nonNull, stats.DefaultCount, stats.HasMinMax, stats.Min, stats.Max); err != nil {
+			return err
 		}
 	}
 	var zeroTotal uint64
@@ -1301,11 +1326,8 @@ func validateInt64StatsZeroCounts(stats Int64ColumnStats) error {
 		if bNonNull < 0 || uint64(blockStats.ZeroCount) > uint64(bNonNull) || uint64(blockStats.ZeroCount) > uint64(blockStats.RowCount) {
 			return fmt.Errorf("typedcolumn: column stats %s block %d zero_count=%d exceeds non_null=%d rows=%d: %s", stats.Envelope.ColumnName, i, blockStats.ZeroCount, bNonNull, blockStats.RowCount, ColumnStatsReasonRowCountMismatch)
 		}
-		if blockStats.HasMinMax && blockStats.ZeroCount > 0 && (blockStats.Min > 0 || blockStats.Max < 0) {
-			return fmt.Errorf("typedcolumn: column stats %s block %d zero_count=%d inconsistent with min=%d max=%d: %s", stats.Envelope.ColumnName, i, blockStats.ZeroCount, blockStats.Min, blockStats.Max, ColumnStatsReasonMinMaxMismatch)
-		}
-		if blockStats.HasMinMax && blockStats.Min == 0 && blockStats.Max == 0 && blockStats.NullCount == 0 && blockStats.DefaultCount == 0 && uint64(blockStats.ZeroCount) != uint64(blockStats.RowCount) {
-			return fmt.Errorf("typedcolumn: column stats %s block %d zero_count=%d want %d for all-zero min/max: %s", stats.Envelope.ColumnName, i, blockStats.ZeroCount, blockStats.RowCount, ColumnStatsReasonRowCountMismatch)
+		if err := validateZeroCountAgainstExtrema(fmt.Sprintf("column stats %s block %d", stats.Envelope.ColumnName, i), uint64(blockStats.ZeroCount), bNonNull, blockStats.DefaultCount, blockStats.HasMinMax, blockStats.Min, blockStats.Max); err != nil {
+			return err
 		}
 		zeroTotal += uint64(blockStats.ZeroCount)
 	}

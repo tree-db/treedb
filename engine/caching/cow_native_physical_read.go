@@ -266,7 +266,7 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 	}
 	// Lane 0 is busy: admit a bounded per-call temporary workspace on the stack
 	// and refund its lease immediately after copy-out into caller dst.
-	lease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	lease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, err
 	}
@@ -580,7 +580,7 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 	// All retained physical lanes are busy (or budget headroom is tight for
 	// admitting a new spillover slot): admit a bounded per-call temporary
 	// workspace on the stack and refund its lease immediately after copy-out.
-	inspectLease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	inspectLease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, err
 	}
@@ -758,7 +758,7 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	if basis == nil || cache == nil {
 		return nil
 	}
-	selfLease, err := cache.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{}))))
+	selfLease, err := cache.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{}))))
 	if err != nil {
 		return nil
 	}
@@ -811,7 +811,7 @@ func (cur *cowGroupedValueCursor) admitDetachedCurrentSlot(capBytes uint64) bool
 			return false
 		}
 	}
-	lease, err := cur.cache.budget.AcquireExternalValue(charge)
+	lease, err := cur.cache.acquireExternalValue(charge)
 	if err != nil {
 		// Global COWBudget is tight; release any other detached pins held by
 		// this cursor and retry admission once before falling back cleanly.
@@ -822,7 +822,7 @@ func (cur *cowGroupedValueCursor) admitDetachedCurrentSlot(capBytes uint64) bool
 					cur.releaseSlot(idx)
 				}
 			}
-			lease, err = cur.cache.budget.AcquireExternalValue(charge)
+			lease, err = cur.cache.acquireExternalValue(charge)
 		}
 		if err != nil {
 			return false
@@ -998,7 +998,7 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 		}
 		return val, handled, err
 	}
-	inspectLease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	inspectLease, err := cache.acquireExternalValue(cowReadWorkspaceInspectionCharge())
 	if err != nil {
 		return nil, false, err
 	}

@@ -551,6 +551,8 @@ type cowCache struct {
 	pointStaging                                                                                   *cowPointStaging
 	waveWorkersMu                                                                                  sync.Mutex
 	waveWorkers                                                                                    atomic.Pointer[cowWaveWorkerPool]
+	waveWorkersReclaiming                                                                          atomic.Int32
+	waveWorkersReclaimGen                                                                          atomic.Uint64
 	waveWorkersDispatches                                                                          atomic.Uint64
 	waveWorkersEnabled                                                                             bool
 	waveWorkersClosed                                                                              bool

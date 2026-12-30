@@ -161,7 +161,7 @@ func (db *DB) AcquireCOWAllocation(bytes uint64) (*memtable.COWExternalLease, er
 	if db == nil || db.cow == nil {
 		return nil, ErrCOWUnsupported
 	}
-	return db.cow.budget.AcquireExternal(bytes)
+	return db.cow.acquireExternal(bytes)
 }
 
 // The immutable constructor reservation is derivable without keeping a second

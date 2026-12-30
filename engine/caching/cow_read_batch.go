@@ -66,7 +66,7 @@ func (s *Snapshot) SeekGEVersionRanges(starts, ends [][]byte, results []mvcckey.
 	}
 	// This finite call-local staging uses the original COW budget. It neither
 	// retains a new physical owner nor competes with decoder/pool authority.
-	lease, err := s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof([mvcckey.MaxReadBatch]cowReadBatchStage{}))))
+	lease, err := s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof([mvcckey.MaxReadBatch]cowReadBatchStage{}))))
 	if err != nil {
 		s.cowReadBatchScalar(starts, ends, results)
 		return nil

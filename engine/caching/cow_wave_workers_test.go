@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 )
@@ -745,6 +746,7 @@ func TestNewCOWCache_LazyPoolZeroLeaseOnOpenAndSerialBatch(t *testing.T) {
 	if p := cache.cow.waveWorkers.Load(); p != nil {
 		t.Fatalf("expected nil waveWorkers after Open, got %+v", p)
 	}
+	leasesAfterOpen := cache.cow.budget.Stats().ExternalLeases
 	prev := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prev)
 	// Even an eligible-sized wave must NOT allocate the pool under GOMAXPROCS=1.
@@ -752,25 +754,73 @@ func TestNewCOWCache_LazyPoolZeroLeaseOnOpenAndSerialBatch(t *testing.T) {
 	if p := cache.cow.waveWorkers.Load(); p != nil {
 		t.Fatalf("expected nil waveWorkers under GOMAXPROCS=1, got %+v", p)
 	}
-	// Tight-budget serial batch fitting all remaining headroom succeeds because
-	// no unstarted poolLease occupies COWBudget.
+	if got := cache.cow.budget.Stats().ExternalLeases; got != leasesAfterOpen {
+		t.Fatalf("expected zero ExternalLeases added under GOMAXPROCS=1: open=%d now=%d", leasesAfterOpen, got)
+	}
+	// Tight-budget serial batch admission fits when free headroom is smaller
+	// than batchBase + poolStructCharge (would have failed with eager poolLease).
+	guardReserved := cache.externalCommandWAL && cache.cow.txnOwner != nil
+	batchBase := cowBatchBaseBytes(guardReserved)
+	entryReserve := memtable.COWAllocationCharge(uint64(batchDefaultEntriesCap) * uint64(unsafe.Sizeof(batch.Entry{})))
+	needBatch := batchBase + entryReserve
+	poolCharge := cowWaveWorkerPoolStructCharge()
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	used := cache.cow.budget.Stats().ReservedBytes
+	if maxInFlight <= used+needBatch+poolCharge {
+		t.Fatalf("unexpectedly tight fixture budget: max=%d used=%d need=%d pool=%d", maxInFlight, used, needBatch, poolCharge)
+	}
+	fillBytes := maxInFlight - used - needBatch - (poolCharge / 2)
+	filler, err := cache.cow.budget.AcquireExternalValue(fillBytes)
+	if err != nil {
+		t.Fatalf("acquire filler: %v", err)
+	}
+	defer filler.Close()
 	b := cache.NewBatch()
 	if b == &cowDeniedBatch {
 		t.Fatal("expected serial batch admission to succeed without poolLease overhead")
 	}
-	if err := b.Set([]byte("serial-k"), []byte("serial-v")); err != nil {
+	if b.cowState == nil || b.cowState.err != nil {
 		_ = b.Close()
-		t.Fatalf("serial batch Set: %v", err)
-	}
-	if err := b.Write(); err != nil {
-		_ = b.Close()
-		t.Fatalf("serial batch Write: %v", err)
+		t.Fatalf("expected serial batch initial reservation to succeed without poolLease overhead: %v", b.cowState.err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("serial batch Close: %v", err)
 	}
 	if p := cache.cow.waveWorkers.Load(); p != nil {
 		t.Fatalf("expected nil waveWorkers after serial batch under GOMAXPROCS=1, got %+v", p)
+	}
+}
+
+func TestCOWWaveWorkerPoolConcurrentReleaseIdleJoinsInFlightReclaim(t *testing.T) {
+	c := &cowCache{}
+	c.waveWorkersMu.Lock()
+	c.waveWorkersReclaiming.Add(1)
+	c.waveWorkers.Store(nil)
+
+	resultCh := make(chan bool, 1)
+	go func() {
+		resultCh <- c.releaseIdleWaveWorkers()
+	}()
+
+	select {
+	case got := <-resultCh:
+		c.waveWorkersReclaiming.Add(-1)
+		c.waveWorkersMu.Unlock()
+		t.Fatalf("concurrent releaseIdleWaveWorkers returned %v before in-flight reclaim finished", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	c.waveWorkersReclaimGen.Add(1)
+	c.waveWorkersReclaiming.Add(-1)
+	c.waveWorkersMu.Unlock()
+
+	select {
+	case got := <-resultCh:
+		if !got {
+			t.Fatal("expected concurrent releaseIdleWaveWorkers joining in-flight reclaim to return true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("concurrent releaseIdleWaveWorkers did not wake after in-flight reclaim finished")
 	}
 }
 

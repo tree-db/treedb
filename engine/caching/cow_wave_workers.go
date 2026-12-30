@@ -509,19 +509,33 @@ func (c *cowCache) runWave(numTasks, totalWork int, fn func(taskIdx int)) {
 }
 
 func (c *cowCache) releaseIdleWaveWorkers() bool {
-	if c == nil || c.waveWorkers.Load() == nil {
+	if c == nil {
 		return false
 	}
-	if !c.waveWorkersMu.TryLock() {
-		return false
+	genBefore := c.waveWorkersReclaimGen.Load()
+	if c.waveWorkers.Load() == nil && c.waveWorkersReclaiming.Load() == 0 {
+		return c.waveWorkersReclaimGen.Load() != genBefore
+	}
+	c.waveWorkersMu.Lock()
+	if c.waveWorkersReclaimGen.Load() != genBefore {
+		c.waveWorkersMu.Unlock()
+		return true
 	}
 	p := c.waveWorkers.Load()
 	if p == nil || !p.tryBeginIdleClose() {
 		c.waveWorkersMu.Unlock()
 		return false
 	}
+	// Preserve ordering: mark reclaiming BEFORE clearing waveWorkers, and bump
+	// reclaimGen BEFORE decrementing reclaiming so concurrent callers never
+	// miss an in-flight or just-finished refund.
+	c.waveWorkersReclaiming.Add(1)
 	c.waveWorkers.Store(nil)
 	refunded := p.closeAndReportRefunded()
+	if refunded {
+		c.waveWorkersReclaimGen.Add(1)
+	}
+	c.waveWorkersReclaiming.Add(-1)
 	c.waveWorkersMu.Unlock()
 	return refunded
 }

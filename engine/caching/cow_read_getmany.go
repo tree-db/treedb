@@ -361,7 +361,7 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 			}
 			if memResult.lease == nil || len(memResult.value) != len(val) {
 				memResult.close()
-				lease, err := s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(len(val))))
+				lease, err := s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(len(val))))
 				if err != nil {
 					if errors.Is(err, memtable.ErrCOWCapacity) {
 						fallbackIdx = append(fallbackIdx, i)
@@ -428,7 +428,7 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 		)
 		if activeWorkers > 0 {
 			totalShared := activeWorkers * workerInitCap
-			if l, err := s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(totalShared))); err == nil {
+			if l, err := s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(totalShared))); err == nil {
 				sharedArenaLease = l
 				sharedArena = make([]byte, totalShared)
 			}
@@ -482,10 +482,10 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 					}
 					initCap = max(need, initCap)
 					releaseArena()
-					l, err := s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(initCap)))
+					l, err := s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(initCap)))
 					if errors.Is(err, memtable.ErrCOWCapacity) && initCap > need {
 						initCap = need
-						l, err = s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(initCap)))
+						l, err = s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(initCap)))
 					}
 					if err != nil {
 						return err
@@ -502,10 +502,10 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 				if len(arena) == 0 {
 					// Empty arena: release old backing before admitting/allocating replacement.
 					releaseArena()
-					l, err := s.cowCache.budget.AcquireExternal(charge)
+					l, err := s.cowCache.acquireExternal(charge)
 					if errors.Is(err, memtable.ErrCOWCapacity) && newCap > need {
 						newCap = need
-						l, err = s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(newCap)))
+						l, err = s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(newCap)))
 					}
 					if err != nil {
 						return err
@@ -515,10 +515,10 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 					return nil
 				}
 				// Non-empty arena: admit replacement while retaining old charge across copy.
-				newLease, err := s.cowCache.budget.AcquireExternal(charge)
+				newLease, err := s.cowCache.acquireExternal(charge)
 				if errors.Is(err, memtable.ErrCOWCapacity) && newCap > need {
 					newCap = need
-					newLease, err = s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(newCap)))
+					newLease, err = s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(newCap)))
 				}
 				if err != nil {
 					return err

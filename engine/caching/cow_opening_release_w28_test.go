@@ -579,58 +579,151 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 	}
 }
 
-func TestStandaloneNativeNoWALSyncReleasesOpeningBeforeCheckpoint(t *testing.T) {
-	cache, backend := nativeBridgeFixture(t, false)
-	tx0, err := backend.BeginPreparedNativeConditionalTxn()
-	if err != nil {
-		t.Fatal(err)
+func TestStandaloneNativeExactSealNoDeadlockWithNotifyError(t *testing.T) {
+	for _, wal := range []bool{false, true} {
+		name := "nowal"
+		if wal {
+			name = "wal"
+		}
+		t.Run(name, func(t *testing.T) {
+			if wal {
+				registerNativeBridgeTestCommand()
+			}
+			cache, backend := nativeBridgeFixture(t, wal)
+			commitDone := make(chan struct{})
+			notifyErr := errors.New("p5 exact seal destructor failure")
+			notifySeen := make(chan struct{}, 1)
+			cache.notifyError = func(err error) {
+				if errors.Is(err, notifyErr) {
+					select {
+					case notifySeen <- struct{}{}:
+					default:
+					}
+					// Wait for the exact-seal commit to return. If the exact-seal
+					// commit released tx.snap before its Checkpoint/frontier join,
+					// this deadlocks forever.
+					select {
+					case <-commitDone:
+					case <-time.After(5 * time.Second):
+						t.Error("exact-seal commit deadlocked waiting on NotifyError")
+					}
+				}
+			}
+
+			// Install a seed semantic cut whose destructor fails on retirement.
+			tx0, err := backend.BeginPreparedNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub0, _ := nativeTxnPublication(t, tx0, "p5-exact-seal-seed")
+			pub0.Entries = nil
+			var intent0 *backenddb.CommandWALIntent
+			if wal {
+				intent0 = nativeTxnIntent(t, backend, true)
+			}
+			if res, err := tx0.CommitNative(pub0, intent0, false); err != nil || !res.LogicalInstalled {
+				t.Fatalf("seed commit failed: res=%+v err=%v", res, err)
+			}
+			if err := tx0.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.joinSemanticCleanupFrontier(); err != nil {
+				t.Fatal(err)
+			}
+
+			tx1, err := backend.BeginPreparedNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedState, ok := tx1.State().(*testSemanticState)
+			if !ok || seedState == nil {
+				t.Fatalf("expected *testSemanticState on seeded cut, got %T", tx1.State())
+			}
+			seedState.finish = func() error { return notifyErr }
+
+			pub1, _ := nativeTxnPublication(t, tx1, "p5-exact-seal-commit")
+			pub1.Entries = nil
+			var intent1 *backenddb.CommandWALIntent
+			if wal {
+				intent1 = nativeTxnIntent(t, backend, true)
+				if err := intent1.PrepareSealedReceiptWithAdmission(tx1.NativeAllocator()); err != nil {
+					t.Fatal(err)
+				}
+				defer intent1.ReleaseNativeSealedReceipt()
+			}
+			res, err := tx1.CommitNative(pub1, intent1, true)
+			close(commitDone)
+			if err != nil || !res.LogicalInstalled || !res.Seal.Valid() {
+				t.Fatalf("exact-seal CommitNative failed: res=%+v err=%v", res, err)
+			}
+			if err := tx1.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-notifySeen:
+			case <-time.After(5 * time.Second):
+				t.Fatal("expected seeded destructor NotifyError after exact-seal release")
+			}
+			_ = cache.Close()
+		})
 	}
-	pub0, _ := nativeTxnPublication(t, tx0, "p5-nowal-seed")
-	pub0.Entries = nil
-	if res, err := tx0.CommitNative(pub0, nil, false); err != nil || !res.LogicalInstalled {
-		t.Fatalf("seed commit failed: res=%+v err=%v", res, err)
+}
+
+func TestSemanticCleanupPanicUnwindRestoresSuffixAndReleasesGuard(t *testing.T) {
+	db, c := cowCutFixture(t)
+	guard := db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+	db.ownedCloseGuard = guard
+
+	s0 := newTestSemanticState(nil)
+	s1 := newTestSemanticState(func() error {
+		panic("p5 synthetic cleanup panic")
+	})
+	s2 := newTestSemanticState(nil)
+	s3 := newTestSemanticState(nil)
+	c.semanticMu.Lock()
+	c.enqueueSemanticLocked(s0.Release())
+	c.enqueueSemanticLocked(s1.Release())
+	c.enqueueSemanticLocked(s2.Release())
+	c.enqueueSemanticLocked(s3.Release())
+	c.semanticMu.Unlock()
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		db.drainSemanticCleanup()
+	}()
+	if recovered == nil {
+		t.Fatal("expected panic from s1 to propagate")
 	}
-	if err := tx0.Close(); err != nil {
-		t.Fatal(err)
+	if err := guard.CheckClose(); err != nil {
+		t.Fatalf("cleanup guard leaked after panic unwind: %v", err)
 	}
-	if err := cache.joinSemanticCleanupFrontier(); err != nil {
-		t.Fatal(err)
+	c.semanticMu.Lock()
+	runningAfterPanic := c.semanticRunning
+	failedAfterPanic := c.semanticFailed
+	c.semanticMu.Unlock()
+	if runningAfterPanic {
+		t.Fatal("semanticRunning stayed true after panic unwind")
+	}
+	if failedAfterPanic != &s1.cleanup {
+		t.Fatalf("panicked record s1 not parked on semanticFailed: got %p want %p", failedAfterPanic, &s1.cleanup)
 	}
 
-	tx1, err := backend.BeginPreparedNativeConditionalTxn()
-	if err != nil {
-		t.Fatal(err)
+	// Subsequent drain must process restored FIFO suffix (s2, s3) in order
+	// without replaying s1.
+	db.drainSemanticCleanup()
+	if s0.calls != 1 || s1.calls != 1 || s2.calls != 1 || s3.calls != 1 {
+		t.Fatalf("unexpected call counts after suffix drain: s0=%d s1=%d s2=%d s3=%d",
+			s0.calls, s1.calls, s2.calls, s3.calls)
 	}
-	ntx1 := tx1.(*nativeConditionalTxn)
-	openingCut := ntx1.snap.cowCut
-	var checkpointSawReleased atomic.Bool
-	var checkpointCalled atomic.Bool
-	cache.testBeforeCheckpointFrontierCapture = func() {
-		checkpointCalled.Store(true)
-		if openingCut.refs.Load() == 0 && ntx1.snap == nil {
-			checkpointSawReleased.Store(true)
-		}
+	c.semanticMu.Lock()
+	head, running, completed, enqueued := c.semanticHead, c.semanticRunning, c.semanticCompleted, c.semanticEnqueued
+	c.semanticMu.Unlock()
+	if head != nil || running || completed != 4 || enqueued != 4 {
+		t.Fatalf("invalid post-drain state: head=%v running=%t completed=%d enqueued=%d",
+			head, running, completed, enqueued)
 	}
-	pub1, _ := nativeTxnPublication(t, tx1, "p5-nowal-sync")
-	pub1.Entries = nil
-	res, err := tx1.CommitNative(pub1, nil, true)
-	cache.testBeforeCheckpointFrontierCapture = nil
-	if err != nil || !res.LogicalInstalled || !res.Seal.Valid() {
-		t.Fatalf("NoWAL sync CommitNative failed: res=%+v err=%v", res, err)
-	}
-	if !checkpointCalled.Load() {
-		t.Fatal("expected Checkpoint to run for NoWAL sync CommitNative")
-	}
-	if !checkpointSawReleased.Load() {
-		t.Fatal("opening cut/snapshot was still pinned when Checkpoint ran on NoWAL sync path")
-	}
-	if err := tx1.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if stats := cache.COWMemoryStats(); stats.TotalBytes != 0 || stats.ReservedBytes != 0 || stats.ExternalLeases != 0 {
-		t.Fatalf("non-zero COW stats after close: %+v", stats)
+	if err := guard.CheckClose(); err != nil {
+		t.Fatalf("cleanup guard leaked after suffix drain: %v", err)
 	}
 }

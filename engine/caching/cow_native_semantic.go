@@ -787,10 +787,9 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		}
 		result.Consumed = true
 		if sealed != nil {
-			native.ReturnCustodyOnInstall = false
 			b.cowState.native.sealTarget = sealed
 			b.cowState.native.sealReceipt = sealed
-			err = b.Write()
+			err = b.WriteSync()
 		} else {
 			native.ReturnCustodyOnInstall = returnCustodyOnInstall &&
 				native.Reprepare != nil && native.Finalizer == nil && native.Resources == nil &&
@@ -806,16 +805,12 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		result.LogicalInstalled, result.LogicalSequence = receipt.LogicalInstalled, receipt.LogicalSeq
 		result.OnlyPointConflict = receipt.OnlyPointConflict
 		var openingReleaseErr error
-		if receipt.LogicalInstalled {
+		if receipt.LogicalInstalled && sealed == nil {
 			openingReleaseErr = b.releaseInstalledStandaloneOpening()
 		}
 		if err == nil && sealed != nil {
-			err = db.Checkpoint()
-			if err == nil {
-				b.cowState.receipt.SealedLogicalSeq = b.cowState.receipt.LogicalSeq
-				result.Seal = sealed.Receipt()
-				err = result.Seal.Wait(context.Background())
-			}
+			result.Seal = sealed.Receipt()
+			err = result.Seal.Wait(context.Background())
 		}
 		err = joinCOWCleanupError(err, openingReleaseErr)
 		return result, err
@@ -929,8 +924,14 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		native.BeforeDurableWait = nil
 		fn()
 	}
+	// Exact-seal commits join the semantic cleanup frontier via
+	// checkpointCOWPressure below; releasing opening beforehand would enqueue
+	// tx.snap's destructor into that same frontier and self-deadlock if its
+	// NotifyError waits for the exact-seal commit to return. Non-exact-seal
+	// commits (normal durable OLTP) release opening before fdatasync wait.
+	exactSeal := intent.RequestsExactSeal()
 	var openingReleaseErr error
-	if b.COWReceipt().LogicalInstalled {
+	if !exactSeal && b.COWReceipt().LogicalInstalled {
 		openingReleaseErr = b.releaseInstalledStandaloneOpening()
 	}
 	if r.completion != nil {
@@ -947,9 +948,10 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if err == nil {
 		backend.ObserveNativeInstalledForTest(intent, result)
 	}
-	if err == nil && intent.RequestsExactSeal() {
+	if err == nil && exactSeal {
 		err = db.checkpointCOWPressure(context.Background(), nil) // all producer/raw/teardown progress gates have ended
 		if err == nil {
+			openingReleaseErr = b.releaseInstalledStandaloneOpening()
 			result.Seal = intent.ExactSealedReceipt()
 			err = result.Seal.Wait(context.Background())
 		}

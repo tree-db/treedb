@@ -140,9 +140,28 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 	// semanticRunning clears and LeaveCleanup has executed).
 	reentrant := workerGID == 0 && guard != nil && guard.CheckClose() != nil
 	entered := false
+	claimedRunning := false
 	defer func() {
 		if entered {
+			entered = false
 			guard.LeaveCleanup()
+		}
+		if claimedRunning {
+			c.semanticMu.Lock()
+			c.semanticRunning = false
+			claimedRunning = false
+			if c.semanticHead == nil {
+				c.semanticWakePending.Store(false)
+			}
+			wake := c.flushWake
+			needWake := c.semanticHead != nil && wake != nil
+			if c.semanticWaiters > 0 {
+				c.semanticCond.Broadcast()
+			}
+			c.semanticMu.Unlock()
+			if needWake {
+				wakeSemanticCleanup(wake)
+			}
 		}
 	}()
 	c.semanticMu.Lock()
@@ -160,15 +179,14 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 		c.semanticMu.Unlock()
 		return
 	}
-	claimedRunning := !c.semanticRunning
+	claimedRunning = !c.semanticRunning
 	if claimedRunning {
 		c.semanticRunning = true
 	}
 	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
 	c.semanticMu.Unlock()
 	for {
-		var pendingCompleted uint64
-		pendingCompleted, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
+		pendingCompleted := db.finishSemanticCleanupBatch(guard, workerGID, &entered, head)
 		c.semanticMu.Lock()
 		c.semanticCompleted += pendingCompleted
 		if c.semanticHead == nil {
@@ -181,6 +199,7 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 					guard.LeaveCleanup()
 				}
 				c.semanticRunning = false
+				claimedRunning = false
 			}
 			c.semanticWakePending.Store(false)
 			if c.semanticWaiters > 0 {
@@ -216,25 +235,84 @@ func popSemanticBatchLocked(c *cowCache, max int) *rootpublication.SemanticClean
 	return head
 }
 
-func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (pendingCompleted uint64, enteredOut bool) {
+func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered *bool, head *rootpublication.SemanticCleanup) (pendingCompleted uint64) {
 	c := db.cow
+	var cur, next *rootpublication.SemanticCleanup
+	curParked := false
+	curCounted := false
+	batchDone := false
+	defer func() {
+		if batchDone {
+			return
+		}
+		// Unwind safety: park the interrupted record (if not already parked
+		// or completed) so its destructor is never replayed, and restore the
+		// untouched FIFO suffix back to the front of c.semanticHead so no
+		// queued records are lost.
+		var unwindErr error
+		c.semanticMu.Lock()
+		if cur != nil && !curParked {
+			if cur.Err == nil {
+				cur.Err = rootpublication.ErrDurableRootOwnership
+			}
+			unwindErr = cur.Err
+			cur.Next = c.semanticFailed
+			c.semanticFailed = cur
+			if c.prefix != nil {
+				c.prefix.PoisonAccepted(unwindErr)
+			}
+			curParked = true
+		}
+		if !curCounted {
+			c.semanticCompleted++
+			curCounted = true
+		}
+		if next != nil {
+			tail := next
+			for tail.Next != nil {
+				tail = tail.Next
+			}
+			tail.Next = c.semanticHead
+			c.semanticHead = next
+			if c.semanticTail == nil {
+				c.semanticTail = tail
+			}
+			next = nil
+		}
+		if c.semanticWaiters > 0 {
+			c.semanticCond.Broadcast()
+		}
+		c.semanticMu.Unlock()
+		if unwindErr != nil {
+			db.retainOriginalCleanupError(unwindErr)
+		}
+	}()
 	for record := head; record != nil; {
-		next := record.Next
-		record.Next = nil
+		cur = record
+		next = cur.Next
+		cur.Next = nil
+		curParked = false
+		curCounted = false
 		// Guard actual destruction AND the synchronous NotifyError callback. Close
 		// from this caller must refuse before public/cache waits on this worker.
 		var completion rootpublication.SemanticCleanupCompletion
 		var err error
-		if !entered {
+		if !*entered {
 			err = guard.EnterCleanupWithGoroutineID(workerGID)
 			if err == nil {
-				entered = true
+				*entered = true
 			}
 		}
 		if err == nil {
-			completion, err = record.Finish()
+			completion, err = cur.Finish()
 			if err != nil {
 				c.semanticMu.Lock()
+				if cur.Err == nil {
+					cur.Err = err
+				}
+				cur.Next = c.semanticFailed
+				c.semanticFailed = cur
+				curParked = true
 				if c.prefix != nil {
 					c.prefix.PoisonAccepted(err)
 				}
@@ -248,26 +326,21 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 			// No protected callback scope exists on this protocol failure. Publish the
 			// terminal error and wake prefix waiters without recursively notifying.
 			c.semanticMu.Lock()
+			if cur.Err == nil {
+				cur.Err = err
+			}
+			cur.Next = c.semanticFailed
+			c.semanticFailed = cur
+			curParked = true
 			if c.prefix != nil {
 				c.prefix.PoisonAccepted(err)
 			}
 			c.semanticMu.Unlock()
 			db.retainOriginalCleanupError(err)
 		}
-		if err != nil {
-			c.semanticMu.Lock()
-			// Parking retains this SAME record, Work, failure and charge. Future
-			// wakes drain eligible siblings; this record is never runnable again.
-			if record.Err == nil {
-				record.Err = err
-			}
-			record.Next = c.semanticFailed
-			c.semanticFailed = record
-			c.semanticMu.Unlock()
-		}
 		// The record can be embedded in the refunded EngineVersion. No record
 		// or Work access may follow completion of the independent receipt.
-		record = nil
+		cur = nil
 		completion.Complete()
 		if next != nil {
 			// Publish FIFO progress right after each non-final record completes
@@ -283,9 +356,11 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 		} else {
 			pendingCompleted = 1
 		}
+		curCounted = true
 		record = next
 	}
-	return pendingCompleted, entered
+	batchDone = true
+	return pendingCompleted
 }
 
 // Join only work already transferred after the producer's checkpoint. The

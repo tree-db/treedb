@@ -2189,11 +2189,25 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			start int
 			end   int
 		}
+		maxWorkers := runtime.GOMAXPROCS(0)
+		if maxWorkers > 16 {
+			maxWorkers = 16
+		}
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
+		maxGroupParts := len(missingIndices)
+		if len(missingIndices) >= 4 && maxWorkers > 1 {
+			maxGroupParts = (len(missingIndices) + maxWorkers - 1) / maxWorkers
+			if maxGroupParts < 1 {
+				maxGroupParts = 1
+			}
+		}
 		groups := make([]segmentGroup, 0, len(missingIndices))
 		for i := 0; i < len(missingIndices); {
 			fid := view.TypedColumnPartRefs[missingIndices[i]].Ref.FileID
 			j := i + 1
-			for j < len(missingIndices) && view.TypedColumnPartRefs[missingIndices[j]].Ref.FileID == fid {
+			for j < len(missingIndices) && j-i < maxGroupParts && view.TypedColumnPartRefs[missingIndices[j]].Ref.FileID == fid {
 				j++
 			}
 			groups = append(groups, segmentGroup{start: i, end: j})
@@ -2201,15 +2215,9 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 		workers := 1
 		if len(groups) >= 2 {
-			workers = runtime.GOMAXPROCS(0)
+			workers = maxWorkers
 			if workers > len(groups) {
 				workers = len(groups)
-			}
-			if workers > 16 {
-				workers = 16
-			}
-			if workers < 1 {
-				workers = 1
 			}
 		}
 		var (

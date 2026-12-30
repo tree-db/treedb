@@ -1872,35 +1872,38 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
-		for i := range columns {
-			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
-			if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
-				continue
+	for i := range columns {
+		// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+		if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
+			continue
+		}
+		field := columns[i].Field
+		def := &partOpts.Columns[i+1]
+		if field.ValueType == ColumnStoreValueInt64 &&
+			!field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault &&
+			!opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
+			def.Encoding = 0
+			continue
+		}
+		if !opts.AutoCodec {
+			continue
+		}
+		switch field.ValueType {
+		case ColumnStoreValueFloat32Vector:
+			if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
+				def.Encoding = 0
 			}
-			field := columns[i].Field
-			def := &partOpts.Columns[i+1]
-			switch field.ValueType {
-			case ColumnStoreValueFloat32Vector:
-				if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueInt64:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault && !opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueFloat32:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueDouble:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueString:
-				if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					def.Encoding = 0
-				}
+		case ColumnStoreValueFloat32:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueDouble:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueString:
+			if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				def.Encoding = 0
 			}
 		}
 	}
@@ -1908,12 +1911,23 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
+	syncDefs := opts.AutoCodec
+	if !syncDefs {
+		for i := range columns {
+			if built, ok := part.Columns[columns[i].Definition.Name]; ok && built.Definition.Encoding != columns[i].Definition.Encoding {
+				syncDefs = true
+				break
+			}
+		}
+	}
+	if syncDefs {
 		synced := append([]typedColumnAdapterColumn(nil), columns...)
 		for i := range synced {
 			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
 				synced[i].Definition.Encoding = built.Definition.Encoding
-				synced[i].Definition.Compression = built.Definition.Compression
+				if opts.AutoCodec {
+					synced[i].Definition.Compression = built.Definition.Compression
+				}
 			}
 		}
 		columns = synced
@@ -18837,6 +18851,7 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 					g.Encoding == typedcolumn.EncodingDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDoubleDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDeltaBitpack ||
+					g.Encoding == typedcolumn.EncodingFORBitpack ||
 					g.Encoding == typedcolumn.EncodingInt64RLE ||
 					g.Encoding == typedcolumn.EncodingPCO ||
 					g.Encoding == typedcolumn.EncodingLowCardinalityUint32 ||

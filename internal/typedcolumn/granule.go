@@ -105,6 +105,9 @@ const (
 	// encoding for low-cardinality uint32 dictionary codes:
 	// version (1B) | cardinality (4B LE) | chunks[1024].
 	EncodingUint32PFOR
+	// EncodingFORBitpack is the v1 Frame-of-Reference bit-packed int64 codec:
+	// version (1B = 1) | bitWidth (1B in 0..64) | minValue (8B LE int64) | packed LSB-first offsets.
+	EncodingFORBitpack
 )
 
 func (e Encoding) String() string {
@@ -203,6 +206,8 @@ func (e Encoding) String() string {
 		return "int64_rle"
 	case EncodingUint32PFOR:
 		return "uint32_pfor"
+	case EncodingFORBitpack:
+		return "for_bitpack"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -422,6 +427,18 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 		if raw[0] != deltaBitpackVersion {
 			return int64Cursor{}, errDeltaBitpackInvalidVersion(raw[0])
 		}
+	case EncodingFORBitpack:
+		bitWidth, minVal, _, err := parseFORBitpackHeader(raw, g.Rows)
+		if err != nil {
+			return int64Cursor{}, err
+		}
+		cursor.bpBitWidth = bitWidth
+		cursor.bpMinDelta = minVal
+		cursor.bpBlockStart = forBitpackHeaderBytes
+		cursor.bpBlockEnd = len(raw)
+		if g.Rows == 0 {
+			cursor.offset = len(raw)
+		}
 	case EncodingInt64RLE:
 		rc, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, g.Rows)
 		if err != nil {
@@ -572,6 +589,8 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 		}
 	case EncodingDeltaBitpack:
 		return countSumDeltaBitpack(raw, g.Rows)
+	case EncodingFORBitpack:
+		return countSumFORBitpack(raw, g.Rows)
 	case EncodingInt64RLE:
 		return countSumInt64RLE(raw, g.Rows)
 	case EncodingPCO:
@@ -686,6 +705,12 @@ func decodeInt64Payload(dst []int64, raw []byte, g EncodedGranule) ([]int64, err
 		if err != nil {
 			return nil, err
 		}
+	case EncodingFORBitpack:
+		var err error
+		out, err = decodeFORBitpack(out, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
 	case EncodingInt64RLE:
 		var err error
 		out, err = decodeInt64RLE(out, raw, g.Rows)
@@ -795,6 +820,11 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 			return dst[:0], nil
 		}
 		return encodeDeltaBitpack(dst, values), nil
+	case EncodingFORBitpack:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
+		return encodeFORBitpack(dst, values), nil
 	case EncodingInt64RLE:
 		return encodeInt64RLE(dst, values), nil
 	case EncodingPCO:
@@ -993,6 +1023,30 @@ func (c *int64Cursor) Next() (int64, error) {
 		c.bpBlockRem--
 		if c.bpBlockRem == 0 {
 			c.offset = c.bpBlockEnd
+		}
+		return v, nil
+	case EncodingFORBitpack:
+		var v int64
+		switch c.bpBitWidth {
+		case 0:
+			v = c.bpMinDelta
+		case 8:
+			v = c.bpMinDelta + int64(c.raw[c.bpBlockStart+c.row])
+		case 16:
+			v = c.bpMinDelta + int64(binary.LittleEndian.Uint16(c.raw[c.bpBlockStart+c.row*2:]))
+		case 32:
+			v = c.bpMinDelta + int64(binary.LittleEndian.Uint32(c.raw[c.bpBlockStart+c.row*4:]))
+		case 64:
+			v = c.bpMinDelta + int64(binary.LittleEndian.Uint64(c.raw[c.bpBlockStart+c.row*8:]))
+		default:
+			u := readBitpackLSB(c.raw[c.bpBlockStart:c.bpBlockEnd], c.row*int(c.bpBitWidth), c.bpBitWidth)
+			v = c.bpMinDelta + int64(u)
+		}
+		c.row++
+		if c.row == c.rows {
+			c.offset = len(c.raw)
+		} else {
+			c.offset = c.bpBlockStart + (c.row*int(c.bpBitWidth)+7)/8
 		}
 		return v, nil
 	case EncodingInt64RLE:
@@ -1583,6 +1637,8 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return rows * binary.MaxVarintLen64
 	case EncodingDeltaBitpack:
 		return maxDeltaBitpackRawBytes(rows)
+	case EncodingFORBitpack:
+		return maxFORBitpackRawBytes(rows)
 	case EncodingInt64RLE:
 		return maxInt64RLERawBytes(rows)
 	case EncodingPCO:

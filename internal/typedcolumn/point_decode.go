@@ -21,7 +21,7 @@ func (r *GranuleReader) DecodeInt64At(g EncodedGranule, row int) (int64, error) 
 		return 0, fmt.Errorf("typedcolumn: row %d outside granule rows=%d", row, g.Rows)
 	}
 	if g.HasMinMax && g.Min == g.Max && g.NullCount == 0 && g.DefaultCount == 0 &&
-		(g.Encoding == EncodingRawInt64 || g.Encoding == EncodingDeltaVarint || g.Encoding == EncodingDoubleDeltaVarint || g.Encoding == EncodingDeltaBitpack || g.Encoding == EncodingInt64RLE || g.Encoding == EncodingPCO || g.Encoding == EncodingLowCardinalityUint32) {
+		(g.Encoding == EncodingRawInt64 || g.Encoding == EncodingDeltaVarint || g.Encoding == EncodingDoubleDeltaVarint || g.Encoding == EncodingDeltaBitpack || g.Encoding == EncodingFORBitpack || g.Encoding == EncodingInt64RLE || g.Encoding == EncodingPCO || g.Encoding == EncodingLowCardinalityUint32) {
 		return g.Min, nil
 	}
 	switch g.Encoding {
@@ -67,6 +67,8 @@ func (r *GranuleReader) decodeInt64PayloadAt(raw []byte, g EncodedGranule, row i
 		return decodeDeltaVarintAt(raw, g.Rows, row)
 	case EncodingDoubleDeltaVarint:
 		return decodeDoubleDeltaVarintAt(raw, g.Rows, row)
+	case EncodingFORBitpack:
+		return decodeFORBitpackAt(raw, g.Rows, row)
 	case EncodingInt64RLE:
 		return decodeInt64RLEAt(raw, g.Rows, row)
 	case EncodingPCO:
@@ -392,6 +394,8 @@ func (r *GranuleReader) FindInt64Row(g EncodedGranule, target int64) (int, bool,
 			return -1, false, errTrailingDoubleDeltaBytes()
 		}
 		return found, false, nil
+	case EncodingFORBitpack:
+		return findFORBitpackRow(raw, g.Rows, target)
 	default:
 		vals, err := r.DecodeInt64Into(r.values[:0], g)
 		if err != nil {

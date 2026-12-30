@@ -2374,14 +2374,14 @@ func chooseDictDistinctPhase2Shards(
 			if estTblPerShard < 32<<10 {
 				estTblPerShard = 32 << 10
 			}
-			baseSet := int64(pairHashCapForItems(min(max(vals, 64), pairL2MaxInitTable))) * 17
+			baseSet := int64(pairHashCapForItems(max(vals, 64))) * 17
 			var chosenExtra int64
 			for s > 1 {
 				conc := s
 				if conc > workers {
 					conc = workers
 				}
-				perShardVals := min(max((vals+s-1)/s, 64), pairL2MaxInitTable)
+				perShardVals := max((vals+s-1)/s, 64)
 				shardSet := int64(pairHashCapForItems(perShardVals)) * 17
 				concSetMem := int64(conc) * shardSet
 				peakPartMem := int64(s)*estTblPerShard + concSetMem
@@ -5080,6 +5080,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		phase2ErrOnce  sync.Once
 		phase2Err      error
 		workerResults  = make([][][]Value, phase2Workers)
+		workerHeaps    = make([][]dictEvalTopKItem, phase2Workers)
 		retryMu        sync.Mutex
 		retryParts     []int
 	)
@@ -5103,7 +5104,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		shardTblPoolBudget = p2PoolBudget
 	}
 
-	runPhase2Worker := func(pw int, retryList []int) {
+	runPhase2Worker := func(pw int, retryList []int, initialHeap []dictEvalTopKItem) {
 		workerPoolBudget := p2PoolBudget
 		if retryList != nil && maxMem > 0 {
 			rem := maxMem - curMem.Load()
@@ -5126,7 +5127,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		)
 		if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
-			heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			if initialHeap != nil {
+				heapItems = initialHeap
+			} else {
+				heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			}
 		}
 		defer func() {
 			rowArena.Release()
@@ -5264,7 +5269,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				if tryReserveAtomicMem(&curMem, &peakMem, bytes, maxMem) {
 					return true
 				}
-				if deferOOM && setHeld > 0 {
+				if setHeld > 0 {
 					releaseWorkerSet()
 					return tryReserveAtomicMem(&curMem, &peakMem, bytes, maxMem)
 				}
@@ -5393,7 +5398,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						ownedTup := cloneTupleOwned(tupScratch)
 						rowArena.Reset()
 						entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
-						if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+						if !reserveHarvestMem(entryBytes) {
 							setPhase2Err(ErrMemoryLimitExceeded)
 							return false, false, false
 						}
@@ -5410,7 +5415,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						rowArena.Reset()
 						newBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
 						if delta := newBytes - oldBytes; delta > 0 {
-							if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+							if !reserveHarvestMem(delta) {
 								setPhase2Err(ErrMemoryLimitExceeded)
 								return false, false, false
 							}
@@ -5969,28 +5974,32 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 
 		if useTopK {
-			res := make([][]Value, len(heapItems))
-			for i := range heapItems {
-				res[i] = heapItems[i].tuple
+			if pw < len(workerHeaps) {
+				workerHeaps[pw] = heapItems
+			} else {
+				res := make([][]Value, len(heapItems))
+				for i := range heapItems {
+					res[i] = heapItems[i].tuple
+				}
+				workerResults[pw] = res
 			}
-			workerResults[pw] = res
 		} else {
 			workerResults[pw] = outTuples
 		}
 	}
 
 	if phase2Workers == 1 {
-		runPhase2Worker(0, nil)
+		runPhase2Worker(0, nil, nil)
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(phase2Workers - 1)
 		for pw := 1; pw < phase2Workers; pw++ {
 			go func(id int) {
 				defer wg.Done()
-				runPhase2Worker(id, nil)
+				runPhase2Worker(id, nil, nil)
 			}(pw)
 		}
-		runPhase2Worker(0, nil)
+		runPhase2Worker(0, nil, nil)
 		wg.Wait()
 	}
 
@@ -6012,12 +6021,78 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	if phase2Err == nil && !phase2Fallback.Load() && len(retryParts) > 0 {
 		// All sharded Phase-2 workers have exited and released their shard tables
-		// and pair sets. Re-run any OOM-deferred partitions sequentially unsharded
-		// (S=1) while their Phase-1 slabs are still intact.
+		// and pair sets. Merge completed workers' Top-K heaps into one global
+		// cutoff heap (releasing discarded entry charges) before running the
+		// OOM-deferred partitions sequentially unsharded (S=1).
+		var mergedHeap []dictEvalTopKItem
+		if useTopK {
+			mergedHeap = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			mWorse := func(i, j int) bool {
+				return cp.compareTopKGroup(mergedHeap[i].keys, mergedHeap[i].seq, mergedHeap[j].keys, mergedHeap[j].seq) > 0
+			}
+			mSiftUp := func(i int) {
+				for i > 0 {
+					parent := (i - 1) / 2
+					if !mWorse(i, parent) {
+						break
+					}
+					mergedHeap[i], mergedHeap[parent] = mergedHeap[parent], mergedHeap[i]
+					i = parent
+				}
+			}
+			mSiftDown := func(i int) {
+				hn := len(mergedHeap)
+				for {
+					l := 2*i + 1
+					if l >= hn {
+						break
+					}
+					best := l
+					if r := l + 1; r < hn && mWorse(r, l) {
+						best = r
+					}
+					if !mWorse(best, i) {
+						break
+					}
+					mergedHeap[i], mergedHeap[best] = mergedHeap[best], mergedHeap[i]
+					i = best
+				}
+			}
+			for pw := range workerHeaps {
+				for _, item := range workerHeaps[pw] {
+					itemBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
+					if len(mergedHeap) < keep {
+						mergedHeap = append(mergedHeap, item)
+						mSiftUp(len(mergedHeap) - 1)
+					} else if cp.compareTopKGroup(item.keys, item.seq, mergedHeap[0].keys, mergedHeap[0].seq) < 0 {
+						oldBytes := tupleOwnedApproxBytes(mergedHeap[0].keys) + tupleOwnedApproxBytes(mergedHeap[0].tuple)
+						mergedHeap[0] = item
+						mSiftDown(0)
+						curMem.Add(-oldBytes)
+					} else {
+						curMem.Add(-itemBytes)
+					}
+				}
+				workerHeaps[pw] = nil
+			}
+		}
 		dictDistinctPhase2SkewOOMFallbacks.Add(int64(len(retryParts)))
 		retryWorkerID := len(workerResults)
 		workerResults = append(workerResults, nil)
-		runPhase2Worker(retryWorkerID, retryParts)
+		runPhase2Worker(retryWorkerID, retryParts, mergedHeap)
+	} else if useTopK {
+		for pw := range workerHeaps {
+			hi := workerHeaps[pw]
+			if len(hi) == 0 {
+				continue
+			}
+			res := make([][]Value, len(hi))
+			for i := range hi {
+				res[i] = hi[i].tuple
+			}
+			workerResults[pw] = res
+			workerHeaps[pw] = nil
+		}
 	}
 
 	if phase2Err != nil {

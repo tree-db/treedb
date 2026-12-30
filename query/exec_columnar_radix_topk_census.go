@@ -4819,16 +4819,6 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							}
 							nw++
 						}
-						capBudget := partBudget
-						if partBudget > 0 {
-							remLegacy := collector.maxMem - store.LiveMemBytes() - collector.topKMem
-							if remLegacy < capBudget {
-								capBudget = remLegacy
-							}
-							if capBudget < 4096 {
-								capBudget = 4096
-							}
-						}
 						resetCollectorForCleanRestart()
 						verifyChunkScratch.release(mem)
 						if reusableTbl != nil {
@@ -4911,7 +4901,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							}
 							if err := runParallelPartitionsWithBudget(func(p int) bool {
 								return waveMask[p>>6]&(1<<uint(p&63)) != 0
-							}, capBudget); err != nil {
+							}, partBudget); err != nil {
 								return err
 							}
 						}

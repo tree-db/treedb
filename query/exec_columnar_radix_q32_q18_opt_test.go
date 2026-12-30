@@ -557,6 +557,30 @@ func TestRadixQ18Class_WaveSentinel_L2Census_SharedLUT_And_Int64ExtractParity(t 
 			t.Fatalf("expected 0 census mem fallbacks on wave sentinel path, got %d", mf)
 		}
 		assertQ32Q18TopKParity(t, "wave_sentinel", gotRes, refRes, fullRes, 3, 3)
+
+		// Tighter budget crossing a partition split threshold must also preserve
+		// exact Top-K tie-break parity after dropping the discarded census heap.
+		tightOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: 16 << 20}
+		radixTopKCensusForceDisable.Store(true)
+		cpTightRef, err := Compile(col, mgr, plan, tightOpts)
+		if err != nil {
+			radixTopKCensusForceDisable.Store(false)
+			t.Fatalf("compile tight ref: %v", err)
+		}
+		tightRefRes, err := cpTightRef.Execute(ctx)
+		radixTopKCensusForceDisable.Store(false)
+		if err != nil {
+			t.Fatalf("exec tight ref: %v", err)
+		}
+		cpTightGot, err := Compile(col, mgr, plan, tightOpts)
+		if err != nil {
+			t.Fatalf("compile tight got: %v", err)
+		}
+		tightGotRes, err := cpTightGot.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tight got: %v", err)
+		}
+		assertQ32Q18TopKParity(t, "wave_sentinel_tight", tightGotRes, tightRefRes, fullRes, 3, 3)
 	})
 
 	t.Run("l2_subbucket_census_parity_all_shapes", func(t *testing.T) {

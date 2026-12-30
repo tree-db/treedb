@@ -54,6 +54,8 @@ jobs:
           # never mismatch discovery vs execution. With fetch-depth: 2 above,
           # HEAD^1 and HEAD^2 are normally already present; fallback fetches both
           # the PR merge ref / commit and the base branch if history is still shallow.
+          # Selected tests that call t.Skip under --short are surfaced as workflow
+          # warnings and GITHUB_STEP_SUMMARY entries by run_touched_go_tests.py.
           if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             git fetch --no-tags --depth=2 origin "${MERGE_COMMIT_SHA}" "refs/pull/${PR_NUMBER}/merge" || \
               git fetch --no-tags --depth=2 origin "${MERGE_COMMIT_SHA}" || true

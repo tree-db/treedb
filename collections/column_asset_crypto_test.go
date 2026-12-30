@@ -2997,9 +2997,9 @@ func TestCapturedBaseClosingConcurrentWaitAndCancel(t *testing.T) {
 				t.Errorf("waitCapturedBaseClosingContext: %v", err)
 			}
 		}()
-		go func(ch chan struct{}) {
+		go func(h *capturedBaseClosingHandle) {
 			defer wg.Done()
-			col.finishCapturedBaseClosing(ch)
+			col.finishCapturedBaseClosing(h, nil)
 		}(done)
 	}
 	wg.Wait()
@@ -3007,26 +3007,26 @@ func TestCapturedBaseClosingConcurrentWaitAndCancel(t *testing.T) {
 	// Waiting with a target base ignores unrelated bases and honors ctx cancellation.
 	targetBase := columnVectorGraphSharedPreparedSearchKey{family: columnVectorGraphSharedPreparedSearchKeyServing, logical: "target"}
 	otherBase := columnVectorGraphSharedPreparedSearchKey{family: columnVectorGraphSharedPreparedSearchKeyServing, logical: "other"}
-	otherDone := make(chan struct{})
+	otherDone := &capturedBaseClosingHandle{done: make(chan struct{})}
 	col.vectorBufferedCapturedBaseClosingMu.Lock()
-	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: otherBase, done: otherDone})
+	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: otherBase, handle: otherDone})
 	col.vectorBufferedCapturedBaseClosingMu.Unlock()
 	if err := col.waitCapturedBaseClosingContext(context.Background(), targetBase); err != nil {
 		t.Fatalf("expected wait for targetBase to ignore unrelated otherBase, got %v", err)
 	}
-	col.finishCapturedBaseClosing(otherDone)
+	col.finishCapturedBaseClosing(otherDone, nil)
 
-	targetDone := make(chan struct{})
+	targetDone := &capturedBaseClosingHandle{done: make(chan struct{})}
 	col.vectorBufferedCapturedBaseClosingMu.Lock()
-	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: targetBase, done: targetDone})
+	col.vectorBufferedCapturedBaseClosing = append(col.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: targetBase, handle: targetDone})
 	col.vectorBufferedCapturedBaseClosingMu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := col.waitCapturedBaseClosingContext(ctx, targetBase); !errors.Is(err, context.Canceled) {
-		col.finishCapturedBaseClosing(targetDone)
+		col.finishCapturedBaseClosing(targetDone, nil)
 		t.Fatalf("expected context.Canceled waiting for targetBase, got %v", err)
 	}
-	col.finishCapturedBaseClosing(targetDone)
+	col.finishCapturedBaseClosing(targetDone, nil)
 }
 
 func TestRetireTypedGraphStaleCipherKeepersIgnoresDelayedStamp(t *testing.T) {
@@ -3426,7 +3426,7 @@ func TestManagerShutdownWaitsForDetachedKeeperAndKeepsHandleRegistered(t *testin
 	col.vectorBufferedSearchMu.Unlock()
 
 	if !col.hasCollectionVectorIndexPreparedSearchCacheEntries() {
-		col.finishCapturedBaseClosing(closeDone)
+		col.finishCapturedBaseClosing(closeDone, nil)
 		t.Fatal("expected hasCollectionVectorIndexPreparedSearchCacheEntries to report true while detached keeper is closing")
 	}
 	// Closing one-shot cache must NOT unregister col while detached keeper is closing.
@@ -3435,7 +3435,7 @@ func TestManagerShutdownWaitsForDetachedKeeperAndKeepsHandleRegistered(t *testin
 	_, stillRegistered := mgr.collections[col]
 	mgr.collectionsMu.RUnlock()
 	if !stillRegistered {
-		col.finishCapturedBaseClosing(closeDone)
+		col.finishCapturedBaseClosing(closeDone, nil)
 		t.Fatal("expected handle to remain registered while detached keeper close is active")
 	}
 
@@ -3446,12 +3446,12 @@ func TestManagerShutdownWaitsForDetachedKeeperAndKeepsHandleRegistered(t *testin
 	}()
 	select {
 	case err := <-shutdownDone:
-		col.finishCapturedBaseClosing(closeDone)
+		col.finishCapturedBaseClosing(closeDone, nil)
 		t.Fatalf("expected manager shutdown to wait for detached keeper close, returned early with %v", err)
 	default:
 	}
 	_ = warmed.Close()
-	col.finishCapturedBaseClosing(closeDone)
+	col.finishCapturedBaseClosing(closeDone, nil)
 	if err := <-shutdownDone; err != nil {
 		t.Fatalf("closeCollectionVectorIndexPreparedSearchCaches: %v", err)
 	}
@@ -7105,6 +7105,176 @@ func TestInspectTypedColumnPartMetadataSupportsSourceDirectoryV2(t *testing.T) {
 		}
 		if totalRows != 2 || codecCount == 0 {
 			t.Fatalf("expected rows=2 and non-empty codecs from non-native V2 parts, got rows=%d codecs=%d (%+v)", totalRows, codecCount, parts)
+		}
+	})
+}
+
+func TestCapturedBaseAsyncRetirementPropagatesCloseErrors(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+
+	setupServing := func(t *testing.T) (*backenddb.DB, *CollectionManager, *Collection, typedGraphReadOwnerLimits) {
+		t.Helper()
+		meta := typedMinimaCollectionMeta()
+		meta.VectorIndexes[0].M = 16
+		_, db, col := openTypedMinimaCollectionMeta(t, meta)
+		t.Cleanup(func() { _ = db.Close() })
+
+		const n = 8
+		ids, retained := make([][]byte, n), make([][]byte, n)
+		columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+		for i := range n {
+			ids[i] = []byte(fmt.Sprintf("retire-err-%05d", i))
+			retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+			columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+			columns[1].Strings = append(columns[1].Strings, fmt.Sprintf("content-%d", i))
+			columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("user-%02d", i))
+			columns[3].Strings = append(columns[3].Strings, "source")
+		}
+		if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+			t.Fatalf("InsertTypedBatchWithStats: %v", err)
+		}
+		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		limits := typedGraphOverlapLimits()
+		installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+		return db, col.manager, col, limits
+	}
+
+	t.Run("acquire_replacement_fast_and_delayed_close_error_and_cancel", func(t *testing.T) {
+		db, _, col, limits := setupServing(t)
+		fcA := testTCAFrameCipher(t, 251, 0xf1)
+		fcB := testTCAFrameCipher(t, 252, 0xf2)
+		fcC := testTCAFrameCipher(t, 253, 0xf3)
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcA)
+		defer UnregisterColumnAssetCipher(db.ColumnAssetRootDir())
+
+		// 1. Fast close error (close completes immediately before or during wait).
+		oldFast, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		if err != nil {
+			t.Fatalf("acquire oldFast: %v", err)
+		}
+		injectedFast := errors.New("injected fast keeper close error")
+		oldFast.mu.Lock()
+		oldFast.closeErrForTest = injectedFast
+		oldFast.mu.Unlock()
+
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcB)
+		if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); !errors.Is(err, injectedFast) {
+			t.Fatalf("expected fast keeper close error %v propagated from acquire, got %v", injectedFast, err)
+		}
+
+		// 2. Delayed close error + cancelable wait on pinned keeper.
+		oldDelayed, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		if err != nil {
+			t.Fatalf("acquire oldDelayed: %v", err)
+		}
+		injectedDelayed := errors.New("injected delayed keeper close error")
+		oldDelayed.mu.Lock()
+		oldDelayed.closeErrForTest = injectedDelayed
+		oldDelayed.mu.Unlock()
+
+		oldDelayed.mu.RLock()
+		pinned := true
+		unpin := func() {
+			if pinned {
+				pinned = false
+				oldDelayed.mu.RUnlock()
+			}
+		}
+		defer unpin()
+
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcC)
+		// Cancelable wait while close is blocked on reader RLock.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(shortCtx, "embedding_graph", limits); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded while delayed close is pinned, got %v", err)
+		}
+
+		// Uncanceled waiter observes the delayed Close() error once reader unpins.
+		resCh := make(chan error, 1)
+		go func() {
+			_, e := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+			resCh <- e
+		}()
+		time.Sleep(25 * time.Millisecond)
+		unpin()
+		if err := <-resCh; !errors.Is(err, injectedDelayed) {
+			// Note: the first canceled caller already detached oldDelayed into
+			// async retirement; verify the close error was propagated cleanly via
+			// waitCapturedBaseClosingContext (and wait until done).
+			t.Fatalf("expected delayed keeper close error %v propagated, got %v", injectedDelayed, err)
+		}
+	})
+
+	t.Run("retire_stale_sibling_keeper_propagates_close_error_and_honors_cancel", func(t *testing.T) {
+		db, mgr, col1, limits := setupServing(t)
+		col2, err := mgr.OpenCollection("minima")
+		if err != nil {
+			t.Fatalf("OpenCollection(sibling): %v", err)
+		}
+		fcA := testTCAFrameCipher(t, 254, 0xf4)
+		fcB := testTCAFrameCipher(t, 255, 0xf5)
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcA)
+		defer UnregisterColumnAssetCipher(db.ColumnAssetRootDir())
+
+		sibKeeper, err := col2.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		if err != nil {
+			t.Fatalf("acquire sibKeeper: %v", err)
+		}
+		injectedSibErr := errors.New("injected sibling keeper close error")
+		sibKeeper.mu.Lock()
+		sibKeeper.closeErrForTest = injectedSibErr
+		sibKeeper.mu.Unlock()
+
+		// Pin sibKeeper so retireTypedGraphStaleCipherKeepers must wait cancelably first.
+		sibKeeper.mu.RLock()
+		pinned := true
+		unpin := func() {
+			if pinned {
+				pinned = false
+				sibKeeper.mu.RUnlock()
+			}
+		}
+		defer unpin()
+
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcB)
+		targetKey := capturedBaseKeyWithoutStamp(sibKeeper)
+		targetKey.cipherStamp = resolveHandleColumnAssetCipherStamp(db)
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if err := col1.retireTypedGraphStaleCipherKeepers(shortCtx, targetKey); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded while sibling keeper is pinned, got %v", err)
+		}
+
+		// Second waiter joins the in-flight retirement on col2 and observes injectedSibErr once unpinned.
+		retireCh := make(chan error, 1)
+		go func() {
+			retireCh <- col1.retireTypedGraphStaleCipherKeepers(context.Background(), targetKey)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		unpin()
+		if err := <-retireCh; !errors.Is(err, injectedSibErr) {
+			t.Fatalf("expected sibling keeper close error %v propagated from retireTypedGraphStaleCipherKeepers, got %v", injectedSibErr, err)
+		}
+
+		// Also verify EnsureColumnGraphServing / acquire propagates sibling close error
+		// when retirement runs synchronously inside it without a prior canceled waiter.
+		fcC := testTCAFrameCipher(t, 256, 0xf6)
+		sibKeeper2, err := col2.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		if err != nil {
+			t.Fatalf("acquire sibKeeper2: %v", err)
+		}
+		injectedSibErr2 := errors.New("injected sibling keeper close error #2")
+		sibKeeper2.mu.Lock()
+		sibKeeper2.closeErrForTest = injectedSibErr2
+		sibKeeper2.mu.Unlock()
+
+		RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fcC)
+		if _, err := col1.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); !errors.Is(err, injectedSibErr2) {
+			t.Fatalf("expected sibling keeper close error %v propagated through acquire/retire, got %v", injectedSibErr2, err)
 		}
 	})
 }

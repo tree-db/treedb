@@ -297,14 +297,15 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key
 			m.collectionsMu.RUnlock()
 		}
 	}
+	var retireErr error
 	targetBase := key.withoutCipherStamp()
 	for _, handle := range handles {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.Join(retireErr, err)
 		}
 		type detachedKeeper struct {
 			prepared *collectionVectorIndexPreparedSearch
-			done     chan struct{}
+			handle   *capturedBaseClosingHandle
 		}
 		var detached []detachedKeeper
 		// Perform authoritative stamp validation and exact-entry detachment
@@ -316,7 +317,7 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key
 		if latestStamp != key.cipherStamp {
 			explicitColumnAssetCiphersMu.RUnlock()
 			handle.vectorBufferedSearchMu.Unlock()
-			return nil
+			return retireErr
 		}
 		for slot, entry := range handle.vectorBufferedSearch {
 			if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || entry == nil || entry.building || entry.prepared == nil {
@@ -330,22 +331,30 @@ func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key
 			}
 			delete(handle.vectorBufferedSearch, slot)
 			handle.vectorBufferedSearchInvalidations++
-			done := handle.registerCapturedBaseClosing(entry.prepared)
-			detached = append(detached, detachedKeeper{prepared: entry.prepared, done: done})
+			closeHandle := handle.registerCapturedBaseClosing(entry.prepared)
+			detached = append(detached, detachedKeeper{prepared: entry.prepared, handle: closeHandle})
 		}
 		explicitColumnAssetCiphersMu.RUnlock()
 		handle.vectorBufferedSearchMu.Unlock()
+		detachedHandles := make([]*capturedBaseClosingHandle, 0, len(detached))
 		for _, item := range detached {
-			go func(h *Collection, p *collectionVectorIndexPreparedSearch, d chan struct{}) {
-				_ = p.Close()
-				h.finishCapturedBaseClosing(d)
-			}(handle, item.prepared, item.done)
+			detachedHandles = append(detachedHandles, item.handle)
+			go func(h *Collection, p *collectionVectorIndexPreparedSearch, d *capturedBaseClosingHandle) {
+				var closeErr error
+				defer func() {
+					h.finishCapturedBaseClosing(d, closeErr)
+				}()
+				closeErr = p.Close()
+			}(handle, item.prepared, item.handle)
 		}
-		if err := handle.waitCapturedBaseClosingContext(ctx, targetBase); err != nil {
-			return err
+		if err := handle.waitCapturedBaseClosingContext(ctx, targetBase, detachedHandles...); err != nil {
+			retireErr = errors.Join(retireErr, err)
+			if ctx.Err() != nil {
+				return retireErr
+			}
 		}
 	}
-	return nil
+	return retireErr
 }
 
 // A build may finish after another handle's fold has swept idle keepers, even

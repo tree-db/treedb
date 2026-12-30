@@ -61,28 +61,31 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // without materializing a redundant Dict []string slice. Valid is nil when
 // every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name           string
-	Kind           ProjectedColumnKind
-	Int64s         []int64
-	Float64s       []float64
-	Bools          []bool
-	Strings        []string
-	Bytes          [][]byte
-	Dict           []string
-	DictBytes      [][]byte
-	DictArena      []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets    []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
-	DictCodes      []int64
-	DictCodesU32   []uint32               // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
-	DictAllASCII   bool                   // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
-	dictCachedDict *columnBlockCachedDict // private cached dictionary backing lazy metadata checks (DictHasNoNewline)
-	DictValidUTF8  bool                   // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
-	DictImmutable  bool                   // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
-	DictSorted     bool                   // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
-	DictRuneLens   []uint32               // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
-	DictHashes     []uint64               // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
-	Valid          []bool
-	Missing        []bool // nil when no row in the batch is missing
+	Name             string
+	Kind             ProjectedColumnKind
+	Int64s           []int64
+	Float64s         []float64
+	Bools            []bool
+	Strings          []string
+	Bytes            [][]byte
+	Dict             []string
+	DictBytes        [][]byte
+	DictArena        []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets      []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes        []int64
+	DictCodesU32     []uint32               // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
+	DictAllASCII     bool                   // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	dictCachedDict   *columnBlockCachedDict // private cached dictionary backing lazy metadata checks (DictHasNoNewline)
+	DictValidUTF8    bool                   // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
+	DictImmutable    bool                   // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
+	DictSorted       bool                   // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
+	DictRuneLens     []uint32               // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII, or always when ProjectedDictLengthsOnly is requested
+	DictByteLens     []uint32               // read-only per-code byte lengths when ProjectedDictLengthsOnly is requested (aliases DictRuneLens when DictAllASCII)
+	DictEmptyCode    int32                  // exact dictionary code of "" (-1 if "" absent); valid when HasDictEmptyCode is true
+	HasDictEmptyCode bool                   // true when DictEmptyCode carries exact empty-string dictionary code metadata
+	DictHashes       []uint64               // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
+	Valid            []bool
+	Missing          []bool // nil when no row in the batch is missing
 }
 
 // DictHasNoNewline reports whether no entry in DictArena contains '\n'.
@@ -138,6 +141,23 @@ func (b *ProjectedColumnBatch) IsZonePredicateAlwaysTrue(idx int) bool {
 	}
 	return idx < len(b.AlwaysTrueZonePreds) && b.AlwaysTrueZonePreds[idx]
 }
+
+// ProjectedDictRequirement specifies the minimum dictionary metadata needed
+// for a projected dictionary-encoded string column during
+// ScanProjectedColumnsParallel.
+type ProjectedDictRequirement uint8
+
+const (
+	// ProjectedDictFull decodes full dictionary strings (default).
+	ProjectedDictFull ProjectedDictRequirement = iota
+	// ProjectedDictLengthsOnly decodes per-code DictRuneLens, DictByteLens, and
+	// DictEmptyCode directly from part_dict_lengths (DLEN v1) without reading
+	// or decompressing part_dictionaries.
+	ProjectedDictLengthsOnly
+	// ProjectedDictEmptyOnly reads only DictEmptyCode from the DLEN v1 index
+	// header without reading part_dictionaries or DLEN per-column payloads.
+	ProjectedDictEmptyOnly
+)
 
 // ColumnarBatchScanOptions controls parallel projected columnar scanning.
 type ColumnarBatchScanOptions struct {
@@ -199,6 +219,17 @@ type ColumnarBatchScanOptions struct {
 	// built once per cached dictionary block and reused lock-free across
 	// subsequent queries.
 	PopulateDictHashes bool
+	// DictRequirements optionally specifies per-column dictionary requirements
+	// (ProjectedDictLengthsOnly or ProjectedDictEmptyOnly) so dictionary string
+	// columns whose queries only inspect rune/byte lengths or empty-string
+	// membership can be satisfied from part_dict_lengths (DLEN v1) without
+	// reading part_dictionaries. Omitted columns default to ProjectedDictFull.
+	// Columns also needed in full by string ZonePredicates, string TopKBound,
+	// PopulateDictHashes, PartDictFilter, or GranuleDictColFilter, as well as
+	// legacy parts lacking DLEN v1, transparently promote to ProjectedDictFull
+	// while still populating DictEmptyCode/HasDictEmptyCode (and DictRuneLens/
+	// DictByteLens for ProjectedDictLengthsOnly).
+	DictRequirements map[string]ProjectedDictRequirement
 	// ZeroCopyGranules, when true, dispatches fn once per surviving granule
 	// (typically 8,192 rows) directly over immutable read-only slices borrowed
 	// from the column block cache (Int64s, Float64s, Bools, DictCodes, Valid,
@@ -1015,24 +1046,83 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 	}
 
+	var requestedDictReqs map[string]ProjectedDictRequirement
+	var effectiveDictReqs map[string]ProjectedDictRequirement
+	if len(opts.DictRequirements) > 0 {
+		requestedDictReqs = make(map[string]ProjectedDictRequirement, len(opts.DictRequirements))
+		effectiveDictReqs = make(map[string]ProjectedDictRequirement, len(opts.DictRequirements))
+		for rawName, req := range opts.DictRequirements {
+			if req != ProjectedDictLengthsOnly && req != ProjectedDictEmptyOnly {
+				continue
+			}
+			f, ok := fieldByName[rawName]
+			if !ok || f.ValueType != ColumnStoreValueString || !f.Dictionary {
+				continue
+			}
+			colName := f.Name
+			if colName == "" {
+				colName = f.Path
+			}
+			// Keep the richer requirement if the caller passed both Name and Path.
+			if prev, exists := requestedDictReqs[colName]; exists && prev == ProjectedDictLengthsOnly {
+				continue
+			}
+			requestedDictReqs[colName] = req
+			if !opts.PopulateDictHashes {
+				effectiveDictReqs[colName] = req
+			}
+		}
+		if len(opts.GranuleDictColFilterCols) > 0 {
+			for _, gCol := range opts.GranuleDictColFilterCols {
+				colName := gCol
+				if f, ok := fieldByName[gCol]; ok {
+					if f.Name != "" {
+						colName = f.Name
+					} else if f.Path != "" {
+						colName = f.Path
+					}
+				}
+				delete(effectiveDictReqs, colName)
+			}
+		}
+	}
+
 	var dictModes map[string]typedColumnAdapterDictionaryMode
 	var payloadDictModes map[string]typedColumnAdapterDictionaryMode
+	var dictLightReqs map[string]ProjectedDictRequirement
+	var payloadDictLightReqs map[string]ProjectedDictRequirement
 	if hasAnyPreFilter {
 		for i, f := range preFields {
 			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
-				if dictModes == nil {
-					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(preNames)+len(opts.ZonePredicates))
+				colName := preNames[i]
+				if req, isLight := effectiveDictReqs[colName]; isLight {
+					if dictLightReqs == nil {
+						dictLightReqs = make(map[string]ProjectedDictRequirement, len(effectiveDictReqs))
+					}
+					dictLightReqs[colName] = req
+				} else {
+					if dictModes == nil {
+						dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(preNames)+len(opts.ZonePredicates))
+					}
+					dictModes[colName] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 				}
-				dictModes[preNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 			}
 		}
 	} else {
 		for i, f := range resolvedFields {
 			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
-				if dictModes == nil {
-					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+				colName := resolvedNames[i]
+				if req, isLight := effectiveDictReqs[colName]; isLight {
+					if dictLightReqs == nil {
+						dictLightReqs = make(map[string]ProjectedDictRequirement, len(effectiveDictReqs))
+					}
+					dictLightReqs[colName] = req
+				} else {
+					if dictModes == nil {
+						dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+					}
+					dictModes[colName] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 				}
-				dictModes[resolvedNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 			}
 		}
 	}
@@ -1063,6 +1153,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		zonePredsByCol[colName] = append(zonePredsByCol[colName], zi)
 		if zp.IsString {
 			if f, ok := fieldByName[zp.Column]; ok && (projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString || f.ValueType == ColumnStoreValueStringList) {
+				delete(effectiveDictReqs, colName)
+				delete(dictLightReqs, colName)
 				if dictModes == nil {
 					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
 				}
@@ -1097,6 +1189,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if name == "" {
 				name = f.Path
 			}
+			delete(effectiveDictReqs, name)
+			delete(dictLightReqs, name)
 			m := dictModes[name]
 			m.ValuesByCode = true
 			dictModes[name] = m
@@ -1181,6 +1275,16 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 			name := payloadNames[i]
 			if _, already := dictModes[name]; already {
+				continue
+			}
+			if _, alreadyLight := dictLightReqs[name]; alreadyLight {
+				continue
+			}
+			if req, isLight := effectiveDictReqs[name]; isLight {
+				if payloadDictLightReqs == nil {
+					payloadDictLightReqs = make(map[string]ProjectedDictRequirement, len(effectiveDictReqs))
+				}
+				payloadDictLightReqs[name] = req
 				continue
 			}
 			if payloadDictModes == nil {
@@ -1385,33 +1489,99 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if pview.sectionScoped {
 				var hk columnPartHeaderCacheKey
 				var hasHK bool
+				var hdrImg typedcolumn.ColumnPartImage
+				var hasHdrImg bool
 				if metaCacheable {
 					hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 					if hasHK && columnAssetVerifiedSectionCacheContains(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
 						if cachedLC, ok := globalColumnPartHeaderCache.getLayoutChecksums(hk); ok {
 							lc = cachedLC
 						}
+						if snap, ok := globalColumnPartHeaderCache.get(hk); ok {
+							hdrImg = snap.imageHeader
+							hdrImg.Bytes = raw
+							hasHdrImg = true
+						}
 					}
 				}
-				if lc != nil {
-					if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.descriptor); err != nil {
-						setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
-						return false
-					}
-				} else {
-					hdrImg, parseErr := typedcolumn.ParseColumnPartImage(raw)
+				var nonStringTopKPre *ColumnTopKBound
+				if opts.TopKBound != nil && !opts.TopKBound.IsString {
+					nonStringTopKPre = opts.TopKBound
+				}
+				tryStatsBeforeDesc := !hasAlwaysEmptyZonePred && (hasNonStringZonePred || nonStringTopKPre != nil)
+				if lc == nil {
+					var parseErr error
+					hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
 					if parseErr != nil {
 						setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
 						return false
 					}
+					hasHdrImg = true
 					var metaErr error
-					lc, metaErr = verifyColumnPartMetadataSections(&ws.rc, task.typedRef.Ref, pview, hdrImg, true, metaCacheable)
+					lc, metaErr = verifyColumnPartMetadataSections(&ws.rc, task.typedRef.Ref, pview, hdrImg, !tryStatsBeforeDesc, metaCacheable)
 					if metaErr != nil {
 						setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, metaErr))
 						return false
 					}
 					if hasHK {
 						globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+					}
+				}
+				if tryStatsBeforeDesc && lc != nil {
+					if lc.HasColumnStats {
+						if !hasHdrImg {
+							var parseErr error
+							hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
+							if parseErr != nil {
+								setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
+								return false
+							}
+							hasHdrImg = true
+							if hasHK {
+								globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+							}
+						}
+						if err := verifyColumnPartColumnStatsSection(&ws.rc, task.typedRef.Ref, pview, hdrImg, lc); err != nil {
+							setErr(fmt.Errorf("collections: columnar scan stats verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+							return false
+						}
+						if hasHK {
+							lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+						}
+						columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+						statsVerif := columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+							statsOffset:  lc.ColumnStats.Offset,
+							statsLength:  lc.ColumnStats.Length,
+							statsCRC32:   lc.ColumnStats.Checksum,
+						}
+						partStats, hasPartStats, statsErr := lookupOrParseColumnPartStatsCached(cleanRootDir, task.typedRef.Ref, hdrImg, raw, metaCacheable, statsVerif)
+						if statsErr != nil {
+							setErr(fmt.Errorf("collections: columnar scan stats decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, statsErr))
+							return false
+						}
+						if hasPartStats {
+							enableBlockPrune := visState == nil && !opts.IncludeDocIDs
+							enableTopKBlockPrune := enableBlockPrune && opts.EnableTopKGranulePruning && nonStringTopKPre != nil && nonStringTopKPre.hasActiveBound()
+							if !columnPartStatsMatchesNonStringZone(partStats, hdrImg.Rows, fieldByName, nonStringZonePreds, nonStringTopKPre, topKNullsLast, enableBlockPrune, enableTopKBlockPrune) {
+								recordPartPruned(columnPartImageGranuleCount(hdrImg))
+								return true
+							}
+						}
+					}
+					if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+						setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+						return false
+					}
+					if hasHK {
+						lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+					}
+					columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+				} else if lc != nil {
+					if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+						setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+						return false
 					}
 				}
 			}
@@ -1441,6 +1611,16 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
 		partIsPreEvolution := part.isPreEvolution()
+		if len(requestedDictReqs) > 0 {
+			for colName, req := range requestedDictReqs {
+				if partIsPreEvolution && !part.hasPhysicalColumn(colName) {
+					continue
+				}
+				if idx, ok := part.colIndex[colName]; ok && idx >= 0 && idx < len(part.Columns) {
+					part.columnMutPtrByIndex(idx).dictReq = req
+				}
+			}
+		}
 
 		if hasAlwaysEmptyZonePred {
 			recordPartPruned(granuleCount)
@@ -1558,7 +1738,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		// When dictionary decode is needed, run non-string granule-level pruning
 		// first so parts whose granules fail non-string predicates (e.g.
 		// CounterID = 62) skip dictionary decoding entirely.
-		if len(dictModes) > 0 && visState == nil && !opts.IncludeDocIDs {
+		if (len(dictModes) > 0 || len(dictLightReqs) > 0) && visState == nil && !opts.IncludeDocIDs {
 			var preDictTopK *ColumnTopKBound
 			if activeTopKForBlocks != nil && !activeTopKForBlocks.IsString {
 				preDictTopK = activeTopKForBlocks
@@ -1661,6 +1841,68 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				return false
 			}
 			return true
+		}
+		resolveDictLightReqsErr := func(reqs map[string]ProjectedDictRequirement, phaseLabel string) error {
+			if len(reqs) == 0 {
+				return nil
+			}
+			dlenSec, dlenIdx, hasDLEN, err := verifyAndParseColumnPartDictLengthsIndex(&ws.rc, task.typedRef.Ref, pview, parsed.image, raw, lc)
+			if err != nil {
+				return fmt.Errorf("collections: columnar scan %s verify generation=%d part_id=%d: %w", phaseLabel, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+			}
+			var fallbackModes map[string]typedColumnAdapterDictionaryMode
+			for colName, req := range reqs {
+				if partIsPreEvolution && !part.hasPhysicalColumn(colName) {
+					continue
+				}
+				idx, ok := part.colIndex[colName]
+				if !ok || idx < 0 || idx >= len(part.Columns) {
+					continue
+				}
+				cur := part.columnByIndex(idx)
+				if cur.cachedProjectedDict.count() > 0 || len(cur.DictionaryValuesByCode) > 0 || len(cur.Dictionary) > 0 {
+					part.columnMutPtrByIndex(idx).dictReq = req
+					continue
+				}
+				if hasDLEN {
+					if meta, okMeta := dlenIdx.Column(cur.Definition.Name); okMeta {
+						mut := part.columnMutPtrByIndex(idx)
+						mut.dictReq = req
+						mut.dictEmptyCode = meta.EmptyCode
+						mut.hasDictEmptyCode = true
+						if req == ProjectedDictLengthsOnly {
+							dl, okDL, dlErr := loadColumnPartDictLengthsColumn(dlenSec, dlenIdx, raw, cur.Definition.Name, blockCache, partKey, cacheable)
+							if dlErr != nil {
+								return fmt.Errorf("collections: columnar scan %s decode generation=%d part_id=%d col=%q: %w", phaseLabel, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, cur.Definition.Name, dlErr)
+							}
+							if okDL {
+								mut.dictLengths = dl
+								continue
+							}
+						} else {
+							continue
+						}
+					}
+				}
+				part.columnMutPtrByIndex(idx).dictReq = req
+				if fallbackModes == nil {
+					fallbackModes = make(map[string]typedColumnAdapterDictionaryMode, len(reqs))
+				}
+				fallbackModes[colName] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+			}
+			if len(fallbackModes) > 0 {
+				if usedLazy && pview.sectionScoped && lc != nil {
+					if err := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, fallbackModes); err != nil {
+						return fmt.Errorf("collections: columnar scan %s fallback verify generation=%d part_id=%d: %w", phaseLabel, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+					}
+				}
+				subOpts := adapterOpts
+				subOpts.DictionaryModes = fallbackModes
+				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, subOpts, blockCache, partKey, cacheable); err != nil {
+					return fmt.Errorf("collections: columnar scan %s fallback generation=%d part_id=%d: %w", phaseLabel, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+				}
+			}
+			return nil
 		}
 		if len(dictModes) > 0 {
 			activeDictModes := dictModes
@@ -1767,9 +2009,22 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					return true
 				}
 				var ensureEarlyDict func(colName string) error
-				if len(deferredEarlyDictModes) > 0 {
+				if len(deferredEarlyDictModes) > 0 || len(dictLightReqs) > 0 {
 					ensureEarlyDict = func(colName string) error {
 						dictKey, mode, ok := resolveDictModeKeyForPart(part, deferredEarlyDictModes, colName)
+						fromDeferred := ok
+						if !ok && len(dictLightReqs) > 0 {
+							if col := part.columnPtrByName(colName); col != nil &&
+								col.Field.ValueType == ColumnStoreValueString &&
+								col.Field.Dictionary &&
+								col.cachedProjectedDict.count() == 0 &&
+								len(col.DictionaryValuesByCode) == 0 &&
+								len(col.Dictionary) == 0 {
+								dictKey = col.Definition.Name
+								mode = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+								ok = true
+							}
+						}
 						if !ok {
 							return nil
 						}
@@ -1784,7 +2039,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, subOpts, blockCache, partKey, cacheable); err != nil {
 							return fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
 						}
-						delete(deferredEarlyDictModes, dictKey)
+						if fromDeferred {
+							delete(deferredEarlyDictModes, dictKey)
+						}
 						return nil
 					}
 				}
@@ -1851,6 +2108,45 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						}
 					}
 				}
+			}
+		}
+
+		if opts.PartDictFilter != nil && len(dictModes) == 0 && len(dictLightReqs) > 0 {
+			if !checkPartVisibility() {
+				return true
+			}
+			if grp != nil && grp.partPruned.Load() {
+				return true
+			}
+			ensureEarlyLightDict := func(colName string) error {
+				col := part.columnPtrByName(colName)
+				if col == nil || col.Field.ValueType != ColumnStoreValueString || !col.Field.Dictionary {
+					return nil
+				}
+				if col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0 {
+					return nil
+				}
+				singleMode := map[string]typedColumnAdapterDictionaryMode{col.Definition.Name: {ValuesByCode: true}}
+				if usedLazy && pview.sectionScoped && lc != nil {
+					if err := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, singleMode); err != nil {
+						return fmt.Errorf("collections: columnar scan dictionaries verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+					}
+				}
+				subOpts := adapterOpts
+				subOpts.DictionaryModes = singleMode
+				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, subOpts, blockCache, partKey, cacheable); err != nil {
+					return fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+				}
+				return nil
+			}
+			keepPart, pdfErr := runPartDictFilterLazy(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part, ensureEarlyLightDict)
+			if pdfErr != nil {
+				setErr(pdfErr)
+				return false
+			}
+			if !keepPart {
+				recordPartPruned(granuleCount)
+				return true
 			}
 		}
 
@@ -2098,6 +2394,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 			deferredEarlyDictModes = nil
 		}
+		if len(dictLightReqs) > 0 {
+			if err := resolveDictLightReqsErr(dictLightReqs, "dict_lengths"); err != nil {
+				setErr(err)
+				return false
+			}
+		}
 
 		if partIsPreEvolution {
 			if hasAnyPreFilter {
@@ -2116,14 +2418,23 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 && !partMissingAny {
 			var verifyPayloadDictModes func(modes map[string]typedColumnAdapterDictionaryMode) error
-			var verifyPayloadData func() error
-			var verifyPayloadCol func(idx int) error
+			var resolvePayloadDictLightReqs func() error
+			var payloadBlockVerifier *columnPartBlockVerifyState
+			if len(payloadDictLightReqs) > 0 {
+				resolvePayloadDictLightReqs = func() error {
+					return resolveDictLightReqsErr(payloadDictLightReqs, "payload dict_lengths")
+				}
+			}
 			if usedLazy && pview.sectionScoped && lc != nil {
-				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
+				preZCVerifyKeepBlock := keepBlock
+				if len(preZCVerifyKeepBlock) > 0 && !typedColumnAdapterCanZeroCopyGranulesColumns(part, preNames, preFields, skipPre, preZCVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+					preZCVerifyKeepBlock = nil
+				}
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre, preZCVerifyKeepBlock); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
-				if len(payloadDictModes) > 0 {
+				if len(payloadDictModes) > 0 || (opts.PartDictFilter != nil && len(payloadDictLightReqs) > 0) {
 					verifyPayloadDictModes = func(modes map[string]typedColumnAdapterDictionaryMode) error {
 						if len(modes) == 0 {
 							return nil
@@ -2135,48 +2446,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 				if len(payloadNames) > 0 {
-					verifiedPayloadCols := make([]bool, len(payloadNames))
-					verifyPayloadCol = func(idx int) error {
-						if idx < 0 || idx >= len(payloadNames) || verifiedPayloadCols[idx] || (len(skipPayload) > idx && skipPayload[idx]) {
-							return nil
+					partNumBlocks := 0
+					if firstCol, ok := part.columnByName(preNames[0]); ok {
+						if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok {
+							partNumBlocks = len(pc.Blocks)
 						}
-						if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames[idx:idx+1], nil); vErr != nil {
-							return fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
-						}
-						verifiedPayloadCols[idx] = true
-						return nil
 					}
-					verifyPayloadData = func() error {
-						anyRemaining := false
-						for i := range payloadNames {
-							if !verifiedPayloadCols[i] && !(len(skipPayload) > i && skipPayload[i]) {
-								anyRemaining = true
-								break
-							}
-						}
-						if !anyRemaining {
-							return nil
-						}
-						var skipStack [16]bool
-						var remainingSkip []bool
-						if len(payloadNames) <= len(skipStack) {
-							remainingSkip = skipStack[:len(payloadNames)]
-						} else {
-							remainingSkip = make([]bool, len(payloadNames))
-						}
-						for i := range payloadNames {
-							remainingSkip[i] = verifiedPayloadCols[i] || (len(skipPayload) > i && skipPayload[i])
-						}
-						if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, remainingSkip); vErr != nil {
-							return fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
-						}
-						for i := range payloadNames {
-							if !remainingSkip[i] {
-								verifiedPayloadCols[i] = true
-							}
-						}
-						return nil
-					}
+					payloadBlockVerifier = newColumnPartBlockVerifyState(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload, partNumBlocks)
 				}
 			}
 			zcPreRes, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
@@ -2214,8 +2490,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				opts.GranuleDictColFilterCols,
 				opts.GranuleDictColFilter,
 				verifyPayloadDictModes,
-				verifyPayloadCol,
-				verifyPayloadData,
+				nil,
+				nil,
+				resolvePayloadDictLightReqs,
+				payloadBlockVerifier,
 				fn,
 			)
 			if zcPreRes.used {
@@ -2364,7 +2642,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					effectiveSkipPre = markMissingProjectedColumnsInSkipMask(part, preNames, skipPre, &ws.physSkipPre)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre); err != nil {
+					preVerifyKeepBlock := keepBlock
+					if len(preVerifyKeepBlock) > 0 && !typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, preNames, preFields, effectiveSkipPre, preVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+						preVerifyKeepBlock = nil
+					}
+					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre, preVerifyKeepBlock); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
@@ -2620,9 +2902,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 
 			// Part survived PreFilter: decode remaining payload dictionaries and columns.
-			if len(payloadDictModes) > 0 {
+			if len(payloadDictModes) > 0 || len(payloadDictLightReqs) > 0 {
 				partPayloadOpts := payloadAdapterOpts
-				if partIsPreEvolution {
+				if partIsPreEvolution && len(payloadDictModes) > 0 {
 					filtered := make(map[string]typedColumnAdapterDictionaryMode, len(payloadDictModes))
 					for colName, mode := range payloadDictModes {
 						if part.hasPhysicalColumn(colName) {
@@ -2634,9 +2916,21 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				var decodedPayloadPartDicts map[string]bool
 				if opts.PartDictFilter != nil {
 					var ensurePayloadDict func(colName string) error
-					if len(partPayloadOpts.DictionaryModes) > 0 {
+					if len(partPayloadOpts.DictionaryModes) > 0 || len(payloadDictLightReqs) > 0 {
 						ensurePayloadDict = func(colName string) error {
 							dictKey, mode, ok := resolveDictModeKeyForPart(part, partPayloadOpts.DictionaryModes, colName)
+							if !ok && len(payloadDictLightReqs) > 0 {
+								if col := part.columnPtrByName(colName); col != nil &&
+									col.Field.ValueType == ColumnStoreValueString &&
+									col.Field.Dictionary &&
+									col.cachedProjectedDict.count() == 0 &&
+									len(col.DictionaryValuesByCode) == 0 &&
+									len(col.Dictionary) == 0 {
+									dictKey = col.Definition.Name
+									mode = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+									ok = true
+								}
+							}
 							if !ok || decodedPayloadPartDicts[dictKey] {
 								return nil
 							}
@@ -2652,7 +2946,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 								return fmt.Errorf("collections: columnar scan payload dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
 							}
 							if decodedPayloadPartDicts == nil {
-								decodedPayloadPartDicts = make(map[string]bool, len(partPayloadOpts.DictionaryModes))
+								decodedPayloadPartDicts = make(map[string]bool, len(partPayloadOpts.DictionaryModes)+len(payloadDictLightReqs))
 							}
 							decodedPayloadPartDicts[dictKey] = true
 							return nil
@@ -2697,6 +2991,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return false
 					}
 				}
+				if len(payloadDictLightReqs) > 0 {
+					if err := resolveDictLightReqsErr(payloadDictLightReqs, "payload dict_lengths"); err != nil {
+						setErr(err)
+						return false
+					}
+				}
 			}
 			if len(payloadNames) > 0 {
 				effectiveSkipPayload := skipPayload
@@ -2704,15 +3004,24 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					effectiveSkipPayload = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.physSkipPayload)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload); err != nil {
+					payloadVerifyKeepBlock := payloadKeepBlock
+					if len(payloadVerifyKeepBlock) > 0 && !typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, payloadNames, payloadFields, effectiveSkipPayload, payloadVerifyKeepBlock, blockCache, cacheable, &ws.batchScratch) {
+						payloadVerifyKeepBlock = nil
+					}
+					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload, payloadVerifyKeepBlock); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
 				}
 				ws.payloadBatch.Rows = rowCount
 				ws.payloadBatch.Granules = granuleCount
-				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, effectiveSkipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
+				_, payloadPrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, effectiveSkipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch)
+				if err != nil {
 					setErr(err)
+					return false
+				}
+				if len(payloadKeepBlock) > 0 && !payloadPrunedUsed {
+					setErr(fmt.Errorf("collections: columnar scan payload block pruning rejected for aligned prefilter batch generation=%d part_id=%d", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID))
 					return false
 				}
 				if partMissingAnyPayload {
@@ -2806,13 +3115,26 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if partMissingAnyResolved {
 				effectiveSkipResolved = markMissingProjectedColumnsInSkipMask(part, resolvedNames, skipResolved, &ws.physSkipResolved)
 			}
+			tryZeroCopy := opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved
+			canPruneBatchDecode := len(keepBlock) > 0 && typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, resolvedNames, resolvedFields, effectiveSkipResolved, keepBlock, blockCache, cacheable, &ws.batchScratch)
+			verifiedWholeResolved := false
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
-				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved); err != nil {
+				verifyKeepBlock := keepBlock
+				if len(verifyKeepBlock) > 0 && !canPruneBatchDecode {
+					canZeroCopy := tryZeroCopy && typedColumnAdapterCanZeroCopyGranulesColumns(part, resolvedNames, resolvedFields, effectiveSkipResolved, verifyKeepBlock, blockCache, cacheable, &ws.batchScratch)
+					if !canZeroCopy {
+						verifyKeepBlock = nil
+					}
+				}
+				if len(verifyKeepBlock) == 0 {
+					verifiedWholeResolved = true
+				}
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, verifyKeepBlock); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
 			}
-			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved {
+			if tryZeroCopy {
 				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
 					part,
 					resolvedNames,
@@ -2869,6 +3191,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			// sub-task to execute the full part so rows are never duplicated.
 			if grp != nil && !grp.fallbackClaimed.CompareAndSwap(false, true) {
 				return true
+			}
+			// If ZeroCopyGranules was ineligible and fell back to batch decode
+			// without block pruning, verify whole column sections before decoding.
+			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 && !verifiedWholeResolved && len(keepBlock) > 0 && !canPruneBatchDecode {
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, nil); err != nil {
+					setErr(fmt.Errorf("collections: columnar scan fallback verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+					return false
+				}
 			}
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
@@ -4153,6 +4483,18 @@ func populateAndOrderProjectedPartTasksByZone(
 	nullsLast bool,
 	workers int,
 ) error {
+	var (
+		warmRC    columnPhysicalAssetReadCache
+		hasWarmRC bool
+	)
+	if headerCacheable && !isString {
+		if rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity); rcErr == nil {
+			rc.returnViews = true
+			warmRC = rc
+			hasWarmRC = true
+			defer func() { _ = warmRC.close() }()
+		}
+	}
 	var coldIndices []int
 	for i := range tasks {
 		if headerCacheable {
@@ -4203,12 +4545,21 @@ func populateAndOrderProjectedPartTasksByZone(
 			} else {
 				if key, ok := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, tasks[i].typedRef.Ref); ok {
 					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed {
-						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[i], snap.imageHeader, snap.partStats, colName) {
-							continue
+						statsTrusted := !hasWarmRC || !warmRC.verifyChecksum
+						if !statsTrusted && hasWarmRC {
+							poolIdent, fullVerif, metaVerif, idErr := warmRC.verifiedPersistentPoolIdentity(tasks[i].typedRef.Ref)
+							if idErr == nil && (fullVerif || metaVerif) && snap.statsVerif.verifiedForPersistentPool(warmRC.rootDir, tasks[i].typedRef.Ref, poolIdent, fullVerif) {
+								statsTrusted = true
+							}
 						}
-						if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit && !s.isString {
-							applyPartTaskZoneSummary(&tasks[i], s)
-							continue
+						if statsTrusted {
+							if snap.hasIntStats && applyPartTaskZoneStats(&tasks[i], snap.imageHeader, snap.partStats, colName) {
+								continue
+							}
+							if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit && !s.isString {
+								applyPartTaskZoneSummary(&tasks[i], s)
+								continue
+							}
 						}
 					}
 				}
@@ -4375,17 +4726,62 @@ func populateAndOrderProjectedPartTasksByZone(
 			}
 
 			var (
-				image typedcolumn.ColumnPartImage
-				key   columnPartHeaderCacheKey
-				hasK  bool
+				statsVerif columnPartStatsVerification
+				image      typedcolumn.ColumnPartImage
+				key        columnPartHeaderCacheKey
+				hasK       bool
 			)
+			if usedLazy && pview.sectionScoped {
+				if lc != nil {
+					if lc.HasColumnStats {
+						if statsErr := verifyColumnPartColumnStatsSection(rc, ref, pview, lazyHeaderImg, lc); statsErr != nil {
+							return rawScratch, fmt.Errorf("collections: columnar zone stats verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, statsErr)
+						}
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+							statsOffset:  lc.ColumnStats.Offset,
+							statsLength:  lc.ColumnStats.Length,
+							statsCRC32:   lc.ColumnStats.Checksum,
+						}
+					} else if _, hasStats, secErr := lazyHeaderImg.ColumnStatsSection(); secErr != nil {
+						return rawScratch, fmt.Errorf("collections: columnar zone stats section generation=%d part_id=%d: %w", ref.Generation, ref.PartID, secErr)
+					} else if hasStats {
+						if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
+							return rawScratch, fmt.Errorf("collections: columnar zone stats full verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, fullErr)
+						}
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fullPart:     true,
+							fileIdentity: pview.fileIdentity,
+						}
+					} else {
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+						}
+					}
+				} else {
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fullPart:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				}
+			} else {
+				statsVerif = columnPartStatsVerification{
+					verified:     true,
+					fullPart:     true,
+					fileIdentity: pview.fileIdentity,
+				}
+			}
 			if headerCacheable {
-				if _, _, err := lookupOrParseColumnPartMetadataSummaryCached(view.ColumnAssetRootDir, ref, raw, true); err != nil {
+				if _, _, err := lookupOrParseColumnPartMetadataSummaryVerifiedCached(view.ColumnAssetRootDir, ref, raw, true, statsVerif); err != nil {
 					return rawScratch, fmt.Errorf("collections: columnar zone stats parse generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
 				}
 				key, hasK = columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref)
 				if hasK {
-					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed {
+					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed && snap.statsVerif.matches(statsVerif) {
 						image = snap.imageHeader
 						image.Bytes = raw
 						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[taskIdx], snap.imageHeader, snap.partStats, colName) {

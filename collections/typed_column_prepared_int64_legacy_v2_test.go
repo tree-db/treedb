@@ -61,8 +61,8 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 	}
 
 	version := readU16()
-	if version != typedcolumn.ColumnPartLayoutContractVersion {
-		t.Fatalf("layout contract version=%d want %d", version, typedcolumn.ColumnPartLayoutContractVersion)
+	if version != typedcolumn.ColumnPartLayoutContractVersion && version != typedcolumn.ColumnPartLayoutContractVersionV4 {
+		t.Fatalf("layout contract version=%d want %d or %d", version, typedcolumn.ColumnPartLayoutContractVersion, typedcolumn.ColumnPartLayoutContractVersionV4)
 	}
 	skip(2)  // reserved
 	skip(8)  // part_id
@@ -77,6 +77,9 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 	for i := 0; i < auxCount; i++ {
 		_ = readStr()
 		skip(20)
+	}
+	if version >= typedcolumn.ColumnPartLayoutContractVersionV4 {
+		skip(60) // v4 ColumnStats(20) + DictLengths(20) + DictLengthsIndex(20)
 	}
 	bodyStartV3 := off
 	colCount := int(readU32())
@@ -97,7 +100,6 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 			}
 			binary.LittleEndian.PutUint32(buf[flagsOff:flagsOff+4], flags&^streamingFlagBit)
 			found = true
-			break
 		}
 		skip(8)  // rows
 		skip(20) // section
@@ -113,6 +115,14 @@ func clearLayoutContractStreamingFlagInImageBytes(t *testing.T, imageBytes []byt
 		skip(20)    // dictionary section
 		_ = readStr()
 		blockCount := int(readU32())
+		if version >= typedcolumn.ColumnPartLayoutContractVersionV4 {
+			// Legacy v2 requires each block's reserved u32 slot [36:40]
+			// (repurposed as PayloadCRC32 in v4) to be zero.
+			for b := 0; b < blockCount; b++ {
+				bOff := off + b*88
+				binary.LittleEndian.PutUint32(buf[bOff+36:bOff+40], 0)
+			}
+		}
 		skip(blockCount * 88)
 	}
 	if !found {

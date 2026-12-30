@@ -64,6 +64,7 @@ const (
 	columnBlockCacheKindDict columnBlockCacheKind = iota + 1
 	columnBlockCacheKindGranule
 	columnBlockCacheKindPartCol
+	columnBlockCacheKindDictLengths
 )
 
 // columnBlockPartKey uniquely identifies an immutable, checksum-verified
@@ -2305,9 +2306,59 @@ type columnBlockCacheSlot struct {
 	inUse      bool
 }
 
+type columnBlockCachedDictLengths struct {
+	entryCount  uint32
+	emptyCode   int32
+	allASCII    bool
+	validUTF8   bool
+	minRuneLen  uint32
+	maxRuneLen  uint32
+	minByteLen  uint32
+	maxByteLen  uint32
+	runeLens    []uint32
+	byteLens    []uint32
+	approxBytes int64
+}
+
+func newColumnBlockCachedDictLengths(
+	entryCount uint32,
+	emptyCode int32,
+	allASCII bool,
+	validUTF8 bool,
+	minRuneLen uint32,
+	maxRuneLen uint32,
+	minByteLen uint32,
+	maxByteLen uint32,
+	runeLens []uint32,
+	byteLens []uint32,
+) *columnBlockCachedDictLengths {
+	approx := int64(unsafe.Sizeof(columnBlockCachedDictLengths{}))
+	approx += int64(len(runeLens)) * 4
+	if len(byteLens) > 0 && (len(runeLens) == 0 || &byteLens[0] != &runeLens[0]) {
+		approx += int64(len(byteLens)) * 4
+	}
+	if approx < 64 {
+		approx = 64
+	}
+	return &columnBlockCachedDictLengths{
+		entryCount:  entryCount,
+		emptyCode:   emptyCode,
+		allASCII:    allASCII,
+		validUTF8:   validUTF8,
+		minRuneLen:  minRuneLen,
+		maxRuneLen:  maxRuneLen,
+		minByteLen:  minByteLen,
+		maxByteLen:  maxByteLen,
+		runeLens:    runeLens,
+		byteLens:    byteLens,
+		approxBytes: approx,
+	}
+}
+
 type columnBlockCachePayload struct {
-	dict    *columnBlockCachedDict
-	granule *columnBlockCachedGranule
+	dict        *columnBlockCachedDict
+	granule     *columnBlockCachedGranule
+	dictLengths *columnBlockCachedDictLengths
 }
 
 type columnBlockCacheShard struct {
@@ -2432,19 +2483,21 @@ func (s *columnBlockCacheShard) moveToFrontLocked(idx int32, accessSeq uint64) {
 }
 
 type columnBlockCacheStats struct {
-	Hits             uint64
-	Misses           uint64
-	DictHits         uint64
-	DictMisses       uint64
-	GranuleHits      uint64
-	GranuleMisses    uint64
-	Evictions        uint64
-	Invalidations    uint64
-	RejectedOversize uint64
-	ThrashSkipped    uint64
-	ActiveEntries    int
-	UsedBytes        int64
-	MaxBytes         int64
+	Hits              uint64
+	Misses            uint64
+	DictHits          uint64
+	DictMisses        uint64
+	DictLengthsHits   uint64
+	DictLengthsMisses uint64
+	GranuleHits       uint64
+	GranuleMisses     uint64
+	Evictions         uint64
+	Invalidations     uint64
+	RejectedOversize  uint64
+	ThrashSkipped     uint64
+	ActiveEntries     int
+	UsedBytes         int64
+	MaxBytes          int64
 }
 
 // columnBlockColDictState tracks resident cached dictionary bytes and
@@ -2487,13 +2540,15 @@ type columnBlockCache struct {
 	lastMemCheckNS atomic.Int64
 	_              [56]byte
 
-	closed           atomic.Bool
-	dictMisses       atomic.Uint64
-	granuleMisses    atomic.Uint64
-	evictions        atomic.Uint64
-	invalidations    atomic.Uint64
-	rejectedOversize atomic.Uint64
-	thrashSkipped    atomic.Uint64
+	closed            atomic.Bool
+	dictMisses        atomic.Uint64
+	dictLengthsHits   atomic.Uint64
+	dictLengthsMisses atomic.Uint64
+	granuleMisses     atomic.Uint64
+	evictions         atomic.Uint64
+	invalidations     atomic.Uint64
+	rejectedOversize  atomic.Uint64
+	thrashSkipped     atomic.Uint64
 
 	// GOMEMLIMIT-aware adaptive cold-entry shedding state.
 	memTrimMu             sync.Mutex
@@ -3065,7 +3120,7 @@ func (c *columnBlockCache) putPartColCompact(key columnBlockCompactKey, entry *c
 	}
 	key.kind = columnBlockCacheKindPartCol
 	key.granuleIdx = 0
-	return c.putEntryCompact(key, nil, entry, entry.approxBytes)
+	return c.putEntryCompact(key, columnBlockCachePayload{granule: entry}, entry.approxBytes)
 }
 
 // deleteGranulesCompact removes individual per-granule entries for a column
@@ -3337,7 +3392,76 @@ func (c *columnBlockCache) putDictCompact(compactPart columnBlockCompactPartKey,
 		kind:     columnBlockCacheKindDict,
 		dictMode: mode,
 	}
-	return c.putEntryCompact(key, dict, nil, dict.approxBytes)
+	return c.putEntryCompact(key, columnBlockCachePayload{dict: dict}, dict.approxBytes)
+}
+
+func (c *columnBlockCache) getDictLengths(part columnBlockPartKey, colName string) (*columnBlockCachedDictLengths, bool) {
+	if !c.enabled() {
+		return nil, false
+	}
+	compactPart, ok := c.lookupPartKey(part)
+	if !ok {
+		c.dictLengthsMisses.Add(1)
+		return nil, false
+	}
+	colID, ok := c.cols.lookup(colName)
+	if !ok {
+		c.dictLengthsMisses.Add(1)
+		return nil, false
+	}
+	return c.getDictLengthsCompact(compactPart, colID)
+}
+
+func (c *columnBlockCache) getDictLengthsCompact(compactPart columnBlockCompactPartKey, colID uint32) (*columnBlockCachedDictLengths, bool) {
+	if !c.enabled() {
+		return nil, false
+	}
+	key := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindDictLengths,
+	}
+	shard := &c.shards[c.shardIndexCompact(key)]
+	shard.mu.Lock()
+	idx, exists := shard.entries[key]
+	if !exists {
+		shard.mu.Unlock()
+		c.dictLengthsMisses.Add(1)
+		return nil, false
+	}
+	dl := shard.payloads[idx].dictLengths
+	if dl == nil {
+		shard.mu.Unlock()
+		c.dictLengthsMisses.Add(1)
+		return nil, false
+	}
+	hits := c.dictLengthsHits.Add(1)
+	shard.moveToFrontLocked(idx, c.sampledHitAccessSeq(hits))
+	shard.mu.Unlock()
+	return dl, true
+}
+
+func (c *columnBlockCache) putDictLengths(part columnBlockPartKey, colName string, dl *columnBlockCachedDictLengths) bool {
+	if !c.enabled() || dl == nil {
+		return false
+	}
+	c.pruneMu.RLock()
+	ok := c.putDictLengthsCompact(c.internPartKey(part), c.internCol(colName), dl)
+	c.pruneMu.RUnlock()
+	c.maybePruneUnusedInterners()
+	return ok
+}
+
+func (c *columnBlockCache) putDictLengthsCompact(compactPart columnBlockCompactPartKey, colID uint32, dl *columnBlockCachedDictLengths) bool {
+	if !c.enabled() || dl == nil {
+		return false
+	}
+	key := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindDictLengths,
+	}
+	return c.putEntryCompact(key, columnBlockCachePayload{dictLengths: dl}, dl.approxBytes)
 }
 
 var columnBlockDictRuneLensSearchModes = [...]uint8{
@@ -3625,13 +3749,12 @@ func (c *columnBlockCache) putGranuleCompact(key columnBlockCompactKey, granule 
 	if !c.enabled() || granule == nil || key.granuleIdx < 0 {
 		return false
 	}
-	return c.putEntryCompact(key, nil, granule, granule.approxBytes)
+	return c.putEntryCompact(key, columnBlockCachePayload{granule: granule}, granule.approxBytes)
 }
 
 func (c *columnBlockCache) putEntryCompact(
 	key columnBlockCompactKey,
-	dict *columnBlockCachedDict,
-	granule *columnBlockCachedGranule,
+	payload columnBlockCachePayload,
 	entryBytes int64,
 ) bool {
 	if !c.enabled() || entryBytes <= 0 {
@@ -3664,7 +3787,7 @@ func (c *columnBlockCache) putEntryCompact(
 		oldBytes := target.slots[idx].bytes
 		if entryBytes <= oldBytes {
 			delta := entryBytes - oldBytes
-			target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+			target.payloads[idx] = payload
 			target.slots[idx].bytes = entryBytes
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
@@ -3747,7 +3870,7 @@ func (c *columnBlockCache) putEntryCompact(
 	if idx, exists := target.entries[key]; exists {
 		// Another goroutine inserted the same key concurrently.
 		oldBytes := target.slots[idx].bytes
-		target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+		target.payloads[idx] = payload
 		target.slots[idx].bytes = entryBytes
 		target.usedBytes += entryBytes - oldBytes
 		// entryBytes was already added by reserveBytes; release oldBytes.
@@ -3763,7 +3886,7 @@ func (c *columnBlockCache) putEntryCompact(
 	target.slots[idx].key = key
 	target.slots[idx].bytes = entryBytes
 	target.slots[idx].lastAccess = c.nextInsertAccessSeq()
-	target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+	target.payloads[idx] = payload
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
 	target.usedBytes += entryBytes
@@ -4673,20 +4796,24 @@ func (c *columnBlockCache) Stats() columnBlockCacheStats {
 	}
 	dictMisses += c.dictMisses.Load()
 	granuleMisses += c.granuleMisses.Load()
+	dictLengthsHits := c.dictLengthsHits.Load()
+	dictLengthsMisses := c.dictLengthsMisses.Load()
 	return columnBlockCacheStats{
-		Hits:             dictHits + granuleHits,
-		Misses:           dictMisses + granuleMisses,
-		DictHits:         dictHits,
-		DictMisses:       dictMisses,
-		GranuleHits:      granuleHits,
-		GranuleMisses:    granuleMisses,
-		Evictions:        c.evictions.Load(),
-		Invalidations:    c.invalidations.Load(),
-		RejectedOversize: c.rejectedOversize.Load(),
-		ThrashSkipped:    c.thrashSkipped.Load(),
-		ActiveEntries:    active,
-		UsedBytes:        c.usedBytes.Load(),
-		MaxBytes:         c.maxBytes,
+		Hits:              dictHits + granuleHits + dictLengthsHits,
+		Misses:            dictMisses + granuleMisses + dictLengthsMisses,
+		DictHits:          dictHits,
+		DictMisses:        dictMisses,
+		DictLengthsHits:   dictLengthsHits,
+		DictLengthsMisses: dictLengthsMisses,
+		GranuleHits:       granuleHits,
+		GranuleMisses:     granuleMisses,
+		Evictions:         c.evictions.Load(),
+		Invalidations:     c.invalidations.Load(),
+		RejectedOversize:  c.rejectedOversize.Load(),
+		ThrashSkipped:     c.thrashSkipped.Load(),
+		ActiveEntries:     active,
+		UsedBytes:         c.usedBytes.Load(),
+		MaxBytes:          c.maxBytes,
 	}
 }
 

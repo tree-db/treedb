@@ -176,12 +176,12 @@ func TestColdDeferPayloadDict_PrunedPartsNeverVerifyOrDecodeDeferredDicts(t *tes
 
 	rootDir := d.ColumnAssetRootDir()
 	ref, _, lc := inspectFirstPartLayoutChecksums(t, col, d)
-	if !lc.hasDictIndexHeader {
+	if !lc.HasDictIndexHeader {
 		t.Fatal("expected v2 per-column dictionary index header")
 	}
-	filterDictSec := lc.columns["filter_str"].dictionary
-	heavyDictSec := lc.columns["heavy_str"].dictionary
-	auxDictSec := lc.columns["aux_str"].dictionary
+	filterDictSec := lc.Columns["filter_str"].Dictionary
+	heavyDictSec := lc.Columns["heavy_str"].Dictionary
+	auxDictSec := lc.Columns["aux_str"].Dictionary
 	if heavyDictSec.Length <= 64<<10 {
 		t.Fatalf("expected heavy_str compressed dictionary > 64 KiB for realistic cold-I/O test, got %d", heavyDictSec.Length)
 	}
@@ -585,7 +585,7 @@ func TestColdDeferPayloadDict_SurvivingGranuleParityAndFailClosedCorruption(t *t
 	})
 
 	t.Run("CorruptedDeferredDictFailsClosedWhenGranuleSurvives", func(t *testing.T) {
-		heavyDictSec := lc.columns["heavy_str"].dictionary
+		heavyDictSec := lc.Columns["heavy_str"].Dictionary
 		corruptOff := int64(heavyDictSec.Offset + heavyDictSec.Length/2)
 		corruptPartFileByteAt(t, rootDir, ref, corruptOff)
 		defer corruptPartFileByteAt(t, rootDir, ref, corruptOff) // restore original byte
@@ -683,7 +683,7 @@ func TestColdDeferPayloadDict_SurvivingGranuleParityAndFailClosedCorruption(t *t
 	})
 
 	t.Run("CorruptedFilterDictFailsClosedEvenWhenPartDictFilterReturnsFalse", func(t *testing.T) {
-		filterDictSec := lc.columns["filter_str"].dictionary
+		filterDictSec := lc.Columns["filter_str"].Dictionary
 		corruptOff := int64(filterDictSec.Offset + filterDictSec.Length/2)
 		corruptPartFileByteAt(t, rootDir, ref, corruptOff)
 		defer corruptPartFileByteAt(t, rootDir, ref, corruptOff)
@@ -844,7 +844,7 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		}
 		var wantSum int64
 		for i, name := range cols {
-			sec := lc.columns[name].section
+			sec := lc.Columns[name].Section
 			wantSum += int64(sec.Length)
 			if events[i].off != int64(sec.Offset) || events[i].length != int64(sec.Length) {
 				t.Fatalf("event %d (%s): got (%d,%d) want (%d,%d)", i, name, events[i].off, events[i].length, sec.Offset, sec.Length)
@@ -882,7 +882,7 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		}
 		var wantSum int64
 		for i, name := range wantCols {
-			sec := lc.columns[name].section
+			sec := lc.Columns[name].Section
 			wantSum += int64(sec.Length)
 			if events[i].off != int64(sec.Offset) || events[i].length != int64(sec.Length) {
 				t.Fatalf("event %d (%s): got (%d,%d) want (%d,%d)", i, name, events[i].off, events[i].length, sec.Offset, sec.Length)
@@ -930,7 +930,7 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 
 	t.Run("CorruptionOnSecondAndThirdSectionFailsClosed", func(t *testing.T) {
 		corruptBytes := bytes.Clone(img.Bytes)
-		c2Sec := lc.columns["c2"].section
+		c2Sec := lc.Columns["c2"].Section
 		corruptBytes[c2Sec.Offset+c2Sec.Length/2] ^= 0xff
 
 		corruptPath := filepath.Join(rootDir, "part_corrupt.tcol")
@@ -963,13 +963,13 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		}
 		// c0 and c1 passed CRC32 before c2 failed; c2 and c3 MUST NOT be marked verified.
 		for _, okCol := range []string{"c0", "c1"} {
-			s := lc.columns[okCol].section
+			s := lc.Columns[okCol].Section
 			if !columnAssetVerifiedSectionCacheContains(rootDir, corruptRef, corruptView.fileIdentity, s.Offset, s.Length, s.Checksum) {
 				t.Fatalf("expected prior valid section %s to be cached as verified", okCol)
 			}
 		}
 		for _, unverifiedCol := range []string{"c2", "c3"} {
-			s := lc.columns[unverifiedCol].section
+			s := lc.Columns[unverifiedCol].Section
 			if columnAssetVerifiedSectionCacheContains(rootDir, corruptRef, corruptView.fileIdentity, s.Offset, s.Length, s.Checksum) {
 				t.Fatalf("expected section %s NOT to be cached as verified after c2 failure", unverifiedCol)
 			}
@@ -992,8 +992,8 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		restoreHook := installHook(&mu, &events)
 		defer restoreHook()
 
-		heavyDataSec := partLC.columns["heavy_str"].section
-		auxDataSec := partLC.columns["aux_str"].section
+		heavyDataSec := partLC.Columns["heavy_str"].Section
+		auxDataSec := partLC.Columns["aux_str"].Section
 
 		_, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"grp_id", "filter_str", "heavy_str", "aux_str"}, ColumnarBatchScanOptions{
 			Workers:                       1,

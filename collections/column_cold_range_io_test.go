@@ -188,53 +188,62 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
 	}
-	if fast.version != full.Version || fast.partID != full.PartID || fast.rows != full.Rows || fast.imageVersion != full.ImageVersion || fast.manifestBytes != full.ManifestBytes {
+	if fast.Version != full.Version || fast.PartID != full.PartID || fast.Rows != full.Rows || fast.ImageVersion != full.ImageVersion || fast.ManifestBytes != full.ManifestBytes {
 		t.Fatalf("header mismatch: fast=%+v full=(ver=%d part=%d rows=%d imgver=%d manifest=%d)", fast, full.Version, full.PartID, full.Rows, full.ImageVersion, full.ManifestBytes)
 	}
-	if fast.descriptor != full.Descriptor {
-		t.Fatalf("descriptor mismatch: fast=%+v full=%+v", fast.descriptor, full.Descriptor)
+	if fast.Version != typedcolumn.ColumnPartLayoutContractVersionV4 {
+		t.Fatalf("expected default Layout Contract v4, got version=%d", fast.Version)
+	}
+	if fast.Descriptor != full.Descriptor {
+		t.Fatalf("descriptor mismatch: fast=%+v full=%+v", fast.Descriptor, full.Descriptor)
+	}
+	if fast.HasColumnStats != full.HasColumnStats() || fast.ColumnStats != full.ColumnStats {
+		t.Fatalf("columnStats mismatch: fast=(%v,%+v) full=(%v,%+v)", fast.HasColumnStats, fast.ColumnStats, full.HasColumnStats(), full.ColumnStats)
+	}
+	if fast.HasDictLengths != full.HasDictLengths() || fast.DictLengths != full.DictLengths || fast.DictLengthsIndex != full.DictLengthsIndex {
+		t.Fatalf("dictLengths mismatch: fast=(%v,%+v,%+v) full=(%v,%+v,%+v)", fast.HasDictLengths, fast.DictLengths, fast.DictLengthsIndex, full.HasDictLengths(), full.DictLengths, full.DictLengthsIndex)
 	}
 	wantHasDictHdr := full.DictionaryIndexHeader != (typedcolumn.ColumnPartLayoutContractSection{})
-	if fast.hasDictIndexHeader != wantHasDictHdr || fast.dictIndexHeader != full.DictionaryIndexHeader {
-		t.Fatalf("dictIndexHeader mismatch: fast=(%v,%+v) full=(%v,%+v)", fast.hasDictIndexHeader, fast.dictIndexHeader, wantHasDictHdr, full.DictionaryIndexHeader)
+	if fast.HasDictIndexHeader != wantHasDictHdr || fast.DictionaryIndexHeader != full.DictionaryIndexHeader {
+		t.Fatalf("dictIndexHeader mismatch: fast=(%v,%+v) full=(%v,%+v)", fast.HasDictIndexHeader, fast.DictionaryIndexHeader, wantHasDictHdr, full.DictionaryIndexHeader)
 	}
-	if len(fast.auxDictionaries) != len(full.AuxDictionaries) {
-		t.Fatalf("auxDictionaries count=%d want %d", len(fast.auxDictionaries), len(full.AuxDictionaries))
+	if len(fast.AuxDictionaries) != len(full.AuxDictionaries) {
+		t.Fatalf("auxDictionaries count=%d want %d", len(fast.AuxDictionaries), len(full.AuxDictionaries))
 	}
 	for _, wantAux := range full.AuxDictionaries {
-		gotAux, ok := fast.auxDictionaries[wantAux.Name]
+		gotAux, ok := fast.AuxDictionaries[wantAux.Name]
 		if !ok || gotAux != wantAux.Section {
 			t.Fatalf("aux dict %q mismatch: ok=%v got=%+v want=%+v", wantAux.Name, ok, gotAux, wantAux.Section)
 		}
 	}
 	if wantHasDictHdr {
-		if _, ok := fast.auxDictionaries[typedColumnAdapterMetadataDictionary]; !ok {
-			t.Fatalf("expected %q in v3 auxDictionaries=%+v", typedColumnAdapterMetadataDictionary, fast.auxDictionaries)
+		if _, ok := fast.AuxDictionaries[typedColumnAdapterMetadataDictionary]; !ok {
+			t.Fatalf("expected %q in auxDictionaries=%+v", typedColumnAdapterMetadataDictionary, fast.AuxDictionaries)
 		}
 	}
-	if len(fast.columns) != len(full.Columns) {
-		t.Fatalf("column count=%d want %d", len(fast.columns), len(full.Columns))
+	if len(fast.Columns) != len(full.Columns) {
+		t.Fatalf("column count=%d want %d", len(fast.Columns), len(full.Columns))
 	}
 	for _, want := range full.Columns {
-		got, ok := fast.columns[want.Name]
+		got, ok := fast.Columns[want.Name]
 		if !ok {
 			t.Fatalf("missing column %q", want.Name)
 		}
-		if got.section != want.Section {
-			t.Fatalf("col %q section=%+v want %+v", want.Name, got.section, want.Section)
+		if got.Section != want.Section {
+			t.Fatalf("col %q section=%+v want %+v", want.Name, got.Section, want.Section)
 		}
-		if got.offsets != want.OffsetsSection || got.values != want.ValuesSection {
+		if got.Offsets != want.OffsetsSection || got.Values != want.ValuesSection {
 			t.Fatalf("col %q offsets/values mismatch", want.Name)
 		}
-		if got.hasDictionary != (want.Dictionary && want.DictionarySection != (typedcolumn.ColumnPartLayoutContractSection{})) {
-			t.Fatalf("col %q hasDictionary=%v want %v", want.Name, got.hasDictionary, want.Dictionary)
+		if got.HasDictionary != (want.Dictionary && want.DictionarySection != (typedcolumn.ColumnPartLayoutContractSection{})) {
+			t.Fatalf("col %q hasDictionary=%v want %v", want.Name, got.HasDictionary, want.Dictionary)
 		}
-		if got.hasDictionary && got.dictionary != want.DictionarySection {
-			t.Fatalf("col %q dict section=%+v want %+v", want.Name, got.dictionary, want.DictionarySection)
+		if got.HasDictionary && got.Dictionary != want.DictionarySection {
+			t.Fatalf("col %q dict section=%+v want %+v", want.Name, got.Dictionary, want.DictionarySection)
 		}
 	}
 
-	// Legacy v2 contract parity: strip the 20-byte DictionaryIndexHeader and set version=2.
+	// Legacy v2 contract parity: strip v3/v4 header extensions, zero block PayloadCRC32 slots, and set version=2.
 	v2ContractBytes := dictContractV3DowngradeContractBytesToV2(t, contractBytes)
 	fullV2, err := typedcolumn.DecodeColumnPartLayoutContract(v2ContractBytes)
 	if err != nil {
@@ -244,7 +253,7 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseColumnPartLayoutChecksumsFast(v2): %v", err)
 	}
-	if fastV2.version != 2 || fullV2.Version != 2 || fastV2.hasDictIndexHeader || fastV2.descriptor != fullV2.Descriptor || len(fastV2.columns) != len(fullV2.Columns) {
+	if fastV2.Version != 2 || fullV2.Version != 2 || fastV2.HasDictIndexHeader || fastV2.HasColumnStats || fastV2.HasDictLengths || fastV2.Descriptor != fullV2.Descriptor || len(fastV2.Columns) != len(fullV2.Columns) {
 		t.Fatalf("v2 parity mismatch: fast=%+v full.Version=%d", fastV2, fullV2.Version)
 	}
 
@@ -1007,21 +1016,60 @@ func BenchmarkColdMetadataAgg_WideTable(b *testing.B) {
 	b.ReportMetric(float64(totalFullCRC+totalSecCRC)/float64(b.N), "crc-bytes/op")
 }
 
-func dictContractV3DowngradeContractBytesToV2(t *testing.T, v3Bytes []byte) []byte {
+func dictContractV3DowngradeContractBytesToV2(t *testing.T, contractBytes []byte) []byte {
 	t.Helper()
-	if len(v3Bytes) < columnPartLayoutContractV3HeaderBytes {
-		t.Fatalf("v3 contract bytes too short: %d", len(v3Bytes))
+	const (
+		v3HeaderBytes = 80
+		v4ExtraBytes  = 60 // ColumnStats(20) + DictLengths(20) + DictLengthsIndex(20)
+		sectionBytes  = 20
+		scalarBytes   = 76
+		blockBytes    = 88
+	)
+	if len(contractBytes) < v3HeaderBytes {
+		t.Fatalf("contract bytes too short: %d", len(contractBytes))
 	}
-	auxCount := binary.LittleEndian.Uint32(v3Bytes[72:76])
+	version := binary.LittleEndian.Uint16(contractBytes[0:2])
+	auxCount := binary.LittleEndian.Uint32(contractBytes[72:76])
 	off := 76
 	for i := uint32(0); i < auxCount; i++ {
-		nameLen := int(binary.LittleEndian.Uint32(v3Bytes[off : off+4]))
-		off += 4 + nameLen + columnPartLayoutContractSectionBytes
+		nameLen := int(binary.LittleEndian.Uint32(contractBytes[off : off+4]))
+		off += 4 + nameLen + sectionBytes
 	}
-	out := make([]byte, 0, 52+len(v3Bytes)-off)
-	out = append(out, v3Bytes[:52]...)
-	out = append(out, v3Bytes[off:]...)
+	if version >= typedcolumn.ColumnPartLayoutContractVersionV4 {
+		off += v4ExtraBytes
+	}
+	out := make([]byte, 0, 52+len(contractBytes)-off)
+	out = append(out, contractBytes[:52]...)
+	out = append(out, contractBytes[off:]...)
 	binary.LittleEndian.PutUint16(out[0:2], 2)
+	if version >= typedcolumn.ColumnPartLayoutContractVersionV4 {
+		// Legacy v2 requires each block's reserved u32 slot [36:40] (repurposed
+		// as PayloadCRC32 in v4) to be zero.
+		pos := 52
+		colCount := binary.LittleEndian.Uint32(out[pos : pos+4])
+		pos += 4
+		for i := uint32(0); i < colCount; i++ {
+			nameLen := int(binary.LittleEndian.Uint32(out[pos : pos+4]))
+			pos += 4 + nameLen
+			ltLen := int(binary.LittleEndian.Uint32(out[pos : pos+4]))
+			pos += 4 + ltLen
+			enc := typedcolumn.Encoding(binary.LittleEndian.Uint16(out[pos+2 : pos+4]))
+			pos += 20 + sectionBytes
+			if enc == typedcolumn.EncodingRawUint32OffsetsList || enc == typedcolumn.EncodingRawBytesOffsets {
+				pos += 2*sectionBytes + 16
+			}
+			pos += scalarBytes + sectionBytes
+			collLen := int(binary.LittleEndian.Uint32(out[pos : pos+4]))
+			pos += 4 + collLen
+			blockCount := binary.LittleEndian.Uint32(out[pos : pos+4])
+			pos += 4
+			for b := uint32(0); b < blockCount; b++ {
+				bOff := pos + int(b)*blockBytes
+				binary.LittleEndian.PutUint32(out[bOff+36:bOff+40], 0)
+			}
+			pos += int(blockCount) * blockBytes
+		}
+	}
 	return out
 }
 
@@ -1374,41 +1422,35 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		pview := columnPhysicalAssetProjectedView{raw: img.Bytes, sectionScoped: true}
 
 		cloneLC := func() *columnPartLayoutChecksums {
-			cols := make(map[string]columnPartColumnLayoutChecksums, len(baseLC.columns))
-			for k, v := range baseLC.columns {
+			cols := make(map[string]typedcolumn.ColumnPartLayoutContractFastColumn, len(baseLC.Columns))
+			for k, v := range baseLC.Columns {
 				cols[k] = v
 			}
-			aux := make(map[string]typedcolumn.ColumnPartLayoutContractSection, len(baseLC.auxDictionaries))
-			for k, v := range baseLC.auxDictionaries {
+			aux := make(map[string]typedcolumn.ColumnPartLayoutContractSection, len(baseLC.AuxDictionaries))
+			for k, v := range baseLC.AuxDictionaries {
 				aux[k] = v
 			}
+			cp := *baseLC.ColumnPartLayoutContractFast
+			cp.AuxDictionaries = aux
+			cp.Columns = cols
 			return &columnPartLayoutChecksums{
-				version:            baseLC.version,
-				partID:             baseLC.partID,
-				rows:               baseLC.rows,
-				imageVersion:       baseLC.imageVersion,
-				manifestBytes:      baseLC.manifestBytes,
-				descriptor:         baseLC.descriptor,
-				dictIndexHeader:    baseLC.dictIndexHeader,
-				hasDictIndexHeader: baseLC.hasDictIndexHeader,
-				auxDictionaries:    aux,
-				columns:            cols,
+				ColumnPartLayoutContractFast: &cp,
 			}
 		}
 
 		// 1. Shortened dictIndexHeader.Length (with recomputed CRC matching the
 		// truncated prefix) MUST fail closed because it doesn't cover the full v2 index table.
 		shortHdrLC := cloneLC()
-		shortHdrLC.dictIndexHeader.Length -= 8
-		shortHdrLC.dictIndexHeader.Checksum = crc.Checksum(img.Bytes[shortHdrLC.dictIndexHeader.Offset : shortHdrLC.dictIndexHeader.Offset+shortHdrLC.dictIndexHeader.Length])
+		shortHdrLC.DictionaryIndexHeader.Length -= 8
+		shortHdrLC.DictionaryIndexHeader.Checksum = crc.Checksum(img.Bytes[shortHdrLC.DictionaryIndexHeader.Offset : shortHdrLC.DictionaryIndexHeader.Offset+shortHdrLC.DictionaryIndexHeader.Length])
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, shortHdrLC, []string{"small_tag"}); err == nil {
 			t.Fatalf("expected error on shortened dictIndexHeader.Length")
 		}
 		// Lengthened dictIndexHeader.Length (with recomputed CRC over extra payload bytes) MUST also fail closed.
 		longHdrLC := cloneLC()
-		longHdrLC.dictIndexHeader.Length += 4
-		longHdrLC.dictIndexHeader.Checksum = crc.Checksum(img.Bytes[longHdrLC.dictIndexHeader.Offset : longHdrLC.dictIndexHeader.Offset+longHdrLC.dictIndexHeader.Length])
+		longHdrLC.DictionaryIndexHeader.Length += 4
+		longHdrLC.DictionaryIndexHeader.Checksum = crc.Checksum(img.Bytes[longHdrLC.DictionaryIndexHeader.Offset : longHdrLC.DictionaryIndexHeader.Offset+longHdrLC.DictionaryIndexHeader.Length])
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, longHdrLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "does not match parsed table end") {
 			t.Fatalf("lengthened dictIndexHeader err=%v want table end mismatch", err)
@@ -1417,10 +1459,10 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		// 2. Column contract DictionarySection redirected to a DIFFERENT payload sub-range
 		// (e.g., small_tag_2's valid block + valid CRC!) MUST fail closed because contract disagrees with v2 index!
 		wrongRangeLC := cloneLC()
-		smallTag := wrongRangeLC.columns["small_tag"]
-		smallTag2 := wrongRangeLC.columns["small_tag_2"]
-		smallTag.dictionary = smallTag2.dictionary
-		wrongRangeLC.columns["small_tag"] = smallTag
+		smallTag := wrongRangeLC.Columns["small_tag"]
+		smallTag2 := wrongRangeLC.Columns["small_tag_2"]
+		smallTag.Dictionary = smallTag2.Dictionary
+		wrongRangeLC.Columns["small_tag"] = smallTag
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, wrongRangeLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "do not match verified v2 index") {
 			t.Fatalf("contract/index range mismatch (section) err=%v want verified v2 index mismatch", err)
@@ -1432,10 +1474,10 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 
 		// 3. Omitting a consumed physical column's dictionary contract record MUST fail closed!
 		missingColLC := cloneLC()
-		st := missingColLC.columns["small_tag"]
-		st.hasDictionary = false
-		st.dictionary = typedcolumn.ColumnPartLayoutContractSection{}
-		missingColLC.columns["small_tag"] = st
+		st := missingColLC.Columns["small_tag"]
+		st.HasDictionary = false
+		st.Dictionary = typedcolumn.ColumnPartLayoutContractSection{}
+		missingColLC.Columns["small_tag"] = st
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 		if err := verifyColumnPartDictionarySectionIfCompact(&rc, ref, pview, img, nil, missingColLC, []string{"small_tag"}); err == nil || !strings.Contains(err.Error(), "missing from layout contract") {
 			t.Fatalf("missing physical column dict contract err=%v want missing from layout contract", err)
@@ -1443,7 +1485,7 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 
 		// 4. Omitting __treedb_adapter_metadata from AuxDictionaries while present in v2 index MUST fail closed!
 		missingMetaLC := cloneLC()
-		delete(missingMetaLC.auxDictionaries, typedColumnAdapterMetadataDictionary)
+		delete(missingMetaLC.AuxDictionaries, typedColumnAdapterMetadataDictionary)
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, missingMetaLC, map[string]typedColumnAdapterDictionaryMode{"small_tag": {Forward: true}}); err == nil || !strings.Contains(err.Error(), "missing from layout contract") {
 			t.Fatalf("missing adapter metadata aux dict contract err=%v want missing from layout contract", err)
@@ -1464,16 +1506,18 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 			Checksum: crc.Checksum(img.Bytes[dictSec.Offset : dictSec.Offset+dictSec.Length]),
 		}
 		legacyLC := &columnPartLayoutChecksums{
-			version:            2,
-			partID:             contract.PartID,
-			rows:               contract.Rows,
-			imageVersion:       contract.ImageVersion,
-			manifestBytes:      contract.ManifestBytes,
-			descriptor:         contract.Descriptor,
-			hasDictIndexHeader: false,
-			columns: map[string]columnPartColumnLayoutChecksums{
-				"small_tag":   {dictionary: fullDictSec, hasDictionary: true},
-				"large_url_0": {dictionary: fullDictSec, hasDictionary: true},
+			ColumnPartLayoutContractFast: &typedcolumn.ColumnPartLayoutContractFast{
+				Version:            2,
+				PartID:             contract.PartID,
+				Rows:               contract.Rows,
+				ImageVersion:       contract.ImageVersion,
+				ManifestBytes:      contract.ManifestBytes,
+				Descriptor:         contract.Descriptor,
+				HasDictIndexHeader: false,
+				Columns: map[string]typedcolumn.ColumnPartLayoutContractFastColumn{
+					"small_tag":   {Dictionary: fullDictSec, HasDictionary: true},
+					"large_url_0": {Dictionary: fullDictSec, HasDictionary: true},
+				},
 			},
 		}
 		rc := columnPhysicalAssetReadCache{rootDir: d.ColumnAssetRootDir()}
@@ -1545,7 +1589,7 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
 		}
-		auxSec, ok := lc.auxDictionaries[""]
+		auxSec, ok := lc.AuxDictionaries[""]
 		if !ok || auxSec.Length <= 0 {
 			t.Fatalf("expected fast-parsed aux dictionary entry for empty name, got ok=%v sec=%+v", ok, auxSec)
 		}

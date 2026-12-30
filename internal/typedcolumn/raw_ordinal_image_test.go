@@ -577,8 +577,8 @@ func TestRawOrdinalColumnPartImageLayoutContractV3HeaderBoundParity(t *testing.T
 			if err != nil {
 				t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
 			}
-			if cert.Contract.Version != ColumnPartLayoutContractVersion {
-				t.Fatalf("contract version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersion)
+			if cert.Contract.Version != ColumnPartLayoutContractVersionV4 {
+				t.Fatalf("contract version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersionV4)
 			}
 		})
 	}

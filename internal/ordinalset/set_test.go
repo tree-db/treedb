@@ -1864,4 +1864,48 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 	if uCross.Kind() != KindAll || uCross.Count() != (uint64(1)<<32)+64 {
 		t.Fatalf("uCross kind=%v count=%d want KindAll/%d", uCross.Kind(), uCross.Count(), (uint64(1)<<32)+64)
 	}
+
+	// Duplicate Add into existing range-backed containers must not charge 8 KiB
+	// bitmap promotions or latch ErrOrdinalSetMemoryLimit.
+	var bDup Builder
+	bDup.AddRange(0, uint64(1)<<31)
+	for c := uint64(0); c < (uint64(1)<<31)>>16; c++ {
+		bDup.Add(c << 16)
+	}
+	sDup, err := bDup.Build()
+	if err != nil {
+		t.Fatalf("duplicate Add after AddRange failed: %v", err)
+	}
+	ReleaseSet(sDup)
+
+	// AndNot clipping exact-256 and 257-value suffixes after a large prefix
+	// must stay exact without losing the seek position.
+	for _, tailLen := range []uint64{256, 257} {
+		const prefixHi = uint64(1) << 26
+		allBig, err := FromRange(0, prefixHi)
+		if err != nil {
+			t.Fatalf("FromRange allBig: %v", err)
+		}
+		clipped := AndNot(nil, allBig, All(prefixHi-tailLen))
+		ReleaseSet(allBig)
+		if clipped.Count() != tailLen {
+			ReleaseSet(clipped)
+			t.Fatalf("tailLen=%d count=%d want %d", tailLen, clipped.Count(), tailLen)
+		}
+		ReleaseSet(clipped)
+	}
+
+	// OrAll with a covering All(maxAll) and a bitmap whose covered prefix is
+	// large must skip the covered prefix and produce the exact extended All.
+	const covMax = uint64(1) << 26
+	withTail, err := FromRange(0, covMax+3)
+	if err != nil {
+		t.Fatalf("FromRange withTail: %v", err)
+	}
+	defer ReleaseSet(withTail)
+	uSkip := OrAll(nil, All(covMax), withTail, All(1))
+	defer ReleaseSet(uSkip)
+	if uSkip.Kind() != KindAll || uSkip.Count() != covMax+3 {
+		t.Fatalf("uSkip kind=%v count=%d want KindAll/%d", uSkip.Kind(), uSkip.Count(), covMax+3)
+	}
 }

@@ -904,11 +904,22 @@ func (b *Builder) addPromoted(ord uint64) {
 }
 
 func (b *Builder) addPromotedErr(ord uint64) error {
+	hi := uint32(ord >> 32)
+	var existing *goaring.Builder
+	if hi == 0 && b.hasEpoch0 {
+		existing = &b.b0
+	} else if hi != 0 && b.epochs != nil {
+		existing = b.epochs[hi]
+	}
+	// Avoid charging an 8 KiB bitset promotion for duplicates already present
+	// in the epoch builder (goaring.Builder.Contains is non-mutating).
+	if existing != nil && existing.Contains(uint32(ord)) {
+		return nil
+	}
 	cid := ord >> 16
 	if !b.chargeContainerSpan(cid, cid+1, estBuilderBytesPerPoint, false, false, false) {
 		return ErrOrdinalSetMemoryLimit
 	}
-	hi := uint32(ord >> 32)
 	eb, err := b.epochBuilder(hi)
 	if err != nil {
 		return err
@@ -1985,9 +1996,53 @@ func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, e
 			return nil, nil
 		}
 		if n == len(buf) {
-			// Large suffix (>= 256 values): preserve compressed run traversal
-			// via src.Ranges() rather than expanding billions of ordinals.
-			clipViaRanges(lo)
+			// Check whether the suffix actually extends beyond the 256-value
+			// probe before doing a compressed range intersection. This avoids
+			// rescanning discarded prefixes for exact-256 suffixes and avoids
+			// expanding billions of ordinals for large suffixes.
+			var runLo, runHi uint64
+			for i := 0; i < n; i++ {
+				v := uint64(buf[i])
+				if v >= hiExcl {
+					break
+				}
+				if runHi == 0 {
+					runLo, runHi = v, v+1
+				} else if v == runHi {
+					runHi++
+				} else {
+					if !addRange(runLo, runHi) {
+						runLo, runHi = 0, 0
+						break
+					}
+					runLo, runHi = v, v+1
+				}
+			}
+			if firstErr == nil && runLo < runHi {
+				_ = addRange(runLo, runHi)
+			}
+			if firstErr == nil && uint64(buf[n-1]) < hiExcl-1 {
+				if nextV, more := cur.Next(); more && uint64(nextV) < hiExcl {
+					mb := acquireBuilder()
+					mb.AddRange(uint64(nextV), hiExcl)
+					mask := acquireBitmap()
+					mb.Bitmap(mask)
+					tail := acquireBitmap()
+					goaring.And(tail, src, mask)
+					releaseBitmap(mask)
+					releaseBuilder(mb, 0, 0, false)
+					if tail.MemSize() < 0 || uint64(tail.MemSize()) > maxTotalMaterializedBytes {
+						firstErr = ErrOrdinalSetMemoryLimit
+					} else {
+						for rLo, rHi := range tail.Ranges() {
+							if !addRange(rLo, rHi) {
+								break
+							}
+						}
+					}
+					releaseBitmap(tail)
+				}
+			}
 		} else {
 			var runLo, runHi uint64
 			for i := 0; i < n; i++ {
@@ -2664,21 +2719,31 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		// iter.Pull2 so dense runs extend in O(runs log K) with zero
 		// per-ordinal iteration and zero Rank() prefix rescans.
 		type tailEntry struct {
-			lo, hi uint64 // inclusive [lo, hi]
-			s      *Set
-			smallI int
-			epI    int
-			pull   func() (uint64, uint64, bool)
-			stop   func()
+			lo, hi  uint64 // inclusive [lo, hi]
+			s       *Set
+			smallI  int
+			epI     int
+			pull    func() (uint64, uint64, bool)
+			stop    func()
+			clipped *goaring.Bitmap
 		}
 		var heapBuf [16]tailEntry
 		h := heapBuf[:0]
+		var tailClipErr error
+		stopEntry := func(e *tailEntry) {
+			if e.stop != nil {
+				e.stop()
+				e.stop = nil
+				e.pull = nil
+			}
+			if e.clipped != nil {
+				releaseBitmap(e.clipped)
+				e.clipped = nil
+			}
+		}
 		stopAll := func() {
 			for i := range h {
-				if h[i].stop != nil {
-					h[i].stop()
-					h[i].stop = nil
-				}
+				stopEntry(&h[i])
 			}
 		}
 		nextRange := func(e *tailEntry, minLo uint64) bool {
@@ -2696,13 +2761,31 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 				return false
 			case KindRoaring32:
 				if e.pull == nil {
-					e.pull, e.stop = iter.Pull2(e.s.epoch0.Ranges())
+					src := e.s.epoch0
+					if minLo > 0 {
+						if minLo > uint64(math.MaxUint32) {
+							return false
+						}
+						clipped, err := clipBitmapRange(src, minLo, uint64(1)<<32)
+						if err != nil {
+							tailClipErr = err
+							return false
+						}
+						if clipped == nil || clipped.IsEmpty() {
+							if clipped != nil {
+								releaseBitmap(clipped)
+							}
+							return false
+						}
+						e.clipped = clipped
+						src = clipped
+					}
+					e.pull, e.stop = iter.Pull2(src.Ranges())
 				}
 				for {
 					rLo, rHi, ok := e.pull()
 					if !ok {
-						e.stop()
-						e.stop = nil
+						stopEntry(e)
 						return false
 					}
 					if rHi <= minLo {
@@ -2720,23 +2803,34 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 					base := uint64(ep.hi32) << 32
 					epMax := base + uint64(math.MaxUint32)
 					if epMax < minLo {
-						if e.stop != nil {
-							e.stop()
-							e.stop = nil
-							e.pull = nil
-						}
+						stopEntry(e)
 						e.epI++
 						continue
 					}
 					if e.pull == nil {
-						e.pull, e.stop = iter.Pull2(ep.bm.Ranges())
+						src := ep.bm
+						if minLo > base {
+							clipped, err := clipBitmapRange(src, minLo-base, uint64(1)<<32)
+							if err != nil {
+								tailClipErr = err
+								return false
+							}
+							if clipped == nil || clipped.IsEmpty() {
+								if clipped != nil {
+									releaseBitmap(clipped)
+								}
+								e.epI++
+								continue
+							}
+							e.clipped = clipped
+							src = clipped
+						}
+						e.pull, e.stop = iter.Pull2(src.Ranges())
 					}
 					for {
 						rLo, rHi, ok := e.pull()
 						if !ok {
-							e.stop()
-							e.stop = nil
-							e.pull = nil
+							stopEntry(e)
 							e.epI++
 							break
 						}
@@ -2786,19 +2880,24 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 			ent := tailEntry{s: s}
 			if nextRange(&ent, maxAll) {
 				h = append(h, ent)
+			} else if tailClipErr != nil {
+				stopEntry(&ent)
+				break
 			}
 		}
 		for i := len(h)/2 - 1; i >= 0; i-- {
 			siftDown(i)
 		}
-		allCovered := true
-		for len(h) > 0 {
+		allCovered := tailClipErr == nil
+		for allCovered && len(h) > 0 {
 			top := &h[0]
 			if top.hi < maxAll {
 				if !nextRange(top, maxAll) {
-					if top.stop != nil {
-						top.stop()
+					if tailClipErr != nil {
+						allCovered = false
+						break
 					}
+					stopEntry(top)
 					last := len(h) - 1
 					h[0] = h[last]
 					h = h[:last]
@@ -2821,9 +2920,11 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 			}
 			maxAll = top.hi + 1
 			if !nextRange(top, maxAll) {
-				if top.stop != nil {
-					top.stop()
+				if tailClipErr != nil {
+					allCovered = false
+					break
 				}
+				stopEntry(top)
 				last := len(h) - 1
 				h[0] = h[last]
 				h = h[:last]

@@ -859,6 +859,8 @@ func TestAutoCodecLargeDictFullSectionReadAmpAndOver8MiB(t *testing.T) {
 			opts AutoCodecOptions
 		}{
 			{"balanced_profile", AutoCodecOptions{Profile: AutoCodecBalanced}},
+			{"balance_profile_balanced", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced}},
+			{"balance_profile_balanced_prefer_fast", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalancedPreferFast}},
 			{"goal_balanced_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}},
 			{"goal_auto_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalAuto, Tier: compresspolicy.TierGen1ColumnL1}},
 		} {
@@ -891,7 +893,10 @@ func TestAutoCodecLargeDictFullSectionReadAmpAndOver8MiB(t *testing.T) {
 		}{
 			{"max_read_amp_2", AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 2.0}, "read_amp_ceiling"},
 			{"max_read_amp_4", AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 4.0}, "read_amp_ceiling"},
-			{"balance_profile_balanced", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced}, "read_amp_ceiling"},
+			{"balance_balanced_explicit_max_read_amp_4", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced, MaxReadAmpFactor: 4.0}, "read_amp_ceiling"},
+			{"balance_balanced_prefer_fast_explicit_max_read_amp_4", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalancedPreferFast, MaxReadAmpFactor: 4.0}, "read_amp_ceiling"},
+			{"balance_profile_fastest_prefer_speed", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceFastestPreferSpeed}, "read_amp_ceiling"},
+			{"balance_profile_read_latency", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceReadLatency}, "block_exceeds_minlz_limit"},
 			{"goal_write_speed_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalWriteSpeed, Tier: compresspolicy.TierGen1ColumnL1}, "read_amp_ceiling"},
 			{"goal_read_latency", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalReadLatency, Tier: compresspolicy.TierGen1ColumnL1}, "block_exceeds_minlz_limit"},
 			{"profile_speed", AutoCodecOptions{Profile: AutoCodecSpeed}, "block_exceeds_minlz_limit"},
@@ -906,6 +911,221 @@ func TestAutoCodecLargeDictFullSectionReadAmpAndOver8MiB(t *testing.T) {
 			}
 			if len(out) != len(over8M) {
 				t.Fatalf("%s raw output len=%d want %d", tc.name, len(out), len(over8M))
+			}
+		}
+	})
+
+	// 2b. End-to-end ColumnPartImage >8 MiB dictionary under explicit
+	// BalanceBalanced / BalanceBalancedPreferFast selects ZSTD (never Raw)
+	// across Dense/FrontCoded/FSST candidates and round-trips bit-for-bit,
+	// while explicit MaxReadAmpFactor / ReadLatency / FastestPreferSpeed still
+	// reject ZSTD fail-closed.
+	t.Run("over_8mib_part_image_balanced_profiles_select_zstd_and_roundtrip", func(t *testing.T) {
+		const numEntries = 180_000
+		over8MVals := make([]string, numEntries)
+		var totalStr uint64
+		for i := 0; i < numEntries; i++ {
+			// Construct structured URLs whose unique suffix keeps even
+			// FrontCoded and FSST raw payloads > 8 MiB while remaining highly
+			// compressible under ZSTD.
+			s := fmt.Sprintf("https://shard%02d.example.org/catalog/tenant-%03d/item-%06d/detail?region=us-west-%d&category=cat_%02d&fmt=json&v=%04d",
+				i%16, i%256, i, i%4, i%32, i%1024)
+			over8MVals[i] = s
+			totalStr += uint64(len(s))
+		}
+		sort.Strings(over8MVals)
+		denseRaw, _ := encodeDenseDictBlockForTest(over8MVals)
+		if len(denseRaw) <= minlz.MaxBlockSize {
+			t.Fatalf("denseRaw len=%d want > %d", len(denseRaw), minlz.MaxBlockSize)
+		}
+		frontRaw, frontOK := encodeFrontCodedDictionaryBlock(nil, over8MVals, totalStr, 0)
+		if !frontOK || len(frontRaw) <= minlz.MaxBlockSize {
+			t.Fatalf("frontRaw ok=%v len=%d want > %d", frontOK, len(frontRaw), minlz.MaxBlockSize)
+		}
+
+		part, dicts := buildW16CDictTestPart(t, map[string][]string{
+			"over8m_uri": over8MVals,
+		})
+
+		for _, tc := range []struct {
+			name string
+			opts AutoCodecOptions
+		}{
+			{"balance_balanced", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced}},
+			{"balance_balanced_prefer_fast", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalancedPreferFast}},
+		} {
+			img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+				Dictionaries:              dicts,
+				SectionAutoCodec:          true,
+				SectionAutoCodecOptions:   tc.opts,
+				PerColumnDictionaryBlocks: true,
+				AllowFSSTDictionaries:     true,
+			})
+			if err != nil {
+				t.Fatalf("%s BuildColumnPartImage: %v", tc.name, err)
+			}
+			parsed, err := ParseColumnPartImage(img.Bytes)
+			if err != nil {
+				t.Fatalf("%s ParseColumnPartImage: %v", tc.name, err)
+			}
+			entries := i4PerColDictParseTable(t, parsed)
+			if len(entries) != 1 || entries[0].name != "over8m_uri" {
+				t.Fatalf("%s unexpected dict entries: %+v", tc.name, entries)
+			}
+			e := entries[0]
+			if e.codec != CompressionZSTD {
+				t.Fatalf("%s >8MiB part image dict got codec=%s (raw=%d compressed=%d flags=%#x), want zstd", tc.name, e.codec, e.rawLen, e.compressedLen, e.flags)
+			}
+			if e.compressedLen >= e.rawLen/2 {
+				t.Fatalf("%s >8MiB part image dict compressed=%d not significantly compressed vs raw=%d", tc.name, e.compressedLen, e.rawLen)
+			}
+
+			decoded, err := parsed.DictionariesForModes(map[string]DictionaryDecodeMode{
+				"over8m_uri": {FlatValuesByCode: true, SkipUTF8Validation: true},
+			})
+			if err != nil {
+				t.Fatalf("%s DictionariesForModes: %v", tc.name, err)
+			}
+			fd := decoded.FlatValuesByCode["over8m_uri"]
+			if fd.Len() != len(over8MVals) {
+				t.Fatalf("%s decoded len=%d want %d", tc.name, fd.Len(), len(over8MVals))
+			}
+			for i, want := range over8MVals {
+				if got := string(fd.Arena[fd.Offsets[i]:fd.Offsets[i+1]]); got != want {
+					t.Fatalf("%s decoded[%d]=%q want %q", tc.name, i, got, want)
+				}
+			}
+		}
+
+		// Explicit strict caps / latency / speed profiles remain fail-closed
+		// (must NOT admit ZSTD on >8 MiB blocks).
+		for _, tc := range []struct {
+			name string
+			opts AutoCodecOptions
+		}{
+			{"explicit_max_read_amp_4", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced, MaxReadAmpFactor: 4.0}},
+			{"balance_read_latency", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceReadLatency}},
+			{"balance_fastest_prefer_speed", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceFastestPreferSpeed}},
+			{"goal_read_latency", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalReadLatency, Tier: compresspolicy.TierGen1ColumnL1}},
+		} {
+			img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+				Dictionaries:              dicts,
+				SectionAutoCodec:          true,
+				SectionAutoCodecOptions:   tc.opts,
+				PerColumnDictionaryBlocks: true,
+			})
+			if err != nil {
+				t.Fatalf("%s BuildColumnPartImage: %v", tc.name, err)
+			}
+			parsed, err := ParseColumnPartImage(img.Bytes)
+			if err != nil {
+				t.Fatalf("%s ParseColumnPartImage: %v", tc.name, err)
+			}
+			entries := i4PerColDictParseTable(t, parsed)
+			if len(entries) != 1 || entries[0].codec != CompressionNone {
+				t.Fatalf("%s strict cap >8MiB dict got entries=%+v, want codec=none (ZSTD rejected fail-closed)", tc.name, entries)
+			}
+		}
+	})
+
+	// 2c. Direct unit verification of finalizeColumnarRawVsZSTD and
+	// competeDictCandidateSubset on >8 MiB payloads under BalanceBalanced,
+	// BalanceBalancedPreferFast, and fail-closed strict caps.
+	t.Run("over_8mib_finalize_and_compete_dict_subset_parity", func(t *testing.T) {
+		over8MLen := minlz.MaxBlockSize + (1 << 20) // 9 MiB
+		over8MRaw := make([]byte, over8MLen)
+		zOut := make([]byte, over8MLen/4) // 75% savings
+
+		for _, prof := range []compresspolicy.BalanceProfile{
+			compresspolicy.BalanceBalanced,
+			compresspolicy.BalanceBalancedPreferFast,
+		} {
+			intent := compresspolicy.Intent{
+				Goal:           compresspolicy.GoalBalanced,
+				Tier:           compresspolicy.TierGen1ColumnL1,
+				BalanceProfile: prof,
+			}
+			lim := compresspolicy.CompetitionLimits{MinCompressibilitySave: DefaultAutoCodecMinSavingsRatio}
+			c, _, dec, err := finalizeColumnarRawVsZSTD(over8MRaw, zOut, intent, compresspolicy.ColumnarClassLargeDictionary, compresspolicy.ZSTDLevelDefault, lim)
+			if err != nil {
+				t.Fatalf("finalize(%s >8MiB): %v", prof, err)
+			}
+			if c != CompressionZSTD || dec.ActualCodec != "zstd_default" {
+				t.Fatalf("finalize(%s >8MiB) got codec=%s dec=%+v, want zstd_default", prof, c, dec)
+			}
+
+			// Explicit lim.MaxReadAmpFactor=4.0 rejects ZSTD fail-closed.
+			cLim, _, _, err := finalizeColumnarRawVsZSTD(over8MRaw, zOut, intent, compresspolicy.ColumnarClassLargeDictionary, compresspolicy.ZSTDLevelDefault, compresspolicy.CompetitionLimits{
+				MinCompressibilitySave: DefaultAutoCodecMinSavingsRatio,
+				MaxReadAmpFactor:       4.0,
+			})
+			if err != nil {
+				t.Fatalf("finalize(%s lim=4.0): %v", prof, err)
+			}
+			if cLim != CompressionNone {
+				t.Fatalf("finalize(%s lim=4.0) got codec=%s, want none", prof, cLim)
+			}
+
+			// Explicit intent.ObjectiveOverrides.MaxReadAmpFactor=4.0 rejects ZSTD fail-closed.
+			strictIntent := intent
+			strictIntent.ObjectiveOverrides.MaxReadAmpFactor = 4.0
+			cOv, _, _, err := finalizeColumnarRawVsZSTD(over8MRaw, zOut, strictIntent, compresspolicy.ColumnarClassLargeDictionary, compresspolicy.ZSTDLevelDefault, lim)
+			if err != nil {
+				t.Fatalf("finalize(%s ov=4.0): %v", prof, err)
+			}
+			if cOv != CompressionNone {
+				t.Fatalf("finalize(%s ov=4.0) got codec=%s, want none", prof, cOv)
+			}
+
+			// competeDictCandidateSubset must NOT exclude >8 MiB ZSTD candidates
+			// and must pick the better FrontCoded+ZSTD candidate over Dense+ZSTD.
+			cands := []dictCandidateSpec{
+				{rep: dictRepDense, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: over8MLen / 3, rawLen: over8MLen},
+				{rep: dictRepFrontCoded, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: over8MLen / 6, rawLen: over8MLen - (512 << 10)},
+			}
+			win, ok := competeDictCandidateSubset(over8MLen, cands, []int{0, 1}, intent, compresspolicy.CompetitionLimits{})
+			if !ok || win != 1 {
+				t.Fatalf("competeDictCandidateSubset(%s >8MiB) got (%d, %v), want (1, true)", prof, win, ok)
+			}
+
+			// Same candidates with explicit MaxReadAmpFactor=4.0 reject ZSTD fail-closed.
+			if win, ok := competeDictCandidateSubset(over8MLen, cands, []int{0, 1}, strictIntent, compresspolicy.CompetitionLimits{}); ok || win != -1 {
+				t.Fatalf("competeDictCandidateSubset(%s ov=4.0) got (%d, %v), want (-1, false)", prof, win, ok)
+			}
+			if win, ok := competeDictCandidateSubset(over8MLen, cands, []int{0, 1}, intent, compresspolicy.CompetitionLimits{MaxReadAmpFactor: 4.0}); ok || win != -1 {
+				t.Fatalf("competeDictCandidateSubset(%s lim=4.0) got (%d, %v), want (-1, false)", prof, win, ok)
+			}
+		}
+
+		// <= 8 MiB (512 KiB) ZSTD candidates remain rejected under BalanceBalanced.
+		const under8MLen = 512 << 10
+		balIntent := compresspolicy.Intent{
+			Goal:           compresspolicy.GoalBalanced,
+			Tier:           compresspolicy.TierGen1ColumnL1,
+			BalanceProfile: compresspolicy.BalanceBalanced,
+		}
+		under8MCands := []dictCandidateSpec{
+			{rep: dictRepDense, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: under8MLen / 4, rawLen: under8MLen},
+		}
+		if win, ok := competeDictCandidateSubset(under8MLen, under8MCands, []int{0}, balIntent, compresspolicy.CompetitionLimits{}); ok || win != -1 {
+			t.Fatalf("competeDictCandidateSubset(BalanceBalanced <=8MiB) got (%d, %v), want (-1, false)", win, ok)
+		}
+
+		// Latency and speed profiles remain fail-closed even on >8 MiB blocks.
+		over8MCands := []dictCandidateSpec{
+			{rep: dictRepDense, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: over8MLen / 4, rawLen: over8MLen},
+		}
+		for _, prof := range []compresspolicy.BalanceProfile{
+			compresspolicy.BalanceReadLatency,
+			compresspolicy.BalanceFastestPreferSpeed,
+		} {
+			intent := compresspolicy.Intent{
+				Goal:           compresspolicy.GoalBalanced,
+				Tier:           compresspolicy.TierGen1ColumnL1,
+				BalanceProfile: prof,
+			}
+			if win, ok := competeDictCandidateSubset(over8MLen, over8MCands, []int{0}, intent, compresspolicy.CompetitionLimits{}); ok || win != -1 {
+				t.Fatalf("competeDictCandidateSubset(%s >8MiB) got (%d, %v), want (-1, false)", prof, win, ok)
 			}
 		}
 	})

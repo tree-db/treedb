@@ -4949,6 +4949,7 @@ func TestColumnarLeadingSafeZonePruningWithFallibleResidual(t *testing.T) {
 			"profile_support": "benchmark-relaxed",
 			"columns": [
 				{"name": "id", "path": "id", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "tag", "path": "tag", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
 				{"name": "x", "path": "x", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
 			]
 		}
@@ -4971,9 +4972,9 @@ func TestColumnarLeadingSafeZonePruningWithFallibleResidual(t *testing.T) {
 		for i := 0; i < nRows; i++ {
 			ids[i] = []byte(fmt.Sprintf("r%04d", i))
 			if includeNullID && i == 0 {
-				docs[i] = []byte(fmt.Sprintf(`{"id":null,"x":%d}`, math.MaxInt64))
+				docs[i] = []byte(fmt.Sprintf(`{"id":null,"tag":null,"x":%d}`, math.MaxInt64))
 			} else {
-				docs[i] = []byte(fmt.Sprintf(`{"id":%d,"x":%d}`, 100+i, math.MaxInt64))
+				docs[i] = []byte(fmt.Sprintf(`{"id":%d,"tag":"other-%04d","x":%d}`, 100+i, i, math.MaxInt64))
 			}
 		}
 		if _, err := col.InsertBatch(ids, docs); err != nil {
@@ -5041,5 +5042,49 @@ func TestColumnarLeadingSafeZonePruningWithFallibleResidual(t *testing.T) {
 	}
 	if _, err := cpRev.Execute(context.Background()); err == nil {
 		t.Fatalf("reversed conjunct order `x * x > 0 AND id = 42` must NOT prune; expected overflow error, got nil")
+	}
+
+	// 4. Cold-vs-warm string zone-cache regression: `tag = 'keep' AND x * x > 0`
+	//    on a nullable string column must still prune on both cold and warm runs
+	//    when NullCount==0, and must NOT prune on either cold or warm runs when
+	//    a row has tag=NULL (even after projectedPartNullableZoneCache is warmed).
+	strLeadEq := Eq(Field("tag"), Lit(StringValue("keep")))
+	for run := 0; run < 2; run++ {
+		phase := "cold"
+		if run == 1 {
+			phase = "warm"
+		}
+		cpStrPrune, err := Compile(colNoNull, mgr, QueryPlan{
+			CollectionName: "zone_lead_nonnull",
+			Filter:         And(strLeadEq, fallibleMul),
+			PostProject:    []NamedExpr{{Name: "tag", Expr: Field("tag")}},
+		}, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			MaxScanDocs:   1,
+		})
+		if err != nil {
+			t.Fatalf("Compile string prunable (%s): %v", phase, err)
+		}
+		resStrPrune, err := cpStrPrune.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute string prunable (%s) should prune part (got err=%v)", phase, err)
+		}
+		if len(resStrPrune.Rows) != 0 {
+			t.Fatalf("string prunable (%s) got %d rows, want 0", phase, len(resStrPrune.Rows))
+		}
+
+		cpStrNull, err := Compile(colWithNull, mgr, QueryPlan{
+			CollectionName: "zone_lead_withnull",
+			Filter:         And(strLeadEq, fallibleMul),
+			PostProject:    []NamedExpr{{Name: "tag", Expr: Field("tag")}},
+		}, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+		})
+		if err != nil {
+			t.Fatalf("Compile string null leading (%s): %v", phase, err)
+		}
+		if _, err := cpStrNull.Execute(context.Background()); err == nil {
+			t.Fatalf("NULL leading string value with fallible RHS (%s) must NOT prune; expected overflow error, got nil", phase)
+		}
 	}
 }

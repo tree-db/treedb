@@ -16908,6 +16908,12 @@ func evalStringZoneMatchesMinMax(
 	if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.StrSet) == 0 {
 		return false
 	}
+	// When the caller requires proof that every row evaluates FALSE (never NULL)
+	// before pruning (e.g. a leading SQL AND conjunct ahead of a fallible RHS),
+	// any part containing NULL or missing/default rows must not be pruned.
+	if pred.RequireNoNullsToPrune && (allNull || hasNull) {
+		return true
+	}
 	if nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 		return true
 	}

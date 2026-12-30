@@ -49,6 +49,12 @@ type Config struct {
 	// opened by the server. Values <= 0 use the engine default (64 MiB).
 	MaxMemoryBytes int64
 
+	// MaxConcurrentQueries limits the number of concurrently executing heavy
+	// queries via a FIFO admission semaphore. Values <= 0 disable the cap
+	// (unlimited concurrency). Lightweight healthcheck, session, and
+	// transaction-control statements always bypass the gate.
+	MaxConcurrentQueries int
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -78,6 +84,7 @@ type Server struct {
 	db        *stdsql.DB
 	ownsDB    bool
 	cfg       Config
+	admission *queryAdmissionGate
 	nextPID   atomic.Int32
 	baseCtx   context.Context
 	cancelFn  context.CancelFunc
@@ -134,6 +141,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		db:        db,
 		ownsDB:    ownsDB,
 		cfg:       cfg,
+		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
 		baseCtx:   ctx,
 		cancelFn:  cancel,
 		conns:     make(map[net.Conn]struct{}),
@@ -1234,6 +1242,10 @@ type sessionAdvisoryLockReleaser interface {
 	ReleaseSessionAdvisoryLocks()
 }
 
+type sessionAdvisoryLockInspector interface {
+	HasSessionAdvisoryLocks() bool
+}
+
 type xactAdvisoryLockReleaser interface {
 	ReleaseXactAdvisoryLocks()
 	RollbackXactAdvisoryLocksToTopSavepoint()
@@ -1251,6 +1263,27 @@ func (c *connHandler) hasXactAdvisoryLocks() bool {
 	_ = c.sqlConn.Raw(func(driverConn any) error {
 		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
 			has = r.HasXactAdvisoryLocks()
+		}
+		return nil
+	})
+	return has
+}
+
+func (c *connHandler) hasAnyAdvisoryLocks() bool {
+	if c.directSess != nil {
+		return c.directSess.HasXactAdvisoryLocks() || c.directSess.HasSessionAdvisoryLocks()
+	}
+	if c.sqlConn == nil {
+		return false
+	}
+	has := false
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok && r.HasXactAdvisoryLocks() {
+			has = true
+			return nil
+		}
+		if r, ok := driverConn.(sessionAdvisoryLockInspector); ok && r.HasSessionAdvisoryLocks() {
+			has = true
 		}
 		return nil
 	})
@@ -1632,6 +1665,27 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	return c.flushIfPipelineDrained()
 }
 
+func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
+	// Active explicit or implicit transactions (and sessions holding
+	// transaction- or session-scoped advisory locks) may already hold locks
+	// that another admitted query is waiting on; bypass the admission queue to
+	// avoid lock-vs-permit deadlocks.
+	if c.srv.admission == nil || c.hasAnyTx() || c.hasAnyAdvisoryLocks() || c.txState == 'T' {
+		return nil, nil, nil
+	}
+	if isLightweightAdmissionBypassSQL(sql) {
+		return nil, nil, nil
+	}
+	if rel, err, ok := c.srv.admission.tryAcquire(ctx); ok || err != nil {
+		return rel, err, nil
+	}
+	if err := c.flushBufferedReplies(); err != nil {
+		return nil, nil, err
+	}
+	rel, err := c.srv.admission.acquireBlocking(ctx)
+	return rel, err, nil
+}
+
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
 	// Transaction control statements are handled first (including in 'E' state).
 	if handled, err := c.tryHandleTxnControl(ctx, stmt); handled {
@@ -1641,6 +1695,19 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	// Reject all non-ROLLBACK/COMMIT commands while in failed transaction ('E').
 	if c.txState == 'E' {
 		return ErrInFailedTxn, nil
+	}
+
+	if c.srv.admission != nil {
+		release, aErr, wErr := c.acquireQueryAdmission(ctx, stmt)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if aErr != nil {
+			return aErr, nil
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 
 	c.ensureImplicitAdvScope()
@@ -2277,6 +2344,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.flush()
 		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
+		}
 		if c.hasExplicitTx() {
 			c.txHasExecutedQuery = true
 		}
@@ -2321,6 +2400,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
@@ -2515,6 +2606,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))

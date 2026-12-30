@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -40,18 +41,24 @@ type pgwireCLIOptions struct {
 	defaultCompressionProfile treedb.CompressionBalanceProfile
 	maxFrameBytes             int
 	maxMemoryBytes            int64
+	maxConcurrentQueries      int
 	goMemLimit                int64
 	allowCopyFromFile         bool
 	copyFromRoots             []string
 }
 
 func (o pgwireCLIOptions) serverConfig() pgwire.Config {
+	return o.serverConfigWithLimits(effectivePGWireGoMemLimitBytes(), runtime.GOMAXPROCS(0))
+}
+
+func (o pgwireCLIOptions) serverConfigWithLimits(effectiveGoMemLimitBytes int64, gomaxprocs int) pgwire.Config {
 	return pgwire.Config{
 		DefaultEngine:             o.defaultEngine,
 		DefaultFormat:             o.docFormat,
 		DefaultCompressionProfile: o.defaultCompressionProfile,
 		MaxFrameBytes:             o.maxFrameBytes,
 		MaxMemoryBytes:            o.maxMemoryBytes,
+		MaxConcurrentQueries:      resolvePGWireMaxConcurrentQueries(o.maxConcurrentQueries, effectiveGoMemLimitBytes, o.maxMemoryBytes, gomaxprocs),
 		AllowCopyFromFile:         o.allowCopyFromFile,
 		CopyFromRoots:             o.copyFromRoots,
 	}
@@ -94,6 +101,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	allowCopyFromFile := fs.Bool("allow-copy-from-file", false, "enable server-side COPY <table> FROM '<path_or_glob>' (disabled by default)")
 	copyFromRootsRaw := fs.String("copy-from-roots", "", "comma-separated allowed root directories for COPY FROM file (when empty and -allow-copy-from-file is set, any readable path is permitted)")
 	maxMemoryBytes := fs.Int64("max-memory-bytes", 0, "per-query memory budget in bytes; 0 uses engine default (64 MiB)")
+	maxConcurrentQueries := fs.Int("max-concurrent-queries", 0, "maximum concurrently executing non-lightweight queries; 0 auto-derives from effective GOMEMLIMIT / -max-memory-bytes when -max-memory-bytes > 0 (unlimited otherwise), <0 disables admission cap")
 	verifyColumnAssetsOnOpen := fs.Bool("verify-column-assets-on-open", false, "verify full byte checksums of all column-store .tca assets during startup Open (slow O(DB size); when false, metadata/bounds/file-size are verified at Open and CRC32 checksums are verified on read)")
 	goMemLimit := fs.Int64("go-mem-limit", 0, "soft Go memory limit (GOMEMLIMIT) in bytes; 0 auto-sizes from host/cgroup RAM when GOMEMLIMIT is unset, <0 disables auto SetMemoryLimit")
 
@@ -159,6 +167,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		defaultCompressionProfile: compProfile,
 		maxFrameBytes:             *maxFrameBytes,
 		maxMemoryBytes:            *maxMemoryBytes,
+		maxConcurrentQueries:      *maxConcurrentQueries,
 		goMemLimit:                *goMemLimit,
 		allowCopyFromFile:         *allowCopyFromFile,
 		copyFromRoots:             copyFromRoots,

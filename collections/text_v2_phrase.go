@@ -163,6 +163,13 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 	}
 
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
+	if catalog != nil && catalog.nativeText != nil {
+		prevMaxNorm := catalog.nativeText.servingMaxNormBlocks
+		catalog.nativeText.servingMaxNormBlocks = uint64(cache.maxBlocks)
+		defer func() {
+			catalog.nativeText.servingMaxNormBlocks = prevMaxNorm
+		}()
+	}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	positionScratch := make([]textV2PositionValue, len(scanTerms))
 	posBufs := make([][]uint32, len(scanTerms))

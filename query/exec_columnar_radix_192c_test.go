@@ -1,0 +1,462 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func TestRadix192c_LayoutAndZeroCopySlabScaling(t *testing.T) {
+	radixTestHooks.Store(nil)
+	defer radixTestHooks.Store(nil)
+
+	t.Run("chooseRadixPartitionLayout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			workers   int
+			maxMem    int64
+			wantParts int
+			wantBuf   int
+		}{
+			{"16w_unbounded", 16, 0, 512, 4096},
+			{"48w_unbounded", 48, 0, 512, 4096},
+			{"64w_unbounded", 64, 0, 512, 4096},
+			{"192w_unbounded", 192, 0, 512, 4096},
+			{"16w_4GiB", 16, 4 << 30, 1024, 4096},
+			{"48w_4GiB", 48, 4 << 30, 1024, 4096},
+			{"64w_4GiB", 64, 4 << 30, 512, 4096},
+			{"192w_4GiB", 192, 4 << 30, 512, 4096},
+			{"192w_64GiB", 192, 64 << 30, 512, 4096},
+			// Tight budgets scale against phase1ScatterWorkers(workers) (<= 48),
+			// keeping 64w and 192w identical and bounded by maxMem/4.
+			{"16w_16MiB", 16, 16 << 20, 256, 1024},
+			{"48w_16MiB", 48, 16 << 20, 64, 1024},
+			{"64w_16MiB", 64, 16 << 20, 64, 1024},
+			{"192w_16MiB", 192, 16 << 20, 64, 1024},
+		} {
+			gotParts, gotBuf := chooseRadixPartitionLayout(tc.workers, tc.maxMem)
+			if gotParts != tc.wantParts || gotBuf != tc.wantBuf {
+				t.Errorf("%s: chooseRadixPartitionLayout(%d, %d) = (%d, %d), want (%d, %d)",
+					tc.name, tc.workers, tc.maxMem, gotParts, gotBuf, tc.wantParts, tc.wantBuf)
+			}
+			if tc.maxMem > 0 {
+				p1w := phase1ScatterWorkers(tc.workers)
+				staging := int64(p1w) * int64(gotParts) * int64(gotBuf)
+				if staging > tc.maxMem/4 {
+					t.Errorf("%s: Phase-1 staging=%d exceeds maxMem/4=%d (p1w=%d parts=%d buf=%d)",
+						tc.name, staging, tc.maxMem/4, p1w, gotParts, gotBuf)
+				}
+			}
+		}
+	})
+
+	t.Run("chooseRadixZeroCopyMaxSlabWithReserved_Phase1Capped", func(t *testing.T) {
+		for _, w := range []int{16, 48, 64, 192} {
+			p1w := phase1ScatterWorkers(w)
+			for _, maxMem := range []int64{0, 16 << 20, 512 << 20, 3 << 30, 4 << 30, 64 << 30} {
+				parts, _ := chooseRadixPartitionLayout(w, maxMem)
+				store := newRadixSpillStore(parts, maxMem, "")
+				trigger := store.spillTrigger
+				store.Close()
+
+				reserved := int64(0)
+				if maxMem >= 4096 {
+					// Simulate dictPinCap (maxMem/4) deducted from spillTrigger.
+					reserved = maxMem / 4
+					if trigger > reserved+4096 {
+						trigger -= reserved
+					} else if maxMem/4 >= 1024 {
+						trigger = maxMem / 4
+					}
+				}
+				slab := chooseRadixZeroCopyMaxSlabWithInputs(p1w, parts, maxMem, trigger, reserved, math.MaxInt64)
+				if maxMem > 0 && slab > 0 {
+					worst := trigger + reserved + int64(p1w)*int64(parts)*int64(slab)
+					if worst > maxMem {
+						t.Errorf("w=%d (p1w=%d) parts=%d maxMem=%d: trigger(%d)+reserved(%d)+slabBudget(%d)=%d > maxMem",
+							w, p1w, parts, maxMem, trigger, reserved, int64(p1w)*int64(parts)*int64(slab), worst)
+					}
+				}
+			}
+		}
+
+		// Capping Phase-1 at phase1ScatterWorkers(192)=48 unlocks 8 KiB slabs on
+		// large-budget 512-partition runs (2x larger than 4 KiB under uncapped 192w).
+		p1w192 := phase1ScatterWorkers(192)
+		slab192Cap := chooseRadixZeroCopyMaxSlabWithInputs(p1w192, 512, 64<<30, 56<<30, 0, math.MaxInt64)
+		if slab192Cap < radixMemSlabSmallBytes {
+			t.Fatalf("192c capped (p1w=%d) 512p@64GiB: got slab=%d, want >= %d",
+				p1w192, slab192Cap, radixMemSlabSmallBytes)
+		}
+		slab192Unbounded := chooseRadixZeroCopyMaxSlabWithInputs(p1w192, 512, 0, 0, 0, math.MaxInt64)
+		if slab192Unbounded < radixMemSlabTinyBytes {
+			t.Fatalf("192c capped (p1w=%d) 512p unbounded: got slab=%d, want >= %d",
+				p1w192, slab192Unbounded, radixMemSlabTinyBytes)
+		}
+	})
+}
+
+func openRadix192cMultiPartFixture(tb testing.TB, rows []map[string]any, batchSize int) cb4TestFixture {
+	tb.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, tb.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		tb.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r192_row",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("create r192_row: %v", err)
+	}
+
+	colSpecJSON := `{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "WatchID", "path": "WatchID", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "ClientIP", "path": "ClientIP", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "SearchEngineID", "path": "SearchEngineID", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "IsRefresh", "path": "IsRefresh", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "ResolutionWidth", "path": "ResolutionWidth", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r192_col",
+		Options: colOpts,
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("create r192_col: %v", err)
+	}
+
+	rowCol, err := mgr.OpenCollection("r192_row")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("open r192_row: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("r192_col")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("open r192_col: %v", err)
+	}
+
+	for start := 0; start < len(rows); start += batchSize {
+		end := min(start+batchSize, len(rows))
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			raw, err := json.Marshal(rows[i])
+			if err != nil {
+				tb.Fatalf("marshal row %d: %v", i, err)
+			}
+			ids = append(ids, []byte(fmt.Sprintf("r-%07d", i)))
+			docs = append(docs, raw)
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("insert row batch: %v", err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("insert col batch: %v", err)
+		}
+	}
+
+	return cb4TestFixture{
+		mgr:    mgr,
+		rowCol: rowCol,
+		colCol: colCol,
+		close: func() {
+			_ = mgr.Close()
+			_ = cleanupDB()
+		},
+	}
+}
+
+func TestRadix192c_EndToEndParityAndParallelFlush(t *testing.T) {
+	// 20 parts x 256 rows = 5,120 rows so Phase 1 activates many concurrent
+	// workers (up to phase1ScatterWorkers) and exercises parallel post-Phase-1
+	// localPreAgg + staging/zero-copy flush and Phase 2 fan-in under -race.
+	const totalRows = 5120
+	rows := make([]map[string]any, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		rec := map[string]any{
+			"WatchID":         int64(10000 + (i % 509)),
+			"UserID":          int64(1000 + (i % 97)),
+			"ClientIP":        int64(500 + (i % 43)),
+			"SearchEngineID":  int64(i % 11),
+			"IsRefresh":       int64(i % 3),
+			"ResolutionWidth": int64(800 + (i%6)*160),
+			"SearchPhrase":    fmt.Sprintf("phrase-%d", i%53),
+			"URL":             fmt.Sprintf("https://example.com/path/%d", i%131),
+		}
+		if i%7 == 0 {
+			rec["SearchPhrase"] = ""
+		}
+		if i%23 == 0 {
+			rec["UserID"] = nil
+		}
+		if i%29 == 0 {
+			rec["ClientIP"] = nil
+		}
+		if i%31 == 0 {
+			rec["URL"] = nil
+		}
+		if i%37 == 0 {
+			rec["SearchPhrase"] = nil
+		}
+		if i%19 == 0 {
+			rec["IsRefresh"] = nil
+			rec["ResolutionWidth"] = nil
+		}
+		rows = append(rows, rec)
+	}
+
+	fx := openRadix192cMultiPartFixture(t, rows, 256)
+	defer fx.close()
+
+	cases := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "Q15_Int64_LocalPreAgg",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "UserID", Expr: Field("UserID")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("UserID"), Desc: false, NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name: "Q32_PairInt64_CountSumAvg",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "SearchEngineID", Expr: Field("SearchEngineID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("SearchEngineID"), Desc: false, NullsLast: true},
+					{Expr: Field("ClientIP"), Desc: false, NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name: "Q33_DictString_Filtered",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("URL"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("URL"), Desc: false, NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name: "Q18_ThreeKey_Int64Int64String",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "SearchEngineID", Expr: Field("SearchEngineID")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("UserID"), Desc: false, NullsLast: true},
+					{Expr: Field("SearchEngineID"), Desc: false, NullsLast: true},
+					{Expr: Field("SearchPhrase"), Desc: false, NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+	}
+
+	// Compute row-scan ground truth once per query.
+	wantByCase := make(map[string][]Row, len(cases))
+	for _, tc := range cases {
+		cpRow, err := Compile(fx.rowCol, fx.mgr, tc.plan, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			Workers:       4,
+		})
+		if err != nil {
+			t.Fatalf("%s compile row: %v", tc.name, err)
+		}
+		resRow, err := cpRow.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("%s execute row: %v", tc.name, err)
+		}
+		wantByCase[tc.name] = resRow.Rows
+	}
+
+	configs := []struct {
+		name      string
+		workers   int
+		maxMem    int64
+		wantSpill bool
+	}{
+		{"64w_unbounded", 64, 0, false},
+		{"192w_unbounded", 192, 0, false},
+		{"64w_tight_spill", 64, 256 << 10, true},
+		{"192w_tight_spill", 192, 256 << 10, true},
+	}
+
+	for _, cfg := range configs {
+		cfg := cfg
+		t.Run(cfg.name, func(t *testing.T) {
+			sawSpill := false
+			for _, tc := range cases {
+				opts := QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        cfg.workers,
+					MaxMemoryBytes: cfg.maxMem,
+				}
+				got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, opts, false)
+				if !tel.usedRadix {
+					t.Fatalf("%s/%s: expected radix path to be used", cfg.name, tc.name)
+				}
+				if tel.spillCount > 0 {
+					sawSpill = true
+				}
+				assertRowsExactMatch(t, cfg.name+"/"+tc.name, got, wantByCase[tc.name], true)
+			}
+			if cfg.wantSpill && !sawSpill {
+				t.Fatalf("%s: expected tight MaxMemoryBytes=%d to exercise disk spilling across at least one query", cfg.name, cfg.maxMem)
+			}
+		})
+	}
+}
+
+func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
+	const numParts = 64
+	const numWorkers = 16
+
+	t.Run("CancelDuringFlushAllFrom", func(t *testing.T) {
+		store := newRadixSpillStore(numParts, 0, "")
+		defer store.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var wg sync.WaitGroup
+		for wi := 0; wi < numWorkers; wi++ {
+			zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+			ws := &radixPhase1Worker{
+				zcMeta:   zc,
+				zeroCopy: true,
+				maxSlab:  radixMemSlabTinyBytes,
+				bufs:     zc.bufs,
+				counts:   zc.counts,
+				flushes:  zc.flushes,
+			}
+			for p := 0; p < numParts; p++ {
+				ch := acquireRadixSpillChunk(radixMemSlabTinyBytes)
+				ch = append(ch, make([]byte, 32)...)
+				ws.bufs[p] = ch
+				ws.counts[p] = 1
+			}
+			startPart := (wi * numParts) / numWorkers
+			wg.Add(1)
+			go func(w *radixPhase1Worker, sp int) {
+				defer wg.Done()
+				defer w.release()
+				err := w.flushAllFrom(ctx, store, sp)
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("expected context.Canceled, got %v", err)
+				}
+			}(ws, startPart)
+		}
+		wg.Wait()
+	})
+
+	t.Run("ClosedStoreErrorPropagationAndCleanup", func(t *testing.T) {
+		store := newRadixSpillStore(numParts, 0, "")
+		store.Close()
+
+		flushCtx, cancelFlush := context.WithCancel(context.Background())
+		defer cancelFlush()
+
+		var (
+			firstErr error
+			errOnce  sync.Once
+			wg       sync.WaitGroup
+		)
+		for wi := 0; wi < numWorkers; wi++ {
+			st := acquireRadixPhase1Staging(numParts, radixMinWorkerBufBytes)
+			ws := &radixPhase1Worker{
+				staging: st,
+				bufs:    st.bufs,
+				counts:  st.counts,
+			}
+			for p := 0; p < numParts; p++ {
+				ws.bufs[p] = append(ws.bufs[p], make([]byte, 24)...)
+				ws.counts[p] = 1
+			}
+			startPart := (wi * numParts) / numWorkers
+			wg.Add(1)
+			go func(w *radixPhase1Worker, sp int) {
+				defer wg.Done()
+				defer w.release()
+				if err := w.flushAllFrom(flushCtx, store, sp); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancelFlush()
+					})
+				}
+			}(ws, startPart)
+		}
+		wg.Wait()
+		if firstErr == nil {
+			t.Fatalf("expected error from flushing into closed radixSpillStore")
+		}
+	})
+}

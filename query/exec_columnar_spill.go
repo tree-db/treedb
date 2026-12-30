@@ -208,9 +208,10 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = radixDefaultPartitions
 	// On high-core hosts (>= 64 workers), keep radixDefaultPartitions (512)
-	// rather than doubling to 1024 so workers*numParts stays bounded (512 still
+	// rather than doubling to 1024 so p1Workers*numParts stays bounded (512 still
 	// gives 2.67 partitions/core across 192 cores while cutting scatter streams
 	// and Phase-2 fan-in in half and preserving larger zero-copy slabs).
 	if maxMem >= radixLargeMemThreshold && workers < radixHighCoreWorkersThreshold {
@@ -230,7 +231,7 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 	}
 
 	if maxMem > 0 {
-		// Keep total per-worker staging buffers <= maxMem/4 so tight budgets
+		// Keep total per-worker Phase-1 staging buffers <= maxMem/4 so tight budgets
 		// leave ample room for partition buffering and Phase 2 hash tables.
 		stageBudget := maxMem / 4
 		if stageBudget < int64(radixMinPartitions*radixMinWorkerBufBytes) {
@@ -238,14 +239,14 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 			workerBufBytes = radixMinWorkerBufBytes
 			return numParts, workerBufBytes
 		}
-		for numParts > radixMinPartitions && int64(workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
+		for numParts > radixMinPartitions && int64(p1Workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
 			if workerBufBytes > radixMinWorkerBufBytes*2 {
 				workerBufBytes /= 2
 			} else {
 				numParts /= 2
 			}
 		}
-		for workerBufBytes > radixMinWorkerBufBytes && int64(workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
+		for workerBufBytes > radixMinWorkerBufBytes && int64(p1Workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
 			workerBufBytes /= 2
 		}
 	}

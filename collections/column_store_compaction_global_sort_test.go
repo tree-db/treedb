@@ -3074,7 +3074,7 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 		[]ColumnSortDirection{ColumnSortAscending},
 		512,
 		128,
-		16 << 10, // holds >64 rows' outEst, yet far below cursor reader buffers (~2 MiB+)
+		16<<10, // holds >64 rows' outEst, yet far below cursor reader buffers (~2 MiB+)
 		4,
 		nil,
 		true,
@@ -3093,5 +3093,57 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 	// Must NOT emit 1 row per part (would be 1024 batches); minUsefulBatchRows=64 bounds this.
 	if satBatches > 2*(srcBucket.rows/64+1) {
 		t.Fatalf("saturated merge emitted too many tiny parts: satBatches=%d for %d rows", satBatches, satTotalRows)
+	}
+
+	// 9. Declared emission charges repeated per-row string copies and rounded slab capacities.
+	repBucket := newCompactSortBucket(strCols, 64)
+	repBucket.cols[0].strDict.init()
+	longRepeated := strings.Repeat("r", 8<<10)
+	repCode, _, err := repBucket.cols[0].strDict.intern([]byte(longRepeated))
+	if err != nil {
+		t.Fatalf("intern repeated string: %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		if len(repBucket.idOffsets) == 0 {
+			repBucket.idOffsets = append(repBucket.idOffsets, 0)
+		}
+		id := fmt.Sprintf("r-%03d", i)
+		repBucket.idArena = append(repBucket.idArena, id...)
+		repBucket.idOffsets = append(repBucket.idOffsets, uint32(len(repBucket.idArena)))
+		repBucket.cols[0].codes = append(repBucket.cols[0].codes, repCode)
+		repBucket.rows++
+	}
+	repBucket.recomputeEstimatedBytes()
+	repDeclared := estimateCompactSortBucketEmitStagingBytes(repBucket, repBucket.rows, true)
+	if repDeclared < int64(64*(8<<10)) {
+		t.Fatalf("repeated declared string emitEst=%d want >= %d", repDeclared, int64(64*(8<<10)))
+	}
+
+	// High-cardinality typed string emission charges sort entries and both packed payload copies.
+	highCardEst := estimateCompactSortBucketEmitStagingBytes(skewBucket, skewBucket.rows, false)
+	minHighCard := int64(len(skewBucket.cols[0].strDict.arena))*2 +
+		int64(skewBucket.cols[0].strDict.count())*(17+int64(unsafe.Sizeof(compactDictSortEntry{})))
+	if highCardEst < minHighCard {
+		t.Fatalf("highCard typed emitEst=%d want >= %d (2x arena + remap + sort entries)", highCardEst, minHighCard)
+	}
+
+	// Small numeric-only declared emission charges pooled slab rounding (min 256 values).
+	tinyNum := makeBucket(1)
+	tinyBase := estimateCompactSortBucketEmitStagingBytes(tinyNum, 1, false)
+	tinyDeclared := estimateCompactSortBucketEmitStagingBytes(tinyNum, 1, true)
+	minSlabRound := int64(unsafe.Sizeof(columnDeclaredRow{})) +
+		int64(columnDeclaredValueSlabAllocCap(1))*int64(unsafe.Sizeof(columnDeclaredValue{}))
+	if tinyDeclared-tinyBase != minSlabRound {
+		t.Fatalf("tiny declared overhead=%d want exact rounded slab %d", tinyDeclared-tinyBase, minSlabRound)
+	}
+
+	// 10. externalRunCursor.retainedBytes counts retained decodeScratch.remap capacity.
+	rc := &externalRunCursor{}
+	rc.decodeScratch.ensureRemap(1024)
+	beforeShrink := rc.retainedBytes()
+	rc.decodeScratch.ensureRemap(16)
+	afterShrink := rc.retainedBytes()
+	if beforeShrink < 4096 || afterShrink != beforeShrink {
+		t.Fatalf("cursor remap retainedBytes before=%d after=%d, want both >= 4096 and equal", beforeShrink, afterShrink)
 	}
 }

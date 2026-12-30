@@ -3123,8 +3123,9 @@ func estimateCompactSortBucketSortScratchBytes(b *compactSortBucket, sortColIdxI
 
 // estimateCompactSortBucketEmitStagingBytes bounds the transient output staging
 // memory allocated while emitting emitRows from b while b itself remains live
-// (typed-column builder buffers / batch scratch, full-dictionary remap scratch,
-// plus declared-value row slabs when declaredEmit is true). Variable-length
+// (typed-column builder buffers / batch scratch, full-dictionary remap, sort,
+// and double-packed string buffers, plus rounded declared-value row slabs and
+// per-row string copy bounds when declaredEmit is true). Variable-length
 // payloads (idArena, string dictionaries, fallback bytes) are NOT prorated by
 // emitRows/b.rows because a single sorted output slice can carry most of the
 // bucket's variable-length payload.
@@ -3137,13 +3138,46 @@ func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows in
 	}
 	varBytes := int64(len(b.idArena))
 	var dictScratch int64
+	var packedExtra int64
+	var declaredStrCopyBytes int64
+	dictEntryScratchBytes := int64(17) + int64(unsafe.Sizeof(compactDictSortEntry{}))
 	for i := range b.cols {
 		col := &b.cols[i]
 		if col.spec.ValueType == ColumnStoreValueString {
-			varBytes = saturatingAddInt64(varBytes, int64(len(col.strDict.arena)))
-			// usedCodes (4B) + used (1B) + packedLens (4B) + bucketToFinal (8B)
-			// are all sized to the full source dictionary.
-			dictScratch = saturatingAddInt64(dictScratch, saturatingMulInt64(int64(col.strDict.count()), 17))
+			arenaLen := int64(len(col.strDict.arena))
+			varBytes = saturatingAddInt64(varBytes, arenaLen)
+			// Fast typed-string emitter keeps packed []byte live while copying
+			// into an immutable string, plus usedCodes (4B) + used (1B) +
+			// packedLens (4B) + bucketToFinal (8B) + sort entries sized to the
+			// full source dictionary.
+			packedExtra = saturatingAddInt64(packedExtra, arenaLen)
+			dictScratch = saturatingAddInt64(dictScratch, saturatingMulInt64(int64(col.strDict.count()), dictEntryScratchBytes))
+			if declaredEmit && col.strDict.count() > 0 && len(col.codes) > 0 {
+				if emitRows == b.rows {
+					limit := b.rows
+					if len(col.codes) < limit {
+						limit = len(col.codes)
+					}
+					for r := 0; r < limit; r++ {
+						if col.flags != nil && r < len(col.flags) && col.flags[r] != compactFlagPresent {
+							continue
+						}
+						code := int(col.codes[r])
+						if code >= 0 && code+1 < len(col.strDict.offsets) {
+							entryLen := int64(col.strDict.offsets[code+1] - col.strDict.offsets[code])
+							declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, entryLen)
+						}
+					}
+				} else {
+					var maxLen int64
+					for c := 0; c+1 < len(col.strDict.offsets); c++ {
+						if l := int64(col.strDict.offsets[c+1] - col.strDict.offsets[c]); l > maxLen {
+							maxLen = l
+						}
+					}
+					declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, saturatingMulInt64(int64(emitRows), maxLen))
+				}
+			}
 		}
 		if col.fallbackBytes > 0 {
 			varBytes = saturatingAddInt64(varBytes, col.fallbackBytes)
@@ -3158,12 +3192,25 @@ func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows in
 		fixedBytes = 0
 	}
 	est := saturatingAddInt64(scaleCeilInt64(fixedBytes, emitRows, b.rows), varBytes)
+	est = saturatingAddInt64(est, packedExtra)
 	est = saturatingAddInt64(est, dictScratch)
 	if declaredEmit {
 		rowBytes := saturatingMulInt64(int64(emitRows), int64(unsafe.Sizeof(columnDeclaredRow{})))
-		valPerRow := saturatingMulInt64(int64(len(b.cols)), int64(unsafe.Sizeof(columnDeclaredValue{})))
-		slabBytes := saturatingMulInt64(int64(emitRows), valPerRow)
+		var slabCapValues int64
+		numCols := len(b.cols)
+		if numCols > 0 {
+			const slabRows = 4096
+			for start := 0; start < emitRows; start += slabRows {
+				end := start + slabRows
+				if end > emitRows {
+					end = emitRows
+				}
+				slabCapValues = saturatingAddInt64(slabCapValues, int64(columnDeclaredValueSlabAllocCap((end-start)*numCols)))
+			}
+		}
+		slabBytes := saturatingMulInt64(slabCapValues, int64(unsafe.Sizeof(columnDeclaredValue{})))
 		est = saturatingAddInt64(est, saturatingAddInt64(rowBytes, slabBytes))
+		est = saturatingAddInt64(est, declaredStrCopyBytes)
 	}
 	return est
 }
@@ -6159,7 +6206,8 @@ func (rc *externalRunCursor) retainedBytes() int64 {
 	if rc == nil {
 		return 0
 	}
-	return saturatingAddInt64(rc.chunk.capacityBytes(), rc.stream.retainedBufferBytes())
+	total := saturatingAddInt64(rc.chunk.capacityBytes(), rc.stream.retainedBufferBytes())
+	return saturatingAddInt64(total, saturatingMulInt64(int64(cap(rc.decodeScratch.remap)), 4))
 }
 
 func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {

@@ -5526,3 +5526,179 @@ func TestAutoreview6556705771_SwapUnincorporatedWritesAndPinnedStagingPrivacy(t 
 		})
 	}
 }
+
+func TestSwapCollections_AmbiguousNoInstall_RestoresBackupRLSPolicyByToken(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fenceBackup    bool
+		useReconcile   bool
+		priorBackupRLS bool
+	}{
+		{name: "rollback_fenced_no_prior", fenceBackup: true, useReconcile: false, priorBackupRLS: false},
+		{name: "rollback_unfenced_with_prior", fenceBackup: false, useReconcile: false, priorBackupRLS: true},
+		{name: "reconcile_fenced_with_prior", fenceBackup: true, useReconcile: true, priorBackupRLS: true},
+		{name: "reconcile_unfenced_no_prior", fenceBackup: false, useReconcile: true, priorBackupRLS: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, false)
+			defer cleanup()
+
+			for _, name := range []string{"rls_amb_t", "rls_amb_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			targetPol := RLSPolicy{Enabled: true, TenantField: "tenant_target"}
+			mgr.SetCollectionRLSPolicy("rls_amb_t", targetPol)
+			var priorPol RLSPolicy
+			if tc.priorBackupRLS {
+				priorPol = RLSPolicy{Enabled: true, TenantField: "tenant_prior_bak"}
+				mgr.SetCollectionRLSPolicy("rls_amb_bak", priorPol)
+			}
+
+			simErr := errors.New("simulated pre-install ambiguous swap")
+			testNativeSwapWriteHook.mu.Lock()
+			prev := testNativeSwapWriteHook.fn
+			testNativeSwapWriteHook.fn = func(swaps []CollectionSwapSpec) (backenddb.NativePublicationResult, error, bool) {
+				return backenddb.NativePublicationResult{
+					Assigned:         true,
+					LogicalInstalled: false,
+					Uncertain:        true,
+				}, simErr, true
+			}
+			testNativeSwapWriteHook.mu.Unlock()
+			defer func() {
+				testNativeSwapWriteHook.mu.Lock()
+				testNativeSwapWriteHook.fn = prev
+				testNativeSwapWriteHook.mu.Unlock()
+			}()
+
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "rls_amb_t",
+				Replacement:               "rls_amb_r",
+				Backup:                    "rls_amb_bak",
+				PreserveTargetRLSOnBackup: true,
+				FenceBackupPrivateStaging: tc.fenceBackup,
+			}})
+			if !errors.Is(err, simErr) || !res.Ambiguous || res.Published {
+				t.Fatalf("SwapCollections = (%+v, %v), want Ambiguous=true Published=false err=%v", res, err, simErr)
+			}
+			if len(res.Installed) != 1 || res.Installed[0].backupRLSToken == 0 {
+				t.Fatalf("expected non-zero backupRLSToken in Installed: %+v", res.Installed)
+			}
+			if got := mgr.CollectionRLSPolicy("rls_amb_bak"); !got.Enabled || got.TenantField != "tenant_target" {
+				t.Fatalf("backup RLS before reconciliation = %+v, want tenant_target", got)
+			}
+			if tc.fenceBackup && res.Installed[0].BackupLease() == nil {
+				t.Fatalf("expected non-nil backupLease for fenced ambiguous swap")
+			}
+
+			if tc.useReconcile {
+				reconciled, recErr := mgr.ReconcileAmbiguousSwapNoInstall(res.Installed)
+				if recErr != nil || !reconciled {
+					t.Fatalf("ReconcileAmbiguousSwapNoInstall = (%v, %v), want (true, nil)", reconciled, recErr)
+				}
+			} else {
+				if rbRes, rbErr := mgr.RollbackSwappedCollections(res.Installed, false); rbErr != nil || rbRes.Published {
+					t.Fatalf("RollbackSwappedCollections = (%+v, %v), want clean no-op", rbRes, rbErr)
+				}
+			}
+
+			gotAfter := mgr.CollectionRLSPolicy("rls_amb_bak")
+			if tc.priorBackupRLS {
+				if !gotAfter.Enabled || gotAfter.TenantField != priorPol.TenantField {
+					t.Fatalf("backup RLS after reconciliation = %+v, want restored prior %+v", gotAfter, priorPol)
+				}
+			} else if gotAfter.Enabled {
+				t.Fatalf("backup RLS after reconciliation = %+v, want disabled", gotAfter)
+			}
+			if tc.fenceBackup && !res.Installed[0].BackupLease().released.Load() {
+				t.Fatalf("expected backupLease to be released after confirmed no-install reconciliation")
+			}
+		})
+	}
+
+	t.Run("token_guard_does_not_clobber_newer_policy_on_same_incarnation", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "tok_t",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection tok_t: %v", err)
+		}
+		tokOld := mgr.bindSwapBackupRLSPolicy("tok_bak", RLSPolicy{Enabled: true, TenantField: "old_tenant"}, 42)
+		if tokOld == 0 {
+			t.Fatalf("expected non-zero tokOld")
+		}
+		// Simulate a newer policy installed on the exact same backup name & incarnation.
+		tokNew := mgr.bindSwapBackupRLSPolicy("tok_bak", RLSPolicy{Enabled: true, TenantField: "new_tenant"}, 42)
+		if tokNew == 0 || tokNew == tokOld {
+			t.Fatalf("expected distinct tokNew, got %d (old=%d)", tokNew, tokOld)
+		}
+
+		staleInstalled := []CollectionSwapInstalledState{{
+			Target:                  "tok_t",
+			Backup:                  "tok_bak",
+			native:                  false,
+			db:                      mgr.backingDB(),
+			legacyIncarnation:       999,
+			legacyBackupIncarnation: 42,
+			backupRLSToken:          tokOld,
+		}}
+		if reconciled, err := mgr.ReconcileAmbiguousSwapNoInstall(staleInstalled); err != nil || !reconciled {
+			t.Fatalf("ReconcileAmbiguousSwapNoInstall(stale token) = (%v, %v), want (true, nil)", reconciled, err)
+		}
+		if got := mgr.CollectionRLSPolicy("tok_bak"); !got.Enabled || got.TenantField != "new_tenant" {
+			t.Fatalf("newer backup RLS was clobbered by stale token: got %+v, want new_tenant", got)
+		}
+	})
+
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("reconcile_leaves_published_backup_rls_intact_"+mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			for _, name := range []string{"pub_t", "pub_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			mgr.SetCollectionRLSPolicy("pub_t", RLSPolicy{Enabled: true, TenantField: "pub_tenant"})
+
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "pub_t",
+				Replacement:               "pub_r",
+				Backup:                    "pub_bak",
+				PreserveTargetRLSOnBackup: true,
+				FenceBackupPrivateStaging: true,
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("SwapCollections = (%+v, %v), want Published=true", res, err)
+			}
+			defer func() {
+				if len(res.Installed) > 0 && res.Installed[0].BackupLease() != nil {
+					_, _ = res.Installed[0].BackupLease().Drop()
+				}
+			}()
+			reconciled, recErr := mgr.ReconcileAmbiguousSwapNoInstall(res.Installed)
+			if recErr != nil || reconciled {
+				t.Fatalf("ReconcileAmbiguousSwapNoInstall on published swap = (%v, %v), want (false, nil)", reconciled, recErr)
+			}
+			if got := mgr.CollectionRLSPolicy("pub_bak"); !got.Enabled || got.TenantField != "pub_tenant" {
+				t.Fatalf("published backup RLS was cleared: got %+v, want pub_tenant", got)
+			}
+		})
+	}
+}

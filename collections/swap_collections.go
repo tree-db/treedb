@@ -329,6 +329,9 @@ func bindSwapBackupRLSPoliciesWithCaptured(owner *CollectionManager, swaps []Col
 	}
 	var bound []boundEntry
 	for i, spec := range swaps {
+		if i < len(installed) {
+			installed[i].backupRLSToken = 0
+		}
 		if spec.Backup == "" {
 			continue
 		}
@@ -342,6 +345,9 @@ func bindSwapBackupRLSPoliciesWithCaptured(owner *CollectionManager, swaps []Col
 				bakInc = installed[i].BackupIncarnation()
 			}
 			if tok := owner.bindSwapBackupRLSPolicy(spec.Backup, pol, bakInc); tok != 0 {
+				if i < len(installed) {
+					installed[i].backupRLSToken = tok
+				}
 				bound = append(bound, boundEntry{name: spec.Backup, token: tok})
 			}
 		}
@@ -419,6 +425,7 @@ type CollectionSwapInstalledState struct {
 	legacyBackupCatalogHash      [32]byte
 	legacyBackupCatalogHashValid bool
 	backupLease                  *PrivateStagingLease
+	backupRLSToken               uint64
 }
 
 // BackupLease returns the private staging lease attached to the backup
@@ -742,6 +749,9 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 			}
 		}
 		for _, st := range installed {
+			if st.Backup != "" && st.backupRLSToken != 0 {
+				m.restoreSwapBackupRLSPolicyByToken(st.Backup, st.backupRLSToken)
+			}
 			if st.backupLease != nil {
 				st.backupLease.Release()
 			}
@@ -808,6 +818,55 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 		return res, fmt.Errorf("%w: conditional rollback swap was not confirmed published", ErrCommitAmbiguous)
 	}
 	return res, nil
+}
+
+// ReconcileAmbiguousSwapNoInstall verifies whether an ambiguous swap batch
+// definitely did not publish (every backup collection is absent and no target
+// reflects the installed swap state). Only when non-publication is confirmed
+// does it restore any temporary backup-name RLS policies by token before
+// releasing backup private-staging leases, returning (true, nil). If any
+// backup exists, any target matches, or catalog state cannot be verified, it
+// leaves backup RLS policies and catalog state untouched and returns (false, err).
+func (m *CollectionManager) ReconcileAmbiguousSwapNoInstall(installed []CollectionSwapInstalledState) (bool, error) {
+	if m == nil || m.backingDB() == nil {
+		return false, fmt.Errorf("collections: nil manager")
+	}
+	if m.isClosing() {
+		return false, fmt.Errorf("collections: manager is closing")
+	}
+	if len(installed) == 0 {
+		return true, nil
+	}
+	for _, st := range installed {
+		if st.db != nil && st.db != m.backingDB() {
+			return false, fmt.Errorf("%w: swap state for %q belongs to a different database", ErrTxnConflict, st.Target)
+		}
+		if st.Backup != "" {
+			_, err := m.openCollectionWithCommandWALIntentAndPrivacy(st.Backup, nil, true)
+			if err == nil {
+				return false, nil
+			}
+			if !errors.Is(err, ErrCollectionNotFound) {
+				return false, err
+			}
+		}
+		matched, err := m.swapInstalledStateMatchesTarget(st)
+		if err != nil {
+			return false, err
+		}
+		if matched {
+			return false, nil
+		}
+	}
+	for _, st := range installed {
+		if st.Backup != "" && st.backupRLSToken != 0 {
+			m.restoreSwapBackupRLSPolicyByToken(st.Backup, st.backupRLSToken)
+		}
+		if st.backupLease != nil {
+			st.backupLease.Release()
+		}
+	}
+	return true, nil
 }
 
 func (m *CollectionManager) attachSwapBackupPrivateStagingLeases(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) {

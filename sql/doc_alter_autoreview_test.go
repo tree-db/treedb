@@ -2987,3 +2987,71 @@ func TestVectorDomain_Autoreview6557045534(t *testing.T) {
 		t.Fatalf("expected INT4/INTEGER overflow on n=3000000000 after SHOW CREATE replay")
 	}
 }
+
+func TestDocAlter_AmbiguousCombinedCommit_PreservesPublishedBackupRLS(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, db, _, cleanup := openDocAlterTestDBWithBackend(t, legacy)
+			defer cleanup()
+			ctx := collections.WithPrincipal(context.Background(), collections.Principal{
+				TenantID:    "t1",
+				AllowBypass: true,
+			})
+
+			if _, err := db.ExecContext(ctx, `CREATE TABLE amb_rls_a (id INT, tenant TEXT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE amb_rls_a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE amb_rls_b (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE amb_rls_b: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO amb_rls_a (id, tenant, name) VALUES (1, 't1', 'orig_a')`); err != nil {
+				t.Fatalf("seed amb_rls_a: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO amb_rls_b (id, val) VALUES (1, 'orig_b')`); err != nil {
+				t.Fatalf("seed amb_rls_b: %v", err)
+			}
+			mgr.SetCollectionRLSPolicy("amb_rls_a", collections.RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant",
+			})
+
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE amb_rls_a ADD COLUMN extra TEXT`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ALTER amb_rls_a: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE amb_rls_b SET val = 'updated_b' WHERE id = 1`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE amb_rls_b: %v", err)
+			}
+
+			var capturedBackup string
+			restore := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+				if len(swaps) > 0 {
+					capturedBackup = swaps[0].Backup
+				}
+				return collections.SwapCollectionsResult{Ambiguous: true}, collections.ErrCommitAmbiguous
+			})
+			defer restore()
+
+			if err := tx.Commit(); !errors.Is(err, collections.ErrCommitAmbiguous) {
+				t.Fatalf("tx.Commit err = %v, want ErrCommitAmbiguous", err)
+			}
+			if capturedBackup == "" {
+				t.Fatalf("expected captured backup name")
+			}
+			// Because the swap actually published, ReconcileAmbiguousSwapNoInstall
+			// must leave the backup's preserved RLS policy intact.
+			if pol := mgr.CollectionRLSPolicy(capturedBackup); !pol.Enabled || pol.TenantField != "tenant" {
+				t.Fatalf("published ambiguous backup %q RLS = %+v, want enabled tenant policy", capturedBackup, pol)
+			}
+		})
+	}
+}

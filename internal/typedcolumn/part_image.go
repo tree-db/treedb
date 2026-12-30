@@ -289,6 +289,7 @@ const (
 	ColumnPartImageSectionAggregateMetadata ColumnPartImageSectionKind = "aggregate_metadata"
 	ColumnPartImageSectionColumnStats       ColumnPartImageSectionKind = "column_stats"
 	ColumnPartImageSectionPruningMetadata   ColumnPartImageSectionKind = "pruning_metadata"
+	ColumnPartImageSectionDictLengths       ColumnPartImageSectionKind = "part_dict_lengths"
 	ColumnPartImageSectionDictionaries      ColumnPartImageSectionKind = "dictionaries"
 	ColumnPartImageSectionLayoutContract    ColumnPartImageSectionKind = "layout_contract"
 	ColumnPartImageSectionColumnData        ColumnPartImageSectionKind = "column_data"
@@ -358,7 +359,13 @@ type ColumnPartImageOptions struct {
 	// AllowFSSTDictionaries enables emitting DICT v2 per-column dictionary
 	// blocks using dictionaryIndexedFlagFSST (1 << 2). Defaults to false in
 	// CP8 until all direct DICT v2 parsers (CP9b) support the flag.
-	AllowFSSTDictionaries                bool
+	AllowFSSTDictionaries bool
+	// EnableLayoutContractV4 emits ColumnPartLayoutContract in format v4
+	// (adding ColumnStats + DictLengths/DictLengthsIndex section descriptors
+	// and per-block PayloadCRC32 in the existing 88-byte block slot). Defaults
+	// to false in PR C1 until PR C2 updates collections/column_zone_meta.go to
+	// delegate directly to ParseColumnPartLayoutContractFast.
+	EnableLayoutContractV4               bool
 	PruningMetadataSectionCompression    Compression
 	PruningMetadataSectionCompressionSet bool
 	// EncodeWorkers bounds intra-part parallel dictionary/section encoding
@@ -995,6 +1002,9 @@ func (b *columnPartImageBuilder) encodeSectionsForPrepare() error {
 	if err := b.addPruningMetadataSectionRecordingOffsets(); err != nil {
 		return err
 	}
+	if err := b.addDictLengthsSection(); err != nil {
+		return err
+	}
 	if err := b.addDictionarySection(); err != nil {
 		return err
 	}
@@ -1051,6 +1061,9 @@ func (b *columnPartImageBuilder) encodeSections() error {
 		return err
 	}
 	if err := b.addPruningMetadataSection(); err != nil {
+		return err
+	}
+	if err := b.addDictLengthsSection(); err != nil {
 		return err
 	}
 	if err := b.addDictionarySection(); err != nil {
@@ -2922,7 +2935,7 @@ func (b *columnPartImageBuilder) addLayoutContractSection() error {
 	}
 	insert := len(b.sections)
 	for i, existing := range b.sections {
-		if existing.section.Kind == ColumnPartImageSectionDictionaries || existing.section.Kind == ColumnPartImageSectionColumnData {
+		if existing.section.Kind == ColumnPartImageSectionDictLengths || existing.section.Kind == ColumnPartImageSectionDictionaries || existing.section.Kind == ColumnPartImageSectionColumnData {
 			insert = i
 			break
 		}
@@ -3555,6 +3568,7 @@ var columnPartImageSectionCodes = []columnPartImageSectionCode{
 	{kind: ColumnPartImageSectionPruningMetadata, kindCode: 11, category: ColumnPartImageCategoryPruningMetadata, categoryCode: 11},
 	{kind: ColumnPartImageSectionColumnOffsets, kindCode: 12, category: ColumnPartImageCategoryDeclaredColumnOffsets, categoryCode: 12},
 	{kind: ColumnPartImageSectionColumnValues, kindCode: 13, category: ColumnPartImageCategoryDeclaredColumnValues, categoryCode: 13},
+	{kind: ColumnPartImageSectionDictLengths, kindCode: 14, category: ColumnPartImageCategoryDictionaries, categoryCode: 6},
 }
 
 func columnPartImageSectionKindCode(kind ColumnPartImageSectionKind) (uint16, error) {

@@ -395,34 +395,35 @@ func (m *anchoredPrefixCaptureRegexp) matchPrefix(src []byte) (int, bool) {
 	if n < m.minPrefixLen+2 {
 		return 0, false
 	}
-	if m.prefixCount == 1 {
-		p := &m.prefixes[0]
-		if p.n == 0 {
-			return 0, true
+	if m.allPrefixesLE8 && n >= 8 {
+		w0 := binary.LittleEndian.Uint64(src[:8])
+		p0 := &m.prefixes[0]
+		if w0&p0.mask0 == p0.w0 {
+			return p0.n, n >= p0.n+2
 		}
-		if p.n <= 8 && n >= 8 {
-			if binary.LittleEndian.Uint64(src[:8])&p.mask0 == p.w0 {
-				return p.n, true
+		if m.prefixCount == 2 {
+			p1 := &m.prefixes[1]
+			if w0&p1.mask0 == p1.w0 {
+				return p1.n, n >= p1.n+2
 			}
 			return 0, false
 		}
-		if bytes.HasPrefix(src, p.raw) {
-			return p.n, true
+		if m.prefixCount == 1 {
+			return 0, false
 		}
-		return 0, false
 	}
+	return m.matchPrefixSlow(src)
+}
+
+//go:noinline
+func (m *anchoredPrefixCaptureRegexp) matchPrefixSlow(src []byte) (int, bool) {
+	n := len(src)
 	if m.allPrefixesLE8 && n >= 8 {
 		w0 := binary.LittleEndian.Uint64(src[:8])
 		for i := 0; i < m.prefixCount; i++ {
 			p := &m.prefixes[i]
-			if p.n == 0 {
-				return 0, true
-			}
 			if w0&p.mask0 == p.w0 {
-				if n < p.n+2 {
-					return 0, false
-				}
-				return p.n, true
+				return p.n, n >= p.n+2
 			}
 		}
 		return 0, false
@@ -430,23 +431,19 @@ func (m *anchoredPrefixCaptureRegexp) matchPrefix(src []byte) (int, bool) {
 	for i := 0; i < m.prefixCount; i++ {
 		p := &m.prefixes[i]
 		if bytes.HasPrefix(src, p.raw) {
-			if n < p.n+2 {
-				return 0, false
-			}
-			return p.n, true
+			return p.n, n >= p.n+2
 		}
 	}
 	return 0, false
 }
 
-// ExtractNoNewline evaluates the compiled anchored capture pattern when the
-// caller has already verified that src contains no '\n' byte (e.g. via a single
-// vectorized bytes.IndexByte(dictArena, '\n') scan across the part's dictionary
-// arena), skipping tail newline scanning entirely.
-func (m *anchoredPrefixCaptureRegexp) ExtractNoNewline(src []byte) ([]byte, bool) {
+// ExtractNoNewlineRange evaluates the compiled anchored capture pattern when
+// the caller has already verified that src contains no '\n' byte, returning the
+// half-open byte range [start, end) within src on match.
+func (m *anchoredPrefixCaptureRegexp) ExtractNoNewlineRange(src []byte) (int, int, bool) {
 	pos, ok := m.matchPrefix(src)
 	if !ok {
-		return nil, false
+		return 0, 0, false
 	}
 	n := len(src)
 	delim := m.delim
@@ -460,7 +457,7 @@ func (m *anchoredPrefixCaptureRegexp) ExtractNoNewline(src []byte) ([]byte, bool
 		}
 	}
 	if src[pos] == delim {
-		return nil, false
+		return 0, 0, false
 	}
 
 	// Single tight SWAR scan for the first delim byte after capture start.
@@ -469,61 +466,38 @@ func (m *anchoredPrefixCaptureRegexp) ExtractNoNewline(src []byte) ([]byte, bool
 	for ; i+8 <= n; i += 8 {
 		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ dMask
 		if hit := (x - swarLo01) &^ x & swarHighBitMask; hit != 0 {
-			return src[pos : i+(bits.TrailingZeros64(hit)>>3)], true
+			return pos, i + (bits.TrailingZeros64(hit) >> 3), true
 		}
 	}
 	for ; i < n; i++ {
 		if src[i] == delim {
-			return src[pos:i], true
+			return pos, i, true
 		}
 	}
-	return nil, false
+	return 0, 0, false
 }
 
-// Extract evaluates the compiled anchored capture pattern with full RE2
-// byte-for-byte parity (including tail '\n' rejection when (?s) is not active).
-func (m *anchoredPrefixCaptureRegexp) Extract(src []byte) ([]byte, bool) {
-	pos, ok := m.matchPrefix(src)
+// ExtractNoNewline evaluates the compiled anchored capture pattern when the
+// caller has already verified that src contains no '\n' byte (e.g. via a single
+// vectorized bytes.IndexByte(dictArena, '\n') scan across the part's dictionary
+// arena), skipping tail newline scanning entirely.
+func (m *anchoredPrefixCaptureRegexp) ExtractNoNewline(src []byte) ([]byte, bool) {
+	start, end, ok := m.ExtractNoNewlineRange(src)
 	if !ok {
 		return nil, false
 	}
+	return src[start:end], true
+}
+
+// ExtractRange evaluates the compiled anchored capture pattern with full RE2
+// byte-for-byte parity (including tail '\n' rejection when (?s) is not active),
+// returning the half-open byte range [start, end) within src on match.
+func (m *anchoredPrefixCaptureRegexp) ExtractRange(src []byte) (int, int, bool) {
+	pos, delimPos, ok := m.ExtractNoNewlineRange(src)
+	if !ok {
+		return 0, 0, false
+	}
 	n := len(src)
-	delim := m.delim
-	if optLen := m.optLen; optLen > 0 && pos+optLen+1 < n {
-		if optLen == 4 {
-			if binary.LittleEndian.Uint32(src[pos:pos+4]) == m.optU32 && src[pos+4] != delim {
-				pos += 4
-			}
-		} else if bytes.HasPrefix(src[pos:], m.optPrefix) && src[pos+optLen] != delim {
-			pos += optLen
-		}
-	}
-	if src[pos] == delim {
-		return nil, false
-	}
-
-	dMask := m.delimMask
-	delimPos := -1
-	i := pos + 1
-	for ; i+8 <= n; i += 8 {
-		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ dMask
-		if hit := (x - swarLo01) &^ x & swarHighBitMask; hit != 0 {
-			delimPos = i + (bits.TrailingZeros64(hit) >> 3)
-			break
-		}
-	}
-	if delimPos < 0 {
-		for ; i < n; i++ {
-			if src[i] == delim {
-				delimPos = i
-				break
-			}
-		}
-		if delimPos < 0 {
-			return nil, false
-		}
-	}
-
 	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
 	// matches only end-of-text. Any '\n' after the delimiter prevents a match.
 	if !m.dotMatchesNL && delimPos+1 < n {
@@ -532,19 +506,29 @@ func (m *anchoredPrefixCaptureRegexp) Extract(src []byte) ([]byte, bool) {
 			for ; j+8 <= n; j += 8 {
 				x := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNLMask
 				if (x-swarLo01)&^x&swarHighBitMask != 0 {
-					return nil, false
+					return 0, 0, false
 				}
 			}
 			for ; j < n; j++ {
 				if src[j] == '\n' {
-					return nil, false
+					return 0, 0, false
 				}
 			}
 		} else if bytes.IndexByte(src[j:], '\n') >= 0 {
-			return nil, false
+			return 0, 0, false
 		}
 	}
-	return src[pos:delimPos], true
+	return pos, delimPos, true
+}
+
+// Extract evaluates the compiled anchored capture pattern with full RE2
+// byte-for-byte parity (including tail '\n' rejection when (?s) is not active).
+func (m *anchoredPrefixCaptureRegexp) Extract(src []byte) ([]byte, bool) {
+	start, end, ok := m.ExtractRange(src)
+	if !ok {
+		return nil, false
+	}
+	return src[start:end], true
 }
 
 // evalAnchoredPrefixCaptureRegexpReplace evaluates REGEXP_REPLACE for any

@@ -2020,6 +2020,7 @@ type dictCandidateSpec struct {
 	codec     Compression
 	zstdLevel compresspolicy.ZSTDLevelHint
 	storedLen int
+	rawLen    int
 }
 
 const (
@@ -2150,6 +2151,8 @@ func competeDictCandidateSubset(
 	dataClass := compresspolicy.ColumnarDataClassForBlock(compresspolicy.ColumnarBlockDictionary, denseRawLen)
 	isLargeDict := dataClass == compresspolicy.ColumnarClassLargeDictionary &&
 		denseRawLen >= compresspolicy.DefaultColumnarBalancedLargeBlockBytes
+	balProfile, _ := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleFullDictionary)
+	liftOverMinLZCapReadAmp := false
 	var obsBuf [8]compresspolicy.CandidateObservation
 	obsList := obsBuf[:0]
 	var mapBuf [8]int
@@ -2171,6 +2174,13 @@ func competeDictCandidateSubset(
 			SampleCount:        1,
 		}
 		if isLargeDict && c.codec == CompressionZSTD {
+			candRawLen := c.rawLen
+			if candRawLen <= 0 {
+				candRawLen = denseRawLen
+			}
+			if allowOverMinLZCapDictZSTDReadAmp(candRawLen, intent, balProfile, lim) {
+				liftOverMinLZCapReadAmp = true
+			}
 			obs.ReadAmpFactor = compresspolicy.DefaultLargeDictReadAmpFactor
 		}
 		obsList = append(obsList, obs)
@@ -2178,6 +2188,9 @@ func competeDictCandidateSubset(
 	}
 	if len(obsList) == 0 {
 		return -1, false
+	}
+	if liftOverMinLZCapReadAmp && lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
 	res, _, err := competeColumnarWithProfile(intent, compresspolicy.SectionRoleFullDictionary, denseRawLen, dataClass, lim, obsList)
 	if err != nil || res.WinnerIndex < 0 {
@@ -2524,6 +2537,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 				codec:     denseSelected.section.Compression,
 				zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseZSTDLevel, denseRawSize, b.opts),
 				storedLen: len(denseSelected.data),
+				rawLen:    denseRawSize,
 			})
 			repSels = append(repSels, denseSelected)
 			repRawLens = append(repRawLens, uint64(denseRawSize))
@@ -2541,6 +2555,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 					codec:     frontSelected.section.Compression,
 					zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, frontZSTDLevel, denseRawSize, b.opts),
 					storedLen: len(frontSelected.data),
+					rawLen:    len(scratch.frontScratch),
 				})
 				repSels = append(repSels, frontSelected)
 				repRawLens = append(repRawLens, uint64(len(scratch.frontScratch)))
@@ -2559,6 +2574,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 					codec:     fsstSelected.section.Compression,
 					zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, fsstZSTDLevel, denseRawSize, b.opts),
 					storedLen: len(fsstSelected.data),
+					rawLen:    len(scratch.fsstScratch),
 				})
 				repSels = append(repSels, fsstSelected)
 				repRawLens = append(repRawLens, uint64(len(scratch.fsstScratch)))

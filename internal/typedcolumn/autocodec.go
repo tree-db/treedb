@@ -699,6 +699,45 @@ func autoCodecEffectiveMaxReadAmpFactor(
 	return compresspolicy.DefaultMaxHotReadAmpFactor
 }
 
+// allowOverMinLZCapDictZSTDReadAmp reports whether a >8 MiB dictionary payload
+// (where MinLZ is physically unavailable because minlz.MaxEncodedLen(rawLen) < 0)
+// should lift the implicit large-dictionary read-amp ceiling to
+// DefaultMaxColdReadAmpFactor so Raw vs ZSTD can compete instead of falling
+// back to uncompressed CompressionNone.
+//
+// Fail-closed invariants:
+//   - Only applies when minlz.MaxEncodedLen(rawLen) < 0 (MinLZ physically unavailable).
+//   - Never overrides an explicit caller intent.ObjectiveOverrides.MaxReadAmpFactor
+//     or an explicit lim.MaxReadAmpFactor below DefaultLargeDictReadAmpFactor.
+//   - Never lifts explicit latency/speed/disabled balance profiles
+//     (BalanceReadLatency, BalanceFastestPreferSpeed, BalanceOff).
+func allowOverMinLZCapDictZSTDReadAmp(
+	rawLen int,
+	intent compresspolicy.Intent,
+	balProfile compresspolicy.BalanceProfile,
+	lim compresspolicy.CompetitionLimits,
+) bool {
+	if rawLen <= minlz.MaxBlockSize || minlz.MaxEncodedLen(rawLen) >= 0 {
+		return false
+	}
+	if isValidPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) {
+		return false
+	}
+	if isValidPositiveFloat(lim.MaxReadAmpFactor) && lim.MaxReadAmpFactor < compresspolicy.DefaultLargeDictReadAmpFactor {
+		return false
+	}
+	switch balProfile {
+	case compresspolicy.BalanceAuto,
+		compresspolicy.BalanceBalanced,
+		compresspolicy.BalanceBalancedPreferFast,
+		compresspolicy.BalanceReadHeavyFullSection,
+		compresspolicy.BalanceBestCompressionBoundedSlow:
+		return true
+	default:
+		return false
+	}
+}
+
 func competitionObjectiveForBalanceProfile(prof compresspolicy.BalanceProfile) compresspolicy.CompetitionObjective {
 	switch prof {
 	case compresspolicy.BalanceFastestPreferSpeed, compresspolicy.BalanceReadLatency:
@@ -770,6 +809,15 @@ func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte
 		// An explicit caller ZSTDExtraSavingsRatio opts into controlling the
 		// MinLZ-vs-ZSTD margin directly unless the caller also pinned an
 		// explicit MaxReadAmpFactor ceiling.
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
+	}
+	if class == compresspolicy.ColumnarBlockDictionary && zstdLegal &&
+		allowOverMinLZCapDictZSTDReadAmp(len(raw), intent, balProfile, lim) &&
+		lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		// MinLZ is physically unavailable above minlz.MaxBlockSize (8 MiB), so
+		// the only remaining choices are Raw vs ZSTD. Lift the implicit 4.0
+		// read-amp ceiling to DefaultMaxColdReadAmpFactor unless the caller
+		// pinned an explicit MaxReadAmpFactor or selected a latency/speed profile.
 		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
 	effMaxReadAmp := autoCodecEffectiveMaxReadAmpFactor(intent, balProfile, objSpec, lim)
@@ -1240,6 +1288,11 @@ func finalizeColumnarRawVsZSTD(raw, zstdOut []byte, intent compresspolicy.Intent
 		role = compresspolicy.SectionRoleFullDictionary
 	}
 	balProfile, objSpec := compresspolicy.ResolveBalanceObjective(intent, role)
+	if dataClass == compresspolicy.ColumnarClassLargeDictionary &&
+		allowOverMinLZCapDictZSTDReadAmp(len(raw), intent, balProfile, lim) &&
+		lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
+	}
 	effMaxReadAmp := autoCodecEffectiveMaxReadAmpFactor(intent, balProfile, objSpec, lim)
 	zstdEligible := dataClass != compresspolicy.ColumnarClassLargeDictionary ||
 		len(raw) < compresspolicy.DefaultColumnarBalancedLargeBlockBytes ||

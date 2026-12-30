@@ -680,8 +680,8 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 		return nil, setupStats, fmt.Errorf("%w: column_graph %q traversal_mode=%s wavefront_width=%d", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, traversalMode.String(), wavefrontWidth)
 	}
 	qdef, ok := findQuantizedVectorIndex(r.def, opts.QuantizedIndexName)
-	if !ok || (qdef.Codec != QuantizedVectorCodecFloat16 && qdef.Codec != QuantizedVectorCodecBFloat16) || qdef.Version != 1 {
-		return nil, setupStats, fmt.Errorf("%w: column_graph %q quantized index %q codec/version=(%q,%d) is not float16/bfloat16 v1", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, opts.QuantizedIndexName, qdef.Codec, qdef.Version)
+	if !ok || (qdef.Codec != QuantizedVectorCodecFloat16 && qdef.Codec != QuantizedVectorCodecBFloat16 && qdef.Codec != QuantizedVectorCodecScaledBFloat16) || qdef.Version != 1 {
+		return nil, setupStats, fmt.Errorf("%w: column_graph %q quantized index %q codec/version=(%q,%d) is not float16/bfloat16/scaled_bfloat16 v1", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, opts.QuantizedIndexName, qdef.Codec, qdef.Version)
 	}
 	if pack == nil {
 		return nil, setupStats, errColumnHNSWPreparedQuantizedTraversalUnavailable
@@ -743,7 +743,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 		}
 	}
 	scratch.preparedHalfPrecisionPlane.ready = false
-	scorer, err := r.prepareHalfPrecisionQuantizedScorer(queryMode, opts.QuantizedIndexName, query, queryInvNorm, scratch, qdef.Codec == QuantizedVectorCodecBFloat16)
+	scorer, err := r.prepareHalfPrecisionQuantizedScorer(queryMode, opts.QuantizedIndexName, query, queryInvNorm, scratch, qdef.Codec)
 	if err != nil {
 		recordColumnVectorGraphQuantizedAssetErrorStats(&setupStats, err)
 		return nil, setupStats, err

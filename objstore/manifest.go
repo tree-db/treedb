@@ -1321,6 +1321,13 @@ type OpenOptions struct {
 	// Range GET pass-through on remote segments and column assets while keeping
 	// local metadata (meta.tar.zst / split footers) hydrated.
 	DisableDataCache bool
+	// AllowRepeatedFullObjectVerify allows mounted remote readers to repeat
+	// full-object SHA-256 verification passes when an unpinned replica lacks a
+	// strong ETag and verified bytes cannot be retained locally (e.g.
+	// DisableDataCache is true or the object exceeds the verified spool budget).
+	// By default (false), subsequent uncached misses fail closed with
+	// errors.ErrUnsupported after one unretained full-object verification pass.
+	AllowRepeatedFullObjectVerify bool
 	// BlockSize overrides manifest.BlockSize when > 0.
 	BlockSize int64
 	// PrefetchBlocks configures sequential coalesced prefetching on misses.
@@ -4092,12 +4099,13 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	baseReaderOpts := RangeReaderOptions{
-		BlockSize:           blockSize,
-		PrefetchBlocks:      opts.PrefetchBlocks,
-		PrefetchConcurrency: opts.PrefetchConcurrency,
-		RAMCache:            ramCache,
-		DiskCache:           diskCache,
-		DisableDataCache:    opts.DisableDataCache,
+		BlockSize:                     blockSize,
+		PrefetchBlocks:                opts.PrefetchBlocks,
+		PrefetchConcurrency:           opts.PrefetchConcurrency,
+		RAMCache:                      ramCache,
+		DiskCache:                     diskCache,
+		DisableDataCache:              opts.DisableDataCache,
+		AllowRepeatedFullObjectVerify: opts.AllowRepeatedFullObjectVerify,
 	}
 
 	readers := make([]*CachedRangeReaderAt, 0, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))

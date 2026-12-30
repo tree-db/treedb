@@ -100,22 +100,31 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		vr = nil
 	}
 	var replicaPins map[string]string
+	var weakETag string
 	initialPinned := opts.ETag != ""
 	if opts.ETag != "" {
-		if fo != nil {
-			// Weak manifest ETags (e.g. from MirrorSnapshot destination Stat)
-			// cannot act as strong replica pins on failover digest-verified paths.
-			if isStrongETag(opts.ETag) {
+		normETag := normalizeETag(opts.ETag)
+		if isStrongETag(normETag) {
+			if fo != nil {
 				pinKey := initialPinReplica
 				if pinKey == "" {
 					pinKey = defaultPrimaryReplicaPath(fo)
 				}
 				replicaPins = map[string]string{pinKey: opts.ETag}
 			} else {
-				initialPinned = false
+				replicaPins = map[string]string{"": opts.ETag}
 			}
 		} else {
-			replicaPins = map[string]string{"": opts.ETag}
+			// Weak manifest ETags (e.g. from MirrorSnapshot destination Stat)
+			// are never placed in the strong-pin map; on failover paths they
+			// fall through to per-replica digest verification, and on direct
+			// verified-range paths they are tracked separately in weakETag for
+			// validator-change detection alongside full SHA-256 verification.
+			if fo != nil {
+				initialPinned = false
+			} else {
+				weakETag = normETag
+			}
 		}
 	}
 	blockSize := opts.BlockSize
@@ -148,6 +157,7 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		disableDataCache:        opts.DisableDataCache,
 		allowRepeatedFullVerify: opts.AllowRepeatedFullObjectVerify,
 		replicaPins:             replicaPins,
+		weakETag:                weakETag,
 	}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -502,6 +512,7 @@ type rangeSource struct {
 
 	etagMu      sync.Mutex
 	replicaPins map[string]string
+	weakETag    string
 	mode        rangeReadMode
 
 	baseVerifyMu         sync.Mutex
@@ -739,9 +750,136 @@ func (r *rangeSource) pinForReplica(replicaPath string) string {
 	return pin
 }
 
+func (r *rangeSource) readDirectWeakETagVerified(ctx context.Context, startOff, fetchLen int64, expectedWeakETag string) ([]byte, error) {
+	const replicaPath = ""
+	var (
+		flight *baseVerifyFlight
+		spool  *verifiedSpool
+	)
+	for {
+		r.etagMu.Lock()
+		conflict := r.replicaPins[""] != "" || (r.weakETag != "" && r.weakETag != expectedWeakETag)
+		r.etagMu.Unlock()
+		if conflict {
+			return nil, fmt.Errorf("%w: weak ETag mismatch for %q", ErrRemoteSnapshotStale, r.key)
+		}
+		if r.canRetain() {
+			if cached, ok := r.tryCache(startOff, fetchLen); ok {
+				return cached, nil
+			}
+		}
+		if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+			return nil, err
+		}
+		fl, isLeader := r.acquire(replicaPath)
+		if isLeader {
+			r.etagMu.Lock()
+			conflict = r.replicaPins[""] != "" || (r.weakETag != "" && r.weakETag != expectedWeakETag)
+			r.etagMu.Unlock()
+			if conflict {
+				r.finish(replicaPath, fl, nil, false, "")
+				return nil, fmt.Errorf("%w: weak ETag mismatch for %q", ErrRemoteSnapshotStale, r.key)
+			}
+			if r.canRetain() {
+				if cached, ok := r.tryCache(startOff, fetchLen); ok {
+					r.finish(replicaPath, fl, nil, false, "")
+					return cached, nil
+				}
+			}
+			if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+				r.finish(replicaPath, fl, err, false, "")
+				return nil, err
+			}
+			flight = fl
+			if r.canRetain() {
+				spool = r.prepareSpool(r.size)
+			}
+			break
+		}
+		select {
+		case <-fl.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if fl.err == nil {
+			r.etagMu.Lock()
+			conflict = r.replicaPins[""] != "" || (r.weakETag != "" && r.weakETag != expectedWeakETag)
+			r.etagMu.Unlock()
+			if conflict {
+				return nil, fmt.Errorf("%w: weak ETag mismatch for %q", ErrRemoteSnapshotStale, r.key)
+			}
+			if r.canRetain() {
+				if cached, ok := r.tryCache(startOff, fetchLen); ok {
+					return cached, nil
+				}
+			}
+			continue
+		}
+		if fl.callerCanceled {
+			continue
+		}
+		return nil, fl.err
+	}
+	var (
+		retErr         error
+		callerCanceled bool
+	)
+	if flight != nil {
+		defer func() {
+			r.finish(replicaPath, flight, retErr, callerCanceled, "")
+		}()
+	}
+	if spool != nil {
+		defer func() {
+			if spool != nil {
+				spool.release()
+			}
+		}()
+	}
+
+	data, _, _, _, err := verifyCandidateRangeBySHA256(ctx, r.backend, r.key, startOff, fetchLen, r.size, r.sha, true, expectedWeakETag, 0, nil, spool)
+	retErr = err
+	if err != nil {
+		callerCanceled = ctx.Err() != nil
+		return nil, err
+	}
+	r.etagMu.Lock()
+	if r.mode == rangeModeRaw {
+		r.etagMu.Unlock()
+		retErr = errors.ErrUnsupported
+		return nil, retErr
+	}
+	if r.replicaPins[""] != "" {
+		pinned := r.replicaPins[""]
+		r.etagMu.Unlock()
+		retErr = fmt.Errorf("%w: weak ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, expectedWeakETag, pinned, r.key)
+		return nil, retErr
+	}
+	if r.weakETag != "" && r.weakETag != expectedWeakETag {
+		prev := r.weakETag
+		r.etagMu.Unlock()
+		retErr = fmt.Errorf("%w: weak ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, prev, expectedWeakETag, r.key)
+		return nil, retErr
+	}
+	r.weakETag = expectedWeakETag
+	r.mode = rangeModeVerified
+	r.etagMu.Unlock()
+
+	retained := false
+	if spool != nil && spool.valid() && r.canRetain() {
+		retained = r.onVerified(spool)
+		spool = nil
+	}
+	if !retained {
+		r.markUnretainedFullVerify(replicaPath)
+	}
+	return data, nil
+}
+
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.replicaPins[""]
+	expectedWeakETag := r.weakETag
 	verifiedModeLatched := r.mode == rangeModeVerified
 	// When a failover reader has verified-range capability (e.g. a verified
 	// mirror with FallbackOnNotFound: true) and was explicitly pinned at open
@@ -802,6 +940,16 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		handled = true
 		verifiedOK = verified
 	}
+	if !handled && expectedETag == "" && expectedWeakETag != "" && (r.routedVerified != nil || r.verified != nil) {
+		data, verr := r.readDirectWeakETagVerified(ctx, startOff, fetchLen, expectedWeakETag)
+		if !errors.Is(verr, errors.ErrUnsupported) || errors.Is(verr, errRepeatedFullVerifyUnsupported) {
+			if verr != nil {
+				return nil, verr
+			}
+			return data, nil
+		}
+		routedErr = verr
+	}
 	if !handled && r.routedVerified != nil {
 		res, verr := r.routedVerified.GetRangeVerifiedRouted(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if !errors.Is(verr, errors.ErrUnsupported) {
@@ -828,6 +976,70 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		handled = true
 		verifiedOK = true
 	}
+	if handled && verifiedOK && r.failover == nil {
+		normRespETag := normalizeETag(respETag)
+		if normRespETag != "" && !isStrongETag(normRespETag) {
+			// Direct verified-range read returned a weak ETag: reject if a
+			// strong pin or different weak ETag was already observed, and
+			// verify byte identity by full SHA-256 digest before caching.
+			r.etagMu.Lock()
+			if r.mode == rangeModeRaw {
+				r.etagMu.Unlock()
+				return nil, errors.ErrUnsupported
+			}
+			if r.replicaPins[""] != "" {
+				pinned := r.replicaPins[""]
+				r.etagMu.Unlock()
+				return nil, fmt.Errorf("%w: weak ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, normRespETag, pinned, r.key)
+			}
+			if r.weakETag != "" && r.weakETag != normRespETag {
+				prev := r.weakETag
+				r.etagMu.Unlock()
+				return nil, fmt.Errorf("%w: weak ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, prev, normRespETag, r.key)
+			}
+			r.etagMu.Unlock()
+
+			if startOff == 0 && int64(len(raw)) == r.size {
+				if sha256HexBytes(raw) != r.sha {
+					return nil, fmt.Errorf("%w: direct weak-ETag sha256 mismatch for %q", ErrRemoteSnapshotStale, r.key)
+				}
+				r.etagMu.Lock()
+				if r.mode == rangeModeRaw {
+					r.etagMu.Unlock()
+					return nil, errors.ErrUnsupported
+				}
+				if r.replicaPins[""] != "" {
+					pinned := r.replicaPins[""]
+					r.etagMu.Unlock()
+					return nil, fmt.Errorf("%w: weak ETag %q conflicts with strong pin %q for %q", ErrRemoteSnapshotStale, normRespETag, pinned, r.key)
+				}
+				if r.weakETag != "" && r.weakETag != normRespETag {
+					prev := r.weakETag
+					r.etagMu.Unlock()
+					return nil, fmt.Errorf("%w: weak ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, prev, normRespETag, r.key)
+				}
+				r.weakETag = normRespETag
+				r.mode = rangeModeVerified
+				r.etagMu.Unlock()
+
+				retained := false
+				if r.canRetain() {
+					if sp := r.prepareSpool(r.size); sp != nil {
+						if sp.appendChunk(raw) && sp.valid() {
+							retained = r.onVerified(sp)
+						} else {
+							sp.release()
+						}
+					}
+				}
+				if !retained {
+					r.markUnretainedFullVerify("")
+				}
+				return raw, nil
+			}
+			return r.readDirectWeakETagVerified(ctx, startOff, fetchLen, normRespETag)
+		}
+	}
 	if !handled {
 		// Never downgrade to raw GetRange after verified mode is latched, when
 		// a snapshot with a verified-range capability is pinned by ETag, or
@@ -836,7 +1048,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// same replica). Plain non-failover backends preserve legacy GetRange
 		// reads even with a nonempty manifest ETag.
 		r.etagMu.Lock()
-		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.initialPinned || r.replicaPins[""] != "" || expectedETag != ""))
+		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.initialPinned || r.replicaPins[""] != "" || r.weakETag != "" || expectedETag != ""))
 		r.etagMu.Unlock()
 		if disallowRaw {
 			if routedErr != nil {
@@ -859,6 +1071,11 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			if r.mode == rangeModeRaw && r.failover == nil {
 				r.etagMu.Unlock()
 				return nil, errors.ErrUnsupported
+			}
+			if r.failover == nil && r.weakETag != "" {
+				prev := r.weakETag
+				r.etagMu.Unlock()
+				return nil, fmt.Errorf("%w: weak ETag %q replaced by %q for %q", ErrRemoteSnapshotStale, prev, normalizeETag(respETag), r.key)
 			}
 			if respETag != "" {
 				pinned := r.replicaPins[servedReplica]

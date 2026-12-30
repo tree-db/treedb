@@ -315,9 +315,10 @@ func (e *SplitEntry) baseReaderOptions() RangeReaderOptions {
 		blockSize = DefaultBlockSize
 	}
 	opts := RangeReaderOptions{
-		BlockSize:        blockSize,
-		PrefetchBlocks:   e.openOpts.PrefetchBlocks,
-		DisableDataCache: e.openOpts.DisableDataCache,
+		BlockSize:                     blockSize,
+		PrefetchBlocks:                e.openOpts.PrefetchBlocks,
+		DisableDataCache:              e.openOpts.DisableDataCache,
+		AllowRepeatedFullObjectVerify: e.openOpts.AllowRepeatedFullObjectVerify,
 	}
 	if !e.openOpts.DisableDataCache {
 		opts.RAMCache = e.openOpts.RAMCache

@@ -11668,7 +11668,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				writtenSet[b.Collection] = struct{}{}
 			}
 			for _, re := range swapState.readExpectations {
-				if _, written := writtenSet[re.name]; !written {
+				if _, written := writtenSet[re.name]; !written || !re.identityOnly {
 					readOnlyExps = append(readOnlyExps, re)
 				}
 			}
@@ -12485,7 +12485,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				writtenSet[c.col.name] = struct{}{}
 			}
 			for _, re := range swapState.readExpectations {
-				if _, written := writtenSet[re.name]; !written {
+				if _, written := writtenSet[re.name]; !written || !re.identityOnly {
 					readOnlyExps = append(readOnlyExps, re)
 				}
 			}

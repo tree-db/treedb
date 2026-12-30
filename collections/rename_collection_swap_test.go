@@ -4521,3 +4521,97 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 		}
 	})
 }
+
+func TestCommitWithCollectionSwaps_SerializableScanOnWrittenCollectionDetectsConcurrentInsert(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:                    t.TempDir(),
+		Durability:             backenddb.DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	for _, name := range []string{"swap_a", "swap_b"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	colA, err := mgr.OpenCollection("swap_a")
+	if err != nil {
+		t.Fatalf("OpenCollection swap_a: %v", err)
+	}
+	if _, err := colA.Insert([]byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("insert swap_a: %v", err)
+	}
+	colB, err := mgr.OpenCollection("swap_b")
+	if err != nil {
+		t.Fatalf("OpenCollection swap_b: %v", err)
+	}
+	if _, err := colB.Insert([]byte("b0"), []byte(`{"v":0}`)); err != nil {
+		t.Fatalf("insert swap_b: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Pin swap_a and perform a serializable scan + write on swap_b.
+	if _, err := tx.Get("swap_a", []byte("a1")); err != nil {
+		t.Fatalf("tx.Get swap_a: %v", err)
+	}
+	if _, err := tx.Scan("swap_b", 10, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("tx.Scan swap_b: %v", err)
+	}
+	if _, err := tx.Insert("swap_b", []byte("b1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("tx.Insert swap_b b1: %v", err)
+	}
+
+	stageCol, stageInc, _, lease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+		Name:    "swap_a_stage",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil {
+		t.Fatalf("CreatePrivateStagingCollection: %v", err)
+	}
+	defer func() {
+		_, _ = lease.Drop()
+		lease.Release()
+	}()
+	if _, err := stageCol.Insert([]byte("a1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("stageCol.Insert: %v", err)
+	}
+
+	// Concurrent direct insert into swap_b on a disjoint key b2 must break the
+	// serializable scan expectation on swap_b during combined swap+DML commit.
+	if _, err := colB.Insert([]byte("b2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("concurrent insert swap_b b2: %v", err)
+	}
+
+	_, err = tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:                         "swap_a",
+		Replacement:                    "swap_a_stage",
+		ExpectedReplacementIncarnation: stageInc,
+		ReplacementLease:               lease,
+	}})
+	if !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("CommitWithCollectionSwaps err=%v, want ErrTxnConflict", err)
+	}
+
+	// Neither swap_a nor swap_b should reflect the aborted transaction.
+	gotA, err := colA.Get([]byte("a1"))
+	if err != nil || string(gotA) != `{"v":1}` {
+		t.Fatalf("swap_a a1 = (%q, %v), want {\"v\":1}", string(gotA), err)
+	}
+	if gotB1, bErr := colB.Get([]byte("b1")); bErr == nil && len(gotB1) > 0 {
+		t.Fatalf("aborted b1 leaked into swap_b: %q", string(gotB1))
+	}
+}

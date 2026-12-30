@@ -265,6 +265,22 @@ func walkRootEntries(ctx context.Context, root *os.Root, startRel string, fn fun
 	return err
 }
 
+func readRootDirEntries(root *os.Root) ([]fs.DirEntry, error) {
+	if root == nil {
+		return nil, errors.New("objstore: nil root handle")
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
 func walkRootEntriesOtherRec(ctx context.Context, curRoot *os.Root, relDirSlash string, fn func(relSlash string, entry fs.DirEntry) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

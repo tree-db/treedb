@@ -176,13 +176,13 @@ func clearDirContentsBound(dir string, expectedInfo os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	entries, err := dirFile.ReadDir(-1)
+	names, err := dirFile.Readdirnames(-1)
 	_ = dirFile.Close()
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if err := root.RemoveAll(entry.Name()); err != nil {
+	for _, name := range names {
+		if err := root.RemoveAll(name); err != nil {
 			return err
 		}
 	}
@@ -393,13 +393,13 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if err != nil {
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
 	}
-	entries, err := dirFile.ReadDir(-1)
+	names, err := dirFile.Readdirnames(-1)
 	_ = dirFile.Close()
 	if err != nil {
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
 	}
-	for _, entry := range entries {
-		if err := root.RemoveAll(entry.Name()); err != nil {
+	for _, name := range names {
+		if err := root.RemoveAll(name); err != nil {
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: reapDirInfo}, err
 		}
 	}

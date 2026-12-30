@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -266,20 +267,136 @@ func walkRootEntries(ctx context.Context, root *os.Root, startRel string, fn fun
 	return err
 }
 
+type unixStatFileInfo struct {
+	name string
+	size int64
+	mode fs.FileMode
+	st   unix.Stat_t
+}
+
+func (fi unixStatFileInfo) Name() string       { return fi.name }
+func (fi unixStatFileInfo) Size() int64        { return fi.size }
+func (fi unixStatFileInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi unixStatFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi unixStatFileInfo) IsDir() bool        { return fi.mode.IsDir() }
+func (fi unixStatFileInfo) Sys() any           { return &fi.st }
+
+type unixDirEntry struct {
+	info unixStatFileInfo
+}
+
+func (e unixDirEntry) Name() string               { return e.info.name }
+func (e unixDirEntry) IsDir() bool                { return e.info.mode.IsDir() }
+func (e unixDirEntry) Type() fs.FileMode          { return e.info.mode.Type() }
+func (e unixDirEntry) Info() (fs.FileInfo, error) { return e.info, nil }
+
+func unixStatMode(mode uint32) fs.FileMode {
+	fm := fs.FileMode(mode & 0o777)
+	if mode&unix.S_ISUID != 0 {
+		fm |= fs.ModeSetuid
+	}
+	if mode&unix.S_ISGID != 0 {
+		fm |= fs.ModeSetgid
+	}
+	if mode&unix.S_ISVTX != 0 {
+		fm |= fs.ModeSticky
+	}
+	switch mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		fm |= fs.ModeDir
+	case unix.S_IFLNK:
+		fm |= fs.ModeSymlink
+	case unix.S_IFIFO:
+		fm |= fs.ModeNamedPipe
+	case unix.S_IFSOCK:
+		fm |= fs.ModeSocket
+	case unix.S_IFBLK:
+		fm |= fs.ModeDevice
+	case unix.S_IFCHR:
+		fm |= fs.ModeDevice | fs.ModeCharDevice
+	case unix.S_IFREG:
+	default:
+		fm |= fs.ModeIrregular
+	}
+	return fm
+}
+
+// readDirEntriesUnix enumerates dirFile via Readdirnames and classifies every
+// entry via fstatat(dirFD, name, AT_SYMLINK_NOFOLLOW). This avoids Go's
+// (*os.File).ReadDir DT_UNKNOWN fallback to os.Lstat(dirFile.Name()+"/"+name),
+// which silently drops entries when dirFile was wrapped from an openat FD or
+// os.Root.Open(".") with a relative name and CWD differs from the directory.
+func readDirEntriesUnix(ctx context.Context, dirFile *os.File) ([]fs.DirEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parentFD := int(dirFile.Fd())
+	var entries []fs.DirEntry
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		names, readErr := dirFile.Readdirnames(256)
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var st unix.Stat_t
+			if statErr := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); statErr != nil {
+				if errors.Is(statErr, unix.ENOENT) {
+					continue
+				}
+				return nil, statErr
+			}
+			entries = append(entries, unixDirEntry{
+				info: unixStatFileInfo{
+					name: name,
+					size: st.Size,
+					mode: unixStatMode(uint32(st.Mode)),
+					st:   st,
+				},
+			})
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	return entries, nil
+}
+
+func readRootDirEntries(root *os.Root) ([]fs.DirEntry, error) {
+	if root == nil {
+		return nil, errors.New("objstore: nil root handle")
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := readDirEntriesUnix(context.Background(), dirFile)
+	closeErr := dirFile.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
 func walkDirFileUnix(ctx context.Context, dirFile *os.File, relDirSlash string, fn func(relSlash string, entry fs.DirEntry) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entries, readErr := dirFile.ReadDir(-1)
+	entries, readErr := readDirEntriesUnix(ctx, dirFile)
 	if readErr != nil {
 		if relDirSlash != "" && errors.Is(readErr, os.ErrNotExist) {
 			return fmt.Errorf("%w: %w", errSnapshotSourceChanged, readErr)
 		}
 		return readErr
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 	parentFD := int(dirFile.Fd())
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {

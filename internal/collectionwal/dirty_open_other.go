@@ -3,8 +3,10 @@
 package collectionwal
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -42,4 +44,27 @@ func openWALDirInRoot(root *os.Root) (*os.File, error) {
 		return nil, fmt.Errorf("collectionwal: wal directory changed during open")
 	}
 	return f, nil
+}
+
+func readWALDirBatch(ctx context.Context, f *os.File, batchSize int) (nonDirSegmentNames []string, eof bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	entries, readErr := f.ReadDir(batchSize)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if IsSegmentName(name) {
+			nonDirSegmentNames = append(nonDirSegmentNames, name)
+		}
+	}
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) {
+			return nonDirSegmentNames, true, nil
+		}
+		return nil, false, readErr
+	}
+	return nonDirSegmentNames, false, nil
 }

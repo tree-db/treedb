@@ -3,7 +3,6 @@ package collectionwal
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -86,29 +85,19 @@ func DirtySegmentsInRootContext(ctx context.Context, root *os.Root, dbDir string
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entries, readErr := f.ReadDir(dirBatchSize)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if IsSegmentName(name) {
-				dirty = append(dirty, filepath.Join(walDir, name))
-			}
+		names, eof, readErr := readWALDirBatch(ctx, f, dirBatchSize)
+		for _, name := range names {
+			dirty = append(dirty, filepath.Join(walDir, name))
 		}
 		if readErr != nil {
-			if errorsIsEOF(readErr) {
-				break
-			}
 			return nil, readErr
+		}
+		if eof {
+			break
 		}
 	}
 	sort.Strings(dirty)
 	return dirty, nil
-}
-
-func errorsIsEOF(err error) bool {
-	return err == io.EOF
 }
 
 func RequireCleanForReadOnlyOpen(dbDir string) error {

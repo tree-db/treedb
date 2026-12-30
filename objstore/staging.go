@@ -268,12 +268,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		afterSweepAcquireRootLockHook(stagingRoot)
 	}
 
-	rootDirFile, err := stagingRootHandle.Open(".")
-	if err != nil {
-		return 0, fmt.Errorf("objstore: open snapshot staging root %q: %w", stagingRoot, err)
-	}
-	entries, err := rootDirFile.ReadDir(-1)
-	_ = rootDirFile.Close()
+	entries, err := readRootDirEntries(stagingRootHandle)
 	if err != nil {
 		return 0, fmt.Errorf("objstore: read snapshot staging root %q: %w", stagingRoot, err)
 	}
@@ -2225,13 +2220,13 @@ func clearRootContents(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	entries, readErr := dirFile.ReadDir(-1)
+	names, readErr := dirFile.Readdirnames(-1)
 	closeErr := dirFile.Close()
 	if err := errors.Join(readErr, closeErr); err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if err := root.RemoveAll(entry.Name()); err != nil {
+	for _, name := range names {
+		if err := root.RemoveAll(name); err != nil {
 			return err
 		}
 	}

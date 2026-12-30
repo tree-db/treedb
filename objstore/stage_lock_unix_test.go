@@ -4635,3 +4635,77 @@ func TestStageSnapshot_FailedCleanupWithoutOnCleanupErrorHandsOffToSweeper(t *te
 		t.Fatalf("expected %q removed after sweep, statErr=%v", lockPath, statErr)
 	}
 }
+
+func TestWalkRootEntries_UnrelatedCWDClassifiesEntriesViaFstatat(t *testing.T) {
+	base := t.TempDir()
+	rootDir := filepath.Join(base, "src")
+	nestedDir := filepath.Join(rootDir, "nested", "deep")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(nestedDir, "file.bin")
+	if err := os.WriteFile(regPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(rootDir, "nested", "link.txt")
+	if err := os.Symlink("deep/file.bin", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(rootDir, "nested", "pipe.fifo")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	// Switch to an unrelated CWD so any DT_UNKNOWN fallback to os.Lstat(name)
+	// relative to CWD would fail with ENOENT.
+	t.Chdir(t.TempDir())
+
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	got := make(map[string]fs.FileMode)
+	if err := walkRootEntries(context.Background(), root, "", func(relSlash string, entry fs.DirEntry) error {
+		got[relSlash] = entry.Type()
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if info.Name() != entry.Name() || info.Mode().Type() != entry.Type() {
+			t.Fatalf("entry %q info mismatch: info=(%q, %v) entry=(%q, %v)", relSlash, info.Name(), info.Mode().Type(), entry.Name(), entry.Type())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walkRootEntries: %v", err)
+	}
+
+	want := map[string]fs.FileMode{
+		"nested":               fs.ModeDir,
+		"nested/deep":          fs.ModeDir,
+		"nested/deep/file.bin": 0,
+		"nested/link.txt":      fs.ModeSymlink,
+		"nested/pipe.fifo":     fs.ModeNamedPipe,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("walkRootEntries got %v, want %v", got, want)
+	}
+	for k, wantType := range want {
+		if gotType, ok := got[k]; !ok || gotType != wantType {
+			t.Fatalf("walkRootEntries[%q] = (%v, %t), want (%v, true)", k, gotType, ok, wantType)
+		}
+	}
+
+	// Also verify walking from a non-root startRel ("nested") from unrelated CWD.
+	subGot := make(map[string]fs.FileMode)
+	if err := walkRootEntries(context.Background(), root, "nested", func(relSlash string, entry fs.DirEntry) error {
+		subGot[relSlash] = entry.Type()
+		return nil
+	}); err != nil {
+		t.Fatalf("walkRootEntries(nested): %v", err)
+	}
+	if subGot["nested/deep/file.bin"] != 0 || subGot["nested/link.txt"] != fs.ModeSymlink || subGot["nested/pipe.fifo"] != fs.ModeNamedPipe {
+		t.Fatalf("walkRootEntries(nested) unexpected results: %v", subGot)
+	}
+}

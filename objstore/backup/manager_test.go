@@ -1387,6 +1387,8 @@ func TestManager_SameSecondIdenticalMetaDifferentSegments(t *testing.T) {
 type finalPointerCASRaceBackend struct {
 	*objstore.MemoryBackend
 	pointerKey     string
+	prefix         string
+	competingID    string
 	failFinalOnce  atomic.Bool
 	sawSecondSnap  atomic.Bool
 	seenSnapIDsMu  sync.Mutex
@@ -1421,10 +1423,27 @@ func (b *finalPointerCASRaceBackend) PutIfMatch(ctx context.Context, key string,
 	if key == b.pointerKey {
 		var m objstore.SnapshotManifest
 		// Fail ONLY the final unfenced pointer commit (after the versioned
-		// manifest was already written) and sleep across a UTC second so
-		// CreatedAtUTC changes on the retry.
+		// manifest was already written) by simulating a competing writer
+		// committing a distinct snapshot to pointerKey across a UTC second.
 		if json.Unmarshal(data, &m) == nil && m.GCLeaseID == "" && b.failFinalOnce.CompareAndSwap(true, false) {
 			time.Sleep(1100 * time.Millisecond)
+			compID := b.competingID
+			if compID == "" {
+				compID = "20260101T000050Z-competing"
+			}
+			comp := m
+			comp.SnapshotID = compID
+			comp.MetaFile = "snapshots/" + compID + "/meta.tar.zst"
+			comp.GCLeaseID = ""
+			comp.GCLeaseExpiresAtUTC = ""
+			comp.GCGeneration++
+			if metaBytes, mErr := b.MemoryBackend.Get(ctx, b.prefix+"/"+m.MetaFile); mErr == nil {
+				_ = b.MemoryBackend.Put(ctx, b.prefix+"/"+comp.MetaFile, metaBytes, "application/zstd")
+			}
+			if compJSON, jErr := json.Marshal(&comp); jErr == nil {
+				_ = b.MemoryBackend.Put(ctx, b.prefix+"/snapshots/"+compID+"/"+objstore.DefaultManifestFileName, compJSON, "application/json")
+				_ = b.MemoryBackend.Put(ctx, b.pointerKey, compJSON, "application/json")
+			}
 			return "", fmt.Errorf("final pointer CAS lost: %w", objstore.ErrPreconditionFailed)
 		}
 	}
@@ -1438,6 +1457,7 @@ func TestManager_CASRetryAtFinalPointerWriteGeneratesFreshSnapshotID(t *testing.
 
 	rb := &finalPointerCASRaceBackend{
 		MemoryBackend: objstore.NewMemoryBackend(),
+		prefix:        "finalcas/db",
 		pointerKey:    "finalcas/db/" + objstore.DefaultManifestFileName,
 	}
 	mgr, err := NewManager(Options{
@@ -1977,14 +1997,17 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 	ctx := context.Background()
 	d, dbDir := openTestDB(t)
 
+	compID := "20260101T000080Z-competing"
 	rb := &finalPointerCASRaceBackend{
 		MemoryBackend: objstore.NewMemoryBackend(),
+		prefix:        "abandonedgc/db",
 		pointerKey:    "abandonedgc/db/" + objstore.DefaultManifestFileName,
+		competingID:   compID,
 	}
 	mgr, err := NewManager(Options{
 		Backend:             rb,
 		BasePrefix:          "abandonedgc",
-		KeepRecentSnapshots: 2,
+		KeepRecentSnapshots: 3,
 		MinObjectAge:        0,
 		TargetsFn: func() []Target {
 			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
@@ -2009,8 +2032,9 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 	}
 	s2ID := sum2.Results[0].LastSnapshotID
 
-	// Inject a final-pointer CAS conflict on S3 so attempt 0 writes an
-	// abandoned versioned manifest and attempt 1 commits S3.
+	// Inject a final-pointer CAS conflict on S3: attempt 0 writes an abandoned
+	// versioned manifest forked from S2 while a competing writer commits compID
+	// (also parented on S2), and attempt 1 recaptures and commits S3(parent=compID).
 	rb.seenSnapIDsMu.Lock()
 	rb.seenSnapIDs = make(map[string]struct{})
 	rb.seenSnapIDsMu.Unlock()
@@ -2039,8 +2063,8 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 		t.Fatalf("could not identify abandoned snapshot ID (seen=%v s3=%q)", rb.seenSnapIDs, s3ID)
 	}
 
-	// Abandoned versioned manifest must be swept by GC (never displacing S2
-	// from KeepRecentSnapshots=2), while S3 chains back to S2 via ParentSnapshotID.
+	// Abandoned versioned manifest must be swept by GC (never displacing S2 or
+	// compID from KeepRecentSnapshots=3), while S3 chains back to compID -> S2.
 	rawPtr, _, err := rb.GetWithETag(ctx, "abandonedgc/db/"+objstore.DefaultManifestFileName)
 	if err != nil {
 		t.Fatalf("GetWithETag live pointer: %v", err)
@@ -2049,20 +2073,19 @@ func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *
 	if err := json.Unmarshal(rawPtr, &livePtr); err != nil {
 		t.Fatalf("Unmarshal live pointer: %v", err)
 	}
-	if livePtr.SnapshotID != s3ID || livePtr.ParentSnapshotID != s2ID {
-		t.Fatalf("live pointer = (id=%q, parent=%q), want (id=%q, parent=%q)", livePtr.SnapshotID, livePtr.ParentSnapshotID, s3ID, s2ID)
+	if livePtr.SnapshotID != s3ID || livePtr.ParentSnapshotID != compID {
+		t.Fatalf("live pointer = (id=%q, parent=%q), want (id=%q, parent=%q)", livePtr.SnapshotID, livePtr.ParentSnapshotID, s3ID, compID)
 	}
 	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+abandonedID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("expected abandoned snapshot manifest %q swept by GC, Stat err=%v", abandonedID, err)
 	}
-	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s2ID+"/"+objstore.DefaultManifestFileName); err != nil {
-		t.Fatalf("expected prior committed snapshot S2 (%q) to remain retained alongside S3, Stat err=%v", s2ID, err)
-	}
-	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s3ID+"/"+objstore.DefaultManifestFileName); err != nil {
-		t.Fatalf("expected latest committed snapshot S3 (%q) to remain retained, Stat err=%v", s3ID, err)
+	for _, keep := range []string{s2ID, compID, s3ID} {
+		if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+keep+"/"+objstore.DefaultManifestFileName); err != nil {
+			t.Fatalf("expected committed snapshot %q retained under KeepRecentSnapshots=3, Stat err=%v", keep, err)
+		}
 	}
 	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s1ID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
-		t.Fatalf("expected oldest snapshot S1 (%q) pruned by KeepRecentSnapshots=2, Stat err=%v", s1ID, err)
+		t.Fatalf("expected oldest snapshot S1 (%q) pruned by KeepRecentSnapshots=3, Stat err=%v", s1ID, err)
 	}
 }
 
@@ -2146,5 +2169,414 @@ func TestManager_CommittedPutMissingETagDoesNotRetryOrDeleteSnapshot(t *testing.
 	}
 	if _, err := cb.Stat(ctx, "missingetag/db/snapshots/"+snapID+"/meta.tar.zst"); err != nil {
 		t.Fatalf("committed snapshot metadata %q must remain intact, Stat err=%v", snapID, err)
+	}
+}
+
+func TestManager_PreCapturePointerBindingAndRecapture(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("competing_writer_during_staging_triggers_conflict_and_recapture", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		prefix := "prebind/db"
+		d, dbDir := openTestDB(t)
+		writeWaveAndCheckpoint(t, d, "seed", 3)
+
+		mgrSeed, err := NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "prebind",
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(seed): %v", err)
+		}
+		if sum, err := mgrSeed.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("seed RunOnce: sum=%+v err=%v", sum, err)
+		}
+
+		var stageCalls atomic.Int64
+		var competingID string
+		mgr, err := NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "prebind",
+			TargetsFn: func() []Target {
+				return []Target{{
+					Name:     "db",
+					Prefix:   "db",
+					LocalDir: dbDir,
+					StageDir: func(sctx context.Context) (string, func(), error) {
+						call := stageCalls.Add(1)
+						if call == 1 {
+							// Simulate a competing writer committing AFTER our
+							// pre-capture read and during local staging!
+							writeWaveAndCheckpoint(t, d, "competing", 3)
+							comp, cerr := objstore.PublishIncrementalSnapshot(sctx, nil, dbDir, mem, prefix, nil, objstore.PublishOptions{
+								SnapshotID: "20260101T000099Z-competing",
+							})
+							if cerr != nil {
+								return "", nil, cerr
+							}
+							competingID = comp.SnapshotID
+							// Local DB advances further before recapture.
+							writeWaveAndCheckpoint(t, d, "recapture", 3)
+						}
+						return dbDir, nil, nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
+		}
+		if stageCalls.Load() != 2 {
+			t.Fatalf("stageCalls = %d, want 2 (initial capture + recapture after competing commit)", stageCalls.Load())
+		}
+		rawPtr, _, err := mem.GetWithETag(ctx, prefix+"/"+objstore.DefaultManifestFileName)
+		if err != nil {
+			t.Fatalf("GetWithETag: %v", err)
+		}
+		var ptr objstore.SnapshotManifest
+		if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if ptr.ParentSnapshotID != competingID {
+			t.Fatalf("final pointer ParentSnapshotID = %q, want competingID %q", ptr.ParentSnapshotID, competingID)
+		}
+	})
+
+	t.Run("competing_writer_during_cas_retry_recaptures_fresh_state", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		prefix := "casrecap/db"
+		d, dbDir := openTestDB(t)
+		writeWaveAndCheckpoint(t, d, "seed", 3)
+
+		mgrSeed, err := NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "casrecap",
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(seed): %v", err)
+		}
+		if sum, err := mgrSeed.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("seed RunOnce: sum=%+v err=%v", sum, err)
+		}
+
+		var (
+			stageCalls  atomic.Int64
+			injectOnce  atomic.Bool
+			competingID string
+		)
+		injectOnce.Store(true)
+		pointerKey := prefix + "/" + objstore.DefaultManifestFileName
+		racingBackend := &casHookBackend{
+			MemoryBackend: mem,
+			pointerKey:    pointerKey,
+			onPutIfMatch: func(hctx context.Context, key string, data []byte) error {
+				var m objstore.SnapshotManifest
+				if key == pointerKey && json.Unmarshal(data, &m) == nil && m.GCLeaseID == "" && injectOnce.CompareAndSwap(true, false) {
+					// Competing writer commits on top of the current pointer right
+					// before our final pointer CAS so our CAS loses with a new
+					// committed SnapshotID.
+					writeWaveAndCheckpoint(t, d, "competing-cas", 3)
+					comp, cerr := objstore.PublishIncrementalSnapshot(hctx, nil, dbDir, mem, prefix, nil, objstore.PublishOptions{
+						SnapshotID: "20260101T000105Z-competing-cas",
+					})
+					if cerr != nil {
+						return cerr
+					}
+					competingID = comp.SnapshotID
+					writeWaveAndCheckpoint(t, d, "recapture-cas", 3)
+					return objstore.ErrPreconditionFailed
+				}
+				return nil
+			},
+		}
+		mgr, err := NewManager(Options{
+			Backend:    racingBackend,
+			BasePrefix: "casrecap",
+			TargetsFn: func() []Target {
+				return []Target{{
+					Name:     "db",
+					Prefix:   "db",
+					LocalDir: dbDir,
+					StageDir: func(context.Context) (string, func(), error) {
+						stageCalls.Add(1)
+						return dbDir, nil, nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
+		}
+		if stageCalls.Load() != 2 {
+			t.Fatalf("stageCalls = %d, want 2 (recapture on competing CAS conflict)", stageCalls.Load())
+		}
+		rawPtr, _, err := mem.GetWithETag(ctx, pointerKey)
+		if err != nil {
+			t.Fatalf("GetWithETag: %v", err)
+		}
+		var ptr objstore.SnapshotManifest
+		if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if ptr.ParentSnapshotID != competingID {
+			t.Fatalf("ParentSnapshotID = %q, want %q", ptr.ParentSnapshotID, competingID)
+		}
+	})
+
+	t.Run("gc_lease_only_etag_change_retries_without_restaging", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		prefix := "gconly/db"
+		d, dbDir := openTestDB(t)
+		writeWaveAndCheckpoint(t, d, "seed", 3)
+
+		mgrSeed, err := NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "gconly",
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(seed): %v", err)
+		}
+		sumSeed, err := mgrSeed.RunOnce(ctx, "")
+		if err != nil || sumSeed.TargetsOK != 1 {
+			t.Fatalf("seed RunOnce: sum=%+v err=%v", sumSeed, err)
+		}
+		seedID := sumSeed.Results[0].LastSnapshotID
+
+		var stageCalls atomic.Int64
+		mgr, err := NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "gconly",
+			TargetsFn: func() []Target {
+				return []Target{{
+					Name:     "db",
+					Prefix:   "db",
+					LocalDir: dbDir,
+					StageDir: func(sctx context.Context) (string, func(), error) {
+						call := stageCalls.Add(1)
+						if call == 1 {
+							// Simulate a GC cycle completing during local staging:
+							// bumps GCGeneration & pointer ETag while keeping the
+							// exact same committed SnapshotID.
+							if _, gcErr := objstore.GarbageCollectRemote(sctx, mem, prefix, objstore.GCOptions{
+								KeepRecentSnapshots: 2,
+							}); gcErr != nil {
+								return "", nil, gcErr
+							}
+						}
+						return dbDir, nil, nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
+		}
+		if stageCalls.Load() != 1 {
+			t.Fatalf("stageCalls = %d, want 1 (GC lease-only ETag refresh must reuse staged cut)", stageCalls.Load())
+		}
+		rawPtr, _, err := mem.GetWithETag(ctx, prefix+"/"+objstore.DefaultManifestFileName)
+		if err != nil {
+			t.Fatalf("GetWithETag: %v", err)
+		}
+		var ptr objstore.SnapshotManifest
+		if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if ptr.ParentSnapshotID != seedID {
+			t.Fatalf("ParentSnapshotID = %q, want %q", ptr.ParentSnapshotID, seedID)
+		}
+	})
+}
+
+type casHookBackend struct {
+	*objstore.MemoryBackend
+	pointerKey   string
+	onPutIfMatch func(ctx context.Context, key string, data []byte) error
+}
+
+func (b *casHookBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
+func (b *casHookBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if b.onPutIfMatch != nil {
+		if err := b.onPutIfMatch(ctx, key, data); err != nil {
+			return "", err
+		}
+	}
+	return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+type countingObjectOpsBackend struct {
+	*objstore.MemoryBackend
+	objectStatCalls atomic.Int64
+	objectPutCalls  atomic.Int64
+}
+
+func (b *countingObjectOpsBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
+func (b *countingObjectOpsBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	if strings.Contains(key, "/objects/") {
+		b.objectStatCalls.Add(1)
+	}
+	return b.MemoryBackend.Stat(ctx, key)
+}
+
+func (b *countingObjectOpsBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	if strings.Contains(key, "/objects/") {
+		b.objectPutCalls.Add(1)
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, ct)
+}
+
+func TestManager_LiveDBStagedSourceIdentitiesReuseAndInodeReplace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("inode replacement test uses Unix rename semantics")
+	}
+	ctx := context.Background()
+	d, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, d, "segwave", 25)
+
+	cb := &countingObjectOpsBackend{MemoryBackend: objstore.NewMemoryBackend()}
+	mgr, err := NewManager(Options{
+		Backend:     cb,
+		BasePrefix:  "srcids",
+		StagingRoot: t.TempDir(),
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db",
+				Prefix:   "db",
+				LocalDir: dbDir,
+				LiveDB:   d,
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Run 1: uploads initial segments and records source-file identities.
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum1.TargetsOK != 1 {
+		t.Fatalf("Run 1: sum=%+v err=%v", sum1, err)
+	}
+	if sum1.Results[0].LastSegments == 0 {
+		t.Fatalf("expected at least 1 remote segment in test DB")
+	}
+
+	// Run 2 (no writes): StagedSourceIdentities must allow O(delta) reuse with
+	// ZERO object Stat/Put calls even though StageSnapshotDir created a fresh copy.
+	cb.objectStatCalls.Store(0)
+	cb.objectPutCalls.Store(0)
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("Run 2: sum=%+v err=%v", sum2, err)
+	}
+	if cb.objectStatCalls.Load() != 0 || cb.objectPutCalls.Load() != 0 {
+		t.Fatalf("expected 0 object Stat/Put calls on unchanged LiveDB Run 2 via StagedSourceIdentities, got stat=%d put=%d",
+			cb.objectStatCalls.Load(), cb.objectPutCalls.Load())
+	}
+
+	// Now close DB and replace a segment file in-place with the EXACT same size
+	// and mtime but a different inode + different byte content. StageSnapshotDir
+	// with PrivateClosed + OnSourceIdentities must reject reuse via os.SameFile!
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rawPtr, _, err := cb.GetWithETag(ctx, "srcids/db/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("GetWithETag: %v", err)
+	}
+	var prevManifest objstore.SnapshotManifest
+	if err := json.Unmarshal(rawPtr, &prevManifest); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	// Restore the in-process manifest that holds localInfo from Run 2.
+	mgr.mu.Lock()
+	cachedPrev := mgr.targets["db"].prevManifest
+	mgr.mu.Unlock()
+	if cachedPrev == nil || len(cachedPrev.RemoteSegments) == 0 {
+		t.Fatalf("expected cached prevManifest with segments")
+	}
+	segRel := cachedPrev.RemoteSegments[0].Path
+	segPath := filepath.Join(dbDir, filepath.FromSlash(segRel))
+	origInfo, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", segPath, err)
+	}
+	origBytes, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	// Replace with different bytes of the exact same length and mtime on a new inode.
+	replaced := make([]byte, len(origBytes))
+	copy(replaced, origBytes)
+	replaced[0] ^= 0xff
+	tmpPath := segPath + ".replace-inode"
+	if err := os.WriteFile(tmpPath, replaced, 0o600); err != nil {
+		t.Fatalf("WriteFile replacement: %v", err)
+	}
+	if err := os.Chtimes(tmpPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatalf("Chtimes replacement: %v", err)
+	}
+	if err := os.Rename(tmpPath, segPath); err != nil {
+		t.Fatalf("Rename replacement: %v", err)
+	}
+	_ = os.Remove(filepath.Join(dbDir, "LOCK"))
+	_ = os.RemoveAll(filepath.Join(dbDir, "wal"))
+
+	var ids3 *objstore.StagedSourceIdentities
+	stageDir3, cleanup3, err := objstore.StageSnapshotDir(ctx, dbDir, objstore.StageDirOptions{
+		StagingRoot:   t.TempDir(),
+		PrivateClosed: true,
+		VerifySnapshot: func(context.Context, string) error {
+			return nil
+		},
+		OnSourceIdentities: func(ids *objstore.StagedSourceIdentities) {
+			ids3 = ids
+		},
+	})
+	if cleanup3 != nil {
+		defer cleanup3()
+	}
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(replaced inode): %v", err)
+	}
+	cb.objectPutCalls.Store(0)
+	m3, err := objstore.StageIncrementalSnapshot(ctx, nil, stageDir3, cb, "srcids/db", cachedPrev, objstore.PublishOptions{
+		SnapshotID:             "20260101T000200Z-replaced",
+		StagedSourceIdentities: ids3,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(replaced inode): %v", err)
+	}
+	if cb.objectPutCalls.Load() == 0 {
+		t.Fatalf("expected replaced-inode segment with identical size+mtime to reject reuse and upload new bytes")
+	}
+	if m3.RemoteSegments[0].SHA256 == cachedPrev.RemoteSegments[0].SHA256 {
+		t.Fatalf("expected new SHA256 after same-size same-mtime inode replacement, got unchanged %s", m3.RemoteSegments[0].SHA256)
 	}
 }

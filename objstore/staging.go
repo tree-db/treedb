@@ -110,6 +110,21 @@ type StageLiveDB interface {
 	DirInfo() os.FileInfo
 }
 
+// StagedSourceIdentities holds the verified source-file identities captured by
+// StageSnapshotDir for immutable files (.log segments and .tca column assets),
+// bound to both the staged directory and each copied file's identity. Its
+// fields are unexported so only StageSnapshotDir can produce trusted
+// identities for PublishOptions.StagedSourceIdentities.
+type StagedSourceIdentities struct {
+	stageDirInfo fs.FileInfo
+	files        map[string]stagedFileIdentity
+}
+
+type stagedFileIdentity struct {
+	src    fs.FileInfo
+	staged fs.FileInfo
+}
+
 // StageDirOptions configures StageSnapshotDir.
 type StageDirOptions struct {
 	// StagingRoot is an optional dedicated directory under which temporary
@@ -150,6 +165,13 @@ type StageDirOptions struct {
 	// the sibling owner lock and hands off remaining artifacts so
 	// SweepStaleSnapshotStageDirs can reclaim them in the same process.
 	OnCleanupError func(error)
+	// OnSourceIdentities is an optional callback invoked when staging succeeds,
+	// receiving verified source-file identities for immutable files (.log
+	// segments and .tca column assets). Pass the value to
+	// PublishOptions.StagedSourceIdentities so incremental publishes from the
+	// staged copy can reuse unchanged remote objects via source os.SameFile
+	// identity without re-hashing.
+	OnSourceIdentities func(*StagedSourceIdentities)
 	// PrivateClosed asserts that dbDir is an exclusively owned, closed directory
 	// (such as a portable snapshot installed by RestoreSnapshot, which has no
 	// LOCK file). When true and db.PrepareSnapshot fails because LOCK is
@@ -2252,7 +2274,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	var (
 		prepErr               error
 		missingDuringLiveSwap bool
+		stagedIDs             map[string]stagedFileIdentity
 	)
+	reportSourceIdentities := func() {
+		if opts.OnSourceIdentities != nil {
+			opts.OnSourceIdentities(&StagedSourceIdentities{
+				stageDirInfo: stageDirInfo,
+				files:        stagedIDs,
+			})
+		}
+	}
 	sourceKeyRing := liveDBEncryptionKeyRing(opts.LiveDB)
 	relSrcLock, srcLocked, srcLockMissing, srcLockErr := acquireSharedSourceLockInRoot(srcRoot, resolvedDir, srcDirInfo, snapshotStageLockFileName)
 	switch {
@@ -2273,6 +2304,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 				return "", nil, err
 			}
+			stagedIDs = nil
 			_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
 				VerifyOnly:        true,
 				ReadOnlySource:    true,
@@ -2281,7 +2313,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 						return err
 					}
-					return populateSnapshotStageOnceFromRootWithHookAndSharedBudget(stageCtx, srcRoot, stageDirRoot, budget, nil)
+					var popErr error
+					stagedIDs, popErr = populateSnapshotStageOnceFromRootWithIdentities(stageCtx, srcRoot, stageDirRoot, budget, nil)
+					return popErr
 				},
 			})
 			if prepErr == nil {
@@ -2293,6 +2327,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					return "", nil, err
 				}
 				closeStageDirRoot()
+				reportSourceIdentities()
 				handedOff = true
 				return stageDir, stageCleanup, nil
 			}
@@ -2328,13 +2363,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := checkNoUnrecoveredWALInRoot(ctx, srcRoot, resolvedDir, srcDirInfo); err != nil {
 			return "", nil, err
 		}
-		if err := populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, stageDirRoot, budget, nil); err != nil {
-			return "", nil, err
+		var popErr error
+		stagedIDs, popErr = populateSnapshotStageOnceFromRootWithIdentities(ctx, srcRoot, stageDirRoot, budget, nil)
+		if popErr != nil {
+			return "", nil, popErr
 		}
 		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
 			return "", nil, err
 		}
 		closeStageDirRoot()
+		reportSourceIdentities()
 		handedOff = true
 		return stageDir, stageCleanup, nil
 	}
@@ -2373,10 +2411,13 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if liveSnapshotStageAttemptHook != nil {
 			beforeCopyMeta = liveSnapshotStageAttemptHook(attempt)
 		}
-		if err := populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, stageDirRoot, budget, beforeCopyMeta); err == nil {
+		var popErr error
+		stagedIDs, popErr = populateSnapshotStageOnceFromRootWithIdentities(ctx, srcRoot, stageDirRoot, budget, beforeCopyMeta)
+		if popErr == nil {
 			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.VerifySnapshot)
 			if verifyErr == nil {
 				closeStageDirRoot()
+				reportSourceIdentities()
 				handedOff = true
 				return stageDir, stageCleanup, nil
 			}
@@ -2389,11 +2430,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			}
 			lastErr = verifyErr
 		} else {
-			if !isRetryableLiveSnapshotStageError(err) {
-				return "", nil, err
+			if !isRetryableLiveSnapshotStageError(popErr) {
+				return "", nil, popErr
 			}
-			lastErr = err
-			if errors.Is(err, errUnfinishedIndexSwap) && attempt+1 < maxLiveSnapshotStageAttempts {
+			lastErr = popErr
+			if errors.Is(popErr, errUnfinishedIndexSwap) && attempt+1 < maxLiveSnapshotStageAttempts {
 				if sleepErr := waitRetryBackoff(ctx, time.Duration(attempt+1)*25*time.Millisecond); sleepErr != nil {
 					return "", nil, sleepErr
 				}
@@ -2623,24 +2664,29 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 }
 
 func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Context, srcRoot, dstRoot *os.Root, budget *stagingByteBudget, beforeCopyMeta func()) error {
+	_, err := populateSnapshotStageOnceFromRootWithIdentities(ctx, srcRoot, dstRoot, budget, beforeCopyMeta)
+	return err
+}
+
+func populateSnapshotStageOnceFromRootWithIdentities(ctx context.Context, srcRoot, dstRoot *os.Root, budget *stagingByteBudget, beforeCopyMeta func()) (map[string]stagedFileIdentity, error) {
 	if srcRoot == nil {
-		return errors.New("objstore: nil stage source root")
+		return nil, errors.New("objstore: nil stage source root")
 	}
 	if dstRoot == nil {
-		return errors.New("objstore: nil stage destination root")
+		return nil, errors.New("objstore: nil stage destination root")
 	}
 	if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
-		return err
+		return nil, err
 	}
 	metaFiles, immutableFiles, err := walkSnapshotFilesInRoot(ctx, srcRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(metaFiles) == 0 {
 		if swapErr := checkNoUnfinishedIndexSwapInRoot(srcRoot); swapErr != nil {
-			return swapErr
+			return nil, swapErr
 		}
-		return fmt.Errorf("%w: snapshot source has no metadata files", errSnapshotSourceChanged)
+		return nil, fmt.Errorf("%w: snapshot source has no metadata files", errSnapshotSourceChanged)
 	}
 	hasIndex := false
 	for _, rel := range metaFiles {
@@ -2651,9 +2697,9 @@ func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Contex
 	}
 	if !hasIndex {
 		if swapErr := checkNoUnfinishedIndexSwapInRoot(srcRoot); swapErr != nil {
-			return swapErr
+			return nil, swapErr
 		}
-		return fmt.Errorf("%w: snapshot source is missing index.db", errSnapshotSourceChanged)
+		return nil, fmt.Errorf("%w: snapshot source is missing index.db", errSnapshotSourceChanged)
 	}
 
 	if budget != nil && budget.max > 0 {
@@ -2662,22 +2708,22 @@ func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Contex
 		for _, rel := range metaFiles {
 			info, err := srcRoot.Stat(filepath.FromSlash(rel))
 			if err != nil {
-				return fmt.Errorf("objstore: stat metadata %q: %w", rel, wrapSourceOpenErr(err))
+				return nil, fmt.Errorf("objstore: stat metadata %q: %w", rel, wrapSourceOpenErr(err))
 			}
 			sz := info.Size()
 			if sz > rem-estimated {
-				return fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
+				return nil, fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
 			}
 			estimated += sz
 		}
 		for _, rel := range immutableFiles {
 			info, err := srcRoot.Stat(filepath.FromSlash(rel))
 			if err != nil {
-				return fmt.Errorf("objstore: stat immutable %q: %w", rel, wrapSourceOpenErr(err))
+				return nil, fmt.Errorf("objstore: stat immutable %q: %w", rel, wrapSourceOpenErr(err))
 			}
 			sz := info.Size()
 			if sz > rem-estimated {
-				return fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
+				return nil, fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
 			}
 			estimated += sz
 		}
@@ -2702,25 +2748,25 @@ func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Contex
 	buf := make([]byte, 256<<10)
 	for _, rel := range metaFiles {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		d, err := copyFileWithDigestFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
 		if err != nil {
-			return fmt.Errorf("objstore: copy metadata %q: %w", rel, err)
+			return nil, fmt.Errorf("objstore: copy metadata %q: %w", rel, err)
 		}
 		preMeta[rel] = d
 	}
 
-	preImm := make(map[string]os.FileInfo, len(immutableFiles))
+	preImm := make(map[string]stagedFileIdentity, len(immutableFiles))
 	for _, rel := range immutableFiles {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		info, err := stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
+		id, err := stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
 		if err != nil {
-			return fmt.Errorf("objstore: stage immutable %q: %w", rel, err)
+			return nil, fmt.Errorf("objstore: stage immutable %q: %w", rel, err)
 		}
-		preImm[rel] = info
+		preImm[rel] = id
 	}
 
 	// Re-walk BOTH metadata and immutable files and verify:
@@ -2728,46 +2774,46 @@ func populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx context.Contex
 	// 2. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
 	// 3. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
 	if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
-		return err
+		return nil, err
 	}
 	postMetaFiles, postImmFiles, err := walkSnapshotFilesInRoot(ctx, srcRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(postMetaFiles) != len(preMeta) {
-		return fmt.Errorf("%w: metadata file list changed during snapshot staging", errSnapshotSourceChanged)
+		return nil, fmt.Errorf("%w: metadata file list changed during snapshot staging", errSnapshotSourceChanged)
 	}
 	for _, rel := range postMetaFiles {
 		want, ok := preMeta[rel]
 		if !ok {
-			return fmt.Errorf("%w: metadata file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
+			return nil, fmt.Errorf("%w: metadata file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
 		}
 		got, err := digestFileFromRoot(ctx, srcRoot, rel, buf)
 		if err != nil {
-			return fmt.Errorf("objstore: re-hash metadata %q: %w", rel, err)
+			return nil, fmt.Errorf("objstore: re-hash metadata %q: %w", rel, err)
 		}
 		if got != want {
-			return fmt.Errorf("%w: metadata file %q changed during snapshot staging", errSnapshotSourceChanged, rel)
+			return nil, fmt.Errorf("%w: metadata file %q changed during snapshot staging", errSnapshotSourceChanged, rel)
 		}
 	}
 	if len(postImmFiles) != len(preImm) {
-		return fmt.Errorf("%w: immutable file list changed during snapshot staging", errSnapshotSourceChanged)
+		return nil, fmt.Errorf("%w: immutable file list changed during snapshot staging", errSnapshotSourceChanged)
 	}
 	for _, rel := range postImmFiles {
 		want, ok := preImm[rel]
 		if !ok {
-			return fmt.Errorf("%w: immutable file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
+			return nil, fmt.Errorf("%w: immutable file %q appeared during snapshot staging", errSnapshotSourceChanged, rel)
 		}
 		f, got, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 		if err != nil {
-			return fmt.Errorf("objstore: re-stat immutable %q: %w", rel, wrapSourceOpenErr(err))
+			return nil, fmt.Errorf("objstore: re-stat immutable %q: %w", rel, wrapSourceOpenErr(err))
 		}
 		_ = f.Close()
-		if got.Size() != want.Size() || !got.ModTime().Equal(want.ModTime()) || !os.SameFile(got, want) {
-			return fmt.Errorf("%w: immutable file %q changed during snapshot staging", errSnapshotSourceChanged, rel)
+		if got.Size() != want.src.Size() || !got.ModTime().Equal(want.src.ModTime()) || !os.SameFile(got, want.src) {
+			return nil, fmt.Errorf("%w: immutable file %q changed during snapshot staging", errSnapshotSourceChanged, rel)
 		}
 	}
-	return nil
+	return preImm, nil
 }
 
 func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFiles []string, err error) {
@@ -2952,18 +2998,22 @@ func stageImmutableFileInRoot(ctx context.Context, srcDir, rel string, dstRoot *
 		return nil, err
 	}
 	defer srcRoot.Close()
-	return stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
+	id, err := stageImmutableFileFromRoot(ctx, srcRoot, rel, dstRoot, buf, budget)
+	if err != nil {
+		return nil, err
+	}
+	return id.src, nil
 }
 
-func stageImmutableFileFromRoot(ctx context.Context, srcRoot *os.Root, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
+func stageImmutableFileFromRoot(ctx context.Context, srcRoot *os.Root, rel string, dstRoot *os.Root, buf []byte, budget *stagingByteBudget) (stagedFileIdentity, error) {
 	in, preInfo, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
-		return nil, wrapSourceOpenErr(err)
+		return stagedFileIdentity{}, wrapSourceOpenErr(err)
 	}
 	relOS := filepath.FromSlash(rel)
 	if err := ensureRelParentInRoot(dstRoot, relOS); err != nil {
 		_ = in.Close()
-		return nil, err
+		return stagedFileIdentity{}, err
 	}
 	// Always copy both .log segments and .tca column assets bounded to their
 	// captured size from the verified regular-file descriptor. Live stores can
@@ -2973,19 +3023,24 @@ func stageImmutableFileFromRoot(ctx context.Context, srcRoot *os.Root, rel strin
 	_ = in.Close()
 	if cpErr != nil {
 		_ = dstRoot.Remove(relOS)
-		return nil, cpErr
+		return stagedFileIdentity{}, cpErr
+	}
+	stagedInfo, statErr := dstRoot.Lstat(relOS)
+	if statErr != nil {
+		_ = dstRoot.Remove(relOS)
+		return stagedFileIdentity{}, statErr
 	}
 	postF, postInfo, err := openSourceRegularInRootNoFollow(srcRoot, rel)
 	if err != nil {
 		_ = dstRoot.Remove(relOS)
-		return nil, wrapSourceOpenErr(err)
+		return stagedFileIdentity{}, wrapSourceOpenErr(err)
 	}
 	_ = postF.Close()
 	if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
 		_ = dstRoot.Remove(relOS)
-		return nil, fmt.Errorf("%w: immutable segment changed during copy staging (%d -> %d)", errSnapshotSourceChanged, preInfo.Size(), postInfo.Size())
+		return stagedFileIdentity{}, fmt.Errorf("%w: immutable segment changed during copy staging (%d -> %d)", errSnapshotSourceChanged, preInfo.Size(), postInfo.Size())
 	}
-	return preInfo, nil
+	return stagedFileIdentity{src: preInfo, staged: stagedInfo}, nil
 }
 
 func copyFileBoundedInRoot(ctx context.Context, in *os.File, rel, relOS string, dstRoot *os.Root, preInfo os.FileInfo, buf []byte, budget *stagingByteBudget) error {

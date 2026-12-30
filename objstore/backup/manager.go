@@ -825,54 +825,12 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	unlockPrefix := m.lockPrefix(fullPrefix)
 	defer unlockPrefix()
 
-	// Check for an active remote GC lease before expensive local snapshot
-	// staging so we fail fast without copying DB files when GC holds the fence.
-	if leaseErr := m.checkRemoteGCLease(ctx, fullPrefix); leaseErr != nil {
-		return fail(fmt.Errorf("publish snapshot: %w", leaseErr))
-	}
-
-	sourceDir := target.LocalDir
-	if target.StageDir != nil {
-		stagedDir, cleanup, stageErr := target.StageDir(ctx)
-		if cleanup != nil {
-			defer cleanup()
-		}
-		if stageErr != nil {
-			return fail(fmt.Errorf("stage snapshot: %w", stageErr))
-		}
-		if strings.TrimSpace(stagedDir) == "" {
-			return fail(errors.New("stage snapshot: returned empty directory"))
-		}
-		sourceDir = stagedDir
-	} else if target.LiveDB != nil {
-		stagedDir, cleanup, stageErr := objstore.StageSnapshotDir(ctx, target.LocalDir, objstore.StageDirOptions{
-			StagingRoot:    m.opts.StagingRoot,
-			MaxBytes:       m.opts.StagingMaxBytes,
-			LiveDB:         target.LiveDB,
-			VerifySnapshot: target.VerifySnapshot,
-			OnCleanupError: func(err error) {
-				m.logf("backup: target %q stage cleanup error: %v", name, err)
-			},
-		})
-		if cleanup != nil {
-			defer cleanup()
-		}
-		if stageErr != nil {
-			return fail(fmt.Errorf("stage snapshot: %w", stageErr))
-		}
-		sourceDir = stagedDir
-	} else if target.Checkpoint != nil {
-		if err := target.Checkpoint(ctx); err != nil {
-			return fail(fmt.Errorf("checkpoint: %w", err))
-		}
-	}
-
 	pubOpts := objstore.PublishOptions{
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 		Concurrency:        m.opts.UploadConcurrency,
 		TempDir:            m.opts.TempDir,
 	}
-	manifest, err := m.publishSnapshot(ctx, sourceDir, fullPrefix, prevManifest, pubOpts)
+	manifest, err := m.captureAndPublishTarget(ctx, name, target, fullPrefix, prevManifest, pubOpts)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) || errors.Is(err, objstore.ErrPreconditionFailed) {
 			m.mu.Lock()
@@ -881,7 +839,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 			}
 			m.mu.Unlock()
 		}
-		return fail(fmt.Errorf("publish snapshot: %w", err))
+		return fail(err)
 	}
 
 	published = true
@@ -1050,25 +1008,6 @@ func (m *Manager) publishMode() (objstore.ConditionalBackend, bool, error) {
 	return cb, true, nil
 }
 
-func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) error {
-	_, useCAS, err := m.publishMode()
-	if err != nil {
-		return err
-	}
-	if !useCAS {
-		return nil
-	}
-	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
-	raw, _, err := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
-	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
-			return nil
-		}
-		return fmt.Errorf("read current manifest %q: %w", pointerKey, err)
-	}
-	return checkActiveRemoteGCLease(raw, time.Now().UTC())
-}
-
 func prevManifestMatchesRemotePointer(raw []byte, prev *objstore.SnapshotManifest) bool {
 	if prev == nil || len(raw) == 0 {
 		return false
@@ -1106,89 +1045,184 @@ func checkActiveRemoteGCLease(raw []byte, now time.Time) error {
 	return nil
 }
 
-func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+func (m *Manager) readRemotePointerForCAS(ctx context.Context, fullPrefix string) (snapID string, etag string, exists bool, raw []byte, err error) {
+	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
+	raw, etag, err = objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return "", "", false, nil, nil
+		}
+		return "", "", false, nil, fmt.Errorf("read current manifest %q: %w", pointerKey, err)
+	}
+	if leaseErr := checkActiveRemoteGCLease(raw, time.Now().UTC()); leaseErr != nil {
+		return "", "", true, raw, leaseErr
+	}
+	var cur objstore.SnapshotManifest
+	if json.Unmarshal(raw, &cur) == nil {
+		snapID = strings.TrimSpace(cur.SnapshotID)
+	}
+	return snapID, etag, true, raw, nil
+}
+
+func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Target) (sourceDir string, stagedIDs *objstore.StagedSourceIdentities, cleanup func(), err error) {
+	sourceDir = target.LocalDir
+	if target.StageDir != nil {
+		stagedDir, cl, stageErr := target.StageDir(ctx)
+		if stageErr != nil {
+			if cl != nil {
+				cl()
+			}
+			return "", nil, nil, fmt.Errorf("stage snapshot: %w", stageErr)
+		}
+		if strings.TrimSpace(stagedDir) == "" {
+			if cl != nil {
+				cl()
+			}
+			return "", nil, nil, errors.New("stage snapshot: returned empty directory")
+		}
+		return stagedDir, nil, cl, nil
+	}
+	if target.LiveDB != nil {
+		stagedDir, cl, stageErr := objstore.StageSnapshotDir(ctx, target.LocalDir, objstore.StageDirOptions{
+			StagingRoot:    m.opts.StagingRoot,
+			MaxBytes:       m.opts.StagingMaxBytes,
+			LiveDB:         target.LiveDB,
+			VerifySnapshot: target.VerifySnapshot,
+			OnSourceIdentities: func(ids *objstore.StagedSourceIdentities) {
+				stagedIDs = ids
+			},
+			OnCleanupError: func(err error) {
+				m.logf("backup: target %q stage cleanup error: %v", name, err)
+			},
+		})
+		if stageErr != nil {
+			if cl != nil {
+				cl()
+			}
+			return "", nil, nil, fmt.Errorf("stage snapshot: %w", stageErr)
+		}
+		return stagedDir, stagedIDs, cl, nil
+	}
+	if target.Checkpoint != nil {
+		if err := target.Checkpoint(ctx); err != nil {
+			return "", nil, nil, fmt.Errorf("checkpoint: %w", err)
+		}
+	}
+	return sourceDir, nil, nil, nil
+}
+
+func (m *Manager) captureAndPublishTarget(ctx context.Context, name string, target Target, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
 	cb, useCAS, err := m.publishMode()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("publish snapshot: %w", err)
 	}
 	if !useCAS {
-		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
+		sourceDir, stagedIDs, cleanup, capErr := m.captureLocalTarget(ctx, name, target)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if capErr != nil {
+			return nil, capErr
+		}
+		uncondOpts := opts
+		uncondOpts.StagedSourceIdentities = stagedIDs
+		manifest, pubErr := m.publishUnconditional(ctx, sourceDir, fullPrefix, pointerKey, prev, uncondOpts)
+		if pubErr != nil {
+			return nil, fmt.Errorf("publish snapshot: %w", pubErr)
+		}
+		return manifest, nil
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < maxPublishCASRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("publish snapshot: %w", err)
 		}
-		var expectedETag string
-		attemptPrev := prev
-		attemptOpts := opts
-		attemptOpts.ParentSnapshotID = ""
-		if attempt > 0 {
-			attemptPrev = nil
-			attemptOpts.VerifyPriorObjects = true
+		// Read the authoritative remote pointer BEFORE local snapshot capture
+		// so we fail fast on an active remote GC lease and bind the local
+		// snapshot cut strictly to the pre-capture pointer identity/ETag.
+		preSnapID, preETag, preExists, preRaw, ptrErr := m.readRemotePointerForCAS(ctx, fullPrefix)
+		if ptrErr != nil {
+			return nil, fmt.Errorf("publish snapshot: %w", ptrErr)
 		}
-		snapID, idErr := newUniqueSnapshotID(time.Now().UTC())
-		if idErr != nil {
-			return nil, idErr
-		}
-		attemptOpts.SnapshotID = snapID
 
-		raw, etag, getErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
-		if getErr == nil {
-			if leaseErr := checkActiveRemoteGCLease(raw, time.Now().UTC()); leaseErr != nil {
-				return nil, leaseErr
+		manifest, retryOuter, attemptErr := func() (*objstore.SnapshotManifest, bool, error) {
+			sourceDir, stagedIDs, cleanup, capErr := m.captureLocalTarget(ctx, name, target)
+			if cleanup != nil {
+				defer cleanup()
 			}
-			expectedETag = etag
-			var remotePtr objstore.SnapshotManifest
-			if json.Unmarshal(raw, &remotePtr) == nil {
-				if parentID := strings.TrimSpace(remotePtr.SnapshotID); parentID != "" && parentID != snapID {
-					attemptOpts.ParentSnapshotID = parentID
-				}
+			if capErr != nil {
+				return nil, false, capErr
 			}
-			if attemptPrev != nil && !prevManifestMatchesRemotePointer(raw, attemptPrev) {
-				// Remote pointer changed (e.g. external writer + GC); discard
-				// cached prevManifest so deleted objects are never reused.
+
+			attemptPrev := prev
+			attemptOpts := opts
+			attemptOpts.ParentSnapshotID = ""
+			attemptOpts.StagedSourceIdentities = stagedIDs
+			if attempt > 0 {
+				attemptPrev = nil
+				attemptOpts.VerifyPriorObjects = true
+			} else if !preExists || (attemptPrev != nil && !prevManifestMatchesRemotePointer(preRaw, attemptPrev)) {
+				// Remote pointer missing or changed (e.g. external writer + GC);
+				// discard cached prevManifest so deleted objects are never reused.
 				attemptPrev = nil
 			}
-		} else if errors.Is(getErr, objstore.ErrNotFound) {
-			// Remote pointer does not exist; never trust cached prevManifest.
-			attemptPrev = nil
-		} else {
-			// Fail closed on any non-ErrNotFound error (including
-			// errors.ErrUnsupported) rather than downgrading a CAS publish to
-			// an unconditional pointer Put.
-			return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, getErr)
-		}
 
-		manifest, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, attemptPrev, attemptOpts)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := objstore.PublishManifestConditional(ctx, cb, fullPrefix, manifest, expectedETag); err != nil {
-			if errors.Is(err, objstore.ErrConditionalPutMissingETag) {
-				// The conditional pointer PUT committed, but ETag recovery
-				// failed (e.g. another writer superseded the pointer). Never
-				// treat this as a rejected CAS or retry with a new snapshot.
-				return nil, err
+			snapID, idErr := newUniqueSnapshotID(time.Now().UTC())
+			if idErr != nil {
+				return nil, false, fmt.Errorf("publish snapshot: %w", idErr)
 			}
-			if errors.Is(err, objstore.ErrPreconditionFailed) {
-				// Re-check whether the conflict was caused by an active GC lease;
-				// if so, fail immediately instead of fighting GC.
-				if curRaw, _, rErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey); rErr == nil {
-					if leaseErr := checkActiveRemoteGCLease(curRaw, time.Now().UTC()); leaseErr != nil {
-						return nil, leaseErr
+			attemptOpts.SnapshotID = snapID
+			if preExists && preSnapID != "" && preSnapID != snapID {
+				attemptOpts.ParentSnapshotID = preSnapID
+			}
+
+			stagedManifest, stageErr := objstore.StageIncrementalSnapshot(ctx, nil, sourceDir, m.opts.Backend, fullPrefix, attemptPrev, attemptOpts)
+			if stageErr != nil {
+				return nil, false, fmt.Errorf("publish snapshot: %w", stageErr)
+			}
+
+			curETag := preETag
+			for casTry := 0; casTry < maxPublishCASRetries; casTry++ {
+				if _, pubErr := objstore.PublishManifestConditional(ctx, cb, fullPrefix, stagedManifest, curETag); pubErr != nil {
+					if errors.Is(pubErr, objstore.ErrConditionalPutMissingETag) {
+						// The conditional pointer PUT committed, but ETag recovery
+						// failed (e.g. another writer superseded the pointer). Never
+						// treat this as a rejected CAS or retry with a new snapshot.
+						return nil, false, fmt.Errorf("publish snapshot: %w", pubErr)
 					}
+					if errors.Is(pubErr, objstore.ErrPreconditionFailed) {
+						postSnapID, postETag, postExists, _, rErr := m.readRemotePointerForCAS(ctx, fullPrefix)
+						if rErr != nil {
+							return nil, false, fmt.Errorf("publish snapshot: %w", rErr)
+						}
+						// If ONLY a GC lease (or pointer metadata refresh) changed
+						// the ETag while the committed snapshot identity is
+						// unchanged, retry CAS with the refreshed ETag reusing this
+						// staged cut without re-capturing.
+						if postExists == preExists && postSnapID == preSnapID && postETag != curETag && casTry+1 < maxPublishCASRetries {
+							curETag = postETag
+							continue
+						}
+						// Otherwise a competing writer committed a new snapshot (or
+						// CAS conflicted without an ETag refresh): exit to the outer
+						// loop to clean up this cut and recapture fresh local state.
+						return nil, true, fmt.Errorf("publish snapshot: %w", pubErr)
+					}
+					return nil, false, fmt.Errorf("publish snapshot: %w", pubErr)
 				}
-				if attempt+1 < maxPublishCASRetries {
-					lastErr = err
-					continue
-				}
+				return stagedManifest, false, nil
 			}
-			return nil, err
+			return nil, true, fmt.Errorf("publish snapshot: %w", objstore.ErrPreconditionFailed)
+		}()
+		if attemptErr == nil {
+			return manifest, nil
 		}
-		return manifest, nil
+		if !retryOuter || attempt+1 >= maxPublishCASRetries {
+			return nil, attemptErr
+		}
+		lastErr = attemptErr
 	}
 	return nil, lastErr
 }

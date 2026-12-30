@@ -1425,6 +1425,12 @@ type PublishOptions struct {
 	// immutable copies of local segment and column asset files for streaming
 	// upload. When empty, os.TempDir() is used.
 	TempDir string
+	// StagedSourceIdentities optionally carries verified source-file identities
+	// produced by StageSnapshotDir (via StageDirOptions.OnSourceIdentities).
+	// When bound to localDir and matching the unmodified staged file,
+	// StageIncrementalSnapshot uses the source file's os.SameFile identity for
+	// O(delta) RemoteObjectRef reuse across staged copies.
+	StagedSourceIdentities *StagedSourceIdentities
 	// PartitionID optionally records the partition identifier for consensus-backed
 	// snapshots. Omitted from JSON when empty.
 	PartitionID string
@@ -2515,6 +2521,26 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return err
 	}
 
+	validStagedIDs := opts.StagedSourceIdentities != nil &&
+		opts.StagedSourceIdentities.stageDirInfo != nil &&
+		srcDirInfo != nil &&
+		os.SameFile(opts.StagedSourceIdentities.stageDirInfo, srcDirInfo)
+	resolveIdentity := func(relSlash string, stagedInfo fs.FileInfo) fs.FileInfo {
+		if !validStagedIDs || stagedInfo == nil {
+			return stagedInfo
+		}
+		id, ok := opts.StagedSourceIdentities.files[relSlash]
+		if !ok || id.src == nil || id.staged == nil {
+			return stagedInfo
+		}
+		if os.SameFile(id.staged, stagedInfo) &&
+			id.staged.Size() == stagedInfo.Size() &&
+			id.staged.ModTime().Equal(stagedInfo.ModTime()) {
+			return id.src
+		}
+		return stagedInfo
+	}
+
 	uploadOne := func(workCtx context.Context, wf walkedFile, prevRef RemoteObjectRef, hasPrev bool) (RemoteObjectRef, error) {
 		if err := workCtx.Err(); err != nil {
 			return RemoteObjectRef{}, err
@@ -2529,11 +2555,12 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err != nil {
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
 		}
+		matchInfo := resolveIdentity(wf.relSlash, info)
 		// O(delta) fast path: unchanged immutable segment/asset matches prev
 		// path + exact byte length + file identity -> reuse prev ref with 0
 		// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
 		// object-key network calls.
-		if hasPrev && remoteObjectRefMatchesLocal(prevRef, info) {
+		if hasPrev && remoteObjectRefMatchesLocal(prevRef, matchInfo) {
 			canReuse := true
 			if opts.VerifyPriorObjects {
 				fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
@@ -2790,8 +2817,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				ETag:      etag,
 			}
 			if stableRef {
-				ref.ModTimeUnixNano = stableInfo.ModTime().UnixNano()
-				ref.localInfo = stableInfo
+				refInfo := resolveIdentity(wf.relSlash, stableInfo)
+				ref.ModTimeUnixNano = refInfo.ModTime().UnixNano()
+				ref.localInfo = refInfo
 			}
 			return ref, nil
 		}
@@ -2902,8 +2930,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			ETag:      etag,
 		}
 		if stableRef {
-			ref.ModTimeUnixNano = info.ModTime().UnixNano()
-			ref.localInfo = info
+			refInfo := resolveIdentity(wf.relSlash, info)
+			ref.ModTimeUnixNano = refInfo.ModTime().UnixNano()
+			ref.localInfo = refInfo
 		}
 		return ref, nil
 	}

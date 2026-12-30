@@ -273,16 +273,50 @@ func SupportsConditional(backend Backend) bool {
 	return ok
 }
 
-// SupportsConditionalThroughTransparent reports whether backend's underlying
-// authoritative leaf (unwrapping both transparent wrappers and FailoverBackend
-// primaries) implements ConditionalBackend.
+// SupportsConditionalThroughTransparent reports whether backend or any
+// underlying non-failover layer reachable through transparent wrappers and
+// FailoverBackend primaries implements ConditionalBackend.
 func SupportsConditionalThroughTransparent(backend Backend) bool {
-	leaf, err := unwrapAuthoritativeLeaf(backend)
-	if err != nil {
+	if backend == nil {
 		return false
 	}
-	_, ok := leaf.(ConditionalBackend)
-	return ok
+	cur := backend
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for cur != nil {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return false
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return false
+			}
+			seenFailover[fb] = struct{}{}
+			cur = fb.primary
+			transparentDepth = 0
+			continue
+		}
+		if _, ok := cur.(ConditionalBackend); ok {
+			return true
+		}
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return false
+			}
+			inner := uw.UnwrapTransparentBackend()
+			if inner == nil {
+				return false
+			}
+			transparentDepth++
+			cur = inner
+			continue
+		}
+		break
+	}
+	return false
 }
 
 // SupportsAuthoritativeETagReads reports whether backend's authoritative
@@ -946,17 +980,21 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	for _, snap := range validSnaps {
 		validSnapByID[snap.snapID] = snap
 	}
-	committedChainOrder := make([]string, 0, len(validSnaps))
-	committedChainSet := make(map[string]struct{}, len(validSnaps))
-	walkCommittedChain := func(start *SnapshotManifest) {
-		cur := start
+
+	// Only enter ParentSnapshotID chain mode when liveManifest itself declares
+	// a parent. Rollback pointer protection stays strictly additive to
+	// KeepRecentSnapshots (just like PinnedSnapshotIDs).
+	if strings.TrimSpace(liveManifest.ParentSnapshotID) != "" {
+		liveChainOrder := make([]string, 0, len(validSnaps))
+		liveChainSet := make(map[string]struct{}, len(validSnaps))
+		cur := &liveManifest
 		for cur != nil {
 			if cur.SnapshotID != "" {
-				if _, seen := committedChainSet[cur.SnapshotID]; seen {
+				if _, seen := liveChainSet[cur.SnapshotID]; seen {
 					break
 				}
-				committedChainSet[cur.SnapshotID] = struct{}{}
-				committedChainOrder = append(committedChainOrder, cur.SnapshotID)
+				liveChainSet[cur.SnapshotID] = struct{}{}
+				liveChainOrder = append(liveChainOrder, cur.SnapshotID)
 			}
 			parentID := strings.TrimSpace(cur.ParentSnapshotID)
 			if parentID == "" {
@@ -968,26 +1006,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			}
 			cur = parentRec.manifest
 		}
-	}
-	walkCommittedChain(&liveManifest)
-	if rollbackSnapID != "" {
-		if rec, ok := validSnapByID[rollbackSnapID]; ok {
-			walkCommittedChain(rec.manifest)
-		}
-	}
 
-	hasParentChain := strings.TrimSpace(liveManifest.ParentSnapshotID) != "" || len(committedChainSet) > 1
-	if !hasParentChain {
-		for _, snap := range validSnaps {
-			if strings.TrimSpace(snap.manifest.ParentSnapshotID) != "" {
-				hasParentChain = true
-				break
-			}
-		}
-	}
-	if hasParentChain {
 		kept := 0
-		for _, id := range committedChainOrder {
+		for _, id := range liveChainOrder {
 			if kept >= keepRecent {
 				break
 			}
@@ -1001,11 +1022,18 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if kept >= keepRecent {
 				break
 			}
-			if _, inChain := committedChainSet[snap.snapID]; inChain {
+			if _, inChain := liveChainSet[snap.snapID]; inChain {
 				continue
 			}
-			if strings.TrimSpace(snap.manifest.ParentSnapshotID) != "" {
-				continue
+			// Skip only provably abandoned CAS forks: snapshots that forked off
+			// an ancestor on the committed live chain and never became part of it.
+			// Legacy parentless snapshots and older unreachable chains are kept
+			// conservatively when filling remaining retention slots.
+			parentID := strings.TrimSpace(snap.manifest.ParentSnapshotID)
+			if parentID != "" {
+				if _, forkedFromLiveChain := liveChainSet[parentID]; forkedFromLiveChain {
+					continue
+				}
 			}
 			retainedIDs[snap.snapID] = struct{}{}
 			kept++

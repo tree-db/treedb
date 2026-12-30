@@ -163,6 +163,44 @@ func TestSupportsConditionalAndETagCapability_ExactAuthoritativeBackend(t *testi
 	if string(raw) != "val" || etag == "" {
 		t.Fatalf("ReadAuthoritativeWithETag(routed) = (%q, %q), want (\"val\", non-empty)", raw, etag)
 	}
+
+	// Intermediate transparent conditional wrapper over a plain non-conditional
+	// leaf, wrapped by an outer transparent wrapper hiding ConditionalBackend:
+	// SupportsConditional must be false, while SupportsConditionalThroughTransparent
+	// must inspect every intermediate layer and return true.
+	midCond := &testTransparentConditionalOverLeaf{inner: noETag, condLeaf: mem}
+	outerHidden := &testTransparentWrapper{inner: midCond}
+	if SupportsConditional(outerHidden) {
+		t.Fatalf("SupportsConditional(outerHidden -> midCond -> noETag) = true, want false")
+	}
+	if !SupportsConditionalThroughTransparent(outerHidden) {
+		t.Fatalf("SupportsConditionalThroughTransparent(outerHidden -> midCond -> noETag) = false, want true")
+	}
+}
+
+type testTransparentConditionalOverLeaf struct {
+	inner    Backend
+	condLeaf *MemoryBackend
+}
+
+func (w *testTransparentConditionalOverLeaf) UnwrapTransparentBackend() Backend { return w.inner }
+func (w *testTransparentConditionalOverLeaf) Put(ctx context.Context, k string, d []byte, ct string) error {
+	return w.inner.Put(ctx, k, d, ct)
+}
+func (w *testTransparentConditionalOverLeaf) Get(ctx context.Context, k string) ([]byte, error) {
+	return w.inner.Get(ctx, k)
+}
+func (w *testTransparentConditionalOverLeaf) GetRange(ctx context.Context, k string, off, n int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, k, off, n)
+}
+func (w *testTransparentConditionalOverLeaf) Stat(ctx context.Context, k string) (ObjectMeta, error) {
+	return w.inner.Stat(ctx, k)
+}
+func (w *testTransparentConditionalOverLeaf) PutIfAbsent(ctx context.Context, k string, d []byte, ct string) (string, error) {
+	return w.condLeaf.PutIfAbsent(ctx, k, d, ct)
+}
+func (w *testTransparentConditionalOverLeaf) PutIfMatch(ctx context.Context, k string, d []byte, ct, expectedETag string) (string, error) {
+	return w.condLeaf.PutIfMatch(ctx, k, d, ct, expectedETag)
 }
 
 func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing.T) {
@@ -225,12 +263,38 @@ func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing
 		}
 	})
 
-	t.Run("root_live_with_abandoned_child_preserves_legacy_sibling", func(t *testing.T) {
+	t.Run("legacy_parentless_rollback_stays_additive_to_keep_recent", func(t *testing.T) {
 		mem := NewMemoryBackend()
-		prefix := "root-abandoned"
-		putSnap(t, mem, prefix, "snap-0", "", "2026-01-01T00:00:01Z", false)
-		putSnap(t, mem, prefix, "snap-1", "", "2026-01-01T00:00:02Z", true)
-		putSnap(t, mem, prefix, "snap-abandoned", "snap-1", "2026-01-01T00:00:03Z", false)
+		prefix := "legacy-rollback"
+		putSnap(t, mem, prefix, "snap-a", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-b", "", "2026-01-01T00:00:02Z", false)
+		putSnap(t, mem, prefix, "snap-c", "", "2026-01-01T00:00:03Z", true)
+		rollbackKey := prefix + "/rollback.json"
+		if err := mem.Put(ctx, rollbackKey, []byte(`{"snapshot_id":"snap-a"}`), "application/json"); err != nil {
+			t.Fatalf("Put rollback: %v", err)
+		}
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        0,
+			RollbackPointerKey:  "rollback.json",
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-a", "snap-b", "snap-c"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected snapshot %q retained (C, B by KeepRecent=2 plus A by rollback), Stat err=%v", keep, err)
+			}
+		}
+	})
+
+	t.Run("legacy_writer_publishing_parentless_on_linked_chain_preserves_prior", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "legacy-chain-break"
+		putSnap(t, mem, prefix, "snap-a", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-b", "snap-a", "2026-01-01T00:00:02Z", false)
+		// Legacy writer commits parentless snap-c on top of linked snap-b.
+		putSnap(t, mem, prefix, "snap-c", "", "2026-01-01T00:00:03Z", true)
 
 		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
 			KeepRecentSnapshots: 2,
@@ -238,13 +302,43 @@ func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing
 		}); err != nil {
 			t.Fatalf("GarbageCollectRemote: %v", err)
 		}
-		for _, keep := range []string{"snap-0", "snap-1"} {
+		for _, keep := range []string{"snap-b", "snap-c"} {
 			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
-				t.Fatalf("expected snapshot %q retained, Stat err=%v", keep, err)
+				t.Fatalf("expected snapshot %q retained conservatively, Stat err=%v", keep, err)
 			}
 		}
-		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("expected abandoned snapshot swept, Stat err=%v", err)
+		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-a/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected oldest snapshot snap-a swept, Stat err=%v", err)
+		}
+	})
+
+	t.Run("abandoned_cas_fork_excluded_for_keep_recent_2_and_3", func(t *testing.T) {
+		for _, keepRecent := range []int{2, 3} {
+			mem := NewMemoryBackend()
+			prefix := "fork-keep"
+			putSnap(t, mem, prefix, "snap-1", "", "2026-01-01T00:00:01Z", false)
+			putSnap(t, mem, prefix, "snap-2", "snap-1", "2026-01-01T00:00:02Z", false)
+			putSnap(t, mem, prefix, "snap-3", "snap-2", "2026-01-01T00:00:03Z", true)
+			putSnap(t, mem, prefix, "snap-abandoned", "snap-1", "2026-01-01T00:00:04Z", false)
+
+			if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+				KeepRecentSnapshots: keepRecent,
+				MinObjectAge:        0,
+			}); err != nil {
+				t.Fatalf("GarbageCollectRemote(keepRecent=%d): %v", keepRecent, err)
+			}
+			wantKeep := []string{"snap-2", "snap-3"}
+			if keepRecent == 3 {
+				wantKeep = []string{"snap-1", "snap-2", "snap-3"}
+			}
+			for _, keep := range wantKeep {
+				if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+					t.Fatalf("keepRecent=%d: expected committed snapshot %q retained, Stat err=%v", keepRecent, keep, err)
+				}
+			}
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("keepRecent=%d: expected abandoned CAS fork swept, Stat err=%v", keepRecent, err)
+			}
 		}
 	})
 

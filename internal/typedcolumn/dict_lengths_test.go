@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -579,5 +580,84 @@ func TestDictLengthsV1FullSectionRejectsTruncatedTableOnly(t *testing.T) {
 	}
 	if _, err := ParseDictLengthsIndexFull(cImg.sectionBytes(cSec)); err != nil {
 		t.Fatalf("ParseDictLengthsIndexFull(const): %v", err)
+	}
+}
+
+func TestDictLengthsV1SkipsOver64KiBNameAndEstimatorZeroAlloc(t *testing.T) {
+	longName := strings.Repeat("k", math.MaxUint16+1)
+	dicts := map[string]map[string]int64{
+		"ok_col": denseDictFromSlice([]string{"", "alpha", "beta"}),
+		longName: denseDictFromSlice([]string{"x", "yy"}),
+	}
+	est, err := EstimateDictLengthsSectionBytes(dicts)
+	if err != nil {
+		t.Fatalf("EstimateDictLengthsSectionBytes: %v", err)
+	}
+	const rows = 16
+	ids := make([]int64, rows)
+	codes := make([]int64, rows)
+	for r := 0; r < rows; r++ {
+		ids[r] = int64(r + 1)
+		codes[r] = int64(r % 3)
+	}
+	part, err := BuildColumnPart(42, Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+			{Name: "ok_col", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 128},
+	}, Batch{Rows: rows, Columns: map[string][]int64{"id": ids, "ok_col": codes}})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{Dictionaries: dicts})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	// DICT retains both columns including the >65,535-byte name.
+	decodedDicts, err := img.Dictionaries()
+	if err != nil {
+		t.Fatalf("img.Dictionaries: %v", err)
+	}
+	if len(decodedDicts[longName]) != 2 || len(decodedDicts["ok_col"]) != 3 {
+		t.Fatalf("expected DICT to retain longName(2) and ok_col(3), got long=%d ok=%d",
+			len(decodedDicts[longName]), len(decodedDicts["ok_col"]))
+	}
+	// DLEN skips longName while keeping ok_col intact and bounded by estimate.
+	dlenSec, ok, err := img.DictLengthsSection()
+	if err != nil || !ok {
+		t.Fatalf("DictLengthsSection ok=%v err=%v", ok, err)
+	}
+	dlenRaw := img.sectionBytes(dlenSec)
+	if int64(len(dlenRaw)) > est {
+		t.Fatalf("actual DLEN len=%d exceeds estimate=%d", len(dlenRaw), est)
+	}
+	idx, err := ParseDictLengthsIndexFull(dlenRaw)
+	if err != nil {
+		t.Fatalf("ParseDictLengthsIndexFull: %v", err)
+	}
+	if _, found := idx.Column(longName); found {
+		t.Fatalf("expected >65,535-byte name skipped from DLEN")
+	}
+	if got, err := DecodeDictLengthsColumn(dlenRaw, "ok_col"); err != nil || got.EntryCount != 3 || got.EmptyCode != 0 {
+		t.Fatalf("DecodeDictLengthsColumn(ok_col) got=%+v err=%v", got, err)
+	}
+	// Only >65,535-byte names -> DLEN omitted and estimate is 0.
+	onlyLong := map[string]map[string]int64{longName: denseDictFromSlice([]string{"a", "b"})}
+	if estOnlyLong, err := EstimateDictLengthsSectionBytes(onlyLong); err != nil || estOnlyLong != 0 {
+		t.Fatalf("EstimateDictLengthsSectionBytes(onlyLong) = (%d, %v), want (0, nil)", estOnlyLong, err)
+	}
+	// Estimator must perform zero heap allocations.
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := EstimateDictLengthsSectionBytes(dicts); err != nil {
+			t.Fatalf("EstimateDictLengthsSectionBytes: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("EstimateDictLengthsSectionBytes allocs/run=%v want 0", allocs)
 	}
 }

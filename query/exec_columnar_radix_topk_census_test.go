@@ -6218,8 +6218,51 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if val.Kind != KindArray || len(val.Elems) != 1 || val.Elems[0].I64 != 1 {
 			t.Fatalf("unexpected array_fill result: %+v", val)
 		}
+		if arena.allocatedBytes != 0 || arena.heapReservedBytes <= 0 {
+			t.Fatalf("expected idle chunk released and heap bytes reserved, allocated=%d heapReserved=%d", arena.allocatedBytes, arena.heapReservedBytes)
+		}
+		arena.Reset()
 		if arena.AllocatedBytes() != 0 {
-			t.Fatalf("expected idle retained chunk released, AllocatedBytes=%d", arena.AllocatedBytes())
+			t.Fatalf("expected Reset to clear heapReservedBytes, AllocatedBytes=%d", arena.AllocatedBytes())
+		}
+
+		// Shared-budget test: local arena maxBytes (64 KiB) still allows ARRAY_FILL,
+		// but shared headroom is exhausted so ARRAY_FILL must reject via onReserve,
+		// and once headroom opens up it reserves and refunds on Reset().
+		sharedCap := int64(32 << 10)
+		sharedUsed := sharedCap - 16 // only 16 bytes left, too small for ARRAY_FILL
+		sharedArena := NewByteArena(64 << 10)
+		defer sharedArena.Release()
+		if err := sharedArena.SetBudgetHooks(
+			func(delta int64) bool {
+				if sharedUsed+delta > sharedCap {
+					return false
+				}
+				sharedUsed += delta
+				return true
+			},
+			func(delta int64) {
+				sharedUsed -= delta
+			},
+		); err != nil {
+			t.Fatalf("SetBudgetHooks: %v", err)
+		}
+		if _, err := ce.Eval(nil, RowMeta{}, sharedArena, NullSemanticsSQL); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("array_fill with exhausted shared budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		if sharedUsed != sharedCap-16 {
+			t.Fatalf("failed array_fill leaked sharedUsed=%d, want %d", sharedUsed, sharedCap-16)
+		}
+		sharedUsed = 0
+		if _, err := ce.Eval(nil, RowMeta{}, sharedArena, NullSemanticsSQL); err != nil {
+			t.Fatalf("array_fill with available shared budget failed: %v", err)
+		}
+		if sharedUsed <= 0 {
+			t.Fatalf("expected array_fill to charge sharedUsed > 0, got %d", sharedUsed)
+		}
+		sharedArena.Reset()
+		if sharedUsed != 0 || sharedArena.AllocatedBytes() != 0 {
+			t.Fatalf("expected Reset to refund sharedUsed=0 allocated=0, got %d/%d", sharedUsed, sharedArena.AllocatedBytes())
 		}
 	})
 

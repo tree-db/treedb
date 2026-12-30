@@ -40,13 +40,14 @@ var (
 // Chunks up to 1 MiB are pooled via sync.Pool; oversized chunks (> 1 MiB) are
 // never returned to the pool so memory returns to the Go runtime promptly.
 type ByteArena struct {
-	chunks         [][]byte
-	pooledFirst    *[]byte
-	cur            []byte
-	allocatedBytes int64
-	maxBytes       int64
-	onReserve      func(delta int64) bool
-	onRelease      func(delta int64)
+	chunks            [][]byte
+	pooledFirst       *[]byte
+	cur               []byte
+	allocatedBytes    int64
+	heapReservedBytes int64
+	maxBytes          int64
+	onReserve         func(delta int64) bool
+	onRelease         func(delta int64)
 }
 
 // SetBudgetHooks installs optional reserve/release callbacks for charging
@@ -58,7 +59,7 @@ func (a *ByteArena) SetBudgetHooks(onReserve func(delta int64) bool, onRelease f
 	if (onReserve == nil) != (onRelease == nil) {
 		return errors.New("query: ByteArena.SetBudgetHooks requires both onReserve and onRelease or both nil")
 	}
-	if a.allocatedBytes != 0 {
+	if a.allocatedBytes != 0 || a.heapReservedBytes != 0 {
 		return errors.New("query: ByteArena.SetBudgetHooks cannot change hooks while arena holds allocated chunks")
 	}
 	a.onReserve = onReserve
@@ -76,9 +77,9 @@ func (a *ByteArena) SetMaxBytes(maxBytes int64) {
 	a.maxBytes = maxBytes
 }
 
-// AllocatedBytes returns the total backing bytes currently held by the arena.
+// AllocatedBytes returns the total backing and heap-reserved bytes currently held by the arena.
 func (a *ByteArena) AllocatedBytes() int64 {
-	return a.allocatedBytes
+	return a.allocatedBytes + a.heapReservedBytes
 }
 
 // UsedBytes returns the total bytes bumped across active chunks.
@@ -98,38 +99,50 @@ func (a *ByteArena) hasEmptyRetainedChunk() bool {
 }
 
 // remainingBudgetBytes returns the remaining heap headroom within the arena's
-// maxBytes budget after subtracting currently retained arena capacity (-1 if
-// unlimited). Callers that allocate on the Go heap without going through
-// ByteArena.Alloc (such as array_fill) must use this or checkHeapBudget so an
-// empty retained chunk is not double-spent.
+// maxBytes budget after subtracting currently retained arena capacity and
+// Go-heap reservations (-1 if unlimited).
 func (a *ByteArena) remainingBudgetBytes() int64 {
 	if a == nil || a.maxBytes <= 0 {
 		return -1
 	}
-	rem := a.maxBytes - a.allocatedBytes
+	rem := a.maxBytes - a.allocatedBytes - a.heapReservedBytes
 	if rem < 0 {
 		return 0
 	}
 	return rem
 }
 
-// checkHeapBudget reports whether a Go-heap allocation of need bytes fits
-// within the arena's maxBytes budget. If Reset() left behind a sole empty
-// retained chunk that blocks an allocation fitting within maxBytes, it releases
-// that idle chunk first before rechecking headroom; chunks holding live bytes
-// are always counted against the budget.
-func (a *ByteArena) checkHeapBudget(need int64) bool {
-	if a == nil || a.maxBytes <= 0 || need <= 0 {
+// reserveHeapBytes reserves need bytes for a Go-heap allocation (such as
+// ARRAY_FILL) against both the arena's local maxBytes cap and any installed
+// shared budget hooks (onReserve/onRelease). If Reset() left behind a sole
+// empty retained chunk blocking the reservation, that idle chunk is released
+// first while chunks with live bytes remain counted. Reserved heap bytes are
+// released on Reset() or Release().
+func (a *ByteArena) reserveHeapBytes(need int64) bool {
+	if a == nil || need <= 0 {
 		return true
 	}
-	if need <= a.remainingBudgetBytes() {
-		return true
+	if a.maxBytes > 0 && a.allocatedBytes+a.heapReservedBytes+need > a.maxBytes {
+		if a.hasEmptyRetainedChunk() && a.heapReservedBytes+need <= a.maxBytes {
+			a.releaseChunksOnly()
+		} else {
+			return false
+		}
 	}
-	if a.hasEmptyRetainedChunk() && need <= a.maxBytes {
-		a.Release()
-		return need <= a.remainingBudgetBytes()
+	if a.onReserve != nil {
+		if !a.onReserve(need) {
+			if a.hasEmptyRetainedChunk() {
+				a.releaseChunksOnly()
+				if !a.onReserve(need) {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
 	}
-	return false
+	a.heapReservedBytes += need
+	return true
 }
 
 // maxContiguousAlloc returns the largest single Alloc(n) that can currently
@@ -139,10 +152,14 @@ func (a *ByteArena) maxContiguousAlloc() int64 {
 		return -1
 	}
 	if a.hasEmptyRetainedChunk() {
-		return a.maxBytes
+		rem := a.maxBytes - a.heapReservedBytes
+		if rem < 0 {
+			return 0
+		}
+		return rem
 	}
 	curFree := int64(cap(a.cur) - len(a.cur))
-	remBudget := a.maxBytes - a.allocatedBytes
+	remBudget := a.maxBytes - a.allocatedBytes - a.heapReservedBytes
 	if remBudget > curFree {
 		return remBudget
 	}
@@ -154,14 +171,18 @@ func (a *ByteArena) ensureChunk(minCap int) error {
 	// release it (including its shared-budget charge) before reserving a larger
 	// replacement chunk so an empty retained chunk cannot cause spurious OOM.
 	if a.hasEmptyRetainedChunk() {
-		a.Release()
+		a.releaseChunksOnly()
 	}
 	if len(a.chunks) == 0 && minCap <= defaultByteArenaChunkSize {
-		if a.maxBytes > 0 && int64(defaultByteArenaChunkSize) > a.maxBytes {
-			// Allocate an exact smaller chunk if the configured cap is < 64 KiB.
-			chunkCap := int(a.maxBytes)
-			if chunkCap < minCap {
+		if a.maxBytes > 0 && a.heapReservedBytes+int64(defaultByteArenaChunkSize) > a.maxBytes {
+			// Allocate an exact smaller chunk if the remaining configured cap is < 64 KiB.
+			rem := a.maxBytes - a.heapReservedBytes
+			if rem < int64(minCap) {
 				return ErrMemoryLimitExceeded
+			}
+			chunkCap := int(rem)
+			if chunkCap > defaultByteArenaChunkSize {
+				chunkCap = defaultByteArenaChunkSize
 			}
 			if a.onReserve != nil {
 				if !a.onReserve(int64(chunkCap)) {
@@ -223,9 +244,9 @@ func (a *ByteArena) ensureChunk(minCap int) error {
 	if minCap > chunkCap {
 		chunkCap = minCap
 	}
-	if a.maxBytes > 0 && a.allocatedBytes+int64(chunkCap) > a.maxBytes {
+	if a.maxBytes > 0 && a.allocatedBytes+a.heapReservedBytes+int64(chunkCap) > a.maxBytes {
 		// Try exact fit if within budget.
-		if a.allocatedBytes+int64(minCap) <= a.maxBytes {
+		if a.allocatedBytes+a.heapReservedBytes+int64(minCap) <= a.maxBytes {
 			chunkCap = minCap
 		} else {
 			return ErrMemoryLimitExceeded
@@ -292,14 +313,17 @@ func (a *ByteArena) CopyString(s string) ([]byte, error) {
 }
 
 // Reset clears the arena for reuse while retaining only the first chunk if its
-// capacity is within maxPooledArenaChunkBytes (<= 1 MiB).
+// capacity is within maxPooledArenaChunkBytes (<= 1 MiB), and releases any
+// Go-heap reservations accrued during the previous row evaluation.
 func (a *ByteArena) Reset() {
 	oldAlloc := a.allocatedBytes
+	oldHeap := a.heapReservedBytes
+	a.heapReservedBytes = 0
 	if len(a.chunks) == 0 {
 		a.cur = nil
 		a.allocatedBytes = 0
-		if oldAlloc > 0 && a.onRelease != nil {
-			a.onRelease(oldAlloc)
+		if totalFreed := oldAlloc + oldHeap; totalFreed > 0 && a.onRelease != nil {
+			a.onRelease(totalFreed)
 		}
 		return
 	}
@@ -320,14 +344,12 @@ func (a *ByteArena) Reset() {
 		a.allocatedBytes = 0
 		a.pooledFirst = nil
 	}
-	if freed := oldAlloc - a.allocatedBytes; freed > 0 && a.onRelease != nil {
+	if freed := (oldAlloc - a.allocatedBytes) + oldHeap; freed > 0 && a.onRelease != nil {
 		a.onRelease(freed)
 	}
 }
 
-// Release returns the initial pooled chunk (if <= 1 MiB) to sync.Pool and
-// drops all oversized or secondary chunks.
-func (a *ByteArena) Release() {
+func (a *ByteArena) releaseChunksOnly() {
 	oldAlloc := a.allocatedBytes
 	if a.pooledFirst != nil {
 		buf := *a.pooledFirst
@@ -345,6 +367,18 @@ func (a *ByteArena) Release() {
 	a.allocatedBytes = 0
 	if oldAlloc > 0 && a.onRelease != nil {
 		a.onRelease(oldAlloc)
+	}
+}
+
+// Release returns the initial pooled chunk (if <= 1 MiB) to sync.Pool and
+// drops all oversized or secondary chunks as well as any Go-heap reservations.
+func (a *ByteArena) Release() {
+	a.releaseChunksOnly()
+	if oldHeap := a.heapReservedBytes; oldHeap > 0 {
+		a.heapReservedBytes = 0
+		if a.onRelease != nil {
+			a.onRelease(oldHeap)
+		}
 	}
 }
 

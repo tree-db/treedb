@@ -299,14 +299,26 @@ func (coord *collectionCommandWALCoordinator) waitForCommandWALStageReservationL
 }
 
 func (c *Collection) lockCommandWALPublishCoordinator() (func(), error) {
-	return c.lockCommandWALPublishCoordinatorWithRawPublishState(false)
+	return c.lockCommandWALPublishCoordinatorWithRawPublishStateContext(context.Background(), false)
+}
+
+func (c *Collection) lockCommandWALPublishCoordinatorContext(ctx context.Context) (func(), error) {
+	return c.lockCommandWALPublishCoordinatorWithRawPublishStateContext(ctx, false)
 }
 
 func (c *Collection) lockCommandWALPublishCoordinatorWithHeldRawPublishLock() (func(), error) {
-	return c.lockCommandWALPublishCoordinatorWithRawPublishState(true)
+	return c.lockCommandWALPublishCoordinatorWithRawPublishStateContext(context.Background(), true)
+}
+
+func (c *Collection) lockCommandWALPublishCoordinatorWithHeldRawPublishLockContext(ctx context.Context) (func(), error) {
+	return c.lockCommandWALPublishCoordinatorWithRawPublishStateContext(ctx, true)
 }
 
 func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishState(rawPublishLocked bool) (func(), error) {
+	return c.lockCommandWALPublishCoordinatorWithRawPublishStateContext(context.Background(), rawPublishLocked)
+}
+
+func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishStateContext(ctx context.Context, rawPublishLocked bool) (func(), error) {
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() || c.writeDomain == nil {
 		return func() {}, nil
 	}
@@ -316,7 +328,14 @@ func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishState(rawPubl
 		return func() {}, nil
 	}
 	for {
-		coord.mu.Lock()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if err := tryMutexLockWithContext(ctx, &coord.mu); err != nil {
+			return nil, err
+		}
 		owner := coord.owner
 		if owner == nil {
 			return coord.mu.Unlock, nil
@@ -328,14 +347,28 @@ func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishState(rawPubl
 		if collectionCommandWALDomainStageReserved(owner) {
 			if rawPublishLocked {
 				coord.mu.Unlock()
-				return nil, &commandwalbarrier.PendingDrain{Drain: func() error {
-					coord.mu.Lock()
-					coord.waitForCommandWALStageReservationLocked(owner)
-					coord.mu.Unlock()
-					return nil
-				}}
+				return nil, &commandwalbarrier.PendingDrain{
+					Drain: func() error {
+						coord.mu.Lock()
+						coord.waitForCommandWALStageReservationLocked(owner)
+						coord.mu.Unlock()
+						return nil
+					},
+					DrainContext: func(waitCtx context.Context) error {
+						if err := tryMutexLockWithContext(waitCtx, &coord.mu); err != nil {
+							return err
+						}
+						if err := coord.waitForCommandWALStageReservationLockedContext(waitCtx, owner); err != nil {
+							return err
+						}
+						coord.mu.Unlock()
+						return nil
+					},
+				}
 			}
-			coord.waitForCommandWALStageReservationLocked(owner)
+			if err := coord.waitForCommandWALStageReservationLockedContext(ctx, owner); err != nil {
+				return nil, err
+			}
 			coord.mu.Unlock()
 			continue
 		}
@@ -343,14 +376,14 @@ func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishState(rawPubl
 		if owner == domain {
 			var err error
 			if rawPublishLocked {
-				err = c.flushBufferedWritesWithRawPublishState(true)
+				err = c.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, true, false, false, false)
 			} else {
-				err = c.flushBufferedWrites()
+				err = c.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, false, false, false, false)
 			}
 			if err != nil {
 				return nil, err
 			}
-		} else if err := flushCollectionWriteDomain(c.db, owner); err != nil {
+		} else if err := flushCollectionWriteDomainContext(ctx, c.db, owner); err != nil {
 			return nil, err
 		}
 	}
@@ -360,14 +393,25 @@ func (c *Collection) lockCommandWALPublishCoordinatorWithRawPublishState(rawPubl
 // coordinator ownership until this flush atomically publishes its coverage.
 // Waiting for or draining a foreign owner here would invert those owned locks.
 func (c *Collection) lockCommandWALFlushPublishCoordinator(domain *collectionWriteDomain) (func(), error) {
+	return c.lockCommandWALFlushPublishCoordinatorContext(context.Background(), domain)
+}
+
+func (c *Collection) lockCommandWALFlushPublishCoordinatorContext(ctx context.Context, domain *collectionWriteDomain) (func(), error) {
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() || domain == nil {
 		return func() {}, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	coord := domain.commandWALCoordinatorForDomain(c.db)
 	if coord == nil {
 		return nil, fmt.Errorf("%w: buffered command WAL has no coordinator", backenddb.ErrCommandWALAppliedLSNNonContig)
 	}
-	coord.mu.Lock()
+	if err := tryMutexLockWithContext(ctx, &coord.mu); err != nil {
+		return nil, err
+	}
 	if domain.pendingCommandWALFirst == 0 || domain.pendingCommandWALLast < domain.pendingCommandWALFirst || coord.owner != domain {
 		coord.mu.Unlock()
 		return nil, fmt.Errorf("%w: buffered command WAL does not own its pending prefix", backenddb.ErrCommandWALAppliedLSNNonContig)
@@ -715,15 +759,28 @@ func (m *CollectionManager) withCommandWALPublishCoordinatorForIntent(intent *ba
 }
 
 func (c *Collection) withCommandWALPublishCoordinator(fn func() error) error {
+	return c.withCommandWALPublishCoordinatorContext(context.Background(), fn)
+}
+
+func (c *Collection) withCommandWALPublishCoordinatorContext(ctx context.Context, fn func() error) error {
 	if fn == nil {
 		return nil
 	}
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		inheritedRaw := c != nil && c.commandWALRawPublishLocked
 		lockHeldRaw := inheritedRaw
 		unlockRaw := func() {}
 		if !lockHeldRaw && c != nil && c.db != nil && c.db.CommandWALEnabled() {
-			unlockRaw = c.db.LockCommandWALPublish()
+			var err error
+			unlockRaw, err = c.db.LockCommandWALPublishContext(ctx)
+			if err != nil {
+				return err
+			}
 			if err := c.db.CheckCommandWALPublishReady(); err != nil {
 				unlockRaw()
 				return err
@@ -733,9 +790,9 @@ func (c *Collection) withCommandWALPublishCoordinator(fn func() error) error {
 		var unlock func()
 		var err error
 		if lockHeldRaw {
-			unlock, err = c.lockCommandWALPublishCoordinatorWithHeldRawPublishLock()
+			unlock, err = c.lockCommandWALPublishCoordinatorWithHeldRawPublishLockContext(ctx)
 		} else {
-			unlock, err = c.lockCommandWALPublishCoordinator()
+			unlock, err = c.lockCommandWALPublishCoordinatorContext(ctx)
 		}
 		if err == nil {
 			defer unlockRaw()
@@ -749,13 +806,17 @@ func (c *Collection) withCommandWALPublishCoordinator(fn func() error) error {
 		if drain == nil || inheritedRaw {
 			return err
 		}
-		if err := drain.Drain(); err != nil {
+		if err := drain.Run(ctx); err != nil {
 			return err
 		}
 	}
 }
 
 func (c *Collection) withCommandWALPublishCoordinatorForIntent(intent *backenddb.CommandWALIntent, fn func() error) (err error) {
+	return c.withCommandWALPublishCoordinatorForIntentContext(context.Background(), intent, fn)
+}
+
+func (c *Collection) withCommandWALPublishCoordinatorForIntentContext(ctx context.Context, intent *backenddb.CommandWALIntent, fn func() error) (err error) {
 	if fn == nil {
 		return nil
 	}
@@ -765,9 +826,9 @@ func (c *Collection) withCommandWALPublishCoordinatorForIntent(intent *backenddb
 	}
 	defer func() { err = collectionCommandWALPublicationError(db, intent, err) }()
 	if intent == nil || !intent.StagedForPublish() {
-		return c.withCommandWALPublishCoordinator(fn)
+		return c.withCommandWALPublishCoordinatorContext(ctx, fn)
 	}
-	unlock, err := c.lockCommandWALPublishCoordinatorWithHeldRawPublishLock()
+	unlock, err := c.lockCommandWALPublishCoordinatorWithHeldRawPublishLockContext(ctx)
 	if err != nil {
 		return err
 	}

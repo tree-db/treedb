@@ -84,6 +84,7 @@ type columnWritePublishInput struct {
 	rowRemainderBytes     int64
 	columnPayloadBytes    int64
 	insertStats           *CollectionInsertStats
+	publishCtx            context.Context
 }
 
 const columnPhysicalAssetSegmentTargetBytes int64 = 16 << 20
@@ -447,18 +448,28 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 		input.commandWALIntent.SetPublishTiming(previousTiming)
 	}()
 	commitStart := time.Now()
+	if input.publishCtx != nil {
+		if err = input.publishCtx.Err(); err != nil {
+			derived.rejectBeforeAppend()
+			if planLease != nil {
+				err = errors.Join(err, planLease.finishFailure(err))
+			}
+			return 0, nil, CollectionMeta{}, nil, err
+		}
+	}
 	if input.rawPublishLocked {
 		if preparedLimits != nil {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits(
-				ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta, preparedLimits,
+			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimitsContext(
+				input.publishCtx, ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta, preparedLimits,
 			)
 		} else {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(
-				ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta,
+			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(
+				input.publishCtx, ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta,
 			)
 		}
 	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(
+			input.publishCtx,
 			ordered,
 			preflight,
 			input.commandWALIntent,
@@ -763,10 +774,22 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 		input.commandWALIntent.SetPublishTiming(previousTiming)
 	}()
 	commitStart := time.Now()
+	if input.publishCtx != nil {
+		if err = input.publishCtx.Err(); err != nil {
+			if replayAttempt != nil {
+				replayAttempt.closeResources()
+			}
+			derived.rejectBeforeAppend()
+			if planLease != nil {
+				err = errors.Join(err, planLease.finishFailure(err))
+			}
+			return 0, nil, CollectionMeta{}, nil, err
+		}
+	}
 	if input.rawPublishLocked {
-		newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta)
+		newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta)
 	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta)
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, buildColumnDelta, buildSystemDelta)
 	}
 	recordColumnPublishCommit(input.insertStats, time.Since(commitStart))
 	recordColumnPublishTiming(input.insertStats, publishTiming)
@@ -1269,15 +1292,15 @@ func (c *Collection) publishRootDeltaGroupWithoutColumn(ordered []backenddb.Orde
 	}
 	if input.commandWALIntent != nil {
 		if input.rawPublishLocked {
-			return c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 			})
 		}
-		return c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 		})
 	}
-	return c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 		return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 	})
 }
@@ -1290,15 +1313,15 @@ func (c *Collection) publishRootDeltaBatchGroupWithoutColumn(ordered []backenddb
 	}
 	if input.commandWALIntent != nil {
 		if input.rawPublishLocked {
-			return c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 			})
 		}
-		return c.db.PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return c.db.PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, input.commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 		})
 	}
-	return c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilderContext(input.publishCtx, ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 		return c.buildSourceImportRootSystemDeltaV2(input, rootIDs)
 	})
 }

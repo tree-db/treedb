@@ -360,6 +360,10 @@ func (db *DB) LockCommandWALPublish() func() {
 	return db.lockCommandWALRawPublishWithTeardown()
 }
 
+func (db *DB) LockCommandWALPublishContext(ctx context.Context) (func(), error) {
+	return db.lockCommandWALRawPublishWithTeardownContext(ctx)
+}
+
 // LockCommandWALPublishWithBarriers serializes a public command-WAL append and
 // drains registered staged-command barriers before the caller appends a frame.
 // The returned guard also pins teardown and must be released after raw publish.

@@ -129,7 +129,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLocked
 			return status, err
 		}
 	}
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntent(replay)
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx, replay)
 }
 
 func staleNativeSnapshotSaveStatus(c *Collection, idx *columnGraphPartitionLiveCarrier) (columnGraphPartitionLiveLoadStatus, bool, error) {
@@ -171,10 +171,18 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPrepared() (column
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntent(replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoff(replay, nil)
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(context.Background(), replay, nil)
+}
+
+func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx context.Context, replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(ctx, replay, nil)
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoff(replay *backenddb.CommandWALIntent, preparePublication func() (bool, error)) (columnGraphPartitionLiveLoadStatus, error) {
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(context.Background(), replay, preparePublication)
+}
+
+func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(ctx context.Context, replay *backenddb.CommandWALIntent, preparePublication func() (bool, error)) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	if idx == nil {
 		return status, errors.New("collections: vector index is nil")
@@ -282,7 +290,11 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithComman
 		}
 	}
 	publicationMu := idx.nativePublicationLock()
-	publicationMu.Lock()
+	if err := tryRWMutexLockWithContext(ctx, publicationMu); err != nil {
+		_ = iter.Close()
+		resetCollectionRunTable(table)
+		return status, err
+	}
 	newSystemRoot, rootIDs, err := c.publishRootDeltaGroupWithoutColumn([]backenddb.OrderedRootDeltaPublishInput{{
 		// Native vector snapshots are full graph images. Publish a replacement
 		// root so keys removed by rebuild/shrink do not survive from prior roots.
@@ -298,6 +310,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithComman
 		baseRootIDs:         baseRootIDs,
 		commandWALIntent:    intent,
 		rawPublishLocked:    rawPublishLocked,
+		publishCtx:          ctx,
 	})
 	if err == nil && len(rootIDs) == 1 {
 		status.Loaded = true
@@ -549,7 +562,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 				return status, err
 			}
 		}
-		return idx.saveNativeSnapshotPreparedWithCommandWALIntent(replay)
+		return idx.saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx, replay)
 	}
 	if idx.needsNativeFullSnapshotAutoPersist() {
 		return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(ctx, replay)
@@ -649,7 +662,11 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 	}
 	iter := publishTable.NewIterator(nil, nil)
 	publicationMu := idx.nativePublicationLock()
-	publicationMu.Lock()
+	if err := tryRWMutexLockWithContext(ctx, publicationMu); err != nil {
+		_ = iter.Close()
+		resetCollectionRunTable(table)
+		return status, err
+	}
 	newSystemRoot, rootIDs, err := c.publishRootDeltaGroupWithoutColumn([]backenddb.OrderedRootDeltaPublishInput{{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
@@ -661,6 +678,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 		rootNames:        []string{rootName},
 		baseRootIDs:      baseRootIDs,
 		commandWALIntent: intent,
+		publishCtx:       ctx,
 	})
 	if err == nil && len(rootIDs) == 1 {
 		status.Loaded = true

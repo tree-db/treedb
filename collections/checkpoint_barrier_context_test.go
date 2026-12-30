@@ -685,3 +685,233 @@ func TestHasPendingCheckpointWritesNonBlockingOnIndexedAsyncMu(t *testing.T) {
 		t.Fatal("CheckpointContext blocked while indexedAsyncMu held")
 	}
 }
+
+func TestCheckpointContextCancelsDuringIndexedCommandWALPublishAndPreservesWrites(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOnRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{
+		Name: "indexed_cwal_publish_ctx",
+		Options: CollectionOptions{
+			BufferedIndexedWrites:            true,
+			DisableBufferedIndexedAsyncFlush: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "name", Field: "name", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("u1")}, [][]byte{[]byte(`{"name":"ada"}`)}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	domain := col.writeDomain
+	domain.mu.RLock()
+	pendingBefore := domain.count
+	domain.mu.RUnlock()
+	if pendingBefore == 0 {
+		t.Fatal("fixture did not leave buffered indexed writes pending")
+	}
+
+	// Subcase 1: holding the flush publish coordinator mutex cancels promptly
+	// before publication starts and preserves buffered writes.
+	coord := domain.commandWALCoordinatorForDomain(d)
+	if coord == nil {
+		t.Fatal("expected command-WAL coordinator")
+	}
+	coord.mu.Lock()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		domain.mu.Lock()
+		defer domain.mu.Unlock()
+		_, err := col.flushBufferedIndexedOnceLockedWithRawPublishStateContext(ctx1, domain, false, nil)
+		done1 <- err
+	}()
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			coord.mu.Unlock()
+			t.Fatalf("expected DeadlineExceeded while flush coordinator mutex held, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		coord.mu.Unlock()
+		t.Fatal("indexed command-WAL flush blocked on coordinator mutex after deadline")
+	}
+	coord.mu.Unlock()
+
+	domain.mu.RLock()
+	stillPending := domain.count
+	domain.mu.RUnlock()
+	if stillPending == 0 {
+		t.Fatal("buffered indexed writes were lost after coordinator-lock cancellation")
+	}
+
+	// Subcase 2: cancelling right before indexed command-WAL backend publish
+	// aborts CheckpointContext cleanly and leaves buffered writes intact for retry.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	hookFn := func() { cancel2() }
+	prevHook := flushBufferedIndexedBeforePublishTestHook.Swap(&hookFn)
+	defer flushBufferedIndexedBeforePublishTestHook.Store(prevHook)
+
+	if err := d.CheckpointContext(ctx2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled before indexed command-WAL publish, got %v", err)
+	}
+	flushBufferedIndexedBeforePublishTestHook.Store(prevHook)
+
+	domain.mu.RLock()
+	stillPendingAfterCancel := domain.count
+	domain.mu.RUnlock()
+	if stillPendingAfterCancel == 0 {
+		t.Fatal("buffered indexed writes were lost after pre-publish cancellation")
+	}
+
+	// Subsequent CheckpointContext succeeds and persists the buffered writes.
+	if err := d.CheckpointContext(context.Background()); err != nil {
+		t.Fatalf("CheckpointContext retry: %v", err)
+	}
+	domain.mu.RLock()
+	remaining := domain.count
+	domain.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected buffered indexed writes drained after retry, got count=%d", remaining)
+	}
+	doc, err := col.Get([]byte("u1"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("expected buffered indexed doc persisted after retry, got doc=%q err=%v", doc, err)
+	}
+}
+
+func TestColumnarBufferDrainCancelsBeforeDirectPublishAndPreservesUncommittedRows(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		indexed bool
+	}{
+		{name: "no_index", indexed: false},
+		{name: "indexed", indexed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+				RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+			}); err != nil {
+				t.Fatalf("SaveFormatConfig: %v", err)
+			}
+			d, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+
+			mgr := NewCollectionManager(d)
+			meta := CollectionMeta{
+				Name: "col_direct_publish_ctx_" + tc.name,
+				Options: CollectionOptions{
+					ColumnStore: &ColumnStoreConfig{
+						Enabled: true,
+						Columns: []ColumnStoreColumn{
+							{Name: "content", Path: "content", ValueType: ColumnStoreValueString},
+						},
+						L0Buffer: &TypedColumnL0BufferConfig{
+							Enabled:         true,
+							WriteBufferRows: 100,
+						},
+					},
+				},
+			}
+			if tc.indexed {
+				meta.Options.ColumnStore.RetainedPayload = ColumnRetainedPayloadFull
+				meta.Indexes = []IndexDefinition{
+					{Name: "content_idx", Field: "content", ValueType: IndexValueString},
+				}
+			}
+			if _, err := mgr.CreateCollection(&meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			if _, err := col.InsertBatchColumnarBuffered(
+				[][]byte{[]byte("c1"), []byte("c2")},
+				[][]byte{[]byte(`{"content":"alpha"}`), []byte(`{"content":"beta"}`)},
+			); err != nil {
+				t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+			}
+			state := getTypedColumnL0BufferState(col, false)
+			if state == nil || state.uncommittedRows.Load() != 2 {
+				t.Fatalf("expected 2 uncommitted columnar rows before drain, state=%v", state)
+			}
+
+			// Hold raw command-WAL publish lock to simulate publication contention
+			// blocking the direct column-store publish inside flushColumnarBufferWithContext.
+			unlockRaw := d.LockCommandWALPublish()
+			released := false
+			defer func() {
+				if !released {
+					unlockRaw()
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := col.flushColumnarBufferWithContext(ctx)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected DeadlineExceeded during contended direct columnar publish, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("flushColumnarBufferWithContext blocked on direct column-store publish after deadline")
+			}
+
+			// Uncommitted columnar rows must remain intact and available for retry.
+			if !state.hasUncommittedWork() || state.uncommittedRows.Load() != 2 {
+				t.Fatalf("expected 2 uncommitted rows preserved after cancellation, hasWork=%v count=%d", state.hasUncommittedWork(), state.uncommittedRows.Load())
+			}
+
+			unlockRaw()
+			released = true
+
+			// Retry via CheckpointContext persists both rows and drains uncommittedRows.
+			if err := d.CheckpointContext(context.Background()); err != nil {
+				t.Fatalf("CheckpointContext retry after releasing raw publish lock: %v", err)
+			}
+			if state.hasUncommittedWork() || state.uncommittedRows.Load() != 0 {
+				t.Fatalf("expected 0 uncommitted rows after checkpoint retry, hasWork=%v count=%d", state.hasUncommittedWork(), state.uncommittedRows.Load())
+			}
+			for _, id := range [][]byte{[]byte("c1"), []byte("c2")} {
+				doc, err := col.Get(id)
+				if err != nil || len(doc) == 0 {
+					t.Fatalf("expected row %q persisted after retry, got doc=%q err=%v", id, doc, err)
+				}
+			}
+		})
+	}
+}

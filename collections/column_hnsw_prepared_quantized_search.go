@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"fmt"
+	"slices"
 	"unsafe"
 
 	"treedb.dev/internal/vectorops"
@@ -120,35 +121,93 @@ func collectionScalarU8PreparedTraversalPackForReader(reader *columnVectorGraphP
 	}
 }
 
-func resolveQuantizedPreparedAllowedOrdinals(opts columnVectorGraphNativeSearchOptions, rowCount int) (allowedBitmap []uint64, hasAllowed bool, empty bool, err error) {
+type quantizedCandidateAdmission struct {
+	rows     int
+	selected []int
+	bitmap   []uint64
+}
+
+func (a *quantizedCandidateAdmission) enabled() bool { return a != nil }
+
+func (a *quantizedCandidateAdmission) validate(rowCount int) error {
+	if a.rows != rowCount {
+		return fmt.Errorf("selection rows=%d want graph rows=%d", a.rows, rowCount)
+	}
+	return nil
+}
+
+func (a *quantizedCandidateAdmission) eligibleCount() int { return len(a.selected) }
+
+func (a *quantizedCandidateAdmission) hasSelectedSeeds() bool { return len(a.selected) > 0 }
+
+func (a *quantizedCandidateAdmission) selectedSeedCount() int { return len(a.selected) }
+
+func (a *quantizedCandidateAdmission) selectedSeedAt(position int) (int, bool) {
+	if position < 0 || position >= len(a.selected) {
+		return 0, false
+	}
+	return a.selected[position], true
+}
+
+func (a *quantizedCandidateAdmission) admits(ordinal int) bool {
+	if ordinal < 0 || ordinal >= a.rows {
+		return false
+	}
+	if a.bitmap != nil {
+		return onlineBitsetContains(a.bitmap, ordinal)
+	}
+	_, ok := slices.BinarySearch(a.selected, ordinal)
+	return ok
+}
+
+func resolveQuantizedPreparedAllowedOrdinals(opts columnVectorGraphNativeSearchOptions, rowCount int) (allowedBitmap []uint64, hasAllowed bool, admission *quantizedCandidateAdmission, empty bool, err error) {
 	allowedBitmap = opts.AllowedOrdinals
 	hasAllowed = opts.HasAllowedOrdinals
 	if !opts.HasCandidateRows {
-		return allowedBitmap, hasAllowed, false, nil
+		return allowedBitmap, hasAllowed, nil, false, nil
+	}
+	if opts.CandidateLimit > 0 || opts.StrictScoreBudget {
+		return nil, false, nil, false, errColumnHNSWSearchPackSearchCandidateRows
 	}
 	candidateRows, hasCandidateRows, err := columnVectorGraphSearchCandidateRows(opts, rowCount)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, nil, false, err
 	}
 	if !hasCandidateRows {
-		return allowedBitmap, hasAllowed, false, nil
+		return allowedBitmap, hasAllowed, nil, false, nil
 	}
 	if candidateRows.IsEmpty() {
-		return nil, false, true, nil
+		return nil, false, nil, true, nil
 	}
-	words := (rowCount + 63) >> 6
-	candBitmap := make([]uint64, words)
-	var hits int
-	for row := 0; row < rowCount; row++ {
-		if candidateRows.Contains(row) && (!hasAllowed || onlineBitsetContains(allowedBitmap, row)) {
-			candBitmap[row>>6] |= uint64(1) << (uint(row) & 63)
-			hits++
+	var selected []int
+	candidateRows.ForEach(func(row int) {
+		if row < 0 || row >= rowCount {
+			return
 		}
+		if !hasAllowed || onlineBitsetContains(allowedBitmap, row) {
+			selected = append(selected, row)
+		}
+	})
+	if len(selected) == 0 {
+		return nil, false, nil, true, nil
 	}
-	if hits == 0 {
-		return nil, false, true, nil
+	if !slices.IsSorted(selected) {
+		slices.Sort(selected)
 	}
-	return candBitmap, true, false, nil
+	adm := &quantizedCandidateAdmission{
+		rows:     rowCount,
+		selected: selected,
+	}
+	if len(selected) > 64 {
+		bm := make([]uint64, (rowCount+63)>>6)
+		for _, row := range selected {
+			bm[row>>6] |= uint64(1) << (uint(row) & 63)
+		}
+		adm.bitmap = bm
+	}
+	// admission already enforces CandidateRows ∩ AllowedOrdinals; leave
+	// scratch.allowedOrdinals unset so sparse filters avoid a dense bitmap.
+	return nil, false, adm, false, nil
 }
 
 func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
@@ -259,14 +318,16 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
+	var candidateAdmission *quantizedCandidateAdmission
 	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
-		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		allowedBitmap, hasAllowed, adm, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
 		if err != nil {
 			return nil, setupStats, err
 		}
 		if empty {
 			return nil, setupStats, nil
 		}
+		candidateAdmission = adm
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
 		scratch.allowedOrdinals = allowedBitmap
@@ -286,6 +347,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	}
 	packOpts := columnHNSWPreparedTraversalOptions{
 		Context:                              opts.Context,
+		Admission:                            candidateAdmission,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),
@@ -786,14 +848,16 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
+	var candidateAdmission *quantizedCandidateAdmission
 	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
-		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		allowedBitmap, hasAllowed, adm, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
 		if err != nil {
 			return nil, setupStats, err
 		}
 		if empty {
 			return nil, setupStats, nil
 		}
+		candidateAdmission = adm
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
 		scratch.allowedOrdinals = allowedBitmap
@@ -813,6 +877,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 	}
 	packOpts := columnHNSWPreparedTraversalOptions{
 		Context:                              opts.Context,
+		Admission:                            candidateAdmission,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),
@@ -1036,14 +1101,16 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineFP8E4M3PreparedTraversa
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
+	var candidateAdmission *quantizedCandidateAdmission
 	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
-		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		allowedBitmap, hasAllowed, adm, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
 		if err != nil {
 			return nil, setupStats, err
 		}
 		if empty {
 			return nil, setupStats, nil
 		}
+		candidateAdmission = adm
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
 		scratch.allowedOrdinals = allowedBitmap
@@ -1063,6 +1130,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineFP8E4M3PreparedTraversa
 	}
 	packOpts := columnHNSWPreparedTraversalOptions{
 		Context:                              opts.Context,
+		Admission:                            candidateAdmission,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),
@@ -1296,14 +1364,16 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineSQ4PreparedTraversal(pa
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
+	var candidateAdmission *quantizedCandidateAdmission
 	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
-		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		allowedBitmap, hasAllowed, adm, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
 		if err != nil {
 			return nil, setupStats, err
 		}
 		if empty {
 			return nil, setupStats, nil
 		}
+		candidateAdmission = adm
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
 		scratch.allowedOrdinals = allowedBitmap
@@ -1323,6 +1393,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineSQ4PreparedTraversal(pa
 	}
 	packOpts := columnHNSWPreparedTraversalOptions{
 		Context:                              opts.Context,
+		Admission:                            candidateAdmission,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),

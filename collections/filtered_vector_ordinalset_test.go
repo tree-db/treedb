@@ -47,12 +47,12 @@ func TestVectorIndexOrdinalFilterSparseMemBytes(t *testing.T) {
 func TestResolveQuantizedPreparedAllowedOrdinals(t *testing.T) {
 	// Passthrough when HasCandidateRows is false.
 	base := []uint64{0b1010}
-	got, has, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+	got, has, adm, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
 		AllowedOrdinals:    base,
 		HasAllowedOrdinals: true,
 	}, 4)
-	if err != nil || empty || !has || len(got) != 1 || got[0] != 0b1010 {
-		t.Fatalf("passthrough got=(%v,%v,%v,%v)", got, has, empty, err)
+	if err != nil || empty || adm != nil || !has || len(got) != 1 || got[0] != 0b1010 {
+		t.Fatalf("passthrough got=(%v,%v,%v,%v,%v)", got, has, adm, empty, err)
 	}
 
 	// Domain mismatch fails closed.
@@ -60,11 +60,31 @@ func TestResolveQuantizedPreparedAllowedOrdinals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAllRowSelection: %v", err)
 	}
-	if _, _, _, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+	if _, _, _, _, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
 		CandidateRows:    wrong,
 		HasCandidateRows: true,
 	}, 4); err == nil {
 		t.Fatal("expected domain mismatch error")
+	}
+
+	// Positive CandidateLimit and StrictScoreBudget fail closed.
+	one, err := typedcolumn.NewSparseRowSelection(4, []int{1})
+	if err != nil {
+		t.Fatalf("NewSparseRowSelection: %v", err)
+	}
+	if _, _, _, _, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+		CandidateRows:    one,
+		HasCandidateRows: true,
+		CandidateLimit:   1,
+	}, 4); err == nil {
+		t.Fatal("expected CandidateLimit rejection")
+	}
+	if _, _, _, _, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+		CandidateRows:     one,
+		HasCandidateRows:  true,
+		StrictScoreBudget: true,
+	}, 4); err == nil {
+		t.Fatal("expected StrictScoreBudget rejection")
 	}
 
 	// Empty candidate rows short-circuits.
@@ -72,26 +92,35 @@ func TestResolveQuantizedPreparedAllowedOrdinals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEmptyRowSelection: %v", err)
 	}
-	if _, _, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+	if _, _, _, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
 		CandidateRows:    none,
 		HasCandidateRows: true,
 	}, 4); err != nil || !empty {
 		t.Fatalf("empty got=(empty=%v,err=%v)", empty, err)
 	}
 
-	// Intersection with AllowedOrdinals keeps only common rows.
+	// Intersection with AllowedOrdinals returns sparse admission (no dense bitmap).
 	cand, err := typedcolumn.NewSparseRowSelection(4, []int{1, 2})
 	if err != nil {
 		t.Fatalf("NewSparseRowSelection: %v", err)
 	}
-	got, has, empty, err = resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+	got, has, adm, empty, err = resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
 		AllowedOrdinals:    []uint64{0b1010}, // rows 1, 3
 		HasAllowedOrdinals: true,
 		CandidateRows:      cand,
 		HasCandidateRows:   true,
 	}, 4)
-	if err != nil || empty || !has || !onlineBitsetContains(got, 1) || onlineBitsetContains(got, 2) || onlineBitsetContains(got, 3) {
-		t.Fatalf("intersection got=(%v,%v,%v,%v)", got, has, empty, err)
+	if err != nil || empty || has || len(got) != 0 || adm == nil {
+		t.Fatalf("intersection got=(%v,%v,%v,%v,%v)", got, has, adm, empty, err)
+	}
+	if adm.bitmap != nil || adm.eligibleCount() != 1 || !adm.hasSelectedSeeds() || adm.selectedSeedCount() != 1 {
+		t.Fatalf("unexpected sparse admission: %+v", adm)
+	}
+	if seed, ok := adm.selectedSeedAt(0); !ok || seed != 1 {
+		t.Fatalf("selectedSeedAt(0)=(%d,%v) want (1,true)", seed, ok)
+	}
+	if !adm.admits(1) || adm.admits(2) || adm.admits(3) || adm.admits(-1) || adm.admits(4) {
+		t.Fatalf("unexpected admits results for sparse admission")
 	}
 
 	// Disjoint intersection short-circuits empty.
@@ -99,7 +128,7 @@ func TestResolveQuantizedPreparedAllowedOrdinals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSparseRowSelection: %v", err)
 	}
-	if _, _, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
+	if _, _, _, empty, err := resolveQuantizedPreparedAllowedOrdinals(columnVectorGraphNativeSearchOptions{
 		AllowedOrdinals:    []uint64{0b1010}, // rows 1, 3
 		HasAllowedOrdinals: true,
 		CandidateRows:      disjoint,

@@ -534,6 +534,8 @@ type CollectionManager struct {
 	txnInFlightKeys     map[txnKeyID]*txnInFlightSlot
 	txnInFlightCols     map[string]int
 	txnSeq              atomic.Uint64
+	nonTxnBeginSeq      atomic.Uint64
+	nonTxnEndSeq        atomic.Uint64
 	activeTxnCount      atomic.Int64
 	txnKeyVer           map[txnKeyID]uint64
 	txnCollectionVer    map[string]uint64
@@ -3151,6 +3153,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 				}
+				nativeDBToCollectionManager.Store(database, manager)
 				return manager
 			}
 			err = nativeErr
@@ -3247,6 +3250,9 @@ func (m *CollectionManager) closeManagerOwned() error {
 	m.closing.Store(true)
 	m.closeTxnRowLocks()
 	txnManagerRebaseCounters.Delete(m)
+	if m.nativeJSON != nil && m.nativeJSON.db != nil {
+		nativeDBToCollectionManager.CompareAndDelete(m.nativeJSON.db, m)
+	}
 	m.closeChangeStreams()
 	m.StopTTLSweeper()
 	defer func() {
@@ -3282,6 +3288,18 @@ func (m *CollectionManager) closeManagerOwned() error {
 		_ = globalColumnAssetMmapPool.InvalidateRoot(collectionBackendColumnAssetRootDir(backend))
 	}
 	return errors.Join(columnarFlushErr, nativeFlushErr, queryReadyErr, cacheErr, flushErr)
+}
+
+func (m *CollectionManager) beginNonTxnPrimaryWrite() {
+	if m != nil {
+		m.nonTxnBeginSeq.Add(1)
+	}
+}
+
+func (m *CollectionManager) endNonTxnPrimaryWrite() {
+	if m != nil {
+		m.nonTxnEndSeq.Add(1)
+	}
 }
 
 func (m *CollectionManager) isClosing() bool {

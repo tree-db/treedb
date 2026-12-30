@@ -404,6 +404,7 @@ type NativeJSONTxn struct {
 	bumpLogicalInstallSeq             func(installed bool)
 	releaseLogicalInstallFence        func()
 	afterCommitNativeFallback         func(logicalInstalled bool)
+	fromMVCCTransaction               bool
 }
 
 const (
@@ -2103,6 +2104,34 @@ func (t *NativeJSONTxn) GetFrom(name string, id []byte) ([]byte, error) {
 	return t.GetFromInto(name, id, nil)
 }
 
+// TrackReadKeyDependency records a point-read txnhistory dependency for docID
+// in collection name without reading the document payload from storage. Callers
+// use this when an earlier conflict proof already verified that docID has not
+// changed up to this transaction's opening snapshot, so CommitNative still
+// validates the [begin .. commit] window atomically.
+func (t *NativeJSONTxn) TrackReadKeyDependency(name string, docID []byte) error {
+	if t == nil {
+		return backenddb.ErrClosed
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.core == nil {
+		return backenddb.ErrClosed
+	}
+	if t.failure != nil {
+		return t.failure
+	}
+	g := t.binding(name)
+	if g == nil {
+		return backenddb.ErrNativeSemanticUnsupported
+	}
+	if err := t.trackRead(g, docID); err != nil {
+		t.failure = err
+		return err
+	}
+	return nil
+}
+
 // GetFromInto reads one document from collection name into dst[:0], reusing dst
 // when possible while preserving immutability of staged rows. Missing documents
 // return (nil, tree.ErrKeyNotFound).
@@ -3077,6 +3106,14 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	st.committing = native
 	st.commitNativeAttempted = true
 	st.commitNativeLogicalInstalled = false
+	var nonTxnCM *CollectionManager
+	if !t.fromMVCCTransaction && t.db != nil {
+		if mgr, ok := nativeDBToCollectionManager.Load(t.db); ok {
+			nonTxnCM = mgr.(*CollectionManager)
+			nonTxnCM.beginNonTxnPrimaryWrite()
+			defer nonTxnCM.endNonTxnPrimaryWrite()
+		}
+	}
 	result, err := t.core.CommitNative(native, intent, sync)
 	st.committing = nil
 	st.commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
@@ -3718,6 +3755,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.bumpLogicalInstallSeq = nil
 	t.releaseLogicalInstallFence = nil
 	t.afterCommitNativeFallback = nil
+	t.fromMVCCTransaction = false
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
 	if cap(t.updatePayloadBuf) > 256<<10 {

@@ -1640,6 +1640,26 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	return c.flushIfPipelineDrained()
 }
 
+func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
+	// Active explicit transactions may already hold row locks that another
+	// admitted query is waiting on; bypass the admission queue to avoid
+	// lock-vs-permit deadlocks.
+	if c.srv.admission == nil || c.hasExplicitTx() || c.txState == 'T' {
+		return nil, nil, nil
+	}
+	if isLightweightAdmissionBypassSQL(sql) {
+		return nil, nil, nil
+	}
+	if rel, err, ok := c.srv.admission.tryAcquire(ctx); ok || err != nil {
+		return rel, err, nil
+	}
+	if err := c.flushBufferedReplies(); err != nil {
+		return nil, nil, err
+	}
+	rel, err := c.srv.admission.acquireBlocking(ctx)
+	return rel, err, nil
+}
+
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
 	// Transaction control statements are handled first (including in 'E' state).
 	if handled, err := c.tryHandleTxnControl(ctx, stmt); handled {
@@ -1652,9 +1672,12 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	}
 
 	if c.srv.admission != nil {
-		release, err := c.srv.admission.acquire(ctx, stmt)
-		if err != nil {
-			return err, nil
+		release, aErr, wErr := c.acquireQueryAdmission(ctx, stmt)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if aErr != nil {
+			return aErr, nil
 		}
 		if release != nil {
 			defer release()
@@ -2296,9 +2319,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.flush()
 		}
 		if c.srv.admission != nil {
-			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
-			if err != nil {
-				return c.failExtended(err)
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
 			}
 			if release != nil {
 				defer release()
@@ -2350,9 +2376,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
-			if err != nil {
-				return c.failExtended(err)
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
 			}
 			if release != nil {
 				defer release()
@@ -2553,9 +2582,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
-			if err != nil {
-				return c.failExtended(err)
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
 			}
 			if release != nil {
 				defer release()

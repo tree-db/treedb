@@ -682,9 +682,6 @@ func TestPGWire_AdmissionControl_SuspendedPortalReleasesSlot(t *testing.T) {
 
 	c1 := dialPG(t, "tcp", addr, false)
 	defer c1.close()
-	if res := c1.simpleQuery("BEGIN"); res.err != nil {
-		t.Fatalf("BEGIN: %+v", res)
-	}
 	c1.parseStmt(t, "s_two", "SELECT ok FROM two_rows", nil)
 	if err := c1.writeMsg(msgBind, buildBindPayload("p_two", "s_two", nil, nil, nil)); err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -740,9 +737,6 @@ func TestPGWire_AdmissionControl_SuspendedPortalReleasesSlot(t *testing.T) {
 	}
 	if res := readSimpleQueryResult(c1); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "r2" {
 		t.Fatalf("resumed portal unexpected result: %+v", res)
-	}
-	if res := c1.simpleQuery("COMMIT"); res.err != nil {
-		t.Fatalf("COMMIT: %+v", res)
 	}
 	if len(srv.admission.sem) != 0 {
 		t.Fatalf("admission slot leaked after suspended portal: len(sem)=%d", len(srv.admission.sem))
@@ -845,5 +839,207 @@ func TestPGWire_AdmissionControl_ServerCloseUnblocksQueued(t *testing.T) {
 	<-serveDone
 	if waiterEnteredDriver.Load() {
 		t.Fatal("queued waiter unexpectedly entered driver during Server.Close")
+	}
+}
+
+func TestPGWire_AdmissionControl_ExplicitTxBypassesGateNoRowLockDeadlock(t *testing.T) {
+	env := startNativeTestServer(t, Config{MaxConcurrentQueries: 1})
+
+	sessA := dialPG(t, "tcp", env.addr, false)
+	defer sessA.close()
+	sessB := dialPG(t, "tcp", env.addr, false)
+
+	for _, q := range []string{
+		`CREATE TABLE jobs (id BIGINT PRIMARY KEY, status TEXT, val BIGINT) ENGINE=row`,
+		`INSERT INTO jobs (id, status, val) VALUES (1, 'pending', 10)`,
+	} {
+		if res := sessA.simpleQuery(q); res.err != nil {
+			sessB.close()
+			t.Fatalf("setup %q: %+v", q, res)
+		}
+	}
+
+	// Prepare Session B's autocommit UPDATE before Session A locks row 1.
+	// Using a non-PK predicate over Extended Query enters ensureImplicitDMLTx
+	// (implicit READ COMMITTED tx, NOT an explicit tx), so Session B acquires
+	// the sole admission permit and then blocks waiting on Session A's row lock.
+	sessB.parseStmt(t, "s_upd", `UPDATE jobs SET val = 20 WHERE status = 'pending'`, nil)
+
+	// Session A starts an explicit transaction and acquires the row lock on id=1.
+	if res := sessA.simpleQuery(`BEGIN`); res.err != nil {
+		sessB.close()
+		t.Fatalf("sessA BEGIN: %+v", res)
+	}
+	if res := sessA.simpleQuery(`SELECT id FROM jobs WHERE id = 1 FOR UPDATE`); res.err != nil {
+		sessB.close()
+		t.Fatalf("sessA FOR UPDATE: %+v", res)
+	}
+
+	sessBDone := make(chan queryResult, 1)
+	sessBExited := make(chan struct{})
+	go func() {
+		defer close(sessBExited)
+		if err := sessB.writeMsg(msgBind, buildBindPayload("p_upd", "s_upd", nil, nil, nil)); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.writeMsg(msgExecute, buildExecutePayload("p_upd", 0)); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.writeMsg(msgSync, nil); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		if err := sessB.w.Flush(); err != nil {
+			sessBDone <- queryResult{err: &PGError{Code: "08006", Message: err.Error()}}
+			return
+		}
+		sessBDone <- readSimpleQueryResult(sessB)
+	}()
+	defer func() {
+		select {
+		case <-sessBExited:
+		case <-time.After(3 * time.Second):
+			_ = sessB.nc.Close()
+			<-sessBExited
+		}
+		sessB.close()
+	}()
+
+	// Wait until Session B holds the sole admission permit and verify it stays
+	// blocked waiting on Session A's row lock.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.srv.admission.sem) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(env.srv.admission.sem) != 1 {
+		t.Fatalf("expected Session B to hold the sole admission permit while waiting on row lock, len(sem)=%d", len(env.srv.admission.sem))
+	}
+	select {
+	case resB := <-sessBDone:
+		t.Fatalf("Session B returned prematurely while Session A held FOR UPDATE lock: %+v", resB)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Session A runs a follow-up UPDATE and COMMIT inside its explicit transaction.
+	// Without explicit-tx admission bypass, this would deadlock against Session B.
+	sessADone := make(chan error, 1)
+	go func() {
+		if res := sessA.simpleQuery(`UPDATE jobs SET val = 15 WHERE id = 1`); res.err != nil {
+			sessADone <- res.err
+			return
+		}
+		if res := sessA.simpleQuery(`COMMIT`); res.err != nil {
+			sessADone <- res.err
+			return
+		}
+		sessADone <- nil
+	}()
+
+	select {
+	case err := <-sessADone:
+		if err != nil {
+			t.Fatalf("Session A UPDATE+COMMIT failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Session A UPDATE+COMMIT blocked on admission permit held by Session B waiting for Session A's row lock")
+	}
+
+	select {
+	case resB := <-sessBDone:
+		if resB.err != nil {
+			t.Fatalf("Session B UPDATE failed after Session A COMMIT: %+v", resB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Session B UPDATE after Session A COMMIT")
+	}
+
+	res := sessA.simpleQuery(`SELECT val FROM jobs WHERE id = 1`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "20" {
+		t.Fatalf("unexpected final row value after both updates: %+v", res)
+	}
+	if len(env.srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(env.srv.admission.sem))
+	}
+}
+
+func TestPGWire_AdmissionControl_PipelineFlushesBeforeWait(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	drv := &disconnectTestDriver{
+		onQuery: func(ctx context.Context, query string) (driver.Rows, error) {
+			low := strings.ToLower(query)
+			if strings.Contains(low, "pipe_hold") {
+				close(firstStarted)
+				select {
+				case <-releaseFirst:
+					return &disconnectStaticRows{vals: []string{"held"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &disconnectStaticRows{vals: []string{"pipe_ok"}}, nil
+		},
+	}
+	_, addr := startAdmissionTestServer(t, drv, 1)
+
+	holder := dialPG(t, "tcp", addr, false)
+	defer holder.close()
+	holderResCh := make(chan queryResult, 1)
+	go func() {
+		holderResCh <- holder.simpleQuery("SELECT ok FROM pipe_hold")
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pipe_hold")
+	}
+
+	// Pipeline two Simple Query messages in a single TCP flush:
+	// 1) lightweight SELECT 1 (buffered by flushIfPipelineDrained while msg 2 is already in wc.r)
+	// 2) heavy SELECT ok FROM pipe_wait (must flush msg 1's buffered reply BEFORE blocking on admission)
+	pipe := dialPG(t, "tcp", addr, false)
+	defer pipe.close()
+	if err := pipe.writeMsg(msgQuery, append([]byte("SELECT 1"), 0)); err != nil {
+		close(releaseFirst)
+		t.Fatalf("write pipelined msg 1: %v", err)
+	}
+	if err := pipe.writeMsg(msgQuery, append([]byte("SELECT ok FROM pipe_wait"), 0)); err != nil {
+		close(releaseFirst)
+		t.Fatalf("write pipelined msg 2: %v", err)
+	}
+	if err := pipe.w.Flush(); err != nil {
+		close(releaseFirst)
+		t.Fatalf("flush pipelined messages: %v", err)
+	}
+
+	// First reply MUST arrive promptly even while holder still holds the sole permit.
+	res1Ch := make(chan queryResult, 1)
+	go func() {
+		res1Ch <- readSimpleQueryResult(pipe)
+	}()
+	select {
+	case res1 := <-res1Ch:
+		if res1.err != nil || len(res1.rows) != 1 || string(res1.rows[0][0]) != "1" {
+			close(releaseFirst)
+			t.Fatalf("unexpected pipelined reply 1: %+v", res1)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("pipelined SELECT 1 reply was not flushed before second query blocked on admission")
+	}
+
+	// Release holder and confirm the second pipelined reply arrives cleanly.
+	close(releaseFirst)
+	if res := <-holderResCh; res.err != nil {
+		t.Fatalf("holder failed: %+v", res)
+	}
+	if res2 := readSimpleQueryResult(pipe); res2.err != nil || len(res2.rows) != 1 || string(res2.rows[0][0]) != "pipe_ok" {
+		t.Fatalf("unexpected pipelined reply 2: %+v", res2)
 	}
 }

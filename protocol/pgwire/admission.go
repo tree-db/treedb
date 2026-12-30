@@ -23,10 +23,44 @@ func newQueryAdmissionGate(limit int) *queryAdmissionGate {
 	}
 }
 
-func (g *queryAdmissionGate) acquire(ctx context.Context, sql string) (func(), error) {
-	if g == nil || isLightweightAdmissionBypassSQL(sql) {
-		return nil, nil
+func (g *queryAdmissionGate) makeRelease() func() {
+	var released atomic.Bool
+	return func() {
+		if released.CompareAndSwap(false, true) {
+			<-g.sem
+		}
 	}
+}
+
+// tryAcquire attempts to acquire an admission permit without blocking.
+// It returns (release, nil, true) on immediate acquisition, (nil, ctx.Err(), false)
+// if ctx is already canceled, or (nil, nil, false) if all permits are busy.
+func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, bool) {
+	if g == nil {
+		return nil, nil, true
+	}
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err(), false
+		default:
+		}
+	}
+	select {
+	case g.sem <- struct{}{}:
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				<-g.sem
+				return nil, err, false
+			}
+		}
+		return g.makeRelease(), nil, true
+	default:
+		return nil, nil, false
+	}
+}
+
+func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error) {
 	var done <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
@@ -44,15 +78,20 @@ func (g *queryAdmissionGate) acquire(ctx context.Context, sql string) (func(), e
 				return nil, err
 			}
 		}
-		var released atomic.Bool
-		return func() {
-			if released.CompareAndSwap(false, true) {
-				<-g.sem
-			}
-		}, nil
+		return g.makeRelease(), nil
 	case <-done:
 		return nil, ctx.Err()
 	}
+}
+
+func (g *queryAdmissionGate) acquire(ctx context.Context, sql string) (func(), error) {
+	if g == nil || isLightweightAdmissionBypassSQL(sql) {
+		return nil, nil
+	}
+	if rel, err, ok := g.tryAcquire(ctx); ok || err != nil {
+		return rel, err
+	}
+	return g.acquireBlocking(ctx)
 }
 
 // isLightweightAdmissionBypassSQL conservatively reports whether sql is a

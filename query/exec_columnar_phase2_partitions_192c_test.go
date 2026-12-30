@@ -905,10 +905,9 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("exec ref: %v", err)
 		}
 
-		// With 8 parts, 8 workers, and a 1 MiB budget, chooseMKParts picks 16
-		// parts and the conservative flush bound exceeds remaining headroom even
-		// with 2 active workers, forcing serial flush while staying on the
-		// multikey fast path through full completion (multiKeyFastExecHits).
+		// With 8 parts, 8 workers, and a 1 MiB budget, verify the multikey fast
+		// path still completes with exact parity (the finite-budget serial flush
+		// guard decision itself is unit-tested deterministically below).
 		var obs mkFlushTestObserver
 		mkFlushObserver.Store(&obs)
 		defer mkFlushObserver.Store(nil)
@@ -928,9 +927,87 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 		if !obs.hadPendingLocal.Load() {
 			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state")
 		}
-		if obs.activeWorkers.Load() > 1 && !obs.serialByBudgetGuard.Load() {
-			t.Fatalf("expected tight 1 MiB budget with %d active workers to trigger serial flush guard", obs.activeWorkers.Load())
-		}
 		assertRowsExactMatch(t, "MultiKey_Tight_1MiB", gotRes.Rows, refRes.Rows, true)
+	})
+}
+
+func TestDecideMultiKeyParallelFlush_BudgetGuard(t *testing.T) {
+	t.Run("ByteMode_HeadroomBelowAndAtWorstDestBytes", func(t *testing.T) {
+		workers := []*mkPhase1Worker{
+			{local: &mkLocalTable{accounted: 4096}},
+			{local: &mkLocalTable{accounted: 8192}},
+		}
+		const numParts = 16
+		wantWorst := int64((4096+8192)*2) + int64(2*numParts*mkSlabSmallCap)
+
+		// Headroom 1 byte below worstDestBytes must force serial flush.
+		canPar, hadLocal, byGuard, worst := decideMultiKeyParallelFlush(workers, numParts, false, false, false, 1<<20, (1<<20)-(wantWorst-1))
+		if worst != wantWorst {
+			t.Fatalf("worstDestBytes=%d want %d", worst, wantWorst)
+		}
+		if canPar || !hadLocal || !byGuard {
+			t.Fatalf("tight headroom: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want false/true/true", canPar, hadLocal, byGuard)
+		}
+
+		// Headroom exactly equal to worstDestBytes permits parallel flush.
+		canPar, hadLocal, byGuard, _ = decideMultiKeyParallelFlush(workers, numParts, false, false, false, 1<<20, (1<<20)-wantWorst)
+		if !canPar || !hadLocal || byGuard {
+			t.Fatalf("exact headroom: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want true/true/false", canPar, hadLocal, byGuard)
+		}
+
+		// Non-positive headroom forces serial flush.
+		canPar, hadLocal, byGuard, _ = decideMultiKeyParallelFlush(workers, numParts, false, false, false, 1<<20, 1<<20)
+		if canPar || !hadLocal || !byGuard {
+			t.Fatalf("zero headroom: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want false/true/true", canPar, hadLocal, byGuard)
+		}
+	})
+
+	t.Run("WordMode_LargeSlabAndUnbounded", func(t *testing.T) {
+		workers := []*mkPhase1Worker{
+			{wordLocal: &mkWordLocalTable{accounted: 16384}},
+			{wordLocal: &mkWordLocalTable{accounted: 16384}},
+		}
+		const numParts = 8
+		wantWorst := int64((16384+16384)*2) + int64(2*numParts*mkWordSlabLargeWords*8*2)
+		maxMem := wantWorst + 1024
+
+		canPar, hadLocal, byGuard, worst := decideMultiKeyParallelFlush(workers, numParts, true, true, true, maxMem, 1025)
+		if worst != wantWorst {
+			t.Fatalf("word mode worstDestBytes=%d want %d", worst, wantWorst)
+		}
+		if canPar || !hadLocal || !byGuard {
+			t.Fatalf("word mode tight: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want false/true/true", canPar, hadLocal, byGuard)
+		}
+
+		// Unbounded memory (maxMem == 0) always allows parallel flush for >=2 workers.
+		canPar, hadLocal, byGuard, _ = decideMultiKeyParallelFlush(workers, numParts, true, true, true, 0, 1<<30)
+		if !canPar || !hadLocal || byGuard {
+			t.Fatalf("unbounded: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want true/true/false", canPar, hadLocal, byGuard)
+		}
+	})
+
+	t.Run("ByteMode_WordPartsDrainAndSingleWorker", func(t *testing.T) {
+		wp0 := make([]mkWordPartBuf, 4)
+		wp0[1].accounted = 2048
+		wp1 := make([]mkWordPartBuf, 4)
+		wp1[3].accounted = 4096
+		workers := []*mkPhase1Worker{
+			{wordParts: wp0},
+			{wordParts: wp1},
+		}
+		wantWorst := int64((2048+4096)*2) + int64(2*4*mkSlabSmallCap)
+		canPar, hadLocal, byGuard, worst := decideMultiKeyParallelFlush(workers, 4, false, true, false, wantWorst+100, 101)
+		if worst != wantWorst {
+			t.Fatalf("wordParts drain worstDestBytes=%d want %d", worst, wantWorst)
+		}
+		if canPar || hadLocal || !byGuard {
+			t.Fatalf("wordParts drain tight: canParallel=%v hadPendingLocal=%v serialByGuard=%v, want false/false/true", canPar, hadLocal, byGuard)
+		}
+
+		// Single worker never triggers the parallel-flush budget guard.
+		canPar, _, byGuard, _ = decideMultiKeyParallelFlush(workers[:1], 4, false, true, false, 1024, 2048)
+		if canPar || byGuard {
+			t.Fatalf("single worker: canParallel=%v serialByGuard=%v, want false/false", canPar, byGuard)
+		}
 	})
 }

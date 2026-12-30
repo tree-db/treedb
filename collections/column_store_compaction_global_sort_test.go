@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
@@ -2665,5 +2666,196 @@ func TestGlobalSortMergeExternalFanInAndFDBudget(t *testing.T) {
 	)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled when mergeLimiter is full, got %v", err)
+	}
+}
+
+func TestDetectGlobalSortCgroupMemoryLimitBytes_MountInfoSubtree(t *testing.T) {
+	makeReader := func(files map[string]string) func(string) ([]byte, error) {
+		return func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, fmt.Errorf("not found: %s", p)
+		}
+	}
+
+	// Subtree cgroup v2 mount: /sys/fs/cgroup is mounted from /tenant and the
+	// process is in /tenant/job. Must read /sys/fs/cgroup/job/memory.max (4 GiB)
+	// rather than /sys/fs/cgroup/tenant/job/memory.max.
+	v2Subtree := map[string]string{
+		"/proc/self/mountinfo":                 "42 29 0:26 /tenant /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":                    "0::/tenant/job\n",
+		"/sys/fs/cgroup/memory.max":            "max\n",
+		"/sys/fs/cgroup/job/memory.max":        "4294967296\n",
+		"/sys/fs/cgroup/tenant/job/memory.max": "137438953472\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2Subtree)); got != 4<<30 {
+		t.Fatalf("v2 subtree limit=%d want %d (4 GiB)", got, int64(4<<30))
+	}
+
+	// Nested subtree mount with tighter child limit takes minimum finite limit up to mount root.
+	v2NestedTighter := map[string]string{
+		"/proc/self/mountinfo":              "42 29 0:26 /tenant /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":                 "0::/tenant/job/sub\n",
+		"/sys/fs/cgroup/memory.max":         "17179869184\n",
+		"/sys/fs/cgroup/job/memory.max":     "8589934592\n",
+		"/sys/fs/cgroup/job/sub/memory.max": "2147483648\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2NestedTighter)); got != 2<<30 {
+		t.Fatalf("v2 nested tighter child limit=%d want %d (2 GiB)", got, int64(2<<30))
+	}
+
+	// Mount root finite limit applies when child is "max".
+	v2RootFinite := map[string]string{
+		"/proc/self/mountinfo":          "42 29 0:26 /tenant /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":             "0::/tenant/job\n",
+		"/sys/fs/cgroup/memory.max":     "4294967296\n",
+		"/sys/fs/cgroup/job/memory.max": "max\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2RootFinite)); got != 4<<30 {
+		t.Fatalf("v2 root finite limit=%d want %d (4 GiB)", got, int64(4<<30))
+	}
+
+	// Unrelated subtree mount must not concatenate procPath onto mountPoint.
+	v2Unrelated := map[string]string{
+		"/proc/self/mountinfo":                 "42 29 0:26 /other /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+		"/proc/self/cgroup":                    "0::/tenant/job\n",
+		"/sys/fs/cgroup/memory.max":            "max\n",
+		"/sys/fs/cgroup/tenant/job/memory.max": "2147483648\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2Unrelated)); got != 0 {
+		t.Fatalf("v2 unrelated subtree limit=%d want 0", got)
+	}
+
+	// Subtree cgroup v1 memory mount with octal-escaped space (\040) in mountinfo.
+	v1Subtree := map[string]string{
+		"/proc/self/mountinfo":                            "51 29 0:30 /ten\\040ant /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+		"/proc/self/cgroup":                               "7:memory:/ten ant/job\n",
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes":     "9223372036854771712\n",
+		"/sys/fs/cgroup/memory/job/memory.limit_in_bytes": "3221225472\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v1Subtree)); got != 3<<30 {
+		t.Fatalf("v1 escaped subtree limit=%d want %d (3 GiB)", got, int64(3<<30))
+	}
+
+	// Fallback when /proc/self/mountinfo is unavailable still resolves root-/ cgroup v2 hierarchy.
+	v2Fallback := map[string]string{
+		"/proc/self/cgroup":                             "0::/kubepods.slice/pod1\n",
+		"/sys/fs/cgroup/memory.max":                     "max\n",
+		"/sys/fs/cgroup/kubepods.slice/pod1/memory.max": "6442450944\n",
+	}
+	if got := detectGlobalSortCgroupMemoryLimitBytesWithReader(makeReader(v2Fallback)); got != 6<<30 {
+		t.Fatalf("v2 fallback limit=%d want %d (6 GiB)", got, int64(6<<30))
+	}
+}
+
+func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64},
+	}
+	makeBucket := func(rows int) *compactSortBucket {
+		b := newCompactSortBucket(cols, rows)
+		for i := 0; i < rows; i++ {
+			id := fmt.Sprintf("id-%06d", i)
+			if len(b.idOffsets) == 0 {
+				b.idOffsets = append(b.idOffsets, 0)
+			}
+			b.idArena = append(b.idArena, id...)
+			b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+			b.cols[0].i64 = append(b.cols[0].i64, int64(rows-i))
+			b.rows++
+		}
+		b.recomputeEstimatedBytes()
+		return b
+	}
+
+	// 1. Unsorted buckets (rows <= splitThreshold) still reserve emitter staging.
+	unsorted := make([]*compactSortBucket, 8)
+	var retained int64
+	for i := range unsorted {
+		unsorted[i] = makeBucket(2048)
+		retained += unsorted[i].capacityBytes()
+	}
+	emitEach := estimateCompactSortBucketEmitStagingBytes(unsorted[0], unsorted[0].rows, false)
+	if emitEach <= 0 {
+		t.Fatalf("expected positive emitScratch for unsorted bucket with data, got %d", emitEach)
+	}
+	// Headroom fits 2 emitters, not 8.
+	if got := resolveGlobalSortInMemWorkers(unsorted, nil, 8, retained+2*emitEach, 4096, 1024, false); got != 2 {
+		t.Fatalf("unsorted emit headroom for 2 workers got %d, want 2", got)
+	}
+	// Headroom fits retained input alone, not even 1 emitter -> must spill (0).
+	if got := resolveGlobalSortInMemWorkers(unsorted, nil, 8, retained+emitEach-1, 4096, 1024, false); got != 0 {
+		t.Fatalf("unsorted emit headroom below 1 worker got %d, want 0", got)
+	}
+
+	// 2. Declared-value emission reserves row + slab overhead beyond payload bytes.
+	declaredEmitEach := estimateCompactSortBucketEmitStagingBytes(unsorted[0], unsorted[0].rows, true)
+	minDeclaredOverhead := int64(unsorted[0].rows) * (int64(unsafe.Sizeof(columnDeclaredRow{})) + int64(unsafe.Sizeof(columnDeclaredValue{})))
+	if declaredEmitEach < emitEach+minDeclaredOverhead {
+		t.Fatalf("declaredEmitEach=%d want >= %d (base %d + overhead %d)",
+			declaredEmitEach, emitEach+minDeclaredOverhead, emitEach, minDeclaredOverhead)
+	}
+
+	// 3. Sorted buckets (rows > splitThreshold) charge sort scratch + targetRows-capped emit staging.
+	emitSortedSlice := estimateCompactSortBucketEmitStagingBytes(unsorted[0], 512, false)
+	sortScratch := estimateCompactSortBucketSortScratchBytes(unsorted[0], []int{0})
+	if got := resolveGlobalSortInMemWorkers(unsorted, []int{0}, 8, retained+3*(emitSortedSlice+sortScratch), 1024, 512, false); got != 3 {
+		t.Fatalf("sorted emit+sort headroom for 3 workers got %d, want 3", got)
+	}
+
+	// 4. processSpillBucketBounded zero-run fast path spills instead of emitting in-memory
+	// when decoded input fits inside memBudget alone but input + emitScratch exceeds memBudget.
+	spillDir := t.TempDir()
+	bucketPath := filepath.Join(spillDir, "bucket_0000.spill")
+	srcBucket := makeBucket(512)
+	order := make([]uint32, srcBucket.rows)
+	for i := range order {
+		order[i] = uint32(i)
+	}
+	var encScratch globalSortSpillEncodeScratch
+	if err := writeSortedExternalRunFile(bucketPath, srcBucket, order, srcBucket.rows, &encScratch); err != nil {
+		t.Fatalf("write spill bucket: %v", err)
+	}
+	inputOnly := srcBucket.estimatedBytes()
+	emitDeclared := estimateCompactSortBucketEmitStagingBytes(srcBucket, srcBucket.rows, true)
+	// Budget comfortably holds input alone, but NOT input + declared emit staging.
+	tightBudget := inputOnly + emitDeclared/2
+	ws := newGlobalSortBucketWorkerState(cols)
+	var emittedRows int
+	var sawDistinctMergeBucket bool
+	if err := processSpillBucketBounded(
+		context.Background(),
+		bucketPath,
+		spillDir,
+		0,
+		cols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		512,
+		10000, // unsorted bucket (rows <= splitThreshold)
+		tightBudget,
+		srcBucket.rows,
+		4,
+		nil,
+		true,
+		ws,
+		func(view *compactBucketRowView, _ *compactBucketBatchScratch) error {
+			emittedRows += view.Len()
+			// Zero-run unsorted fast path emits directly from ws.curBucket with nil order.
+			if view.bucket != ws.curBucket || view.order != nil {
+				sawDistinctMergeBucket = true
+			}
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("processSpillBucketBounded: %v", err)
+	}
+	if emittedRows != srcBucket.rows {
+		t.Fatalf("emittedRows=%d want %d", emittedRows, srcBucket.rows)
+	}
+	if !sawDistinctMergeBucket {
+		t.Fatalf("expected zero-run fast path to spill into external run merge when input+emitScratch exceeds memBudget")
 	}
 }

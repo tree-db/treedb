@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
@@ -182,12 +184,16 @@ func parseGlobalSortCgroupMemoryLimitBytes(raw string) int64 {
 	return v
 }
 
-func readGlobalSortCgroupLimitFile(path string) int64 {
-	data, err := os.ReadFile(path)
+func readGlobalSortCgroupLimitFileWithReader(readFile func(string) ([]byte, error), p string) int64 {
+	data, err := readFile(p)
 	if err != nil {
 		return 0
 	}
 	return parseGlobalSortCgroupMemoryLimitBytes(string(data))
+}
+
+func readGlobalSortCgroupLimitFile(p string) int64 {
+	return readGlobalSortCgroupLimitFileWithReader(os.ReadFile, p)
 }
 
 func clampMinPositiveInt64(cur, candidate int64) int64 {
@@ -200,53 +206,175 @@ func clampMinPositiveInt64(cur, candidate int64) int64 {
 	return cur
 }
 
-func detectGlobalSortCgroupMemoryLimitBytes() int64 {
-	if runtime.GOOS != "linux" {
-		return 0
-	}
-	var limit int64
-	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory.max"))
-	limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+type globalSortCgroupMount struct {
+	root       string
+	mountPoint string
+}
 
-	procData, err := os.ReadFile("/proc/self/cgroup")
-	if err != nil {
-		return limit
+func unescapeGlobalSortMountInfoPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
 	}
-	for _, line := range strings.Split(string(procData), "\n") {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) &&
+			s[i+1] >= '0' && s[i+1] <= '7' &&
+			s[i+2] >= '0' && s[i+2] <= '7' &&
+			s[i+3] >= '0' && s[i+3] <= '7' {
+			val := (s[i+1]-'0')*64 + (s[i+2]-'0')*8 + (s[i+3] - '0')
+			b.WriteByte(val)
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func parseGlobalSortCgroupMounts(raw string) (v2Mounts, v1MemMounts []globalSortCgroupMount) {
+	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) != 3 {
+		fields := strings.Fields(line)
+		if len(fields) < 7 {
 			continue
 		}
-		subsys, rel := parts[1], strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
-		if rel == "" || rel == "." {
-			continue
-		}
-		if parts[0] == "0" && subsys == "" {
-			for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
-				limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup", cur, "memory.max")))
-				if filepath.Dir(cur) == cur {
-					break
-				}
-			}
-			continue
-		}
-		for _, ctrl := range strings.Split(subsys, ",") {
-			if ctrl == "memory" {
-				for cur := rel; cur != "" && cur != "."; cur = filepath.Dir(cur) {
-					limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFile(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes")))
-					if filepath.Dir(cur) == cur {
-						break
-					}
-				}
+		sep := -1
+		for i := 6; i < len(fields); i++ {
+			if fields[i] == "-" {
+				sep = i
 				break
 			}
 		}
+		if sep < 0 || sep+1 >= len(fields) {
+			continue
+		}
+		fstype := fields[sep+1]
+		mountRoot := path.Clean("/" + unescapeGlobalSortMountInfoPath(fields[3]))
+		mountPoint := path.Clean("/" + unescapeGlobalSortMountInfoPath(fields[4]))
+		switch fstype {
+		case "cgroup2":
+			v2Mounts = append(v2Mounts, globalSortCgroupMount{root: mountRoot, mountPoint: mountPoint})
+		case "cgroup":
+			if sep+3 >= len(fields) {
+				continue
+			}
+			for _, opt := range strings.Split(fields[sep+3], ",") {
+				if opt == "memory" {
+					v1MemMounts = append(v1MemMounts, globalSortCgroupMount{root: mountRoot, mountPoint: mountPoint})
+					break
+				}
+			}
+		}
+	}
+	return v2Mounts, v1MemMounts
+}
+
+func resolveGlobalSortCgroupDirUnderMount(m globalSortCgroupMount, procPath string) (string, bool) {
+	cleanProc := path.Clean("/" + procPath)
+	cleanRoot := path.Clean("/" + m.root)
+	cleanMount := path.Clean("/" + m.mountPoint)
+	if cleanRoot == "/" {
+		return path.Join(cleanMount, strings.TrimPrefix(cleanProc, "/")), true
+	}
+	if cleanProc == cleanRoot {
+		return cleanMount, true
+	}
+	if strings.HasPrefix(cleanProc, cleanRoot+"/") {
+		return path.Join(cleanMount, strings.TrimPrefix(cleanProc, cleanRoot+"/")), true
+	}
+	return "", false
+}
+
+func walkGlobalSortCgroupLimit(readFile func(string) ([]byte, error), startDir, mountPoint, limitFile string) int64 {
+	var limit int64
+	cur := path.Clean(startDir)
+	stop := path.Clean(mountPoint)
+	for {
+		limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFileWithReader(readFile, path.Join(cur, limitFile)))
+		if cur == stop {
+			break
+		}
+		parent := path.Dir(cur)
+		if parent == cur || !strings.HasPrefix(cur, stop+"/") && stop != "/" {
+			break
+		}
+		cur = parent
 	}
 	return limit
+}
+
+func detectGlobalSortCgroupMemoryLimitBytesWithReader(readFile func(string) ([]byte, error)) int64 {
+	if readFile == nil {
+		return 0
+	}
+	var v2Mounts, v1MemMounts []globalSortCgroupMount
+	if mountData, err := readFile("/proc/self/mountinfo"); err == nil {
+		v2Mounts, v1MemMounts = parseGlobalSortCgroupMounts(string(mountData))
+	}
+	var v2ProcPaths, v1MemProcPaths []string
+	if procData, err := readFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(procData), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, ":", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			subsys, procPath := parts[1], path.Clean("/"+parts[2])
+			if parts[0] == "0" && subsys == "" {
+				v2ProcPaths = append(v2ProcPaths, procPath)
+				continue
+			}
+			for _, ctrl := range strings.Split(subsys, ",") {
+				if ctrl == "memory" {
+					v1MemProcPaths = append(v1MemProcPaths, procPath)
+					break
+				}
+			}
+		}
+	}
+
+	var limit int64
+	walkMounts := func(mounts []globalSortCgroupMount, procPaths []string, limitFile string) {
+		for _, m := range mounts {
+			matched := false
+			for _, procPath := range procPaths {
+				dir, ok := resolveGlobalSortCgroupDirUnderMount(m, procPath)
+				if !ok {
+					continue
+				}
+				matched = true
+				limit = clampMinPositiveInt64(limit, walkGlobalSortCgroupLimit(readFile, dir, m.mountPoint, limitFile))
+			}
+			if !matched && len(procPaths) == 0 {
+				limit = clampMinPositiveInt64(limit, readGlobalSortCgroupLimitFileWithReader(readFile, path.Join(m.mountPoint, limitFile)))
+			}
+		}
+	}
+	if len(v2Mounts) > 0 {
+		walkMounts(v2Mounts, v2ProcPaths, "memory.max")
+	} else {
+		walkMounts([]globalSortCgroupMount{{root: "/", mountPoint: "/sys/fs/cgroup"}}, v2ProcPaths, "memory.max")
+	}
+	if len(v1MemMounts) > 0 {
+		walkMounts(v1MemMounts, v1MemProcPaths, "memory.limit_in_bytes")
+	} else {
+		walkMounts([]globalSortCgroupMount{{root: "/", mountPoint: "/sys/fs/cgroup/memory"}}, v1MemProcPaths, "memory.limit_in_bytes")
+	}
+	return limit
+}
+
+func detectGlobalSortCgroupMemoryLimitBytes() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	return detectGlobalSortCgroupMemoryLimitBytesWithReader(os.ReadFile)
 }
 
 func resolveGlobalSortRawAutoTotalBudgetBytes() int64 {
@@ -2900,17 +3028,152 @@ func inMemBucketsFitBudgetWithSortScratch(
 	return resolveGlobalSortInMemSortWorkers(buckets, sortColIdxInAll, bucketWorkers, totalBudget, 0) >= bucketWorkers
 }
 
+func saturatingAddInt64(a, b int64) int64 {
+	if a <= 0 {
+		if b < 0 {
+			return 0
+		}
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func saturatingMulInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func scaleCeilInt64(total int64, num, den int) int64 {
+	if total <= 0 || num <= 0 || den <= 0 {
+		return 0
+	}
+	if num >= den {
+		return total
+	}
+	q := total / int64(den)
+	r := total % int64(den)
+	part := saturatingMulInt64(q, int64(num))
+	rem := saturatingMulInt64(r, int64(num))
+	if rem > 0 {
+		extra := rem / int64(den)
+		if rem%int64(den) != 0 {
+			extra++
+		}
+		part = saturatingAddInt64(part, extra)
+	}
+	return part
+}
+
+func compactSortBucketEmitRows(bucketRows, splitThreshold, targetRows int) int {
+	if bucketRows <= 0 {
+		return 0
+	}
+	if bucketRows <= splitThreshold {
+		return bucketRows
+	}
+	if targetRows > 0 && targetRows < bucketRows {
+		return targetRows
+	}
+	return bucketRows
+}
+
+func estimateCompactSortBucketSortScratchBytes(b *compactSortBucket, sortColIdxInAll []int) int64 {
+	if b == nil || b.rows <= 1 {
+		return 0
+	}
+	// order ([]uint32) + conservative sort-entry/temp scratch per row.
+	est := saturatingMulInt64(int64(b.rows), 68)
+	for _, cIdx := range sortColIdxInAll {
+		if cIdx >= 0 && cIdx < len(b.cols) && b.cols[cIdx].spec.ValueType == ColumnStoreValueString {
+			est = saturatingAddInt64(est, saturatingMulInt64(int64(b.cols[cIdx].strDict.count()), 8))
+		}
+	}
+	return est
+}
+
+// estimateCompactSortBucketEmitStagingBytes bounds the transient output staging
+// memory allocated while emitting emitRows from b while b itself remains live
+// (typed-column builder buffers / batch scratch, plus declared-value row slabs
+// when declaredEmit is true).
+func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows int, declaredEmit bool) int64 {
+	if b == nil || b.rows <= 0 || emitRows <= 0 {
+		return 0
+	}
+	if emitRows > b.rows {
+		emitRows = b.rows
+	}
+	baseBytes := b.estimatedBytes()
+	if baseBytes <= 0 {
+		baseBytes = b.capacityBytes()
+	}
+	est := scaleCeilInt64(baseBytes, emitRows, b.rows)
+	if declaredEmit {
+		rowBytes := saturatingMulInt64(int64(emitRows), int64(unsafe.Sizeof(columnDeclaredRow{})))
+		valPerRow := saturatingMulInt64(int64(len(b.cols)), int64(unsafe.Sizeof(columnDeclaredValue{})))
+		slabBytes := saturatingMulInt64(int64(emitRows), valPerRow)
+		est = saturatingAddInt64(est, saturatingAddInt64(rowBytes, slabBytes))
+	}
+	return est
+}
+
+func compactSortBucketFitsBudget(retained, sortScratch, emitScratch, totalBudget int64) bool {
+	if totalBudget <= 0 {
+		return true
+	}
+	if retained < 0 || sortScratch < 0 || emitScratch < 0 {
+		return false
+	}
+	if retained > totalBudget {
+		return false
+	}
+	rem := totalBudget - retained
+	if sortScratch > rem {
+		return false
+	}
+	rem -= sortScratch
+	return emitScratch <= rem
+}
+
 // resolveGlobalSortInMemSortWorkers returns the largest worker count in
 // [1..maxWorkers] for which total retained in-memory bucket capacity plus
-// concurrent Phase 3 sort scratch (for buckets that Phase 3 will actually sort,
-// i.e. rows > splitThreshold) fits within totalBudget, or 0 if even a single
-// worker exceeds totalBudget (requiring disk spill fallback).
+// concurrent Phase 3 sort scratch (for buckets with rows > splitThreshold)
+// fits within totalBudget, or 0 if even a single worker exceeds totalBudget
+// (requiring disk spill fallback).
 func resolveGlobalSortInMemSortWorkers(
 	buckets []*compactSortBucket,
 	sortColIdxInAll []int,
 	maxWorkers int,
 	totalBudget int64,
 	splitThreshold int,
+) int {
+	return resolveGlobalSortInMemWorkers(buckets, sortColIdxInAll, maxWorkers, totalBudget, splitThreshold, 0, false)
+}
+
+// resolveGlobalSortInMemWorkers returns the largest worker count in
+// [1..maxWorkers] for which total retained in-memory bucket capacity plus
+// concurrent Phase 3 emitter staging (including buckets at or below
+// splitThreshold that skip sorting) and sort scratch (charged separately only
+// when rows > splitThreshold) fits within totalBudget, or 0 if even a single
+// active emitter exceeds totalBudget (requiring disk spill fallback).
+func resolveGlobalSortInMemWorkers(
+	buckets []*compactSortBucket,
+	sortColIdxInAll []int,
+	maxWorkers int,
+	totalBudget int64,
+	splitThreshold int,
+	targetRows int,
+	declaredEmit bool,
 ) int {
 	if maxWorkers < 1 {
 		maxWorkers = 1
@@ -2929,17 +3192,19 @@ func resolveGlobalSortInMemSortWorkers(
 			return 0
 		}
 		retained += capBytes
-		if b.rows <= 1 || b.rows <= splitThreshold {
+		if b.rows <= 0 {
 			continue
 		}
-		// order ([]uint32) + conservative sort-entry/temp scratch per row.
-		estScratch := int64(b.rows) * 68
-		for _, cIdx := range sortColIdxInAll {
-			if cIdx >= 0 && cIdx < len(b.cols) && b.cols[cIdx].spec.ValueType == ColumnStoreValueString {
-				estScratch += int64(b.cols[cIdx].strDict.count()) * 8
-			}
+		emitRows := compactSortBucketEmitRows(b.rows, splitThreshold, targetRows)
+		emitScratch := estimateCompactSortBucketEmitStagingBytes(b, emitRows, declaredEmit)
+		var sortScratch int64
+		if b.rows > 1 && b.rows > splitThreshold {
+			sortScratch = estimateCompactSortBucketSortScratchBytes(b, sortColIdxInAll)
 		}
-		scratchSizes = append(scratchSizes, estScratch)
+		workerScratch := saturatingAddInt64(emitScratch, sortScratch)
+		if workerScratch > 0 {
+			scratchSizes = append(scratchSizes, workerScratch)
+		}
 	}
 	if retained > totalBudget {
 		return 0
@@ -2952,14 +3217,14 @@ func resolveGlobalSortInMemSortWorkers(
 	if limit > maxWorkers {
 		limit = maxWorkers
 	}
-	var sortScratch int64
+	var activeScratch int64
 	fit := 0
 	for i := 0; i < limit; i++ {
 		s := scratchSizes[i]
-		if s > math.MaxInt64-sortScratch || retained > totalBudget-(sortScratch+s) {
+		if s > math.MaxInt64-activeScratch || retained > totalBudget-(activeScratch+s) {
 			break
 		}
-		sortScratch += s
+		activeScratch += s
 		fit = i + 1
 	}
 	if fit == len(scratchSizes) {
@@ -6052,6 +6317,7 @@ func processSpillBucketBounded(
 	expectedRows int,
 	externalMergeMaxFanIn int,
 	externalMergeLimiter chan struct{},
+	hasDeclaredEmit bool,
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
@@ -6139,7 +6405,9 @@ func processSpillBucketBounded(
 		if err := decodeGlobalSortSpillChunkIntoBucket(raw, curBucket, &workerState.decodeScratch); err != nil {
 			return err
 		}
-		if curBucket.estimatedBytes() >= memBudget {
+		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
+		if memBudget > 0 && (memBudget == 1 || !compactSortBucketFitsBudget(curBucket.estimatedBytes(), 0, emitScratch, memBudget-1)) {
 			if err := flushRun(); err != nil {
 				return err
 			}
@@ -6154,36 +6422,48 @@ func processSpillBucketBounded(
 			return nil
 		}
 		curBucket.sealDictionaries()
-		if curBucket.rows > splitThreshold {
-			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
-			if err != nil {
+		emitRows := compactSortBucketEmitRows(curBucket.rows, splitThreshold, targetRows)
+		var sortScratch int64
+		if curBucket.rows > 1 && curBucket.rows > splitThreshold {
+			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
+		}
+		emitScratch := estimateCompactSortBucketEmitStagingBytes(curBucket, emitRows, hasDeclaredEmit)
+		if memBudget > 0 && !compactSortBucketFitsBudget(curBucket.estimatedBytes(), sortScratch, emitScratch, memBudget) {
+			if err := flushRun(); err != nil {
 				return err
 			}
-			for start := 0; start < len(order); start += targetRows {
-				if err := ctx.Err(); err != nil {
+		} else {
+			if curBucket.rows > splitThreshold {
+				order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
+				if err != nil {
 					return err
 				}
-				end := start + targetRows
-				if end > len(order) {
-					end = len(order)
+				for start := 0; start < len(order); start += targetRows {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					end := start + targetRows
+					if end > len(order) {
+						end = len(order)
+					}
+					if err := emitPart(&compactBucketRowView{
+						bucket:      curBucket,
+						order:       order[start:end],
+						rowAssetIdx: rowAssetIdx,
+					}, &workerState.batchScratch); err != nil {
+						return err
+					}
 				}
-				if err := emitPart(&compactBucketRowView{
-					bucket:      curBucket,
-					order:       order[start:end],
-					rowAssetIdx: rowAssetIdx,
-				}, &workerState.batchScratch); err != nil {
-					return err
-				}
+				curBucket.reset(memBudget)
+				return nil
 			}
+			err := emitPart(&compactBucketRowView{
+				bucket:      curBucket,
+				rowAssetIdx: rowAssetIdx,
+			}, &workerState.batchScratch)
 			curBucket.reset(memBudget)
-			return nil
+			return err
 		}
-		err := emitPart(&compactBucketRowView{
-			bucket:      curBucket,
-			rowAssetIdx: rowAssetIdx,
-		}, &workerState.batchScratch)
-		curBucket.reset(memBudget)
-		return err
 	}
 
 	// Spill any trailing rows as the final sorted run before K-way merge.
@@ -7987,7 +8267,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 					state.cfg.Columns,
 					targetRows,
 				)
-				inMemSortWorkers = resolveGlobalSortInMemSortWorkers(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget, splitThreshold)
+				declaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
+				inMemSortWorkers = resolveGlobalSortInMemWorkers(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget, splitThreshold, targetRows, declaredEmit)
 				if inMemSortWorkers > 0 {
 					usedInMem = true
 					globalSortMergePhase1ScatterInMemCompactions.Add(1)
@@ -8763,6 +9044,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			wg.Wait()
 		}
 	} else if bucketWorkers == 1 {
+		hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
 		activeBucketWorkers.Store(1)
 		workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
 		for _, b := range nonEmptyBuckets {
@@ -8786,6 +9068,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				w.rows,
 				externalMergeMaxFanIn,
 				externalMergeLimiter,
+				hasDeclaredEmit,
 				workerState,
 				emitPartForBucket(workCtx, b),
 			); err != nil {
@@ -8795,6 +9078,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 		activeBucketWorkers.Store(0)
 	} else {
+		hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
 		var nextDispatch atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(bucketWorkers)
@@ -8829,6 +9113,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						bw.rows,
 						externalMergeMaxFanIn,
 						externalMergeLimiter,
+						hasDeclaredEmit,
 						workerState,
 						emitPartForBucket(workCtx, b),
 					); err != nil {

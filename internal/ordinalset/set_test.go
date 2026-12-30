@@ -1852,4 +1852,16 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 	if uDense.Kind() != KindAll || uDense.Count() != uint64(1)<<32 {
 		t.Fatalf("uDense kind=%v count=%d want KindAll/%d", uDense.Kind(), uDense.Count(), uint64(1)<<32)
 	}
+
+	// Cross-epoch OrAll extension must reset the pull iterator when advancing epochs.
+	crossTail, err := FromRange((uint64(1)<<32)-64, (uint64(1)<<32)+64)
+	if err != nil {
+		t.Fatalf("FromRange crossTail: %v", err)
+	}
+	defer ReleaseSet(crossTail)
+	uCross := OrAll(nil, All((uint64(1)<<32)-64), crossTail, All(1))
+	defer ReleaseSet(uCross)
+	if uCross.Kind() != KindAll || uCross.Count() != (uint64(1)<<32)+64 {
+		t.Fatalf("uCross kind=%v count=%d want KindAll/%d", uCross.Kind(), uCross.Count(), (uint64(1)<<32)+64)
+	}
 }

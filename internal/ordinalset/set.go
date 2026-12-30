@@ -2720,6 +2720,11 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 					base := uint64(ep.hi32) << 32
 					epMax := base + uint64(math.MaxUint32)
 					if epMax < minLo {
+						if e.stop != nil {
+							e.stop()
+							e.stop = nil
+							e.pull = nil
+						}
 						e.epI++
 						continue
 					}

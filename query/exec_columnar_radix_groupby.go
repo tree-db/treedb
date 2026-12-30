@@ -15049,6 +15049,85 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			return pass1CmpErr
 		}
 	}
+	// Reclaim resident global-heap rows already proven to lose to the merged
+	// Top-K cutoff (remaining resident rows + this worker's keepSpill selected
+	// spill winners) BEFORE Pass 2 materializes any wide spill payload.
+	// Because c.topKHeap is a max-heap, c.topKHeap[0] is the worst resident
+	// row; if (len(c.topKHeap)-1) + needSpill == c.keep and the (needSpill-1)-th
+	// best spill winner strictly beats c.topKHeap[0] under c.mu, then at least
+	// c.keep strictly better rows exist across resident + selected spill winners
+	// and c.topKHeap[0] is guaranteed to lose.
+	if keepSpill > 0 && c.keep > 0 {
+		var (
+			evictPreRes        int64
+			evictPreResHolders int32
+		)
+		releaseEvictPreRes := func() {
+			if evictPreResHolders > 0 {
+				c.releaseActiveMemHolders(evictPreRes, evictPreResHolders)
+				evictPreRes = 0
+				evictPreResHolders = 0
+			}
+		}
+		defer releaseEvictPreRes()
+		for {
+			c.mu.Lock()
+			if len(c.topKHeap) == 0 {
+				c.mu.Unlock()
+				break
+			}
+			needSpill := c.keep - (len(c.topKHeap) - 1)
+			if needSpill <= 0 || needSpill > keepSpill {
+				c.mu.Unlock()
+				break
+			}
+			cand := pass1Heap[needSpill-1]
+			gr := &c.topKHeap[0]
+			var spillBetter bool
+			var needWait bool
+			var cmpErr error
+			if !cand.keysOnDisk {
+				spillBetter = c.compareTopK(cand.orderKeys, cand.partSeq, cand.entryIdx, gr.orderKeys, gr.partSeq, gr.entryIdx) < 0
+			} else {
+				cmp, err := compareOnDiskToKeys(cand, gr.orderKeys, gr.partSeq, gr.entryIdx, pass1Holders+pass1CapHolders+evictPreResHolders, pass1HeldBytes+pass1CapMem+evictPreRes, true, evictPreRes)
+				if errors.Is(err, errOnDiskCmpNeedWait) {
+					needWait = true
+				} else if err != nil {
+					cmpErr = err
+				} else {
+					spillBetter = cmp < 0
+				}
+			}
+			if !needWait && cmpErr == nil && spillBetter {
+				_ = c.popTopKRootForReplayLocked(0)
+				c.mu.Unlock()
+				continue
+			}
+			c.mu.Unlock()
+			if cmpErr != nil {
+				return cmpErr
+			}
+			if !needWait {
+				break
+			}
+			want := onDiskCmpWaitNeed
+			releaseEvictPreRes()
+			if !acquireReplayMem(want, pass1Holders+pass1CapHolders, pass1HeldBytes+pass1CapMem) {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				if demotePass1KeysToDisk(nil) && acquireReplayMem(want, pass1Holders+pass1CapHolders, pass1HeldBytes+pass1CapMem) {
+					evictPreRes = want
+					evictPreResHolders = 1
+					continue
+				}
+				break
+			}
+			evictPreRes = want
+			evictPreResHolders = 1
+		}
+		releaseEvictPreRes()
+	}
 	// Release all Pass 1 decoded keys IN PLACE while retaining only the exact
 	// surviving spill item indices inside the existing pass1Heap backing array.
 	for i := range pass1Heap {

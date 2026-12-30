@@ -4363,6 +4363,84 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		if leaked := cReclaimKey.activeHTMem.Load(); leaked != 0 {
 			t.Fatalf("pass2 wide-key reclaim leaked activeHTMem=%d", leaked)
 		}
+
+		// 10h. Codex P2 & treedb-autoreview regression: reclaim ALL resident rows
+		//      proven to lose by the merged Top-K cutoff before Pass 2 materializes
+		//      a wide first winner (rank 0, 16 KiB) followed by a small second winner
+		//      (rank 1) when resident heap holds rank 50 (16 KiB) and rank 100 (small)
+		//      under a 24 KiB budget.
+		resWide := radixTopKItem{
+			orderKeys: []Value{Int64Value(50)},
+			row:       []Value{StringValue("res50_" + strings.Repeat("r", 16<<10))},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		resWide.memBytes = tupleOwnedBytes(resWide.orderKeys) + tupleOwnedBytes(resWide.row)
+		resSmall := radixTopKItem{
+			orderKeys: []Value{Int64Value(100)},
+			row:       []Value{StringValue("res100_small")},
+			partSeq:   0,
+			entryIdx:  1,
+		}
+		resSmall.memBytes = tupleOwnedBytes(resSmall.orderKeys) + tupleOwnedBytes(resSmall.row)
+		spillWide0 := radixTopKItem{
+			orderKeys: []Value{Int64Value(0)},
+			row:       []Value{StringValue("sp0_" + strings.Repeat("w", 16<<10))},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		spillWide0.memBytes = tupleOwnedBytes(spillWide0.orderKeys) + tupleOwnedBytes(spillWide0.row)
+		spillSmall1 := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{StringValue("sp1_small")},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		spillSmall1.memBytes = tupleOwnedBytes(spillSmall1.orderKeys) + tupleOwnedBytes(spillSmall1.row)
+
+		spillPreEvict := filepath.Join(t.TempDir(), "pass2_preevict_proven_losers.spill")
+		fpe, err := os.Create(spillPreEvict)
+		if err != nil {
+			t.Fatalf("create pass2_preevict_proven_losers.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fpe, spillWide0); err != nil {
+			_ = fpe.Close()
+			t.Fatalf("encode spillWide0: %v", err)
+		}
+		if err := encodeRadixTopKItem(fpe, spillSmall1); err != nil {
+			_ = fpe.Close()
+			t.Fatalf("encode spillSmall1: %v", err)
+		}
+		if err := fpe.Close(); err != nil {
+			t.Fatalf("close pass2_preevict_proven_losers.spill: %v", err)
+		}
+		// Max-heap root must be the worst resident item (rank 100) at index 0.
+		initTopKMem := resWide.memBytes + resSmall.memBytes
+		cPreEvict := &radixPhase2Collector{
+			cp:       wideSlotCP,
+			mode:     radixOutTopK,
+			keep:     2,
+			topKHeap: []radixTopKItem{resSmall, resWide},
+			topKMem:  initTopKMem,
+			maxMem:   24 << 10,
+		}
+		cPreEvict.topKMemAtomic.Store(initTopKMem)
+		if err := cPreEvict.replaySpilledTopKWinners(context.Background(), spillPreEvict, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners pre-evict proven losers: %v", err)
+		}
+		if len(cPreEvict.topKHeap) != 2 {
+			t.Fatalf("pre-evict len(topKHeap) = %d, want 2", len(cPreEvict.topKHeap))
+		}
+		gotRanks := []int64{cPreEvict.topKHeap[0].orderKeys[0].I64, cPreEvict.topKHeap[1].orderKeys[0].I64}
+		if !((gotRanks[0] == 1 && gotRanks[1] == 0) || (gotRanks[0] == 0 && gotRanks[1] == 1)) {
+			t.Fatalf("pre-evict wrong winners: got ranks=%v, want {0, 1}", gotRanks)
+		}
+		if peak := cPreEvict.peakMem.Load(); peak > cPreEvict.maxMem {
+			t.Fatalf("pre-evict peakMem=%d exceeded maxMem=%d", peak, cPreEvict.maxMem)
+		}
+		if leaked := cPreEvict.activeHTMem.Load(); leaked != 0 {
+			t.Fatalf("pre-evict leaked activeHTMem=%d", leaked)
+		}
 	})
 }
 

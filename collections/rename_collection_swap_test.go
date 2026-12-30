@@ -4953,3 +4953,50 @@ func TestTransaction_StagePatchDocumentsPreservesUntouchedRebases(t *testing.T) 
 		}
 	}
 }
+
+func TestCollectionManagerClose_ReleasesOwnedPrivateStagingReservations(t *testing.T) {
+	dir := t.TempDir()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+
+	mgr1 := NewCollectionManager(d)
+	// Create a private staging collection on mgr1 and intentionally do NOT
+	// release the returned lease before closing mgr1.
+	_, inc, _, lease, err := mgr1.CreatePrivateStagingCollection(CollectionMeta{
+		Name:    "close_reclaim_stage",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil || inc == 0 || lease == nil {
+		t.Fatalf("CreatePrivateStagingCollection: inc=%d lease=%v err=%v", inc, lease, err)
+	}
+
+	// While mgr1 is still open, a sibling manager on the same backing DB must
+	// see the active reservation and NOT reclaim it.
+	mgr2 := NewCollectionManager(d)
+	if !mgr2.isPrivateStagingCollection("close_reclaim_stage") {
+		_ = mgr2.Close()
+		_ = mgr1.Close()
+		t.Fatalf("expected active reservation visible to sibling manager while mgr1 open")
+	}
+	_ = mgr2.Close()
+
+	// Closing mgr1 without closing d must release mgr1's reservation while
+	// leaving the persisted PrivateStaging marker intact so mgr3 reclaims it.
+	if err := mgr1.Close(); err != nil {
+		t.Fatalf("mgr1.Close: %v", err)
+	}
+	mgr3 := NewCollectionManager(d)
+	defer func() { _ = mgr3.Close() }()
+	if mgr3.isPrivateStagingCollection("close_reclaim_stage") {
+		t.Fatalf("stale reservation remained after mgr1.Close")
+	}
+	if _, err := mgr3.CollectionIncarnation("close_reclaim_stage"); !errors.Is(err, ErrCollectionNotFound) {
+		t.Fatalf("expected mgr3 startup reclamation to drop close_reclaim_stage, got err=%v", err)
+	}
+}

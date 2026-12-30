@@ -22,6 +22,12 @@ import (
 
 func openDocAlterTestDB(t *testing.T, legacy bool) (*collections.CollectionManager, *stdsql.DB, func()) {
 	t.Helper()
+	mgr, db, _, cleanup := openDocAlterTestDBWithBackend(t, legacy)
+	return mgr, db, cleanup
+}
+
+func openDocAlterTestDBWithBackend(t *testing.T, legacy bool) (*collections.CollectionManager, *stdsql.DB, *backenddb.DB, func()) {
+	t.Helper()
 	dir := t.TempDir()
 	if legacy {
 		d, err := backenddb.Open(backenddb.Options{
@@ -33,7 +39,7 @@ func openDocAlterTestDB(t *testing.T, legacy bool) (*collections.CollectionManag
 		}
 		mgr := collections.NewCollectionManager(d)
 		db := tdbsql.OpenDB(mgr)
-		return mgr, db, func() {
+		return mgr, db, d, func() {
 			_ = db.Close()
 			_ = mgr.Close()
 			_ = d.Close()
@@ -50,7 +56,7 @@ func openDocAlterTestDB(t *testing.T, legacy bool) (*collections.CollectionManag
 	}
 	mgr := collections.NewCollectionManager(backend)
 	db := tdbsql.OpenDB(mgr)
-	return mgr, db, func() {
+	return mgr, db, backend, func() {
 		_ = db.Close()
 		_ = mgr.Close()
 		_ = d.Close()
@@ -2380,7 +2386,7 @@ func TestDocAlter_CombinedSwapAndDMLAmbiguousErrorPreservesWholeTransaction(t *t
 	}
 	for _, bk := range backends {
 		t.Run(bk.name, func(t *testing.T) {
-			mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+			mgr, db, backend, cleanup := openDocAlterTestDBWithBackend(t, bk.legacy)
 			defer cleanup()
 			ctx := context.Background()
 
@@ -2422,7 +2428,11 @@ func TestDocAlter_CombinedSwapAndDMLAmbiguousErrorPreservesWholeTransaction(t *t
 				t.Fatalf("INSERT amb_new_c: %v", err)
 			}
 
+			var capturedBackup string
 			restore := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+				if len(swaps) > 0 {
+					capturedBackup = swaps[0].Backup
+				}
 				return collections.SwapCollectionsResult{Ambiguous: true}, collections.ErrCommitAmbiguous
 			})
 			defer restore()
@@ -2461,6 +2471,23 @@ func TestDocAlter_CombinedSwapAndDMLAmbiguousErrorPreservesWholeTransaction(t *t
 			}
 			if !hasExtra {
 				t.Fatalf("amb_a lost extra column after ambiguous combined commit")
+			}
+			// Ambiguous combined commit must relinquish in-memory staging leases
+			// while keeping PrivateStaging intact so a sibling manager's guarded
+			// startup reclamation can reclaim the abandoned backup without hanging.
+			if capturedBackup == "" {
+				t.Fatalf("expected swap backup name to be captured")
+			}
+			siblingMgr := collections.NewCollectionManager(backend)
+			defer func() { _ = siblingMgr.Close() }()
+			if dropped, err := siblingMgr.DropCollection(capturedBackup); err != nil || dropped {
+				t.Fatalf("expected backup %q to already be reclaimed by sibling startup, DropCollection=(%v, %v)", capturedBackup, dropped, err)
+			}
+			if _, err := siblingMgr.CreateCollection(&collections.CollectionMeta{
+				Name:    capturedBackup,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("expected reclaimed backup name %q to be free for reuse, got CreateCollection err=%v", capturedBackup, err)
 			}
 		})
 	}

@@ -3357,6 +3357,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	cacheErr := m.closeCollectionVectorIndexPreparedSearchCaches()
 	flushErr := m.FlushAll()
 	m.clearSwapBackupRLSRegistry()
+	m.releaseOwnedPrivateStagingReservations()
 	if backend := m.rawBackendDB(); backend != nil {
 		_ = globalColumnAssetMmapPool.InvalidateRoot(collectionBackendColumnAssetRootDir(backend))
 	}
@@ -6004,6 +6005,20 @@ func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
 	l.mgr.bindSwapBackupRLSPolicy(l.name, policy, l.incarnation)
 }
 
+func (m *CollectionManager) releaseOwnedPrivateStagingReservations() {
+	if m == nil {
+		return
+	}
+	mu, priv, _ := m.stagingFence()
+	mu.Lock()
+	for name, res := range *priv {
+		if res.mgr == m {
+			delete(*priv, name)
+		}
+	}
+	mu.Unlock()
+}
+
 func (m *CollectionManager) registerPrivateStagingLease(name string, incarnation uint64) *PrivateStagingLease {
 	if m == nil || name == "" || incarnation == 0 {
 		return nil
@@ -6011,10 +6026,21 @@ func (m *CollectionManager) registerPrivateStagingLease(name string, incarnation
 	mu, priv, seq := m.stagingFence()
 	token := seq.Add(1)
 	mu.Lock()
+	if m.closing.Load() {
+		mu.Unlock()
+		l := &PrivateStagingLease{
+			mgr:         m,
+			name:        name,
+			token:       token,
+			incarnation: incarnation,
+		}
+		l.released.Store(true)
+		return l
+	}
 	if *priv == nil {
 		*priv = make(map[string]privateStagingReservation)
 	}
-	(*priv)[name] = privateStagingReservation{token: token, incarnation: incarnation}
+	(*priv)[name] = privateStagingReservation{token: token, incarnation: incarnation, mgr: m}
 	mu.Unlock()
 	return &PrivateStagingLease{
 		mgr:         m,

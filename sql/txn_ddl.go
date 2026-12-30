@@ -2701,7 +2701,19 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			} else if hasOtherCommittedWork && (swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
 				// Combined swap + DML/CREATE commit outcome is still ambiguous:
 				// preserve potentially published work without running
-				// destructive undo and without persisting unconfirmed sidecars.
+				// destructive undo and without persisting unconfirmed sidecars,
+				// but relinquish in-memory staging leases so guarded startup
+				// reclamation is not blocked while leaving PrivateStaging intact.
+				for _, s := range stagedSwaps {
+					if s.tempLease != nil {
+						s.tempLease.Release()
+					}
+				}
+				for _, inst := range swapRes.Installed {
+					if l := inst.BackupLease(); l != nil {
+						l.Release()
+					}
+				}
 				return errors.Join(swapErr, finalizePossiblyPublishedMeta(false))
 			} else {
 				var recErr error

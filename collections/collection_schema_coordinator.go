@@ -563,6 +563,7 @@ func (coord *collectionSchemaCoordinator) unregisterPartitionLiveCarrier(name st
 type privateStagingReservation struct {
 	token       uint64
 	incarnation uint64
+	mgr         *CollectionManager
 }
 
 type collectionDBSchemaCoordinators struct {

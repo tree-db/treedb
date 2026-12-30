@@ -13,7 +13,7 @@ const (
 	boolPayloadRLE     byte = 2
 
 	nullableInt64HeaderBytes = 21
-	maxCodeCardinality       = 1 << 20
+	maxCodeCardinality       = 1 << 22 // 4,194,304: accommodates 4M-row compacted parts with high-cardinality string dictionaries
 )
 
 // BuildBool returns a granule whose payload aliases builder-owned scratch until

@@ -9,7 +9,7 @@ import (
 	"treedb.dev/internal/colsimd"
 )
 
-const maxAggregateCells = 1 << 20
+const maxAggregateCells = 1 << 22 // matches maxCodeCardinality (4,194,304) for high-cardinality compacted parts
 
 type AggregateArena struct {
 	reader       GranuleReader

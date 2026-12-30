@@ -781,7 +781,7 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 				orderedInputs,
 				preflight,
 				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-					return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(
+					return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaNoSummaryRefresh(
 						baseMeta, updatedMeta, state.CommitSeq, state.SystemRootPageID, rootNames, baseRootIDs, rootIDs,
 					)
 				},

@@ -634,6 +634,27 @@ func (c *Collection) queryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{Values: out}, nil
 	}
 
+	// Wave B1b: When a verified compact generation-level zone & stats summary
+	// covers all live immutable parts (insert-only, no RLS, no string dict
+	// aggregates), answer directly from the single <100 KB summary with 0 .tca
+	// part opens or reads. Fail closed if the sidecar is present and corrupted.
+	if !rlsTenantFilter && len(stringCols) == 0 {
+		genSummary, hasGenSummary, genSummaryErr := loadColumnGenerationSummaryForView(view)
+		if genSummaryErr != nil {
+			return ColumnMetadataAggResult{}, genSummaryErr
+		}
+		if err := ctx.Err(); err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+		if hasGenSummary {
+			taskRefs := make([]ColumnAssetRef, len(tasks))
+			for i := range tasks {
+				taskRefs[i] = tasks[i].typedRef.Ref
+			}
+			return evaluateMetadataAggregatesFromGenerationSummary(ctx, genSummary, taskRefs, specs, resolvedCols)
+		}
+	}
+
 	type aggAcc struct {
 		count  int64
 		sumBig *big.Int
@@ -681,7 +702,28 @@ func (c *Collection) queryColumnMetadataAggregates(
 		cancelFlag       atomic.Bool
 		sawMixed         atomic.Bool
 		sawInvalidBounds atomic.Bool
+		prefetchSeedOnce sync.Once
 	)
+	var metaPrefetcher *columnPartLookaheadPrefetcher
+	if len(tasks) > 1 {
+		metaTaskRefs := make([]ColumnAssetRef, len(tasks))
+		for i := range tasks {
+			metaTaskRefs[i] = tasks[i].typedRef.Ref
+		}
+		cleanMetaRoot := ""
+		if view.ColumnAssetRootDir != "" {
+			cleanMetaRoot = filepath.Clean(view.ColumnAssetRootDir)
+		}
+		metaPrefetcher = newColumnPartLookaheadPrefetcher(
+			metaTaskRefs,
+			workers,
+			nil,
+			len(stringCols) > 0,
+			false,
+			cleanMetaRoot,
+			view.ColumnAssetRootDir != "",
+		)
+	}
 	setErr := func(e error) {
 		if e != nil {
 			errOnce.Do(func() {
@@ -700,6 +742,12 @@ func (c *Collection) queryColumnMetadataAggregates(
 		rc.returnViews = true
 		defer func() { _ = rc.close() }()
 
+		if metaPrefetcher != nil {
+			prefetchSeedOnce.Do(func() {
+				metaPrefetcher.seedInitial(&rc)
+			})
+		}
+
 		var ws columnMetaWorkerScratch
 		defer ws.close()
 
@@ -717,7 +765,18 @@ func (c *Collection) queryColumnMetadataAggregates(
 			missedVals = make([]columnMetaStringMinMax, len(stringCols))
 		}
 
+		prevTaskIdx := -1
+		defer func() {
+			if metaPrefetcher != nil && prevTaskIdx >= 0 {
+				metaPrefetcher.onTaskDone(prevTaskIdx)
+			}
+		}()
+
 		for {
+			if metaPrefetcher != nil && prevTaskIdx >= 0 {
+				metaPrefetcher.onTaskDone(prevTaskIdx)
+				prevTaskIdx = -1
+			}
 			if cancelFlag.Load() || ctx.Err() != nil {
 				if ctx.Err() != nil {
 					setErr(ctx.Err())
@@ -727,6 +786,10 @@ func (c *Collection) queryColumnMetadataAggregates(
 			taskIdx := int(nextTask.Add(1) - 1)
 			if taskIdx >= len(tasks) {
 				break
+			}
+			prevTaskIdx = taskIdx
+			if metaPrefetcher != nil {
+				metaPrefetcher.onTaskStart(taskIdx, &rc)
 			}
 			ref := tasks[taskIdx].typedRef.Ref
 			partCacheable := cacheable && ref.Checksum != 0 && ref.Length > 0
@@ -4309,50 +4372,37 @@ func verifyColumnPartSectionChecksumsBatch(
 	if len(unverified) == 0 {
 		return nil
 	}
-	var advisedStack [16]bool
-	var advised []bool
-	if len(unverified) <= len(advisedStack) {
-		advised = advisedStack[:len(unverified)]
-	} else {
-		advised = make([]bool, len(unverified))
-	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
-		var advisedBytes int64
-		for ui, idx := range unverified {
+		var rawRangesStack [16]columnAssetByteRange
+		rawRanges := rawRangesStack[:0]
+		for _, idx := range unverified {
 			sec := pending[idx].sec
-			dup := false
-			for prev := 0; prev < ui; prev++ {
-				if !advised[prev] {
-					continue
-				}
-				prevSec := pending[unverified[prev]].sec
-				if prevSec.Offset == sec.Offset && prevSec.Length == sec.Length {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				advised[ui] = true
+			if sec.Length <= 0 {
 				continue
 			}
-			secLen := int64(sec.Length)
-			if advisedBytes > 0 && advisedBytes+secLen > columnAssetBatchMadviseMaxBytes {
-				continue
-			}
-			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(sec.Offset), secLen)
-			advised[ui] = true
-			advisedBytes += secLen
+			rawRanges = append(rawRanges, columnAssetByteRange{
+				off:    ref.Offset + int64(sec.Offset),
+				length: int64(sec.Length),
+			})
+		}
+		var coalescedStack [16]columnAssetByteRange
+		coalesced := coalesceColumnAssetMadviseRanges(
+			rawRanges,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			columnAssetBatchMadviseMaxBytes,
+			coalescedStack[:0],
+		)
+		for _, r := range coalesced {
+			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
 		}
 	}
-	for ui, idx := range unverified {
+	// Verify all pending sections without issuing additional per-section
+	// MADV_WILLNEED calls so sections beyond columnAssetBatchMadviseMaxBytes
+	// cannot bypass the batch byte cap.
+	for _, idx := range unverified {
 		p := pending[idx]
-		var err error
-		if advised[ui] {
-			err = verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, p.label, p.sec)
-		} else {
-			err = verifyColumnPartSectionChecksum(rc, ref, pview, p.label, p.sec)
-		}
-		if err != nil {
+		if err := verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, p.label, p.sec); err != nil {
 			return err
 		}
 	}
@@ -4861,18 +4911,28 @@ func verifyColumnPartBlockChecksumsBatch(
 		}
 	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
-		var advisedBytes int64
+		var rawRangesStack [32]columnAssetByteRange
+		rawRanges := rawRangesStack[:0]
 		for i := range pending {
 			p := pending[i]
-			if p.length == 0 {
+			if p.length <= 0 {
 				continue
 			}
-			blkLen := int64(p.length)
-			if advisedBytes > 0 && advisedBytes+blkLen > columnAssetBatchMadviseMaxBytes {
-				continue
-			}
-			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(p.offset), blkLen)
-			advisedBytes += blkLen
+			rawRanges = append(rawRanges, columnAssetByteRange{
+				off:    ref.Offset + int64(p.offset),
+				length: int64(p.length),
+			})
+		}
+		var coalescedStack [32]columnAssetByteRange
+		coalesced := coalesceColumnAssetMadviseRanges(
+			rawRanges,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			columnAssetBatchMadviseMaxBytes,
+			coalescedStack[:0],
+		)
+		for _, r := range coalesced {
+			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
 		}
 	}
 	for i := range pending {
@@ -5802,4 +5862,293 @@ func verifyColumnPartDictionaryModesIfCompact(
 		}
 	}
 	return nil
+}
+
+// collectColumnPartStage2PrefetchRanges extracts the unverified metadata and
+// projected column byte ranges for Stage-2 lookahead MADV_WILLNEED while
+// keeping internal/typedcolumn imports inside the approved column_zone_meta seam.
+func collectColumnPartStage2PrefetchRanges(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	projectedCols []string,
+	includeDict bool,
+	perPartCapBytes int64,
+	cleanRootDir string,
+	allowHeaderCache bool,
+	dst []columnAssetByteRange,
+) []columnAssetByteRange {
+	var (
+		img    typedcolumn.ColumnPartImage
+		hasImg bool
+		lc     *columnPartLayoutChecksums
+	)
+	metaVerified := columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+	if allowHeaderCache && cleanRootDir != "" {
+		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref); ok {
+			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
+				img = snap.imageHeader
+				img.Bytes = pview.raw
+				hasImg = true
+			}
+			if metaVerified {
+				if cachedLC, hitLC := globalColumnPartHeaderCache.getLayoutChecksums(hk); hitLC {
+					lc = cachedLC
+				}
+			}
+		}
+	}
+	if !hasImg {
+		parsed, parseErr := typedcolumn.ParseColumnPartImage(pview.raw)
+		if parseErr != nil {
+			// Best-effort advisory only; real worker will fail closed on corrupt header.
+			return dst[:0]
+		}
+		img = parsed
+	}
+
+	sectionAlreadyVerified := func(sec typedcolumn.ColumnPartImageSection, contractSec typedcolumn.ColumnPartLayoutContractSection) bool {
+		if lc == nil || contractSec.Length <= 0 {
+			return false
+		}
+		if sec.Offset != contractSec.Offset || sec.Length != contractSec.Length {
+			return false
+		}
+		return columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, contractSec.Offset, contractSec.Length, contractSec.Checksum)
+	}
+
+	ranges := dst[:0]
+	addSec := func(sec typedcolumn.ColumnPartImageSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > len(pview.raw) || sec.Length > len(pview.raw)-sec.Offset {
+			return
+		}
+		ranges = append(ranges, columnAssetByteRange{
+			off:    ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+
+	if !metaVerified {
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionLayoutContract); ok {
+			addSec(sec)
+		}
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDescriptor); ok {
+			addSec(sec)
+		}
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionColumnStats); ok {
+			addSec(sec)
+		}
+	}
+	if includeDict {
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= perPartCapBytes/2 {
+			// For v3+ indexed dictionaries (lc.HasDictIndexHeader), partial entry
+			// verification must NOT be treated as whole-section verification.
+			wholeDictVerified := false
+			if lc != nil && !lc.HasDictIndexHeader {
+				for _, colLC := range lc.Columns {
+					if colLC.HasDictionary && sectionAlreadyVerified(sec, colLC.Dictionary) {
+						wholeDictVerified = true
+						break
+					}
+				}
+			}
+			if !wholeDictVerified {
+				addSec(sec)
+			}
+		}
+	}
+	for _, colName := range projectedCols {
+		var (
+			colLC   typedcolumn.ColumnPartLayoutContractFastColumn
+			okColLC bool
+		)
+		if lc != nil {
+			colLC, okColLC = lc.Columns[colName]
+		}
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, colName); ok {
+			// Block-verified columns never populate the whole-section cache key,
+			// so only a true whole-section verification hit omits the range.
+			if !(okColLC && !colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Section)) {
+				addSec(sec)
+			}
+			continue
+		}
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnOffsets, colName); ok {
+			if !(okColLC && colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Offsets)) {
+				addSec(sec)
+			}
+		}
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnValues, colName); ok {
+			if !(okColLC && colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Values)) {
+				addSec(sec)
+			}
+		}
+	}
+	return ranges
+}
+
+// extractColumnGenerationPartSummary verifies and extracts one part's compact
+// integer zone & stats summary while keeping internal/typedcolumn imports
+// inside the approved column_zone_meta seam.
+func extractColumnGenerationPartSummary(
+	rc *columnPhysicalAssetReadCache,
+	view columnPhysicalScanSnapshotView,
+	ref ColumnAssetRef,
+	sortKeyIntCol string,
+	rawScratch []byte,
+) (extractedColumnGenPart, []byte, error) {
+	// Fast path: reuse verified header/stats already cached in RAM.
+	if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
+		if poolIdent, fullVerif, metaVerif, idErr := rc.verifiedPersistentPoolIdentity(ref); idErr == nil && (fullVerif || metaVerif) {
+			if snap, hit := globalColumnPartHeaderCache.get(hk); hit && snap.statsParsed && snap.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerif) {
+				return buildExtractedPartFromPartStats(ref, snap.imageHeader, snap.partStats, snap.hasIntStats, sortKeyIntCol), rawScratch, nil
+			}
+		}
+	}
+
+	pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(ref)
+	if lazyErr != nil {
+		return extractedColumnGenPart{}, rawScratch, lazyErr
+	}
+	var (
+		raw        []byte
+		hdrImg     typedcolumn.ColumnPartImage
+		hasHdrImg  bool
+		statsVerif columnPartStatsVerification
+	)
+	if usedLazy {
+		raw = pview.raw
+		if pview.sectionScoped {
+			parsedImg, parseErr := typedcolumn.ParseColumnPartImage(raw)
+			if parseErr != nil {
+				return extractedColumnGenPart{}, rawScratch, parseErr
+			}
+			hdrImg = parsedImg
+			hasHdrImg = true
+			lc, metaErr := verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, false, true)
+			if metaErr != nil {
+				return extractedColumnGenPart{}, rawScratch, metaErr
+			}
+			if lc != nil {
+				if lc.HasColumnStats {
+					if sErr := verifyColumnPartColumnStatsSection(rc, ref, pview, hdrImg, lc); sErr != nil {
+						return extractedColumnGenPart{}, rawScratch, sErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fileIdentity: pview.fileIdentity,
+						statsOffset:  lc.ColumnStats.Offset,
+						statsLength:  lc.ColumnStats.Length,
+						statsCRC32:   lc.ColumnStats.Checksum,
+					}
+				} else if _, hasStats, secErr := hdrImg.ColumnStatsSection(); secErr != nil {
+					return extractedColumnGenPart{}, rawScratch, secErr
+				} else if hasStats {
+					if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
+						return extractedColumnGenPart{}, rawScratch, fullErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fullPart:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				} else {
+					if descErr := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.Descriptor); descErr != nil {
+						return extractedColumnGenPart{}, rawScratch, descErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				}
+				if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
+					globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+					globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+				}
+				columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+			} else {
+				statsVerif = columnPartStatsVerification{
+					verified:     true,
+					fullPart:     true,
+					fileIdentity: pview.fileIdentity,
+				}
+			}
+		} else {
+			statsVerif = columnPartStatsVerification{
+				verified:     true,
+				fullPart:     true,
+				fileIdentity: pview.fileIdentity,
+			}
+		}
+	} else {
+		var readErr error
+		raw, readErr = rc.read(ref, rawScratch)
+		if readErr != nil {
+			return extractedColumnGenPart{}, rawScratch, readErr
+		}
+		rawScratch = raw
+		statsVerif = columnPartStatsVerification{
+			verified: true,
+			fullPart: true,
+		}
+	}
+
+	if !hasHdrImg {
+		parsedImg, _, parseErr := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+		if parseErr != nil {
+			return extractedColumnGenPart{}, rawScratch, parseErr
+		}
+		hdrImg = parsedImg
+	}
+	partStats, hasIntStats, statsErr := lookupOrParseColumnPartStatsCached(filepath.Clean(view.ColumnAssetRootDir), ref, hdrImg, raw, true, statsVerif)
+	if statsErr != nil {
+		return extractedColumnGenPart{}, rawScratch, statsErr
+	}
+	return buildExtractedPartFromPartStats(ref, hdrImg, partStats, hasIntStats, sortKeyIntCol), rawScratch, nil
+}
+
+func buildExtractedPartFromPartStats(
+	ref ColumnAssetRef,
+	hdrImg typedcolumn.ColumnPartImage,
+	partStats typedcolumn.ColumnPartStats,
+	hasIntStats bool,
+	sortKeyIntCol string,
+) extractedColumnGenPart {
+	rows := hdrImg.Rows
+	if rows == 0 && partStats.Rows > 0 {
+		rows = partStats.Rows
+	}
+	out := extractedColumnGenPart{
+		ref:         ref,
+		rows:        rows,
+		granules:    columnPartImageGranuleCount(hdrImg),
+		hasIntStats: hasIntStats,
+	}
+	if hasIntStats && len(partStats.Int64) > 0 {
+		out.intStats = make(map[string]ColumnGenerationInt64ColumnStats, len(partStats.Int64))
+		for colName, st := range partStats.Int64 {
+			out.intStats[colName] = ColumnGenerationInt64ColumnStats{
+				Count:        st.Count,
+				NullCount:    st.NullCount,
+				DefaultCount: st.DefaultCount,
+				ValueCount:   st.ValueCount,
+				HasMinMax:    st.HasMinMax,
+				Min:          st.Min,
+				Max:          st.Max,
+				SumValid:     st.SumValid,
+				Sum:          st.Sum,
+				HasSum128:    st.HasSum128,
+				Sum128Lo:     st.Sum128Lo,
+				Sum128Hi:     st.Sum128Hi,
+				HasZeroCount: st.HasZeroCount,
+				ZeroCount:    st.ZeroCount,
+			}
+			if sortKeyIntCol != "" && colName == sortKeyIntCol && st.HasMinMax && st.ValueCount > 0 {
+				out.hasSortKeyBounds = true
+				out.sortKeyMin = st.Min
+				out.sortKeyMax = st.Max
+			}
+		}
+	}
+	return out
 }

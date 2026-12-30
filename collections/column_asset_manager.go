@@ -5692,6 +5692,17 @@ type columnPhysicalAssetProjectedView struct {
 // against the part's writer-certified layout contract whenever sectionScoped is
 // true. Returns ok=false when the caller should fall back to full read().
 func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAssetRef) (columnPhysicalAssetProjectedView, bool, error) {
+	return c.acquireProjectedMappedViewWithOptions(ref, true)
+}
+
+// acquireProjectedMappedViewNoTouch maps and identifies a local plaintext part
+// without reading any mapped payload bytes, allowing speculative Stage-1
+// prefetchers to issue MADV_WILLNEED before page 0 is faulted.
+func (c *columnPhysicalAssetReadCache) acquireProjectedMappedViewNoTouch(ref ColumnAssetRef) (columnPhysicalAssetProjectedView, bool, error) {
+	return c.acquireProjectedMappedViewWithOptions(ref, false)
+}
+
+func (c *columnPhysicalAssetReadCache) acquireProjectedMappedViewWithOptions(ref ColumnAssetRef, checkEncryptedMagic bool) (columnPhysicalAssetProjectedView, bool, error) {
 	if c == nil {
 		return columnPhysicalAssetProjectedView{}, false, errors.New("collections: nil column physical asset read cache")
 	}
@@ -5726,7 +5737,7 @@ func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAsse
 	if err != nil {
 		return columnPhysicalAssetProjectedView{}, false, err
 	}
-	if !ok || hasColumnAssetEncryptedEnvelope(raw) {
+	if !ok || (checkEncryptedMagic && hasColumnAssetEncryptedEnvelope(raw)) {
 		return columnPhysicalAssetProjectedView{}, false, nil
 	}
 	fileIdentity := reader.identity

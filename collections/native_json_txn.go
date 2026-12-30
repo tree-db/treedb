@@ -1373,10 +1373,12 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 		if !ok {
 			return nil, tree.ErrKeyNotFound
 		}
-		if !allowPrivate && (c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name)) {
-			if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
-				return nil, tree.ErrKeyNotFound
-			}
+		leaseForBinding := privateLease
+		if i > 0 {
+			leaseForBinding = nil
+		}
+		if !nativeCollectionStateAccessible(m.db, c.schema.meta.Name, c.incarnation, c.schema.meta.PrivateStaging, leaseForBinding, allowPrivate) {
+			return nil, tree.ErrKeyNotFound
 		}
 		if c.pendingTextBackfill != nil {
 			return nil, errNativePendingTextBackfill{pending: c.pendingTextBackfill}

@@ -187,10 +187,8 @@ func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultEr
 	if err != nil {
 		return 0, err
 	}
-	if state.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, state.schema.meta.Name, state.incarnation) {
-		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, state.schema.meta.Name, state.incarnation) {
-			return 0, errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)
-		}
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, state.schema.meta.Name, state.incarnation, state.schema.meta.PrivateStaging, c.privateStagingLease, false) {
+		return 0, errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)
 	}
 	if manifest, ok := state.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
 		persisted, err := c.countColumnManifestRootRowsCached(capture.Snapshot(), "column/manifest", manifest.baseRoot)

@@ -167,10 +167,8 @@ func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.Native
 		return nil, err
 	}
 	c := r.collection
-	if c.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, c.schema.meta.Name, c.incarnation) {
-		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
-			return nil, tree.ErrKeyNotFound
-		}
+	if !nativeCollectionStateAccessible(m.db, c.schema.meta.Name, c.incarnation, c.schema.meta.PrivateStaging, privateLease, false) {
+		return nil, tree.ErrKeyNotFound
 	}
 	r.meta = *c.schema.meta
 	d, ok := c.domains.Get("primary")
@@ -319,10 +317,8 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, meta.Name, col.incarnation) {
-		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
-			return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
-		}
+	if !nativeCollectionStateAccessible(m.db, meta.Name, col.incarnation, meta.PrivateStaging, privateLease, false) {
+		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	format = meta.Options.DocumentFormat
 	var typed bool
@@ -432,10 +428,8 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, pr
 		return nil, "", err
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, meta.Name, col.incarnation) {
-		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
-			return nil, "", tree.ErrKeyNotFound
-		}
+	if !nativeCollectionStateAccessible(m.db, meta.Name, col.incarnation, meta.PrivateStaging, privateLease, false) {
+		return nil, "", tree.ErrKeyNotFound
 	}
 	format = meta.Options.DocumentFormat
 	typed := nativeTypedMeta(*meta)
@@ -676,10 +670,8 @@ func (m *NativeJSONManager) withOneShotReadWithLease(name string, privateLease *
 		return err
 	}
 	c := r.collection
-	if c.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, c.schema.meta.Name, c.incarnation) {
-		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
-			return tree.ErrKeyNotFound
-		}
+	if !nativeCollectionStateAccessible(m.db, c.schema.meta.Name, c.incarnation, c.schema.meta.PrivateStaging, privateLease, false) {
+		return tree.ErrKeyNotFound
 	}
 	r.meta = *c.schema.meta
 	if d, ok := c.domains.Get("primary"); ok {

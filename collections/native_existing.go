@@ -898,11 +898,9 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, meta.Name, col.incarnation) {
-		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, meta.Name, col.incarnation) {
-			handled = true
-			return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
-		}
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, meta.Name, col.incarnation, meta.PrivateStaging, c.privateStagingLease, false) {
+		handled = true
+		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
 	}
 	if columnStoreOmitPrimaryKeyIndex(*meta) {
 		handled = true
@@ -1450,11 +1448,9 @@ func (c *Collection) InspectNativeMeta(fn func(meta *CollectionMeta) error) (han
 	if col.schema == nil || col.schema.meta == nil {
 		return false, nil
 	}
-	if col.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, col.schema.meta.Name, col.incarnation) {
-		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, col.schema.meta.Name, col.incarnation) {
-			handled = true
-			return true, joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)
-		}
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, col.schema.meta.Name, col.incarnation, col.schema.meta.PrivateStaging, c.privateStagingLease, false) {
+		handled = true
+		return true, joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)
 	}
 	handled = true
 	return true, fn(col.schema.meta)

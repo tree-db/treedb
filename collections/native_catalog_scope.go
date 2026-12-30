@@ -95,10 +95,8 @@ func (m *NativeJSONManager) captureCatalogWithLease(name string, privateLease *P
 	if err != nil {
 		return nil, err
 	}
-	if scope.collection.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation) {
-		if privateLease == nil || !privateLease.matchesDB(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation) {
-			return nil, tree.ErrKeyNotFound
-		}
+	if !nativeCollectionStateAccessible(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation, scope.collection.schema.meta.PrivateStaging, privateLease, false) {
+		return nil, tree.ErrKeyNotFound
 	}
 	if domain, ok := scope.collection.domains.Get("primary"); ok {
 		// Preserve the row constructor's refs/snapshot/root validation, including

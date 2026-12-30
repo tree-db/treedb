@@ -310,6 +310,10 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 		return "", false
 	}
 	switch d {
+	case "INT2":
+		return "SMALLINT", true
+	case "INT4":
+		return "INTEGER", true
 	case "INTEGER", "INT", "SMALLINT", "BIGINT",
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
 		"BOOLEAN", "TEXT", "VARCHAR", "CHAR",

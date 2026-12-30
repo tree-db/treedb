@@ -5859,6 +5859,20 @@ func isPrivateStagingIncarnationOnDB(db *backenddb.DB, name string, incarnation 
 	return active && res.incarnation == incarnation
 }
 
+// nativeCollectionStateAccessible checks whether a resolved native collection
+// incarnation is accessible under privateLease / allowPrivate. When a
+// privateStagingLease is supplied (a staging handle), it MUST match the
+// resolved incarnation even if the collection name was later reused publicly.
+func nativeCollectionStateAccessible(db *backenddb.DB, name string, incarnation uint64, metaPrivateStaging bool, privateLease *PrivateStagingLease, allowPrivate bool) bool {
+	if privateLease != nil {
+		return privateLease.matchesDB(db, name, incarnation)
+	}
+	if allowPrivate {
+		return true
+	}
+	return !metaPrivateStaging && !isPrivateStagingIncarnationOnDB(db, name, incarnation)
+}
+
 func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
 	if m == nil || name == "" {
 		return false
@@ -5986,20 +6000,26 @@ func (c *Collection) loadLegacySchemaWriteCatalog(snap *backenddb.Snapshot, isRe
 }
 
 func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot, catalog *collectionCatalog) (bool, error) {
-	if catalog == nil || !catalog.meta.PrivateStaging {
+	if catalog == nil {
 		return true, nil
 	}
 	if c != nil && c.commandWALReplay {
 		return true, nil
 	}
-	if c == nil || c.privateStagingLease == nil || c.db == nil || snap == nil {
-		return false, nil
+	if c != nil && c.privateStagingLease != nil {
+		if c.db == nil || snap == nil {
+			return false, nil
+		}
+		inc, err := loadLegacyCatalogIncarnation(snap, c.name)
+		if err != nil {
+			return false, err
+		}
+		return c.privateStagingLease.matchesDB(c.db, c.name, inc), nil
 	}
-	inc, err := loadLegacyCatalogIncarnation(snap, c.name)
-	if err != nil {
-		return false, err
+	if !catalog.meta.PrivateStaging {
+		return true, nil
 	}
-	return c.privateStagingLease.matchesDB(c.db, c.name, inc), nil
+	return false, nil
 }
 
 // BindTemporaryRLSPolicy attaches a temporary incarnation-scoped RLS policy to
@@ -6701,10 +6721,7 @@ func (c *Collection) allowsNativeCollectionState(colState *nativeCollectionState
 	if colState == nil || colState.schema == nil || colState.schema.meta == nil {
 		return false
 	}
-	if !colState.schema.meta.PrivateStaging && !isPrivateStagingIncarnationOnDB(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation) {
-		return true
-	}
-	return c.privateStagingLease != nil && c.privateStagingLease.matchesDB(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation)
+	return nativeCollectionStateAccessible(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation, colState.schema.meta.PrivateStaging, c.privateStagingLease, false)
 }
 
 func (c *Collection) nativeMetaCopy() CollectionMeta {
@@ -27560,7 +27577,7 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 }
 
 func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
-	if c == nil || p == nil || systemRoot == 0 {
+	if c == nil || p == nil || systemRoot == 0 || c.privateStagingLease != nil {
 		return nil
 	}
 	if cached := c.catalogCache.Load(); cached != nil &&
@@ -27627,7 +27644,10 @@ func (c *Collection) catalogForSnapshotWithOptions(snap *backenddb.Snapshot, wri
 	commitSeq := snapshotCommitSeq(snap)
 
 	checkVisible := func(catalog *collectionCatalog) (*collectionCatalog, error) {
-		if !enforcePrivateStaging || catalog == nil || !catalog.meta.PrivateStaging {
+		if !enforcePrivateStaging || catalog == nil {
+			return catalog, nil
+		}
+		if !catalog.meta.PrivateStaging && (c == nil || c.privateStagingLease == nil) {
 			return catalog, nil
 		}
 		allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)

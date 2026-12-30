@@ -5451,6 +5451,78 @@ func TestAutoreview6556705771_SwapUnincorporatedWritesAndPinnedStagingPrivacy(t 
 			if _, err := freshTx.Get("reused_snap_name", []byte("k1")); !errors.Is(err, ErrCollectionNotFound) {
 				t.Fatalf("freshTx.Get on private staging = %v, want ErrCollectionNotFound", err)
 			}
+
+			// 3. Autoreview 6557195084: stale private staging handle MUST be rejected
+			//    on writes, borrowed-cut index scans, metadata inspection, and legacy
+			//    OpenCollectionReadView after the staging name is dropped and reused by
+			//    a PUBLIC collection.
+			staleCol, _, _, staleLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "reused_priv_to_pub",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				Indexes: []IndexDefinition{{Name: "idx_tag", Field: "tag"}},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection reused_priv_to_pub: %v", err)
+			}
+			if _, err := staleCol.Insert([]byte("s1"), []byte(`{"tag":"old"}`)); err != nil {
+				t.Fatalf("Insert staleCol: %v", err)
+			}
+			// Drop the staging collection and release its lease, then reuse the exact
+			// same name for a PUBLIC collection with a settled secondary index.
+			if dropped, err := staleLease.Drop(); err != nil || !dropped {
+				t.Fatalf("staleLease.Drop: dropped=%v err=%v", dropped, err)
+			}
+			staleLease.Release()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "reused_priv_to_pub",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				Indexes: []IndexDefinition{{Name: "idx_tag", Field: "tag"}},
+			}); err != nil {
+				t.Fatalf("CreateCollection public reused_priv_to_pub: %v", err)
+			}
+			pubReused, err := mgr.OpenCollection("reused_priv_to_pub")
+			if err != nil {
+				t.Fatalf("OpenCollection public reused_priv_to_pub: %v", err)
+			}
+			if _, err := pubReused.Insert([]byte("p1"), []byte(`{"tag":"pub"}`)); err != nil {
+				t.Fatalf("Insert pubReused: %v", err)
+			}
+			// Ensure public collection is visible via normal public handle.
+			if got, err := pubReused.Get([]byte("p1")); err != nil || string(got) != `{"tag":"pub"}` {
+				t.Fatalf("pubReused.Get = (%q, %v), want pub", string(got), err)
+			}
+			// Stale staging handle MUST fail on direct write (native beginOnce / legacy).
+			if _, err := staleCol.Insert([]byte("p2"), []byte(`{"tag":"hijack"}`)); err == nil || (!errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound) && !errors.Is(err, backenddb.ErrClosed)) {
+				t.Fatalf("staleCol.Insert after public reuse = %v, want not-found/closed error", err)
+			}
+			// Stale staging handle MUST NOT read replacement doc via point Get.
+			if got, err := staleCol.Get([]byte("p1")); got != nil || (err != nil && !errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound)) {
+				t.Fatalf("staleCol.Get after public reuse = (%q, %v), want nil or not-found error", string(got), err)
+			}
+			if rv, err := staleCol.OpenCollectionReadView(); err == nil {
+				_ = rv.Close()
+				t.Fatalf("staleCol.OpenCollectionReadView succeeded after public reuse, want ErrCollectionNotFound")
+			} else if !errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound) {
+				t.Fatalf("staleCol.OpenCollectionReadView err = %v, want ErrCollectionNotFound/ErrKeyNotFound", err)
+			}
+			// Stale staging handle MUST fail on secondary index scan (borrowed-cut fast path).
+			if _, _, err := staleCol.FindByIndexRange("idx_tag", IndexRangeOptions{
+				Lower: IndexRangeBound{Value: "pub", Inclusive: true},
+				Upper: IndexRangeBound{Value: "pub", Inclusive: true},
+				Limit: 10,
+			}); err == nil || (!errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound)) {
+				t.Fatalf("staleCol.FindByIndexRange after public reuse = %v, want ErrCollectionNotFound/ErrKeyNotFound", err)
+			}
+			// Stale staging handle MUST fail on InspectNativeMeta when native.
+			if !legacy {
+				if handled, err := staleCol.InspectNativeMeta(func(*CollectionMeta) error { return nil }); !handled || !errors.Is(err, ErrCollectionNotFound) {
+					t.Fatalf("staleCol.InspectNativeMeta = (handled=%v, err=%v), want (true, ErrCollectionNotFound)", handled, err)
+				}
+			}
+			// Verify public collection was NOT polluted by any stale write.
+			if got, err := pubReused.Get([]byte("p2")); err != nil || got != nil {
+				t.Fatalf("public collection was polluted by stale staging handle: got=%q err=%v", string(got), err)
+			}
 		})
 	}
 }

@@ -2956,4 +2956,34 @@ func TestVectorDomain_Autoreview6557045534(t *testing.T) {
 	if cnt != 2 {
 		t.Fatalf("t_vec2_ins count = %d, want 2", cnt)
 	}
+
+	// 5. Autoreview 6557195084 (PRRT_kwDOWSOVKs7KXUQE): preserve INT2 and INT4
+	//    document-constraint declared types in SHOW CREATE TABLE round-trip.
+	metaInt := collections.CollectionMeta{
+		Name: "t_int2_int4_rt",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INT", NotNull: true, PrimaryKey: true},
+					{Name: "s", Type: collections.RowColInt64, DeclaredType: "INT2"},
+					{Name: "n", Type: collections.RowColInt64, DeclaredType: "INT4"},
+				},
+			},
+		},
+	}
+	ddl := tdbsql.FormatShowCreateTable(metaInt)
+	if !strings.Contains(ddl, "SMALLINT") || !strings.Contains(ddl, "INTEGER") {
+		t.Fatalf("FormatShowCreateTable lost INT2/INT4 bounds: %s", ddl)
+	}
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("replay FormatShowCreateTable DDL (%s): %v", ddl, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_int2_int4_rt (id, s, n) VALUES (1, 40000, 1)`); err == nil {
+		t.Fatalf("expected INT2/SMALLINT overflow on s=40000 after SHOW CREATE replay")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_int2_int4_rt (id, s, n) VALUES (1, 1, 3000000000)`); err == nil {
+		t.Fatalf("expected INT4/INTEGER overflow on n=3000000000 after SHOW CREATE replay")
+	}
 }

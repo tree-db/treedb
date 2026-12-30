@@ -289,6 +289,18 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 			return nil, fmt.Errorf("native typed-column metadata part reserve %d bytes: %w", totalCharge, err)
 		}
 	}
+	indexWorkspace, wsErr := typedColumnPartMetadataIndexWorkspaceBytes(records, cfg)
+	if wsErr != nil {
+		return nil, wsErr
+	}
+	if indexWorkspace > 0 {
+		if addErr := nativeTypedCheckedAdd(&totalCharge, indexWorkspace); addErr != nil {
+			return nil, addErr
+		}
+		if err := lease.Resize(totalCharge); err != nil {
+			return nil, fmt.Errorf("native typed-column metadata index reserve %d bytes: %w", totalCharge, err)
+		}
+	}
 	chargeSummary := func(summaryBytes uint64) error {
 		if addErr := nativeTypedCheckedAdd(&totalCharge, summaryBytes); addErr != nil {
 			return addErr
@@ -419,7 +431,7 @@ func loadTypedColumnPartMetadataRecordsV2(
 				}
 			}
 			if admitBytes != nil {
-				recCharge := uint64(unsafe.Sizeof(columnManifestRecord{}))
+				recCharge := 2 * uint64(unsafe.Sizeof(columnManifestRecord{}))
 				if addErr := nativeTypedCheckedAdd(&recCharge, uint64(len(key))); addErr != nil {
 					return addErr
 				}
@@ -448,6 +460,41 @@ func loadTypedColumnPartMetadataRecordsV2(
 		return nil, 0, err
 	}
 	return records, maxPartBytes, nil
+}
+
+func typedColumnPartMetadataIndexWorkspaceBytes(records []columnManifestRecord, cfg ColumnStoreConfig) (uint64, error) {
+	// Conservative upper bound for the generation-index workspace allocated in
+	// inspectTypedColumnPartMetadataFromRecordsWithCharge: 3 map headers
+	// (genRows, typedPartRefByGen, aggNamesByGen), per-record map bucket +
+	// entry + sorted gens slice overhead, aggregate name slices/strings
+	// (including generations without row entries), and int64TypedCols.
+	total := uint64(3 * 64)
+	partEntryCharge := uint64(128) + uint64(unsafe.Sizeof(uint64(0))) + uint64(unsafe.Sizeof(ColumnAssetRef{})) + uint64(unsafe.Sizeof(uint64(0)))
+	aggEntryFixed := uint64(128) + uint64(unsafe.Sizeof(uint64(0))) + uint64(unsafe.Sizeof([]string(nil))) + 2*uint64(unsafe.Sizeof(""))
+	for _, rec := range records {
+		switch {
+		case bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes):
+			if err := nativeTypedCheckedAdd(&total, partEntryCharge); err != nil {
+				return 0, err
+			}
+		case bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes):
+			entryBytes := aggEntryFixed
+			if err := nativeTypedCheckedAdd(&entryBytes, uint64(len(rec.value))); err != nil {
+				return 0, err
+			}
+			if err := nativeTypedCheckedAdd(&total, entryBytes); err != nil {
+				return 0, err
+			}
+		}
+	}
+	int64ColsBytes, err := nativeTypedCheckedMul(uint64(len(cfg.Columns)), uint64(unsafe.Sizeof("")))
+	if err != nil {
+		return 0, err
+	}
+	if err := nativeTypedCheckedAdd(&total, int64ColsBytes); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {

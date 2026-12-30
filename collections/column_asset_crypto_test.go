@@ -6532,6 +6532,17 @@ func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBu
 		_ = read.Close()
 		t.Fatalf("nativeTypedReadManifestCapacity: %v", err)
 	}
+	cfg := read.meta.Options.ColumnStore.copy()
+	manifestRecords, err := loadColumnManifestRecordsFromRoot(read.capture.Snapshot(), manifest.baseRoot)
+	if err != nil {
+		_ = read.Close()
+		t.Fatalf("loadColumnManifestRecordsFromRoot: %v", err)
+	}
+	indexWorkspace, err := typedColumnPartMetadataIndexWorkspaceBytes(manifestRecords, cfg)
+	if err != nil {
+		_ = read.Close()
+		t.Fatalf("typedColumnPartMetadataIndexWorkspaceBytes: %v", err)
+	}
 	budget, ok := read.capture.NativeAllocator().(*memtable.COWBudget)
 	if !ok || budget == nil {
 		_ = read.Close()
@@ -6558,10 +6569,11 @@ func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBu
 
 	available := limitBytes - baseStats.ReservedBytes
 	partScratch := maxPartBytes * 16
-	// Allow capture + lease header + manifest + 16x single-part scratch + half
-	// of cumulative summaries, using AcquireExternal (exact bytes, no 8 KiB
-	// AdmitNativeBytes page rounding) so the budget window is deterministic.
-	desiredHeadroom := manifestCharge + partScratch + captureOverhead + leaseOverhead + totalSummaryBytes/2
+	// Allow capture + lease header + manifest + 16x single-part scratch +
+	// index workspace + half of cumulative summaries, using AcquireExternal
+	// (exact bytes, no 8 KiB AdmitNativeBytes page rounding) so the budget
+	// window is deterministic.
+	desiredHeadroom := manifestCharge + partScratch + indexWorkspace + captureOverhead + leaseOverhead + totalSummaryBytes/2
 	if available <= desiredHeadroom+leaseOverhead {
 		t.Fatalf("insufficient budget headroom for test: available=%d desired=%d leaseOverhead=%d", available, desiredHeadroom, leaseOverhead)
 	}
@@ -6571,7 +6583,7 @@ func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBu
 		t.Fatalf("AcquireExternal(%d): %v", holdBytes, err)
 	}
 	remHeadroom := limitBytes - budget.Stats().ReservedBytes
-	minHeadroom := manifestCharge + partScratch + captureOverhead + leaseOverhead
+	minHeadroom := manifestCharge + partScratch + indexWorkspace + captureOverhead + leaseOverhead
 	maxHeadroom := minHeadroom + totalSummaryBytes
 	if remHeadroom < minHeadroom || remHeadroom >= maxHeadroom {
 		holdLease.Close()
@@ -7128,6 +7140,191 @@ func TestInspectTypedColumnPartMetadataSupportsSourceDirectoryV2(t *testing.T) {
 			t.Fatalf("expected rows=2 and non-empty codecs from non-native V2 parts, got rows=%d codecs=%d (%+v)", totalRows, codecCount, parts)
 		}
 	})
+}
+
+func TestInspectTypedColumnPartMetadataV2ReservesIndexWorkspaceBeforeBuilding(t *testing.T) {
+	if !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("stable relative namespace unavailable")
+	}
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	meta := typedMinimaCollectionMeta()
+	meta.Indexes = nil
+	meta.TextIndexes = nil
+	meta.Options.ColumnStore.Columns = []ColumnStoreColumn{
+		{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: 8},
+		{Name: "content", Path: "content", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+		{Name: "user", Path: "user", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+		{Name: "path", Path: "path", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.nativeJSON == nil || col.db != nil {
+		t.Fatalf("expected native typed collection, got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
+	}
+
+	const chunks = 8
+	ownership, baseInput := sourceImportFixtureV2(t, col, chunks*2)
+	for i := range chunks {
+		chunkInput := baseInput
+		chunkInput.ChunkIndex = uint64(i)
+		chunkInput.DocumentRevisions = []uint64{uint64(i*2 + 1), uint64(i*2 + 2)}
+		ids, retained, columns := sourceImportRowsV2(
+			fmt.Sprintf("nv2-ws-%02d-a", i),
+			fmt.Sprintf("nv2-ws-%02d-b", i),
+		)
+		if _, err := col.ImportVectorPartitionSourceChunkV2(ownership, chunkInput, ids, retained, columns); err != nil {
+			t.Fatalf("ImportVectorPartitionSourceChunkV2(%d): %v", i, err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("owner.Checkpoint: %v", err)
+	}
+
+	// Verify helper accounts for aggregate metadata records even for generations
+	// without row entries.
+	aggRecordValue := bytes.Repeat([]byte("a"), 512)
+	withRowlessAgg, err := typedColumnPartMetadataIndexWorkspaceBytes([]columnManifestRecord{
+		{key: append(append([]byte(nil), columnManifestAggregateMetadataRecordPrefixBytes...), []byte("gen-999")...), value: aggRecordValue},
+	}, *col.Meta().Options.ColumnStore)
+	if err != nil {
+		t.Fatalf("typedColumnPartMetadataIndexWorkspaceBytes(rowless agg): %v", err)
+	}
+	emptyWorkspace, err := typedColumnPartMetadataIndexWorkspaceBytes(nil, *col.Meta().Options.ColumnStore)
+	if err != nil {
+		t.Fatalf("typedColumnPartMetadataIndexWorkspaceBytes(empty): %v", err)
+	}
+	if withRowlessAgg <= emptyWorkspace+uint64(len(aggRecordValue)) {
+		t.Fatalf("expected rowless aggregate metadata record to charge map+slice+value overhead: with=%d empty=%d", withRowlessAgg, emptyWorkspace)
+	}
+
+	read, err := col.nativeJSON.Capture(col.name)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	manifest, ok := read.collection.domains.Get("column/manifest")
+	if !ok || manifest.baseRoot == 0 {
+		_ = read.Close()
+		t.Fatal("missing column/manifest root")
+	}
+	cfg := read.meta.Options.ColumnStore.copy()
+	var v2ManifestCharge uint64
+	records, maxPartBytes, err := loadTypedColumnPartMetadataRecordsV2(
+		context.Background(),
+		read.capture.Snapshot(),
+		manifest.baseRoot,
+		read.meta.Name,
+		cfg,
+		func(n uint64) error {
+			return nativeTypedCheckedAdd(&v2ManifestCharge, n)
+		},
+	)
+	if err != nil {
+		_ = read.Close()
+		t.Fatalf("loadTypedColumnPartMetadataRecordsV2: %v", err)
+	}
+	indexWorkspace, err := typedColumnPartMetadataIndexWorkspaceBytes(records, cfg)
+	if err != nil {
+		_ = read.Close()
+		t.Fatalf("typedColumnPartMetadataIndexWorkspaceBytes: %v", err)
+	}
+	if v2ManifestCharge == 0 || maxPartBytes == 0 || indexWorkspace == 0 {
+		_ = read.Close()
+		t.Fatalf("expected non-zero V2 charges: manifest=%d maxPart=%d indexWorkspace=%d", v2ManifestCharge, maxPartBytes, indexWorkspace)
+	}
+	budget, ok := read.capture.NativeAllocator().(*memtable.COWBudget)
+	if !ok || budget == nil {
+		_ = read.Close()
+		t.Fatalf("expected *memtable.COWBudget, got %T", read.capture.NativeAllocator())
+	}
+	captureReserved := budget.Stats().ReservedBytes
+	_ = read.Close()
+
+	baseStats := budget.Stats()
+	limitBytes := budget.Limits().MaxInFlightBytes
+	var captureOverhead uint64
+	if captureReserved > baseStats.ReservedBytes {
+		captureOverhead = captureReserved - baseStats.ReservedBytes
+	}
+	probeLease, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal(0): %v", err)
+	}
+	leaseOverhead := budget.Stats().ReservedBytes - baseStats.ReservedBytes
+	probeLease.Close()
+
+	available := limitBytes - baseStats.ReservedBytes
+	partScratch := maxPartBytes * 16
+	// Size exact headroom between (v2Manifest + partScratch) and
+	// (v2Manifest + partScratch + indexWorkspace) so V2 manifest and part
+	// reserves succeed while index workspace reserve fails closed before
+	// building generation maps/slices.
+	desiredHeadroom := v2ManifestCharge + partScratch + captureOverhead + leaseOverhead + indexWorkspace/2
+	if available <= desiredHeadroom+leaseOverhead {
+		t.Fatalf("insufficient budget headroom for V2 index workspace test: available=%d desired=%d leaseOverhead=%d", available, desiredHeadroom, leaseOverhead)
+	}
+	holdBytes := available - desiredHeadroom - leaseOverhead
+	holdLease, err := budget.AcquireExternal(holdBytes)
+	if err != nil {
+		t.Fatalf("AcquireExternal(%d): %v", holdBytes, err)
+	}
+	remHeadroom := limitBytes - budget.Stats().ReservedBytes
+	minHeadroom := v2ManifestCharge + partScratch + captureOverhead + leaseOverhead
+	maxHeadroom := minHeadroom + indexWorkspace
+	if remHeadroom < minHeadroom || remHeadroom >= maxHeadroom {
+		holdLease.Close()
+		t.Fatalf("expected exact headroom in [%d, %d), got %d", minHeadroom, maxHeadroom, remHeadroom)
+	}
+
+	_, err = col.InspectTypedColumnPartMetadata(context.Background())
+	holdLease.Close()
+	if err == nil {
+		t.Fatalf("expected InspectTypedColumnPartMetadata(V2) to fail closed when indexWorkspace (%d B) exceeds headroom (%d B)", indexWorkspace, remHeadroom)
+	}
+	if !strings.Contains(err.Error(), "native typed-column metadata index reserve") {
+		t.Fatalf("expected index reserve budget error (after V2 manifest + 16x part scratch succeeded), got: %v", err)
+	}
+
+	afterFailStats := budget.Stats()
+	if afterFailStats.ExternalLeases != baseStats.ExternalLeases || afterFailStats.ReservedBytes != baseStats.ReservedBytes {
+		t.Fatalf("expected zero leaked leases after V2 index reserve failure: before=%+v after=%+v", baseStats, afterFailStats)
+	}
+
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(V2 after releasing hold): %v", err)
+	}
+	if len(parts) != chunks {
+		t.Fatalf("expected %d V2 part generations, got %d", chunks, len(parts))
+	}
+	totalRows := 0
+	for _, p := range parts {
+		totalRows += p.Rows
+	}
+	if totalRows != chunks*2 {
+		t.Fatalf("expected %d total V2 rows, got %d", chunks*2, totalRows)
+	}
+	afterOKStats := budget.Stats()
+	if afterOKStats.ExternalLeases != baseStats.ExternalLeases || afterOKStats.ReservedBytes != baseStats.ReservedBytes {
+		t.Fatalf("expected zero leaked leases after V2 success: before=%+v after=%+v", baseStats, afterOKStats)
+	}
 }
 
 func TestCapturedBaseAsyncRetirementPropagatesCloseErrors(t *testing.T) {

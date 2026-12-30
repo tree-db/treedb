@@ -131,7 +131,7 @@ func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, erro
 	return m.OpenCollection(name)
 }
 
-func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, name string) (meta *CollectionMeta, found bool, knownMissing bool) {
+func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, db *backenddb.DB, name string) (meta *CollectionMeta, found bool, knownMissing bool) {
 	defer func() { _ = cut.Release() }()
 	engine, ok := cut.State().(*nativeEngineVersion)
 	if !ok || engine == nil || engine.inventory != nil {
@@ -145,6 +145,9 @@ func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, name strin
 		return nil, false, false
 	}
 	if meta = colState.schema.immutableMetaCopy(); meta != nil {
+		if meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, name) {
+			return nil, false, true
+		}
 		return meta, true, false
 	}
 	return nil, false, false
@@ -154,9 +157,15 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 	if n == nil || n.db == nil || name == "" {
 		return nil, false
 	}
+	if isPrivateStagingCollectionOnDB(n.db, name) {
+		return nil, false
+	}
 	if cut, err := n.db.BorrowNativeSemanticCut(); err == nil {
-		meta, found, knownMissing := nativeCachedMetaFromCut(cut, name)
+		meta, found, knownMissing := nativeCachedMetaFromCut(cut, n.db, name)
 		if found {
+			if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+				return nil, false
+			}
 			return meta, true
 		}
 		if knownMissing {
@@ -184,12 +193,20 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 				return false
 			}
 			if meta = colState.schema.immutableMetaCopy(); meta != nil {
+				if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+					meta = nil
+					knownMissing = true
+					return true
+				}
 				found = true
 				return true
 			}
 			return false
 		})
 		if found {
+			if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+				return nil, false
+			}
 			return meta, true
 		}
 		if knownMissing {
@@ -205,7 +222,7 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 		meta = read.collection.schema.immutableMetaCopy()
 	}
 	_ = read.Close()
-	if meta == nil {
+	if meta == nil || meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
 		return nil, false
 	}
 	return meta, true
@@ -219,11 +236,18 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 	if m == nil || m.isClosing() || name == "" {
 		return nil, false
 	}
+	if m.isPrivateStagingCollection(name) {
+		return nil, false
+	}
 	if m.nativeJSON != nil {
 		if err := ValidateCollectionName(name); err != nil {
 			return nil, false
 		}
-		return m.nativeJSON.cachedMeta(name)
+		meta, ok := m.nativeJSON.cachedMeta(name)
+		if !ok || meta == nil || meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+			return nil, false
+		}
+		return meta, true
 	}
 	if m.db == nil || m.initializationError != nil {
 		return nil, false
@@ -239,6 +263,9 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 					currentState.SystemRootPageID == state.SystemRootPageID &&
 					currentState.CommitSeq == state.CommitSeq &&
 					m.db.Pager() == currentPager {
+					if catalog.meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+						return nil, false
+					}
 					return &catalog.meta, true
 				}
 			}
@@ -248,7 +275,11 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return col.loadMetaPtr(), true
+	meta := col.loadMetaPtr()
+	if meta == nil || meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+		return nil, false
+	}
+	return meta, true
 }
 
 // The existing API's native role owns no legacy coordinator, write domain or

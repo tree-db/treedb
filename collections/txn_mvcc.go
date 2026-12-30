@@ -3684,6 +3684,7 @@ type Transaction struct {
 	stagedWriteHints       map[string]int
 	rowLocks               map[txnKeyID]RowLockMode
 	rowLockCounts          map[string]int
+	authorizedRLSBypass    map[string]struct{}
 	borrowedMatInlineBuf   [2]*StoredDocumentJSONMaterializer
 	borrowedMaterializers  []*StoredDocumentJSONMaterializer
 	hotScratch             *txnHotScratch
@@ -8979,7 +8980,7 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 					return SwapCollectionsResult{}, expErr
 				}
-				if !exp.active {
+				if !exp.active && (spec.ExpectedTargetFreshness == nil || !spec.ExpectedTargetFreshness.active) {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 					return SwapCollectionsResult{}, ErrTxnConflict
 				}
@@ -9012,6 +9013,9 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 		rlsMissing := false
 		tx.forEachColLocked(func(name string, _ *txnCollectionState) bool {
 			if _, isSwapTarget := swapTargetSet[name]; isSwapTarget {
+				return true
+			}
+			if _, bypassed := tx.authorizedRLSBypass[name]; bypassed {
 				return true
 			}
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
@@ -9627,9 +9631,38 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	tx.hasRowLocks = false
 }
 
+// AuthorizeRLSBypassForCollection authorizes internal DDL metadata, snapshot,
+// and staging operations on table for this transaction ONLY when ctx carries a
+// verified AllowBypass principal. Ordinary transactions without an explicit
+// authorized DDL call continue to reject RLS collections with ErrRLSMissingPrincipal.
+func (tx *Transaction) AuthorizeRLSBypassForCollection(ctx context.Context, table string) error {
+	if tx == nil || tx.manager == nil || table == "" {
+		return nil
+	}
+	if !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return nil
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok {
+		return ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return fmt.Errorf("%w: DDL on RLS-enabled table %q requires an AllowBypass principal", ErrRLSDenied, table)
+	}
+	tx.mu.Lock()
+	if tx.authorizedRLSBypass == nil {
+		tx.authorizedRLSBypass = make(map[string]struct{}, 1)
+	}
+	tx.authorizedRLSBypass[table] = struct{}{}
+	tx.mu.Unlock()
+	return nil
+}
+
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
-		return nil, ErrRLSMissingPrincipal
+		if _, bypassed := tx.authorizedRLSBypass[name]; !bypassed {
+			return nil, ErrRLSMissingPrincipal
+		}
 	}
 	if st := tx.lookupColLocked(name); st != nil {
 		if st.stagedDropped {

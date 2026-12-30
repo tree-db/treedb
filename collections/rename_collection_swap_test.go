@@ -4182,6 +4182,11 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			if !ownerFenceCol.Meta().PrivateStaging {
 				t.Fatalf("ownerFenceCol CreateIndex wiped PrivateStaging=false in %s", mode)
 			}
+			// CachedMeta must hide private staging in both native and legacy modes
+			// (even after owner writes populated the shared write-domain cache).
+			if leakedMeta, ok := mgr.CachedMeta("priv_idx_fence"); ok || leakedMeta != nil {
+				t.Fatalf("mgr.CachedMeta leaked private staging collection in %s: ok=%v meta=%+v", mode, ok, leakedMeta)
+			}
 			if !legacy {
 				// InspectNativeCatalogMetas must hide private staging collection.
 				handled, iErr := mgr.InspectNativeCatalogMetas(func(name string, meta *CollectionMeta) bool {

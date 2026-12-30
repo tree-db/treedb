@@ -724,6 +724,10 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
+	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+		return nil, err
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -929,6 +933,10 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
+	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+		return nil, err
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -987,34 +995,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				return docNonEmpty, nil
 			}
 			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
-			var docNonEmptyVal bool
-			if isUserType && colUT.Kind == UserTypeDomain {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nil, nErr
-				}
-				docNonEmptyVal = nonEmpty
-				if nonEmpty && !hasDomainDefaultExpr {
-					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
-						return nil, dErr
-					}
-				}
-			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nil, nErr
-				}
-				docNonEmptyVal = nonEmpty
-				if nonEmpty && !hasDomainDefaultExpr {
-					if colDef.AutoIncrement {
-						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
-					}
-					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-				}
-			}
-			if hasDomainDefaultExpr && docNonEmptyVal {
-				evalRowDefault := func() (query.Value, error) {
+			var evalRowDefault func() (query.Value, error)
+			if hasDomainDefaultExpr {
+				evalRowDefault = func() (query.Value, error) {
 					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr)
 					if dErr != nil {
 						return query.Value{}, dErr
@@ -1024,8 +1007,20 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					}
 					return dv, nil
 				}
-				if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef.Name, evalRowDefault); err != nil {
-					return nil, err
+			}
+			var utPtr *persistedUserType
+			if isUserType {
+				utPtr = colUT
+			}
+			if hasDomainDefaultExpr || utPtr != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil {
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nil, nErr
+				}
+				if nonEmpty {
+					if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef, mc, utPtr, evalRowDefault); err != nil {
+						return nil, err
+					}
 				}
 			}
 			extended := make([]string, len(existingDeclared)+1)
@@ -1256,6 +1251,10 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			return nil, collections.ErrTxnConflict
 		}
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
+	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+		return nil, err
 	}
 
 	meta, err := c.activeTx.Meta(stmt.Table)
@@ -3189,9 +3188,12 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	ctx context.Context,
 	table string,
 	meta collections.CollectionMeta,
-	colName string,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
 	evalDefault func() (query.Value, error),
 ) error {
+	colName := colDef.Name
 	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, table)
 	format := docFormatForTx(col, meta)
 
@@ -3206,37 +3208,38 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 
 	var (
-		recs   []collections.DocumentRecord
-		tplEnc collections.TemplateV1Encoder
+		recs        []collections.DocumentRecord
+		tplEnc      collections.TemplateV1Encoder
+		needRewrite bool
 	)
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		defaultVal, evalErr := evalDefault()
-		if evalErr != nil {
-			return false, evalErr
+		baseDoc := rec.Document
+		if format == collections.DocumentFormatTemplateV1 && mat == nil && !collections.IsStagedTemplateV1Envelope(baseDoc) {
+			if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+				baseDoc = stagedRaw
+			}
+		}
+		exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, baseDoc, colName)
+		if exErr != nil {
+			return false, exErr
 		}
 		idCopy := append([]byte(nil), rec.ID...)
-		if defaultVal.IsNullOrMissing() {
+		if exists {
+			if err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal); err != nil {
+				return false, err
+			}
+			// Preserve existing field verbatim without evaluating or applying default.
 			switch format {
 			case collections.DocumentFormatTemplateV1:
-				if mat != nil {
-					env, pErr := mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
-					if pErr != nil {
-						return false, pErr
-					}
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: env})
-				} else if collections.IsStagedTemplateV1Envelope(rec.Document) {
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
+				if len(envDoc) > 0 {
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: envDoc})
+				} else if collections.IsStagedTemplateV1Envelope(baseDoc) {
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), baseDoc...)})
 				} else {
-					var jsonDoc []byte
-					if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-						jsonDoc = stagedRaw
-					} else {
-						jsonDoc = rec.Document
-					}
-					encoded, err := tplEnc.EncodeDocumentJSON(jsonDoc)
+					encoded, err := tplEnc.EncodeDocumentJSON(baseDoc)
 					if err != nil {
 						return false, err
 					}
@@ -3247,6 +3250,44 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			}
 			return true, nil
 		}
+		if evalDefault == nil {
+			if colUT != nil && colUT.Kind == UserTypeDomain {
+				if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
+					return false, dErr
+				}
+			}
+			if !colDef.Nullable {
+				if colDef.AutoIncrement {
+					return false, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+				}
+				return false, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+			}
+			return true, nil
+		}
+		defaultVal, evalErr := evalDefault()
+		if evalErr != nil {
+			return false, evalErr
+		}
+		if defaultVal.IsNullOrMissing() {
+			switch format {
+			case collections.DocumentFormatTemplateV1:
+				if len(envDoc) > 0 {
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: envDoc})
+				} else if collections.IsStagedTemplateV1Envelope(baseDoc) {
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), baseDoc...)})
+				} else {
+					encoded, err := tplEnc.EncodeDocumentJSON(baseDoc)
+					if err != nil {
+						return false, err
+					}
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
+				}
+			default:
+				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
+			}
+			return true, nil
+		}
+		needRewrite = true
 		switch format {
 		case collections.DocumentFormatBSON:
 			goDefault := queryValueToGo(defaultVal)
@@ -3301,19 +3342,17 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 					return false, pErr
 				}
 				if !changed {
-					patched, pErr = mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
-					if pErr != nil {
-						return false, pErr
+					if len(envDoc) > 0 {
+						patched = envDoc
+					} else {
+						patched, pErr = mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
+						if pErr != nil {
+							return false, pErr
+						}
 					}
 				}
 				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			} else {
-				baseDoc := rec.Document
-				if !collections.IsStagedTemplateV1Envelope(baseDoc) {
-					if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-						baseDoc = stagedRaw
-					}
-				}
 				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
 					Kind: updateOpSet,
 					Path: colName,
@@ -3343,6 +3382,9 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	})
 	if err != nil {
 		return err
+	}
+	if !needRewrite {
+		return nil
 	}
 	if err := c.activeTx.StageReplaceAllDocuments(table, recs); err != nil {
 		return err

@@ -6017,34 +6017,57 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	// Open a snapshot transaction BEFORE reading source metadata/rows so the
-	// autocommit swap validates freshness against the exact baseline copied.
-	// Collections that reject multi-document transactions (legacy template-v1
-	// managers or RLS-enabled tables, whose bypass authorization is checked
-	// below on the ctx-aware scan/swap path) fall back cleanly.
-	var snapTx *collections.Transaction
-	if !mgr.CollectionRLSPolicy(stmt.Table).Enabled {
-		if candTx, txErr := mgr.BeginTransaction(); txErr == nil {
-			if _, gErr := candTx.Get(stmt.Table, []byte{0}); gErr == nil {
-				snapTx = candTx
-				defer func() { _ = snapTx.Abort() }()
-			} else {
-				_ = candTx.Abort()
-				if !errors.Is(gErr, collections.ErrTxnUnsupportedSchema) &&
-					!errors.Is(gErr, collections.ErrCollectionNotFound) &&
-					!errors.Is(gErr, collections.ErrRLSMissingPrincipal) {
-					return gErr
-				}
-			}
-		}
-	}
-
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
 	}
 	meta := col.Meta()
 	engine := collections.InferCollectionEngine(meta)
+
+	// Authorize RLS bypass BEFORE opening the snapshot transaction so
+	// unauthorized callers receive ErrRLSMissingPrincipal / ErrRLSDenied
+	// immediately and authorized AllowBypass callers get full MVCC snapshot
+	// isolation and atomic publication on RLS-enabled tables.
+	if col.RLSEnabled() {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+	}
+
+	// Capture a target freshness token BEFORE opening/reading source rows so
+	// even legacy template-v1 collections that reject MVCC Get/Scan validate
+	// target freshness atomically at publication.
+	targetFreshness, err := mgr.CaptureCollectionFreshness(stmt.Table)
+	if err != nil {
+		return err
+	}
+
+	// Open a snapshot transaction BEFORE reading source metadata/rows so the
+	// autocommit swap validates freshness against the exact baseline copied and
+	// publishes any user-type binding atomically in the same commit.
+	snapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapTx.Abort() }()
+	if err := snapTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+		return err
+	}
+	snapReadTx := snapTx
+	if _, gErr := snapTx.Get(stmt.Table, []byte{0}); gErr != nil {
+		if errors.Is(gErr, collections.ErrTxnUnsupportedSchema) {
+			// Legacy template-v1 collections reject MVCC Get/Scan, but snapTx
+			// remains active to publish the swap + reservedTypesCollection
+			// atomically while validating targetFreshness under txnCommitMu.
+			snapReadTx = nil
+		} else {
+			return gErr
+		}
+	}
 
 	// Typed column tables (ENGINE = column/vector) and collections with typed-column
 	// sidecars or vector indexes cannot be altered via RowSchema staging/RenameCollection,
@@ -6088,73 +6111,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if dcErr != nil {
 				return dcErr
 			}
-			docNonEmptyChecked := false
-			docNonEmpty := false
-			checkDocNonEmpty := func() (bool, error) {
-				if docNonEmptyChecked {
-					return docNonEmpty, nil
-				}
-				if col.RLSEnabled() {
-					p, ok := collections.PrincipalFromContext(ctx)
-					if !ok {
-						return false, collections.ErrRLSMissingPrincipal
-					}
-					if !p.AllowBypass {
-						return false, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
-					}
-					cp, cErr := query.Compile(col, mgr, query.QueryPlan{
-						CollectionName: stmt.Table,
-						PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
-						Limit:          1,
-					}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-					if cErr != nil {
-						return false, cErr
-					}
-					res, eErr := cp.Execute(ctx)
-					if eErr != nil {
-						return false, eErr
-					}
-					docNonEmpty = len(res.Rows) > 0
-				} else {
-					if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
-						docNonEmpty = true
-						return false, nil
-					}); sErr != nil {
-						return false, sErr
-					}
-				}
-				docNonEmptyChecked = true
-				return docNonEmpty, nil
-			}
 			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
-			var docNonEmptyVal bool
-			if isUserType && colUT.Kind == UserTypeDomain {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nErr
-				}
-				docNonEmptyVal = nonEmpty
-				if nonEmpty && !hasDomainDefaultExpr {
-					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
-						return dErr
-					}
-				}
-			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nErr
-				}
-				docNonEmptyVal = nonEmpty
-				if nonEmpty && !hasDomainDefaultExpr {
-					if colDef.AutoIncrement {
-						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
-					}
-					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-				}
-			}
 			var evalRowDefault func() (query.Value, error)
-			if hasDomainDefaultExpr && docNonEmptyVal {
+			if hasDomainDefaultExpr {
 				evalRowDefault = func() (query.Value, error) {
 					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
 					if dErr != nil {
@@ -6166,7 +6125,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					return dv, nil
 				}
 			}
-			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, col, meta, stmt.Table, colDef, resolvedUTName, nextDC, evalRowDefault)
+			var utPtr *persistedUserType
+			if isUserType {
+				utPtr = colUT
+			}
+			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, stmt.Table, colDef, mc, utPtr, resolvedUTName, nextDC, evalRowDefault)
 		}
 	}
 
@@ -6264,9 +6227,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			srcIDs  [][]byte
 			srcRows [][]collections.RowValue
 		)
-		if snapTx != nil {
+		if snapReadTx != nil {
 			var extErr error
-			srcIDs, srcRows, extErr = extractRowSchemaValuesFromTx(ctx, col, snapTx, nil, stmt.Table, meta)
+			srcIDs, srcRows, extErr = extractRowSchemaValuesFromTx(ctx, col, snapReadTx, nil, stmt.Table, meta)
 			if extErr != nil {
 				return extErr
 			}
@@ -6442,6 +6405,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	swapSpec := collections.CollectionSwapSpec{
 		Target:                         stmt.Table,
 		Replacement:                    tempName,
+		ExpectedTargetFreshness:        &targetFreshness,
 		ExpectedReplacementIncarnation: tempInc,
 		ReplacementLease:               tempLease,
 		ClearReplacementRLSIncarnation: tempInc,
@@ -6533,17 +6497,105 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, nil, col, meta, table, ColumnDef{Name: colName}, "", meta.Options.DocumentConstraints, nil)
+	targetFreshness, err := mgr.CaptureCollectionFreshness(table)
+	if err != nil {
+		return err
+	}
+	snapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapTx.Abort() }()
+	if err := snapTx.AuthorizeRLSBypassForCollection(ctx, table); err != nil {
+		return err
+	}
+	snapReadTx := snapTx
+	if _, gErr := snapTx.Get(table, []byte{0}); gErr != nil {
+		if errors.Is(gErr, collections.ErrTxnUnsupportedSchema) {
+			snapReadTx = nil
+		} else {
+			return gErr
+		}
+	}
+	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, table, ColumnDef{Name: colName, Nullable: true}, mappedSQLColumnType{}, nil, "", meta.Options.DocumentConstraints, nil)
+}
+
+func extractExistingDocFieldForAlter(
+	format collections.DocumentFormat,
+	mat *collections.StoredDocumentJSONMaterializer,
+	rawDoc []byte,
+	colName string,
+) (val query.Value, exists bool, envDoc []byte, err error) {
+	doc := rawDoc
+	docFmt := format
+	if format == collections.DocumentFormatTemplateV1 {
+		if mat != nil {
+			env, envErr := mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+			if envErr != nil {
+				return query.Value{}, false, nil, envErr
+			}
+			envDoc = env
+			doc = env
+		} else if !collections.IsStagedTemplateV1Envelope(rawDoc) {
+			docFmt = collections.DocumentFormatJSON
+		}
+	}
+	var out [1]query.Value
+	if err := extractDocFieldsWithoutColForTx(docFmt, doc, []string{colName}, nil, out[:]); err != nil {
+		return query.Value{}, false, envDoc, err
+	}
+	if out[0].Kind == query.KindMissing {
+		return query.Value{}, false, envDoc, nil
+	}
+	return out[0], true, envDoc, nil
+}
+
+func validateExistingAlterDocFieldValue(
+	ctx context.Context,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	val query.Value,
+) error {
+	if val.IsNullOrMissing() {
+		if !colDef.Nullable {
+			return &SQLStateError{
+				Code:    "23502",
+				Message: fmt.Sprintf("column %q contains null values", colDef.Name),
+			}
+		}
+		if colUT != nil && colUT.Kind == UserTypeDomain {
+			if _, err := evalUserTypeCastValueContext(ctx, query.NullValue(), colUT); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if colUT != nil {
+		if _, err := evalUserTypeCastValueContext(ctx, val, colUT); err != nil {
+			return err
+		}
+	}
+	if mc.rowType != "" && (colUT == nil || colUT.Kind != UserTypeDomain) {
+		if _, err := queryValueToRowValue(val, mc.rowType); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	snapTx *collections.Transaction,
+	snapReadTx *collections.Transaction,
+	targetFreshness *collections.CollectionFreshnessToken,
 	col *collections.Collection,
 	meta collections.CollectionMeta,
 	table string,
 	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
 	resolvedUTName string,
 	nextDC *collections.DocumentConstraints,
 	evalDefault func() (query.Value, error),
@@ -6565,14 +6617,14 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		}
 	}
 
-	// Read all existing documents from snapTx (when available) so the swap
+	// Read all existing documents from snapReadTx (when available) so the swap
 	// validates freshness against the exact copied snapshot, preserving raw
 	// payloads losslessly across all formats: BSON/JSON bytes are copied
 	// bit-for-bit, and template-v1 stored documents are re-enveloped as
 	// self-contained TD1I+TD1H with their template definitions.
 	var srcRecs []collections.DocumentRecord
-	if snapTx != nil {
-		if _, sErr := snapTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+	if snapReadTx != nil {
+		if _, sErr := snapReadTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -6620,6 +6672,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		defer func() { _ = mat.Close() }()
 	}
 
+	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil
 	savedIDs := make([][]byte, len(srcRecs))
 	savedDocs := make([][]byte, len(srcRecs))
 	for i, src := range srcRecs {
@@ -6628,19 +6681,45 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		var (
 			rowHasDefault bool
 			rowDefaultVal query.Value
+			existingFound bool
+			envDoc        []byte
 		)
-		if evalDefault != nil {
-			dv, evalErr := evalDefault()
-			if evalErr != nil {
-				return evalErr
+		if needCheckExisting {
+			exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName)
+			if exErr != nil {
+				return exErr
 			}
-			if !dv.IsNullOrMissing() {
-				rowHasDefault = true
-				rowDefaultVal = dv
+			existingFound = exists
+			envDoc = env
+			if exists {
+				if err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal); err != nil {
+					return err
+				}
+			} else if evalDefault != nil {
+				dv, evalErr := evalDefault()
+				if evalErr != nil {
+					return evalErr
+				}
+				if !dv.IsNullOrMissing() {
+					rowHasDefault = true
+					rowDefaultVal = dv
+				}
+			} else {
+				if colUT != nil && colUT.Kind == UserTypeDomain {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
+						return dErr
+					}
+				}
+				if !colDef.Nullable {
+					if colDef.AutoIncrement {
+						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+					}
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+				}
 			}
 		}
 		if mat != nil {
-			if rowHasDefault {
+			if rowHasDefault && !existingFound {
 				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
 					Kind: updateOpSet,
 					Path: colName,
@@ -6654,21 +6733,29 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 					return pErr
 				}
 				if !changed {
-					var envErr error
-					patched, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-					if envErr != nil {
-						return envErr
+					if len(envDoc) > 0 {
+						patched = envDoc
+					} else {
+						var envErr error
+						patched, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+						if envErr != nil {
+							return envErr
+						}
 					}
 				}
 				rawDoc = patched
 			} else {
-				var envErr error
-				rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-				if envErr != nil {
-					return envErr
+				if len(envDoc) > 0 {
+					rawDoc = envDoc
+				} else {
+					var envErr error
+					rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+					if envErr != nil {
+						return envErr
+					}
 				}
 			}
-		} else if rowHasDefault && format == collections.DocumentFormatJSON {
+		} else if rowHasDefault && !existingFound && format == collections.DocumentFormatJSON {
 			encodedJSONDefault, jErr := marshalJSONValueRaw(queryValueToGo(rowDefaultVal))
 			if jErr != nil {
 				return jErr
@@ -6678,7 +6765,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 				return pErr
 			}
 			rawDoc = patched
-		} else if rowHasDefault && format == collections.DocumentFormatBSON {
+		} else if rowHasDefault && !existingFound && format == collections.DocumentFormatBSON {
 			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: queryValueToGo(rowDefaultVal)}})
 			if bErr != nil {
 				return bErr
@@ -6789,6 +6876,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	swapSpec := collections.CollectionSwapSpec{
 		Target:                         table,
 		Replacement:                    tempName,
+		ExpectedTargetFreshness:        targetFreshness,
 		ExpectedReplacementIncarnation: tempInc,
 		ReplacementLease:               tempLease,
 		ClearReplacementRLSIncarnation: tempInc,
@@ -6822,19 +6910,7 @@ func publishAutocommitAlterSwapWithUserType(
 	swapSpec collections.CollectionSwapSpec,
 ) error {
 	if snapTx == nil {
-		// Legacy fallback (e.g. template-v1 on legacy manager where multi-doc
-		// transactions are unsupported): swap directly, then persist binding
-		// without holding reservedTypesCollection lock twice.
-		if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{swapSpec}); err != nil {
-			if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-			}
-			return err
-		}
-		if resolvedUTName != "" && colDef != nil {
-			return addTableColumnUserType(ctx, mgr, table, *colDef)
-		}
-		return nil
+		return fmt.Errorf("treedb/sql: missing atomic publication transaction for ALTER TABLE %q", table)
 	}
 
 	if resolvedUTName == "" {

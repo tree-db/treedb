@@ -78,7 +78,10 @@ func (tok *CollectionFreshnessToken) checkLegacyCatalog(db *backenddb.DB, snap *
 	if err != nil {
 		return err
 	}
-	if liveInc == 0 || liveInc != tok.incarnation {
+	if liveInc == 0 {
+		liveInc = 1
+	}
+	if liveInc != tok.incarnation {
 		return ErrTxnConflict
 	}
 	if cat.rootID(cat.primaryRootName) != tok.legacyPrimaryRoot {
@@ -104,6 +107,7 @@ type CollectionSwapSpec struct {
 	Backup                         string
 	AllowTargetIdentityOnly        bool
 	TargetWritesIncorporated       bool
+	ExpectedTargetFreshness        *CollectionFreshnessToken
 	ExpectedReplacementIncarnation uint64
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
 	ReplacementLease               *PrivateStagingLease
@@ -133,6 +137,9 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 		return CollectionFreshnessToken{}, ErrCollectionNotFound
 	}
 	if m.nativeJSON != nil {
+		if err := m.nativeJSON.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			return CollectionFreshnessToken{}, err
+		}
 		read, err := m.nativeJSON.captureWithPrivateLease(name, lease)
 		if err != nil {
 			if errors.Is(err, tree.ErrKeyNotFound) {
@@ -160,6 +167,13 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 	}
 	if m.db == nil {
 		return CollectionFreshnessToken{}, errCollectionDBNil
+	}
+	coord := collectionSchemaCoordinatorForDBCollection(m.db, name)
+	for _, domain := range collectRetiringDomainsForCollection(m, coord, name) {
+		domain.waitIndexedAsyncFlush()
+		if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+			return CollectionFreshnessToken{}, err
+		}
 	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
@@ -925,10 +939,10 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 				}
 				return SwapCollectionsResult{Published: true}, nil
 			}
-			if preTarget == nil && i < len(expectations) && expectations[i].active {
+			if preTarget == nil && ((i < len(expectations) && expectations[i].active) || (spec.ExpectedTargetFreshness != nil && spec.ExpectedTargetFreshness.active)) {
 				return SwapCollectionsResult{}, ErrTxnConflict
 			}
-			if preRepl == nil && i < len(replExpectations) && replExpectations[i].active {
+			if preRepl == nil && ((i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 || (spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active)) {
 				return SwapCollectionsResult{}, ErrTxnConflict
 			}
 			return SwapCollectionsResult{}, ErrCollectionNotFound
@@ -1278,7 +1292,7 @@ func loadAndBuildLegacySwapEntries(
 			if isReplay {
 				return nil, nil, nil, true, nil
 			}
-			if targetCat == nil && i < len(expectations) && expectations[i].active {
+			if targetCat == nil && ((i < len(expectations) && expectations[i].active) || (spec.ExpectedTargetFreshness != nil && spec.ExpectedTargetFreshness.active)) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			if replCat == nil && ((i < len(replExpectations) && replExpectations[i].active) || spec.ExpectedReplacementIncarnation != 0 || (spec.ExpectedReplacementFreshness != nil && spec.ExpectedReplacementFreshness.active)) {
@@ -1288,6 +1302,11 @@ func loadAndBuildLegacySwapEntries(
 		}
 		if i < len(expectations) && expectations[i].active {
 			if err := expectations[i].checkLegacyCatalog(m, spec.Target, snap, targetCat); err != nil {
+				return nil, nil, nil, false, err
+			}
+		}
+		if spec.ExpectedTargetFreshness != nil && spec.ExpectedTargetFreshness.active {
+			if err := spec.ExpectedTargetFreshness.checkLegacyCatalog(m.db, snap, spec.Target, targetCat); err != nil {
 				return nil, nil, nil, false, err
 			}
 		}
@@ -1915,10 +1934,15 @@ func prepareNativeSwapInputsAndEffects(
 	for i, spec := range swaps {
 		target, targetFound := base.names.Get(spec.Target)
 		if !targetFound || target == nil {
-			if i < len(expectations) && expectations[i].active {
+			if (i < len(expectations) && expectations[i].active) || (spec.ExpectedTargetFreshness != nil && spec.ExpectedTargetFreshness.active) {
 				return nil, nil, nil, false, ErrTxnConflict
 			}
 			return nil, nil, nil, false, ErrCollectionNotFound
+		}
+		if spec.ExpectedTargetFreshness != nil && spec.ExpectedTargetFreshness.active {
+			if err := spec.ExpectedTargetFreshness.checkNativeCollection(db, target); err != nil {
+				return nil, nil, nil, false, err
+			}
 		}
 		if i < len(expectations) && expectations[i].active {
 			if err := expectations[i].checkNativeCollection(target); err != nil {

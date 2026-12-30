@@ -1062,6 +1062,121 @@ func TestSQLTxnDDL_AlterAddColumnDomainDefault_VolatileAndNotNull(t *testing.T) 
 	if !bytes.Contains([]byte(showPostDDL), []byte("bin_def_dom")) {
 		t.Fatalf("post-commit SHOW CREATE TABLE lost domain binding: %s", showPostDDL)
 	}
+
+	// 7. Existing undeclared document fields must be preserved (not overwritten
+	//    with default) and validated against domain CHECK constraints in BOTH
+	//    autocommit and explicit-transaction ALTER TABLE ADD COLUMN.
+	if _, err := db.Exec(`CREATE DOMAIN pos_def7 AS INT DEFAULT 7 NOT NULL CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN pos_def7: %v", err)
+	}
+	for _, mode := range []string{"autocommit", "tx"} {
+		tbl := "doc_preserve_" + mode
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("%s CREATE TABLE: %v", mode, err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatalf("%s OpenCollection: %v", mode, err)
+		}
+		// Row 1 already has undeclared qty=42; row 2 is missing qty.
+		if _, err := col.Insert([]byte("p1"), []byte(`{"id":1,"qty":42}`)); err != nil {
+			t.Fatalf("%s Insert p1: %v", mode, err)
+		}
+		if _, err := col.Insert([]byte("p2"), []byte(`{"id":2}`)); err != nil {
+			t.Fatalf("%s Insert p2: %v", mode, err)
+		}
+		if mode == "autocommit" {
+			if _, err := db.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN qty pos_def7`); err != nil {
+				t.Fatalf("%s ALTER ADD COLUMN qty pos_def7: %v", mode, err)
+			}
+		} else {
+			txP, err := db.Begin()
+			if err != nil {
+				t.Fatalf("%s Begin: %v", mode, err)
+			}
+			if _, err := txP.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN qty pos_def7`); err != nil {
+				_ = txP.Rollback()
+				t.Fatalf("%s tx ALTER ADD COLUMN qty pos_def7: %v", mode, err)
+			}
+			if err := txP.Commit(); err != nil {
+				t.Fatalf("%s Commit: %v", mode, err)
+			}
+		}
+		var q1, q2 int64
+		if err := db.QueryRow(`SELECT qty FROM ` + tbl + ` WHERE id = 1`).Scan(&q1); err != nil || q1 != 42 {
+			t.Fatalf("%s row 1 existing qty = (%d, %v), want 42 (must not overwrite with default 7)", mode, q1, err)
+		}
+		if err := db.QueryRow(`SELECT qty FROM ` + tbl + ` WHERE id = 2`).Scan(&q2); err != nil || q2 != 7 {
+			t.Fatalf("%s row 2 missing qty = (%d, %v), want 7", mode, q2, err)
+		}
+
+		// Incompatible existing value (-5 violates CHECK (VALUE > 0)) must fail.
+		badTbl := "doc_bad_existing_" + mode
+		if _, err := db.Exec(`CREATE TABLE ` + badTbl + ` (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("%s CREATE badTbl: %v", mode, err)
+		}
+		badCol, err := mgr.OpenCollection(badTbl)
+		if err != nil {
+			t.Fatalf("%s OpenCollection badTbl: %v", mode, err)
+		}
+		if _, err := badCol.Insert([]byte("b1"), []byte(`{"id":1,"qty":-5}`)); err != nil {
+			t.Fatalf("%s Insert bad b1: %v", mode, err)
+		}
+		if mode == "autocommit" {
+			if _, err := db.Exec(`ALTER TABLE ` + badTbl + ` ADD COLUMN qty pos_def7`); err == nil {
+				t.Fatalf("%s expected ALTER to reject existing qty=-5 violating CHECK", mode)
+			}
+		} else {
+			txB, err := db.Begin()
+			if err != nil {
+				t.Fatalf("%s Begin bad: %v", mode, err)
+			}
+			_, aErr := txB.Exec(`ALTER TABLE ` + badTbl + ` ADD COLUMN qty pos_def7`)
+			_ = txB.Rollback()
+			if aErr == nil {
+				t.Fatalf("%s expected tx ALTER to reject existing qty=-5 violating CHECK", mode)
+			}
+		}
+	}
+
+	// 8. Authorized RLS AllowBypass ADD COLUMN must work inside an explicit
+	//    transaction as well as autocommit, while unauthorized callers fail.
+	if _, err := db.Exec(`CREATE TABLE rls_tx_alter (id INT, tenant_id TEXT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE rls_tx_alter: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO rls_tx_alter (id, tenant_id, val) VALUES (1, 't1', 'v1'), (2, 't2', 'v2')`); err != nil {
+		t.Fatalf("INSERT rls_tx_alter: %v", err)
+	}
+	mgr.SetCollectionRLSPolicy("rls_tx_alter", collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	bypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1", SubjectID: "admin", AllowBypass: true})
+	noBypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1", SubjectID: "user"})
+	txDeny, err := db.BeginTx(noBypassCtx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx noBypass: %v", err)
+	}
+	if _, err := txDeny.ExecContext(noBypassCtx, `ALTER TABLE rls_tx_alter ADD COLUMN extra TEXT`); err == nil {
+		_ = txDeny.Rollback()
+		t.Fatalf("expected tx ALTER on RLS table without AllowBypass to fail")
+	}
+	_ = txDeny.Rollback()
+	txAllow, err := db.BeginTx(bypassCtx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx allowBypass: %v", err)
+	}
+	if _, err := txAllow.ExecContext(bypassCtx, `ALTER TABLE rls_tx_alter ADD COLUMN extra pos_def7`); err != nil {
+		_ = txAllow.Rollback()
+		t.Fatalf("tx ALTER on RLS table with AllowBypass failed: %v", err)
+	}
+	if err := txAllow.Commit(); err != nil {
+		t.Fatalf("Commit txAllow: %v", err)
+	}
+	var gotT1, gotT2 int64
+	if err := db.QueryRowContext(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"}), `SELECT extra FROM rls_tx_alter WHERE id = 1`).Scan(&gotT1); err != nil || gotT1 != 7 {
+		t.Fatalf("tenant t1 extra = (%d, %v), want 7", gotT1, err)
+	}
+	if err := db.QueryRowContext(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t2"}), `SELECT extra FROM rls_tx_alter WHERE id = 2`).Scan(&gotT2); err != nil || gotT2 != 7 {
+		t.Fatalf("tenant t2 extra = (%d, %v), want 7", gotT2, err)
+	}
 }
 
 func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {

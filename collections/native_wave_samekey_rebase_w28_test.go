@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -922,6 +923,120 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 	w28CopyDirSkipLock(t, dir, crashDir)
 	w28ReopenAndCheckBalances(t, crashDir, "accounts", map[string]int64{"acct-1": wantAcct})
 	w28ReopenAndCheckBalances(t, crashDir, "transfers", wantTransfers)
+}
+
+func TestNativeWaveSameKeyRebase_SharedMutableOutputBufferDoesNotClobber(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pubDB, mgr, col := openTxnELRTestDBAt(t, dir, "accounts", true)
+	const (
+		initialAcct1 = int64(100)
+		initialAcct2 = int64(200)
+		deltaAcct1   = int64(1)
+		deltaAcct2   = int64(10)
+		workers      = 16
+	)
+	elrMustSeedBalance(t, mgr, "accounts", "acct-1", initialAcct1)
+	elrMustSeedBalance(t, mgr, "accounts", "acct-2", initialAcct2)
+
+	before := pubDB.Stats()
+	beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
+	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
+
+	// StageReadCommittedRebase (!readOnly) allows callbacks to reuse a mutable
+	// scratch output buffer across calls. RebaseWavePoint must clone newDoc
+	// before retaining it in trialWorkingDocs/memberRebasedDocs so key 2's
+	// write never clobbers key 1's published doc or WAL payload.
+	txns := make([]*Transaction, workers)
+	for i := 0; i < workers; i++ {
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin tx %d: %v", i, err)
+		}
+		scratch := make([]byte, 0, 128)
+		makeFn := func(tag string, delta int64) TxnReadCommittedRebaseFunc {
+			return func(doc []byte) ([]byte, bool, error) {
+				var a elrAccount
+				if err := json.Unmarshal(doc, &a); err != nil {
+					return nil, false, err
+				}
+				// Always overwrite the exact same backing array from index 0.
+				scratch = scratch[:0]
+				scratch = append(scratch, `{"balance":`...)
+				scratch = strconv.AppendInt(scratch, a.Balance+delta, 10)
+				scratch = append(scratch, `,"tag":"`...)
+				scratch = append(scratch, tag...)
+				scratch = append(scratch, `"}`...)
+				return scratch, true, nil
+			}
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-1"), makeFn("k1", deltaAcct1)); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage acct-1 tx %d: %v", i, err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-2"), makeFn("k2-longer", deltaAcct2)); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage acct-2 tx %d: %v", i, err)
+		}
+		txns[i] = tx
+	}
+
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs[idx] = txns[idx].Commit(ctx)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("tx %d commit failed: %v", i, err)
+		}
+	}
+
+	wantAcct1 := initialAcct1 + workers*deltaAcct1
+	wantAcct2 := initialAcct2 + workers*deltaAcct2
+	doc1, err := col.Get([]byte("acct-1"))
+	if err != nil {
+		t.Fatalf("get acct-1: err=%v", err)
+	}
+	doc2, err := col.Get([]byte("acct-2"))
+	if err != nil {
+		t.Fatalf("get acct-2: err=%v", err)
+	}
+	if !strings.Contains(string(doc1), `"tag":"k1"`) {
+		t.Fatalf("acct-1 doc clobbered: %s", string(doc1))
+	}
+	if !strings.Contains(string(doc2), `"tag":"k2-longer"`) {
+		t.Fatalf("acct-2 doc clobbered: %s", string(doc2))
+	}
+	if got := elrDecodeBalance(t, doc1); got != wantAcct1 {
+		t.Fatalf("acct-1 balance=%d, want %d (doc=%s)", got, wantAcct1, string(doc1))
+	}
+	if got := elrDecodeBalance(t, doc2); got != wantAcct2 {
+		t.Fatalf("acct-2 balance=%d, want %d (doc=%s)", got, wantAcct2, string(doc2))
+	}
+
+	after := pubDB.Stats()
+	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+	t.Logf("shared mutable output buffer wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	if groupsDelta == 0 || coalescedDelta == 0 {
+		t.Fatalf("expected shared-buffer rebase wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	}
+
+	crashDir := t.TempDir()
+	w28CopyDirSkipLock(t, dir, crashDir)
+	w28ReopenAndCheckBalances(t, crashDir, "accounts", map[string]int64{
+		"acct-1": wantAcct1,
+		"acct-2": wantAcct2,
+	})
 }
 
 func runBenchmarkHotKeyRebaseC32(b *testing.B, opts treedb.Options) {

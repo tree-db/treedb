@@ -2648,7 +2648,7 @@ func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workin
 	if !changed || len(newDoc) == 0 {
 		return nil, false, nil
 	}
-	if byteSlicesAlias(newDoc, workingDoc) {
+	if !e.readOnly || byteSlicesAlias(newDoc, workingDoc) {
 		newDoc = cloneTxnDocumentBytes(newDoc)
 	}
 	switch normalizedDocumentFormat(bm.docFormat) {

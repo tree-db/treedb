@@ -10579,3 +10579,279 @@ func TestCachedRangeReaderAt_BaseOnlyPrimaryDigestFallbackWhenVerifiedMirrorUnav
 		}
 	})
 }
+
+func TestMirrorSnapshot_FailoverDestinationUsesPrimaryOnlyProvenance(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dbInst, err := treedb.Open(treedb.Options{Dir: srcDir})
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	batch := dbInst.NewBatch()
+	for i := 0; i < 32; i++ {
+		val := make([]byte, 1024)
+		for off := 0; off < len(val); off += 32 {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("mirror-prov-%d-%d", i, off)))
+			copy(val[off:], sum[:])
+		}
+		if err := batch.Set([]byte(fmt.Sprintf("mp-%03d", i)), val); err != nil {
+			_ = batch.Close()
+			_ = dbInst.Close()
+			t.Fatalf("batch.Set: %v", err)
+		}
+	}
+	if err := batch.WriteSync(); err != nil {
+		_ = batch.Close()
+		_ = dbInst.Close()
+		t.Fatalf("batch.WriteSync: %v", err)
+	}
+	_ = batch.Close()
+
+	src := newPrefixedETagFaultBackend("src")
+	const prefix = "mirror-prov"
+	srcManifest, err := PublishSnapshot(ctx, dbInst, srcDir, src, prefix, PublishOptions{
+		SnapshotID: "snap-mirror-prov",
+		BlockSize:  4 << 10,
+	})
+	if err != nil {
+		_ = dbInst.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	_ = dbInst.Close()
+
+	// Seed dst.fallback with the objects (under "fallback-" ETags) while dst.primary
+	// is EMPTY, with FallbackOnNotFound: true. MirrorSnapshot MUST check dst.primary
+	// only (withPrimaryOnlyReads), copy objects into dst.primary, and record
+	// "primary-" ETags in the destination manifest!
+	dstPrimary := newPrefixedETagFaultBackend("primary")
+	dstFallback := newPrefixedETagFaultBackend("fallback")
+	if _, _, err := MirrorSnapshot(ctx, src, dstFallback, prefix, MirrorOptions{}); err != nil {
+		t.Fatalf("seed dstFallback: %v", err)
+	}
+	dstFB, err := NewFailoverBackend(dstPrimary, dstFallback, FailoverOptions{
+		FallbackOnNotFound: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	mirroredManifest, stats, err := MirrorSnapshot(ctx, src, dstFB, prefix, MirrorOptions{
+		VerifyDestination: true,
+	})
+	if err != nil {
+		t.Fatalf("MirrorSnapshot into failover dst: %v", err)
+	}
+	if stats.ObjectsCopied == 0 {
+		t.Fatalf("expected objects to be copied to empty dst.primary (not skipped via dst.fallback): stats=%+v", stats)
+	}
+	if len(mirroredManifest.RemoteSegments) != len(srcManifest.RemoteSegments) || len(mirroredManifest.RemoteSegments) == 0 {
+		t.Fatalf("unexpected RemoteSegments: %+v", mirroredManifest.RemoteSegments)
+	}
+	for _, seg := range mirroredManifest.RemoteSegments {
+		if !strings.Contains(seg.ETag, "primary-") {
+			t.Fatalf("segment %q ETag=%q does not have dst.primary provenance", seg.Path, seg.ETag)
+		}
+	}
+
+	// Opening the mirrored snapshot against dstFB reads cleanly from dst.primary!
+	h, err := OpenRemoteBackend(ctx, t.TempDir(), dstFB, prefix, OpenOptions{BlockSize: 4 << 10})
+	if err != nil {
+		t.Fatalf("OpenRemoteBackend after MirrorSnapshot: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	for _, rd := range h.Readers {
+		if _, err := rd.ReadAt(make([]byte, min(int64(32), rd.Size())), 0); err != nil {
+			t.Fatalf("ReadAt %q: %v", rd.Key(), err)
+		}
+	}
+}
+
+func TestFailoverBackend_Review6554455269EdgeCases(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*29 + 5) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	// 1. PRRT_kwDOWSOVKs7KSis-: pinned HTTP primary omits ETag (rangehttp.ErrMissingETag) ->
+	//    routes to verified mirror without tripping primary's circuit or reusing primary's pin.
+	t.Run("missing_etag_on_pinned_primary_routes_to_mirror", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Return HTTP 206 with valid Content-Range but omit ETag header.
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(want)) {
+					if end >= int64(len(want)) {
+						end = int64(len(want)) - 1
+					}
+					slice := want[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(want)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		primary := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		mirror := &customETagVerifiedBackend{data: want, etag: `"mirror-strong-v1"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: false,
+			FailureThreshold:   1,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-pinned-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with missing-ETag primary: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if st := fb.Stats(); st.CircuitOpen || st.PrimaryErrors != 0 || st.FallbackReads == 0 {
+			t.Fatalf("unexpected failover stats: %+v", st)
+		}
+		resp, err := fb.GetRangeVerified(ctx, "seg.log", 0, 32, int64(len(want)), `"primary-pinned-v1"`)
+		if err != nil || !bytes.Equal(resp.Data, want[:32]) {
+			t.Fatalf("GetRangeVerified missing-ETag primary: data=%d err=%v", len(resp.Data), err)
+		}
+	})
+
+	// 2. PRRT_kwDOWSOVKs7KSitI: explicit errPrimaryDeferredToMirror routes to mirror even
+	//    with FallbackOnNotFound: false on a fresh unlatched pinned reader!
+	t.Run("deferred_primary_routes_to_mirror_when_fallback_on_not_found_false", func(t *testing.T) {
+		// Primary advertises RoutedVerifiedRangeBackend (so hasVerifier=true and allowRaw=false
+		// on a pinned reader) but declines with ErrUnsupported -> returns errPrimaryDeferredToMirror!
+		primary := &routedVerifiedThenUnsupportedBackend{data: want, failOffset: 0}
+		mirror := &customETagVerifiedBackend{data: want, etag: `"mirror-strong-v1"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: false,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"pinned-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt deferred primary FallbackOnNotFound=false: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if mirror.verifiedCalls.Load() == 0 {
+			t.Fatalf("expected mirror to serve deferred primary read")
+		}
+	})
+
+	// 3. PRRT_kwDOWSOVKs7KSitO: base-only primary defers to HTTP mirror that ignores Range
+	//    (HTTP 200 -> ErrRangeIgnored) -> retries deferred primary's full SHA-256 digest path!
+	t.Run("deferred_primary_retries_when_mirror_returns_range_ignored", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", `"mirror-200"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(want)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(want)
+		}))
+		defer srv.Close()
+
+		primary := &countingGatedBaseBackend{data: want, etag: `"primary-base-v1"`}
+		mirror := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-base-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with Range-ignoring mirror: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("expected deferred primary digest retry (calls=%d, want 1)", primary.rangeCalls.Load())
+		}
+	})
+
+	// 4. PRRT_kwDOWSOVKs7KSitT: canceling caller ctx during deferred primary digest retry
+	//    returns context.Canceled instead of masking it with the earlier mirror error!
+	t.Run("caller_cancel_during_deferred_primary_retry_returns_canceled", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{
+			data:          want,
+			etag:          `"primary-base-v1"`,
+			firstRangeHit: make(chan struct{}),
+			releaseRange:  make(chan struct{}),
+		}
+		mirror := &customETagVerifiedBackend{
+			data:     want,
+			etag:     `"mirror-v1"`,
+			rangeErr: errors.New("mirror outage"),
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		readCtx, cancel := context.WithCancel(ctx)
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-base-v1"`,
+			Context:   readCtx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, rerr := r.ReadAt(make([]byte, 32), 0)
+			errCh <- rerr
+		}()
+
+		<-primary.firstRangeHit
+		cancel()
+		close(primary.releaseRange)
+
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled deferred primary retry err=%v, want context.Canceled", err)
+		}
+	})
+}

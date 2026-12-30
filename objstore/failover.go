@@ -574,7 +574,7 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 		}
 	}()
 	resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
-	if errors.Is(err, rangehttp.ErrRangeIgnored) {
+	if errors.Is(err, rangehttp.ErrRangeIgnored) || errors.Is(err, rangehttp.ErrMissingETag) {
 		f.releaseProbe(isProbe)
 		probeHandled = true
 		return RangeResponse{}, f.fallback != nil, err
@@ -598,6 +598,13 @@ var (
 	errFailoverTryMirror       = errors.New("objstore: failover retry on mirror")
 	errPrimaryDeferredToMirror = fmt.Errorf("objstore: base-only primary deferred to verified mirror: %w", errors.ErrUnsupported)
 )
+
+func isGenuineStaleErr(err error) bool {
+	return errors.Is(err, ErrRemoteSnapshotStale) &&
+		!errors.Is(err, ErrNotFound) &&
+		!errors.Is(err, rangehttp.ErrRangeIgnored) &&
+		!errors.Is(err, rangehttp.ErrMissingETag)
+}
 
 type cachedFailoverReadResult struct {
 	data            []byte
@@ -1259,7 +1266,9 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		primaryAttempted = res.attempted
 		if !errors.Is(err, errFailoverTryMirror) {
 			allowMirrorOnUnsupported := errors.Is(err, errRepeatedFullVerifyUnsupported) ||
+				errors.Is(err, errPrimaryDeferredToMirror) ||
 				errors.Is(err, rangehttp.ErrRangeIgnored) ||
+				errors.Is(err, rangehttp.ErrMissingETag) ||
 				(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched))
 			if !(allowMirrorOnUnsupported && f.fallback != nil) {
 				if err == nil && res.attempted {
@@ -1285,7 +1294,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		f.fallbackReads.Add(1)
 	}
 	res.attempted = primaryAttempted || res.attempted
-	if err != nil && primaryDeferredToMirror && ctx.Err() == nil && !(errors.Is(err, ErrRemoteSnapshotStale) && !errors.Is(err, ErrNotFound)) {
+	if err != nil && primaryDeferredToMirror && ctx.Err() == nil && !isGenuineStaleErr(err) {
 		// Preferred verified mirror is unavailable; fall back to the base-only
 		// primary's full SHA-256 digest verification path (preserving
 		// replica-local ETag pin checks and repeated-verification policy).
@@ -1300,7 +1309,10 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 				}
 				return pRes, nil
 			}
-			if errors.Is(pErr, errRepeatedFullVerifyUnsupported) || (errors.Is(pErr, ErrRemoteSnapshotStale) && !errors.Is(pErr, ErrNotFound)) {
+			if ctx.Err() != nil {
+				return pRes, ctx.Err()
+			}
+			if errors.Is(pErr, errRepeatedFullVerifyUnsupported) || isGenuineStaleErr(pErr) {
 				return pRes, pErr
 			}
 			res.attempted = pRes.attempted

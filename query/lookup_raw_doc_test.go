@@ -1125,7 +1125,8 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 	})
 
-	// 3. Staged indexed scan counts retained RawDoc bytes and staged tuples together.
+	// 3. Staged indexed scan and GroupBy stream via VisitRowsWithIndexes with one
+	//    shared atomic memory budget (executor residuals run before retention).
 	t.Run("staged_indexed_scan_combined_raw_and_staged_budget", func(t *testing.T) {
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    "ar_staged_budget",
@@ -1137,7 +1138,7 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
 			t.Fatalf("CreateIndex: %v", err)
 		}
-		var totalRawBytes int64
+		var singleDocBytes int64
 		for i := 0; i < 4; i++ {
 			keep := i < 2
 			rawDoc, err := bson.Marshal(bson.D{
@@ -1145,19 +1146,18 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 				{Key: "ord", Value: int64(4 - i)},
 				{Key: "keep", Value: keep},
 				{Key: "ts", Value: bson.DateTime(1700000000000)},
-				{Key: "pad", Value: strings.Repeat("P", 2048)},
+				{Key: "pad", Value: strings.Repeat("P", 4096)},
 			})
 			if err != nil {
 				t.Fatalf("marshal %d: %v", i, err)
 			}
-			totalRawBytes += int64(len(rawDoc))
+			singleDocBytes = int64(len(rawDoc))
 			if _, err := col.Insert([]byte(fmt.Sprintf("s%02d", i)), rawDoc); err != nil {
 				t.Fatalf("insert %d: %v", i, err)
 			}
 		}
 
-		// Project pad twice via PreProject so staged rows 0..1 exceed their own RawDocs
-		// while rows 2..3 (filtered out) still retain their RawDocs during row 1 staging.
+		// Project pad twice via PreProject so staged rows 0..1 + live visitor doc exceed tightBudget.
 		plan := query.QueryPlan{
 			CollectionName: "ar_staged_budget",
 			Filter: query.And(
@@ -1192,27 +1192,43 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if len(resUnbounded.Rows) != 2 {
 			t.Fatalf("unbounded rows = %d, want 2", len(resUnbounded.Rows))
 		}
-		// Combined peak must exceed totalRawBytes alone (because rows 0..1 staged tuples
-		// coexist with unread RawDocs for rows 2..3).
-		if resUnbounded.Stats.MemoryBytesUsed <= totalRawBytes {
-			t.Fatalf("MemoryBytesUsed = %d, want > totalRawBytes (%d)", resUnbounded.Stats.MemoryBytesUsed, totalRawBytes)
-		}
-		// Budget strictly above totalRawBytes alone (so collection scan passes) yet below
-		// combined peak must fail with ErrMemoryLimitExceeded.
-		midBudget := totalRawBytes + 512
-		if midBudget >= resUnbounded.Stats.MemoryBytesUsed {
-			t.Fatalf("unexpectedly small combined overhead: totalRaw=%d peak=%d", totalRawBytes, resUnbounded.Stats.MemoryBytesUsed)
-		}
+		// Budget strictly above 1 raw doc (~4.1KB), yet below 2 staged rows + live doc (~20KB).
 		cpTight, err := query.Compile(col, mgr, plan, query.QueryOptions{
 			NullSemantics:  query.NullSemanticsSQL,
-			MaxMemoryBytes: midBudget,
+			MaxMemoryBytes: singleDocBytes * 2,
 		})
 		if err != nil {
 			t.Fatalf("Compile tight: %v", err)
 		}
 		if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-			t.Fatalf("Execute tight (budget=%d, totalRaw=%d, peak=%d) err = %v, want ErrMemoryLimitExceeded",
-				midBudget, totalRawBytes, resUnbounded.Stats.MemoryBytesUsed, err)
+			t.Fatalf("Execute tight staged scan err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// Indexed GroupBy sharing one atomic budget with live visitor raw payloads:
+		// grouping by unique pad+ord across 4 rows exceeds singleDocBytes*2.
+		gbPlan := query.QueryPlan{
+			CollectionName: "ar_staged_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.IsNotNull(query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.ts.$date")))),
+			),
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{
+					{Name: "pad", Expr: query.Field("pad")},
+					{Name: "ord", Expr: query.Field("ord")},
+				},
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCount, Expr: query.Lit(query.Int64Value(1))}},
+			},
+		}
+		cpGB, err := query.Compile(col, mgr, gbPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: singleDocBytes + 1024,
+		})
+		if err != nil {
+			t.Fatalf("Compile tight GroupBy: %v", err)
+		}
+		if _, err := cpGB.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Execute tight indexed GroupBy err = %v, want ErrMemoryLimitExceeded", err)
 		}
 	})
 
@@ -1231,10 +1247,10 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		leftCol, _ := mgr.OpenCollection("ar_lk_left")
 		rightCol, _ := mgr.OpenCollection("ar_lk_right")
-		if _, err := rightCol.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk"}); err != nil {
+		if _, err := rightCol.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueBSONOrderedV2}); err != nil {
 			t.Fatalf("CreateIndex: %v", err)
 		}
-		lDoc, err := bson.Marshal(bson.D{{Key: "fk", Value: int64(1)}})
+		lDoc, err := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
 		if err != nil {
 			t.Fatalf("marshal left: %v", err)
 		}
@@ -1248,7 +1264,7 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 				tenant = "allow"
 			}
 			rDoc, err := bson.Marshal(bson.D{
-				{Key: "fk", Value: int64(1)},
+				{Key: "fk", Value: "k1"},
 				{Key: "tenant", Value: tenant},
 				{Key: "pad", Value: strings.Repeat("R", 4096)},
 			})
@@ -1297,8 +1313,38 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ordinary full-object lookup failed under sub-batch budget %d (totalForeignRaw=%d): %v", subBatchBudget, totalForeignRaw, err)
 		}
-		if len(resOrd.Rows) != 1 || resOrd.Rows[0].Values[1].AsString() != "allow" {
-			t.Fatalf("ordinary lookup rows = %+v, want 1 row for tenant=allow", resOrd.Rows)
+		if len(resOrd.Rows) != 1 || resOrd.Rows[0].Values[1].AsString() != "allow" || resOrd.Stats.IndexCandidates == 0 {
+			t.Fatalf("ordinary lookup rows = %+v (IndexCandidates=%d), want 1 row for tenant=allow via indexed lookup", resOrd.Rows, resOrd.Stats.IndexCandidates)
+		}
+
+		// Single-doc live visitor payload + RawBSONDocAs clone must share one budget:
+		// a single ~4.1KB foreign doc passes alone under 6KB, yet visitor live (~4.1KB)
+		// + cloned RawBSONDocAs (~4.1KB) exceeds 6KB and fails cleanly.
+		singleDocClonePlan := query.QueryPlan{
+			CollectionName: "ar_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"tenant"},
+				RawBSONDocAs:      "raw_bson",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "rb", Expr: query.Field("raw_bson")},
+			},
+		}
+		cpSingleClone, err := query.Compile(leftCol, mgr, singleDocClonePlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile single-doc clone lookup: %v", err)
+		}
+		if _, err := cpSingleClone.Execute(rlsCtx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("single-doc live visitor + RawBSONDocAs clone under 6KiB err = %v, want ErrMemoryLimitExceeded", err)
 		}
 
 		// With bypass (all 6 rows retained with RawDocAs+RawBSONDocAs), tight budget must fail cleanly.
@@ -1316,6 +1362,7 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			},
 			PostProject: []query.NamedExpr{
 				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "rb", Expr: query.Field("raw_bson")},
 			},
 		}
 		cpTight, err := query.Compile(leftCol, mgr, fullRetainPlan, query.QueryOptions{

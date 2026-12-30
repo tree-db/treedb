@@ -6415,8 +6415,28 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if err != nil {
 			t.Fatalf("compile rawBudgetPlan: %v", err)
 		}
-		if _, err := rawBudgetPlan.Execute(context.Background()); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-			t.Fatalf("indexed raw-doc scan over MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
+		// Broad index match with executor raw-doc residual rejecting every row streams
+		// via VisitRowsWithIndexes without exhausting MaxMemoryBytes.
+		if res0, err := rawBudgetPlan.Execute(context.Background()); err != nil || len(res0.Rows) != 0 {
+			t.Fatalf("filtered-out indexed raw-doc scan under 24KiB got (rows=%d, err=%v), want (0, nil)", len(res0.Rows), err)
+		}
+		// Retaining all 4 large rows (~64KiB) under 24KiB must still fail with ErrMemoryLimitExceeded.
+		rawRetainPlan, err := query.Compile(brbCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_raw_budget",
+			Filter: query.And(
+				query.Eq(query.Field("tag"), query.Lit(query.StringValue("big"))),
+				query.IsNotNull(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.id")))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "pad", Expr: query.Field("pad")},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 24 << 10})
+		if err != nil {
+			t.Fatalf("compile rawRetainPlan: %v", err)
+		}
+		if _, err := rawRetainPlan.Execute(context.Background()); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("retaining indexed raw-doc scan over MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
 		}
 
 		// Indexed foreign lookup needing raw BSON slot fits exact MaxScanDocs (no double read).
@@ -6538,7 +6558,7 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			sirmRawTotal += int64(len(raw))
 			_, _ = sirmCol.Insert([]byte(fmt.Sprintf("m%02d", i)), raw)
 		}
-		// Reject oversized raw batch in QueryRowsWithIndexes before fetching all docs.
+		// Reject oversized retained raw batch in QueryRowsWithIndexes.
 		if _, qErr := sirmCol.QueryRowsWithIndexes(context.Background(), collections.IndexedRowQueryRequest{
 			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
 			ProjectFields:  []string{"id"},
@@ -6547,10 +6567,43 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}); !errors.Is(qErr, collections.ErrIndexedRawDocBudgetExceeded) {
 			t.Fatalf("QueryRowsWithIndexes over MaxRawDocBytes err = %v, want ErrIndexedRawDocBudgetExceeded", qErr)
 		}
-		// SQL SELECT projecting pad twice alongside a raw-doc extraction fits rawTotal alone
-		// (~16.5KB) and fits output rows alone (~16.5KB for 2 rows) if checked separately,
-		// yet exceeds midBudget (~18KB) when retained RawDocs + buffered SQL output rows share
-		// one MaxMemoryBytes budget.
+		// ResidualFilter, Offset-only, and OrderBy+Offset+Limit must charge ONLY retained
+		// page RawDocs against MaxRawDocBytes (not filtered-out or out-of-page rows).
+		singleRowBudget := sirmRawTotal/4 + 256
+		if rFilt, fErr := sirmCol.QueryRowsWithIndexes(context.Background(), collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			ResidualFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{{Field: "id", Op: collections.IndexPartialOpEq, Value: int64(4)}},
+			},
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: singleRowBudget,
+		}); fErr != nil || len(rFilt.Rows) != 1 || len(rFilt.Rows[0].RawDoc) == 0 {
+			t.Fatalf("QueryRowsWithIndexes ResidualFilter under 1-row budget got (rows=%d, err=%v), want 1 row with RawDoc", len(rFilt.Rows), fErr)
+		}
+		if rOff, oErr := sirmCol.QueryRowsWithIndexes(context.Background(), collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			Offset:         2,
+			Limit:          1,
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: singleRowBudget,
+		}); oErr != nil || len(rOff.Rows) != 1 || len(rOff.Rows[0].RawDoc) == 0 {
+			t.Fatalf("QueryRowsWithIndexes Offset+Limit under 1-row budget got (rows=%d, err=%v), want 1 row with RawDoc", len(rOff.Rows), oErr)
+		}
+		if rOrd, ordErr := sirmCol.QueryRowsWithIndexes(context.Background(), collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			OrderBy:        []collections.SortSpec{{Field: "id", Desc: true}},
+			Offset:         1,
+			Limit:          1,
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: singleRowBudget,
+		}); ordErr != nil || len(rOrd.Rows) != 1 || len(rOrd.Rows[0].RawDoc) == 0 || rOrd.Rows[0].Values[0].Int64 != 3 {
+			t.Fatalf("QueryRowsWithIndexes OrderBy+Offset+Limit under 1-row budget got (rows=%+v, err=%v), want id=3 with RawDoc", rOrd.Rows, ordErr)
+		}
+		// SQL SELECT projecting pad twice alongside a raw-doc extraction exceeds budget
+		// when output rows + live visitor raw doc share one MaxMemoryBytes budget.
 		sirmMidBudget := sirmRawTotal + 1024
 		sirmTightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(sirmMidBudget))
 		defer func() { _ = sirmTightDB.Close() }()

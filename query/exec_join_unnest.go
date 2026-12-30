@@ -1007,12 +1007,20 @@ func (cp *CompiledPlan) applyLookup(
 			}
 			includeRawDoc := needFullObj || needAnyRaw
 			var maxSingleRawBytes int64
-			if includeRawDoc && maxMem > 0 {
+			var chargeLiveRaw func(int64) error
+			if maxMem > 0 {
 				rem := maxMem - memUsed
 				if rem <= 0 {
 					return nil, ErrMemoryLimitExceeded
 				}
 				maxSingleRawBytes = rem
+				chargeLiveRaw = func(delta int64) error {
+					memUsed += delta
+					if delta > 0 {
+						return checkForeignMem()
+					}
+					return nil
+				}
 			}
 			diag, err := foreignView.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{
@@ -1022,9 +1030,10 @@ func (cp *CompiledPlan) applyLookup(
 						Values:    batchVals,
 					},
 				},
-				ProjectFields:  reqFields,
-				IncludeRawDoc:  includeRawDoc,
-				MaxRawDocBytes: maxSingleRawBytes,
+				ProjectFields:      reqFields,
+				IncludeRawDoc:      includeRawDoc,
+				MaxRawDocBytes:     maxSingleRawBytes,
+				ChargeLiveRawBytes: chargeLiveRaw,
 			}, func(r collections.IndexedRowResult) (bool, error) {
 				stats.PrimaryDocsRead++
 				if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {

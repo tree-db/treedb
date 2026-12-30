@@ -6577,8 +6577,104 @@ func validateExistingAlterDocFieldValue(
 		}
 	}
 	if mc.rowType != "" && (colUT == nil || colUT.Kind != UserTypeDomain) {
-		if _, err := queryValueToRowValue(val, mc.rowType); err != nil {
-			return err
+		rowCol := collections.RowColumnDef{
+			Name:             colDef.Name,
+			Type:             mc.rowType,
+			DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+			FoldName:         colDef.foldName,
+			Nullable:         colDef.Nullable,
+			AutoIncrement:    colDef.AutoIncrement,
+			ArrayElementType: mc.arrayElemType,
+		}
+		switch rowCol.Type {
+		case collections.RowColInt64:
+			switch val.Kind {
+			case query.KindInt64:
+				if err := checkDocIntWidthBounds(rowCol, val.I64); err != nil {
+					return err
+				}
+			case query.KindUint64:
+				if val.U64 > math.MaxInt64 {
+					return schemaErr("22003", "treedb/sql: column %q int64 overflow", rowCol.Name)
+				}
+				if err := checkDocIntWidthBounds(rowCol, int64(val.U64)); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires %s (got %s)", rowCol.Name, rowCol.DeclaredType, val.Kind)
+			}
+		case collections.RowColUint64:
+			switch val.Kind {
+			case query.KindUint64:
+			case query.KindInt64:
+				if val.I64 < 0 {
+					return schemaErr("22003", "ubigint out of range for column %q", rowCol.Name)
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires uint64 (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColFloat64:
+			switch val.Kind {
+			case query.KindFloat64:
+				if math.IsNaN(val.F64) || math.IsInf(val.F64, 0) {
+					return fmt.Errorf("treedb/sql: column %q float64 must be finite", rowCol.Name)
+				}
+			case query.KindInt64, query.KindUint64:
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires float64 (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColBool:
+			if val.Kind != query.KindBool {
+				return fmt.Errorf("treedb/sql: column %q requires bool (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColString:
+			if val.Kind != query.KindString {
+				return fmt.Errorf("treedb/sql: column %q requires string (got %s)", rowCol.Name, val.Kind)
+			}
+			if isUUIDDeclaredType(rowCol.DeclaredType) {
+				if _, ok := query.NormalizeUUID(val.AsString()); !ok {
+					return &SQLStateError{
+						Code:    "22P02",
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", val.AsString()),
+					}
+				}
+			}
+		case collections.RowColBytes:
+			switch val.Kind {
+			case query.KindBytes:
+			case query.KindString:
+				if _, err := decodeSQLBytesString(rowCol.Name, val.AsString()); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires bytes (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColJSON:
+			if rowCol.ArrayElementType != "" {
+				if _, err := evalArrayColRowValue(val, rowCol); err != nil {
+					return err
+				}
+			} else if val.Kind == query.KindBytes {
+				trimmed := bytes.TrimSpace(val.Bytes)
+				if len(trimmed) == 0 || !json.Valid(trimmed) {
+					return fmt.Errorf("treedb/sql: column %q requires valid JSON", rowCol.Name)
+				}
+			}
+		case collections.RowColFloat32Vector:
+			if val.Kind != query.KindArray {
+				return fmt.Errorf("treedb/sql: column %q requires float32 vector (got %s)", rowCol.Name, val.Kind)
+			}
+			if _, err := queryValueToRowValue(val, rowCol.Type); err != nil {
+				return err
+			}
+		default:
+			rv, err := queryValueToRowValue(val, rowCol.Type)
+			if err != nil {
+				return err
+			}
+			if rv.IsNull {
+				return fmt.Errorf("treedb/sql: column %q incompatible existing value of kind %s", rowCol.Name, val.Kind)
+			}
 		}
 	}
 	return nil
@@ -6672,7 +6768,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		defer func() { _ = mat.Close() }()
 	}
 
-	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil
+	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != ""
 	savedIDs := make([][]byte, len(srcRecs))
 	savedDocs := make([][]byte, len(srcRecs))
 	for i, src := range srcRecs {

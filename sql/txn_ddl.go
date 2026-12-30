@@ -232,7 +232,23 @@ func extractDocFieldsWithoutColForTx(
 		if _, err := collections.ExtractStagedTemplateV1Fields(doc, paths, scalars); err != nil {
 			return err
 		}
+		var matJSON []byte
 		for i, sc := range scalars {
+			if sc.Kind == collections.ProjectedScalarOther {
+				if matJSON == nil {
+					var mErr error
+					matJSON, mErr = collections.MaterializeStagedTemplateV1JSON(doc)
+					if mErr != nil {
+						return mErr
+					}
+				}
+				var single [1]query.Value
+				if err := extractJSONFieldsForTx(matJSON, paths[i:i+1], rowSchema, single[:]); err != nil {
+					return err
+				}
+				out[i] = single[0]
+				continue
+			}
 			v := query.ValueFromProjectedScalar(sc)
 			if v.Kind != query.KindMissing {
 				v = query.CloneValueOwned(v)
@@ -1012,7 +1028,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if isUserType {
 				utPtr = colUT
 			}
-			if hasDomainDefaultExpr || utPtr != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil {
+			if hasDomainDefaultExpr || utPtr != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != "" {
 				nonEmpty, nErr := checkDocNonEmpty()
 				if nErr != nil {
 					return nil, nErr

@@ -1211,3 +1211,120 @@ func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {
 		t.Fatalf("SHOW CREATE lost TIMESTAMP(3) WITHOUT TIME ZONE: %s", ddl)
 	}
 }
+
+func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. SMALLINT overflow (SQLSTATE 22003) and incompatible BOOLEAN NOT NULL
+	//    must be rejected in BOTH autocommit and transactional ALTER TABLE.
+	for _, mode := range []string{"autocommit", "tx"} {
+		tbl := "doc_alter_val_" + mode
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: tbl,
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("%s create: %v", mode, err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatalf("%s open: %v", mode, err)
+		}
+		if _, err := col.Insert([]byte("r1"), []byte(`{"id":1,"small":32768,"flag":"not-a-bool"}`)); err != nil {
+			t.Fatalf("%s insert: %v", mode, err)
+		}
+		execAlter := func(q string) error {
+			if mode == "autocommit" {
+				_, err := db.Exec(q)
+				return err
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(q)
+			_ = tx.Rollback()
+			return err
+		}
+		errSmall := execAlter(`ALTER TABLE ` + tbl + ` ADD COLUMN small SMALLINT`)
+		if errSmall == nil {
+			t.Fatalf("%s: expected SMALLINT overflow error for 32768", mode)
+		}
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(errSmall, &stateErr) || stateErr.Code != "22003" {
+			t.Fatalf("%s: SMALLINT overflow err=%v, want SQLSTATE 22003", mode, errSmall)
+		}
+		if errBool := execAlter(`ALTER TABLE ` + tbl + ` ADD COLUMN flag BOOLEAN NOT NULL`); errBool == nil {
+			t.Fatalf("%s: expected incompatible string rejected for BOOLEAN NOT NULL", mode)
+		}
+	}
+
+	// 2. Template-v1 document table with existing JSON object and array fields:
+	//    both autocommit ALTER and tx CREATE+INSERT+ALTER+pre-commit SELECT must
+	//    accept JSONB NOT NULL and preserve the compound values instead of NULL.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_tpl_compound_auto",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("create doc_tpl_compound_auto: %v", err)
+	}
+	tcol, err := mgr.OpenCollection("doc_tpl_compound_auto")
+	if err != nil {
+		t.Fatalf("open doc_tpl_compound_auto: %v", err)
+	}
+	var tplEnc collections.TemplateV1Encoder
+	envDoc, err := tplEnc.EncodeDocumentJSON([]byte(`{"id":1,"obj":{"k":"v"},"arr":[1,2,3]}`))
+	if err != nil {
+		t.Fatalf("encode template-v1 doc: %v", err)
+	}
+	if _, err := tcol.Insert([]byte("c1"), envDoc); err != nil {
+		t.Fatalf("insert doc_tpl_compound_auto: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_tpl_compound_auto ADD COLUMN obj JSONB NOT NULL`); err != nil {
+		t.Fatalf("autocommit template-v1 ALTER obj JSONB NOT NULL: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_tpl_compound_auto ADD COLUMN arr JSONB NOT NULL`); err != nil {
+		t.Fatalf("autocommit template-v1 ALTER arr JSONB NOT NULL: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx template-v1 compound: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE doc_tpl_compound_tx (id INT NOT NULL) ENGINE = document WITH (document_format = 'template_v1')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx CREATE template-v1: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO doc_tpl_compound_tx (id, obj, arr) VALUES (1, '{"nested":42}'::jsonb, '[7,8]'::jsonb)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT template-v1 compound: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE doc_tpl_compound_tx ADD COLUMN obj JSONB NOT NULL`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx ALTER template-v1 obj JSONB NOT NULL: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE doc_tpl_compound_tx ADD COLUMN arr JSONB NOT NULL`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx ALTER template-v1 arr JSONB NOT NULL: %v", err)
+	}
+	var gotObj, gotArr string
+	if err := tx.QueryRow(`SELECT obj, arr FROM doc_tpl_compound_tx WHERE id = 1`).Scan(&gotObj, &gotArr); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx pre-commit SELECT compound fields after ALTER: %v", err)
+	}
+	if !bytes.Contains([]byte(gotObj), []byte(`42`)) || !bytes.Contains([]byte(gotArr), []byte(`7`)) {
+		_ = tx.Rollback()
+		t.Fatalf("tx pre-commit compound got obj=%q arr=%q, want nested 42 and [7,8]", gotObj, gotArr)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit tx template-v1 compound: %v", err)
+	}
+}

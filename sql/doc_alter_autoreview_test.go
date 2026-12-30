@@ -4265,3 +4265,92 @@ func TestAutoreview6563887100_PublicBuiltinTypesAndShowCreateNumericReplay(t *te
 		})
 	}
 }
+
+func TestAutoreview6564101772_PublicBuiltinTypesBSONJSONDomainAndRawDocNullString(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openCachedLeafLogSQLDB(t)
+
+	// 1. PRRT_kwDOWSOVKs7Kj1Ne: public-qualified built-in types from sql/ddl.go
+	//    (oid, inet, varbinary, uint64, tsvector) work in CREATE TABLE and CREATE DOMAIN.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_pub_inet_dom AS public.inet`); err != nil {
+		t.Fatalf("CREATE DOMAIN AS public.inet: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_pub_more_builtins (
+		id public.oid,
+		ip ar_pub_inet_dom,
+		raw public.varbinary,
+		cnt public.uint64,
+		tsv public.tsvector
+	) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE with public-qualified builtins: %v", err)
+	}
+
+	// 2. PRRT_kwDOWSOVKs7KjpjG: BSON INSERT for JSON-domain explicit & default
+	//    values uses exact JSON-number conversion matching ALTER ADD COLUMN.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_bson_jdom_u64 AS JSON DEFAULT '{"u":18446744073709551615}'`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_bson_jdom_u64: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_bson_jdom_lossy AS JSON DEFAULT '{"f":0.12345678901234567890123456789}'`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_bson_jdom_lossy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_bson_jdom_ins (id INT, j ar_bson_jdom_u64) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+		t.Fatalf("CREATE TABLE ar_bson_jdom_ins: %v", err)
+	}
+	// Default value uint64 exact round-trip.
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_bson_jdom_ins (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT default uint64 JSON domain into BSON: %v", err)
+	}
+	// Explicit value uint64 exact round-trip.
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_bson_jdom_ins (id, j) VALUES (2, '{"u":18446744073709551615}')`); err != nil {
+		t.Fatalf("INSERT explicit uint64 JSON domain into BSON: %v", err)
+	}
+	// Explicit lossy fraction rejected on BSON.
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_bson_jdom_ins (id, j) VALUES (3, '{"f":0.12345678901234567890123456789}')`); err == nil {
+		t.Fatalf("INSERT explicit lossy JSON domain into BSON unexpectedly succeeded")
+	}
+	// Default lossy fraction rejected on BSON.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_bson_jdom_lossy_tbl (id INT, j ar_bson_jdom_lossy) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+		t.Fatalf("CREATE TABLE ar_bson_jdom_lossy_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_bson_jdom_lossy_tbl (id) VALUES (1)`); err == nil {
+		t.Fatalf("INSERT default lossy JSON domain into BSON unexpectedly succeeded")
+	}
+	// Verify uint64 values round-tripped without float64 precision loss.
+	for _, id := range []int{1, 2} {
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT JSON_EXTRACT(j, '$.u') FROM ar_bson_jdom_ins WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatalf("SELECT j.u for id=%d: %v", id, err)
+		}
+		if got != "18446744073709551615" {
+			t.Fatalf("BSON JSON domain uint64 id=%d got %q, want 18446744073709551615", id, got)
+		}
+	}
+
+	// 3. PRRT_kwDOWSOVKs7KjpjR: raw _doc INSERT distinguishes decoded JSON string
+	//    "null" from JSON null for JSON domain NOT NULL and CHECK constraints.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_raw_jdom_nn AS JSON NOT NULL`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_raw_jdom_nn: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_raw_jdom_nn_tbl (j ar_raw_jdom_nn) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE ar_raw_jdom_nn_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_raw_jdom_nn_tbl (_doc) VALUES ('{"j":"null"}')`); err != nil {
+		t.Fatalf("raw _doc INSERT with JSON string \"null\" into NOT NULL JSON domain failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_raw_jdom_nn_tbl (_doc) VALUES ('{"j":null}')`); err == nil {
+		t.Fatalf("raw _doc INSERT with JSON null into NOT NULL JSON domain unexpectedly succeeded")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_raw_jdom_isnull AS JSON CHECK (VALUE IS NULL)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_raw_jdom_isnull: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_raw_jdom_isnull_tbl (j ar_raw_jdom_isnull) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE ar_raw_jdom_isnull_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_raw_jdom_isnull_tbl (_doc) VALUES ('{"j":null}')`); err != nil {
+		t.Fatalf("raw _doc INSERT with JSON null into CHECK (VALUE IS NULL) JSON domain failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_raw_jdom_isnull_tbl (_doc) VALUES ('{"j":"null"}')`); err == nil {
+		t.Fatalf("raw _doc INSERT with JSON string \"null\" into CHECK (VALUE IS NULL) JSON domain unexpectedly succeeded")
+	}
+}

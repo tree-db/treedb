@@ -4389,6 +4389,12 @@ func prepareInsertDocsWithMgr(
 						if cErr != nil {
 							return nil, nil, cErr
 						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
+						}
 						setNestedMap(docMap, colName, goVal)
 						providedCols[colName] = true
 						continue
@@ -4410,6 +4416,12 @@ func prepareInsertDocsWithMgr(
 						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
 						if cErr != nil {
 							return nil, nil, cErr
+						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
 						}
 						setNestedMap(docMap, colName, goVal)
 					} else {

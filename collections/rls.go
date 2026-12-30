@@ -498,17 +498,23 @@ func (m *CollectionManager) moveSwapBackupRLSPolicyByIncarnation(from string, fr
 			// otherwise carry the temporary binding onto `to`.
 			var prevTo RLSPolicy
 			var hadToSlot bool
+			var prevToExplicitDisabled bool
 			var hasExplicitTo bool
 			if existingTo, hasTempTo := m.swapBackupRLS[to]; hasTempTo {
 				oldToInc = existingTo.incarnation
 				prevTo = existingTo.prev
 				hadToSlot = existingTo.hadSlot
-			} else if slot, hasSlot := m.rlsPolicies[to]; hasSlot && slot != nil {
-				prevTo = slot.load()
-				hadToSlot = true
-				hasExplicitTo = prevTo.Enabled
+				prevToExplicitDisabled = existingTo.prevExplicitDisabled
+			} else {
+				_, prevToExplicitDisabled = m.rlsExplicitDisabled[to]
+				if slot, hasSlot := m.rlsPolicies[to]; hasSlot && slot != nil {
+					prevTo = slot.load()
+					hadToSlot = true
+					hasExplicitTo = prevTo.Enabled
+				}
 			}
 			if !hasExplicitTo {
+				m.setExplicitRLSDisabledLocked(to, false)
 				m.setCollectionRLSPolicyLocked(to, policyTo)
 				m.swapBackupRLSSeq++
 				tok := m.swapBackupRLSSeq
@@ -516,10 +522,11 @@ func (m *CollectionManager) moveSwapBackupRLSPolicyByIncarnation(from string, fr
 					m.swapBackupRLS = make(map[string]swapBackupRLSBinding)
 				}
 				m.swapBackupRLS[to] = swapBackupRLSBinding{
-					token:       tok,
-					incarnation: toInc,
-					prev:        prevTo,
-					hadSlot:     hadToSlot,
+					token:                tok,
+					incarnation:          toInc,
+					prev:                 prevTo,
+					hadSlot:              hadToSlot,
+					prevExplicitDisabled: prevToExplicitDisabled,
 				}
 				bindTo = true
 			}
@@ -732,18 +739,15 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 	var hadSlot bool
 	var prevExplicitDisabled bool
 	if existing, ok := m.swapBackupRLS[name]; ok {
-		if incarnation != 0 && existing.incarnation == incarnation {
-			prev = existing.prev
-			hadSlot = existing.hadSlot
-			prevExplicitDisabled = existing.prevExplicitDisabled
-		} else {
+		if incarnation == 0 || existing.incarnation != incarnation {
 			oldInc = existing.incarnation
-			_, prevExplicitDisabled = m.rlsExplicitDisabled[name]
-			if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
-				prev = slot.load()
-				hadSlot = true
-			}
 		}
+		// Preserve the original pre-temporary baseline across both same- and
+		// cross-incarnation temporary rebinds so restoration never snapshots a
+		// superseded temporary binding as the permanent policy.
+		prev = existing.prev
+		hadSlot = existing.hadSlot
+		prevExplicitDisabled = existing.prevExplicitDisabled
 	} else {
 		_, prevExplicitDisabled = m.rlsExplicitDisabled[name]
 		if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
@@ -772,12 +776,14 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		deleteDBSwapBackupRLSPolicy(db, name, oldInc)
 	}
 	if incarnation != 0 {
+		registerSwapBackupRLSManager(db, name, incarnation, m)
 		if norm.Enabled {
-			registerSwapBackupRLSManager(db, name, incarnation, m)
 			setDBSwapBackupRLSPolicy(db, name, incarnation, norm)
 		} else {
 			// On a disabled rebind for the same lease incarnation, clear the
-			// matching backend entry while keeping restoration state intact.
+			// matching backend entry while keeping manager registration and
+			// restoration state intact so incarnation cleanup restores the
+			// pre-temporary baseline.
 			deleteDBSwapBackupRLSPolicy(db, name, incarnation)
 		}
 	}

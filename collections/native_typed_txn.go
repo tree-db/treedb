@@ -465,7 +465,7 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 		err = tx.Commit()
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && len(drafts) > 0 {
-			c.manager.emitChangeEvents(drafts)
+			c.emitChangeEvents(drafts)
 		}
 	}
 	return matched, err

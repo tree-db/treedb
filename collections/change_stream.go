@@ -2303,7 +2303,7 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 		})
 	}
 	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
+		c.emitChangeEvents(drafts)
 	}
 }
 
@@ -2420,7 +2420,7 @@ func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, r
 		})
 	}
 	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
+		c.emitChangeEvents(drafts)
 	}
 }
 

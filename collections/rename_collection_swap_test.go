@@ -7571,3 +7571,272 @@ func TestAutoreview6563692057_BackupRLSExplicitDisableAndLeaseRebind(t *testing.
 		t.Fatalf("after lease.Drop restored policy = %+v, want prior_tenant", got)
 	}
 }
+
+func TestAutoreview6564101772_CollectionScanCallbackStopRefreshAndDropRecreate(t *testing.T) {
+	dir := t.TempDir()
+	db := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "scan_edge"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("scan_edge")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, id := range []string{"k1", "k2", "k3", "k4"} {
+		if _, err := col.Insert([]byte(id), []byte(`{"id":"`+id+`"}`)); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	// 1. PRRT_kwDOWSOVKs7Kj1Nk: callback returning (false, nil) early must NOT
+	//    mark the scan done when more visible rows remain, and MUST mark done
+	//    when only tombstoned rows follow.
+	tx1, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx1: %v", err)
+	}
+	defer func() { _ = tx1.Abort() }()
+	if deleted, err := tx1.Delete("scan_edge", []byte("k4")); err != nil || !deleted {
+		t.Fatalf("tx1.Delete(k4) = (%v, %v), want (true, nil)", deleted, err)
+	}
+	scan1, err := tx1.BeginCollectionScan("scan_edge")
+	if err != nil {
+		t.Fatalf("BeginCollectionScan tx1: %v", err)
+	}
+	var page1 []string
+	hasMore, err := scan1.NextPage(10, func(rec DocumentRecord) (bool, error) {
+		page1 = append(page1, string(rec.ID))
+		return false, nil // stop early after k1
+	})
+	if err != nil {
+		t.Fatalf("NextPage page1: %v", err)
+	}
+	if !hasMore {
+		t.Fatalf("NextPage page1 hasMore = false, want true (k2, k3 remain)")
+	}
+	if len(page1) != 1 || page1[0] != "k1" {
+		t.Fatalf("page1 = %v, want [k1]", page1)
+	}
+	var page2 []string
+	hasMore, err = scan1.NextPage(10, func(rec DocumentRecord) (bool, error) {
+		page2 = append(page2, string(rec.ID))
+		if string(rec.ID) == "k3" {
+			// Stop on last visible row (k4 is staged-deleted).
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("NextPage page2: %v", err)
+	}
+	if hasMore {
+		t.Fatalf("NextPage page2 hasMore = true, want false (only tombstoned k4 follows)")
+	}
+	if len(page2) != 2 || page2[0] != "k2" || page2[1] != "k3" {
+		t.Fatalf("page2 = %v, want [k2 k3]", page2)
+	}
+
+	// 2. PRRT_kwDOWSOVKs7Kj1Nq: RefreshSnapshot in READ COMMITTED invalidates
+	//    an already-open scan cursor with ErrTxnConflict.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	defer func() { _ = tx2.Abort() }()
+	scan2, err := tx2.BeginCollectionScan("scan_edge")
+	if err != nil {
+		t.Fatalf("BeginCollectionScan tx2: %v", err)
+	}
+	if _, err := col.Insert([]byte("k5"), []byte(`{"id":"k5"}`)); err != nil {
+		t.Fatalf("concurrent Insert k5: %v", err)
+	}
+	if err := tx2.RefreshSnapshot(); err != nil {
+		t.Fatalf("tx2.RefreshSnapshot: %v", err)
+	}
+	if _, err := scan2.NextPage(2, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("NextPage after RefreshSnapshot err = %v, want ErrTxnConflict", err)
+	}
+
+	// 3. PRRT_kwDOWSOVKs7Kj1Nx: StageDropCollection + StageCreateCollection
+	//    invalidates an already-open scan cursor with ErrTxnConflict.
+	tx3, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx3: %v", err)
+	}
+	defer func() { _ = tx3.Abort() }()
+	scan3, err := tx3.BeginCollectionScan("scan_edge")
+	if err != nil {
+		t.Fatalf("BeginCollectionScan tx3: %v", err)
+	}
+	if err := tx3.StageDropCollection("scan_edge"); err != nil {
+		t.Fatalf("StageDropCollection: %v", err)
+	}
+	if err := tx3.StageCreateCollection(CollectionMeta{Name: "scan_edge"}); err != nil {
+		t.Fatalf("StageCreateCollection: %v", err)
+	}
+	if _, err := scan3.NextPage(2, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("NextPage after drop+recreate err = %v, want ErrTxnConflict", err)
+	}
+}
+
+func TestCodeRabbitAndCodex_SwapBackupRLSEdgeCasesAndBatchDeleteChangeStream(t *testing.T) {
+	dir := t.TempDir()
+	db := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db.Close() }()
+	m1 := NewCollectionManager(db)
+	defer func() { _ = m1.Close() }()
+	m2 := NewCollectionManager(db)
+	defer func() { _ = m2.Close() }()
+
+	// 1. PRRT_kwDOWSOVKs7Kjpiq: moveSwapBackupRLSPolicyByIncarnation clears
+	//    rlsExplicitDisabled[to] while active and restores it on cleanup.
+	srcPol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+	m1.bindSwapBackupRLSPolicy("mv_from", srcPol, 101)
+	m1.SetCollectionRLSPolicy("mv_to", RLSPolicy{}) // sets rlsExplicitDisabled["mv_to"]
+	setDBSwapBackupRLSPolicy(db, "mv_to", 999, RLSPolicy{Enabled: true, TenantField: "sibling_bak"})
+	defer deleteDBSwapBackupRLSPolicy(db, "mv_to", 999)
+	if m1.CollectionRLSPolicy("mv_to").Enabled {
+		t.Fatalf("expected mv_to disabled on m1 before move due to explicit disable")
+	}
+	m1.moveSwapBackupRLSPolicyByIncarnation("mv_from", 101, "mv_to", 202, RLSPolicy{}, false)
+	if got := m1.CollectionRLSPolicy("mv_to"); !got.Enabled || got.TenantField != "tenant" {
+		t.Fatalf("mv_to policy after move = %+v, want enabled tenant", got)
+	}
+	m1.restoreSwapBackupRLSPolicyByIncarnation("mv_to", 202)
+	if got := m1.CollectionRLSPolicy("mv_to"); got.Enabled {
+		t.Fatalf("mv_to policy after restore = %+v, want disabled (explicit disable preserved)", got)
+	}
+
+	// 2. PRRT_kwDOWSOVKs7Kjpi0: bindSwapBackupRLSPolicy replacing an active
+	//    temporary binding with a DIFFERENT incarnation preserves the original
+	//    pre-temporary baseline rather than snapshotting the old temp policy.
+	origPol := RLSPolicy{Enabled: true, TenantField: "orig_tenant"}
+	m1.SetCollectionRLSPolicy("rebind_diff_inc", origPol)
+	m1.bindSwapBackupRLSPolicy("rebind_diff_inc", RLSPolicy{Enabled: true, TenantField: "temp1"}, 301)
+	m1.bindSwapBackupRLSPolicy("rebind_diff_inc", RLSPolicy{Enabled: true, TenantField: "temp2"}, 302)
+	if got := m1.CollectionRLSPolicy("rebind_diff_inc"); !got.Enabled || got.TenantField != "temp2" {
+		t.Fatalf("after diff-inc rebind got %+v, want temp2", got)
+	}
+	m1.restoreSwapBackupRLSPolicyByIncarnation("rebind_diff_inc", 302)
+	if got := m1.CollectionRLSPolicy("rebind_diff_inc"); !got.Enabled || got.TenantField != "orig_tenant" {
+		t.Fatalf("after diff-inc restore got %+v, want orig_tenant", got)
+	}
+
+	// 3. PRRT_kwDOWSOVKs7Kjpi7: bindSwapBackupRLSPolicy with !Enabled and
+	//    nonzero incarnation still registers m1 in the incarnation registry so
+	//    DB-level incarnation cleanup restores m1's pre-temporary policy.
+	m1.SetCollectionRLSPolicy("disabled_temp_reg", origPol)
+	m1.bindSwapBackupRLSPolicy("disabled_temp_reg", RLSPolicy{}, 401)
+	if got := m1.CollectionRLSPolicy("disabled_temp_reg"); got.Enabled {
+		t.Fatalf("expected disabled policy while temporary disabled bind active, got %+v", got)
+	}
+	restoreSwapBackupRLSPolicyForDBIncarnation(db, "disabled_temp_reg", 401)
+	if got := m1.CollectionRLSPolicy("disabled_temp_reg"); !got.Enabled || got.TenantField != "orig_tenant" {
+		t.Fatalf("after DB incarnation cleanup got %+v, want orig_tenant", got)
+	}
+
+	// 4. PRRT_kwDOWSOVKs7KjpjC: transactional Delete emits PriorDocument so
+	//    tenant watchers receive deletes performed under AuthorizeRLSBypassForCollection.
+	m1.SetCollectionRLSPolicy("tx_del_rls", RLSPolicy{Enabled: true, TenantField: "tenant"})
+	if _, err := m1.CreateCollection(&CollectionMeta{Name: "tx_del_rls"}); err != nil {
+		t.Fatalf("CreateCollection tx_del_rls: %v", err)
+	}
+	delCol, err := m1.OpenCollection("tx_del_rls")
+	if err != nil {
+		t.Fatalf("OpenCollection tx_del_rls: %v", err)
+	}
+	t1Ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	t2Ctx := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+	bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	if _, err := delCol.InsertContext(bypassCtx, []byte("d1"), []byte(`{"tenant":"t1","v":1}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := delCol.InsertContext(bypassCtx, []byte("d2"), []byte(`{"tenant":"t2","v":2}`)); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+	wT1, err := m1.Watch(t1Ctx, WatchOptions{Collection: "tx_del_rls", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("Watch t1: %v", err)
+	}
+	defer func() { _ = wT1.Close() }()
+	wT2, err := m1.Watch(t2Ctx, WatchOptions{Collection: "tx_del_rls", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("Watch t2: %v", err)
+	}
+	defer func() { _ = wT2.Close() }()
+
+	txDel, err := m1.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction txDel: %v", err)
+	}
+	if err := txDel.AuthorizeRLSBypassForCollection(bypassCtx, "tx_del_rls"); err != nil {
+		_ = txDel.Abort()
+		t.Fatalf("AuthorizeRLSBypassForCollection: %v", err)
+	}
+	if ok, err := txDel.Delete("tx_del_rls", []byte("d1")); err != nil || !ok {
+		_ = txDel.Abort()
+		t.Fatalf("txDel.Delete(d1) = (%v, %v)", ok, err)
+	}
+	if err := txDel.Commit(context.Background()); err != nil {
+		t.Fatalf("txDel.Commit: %v", err)
+	}
+	evT1, okT1, err := wT1.TryNext()
+	if err != nil || !okT1 {
+		t.Fatalf("t1 watcher TryNext = (ok=%v, err=%v), want (true, nil)", okT1, err)
+	}
+	if evT1.OperationType != ChangeOpDelete || string(evT1.DocumentID) != "d1" || len(evT1.PriorDocument) == 0 {
+		t.Fatalf("t1 delete event = %+v, want delete d1 with non-empty PriorDocument", evT1)
+	}
+	if evT2, okT2, err := wT2.TryNext(); err != nil || okT2 {
+		t.Fatalf("t2 watcher unexpectedly received t1 delete: (ok=%v, err=%v, ev=%+v)", okT2, err, evT2)
+	}
+
+	// 5. PRRT_kwDOWSOVKs7Kjxup: batch emitters route through c.emitChangeEvents
+	//    so RequiresRLS stamps requiresRLS/capturedRLSUnrestorable even when
+	//    the local manager policy was explicitly disabled.
+	m1.SetCollectionRLSPolicy("batch_rls_src", RLSPolicy{Enabled: true, TenantField: "tenant"})
+	if _, err := m1.CreateCollection(&CollectionMeta{Name: "batch_rls_src", RequiresRLS: true}); err != nil {
+		t.Fatalf("CreateCollection batch_rls_src: %v", err)
+	}
+	bCol, err := m1.OpenCollection("batch_rls_src")
+	if err != nil {
+		t.Fatalf("OpenCollection batch_rls_src: %v", err)
+	}
+	if _, err := bCol.InsertContext(bypassCtx, []byte("b1"), []byte(`{"tenant":"t1","v":1}`)); err != nil {
+		t.Fatalf("Insert b1: %v", err)
+	}
+	// Explicitly disable RLS on m1 while persisted RequiresRLS remains true.
+	m1.SetCollectionRLSPolicy("batch_rls_src", RLSPolicy{})
+	wbTenant, err := m1.Watch(t1Ctx, WatchOptions{Collection: "batch_rls_src", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("Watch batch tenant: %v", err)
+	}
+	defer func() { _ = wbTenant.Close() }()
+	wbBypass, err := m1.Watch(bypassCtx, WatchOptions{Collection: "batch_rls_src", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("Watch batch bypass: %v", err)
+	}
+	defer func() { _ = wbBypass.Close() }()
+
+	// Emit via batch update helper (previously called c.manager.emitChangeEvents directly).
+	bCol.emitUpdateBatchOwnedChangeEvents(
+		[]updateBatchItem{{UpdateBatchItem: UpdateBatchItem{DocumentID: []byte("b1")}}},
+		[]UpdateBatchResult{{Modified: true}},
+		[][]byte{[]byte(`{"tenant":"t1","v":1}`)},
+		[][]byte{[]byte(`{"tenant":"t1","v":2}`)},
+	)
+	bEv, bOk, err := wbBypass.TryNext()
+	if err != nil || !bOk {
+		t.Fatalf("batch bypass watcher TryNext = (ok=%v, err=%v), want (true, nil)", bOk, err)
+	}
+	if !bEv.capturedRLSUnrestorable {
+		t.Fatalf("batch update event missing capturedRLSUnrestorable=true")
+	}
+	if leaked, hasLeaked, err := wbTenant.TryNext(); err != nil || hasLeaked {
+		t.Fatalf("batch non-bypass watcher leaked RequiresRLS event: (has=%v, err=%v, ev=%+v)", hasLeaked, err, leaked)
+	}
+}

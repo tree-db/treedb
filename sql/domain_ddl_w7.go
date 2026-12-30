@@ -622,6 +622,10 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 }
 
 func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
+	return evalDomainCastValueContextOpts(ctx, v, ut, lookupParent, depth, true)
+}
+
+func evalDomainCastValueContextOpts(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int, fromJSONText bool) (query.Value, error) {
 	if depth >= maxDomainChainDepth {
 		return query.Value{}, fmt.Errorf("treedb/sql: domain %q recursion depth exceeded", ut.Name)
 	}
@@ -636,7 +640,7 @@ func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persiste
 	}
 	if parent != nil {
 		var err error
-		v, err = evalUserTypeCastValueRecContext(ctx, v, parent, lookupParent, depth+1)
+		v, err = evalUserTypeCastValueRecContextOpts(ctx, v, parent, lookupParent, depth+1, fromJSONText)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -703,7 +707,7 @@ func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persiste
 	}
 
 	checkVal := v
-	if isJSONDomainUserType(ut) && (v.Kind == query.KindString || v.Kind == query.KindBytes) &&
+	if fromJSONText && isJSONDomainUserType(ut) && (v.Kind == query.KindString || v.Kind == query.KindBytes) &&
 		bytes.Equal(bytes.TrimSpace(v.Bytes), []byte("null")) {
 		// Document JSON/JSONB stores JSON literal 'null' as a document null
 		// (matching SQL NULL when read back or adopted by ADD COLUMN). Validate
@@ -743,8 +747,12 @@ func evalUserTypeCastValueRec(v query.Value, ut *persistedUserType, lookupParent
 }
 
 func evalUserTypeCastValueRecContext(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
+	return evalUserTypeCastValueRecContextOpts(ctx, v, ut, lookupParent, depth, true)
+}
+
+func evalUserTypeCastValueRecContextOpts(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int, fromJSONText bool) (query.Value, error) {
 	if ut.Kind == UserTypeDomain {
-		return evalDomainCastValueContext(ctx, v, ut, lookupParent, depth)
+		return evalDomainCastValueContextOpts(ctx, v, ut, lookupParent, depth, fromJSONText)
 	}
 	if v.IsNullOrMissing() {
 		return query.NullValue(), nil
@@ -1226,7 +1234,10 @@ func coerceJSONDocUserTypeValueContext(ctx context.Context, ut *persistedUserTyp
 		} else {
 			qv = goAnyToQueryValue(val)
 		}
-		coerced, err := evalDomainCastValueContext(ctx, qv, ut, nil, 0)
+		// val is already JSON-decoded from the raw document, so a Go string
+		// "null" is the JSON string value "null" rather than JSON null (which
+		// decodes to Go nil).
+		coerced, err := evalDomainCastValueContextOpts(ctx, qv, ut, nil, 0, false)
 		if err != nil {
 			return nil, false, err
 		}

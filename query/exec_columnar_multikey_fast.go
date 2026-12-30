@@ -66,25 +66,28 @@ const (
 	mkWordSlabLargeWords  = 8192 // 64 KiB
 )
 
+type mkFlushTestObserver struct {
+	activeWorkers       atomic.Int64
+	hadPendingLocal     atomic.Bool
+	serialByBudgetGuard atomic.Bool
+}
+
+var mkFlushObserver atomic.Pointer[mkFlushTestObserver]
+
 func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
-		// Slabs are allocated lazily on demand and strictly guarded by runtime
-		// mkTryReserveMem checks; size partitions using conservative per-slot
-		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
-		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
-		budget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > budget/512 {
+		// Account for actual first-slab occupancy (mkSlabSmallCap = 4 KiB per
+		// active worker-partition slot) within maxMem/2 so well-distributed
+		// workloads stay on the fast path without exhausting maxMem; keep halving
+		// all the way down to 1 under tight budgets (e.g. 16 workers at 192 KiB).
+		slabBudget := maxMem / 2
+		for numParts > 1 && int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
 			numParts >>= 1
-		}
-		if int64(workers)*int64(numParts) > budget/512 {
-			numParts = 16
-			if int64(workers)*16 > budget/256 {
-				numParts = 1
-			}
 		}
 	}
 	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
@@ -6739,6 +6742,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if workers < 1 {
 		workers = 1
 	}
+	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, partShift := chooseMKParts(workers, maxMem)
 
 	var filterOnlyCols []bool
@@ -6766,7 +6770,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 	}
 
 	// Always prefer zero-copy granule decoding: PreFilterGranule when preFilter
@@ -6775,14 +6779,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	useZeroCopyGranules := preFilter == nil
 
 	// Under tight memory budgets, use smaller 4 KiB slabs to minimize overhead.
-	largeSlabOK := maxMem == 0 || int64(workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
+	largeSlabOK := maxMem == 0 || int64(phase1Workers)*int64(numParts) <= maxMem/(mkSlabLargeCap*2)
 
 	var (
 		scanCount       atomic.Int64
 		curMem          atomic.Int64
 		peakMem         atomic.Int64
 		anyWordFallback atomic.Bool
-		workerState     = make([]*mkPhase1Worker, workers)
+		workerState     = make([]*mkPhase1Worker, phase1Workers)
 	)
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
@@ -6912,7 +6916,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -7579,7 +7583,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
 
 	// Flush all remaining worker-local pre-agg tables into their partition
-	// buffers and seal open chunks.
+	// buffers and seal open chunks in parallel across active Phase-1 workers.
 	var partCountsStack [mkDefaultParts]int64
 	partCounts := partCountsStack[:]
 	if numParts > mkDefaultParts {
@@ -7587,14 +7591,22 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	} else {
 		partCounts = partCounts[:numParts]
 	}
-	if wordModePhase2 {
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
+	activeWorkers := make([]*mkPhase1Worker, 0, len(workerState))
+	for _, ws := range workerState {
+		if ws != nil {
+			activeWorkers = append(activeWorkers, ws)
+		}
+	}
+	var flushFallback atomic.Bool
+	flushWorker := func(ws *mkPhase1Worker) {
+		if flushFallback.Load() {
+			return
+		}
+		if wordModePhase2 {
 			if ws.wordLocal != nil {
 				if !ws.wordLocal.flushToWordParts(ws.wordParts, partShift, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
+					flushFallback.Store(true)
+					return
 				}
 				if ws.wordLocal.accounted > 0 {
 					curMem.Add(-ws.wordLocal.accounted)
@@ -7606,49 +7618,142 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			ws.syncWordPartCurAll(len(plan.keys))
 			for p := 0; p < numParts; p++ {
 				ws.wordParts[p].sealCur()
+			}
+			return
+		}
+		var drainBuf []byte
+		if ws.wordLocal != nil {
+			var ok bool
+			drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.wordLocal.accounted > 0 {
+				curMem.Add(-ws.wordLocal.accounted)
+				ws.wordLocal.accounted = 0
+			}
+			releaseMKWordLocalTable(ws.wordLocal)
+			ws.wordLocal = nil
+		}
+		if planWordCapable {
+			ws.syncWordPartCurAll(len(plan.keys))
+			var ok bool
+			drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !ok {
+				flushFallback.Store(true)
+				return
+			}
+		}
+		if ws.local != nil {
+			if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+				flushFallback.Store(true)
+				return
+			}
+			if ws.local.accounted > 0 {
+				curMem.Add(-ws.local.accounted)
+				ws.local.accounted = 0
+			}
+			releaseMKLocalTable(ws.local)
+			ws.local = nil
+		}
+		for p := 0; p < numParts; p++ {
+			ws.parts[p].sealCur()
+		}
+	}
+	// Parallelize post-Phase-1 flush when memory is unbounded or headroom
+	// conservatively covers worst-case concurrent destination-slab allocations
+	// (including local-table payloads, word-to-byte drains, and per-partition
+	// first-slab or rollover allocations under largeSlabOK) before source local
+	// tables are released; under tighter finite budgets, flush serially so each
+	// worker releases its local table before the next worker allocates slabs.
+	canParallelFlush := len(activeWorkers) > 1
+	flushObs := mkFlushObserver.Load()
+	hadPendingLocal := false
+	serialByBudgetGuard := false
+	if (canParallelFlush && maxMem > 0) || flushObs != nil {
+		byteSlabUnit := int64(mkSlabSmallCap)
+		wordSlabUnit := int64(mkWordSlabSmallWords * 8)
+		if largeSlabOK {
+			byteSlabUnit = int64(mkSlabLargeCap)
+			wordSlabUnit = int64(mkWordSlabLargeWords * 8)
+		}
+		var worstDestBytes int64
+		for _, ws := range activeWorkers {
+			workerHasWork := false
+			if ws.wordLocal != nil && ws.wordLocal.accounted > 0 {
+				worstDestBytes += ws.wordLocal.accounted * 2
+				workerHasWork = true
+				hadPendingLocal = true
+			}
+			if ws.local != nil && ws.local.accounted > 0 {
+				worstDestBytes += ws.local.accounted * 2
+				workerHasWork = true
+				hadPendingLocal = true
+			}
+			if !wordModePhase2 && planWordCapable {
+				for p := 0; p < numParts; p++ {
+					if ws.wordParts[p].accounted > 0 {
+						worstDestBytes += ws.wordParts[p].accounted * 2
+						workerHasWork = true
+					}
+				}
+			}
+			if workerHasWork && maxMem > 0 {
+				// Conservatively cover a full slab allocation or rollover per
+				// destination partition (both cur and curSingle in word mode).
+				if wordModePhase2 {
+					worstDestBytes += int64(numParts) * wordSlabUnit * 2
+				} else {
+					worstDestBytes += int64(numParts) * byteSlabUnit
+				}
+			}
+		}
+		if canParallelFlush && maxMem > 0 {
+			headroom := maxMem - curMem.Load()
+			if headroom <= 0 || headroom < worstDestBytes {
+				canParallelFlush = false
+				serialByBudgetGuard = true
+			}
+		}
+	}
+	if flushObs != nil {
+		flushObs.activeWorkers.Store(int64(len(activeWorkers)))
+		flushObs.hadPendingLocal.Store(hadPendingLocal)
+		flushObs.serialByBudgetGuard.Store(serialByBudgetGuard)
+	}
+	if !canParallelFlush {
+		for _, ws := range activeWorkers {
+			flushWorker(ws)
+			if flushFallback.Load() {
+				break
+			}
+		}
+	} else {
+		var flushWG sync.WaitGroup
+		flushWG.Add(len(activeWorkers) - 1)
+		for i := 1; i < len(activeWorkers); i++ {
+			ws := activeWorkers[i]
+			go func() {
+				defer flushWG.Done()
+				flushWorker(ws)
+			}()
+		}
+		flushWorker(activeWorkers[0])
+		flushWG.Wait()
+	}
+	if flushFallback.Load() {
+		return nil, false, nil
+	}
+	if wordModePhase2 {
+		for _, ws := range activeWorkers {
+			for p := 0; p < numParts; p++ {
 				partCounts[p] += ws.wordParts[p].count
 			}
 		}
 	} else {
-		var drainBuf []byte
-		for _, ws := range workerState {
-			if ws == nil {
-				continue
-			}
-			if ws.wordLocal != nil {
-				var ok bool
-				drainBuf, ok = ws.wordLocal.flushToByteParts(ws.parts, partShift, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-				if ws.wordLocal.accounted > 0 {
-					curMem.Add(-ws.wordLocal.accounted)
-					ws.wordLocal.accounted = 0
-				}
-				releaseMKWordLocalTable(ws.wordLocal)
-				ws.wordLocal = nil
-			}
-			if planWordCapable {
-				ws.syncWordPartCurAll(len(plan.keys))
-				var ok bool
-				drainBuf, ok = drainMKWordPartsToByteParts(ws.wordParts, ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
-				if !ok {
-					return nil, false, nil
-				}
-			}
-			if ws.local != nil {
-				if !ws.local.flushToParts(ws.parts, partShift, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return nil, false, nil
-				}
-				if ws.local.accounted > 0 {
-					curMem.Add(-ws.local.accounted)
-					ws.local.accounted = 0
-				}
-				releaseMKLocalTable(ws.local)
-				ws.local = nil
-			}
+		for _, ws := range activeWorkers {
 			for p := 0; p < numParts; p++ {
-				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
 		}
@@ -8090,7 +8195,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				wantGroups := int(min(partCounts[p], int64((wantBuckets*7)/10)))
 				wtbl.preSizeEmpty(wantBuckets, wantGroups, maxMem, &curMem, &peakMem)
 
-				for w := 0; w < workers; w++ {
+				for w := 0; w < phase1Workers; w++ {
 					ws := workerState[w]
 					if ws == nil || ws.wordParts[p].count == 0 {
 						continue
@@ -8247,7 +8352,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 			// Stream all workers' sealed chunks for partition p into tbl, releasing
 			// each partition buffer immediately after consumption.
-			for w := 0; w < workers; w++ {
+			for w := 0; w < phase1Workers; w++ {
 				ws := workerState[w]
 				if ws == nil || ws.parts[p].count == 0 {
 					continue

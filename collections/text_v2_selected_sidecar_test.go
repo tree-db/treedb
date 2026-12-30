@@ -47,6 +47,12 @@ func TestTextV2SelectedSidecarRetention(t *testing.T) {
 	strict := selectedSidecarOrdinals(ordinals...)
 	all := selectedSidecarOrdinals(1)
 	all.all = true // Includes historical ordinals absent from the explicit map.
+	if all.intersects(2, 10) {
+		t.Fatal("all-live filter must still prune stale-only posting block ranges absent from set")
+	}
+	if !all.intersects(1, 10) {
+		t.Fatal("all-live filter must intersect range containing live ordinal 1")
+	}
 	for _, tc := range []struct {
 		name string
 		set  *textV2SearchOrdinalAllowSet

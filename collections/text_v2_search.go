@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
@@ -516,9 +517,6 @@ func (s *textV2SearchOrdinalAllowSet) intersects(first, last uint64) bool {
 	}
 	if s == nil {
 		return true
-	}
-	if s.all {
-		return s.count > 0
 	}
 	if s.set == nil {
 		return false
@@ -1161,7 +1159,11 @@ func executeTextV2SearchWithContextAtSnapshot(
 		allowNewCandidates := operator != TextSearchOperatorAND || i == 0
 		var candidateFilter *textV2SearchOrdinalAllowSet
 		if !allowNewCandidates && len(candidates) > 0 {
-			candidateFilter = newTextV2SearchCandidateOrdinalFilter(candidates)
+			var cfErr error
+			candidateFilter, cfErr = newTextV2SearchCandidateOrdinalFilter(catalog, candidates)
+			if cfErr != nil {
+				return textV2FailClosedOrCanceled(ctx, response, cfErr)
+			}
 		}
 		truncated, err := scanTextV2SearchPostingBlocksTermWithCandidateFilter(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, candidateFilter, &response.Stats)
 		if err != nil {
@@ -1467,10 +1469,31 @@ func newTextV2SearchOrdinalAllowSet(snap *backenddb.Snapshot, catalog *collectio
 		return strings.Compare(a.documentID, b.documentID)
 	})
 	var builder ordinalset.Builder
+	var distinctContainers, distinctEpochs uint64
+	var lastContainer, lastEpoch uint64
 	for i := range forward {
-		if i > 0 && forward[i].ordinal == forward[i-1].ordinal {
-			return nil, errMalformedTextStorage("text-v2 distinct scalar IDs %q and %q share ordinal %d", forward[i-1].documentID, forward[i].documentID, forward[i].ordinal)
+		ord := forward[i].ordinal
+		if i > 0 && ord == forward[i-1].ordinal {
+			return nil, errMalformedTextStorage("text-v2 distinct scalar IDs %q and %q share ordinal %d", forward[i-1].documentID, forward[i].documentID, ord)
 		}
+		cKey := ord >> 16
+		eKey := ord >> 32
+		if i == 0 || cKey != lastContainer {
+			distinctContainers++
+			lastContainer = cKey
+		}
+		if i == 0 || eKey != lastEpoch {
+			distinctEpochs++
+			lastEpoch = eKey
+		}
+	}
+	// Reserve conservative Roaring builder scratch (per-container + lookup page
+	// + epoch tracking) plus materialized bitmap envelope before Builder.Add
+	// whenever the ordinal set promotes beyond SmallSorted (>64 entries).
+	if err := admitOrdinalSetBuildSorted(catalog, len(forward), distinctContainers, distinctEpochs); err != nil {
+		return nil, err
+	}
+	for i := range forward {
 		builder.Add(forward[i].ordinal)
 	}
 	ordSet, err := builder.Build()
@@ -3260,27 +3283,62 @@ func textV2SearchRemainingPostingBudget(maxPostingsScanned int, stats *TextSearc
 	return maxPostingsScanned - int(stats.TextPostingsScanned)
 }
 
-func newTextV2SearchCandidateOrdinalFilter(candidates map[uint64]*textV2SearchCandidate) *textV2SearchOrdinalAllowSet {
-	if len(candidates) == 0 {
+func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctContainers, distinctEpochs uint64) error {
+	if count <= 64 || catalog == nil || catalog.nativeText == nil {
 		return nil
+	}
+	const (
+		perContainerBuildBytes = 2048 // container struct + 1 KiB lookup/array scratch + materialized copy
+		perEpochBuildBytes     = 1024 // epoch header + B-tree tracking
+	)
+	var sum nativeTextAdmissionSum
+	sum.array(distinctContainers, perContainerBuildBytes)
+	sum.array(distinctEpochs, perEpochBuildBytes)
+	sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	if sum.bad {
+		return memtable.ErrCOWCapacity
+	}
+	return catalog.nativeText.admit(sum.total)
+}
+
+func newTextV2SearchCandidateOrdinalFilter(catalog *collectionCatalog, candidates map[uint64]*textV2SearchCandidate) (*textV2SearchOrdinalAllowSet, error) {
+	if len(candidates) == 0 {
+		return nil, nil
 	}
 	sorted := make([]uint64, 0, len(candidates))
 	for ordinal := range candidates {
 		sorted = append(sorted, ordinal)
 	}
 	slices.Sort(sorted)
+	var distinctContainers, distinctEpochs uint64
+	var lastContainer, lastEpoch uint64
+	for i, ord := range sorted {
+		cKey := ord >> 16
+		eKey := ord >> 32
+		if i == 0 || cKey != lastContainer {
+			distinctContainers++
+			lastContainer = cKey
+		}
+		if i == 0 || eKey != lastEpoch {
+			distinctEpochs++
+			lastEpoch = eKey
+		}
+	}
+	if err := admitOrdinalSetBuildSorted(catalog, len(sorted), distinctContainers, distinctEpochs); err != nil {
+		return nil, err
+	}
 	var b ordinalset.Builder
 	for _, ord := range sorted {
 		b.Add(ord)
 	}
 	set, err := b.Build()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	return &textV2SearchOrdinalAllowSet{
 		set:   set,
 		count: len(sorted),
-	}
+	}, nil
 }
 
 func scanTextV2SearchPostingBlocksTerm(

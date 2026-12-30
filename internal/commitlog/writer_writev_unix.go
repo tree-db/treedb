@@ -9,6 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const nativeWritevSupported = true
+
 type writevStats struct {
 	syscalls uint64
 	bytes    uint64

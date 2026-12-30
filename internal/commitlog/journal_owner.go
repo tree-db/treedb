@@ -2032,6 +2032,9 @@ func (j *CommandJournal) AppendCommandWaveV2(
 	if j.writer.cipher != nil {
 		return CommandJournalWaveResult{}, ErrCommandWaveFallback
 	}
+	if j.writer.fixed == nil && !nativeWritevSupported {
+		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	}
 	for i := range plans {
 		if err := j.writer.commandFrameSizeError(plans[i].total); err != nil {
 			return CommandJournalWaveResult{}, err

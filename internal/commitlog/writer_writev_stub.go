@@ -4,6 +4,8 @@ package commitlog
 
 import "os"
 
+const nativeWritevSupported = false
+
 type writevStats struct {
 	syscalls uint64
 	bytes    uint64

@@ -1789,10 +1789,21 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	preStoreIDSize := w.size
+	preStoreIDWritten := w.streamStoreIDWritten
+	preStoreIDStreamBytes := w.streamWrittenBytes
 	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
 	if err := w.bw.Flush(); err != nil {
+		if !preStoreIDWritten && w.streamStoreIDWritten {
+			// Roll back uncommitted StoreID metadata so poisonCommandBuffer
+			// truncates back to preStoreIDSize instead of extending a torn
+			// StoreID record with zero padding (ErrCorrupt on reopen).
+			w.size = preStoreIDSize
+			w.streamWrittenBytes = preStoreIDStreamBytes
+			w.streamStoreIDWritten = false
+		}
 		return err
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
@@ -1855,10 +1866,21 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	preStoreIDSize := w.size
+	preStoreIDWritten := w.streamStoreIDWritten
+	preStoreIDStreamBytes := w.streamWrittenBytes
 	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
 	if err := w.bw.Flush(); err != nil {
+		if !preStoreIDWritten && w.streamStoreIDWritten {
+			// Roll back uncommitted StoreID metadata so poisonCommandBuffer
+			// truncates back to preStoreIDSize instead of extending a torn
+			// StoreID record with zero padding (ErrCorrupt on reopen).
+			w.size = preStoreIDSize
+			w.streamWrittenBytes = preStoreIDStreamBytes
+			w.streamStoreIDWritten = false
+		}
 		return err
 	}
 	const hdrBytes = segmentHeaderSize + commandFrameHeaderSize

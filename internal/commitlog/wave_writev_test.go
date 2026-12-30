@@ -1,6 +1,7 @@
 package commitlog
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"errors"
@@ -775,4 +776,74 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("appendStreamCommandV2Wave allocs/op = %v, want 0", allocs)
 		}
 	})
+
+	t.Run("store_id_partial_flush_no_extend", func(t *testing.T) {
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{StoreID: 42})
+		path := j.Path()
+
+		simErr := errors.New("simulated short StoreID write")
+		j.writer.bw = bufio.NewWriterSize(&partialStoreIDWriter{
+			f:     j.writer.f,
+			limit: segmentHeaderSize + len(fixedWALStoreIDMagic), // 16B: header + magic, missing 8B StoreID
+			err:   simErr,
+		}, 64)
+
+		items := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got res=%+v err=%v", simErr, res, err)
+		}
+		if res.AssignedCount != 2 {
+			t.Fatalf("assigned = %d, want 2", res.AssignedCount)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("segment size = %d after partial StoreID flush, want 0 (must not extend torn StoreID to 24B)", info.Size())
+		}
+		_ = j.Close()
+
+		// Reopening must succeed without ErrCorrupt.
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{StoreID: 42})
+		if err != nil {
+			t.Fatalf("reopen after partial StoreID rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after partial StoreID rollback: %v", err)
+		}
+		if len(frames) != 0 {
+			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
+		}
+	})
+}
+
+type partialStoreIDWriter struct {
+	f     *os.File
+	limit int
+	wrote int
+	err   error
+}
+
+func (w *partialStoreIDWriter) Write(p []byte) (int, error) {
+	if w.wrote >= w.limit {
+		return 0, w.err
+	}
+	n := len(p)
+	if w.wrote+n > w.limit {
+		n = w.limit - w.wrote
+	}
+	written, err := w.f.Write(p[:n])
+	w.wrote += written
+	if err != nil {
+		return written, err
+	}
+	if w.wrote >= w.limit {
+		return written, w.err
+	}
+	return written, nil
 }

@@ -1171,7 +1171,7 @@ func TestNativeWireIndexDocumentsLimits(t *testing.T) {
 		name   string
 		limits iwire.Limits
 	}{
-		{name: "max_frame_size", limits: iwire.Limits{MaxFrameSize: 256}},
+		{name: "max_frame_size", limits: iwire.Limits{MaxFrameSize: 320}},
 		{name: "max_byte_vector_bytes", limits: iwire.Limits{MaxByteVectorBytes: 64}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

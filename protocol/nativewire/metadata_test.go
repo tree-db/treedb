@@ -1973,3 +1973,167 @@ func TestMetadataCommandsPreserveAllMetricsAndHalfPrecisionQuantizedCodecs(t *te
 		}
 	}
 }
+
+func TestMetadataRequiresRLS_NegotiationAndCreateRejection(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Kfg14:
+	// 1. CreateCollection explicitly rejects server-owned RequiresRLS (never silently
+	//    dropping it in V5/V6 or accepting it in V7).
+	// 2. ListCollections and CreateIndex (including saved idempotency replies)
+	//    round-trip RequiresRLS=true cleanly for upgraded peers and adapt cleanly
+	//    without requires_rls for legacy peers.
+	client, server, mgr, _ := serveCollectionPipeWithServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if !client.requiresRLSNegotiated {
+		t.Fatal("expected upgraded client to negotiate requires_rls_versions")
+	}
+
+	// 1a. Client CreateCollection rejects RequiresRLS=true explicitly.
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:        "reject_client_rls",
+		RequiresRLS: true,
+	}); nativeCodeOf(err) != iwire.ErrInvalidCommand {
+		t.Fatalf("client CreateCollection(RequiresRLS=true) err=%v code=%d, want ErrInvalidCommand", err, nativeCodeOf(err))
+	}
+
+	// 1b. Raw V7 wire CreateCollection rejects RequiresRLS=true on server decode.
+	rawCreateV7, err := encodeCollectionMeta(collections.CollectionMeta{
+		Name:        "reject_wire_rls",
+		RequiresRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta(RequiresRLS=true): %v", err)
+	}
+	if rawCreateV7[0] != 7 {
+		t.Fatalf("expected V7 wire encoding for RequiresRLS=true, got version %d", rawCreateV7[0])
+	}
+	if _, err := decodeCollectionMetaForPurpose(rawCreateV7, true); nativeCodeOf(err) != iwire.ErrInvalidCommand {
+		t.Fatalf("decodeCollectionMetaForPurpose(create=true, RequiresRLS=true) err=%v code=%d, want ErrInvalidCommand", err, nativeCodeOf(err))
+	}
+	// Response decode (create=false) must succeed and preserve RequiresRLS=true.
+	decResp, err := decodeCollectionMeta(rawCreateV7)
+	if err != nil || !decResp.RequiresRLS || decResp.Name != "reject_wire_rls" {
+		t.Fatalf("decodeCollectionMeta(RequiresRLS=true) = (%+v, %v), want RequiresRLS=true", decResp, err)
+	}
+
+	// 2. Create one protected (RequiresRLS=true) and one normal collection in manager.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:        "rls_protected",
+		RequiresRLS: true,
+		Options:     collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(rls_protected): %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "plain_col",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(plain_col): %v", err)
+	}
+
+	// 2a. Upgraded peer ListCollections preserves RequiresRLS=true without canonical error.
+	listed, err := client.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("upgraded ListCollections: %v", err)
+	}
+	byName := make(map[string]collections.CollectionMeta, len(listed))
+	for _, m := range listed {
+		byName[m.Name] = m
+	}
+	if !byName["rls_protected"].RequiresRLS {
+		t.Fatalf("upgraded ListCollections lost RequiresRLS on rls_protected: %+v", byName["rls_protected"])
+	}
+	if byName["plain_col"].RequiresRLS {
+		t.Fatalf("upgraded ListCollections set RequiresRLS on plain_col: %+v", byName["plain_col"])
+	}
+
+	// 2b. Legacy peer (requiresRLS=false) ListCollections succeeds with decodable payload
+	//     and omits requires_rls from wire bytes.
+	legacyState := &connState{hello: true, documentConstraints: false, requiresRLS: false}
+	upgradedState := &connState{hello: true, documentConstraints: true, requiresRLS: true}
+	legacyListSecs, err := server.handleListCollectionsForState(legacyState)
+	if err != nil {
+		t.Fatalf("legacy handleListCollectionsForState: %v", err)
+	}
+	if bytes.Contains(legacyListSecs[0].Bytes, []byte(`"requires_rls"`)) {
+		t.Fatalf("legacy ListCollections leaked requires_rls in wire bytes")
+	}
+	legacyMetas, err := decodeCollectionMetaVector(legacyListSecs[0].Bytes, server.limits)
+	if err != nil || len(legacyMetas) != 2 {
+		t.Fatalf("decodeCollectionMetaVector(legacy) = (len=%d, err=%v), want (2, nil)", len(legacyMetas), err)
+	}
+	for _, m := range legacyMetas {
+		if m.RequiresRLS {
+			t.Fatalf("legacy ListCollections decoded RequiresRLS=true for %q", m.Name)
+		}
+	}
+
+	// 3. CreateIndex on RequiresRLS=true collection (with policy configured so
+	//    OpenCollection succeeds):
+	//    - Legacy peer executes CreateIndex (commit succeeds, response adapted without requires_rls).
+	//    - Upgraded peer replays the SAME idempotency key and gets RequiresRLS=true from saved reply.
+	//    - Upgraded peer executes a second CreateIndex and legacy peer replays it cleanly.
+	mgr.SetCollectionRLSPolicy("rls_protected", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+	idxDef1 := collections.IndexDefinition{Name: "idx_a", Field: "a", ValueType: collections.IndexValueString}
+	encIdx1, err := encodeIndexDefinition(idxDef1)
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition(idx_a): %v", err)
+	}
+	reqIdx1 := []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("rls-create-idx-1")},
+		collectionNameRef("rls_protected"),
+		{ID: iwire.SectionIndexDefinition, Bytes: encIdx1},
+	}
+	legResp1, err := server.handleCreateIndex(legacyState, reqIdx1)
+	if err != nil {
+		t.Fatalf("legacy handleCreateIndex(idx_a): %v", err)
+	}
+	if bytes.Contains(legResp1[0].Bytes, []byte(`"requires_rls"`)) {
+		t.Fatalf("legacy CreateIndex response leaked requires_rls")
+	}
+	legMeta1, err := decodeCollectionMeta(legResp1[0].Bytes)
+	if err != nil || legMeta1.RequiresRLS || len(legMeta1.Indexes) != 1 || legMeta1.Indexes[0].Name != "idx_a" {
+		t.Fatalf("legacy CreateIndex decoded = (%+v, %v), want idx_a with RequiresRLS=false", legMeta1, err)
+	}
+	upgReplay1, err := server.handleCreateIndex(upgradedState, reqIdx1)
+	if err != nil {
+		t.Fatalf("upgraded idempotency replay handleCreateIndex(idx_a): %v", err)
+	}
+	upgMeta1, err := decodeCollectionMeta(upgReplay1[0].Bytes)
+	if err != nil || !upgMeta1.RequiresRLS || len(upgMeta1.Indexes) != 1 || upgMeta1.Indexes[0].Name != "idx_a" {
+		t.Fatalf("upgraded replay CreateIndex decoded = (%+v, %v), want idx_a with RequiresRLS=true", upgMeta1, err)
+	}
+
+	idxDef2 := collections.IndexDefinition{Name: "idx_b", Field: "b", ValueType: collections.IndexValueString}
+	encIdx2, err := encodeIndexDefinition(idxDef2)
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition(idx_b): %v", err)
+	}
+	reqIdx2 := []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("rls-create-idx-2")},
+		collectionNameRef("rls_protected"),
+		{ID: iwire.SectionIndexDefinition, Bytes: encIdx2},
+	}
+	upgResp2, err := server.handleCreateIndex(upgradedState, reqIdx2)
+	if err != nil {
+		t.Fatalf("upgraded handleCreateIndex(idx_b): %v", err)
+	}
+	upgMeta2, err := decodeCollectionMeta(upgResp2[0].Bytes)
+	if err != nil || !upgMeta2.RequiresRLS || len(upgMeta2.Indexes) != 2 {
+		t.Fatalf("upgraded CreateIndex(idx_b) decoded = (%+v, %v), want 2 indexes with RequiresRLS=true", upgMeta2, err)
+	}
+	legReplay2, err := server.handleCreateIndex(legacyState, reqIdx2)
+	if err != nil {
+		t.Fatalf("legacy idempotency replay handleCreateIndex(idx_b): %v", err)
+	}
+	if bytes.Contains(legReplay2[0].Bytes, []byte(`"requires_rls"`)) {
+		t.Fatalf("legacy replay CreateIndex response leaked requires_rls")
+	}
+	legMeta2, err := decodeCollectionMeta(legReplay2[0].Bytes)
+	if err != nil || legMeta2.RequiresRLS || len(legMeta2.Indexes) != 2 {
+		t.Fatalf("legacy replay CreateIndex(idx_b) decoded = (%+v, %v), want 2 indexes with RequiresRLS=false", legMeta2, err)
+	}
+}

@@ -445,14 +445,29 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 	if len(disk.Indexes) > 1<<16 || len(disk.VectorIndexes) > 1<<16 || len(disk.TextIndexes) > 1<<16 {
 		return CollectionMeta{}, errors.New("collections: catalog create wire index count exceeds limit")
 	}
-	if !create {
+	if create {
+		if disk.RequiresRLS {
+			return CollectionMeta{}, errors.New("collections: wire create cannot set server-owned requires_rls")
+		}
+		if disk.PrivateStaging {
+			return CollectionMeta{}, errors.New("collections: wire create cannot set server-owned private_staging")
+		}
+	} else {
 		for _, def := range disk.VectorIndexes {
 			if def.Strategy != VectorIndexStrategyColumnGraph {
 				return CollectionMeta{}, fmt.Errorf("%w: stored vector index %q has retired or ambiguous strategy %q", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Strategy)
 			}
 		}
 	}
-	rawMeta := CollectionMeta{Name: disk.Name, Options: disk.Options, Indexes: disk.Indexes, VectorIndexes: disk.VectorIndexes, TextIndexes: disk.TextIndexes}
+	rawMeta := CollectionMeta{
+		Name:           disk.Name,
+		Options:        disk.Options,
+		Indexes:        disk.Indexes,
+		VectorIndexes:  disk.VectorIndexes,
+		TextIndexes:    disk.TextIndexes,
+		PrivateStaging: disk.PrivateStaging,
+		RequiresRLS:    disk.RequiresRLS,
+	}
 	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&rawMeta)
 	meta, err := normalizeCollectionMeta(rawMeta)
 	if err != nil {

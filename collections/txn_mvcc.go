@@ -9781,6 +9781,9 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 }
 
 func (tx *Transaction) hasRLSBypassLocked(name string) bool {
+	if tx.commandWALReplay {
+		return true
+	}
 	if _, ok := tx.authorizedRLSBypass[name]; ok {
 		return true
 	}
@@ -9941,7 +9944,7 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 		if !readOnlySnapOnly && nativeIncarnation == 0 {
 			// Bind live handle identity ONLY for DML commit routing. Do NOT
 			// set existedInSnap or snapNativeIncarnation from the live catalog.
-			liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
+			liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLeaseAndRLS(name, nil, tx.hasRLSBypassLocked(name))
 			if liveErr != nil {
 				if view != nil {
 					_ = view.releasePooled()

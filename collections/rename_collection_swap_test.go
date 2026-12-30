@@ -7262,3 +7262,83 @@ func TestAutoreview6560003529_PrivateBackupHistoryReclaimAndLazyRLSDeletePreimag
 		})
 	}
 }
+
+func TestSwapCollections_CommandWALReplayAllowsRequiresRLSTxnBatch(t *testing.T) {
+	// Codex PRRT_kwDOWSOVKs7Kfefm: Replaying a combined CatalogSwapCollections
+	// Command WAL frame whose TxnBatches write a JSON collection carrying
+	// RequiresRLS=true must succeed during trusted startup recovery instead of
+	// failing with ErrRLSMissingPrincipal.
+	dir := t.TempDir()
+	if err := saveCollectionCommandWALFormat(dir); err != nil {
+		t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+	}
+	targetMeta := CollectionMeta{Name: "wal_rls_tgt", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	replMeta := CollectionMeta{Name: "wal_rls_repl", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	rlsMeta := CollectionMeta{Name: "wal_rls_side", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}, RequiresRLS: true}
+
+	makeInsert := func(name, id, doc string) []byte {
+		p, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, []commitlog.CollectionDocument{
+			{ID: []byte(id), Document: []byte(doc)},
+		})
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload(%s): %v", name, err)
+		}
+		return p
+	}
+	swapWithTxnPayload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+		[]commitlog.CatalogSwapCollectionEntry{{
+			Target:      "wal_rls_tgt",
+			Replacement: "wal_rls_repl",
+			Backup:      "wal_rls_bak",
+		}},
+		[]commitlog.CollectionTxnBatch{{
+			Collection: "wal_rls_side",
+			Puts: []commitlog.CollectionDocument{
+				{ID: []byte("r1"), Document: []byte(`{"tenant":"t1","v":1}`)},
+				{ID: []byte("r2"), Document: []byte(`{"tenant":"t1","v":2}`)},
+			},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("EncodeCatalogSwapCollectionsWithTxnBatchesPayload: %v", err)
+	}
+
+	writeCollectionCommandWALFrame(t, dir, 1, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, targetMeta))
+	writeCollectionCommandWALFrame(t, dir, 2, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, replMeta))
+	writeCollectionCommandWALFrame(t, dir, 3, commitlog.CommandKindCatalogCreateCollection, commitlog.PayloadFormatCatalogCreateCollectionV1, catalogCreateCollectionPayload(t, rlsMeta))
+	writeCollectionCommandWALFrame(t, dir, 4, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, makeInsert("wal_rls_repl", "k1", `{"v":"swapped"}`))
+	writeCollectionCommandWALFrame(t, dir, 5, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, swapWithTxnPayload)
+
+	reopen := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = reopen.Close() }()
+	if got := reopen.State().AppliedCommandLSN; got != 5 {
+		t.Fatalf("AppliedCommandLSN=%d, want 5", got)
+	}
+
+	m2 := NewCollectionManager(reopen)
+	defer func() { _ = m2.Close() }()
+	// Without an RLS policy configured, live callers must still fail closed on wal_rls_side.
+	if _, openErr := m2.OpenCollection("wal_rls_side"); !errors.Is(openErr, ErrCollectionNotFound) {
+		t.Fatalf("unconfigured OpenCollection(wal_rls_side) err = %v, want ErrCollectionNotFound", openErr)
+	}
+	// Configure policy and verify both the replayed RequiresRLS writes and the swap recovered.
+	m2.SetCollectionRLSPolicy("wal_rls_side", RLSPolicy{Enabled: true, TenantField: "tenant"})
+	rlsCol, err := m2.OpenCollection("wal_rls_side")
+	if err != nil {
+		t.Fatalf("OpenCollection(wal_rls_side) with policy: %v", err)
+	}
+	t1Ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	for _, id := range []string{"r1", "r2"} {
+		doc, gErr := rlsCol.GetContext(t1Ctx, []byte(id))
+		if gErr != nil || len(doc) == 0 {
+			t.Fatalf("wal_rls_side Get(%s) = (%q, %v), want non-empty replayed doc", id, string(doc), gErr)
+		}
+	}
+	tgtCol, err := m2.OpenCollection("wal_rls_tgt")
+	if err != nil {
+		t.Fatalf("OpenCollection(wal_rls_tgt): %v", err)
+	}
+	if doc, err := tgtCol.Get([]byte("k1")); err != nil || string(doc) != `{"v":"swapped"}` {
+		t.Fatalf("wal_rls_tgt Get(k1) = (%q, %v), want ({v:swapped}, nil)", string(doc), err)
+	}
+}

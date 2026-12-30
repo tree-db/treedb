@@ -223,11 +223,15 @@ func (c *Collection) openTypedGraphCapturedBaseCacheWithCipher(ctx context.Conte
 		}
 	}
 	for {
+		beforeRetireGen := coord.typedGraphOwners.retiringKeepersGeneration()
 		err = r.reserve(&coord.typedGraphOwners, limits)
 		if !errors.Is(err, errTypedGraphOwnerBudget) {
 			break
 		}
-		waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersContext(ctx)
+		if beforeTypedGraphOwnerBudgetWaitForTest != nil {
+			beforeTypedGraphOwnerBudgetWaitForTest()
+		}
+		waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersSinceContext(ctx, beforeRetireGen)
 		if waitErr != nil {
 			return nil, waitErr
 		}

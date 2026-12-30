@@ -55,6 +55,19 @@ type typedGraphReadOwnerAccounting struct {
 	baseBackingBytes       int64
 	retiringKeepersMu      sync.Mutex
 	retiringKeepers        map[chan struct{}]struct{}
+	retiringKeepersGen     uint64
+}
+
+var beforeTypedGraphOwnerBudgetWaitForTest func()
+
+func (a *typedGraphReadOwnerAccounting) retiringKeepersGeneration() uint64 {
+	if a == nil {
+		return 0
+	}
+	a.retiringKeepersMu.Lock()
+	gen := a.retiringKeepersGen
+	a.retiringKeepersMu.Unlock()
+	return gen
 }
 
 func (a *typedGraphReadOwnerAccounting) registerRetiringKeeper(done chan struct{}) {
@@ -74,7 +87,10 @@ func (a *typedGraphReadOwnerAccounting) unregisterRetiringKeeper(done chan struc
 		return
 	}
 	a.retiringKeepersMu.Lock()
-	delete(a.retiringKeepers, done)
+	if _, ok := a.retiringKeepers[done]; ok {
+		delete(a.retiringKeepers, done)
+		a.retiringKeepersGen++
+	}
 	a.retiringKeepersMu.Unlock()
 }
 
@@ -82,6 +98,13 @@ func (a *typedGraphReadOwnerAccounting) unregisterRetiringKeeper(done chan struc
 // captured-base keepers charged to a to finish closing and releasing their
 // budget. It never waits on active read owners.
 func (a *typedGraphReadOwnerAccounting) waitRetiringKeepersContext(ctx context.Context) (bool, error) {
+	return a.waitRetiringKeepersSinceContext(ctx, a.retiringKeepersGeneration())
+}
+
+// waitRetiringKeepersSinceContext waits cancelably for any detached retiring
+// captured-base keepers charged to a, or returns (true, nil) if a keeper
+// finished retiring after beforeGen was sampled before this snapshot.
+func (a *typedGraphReadOwnerAccounting) waitRetiringKeepersSinceContext(ctx context.Context, beforeGen uint64) (bool, error) {
 	if a == nil {
 		return false, nil
 	}
@@ -89,9 +112,10 @@ func (a *typedGraphReadOwnerAccounting) waitRetiringKeepersContext(ctx context.C
 		ctx = context.Background()
 	}
 	a.retiringKeepersMu.Lock()
+	genChanged := a.retiringKeepersGen != beforeGen
 	if len(a.retiringKeepers) == 0 {
 		a.retiringKeepersMu.Unlock()
-		return false, nil
+		return genChanged, nil
 	}
 	waits := make([]chan struct{}, 0, len(a.retiringKeepers))
 	for done := range a.retiringKeepers {
@@ -562,6 +586,7 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		if c.db.IsClosing() {
 			return nil, backenddb.ErrClosed
 		}
+		beforeRetireGen := coord.typedGraphOwners.retiringKeepersGeneration()
 		exclusive := drain
 		drain = false
 		var unlockSchema func()
@@ -646,7 +671,10 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 				}
 				retry = true
 			} else {
-				waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersContext(ctx)
+				if beforeTypedGraphOwnerBudgetWaitForTest != nil {
+					beforeTypedGraphOwnerBudgetWaitForTest()
+				}
+				waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersSinceContext(ctx, beforeRetireGen)
 				if waitErr != nil {
 					return nil, waitErr
 				}

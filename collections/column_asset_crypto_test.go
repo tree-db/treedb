@@ -7568,3 +7568,146 @@ func TestCapturedBaseAsyncRetirementPropagatesCloseErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestTypedGraphOwnerAdmissionRetriesWhenKeeperRetiresBeforeWait(t *testing.T) {
+	t.Run("accounting_generation_tracks_unregister_race", func(t *testing.T) {
+		var acct typedGraphReadOwnerAccounting
+		gen0 := acct.retiringKeepersGeneration()
+		waited, err := acct.waitRetiringKeepersSinceContext(context.Background(), gen0)
+		if err != nil || waited {
+			t.Fatalf("expected (false, nil) with no retiring keepers and unchanged gen, got (%v, %v)", waited, err)
+		}
+
+		// Register and unregister a retiring keeper between gen0 and wait:
+		// registry is empty at wait time, yet waitRetiringKeepersSinceContext
+		// must report waited=true so the caller retries owner admission.
+		done := make(chan struct{})
+		acct.registerRetiringKeeper(done)
+		acct.unregisterRetiringKeeper(done)
+		close(done)
+
+		waited, err = acct.waitRetiringKeepersSinceContext(context.Background(), gen0)
+		if err != nil || !waited {
+			t.Fatalf("expected (true, nil) when keeper retired after gen0, got (%v, %v)", waited, err)
+		}
+		gen1 := acct.retiringKeepersGeneration()
+		waited, err = acct.waitRetiringKeepersSinceContext(context.Background(), gen1)
+		if err != nil || waited {
+			t.Fatalf("expected (false, nil) once caller observes new gen1, got (%v, %v)", waited, err)
+		}
+	})
+
+	t.Run("captured_base_and_read_owner_retry_on_race_and_fail_on_active_owner", func(t *testing.T) {
+		requireTypedGraphPublicServingTest(t)
+
+		meta := typedMinimaCollectionMeta()
+		meta.VectorIndexes[0].M = 16
+		_, db, col := openTypedMinimaCollectionMeta(t, meta)
+		t.Cleanup(func() { _ = db.Close() })
+
+		const n = 8
+		ids, retained := make([][]byte, n), make([][]byte, n)
+		columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+		for i := range n {
+			ids[i] = []byte(fmt.Sprintf("race-admit-%05d", i))
+			retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+			columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+			columns[1].Strings = append(columns[1].Strings, fmt.Sprintf("content-%d", i))
+			columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("user-%02d", i))
+			columns[3].Strings = append(columns[3].Strings, "source")
+		}
+		if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+			t.Fatalf("InsertTypedBatchWithStats: %v", err)
+		}
+		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		limits := typedGraphOverlapLimits()
+		limits.Owners = 1
+		installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+		coord := col.collectionSchemaCoordinator()
+		if coord == nil {
+			t.Fatal("missing collectionSchemaCoordinator")
+		}
+
+		// 1. Captured-base admission: simulate a retiring keeper holding the
+		// sole owner slot during reserve, then releasing and unregistering
+		// right before waitRetiringKeepersSinceContext snapshots the registry.
+		var phantomBase typedGraphCapturedBaseResources
+		if err := phantomBase.reserve(&coord.typedGraphOwners, limits); err != nil {
+			t.Fatalf("reserve phantomBase: %v", err)
+		}
+		phantomBaseDone := make(chan struct{})
+		coord.typedGraphOwners.registerRetiringKeeper(phantomBaseDone)
+
+		origHook := beforeTypedGraphOwnerBudgetWaitForTest
+		fired := 0
+		beforeTypedGraphOwnerBudgetWaitForTest = func() {
+			if fired == 0 {
+				fired++
+				_ = phantomBase.Close()
+				coord.typedGraphOwners.unregisterRetiringKeeper(phantomBaseDone)
+				close(phantomBaseDone)
+			}
+		}
+		t.Cleanup(func() { beforeTypedGraphOwnerBudgetWaitForTest = origHook })
+
+		keeper, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		if err != nil {
+			t.Fatalf("expected captured-base admission to retry and succeed after retiring keeper unregistered: %v", err)
+		}
+		if fired != 1 {
+			t.Fatalf("expected race hook to fire once on captured-base admission, got %d", fired)
+		}
+		if keeper == nil {
+			t.Fatal("expected non-nil captured-base keeper")
+		}
+
+		// Cleanly clear cached keeper so read-owner admission starts fresh.
+		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+		}
+		beforeTypedGraphOwnerBudgetWaitForTest = nil
+
+		// 2. Read-owner admission: keep phantomRead reserved (not yet retiring)
+		// through attempt 1 so the first unconditional retry runs stale-keeper
+		// retirement and retries; on attempt 2, after reserve fails again and
+		// right before waitRetiringKeepersSinceContext in the post-retire else
+		// branch, register + release + unregister phantomRead so the registry
+		// is empty when wait snapshots it, yet retiringKeepersGen advanced.
+		var phantomRead typedGraphCapturedBaseResources
+		if err := phantomRead.reserve(&coord.typedGraphOwners, limits); err != nil {
+			t.Fatalf("reserve phantomRead: %v", err)
+		}
+		phantomReadDone := make(chan struct{})
+		fired = 0
+		beforeTypedGraphOwnerBudgetWaitForTest = func() {
+			if fired == 0 {
+				fired++
+				coord.typedGraphOwners.registerRetiringKeeper(phantomReadDone)
+				_ = phantomRead.Close()
+				coord.typedGraphOwners.unregisterRetiringKeeper(phantomReadDone)
+				close(phantomReadDone)
+			}
+		}
+
+		owner, err := col.openTypedGraphReadOwnerWithContext(context.Background(), limits)
+		beforeTypedGraphOwnerBudgetWaitForTest = nil
+		if err != nil {
+			t.Fatalf("expected read-owner admission to retry and succeed after retiring keeper unregistered: %v", err)
+		}
+		if fired != 1 {
+			t.Fatalf("expected race hook to fire once on read-owner admission, got %d", fired)
+		}
+		defer func() { _ = owner.Close() }()
+
+		// 3. Genuine active-owner exhaustion (no keeper retiring) must still
+		// fail closed promptly with errTypedGraphOwnerBudget on BOTH paths.
+		if _, err := col.openTypedGraphReadOwnerWithContext(context.Background(), limits); !errors.Is(err, errTypedGraphOwnerBudget) {
+			t.Fatalf("expected read-owner admission to fail with errTypedGraphOwnerBudget while active owner held, got %v", err)
+		}
+		if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits); !errors.Is(err, errTypedGraphOwnerBudget) {
+			t.Fatalf("expected captured-base admission to fail with errTypedGraphOwnerBudget while active owner held, got %v", err)
+		}
+	})
+}

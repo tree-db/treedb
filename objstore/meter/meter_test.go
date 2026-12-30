@@ -5416,3 +5416,39 @@ func TestStageIncrementalSnapshot_MeteredBufferedOnlyInventoryRejectsBeforeUploa
 		t.Fatalf("expected 0 Put calls before upfront rejection, got %d", raw.putCalls.Load())
 	}
 }
+
+type opaqueEmbedMeteredBackend struct {
+	*MeteredBackend
+}
+
+func TestWrapBackend_AuthoritativeETagCapability(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	if err := mem.Put(ctx, "k", []byte("v"), "text/plain"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	wrappedMem, mb := WrapBackend(mem, Meta{Provider: "custom"})
+	if !objstore.SupportsAuthoritativeETagReads(wrappedMem) {
+		t.Fatalf("expected SupportsAuthoritativeETagReads(WrapBackend(MemoryBackend)) == true")
+	}
+	if _, etag, err := objstore.ReadAuthoritativeWithETag(ctx, wrappedMem, "k"); err != nil || etag == "" {
+		t.Fatalf("ReadAuthoritativeWithETag(wrappedMem) = (_, %q, %v), want non-empty ETag", etag, err)
+	}
+
+	rawNoETag := &bufferedOnlyNoVerifyMeterBackend{inner: mem}
+	wrappedNoETag, _ := WrapBackend(rawNoETag, Meta{Provider: "custom"})
+	if objstore.SupportsAuthoritativeETagReads(wrappedNoETag) {
+		t.Fatalf("expected SupportsAuthoritativeETagReads(WrapBackend(noETag)) == false")
+	}
+	if _, _, err := objstore.ReadAuthoritativeWithETag(ctx, wrappedNoETag, "k"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadAuthoritativeWithETag(wrappedNoETag) err=%v, want ErrUnsupported", err)
+	}
+
+	// An opaque wrapper embedding *MeteredBackend must NOT inherit
+	// AuthoritativeETagCapabilityBackend or promoted GetWithETag.
+	opaque := &opaqueEmbedMeteredBackend{MeteredBackend: mb}
+	if objstore.SupportsAuthoritativeETagReads(opaque) {
+		t.Fatalf("expected SupportsAuthoritativeETagReads(opaqueEmbedMeteredBackend) == false")
+	}
+}

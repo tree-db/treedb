@@ -3753,23 +3753,31 @@ func hasEmbeddedMethod(t reflect.Type, ifaceType reflect.Type, seen map[reflect.
 	return false
 }
 
-// canReadAuthoritativeWithETag reports whether b's authoritative leaf supports
-// a route-safe bytes+ETag read (unwrapping transparent forwarding wrappers such
-// as meter.WrapBackend and *FailoverBackend primaries without unwrapping opaque
-// key-routing wrappers).
+// AuthoritativeETagCapabilityBackend may be implemented by transparent
+// wrappers (such as objstore/meter) that expose routed ETag methods whose
+// runtime support depends on their wrapped backend.
+type AuthoritativeETagCapabilityBackend interface {
+	SupportsAuthoritativeETagReads() bool
+}
+
+// canReadAuthoritativeWithETag reports whether b itself supports a route-safe
+// authoritative bytes+ETag read, matching the exact dispatch of
+// readAuthoritativeBytesWithETag on b.
 func canReadAuthoritativeWithETag(b Backend) bool {
-	leaf, err := unwrapAuthoritativeLeaf(b)
-	if err != nil || leaf == nil {
+	if b == nil {
 		return false
 	}
-	if _, ok := leaf.(RoutedGetWithETagBackend); ok {
+	if capCheck, ok := b.(AuthoritativeETagCapabilityBackend); ok {
+		return capCheck.SupportsAuthoritativeETagReads()
+	}
+	if _, ok := b.(RoutedGetWithETagBackend); ok {
 		return true
 	}
-	if _, ok := leaf.(RoutedStreamGetWithETagBackend); ok {
+	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		return true
 	}
-	if canUseUnroutedOptionalMethod(leaf, getWithETagBackendType) {
-		_, ok := leaf.(GetWithETagBackend)
+	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
+		_, ok := b.(GetWithETagBackend)
 		return ok
 	}
 	return false

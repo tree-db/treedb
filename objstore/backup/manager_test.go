@@ -1538,8 +1538,11 @@ func TestManager_MeteredNonETagBackendSkipsGCAndDirectHiddenConditionalFailsClos
 	t.Run("direct_transparent_wrapper_hiding_conditional_fails_closed", func(t *testing.T) {
 		mem := objstore.NewMemoryBackend()
 		w := &transparentHideConditionalWrapper{inner: mem}
-		if !objstore.SupportsConditional(w) {
-			t.Fatalf("expected SupportsConditional(transparent wrapper over MemoryBackend) == true")
+		if objstore.SupportsConditional(w) {
+			t.Fatalf("expected SupportsConditional(transparent wrapper hiding ConditionalBackend) == false")
+		}
+		if !objstore.SupportsConditionalThroughTransparent(w) {
+			t.Fatalf("expected SupportsConditionalThroughTransparent(transparent wrapper over MemoryBackend) == true")
 		}
 		mgr, err := NewManager(Options{
 			Backend:    w,
@@ -1687,5 +1690,300 @@ func TestManager_TargetsFnPanicRecoveredAndSchedulerKeepsTicking(t *testing.T) {
 	case <-secondSucceeded:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("scheduler did not continue ticking after TargetsFn panic (calls=%d)", calls.Load())
+	}
+}
+
+type transparentRoutedETagCondWrapper struct {
+	inner      *noETagFullBackend
+	etagSource *objstore.MemoryBackend
+	casCalls   atomic.Int64
+}
+
+func (w *transparentRoutedETagCondWrapper) UnwrapTransparentBackend() objstore.Backend {
+	return w.inner
+}
+func (w *transparentRoutedETagCondWrapper) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return w.inner.Put(ctx, key, data, ct)
+}
+func (w *transparentRoutedETagCondWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *transparentRoutedETagCondWrapper) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, off, n)
+}
+func (w *transparentRoutedETagCondWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+func (w *transparentRoutedETagCondWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	w.casCalls.Add(1)
+	return w.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (w *transparentRoutedETagCondWrapper) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	w.casCalls.Add(1)
+	return w.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+func (w *transparentRoutedETagCondWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.etagSource.GetWithETag(ctx, key)
+}
+
+func TestManager_TransparentWrapperSupplyingRoutedETagOverNonETagLeafUsesCAS(t *testing.T) {
+	ctx := context.Background()
+	_, dbDir := openTestDB(t)
+	mem := objstore.NewMemoryBackend()
+	leaf := &noETagFullBackend{inner: mem}
+	wrapper := &transparentRoutedETagCondWrapper{inner: leaf, etagSource: mem}
+
+	if objstore.SupportsAuthoritativeETagReads(leaf) {
+		t.Fatalf("expected SupportsAuthoritativeETagReads(leaf) == false")
+	}
+	if !objstore.SupportsAuthoritativeETagReads(wrapper) {
+		t.Fatalf("expected SupportsAuthoritativeETagReads(wrapper) == true")
+	}
+	mgr, err := NewManager(Options{
+		Backend:    wrapper,
+		BasePrefix: "routedwrap",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum.TargetsOK != 1 {
+		t.Fatalf("RunOnce: sum=%+v err=%v", sum, err)
+	}
+	if wrapper.casCalls.Load() == 0 {
+		t.Fatalf("expected wrapper to publish via CAS (PutIfAbsent/PutIfMatch), got 0 CAS calls")
+	}
+}
+
+func TestManager_RequestStopFromTargetsFnManualAndScheduled(t *testing.T) {
+	t.Run("manual_runonce", func(t *testing.T) {
+		ctx := context.Background()
+		mem := objstore.NewMemoryBackend()
+		_, dbDir := openTestDB(t)
+
+		var mgr *Manager
+		var err error
+		mgr, err = NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "reqstop-manual",
+			TargetsFn: func() []Target {
+				mgr.RequestStop()
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, rerr := mgr.RunOnce(ctx, "")
+			done <- rerr
+		}()
+		select {
+		case rerr := <-done:
+			if rerr != nil && !errors.Is(rerr, context.Canceled) {
+				t.Fatalf("unexpected RunOnce err=%v", rerr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("RunOnce deadlocked when TargetsFn called RequestStop")
+		}
+
+		stopDone := make(chan struct{})
+		go func() {
+			mgr.Stop()
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Stop deadlocked after RequestStop")
+		}
+		if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+			t.Fatalf("RunOnce after RequestStop+Stop err=%v, want ErrManagerStopped", err)
+		}
+	})
+
+	t.Run("scheduled_loop_and_concurrent_stop", func(t *testing.T) {
+		ctx := context.Background()
+		mem := objstore.NewMemoryBackend()
+		_, dbDir := openTestDB(t)
+
+		var mgr *Manager
+		requested := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		var once sync.Once
+		var err error
+		mgr, err = NewManager(Options{
+			Backend:    mem,
+			BasePrefix: "reqstop-sched",
+			Interval:   10 * time.Millisecond,
+			TargetsFn: func() []Target {
+				once.Do(func() {
+					mgr.RequestStop()
+					close(requested)
+					<-releaseCallback
+				})
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.Start(ctx)
+
+		select {
+		case <-requested:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("scheduled TargetsFn did not invoke RequestStop")
+		}
+
+		// External Stop() called after RequestStop() must still wait until
+		// the active callback/runLoop drains.
+		stopDone := make(chan struct{})
+		go func() {
+			mgr.Stop()
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+			t.Fatalf("Stop returned before scheduled callback exited")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseCallback)
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Stop did not finish after callback released")
+		}
+		if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+			t.Fatalf("RunOnce after scheduled RequestStop+Stop err=%v, want ErrManagerStopped", err)
+		}
+	})
+}
+
+func TestManager_PanickingLogfDuringPanicRecoveryDoesNotDeadlockStop(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	panicLogged := make(chan struct{})
+	var once sync.Once
+	mgr, err := NewManager(Options{
+		Backend:  mem,
+		Interval: 10 * time.Millisecond,
+		Logf: func(string, ...any) {
+			once.Do(func() { close(panicLogged) })
+			panic("logf itself panicked")
+		},
+		TargetsFn: func() []Target {
+			panic("targets panicked")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.Start(ctx)
+
+	select {
+	case <-panicLogged:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected Logf to be invoked during panic recovery")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		mgr.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Stop deadlocked after panicking Logf inside panic recovery")
+	}
+}
+
+func TestManager_AbandonedFinalPointerCASDoesNotDisplaceGCCommittedSnapshots(t *testing.T) {
+	ctx := context.Background()
+	d, dbDir := openTestDB(t)
+
+	rb := &finalPointerCASRaceBackend{
+		MemoryBackend: objstore.NewMemoryBackend(),
+		pointerKey:    "abandonedgc/db/" + objstore.DefaultManifestFileName,
+	}
+	mgr, err := NewManager(Options{
+		Backend:             rb,
+		BasePrefix:          "abandonedgc",
+		KeepRecentSnapshots: 2,
+		MinObjectAge:        0,
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Commit S1 and S2 cleanly.
+	writeWaveAndCheckpoint(t, d, "wave1", 3)
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum1.TargetsOK != 1 {
+		t.Fatalf("S1 RunOnce: sum=%+v err=%v", sum1, err)
+	}
+	s1ID := sum1.Results[0].LastSnapshotID
+
+	writeWaveAndCheckpoint(t, d, "wave2", 3)
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("S2 RunOnce: sum=%+v err=%v", sum2, err)
+	}
+	s2ID := sum2.Results[0].LastSnapshotID
+
+	// Inject a final-pointer CAS conflict on S3 so attempt 0 writes an
+	// abandoned versioned manifest and attempt 1 commits S3.
+	rb.seenSnapIDsMu.Lock()
+	rb.seenSnapIDs = make(map[string]struct{})
+	rb.seenSnapIDsMu.Unlock()
+	rb.sawSecondSnap.Store(false)
+	rb.failFinalOnce.Store(true)
+
+	writeWaveAndCheckpoint(t, d, "wave3", 3)
+	sum3, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum3.TargetsOK != 1 || sum3.GCErrors != 0 {
+		t.Fatalf("S3 RunOnce: sum=%+v err=%v", sum3, err)
+	}
+	s3ID := sum3.Results[0].LastSnapshotID
+	if !rb.sawSecondSnap.Load() {
+		t.Fatalf("expected CAS conflict retry to create a second snapshot ID")
+	}
+
+	var abandonedID string
+	rb.seenSnapIDsMu.Lock()
+	for id := range rb.seenSnapIDs {
+		if id != s3ID {
+			abandonedID = id
+		}
+	}
+	rb.seenSnapIDsMu.Unlock()
+	if abandonedID == "" {
+		t.Fatalf("could not identify abandoned snapshot ID (seen=%v s3=%q)", rb.seenSnapIDs, s3ID)
+	}
+
+	// Abandoned versioned manifest must be gone, while BOTH S2 and S3 must
+	// remain retained by KeepRecentSnapshots=2 (S1 pruned).
+	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+abandonedID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("expected abandoned snapshot manifest %q deleted, Stat err=%v", abandonedID, err)
+	}
+	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s2ID+"/"+objstore.DefaultManifestFileName); err != nil {
+		t.Fatalf("expected prior committed snapshot S2 (%q) to remain retained alongside S3, Stat err=%v", s2ID, err)
+	}
+	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s3ID+"/"+objstore.DefaultManifestFileName); err != nil {
+		t.Fatalf("expected latest committed snapshot S3 (%q) to remain retained, Stat err=%v", s3ID, err)
+	}
+	if _, err := rb.Stat(ctx, "abandonedgc/db/snapshots/"+s1ID+"/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("expected oldest snapshot S1 (%q) pruned by KeepRecentSnapshots=2, Stat err=%v", s1ID, err)
 	}
 }

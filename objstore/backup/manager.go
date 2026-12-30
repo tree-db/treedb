@@ -363,24 +363,53 @@ func (m *Manager) sweepStaleStagingDirs() {
 	}
 }
 
+// RequestStop marks the manager terminally stopped and cancels any active
+// scheduler loop and in-flight RunOnce cycle without waiting for them to exit.
+// Callbacks invoked by Manager (TargetsFn, Logf, Checkpoint, StageDir,
+// VerifySnapshot) must call RequestStop rather than Stop to avoid
+// self-deadlock; external callers should call Stop to block until drained.
+func (m *Manager) RequestStop() {
+	if m == nil {
+		return
+	}
+	m.lifeMu.Lock()
+	m.stopped = true
+	m.started = false
+	m.swept = false
+	cancel := m.cancel
+	runCancel := m.activeRunCancel
+	m.cancel = nil
+	m.lifeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if runCancel != nil {
+		runCancel()
+	}
+}
+
 // Stop terminally cancels the active scheduler generation and any in-flight
 // RunOnce cycle, then waits for both to exit cleanly. Stop is idempotent and
 // concurrent Stop callers all wait on the same shutdown signal until exit.
+// External callers should call Stop; callbacks invoked by Manager (TargetsFn,
+// Logf, Checkpoint, StageDir, VerifySnapshot) must call RequestStop instead to
+// avoid self-deadlock.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
 	m.lifeMu.Lock()
-	if m.stopped && !m.stopping {
-		m.lifeMu.Unlock()
-		return
-	}
 	if m.stopping {
 		sd := m.stopDone
 		m.lifeMu.Unlock()
 		if sd != nil {
 			<-sd
 		}
+		return
+	}
+	if m.stopped && m.loopDone == nil && m.activeRunDone == nil {
+		m.lifeMu.Unlock()
 		return
 	}
 	m.stopping = true
@@ -418,9 +447,6 @@ func (m *Manager) Stop() {
 
 func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
 	defer func() {
-		if r := recover(); r != nil {
-			m.logf("backup: scheduler loop recovered from panic: %v", r)
-		}
 		m.lifeMu.Lock()
 		if m.loopGen == gen {
 			m.started = false
@@ -432,6 +458,11 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
 		}
 		close(done)
 		m.lifeMu.Unlock()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			m.safeLogf("backup: scheduler loop recovered from panic: %v", r)
+		}
 	}()
 
 	timer := time.NewTimer(m.opts.Interval)
@@ -965,9 +996,15 @@ func (m *Manager) logGCSkipOnce() {
 }
 
 func (m *Manager) logf(format string, args ...any) {
-	if m.opts.Logf != nil {
-		m.opts.Logf(format, args...)
+	m.safeLogf(format, args...)
+}
+
+func (m *Manager) safeLogf(format string, args ...any) {
+	if m.opts.Logf == nil {
+		return
 	}
+	defer func() { _ = recover() }()
+	m.opts.Logf(format, args...)
 }
 
 func snapshotLogicalBytes(manifest *objstore.SnapshotManifest) int64 {
@@ -1001,7 +1038,7 @@ func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) err
 	authCond := objstore.SupportsConditional(m.opts.Backend)
 	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
 	if !okCond {
-		if objstore.SupportsFencedGC(m.opts.Backend) || (authCond && authETag) {
+		if objstore.SupportsFencedGC(m.opts.Backend) || objstore.SupportsConditionalThroughTransparent(m.opts.Backend) {
 			return fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
 		}
 		return nil
@@ -1066,7 +1103,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 	authCond := objstore.SupportsConditional(m.opts.Backend)
 	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
 	if !okCond {
-		if objstore.SupportsFencedGC(m.opts.Backend) || (authCond && authETag) {
+		if objstore.SupportsFencedGC(m.opts.Backend) || objstore.SupportsConditionalThroughTransparent(m.opts.Backend) {
 			return nil, fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
 		}
 		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
@@ -1122,7 +1159,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 			return nil, err
 		}
 		if _, err := objstore.PublishManifestConditional(ctx, cb, fullPrefix, manifest, expectedETag); err != nil {
-			if errors.Is(err, objstore.ErrPreconditionFailed) && attempt+1 < maxPublishCASRetries {
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
 				// Re-check whether the conflict was caused by an active GC lease;
 				// if so, fail immediately instead of fighting GC.
 				if curRaw, _, rErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey); rErr == nil {
@@ -1130,8 +1167,20 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 						return nil, leaseErr
 					}
 				}
-				lastErr = err
-				continue
+				// Best-effort cleanup of any unpublished versioned manifest
+				// written by this failed attempt so abandoned retries do not
+				// consume GC retention slots.
+				becameLive, cleanErr := objstore.DeleteAbandonedSnapshotManifest(ctx, m.opts.Backend, fullPrefix, manifest.SnapshotID)
+				if cleanErr == nil && becameLive {
+					return manifest, nil
+				}
+				if cleanErr != nil && !errors.Is(cleanErr, errors.ErrUnsupported) && !errors.Is(cleanErr, objstore.ErrPreconditionFailed) {
+					m.safeLogf("backup: cleanup abandoned snapshot %q under %q: %v", manifest.SnapshotID, fullPrefix, cleanErr)
+				}
+				if attempt+1 < maxPublishCASRetries {
+					lastErr = err
+					continue
+				}
 			}
 			return nil, err
 		}

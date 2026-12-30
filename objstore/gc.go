@@ -262,10 +262,21 @@ func unwrapAuthoritativeLeaf(b Backend) (Backend, error) {
 	return cur, nil
 }
 
-// SupportsConditional reports whether backend's authoritative write leaf
-// implements ConditionalBackend (unwrapping transparent and FailoverBackend
-// wrappers).
+// SupportsConditional reports whether backend's authoritative write target
+// implements ConditionalBackend (unwrapping FailoverBackend wrappers).
 func SupportsConditional(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	_, ok := auth.(ConditionalBackend)
+	return ok
+}
+
+// SupportsConditionalThroughTransparent reports whether backend's underlying
+// authoritative leaf (unwrapping both transparent wrappers and FailoverBackend
+// primaries) implements ConditionalBackend.
+func SupportsConditionalThroughTransparent(backend Backend) bool {
 	leaf, err := unwrapAuthoritativeLeaf(backend)
 	if err != nil {
 		return false
@@ -275,20 +286,19 @@ func SupportsConditional(backend Backend) bool {
 }
 
 // SupportsAuthoritativeETagReads reports whether backend's authoritative
-// primary leaf exposes a routing-safe ETag read capability
-// (RoutedGetWithETagBackend, RoutedStreamGetWithETagBackend, or non-promoted
-// GetWithETagBackend).
+// backend (the exact backend used by ReadAuthoritativeWithETag) exposes a
+// routing-safe ETag read capability.
 func SupportsAuthoritativeETagReads(backend Backend) bool {
-	leaf, err := unwrapAuthoritativeLeaf(backend)
+	auth, err := unwrapAuthoritativeBackend(backend)
 	if err != nil {
 		return false
 	}
-	return canReadAuthoritativeWithETag(leaf)
+	return canReadAuthoritativeWithETag(auth)
 }
 
 // SupportsFencedGC reports whether backend supports CAS-fenced
-// GarbageCollectRemote (ListBackend, DeleteBackend, ConditionalBackend on the
-// authoritative backend, and routing-safe ETag reads on its underlying leaf).
+// GarbageCollectRemote (ListBackend, DeleteBackend, ConditionalBackend, and
+// routing-safe ETag reads on the authoritative backend).
 func SupportsFencedGC(backend Backend) bool {
 	auth, err := unwrapAuthoritativeBackend(backend)
 	if err != nil {
@@ -318,6 +328,129 @@ func ReadAuthoritativeWithETag(ctx context.Context, backend Backend, key string)
 		return nil, "", err
 	}
 	return readAuthoritativeBytesWithETag(ctx, auth, nil, key, -1)
+}
+
+// DeleteAbandonedSnapshotManifest removes an unpublished versioned snapshot
+// manifest (snapshots/<snapshotID>/manifest.json and meta.tar.zst) after a
+// failed final pointer CAS so abandoned retries do not consume GC retention
+// slots. It acquires a short fenced GC lease on the authoritative pointer
+// manifest, confirms snapshotID is not referenced by the live pointer, deletes
+// only snapshot-scoped metadata (never shared objects/), and releases the
+// lease. If snapshotID actually became the live pointer snapshot, it performs
+// no deletion and returns becameLive=true, err=nil.
+func DeleteAbandonedSnapshotManifest(ctx context.Context, backend Backend, prefix, snapshotID string) (becameLive bool, retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if backend == nil {
+		return false, errors.New("objstore: backend is nil")
+	}
+	if err := validateSnapshotID(snapshotID); err != nil {
+		return false, err
+	}
+	canonicalPrefix, err := canonicalizeGCPrefix(prefix)
+	if err != nil {
+		return false, err
+	}
+	authBackend, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false, err
+	}
+	db, okDel := authBackend.(DeleteBackend)
+	cb, okCond := authBackend.(ConditionalBackend)
+	if !okDel || !okCond || !canReadAuthoritativeWithETag(authBackend) {
+		return false, errors.ErrUnsupported
+	}
+	gwe, _ := authBackend.(GetWithETagBackend)
+	if !canUseUnroutedFallbackGetter(gwe) {
+		gwe = nil
+	}
+
+	liveManifestKey := joinPrefixKey(canonicalPrefix, DefaultManifestFileName)
+	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, true)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q fetch live manifest %q: %w", snapshotID, liveManifestKey, err)
+	}
+	var liveManifest SnapshotManifest
+	if err := json.Unmarshal(rawLive, &liveManifest); err != nil {
+		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q parse live manifest %q: %w", snapshotID, liveManifestKey, err)
+	}
+	if err := validateManifest(&liveManifest); err != nil {
+		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q validate live manifest %q: %w", snapshotID, liveManifestKey, err)
+	}
+	if liveManifest.SnapshotID == snapshotID {
+		return true, nil
+	}
+	now := time.Now().UTC()
+	if leaseErr := checkActiveGCLease(&liveManifest, now); leaseErr != nil {
+		return false, leaseErr
+	}
+	if liveManifest.GCGeneration == math.MaxUint64 {
+		return false, errors.New("objstore: cleanup abandoned snapshot live manifest gc_generation overflow")
+	}
+
+	world := dst.Or(nil)
+	leaseID := newGCLeaseID(world, now)
+	leaseExpires := now.Add(defaultPublishLeaseTTL)
+	nextGen := liveManifest.GCGeneration + 1
+
+	fencedManifest := liveManifest
+	fencedManifest.GCGeneration = nextGen
+	fencedManifest.GCLeaseID = leaseID
+	fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
+	fencedJSON, err := marshalManifestJSON(&fencedManifest)
+	if err != nil {
+		return false, err
+	}
+	unfencedManifest := liveManifest
+	unfencedManifest.GCGeneration = nextGen
+	unfencedManifest.GCLeaseID = ""
+	unfencedManifest.GCLeaseExpiresAtUTC = ""
+	unfencedJSON, err := marshalManifestJSON(&unfencedManifest)
+	if err != nil {
+		return false, err
+	}
+
+	fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
+	if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
+		fencedETag, fenceErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, gwe, liveManifestKey, fencedJSON)
+		if fenceErr != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			cleanupCommittedLease(cleanupCtx, cb, authBackend, gwe, liveManifestKey, fencedJSON, unfencedJSON)
+			cancel()
+		}
+	}
+	if fenceErr != nil {
+		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q acquire lease on %q: %w", snapshotID, liveManifestKey, fenceErr)
+	}
+	fencedETag = normalizeETag(fencedETag)
+	if fencedETag == "" {
+		return false, fmt.Errorf("objstore: cleanup abandoned snapshot %q acquire lease on %q returned empty ETag", snapshotID, liveManifestKey)
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
+			retErr = fmt.Errorf("objstore: cleanup abandoned snapshot %q release lease on %q: %w", snapshotID, liveManifestKey, relErr)
+		}
+	}()
+
+	delCtx := withPrimaryOnlyReads(ctx)
+	versionedManifestKey := joinPrefixKey(canonicalPrefix, "snapshots", snapshotID, DefaultManifestFileName)
+	if err := db.Delete(delCtx, versionedManifestKey); err != nil && !errors.Is(err, ErrNotFound) {
+		return false, fmt.Errorf("objstore: delete abandoned snapshot manifest %q: %w", versionedManifestKey, err)
+	}
+	metaKey := joinPrefixKey(canonicalPrefix, "snapshots", snapshotID, "meta.tar.zst")
+	if err := db.Delete(delCtx, metaKey); err != nil && !errors.Is(err, ErrNotFound) {
+		return false, fmt.Errorf("objstore: delete abandoned snapshot metadata %q: %w", metaKey, err)
+	}
+	return false, nil
 }
 
 func canonicalizeGCPrefix(prefix string) (string, error) {

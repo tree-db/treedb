@@ -6,6 +6,7 @@ require (
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09
 	github.com/buger/jsonparser v1.1.2
 	github.com/cespare/xxhash/v2 v2.3.0
+	github.com/jpg/goaring v1.0.0
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/parquet-go/parquet-go v0.33.0
 	github.com/pierrec/lz4/v4 v4.1.36-0.20261212211254-8812da3e29e4

@@ -18,7 +18,7 @@ const (
 	radixDefaultPartitions               = 512
 	radixLargeMemPartitions              = 1024
 	radixLargeMemThreshold               = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
-	radixHighCoreWorkersThreshold        = 64             // >= 64 workers -> scale unbounded/large layouts to 1024 partitions
+	radixHighCoreWorkersThreshold        = 64             // >= 64 workers -> cap partition count at radixDefaultPartitions (512) to avoid L3/slab blowup
 	radixMinPartitions                   = 8
 	radixWorkerBufBytes                  = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
 	radixHighPartWorkerBufBytes          = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
@@ -209,7 +209,11 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 		workers = 1
 	}
 	numParts = radixDefaultPartitions
-	if maxMem >= radixLargeMemThreshold || (workers >= radixHighCoreWorkersThreshold && maxMem <= 0) {
+	// On high-core hosts (>= 64 workers), keep radixDefaultPartitions (512)
+	// rather than doubling to 1024 so workers*numParts stays bounded (512 still
+	// gives 2.67 partitions/core across 192 cores while cutting scatter streams
+	// and Phase-2 fan-in in half and preserving larger zero-copy slabs).
+	if maxMem >= radixLargeMemThreshold && workers < radixHighCoreWorkersThreshold {
 		numParts = radixLargeMemPartitions
 	}
 

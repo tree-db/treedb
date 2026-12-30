@@ -640,7 +640,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			// Fail open: do not prune part; evalActiveLUTs will propagate ErrMemoryLimitExceeded.
 			return true, false
 		}
-		hits := buildDictPredLUT(&col, p, buf)
+		hits := buildDictPredLUTWithBudget(&col, p, buf, c.curMem, c.maxMem)
 		if hits == 0 {
 			c.valid = canCache
 			c.impossible = true
@@ -830,7 +830,7 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 					return nil, nil, false, false, false
 				}
 				newlyBuilt = append(newlyBuilt, i)
-				hits := buildDictPredLUT(col, p, buf)
+				hits := buildDictPredLUTWithBudget(col, p, buf, c.curMem, c.maxMem)
 				if hits == 0 {
 					c.valid = canCachePart
 					c.impossible = true
@@ -1596,7 +1596,7 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 					}
 					return false, err
 				}
-				hits := buildDictPredLUT(col, p, buf)
+				hits := buildDictPredLUTWithBudget(col, p, buf, pf.curMem, pf.maxMem)
 				if hits == 0 {
 					return false, nil
 				}
@@ -1840,7 +1840,7 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 						return false, err
 					}
 					newlyBuilt = append(newlyBuilt, i)
-					hits := buildDictPredLUT(col, p, buf)
+					hits := buildDictPredLUTWithBudget(col, p, buf, pf.curMem, pf.maxMem)
 					if hits == 0 {
 						activeWS.partIdx = batch.PartIdx
 						activeWS.gen = batch.Generation

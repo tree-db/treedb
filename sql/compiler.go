@@ -3236,6 +3236,47 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		}
 		b.WriteString("])")
 		return b.String()
+	case *resolvedScalarAggSubqueryExpr:
+		var entryKeys []string
+		if n.Int64Map != nil {
+			entryKeys = make([]string, 0, len(n.Int64Map))
+			for k, v := range n.Int64Map {
+				entryKeys = append(entryKeys, canonicalQueryValueKey(query.Int64Value(k))+"=>"+canonicalQueryValueKey(v))
+			}
+		} else if n.ValMap != nil {
+			for _, bucket := range n.ValMap {
+				for _, entry := range bucket {
+					var eb strings.Builder
+					for i, kv := range entry.key {
+						if i > 0 {
+							eb.WriteByte('|')
+						}
+						eb.WriteString(canonicalQueryValueKey(kv))
+					}
+					eb.WriteString("=>")
+					eb.WriteString(canonicalQueryValueKey(entry.val))
+					entryKeys = append(entryKeys, eb.String())
+				}
+			}
+		}
+		sort.Strings(entryKeys)
+		var b strings.Builder
+		fmt.Fprintf(&b, "res_sagg:%s(", canonicalQueryValueKey(n.EmptyVal))
+		for i, oe := range n.OuterExprs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+		}
+		b.WriteString(":[")
+		for i, ek := range entryKeys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(ek)
+		}
+		b.WriteString("])")
+		return b.String()
 	default:
 		return fmt.Sprintf("%T:%p", e, e)
 	}

@@ -924,4 +924,100 @@ func TestSubqueryDecorrelate_ReviewRegressions_NonScalarUUIDAndVolatileInner(t *
 			t.Fatalf("distinct Int64Domain GROUP BY row %d got %+v, want %+v", i, domGot[i], wantDom[i])
 		}
 	}
+
+	// 5. Repeated correlated scalar aggregate subquery in both SELECT and GROUP BY
+	// (without alias or ordinal) must resolve to the same canonical group key in
+	// execMemGroupBy (regression for review comment 5094024032).
+	if _, err := db.Exec(`CREATE TABLE sagg_grp_o (id INT PRIMARY KEY, k INT, s TEXT)`); err != nil {
+		t.Fatalf("create sagg_grp_o: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sagg_grp_i (id INT PRIMARY KEY, k INT, s TEXT, v INT)`); err != nil {
+		t.Fatalf("create sagg_grp_i: %v", err)
+	}
+	// Outer rows:
+	// - k=1 -> 2 inner matches (id=1,2), k=2 -> 2 inner matches (id=3), k=3 -> 1 inner match (id=4), k=4 -> 0 inner matches (id=5)
+	// So grouping by (SELECT COUNT(*) FROM sagg_grp_i i WHERE i.k = o.k) yields:
+	//   (sub_cnt=0, grp_rows=1), (sub_cnt=1, grp_rows=1), (sub_cnt=2, grp_rows=3).
+	if _, err := db.Exec(`INSERT INTO sagg_grp_o VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 2, 'b'), (4, 3, 'c'), (5, 4, 'd')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sagg_grp_i VALUES (1, 1, 'a', 10), (2, 1, 'a', 20), (3, 2, 'b', 5), (4, 2, 'b', 15), (5, 3, 'c', 7)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Int64Map path: repeated correlated scalar COUNT(*) in SELECT and GROUP BY without alias/ordinal.
+	rows, err = db.Query(`
+		SELECT
+			(SELECT COUNT(*) FROM sagg_grp_i i WHERE i.k = o.k),
+			COUNT(*)
+		FROM sagg_grp_o o
+		GROUP BY (SELECT COUNT(*) FROM sagg_grp_i i WHERE i.k = o.k)
+		ORDER BY 1
+	`)
+	if err != nil {
+		t.Fatalf("repeated scalar agg in SELECT and GROUP BY (Int64Map): %v", err)
+	}
+	type saggGrpRow struct{ subCnt, grpRows int64 }
+	var saggGot []saggGrpRow
+	for rows.Next() {
+		var r saggGrpRow
+		if err := rows.Scan(&r.subCnt, &r.grpRows); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		saggGot = append(saggGot, r)
+	}
+	_ = rows.Close()
+	wantSagg := []saggGrpRow{
+		{subCnt: 0, grpRows: 1},
+		{subCnt: 1, grpRows: 1},
+		{subCnt: 2, grpRows: 3},
+	}
+	if len(saggGot) != len(wantSagg) {
+		t.Fatalf("repeated scalar agg GROUP BY (Int64Map) got %+v, want %+v", saggGot, wantSagg)
+	}
+	for i := range wantSagg {
+		if saggGot[i] != wantSagg[i] {
+			t.Fatalf("repeated scalar agg GROUP BY (Int64Map) row %d got %+v, want %+v", i, saggGot[i], wantSagg[i])
+		}
+	}
+
+	// ValMap (string key) path + two distinct scalar aggs in SELECT & GROUP BY.
+	rows, err = db.Query(`
+		SELECT
+			(SELECT COUNT(*) FROM sagg_grp_i i WHERE i.s = o.s),
+			(SELECT SUM(i.v) FROM sagg_grp_i i WHERE i.s = o.s),
+			COUNT(*)
+		FROM sagg_grp_o o
+		GROUP BY
+			(SELECT COUNT(*) FROM sagg_grp_i i WHERE i.s = o.s),
+			(SELECT SUM(i.v) FROM sagg_grp_i i WHERE i.s = o.s)
+		ORDER BY 1, 2 NULLS FIRST
+	`)
+	if err != nil {
+		t.Fatalf("repeated scalar agg in SELECT and GROUP BY (ValMap): %v", err)
+	}
+	type saggValRow struct {
+		subCnt  int64
+		subSum  stdsql.NullInt64
+		grpRows int64
+	}
+	var saggValGot []saggValRow
+	for rows.Next() {
+		var r saggValRow
+		if err := rows.Scan(&r.subCnt, &r.subSum, &r.grpRows); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		saggValGot = append(saggValGot, r)
+	}
+	_ = rows.Close()
+	// Groups: (0, NULL, 1 row), (1, 7, 1 row), (2, 20, 1 row), (2, 30, 2 rows).
+	if len(saggValGot) != 4 ||
+		saggValGot[0].subCnt != 0 || saggValGot[0].subSum.Valid || saggValGot[0].grpRows != 1 ||
+		saggValGot[1].subCnt != 1 || !saggValGot[1].subSum.Valid || saggValGot[1].subSum.Int64 != 7 || saggValGot[1].grpRows != 1 ||
+		saggValGot[2].subCnt != 2 || !saggValGot[2].subSum.Valid || saggValGot[2].subSum.Int64 != 20 || saggValGot[2].grpRows != 1 ||
+		saggValGot[3].subCnt != 2 || !saggValGot[3].subSum.Valid || saggValGot[3].subSum.Int64 != 30 || saggValGot[3].grpRows != 2 {
+		t.Fatalf("repeated scalar agg GROUP BY (ValMap) got %+v", saggValGot)
+	}
 }

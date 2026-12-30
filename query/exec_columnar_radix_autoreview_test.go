@@ -4116,11 +4116,12 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 
 	t.Run("ComputedLUTAndLazyLocalPreAggShareSinglePerWorkerBudget", func(t *testing.T) {
 		// Both the computed-key LUT (512 * 9 = 4608 B) and the minimum flat
-		// localPreAgg table (256 * 16 = 4096 B) fit individually in a 6 KiB
-		// per-worker budget, but NOT together (8704 B > 6144 B). Combined
+		// localPreAgg table (512 * 16 = 8192 B) fit individually in a 10 KiB
+		// per-worker budget, but NOT together (12800 B > 10240 B). Combined
 		// retained backing capacities must never exceed perWorkerPreAggBudget,
 		// and oversized pooled localPreAgg tables must not bypass the cap.
-		const workerBudget = int64(6 << 10)
+		const minFlatBytes = int64(radixLocalPreAggMinBuckets) * 16 // 8192 B
+		const workerBudget = int64(10 << 10)                        // 10240 B
 		plan := &radixGroupByPlan{
 			shape:               radixShapeInt64,
 			numIntKeys:          1,
@@ -4182,13 +4183,13 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 
 		// Also verify tight-budget acquisition rejects the oversized pooled table directly.
-		smallLP := acquireRadixLocalPreAgg(plan, NullSemanticsSQL, 4096)
+		smallLP := acquireRadixLocalPreAgg(plan, NullSemanticsSQL, minFlatBytes)
 		defer releaseRadixLocalPreAgg(smallLP)
 		if smallLP.disabled {
-			t.Fatalf("expected minimum 4096 B flat localPreAgg to fit in 4096 B budget")
+			t.Fatalf("expected minimum %d B flat localPreAgg to fit in %d B budget", minFlatBytes, minFlatBytes)
 		}
-		if got := smallLP.retainedCapBytes(); got > 4096 {
-			t.Fatalf("smallLP.retainedCapBytes()=%d exceeded 4096 B (oversized pooled buffer leaked)", got)
+		if got := smallLP.retainedCapBytes(); got > minFlatBytes {
+			t.Fatalf("smallLP.retainedCapBytes()=%d exceeded %d B (oversized pooled buffer leaked)", got, minFlatBytes)
 		}
 	})
 }

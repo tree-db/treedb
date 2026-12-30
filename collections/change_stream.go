@@ -369,6 +369,11 @@ type changeEventDraft struct {
 	fullDocument   []byte
 	priorDocument  []byte
 	documentFormat DocumentFormat
+	privateStaging bool
+}
+
+func (c *Collection) isPrivateStagingHandle() bool {
+	return c != nil && (c.privateStagingLease != nil || c.currentMeta().PrivateStaging)
 }
 
 func (m *CollectionManager) changeStreamEnabled() bool {
@@ -1554,7 +1559,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	}
 	hasPrivate := false
 	for i := range drafts {
-		if m.isPrivateStagingCollection(drafts[i].collection) {
+		if drafts[i].privateStaging || m.isPrivateStagingCollection(drafts[i].collection) {
 			hasPrivate = true
 			break
 		}
@@ -1562,7 +1567,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if hasPrivate {
 		filtered := make([]changeEventDraft, 0, len(drafts))
 		for i := range drafts {
-			if !m.isPrivateStagingCollection(drafts[i].collection) {
+			if !drafts[i].privateStaging && !m.isPrivateStagingCollection(drafts[i].collection) {
 				filtered = append(filtered, drafts[i])
 			}
 		}
@@ -1909,8 +1914,33 @@ func (c *Collection) currentDocumentFormat() DocumentFormat {
 	return DocumentFormatJSON
 }
 
+func (c *Collection) emitChangeEvent(op ChangeOperationType, docID, fullDoc []byte, format DocumentFormat) {
+	c.emitChangeEventWithPrior(op, docID, nil, fullDoc, format)
+}
+
+func (c *Collection) emitChangeEventWithPrior(op ChangeOperationType, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
+	if c == nil || !c.manager.changeStreamEnabled() {
+		return
+	}
+	if op == ChangeOpInsert {
+		if fn := c.testBeforeInsertChangeStreamEmitHook.Load(); fn != nil && *fn != nil {
+			(*fn)()
+		}
+	}
+	if c.isPrivateStagingHandle() {
+		return
+	}
+	c.manager.emitChangeEventWithPrior(op, c.name, docID, priorDoc, fullDoc, format)
+}
+
 func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents [][]byte) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(documents) == 0 {
+		return
+	}
+	if fn := c.testBeforeInsertChangeStreamEmitHook.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+	if c.isPrivateStagingHandle() {
 		return
 	}
 	ids := resultIDs
@@ -1940,7 +1970,7 @@ func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
 }
 
 func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors [][]byte) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(ids) == 0 {
 		return
 	}
 	format := c.currentDocumentFormat()
@@ -1975,7 +2005,7 @@ func (g *nativeJSONTxnBinding) changeStreamUpdateDocs(id []byte) (priorDoc, upda
 }
 
 func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items []UpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -1997,7 +2027,7 @@ func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items
 }
 
 func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2019,7 +2049,7 @@ func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, item
 }
 
 func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBinding, items []TemplateV1PatchBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2041,7 +2071,7 @@ func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBindi
 }
 
 func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult, priorDocs, updatedDocs [][]byte) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
 		return
 	}
 	format := c.currentDocumentFormat()
@@ -2077,7 +2107,7 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 }
 
 func (c *Collection) buildSourceReplacementChangeEvents(plan *sourceReplacementPlan, nextCatalog *collectionCatalog) []changeEventDraft {
-	if c == nil || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
+	if c == nil || c.isPrivateStagingHandle() || (nextCatalog != nil && nextCatalog.meta.PrivateStaging) || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2167,7 +2197,7 @@ func (r *NativeJSONRead) reconstructTypedBatchChangeDocuments(ids, retained [][]
 }
 
 func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, results []UpdateBatchResult) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
 		return
 	}
 	format := c.currentDocumentFormat()
@@ -2194,7 +2224,7 @@ func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, r
 }
 
 func (c *Collection) buildReplaceTypedSourceChangeEvents(g *nativeJSONTxnBinding, deleted, ids, retained [][]byte, results []UpdateBatchResult, upsert bool) []changeEventDraft {
-	if c == nil || (len(deleted) == 0 && len(ids) == 0) {
+	if c == nil || c.isPrivateStagingHandle() || (len(deleted) == 0 && len(ids) == 0) {
 		return nil
 	}
 	format := c.currentDocumentFormat()

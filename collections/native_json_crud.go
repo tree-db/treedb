@@ -209,7 +209,7 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 			return nil, false, backenddb.ErrConcurrentModification
 		}
 		var csDrafts []changeEventDraft
-		if csCaptured {
+		if csCaptured && !c.isPrivateStagingHandle() {
 			if bsonItems != nil {
 				csDrafts = c.buildBSONSetBatchChangeEvents(g, bsonItems, results)
 			} else if len(coalesced) == len(results) && len(coalesced) > 0 {
@@ -750,7 +750,7 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
 		var csDrafts []changeEventDraft
-		if csCaptured {
+		if csCaptured && !c.isPrivateStagingHandle() {
 			csDrafts = make([]changeEventDraft, 0, len(items))
 			for i := range items {
 				if !results[i].Modified {

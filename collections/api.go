@@ -605,6 +605,7 @@ type Collection struct {
 	vectorIndexLoadMu                    sync.Mutex
 	testPurgeTTLBeforeDeleteHook         atomic.Pointer[func()]
 	testBeforeSingleCandidateRecheckHook atomic.Pointer[func([]byte)]
+	testBeforeInsertChangeStreamEmitHook atomic.Pointer[func()]
 	ttlDeleteMu                          sync.Mutex
 	vectorIndexMutationMu                sync.Mutex
 	vectorIndexesMu                      sync.RWMutex
@@ -8245,7 +8246,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 			coord.liveDocCount.endMutation(1)
 		}
 		if csCaptured {
-			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+			c.emitChangeEvent(ChangeOpInsert, resultID, document, c.currentDocumentFormat())
 		}
 	}()
 	domain.mu.Unlock()
@@ -15729,7 +15730,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
 		})
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+			c.emitChangeEvent(ChangeOpInsert, resultID, document, c.currentDocumentFormat())
 		}
 	}()
 	if err != nil {
@@ -20061,7 +20062,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			})
 		}
 		if !isReplay && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
+			c.emitChangeEventWithPrior(ChangeOpDelete, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
 		}
 	}()
 	cleanupDeltas()
@@ -23465,7 +23466,7 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 			if op == ChangeOpUpdate {
 				priorDoc = priorValueSnapshot
 			}
-			c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
+			c.emitChangeEventWithPrior(op, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
 		}
 	}()
 	stats.Publish += updateBatchStatsSince(detailedStats, phaseStart)

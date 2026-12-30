@@ -12881,7 +12881,7 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 
 func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutcomes map[txnKeyID]txnRebaseOutcome) []changeEventDraft {
 	st := tx.lookupColLocked(colName)
-	if st == nil || !st.hasWrites || len(st.writes) == 0 {
+	if st == nil || !st.hasWrites || len(st.writes) == 0 || st.meta.PrivateStaging || st.col.isPrivateStagingHandle() {
 		return nil
 	}
 	keys := make([]string, 0, len(st.writes))

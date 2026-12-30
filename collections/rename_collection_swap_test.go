@@ -4361,4 +4361,92 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			_ = swapResX
 		})
 	}
+
+	// Regression for treedb-autoreview 6554074602: releasing PrivateStagingLease
+	// after an insert commits but before change-stream emission must NOT expose
+	// the private staging collection name or payload to live watchers or history.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("change_stream_suppresses_private_staging_after_lease_release/"+mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+			if err := mgr.EnableChangeStreamHistory(64); err != nil {
+				t.Fatalf("EnableChangeStreamHistory(%s): %v", mode, err)
+			}
+			watchCtx, cancelWatch := context.WithCancel(context.Background())
+			defer cancelWatch()
+			cs, err := mgr.Watch(watchCtx, WatchOptions{})
+			if err != nil {
+				t.Fatalf("Watch(%s): %v", mode, err)
+			}
+			defer func() { _ = cs.Close() }()
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "pub_sentinel",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection pub_sentinel(%s): %v", mode, err)
+			}
+			pubCol, err := mgr.OpenCollection("pub_sentinel")
+			if err != nil {
+				t.Fatalf("OpenCollection pub_sentinel(%s): %v", mode, err)
+			}
+
+			stageCol, _, _, lease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "priv_stage_cs_race",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection(%s): %v", mode, err)
+			}
+			released := false
+			hook := func() {
+				if !released {
+					released = true
+					lease.Release()
+				}
+			}
+			stageCol.testBeforeInsertChangeStreamEmitHook.Store(&hook)
+			if _, err := stageCol.Insert([]byte("s1"), []byte(`{"secret":"must_not_leak"}`)); err != nil {
+				t.Fatalf("stageCol.Insert(%s): %v", mode, err)
+			}
+			stageCol.testBeforeInsertChangeStreamEmitHook.Store(nil)
+			if !released {
+				t.Fatalf("expected lease release hook to run between commit and change-stream emit in %s", mode)
+			}
+			if mgr.isPrivateStagingCollection("priv_stage_cs_race") {
+				t.Fatalf("expected lease.Release() to clear live fence before emit check in %s", mode)
+			}
+
+			// Emit a sentinel public insert and verify the first event received
+			// by the live watcher is pub_sentinel (zero leaked priv_stage_cs_race events).
+			if _, err := pubCol.Insert([]byte("p1"), []byte(`{"ok":true}`)); err != nil {
+				t.Fatalf("pubCol.Insert(%s): %v", mode, err)
+			}
+			evCtx, cancelEv := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelEv()
+			ev, evErr := cs.Next(evCtx)
+			if evErr != nil {
+				t.Fatalf("expected public sentinel change event in %s: %v", mode, evErr)
+			}
+			if ev.Collection != "pub_sentinel" {
+				t.Fatalf("change stream leaked event before sentinel in %s: got collection=%q op=%q doc=%q", mode, ev.Collection, ev.OperationType, string(ev.FullDocument))
+			}
+
+			// Persisted/in-memory change-stream history must also contain zero events
+			// for the private staging collection.
+			hub := mgr.getChangeStreamHub()
+			hub.mu.Lock()
+			for _, histEv := range hub.history {
+				if histEv.Collection == "priv_stage_cs_race" {
+					hub.mu.Unlock()
+					t.Fatalf("change-stream history leaked private staging event in %s: %+v", mode, histEv)
+				}
+			}
+			hub.mu.Unlock()
+		})
+	}
 }

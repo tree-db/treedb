@@ -559,9 +559,18 @@ func evalDictLikeEntry(b []byte, p *columnarFastPred) bool {
 // unique dictionary entry in col, writing 0/1 match flags into lut and
 // returning the number of matching dictionary entries.
 func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8) int {
+	return buildDictPredLUTWithBudget(col, p, lut, nil, 0)
+}
+
+func buildDictPredLUTWithBudget(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8, curMem *atomic.Int64, maxMem int64) int {
 	dictLen := dictColumnLen(col)
 	if dictLen == 0 {
 		return 0
+	}
+	if col.DictImmutable && (p.kind == colPredDictLike || p.kind == colPredDictMultiLike) {
+		if hits, ok := tryBuildDictPredLUTWithTrigram(col, p, lut, dictLen, curMem, maxMem); ok {
+			return hits
+		}
 	}
 	// Contiguous-arena SIMD fast paths when DictArena + DictOffsets are present.
 	if len(col.DictOffsets) == dictLen+1 {
@@ -569,7 +578,7 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 			if p.likeFast == likeFastContains {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
 			}
-			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
+			if dictLikeBytePrefilterSound(col, p) {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
 					return matchSQLLike(b, p.likePattern, false)
 				}, lut)

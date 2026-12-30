@@ -889,29 +889,67 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			}
 			id := winners.IDs[idx]
 			if typedMeta {
-				if val, handled, err := r.pendingTypedValueLocked(id, true, nil); err != nil {
-					return res, nil, err
-				} else if handled {
-					if val != nil {
-						if (req.EnforceMaxScanDocs || req.MaxScanDocs > 0) && int64(totalResolved) >= req.MaxScanDocs {
-							if len(docs) > 0 {
-								break
-							}
-							return res, nil, ErrIndexedScanLimitExceeded
-						}
-						nextBytes := int64(len(val))
-						if len(docs) > 0 && chunkRawBytes+nextBytes > chunkByteCap {
+				if row, residual, ok := r.lookupPendingTypedLocked(id); ok {
+					if row == nil {
+						idx++
+						continue
+					}
+					if (req.EnforceMaxScanDocs || req.MaxScanDocs > 0) && int64(totalResolved) >= req.MaxScanDocs {
+						if len(docs) > 0 {
 							break
 						}
-						chunkRawBytes += nextBytes
-						docs = append(docs, resolvedPrimaryDoc{
-							idIndex:       idx,
-							id:            id,
-							rawDoc:        val,
-							reconstructed: true,
-						})
-						totalResolved++
+						return res, nil, ErrIndexedScanLimitExceeded
 					}
+					pendingCap := req.MaxDecodeBytes
+					if req.RemainingDecodeBytes != nil {
+						unlockRead()
+						rem, remErr := req.RemainingDecodeBytes()
+						if remErr != nil {
+							return res, nil, remErr
+						}
+						if rem <= 0 {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+						if pendingCap <= 0 || rem < pendingCap {
+							pendingCap = rem
+						}
+						if lErr := lockRead(); lErr != nil {
+							return res, nil, lErr
+						}
+						row, residual, ok = r.lookupPendingTypedLocked(id)
+						if !ok || row == nil {
+							idx++
+							continue
+						}
+					}
+					val, err := r.reconstructPendingTypedBounded(row, residual, pendingCap)
+					if err != nil {
+						return res, nil, err
+					}
+					nextBytes := int64(len(val))
+					if len(docs) > 0 && chunkRawBytes+nextBytes > chunkByteCap {
+						break
+					}
+					var pendingCharged int64
+					if req.ChargeLiveRawBytes != nil && nextBytes > 0 {
+						unlockRead()
+						if cErr := chargeLive(nextBytes); cErr != nil {
+							return res, nil, cErr
+						}
+						pendingCharged = nextBytes
+						if lErr := lockRead(); lErr != nil {
+							return res, nil, lErr
+						}
+					}
+					chunkRawBytes += nextBytes
+					docs = append(docs, resolvedPrimaryDoc{
+						idIndex:       idx,
+						id:            id,
+						rawDoc:        val,
+						reconstructed: true,
+						chargedBytes:  pendingCharged,
+					})
+					totalResolved++
 					idx++
 					continue
 				}
@@ -1151,42 +1189,124 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		}
 
 		// 4. Column reconstruction in strict document-ID order, enforcing
-		// chunkByteCap and MaxRawDocBytes after expansion while delivering any
-		// valid prefix before cutting/erroring.
+		// chunkByteCap, MaxDecodeBytes, and live query memory headroom before
+		// allocating expanded documents while keeping caller callbacks outside r.mu.
 		if needsReconstruct && len(docs) > 0 {
-			var reconBytes int64
-			reconCut := len(docs)
-			for i := range docs {
-				if err := ctx.Err(); err != nil {
-					return res, nil, err
+			if req.ChargeLiveRawBytes != nil || req.RemainingDecodeBytes != nil {
+				unlockRead()
+				if pendingRelease != 0 {
+					_ = chargeLive(-pendingRelease)
+					pendingRelease = 0
 				}
-				if docs[i].reconstructed {
-					reconBytes += int64(len(docs[i].rawDoc))
-					continue
+				var reconBytes int64
+				reconCut := len(docs)
+				for i := range docs {
+					if err := ctx.Err(); err != nil {
+						return res, nil, err
+					}
+					if docs[i].reconstructed {
+						reconBytes += int64(len(docs[i].rawDoc))
+						continue
+					}
+					// Account for retained payload bytes in live budget while both
+					// retained and reconstructed buffers are live.
+					oldLen := int64(len(docs[i].rawDoc))
+					if req.ChargeLiveRawBytes != nil && docs[i].chargedBytes == 0 && oldLen > 0 {
+						if cErr := chargeLive(oldLen); cErr != nil {
+							return res, nil, cErr
+						}
+						docs[i].chargedBytes = oldLen
+					}
+					reconCap := req.MaxDecodeBytes
+					if req.RemainingDecodeBytes != nil {
+						rem, remErr := req.RemainingDecodeBytes()
+						if remErr != nil {
+							return res, nil, remErr
+						}
+						if rem <= 0 {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+						if reconCap <= 0 || rem < reconCap {
+							reconCap = rem
+						}
+					}
+					if lErr := lockRead(); lErr != nil {
+						return res, nil, lErr
+					}
+					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, reconCap)
+					unlockRead()
+					if err != nil {
+						return res, nil, err
+					}
+					newLen := int64(len(reconstructed))
+					if i > 0 && reconBytes+newLen > chunkByteCap {
+						reconCut = i
+						break
+					}
+					oldCharged := docs[i].chargedBytes
+					if req.ChargeLiveRawBytes != nil && newLen > 0 {
+						if cErr := chargeLive(newLen); cErr != nil {
+							return res, nil, cErr
+						}
+					}
+					docs[i].rawDoc = reconstructed
+					docs[i].reconstructed = true
+					if req.ChargeLiveRawBytes != nil {
+						if oldCharged != 0 {
+							_ = chargeLive(-oldCharged)
+						}
+						docs[i].chargedBytes = newLen
+					}
+					reconBytes += newLen
 				}
-				reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
-				if err != nil {
-					return res, nil, err
+				if reconCut < len(docs) {
+					rewindIdx := docs[reconCut].idIndex
+					for j := reconCut; j < len(docs); j++ {
+						if docs[j].chargedBytes != 0 {
+							_ = chargeLive(-docs[j].chargedBytes)
+							docs[j].chargedBytes = 0
+						}
+						docs[j].rawDoc = nil
+					}
+					totalResolved -= len(docs) - reconCut
+					docs = docs[:reconCut]
+					idx = rewindIdx
 				}
-				newLen := int64(len(reconstructed))
-				if i > 0 && reconBytes+newLen > chunkByteCap {
-					reconCut = i
-					break
+			} else {
+				var reconBytes int64
+				reconCut := len(docs)
+				for i := range docs {
+					if err := ctx.Err(); err != nil {
+						return res, nil, err
+					}
+					if docs[i].reconstructed {
+						reconBytes += int64(len(docs[i].rawDoc))
+						continue
+					}
+					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, req.MaxDecodeBytes)
+					if err != nil {
+						return res, nil, err
+					}
+					newLen := int64(len(reconstructed))
+					if i > 0 && reconBytes+newLen > chunkByteCap {
+						reconCut = i
+						break
+					}
+					docs[i].rawDoc = reconstructed
+					docs[i].reconstructed = true
+					reconBytes += newLen
 				}
-				docs[i].rawDoc = reconstructed
-				docs[i].reconstructed = true
-				reconBytes += newLen
-			}
-			if reconCut < len(docs) {
-				rewindIdx := docs[reconCut].idIndex
-				for j := reconCut; j < len(docs); j++ {
-					pendingRelease += docs[j].chargedBytes
-					docs[j].chargedBytes = 0
-					docs[j].rawDoc = nil
+				if reconCut < len(docs) {
+					rewindIdx := docs[reconCut].idIndex
+					for j := reconCut; j < len(docs); j++ {
+						pendingRelease += docs[j].chargedBytes
+						docs[j].chargedBytes = 0
+						docs[j].rawDoc = nil
+					}
+					totalResolved -= len(docs) - reconCut
+					docs = docs[:reconCut]
+					idx = rewindIdx
 				}
-				totalResolved -= len(docs) - reconCut
-				docs = docs[:reconCut]
-				idx = rewindIdx
 			}
 		}
 		unlockRead()
@@ -1194,19 +1314,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if pendingRelease != 0 {
 			_ = chargeLive(-pendingRelease)
 			pendingRelease = 0
-		}
-		if req.ChargeLiveRawBytes != nil && needsReconstruct {
-			for i := range docs {
-				if docs[i].chargedBytes > 0 {
-					newLen := int64(len(docs[i].rawDoc))
-					if delta := newLen - docs[i].chargedBytes; delta != 0 {
-						if err := chargeLive(delta); err != nil {
-							return res, nil, err
-						}
-						docs[i].chargedBytes = newLen
-					}
-				}
-			}
 		}
 
 		if len(docs) == 0 {
@@ -1642,7 +1749,9 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			idx = rewindIdx
 		}
 
-		// 4. Column reconstruction in strict document-ID order.
+		// 4. Column reconstruction in strict document-ID order, accounting for
+		// retained payload bytes while both retained and reconstructed buffers
+		// are live and bounding output against MaxDecodeBytes / live headroom.
 		if needsReconstruct && len(docs) > 0 {
 			var reconBytes int64
 			reconCut := len(docs)
@@ -1654,7 +1763,27 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					reconBytes += int64(len(docs[i].rawDoc))
 					continue
 				}
-				reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
+				oldLen := int64(len(docs[i].rawDoc))
+				if req.ChargeLiveRawBytes != nil && docs[i].chargedBytes == 0 && oldLen > 0 {
+					if cErr := chargeLive(oldLen); cErr != nil {
+						return res, nil, cErr
+					}
+					docs[i].chargedBytes = oldLen
+				}
+				reconCap := req.MaxDecodeBytes
+				if req.RemainingDecodeBytes != nil {
+					rem, remErr := req.RemainingDecodeBytes()
+					if remErr != nil {
+						return res, nil, remErr
+					}
+					if rem <= 0 {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+					if reconCap <= 0 || rem < reconCap {
+						reconCap = rem
+					}
+				}
+				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap)
 				if err != nil {
 					return res, nil, err
 				}
@@ -1663,8 +1792,20 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					reconCut = i
 					break
 				}
+				oldCharged := docs[i].chargedBytes
+				if req.ChargeLiveRawBytes != nil && newLen > 0 {
+					if cErr := chargeLive(newLen); cErr != nil {
+						return res, nil, cErr
+					}
+				}
 				docs[i].rawDoc = reconstructed
 				docs[i].reconstructed = true
+				if req.ChargeLiveRawBytes != nil {
+					if oldCharged != 0 {
+						_ = chargeLive(-oldCharged)
+					}
+					docs[i].chargedBytes = newLen
+				}
 				reconBytes += newLen
 			}
 			if reconCut < len(docs) {
@@ -1679,19 +1820,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				totalResolved -= len(docs) - reconCut
 				docs = docs[:reconCut]
 				idx = rewindIdx
-			}
-			if req.ChargeLiveRawBytes != nil {
-				for i := range docs {
-					if docs[i].chargedBytes > 0 {
-						newLen := int64(len(docs[i].rawDoc))
-						if delta := newLen - docs[i].chargedBytes; delta != 0 {
-							if err := chargeLive(delta); err != nil {
-								return res, nil, err
-							}
-							docs[i].chargedBytes = newLen
-						}
-					}
-				}
 			}
 		}
 

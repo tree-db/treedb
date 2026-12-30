@@ -295,8 +295,10 @@ func TestIndexedRowQuery_ReconstructedColumnLiveChargeReconciled(t *testing.T) {
 			}
 		}
 
-		// 1. Sufficient budget: visitor must observe live charge >= reconstructed length.
-		var live, seenLiveInVisit int64
+		// 1. Sufficient budget: visitor must observe live charge == reconstructed length,
+		//    and peak live charge during reconstruction must account for BOTH retained
+		//    payload + reconstructed buffer simultaneously before dropping back.
+		var live, peakLive, seenLiveInVisit int64
 		var gotLen int64
 		_, err := col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
 			Predicates: []IndexedScalarPredicate{
@@ -305,6 +307,9 @@ func TestIndexedRowQuery_ReconstructedColumnLiveChargeReconciled(t *testing.T) {
 			IncludeRawDoc: true,
 			ChargeLiveRawBytes: func(delta int64) error {
 				live += delta
+				if live > peakLive {
+					peakLive = live
+				}
 				return nil
 			},
 		}, func(row IndexedRowResult) (bool, error) {
@@ -328,39 +333,57 @@ func TestIndexedRowQuery_ReconstructedColumnLiveChargeReconciled(t *testing.T) {
 		if seenLiveInVisit != gotLen {
 			t.Fatalf("live charge inside visitor = %d, want reconstructed length %d", seenLiveInVisit, gotLen)
 		}
+		if peakLive <= gotLen {
+			t.Fatalf("peakLive during reconstruction = %d, want > reconstructed length %d (retained + reconstructed both live)", peakLive, gotLen)
+		}
 		if live != 0 {
 			t.Fatalf("final live charge = %d, want 0", live)
 		}
 
 		// 2. Budget strictly between small retained JSON (~16 bytes) and reconstructed
-		//    document (~2080 bytes) must reject BEFORE reaching the visitor and release charge.
-		live = 0
-		budget := int64(256)
-		visitorCalled := false
-		_, err = col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
-			Predicates: []IndexedScalarPredicate{
-				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
-			},
-			IncludeRawDoc: true,
-			ChargeLiveRawBytes: func(delta int64) error {
-				if live+delta > budget {
-					return ErrIndexedRawDocBudgetExceeded
+		//    document (~2080 bytes) must reject BEFORE reaching the visitor (even with a
+		//    residual filter that would drop the row, and with RemainingDecodeBytes set)
+		//    and release all charges.
+		for _, withResidual := range []bool{false, true} {
+			live = 0
+			budget := int64(256)
+			visitorCalled := false
+			req := IndexedRowQueryRequest{
+				Predicates: []IndexedScalarPredicate{
+					{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+				},
+				IncludeRawDoc: true,
+				ChargeLiveRawBytes: func(delta int64) error {
+					if live+delta > budget {
+						return ErrIndexedRawDocBudgetExceeded
+					}
+					live += delta
+					return nil
+				},
+				RemainingDecodeBytes: func() (int64, error) {
+					return budget - live, nil
+				},
+			}
+			if withResidual {
+				req.ResidualFilter = &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{
+						{Field: "s", Op: IndexPartialOpEq, Value: int64(999)}, // would drop row if reached
+					},
 				}
-				live += delta
-				return nil
-			},
-		}, func(row IndexedRowResult) (bool, error) {
-			visitorCalled = true
-			return true, nil
-		})
-		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
-			t.Fatalf("QueryRowsWithIndexesVisitContext(tight budget) err = %v, want ErrIndexedRawDocBudgetExceeded", err)
-		}
-		if visitorCalled {
-			t.Fatalf("visitor must not be called when reconstructed doc exceeds live budget")
-		}
-		if live != 0 {
-			t.Fatalf("final live charge after rejection = %d, want 0", live)
+			}
+			_, err = col.VisitRowsWithIndexes(context.Background(), req, func(row IndexedRowResult) (bool, error) {
+				visitorCalled = true
+				return true, nil
+			})
+			if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+				t.Fatalf("VisitRowsWithIndexes(tight budget, residual=%v) err = %v, want ErrIndexedRawDocBudgetExceeded", withResidual, err)
+			}
+			if visitorCalled {
+				t.Fatalf("visitor must not be called when reconstructed doc exceeds live budget (residual=%v)", withResidual)
+			}
+			if live != 0 {
+				t.Fatalf("final live charge after rejection (residual=%v) = %d, want 0", withResidual, live)
+			}
 		}
 	}
 
@@ -454,5 +477,117 @@ func TestIndexedRowQuery_TemplateV1RLSIgnoresMaxRawDocBytes(t *testing.T) {
 	})
 	if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
 		t.Fatalf("QueryRowsWithIndexesContext(MaxRawDocBytes=%d) err = %v, want ErrIndexedRawDocBudgetExceeded", storedLen-1, err)
+	}
+}
+
+func TestIndexedRowQuery_PendingTypedMaxScanDocsBeforeMaterialization(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KgrEv: Enforce MaxScanDocs before cloning/reconstructing
+	// pending typed rows, while still delivering any buffered prefix before erroring
+	// (or stopping cleanly if the visitor stops early).
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold, opts.MaxWALBytes = 1<<30, -1
+	opts.BackgroundCheckpointInterval, opts.BackgroundCheckpointIdleDuration = -1, -1
+	opts.BackgroundIndexVacuumInterval = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "pending_typed_scan_quota",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "grp", Path: "grp", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+					{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+				},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+			},
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Do NOT checkpoint so both rows remain in pending typed delta.
+	bigVal := strings.Repeat("Z", 1024)
+	if ids, _, err := col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"id":"d1","s":1}`), []byte(`{"id":"d2","s":2}`)},
+		[]TypedColumnBatch{
+			{Name: "grp", Strings: []string{"g1", "g1"}},
+			{Name: "big", Strings: []string{bigVal, bigVal}},
+		},
+	); err != nil || len(ids) != 2 {
+		t.Fatalf("InsertTypedBatchWithStats: ids=%v err=%v", ids, err)
+	}
+
+	// 1. MaxScanDocs=0 with EnforceMaxScanDocs=true rejects immediately with ErrIndexedScanLimitExceeded
+	//    even when MaxDecodeBytes=1 would reject reconstruction if reached first.
+	_, err = col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		IncludeRawDoc:      true,
+		EnforceMaxScanDocs: true,
+		MaxScanDocs:        0,
+		MaxDecodeBytes:     1,
+	}, func(row IndexedRowResult) (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, ErrIndexedScanLimitExceeded) {
+		t.Fatalf("MaxScanDocs=0 err = %v, want ErrIndexedScanLimitExceeded (checked before materialization)", err)
+	}
+
+	// 2. MaxScanDocs=1 delivers row 1 to visitor and stops cleanly if visitor returns false.
+	visited := 0
+	_, err = col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		IncludeRawDoc:      true,
+		EnforceMaxScanDocs: true,
+		MaxScanDocs:        1,
+	}, func(row IndexedRowResult) (bool, error) {
+		visited++
+		return false, nil
+	})
+	if err != nil || visited != 1 {
+		t.Fatalf("MaxScanDocs=1 early stop = (visited=%d, err=%v), want (1, nil)", visited, err)
+	}
+
+	// 3. MaxScanDocs=1 when visitor keeps going delivers row 1 then returns ErrIndexedScanLimitExceeded.
+	visited = 0
+	_, err = col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		IncludeRawDoc:      true,
+		EnforceMaxScanDocs: true,
+		MaxScanDocs:        1,
+	}, func(row IndexedRowResult) (bool, error) {
+		visited++
+		return true, nil
+	})
+	if !errors.Is(err, ErrIndexedScanLimitExceeded) || visited != 1 {
+		t.Fatalf("MaxScanDocs=1 continue = (visited=%d, err=%v), want (1, ErrIndexedScanLimitExceeded)", visited, err)
 	}
 }

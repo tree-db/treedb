@@ -6825,5 +6825,113 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 				}
 			}
 		}
+
+		// PRRT_kwDOWSOVKs7KgrE5: Grouped BSON internal raw BSON slot must not collide
+		// with SQL identifier `__treedb_primary_raw_bson_doc` in either regular or
+		// transactional GROUP BY queries.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_grp_bson_slot_iso",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_grp_bson_slot_iso: %v", err)
+		}
+		gbCol, _ := mgr.OpenCollection("ar_grp_bson_slot_iso")
+		wantBin := []byte{0xca, 0xfe, 0xba, 0xbe}
+		rawGB1, _ := bson.Marshal(bson.D{
+			{Key: "g", Value: "no_field"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x00, Data: wantBin}},
+		})
+		rawGB2, _ := bson.Marshal(bson.D{
+			{Key: "g", Value: "has_field"},
+			{Key: "__treedb_primary_raw_bson_doc", Value: "user_value"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x00, Data: wantBin}},
+		})
+		if _, err := gbCol.Insert([]byte("g1"), rawGB1); err != nil {
+			t.Fatalf("insert g1: %v", err)
+		}
+		if _, err := gbCol.Insert([]byte("g2"), rawGB2); err != nil {
+			t.Fatalf("insert g2: %v", err)
+		}
+		checkGroupedSlot := func(label string, queryFn func(string, ...any) (*stdsql.Rows, error)) {
+			t.Helper()
+			rows, err := queryFn(`
+				SELECT g, __treedb_primary_raw_bson_doc, JSON_EXTRACT(_doc, '$.bin')
+				FROM ar_grp_bson_slot_iso
+				GROUP BY _doc, g, __treedb_primary_raw_bson_doc
+				ORDER BY g
+			`)
+			if err != nil {
+				t.Fatalf("%s grouped query: %v", label, err)
+			}
+			defer func() { _ = rows.Close() }()
+			type rowRes struct {
+				g   string
+				old stdsql.NullString
+				bin []byte
+			}
+			var got []rowRes
+			for rows.Next() {
+				var r rowRes
+				if err := rows.Scan(&r.g, &r.old, &r.bin); err != nil {
+					t.Fatalf("%s scan: %v", label, err)
+				}
+				got = append(got, r)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s rows.Err: %v", label, err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("%s got %d rows, want 2", label, len(got))
+			}
+			if got[0].g != "has_field" || !got[0].old.Valid || got[0].old.String != "user_value" || !bytes.Equal(got[0].bin, wantBin) {
+				t.Fatalf("%s row0 = %+v, want (has_field, 'user_value', %x)", label, got[0], wantBin)
+			}
+			if got[1].g != "no_field" || got[1].old.Valid || !bytes.Equal(got[1].bin, wantBin) {
+				t.Fatalf("%s row1 = %+v, want (no_field, NULL, %x)", label, got[1], wantBin)
+			}
+			// Also test selecting __treedb_primary_raw_bson_doc when NOT in GROUP BY:
+			// it must behave identically to an ordinary missing SQL identifier and
+			// NEVER bind to the hidden raw BSON aggregate slot.
+			rows2, err := queryFn(`
+				SELECT g, __treedb_primary_raw_bson_doc, nonexistent_ordinary_col, JSON_EXTRACT(_doc, '$.bin')
+				FROM ar_grp_bson_slot_iso
+				WHERE g = 'no_field'
+				GROUP BY _doc, g
+			`)
+			if err == nil {
+				defer func() { _ = rows2.Close() }()
+				seen := 0
+				for rows2.Next() {
+					seen++
+					var g string
+					var old, ctrl any
+					var bin []byte
+					if err := rows2.Scan(&g, &old, &ctrl, &bin); err != nil {
+						t.Fatalf("%s non-group scan: %v", label, err)
+					}
+					if fmt.Sprintf("%T:%v", old, old) != fmt.Sprintf("%T:%v", ctrl, ctrl) {
+						t.Fatalf("%s non-group __treedb_primary_raw_bson_doc = %#v, want ordinary missing %#v (must not bind hidden BSON slot)", label, old, ctrl)
+					}
+					if _, isBytes := old.([]byte); isBytes {
+						t.Fatalf("%s non-group __treedb_primary_raw_bson_doc leaked raw bytes %x", label, old)
+					}
+					if !bytes.Equal(bin, wantBin) {
+						t.Fatalf("%s non-group bin = %x, want %x", label, bin, wantBin)
+					}
+				}
+				if seen != 1 {
+					t.Fatalf("%s non-group rows = %d, want 1", label, seen)
+				}
+			}
+		}
+		checkGroupedSlot("regular", db.Query)
+		txGB, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin txGB: %v", err)
+		}
+		checkGroupedSlot("tx", txGB.Query)
+		if err := txGB.Commit(); err != nil {
+			t.Fatalf("Commit txGB: %v", err)
+		}
 	})
 }

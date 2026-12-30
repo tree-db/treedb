@@ -205,17 +205,32 @@ func ColumnRetainedPayloadFromJSONDocument(cfg ColumnStoreConfig, document []byt
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte) ([]byte, error) {
-	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnostics(snap, catalog, documentID, retained)
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, 0)
+	return out, err
+}
+
+func (c *Collection) reconstructColumnDocumentAtSnapshotBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxBytes int64) ([]byte, error) {
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, maxBytes)
 	return out, err
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnostics(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte) ([]byte, columnDocumentReconstructionDiagnostics, error) {
+	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, 0)
+}
+
+func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxBytes int64) ([]byte, columnDocumentReconstructionDiagnostics, error) {
 	var diag columnDocumentReconstructionDiagnostics
 	if catalog == nil || catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
+		if maxBytes > 0 && int64(len(retained)) > maxBytes {
+			return nil, diag, ErrIndexedRawDocBudgetExceeded
+		}
 		return bytes.Clone(retained), diag, nil
 	}
 	cfg := catalog.meta.Options.ColumnStore.copy()
 	if cfg.RetainedPayload == ColumnRetainedPayloadFull {
+		if maxBytes > 0 && int64(len(retained)) > maxBytes {
+			return nil, diag, ErrIndexedRawDocBudgetExceeded
+		}
 		return bytes.Clone(retained), diag, nil
 	}
 	resolvedRetained, err := resolveColumnRetainedPayloadAtSnapshot(snap, catalog, cfg, retained)
@@ -223,6 +238,11 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnostics(snap *ba
 		return nil, diag, err
 	}
 	retained = resolvedRetained
+	if maxBytes > 0 && hasTemplateV1Magic(retained, templateV1StoredMagic) {
+		if _, err := templateV1StoredDocumentJSONLen(retained, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes); err != nil {
+			return nil, diag, err
+		}
+	}
 	if cfg.Reconstruction != ColumnReconstructionRetainedPayloadAndColumns {
 		return nil, diag, fmt.Errorf("collections: unsupported column reconstruction policy %q", cfg.Reconstruction)
 	}
@@ -257,7 +277,7 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnostics(snap *ba
 	if err != nil {
 		return nil, diag, err
 	}
-	_, out, err := reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolver(nil, cfg, retained, row, fullValues, nil, nil, columnRetainedPayloadTemplateResolver(snap, catalog))
+	_, out, err := reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(nil, cfg, retained, row, fullValues, nil, nil, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes)
 	if err != nil {
 		return nil, diag, err
 	}
@@ -291,11 +311,15 @@ func reconstructColumnDocumentFromVisibleRowValuesProjectedInto(arena []byte, cf
 }
 
 func reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolver(arena []byte, cfg ColumnStoreConfig, retained []byte, row columnPhysicalVisibleRow, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, resolver templateV1Resolver) ([]byte, []byte, error) {
+	return reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(arena, cfg, retained, row, values, projection, stats, resolver, 0)
+}
+
+func reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(arena []byte, cfg ColumnStoreConfig, retained []byte, row columnPhysicalVisibleRow, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, resolver templateV1Resolver, maxBytes int64) ([]byte, []byte, error) {
 	start := len(arena)
 	if row.Deleted {
 		return arena[:start], nil, errors.New("collections: column reconstruction latest physical row is deleted")
 	}
-	arena, doc, err := reconstructColumnJSONDocumentProjectedIntoWithResolver(arena, cfg, retained, values, projection, stats, resolver)
+	arena, doc, err := reconstructColumnJSONDocumentProjectedIntoWithResolverBounded(arena, cfg, retained, values, projection, stats, resolver, maxBytes)
 	if err != nil {
 		return arena[:start], nil, err
 	}
@@ -420,7 +444,12 @@ func decodeTemplateV1RetainedPayloadObject(retained []byte, resolver templateV1R
 }
 
 func reconstructColumnJSONDocument(cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue) ([]byte, error) {
-	return reconstructColumnJSONDocumentProjected(cfg, retained, values, nil, nil)
+	return reconstructColumnJSONDocumentBounded(cfg, retained, values, 0)
+}
+
+func reconstructColumnJSONDocumentBounded(cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, maxBytes int64) ([]byte, error) {
+	_, doc, err := reconstructColumnJSONDocumentProjectedIntoWithResolverBounded(nil, cfg, retained, values, nil, nil, nil, maxBytes)
+	return doc, err
 }
 
 func reconstructColumnJSONDocumentProjected(cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, error) {
@@ -430,6 +459,57 @@ func reconstructColumnJSONDocumentProjected(cfg ColumnStoreConfig, retained []by
 
 func reconstructColumnJSONDocumentProjectedInto(arena []byte, cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, []byte, error) {
 	return reconstructColumnJSONDocumentProjectedIntoWithResolver(arena, cfg, retained, values, projection, stats, nil)
+}
+
+func columnDeclaredValuesMinJSONBytes(cfg ColumnStoreConfig, values []columnDeclaredValue, maxBytes int64) error {
+	if maxBytes <= 0 || len(values) != len(cfg.Columns) {
+		return nil
+	}
+	total := int64(2) // {}
+	present := 0
+	for i, col := range cfg.Columns {
+		v := values[i]
+		if !v.Present {
+			continue
+		}
+		if present > 0 {
+			total++ // ','
+		}
+		present++
+		// Top-level key or leaf segment minimum: at least `"k":` (len+3).
+		keyLen := len(col.Path)
+		if dot := strings.LastIndexByte(col.Path, '.'); dot >= 0 {
+			keyLen = len(col.Path) - dot - 1
+		}
+		total += int64(keyLen) + 3
+		if v.Null {
+			total += 4 // null
+		} else {
+			switch v.Type {
+			case ColumnStoreValueString:
+				total += int64(len(v.String)) + 2
+			case ColumnStoreValueFloat32Vector:
+				// At least "[" + "]" + 1 char per element + (n-1) commas.
+				if n := len(v.Float32Vector); n > 0 {
+					total += 2 + int64(n)*2 - 1
+				} else {
+					total += 2
+				}
+			case ColumnStoreValueBool:
+				if v.Bool {
+					total += 4
+				} else {
+					total += 5
+				}
+			default:
+				total++
+			}
+		}
+		if total > maxBytes {
+			return ErrIndexedRawDocBudgetExceeded
+		}
+	}
+	return nil
 }
 
 func columnStoreProjectionWantsAnyDeclaredColumn(cfg ColumnStoreConfig, projection *documentProjection) bool {
@@ -445,8 +525,17 @@ func columnStoreProjectionWantsAnyDeclaredColumn(cfg ColumnStoreConfig, projecti
 }
 
 func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, resolver templateV1Resolver) ([]byte, []byte, error) {
+	return reconstructColumnJSONDocumentProjectedIntoWithResolverBounded(arena, cfg, retained, values, projection, stats, resolver, 0)
+}
+
+func reconstructColumnJSONDocumentProjectedIntoWithResolverBounded(arena []byte, cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, resolver templateV1Resolver, maxBytes int64) ([]byte, []byte, error) {
 	start := len(arena)
 	projectionActive := projection.active()
+	if !projectionActive && maxBytes > 0 {
+		if err := columnDeclaredValuesMinJSONBytes(cfg, values, maxBytes); err != nil {
+			return arena[:start], nil, err
+		}
+	}
 	if projectionActive &&
 		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
 		columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingTemplateV1 &&
@@ -461,6 +550,9 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg Co
 			}
 			arena = nextArena
 			doc := arena[start:len(arena):len(arena)]
+			if maxBytes > 0 && int64(len(doc)) > maxBytes {
+				return arena[:start], nil, ErrIndexedRawDocBudgetExceeded
+			}
 			return arena, doc, nil
 		}
 	}
@@ -468,10 +560,14 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg Co
 	if err != nil {
 		return arena[:start], nil, err
 	}
-	return reconstructColumnJSONDocumentFromObjectProjectedInto(arena, start, cfg, obj, values, projection, stats)
+	return reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(arena, start, cfg, obj, values, projection, stats, maxBytes)
 }
 
 func reconstructColumnJSONDocumentFromObjectProjectedInto(arena []byte, start int, cfg ColumnStoreConfig, obj map[string]any, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, []byte, error) {
+	return reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(arena, start, cfg, obj, values, projection, stats, 0)
+}
+
+func reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(arena []byte, start int, cfg ColumnStoreConfig, obj map[string]any, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, maxBytes int64) ([]byte, []byte, error) {
 	projectionActive := projection.active()
 	if obj == nil {
 		obj = make(map[string]any)
@@ -528,8 +624,11 @@ func reconstructColumnJSONDocumentFromObjectProjectedInto(arena []byte, start in
 		}
 	}
 	var err error
-	arena, err = marshalColumnReconstructedJSONObjectProjectedInto(arena, cfg, obj, declared, projection, stats)
+	arena, err = marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena, cfg, obj, declared, projection, stats, maxBytes)
 	if err != nil {
+		if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			return arena[:start], nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return arena[:start], nil, fmt.Errorf("collections: encode reconstructed column payload: %w", err)
 	}
 	doc := arena[start:len(arena):len(arena)]
@@ -562,16 +661,35 @@ func marshalColumnReconstructedJSONObjectProjected(cfg ColumnStoreConfig, retain
 }
 
 func marshalColumnReconstructedJSONObjectProjectedInto(arena []byte, cfg ColumnStoreConfig, retained map[string]any, declared []columnReconstructedDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, error) {
+	return marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena, cfg, retained, declared, projection, stats, 0)
+}
+
+func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg ColumnStoreConfig, retained map[string]any, declared []columnReconstructedDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, maxBytes int64) ([]byte, error) {
+	start := len(arena)
+	if maxBytes > 0 && maxBytes < 2 {
+		return arena[:start], ErrIndexedRawDocBudgetExceeded
+	}
 	projectionActive := projection.active()
 	arena = append(arena, '{')
 	written := make(map[string]struct{}, len(cfg.Columns))
 	first := true
 	reconstructed := uint64(0)
 	writeField := func(key string, value any) error {
+		sepLen := int64(0)
 		if !first {
-			arena = append(arena, ',')
+			sepLen = 1
 		}
-		first = false
+		if maxBytes > 0 {
+			writtenNow := int64(len(arena) - start)
+			// Minimum bytes for this field + closing '}' before marshaling.
+			minAdd := sepLen + int64(len(key)) + 3 + 1
+			if s, ok := value.(string); ok {
+				minAdd += int64(len(s)) + 2
+			}
+			if minAdd > maxBytes-writtenNow {
+				return ErrIndexedRawDocBudgetExceeded
+			}
+		}
 		keyBytes, err := json.Marshal(key)
 		if err != nil {
 			return err
@@ -580,6 +698,17 @@ func marshalColumnReconstructedJSONObjectProjectedInto(arena []byte, cfg ColumnS
 		if err != nil {
 			return err
 		}
+		if maxBytes > 0 {
+			writtenNow := int64(len(arena) - start)
+			need := sepLen + int64(len(keyBytes)) + 1 + int64(len(valueBytes)) + 1 // +1 for closing '}'
+			if need > maxBytes-writtenNow {
+				return ErrIndexedRawDocBudgetExceeded
+			}
+		}
+		if !first {
+			arena = append(arena, ',')
+		}
+		first = false
 		arena = append(arena, keyBytes...)
 		arena = append(arena, ':')
 		arena = append(arena, valueBytes...)

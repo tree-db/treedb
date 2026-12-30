@@ -3169,7 +3169,7 @@ func (c *selectCompiler) isJoinWholeDocumentIdent(id *IdentExpr) bool {
 }
 
 func (c *selectCompiler) primaryRawBSONDocAlias() string {
-	return "__treedb_primary_raw_bson_doc"
+	return "\x00__treedb_primary_raw_bson_doc"
 }
 
 func (c *selectCompiler) isPrimaryWholeDocGroupKey(key query.NamedExpr) bool {

@@ -66,6 +66,10 @@ func nativeTypedReconstructionCharge(meta CollectionMeta, residual, typedJSON ui
 }
 
 func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residual []byte) (result []byte, resultErr error) {
+	return r.reconstructPendingTypedBounded(row, residual, 0)
+}
+
+func (r *NativeJSONRead) reconstructPendingTypedBounded(row *columnDeclaredRow, residual []byte, maxBytes int64) (result []byte, resultErr error) {
 	if row == nil {
 		return nil, tree.ErrKeyNotFound
 	}
@@ -73,10 +77,18 @@ func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residua
 		// The original delta already owns the complete document. Like the
 		// maintained physical Full reader, output never reconstructs declared
 		// fields or borrows their asset backing. This copy belongs to the caller.
+		if maxBytes > 0 && int64(len(residual)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return bytes.Clone(residual), nil
 	}
 	if len(row.Values) != len(r.meta.Options.ColumnStore.Columns) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if maxBytes > 0 {
+		if err := columnDeclaredValuesMinJSONBytes(*r.meta.Options.ColumnStore, row.Values, maxBytes); err != nil {
+			return nil, err
+		}
 	}
 	var typedJSON uint64
 	for i, col := range r.meta.Options.ColumnStore.Columns {
@@ -97,7 +109,7 @@ func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residua
 		return nil, err
 	}
 	defer lease.Close()
-	return reconstructColumnJSONDocument(*r.meta.Options.ColumnStore, residual, row.Values)
+	return reconstructColumnJSONDocumentBounded(*r.meta.Options.ColumnStore, residual, row.Values, maxBytes)
 }
 
 // The original captured domains are the only physical root authority. Callers
@@ -156,7 +168,14 @@ func (r *NativeJSONRead) nativeTypedReadCollection() *Collection {
 // All decoder/vector/cache backing is operation-local and released after its
 // final aliases. The final independent JSON result belongs to the API caller.
 func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resultErr error) {
+	return r.reconstructTypedBounded(id, value, 0)
+}
+
+func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int64) (result []byte, resultErr error) {
 	if !nativeTypedMeta(r.meta) {
+		if maxBytes > 0 && int64(len(value)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return value, nil
 	}
 	if r.database == nil || r.collection == nil {
@@ -357,7 +376,7 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 	}
 	// Resolver sees an already resolved residual JSON object, so it cannot
 	// allocate/decode the stream a second time through an unadmitted snapshot Get.
-	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshot(r.capture.Snapshot(), catalog, id, residual)
+	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotBounded(r.capture.Snapshot(), catalog, id, residual, maxBytes)
 	if err != nil {
 		return nil, err
 	}

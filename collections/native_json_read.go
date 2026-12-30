@@ -262,17 +262,24 @@ func nativeColumnNeedsReconstruct(meta *CollectionMeta) bool {
 }
 
 func (r *NativeJSONRead) reconstructColumnDocument(id, value []byte) ([]byte, error) {
+	return r.reconstructColumnDocumentBounded(id, value, 0)
+}
+
+func (r *NativeJSONRead) reconstructColumnDocumentBounded(id, value []byte, maxBytes int64) ([]byte, error) {
 	if nativeTypedMeta(r.meta) {
-		return r.reconstructTyped(id, value)
+		return r.reconstructTypedBounded(id, value, maxBytes)
 	}
 	if !columnStoreCanReconstructDocument(r.meta) {
+		if maxBytes > 0 && int64(len(value)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return value, nil
 	}
 	if r.database == nil || r.collection == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
 	wrapper := r.nativeTypedReadCollection()
-	reconstructed, err := wrapper.reconstructColumnDocumentAtSnapshot(r.capture.Snapshot(), wrapper.catalog, id, value)
+	reconstructed, err := wrapper.reconstructColumnDocumentAtSnapshotBounded(r.capture.Snapshot(), wrapper.catalog, id, value, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -975,6 +982,13 @@ func (r *NativeJSONRead) getAdmittedLocked(id []byte, admitOutput func(uint64) e
 // pendingTypedValueLocked preserves the point-read fast path before any
 // physical lookup, and is also used for a selected scan entry. A handled result
 // includes an eligibility refusal or pending tombstone; neither may fall through.
+func (r *NativeJSONRead) lookupPendingTypedLocked(id []byte) (*columnDeclaredRow, []byte, bool) {
+	if r.domain.domain == nil {
+		return nil, nil, false
+	}
+	return r.domain.domain.typed.find(id)
+}
+
 func (r *NativeJSONRead) pendingTypedValueLocked(id []byte, typed bool, admitOutput func(uint64) error) ([]byte, bool, error) {
 	if typed && admitOutput != nil && r.meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull {
 		return nil, true, backenddb.ErrNativeSemanticUnsupported

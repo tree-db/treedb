@@ -13704,6 +13704,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			minLen = len(cutBytes)
 		}
 		for off < minLen {
+			if ctx != nil && (off&4095) == 0 {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+			}
 			want := minLen - off
 			if want > len(buf) {
 				want = len(buf)
@@ -13760,6 +13765,11 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			minLen = nb
 		}
 		for off < minLen {
+			if ctx != nil && (off&4095) == 0 {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+			}
 			want := minLen - off
 			if want > len(bufA) {
 				want = len(bufA)
@@ -14268,6 +14278,12 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 							minLen = len(cutBytes)
 						}
 						for off < minLen {
+							if ctx != nil && (off&4095) == 0 {
+								if cErr := ctx.Err(); cErr != nil {
+									releaseKeyMem()
+									return nil, 0, 0, false, false, cErr
+								}
+							}
 							want := minLen - off
 							if want > len(cmpBuf) {
 								want = len(cmpBuf)

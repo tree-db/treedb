@@ -1658,7 +1658,9 @@ func loadCollectionRowsByIDsWithOptions(
 			cols,
 			colToProj,
 			projPaths,
+			projRawNames,
 			idSlotIdx,
+			bsonDocColIdx,
 			needDoc,
 			mat,
 			proj,
@@ -2083,7 +2085,9 @@ func loadCollectionRowsByIDsParallel(
 	cols []string,
 	colToProj []int,
 	projPaths []string,
+	projRawNames []string,
 	idSlotIdx int,
+	bsonDocColIdx int,
 	needDoc bool,
 	baseMat *collections.StoredDocumentJSONMaterializer,
 	baseProj *collections.RowFieldProjector,
@@ -2287,9 +2291,10 @@ func loadCollectionRowsByIDsParallel(
 				return nil
 			}
 			var (
-				rawJSON  []byte
-				docVal   query.Value
-				isStaged bool
+				rawJSON    []byte
+				docVal     query.Value
+				bsonDocVal query.Value
+				isStaged   bool
 			)
 			if docFmt == collections.DocumentFormatTemplateV1 {
 				if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
@@ -2327,12 +2332,16 @@ func loadCollectionRowsByIDsParallel(
 				docVal = query.NullValue()
 			} else if docFmt == collections.DocumentFormatBSON {
 				if len(raw) > 0 {
+					if bsonDocColIdx >= 0 {
+						bsonDocVal = rawBSONDocBytesValue(raw)
+					}
 					if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 						docVal = query.BytesValue(extJSON)
 					} else {
 						docVal = query.NullValue()
 					}
 				} else {
+					bsonDocVal = query.NullValue()
 					docVal = query.NullValue()
 				}
 			} else {
@@ -2358,8 +2367,8 @@ func loadCollectionRowsByIDsParallel(
 						return err
 					}
 					if meta.Options.RowSchema != nil {
-						for pi, path := range projPaths {
-							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
+						for pi, rawName := range projRawNames {
+							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, rawName, tuple[pi])
 						}
 					}
 				} else {
@@ -2394,6 +2403,8 @@ func loadCollectionRowsByIDsParallel(
 					} else {
 						row[ci] = query.StringBytesValue(copyBytesOwned(id))
 					}
+				} else if ci == bsonDocColIdx {
+					row[ci] = bsonDocVal
 				} else {
 					row[ci] = docVal
 				}

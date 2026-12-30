@@ -1040,7 +1040,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				return nil, fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
-			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc, hasDomainDefaultExpr)
 			if dcErr != nil {
 				return nil, dcErr
 			}
@@ -1067,7 +1068,6 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
 			var evalRowDefault func() (query.Value, error)
 			if hasDomainDefaultExpr {
 				evalRowDefault = func() (query.Value, error) {

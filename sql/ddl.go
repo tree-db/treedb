@@ -6113,11 +6113,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
-			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc, hasDomainDefaultExpr)
 			if dcErr != nil {
 				return dcErr
 			}
-			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
 			var evalRowDefault func() (query.Value, error)
 			if hasDomainDefaultExpr {
 				evalRowDefault = func() (query.Value, error) {
@@ -6450,6 +6450,7 @@ func appendDocumentConstraintForAlter(
 	existingDeclared []string,
 	colDef ColumnDef,
 	mc mappedSQLColumnType,
+	hasDomainDefault bool,
 ) (*collections.DocumentConstraints, error) {
 	newCol := collections.DocumentColumnConstraint{
 		Name:          colDef.Name,
@@ -6470,6 +6471,9 @@ func appendDocumentConstraintForAlter(
 			OrderedPrimaryKeyIDs: meta.Options.DocumentConstraints.OrderedPrimaryKeyIDs,
 		}
 	} else if !colDef.Nullable || colDef.AutoIncrement {
+		if len(existingDeclared) > 0 && (!hasDomainDefault || colDef.AutoIncrement) {
+			return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
+		}
 		nextDC = &collections.DocumentConstraints{
 			Columns: []collections.DocumentColumnConstraint{newCol},
 		}

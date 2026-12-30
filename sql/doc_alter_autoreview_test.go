@@ -4600,25 +4600,26 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 
 	// 4. Cross-file 3: SHOW CREATE TABLE renders the ordered union of declared + constrained
 	//    columns when all types are recoverable (including domain-bound declared columns), and
-	//    returns explicit SQLSTATE 0A000 when a declared document column has no persisted type.
+	//    returns explicit SQLSTATE 0A000 when a partial column list would omit an unrecoverable column.
 	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar65647_union_dom AS INT CHECK (VALUE > 0)`); err != nil {
 		t.Fatalf("CREATE DOMAIN ar65647_union_dom: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_union_ok (d ar65647_union_dom) ENGINE = document`); err != nil {
 		t.Fatalf("CREATE ar65647_union_ok: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_union_ok ADD COLUMN req INT NOT NULL`); err != nil {
-		t.Fatalf("ALTER ar65647_union_ok ADD COLUMN req INT NOT NULL: %v", err)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_union_ok ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
+		t.Fatalf("ALTER ar65647_union_ok ADD COLUMN req ar65647_nn_def NOT NULL: %v", err)
 	}
 	var unionDDL string
 	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_union_ok`).Scan(&showTbl, &unionDDL); err != nil {
 		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok: %v", err)
 	}
-	if !strings.Contains(unionDDL, "ar65647_union_dom") || !strings.Contains(unionDDL, "req INTEGER NOT NULL") {
-		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok = %q, want both domain d and req INTEGER NOT NULL", unionDDL)
+	if !strings.Contains(unionDDL, "ar65647_union_dom") || !strings.Contains(unionDDL, "ar65647_nn_def") || !strings.Contains(unionDDL, "NOT NULL") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok = %q, want both domain d and req ar65647_nn_def NOT NULL", unionDDL)
 	}
-	// Table with an unrecoverable plain nullable column returns explicit 0A000 instead of omitting it.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT) ENGINE = document`); err != nil {
+	// Table mixing an unrecoverable plain nullable column with a constrained/domain column
+	// returns explicit 0A000 instead of silently omitting the plain column.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT, d ar65647_union_dom) ENGINE = document`); err != nil {
 		t.Fatalf("CREATE ar65647_unrec: %v", err)
 	}
 	var tmpDDL string

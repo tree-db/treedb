@@ -691,16 +691,23 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				dcByName[cc.Name] = struct{}{}
 			}
 		}
-		for _, colName := range orderedCols {
-			if _, ok := dcByName[colName]; ok {
-				continue
-			}
-			if colUserTypes != nil && colUserTypes[colName] != "" {
-				continue
-			}
-			return &SQLStateError{
-				Code:    "0A000",
-				Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
+		// Only reject missing column type metadata when SHOW CREATE would emit a
+		// partial column list (some columns have constraints or user-type bindings
+		// while others have no persisted SQL type). Fully unconstrained document
+		// tables without UNIQUE constraints continue to emit table-level DDL.
+		hasRecoverableCols := len(dcByName) > 0 || len(colUserTypes) > 0
+		if hasRecoverableCols {
+			for _, colName := range orderedCols {
+				if _, ok := dcByName[colName]; ok {
+					continue
+				}
+				if colUserTypes != nil && colUserTypes[colName] != "" {
+					continue
+				}
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
+				}
 			}
 		}
 		if len(dcByName) == 0 {

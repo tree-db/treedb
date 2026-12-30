@@ -260,11 +260,9 @@ type txnSortedBatchOverlaySlot struct {
 // snapshotSortedBatchOverlayLocked captures detached copies of staged write and
 // locked-read-cache overrides for ids while holding tx.mu. Copying prevents
 // pooled txnHotScratch.docCloneInline or invalidated lockedReadArena storage
-// from mutating or zeroing overlay bytes observed by batch workers. Isolated in
-// a single helper so rebasing onto B2's st.staged representation only touches
-// this function.
+// from mutating or zeroing overlay bytes observed by batch workers.
 func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, ids [][]byte) []txnSortedBatchOverlaySlot {
-	hasWrites := len(st.writes) > 0
+	hasWrites := st.staged.writesLen() > 0
 	hasLockedCache := !st.schemaAltered && len(st.lockedReadCache) > 0 && tx.rowLocks != nil
 	if !hasWrites && !hasLockedCache {
 		return nil
@@ -280,7 +278,7 @@ func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, 
 	}
 	for i, id := range ids {
 		if hasWrites {
-			if w, ok := st.writes[unsafeStringFromBytes(id)]; ok {
+			if w, ok := st.staged.getWriteBytes(id); ok {
 				if overlay == nil {
 					overlay = make([]txnSortedBatchOverlaySlot, len(ids))
 				}

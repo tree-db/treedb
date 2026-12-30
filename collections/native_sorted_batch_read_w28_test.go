@@ -524,13 +524,13 @@ func TestSortedBatch_ReviewFixes(t *testing.T) {
 		}
 		st := &txnCollectionState{
 			name: "c",
-			writes: map[string]txnStagedWrite{
-				"k1": {op: txnOpPut, document: stagedBuf},
-			},
 			lockedReadCache: map[string]lockedReadSpan{
 				"k2": {start: 0, end: len(arenaBuf)},
 			},
 			lockedReadArena: arenaBuf,
+		}
+		if _, _, err := st.staged.setWriteBytes([]byte("k1"), txnStagedWrite{op: txnOpPut, document: stagedBuf}); err != nil {
+			t.Fatalf("setWriteBytes: %v", err)
 		}
 		ids := [][]byte{[]byte("k1"), []byte("k2")}
 		overlay := tx.snapshotSortedBatchOverlayLocked(st, ids)

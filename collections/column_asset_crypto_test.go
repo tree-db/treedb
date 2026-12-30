@@ -5932,3 +5932,294 @@ func TestOnlineBaseQuantizedViewRetirementCapBoundsAsyncRetirementsAndHonorsCont
 		t.Fatalf("expected fresh v3 with stampC=%+v, got v3=%v stamp=%+v", stampC, v3, v3.cipherStamp)
 	}
 }
+
+func TestOnlineBaseQuantizedViewEvictionIsAsyncAndTrackedByDrain(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+
+	// Acquire v1 and hold a second reader RLock so close() blocks until released.
+	v1, rel1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v1: %v", err)
+	}
+	rel1Released := false
+	release1 := func() {
+		if !rel1Released {
+			rel1Released = true
+			rel1()
+		}
+	}
+	defer release1()
+
+	// Evicting v1 while another reader holds RLock MUST return promptly without
+	// blocking on v1.close().
+	evictDone := make(chan struct{})
+	go func() {
+		col.evictOnlineBaseQuantizedView("embedding_graph", v1)
+		close(evictDone)
+	}()
+	select {
+	case <-evictDone:
+	case <-time.After(500 * time.Millisecond):
+		release1()
+		t.Fatal("evictOnlineBaseQuantizedView blocked on pinned reader instead of retiring asynchronously")
+	}
+
+	st.baseQuantizedMu.Lock()
+	cached := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if cached != nil {
+		t.Fatalf("expected st.baseQuantized == nil after eviction, got %v", cached)
+	}
+
+	// closeBaseQuantizedViews() MUST still wait until the async retirement finishes.
+	drainDone := make(chan struct{})
+	go func() {
+		_ = cs.closeBaseQuantizedViews()
+		close(drainDone)
+	}()
+	select {
+	case <-drainDone:
+		t.Fatal("closeBaseQuantizedViews returned while evicted view was still pinned")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	release1()
+	select {
+	case <-drainDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeBaseQuantizedViews did not finish after pinned reader released")
+	}
+}
+
+func TestOnlineBaseQuantizedViewColdOpenEnforcesRetirementCapAfterEviction(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	origCap := maxPendingOnlineBaseQuantizedRetirements
+	maxPendingOnlineBaseQuantizedRetirements = 1
+	t.Cleanup(func() { maxPendingOnlineBaseQuantizedRetirements = origCap })
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+
+	// 1. Warm v1, keep reader RLock pinned, and evict it asynchronously so
+	// st.baseQuantized == nil while 1/1 retirement slot is occupied.
+	v1, rel1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v1: %v", err)
+	}
+	rel1Released := false
+	release1 := func() {
+		if !rel1Released {
+			rel1Released = true
+			rel1()
+		}
+	}
+	defer release1()
+
+	col.evictOnlineBaseQuantizedView("embedding_graph", v1)
+
+	st.baseQuantizedMu.Lock()
+	slotAfterEvict := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if slotAfterEvict != nil {
+		t.Fatalf("expected empty slot after eviction, got %v", slotAfterEvict)
+	}
+
+	// 2. A cold open against the empty slot MUST respect the cap and return
+	// context.DeadlineExceeded without populating st.baseQuantized.
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelShort()
+	if vBlocked, relBlocked, _, _, err := col.acquireOnlineBaseQuantizedView(ctxShort, onlineSnap); !errors.Is(err, context.DeadlineExceeded) {
+		if relBlocked != nil {
+			relBlocked()
+		}
+		t.Fatalf("expected cold open to block at retirement cap=1, got v=%v err=%v", vBlocked, err)
+	}
+	st.baseQuantizedMu.Lock()
+	slotAfterBlocked := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if slotAfterBlocked != nil {
+		t.Fatalf("expected st.baseQuantized to remain nil after capped cold open, got %v", slotAfterBlocked)
+	}
+
+	// 3. Release v1's pin -> cold open now succeeds and caches v2.
+	release1()
+	v2, rel2, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v2 after releasing eviction pin: %v", err)
+	}
+	rel2Released := false
+	release2 := func() {
+		if !rel2Released {
+			rel2Released = true
+			rel2()
+		}
+	}
+	defer release2()
+
+	// 4. Verify a rotation that consumes the last slot (limit=1, len=0 -> detach
+	// v2 so len=1) still admits its own replacement v3 while v2 stays pinned!
+	fcRot := testTCAFrameCipher(t, 227, 0xd7)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcRot)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	stampRot := resolveHandleColumnAssetCipherStamp(rw)
+
+	v3, rel3, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v3 (rotation consuming last slot): %v", err)
+	}
+	defer rel3()
+	if v3 == v2 || v3.cipherStamp != stampRot {
+		t.Fatalf("expected rotation replacement v3 with stampRot=%+v, got v3=%v stamp=%+v", stampRot, v3, v3.cipherStamp)
+	}
+	cs.baseQuantizedRetireMu.Lock()
+	pending := len(st.baseQuantizedRetiring)
+	cs.baseQuantizedRetireMu.Unlock()
+	if pending != 1 {
+		t.Fatalf("expected exactly 1 pending retirement (v2) while pinned, got %d", pending)
+	}
+}
+
+func TestOnlineBaseQuantizedViewRetirementCapWakesOnAnyCompletedSlot(t *testing.T) {
+	for _, releaseOrder := range []string{"release_first", "release_second"} {
+		t.Run(releaseOrder, func(t *testing.T) {
+			rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+			defer func() {
+				_ = mgr.Close()
+				_ = rw.Close()
+			}()
+
+			origCap := maxPendingOnlineBaseQuantizedRetirements
+			maxPendingOnlineBaseQuantizedRetirements = 2
+			t.Cleanup(func() { maxPendingOnlineBaseQuantizedRetirements = origCap })
+
+			onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+			if err != nil {
+				t.Fatalf("onlineVectorSnapshot: %v", err)
+			}
+			cs := col.getOnlineVectorCollectionState()
+			st := cs.getOrCreate(onlineSnap.def)
+
+			fcA := testTCAFrameCipher(t, 228, 0xd8)
+			fcB := testTCAFrameCipher(t, 229, 0xd9)
+			fcC := testTCAFrameCipher(t, 230, 0xda)
+			RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcA)
+			defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+			// Pin r1 (slot 1/2) via async eviction.
+			r1, rel1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+			if err != nil {
+				t.Fatalf("acquire r1: %v", err)
+			}
+			rel1Done := false
+			release1 := func() {
+				if !rel1Done {
+					rel1Done = true
+					rel1()
+				}
+			}
+			defer release1()
+			col.evictOnlineBaseQuantizedView("embedding_graph", r1)
+
+			// Pin r2 (slot 2/2) via async eviction under fcB.
+			RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcB)
+			r2, rel2, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+			if err != nil {
+				t.Fatalf("acquire r2: %v", err)
+			}
+			rel2Done := false
+			release2 := func() {
+				if !rel2Done {
+					rel2Done = true
+					rel2()
+				}
+			}
+			defer release2()
+			col.evictOnlineBaseQuantizedView("embedding_graph", r2)
+
+			cs.baseQuantizedRetireMu.Lock()
+			pendingBefore := len(st.baseQuantizedRetiring)
+			cs.baseQuantizedRetireMu.Unlock()
+			if pendingBefore != 2 {
+				t.Fatalf("expected 2 pinned retirements, got %d", pendingBefore)
+			}
+
+			// Start waiter under fcC with a bounded timeout; keep one retirement
+			// pinned permanently during the wait and release ONLY the other.
+			RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcC)
+			stampC := resolveHandleColumnAssetCipherStamp(rw)
+			ctxWait, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelWait()
+
+			type res struct {
+				v   *onlineBaseQuantizedView
+				rel func()
+				err error
+			}
+			waiterCh := make(chan res, 1)
+			go func() {
+				v, rel, _, _, e := col.acquireOnlineBaseQuantizedView(ctxWait, onlineSnap)
+				waiterCh <- res{v: v, rel: rel, err: e}
+			}()
+
+			// Wait until the waiter has registered on st.baseQuantizedRetireNotify.
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for {
+				cs.baseQuantizedRetireMu.Lock()
+				hasNotify := st.baseQuantizedRetireNotify != nil
+				cs.baseQuantizedRetireMu.Unlock()
+				if hasNotify {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("waiter did not park on baseQuantizedRetireNotify")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			if releaseOrder == "release_first" {
+				release1()
+			} else {
+				release2()
+			}
+
+			got := <-waiterCh
+			if got.err != nil {
+				if got.rel != nil {
+					got.rel()
+				}
+				t.Fatalf("waiter failed to wake when single retirement slot freed (%s): %v", releaseOrder, got.err)
+			}
+			defer got.rel()
+			if got.v == nil || got.v.cipherStamp != stampC {
+				t.Fatalf("expected waiter to acquire fresh view under stampC=%+v, got v=%v", stampC, got.v)
+			}
+			// Verify the other retirement is STILL pinned!
+			cs.baseQuantizedRetireMu.Lock()
+			stillPending := len(st.baseQuantizedRetiring)
+			cs.baseQuantizedRetireMu.Unlock()
+			if stillPending != 1 {
+				t.Fatalf("expected 1 retirement still pinned while waiter succeeded, got %d", stillPending)
+			}
+		})
+	}
+}

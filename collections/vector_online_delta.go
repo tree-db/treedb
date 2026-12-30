@@ -381,6 +381,7 @@ type onlineVectorIndexState struct {
 	baseQuantized                *onlineBaseQuantizedView
 	baseQuantizedInvalidateEpoch uint64
 	baseQuantizedRetiring        map[chan struct{}]struct{} // guarded by cs.baseQuantizedRetireMu
+	baseQuantizedRetireNotify    chan struct{}              // guarded by cs.baseQuantizedRetireMu; closed & cleared on every retirement completion
 }
 
 type onlineCleanBaseToken struct {
@@ -772,6 +773,10 @@ func (cs *onlineVectorCollectionState) registerBaseQuantizedViewRetirement(st *o
 			delete(cs.baseQuantizedRetiring, doneCh)
 			if st != nil {
 				delete(st.baseQuantizedRetiring, doneCh)
+				if st.baseQuantizedRetireNotify != nil {
+					close(st.baseQuantizedRetireNotify)
+					st.baseQuantizedRetireNotify = nil
+				}
 			}
 			cs.baseQuantizedRetireMu.Unlock()
 			close(doneCh)
@@ -779,10 +784,11 @@ func (cs *onlineVectorCollectionState) registerBaseQuantizedViewRetirement(st *o
 	}
 }
 
-// peekPendingBaseQuantizedRetirementForIndex returns a pending retirement
-// completion channel when st has reached or exceeded limit concurrent async
-// retirements, or nil when below the cap.
-func (cs *onlineVectorCollectionState) peekPendingBaseQuantizedRetirementForIndex(st *onlineVectorIndexState, limit int) chan struct{} {
+// peekBaseQuantizedRetireNotify returns a per-index broadcast notification
+// channel when st has reached or exceeded limit concurrent async retirements,
+// or nil when below the cap. The returned channel is closed as soon as any
+// pending retirement on st finishes.
+func (cs *onlineVectorCollectionState) peekBaseQuantizedRetireNotify(st *onlineVectorIndexState, limit int) chan struct{} {
 	if cs == nil || st == nil || limit <= 0 {
 		return nil
 	}
@@ -791,10 +797,10 @@ func (cs *onlineVectorCollectionState) peekPendingBaseQuantizedRetirementForInde
 	if len(st.baseQuantizedRetiring) < limit {
 		return nil
 	}
-	for ch := range st.baseQuantizedRetiring {
-		return ch
+	if st.baseQuantizedRetireNotify == nil {
+		st.baseQuantizedRetireNotify = make(chan struct{})
 	}
-	return nil
+	return st.baseQuantizedRetireNotify
 }
 
 // waitBaseQuantizedViewRetirements waits for all base quantized view
@@ -2622,6 +2628,7 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 	st := cs.getOrCreate(onlineSnap.def)
 
 	const maxStampRetries = 4
+	admittedAfterOwnRotation := false
 	for stampRetries := 0; stampRetries < maxStampRetries; {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, VectorIndexStatus{}, 0, err
@@ -2642,6 +2649,7 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 		st.baseQuantizedMu.Lock()
 		wantStamp := resolveHandleColumnAssetCipherStamp(c.db)
 		openEpoch = st.baseQuantizedInvalidateEpoch
+		limit := maxPendingOnlineBaseQuantizedRetirements
 		if v := st.baseQuantized; v != nil {
 			if v.baseGraphGeneration == onlineSnap.baseGraphGeneration &&
 				v.schemaGeneration == onlineSnap.def.SchemaGeneration &&
@@ -2652,19 +2660,39 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 					return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
 				}
 				v.mu.RUnlock()
-			} else if v.cipherStamp != wantStamp {
-				if waitCh := cs.peekPendingBaseQuantizedRetirementForIndex(st, maxPendingOnlineBaseQuantizedRetirements); waitCh != nil {
-					st.baseQuantizedMu.Unlock()
-					select {
-					case <-waitCh:
-						continue
-					case <-ctx.Done():
-						return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
-					}
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, limit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
 				}
+			}
+			if v.cipherStamp != wantStamp {
 				stale = v
 				st.baseQuantized = nil
 				staleFinish = cs.registerBaseQuantizedViewRetirement(st)
+				admittedAfterOwnRotation = true
+			} else {
+				admittedAfterOwnRotation = false
+			}
+		} else {
+			checkLimit := limit
+			if admittedAfterOwnRotation && checkLimit > 0 {
+				checkLimit++
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, checkLimit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
 			}
 		}
 		st.baseQuantizedMu.Unlock()
@@ -2728,10 +2756,12 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 		}
 		old := st.baseQuantized
 		var oldFinish func()
+		pubLimit := maxPendingOnlineBaseQuantizedRetirements
 		if old != nil {
-			if waitCh := cs.peekPendingBaseQuantizedRetirementForIndex(st, maxPendingOnlineBaseQuantizedRetirements); waitCh != nil {
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, pubLimit); waitCh != nil {
 				st.baseQuantizedMu.Unlock()
 				_ = newView.close()
+				admittedAfterOwnRotation = false
 				select {
 				case <-waitCh:
 					continue
@@ -2740,6 +2770,22 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 				}
 			}
 			oldFinish = cs.registerBaseQuantizedViewRetirement(st)
+		} else {
+			checkLimit := pubLimit
+			if admittedAfterOwnRotation && checkLimit > 0 {
+				checkLimit++
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, checkLimit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				_ = newView.close()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
+			}
 		}
 		st.baseQuantized = newView
 		newView.mu.RLock()
@@ -2778,10 +2824,7 @@ func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onli
 	}
 	st.baseQuantizedMu.Unlock()
 	if evicted != nil {
-		if finish != nil {
-			defer finish()
-		}
-		_ = evicted.close()
+		retireBaseQuantizedViewAsync(evicted, finish)
 	}
 }
 

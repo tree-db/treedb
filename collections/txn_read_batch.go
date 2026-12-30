@@ -223,9 +223,12 @@ type txnSortedBatchOverlaySlot struct {
 	kind txnSortedBatchOverlayKind
 }
 
-// snapshotSortedBatchOverlayLocked captures staged write and locked-read-cache
-// overrides for ids while holding tx.mu. Isolated in a single helper so rebasing
-// onto B2's st.staged representation only touches this function.
+// snapshotSortedBatchOverlayLocked captures detached copies of staged write and
+// locked-read-cache overrides for ids while holding tx.mu. Copying prevents
+// pooled txnHotScratch.docCloneInline or invalidated lockedReadArena storage
+// from mutating or zeroing overlay bytes observed by batch workers. Isolated in
+// a single helper so rebasing onto B2's st.staged representation only touches
+// this function.
 func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, ids [][]byte) []txnSortedBatchOverlaySlot {
 	hasWrites := len(st.writes) > 0
 	hasLockedCache := !st.schemaAltered && len(st.lockedReadCache) > 0 && tx.rowLocks != nil
@@ -233,6 +236,14 @@ func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, 
 		return nil
 	}
 	var overlay []txnSortedBatchOverlaySlot
+	cloneOverlayDoc := func(src []byte) []byte {
+		if len(src) == 0 {
+			return []byte{}
+		}
+		dst := make([]byte, len(src))
+		copy(dst, src)
+		return dst
+	}
 	for i, id := range ids {
 		if hasWrites {
 			if w, ok := st.writes[unsafeStringFromBytes(id)]; ok {
@@ -242,11 +253,7 @@ func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, 
 				if w.op == txnOpDelete {
 					overlay[i] = txnSortedBatchOverlaySlot{kind: txnOverlayDelete}
 				} else {
-					doc := w.document
-					if doc == nil {
-						doc = []byte{}
-					}
-					overlay[i] = txnSortedBatchOverlaySlot{kind: txnOverlayValue, doc: doc}
+					overlay[i] = txnSortedBatchOverlaySlot{kind: txnOverlayValue, doc: cloneOverlayDoc(w.document)}
 				}
 				continue
 			}
@@ -258,11 +265,7 @@ func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, 
 					if overlay == nil {
 						overlay = make([]txnSortedBatchOverlaySlot, len(ids))
 					}
-					doc := st.lockedReadArena[span.start:span.end]
-					if doc == nil {
-						doc = []byte{}
-					}
-					overlay[i] = txnSortedBatchOverlaySlot{kind: txnOverlayValue, doc: doc}
+					overlay[i] = txnSortedBatchOverlaySlot{kind: txnOverlayValue, doc: cloneOverlayDoc(st.lockedReadArena[span.start:span.end])}
 				}
 			}
 		}
@@ -273,6 +276,9 @@ func (tx *Transaction) snapshotSortedBatchOverlayLocked(st *txnCollectionState, 
 // VisitSortedBatch reads ids (expected monotonically non-decreasing) in this
 // transaction, honoring exact RYOW staged overlays and SI read tracking while
 // using COWSortedBatchCursor + outer-leaf pinning on the underlying snapshot.
+//
+// The callback runs while holding the transaction lock and must not call other
+// methods on the same Transaction.
 func (tx *Transaction) VisitSortedBatch(
 	collectionName string,
 	ids [][]byte,
@@ -286,10 +292,14 @@ func (tx *Transaction) VisitSortedBatch(
 
 // RunSortedBatchRanges reads ids inside tx, splitting snapshot lookups across
 // up to workers independent sub-range readers cloned over the transaction's
-// pinned native cut without sharing tx.mu across goroutines. Staged writes,
-// deletes, locked-read-cache entries, and SI read tracking are resolved once
-// under tx.mu before fan-out. Legacy/non-native or staged-created collections
-// run strictly inline.
+// pinned native cut. Staged writes, deletes, locked-read-cache entries, and SI
+// read tracking are resolved once under tx.mu before fan-out, and tx.mu stays
+// held until every worker finishes and releases its sub-reader so concurrent
+// transaction close or snapshot refresh cannot release or mutate tx.nativeCapture
+// in place. Legacy/non-native or staged-created collections run strictly inline.
+//
+// The callback and visitor run while holding the transaction lock and must not
+// call other methods on the same Transaction.
 func (tx *Transaction) RunSortedBatchRanges(
 	ctx context.Context,
 	collectionName string,
@@ -301,19 +311,17 @@ func (tx *Transaction) RunSortedBatchRanges(
 		return nil
 	}
 	tx.mu.Lock()
+	defer tx.mu.Unlock()
 	if tx.closed {
-		tx.mu.Unlock()
 		return ErrTxnClosed
 	}
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
-		tx.mu.Unlock()
 		return err
 	}
 	trackReads := tx.shouldTrackReadsLocked()
 	for _, id := range ids {
 		if len(id) == 0 {
-			tx.mu.Unlock()
 			return errors.New("collections: document id cannot be empty")
 		}
 		if trackReads {
@@ -325,7 +333,6 @@ func (tx *Transaction) RunSortedBatchRanges(
 	if noView || st.view.nativeRead == nil {
 		// Staged-created, dropped, or legacy non-native collection: resolve
 		// strictly inline under tx.mu.
-		defer tx.mu.Unlock()
 		return workerFn(0, 0, len(ids), func(dst []byte, visit func(localIdx int, id, doc []byte, found bool) error) error {
 			curDst := dst
 			for i, id := range ids {
@@ -379,27 +386,21 @@ func (tx *Transaction) RunSortedBatchRanges(
 	}
 	nr := st.view.nativeRead
 	if columnStoreOmitPrimaryKeyIndex(nr.meta) {
-		tx.mu.Unlock()
 		return ErrPrimaryKeyIndexOmitted
 	}
 	subs := make([]nativeSortedBatchSubReader, workers)
 	acquired := 0
-	for i := 0; i < workers; i++ {
-		if sErr := nr.initSortedBatchSubReader(&subs[i]); sErr != nil {
-			tx.mu.Unlock()
-			for j := 0; j < acquired; j++ {
-				_ = subs[j].release()
-			}
-			return sErr
-		}
-		acquired++
-	}
-	tx.mu.Unlock()
 	defer func() {
 		for i := 0; i < acquired; i++ {
 			_ = subs[i].release()
 		}
 	}()
+	for i := 0; i < workers; i++ {
+		if sErr := nr.initSortedBatchSubReader(&subs[i]); sErr != nil {
+			return sErr
+		}
+		acquired++
+	}
 
 	return runDisjointSortedBatchWorkers(ctx, ids, workers, func(pctx context.Context, workerID, start, end int) error {
 		sub := &subs[workerID]
@@ -527,10 +528,44 @@ func runDisjointSortedBatchWorkers(
 		ctx = context.Background()
 	}
 	pctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make([]error, workers)
+	var (
+		wg          sync.WaitGroup
+		errMu       sync.Mutex
+		triggerErr  error
+		fallbackErr error
+	)
+	recordErr := func(err error, fromRun bool) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if fromRun {
+			// Preserve the failure that initiated cancellation rather than a
+			// sibling worker's derived context.Canceled error.
+			if triggerErr == nil || (errors.Is(triggerErr, context.Canceled) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+				triggerErr = err
+			}
+		} else if fallbackErr == nil {
+			fallbackErr = err
+		}
+		errMu.Unlock()
+		if fromRun {
+			cancel()
+		}
+	}
+	// On worker 0 panic, cancel siblings and wait for them to exit before
+	// caller defers release sub-readers or SQL worker resources. On normal
+	// exit, do NOT cancel pctx before wg.Wait() completes or sibling workers
+	// still running will fail spuriously with context.Canceled.
+	panicked := true
+	defer func() {
+		cancel()
+		if panicked {
+			wg.Wait()
+		}
+	}()
+
 	total := len(ids)
-	var wg sync.WaitGroup
 	wg.Add(workers - 1)
 	for w := 1; w < workers; w++ {
 		start := (total * w) / workers
@@ -538,26 +573,26 @@ func runDisjointSortedBatchWorkers(
 		go func(workerID, s, e int) {
 			defer wg.Done()
 			if err := pctx.Err(); err != nil {
-				errs[workerID] = err
+				recordErr(err, false)
 				return
 			}
 			if err := run(pctx, workerID, s, e); err != nil {
-				errs[workerID] = err
-				cancel()
+				recordErr(err, true)
 			}
 		}(w, start, end)
 	}
 	if err := pctx.Err(); err != nil {
-		errs[0] = err
+		recordErr(err, false)
 	} else if err := run(pctx, 0, 0, total/workers); err != nil {
-		errs[0] = err
-		cancel()
+		recordErr(err, true)
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
+	panicked = false
+	errMu.Lock()
+	retErr := triggerErr
+	if retErr == nil {
+		retErr = fallbackErr
 	}
-	return nil
+	errMu.Unlock()
+	return retErr
 }

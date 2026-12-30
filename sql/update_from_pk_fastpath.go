@@ -2130,7 +2130,15 @@ func loadCollectionRowsByIDsParallel(
 	hasBudgetLimit := budget != nil && budget.limit > 0
 	omitDoc := multiDMLOmitDocFromCtx(ctx)
 
-	sharedRowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(sortedIDs), nCols)
+	var (
+		sharedRowSlab []query.Value
+		rowSlabHandle *pooledValuesSlab
+	)
+	if !hasBudgetLimit {
+		// Avoid candidate-sized slabs on bounded queries so sparse batches and
+		// pool rounding slack cannot trigger false ErrMemoryLimitExceeded aborts.
+		sharedRowSlab, rowSlabHandle = acquireValuesSlabForBudget(budget, len(sortedIDs), nCols)
+	}
 	var retainedSlabCharge int64
 	if sharedRowSlab != nil && hasBudgetLimit {
 		// Account for all retained candidate slots in sharedRowSlab upfront so
@@ -2264,7 +2272,17 @@ func loadCollectionRowsByIDsParallel(
 			}
 		}
 
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		err := iterate(rawBuf[:0], func(localIdx int, id, raw []byte, found bool) error {
+			if localIdx&255 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if !found || raw == nil {
 				return nil
 			}

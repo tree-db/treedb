@@ -336,23 +336,23 @@ func TestLoadCollectionRowsByIDs_SortedCursorAndParallel4096Parity(t *testing.T)
 			t.Fatalf("expected budget.used==0 after ErrMemoryLimitExceeded rollback, got %d", tightBudget.used)
 		}
 
-		// Case B: budget large enough for sharedRowSlab prealloc must compact sparse
-		// survivors (64 of 4096) and refund unused slab slots so budget.used stays small.
-		largeBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 16 << 20})
+		// Case B: budget sized tightly for the 64 surviving rows (far below a
+		// 4096-row candidate slab ~786 KiB) must succeed without aborting on
+		// unused slab capacity or pool rounding slack.
+		tightSurvivingBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 64 << 10})
 		sortedBatchParallelBatches.Store(0)
-		tbl, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, table, "a", sparseIDs, largeBudget, false)
+		tbl, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, table, "a", sparseIDs, tightSurvivingBudget, false)
 		if err != nil {
-			t.Fatalf("sparse b=4096 large budget: %v", err)
+			t.Fatalf("sparse b=4096 tight surviving budget: %v", err)
 		}
 		if sortedBatchParallelBatches.Load() == 0 {
-			t.Fatalf("expected sparse b=4096 large-budget lookup to exercise parallel path")
+			t.Fatalf("expected sparse b=4096 tight-surviving-budget lookup to exercise parallel path")
 		}
 		if len(tbl.rows) != 64 {
 			t.Fatalf("sparse b=4096 rows=%d want 64", len(tbl.rows))
 		}
-		// Full 4096-row slab (~6*32*4096 = 786 KiB); compacted 64 rows must be << 64 KiB.
-		if largeBudget.used <= 0 || largeBudget.used >= (64<<10) {
-			t.Fatalf("expected sparse compaction to refund unused slab slots, got budget.used=%d", largeBudget.used)
+		if tightSurvivingBudget.used <= 0 || tightSurvivingBudget.used > (64<<10) {
+			t.Fatalf("expected sparse surviving budget usage within limit, got budget.used=%d", tightSurvivingBudget.used)
 		}
 		tbl.releaseOwnedSlab()
 		tbl.releaseOwnedIDChunks()
@@ -382,6 +382,71 @@ func TestLoadCollectionRowsByIDs_SortedCursorAndParallel4096Parity(t *testing.T)
 		missTbl.releaseOwnedSlab()
 		missTbl.releaseOwnedIDChunks()
 	})
+
+	t.Run("parallel_fallback_honors_cancelled_ctx", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(0)
+		if prevProcs < 2 {
+			runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prevProcs)
+		}
+		conn, db := w12_4_openTestDB(t)
+		ctx := context.Background()
+		const table = "w28_cancel_fallback"
+		col, liveIDs := w28_seedTable(t, db, conn, table, "ENGINE = row", 64)
+		pkCol, ok := orderedPrimaryKeyColumn(col.MetaView())
+		if !ok {
+			t.Fatalf("orderedPrimaryKeyColumn(%s) failed", table)
+		}
+		// Build 1024 sorted IDs where most are missing.
+		ids := make([][]byte, 1024)
+		copy(ids, liveIDs)
+		for i := 64; i < len(ids); i++ {
+			idBytes, encOK := encodePKQueryValueForSeek(pkCol, query.Int64Value(int64(300000+i)))
+			if !encOK {
+				t.Fatalf("encodePKQueryValueForSeek(%d) failed", 300000+i)
+			}
+			ids[i] = bytes.Clone(idBytes)
+		}
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		meta := col.MetaView()
+		tbl := &memTable{columns: []string{"a.id"}}
+		_, err := loadCollectionRowsByIDsParallel(
+			withMultiDMLOmitDoc(canceledCtx),
+			col,
+			nil,
+			mustOpenReadView(t, col),
+			meta,
+			meta.Options.DocumentFormat,
+			nil,
+			table,
+			ids,
+			nil,
+			[]string{"a.id"},
+			[]int{-1},
+			nil,
+			0,
+			false,
+			nil,
+			nil,
+			newMemBudget(query.QueryOptions{}),
+			tbl,
+			2,
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from parallel loader with canceled ctx, got %v", err)
+		}
+	})
+}
+
+func mustOpenReadView(t *testing.T, col *collections.Collection) *collections.CollectionReadView {
+	t.Helper()
+	rv, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView: %v", err)
+	}
+	t.Cleanup(func() { _ = rv.Close() })
+	return rv
 }
 
 func BenchmarkLoadCollectionRowsByIDs(b *testing.B) {

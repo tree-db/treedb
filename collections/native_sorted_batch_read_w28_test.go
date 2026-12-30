@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -404,6 +406,332 @@ func TestNativeJSONRead_SortedBatchTombstoneShadowingAndLeafReuse(t *testing.T) 
 			return nil
 		}); err != nil {
 			t.Fatalf("TemplateV1 VisitSortedBatch: %v", err)
+		}
+	})
+}
+
+func TestSortedBatch_ReviewFixes(t *testing.T) {
+	t.Run("capture_pinned_against_concurrent_close_and_refresh", func(t *testing.T) {
+		_, mgr, col, ids, expected := openSortedBatchFixture(t, DocumentFormatJSON, 1024, false, 0)
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit a newer write outside tx before the batch finishes.
+		updated := []byte(`{"id":0,"name":"updated","v":9999}`)
+		if _, err := col.Replace(ids[0], updated); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enteredOnce sync.Once
+		batchErrCh := make(chan error, 1)
+		seen := make([][]byte, len(ids))
+
+		go func() {
+			batchErrCh <- tx.RunSortedBatchRanges(context.Background(), col.name, ids, 2, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
+				return readSub(nil, func(localIdx int, id, doc []byte, found bool) error {
+					if workerID == 0 && localIdx == 0 {
+						enteredOnce.Do(func() { close(entered) })
+						<-release
+					}
+					if found {
+						seen[start+localIdx] = bytes.Clone(doc)
+					}
+					return nil
+				})
+			})
+		}()
+
+		<-entered
+
+		refreshDone := make(chan error, 1)
+		go func() {
+			refreshDone <- tx.RefreshSnapshot()
+		}()
+		select {
+		case err := <-refreshDone:
+			close(release)
+			t.Fatalf("RefreshSnapshot finished while sorted batch held transaction cut (err=%v)", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-batchErrCh; err != nil {
+			t.Fatalf("RunSortedBatchRanges: %v", err)
+		}
+		if err := <-refreshDone; err != nil {
+			t.Fatalf("RefreshSnapshot after batch: %v", err)
+		}
+		if !bytes.Equal(seen[0], expected[string(ids[0])]) {
+			t.Fatalf("batch saw mutated snapshot: got %q want %q", seen[0], expected[string(ids[0])])
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("Abort: %v", err)
+		}
+
+		// Also verify concurrent Abort waits until an in-flight batch exits.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		var entered2Once sync.Once
+		batchErrCh2 := make(chan error, 1)
+		go func() {
+			batchErrCh2 <- tx2.RunSortedBatchRanges(context.Background(), col.name, ids, 2, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
+				return readSub(nil, func(localIdx int, id, doc []byte, found bool) error {
+					if workerID == 0 && localIdx == 0 {
+						entered2Once.Do(func() { close(entered2) })
+						<-release2
+					}
+					return nil
+				})
+			})
+		}()
+		<-entered2
+		abortDone := make(chan error, 1)
+		go func() {
+			abortDone <- tx2.Abort()
+		}()
+		select {
+		case err := <-abortDone:
+			close(release2)
+			t.Fatalf("Abort finished while sorted batch was active (err=%v)", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+		close(release2)
+		if err := <-batchErrCh2; err != nil {
+			t.Fatalf("RunSortedBatchRanges (tx2): %v", err)
+		}
+		if err := <-abortDone; err != nil {
+			t.Fatalf("Abort (tx2): %v", err)
+		}
+	})
+
+	t.Run("overlay_bytes_detached_from_source_mutation", func(t *testing.T) {
+		stagedBuf := []byte(`{"v":"staged-original"}`)
+		arenaBuf := []byte(`{"v":"cached-original"}`)
+		tx := &Transaction{
+			rowLocks: map[txnKeyID]RowLockMode{
+				{collection: "c", docID: "k2"}: RowLockModeUpdate,
+			},
+		}
+		st := &txnCollectionState{
+			name: "c",
+			writes: map[string]txnStagedWrite{
+				"k1": {op: txnOpPut, document: stagedBuf},
+			},
+			lockedReadCache: map[string]lockedReadSpan{
+				"k2": {start: 0, end: len(arenaBuf)},
+			},
+			lockedReadArena: arenaBuf,
+		}
+		ids := [][]byte{[]byte("k1"), []byte("k2")}
+		overlay := tx.snapshotSortedBatchOverlayLocked(st, ids)
+		if len(overlay) != 2 {
+			t.Fatalf("overlay len=%d want 2", len(overlay))
+		}
+		// Simulate pool zeroing / arena overwrite after lock release.
+		clear(stagedBuf)
+		clear(arenaBuf)
+		if string(overlay[0].doc) != `{"v":"staged-original"}` {
+			t.Fatalf("staged overlay was not detached: got %q", overlay[0].doc)
+		}
+		if string(overlay[1].doc) != `{"v":"cached-original"}` {
+			t.Fatalf("lockedReadCache overlay was not detached: got %q", overlay[1].doc)
+		}
+	})
+
+	t.Run("worker_error_not_masked_by_cancel", func(t *testing.T) {
+		sentinel := memtable.ErrCOWCapacity
+		ids := make([][]byte, 16)
+		for i := range ids {
+			ids[i] = []byte{byte(i)}
+		}
+		for iter := 0; iter < 20; iter++ {
+			err := runDisjointSortedBatchWorkers(context.Background(), ids, 2, func(pctx context.Context, workerID, start, end int) error {
+				if workerID == 0 {
+					<-pctx.Done()
+					return pctx.Err()
+				}
+				return sentinel
+			})
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("iter %d: expected %v, got %v", iter, sentinel, err)
+			}
+		}
+	})
+
+	t.Run("worker0_panic_joins_siblings_before_unwind", func(t *testing.T) {
+		ids := make([][]byte, 16)
+		for i := range ids {
+			ids[i] = []byte{byte(i)}
+		}
+		siblingStarted := make(chan struct{})
+		siblingExited := atomic.Bool{}
+		var recovered any
+		var siblingExitedAtDefer bool
+		func() {
+			defer func() {
+				siblingExitedAtDefer = siblingExited.Load()
+				recovered = recover()
+			}()
+			_ = runDisjointSortedBatchWorkers(context.Background(), ids, 2, func(pctx context.Context, workerID, start, end int) error {
+				if workerID == 1 {
+					close(siblingStarted)
+					<-pctx.Done()
+					time.Sleep(15 * time.Millisecond)
+					siblingExited.Store(true)
+					return pctx.Err()
+				}
+				<-siblingStarted
+				panic("worker0-boom")
+			})
+		}()
+		if recovered != "worker0-boom" {
+			t.Fatalf("recovered=%v want worker0-boom", recovered)
+		}
+		if !siblingExitedAtDefer {
+			t.Fatalf("caller defer ran before sibling worker exited on worker 0 panic")
+		}
+	})
+
+	t.Run("native_visit_sorted_batch_panic_releases_visits", func(t *testing.T) {
+		_, _, col, ids, _ := openSortedBatchFixture(t, DocumentFormatJSON, 128, false, 0)
+		r, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = r.VisitSortedBatch(ids[:8], nil, nil, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+				panic("visitor-boom")
+			})
+		}()
+		if recovered != "visitor-boom" {
+			t.Fatalf("recovered=%v want visitor-boom", recovered)
+		}
+		r.mu.Lock()
+		visits := r.visits
+		r.mu.Unlock()
+		if visits != 0 {
+			t.Fatalf("parent.visits leaked after visitor panic: got %d want 0", visits)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close after recovered panic: %v", err)
+		}
+		r.mu.Lock()
+		capNil := r.capture == nil
+		r.mu.Unlock()
+		if !capNil {
+			t.Fatalf("Close deferred capture disposal due to leaked visits")
+		}
+	})
+
+	t.Run("reconstruct_invalidates_leaf_batch_state", func(t *testing.T) {
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 1 << 30
+		opts.LeafPageReadCacheEntries = 256
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.MaxWALBytes = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		t.Cleanup(func() {
+			if err := mgr.Close(); err != nil {
+				t.Error(err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		cfg := &ColumnStoreConfig{
+			Enabled: true,
+			Columns: []ColumnStoreColumn{
+				{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_r2", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("events_r2")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		// Seed binary big-endian IDs overlapping retained-stream block keys (0, 1, ...)
+		// and checkpoint so both primary and retained-stream domains use leaf-log roots.
+		const total = 128
+		ids := make([][]byte, total)
+		for batchIdx := 0; batchIdx < 4; batchIdx++ {
+			bIDs := make([][]byte, 32)
+			bDocs := make([][]byte, 32)
+			for i := 0; i < 32; i++ {
+				n := uint64(batchIdx*32 + i)
+				id := make([]byte, 8)
+				binary.BigEndian.PutUint64(id, n)
+				doc := []byte(fmt.Sprintf(`{"row_id":%d,"kind":"k%d","extra":"v%d"}`, n, n%4, n))
+				bIDs[i] = id
+				bDocs[i] = doc
+				ids[n] = id
+			}
+			if _, err := col.InsertBatch(bIDs, bDocs); err != nil {
+				t.Fatalf("InsertBatch batch %d: %v", batchIdx, err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint batch %d: %v", batchIdx, err)
+			}
+		}
+
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		defer func() { _ = view.Close() }()
+		if view.nativeRead == nil {
+			t.Fatalf("expected nativeRead on cow_btree semantic-stream-v1 collection")
+		}
+		if !nativeColumnNeedsReconstruct(&view.nativeRead.meta) {
+			t.Fatalf("expected nativeColumnNeedsReconstruct=true for semantic-stream-v1 test")
+		}
+
+		var refBuf []byte
+		saw := 0
+		if err := view.VisitSortedBatch(ids, nil, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+			refDoc, _, refFound, gErr := view.nativeRead.getIntoWithFormat(id, refBuf[:0])
+			if gErr != nil {
+				return fmt.Errorf("idx=%d getIntoWithFormat: %w", idx, gErr)
+			}
+			if found != refFound || !bytes.Equal(doc, refDoc) {
+				return fmt.Errorf("idx=%d mismatch: found=%v/%v doc=%q want=%q", idx, found, refFound, doc, refDoc)
+			}
+			if found {
+				saw++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("VisitSortedBatch semantic-stream reconstruction: %v", err)
+		}
+		if saw != total {
+			t.Fatalf("saw=%d want %d", saw, total)
 		}
 	})
 }

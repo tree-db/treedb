@@ -1817,7 +1817,14 @@ func (r *NativeJSONRead) VisitSortedBatch(
 	if err := r.initSortedBatchSubReader(&sub); err != nil {
 		return err
 	}
+	released := false
+	defer func() {
+		if !released {
+			_ = sub.release()
+		}
+	}()
 	visitErr := sub.child.visitSortedBatchOnChild(ids, dst, admitOutput, true, visit)
+	released = true
 	return joinReleaseErr(visitErr, sub.release())
 }
 
@@ -1860,11 +1867,13 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 		scratch     *nativeDomainReadScratch
 		leafBatchOn bool
 	)
-	defer func() {
+	endLeafBatch := func() {
 		if leafBatchOn && scratch != nil {
 			scratch.successor.EndLeafBatch()
+			leafBatchOn = false
 		}
-	}()
+	}
+	defer endLeafBatch()
 	readLeaf := r.readLeaf
 	useDst := dst != nil
 	curDst := dst
@@ -1877,6 +1886,7 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 
 	for i, id := range ids {
 		if typed {
+			endLeafBatch()
 			if value, handled, err := r.pendingTypedValueLocked(id, typed, admitOutput); handled {
 				if err != nil {
 					if errors.Is(err, tree.ErrKeyNotFound) {
@@ -1943,6 +1953,8 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 				if sErr != nil {
 					return sErr
 				}
+			}
+			if !leafBatchOn {
 				scratch.successor.BeginLeafBatch()
 				leafBatchOn = true
 			}
@@ -1994,6 +2006,7 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 				return err
 			}
 			if reconstruct {
+				endLeafBatch()
 				out, err = r.reconstructColumnDocument(id, out)
 				if err != nil {
 					return err
@@ -2006,6 +2019,7 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 				}
 			}
 		} else if reconstruct {
+			endLeafBatch()
 			out, err = r.reconstructColumnDocument(id, entry.Value)
 			if err != nil {
 				return err

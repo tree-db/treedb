@@ -73,10 +73,14 @@ type nativePhysicalGroupedValueCursorOpener interface {
 }
 
 func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, resultErr error) {
-	return m.captureWithPrivateLease(name, nil)
+	return m.captureWithPrivateLeaseAndRLS(name, nil, false)
 }
 
 func (m *NativeJSONManager) captureWithPrivateLease(name string, privateLease *PrivateStagingLease) (result *NativeJSONRead, resultErr error) {
+	return m.captureWithPrivateLeaseAndRLS(name, privateLease, true)
+}
+
+func (m *NativeJSONManager) captureWithPrivateLeaseAndRLS(name string, privateLease *PrivateStagingLease, allowRequiresRLS bool) (result *NativeJSONRead, resultErr error) {
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeJSONRead{})))
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
 		charge += memtable.COWAllocationCharge(bytes)
@@ -85,7 +89,7 @@ func (m *NativeJSONManager) captureWithPrivateLease(name string, privateLease *P
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCaptureWithLease(capture, leaseVal, leasePtr, useVal, false, false, name, privateLease)
+	return m.newReadFromCaptureWithLeaseAndRLS(capture, leaseVal, leasePtr, useVal, false, false, name, privateLease, allowRequiresRLS)
 }
 
 // captureFromSharedCapture derives a per-collection NativeJSONRead from an
@@ -135,10 +139,10 @@ func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.N
 }
 
 func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string) (result *NativeJSONRead, resultErr error) {
-	return m.newReadFromCaptureWithLease(capture, leaseVal, leasePtr, useVal, borrowedCapture, pooled, name, nil)
+	return m.newReadFromCaptureWithLeaseAndRLS(capture, leaseVal, leasePtr, useVal, borrowedCapture, pooled, name, nil, true)
 }
 
-func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string, privateLease *PrivateStagingLease) (result *NativeJSONRead, resultErr error) {
+func (m *NativeJSONManager) newReadFromCaptureWithLeaseAndRLS(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string, privateLease *PrivateStagingLease, allowRequiresRLS bool) (result *NativeJSONRead, resultErr error) {
 	var r *NativeJSONRead
 	if pooled {
 		r = nativeJSONReadPool.Get().(*NativeJSONRead)
@@ -168,6 +172,9 @@ func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.Native
 	}
 	c := r.collection
 	if !nativeCollectionStateAccessible(m.db, c.schema.meta.Name, c.incarnation, c.schema.meta.PrivateStaging, privateLease, false) {
+		return nil, tree.ErrKeyNotFound
+	}
+	if !allowRequiresRLS && c.schema.meta.RequiresRLS {
 		return nil, tree.ErrKeyNotFound
 	}
 	r.meta = *c.schema.meta
@@ -215,10 +222,14 @@ func (m *NativeJSONManager) getInto(collection string, id, dst []byte) (value []
 // getIntoWithFormat performs a one-shot point lookup and also returns the
 // collection's DocumentFormat from the exact same pinned cut.
 func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte) (value []byte, format DocumentFormat, resultErr error) {
-	return m.getIntoWithFormatAndLease(collection, id, dst, nil)
+	return m.getIntoWithFormatAndLeaseAndRLS(collection, id, dst, nil, false)
 }
 
 func (m *NativeJSONManager) getIntoWithFormatAndLease(collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, resultErr error) {
+	return m.getIntoWithFormatAndLeaseAndRLS(collection, id, dst, privateLease, true)
+}
+
+func (m *NativeJSONManager) getIntoWithFormatAndLeaseAndRLS(collection string, id, dst []byte, privateLease *PrivateStagingLease, allowRequiresRLS bool) (value []byte, format DocumentFormat, resultErr error) {
 	if m == nil || m.db == nil {
 		if err := ValidateCollectionName(collection); err != nil {
 			return nil, "", err
@@ -226,7 +237,7 @@ func (m *NativeJSONManager) getIntoWithFormatAndLease(collection string, id, dst
 		return nil, "", backenddb.ErrClosed
 	}
 	if cut, err := m.db.BorrowNativeSemanticCut(); err == nil {
-		val, fmtOut, handled, readErr := m.getIntoBorrowedCut(cut, collection, id, dst, privateLease)
+		val, fmtOut, handled, readErr := m.getIntoBorrowedCut(cut, collection, id, dst, privateLease, allowRequiresRLS)
 		if handled {
 			return val, fmtOut, readErr
 		}
@@ -239,7 +250,7 @@ func (m *NativeJSONManager) getIntoWithFormatAndLease(collection string, id, dst
 	if err := ValidateCollectionName(collection); err != nil {
 		return nil, "", err
 	}
-	return m.getIntoCapture(collection, id, dst, privateLease)
+	return m.getIntoCapture(collection, id, dst, privateLease, allowRequiresRLS)
 }
 
 func joinReleaseErr(err, releaseErr error) error {
@@ -300,7 +311,7 @@ func (r *NativeJSONRead) reconstructColumnDocument(id, value []byte) ([]byte, er
 	return reconstructed, nil
 }
 
-func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorrowedCut, collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, handled bool, resultErr error) {
+func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorrowedCut, collection string, id, dst []byte, privateLease *PrivateStagingLease, allowRequiresRLS bool) (value []byte, format DocumentFormat, handled bool, resultErr error) {
 	engine, ok := cut.State().(*nativeEngineVersion)
 	if !ok || engine == nil {
 		_ = cut.Release()
@@ -318,6 +329,9 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	}
 	meta := col.schema.meta
 	if !nativeCollectionStateAccessible(m.db, meta.Name, col.incarnation, meta.PrivateStaging, privateLease, false) {
+		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
+	}
+	if !allowRequiresRLS && meta.RequiresRLS {
 		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	format = meta.Options.DocumentFormat
@@ -412,7 +426,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	return out, format, true, cut.Release()
 }
 
-func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, privateLease *PrivateStagingLease) (value []byte, format DocumentFormat, resultErr error) {
+func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, privateLease *PrivateStagingLease, allowRequiresRLS bool) (value []byte, format DocumentFormat, resultErr error) {
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
 		return nil, "", err
@@ -429,6 +443,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, pr
 	}
 	meta := col.schema.meta
 	if !nativeCollectionStateAccessible(m.db, meta.Name, col.incarnation, meta.PrivateStaging, privateLease, false) {
+		return nil, "", tree.ErrKeyNotFound
+	}
+	if !allowRequiresRLS && meta.RequiresRLS {
 		return nil, "", tree.ErrKeyNotFound
 	}
 	format = meta.Options.DocumentFormat

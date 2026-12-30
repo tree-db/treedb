@@ -5956,11 +5956,21 @@ func (l *PrivateStagingLease) CaptureFreshness() (CollectionFreshnessToken, erro
 	return l.mgr.captureCollectionFreshnessWithPrivacy(l.name, l)
 }
 
+func markPrivateStagingReclaimDirty(db *backenddb.DB) {
+	if db == nil {
+		return
+	}
+	if dbCoord := collectionDBSchemaCoordinatorForDB(db); dbCoord != nil {
+		dbCoord.stagingReclaimClean.Store(false)
+	}
+}
+
 // Release ends the private staging visibility fence for this reservation.
 func (l *PrivateStagingLease) Release() {
 	if l == nil || l.mgr == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
+	markPrivateStagingReclaimDirty(l.mgr.rawBackendDB())
 	mu, priv, _ := l.mgr.stagingFence()
 	mu.Lock()
 	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
@@ -6052,19 +6062,25 @@ func (m *CollectionManager) releaseOwnedPrivateStagingReservations() {
 		return
 	}
 	mu, priv, _ := m.stagingFence()
+	releasedAny := false
 	mu.Lock()
 	for name, res := range *priv {
 		if res.mgr == m {
 			delete(*priv, name)
+			releasedAny = true
 		}
 	}
 	mu.Unlock()
+	if releasedAny {
+		markPrivateStagingReclaimDirty(m.rawBackendDB())
+	}
 }
 
 func (m *CollectionManager) registerPrivateStagingLease(name string, incarnation uint64) *PrivateStagingLease {
 	if m == nil || name == "" || incarnation == 0 {
 		return nil
 	}
+	markPrivateStagingReclaimDirty(m.rawBackendDB())
 	mu, priv, seq := m.stagingFence()
 	token := seq.Add(1)
 	mu.Lock()
@@ -6155,21 +6171,39 @@ func (m *CollectionManager) listPrivateStagingCatalogEntries() ([]privateStaging
 // public collections can never be affected. Read-only opens exit cleanly without
 // modifying disk while keeping persisted PrivateStaging entries fenced.
 func (m *CollectionManager) reclaimAbandonedPrivateStagingCollections() {
-	entries, err := m.listPrivateStagingCatalogEntries()
-	if err != nil || len(entries) == 0 {
+	dbCoord := collectionDBSchemaCoordinatorForDB(m.rawBackendDB())
+	if dbCoord != nil && dbCoord.stagingReclaimClean.Load() {
 		return
 	}
+	entries, err := m.listPrivateStagingCatalogEntries()
+	if err != nil {
+		return
+	}
+	if len(entries) == 0 {
+		if dbCoord != nil {
+			dbCoord.stagingReclaimClean.Store(true)
+		}
+		return
+	}
+	remaining := 0
 	for _, entry := range entries {
 		if entry.name == "" || entry.incarnation == 0 {
 			continue
 		}
 		if m.isPrivateStagingCollection(entry.name) {
+			remaining++
 			continue
 		}
-		_, dropErr := m.dropAbandonedPrivateStagingIfIncarnation(entry.name, entry.incarnation)
+		dropped, dropErr := m.dropAbandonedPrivateStagingIfIncarnation(entry.name, entry.incarnation)
 		if errors.Is(dropErr, backenddb.ErrReadOnly) {
 			return
 		}
+		if dropErr != nil || !dropped {
+			remaining++
+		}
+	}
+	if remaining == 0 && dbCoord != nil {
+		dbCoord.stagingReclaimClean.Store(true)
 	}
 }
 

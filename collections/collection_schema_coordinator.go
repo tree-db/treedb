@@ -571,12 +571,13 @@ type collectionDBSchemaCoordinators struct {
 	collections map[string]*collectionSchemaCoordinator
 	// Create status needs one DB-scoped owner, without retaining a namespace
 	// coordinator for every fresh name refused before native admission.
-	nativeCreateMu    sync.Mutex
-	stagingMu         sync.RWMutex
-	privateStaging    map[string]privateStagingReservation
-	privateStagingSeq atomic.Uint64
-	sourceMu          sync.Mutex
-	sourceManager     *CollectionManager
+	nativeCreateMu      sync.Mutex
+	stagingMu           sync.RWMutex
+	privateStaging      map[string]privateStagingReservation
+	privateStagingSeq   atomic.Uint64
+	stagingReclaimClean atomic.Bool
+	sourceMu            sync.Mutex
+	sourceManager       *CollectionManager
 }
 
 var collectionSchemaCoordinators sync.Map

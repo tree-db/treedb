@@ -1199,44 +1199,48 @@ func newNativeJSONMultiBacking(count int) *nativeJSONMultiBacking {
 // Begin binds the collection's original logical incarnation and interpretation.
 // Close must be called on every outcome. Database.Close retains database ownership.
 func (m *NativeJSONManager) Begin(name string, additional ...string) (result *NativeJSONTxn, resultErr error) {
-	return m.begin(name, additional, false, false, nil, false)
+	return m.begin(name, additional, false, false, nil, false, false)
 }
 
 func (m *NativeJSONManager) beginWithPrivateLease(lease *PrivateStagingLease, name string, additional ...string) (*NativeJSONTxn, error) {
-	return m.begin(name, additional, false, false, lease, false)
+	return m.begin(name, additional, false, false, lease, false, true)
 }
 
 // beginPooled opens a pooled transaction for internal callers (such as
 // Transaction.commitNativeLocked) that never expose the handle externally and
 // terminate with a single final releasePooled() call.
 func (m *NativeJSONManager) beginPooled(name string, additional ...string) (*NativeJSONTxn, error) {
-	return m.begin(name, additional, false, true, nil, false)
+	return m.begin(name, additional, false, true, nil, false, true)
 }
 
 // beginPrepared shares the original opening and planner, but never checkpoints
 // below an outer collection mutation gate.
 func (m *NativeJSONManager) beginPrepared(name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, false, nil, false)
+	return m.begin(name, nil, true, false, nil, false, true)
 }
 
 func (m *NativeJSONManager) beginPreparedWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, false, lease, false)
+	return m.begin(name, nil, true, false, lease, false, true)
 }
 
 // beginPreparedPooled opens a single-collection prepared transaction backed by
 // nativeJSONTxnPool for internal one-shot helpers that never expose the handle
 // externally and terminate with a single final releasePooled() call.
 func (m *NativeJSONManager) beginPreparedPooled(name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, true, nil, false)
+	return m.begin(name, nil, true, true, nil, false, true)
 }
 
 func (m *NativeJSONManager) beginPreparedPooledWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, true, lease, false)
+	return m.begin(name, nil, true, true, lease, false, true)
 }
 
-func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate bool) (result *NativeJSONTxn, resultErr error) {
+func (m *NativeJSONManager) beginPreparedPooledWithLeaseAndRLS(lease *PrivateStagingLease, name string, allowRequiresRLS bool) (*NativeJSONTxn, error) {
+	return m.begin(name, nil, true, true, lease, false, allowRequiresRLS)
+}
+
+func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate, allowRequiresRLS bool) (result *NativeJSONTxn, resultErr error) {
 	for {
-		tx, err := m.beginOnce(name, additional, prepared, pooled, privateLease, allowPrivate)
+		tx, err := m.beginOnce(name, additional, prepared, pooled, privateLease, allowPrivate, allowRequiresRLS)
 		if err != nil {
 			var waitErr errNativePendingTextBackfill
 			if !prepared && errors.As(err, &waitErr) {
@@ -1251,7 +1255,7 @@ func (m *NativeJSONManager) begin(name string, additional []string, prepared, po
 	}
 }
 
-func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate bool) (result *NativeJSONTxn, resultErr error) {
+func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate, allowRequiresRLS bool) (result *NativeJSONTxn, resultErr error) {
 	if len(additional) >= commitlog.MaxCompositeMutationMembersV1 {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1378,6 +1382,9 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			leaseForBinding = nil
 		}
 		if !nativeCollectionStateAccessible(m.db, c.schema.meta.Name, c.incarnation, c.schema.meta.PrivateStaging, leaseForBinding, allowPrivate) {
+			return nil, tree.ErrKeyNotFound
+		}
+		if !allowRequiresRLS && c.schema.meta.RequiresRLS {
 			return nil, tree.ErrKeyNotFound
 		}
 		if c.pendingTextBackfill != nil {

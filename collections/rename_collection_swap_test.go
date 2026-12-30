@@ -6457,6 +6457,67 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 				t.Fatalf("reopened tx.Scan(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
 			}
 			_ = reopenTx.Abort()
+			// Direct unscoped NativeJSONManager Get/Capture/Begin/InsertBatch must also
+			// reject RequiresRLS collections fail-closed (single, multi-row, and additional bindings).
+			if !legacy && mgrReopen.nativeJSON != nil {
+				if _, err := mgrReopen.nativeJSON.Get("cm_bak_moved", []byte("a1")); !errors.Is(err, tree.ErrKeyNotFound) {
+					t.Fatalf("direct nativeJSON.Get(cm_bak_moved) err = %v, want ErrKeyNotFound", err)
+				}
+				if r, err := mgrReopen.nativeJSON.Capture("cm_bak_moved"); !errors.Is(err, tree.ErrKeyNotFound) {
+					if r != nil {
+						_ = r.Close()
+					}
+					t.Fatalf("direct nativeJSON.Capture(cm_bak_moved) err = %v, want ErrKeyNotFound", err)
+				}
+				if ntx, err := mgrReopen.nativeJSON.Begin("cm_bak_moved"); !errors.Is(err, tree.ErrKeyNotFound) {
+					if ntx != nil {
+						_ = ntx.Close()
+					}
+					t.Fatalf("direct nativeJSON.Begin(cm_bak_moved) err = %v, want ErrKeyNotFound", err)
+				}
+				if ntx, err := mgrReopen.nativeJSON.Begin("cm_target", "cm_bak_moved"); !errors.Is(err, tree.ErrKeyNotFound) {
+					if ntx != nil {
+						_ = ntx.Close()
+					}
+					t.Fatalf("direct nativeJSON.Begin(cm_target, cm_bak_moved) err = %v, want ErrKeyNotFound", err)
+				}
+				if err := mgrReopen.nativeJSON.InsertBatch("cm_bak_moved", [][]byte{[]byte("x1")}, [][]byte{[]byte(`{"v":1}`)}); !errors.Is(err, tree.ErrKeyNotFound) {
+					t.Fatalf("direct nativeJSON.InsertBatch(1 row) err = %v, want ErrKeyNotFound", err)
+				}
+				if err := mgrReopen.nativeJSON.InsertBatch("cm_bak_moved", [][]byte{[]byte("x1"), []byte("x2")}, [][]byte{[]byte(`{"v":1}`), []byte(`{"v":2}`)}); !errors.Is(err, tree.ErrKeyNotFound) {
+					t.Fatalf("direct nativeJSON.InsertBatch(2 rows) err = %v, want ErrKeyNotFound", err)
+				}
+			}
+			// PRRT_kwDOWSOVKs7Kblmy & PRRT_kwDOWSOVKs7Kb6TM: swapping a RequiresRLS
+			// collection as replacement into another target must preserve RequiresRLS
+			// on the published target (never clearing it to allow unprotected reads).
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_swap_dest",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_swap_dest: %v", err)
+			}
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_bak_clone_src",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_bak_clone_src: %v", err)
+			}
+			// Swapping cm_bak_moved (RequiresRLS=true) into cm_swap_dest preserves RequiresRLS=true,
+			// so cm_swap_dest stays closed without an RLS policy; then restore it back to cm_bak_moved.
+			if res, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
+				Target:      "cm_swap_dest",
+				Replacement: "cm_bak_moved",
+				Backup:      "cm_swap_dest_bak",
+			}}); err != nil || !res.Published {
+				t.Fatalf("swap RequiresRLS replacement into cm_swap_dest = (%+v, %v)", res, err)
+			}
+			if _, err := mgrReopen.OpenCollection("cm_swap_dest"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("cm_swap_dest after receiving RequiresRLS replacement err = %v, want ErrCollectionNotFound", err)
+			}
+			if err := mgrReopen.RenameCollection("cm_swap_dest", "cm_bak_moved", false); err != nil {
+				t.Fatalf("rename cm_swap_dest back to cm_bak_moved: %v", err)
+			}
 			// Installing an enabled RLS policy unlocks access under that policy.
 			mgrReopen.SetCollectionRLSPolicy("cm_bak_moved", RLSPolicy{Enabled: true, TenantField: "tenant"})
 			reopenCol, err := mgrReopen.OpenCollection("cm_bak_moved")

@@ -1603,7 +1603,7 @@ func loadAndBuildLegacySwapEntries(
 		targetMetaCopy := *item.replCat.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
-		targetMetaCopy.RequiresRLS = false
+		targetMetaCopy.RequiresRLS = item.replCat.meta.RequiresRLS || item.targetCat.meta.RequiresRLS
 		targetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -2241,7 +2241,7 @@ func prepareNativeSwapInputsAndEffects(
 		targetMetaCopy := *repl.schema.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
-		targetMetaCopy.RequiresRLS = false
+		targetMetaCopy.RequiresRLS = repl.schema.meta.RequiresRLS || target.schema.meta.RequiresRLS
 		newTargetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err

@@ -20,6 +20,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	"treedb.dev/internal/ordinalset"
 	"treedb.dev/query"
 )
 
@@ -1222,10 +1223,11 @@ func (r *memTableRows) Next(dest []driver.Value) error {
 // --- Internal resolved subquery AST nodes (never produced by parser) ---
 
 type resolvedInSubqueryExpr struct {
-	Child   Expr
-	Values  []query.Value
-	HasNull bool
-	Negated bool
+	Child       Expr
+	Values      []query.Value
+	Int64Domain *ordinalset.Int64DomainSet
+	HasNull     bool
+	Negated     bool
 }
 
 func (*resolvedInSubqueryExpr) exprNode() {}
@@ -2981,6 +2983,34 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	return ec.loadTableSourceWithWhere(name, alias, nil)
 }
 
+func (ec *extendedExecCtx) loadTargetTableOmitDoc(name, alias string) (*memTable, error) {
+	if cteTbl, ok := ec.ctes[name]; ok {
+		return cteTbl.cloneWithAlias(alias, name), nil
+	}
+	col, err := ec.mgr.OpenCollection(name)
+	if err == nil {
+		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
+			return nil, pErr
+		} else if isPart {
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, nil)
+		}
+		if ec.loadTable != nil {
+			return ec.loadTable(withMultiDMLScanOmitDoc(ec.ctx), col, name, alias, ec.budget)
+		}
+		return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, true)
+	}
+	if errors.Is(err, collections.ErrCollectionNotFound) && ec.loadTable != nil {
+		tbl, lErr := ec.loadTable(withMultiDMLScanOmitDoc(ec.ctx), nil, name, alias, ec.budget)
+		if lErr == nil {
+			return tbl, nil
+		}
+		if !errors.Is(lErr, collections.ErrCollectionNotFound) {
+			return nil, lErr
+		}
+	}
+	return ec.loadTableSourceWithWhere(name, alias, nil)
+}
+
 func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Expr) (*memTable, error) {
 	// 1. Check active CTEs first (standard SQL shadowing).
 	if cteTbl, ok := ec.ctes[name]; ok {
@@ -3188,6 +3218,10 @@ func applyCollectionMemTableTypes(tbl *memTable, meta collections.CollectionMeta
 }
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
+	return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, false)
+}
+
+func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.Collection, name, alias string, omitDoc bool) (*memTable, error) {
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
 		opts := ec.opts
@@ -3240,7 +3274,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		if !hasDoc {
 			docColIdx = len(cols)
 			cols = append(cols, "_doc")
-			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
+			if omitDoc {
+				postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Lit(query.NullValue())})
+			} else {
+				postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
+			}
 		}
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL
@@ -5207,6 +5245,36 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if isUUIDIn && !lhsIsUUID {
 			ch = &CastExpr{Expr: ch, TargetType: "UUID"}
 		}
+		if !isUUIDIn && len(tbl.rows) > 64 {
+			allInt64 := true
+			hasNull := false
+			intKeys := make([]int64, 0, len(tbl.rows))
+			for _, r := range tbl.rows {
+				if r[0].IsNullOrMissing() {
+					hasNull = true
+					continue
+				}
+				if r[0].Kind != query.KindInt64 {
+					allInt64 = false
+					break
+				}
+				intKeys = append(intKeys, r[0].I64)
+			}
+			if allInt64 && len(intKeys) > 0 {
+				if ds, ok := ordinalset.NewInt64DomainSetWithNull(intKeys, hasNull); ok {
+					if err := ec.budget.addBytes(int64(ds.MemBytes()) + 64); err != nil {
+						ds.Release()
+						return nil, err
+					}
+					return &resolvedInSubqueryExpr{
+						Child:       ch,
+						Int64Domain: ds,
+						HasNull:     hasNull,
+						Negated:     n.Negated,
+					}, nil
+				}
+			}
+		}
 		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 		if nRows := int64(len(tbl.rows)); nRows > 0 {
 			// Reserve copied Values slice + compileCustomMemExpr hash-bucket lookup storage.
@@ -6524,10 +6592,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return nil, err
 			}
 			return &resolvedInSubqueryExpr{
-				Child:   ch,
-				Values:  n.Values,
-				HasNull: n.HasNull,
-				Negated: n.Negated,
+				Child:       ch,
+				Values:      n.Values,
+				Int64Domain: n.Int64Domain,
+				HasNull:     n.HasNull,
+				Negated:     n.Negated,
 			}, nil
 
 		default:
@@ -7224,6 +7293,48 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		chCE, err := compileMemExpr(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		if n.Int64Domain != nil {
+			ds := n.Int64Domain
+			hasNull := n.HasNull
+			negated := n.Negated
+			totalLen := ds.Len()
+			if hasNull {
+				totalLen++
+			}
+			return func(row []query.Value) (query.Value, error) {
+				lhs, err := chCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if totalLen == 0 {
+					return query.BoolValue(negated), nil
+				}
+				if lhs.IsNullOrMissing() {
+					return query.NullValue(), nil
+				}
+				matched := false
+				switch lhs.Kind {
+				case query.KindInt64, query.KindDateTime:
+					matched = ds.ContainsInt64(lhs.I64)
+				case query.KindUint64:
+					if lhs.U64 <= math.MaxInt64 {
+						matched = ds.ContainsInt64(int64(lhs.U64))
+					}
+				case query.KindFloat64:
+					f := lhs.F64
+					if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt64) && f < 0x1p63 {
+						matched = ds.ContainsInt64(int64(f))
+					}
+				}
+				if matched {
+					return query.BoolValue(!negated), nil
+				}
+				if hasNull {
+					return query.NullValue(), nil
+				}
+				return query.BoolValue(negated), nil
+			}, nil
 		}
 		// Pre-index non-null values in a hash map for O(1) lookup.
 		valBuckets := make(map[uint64][]query.Value, len(n.Values))

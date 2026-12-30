@@ -443,6 +443,7 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		hadSlot:     hadSlot,
 	}
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 	if oldInc != 0 && oldInc != incarnation {
 		unregisterSwapBackupRLSManager(db, name, oldInc, m)
 	}
@@ -466,6 +467,7 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 	delete(m.swapBackupRLS, name)
 	m.restoreSwapBackupRLSBindingLocked(name, b)
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 	if b.incarnation != 0 {
 		unregisterSwapBackupRLSManager(db, name, b.incarnation, m)
 	}
@@ -485,6 +487,7 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string,
 	delete(m.swapBackupRLS, name)
 	m.restoreSwapBackupRLSBindingLocked(name, b)
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 	unregisterSwapBackupRLSManager(db, name, incarnation, m)
 }
 
@@ -505,6 +508,7 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 	}
 	m.setCollectionRLSPolicyLocked(name, norm)
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 	if oldInc != 0 {
 		unregisterSwapBackupRLSManager(db, name, oldInc, m)
 	}

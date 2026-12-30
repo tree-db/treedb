@@ -25,6 +25,7 @@ const (
 	columnVectorGraphQuantizedScorerKindBRQ1Bit
 	columnVectorGraphQuantizedScorerKindFloat16
 	columnVectorGraphQuantizedScorerKindBFloat16
+	columnVectorGraphQuantizedScorerKindScaledBFloat16
 	columnVectorGraphQuantizedScorerKindFP8E4M3
 	columnVectorGraphQuantizedScorerKindSQ4
 )
@@ -74,17 +75,23 @@ func (r *columnVectorGraphPhysicalRowReader) prepareQuantizedScorer(mode columnV
 		}
 		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindBRQ1Bit, brq: scorer}, nil
 	case QuantizedVectorCodecFloat16:
-		scorer, err := r.prepareHalfPrecisionQuantizedScorer(mode, indexName, query, queryInvNorm, scratch, false)
+		scorer, err := r.prepareHalfPrecisionQuantizedScorer(mode, indexName, query, queryInvNorm, scratch, QuantizedVectorCodecFloat16)
 		if err != nil {
 			return columnVectorGraphQuantizedScorer{}, err
 		}
 		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindFloat16, halfPrecision: scorer}, nil
 	case QuantizedVectorCodecBFloat16:
-		scorer, err := r.prepareHalfPrecisionQuantizedScorer(mode, indexName, query, queryInvNorm, scratch, true)
+		scorer, err := r.prepareHalfPrecisionQuantizedScorer(mode, indexName, query, queryInvNorm, scratch, QuantizedVectorCodecBFloat16)
 		if err != nil {
 			return columnVectorGraphQuantizedScorer{}, err
 		}
 		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindBFloat16, halfPrecision: scorer}, nil
+	case QuantizedVectorCodecScaledBFloat16:
+		scorer, err := r.prepareHalfPrecisionQuantizedScorer(mode, indexName, query, queryInvNorm, scratch, QuantizedVectorCodecScaledBFloat16)
+		if err != nil {
+			return columnVectorGraphQuantizedScorer{}, err
+		}
+		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindScaledBFloat16, halfPrecision: scorer}, nil
 	case QuantizedVectorCodecFP8E4M3:
 		scorer, err := r.prepareFP8E4M3QuantizedScorer(mode, indexName, query, queryInvNorm, scratch)
 		if err != nil {
@@ -115,7 +122,7 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinal(ordinal int, scratch *co
 		return s.rabitqFastScan.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindBRQ1Bit:
 		return s.brq.scoreOrdinal(ordinal, scratch, stats)
-	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
+	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16, columnVectorGraphQuantizedScorerKindScaledBFloat16:
 		return s.halfPrecision.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFP8E4M3:
 		return s.fp8E4M3.scoreOrdinal(ordinal, scratch, stats)
@@ -139,7 +146,7 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinals(ordinals []int, dst []f
 		return s.rabitqFastScan.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindBRQ1Bit:
 		return s.brq.scoreOrdinals(ordinals, dst, scratch, stats)
-	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
+	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16, columnVectorGraphQuantizedScorerKindScaledBFloat16:
 		return s.halfPrecision.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFP8E4M3:
 		return s.fp8E4M3.scoreOrdinals(ordinals, dst, scratch, stats)
@@ -1948,25 +1955,25 @@ var quantizedHalfPrecisionHostLittleEndian = func() bool {
 }()
 
 type columnVectorGraphHalfPrecisionQuantizedScorer struct {
-	indexName   string
-	metric      VectorMetric
-	isBFloat16  bool
-	dims        int
-	codeRows    quantizedasset.CodeRowView
-	codePayload []byte
-	codeWords   []uint16
+	indexName        string
+	metric           VectorMetric
+	isBFloat16       bool
+	isScaledBFloat16 bool
+	dims             int
+	codeRows         quantizedasset.CodeRowView
+	codePayload      []byte
+	codeWords        []uint16
+	scalePayload     []byte
 	// query aliases caller-owned scratch (unit-normalized for Cosine; raw for InnerProduct/L2).
 	query []float32
 }
 
-func (r *columnVectorGraphPhysicalRowReader) prepareHalfPrecisionQuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch, isBFloat16 bool) (columnVectorGraphHalfPrecisionQuantizedScorer, error) {
+func (r *columnVectorGraphPhysicalRowReader) prepareHalfPrecisionQuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch, wantCodec string) (columnVectorGraphHalfPrecisionQuantizedScorer, error) {
 	if r == nil {
 		return columnVectorGraphHalfPrecisionQuantizedScorer{}, errNilColumnVectorGraphPhysicalRowReader
 	}
-	wantCodec := QuantizedVectorCodecFloat16
-	if isBFloat16 {
-		wantCodec = QuantizedVectorCodecBFloat16
-	}
+	isBFloat16 := wantCodec == QuantizedVectorCodecBFloat16 || wantCodec == QuantizedVectorCodecScaledBFloat16
+	isScaledBFloat16 := wantCodec == QuantizedVectorCodecScaledBFloat16
 	status, ok := r.quantizedAssetStatus[indexName]
 	if !ok {
 		return columnVectorGraphHalfPrecisionQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q has no prepared quantized score-plane asset", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName)
@@ -2015,6 +2022,13 @@ func (r *columnVectorGraphPhysicalRowReader) prepareHalfPrecisionQuantizedScorer
 	if !ok || len(codePayload) != r.RowCount()*wantRowBytes {
 		return columnVectorGraphHalfPrecisionQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code row payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(codePayload), ok, r.RowCount()*wantRowBytes)
 	}
+	var scalePayload []byte
+	if isScaledBFloat16 {
+		scalePayload, ok = prepared.Float32Payload(quantizedasset.RoleStep)
+		if !ok || len(scalePayload) != r.RowCount()*4 {
+			return columnVectorGraphHalfPrecisionQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q scale payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(scalePayload), ok, r.RowCount()*4)
+		}
+	}
 	scratch.quantizedQueryFloat32 = ensureColumnVectorGraphNativeFloat32Scratch(scratch.quantizedQueryFloat32, r.def.Dimensions)
 	preparedQuery := scratch.quantizedQueryFloat32[:r.def.Dimensions]
 	if r.def.Metric == VectorMetricCosine {
@@ -2039,14 +2053,16 @@ func (r *columnVectorGraphPhysicalRowReader) prepareHalfPrecisionQuantizedScorer
 		codeWords = unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(codePayload))), len(codePayload)/2)
 	}
 	return columnVectorGraphHalfPrecisionQuantizedScorer{
-		indexName:   indexName,
-		metric:      r.def.Metric,
-		isBFloat16:  isBFloat16,
-		dims:        r.def.Dimensions,
-		codeRows:    codeRows,
-		codePayload: codePayload,
-		codeWords:   codeWords,
-		query:       preparedQuery,
+		indexName:        indexName,
+		metric:           r.def.Metric,
+		isBFloat16:       isBFloat16,
+		isScaledBFloat16: isScaledBFloat16,
+		dims:             r.def.Dimensions,
+		codeRows:         codeRows,
+		codePayload:      codePayload,
+		codeWords:        codeWords,
+		scalePayload:     scalePayload,
+		query:            preparedQuery,
 	}, nil
 }
 
@@ -2054,7 +2070,17 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) validatePrepared() error
 	if s == nil || !s.codeRows.Valid() || s.dims <= 0 || len(s.codePayload) != s.codeRows.Rows()*s.dims*2 || len(s.query) != s.dims {
 		return fmt.Errorf("%w: column_graph quantized half-precision scorer is unavailable", ErrVectorIndexSearchUnavailable)
 	}
+	if s.isScaledBFloat16 && len(s.scalePayload) != s.codeRows.Rows()*4 {
+		return fmt.Errorf("%w: column_graph quantized scaled_bfloat16 scale payload is unavailable", ErrVectorIndexSearchUnavailable)
+	}
 	return nil
+}
+
+func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scaleAt(ordinal int) float64 {
+	if !s.isScaledBFloat16 {
+		return 1.0
+	}
+	return float64(math.Float32frombits(binary.LittleEndian.Uint32(s.scalePayload[ordinal*4 : ordinal*4+4])))
 }
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) rowWords(ordinal int, fallback []uint16) ([]uint16, bool) {
@@ -2081,11 +2107,24 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) rowWords(ordinal int, fa
 }
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []uint16) (float64, bool) {
+	return s.scoreSingleWordsScaled(row, 1.0)
+}
+
+func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWordsScaled(row []uint16, scale float64) (float64, bool) {
 	var score float64
 	switch s.metric {
 	case VectorMetricL2:
 		if s.isBFloat16 {
-			score = -vectorops.L2SquaredBFloat16Float32Fast(row, s.query)
+			if s.isScaledBFloat16 && scale != 1.0 {
+				var sum float64
+				for i, bf := range row {
+					d := scale*float64(math.Float32frombits(uint32(bf)<<16)) - float64(s.query[i])
+					sum += d * d
+				}
+				score = -sum
+			} else {
+				score = -vectorops.L2SquaredBFloat16Float32Fast(row, s.query)
+			}
 		} else {
 			score = -vectorops.L2SquaredFloat16Float32Fast(row, s.query)
 		}
@@ -2094,7 +2133,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []u
 		// (sum(|a_i * b_i|) <= 1), so FP32 FMA accumulation has bounded
 		// rounding error without catastrophic cancellation.
 		if s.isBFloat16 {
-			score = vectorops.DotBFloat16Float32Fast(row, s.query)
+			score = scale * vectorops.DotBFloat16Float32Fast(row, s.query)
 		} else {
 			score = vectorops.DotFloat16Float32Fast(row, s.query)
 		}
@@ -2102,7 +2141,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []u
 		// InnerProduct queries/rows can have large cancelling components
 		// where FP32 accumulation loses precision; retain FP64 accumulation.
 		if s.isBFloat16 {
-			score = vectorops.DotBFloat16Float32(row, s.query)
+			score = scale * vectorops.DotBFloat16Float32(row, s.query)
 		} else {
 			score = vectorops.DotFloat16Float32(row, s.query)
 		}
@@ -2114,10 +2153,30 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []u
 }
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreBatch4Words(r0, r1, r2, r3 []uint16) ([4]float64, bool) {
+	return s.scoreBatch4WordsScaled(r0, r1, r2, r3, 1.0, 1.0, 1.0, 1.0)
+}
+
+func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreBatch4WordsScaled(r0, r1, r2, r3 []uint16, s0, s1, s2, s3 float64) ([4]float64, bool) {
 	var out [4]float64
 	switch s.metric {
 	case VectorMetricL2:
 		if s.isBFloat16 {
+			if s.isScaledBFloat16 && (s0 != 1.0 || s1 != 1.0 || s2 != 1.0 || s3 != 1.0) {
+				var ok bool
+				if out[0], ok = s.scoreSingleWordsScaled(r0, s0); !ok {
+					return [4]float64{}, false
+				}
+				if out[1], ok = s.scoreSingleWordsScaled(r1, s1); !ok {
+					return [4]float64{}, false
+				}
+				if out[2], ok = s.scoreSingleWordsScaled(r2, s2); !ok {
+					return [4]float64{}, false
+				}
+				if out[3], ok = s.scoreSingleWordsScaled(r3, s3); !ok {
+					return [4]float64{}, false
+				}
+				return out, true
+			}
 			d := vectorops.L2SquaredBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 			out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 		} else {
@@ -2126,13 +2185,15 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreBatch4Words(r0, r1,
 		}
 	case VectorMetricCosine:
 		if s.isBFloat16 {
-			out = vectorops.DotBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
+			dots := vectorops.DotBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
+			out = [4]float64{s0 * dots[0], s1 * dots[1], s2 * dots[2], s3 * dots[3]}
 		} else {
 			out = vectorops.DotFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 		}
 	default:
 		if s.isBFloat16 {
-			out = vectorops.DotBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			dots := vectorops.DotBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			out = [4]float64{s0 * dots[0], s1 * dots[1], s2 * dots[2], s3 * dots[3]}
 		} else {
 			out = vectorops.DotFloat16Float32Batch4(r0, r1, r2, r3, s.query)
 		}
@@ -2153,7 +2214,11 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) recordScoreStats(stats *
 	stats.VisitedNodes += count64
 	stats.CandidateFetches += count64
 	stats.QuantizedScoreCalls += count64
-	stats.QuantizedCodeBytesRead += count64 * uint64(s.dims) * 2
+	bytesPerVec := uint64(s.dims) * 2
+	if s.isScaledBFloat16 {
+		bytesPerVec += 4
+	}
+	stats.QuantizedCodeBytesRead += count64 * bytesPerVec
 }
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
@@ -2171,7 +2236,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreOrdinal(ordinal int
 	if scratch != nil && len(s.codeWords) == 0 {
 		scratch.quantizedHalfRowScratch = words
 	}
-	score, ok := s.scoreSingleWords(words)
+	score, ok := s.scoreSingleWordsScaled(words, s.scaleAt(ordinal))
 	if !ok {
 		return 0, fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
 	}
@@ -2201,7 +2266,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreOrdinals(ordinals [
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal out of range", ErrVectorIndexSearchUnavailable, s.indexName)
 			}
 			b0, b1, b2, b3 := o0*dims, o1*dims, o2*dims, o3*dims
-			batch, ok := s.scoreBatch4Words(s.codeWords[b0:b0+dims], s.codeWords[b1:b1+dims], s.codeWords[b2:b2+dims], s.codeWords[b3:b3+dims])
+			batch, ok := s.scoreBatch4WordsScaled(s.codeWords[b0:b0+dims], s.codeWords[b1:b1+dims], s.codeWords[b2:b2+dims], s.codeWords[b3:b3+dims], s.scaleAt(o0), s.scaleAt(o1), s.scaleAt(o2), s.scaleAt(o3))
 			if !ok {
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision batch produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName)
 			}
@@ -2213,7 +2278,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreOrdinals(ordinals [
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal=%d out of range", ErrVectorIndexSearchUnavailable, s.indexName, o)
 			}
 			b := o * dims
-			score, ok := s.scoreSingleWords(s.codeWords[b : b+dims])
+			score, ok := s.scoreSingleWordsScaled(s.codeWords[b:b+dims], s.scaleAt(o))
 			if !ok {
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, o)
 			}
@@ -2232,7 +2297,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreOrdinals(ordinals [
 			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, o)
 		}
 		fallback = words
-		score, ok := s.scoreSingleWords(words)
+		score, ok := s.scoreSingleWordsScaled(words, s.scaleAt(o))
 		if !ok {
 			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision ordinal=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, o)
 		}
@@ -2266,7 +2331,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreRowIDsPrevalidated(
 			b1 := int(rowIDs[i+1]) * dims
 			b2 := int(rowIDs[i+2]) * dims
 			b3 := int(rowIDs[i+3]) * dims
-			batch, ok := s.scoreBatch4Words(s.codeWords[b0:b0+dims], s.codeWords[b1:b1+dims], s.codeWords[b2:b2+dims], s.codeWords[b3:b3+dims])
+			batch, ok := s.scoreBatch4WordsScaled(s.codeWords[b0:b0+dims], s.codeWords[b1:b1+dims], s.codeWords[b2:b2+dims], s.codeWords[b3:b3+dims], s.scaleAt(int(rowIDs[i])), s.scaleAt(int(rowIDs[i+1])), s.scaleAt(int(rowIDs[i+2])), s.scaleAt(int(rowIDs[i+3])))
 			if !ok {
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision batch produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName)
 			}
@@ -2274,7 +2339,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreRowIDsPrevalidated(
 		}
 		for ; i < len(rowIDs); i++ {
 			b := int(rowIDs[i]) * dims
-			score, ok := s.scoreSingleWords(s.codeWords[b : b+dims])
+			score, ok := s.scoreSingleWordsScaled(s.codeWords[b:b+dims], s.scaleAt(int(rowIDs[i])))
 			if !ok {
 				return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision row_id=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, rowIDs[i])
 			}
@@ -2293,7 +2358,7 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreRowIDsPrevalidated(
 			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
 		}
 		fallback = words
-		score, ok := s.scoreSingleWords(words)
+		score, ok := s.scoreSingleWordsScaled(words, s.scaleAt(int(rowID)))
 		if !ok {
 			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q half-precision row_id=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
 		}

@@ -100,14 +100,11 @@ func TestTextV2SearchDocMapPoolAliasSafetyAcrossEvictions(t *testing.T) {
 		t.Fatalf("minDocumentIDInRange=%q want %q (possible idArena aliasing corruption)", string(minID), smallestID)
 	}
 
-	allow := &textV2SearchOrdinalAllowSet{
-		sorted:   make([]uint64, 0, numDocs),
-		ordinals: make(map[uint64]textV2SearchForwardIdentity, numDocs),
-	}
+	allowOrdinals := make([]uint64, 0, numDocs)
 	for ord := uint64(1); ord <= numDocs; ord++ {
-		allow.sorted = append(allow.sorted, ord)
-		allow.ordinals[ord] = textV2SearchForwardIdentity{}
+		allowOrdinals = append(allowOrdinals, ord)
 	}
+	allow := selectedSidecarOrdinals(allowOrdinals...)
 	cache2 := textV2SearchBlockCache{maxBlocks: 4}
 	minIdent, hasLive, complete, err := cache2.minDocumentIDInAllowedRange(read.capture.Snapshot(), catalog, &searchCtx, allow, 1, numDocs)
 	if err != nil {

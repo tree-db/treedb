@@ -682,9 +682,29 @@ func writeTextV2PositionEntriesForDocument(table memtable.Table, ordinal, genera
 // textV2PositionValidation is built while TextIndexStorageStats scans the
 // posting-block root. It caches one doc-map block while position keys advance
 // by ordinal, avoiding repeated doc-map decodes without retaining every doc.
+//
+// Sequential posting scans store multi-posting terms contiguously in a single
+// pointer-free 16-byte/entry arena (`flat`) with zero per-term Go map buckets,
+// spilling to `entries` only for out-of-order term revisits or >uint32 keys.
 type textV2PositionValidation struct {
-	postings map[string]textV2PositionPostingValidationPartition
-	docMap   *textV2DocMapBlockValue
+	postings   map[string]textV2PositionPostingValidationPartition
+	flat       []textV2PositionPostingCompact
+	fieldArena []uint32
+	curTerm    string
+	hasCurTerm bool
+	docMap     *textV2DocMapBlockValue
+}
+
+const (
+	textV2PosFlagDuplicate  uint32 = 1 << 0
+	textV2PosFlagMultiField uint32 = 1 << 1
+)
+
+type textV2PositionPostingCompact struct {
+	ordinal    uint32
+	generation uint32
+	payload    uint32 // single-field freq when !multiField, else offset in fieldArena (len, f0, f1, ...)
+	flags      uint32
 }
 
 type textV2PositionPostingValidationKey struct {
@@ -698,15 +718,108 @@ type textV2PositionPostingValidationEntry struct {
 }
 
 type textV2PositionPostingValidationPartition struct {
-	ordinal uint64
-	entry   textV2PositionPostingValidationEntry
-	entries map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry
+	ordinal   uint64
+	entry     textV2PositionPostingValidationEntry
+	flatStart uint32
+	flatCount uint32
+	entries   map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry
 }
 
 func newTextV2PositionValidation() *textV2PositionValidation {
 	return &textV2PositionValidation{
 		postings: make(map[string]textV2PositionPostingValidationPartition),
 	}
+}
+
+func (v *textV2PositionValidation) termEntryCount(term string) int {
+	if v == nil {
+		return 0
+	}
+	p, ok := v.postings[term]
+	if !ok {
+		return 0
+	}
+	if p.entries != nil {
+		return len(p.entries)
+	}
+	if p.flatCount > 0 {
+		return int(p.flatCount)
+	}
+	return 1
+}
+
+func (v *textV2PositionValidation) encodeCompact(ordinal, generation uint64, posting textV2SearchPostingValue) (textV2PositionPostingCompact, bool) {
+	if ordinal > math.MaxUint32 || generation > math.MaxUint32 || posting.fieldCount < 0 {
+		return textV2PositionPostingCompact{}, false
+	}
+	if posting.fieldCount <= 1 {
+		return textV2PositionPostingCompact{
+			ordinal:    uint32(ordinal),
+			generation: uint32(generation),
+			payload:    posting.fieldFrequency(0),
+		}, true
+	}
+	if uint64(len(v.fieldArena))+uint64(posting.fieldCount)+1 > uint64(math.MaxUint32) {
+		return textV2PositionPostingCompact{}, false
+	}
+	off := uint32(len(v.fieldArena))
+	v.fieldArena = append(v.fieldArena, uint32(posting.fieldCount))
+	for i := 0; i < posting.fieldCount; i++ {
+		v.fieldArena = append(v.fieldArena, posting.fieldFrequency(i))
+	}
+	return textV2PositionPostingCompact{
+		ordinal:    uint32(ordinal),
+		generation: uint32(generation),
+		payload:    off,
+		flags:      textV2PosFlagMultiField,
+	}, true
+}
+
+func (v *textV2PositionValidation) decodeCompact(c textV2PositionPostingCompact) textV2SearchPostingValue {
+	out := textV2SearchPostingValue{
+		generation: uint64(c.generation),
+	}
+	if c.flags&textV2PosFlagMultiField == 0 {
+		out.fieldCount = 1
+		out.inlineFields[0] = c.payload
+		out.termFrequency = c.payload
+		return out
+	}
+	off := int(c.payload)
+	fc := int(v.fieldArena[off])
+	out.fieldCount = fc
+	if fc <= len(out.inlineFields) {
+		for i := 0; i < fc; i++ {
+			f := v.fieldArena[off+1+i]
+			out.inlineFields[i] = f
+			out.termFrequency += f
+		}
+		return out
+	}
+	out.fields = v.fieldArena[off+1 : off+1+fc]
+	for _, f := range out.fields {
+		out.termFrequency += f
+	}
+	return out
+}
+
+func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *textV2PositionPostingValidationPartition) {
+	m := make(map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry, max(2, int(partition.flatCount)+1))
+	if partition.flatCount > 0 {
+		slice := v.flat[partition.flatStart : partition.flatStart+partition.flatCount]
+		for _, c := range slice {
+			m[textV2PositionPostingValidationKey{ordinal: uint64(c.ordinal), generation: uint64(c.generation)}] = textV2PositionPostingValidationEntry{
+				posting:   v.decodeCompact(c),
+				duplicate: c.flags&textV2PosFlagDuplicate != 0,
+			}
+		}
+		partition.flatStart = 0
+		partition.flatCount = 0
+	} else {
+		m[textV2PositionPostingValidationKey{ordinal: partition.ordinal, generation: partition.entry.posting.generation}] = partition.entry
+	}
+	partition.entries = m
+	v.postings[term] = *partition
 }
 
 func (v *textV2PositionValidation) docMapCurrentAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, ordinal, generation uint64) (bool, error) {
@@ -753,16 +866,60 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 			ordinal: entry.Ordinal,
 			entry:   textV2PositionPostingValidationEntry{posting: posting},
 		}
+		v.curTerm = term
+		v.hasCurTerm = true
 		return nil
 	}
 	if partition.entries == nil {
-		if partition.ordinal == entry.Ordinal && partition.entry.posting.generation == entry.Generation {
+		if partition.flatCount == 0 && partition.ordinal == entry.Ordinal && partition.entry.posting.generation == entry.Generation {
 			partition.entry.duplicate = true
 			v.postings[term] = partition
 			return nil
 		}
-		partition.entries = make(map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry, 2)
-		partition.entries[textV2PositionPostingValidationKey{ordinal: partition.ordinal, generation: partition.entry.posting.generation}] = partition.entry
+		// Hot sequential path: append directly to flat arena without allocating a per-term map.
+		if v.hasCurTerm && v.curTerm == term && entry.Ordinal <= math.MaxUint32 && entry.Generation <= math.MaxUint32 {
+			if partition.flatCount == 0 {
+				if uint64(len(v.flat))+2 <= uint64(math.MaxUint32) {
+					prevOrd := partition.ordinal
+					prevGen := partition.entry.posting.generation
+					if entry.Ordinal > prevOrd || (entry.Ordinal == prevOrd && entry.Generation > prevGen) {
+						if c0, ok0 := v.encodeCompact(prevOrd, prevGen, partition.entry.posting); ok0 {
+							if partition.entry.duplicate {
+								c0.flags |= textV2PosFlagDuplicate
+							}
+							if c1, ok1 := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok1 {
+								start := uint32(len(v.flat))
+								v.flat = append(v.flat, c0, c1)
+								partition.flatStart = start
+								partition.flatCount = 2
+								partition.ordinal = 0
+								partition.entry = textV2PositionPostingValidationEntry{}
+								v.postings[term] = partition
+								return nil
+							}
+						}
+					}
+				}
+			} else if uint64(len(v.flat))+1 <= uint64(math.MaxUint32) {
+				tailIdx := int(partition.flatStart + partition.flatCount - 1)
+				tail := &v.flat[tailIdx]
+				ordU32 := uint32(entry.Ordinal)
+				genU32 := uint32(entry.Generation)
+				if ordU32 == tail.ordinal && genU32 == tail.generation {
+					tail.flags |= textV2PosFlagDuplicate
+					return nil
+				}
+				if ordU32 > tail.ordinal || (ordU32 == tail.ordinal && genU32 > tail.generation) {
+					if c, ok := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok {
+						v.flat = append(v.flat, c)
+						partition.flatCount++
+						v.postings[term] = partition
+						return nil
+					}
+				}
+			}
+		}
+		v.spillPartitionToMap(term, &partition)
 	}
 	key := textV2PositionPostingValidationKey{ordinal: entry.Ordinal, generation: entry.Generation}
 	if existing, exists := partition.entries[key]; exists {
@@ -773,6 +930,8 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 	}
 	partition.entries[key] = textV2PositionPostingValidationEntry{posting: posting}
 	v.postings[term] = partition
+	v.curTerm = term
+	v.hasCurTerm = true
 	return nil
 }
 
@@ -784,14 +943,37 @@ func (v *textV2PositionValidation) lookup(term string, ordinal, generation uint6
 	if !ok {
 		return textV2SearchPostingValue{}, false, false
 	}
-	if partition.entries == nil {
-		if partition.ordinal != ordinal || partition.entry.posting.generation != generation {
+	if partition.entries != nil {
+		entry, ok := partition.entries[textV2PositionPostingValidationKey{ordinal: ordinal, generation: generation}]
+		return entry.posting, ok, entry.duplicate
+	}
+	if partition.flatCount > 0 {
+		if ordinal > math.MaxUint32 || generation > math.MaxUint32 {
 			return textV2SearchPostingValue{}, false, false
 		}
-		return partition.entry.posting, true, partition.entry.duplicate
+		ordU32 := uint32(ordinal)
+		genU32 := uint32(generation)
+		slice := v.flat[partition.flatStart : partition.flatStart+partition.flatCount]
+		lo, hi := 0, len(slice)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			m := slice[mid]
+			if m.ordinal < ordU32 || (m.ordinal == ordU32 && m.generation < genU32) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(slice) && slice[lo].ordinal == ordU32 && slice[lo].generation == genU32 {
+			c := slice[lo]
+			return v.decodeCompact(c), true, c.flags&textV2PosFlagDuplicate != 0
+		}
+		return textV2SearchPostingValue{}, false, false
 	}
-	entry, ok := partition.entries[textV2PositionPostingValidationKey{ordinal: ordinal, generation: generation}]
-	return entry.posting, ok, entry.duplicate
+	if partition.ordinal != ordinal || partition.entry.posting.generation != generation {
+		return textV2SearchPostingValue{}, false, false
+	}
+	return partition.entry.posting, true, partition.entry.duplicate
 }
 
 func validateTextV2PositionEntryAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, key []byte, value textV2PositionValue, status textV2IndexStatusValue, validation *textV2PositionValidation) error {
@@ -929,7 +1111,7 @@ func validateTextV2PositionValueForDefinition(value textV2PositionValue, def Tex
 		return errMalformedTextStorage("text-v2 position value has no fields")
 	}
 	for _, field := range value.Fields {
-		if int(field.FieldIndex) >= len(def.Fields) {
+		if uint64(field.FieldIndex) >= uint64(len(def.Fields)) {
 			return errMalformedTextStorage("text-v2 position field index %d outside field count %d", field.FieldIndex, len(def.Fields))
 		}
 		if uint32(len(field.Positions)) != field.Frequency {
@@ -950,6 +1132,39 @@ func validateTextV2PositionValueMatchesPosting(value textV2PositionValue, def Te
 	if err := validateTextV2PositionValueForDefinition(value, def); err != nil {
 		return err
 	}
+	// Zero-alloc stack bitmask for the common <=512 field case.
+	if posting.fieldCount <= 512 {
+		var seenBits [8]uint64
+		for _, field := range value.Fields {
+			if field.FieldIndex >= 512 {
+				goto mapFallback
+			}
+			idx := int(field.FieldIndex)
+			word := idx >> 6
+			mask := uint64(1) << (uint(idx) & 63)
+			if seenBits[word]&mask != 0 {
+				return errMalformedTextStorage("text-v2 position duplicate field index %d", field.FieldIndex)
+			}
+			seenBits[word] |= mask
+			freq := posting.fieldFrequency(idx)
+			if freq == 0 {
+				return errMalformedTextStorage("text-v2 position field %d not present in scoring posting", field.FieldIndex)
+			}
+			if field.Frequency != freq {
+				return errMalformedTextStorage("text-v2 position field %d frequency %d does not match scoring frequency %d", field.FieldIndex, field.Frequency, freq)
+			}
+		}
+		for fieldIdx := 0; fieldIdx < posting.fieldCount; fieldIdx++ {
+			if posting.fieldFrequency(fieldIdx) == 0 {
+				continue
+			}
+			if seenBits[fieldIdx>>6]&(uint64(1)<<(uint(fieldIdx)&63)) == 0 {
+				return errMalformedTextStorage("text-v2 position missing field %d present in scoring posting", fieldIdx)
+			}
+		}
+		return nil
+	}
+mapFallback:
 	seen := make(map[uint32]struct{}, len(value.Fields))
 	for _, field := range value.Fields {
 		if _, dup := seen[field.FieldIndex]; dup {

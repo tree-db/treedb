@@ -49,10 +49,10 @@ func TestTextV2StorageStatsPositionValidationUsesPostingTableAndDocMapBlockCache
 		if got, want := len(postings.postings), 2; got != want {
 			t.Fatalf("posting table terms=%d want %d", got, want)
 		}
-		if got, want := len(postings.postings["shared"].entries), documents; got != want {
+		if got, want := postings.termEntryCount("shared"), documents; got != want {
 			t.Fatalf("shared posting entries=%d want %d", got, want)
 		}
-		if got, want := len(postings.postings["phrase"].entries), documents; got != want {
+		if got, want := postings.termEntryCount("phrase"), documents; got != want {
 			t.Fatalf("phrase posting entries=%d want %d", got, want)
 		}
 		positionStats := TextIndexStorageStats{Version: TextIndexVersionV2}

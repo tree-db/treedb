@@ -3791,8 +3791,29 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 }
 
 func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
+	return w.flushAllFrom(nil, store, 0)
+}
+
+func (w *radixPhase1Worker) flushAllFrom(ctx context.Context, store *radixSpillStore, startPart int) error {
+	n := len(w.bufs)
+	if n == 0 {
+		return nil
+	}
+	if startPart < 0 || startPart >= n {
+		startPart = 0
+	}
 	if w.zeroCopy {
-		for p, ch := range w.bufs {
+		for i := 0; i < n; i++ {
+			if ctx != nil && i&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			p := startPart + i
+			if p >= n {
+				p -= n
+			}
+			ch := w.bufs[p]
 			if ch == nil {
 				continue
 			}
@@ -3820,7 +3841,16 @@ func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 		}
 		return nil
 	}
-	for p := range w.bufs {
+	for i := 0; i < n; i++ {
+		if ctx != nil && i&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		p := startPart + i
+		if p >= n {
+			p -= n
+		}
 		if err := w.flushPart(p, store); err != nil {
 			return err
 		}
@@ -18489,10 +18519,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
+	// Cap Phase-1 scan/scatter concurrency at phase1ScatterWorkers(workers) (<= 48)
+	// so the scatter matrix stays L3/TLB-resident with larger zero-copy slabs and
+	// 4x lower Phase-2 chunk fan-in, while Phase 2 uses full workers across partitions.
+	phase1Workers := phase1ScatterWorkers(workers)
 	var (
 		scanCount   atomic.Int64
 		matchedRows atomic.Int64
-		wStates     = make([]*radixPhase1Worker, workers)
+		wStates     = make([]*radixPhase1Worker, phase1Workers)
 	)
 	defer func() {
 		for _, ws := range wStates {
@@ -18502,12 +18536,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}()
 
-	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, dictPinCap+lutMemCap)
+	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(phase1Workers, activeParts, maxMem, store.spillTrigger, dictPinCap+lutMemCap)
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
 		// zero-copy staging cap on very high worker counts); reserve actual
 		// compact-staging capacity + pinned dict cap + LUT cap + headroom before spilling.
-		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
+		compactStaging := int64(phase1Workers) * int64(activeParts) * int64(workerBufBytes)
 		reserve := compactStaging + dictPinCap + lutMemCap + maxMem/8
 		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
 			reserve = minReserve
@@ -18590,7 +18624,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 	var preFilter *columnarPreFilterSpec
 	if hasPushedFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 		preFilter.setMemoryBudget(&lutMem, lutMemCap)
 		defer preFilter.release()
 	}
@@ -18653,7 +18687,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -18717,7 +18751,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		perWorkerPreAggBudget := int64(-1)
 		if maxMem > 0 {
-			perWorkerPreAggBudget = maxMem / int64(8*workers)
+			perWorkerPreAggBudget = maxMem / int64(8*phase1Workers)
 		}
 
 		allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
@@ -18921,19 +18955,81 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		return nil, true, false, err
 	}
 
-	// Flush all remaining worker local pre-aggregators and staging buffers into partition store.
+	// Flush all remaining worker local pre-aggregators and staging buffers into
+	// partition store in parallel across active Phase-1 workers (staggered start
+	// partition per worker to avoid lockstep contention on partition mutexes).
+	var activeBuf [phase1ScatterMaxWorkers]int
+	activeWorkers := activeBuf[:0]
 	for i, ws := range wStates {
 		if ws != nil {
-			if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
-				if err := ws.flushLocalPreAggCrossPart(ctx, store, scatterShift); err != nil {
-					return nil, true, false, err
-				}
-			}
-			if err := ws.flushAll(store); err != nil {
+			activeWorkers = append(activeWorkers, i)
+		}
+	}
+	if len(activeWorkers) == 1 {
+		idx := activeWorkers[0]
+		ws := wStates[idx]
+		if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
+			if err := ws.flushLocalPreAggCrossPart(ctx, store, scatterShift); err != nil {
 				return nil, true, false, err
 			}
-			ws.release()
-			wStates[i] = nil
+		}
+		if err := ws.flushAllFrom(ctx, store, 0); err != nil {
+			return nil, true, false, err
+		}
+		ws.release()
+		wStates[idx] = nil
+	} else if len(activeWorkers) > 1 {
+		flushCtx, cancelFlush := context.WithCancel(ctx)
+		var (
+			flushErr     error
+			flushErrOnce sync.Once
+			flushWG      sync.WaitGroup
+		)
+		setFlushErr := func(e error) {
+			if e != nil {
+				flushErrOnce.Do(func() {
+					flushErr = e
+					cancelFlush()
+				})
+			}
+		}
+		for k, idx := range activeWorkers {
+			startPart := 0
+			if activeParts > 0 {
+				startPart = (k * activeParts) / len(activeWorkers)
+			}
+			flushWG.Add(1)
+			go func(idx, startPart int) {
+				defer flushWG.Done()
+				ws := wStates[idx]
+				defer func() {
+					ws.release()
+					wStates[idx] = nil
+				}()
+				if err := flushCtx.Err(); err != nil {
+					setFlushErr(err)
+					return
+				}
+				if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
+					if err := ws.flushLocalPreAggCrossPart(flushCtx, store, scatterShift); err != nil {
+						setFlushErr(err)
+						return
+					}
+				}
+				if err := flushCtx.Err(); err != nil {
+					setFlushErr(err)
+					return
+				}
+				if err := ws.flushAllFrom(flushCtx, store, startPart); err != nil {
+					setFlushErr(err)
+					return
+				}
+			}(idx, startPart)
+		}
+		flushWG.Wait()
+		cancelFlush()
+		if flushErr != nil {
+			return nil, true, false, flushErr
 		}
 	}
 	if err := store.SealForRead(); err != nil {

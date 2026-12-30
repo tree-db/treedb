@@ -3164,12 +3164,16 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		b.WriteByte(')')
 		return b.String()
 	case *resolvedInSubqueryExpr:
+		var b strings.Builder
+		if n.Int64Domain != nil {
+			fmt.Fprintf(&b, "res_in_dom:%v:%v(%s:[%d:%d:%d:%x])", n.Negated, n.HasNull, exprCanonicalKeyWith(n.Child, normIdent), n.Int64Domain.MinKey(), n.Int64Domain.MaxKey(), n.Int64Domain.Len(), n.Int64Domain.Hash64())
+			return b.String()
+		}
 		valKeys := make([]string, len(n.Values))
 		for i, v := range n.Values {
 			valKeys[i] = canonicalQueryValueKey(v)
 		}
 		sort.Strings(valKeys)
-		var b strings.Builder
 		fmt.Fprintf(&b, "res_in:%v:%v(%s:[", n.Negated, n.HasNull, exprCanonicalKeyWith(n.Child, normIdent))
 		for i, vk := range valKeys {
 			if i > 0 {

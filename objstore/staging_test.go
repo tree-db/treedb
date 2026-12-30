@@ -2934,3 +2934,105 @@ func TestStageSnapshot_RejectsSymlinkWALInPrivateClosedAndSharedLockModes(t *tes
 		t.Fatalf("expected shared-lock StageSnapshotDir to reject symlink wal, got %q", staged)
 	}
 }
+
+func TestStageIncrementalSnapshot_StaysBoundToOriginalDirAfterCheckpointPathSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming open database directory is not supported on Windows")
+	}
+	ctx := context.Background()
+	base := t.TempDir()
+	dir1 := filepath.Join(base, "db1")
+	dir2 := filepath.Join(base, "db2")
+	moved1 := filepath.Join(base, "db1.moved")
+
+	db1 := openStagingTestDB(t, dir1)
+	defer func() {
+		_ = db1.Close()
+		_ = os.RemoveAll(moved1)
+	}()
+	large1 := bytes.Repeat([]byte("from-db1-"), 64)
+	if err := db1.SetSync([]byte("k"), []byte("from-db1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.SetSync([]byte("k-large"), large1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2 := openStagingTestDB(t, dir2)
+	large2 := bytes.Repeat([]byte("from-db2-"), 64)
+	if err := db2.SetSync([]byte("k"), []byte("from-db2")); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.SetSync([]byte("k-large"), large2); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Checkpoint(); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	origHook := stageIncrementalAfterCheckpointHook
+	stageIncrementalAfterCheckpointHook = func() {
+		if !swapped {
+			swapped = true
+			if err := os.Rename(dir1, moved1); err != nil {
+				t.Errorf("rename dir1 aside: %v", err)
+				return
+			}
+			if err := os.Rename(dir2, dir1); err != nil {
+				t.Errorf("rename dir2 into dir1: %v", err)
+			}
+		}
+	}
+	t.Cleanup(func() { stageIncrementalAfterCheckpointHook = origHook })
+
+	backend := NewMemoryBackend()
+	const prefix = "tenant/bound-inc"
+	manifest, err := StageIncrementalSnapshot(ctx, db1, dir1, backend, prefix, nil, PublishOptions{
+		SnapshotID: "snap-bound-inc-1",
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if !swapped {
+		t.Fatal("expected post-checkpoint path swap hook to fire")
+	}
+	if err := PublishManifest(ctx, backend, prefix, manifest); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+
+	restoredDir := filepath.Join(t.TempDir(), "restored")
+	if _, _, err := RestoreSnapshot(ctx, backend, prefix, restoredDir); err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, restoredDir)
+	roOpts.ReadOnly = true
+	opened, err := treedb.Open(roOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(restored): %v", err)
+	}
+	defer func() { _ = opened.Close() }()
+	got, err := opened.Get([]byte("k"))
+	if err != nil {
+		t.Fatalf("Get(k): %v", err)
+	}
+	if string(got) != "from-db1" {
+		t.Fatalf("restored k=%q, want from-db1 (must never read swapped dir2)", string(got))
+	}
+	gotLarge, err := opened.Get([]byte("k-large"))
+	if err != nil {
+		t.Fatalf("Get(k-large): %v", err)
+	}
+	if !bytes.Equal(gotLarge, large1) {
+		t.Fatalf("restored k-large came from swapped dir2 instead of bound srcRoot")
+	}
+}

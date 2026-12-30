@@ -144,6 +144,38 @@ func readAllWithSizeHint(r io.Reader, sizeHint int64) ([]byte, error) {
 	}
 }
 
+func readRegularFileInRootWithCtx(ctx context.Context, srcRoot *os.Root, relSlash string) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	f, info, err := openSourceRegularInRootNoFollow(srcRoot, relSlash)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	var sizeHint int64
+	if info != nil {
+		sizeHint = info.Size()
+	}
+	return readAllWithSizeHint(newCtxReader(ctx, f), sizeHint)
+}
+
+func statSourceRegularInRoot(srcRoot *os.Root, relSlash string) (fs.FileInfo, error) {
+	info, err := srcRoot.Lstat(filepath.FromSlash(relSlash))
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("objstore: snapshot source %q is not a regular file", relSlash)
+	}
+	return info, nil
+}
+
 func readFileWithCtx(ctx context.Context, absPath string) ([]byte, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1112,6 +1144,51 @@ func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileI
 	return size, sha, info, stableRef, err
 }
 
+func hashLocalFileInRootKeepOpen(ctx context.Context, srcRoot *os.Root, relSlash string, initialInfo fs.FileInfo) (srcFile *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, "", nil, false, err
+		}
+	}
+	info = initialInfo
+	for readAttempt := 0; readAttempt < 2; readAttempt++ {
+		if readAttempt > 0 {
+			info, err = statSourceRegularInRoot(srcRoot, relSlash)
+			if err != nil {
+				return nil, 0, "", nil, false, err
+			}
+		}
+		opened, openInfo, openErr := openSourceRegularInRootNoFollow(srcRoot, relSlash)
+		if openErr != nil {
+			return nil, 0, "", nil, false, openErr
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(h, newCtxReader(ctx, opened))
+		fdPostInfo, fdStatErr := opened.Stat()
+		if copyErr != nil {
+			_ = opened.Close()
+			return nil, 0, "", nil, false, copyErr
+		}
+		postInfo, statPostErr := statSourceRegularInRoot(srcRoot, relSlash)
+		isStable := statPostErr == nil &&
+			fdStatErr == nil &&
+			n == info.Size() &&
+			openInfo.Size() == info.Size() &&
+			fdPostInfo.Size() == info.Size() &&
+			postInfo.Size() == info.Size() &&
+			postInfo.ModTime().Equal(info.ModTime()) &&
+			fdPostInfo.ModTime().Equal(info.ModTime()) &&
+			os.SameFile(info, openInfo) &&
+			os.SameFile(info, postInfo) &&
+			os.SameFile(info, fdPostInfo)
+		if isStable || readAttempt == 1 {
+			return opened, n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
+		}
+		_ = opened.Close()
+	}
+	return nil, 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
+}
+
 func hashLocalFileOnlyKeepOpen(ctx context.Context, absPath string, initialInfo fs.FileInfo) (srcFile *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1208,6 +1285,46 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 	}
 	defer func() { _ = opened.Close() }()
 	return spoolImmutableCopyFromFile(ctx, opened, absPath, expectedSize, expectedSHA, initialInfo, tempDir)
+}
+
+func spoolImmutableCopyFromFileInRoot(ctx context.Context, opened *os.File, srcRoot *os.Root, relSlash string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+	info = initialInfo
+	if _, seekErr := opened.Seek(0, io.SeekStart); seekErr != nil {
+		return nil, nil, nil, false, seekErr
+	}
+	openInfo, openStatErr := opened.Stat()
+	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize), tempDir)
+	fdPostInfo, fdStatErr := opened.Stat()
+	if copyErr != nil {
+		return nil, nil, nil, false, copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
+		clean()
+		return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", relSlash, expectedSize, n, ErrPreconditionFailed)
+	}
+	postInfo, statPostErr := statSourceRegularInRoot(srcRoot, relSlash)
+	isStable := openStatErr == nil &&
+		statPostErr == nil &&
+		fdStatErr == nil &&
+		n == info.Size() &&
+		openInfo.Size() == info.Size() &&
+		fdPostInfo.Size() == info.Size() &&
+		postInfo.Size() == info.Size() &&
+		postInfo.ModTime().Equal(info.ModTime()) &&
+		fdPostInfo.ModTime().Equal(info.ModTime()) &&
+		os.SameFile(info, openInfo) &&
+		os.SameFile(info, postInfo) &&
+		os.SameFile(info, fdPostInfo)
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		clean()
+		return nil, nil, nil, false, seekErr
+	}
+	return tmp, clean, info, isStable, nil
 }
 
 func spoolImmutableCopyFromFile(ctx context.Context, opened *os.File, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
@@ -1712,6 +1829,13 @@ func readValidatedPublishValidityMarker(dir string) (marker localValidityMarker,
 		return localValidityMarker{}, false, false, err
 	}
 	defer root.Close()
+	return readValidatedPublishValidityMarkerInRoot(root)
+}
+
+func readValidatedPublishValidityMarkerInRoot(root *os.Root) (marker localValidityMarker, exists bool, remoteBacked bool, err error) {
+	if root == nil {
+		return localValidityMarker{}, false, false, errors.New("objstore: nil root handle")
+	}
 	f, exists, err := openOptionalRegularFileInRoot(root, validityMarkerFileName)
 	if err != nil || !exists {
 		return localValidityMarker{}, exists, false, err
@@ -2005,7 +2129,21 @@ func StageSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend B
 	return StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
 }
 
+var stageIncrementalAfterCheckpointHook func()
+
 func verifyDBDirMatches(d *treedb.DB, localDir string) error {
+	if d == nil {
+		return nil
+	}
+	cleanLocalDir := filepath.Clean(localDir)
+	localInfo, err := os.Stat(cleanLocalDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	}
+	return verifyDBDirMatchesInfo(d, cleanLocalDir, localInfo)
+}
+
+func verifyDBDirMatchesInfo(d *treedb.DB, localDir string, localInfo os.FileInfo) error {
 	if d == nil {
 		return nil
 	}
@@ -2019,9 +2157,8 @@ func verifyDBDirMatches(d *treedb.DB, localDir string) error {
 	if dbInfo == nil || !dbInfo.IsDir() {
 		return fmt.Errorf("objstore: open DB %q has no open-time directory identity", cleanDBDir)
 	}
-	localInfo, err := os.Stat(cleanLocalDir)
-	if err != nil {
-		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	if localInfo == nil || !localInfo.IsDir() {
+		return fmt.Errorf("objstore: localDir %q is not a directory", cleanLocalDir)
 	}
 	if !os.SameFile(dbInfo, localInfo) {
 		return fmt.Errorf("objstore: localDir %q does not match open DB directory %q", cleanLocalDir, cleanDBDir)
@@ -2119,12 +2256,17 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
 	}
 	localDir = resolvedLocalDir
+	srcRoot, srcDirInfo, err := openBoundSourceRoot(localDir)
+	if err != nil {
+		return nil, err
+	}
+	defer srcRoot.Close()
 	if d != nil {
-		if err := verifyDBDirMatches(d, localDir); err != nil {
+		if err := verifyDBDirMatchesInfo(d, localDir, srcDirInfo); err != nil {
 			return nil, err
 		}
 	}
-	publishMarker, hasPublishMarker, publishRemoteBacked, markerErr := readValidatedPublishValidityMarker(localDir)
+	publishMarker, hasPublishMarker, publishRemoteBacked, markerErr := readValidatedPublishValidityMarkerInRoot(srcRoot)
 	if markerErr != nil {
 		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", localDir, markerErr)
 	}
@@ -2137,6 +2279,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if d != nil {
 		if err := checkpointLiveDB(ctx, d); err != nil {
 			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
+		}
+		if stageIncrementalAfterCheckpointHook != nil {
+			stageIncrementalAfterCheckpointHook()
 		}
 	}
 
@@ -2193,7 +2338,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 	type walkedFile struct {
 		relSlash string
-		absPath  string
 	}
 	var (
 		segmentFiles  []walkedFile
@@ -2201,41 +2345,33 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		metaBytes     []byte
 	)
 
-	// Walk localDir and capture meta.tar.zst atomically. If background pruning
-	// removes a leaf_vlog/ or value_vlog/ metadata file between WalkDir and
-	// ReadFile, retry the walk + archive capture so we never publish a metadata
-	// archive missing a generation manifest referenced by index.db.
+	// Walk srcRoot and capture meta.tar.zst atomically. Because all reads stay
+	// bound to srcRoot (validated against d.DirInfo() before checkpoint), a
+	// directory swap at localDir cannot substitute another DB's files. If
+	// background pruning removes a leaf_vlog/ or value_vlog/ metadata file
+	// between walk and read, retry the walk + archive capture so we never
+	// publish a metadata archive missing a generation manifest referenced by
+	// index.db.
 	const maxMetaCaptureAttempts = 3
 	for attempt := 0; attempt < maxMetaCaptureAttempts; attempt++ {
 		var metaFiles []walkedFile
 		segmentFiles = nil
 		colAssetFiles = nil
 
-		err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
+		err := walkRootEntries(ctx, srcRoot, "", func(relSlash string, entry fs.DirEntry) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if absPath == localDir {
-				return nil
-			}
-			rel, err := filepath.Rel(localDir, absPath)
-			if err != nil {
-				return err
-			}
-			relSlash := filepath.ToSlash(rel)
 
 			if expected != nil && skipSnapshotPath(relSlash) {
 				if entry.IsDir() {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				return nil
 			}
 			if entry.IsDir() {
 				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				return nil
 			}
@@ -2250,7 +2386,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				return nil
 			}
 
-			wf := walkedFile{relSlash: relSlash, absPath: absPath}
+			wf := walkedFile{relSlash: relSlash}
 			switch {
 			case isRemoteSegmentRelPath(relSlash):
 				segmentFiles = append(segmentFiles, wf)
@@ -2283,7 +2419,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				_ = zw.Close()
 				return nil, err
 			}
-			raw, err := os.ReadFile(mf.absPath)
+			raw, err := readRegularFileInRootWithCtx(ctx, srcRoot, mf.relSlash)
 			if err != nil {
 				_ = tw.Close()
 				_ = zw.Close()
@@ -2376,7 +2512,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		// Stat AFTER meta.tar.zst capture so any append-only growth
 		// referenced by the captured metadata is guaranteed to be reflected
 		// in info.Size() and info.ModTime().
-		info, err := os.Stat(wf.absPath)
+		info, err := statSourceRegularInRoot(srcRoot, wf.relSlash)
 		if err != nil {
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
 		}
@@ -2411,7 +2547,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		}
 
 		if useStream {
-			srcFile, size, sha, stableInfo, stableRef, hashErr := hashLocalFileOnlyKeepOpen(workCtx, wf.absPath, info)
+			srcFile, size, sha, stableInfo, stableRef, hashErr := hashLocalFileInRootKeepOpen(workCtx, srcRoot, wf.relSlash, info)
 			if hashErr != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, hashErr)
 			}
@@ -2515,7 +2651,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				}
 			}
 			if needUpload {
-				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopyFromFile(workCtx, srcFile, wf.absPath, size, sha, stableInfo, opts.TempDir)
+				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopyFromFileInRoot(workCtx, srcFile, srcRoot, wf.relSlash, size, sha, stableInfo, opts.TempDir)
 				_ = srcFile.Close()
 				srcFile = nil
 				if spoolErr != nil {
@@ -2656,16 +2792,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		)
 		for readAttempt := 0; readAttempt < 2; readAttempt++ {
 			if readAttempt > 0 {
-				info, err = os.Stat(wf.absPath)
+				info, err = statSourceRegularInRoot(srcRoot, wf.relSlash)
 				if err != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
 				}
 			}
-			raw, err = readFileWithCtx(workCtx, wf.absPath)
+			raw, err = readRegularFileInRootWithCtx(workCtx, srcRoot, wf.relSlash)
 			if err != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
 			}
-			postInfo, statPostErr := os.Stat(wf.absPath)
+			postInfo, statPostErr := statSourceRegularInRoot(srcRoot, wf.relSlash)
 			if statPostErr == nil &&
 				int64(len(raw)) == info.Size() &&
 				postInfo.Size() == info.Size() &&

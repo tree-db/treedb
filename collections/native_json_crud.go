@@ -886,7 +886,9 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
-	capturePrior := c.RLSEnabled()
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
+	capturePrior := csCaptured && c.RLSEnabled()
 	var priorDocs map[string][]byte
 	if capturePrior {
 		priorDocs = make(map[string][]byte, len(ids))
@@ -903,8 +905,6 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 	if len(tx.members) == 0 {
 		return 0, nil
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -976,11 +976,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		return 0, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
-	capturePrior := c.RLSEnabled()
-	var priorDocs map[string][]byte
-	if capturePrior {
-		priorDocs = make(map[string][]byte, len(ids))
-	}
+	matchedIDs := make([][]byte, 0, len(ids))
 	for _, id := range ids {
 		current, err := tx.Get(id)
 		if errors.Is(err, tree.ErrKeyNotFound) {
@@ -996,19 +992,30 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		if !accepted {
 			return 0, ErrNotFound
 		}
-		if capturePrior {
-			priorDocs[string(id)] = bytes.Clone(current)
+		matchedIDs = append(matchedIDs, id)
+	}
+	if len(matchedIDs) == 0 {
+		return 0, nil
+	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
+	capturePrior := csCaptured && c.RLSEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(matchedIDs))
+		for _, id := range matchedIDs {
+			if current, getErr := tx.Get(id); getErr == nil {
+				priorDocs[string(id)] = bytes.Clone(current)
+			}
 		}
 	}
-	count, err = tx.DeleteBatch(ids)
+	count, err = tx.DeleteBatch(matchedIDs)
 	if err != nil {
 		return 0, err
 	}
 	if len(tx.members) == 0 {
 		return 0, nil
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -2120,7 +2127,6 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
-	var priorDoc []byte
 	if predicate != nil {
 		current, err := tx.Get(id)
 		if errors.Is(err, tree.ErrKeyNotFound) {
@@ -2133,10 +2139,11 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		if err != nil || !accepted {
 			return false, err
 		}
-		if c.RLSEnabled() {
-			priorDoc = bytes.Clone(current)
-		}
-	} else if c.RLSEnabled() {
+	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
+	var priorDoc []byte
+	if csCaptured && c.RLSEnabled() {
 		if current, getErr := tx.Get(id); getErr == nil {
 			priorDoc = bytes.Clone(current)
 		}
@@ -2145,8 +2152,6 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	if err != nil || count == 0 {
 		return false, err
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	defer c.manager.exitChangeStreamCommit(csExclusive)
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 		c.emitChangeEventWithPrior(ChangeOpDelete, id, priorDoc, nil, c.currentDocumentFormat())

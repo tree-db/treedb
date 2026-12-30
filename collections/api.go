@@ -5961,27 +5961,32 @@ func markPrivateStagingReclaimDirty(db *backenddb.DB) {
 		return
 	}
 	if dbCoord := collectionDBSchemaCoordinatorForDB(db); dbCoord != nil {
-		dbCoord.stagingReclaimClean.Store(false)
+		dbCoord.stagingReclaimGen.Add(1)
 	}
 }
 
 // Release ends the private staging visibility fence for this reservation.
+// Persisted PrivateStaging catalog markers and backup RLS bindings remain
+// intact so an unconsumed or failed-drop staging collection stays hidden from
+// public APIs and can be reclaimed safely by incarnation.
 func (l *PrivateStagingLease) Release() {
 	if l == nil || l.mgr == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
-	markPrivateStagingReclaimDirty(l.mgr.rawBackendDB())
 	mu, priv, _ := l.mgr.stagingFence()
 	mu.Lock()
 	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
 		delete(*priv, l.name)
 	}
 	mu.Unlock()
+	markPrivateStagingReclaimDirty(l.mgr.rawBackendDB())
 }
 
 // consumeOnSwapPublication restores any temporary incarnation-scoped RLS
 // binding owned by this lease on its originating manager before releasing
-// the lease after confirmed swap publication.
+// the lease after confirmed swap publication. Private staging collections
+// never emit change-stream events, so restoring their temporary RLS binding
+// must not trim durable change-stream history by name.
 func (l *PrivateStagingLease) consumeOnSwapPublication() {
 	if l == nil || l.mgr == nil {
 		return
@@ -5992,7 +5997,7 @@ func (l *PrivateStagingLease) consumeOnSwapPublication() {
 		delete(*priv, l.name)
 	}
 	if l.incarnation != 0 {
-		l.mgr.restoreSwapBackupRLSPolicyByIncarnation(l.name, l.incarnation)
+		l.mgr.restoreSwapBackupRLSPolicyByIncarnationWithHistory(l.name, l.incarnation, false)
 	}
 	mu.Unlock()
 }
@@ -6172,17 +6177,34 @@ func (m *CollectionManager) listPrivateStagingCatalogEntries() ([]privateStaging
 // modifying disk while keeping persisted PrivateStaging entries fenced.
 func (m *CollectionManager) reclaimAbandonedPrivateStagingCollections() {
 	dbCoord := collectionDBSchemaCoordinatorForDB(m.rawBackendDB())
-	if dbCoord != nil && dbCoord.stagingReclaimClean.Load() {
-		return
+	var observedGen uint64
+	if dbCoord != nil {
+		observedGen = dbCoord.stagingReclaimGen.Load()
+		if dbCoord.stagingReclaimCleanGen.Load() == observedGen+1 {
+			return
+		}
+	}
+	markCleanAtObservedGen := func() {
+		if dbCoord == nil || dbCoord.stagingReclaimGen.Load() != observedGen {
+			return
+		}
+		target := observedGen + 1
+		for {
+			cur := dbCoord.stagingReclaimCleanGen.Load()
+			if cur >= target {
+				return
+			}
+			if dbCoord.stagingReclaimCleanGen.CompareAndSwap(cur, target) {
+				return
+			}
+		}
 	}
 	entries, err := m.listPrivateStagingCatalogEntries()
 	if err != nil {
 		return
 	}
 	if len(entries) == 0 {
-		if dbCoord != nil {
-			dbCoord.stagingReclaimClean.Store(true)
-		}
+		markCleanAtObservedGen()
 		return
 	}
 	remaining := 0
@@ -6202,8 +6224,8 @@ func (m *CollectionManager) reclaimAbandonedPrivateStagingCollections() {
 			remaining++
 		}
 	}
-	if remaining == 0 && dbCoord != nil {
-		dbCoord.stagingReclaimClean.Store(true)
+	if remaining == 0 {
+		markCleanAtObservedGen()
 	}
 }
 
@@ -19552,9 +19574,9 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		state        documentIndexState
 		document     []byte
 		primaryValue []byte
-		priorDoc     []byte
+		resolvedDoc  []byte
+		hasResolved  bool
 	}
-	captureRLSPriors := !isReplay && c.RLSEnabled()
 	existing := make([]existingDelete, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if c.writeDomain != nil {
@@ -19610,34 +19632,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			resolvedDoc = deleteDoc
 			docResolved = true
 		}
-		item := existingDelete{id: documentID}
-		if captureRLSPriors {
-			priorDoc := resolvedDoc
-			if !docResolved {
-				priorDoc = entry.Value
-				if entry.Flags&node.FlagPointer != 0 {
-					var found bool
-					priorDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-					if err != nil {
-						_ = snap.Close()
-						return 0, err
-					}
-					if !found {
-						continue
-					}
-				}
-				if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
-					priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
-					if err != nil {
-						_ = snap.Close()
-						return 0, err
-					}
-				}
-				resolvedDoc = priorDoc
-				docResolved = true
-			}
-			item.priorDoc = bytes.Clone(priorDoc)
-		}
+		item := existingDelete{id: documentID, resolvedDoc: resolvedDoc, hasResolved: docResolved}
 		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 			if err != nil {
@@ -19691,15 +19686,36 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		return 0, nil
 	}
 	deleteIDs := make([][]byte, len(existing))
-	var deletePriors [][]byte
-	if captureRLSPriors {
-		deletePriors = make([][]byte, len(existing))
-	}
 	for i := range existing {
 		deleteIDs[i] = existing[i].id
-		if captureRLSPriors {
-			deletePriors[i] = existing[i].priorDoc
+	}
+	loadDeletePriorsIfActive := func(csCaptured bool) ([][]byte, error) {
+		if isReplay || !csCaptured || !c.RLSEnabled() {
+			return nil, nil
 		}
+		priors := make([][]byte, len(existing))
+		reconstruct := columnStoreCanReconstructDocument(c.currentMeta())
+		for i := range existing {
+			if existing[i].hasResolved {
+				priors[i] = bytes.Clone(existing[i].resolvedDoc)
+				continue
+			}
+			priorDoc, found, gErr := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, existing[i].id, nil)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if !found {
+				continue
+			}
+			if len(priorDoc) > 0 && reconstruct {
+				priorDoc, gErr = c.reconstructColumnDocumentAtSnapshot(snap, catalog, existing[i].id, priorDoc)
+				if gErr != nil {
+					return nil, gErr
+				}
+			}
+			priors[i] = bytes.Clone(priorDoc)
+		}
+		return priors, nil
 	}
 	rootNames := []string{primaryRootName}
 	baseRootIDs := map[string]uint64{primaryRootName: primaryRoot}
@@ -19785,7 +19801,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		}
 	}
 	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
-		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), deleteIDs, deleteIDs, commandWALIntent, admission); buffered || err != nil {
+		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), deleteIDs, deleteIDs, loadDeletePriorsIfActive, commandWALIntent, admission); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -19838,6 +19854,11 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 				csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 				defer c.manager.exitChangeStreamCommit(csExclusive)
 			}
+			var deletePriors [][]byte
+			deletePriors, err = loadDeletePriorsIfActive(csCaptured)
+			if err != nil {
+				return
+			}
 			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
 				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 			}, func() error {
@@ -19872,6 +19893,11 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			var csExclusive bool
 			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		var deletePriors [][]byte
+		deletePriors, err = loadDeletePriorsIfActive(csCaptured)
+		if err != nil {
+			return
 		}
 		if commandWALIntent != nil {
 			preflight := func() error {
@@ -20057,28 +20083,9 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			}
 		}
 	}
-	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() {
-		if entry.Flags&node.FlagPointer != 0 {
-			resolved, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-			if err != nil {
-				_ = snap.Close()
-				return false, err
-			}
-			if found {
-				rlsPriorDoc = resolved
-			}
-		} else {
-			rlsPriorDoc = entry.Value
-		}
-		if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
-			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
-			if err != nil {
-				_ = snap.Close()
-				return false, err
-			}
-			rlsPriorDoc = reconstructed
-		}
-	}
+	// Defer RLS delete preimage resolution until enterChangeStreamCommit confirms
+	// change-stream capture is active so inactive deletes never resolve pointers
+	// or reconstruct column documents solely for unemitted events.
 	var semanticReclaimValue []byte
 	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 		primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
@@ -20173,10 +20180,37 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		resetCollectionTables(deltaTables)
 		return false, err
 	}
+	loadSingleDeletePriorIfActive := func(csCaptured bool) ([][]byte, error) {
+		if isReplay || !csCaptured || !c.RLSEnabled() {
+			return nil, nil
+		}
+		priorDoc := rlsPriorDoc
+		if priorDoc == nil {
+			if entry.Flags&node.FlagPointer != 0 {
+				resolved, found, gErr := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if gErr != nil {
+					return nil, gErr
+				}
+				if found {
+					priorDoc = resolved
+				}
+			} else {
+				priorDoc = entry.Value
+			}
+			if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				reconstructed, gErr := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
+				if gErr != nil {
+					return nil, gErr
+				}
+				priorDoc = reconstructed
+			}
+		}
+		return [][]byte{bytes.Clone(priorDoc)}, nil
+	}
 	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
 		var singleID [1][]byte
 		singleID[0] = documentID
-		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, singleID[:], singleID[:], commandWALIntent, admission); buffered || err != nil {
+		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, singleID[:], singleID[:], loadSingleDeletePriorIfActive, commandWALIntent, admission); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -20227,6 +20261,27 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			var csExclusive bool
 			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		if !isReplay && csCaptured && c.RLSEnabled() && rlsPriorDoc == nil {
+			if entry.Flags&node.FlagPointer != 0 {
+				var resolved []byte
+				var found bool
+				resolved, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if err != nil {
+					return
+				}
+				if found {
+					rlsPriorDoc = resolved
+				}
+			} else {
+				rlsPriorDoc = entry.Value
+			}
+			if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				rlsPriorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
+				if err != nil {
+					return
+				}
+			}
 		}
 		if columnStoreWriteEnabled(c.currentMeta()) {
 			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
@@ -28391,6 +28446,7 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	deleted int,
 	deletedIDs [][]byte,
 	emitIDs [][]byte,
+	loadPriors func(csCaptured bool) ([][]byte, error),
 	commandWALStageIntent *backenddb.CommandWALIntent,
 	admission *collectionCommandWALAdmission,
 ) (buffered bool, err error) {
@@ -28644,7 +28700,17 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
 		if csCaptured {
-			c.emitDeleteBatchChangeEvents(emitIDs)
+			var priors [][]byte
+			if loadPriors != nil {
+				if loaded, pErr := loadPriors(true); pErr == nil && len(loaded) == len(emitIDs) {
+					priors = loaded
+				}
+			}
+			if len(priors) == len(emitIDs) {
+				c.emitDeleteBatchChangeEventsWithPriors(emitIDs, priors)
+			} else {
+				c.emitDeleteBatchChangeEvents(emitIDs)
+			}
 		}
 	}
 	return true, nil

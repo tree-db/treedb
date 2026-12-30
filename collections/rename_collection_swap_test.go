@@ -3047,6 +3047,13 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if m.CollectionRLSPolicy("priv_stage_col2").Enabled {
 				t.Fatalf("SwapCollections with ClearReplacementRLSIncarnation must clear consumed staging RLS policy")
 			}
+			// rls_t preserved RequiresRLS=true across rollback and swap, so mgr2
+			// (without an RLS policy for rls_t) fails closed until RLS is bound,
+			// then observes the published target with PrivateStaging=false.
+			if _, unauthOpenErr := mgr2.OpenCollection("rls_t"); !errors.Is(unauthOpenErr, ErrCollectionNotFound) {
+				t.Fatalf("OpenCollection(rls_t) without RLS policy = %v, want ErrCollectionNotFound", unauthOpenErr)
+			}
+			mgr2.SetCollectionRLSPolicy("rls_t", pol)
 			pubTarget, openPubErr := mgr2.OpenCollection("rls_t")
 			if openPubErr != nil {
 				t.Fatalf("OpenCollection(rls_t) after owned swap: %v", openPubErr)
@@ -3054,8 +3061,8 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if pubTarget.currentMeta().PrivateStaging {
 				t.Fatalf("published target rls_t must clear PrivateStaging=false")
 			}
-			if gotDoc, gErr := pubTarget.Get([]byte("s2")); gErr != nil || string(gotDoc) != `{"v":2}` {
-				t.Fatalf("published rls_t Get(s2) = (%q, %v), want ({v:2}, nil)", string(gotDoc), gErr)
+			if gotDoc, gErr := pubTarget.GetContext(watchCtx, []byte("s2")); gErr != nil || string(gotDoc) != `{"v":2}` {
+				t.Fatalf("published rls_t GetContext(s2) = (%q, %v), want ({v:2}, nil)", string(gotDoc), gErr)
 			}
 
 			// Persisted crash-recovery fence: even if an in-memory reservation
@@ -6937,6 +6944,213 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			}
 			if standaloneCnt != 2 || txnRenameCnt != 2 || txnInsertCnt != 1 {
 				t.Fatalf("reopened counts standalone=%d txnRename=%d txnInsert=%d, want (2, 2, 1)", standaloneCnt, txnRenameCnt, txnInsertCnt)
+			}
+		})
+	}
+}
+
+func TestAutoreview6560003529_PrivateBackupHistoryReclaimAndLazyRLSDeletePreimages(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			openMgr := func() (*CollectionManager, func()) {
+				if legacy {
+					d, err := backenddb.Open(backenddb.Options{
+						Dir:                    dir,
+						Durability:             backenddb.DurabilityWALOffRelaxed,
+						DisableBackgroundPrune: true,
+					})
+					if err != nil {
+						t.Fatalf("backenddb.Open: %v", err)
+					}
+					m := NewCollectionManager(d)
+					return m, func() {
+						_ = m.Close()
+						_ = d.Close()
+					}
+				}
+				td, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir))
+				if err != nil {
+					t.Fatalf("treedb.Open: %v", err)
+				}
+				backend, err := td.NativeSemanticBackend()
+				if err != nil {
+					_ = td.Close()
+					t.Fatalf("NativeSemanticBackend: %v", err)
+				}
+				m := NewCollectionManager(backend)
+				return m, func() {
+					_ = m.Close()
+					_ = td.Close()
+				}
+			}
+
+			mgr, closeMgr := openMgr()
+			defer closeMgr()
+			if err := mgr.EnableChangeStreamHistory(256); err != nil {
+				t.Fatalf("EnableChangeStreamHistory: %v", err)
+			}
+
+			// 1. PRRT_kwDOWSOVKs7KcWQ1: create public collection "reused_bak" with RLS,
+			//    record durable RLS-tagged events and an unrelated collection resume token,
+			//    drop public "reused_bak", then reuse "reused_bak" as a private fenced
+			//    swap backup and drop it -> unrelated resume token MUST remain valid.
+			rlsPol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+			mgr.SetCollectionRLSPolicy("reused_bak", rlsPol)
+			mgr.SetCollectionRLSPolicy("priv_target", rlsPol)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "other_col", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection other_col: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "reused_bak", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection reused_bak: %v", err)
+			}
+			otherCol, _ := mgr.OpenCollection("other_col")
+			if _, err := otherCol.Insert([]byte("o1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("Insert other_col o1: %v", err)
+			}
+			// Capture resume token on other_col BEFORE reused_bak events.
+			wInit, err := mgr.Watch(context.Background(), WatchOptions{Collection: "other_col", BufferSize: 32})
+			if err != nil {
+				t.Fatalf("Watch init: %v", err)
+			}
+			if _, err := otherCol.Insert([]byte("o2"), []byte(`{"v":2}`)); err != nil {
+				_ = wInit.Close()
+				t.Fatalf("Insert other_col o2: %v", err)
+			}
+			evInit, ok, err := wInit.TryNext()
+			_ = wInit.Close()
+			if err != nil || !ok {
+				t.Fatalf("TryNext init = (%+v, %v, %v)", evInit, ok, err)
+			}
+			resumeTok := evInit.Token
+
+			reusedCol, _ := mgr.OpenCollection("reused_bak")
+			t1Ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+			if _, err := reusedCol.InsertContext(t1Ctx, []byte("r1"), []byte(`{"tenant":"t1","v":1}`)); err != nil {
+				t.Fatalf("Insert reused_bak: %v", err)
+			}
+			if _, err := mgr.DropCollection("reused_bak"); err != nil {
+				t.Fatalf("DropCollection public reused_bak: %v", err)
+			}
+			mgr.SetCollectionRLSPolicy("reused_bak", RLSPolicy{})
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "priv_target", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection priv_target: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "priv_repl", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection priv_repl: %v", err)
+			}
+			swapRes, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "priv_target",
+				Replacement:               "priv_repl",
+				Backup:                    "reused_bak",
+				PreserveTargetRLSOnBackup: true,
+				FenceBackupPrivateStaging: true,
+			}})
+			if err != nil || !swapRes.Published || len(swapRes.Installed) != 1 || swapRes.Installed[0].BackupLease() == nil {
+				t.Fatalf("SwapCollections fenced backup = (%+v, %v)", swapRes, err)
+			}
+			if dropped, dErr := swapRes.Installed[0].BackupLease().Drop(); dErr != nil || !dropped {
+				t.Fatalf("fenced backup Drop() = (%v, %v), want (true, nil)", dropped, dErr)
+			}
+			if _, err := otherCol.Insert([]byte("o3"), []byte(`{"v":3}`)); err != nil {
+				t.Fatalf("Insert other_col o3: %v", err)
+			}
+			// Resume on other_col from resumeTok MUST succeed (not trimmed by private backup drop).
+			wAfter, err := mgr.Watch(context.Background(), WatchOptions{Collection: "other_col", ResumeAfter: &resumeTok, BufferSize: 32})
+			if err != nil {
+				t.Fatalf("Watch resume after private backup drop failed (history trimmed!): %v", err)
+			}
+			evAfter, okAfter, errAfter := wAfter.TryNext()
+			_ = wAfter.Close()
+			if errAfter != nil || !okAfter || string(evAfter.DocumentID) != "o3" {
+				t.Fatalf("Watch resume after private backup drop got (%+v, %v, %v), want doc o3", evAfter, okAfter, errAfter)
+			}
+
+			// 2. PRRT_kwDOWSOVKs7KcWQ6 & PRRT_kwDOWSOVKs7KcWRB: releasing a fenced
+			//    backup lease (failed-drop handoff) while mgr stays open keeps it
+			//    hidden and lets a sibling manager reclaim it cleanly even after an
+			//    earlier clean sweep cached generation.
+			mgrClean := NewCollectionManager(mgr.backingDB())
+			_ = mgrClean.Close()
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "priv_repl2", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection priv_repl2: %v", err)
+			}
+			swapRes2, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "priv_target",
+				Replacement:               "priv_repl2",
+				Backup:                    "handoff_bak",
+				PreserveTargetRLSOnBackup: true,
+				FenceBackupPrivateStaging: true,
+			}})
+			if err != nil || !swapRes2.Published || len(swapRes2.Installed) != 1 || swapRes2.Installed[0].BackupLease() == nil {
+				t.Fatalf("SwapCollections handoff backup = (%+v, %v)", swapRes2, err)
+			}
+			// Hand off failed-drop backup lease while mgr remains open.
+			swapRes2.Installed[0].BackupLease().Release()
+			mgrReclaim := NewCollectionManager(mgr.backingDB())
+			defer func() { _ = mgrReclaim.Close() }()
+			if mgrReclaim.isPrivateStagingCollection("handoff_bak") {
+				t.Fatalf("handoff_bak should not retain active staging fence")
+			}
+			entries, listErr := mgrReclaim.listPrivateStagingCatalogEntries()
+			if listErr != nil {
+				t.Fatalf("listPrivateStagingCatalogEntries: %v", listErr)
+			}
+			for _, e := range entries {
+				if e.name == "handoff_bak" {
+					t.Fatalf("abandoned handoff_bak was not reclaimed by sibling manager")
+				}
+			}
+
+			// 3. PRRT_kwDOWSOVKs7KcWQ9: active RLS delete watch still delivers
+			//    preimage-filtered delete events (single, batch, conditional batch),
+			//    and inactive RLS deletes succeed without change stream.
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rls_del_col", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection rls_del_col: %v", err)
+			}
+			mgr.SetCollectionRLSPolicy("rls_del_col", rlsPol)
+			delCol, _ := mgr.OpenCollection("rls_del_col")
+			bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+			for i, ten := range []string{"t1", "t2", "t1", "t2"} {
+				if _, err := delCol.InsertContext(bypassCtx, []byte(fmt.Sprintf("d%d", i+1)), []byte(fmt.Sprintf(`{"tenant":%q,"v":%d}`, ten, i+1))); err != nil {
+					t.Fatalf("Insert d%d: %v", i+1, err)
+				}
+			}
+			wDel, err := mgr.Watch(t1Ctx, WatchOptions{Collection: "rls_del_col", BufferSize: 32})
+			if err != nil {
+				t.Fatalf("Watch rls_del_col: %v", err)
+			}
+			defer func() { _ = wDel.Close() }()
+			if err := delCol.DeleteContext(bypassCtx, []byte("d1")); err != nil {
+				t.Fatalf("DeleteContext d1: %v", err)
+			}
+			if deleted, err := delCol.DeleteBatchContext(bypassCtx, [][]byte{[]byte("d2"), []byte("d3")}); err != nil || deleted != 2 {
+				t.Fatalf("DeleteBatchContext d2,d3 = (%d, %v)", deleted, err)
+			}
+			if deleted, err := delCol.deleteBatchUncheckedWithPredicate([][]byte{[]byte("d4")}, func(doc []byte) (bool, error) { return true, nil }); err != nil || deleted != 1 {
+				t.Fatalf("deleteBatchUncheckedWithPredicate d4 = (%d, %v)", deleted, err)
+			}
+			var gotDelIDs []string
+			for {
+				ev, ok, tErr := wDel.TryNext()
+				if tErr != nil {
+					t.Fatalf("wDel.TryNext: %v", tErr)
+				}
+				if !ok {
+					break
+				}
+				if ev.OperationType == ChangeOpDelete {
+					gotDelIDs = append(gotDelIDs, string(ev.DocumentID))
+				}
+			}
+			if len(gotDelIDs) != 2 || gotDelIDs[0] != "d1" || gotDelIDs[1] != "d3" {
+				t.Fatalf("RLS-filtered delete watch IDs = %v, want [d1 d3]", gotDelIDs)
 			}
 		})
 	}

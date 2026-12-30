@@ -1253,8 +1253,9 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 					clearInc = installedStates[i].installedIncarnation()
 				}
 				if clearInc != 0 {
-					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
-					restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), spec.Replacement, clearInc)
+					invalidateHistory := spec.ReplacementLease == nil
+					m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(spec.Replacement, clearInc, invalidateHistory)
+					restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), spec.Replacement, clearInc, invalidateHistory)
 				}
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.consumeOnSwapPublication()
@@ -2067,10 +2068,11 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 					clearInc = installedStates[i].installedIncarnation()
 				}
 				if clearInc != 0 {
+					invalidateHistory := spec.ReplacementLease == nil
 					if owner != nil {
-						owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
+						owner.restoreSwapBackupRLSPolicyByIncarnationWithHistory(spec.Replacement, clearInc, invalidateHistory)
 					}
-					restoreSwapBackupRLSPolicyForDBIncarnation(m.db, spec.Replacement, clearInc)
+					restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.db, spec.Replacement, clearInc, invalidateHistory)
 				}
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.consumeOnSwapPublication()

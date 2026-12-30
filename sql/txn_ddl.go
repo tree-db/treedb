@@ -2873,6 +2873,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			var dropErr error
 			if bak.lease != nil {
 				_, dropErr = bak.lease.Drop()
+				if dropErr != nil {
+					// Hand off the persisted PrivateStaging backup incarnation to
+					// the abandoned-staging reclaimer so retries (e.g. on another
+					// manager open) can drop it with full incarnation and privacy
+					// checks instead of leaving an unreachable live reservation.
+					bak.lease.Release()
+				}
 			} else {
 				_, dropErr = mgr.DropCollectionIfIncarnation(bak.name, bak.incarnation)
 			}

@@ -243,11 +243,6 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 		}
 	}
 
-	capturePrior := c.RLSEnabled()
-	var priorDocs map[string][]byte
-	if capturePrior {
-		priorDocs = make(map[string][]byte, len(candidateIDs))
-	}
 	stillExpired := make([][]byte, 0, len(candidateIDs))
 	for _, id := range candidateIDs {
 		doc, err := tx.Get(id)
@@ -263,13 +258,22 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 		}
 		if expired {
 			stillExpired = append(stillExpired, id)
-			if capturePrior {
-				priorDocs[string(id)] = bytes.Clone(doc)
-			}
 		}
 	}
 	if len(stillExpired) == 0 {
 		return 0, false, nil
+	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
+	capturePrior := csCaptured && c.RLSEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(stillExpired))
+		for _, id := range stillExpired {
+			if doc, getErr := tx.Get(id); getErr == nil {
+				priorDocs[string(id)] = bytes.Clone(doc)
+			}
+		}
 	}
 	count, err = tx.DeleteBatch(stillExpired)
 	if err != nil {
@@ -278,8 +282,6 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	if len(tx.members) == 0 {
 		return 0, false, nil
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {

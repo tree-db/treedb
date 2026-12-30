@@ -580,6 +580,10 @@ func unregisterSwapBackupRLSManager(db *backenddb.DB, name string, incarnation u
 }
 
 func restoreSwapBackupRLSPolicyForDBIncarnation(db *backenddb.DB, name string, incarnation uint64) {
+	restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(db, name, incarnation, true)
+}
+
+func restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(db *backenddb.DB, name string, incarnation uint64, invalidateHistory bool) {
 	if db == nil || name == "" || incarnation == 0 {
 		return
 	}
@@ -591,7 +595,7 @@ func restoreSwapBackupRLSPolicyForDBIncarnation(db *backenddb.DB, name string, i
 	swapBackupRLSRegistryMu.Unlock()
 	for _, mgr := range list {
 		if mgr != nil {
-			mgr.restoreSwapBackupRLSPolicyByIncarnation(name, incarnation)
+			mgr.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, incarnation, invalidateHistory)
 		}
 	}
 }
@@ -739,6 +743,10 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 }
 
 func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
+	m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, incarnation, true)
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnationWithHistory(name string, incarnation uint64, invalidateHistory bool) {
 	if m == nil || name == "" || incarnation == 0 {
 		return
 	}
@@ -755,7 +763,7 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string,
 	m.rlsBitmapCache.InvalidateCollection(name)
 	unregisterSwapBackupRLSManager(db, name, incarnation, m)
 	deleteDBSwapBackupRLSPolicy(db, name, incarnation)
-	if !b.hadSlot || !b.prev.Enabled {
+	if invalidateHistory && (!b.hadSlot || !b.prev.Enabled) {
 		m.invalidatePersistedChangeStreamHistoryForCollection(name)
 	}
 }

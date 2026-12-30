@@ -370,10 +370,11 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 			m.emitDropCollectionChangeEvent(name)
 		}
 	}()
+	invalidateHistory := !catalog.meta.PrivateStaging
 	if publishErr != nil {
 		if liveInc != 0 && backenddb.CommitPublicationAccepted(publishErr) {
-			m.restoreSwapBackupRLSPolicyByIncarnation(name, liveInc)
-			restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), name, liveInc)
+			m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, liveInc, invalidateHistory)
+			restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), name, liveInc, invalidateHistory)
 		}
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
@@ -386,8 +387,8 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 		countCoord.liveDocCount.invalidate()
 	}
 	if liveInc != 0 {
-		m.restoreSwapBackupRLSPolicyByIncarnation(name, liveInc)
-		restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), name, liveInc)
+		m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, liveInc, invalidateHistory)
+		restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), name, liveInc, invalidateHistory)
 	}
 
 	// Tombstones are now published. Mark every retiring domain dropped and
@@ -761,12 +762,13 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 			countCoord.liveDocCount.invalidate()
 		}
 	}
+	invalidateHistory := existing.schema == nil || existing.schema.meta == nil || !existing.schema.meta.PrivateStaging
 	if err != nil {
 		if existing.incarnation != 0 && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
 			if owner != nil {
-				owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+				owner.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, existing.incarnation, invalidateHistory)
 			}
-			restoreSwapBackupRLSPolicyForDBIncarnation(m.db, name, existing.incarnation)
+			restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.db, name, existing.incarnation, invalidateHistory)
 		}
 		if result.Assigned || result.LogicalInstalled {
 			return result.LogicalInstalled, false, false, true, commitAmbiguousError("native collection drop completion", err)
@@ -785,9 +787,9 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 	}
 	if existing.incarnation != 0 {
 		if owner != nil {
-			owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+			owner.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, existing.incarnation, invalidateHistory)
 		}
-		restoreSwapBackupRLSPolicyForDBIncarnation(m.db, name, existing.incarnation)
+		restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.db, name, existing.incarnation, invalidateHistory)
 	}
 	m.openCache.Delete(name)
 	return true, false, false, true, nil

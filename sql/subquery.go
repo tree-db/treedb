@@ -37,13 +37,102 @@ func (b *memBudget) wantsRawBSON() bool {
 	return b != nil && b.needRawBSON
 }
 
+func exprContainsIdent(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return true
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprContainsIdent(a) {
+				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprContainsIdent(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprContainsIdent(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprContainsIdent(n.Left) || exprContainsIdent(n.Right)
+	case *UnaryExpr:
+		return exprContainsIdent(n.Child)
+	case *CastExpr:
+		return exprContainsIdent(n.Expr)
+	case *arrayToStringCastExpr:
+		return exprContainsIdent(n.Expr)
+	case *CaseExpr:
+		if exprContainsIdent(n.Operand) || exprContainsIdent(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprContainsIdent(w.Cond) || exprContainsIdent(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *InExpr:
+		if exprContainsIdent(n.Child) {
+			return true
+		}
+		for _, v := range n.List {
+			if exprContainsIdent(v) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprContainsIdent(n.Child) || exprContainsIdent(n.Low) || exprContainsIdent(n.High)
+	case *LikeExpr:
+		return exprContainsIdent(n.Child) || exprContainsIdent(n.Pattern)
+	case *JSONPathExpr:
+		return exprContainsIdent(n.Target)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprContainsIdent(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprContainsIdent(n.Target) || exprContainsIdent(n.Index)
+	case *WindowExpr:
+		if exprContainsIdent(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if exprContainsIdent(p) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprContainsIdent(ob.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func exprNeedsRawBSON(e Expr) bool {
 	if e == nil {
 		return false
 	}
 	switch n := e.(type) {
 	case *FuncExpr:
-		if strings.EqualFold(n.Name, "JSON_EXTRACT") {
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") && len(n.Args) > 0 && exprContainsIdent(n.Args[0]) {
 			return true
 		}
 		for _, a := range n.Args {
@@ -142,6 +231,33 @@ func selectItemsNeedRawBSON(items []SelectItem) bool {
 	return false
 }
 
+func tableFuncNeedsRawBSON(tf *TableFunc) bool {
+	if tf == nil {
+		return false
+	}
+	for _, a := range tf.Args {
+		if exprNeedsRawBSON(a) {
+			return true
+		}
+	}
+	if jt := tf.JSONTable; jt != nil {
+		if exprNeedsRawBSON(jt.CtxExpr) || exprNeedsRawBSON(jt.PathExpr) {
+			return true
+		}
+		for _, ve := range jt.VarExprs {
+			if exprNeedsRawBSON(ve) {
+				return true
+			}
+		}
+		for _, col := range jt.Cols {
+			if exprNeedsRawBSON(col.EmpDefExpr) || exprNeedsRawBSON(col.ErrDefExpr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func tableRefNeedsRawBSON(ref *TableRef) bool {
 	if ref == nil {
 		return false
@@ -149,29 +265,7 @@ func tableRefNeedsRawBSON(ref *TableRef) bool {
 	if selectStmtNeedsRawBSON(ref.Subquery) {
 		return true
 	}
-	if ref.TableFunc != nil {
-		for _, a := range ref.TableFunc.Args {
-			if exprNeedsRawBSON(a) {
-				return true
-			}
-		}
-		if jt := ref.TableFunc.JSONTable; jt != nil {
-			if exprNeedsRawBSON(jt.CtxExpr) || exprNeedsRawBSON(jt.PathExpr) {
-				return true
-			}
-			for _, ve := range jt.VarExprs {
-				if exprNeedsRawBSON(ve) {
-					return true
-				}
-			}
-			for _, col := range jt.Cols {
-				if exprNeedsRawBSON(col.EmpDefExpr) || exprNeedsRawBSON(col.ErrDefExpr) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return tableFuncNeedsRawBSON(ref.TableFunc)
 }
 
 func joinClauseNeedsRawBSON(j *JoinClause) bool {
@@ -181,14 +275,7 @@ func joinClauseNeedsRawBSON(j *JoinClause) bool {
 	if exprNeedsRawBSON(j.OnExpr) || selectStmtNeedsRawBSON(j.Subquery) {
 		return true
 	}
-	if j.TableFunc != nil {
-		for _, a := range j.TableFunc.Args {
-			if exprNeedsRawBSON(a) {
-				return true
-			}
-		}
-	}
-	return false
+	return tableFuncNeedsRawBSON(j.TableFunc)
 }
 
 func selectStmtNeedsRawBSON(s *SelectStmt) bool {
@@ -213,15 +300,8 @@ func selectStmtNeedsRawBSON(s *SelectStmt) bool {
 			return true
 		}
 	}
-	if selectStmtNeedsRawBSON(s.From.Subquery) {
+	if tableRefNeedsRawBSON(&s.From) {
 		return true
-	}
-	if s.From.TableFunc != nil {
-		for _, a := range s.From.TableFunc.Args {
-			if exprNeedsRawBSON(a) {
-				return true
-			}
-		}
 	}
 	if joinClauseNeedsRawBSON(s.Join) {
 		return true
@@ -1042,6 +1122,14 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 				return docSlot, strings.Split(name, "."), true
 			}
 		}
+		if t.rootAliases[name] {
+			if docSlot, ok := t.resolveSyntheticDocSlot(name); ok {
+				return docSlot, nil, true
+			}
+			if docSlot, ok := t.colIndex[name+"._doc"]; ok {
+				return docSlot, nil, true
+			}
+		}
 		return -1, nil, false
 	}
 	if len(t.qualIndex) > 0 {
@@ -1128,6 +1216,14 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 	}
 	if slot, exists := t.colIndex[id.Parts[0]]; exists {
 		return slot, id.Parts[1:], true
+	}
+	if len(id.Parts) == 2 && strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.rootAliases[id.Parts[1]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[1]); ok {
+			return docSlot, nil, true
+		}
+		if docSlot, ok := t.colIndex[id.Parts[1]+"._doc"]; ok {
+			return docSlot, nil, true
+		}
 	}
 	return -1, nil, false
 }

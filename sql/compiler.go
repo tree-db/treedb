@@ -201,6 +201,12 @@ func compileSelectWithContext(
 		docFmt = collections.DocumentFormatJSON
 	}
 
+	if len(c.outColumns) > 0 && len(c.docBackedCols) < len(c.outColumns) {
+		grown := make([]bool, len(c.outColumns))
+		copy(grown, c.docBackedCols)
+		c.docBackedCols = grown
+	}
+
 	return &CompiledSelect{
 		Plan:            cp,
 		Explain:         stmt.Explain,
@@ -694,7 +700,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		if exprIsJSON(item.Expr, c.isDecodedJSONIdent) {
 			markAsPGArrayCol(&c.decodedJSONCols, outIdx)
 		}
-		if _, isIdent := item.Expr.(*IdentExpr); isIdent {
+		if _, isIdent := item.Expr.(*IdentExpr); isIdent && isLoweredDocBackedExpr(qe, groupKeyNames) {
 			markAsPGArrayCol(&c.docBackedCols, outIdx)
 		}
 		orderExpr := qe
@@ -4492,6 +4498,27 @@ func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 		}
 	}
 	return true
+}
+
+func isLoweredDocBackedExpr(qe *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if qe == nil {
+		return false
+	}
+	switch qe.Kind {
+	case query.ExprFieldRef:
+		if groupKeyNames != nil {
+			for _, gk := range groupKeyNames {
+				if gk.Name == qe.Path {
+					return isLoweredDocBackedExpr(gk.Expr, nil)
+				}
+			}
+		}
+		return true
+	case query.ExprFunc:
+		return strings.EqualFold(qe.FuncName, "JSON_EXTRACT_KEYS_STRICT")
+	default:
+		return false
+	}
 }
 
 func (c *selectCompiler) registerSelectAlias(alias string, expr *query.Expr, isVecDist bool) {

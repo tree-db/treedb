@@ -1483,6 +1483,7 @@ func preflightUpdateReturningBudget(
 	// Stage slots for any newly introduced document fields (top-level or nested
 	// root) before applying update ops and compiling the preflight projection.
 	addedCols := 0
+	var addedColNames []string
 	for _, op := range ops {
 		rootCol := op.Path
 		if dot := strings.IndexByte(rootCol, '.'); dot > 0 {
@@ -1502,9 +1503,20 @@ func preflightUpdateReturningBudget(
 		}
 		pre.hidden = append(pre.hidden, true)
 		addedCols++
+		addedColNames = append(addedColNames, rootCol)
 	}
+	isSchemaless := col != nil && len(collectionDeclaredColumnNames(col.Meta())) == 0
 	if addedCols > 0 {
 		registerReturningTableAliases(pre, tableName)
+		var addedMetaBytes int64
+		if isSchemaless {
+			for _, cn := range addedColNames {
+				addedMetaBytes += 48 + int64(len(cn)) + int64(unsafe.Sizeof(query.Value{}))
+			}
+			if err := preflightBudget.addBytes(int64(len(pre.rows)) * addedMetaBytes); err != nil {
+				return nil, err
+			}
+		}
 		for i := range pre.rows {
 			for j := 0; j < addedCols; j++ {
 				pre.rows[i] = append(pre.rows[i], query.NullValue())
@@ -1521,7 +1533,21 @@ func preflightUpdateReturningBudget(
 	}
 	docSlot, hasDoc := pre.colIndex["_doc"]
 	bsonDocSlot, hasBSONDoc := pre.syntheticBSONDocSlots[""]
+	rowGrowthMult := int64(1)
+	if isSchemaless {
+		// Schemaless loadReturningMemTableByIDs charges decoded field/doc
+		// payloads once during scan and once in budget.addValues(row).
+		rowGrowthMult = 2
+	}
 	for _, row := range pre.rows {
+		var beforeRowBytes, beforeBSONLen int64
+		for ci, v := range row {
+			if hasBSONDoc && ci == bsonDocSlot {
+				beforeBSONLen = int64(len(v.Bytes))
+			} else {
+				beforeRowBytes += estimateValueBytes(v)
+			}
+		}
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
 				row[slot] = applyUpdateOpToQueryValue(row[slot], op)
@@ -1539,6 +1565,7 @@ func preflightUpdateReturningBudget(
 				return nil, err
 			}
 		}
+		var patchedBSON []byte
 		if hasBSONDoc && bsonDocSlot >= 0 && bsonDocSlot < len(row) && (len(ops) > 0 || genSchema != nil) &&
 			row[bsonDocSlot].Kind == query.KindBytes && len(row[bsonDocSlot].Bytes) > 0 {
 			bsonOps := ops
@@ -1557,7 +1584,8 @@ func preflightUpdateReturningBudget(
 					}
 				}
 			}
-			patchedBSON, _, bErr := patchBSONDocument(row[bsonDocSlot].Bytes, bsonOps)
+			var bErr error
+			patchedBSON, _, bErr = patchBSONDocument(row[bsonDocSlot].Bytes, bsonOps)
 			if bErr != nil {
 				return nil, bErr
 			}
@@ -1565,50 +1593,80 @@ func preflightUpdateReturningBudget(
 		}
 		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
 			origKind := row[docSlot].Kind
-			var updatedDoc query.Value
-			if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
-				dec := json.NewDecoder(bytes.NewReader(row[docSlot].Bytes))
-				dec.UseNumber()
-				if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil && decoded.Kind == query.KindObject {
-					updatedDoc = decoded
-				}
-			}
-			if updatedDoc.Kind != query.KindObject {
-				elems := make([]query.Value, 0, len(pre.columns)*2)
-				for ci, cn := range pre.columns {
-					if ci == docSlot || (cn == "_id" && pre.isHidden(ci)) {
-						continue
+			if len(patchedBSON) > 0 {
+				if extJSON, mErr := bson.MarshalExtJSON(bson.Raw(patchedBSON), false, false); mErr == nil {
+					if origKind == query.KindString {
+						row[docSlot] = query.StringValue(string(extJSON))
+					} else {
+						row[docSlot] = query.BytesValue(extJSON)
 					}
-					elems = append(elems, query.StringValue(cn), row[ci])
 				}
-				updatedDoc = query.ObjectValue(elems)
 			} else {
-				for _, op := range ops {
-					updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+				var updatedDoc query.Value
+				if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
+					dec := json.NewDecoder(bytes.NewReader(row[docSlot].Bytes))
+					dec.UseNumber()
+					if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil && decoded.Kind == query.KindObject {
+						updatedDoc = decoded
+					}
 				}
-				if genSchema != nil {
-					for _, sc := range genSchema.Columns {
-						if sc.GeneratedExpr == "" {
+				if updatedDoc.Kind != query.KindObject {
+					elems := make([]query.Value, 0, len(pre.columns)*2)
+					for ci, cn := range pre.columns {
+						if ci == docSlot || (hasBSONDoc && ci == bsonDocSlot) || (cn == "_id" && pre.isHidden(ci)) {
 							continue
 						}
-						if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
-							updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
-								Path: sc.Name,
-								Kind: updateOpSet,
-								Val:  row[slot],
-							})
+						elems = append(elems, query.StringValue(cn), row[ci])
+					}
+					updatedDoc = query.ObjectValue(elems)
+				} else {
+					for _, op := range ops {
+						updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+					}
+					if genSchema != nil {
+						for _, sc := range genSchema.Columns {
+							if sc.GeneratedExpr == "" {
+								continue
+							}
+							if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+								updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
+									Path: sc.Name,
+									Kind: updateOpSet,
+									Val:  row[slot],
+								})
+							}
 						}
 					}
 				}
-			}
-			if origKind == query.KindObject {
-				row[docSlot] = updatedDoc
-			} else if rawDoc, mErr := json.Marshal(returningQueryValueToJSONAny(updatedDoc)); mErr == nil {
-				if origKind == query.KindString {
-					row[docSlot] = query.StringValue(string(rawDoc))
-				} else {
-					row[docSlot] = query.BytesValue(rawDoc)
+				if origKind == query.KindObject {
+					row[docSlot] = updatedDoc
+				} else if rawDoc, mErr := json.Marshal(returningQueryValueToJSONAny(updatedDoc)); mErr == nil {
+					if origKind == query.KindString {
+						row[docSlot] = query.StringValue(string(rawDoc))
+					} else {
+						row[docSlot] = query.BytesValue(rawDoc)
+					}
 				}
+			}
+		}
+		var afterRowBytes, afterBSONLen int64
+		for ci, v := range row {
+			if hasBSONDoc && ci == bsonDocSlot {
+				afterBSONLen = int64(len(v.Bytes))
+			} else {
+				afterRowBytes += estimateValueBytes(v)
+			}
+		}
+		var growth int64
+		if afterRowBytes > beforeRowBytes {
+			growth += rowGrowthMult * (afterRowBytes - beforeRowBytes)
+		}
+		if hasBSONDoc && afterBSONLen > beforeBSONLen {
+			growth += afterBSONLen - beforeBSONLen
+		}
+		if growth > 0 {
+			if err := preflightBudget.addBytes(growth); err != nil {
+				return nil, err
 			}
 		}
 	}

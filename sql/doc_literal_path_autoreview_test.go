@@ -3365,13 +3365,11 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 	})
 
-	// 12. Autoreview 6552138149 regressions:
-	//     - UNNEST array-index traversal (`groups."[0]".items`) alongside literal `"[0]"` key
-	//     - Native UNNEST alias projection with dotted key (`u."a.b"` vs `u.a.b`)
-	//     - Compiled GROUP BY canonical key: schemaless `"a.b"` == `a.b`, and `t.u.x` != `u.x`
-	//     - Extended GROUP BY canonical key: `r.payload."a.b"` != `r.payload.a.b`
-	t.Run("autoreview_6552138149_unnest_array_idx_and_groupby_canonical_keys", func(t *testing.T) {
-		// 12a. UNNEST array-index traversal + literal "[0]" object key.
+	ensureAr6552UnnestArr := func(t *testing.T) {
+		t.Helper()
+		if _, err := mgr.OpenCollection("ar6552_unnest_arr"); err == nil {
+			return
+		}
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name: "ar6552_unnest_arr",
 			Options: collections.CollectionOptions{
@@ -3385,6 +3383,35 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if _, err := uaCol.Insert([]byte("d1"), []byte(`{"id":1,"groups":[{"items":[{"a.b":11,"a":{"b":22}},{"a.b":33,"a":{"b":44}}]}],"[0]":[100,200]}`)); err != nil {
 			t.Fatalf("Insert ar6552_unnest_arr: %v", err)
 		}
+	}
+	ensureAr6552UJFixtures := func(t *testing.T) {
+		t.Helper()
+		if _, err := mgr.OpenCollection("ar6552_uj_docs"); err != nil {
+			if _, err := db.Exec(`CREATE TABLE ar6552_uj_docs (id INT PRIMARY KEY, e INT, items INT[])`); err != nil {
+				t.Fatalf("CREATE ar6552_uj_docs: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO ar6552_uj_docs VALUES (1, 100, ARRAY[200])`); err != nil {
+				t.Fatalf("INSERT ar6552_uj_docs: %v", err)
+			}
+		}
+		if _, err := mgr.OpenCollection("ar6552_uj_rhs"); err != nil {
+			if _, err := db.Exec(`CREATE TABLE ar6552_uj_rhs (id INT PRIMARY KEY, label TEXT)`); err != nil {
+				t.Fatalf("CREATE ar6552_uj_rhs: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO ar6552_uj_rhs VALUES (100, 'matched_primary'), (200, 'wrong_unnest_elem')`); err != nil {
+				t.Fatalf("INSERT ar6552_uj_rhs: %v", err)
+			}
+		}
+	}
+
+	// 12. Autoreview 6552138149 regressions:
+	//     - UNNEST array-index traversal (`groups."[0]".items`) alongside literal `"[0]"` key
+	//     - Native UNNEST alias projection with dotted key (`u."a.b"` vs `u.a.b`)
+	//     - Compiled GROUP BY canonical key: schemaless `"a.b"` == `a.b`, and `t.u.x` != `u.x`
+	//     - Extended GROUP BY canonical key: `r.payload."a.b"` != `r.payload.a.b`
+	t.Run("autoreview_6552138149_unnest_array_idx_and_groupby_canonical_keys", func(t *testing.T) {
+		// 12a. UNNEST array-index traversal + literal "[0]" object key.
+		ensureAr6552UnnestArr(t)
 		rows, err := db.Query(`SELECT u."a.b", u.a.b FROM ar6552_unnest_arr, UNNEST(groups."[0]".items) AS u ORDER BY u."a.b"`)
 		if err != nil {
 			t.Fatalf("UNNEST(groups.\"[0]\".items) projection: %v", err)
@@ -3512,6 +3539,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 	//     - Qualified primary `t.e` is not decoded as UNNEST element `e` (BYTEA[])
 	//     - Primary-qualified JOIN ON key `t.e = r.id` after `UNNEST(...) AS e`
 	t.Run("autoreview_6552299686_unnest_extended_and_alias_collisions", func(t *testing.T) {
+		ensureAr6552UnnestArr(t)
+		ensureAr6552UJFixtures(t)
 		// 13a. Extended UNNEST array-index traversal (window forces applyMemUnnest).
 		wRows, err := db.Query(`
 			SELECT ROW_NUMBER() OVER (ORDER BY u."a.b"), u."a.b", u.a.b
@@ -3615,18 +3644,6 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("SELECT t.e, e got (%d, %q), want (42, \"ab\")", gotPrimE, string(gotElem))
 		}
 
-		if _, err := db.Exec(`CREATE TABLE ar6552_uj_docs (id INT PRIMARY KEY, e INT, items INT[])`); err != nil {
-			t.Fatalf("CREATE ar6552_uj_docs: %v", err)
-		}
-		if _, err := db.Exec(`CREATE TABLE ar6552_uj_rhs (id INT PRIMARY KEY, label TEXT)`); err != nil {
-			t.Fatalf("CREATE ar6552_uj_rhs: %v", err)
-		}
-		if _, err := db.Exec(`INSERT INTO ar6552_uj_docs VALUES (1, 100, ARRAY[200])`); err != nil {
-			t.Fatalf("INSERT ar6552_uj_docs: %v", err)
-		}
-		if _, err := db.Exec(`INSERT INTO ar6552_uj_rhs VALUES (100, 'matched_primary'), (200, 'wrong_unnest_elem')`); err != nil {
-			t.Fatalf("INSERT ar6552_uj_rhs: %v", err)
-		}
 		var gotLabel string
 		if err := db.QueryRow(`
 			SELECT r.label
@@ -3645,6 +3662,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 	//     - Transactional SELECT and UPDATE evaluate `_doc->>'_id'` via PrimaryRawDocField
 	//     - BSON native UNNEST(groups."[0]".items) matches extended window UNNEST parity
 	t.Run("autoreview_6552459906_tx_rawdoc_and_bson_unnest_array_idx", func(t *testing.T) {
+		ensureAr6552UnnestArr(t)
+		ensureAr6552UJFixtures(t)
 		// 14a. Transactional SELECT and UPDATE using `_doc->>'_id'`.
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name: "ar6552_tx_rawdoc",
@@ -5881,6 +5900,235 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if len(covRes.Rows) != 1 || covRes.Rows[0].Values[0].I64 != 2 {
 			t.Fatalf("ar_bson_cov result = %+v, want cnt=2", covRes.Rows)
+		}
+	})
+
+	t.Run("autoreview_6556644693_and_coderabbit_6556589384_regressions", func(t *testing.T) {
+		// 1. Preserve expression provenance when selecting an alias in native compiler
+		//    (explicit all-false DocBackedCols preserved across materialization).
+		if _, err := db.Exec(`CREATE TABLE ar_alias_prov (id INT PRIMARY KEY, s TEXT)`); err != nil {
+			t.Fatalf("CREATE ar_alias_prov: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar_alias_prov VALUES (1, '{"x":9}')`); err != nil {
+			t.Fatalf("INSERT ar_alias_prov: %v", err)
+		}
+		var pX, qX int64
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(d, '$.p.x'), JSON_EXTRACT(d, '$.q.x')
+			FROM (SELECT '{"x":7}' AS p, p AS q, COUNT(*) AS n FROM ar_alias_prov) AS d
+		`).Scan(&pX, &qX); err != nil {
+			t.Fatalf("alias provenance query: %v", err)
+		}
+		if pX != 7 || qX != 7 {
+			t.Fatalf("alias provenance got (%d, %d), want (7, 7)", pX, qX)
+		}
+		// Physical-field alias must remain doc-backed (opaque string).
+		var physQ stdsql.NullInt64
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(d, '$.q.x')
+			FROM (SELECT s AS p, p AS q, COUNT(*) AS n FROM ar_alias_prov GROUP BY s) AS d
+		`).Scan(&physQ); err != nil {
+			t.Fatalf("physical alias provenance query: %v", err)
+		}
+		if physQ.Valid {
+			t.Fatalf("physical field alias should remain opaque doc-backed string, got %d", physQ.Int64)
+		}
+
+		// 2. Bind bare source roots in extended executor (`ON l.fk = r."a.b" GROUP BY r`).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_root_l",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_root_l: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_root_r",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_root_r: %v", err)
+		}
+		rlCol, _ := mgr.OpenCollection("ar_root_l")
+		rrCol, _ := mgr.OpenCollection("ar_root_r")
+		_, _ = rlCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":1}`))
+		_, _ = rlCol.Insert([]byte("l2"), []byte(`{"id":2,"fk":2}`))
+		_, _ = rrCol.Insert([]byte("r1"), []byte(`{"id":1,"a.b":1,"a":{"b":1}}`))
+		_, _ = rrCol.Insert([]byte("r2"), []byte(`{"id":2,"a.b":2,"a":{"b":2}}`))
+		collectCounts := func(q string) []int64 {
+			rows, err := db.Query(q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer rows.Close()
+			var out []int64
+			for rows.Next() {
+				var c int64
+				if err := rows.Scan(&c); err != nil {
+					t.Fatalf("scan %q: %v", q, err)
+				}
+				out = append(out, c)
+			}
+			return out
+		}
+		cNative := collectCounts(`SELECT COUNT(*) FROM ar_root_l AS l JOIN ar_root_r AS r ON l.fk = r.id GROUP BY r`)
+		cExt := collectCounts(`SELECT COUNT(*) FROM ar_root_l AS l JOIN ar_root_r AS r ON l.fk = r."a.b" GROUP BY r`)
+		if len(cNative) != 2 || len(cExt) != 2 || cExt[0] != 1 || cExt[1] != 1 {
+			t.Fatalf("GROUP BY bare source root r: native=%v ext=%v, want [1 1]", cNative, cExt)
+		}
+
+		// 3. Nested BSON JSON_EXTRACT:
+		//    - BSON string with outer '$' reparses JSON string into JSON object (not raw string).
+		//    - Missing inner with erroring dynamic outer path returns NULL without evaluating outer path.
+		//    - JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when') matches extracting '$.when' from projected obj.
+		//    - Correlated lateral JSON_TABLE column DEFAULT is the sole JSON_EXTRACT from outer BSON.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_nest",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_nest: %v", err)
+		}
+		bnCol, _ := mgr.OpenCollection("ar_bson_nest")
+		dtMs := int64(1710000000000)
+		rawBN, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "payload", Value: `{"x":1}`},
+			{Key: "when", Value: bson.DateTime(dtMs)},
+			{Key: "obj", Value: bson.D{{Key: "when", Value: bson.DateTime(dtMs)}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_nest: %v", err)
+		}
+		if _, err := bnCol.Insert([]byte("b1"), rawBN); err != nil {
+			t.Fatalf("insert ar_bson_nest: %v", err)
+		}
+		reparsedPlan, err := query.Compile(bnCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_nest",
+			PostProject: []query.NamedExpr{{
+				Name: "p",
+				Expr: query.Call("JSON_EXTRACT",
+					query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.payload"))),
+					query.Lit(query.StringValue("$")),
+				),
+			}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile nested root reparse: %v", err)
+		}
+		reparsedRes, err := reparsedPlan.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("execute nested root reparse: %v", err)
+		}
+		if len(reparsedRes.Rows) != 1 || reparsedRes.Rows[0].Values[0].Kind != query.KindObject {
+			t.Fatalf("JSON_EXTRACT(JSON_EXTRACT(_doc, '$.payload'), '$') got %+v, want KindObject", reparsedRes.Rows)
+		}
+		var shortCircuit stdsql.NullString
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.missing'), CAST(1/0 AS TEXT)) FROM ar_bson_nest`).Scan(&shortCircuit); err != nil {
+			t.Fatalf("missing inner with erroring dynamic outer path should short-circuit NULL: %v", err)
+		}
+		if shortCircuit.Valid {
+			t.Fatalf("shortCircuit = %q, want NULL", shortCircuit.String)
+		}
+		var inlineObjWhen, projObjWhen string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when') FROM ar_bson_nest`).Scan(&inlineObjWhen); err != nil {
+			t.Fatalf("inline obj.when: %v", err)
+		}
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(sub.o, '$.when') FROM (SELECT JSON_EXTRACT(_doc, '$.obj') AS o FROM ar_bson_nest) AS sub`).Scan(&projObjWhen); err != nil {
+			t.Fatalf("projected obj.when: %v", err)
+		}
+		if inlineObjWhen != projObjWhen {
+			t.Fatalf("inline vs projected obj.when mismatch: inline=%q projected=%q", inlineObjWhen, projObjWhen)
+		}
+		var jtDefault int64
+		if err := db.QueryRow(`
+			SELECT jt.w
+			FROM ar_bson_nest AS b
+			CROSS JOIN LATERAL JSON_TABLE('{"a":1}', '$' COLUMNS (
+				w BIGINT PATH '$.missing' DEFAULT JSON_EXTRACT(b._doc, '$.when') ON EMPTY
+			)) AS jt
+		`).Scan(&jtDefault); err != nil {
+			t.Fatalf("lateral JSON_TABLE column default BSON DateTime: %v", err)
+		}
+		if jtDefault != dtMs {
+			t.Fatalf("lateral JSON_TABLE column default got %d, want %d", jtDefault, dtMs)
+		}
+
+		// 4. Constant-only JSON_EXTRACT('{"x":1}', '$.x') does NOT retain raw BSON under tight budget.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_const_mem",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_const_mem: %v", err)
+		}
+		bcmCol, _ := mgr.OpenCollection("ar_bson_const_mem")
+		rawBig, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "pad", Value: strings.Repeat("a", 32768)},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_const_mem: %v", err)
+		}
+		if _, err := bcmCol.Insert([]byte("m1"), rawBig); err != nil {
+			t.Fatalf("insert ar_bson_const_mem: %v", err)
+		}
+		tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(77902))
+		defer func() { _ = tightDB.Close() }()
+		var constExt, constRN int64
+		if err := tightDB.QueryRow(`SELECT JSON_EXTRACT('{"x":1}', '$.x'), ROW_NUMBER() OVER () FROM ar_bson_const_mem`).Scan(&constExt, &constRN); err != nil {
+			t.Fatalf("constant-only JSON_EXTRACT should not retain raw BSON under tight budget: %v", err)
+		}
+		if constExt != 1 || constRN != 1 {
+			t.Fatalf("constant-only JSON_EXTRACT got (%d, %d), want (1, 1)", constExt, constRN)
+		}
+
+		// 5. UPDATE RETURNING preflight accounts for post-update growth BEFORE committing mutation.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_upd_mem",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_upd_mem: %v", err)
+		}
+		bumCol, _ := mgr.OpenCollection("ar_bson_upd_mem")
+		rawSmall, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "pad", Value: "old"},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_upd_mem: %v", err)
+		}
+		if _, err := bumCol.Insert([]byte("u1"), rawSmall); err != nil {
+			t.Fatalf("insert ar_bson_upd_mem: %v", err)
+		}
+		updDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(143360))
+		defer func() { _ = updDB.Close() }()
+		var retID int64
+		err = updDB.QueryRow(`UPDATE ar_bson_upd_mem SET pad = REPEAT('x', 32768) WHERE id = 1 RETURNING JSON_EXTRACT(_doc, '$.id')`).Scan(&retID)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("UPDATE RETURNING JSON_EXTRACT(_doc, ...) err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		var padLen int64
+		if err := db.QueryRow(`SELECT LENGTH(pad) FROM ar_bson_upd_mem WHERE id = 1`).Scan(&padLen); err != nil {
+			t.Fatalf("verify unmutated pad length: %v", err)
+		}
+		if padLen != 3 {
+			t.Fatalf("UPDATE mutated storage despite RETURNING budget error: LENGTH(pad) = %d, want 3", padLen)
+		}
+		// Control: RETURNING id at the same budget succeeds.
+		if err := updDB.QueryRow(`UPDATE ar_bson_upd_mem SET pad = REPEAT('x', 32768) WHERE id = 1 RETURNING id`).Scan(&retID); err != nil {
+			t.Fatalf("control UPDATE RETURNING id at same budget failed: %v", err)
+		}
+		if retID != 1 {
+			t.Fatalf("control UPDATE RETURNING id = %d, want 1", retID)
 		}
 	})
 }

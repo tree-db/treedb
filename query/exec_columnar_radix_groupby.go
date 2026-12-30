@@ -17791,6 +17791,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 
 				selfHolders, selfHeldBytes = onTableDone()
+				if scratch != nil {
+					scratch.RowArena.Release()
+				}
 				c.mu.Lock()
 				for idx := range remWinners {
 					rw := remWinners[idx]

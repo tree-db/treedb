@@ -1,6 +1,7 @@
 package query
 
 import (
+	"errors"
 	"sync"
 	"unsafe"
 
@@ -51,9 +52,18 @@ type ByteArena struct {
 // SetBudgetHooks installs optional reserve/release callbacks for charging
 // backing-chunk allocations against a shared query memory budget before they
 // are allocated and releasing freed capacity on Reset/Release.
-func (a *ByteArena) SetBudgetHooks(onReserve func(delta int64) bool, onRelease func(delta int64)) {
+// Callers must pass either both callbacks or both nil, and must Release the
+// arena (AllocatedBytes() == 0) before installing, replacing, or clearing hooks.
+func (a *ByteArena) SetBudgetHooks(onReserve func(delta int64) bool, onRelease func(delta int64)) error {
+	if (onReserve == nil) != (onRelease == nil) {
+		return errors.New("query: ByteArena.SetBudgetHooks requires both onReserve and onRelease or both nil")
+	}
+	if a.allocatedBytes != 0 {
+		return errors.New("query: ByteArena.SetBudgetHooks cannot change hooks while arena holds allocated chunks")
+	}
 	a.onReserve = onReserve
 	a.onRelease = onRelease
+	return nil
 }
 
 // NewByteArena creates a ByteArena with an optional hard memory cap (<= 0 means unlimited).
@@ -476,9 +486,10 @@ func (s *ExecutorScratch) Release() {
 		return
 	}
 	s.Bytes.Release()
+	_ = s.Bytes.SetBudgetHooks(nil, nil)
 	s.Values.Release()
 	s.RowArena.Release()
-	s.RowArena.SetBudgetHooks(nil, nil)
+	_ = s.RowArena.SetBudgetHooks(nil, nil)
 	if cap(s.Projected) > 4096 {
 		s.Projected = nil
 	} else {

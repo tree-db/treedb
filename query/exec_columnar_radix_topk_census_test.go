@@ -5776,4 +5776,73 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("leaked activeHTMem=%d memHolders=%d", collector.activeHTMem.Load(), collector.memHolders.Load())
 		}
 	})
+
+	t.Run("byteArenaSetBudgetHooksValidationAndScratchReleaseClearsBoth", func(t *testing.T) {
+		var a ByteArena
+		noopRes := func(int64) bool { return true }
+		noopRel := func(int64) {}
+
+		// 1. Unpaired callbacks must be rejected before any allocation.
+		if err := a.SetBudgetHooks(noopRes, nil); err == nil {
+			t.Fatalf("expected error for reserve-only hook")
+		}
+		if err := a.SetBudgetHooks(nil, noopRel); err == nil {
+			t.Fatalf("expected error for release-only hook")
+		}
+		if a.onReserve != nil || a.onRelease != nil {
+			t.Fatalf("rejected unpaired SetBudgetHooks mutated callbacks")
+		}
+
+		// 2. Installing paired callbacks on empty arena succeeds, and changing
+		//    or clearing hooks while chunks are held (even after Reset) must fail
+		//    until Release frees all chunks.
+		var charged int64
+		if err := a.SetBudgetHooks(
+			func(d int64) bool { charged += d; return true },
+			func(d int64) { charged -= d },
+		); err != nil {
+			t.Fatalf("valid SetBudgetHooks failed: %v", err)
+		}
+		if _, err := a.Alloc(64); err != nil {
+			t.Fatalf("Alloc(64): %v", err)
+		}
+		if a.AllocatedBytes() == 0 || charged != a.AllocatedBytes() {
+			t.Fatalf("expected charged=%d == allocated=%d > 0", charged, a.AllocatedBytes())
+		}
+		a.Reset()
+		if a.AllocatedBytes() == 0 {
+			t.Fatalf("expected Reset to retain first chunk")
+		}
+		if err := a.SetBudgetHooks(nil, nil); err == nil {
+			t.Fatalf("expected error clearing hooks while arena holds chunk after Reset")
+		}
+		if err := a.SetBudgetHooks(noopRes, noopRel); err == nil {
+			t.Fatalf("expected error replacing hooks while arena holds chunk")
+		}
+		a.Release()
+		if charged != 0 || a.AllocatedBytes() != 0 {
+			t.Fatalf("Release did not refund all bytes: charged=%d allocated=%d", charged, a.AllocatedBytes())
+		}
+		if err := a.SetBudgetHooks(nil, nil); err != nil {
+			t.Fatalf("clearing hooks after Release failed: %v", err)
+		}
+
+		// 3. ExecutorScratch.Release must clear hooks on BOTH Bytes and RowArena.
+		s := AcquireExecutorScratch(0)
+		s.Bytes.Release()
+		s.RowArena.Release()
+		if err := s.Bytes.SetBudgetHooks(noopRes, noopRel); err != nil {
+			t.Fatalf("s.Bytes.SetBudgetHooks: %v", err)
+		}
+		if err := s.RowArena.SetBudgetHooks(noopRes, noopRel); err != nil {
+			t.Fatalf("s.RowArena.SetBudgetHooks: %v", err)
+		}
+		s.Release()
+		if s.Bytes.onReserve != nil || s.Bytes.onRelease != nil {
+			t.Fatalf("ExecutorScratch.Release left hooks installed on Bytes arena")
+		}
+		if s.RowArena.onReserve != nil || s.RowArena.onRelease != nil {
+			t.Fatalf("ExecutorScratch.Release left hooks installed on RowArena")
+		}
+	})
 }

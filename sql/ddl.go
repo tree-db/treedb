@@ -4147,6 +4147,22 @@ func inferCTASProjectionSchema(
 		uType := ctasTypeMixed
 		if sourceTypes[ctasBSONSourceKey] != "" {
 			uType = ctasTypeByteaArray
+		} else if sel.Unnest.PathIdent != nil && len(sel.Unnest.PathIdent.Parts) > 0 {
+			parts := sel.Unnest.PathIdent.Parts
+			if len(parts) == 1 {
+				if pt, ok := lookupCTASSourceType(sourceTypes, parts[0]); ok && pt == ctasTypeByteaArray {
+					uType = ctasTypeByteaArray
+				}
+			} else if pt, ok := lookupCTASSourceType(sourceTypes, sel.Unnest.PathIdent.Path()); ok && pt == ctasTypeByteaArray {
+				uType = ctasTypeByteaArray
+			} else {
+				for i := 1; i < len(parts); i++ {
+					if pt, ok := lookupCTASSourceType(sourceTypes, strings.Join(parts[:i], ".")); ok && pt == ctasTypeByteaArray {
+						uType = ctasTypeByteaArray
+						break
+					}
+				}
+			}
 		} else if pt, ok := lookupCTASSourceType(sourceTypes, sel.Unnest.Path); ok && pt == ctasTypeByteaArray {
 			uType = ctasTypeByteaArray
 		} else if sel.Unnest.Path != "" {

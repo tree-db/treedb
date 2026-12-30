@@ -868,6 +868,27 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 	return -1, nil, false
 }
 
+func (t *memTable) hasVisibleSource(src string) bool {
+	if t == nil || src == "" {
+		return false
+	}
+	if t.rootAliases[src] {
+		return true
+	}
+	for rc := range t.qualIndex {
+		if rc.source == src {
+			return true
+		}
+	}
+	prefix := src + "."
+	for k, slot := range t.colIndex {
+		if strings.HasPrefix(k, prefix) && slot >= 0 && slot < len(t.columns) && t.columns[slot] != k {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveUnnestIdentParts binds an UNNEST identifier while strictly preserving
 // parser component boundaries (never splitting a quoted component like "a.b"
 // on '.' and never confusing a flattened qualified colIndex entry with a literal
@@ -905,7 +926,7 @@ func (t *memTable) resolveUnnestIdentParts(id *IdentExpr) (int, []string, bool) 
 					return slot, id.Parts[3:], true
 				}
 			}
-			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.hasVisibleSource(id.Parts[1]) {
 				if slot, subParts, ok := t.resolveUnnestIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
 					return slot, subParts, true
 				}
@@ -919,7 +940,7 @@ func (t *memTable) resolveUnnestIdentParts(id *IdentExpr) (int, []string, bool) 
 			return slot, nil, true
 		}
 		if len(id.Parts) > 2 {
-			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.hasVisibleSource(id.Parts[1]) {
 				if slot, subParts, ok := t.resolveUnnestIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
 					return slot, subParts, true
 				}
@@ -1644,6 +1665,9 @@ func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
 
 func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
 	if t == nil {
+		return false, false
+	}
+	if _, isUnnest := t.unnestAliasSlots[base]; isUnnest {
 		return false, false
 	}
 	if base == "doc" && t.docRootIsDeclaredCol {

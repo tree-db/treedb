@@ -4217,5 +4217,119 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if exRow != 7 || exCol != 7 || exDocStr.Valid {
 			t.Fatalf("JSON_EXTRACT got row=%d col=%d docStr=%+v, want (7, 7, NULL)", exRow, exCol, exDocStr)
 		}
+
+		// 14r. Autoreview 6553738693 regressions:
+		//   (1) UNNEST(items) AS _doc honors the UNNEST alias in _doc->>'name' and JSON_EXTRACT(_doc, '$.name').
+		//   (2) Numeric UNNEST(arr."0".items) is consistent across JSON, TemplateV1, BSON, and native/window executors.
+		//   (3) UNNEST("public".a.b) keeps "public" in path when "a" is not a visible source.
+		//   (4) CTAS with UNNEST("cells.label") uses PathIdent.Parts so BYTEA[] column `cells` does not force BSON.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6553_unnest_doc_alias",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6553_unnest_doc_alias: %v", err)
+		}
+		udaCol, _ := mgr.OpenCollection("ar6553_unnest_doc_alias")
+		if _, err := udaCol.Insert([]byte("u1"), []byte(`{"id":1,"name":"row_name","items":[{"name":"elem_name"}]}`)); err != nil {
+			t.Fatalf("Insert ar6553_unnest_doc_alias: %v", err)
+		}
+		var uArrow, uExtract string
+		var uRN int64
+		if err := db.QueryRow(`
+			SELECT _doc->>'name', JSON_EXTRACT(_doc, '$.name'), ROW_NUMBER() OVER ()
+			FROM ar6553_unnest_doc_alias, UNNEST(items) AS _doc
+		`).Scan(&uArrow, &uExtract, &uRN); err != nil {
+			t.Fatalf("extended UNNEST AS _doc: %v", err)
+		}
+		if uArrow != "elem_name" || uExtract != "elem_name" {
+			t.Fatalf("UNNEST AS _doc read wrong target: arrow=%q extract=%q, want elem_name", uArrow, uExtract)
+		}
+
+		// Consistent numeric UNNEST(arr."0".items) across JSON and TemplateV1 (native + window).
+		for _, tc := range []struct {
+			name string
+			fmt  collections.DocumentFormat
+		}{
+			{name: "ar6553_num_json", fmt: collections.DocumentFormatJSON},
+			{name: "ar6553_num_tv1", fmt: collections.DocumentFormatTemplateV1},
+		} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: tc.name,
+				Options: collections.CollectionOptions{
+					Engine:         collections.EngineDocument,
+					DocumentFormat: tc.fmt,
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", tc.name, err)
+			}
+			nc, _ := mgr.OpenCollection(tc.name)
+			rawDoc := []byte(`{"id":1,"arr":[{"items":[7,8]}]}`)
+			if tc.fmt == collections.DocumentFormatTemplateV1 {
+				var enc collections.TemplateV1Encoder
+				encoded, err := enc.EncodeDocumentJSON(rawDoc)
+				if err != nil {
+					t.Fatalf("EncodeDocumentJSON %s: %v", tc.name, err)
+				}
+				if _, err := nc.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1")}, [][]byte{encoded}, &enc); err != nil {
+					t.Fatalf("InsertBatchWithTemplateV1Encoder %s: %v", tc.name, err)
+				}
+			} else if _, err := nc.Insert([]byte("k1"), rawDoc); err != nil {
+				t.Fatalf("Insert %s: %v", tc.name, err)
+			}
+			var natSum, winSum int64
+			if err := db.QueryRow(`SELECT SUM(u) FROM ` + tc.name + `, UNNEST(arr."0".items) AS u`).Scan(&natSum); err != nil {
+				t.Fatalf("native %s UNNEST(arr.\"0\".items): %v", tc.name, err)
+			}
+			if err := db.QueryRow(`SELECT SUM(u) FROM (SELECT ROW_NUMBER() OVER () AS rn, u FROM ` + tc.name + `, UNNEST(arr."0".items) AS u) AS q`).Scan(&winSum); err != nil {
+				t.Fatalf("window %s UNNEST(arr.\"0\".items): %v", tc.name, err)
+			}
+			if natSum != 15 || winSum != 15 {
+				t.Fatalf("%s UNNEST(arr.\"0\".items) sums = (native=%d, window=%d), want (15, 15)", tc.name, natSum, winSum)
+			}
+		}
+
+		// UNNEST("public".a.b) keeps "public" in path when "a" is not a visible source.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6553_public_path_doc",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6553_public_path_doc: %v", err)
+		}
+		ppCol, _ := mgr.OpenCollection("ar6553_public_path_doc")
+		if _, err := ppCol.Insert([]byte("p1"), []byte(`{"id":1,"a":{"b":[99]},"public":{"a":{"b":[42]}}}`)); err != nil {
+			t.Fatalf("Insert ar6553_public_path_doc: %v", err)
+		}
+		var ppNat, ppWin int64
+		if err := db.QueryRow(`SELECT e FROM ar6553_public_path_doc, UNNEST("public".a.b) AS e`).Scan(&ppNat); err != nil {
+			t.Fatalf("native UNNEST(\"public\".a.b): %v", err)
+		}
+		if err := db.QueryRow(`SELECT e FROM (SELECT ROW_NUMBER() OVER () AS rn, e FROM ar6553_public_path_doc, UNNEST("public".a.b) AS e) AS q`).Scan(&ppWin); err != nil {
+			t.Fatalf("window UNNEST(\"public\".a.b): %v", err)
+		}
+		if ppNat != 42 || ppWin != 42 {
+			t.Fatalf("UNNEST(\"public\".a.b) got (native=%d, window=%d), want (42, 42)", ppNat, ppWin)
+		}
+
+		// CTAS with UNNEST("cells.label") preserves literal PathIdent.Parts and allows JSON destination.
+		if _, err := db.Exec(`
+			CREATE TABLE ar6553_ctas_lit_unnest
+			ENGINE = document WITH (document_format = 'json')
+			AS SELECT e FROM (SELECT ARRAY[E'\\xdeadbeef'::BYTEA] AS cells, ARRAY[11, 22] AS "cells.label") AS s, UNNEST("cells.label") AS e
+		`); err != nil {
+			t.Fatalf("CTAS JSON with UNNEST(\"cells.label\") alongside BYTEA[] cells: %v", err)
+		}
+		var ctasLitSum int64
+		if err := db.QueryRow(`SELECT SUM(e) FROM ar6553_ctas_lit_unnest`).Scan(&ctasLitSum); err != nil {
+			t.Fatalf("SELECT ar6553_ctas_lit_unnest: %v", err)
+		}
+		if ctasLitSum != 33 {
+			t.Fatalf("ar6553_ctas_lit_unnest sum = %d, want 33", ctasLitSum)
+		}
 	})
 }

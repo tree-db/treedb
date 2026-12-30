@@ -811,15 +811,26 @@ func TestRadixLeadKeyIntervalSample_ProbeChargesSharedScanCountAndMaxScanDocs(t 
 		nullPlan := plan
 		nullPlan.Limit = 5
 
-		// Combined probe (10,000) + main pass (10,000) = 20,000 > MaxScanDocs=15,000.
+		// With #2084's tight MaxScanDocs guard, MaxScanDocs=15,000 >= totalRows=10,000
+		// skips speculative sampling and succeeds via a direct full pass (<= 10,000 rows).
 		limitedOpts := qOpts
 		limitedOpts.MaxScanDocs = 15000
 		cpLim, err := Compile(col, mgr, nullPlan, limitedOpts)
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
 		}
-		if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
-			t.Fatalf("all-NULL MaxScanDocs=15000 got err=%v want ErrScanLimitExceeded", err)
+		if resLim, err := cpLim.Execute(context.Background()); err != nil || resLim.Stats.RowsExamined > totalRows {
+			t.Fatalf("all-NULL MaxScanDocs=15000 got err=%v rows=%+v want nil and <= %d", err, resLim.Stats.RowsExamined, totalRows)
+		}
+		// Below totalRows, MaxScanDocs still fails closed with ErrScanLimitExceeded.
+		tooTightOpts := qOpts
+		tooTightOpts.MaxScanDocs = totalRows - 1
+		cpTooTight, err := Compile(col, mgr, nullPlan, tooTightOpts)
+		if err != nil {
+			t.Fatalf("Compile tooTight: %v", err)
+		}
+		if _, err := cpTooTight.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("all-NULL MaxScanDocs=%d got err=%v want ErrScanLimitExceeded", tooTightOpts.MaxScanDocs, err)
 		}
 
 		// With sufficient budget, RowsExamined must include probe + main pass (>= 2*totalRows).
@@ -962,15 +973,26 @@ func TestRadixLeadKeyIntervalSample_SkewedPrefixRetriesHashSamplingBeforeFullPas
 		seen[k] = true
 	}
 
-	// Verify MaxScanDocs enforces cumulative probe + value-set + hash retry!
+	// With #2084's tight MaxScanDocs guard, enough budget for 1 full pass skips
+	// speculative sampling/retry and succeeds cleanly within totalRows.
 	limOpts := qOpts
-	limOpts.MaxScanDocs = int64(parts*rowsPerPart) + 10000 // enough for 1 full pass, not probe+vs+hash
+	limOpts.MaxScanDocs = int64(parts*rowsPerPart) + 10000
 	cpLim, err := Compile(col, mgr, plan, limOpts)
 	if err != nil {
 		t.Fatalf("Compile limited: %v", err)
 	}
-	if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
-		t.Fatalf("skewed retry MaxScanDocs got err=%v want ErrScanLimitExceeded", err)
+	if resLim, err := cpLim.Execute(context.Background()); err != nil || resLim.Stats.RowsExamined > int64(parts*rowsPerPart) {
+		t.Fatalf("skewed retry MaxScanDocs got err=%v rows=%d want nil and <= %d", err, resLim.Stats.RowsExamined, parts*rowsPerPart)
+	}
+	// Below totalRows, MaxScanDocs still fails closed with ErrScanLimitExceeded.
+	tooTightSkew := qOpts
+	tooTightSkew.MaxScanDocs = int64(parts*rowsPerPart) - 1
+	cpTightSkew, err := Compile(col, mgr, plan, tooTightSkew)
+	if err != nil {
+		t.Fatalf("Compile tight skew: %v", err)
+	}
+	if _, err := cpTightSkew.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+		t.Fatalf("skewed tight MaxScanDocs got err=%v want ErrScanLimitExceeded", err)
 	}
 }
 
@@ -1010,16 +1032,26 @@ func TestRadixLeadKeyIntervalSample_CumulativeMaxScanAcrossFullFallbackAndCaller
 			Limit: 10,
 		}
 
-		// MaxScanDocs=35,000 fits sampled passes (30,000) and full fallback (10,000)
-		// individually, but combined (40,000) must fail with ErrScanLimitExceeded!
+		// With #2084's tight MaxScanDocs guard, MaxScanDocs=35,000 >= totalRows=10,000
+		// skips speculative sampling passes and succeeds via a direct full pass.
 		limOpts := qOpts
 		limOpts.MaxScanDocs = 35000
 		cpLim, err := Compile(col, mgr, plan, limOpts)
 		if err != nil {
 			t.Fatalf("Compile limited: %v", err)
 		}
-		if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
-			t.Fatalf("full fallback MaxScanDocs=35000 got err=%v want ErrScanLimitExceeded", err)
+		if resLim, err := cpLim.Execute(context.Background()); err != nil || resLim.Stats.RowsExamined > totalRows {
+			t.Fatalf("full fallback MaxScanDocs=35000 got err=%v rows=%d want nil and <= %d", err, resLim.Stats.RowsExamined, totalRows)
+		}
+		// Below totalRows, MaxScanDocs still fails closed with ErrScanLimitExceeded.
+		tooTightFB := qOpts
+		tooTightFB.MaxScanDocs = totalRows - 1
+		cpTightFB, err := Compile(col, mgr, plan, tooTightFB)
+		if err != nil {
+			t.Fatalf("Compile tight fallback: %v", err)
+		}
+		if _, err := cpTightFB.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("full fallback tight MaxScanDocs got err=%v want ErrScanLimitExceeded", err)
 		}
 
 		// With MaxScanDocs=0, must succeed with exact 5 groups and cumulative 40,000 RowsExamined.
@@ -1265,6 +1297,133 @@ func TestRadixLeadKeyIntervalSample_BlockCacheDisabledSubprocess(t *testing.T) {
 	if res.Stats.RowsExamined != totalRows {
 		t.Fatalf("Uncached_LargePartOver65536: RowsExamined=%d want %d (single hash-sampled pass, no whole-part probe decode)", res.Stats.RowsExamined, totalRows)
 	}
+}
+
+func TestRadixLeadKeySample_Uint32SkippedAndTightMaxScanDirectFull(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("uint32_leading_key_skips_probe_with_cache_enabled", func(t *testing.T) {
+		opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		defer func() { _ = cleanupDB() }()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		colSpecJSON := `{
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "UID", "path": "UID", "value_type": "uint32", "nullable": false, "owner": "typed_column_part"},
+					{"name": "Tag", "path": "Tag", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+				]
+			}
+		}`
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+			t.Fatalf("unmarshal colOpts: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "uint32_lead",
+			Options: colOpts,
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("uint32_lead")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		// Build > 65,536 rows in 1 part so whole-part fallback would exceed maxProbeRows.
+		const totalRows = 70000
+		ids := make([][]byte, totalRows)
+		docs := make([][]byte, totalRows)
+		for i := 0; i < totalRows; i++ {
+			ids[i] = []byte(fmt.Sprintf("d-%06d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"UID":%d,"Tag":"t%03d"}`, i%5000, i%200))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "UID", Expr: Field("UID")},
+					{Name: "Tag", Expr: Field("Tag")},
+				},
+				Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+			},
+			Limit: 10,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if cp.shouldProbeRadixLeadingKey(ctx, "UID") {
+			t.Fatalf("expected shouldProbeRadixLeadingKey(UID) == false for UINT32 leading column")
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 10 {
+			t.Fatalf("rows=%d want 10", len(res.Rows))
+		}
+		if res.Stats.RowsExamined != totalRows {
+			t.Fatalf("RowsExamined=%d want %d (no UINT32 probe decode)", res.Stats.RowsExamined, totalRows)
+		}
+	})
+
+	t.Run("tight_max_scan_docs_uses_direct_full_pass", func(t *testing.T) {
+		const totalRows = 12000
+		col, mgr, cleanup := buildRadixLimitSampleCollection(t, 24, 1, 500, func(p, g, r, globalRow int) map[string]any {
+			return map[string]any{
+				"UserID":       int64(globalRow % 200),
+				"ClientIP":     int64(r % 16),
+				"CounterID":    int64(62),
+				"IsRefresh":    int64(r & 1),
+				"Metric":       float64(r),
+				"SearchPhrase": fmt.Sprintf("sp_%03d", globalRow%50),
+			}
+		})
+		defer cleanup()
+
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "UserID", Expr: Field("UserID")},
+					{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+				},
+				Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+			},
+			Limit: 10,
+		}
+		// With MaxScanDocs == totalRows, speculative sampling + retry would exceed
+		// MaxScanDocs; direct full pass completes cleanly within budget.
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			Workers:       2,
+			MaxScanDocs:   totalRows,
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute with tight MaxScanDocs=%d failed: %v", totalRows, err)
+		}
+		if len(res.Rows) != 10 {
+			t.Fatalf("rows=%d want 10", len(res.Rows))
+		}
+		if res.Stats.RowsExamined > totalRows {
+			t.Fatalf("RowsExamined=%d exceeds tight MaxScanDocs=%d", res.Stats.RowsExamined, totalRows)
+		}
+	})
 }
 
 func BenchmarkRadixGroupBy_UnorderedLimit10_ValueSetVsHash(b *testing.B) {

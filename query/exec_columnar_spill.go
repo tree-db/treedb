@@ -1102,6 +1102,12 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string, targetBy
 		p.spilled = true
 		s.spilledParts.Add(1)
 	}
+	if p.spillBuf == nil && s.spillWriterBufBytes > 0 &&
+		s.liveMemBytes.Load()-p.memBytes+int64(s.spillWriterBufBytes) <= targetBytes &&
+		s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+		p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+		p.spillBufBytes = int64(s.spillWriterBufBytes)
+	}
 	var written int64
 	for _, ch := range p.chunks {
 		if err := writeFramedChunkLocked(p, ch); err != nil {

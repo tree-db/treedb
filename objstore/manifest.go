@@ -1373,6 +1373,7 @@ func spoolImmutableCopyFromFile(ctx context.Context, opened *os.File, absPath st
 type SnapshotManifest struct {
 	SchemaVersion       int               `json:"schema_version"`
 	SnapshotID          string            `json:"snapshot_id"`
+	ParentSnapshotID    string            `json:"parent_snapshot_id,omitempty"`
 	CreatedAtUTC        string            `json:"created_at_utc"`
 	MetaFile            string            `json:"meta_file"`
 	MetaSHA256          string            `json:"meta_sha256"`
@@ -1397,6 +1398,12 @@ type PublishOptions struct {
 	// SnapshotID overrides the generated snapshot identifier. When empty, a
 	// deterministic UTC timestamp + metadata-hash suffix is generated.
 	SnapshotID string
+	// ParentSnapshotID optionally records the immediately preceding committed
+	// snapshot identifier observed on the authoritative pointer manifest before
+	// staging. GarbageCollectRemote prioritizes snapshots reachable along the
+	// live/rollback ParentSnapshotID ancestry chain ahead of unlinked or
+	// abandoned manifests when filling KeepRecentSnapshots slots.
+	ParentSnapshotID string
 	// BlockSize records the recommended Range block size in the manifest.
 	// Defaults to DefaultBlockSize (128 KiB).
 	BlockSize int64
@@ -1418,6 +1425,12 @@ type PublishOptions struct {
 	// immutable copies of local segment and column asset files for streaming
 	// upload. When empty, os.TempDir() is used.
 	TempDir string
+	// StagedSourceIdentities optionally carries verified source-file identities
+	// produced by StageSnapshotDir (via StageDirOptions.OnSourceIdentities).
+	// When bound to localDir and matching the unmodified staged file,
+	// StageIncrementalSnapshot uses the source file's os.SameFile identity for
+	// O(delta) RemoteObjectRef reuse across staged copies.
+	StagedSourceIdentities *StagedSourceIdentities
 	// PartitionID optionally records the partition identifier for consensus-backed
 	// snapshots. Omitted from JSON when empty.
 	PartitionID string
@@ -2487,6 +2500,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err := validateSnapshotID(snapID); err != nil {
 		return nil, err
 	}
+	parentSnapID := strings.TrimSpace(opts.ParentSnapshotID)
+	if parentSnapID != "" {
+		if err := validateSnapshotID(parentSnapID); err != nil {
+			return nil, fmt.Errorf("objstore: invalid parent_snapshot_id: %w", err)
+		}
+		if parentSnapID == snapID {
+			return nil, fmt.Errorf("objstore: parent_snapshot_id %q cannot equal snapshot_id", parentSnapID)
+		}
+	}
 
 	var expectedMu sync.Mutex
 	checkExpected := func(rel string, n int64, sha string) error {
@@ -2497,6 +2519,26 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		err := expected.check(rel, n, sha)
 		expectedMu.Unlock()
 		return err
+	}
+
+	validStagedIDs := opts.StagedSourceIdentities != nil &&
+		opts.StagedSourceIdentities.stageDirInfo != nil &&
+		srcDirInfo != nil &&
+		os.SameFile(opts.StagedSourceIdentities.stageDirInfo, srcDirInfo)
+	resolveIdentity := func(relSlash string, stagedInfo fs.FileInfo) fs.FileInfo {
+		if !validStagedIDs || stagedInfo == nil {
+			return stagedInfo
+		}
+		id, ok := opts.StagedSourceIdentities.files[relSlash]
+		if !ok || id.src == nil || id.staged == nil {
+			return stagedInfo
+		}
+		if os.SameFile(id.staged, stagedInfo) &&
+			id.staged.Size() == stagedInfo.Size() &&
+			id.staged.ModTime().Equal(stagedInfo.ModTime()) {
+			return id.src
+		}
+		return stagedInfo
 	}
 
 	uploadOne := func(workCtx context.Context, wf walkedFile, prevRef RemoteObjectRef, hasPrev bool) (RemoteObjectRef, error) {
@@ -2513,11 +2555,12 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err != nil {
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
 		}
+		matchInfo := resolveIdentity(wf.relSlash, info)
 		// O(delta) fast path: unchanged immutable segment/asset matches prev
 		// path + exact byte length + file identity -> reuse prev ref with 0
 		// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
 		// object-key network calls.
-		if hasPrev && remoteObjectRefMatchesLocal(prevRef, info) {
+		if hasPrev && remoteObjectRefMatchesLocal(prevRef, matchInfo) {
 			canReuse := true
 			if opts.VerifyPriorObjects {
 				fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
@@ -2774,8 +2817,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				ETag:      etag,
 			}
 			if stableRef {
-				ref.ModTimeUnixNano = stableInfo.ModTime().UnixNano()
-				ref.localInfo = stableInfo
+				refInfo := resolveIdentity(wf.relSlash, stableInfo)
+				ref.ModTimeUnixNano = refInfo.ModTime().UnixNano()
+				ref.localInfo = refInfo
 			}
 			return ref, nil
 		}
@@ -2886,8 +2930,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			ETag:      etag,
 		}
 		if stableRef {
-			ref.ModTimeUnixNano = info.ModTime().UnixNano()
-			ref.localInfo = info
+			refInfo := resolveIdentity(wf.relSlash, info)
+			ref.ModTimeUnixNano = refInfo.ModTime().UnixNano()
+			ref.localInfo = refInfo
 		}
 		return ref, nil
 	}
@@ -3094,6 +3139,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	manifest := &SnapshotManifest{
 		SchemaVersion:      SnapshotManifestSchemaVersion,
 		SnapshotID:         snapID,
+		ParentSnapshotID:   parentSnapID,
 		CreatedAtUTC:       nowUTC.Format(time.RFC3339),
 		MetaFile:           metaRelKey,
 		MetaSHA256:         metaSHA,
@@ -3753,11 +3799,22 @@ func hasEmbeddedMethod(t reflect.Type, ifaceType reflect.Type, seen map[reflect.
 	return false
 }
 
-// canReadAuthoritativeWithETag reports whether b supports a route-safe
-// authoritative bytes+ETag read.
+// AuthoritativeETagCapabilityBackend may be implemented by transparent
+// wrappers (such as objstore/meter) that expose routed ETag methods whose
+// runtime support depends on their wrapped backend.
+type AuthoritativeETagCapabilityBackend interface {
+	SupportsAuthoritativeETagReads() bool
+}
+
+// canReadAuthoritativeWithETag reports whether b itself supports a route-safe
+// authoritative bytes+ETag read, matching the exact dispatch of
+// readAuthoritativeBytesWithETag on b.
 func canReadAuthoritativeWithETag(b Backend) bool {
 	if b == nil {
 		return false
+	}
+	if capCheck, ok := b.(AuthoritativeETagCapabilityBackend); ok {
+		return capCheck.SupportsAuthoritativeETagReads()
 	}
 	if _, ok := b.(RoutedGetWithETagBackend); ok {
 		return true
@@ -3897,6 +3954,14 @@ func validateManifest(m *SnapshotManifest) error {
 	}
 	if err := validateSnapshotID(m.SnapshotID); err != nil {
 		return fmt.Errorf("objstore: manifest %w", err)
+	}
+	if m.ParentSnapshotID != "" {
+		if err := validateSnapshotID(m.ParentSnapshotID); err != nil {
+			return fmt.Errorf("objstore: manifest parent %w", err)
+		}
+		if m.ParentSnapshotID == m.SnapshotID {
+			return fmt.Errorf("objstore: manifest parent_snapshot_id %q cannot equal snapshot_id", m.ParentSnapshotID)
+		}
 	}
 	if _, err := validateSafeRelPath(m.MetaFile); err != nil {
 		return fmt.Errorf("objstore: invalid manifest meta_file: %w", err)

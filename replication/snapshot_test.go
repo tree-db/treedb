@@ -886,3 +886,106 @@ func TestExportSnapshotCutRejectsReplacedDBDirAtSamePath(t *testing.T) {
 		t.Fatalf("expected 0 uploaded objects on rejected DB directory mismatch, got %v", page.Objects)
 	}
 }
+
+type transparentHideConditionalBackend struct {
+	inner objstore.Backend
+}
+
+func (w *transparentHideConditionalBackend) UnwrapTransparentBackend() objstore.Backend {
+	return w.inner
+}
+func (w *transparentHideConditionalBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *transparentHideConditionalBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *transparentHideConditionalBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *transparentHideConditionalBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+
+func TestExportSnapshotCut_TransparentWrapperHidingConditionalFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcDB, err := treedb.Open(treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = srcDB.Close() }()
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	wm1 := replication.Watermark{PartitionID: "p-hide-cond", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm1,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply(wm1): %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	prefix := "p-hide-cond"
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, mem, prefix, wm1, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-seed"},
+		Applier:     applier,
+	}); err != nil {
+		t.Fatalf("seed ExportSnapshotCut: %v", err)
+	}
+	beforePtr, err := mem.Get(ctx, prefix+"/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("Get seed pointer: %v", err)
+	}
+	beforePage, err := mem.List(ctx, "", "", 0)
+	if err != nil {
+		t.Fatalf("List before: %v", err)
+	}
+
+	wm2 := replication.Watermark{PartitionID: "p-hide-cond", Epoch: 1, Term: 1, Index: 2}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm2,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k2"), []byte("v2"))
+	}); err != nil {
+		t.Fatalf("Apply(wm2): %v", err)
+	}
+
+	hidden := &transparentHideConditionalBackend{inner: mem}
+	if objstore.SupportsConditional(hidden) {
+		t.Fatalf("expected SupportsConditional(hidden) == false")
+	}
+	if !objstore.SupportsConditionalThroughTransparent(hidden) {
+		t.Fatalf("expected SupportsConditionalThroughTransparent(hidden) == true")
+	}
+	// Even with empty ExpectedETag, ExportSnapshotCut must fail closed before
+	// staging when a transparent wrapper hides ConditionalBackend over a
+	// conditional store.
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, hidden, prefix, wm2, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-hidden-should-fail"},
+		Applier:     applier,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ExportSnapshotCut(hidden conditional) err=%v, want errors.ErrUnsupported", err)
+	}
+
+	afterPtr, err := mem.Get(ctx, prefix+"/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("Get after pointer: %v", err)
+	}
+	if string(afterPtr) != string(beforePtr) {
+		t.Fatalf("pointer manifest changed after failed ExportSnapshotCut")
+	}
+	afterPage, err := mem.List(ctx, "", "", 0)
+	if err != nil {
+		t.Fatalf("List after: %v", err)
+	}
+	if len(afterPage.Objects) != len(beforePage.Objects) {
+		t.Fatalf("expected 0 newly staged objects on fail-closed ExportSnapshotCut, before=%d after=%d", len(beforePage.Objects), len(afterPage.Objects))
+	}
+}

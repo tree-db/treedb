@@ -219,6 +219,49 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 	return lastPrimary, nil
 }
 
+func unwrapAuthoritativeLeaf(b Backend) (Backend, error) {
+	if b == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	cur := b
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return nil, errors.New("objstore: failover primary backend is nil")
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return nil, errors.New("objstore: failover backend cycle detected")
+			}
+			seenFailover[fb] = struct{}{}
+			cur = fb.primary
+			transparentDepth = 0
+			continue
+		}
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return nil, errors.New("objstore: backend unwrap depth exceeded")
+			}
+			inner := uw.UnwrapTransparentBackend()
+			if inner == nil {
+				return nil, errors.New("objstore: backend is nil")
+			}
+			transparentDepth++
+			cur = inner
+			continue
+		}
+		break
+	}
+	if cur == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	return cur, nil
+}
+
 // SupportsConditional reports whether backend's authoritative write target
 // implements ConditionalBackend (unwrapping FailoverBackend wrappers).
 func SupportsConditional(backend Backend) bool {
@@ -228,6 +271,97 @@ func SupportsConditional(backend Backend) bool {
 	}
 	_, ok := auth.(ConditionalBackend)
 	return ok
+}
+
+// SupportsConditionalThroughTransparent reports whether backend or any
+// underlying non-failover layer reachable through transparent wrappers and
+// FailoverBackend primaries implements ConditionalBackend.
+func SupportsConditionalThroughTransparent(backend Backend) bool {
+	if backend == nil {
+		return false
+	}
+	cur := backend
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for cur != nil {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return false
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return false
+			}
+			seenFailover[fb] = struct{}{}
+			cur = fb.primary
+			transparentDepth = 0
+			continue
+		}
+		if _, ok := cur.(ConditionalBackend); ok {
+			return true
+		}
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return false
+			}
+			inner := uw.UnwrapTransparentBackend()
+			if inner == nil {
+				return false
+			}
+			transparentDepth++
+			cur = inner
+			continue
+		}
+		break
+	}
+	return false
+}
+
+// SupportsAuthoritativeETagReads reports whether backend's authoritative
+// backend (the exact backend used by ReadAuthoritativeWithETag) exposes a
+// routing-safe ETag read capability.
+func SupportsAuthoritativeETagReads(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	return canReadAuthoritativeWithETag(auth)
+}
+
+// SupportsFencedGC reports whether backend supports CAS-fenced
+// GarbageCollectRemote (ListBackend, DeleteBackend, ConditionalBackend, and
+// routing-safe ETag reads on the authoritative backend).
+func SupportsFencedGC(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	if _, ok := auth.(ListBackend); !ok {
+		return false
+	}
+	if _, ok := auth.(DeleteBackend); !ok {
+		return false
+	}
+	if _, ok := auth.(ConditionalBackend); !ok {
+		return false
+	}
+	return canReadAuthoritativeWithETag(auth)
+}
+
+// ReadAuthoritativeWithETag reads key and its ETag from backend's authoritative
+// primary (never falling over to a FailoverBackend mirror and never invoking a
+// promoted unrouted GetWithETag method on an opaque wrapper).
+func ReadAuthoritativeWithETag(ctx context.Context, backend Backend, key string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return nil, "", err
+	}
+	return readAuthoritativeBytesWithETag(ctx, auth, nil, key, -1)
 }
 
 func canonicalizeGCPrefix(prefix string) (string, error) {
@@ -427,6 +561,9 @@ func verifyLiveMatchesSnapshotManifest(live, snap *SnapshotManifest) error {
 	}
 	if live.SnapshotID != snap.SnapshotID {
 		return fmt.Errorf("snapshot_id mismatch: live=%q snapshot=%q", live.SnapshotID, snap.SnapshotID)
+	}
+	if live.ParentSnapshotID != snap.ParentSnapshotID {
+		return fmt.Errorf("parent_snapshot_id mismatch: live=%q snapshot=%q", live.ParentSnapshotID, snap.ParentSnapshotID)
 	}
 	if live.MetaFile != snap.MetaFile {
 		return fmt.Errorf("meta_file mismatch: live=%q snapshot=%q", live.MetaFile, snap.MetaFile)
@@ -838,8 +975,63 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	for id := range pinnedSet {
 		retainedIDs[id] = struct{}{}
 	}
-	for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
-		retainedIDs[validSnaps[i].snapID] = struct{}{}
+
+	validSnapByID := make(map[string]snapshotRecord, len(validSnaps))
+	for _, snap := range validSnaps {
+		validSnapByID[snap.snapID] = snap
+	}
+
+	// Only enter ParentSnapshotID chain mode when liveManifest itself declares
+	// a parent. Rollback pointer protection stays strictly additive to
+	// KeepRecentSnapshots (just like PinnedSnapshotIDs).
+	if strings.TrimSpace(liveManifest.ParentSnapshotID) != "" {
+		liveChainOrder := make([]string, 0, len(validSnaps))
+		liveChainSet := make(map[string]struct{}, len(validSnaps))
+		cur := &liveManifest
+		for cur != nil {
+			if cur.SnapshotID != "" {
+				if _, seen := liveChainSet[cur.SnapshotID]; seen {
+					break
+				}
+				liveChainSet[cur.SnapshotID] = struct{}{}
+				liveChainOrder = append(liveChainOrder, cur.SnapshotID)
+			}
+			parentID := strings.TrimSpace(cur.ParentSnapshotID)
+			if parentID == "" {
+				break
+			}
+			parentRec, ok := validSnapByID[parentID]
+			if !ok {
+				break
+			}
+			cur = parentRec.manifest
+		}
+
+		kept := 0
+		for _, id := range liveChainOrder {
+			if kept >= keepRecent {
+				break
+			}
+			if _, exists := validSnapByID[id]; !exists {
+				continue
+			}
+			retainedIDs[id] = struct{}{}
+			kept++
+		}
+		for _, snap := range validSnaps {
+			if kept >= keepRecent {
+				break
+			}
+			if _, inChain := liveChainSet[snap.snapID]; inChain {
+				continue
+			}
+			retainedIDs[snap.snapID] = struct{}{}
+			kept++
+		}
+	} else {
+		for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
+			retainedIDs[validSnaps[i].snapID] = struct{}{}
+		}
 	}
 	if opts.MinRetentionAge > 0 {
 		for _, snap := range validSnaps {

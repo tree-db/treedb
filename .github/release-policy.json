@@ -871,6 +871,7 @@
     "treedb.dev/internal/ycsbevidence": 1,
     "treedb.dev/internal/zipper": 1,
     "treedb.dev/objstore": 1,
+    "treedb.dev/objstore/backup": 1,
     "treedb.dev/objstore/meter": 1,
     "treedb.dev/protocol/documentservice": 1,
     "treedb.dev/protocol/mongo_gateway": 1,

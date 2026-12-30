@@ -356,6 +356,31 @@ func TestLoadCollectionRowsByIDs_SortedCursorAndParallel4096Parity(t *testing.T)
 		}
 		tbl.releaseOwnedSlab()
 		tbl.releaseOwnedIDChunks()
+
+		// Case C: 0-hit parallel lookup (all 4096 IDs missing) must refund
+		// retainedSlabCharge and pooled slab so zeroBudget.used == 0.
+		missIDs := make([][]byte, 4096)
+		for i := range missIDs {
+			idBytes, encOK := encodePKQueryValueForSeek(pkCol, query.Int64Value(int64(200000+i)))
+			if !encOK {
+				t.Fatalf("encodePKQueryValueForSeek(%d) failed", 200000+i)
+			}
+			missIDs[i] = bytes.Clone(idBytes)
+		}
+		zeroBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 16 << 20})
+		sortedBatchParallelBatches.Store(0)
+		missTbl, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, table, "a", missIDs, zeroBudget, false)
+		if err != nil {
+			t.Fatalf("0-hit b=4096 parallel lookup: %v", err)
+		}
+		if sortedBatchParallelBatches.Load() == 0 || len(missTbl.rows) != 0 {
+			t.Fatalf("0-hit lookup batches=%d rows=%d, want >0 batches and 0 rows", sortedBatchParallelBatches.Load(), len(missTbl.rows))
+		}
+		if zeroBudget.used != 0 {
+			t.Fatalf("expected zeroBudget.used==0 after 0-hit b=4096 parallel lookup, got %d", zeroBudget.used)
+		}
+		missTbl.releaseOwnedSlab()
+		missTbl.releaseOwnedIDChunks()
 	})
 }
 

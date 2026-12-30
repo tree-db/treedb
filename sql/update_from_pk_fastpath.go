@@ -2158,18 +2158,18 @@ func loadCollectionRowsByIDsParallel(
 
 	succeeded := false
 	defer func() {
+		if retainedSlabCharge > 0 {
+			budget.releaseBytes(retainedSlabCharge)
+		}
+		if rowSlabHandle != nil {
+			putPooledValuesSlab(rowSlabHandle)
+		}
 		if !succeeded {
 			for w := 0; w < workers; w++ {
 				if len(partIDChunks[w]) > 0 {
 					putPooledIDChunks(partIDChunks[w])
 					partIDChunks[w] = nil
 				}
-			}
-			if retainedSlabCharge > 0 {
-				budget.releaseBytes(retainedSlabCharge)
-			}
-			if rowSlabHandle != nil {
-				putPooledValuesSlab(rowSlabHandle)
 			}
 			tbl.releaseOwnedSlab()
 			tbl.releaseOwnedIDChunks()

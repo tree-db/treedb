@@ -404,7 +404,7 @@ type NativeJSONTxn struct {
 	bumpLogicalInstallSeq             func(installed bool)
 	releaseLogicalInstallFence        func()
 	afterCommitNativeFallback         func(logicalInstalled bool)
-	fromMVCCTransaction               bool
+	fromMVCCManager                   *CollectionManager
 }
 
 const (
@@ -3106,12 +3106,35 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	st.committing = native
 	st.commitNativeAttempted = true
 	st.commitNativeLogicalInstalled = false
-	var nonTxnCM *CollectionManager
-	if !t.fromMVCCTransaction && t.db != nil {
-		if mgr, ok := nativeDBToCollectionManager.Load(t.db); ok {
-			nonTxnCM = mgr.(*CollectionManager)
-			nonTxnCM.beginNonTxnPrimaryWrite()
-			defer nonTxnCM.endNonTxnPrimaryWrite()
+	if t.db != nil {
+		if coord := collectionDBSchemaCoordinatorForDB(t.db); coord != nil {
+			if mgrsPtr := coord.nativeManagers.Load(); mgrsPtr != nil {
+				mgrs := *mgrsPtr
+				origin := t.fromMVCCManager
+				if len(mgrs) == 1 {
+					if only := mgrs[0]; only != origin {
+						only.beginNonTxnPrimaryWrite()
+						defer only.endNonTxnPrimaryWrite()
+					}
+				} else if len(mgrs) > 1 {
+					anyBumped := false
+					for _, cm := range mgrs {
+						if cm != origin {
+							cm.beginNonTxnPrimaryWrite()
+							anyBumped = true
+						}
+					}
+					if anyBumped {
+						defer func() {
+							for _, cm := range mgrs {
+								if cm != origin {
+									cm.endNonTxnPrimaryWrite()
+								}
+							}
+						}()
+					}
+				}
+			}
 		}
 	}
 	result, err := t.core.CommitNative(native, intent, sync)
@@ -3755,7 +3778,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.bumpLogicalInstallSeq = nil
 	t.releaseLogicalInstallFence = nil
 	t.afterCommitNativeFallback = nil
-	t.fromMVCCTransaction = false
+	t.fromMVCCManager = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
 	if cap(t.updatePayloadBuf) > 256<<10 {

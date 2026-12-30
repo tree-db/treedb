@@ -91,8 +91,7 @@ type txnRebaseCounters struct {
 }
 
 var (
-	txnManagerRebaseCounters    sync.Map // *CollectionManager -> *txnRebaseCounters
-	nativeDBToCollectionManager sync.Map // *backenddb.DB -> *CollectionManager
+	txnManagerRebaseCounters sync.Map // *CollectionManager -> *txnRebaseCounters
 
 	// Diagnostic counters for commitNativeLocked Step 3 live-read fast paths.
 	txnCommitLiveReadsSkipped   atomic.Uint64
@@ -669,7 +668,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			completed := true
 			remainingCols := len(s.keyVerByCol)
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				remaining := budget - examined
 				if remaining <= 0 {
 					completed = false
@@ -915,7 +914,7 @@ func (cs *txnCommitShardTable) reset() {
 			s.freeKeyVerSlots = nil
 		} else {
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				if len(s.freeColMaps) >= txnMaxFreeColMaps {
 					break
 				}
@@ -3645,33 +3644,33 @@ var txnHotScratchPool = sync.Pool{
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu                    sync.Mutex
-	borrowedMatMu         sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
-	manager               *CollectionManager
-	startSeq              uint64
-	snapNonTxnCleanToken  uint64 // encodeSnapNonTxnCleanToken(begin, end, captured); 0 means unknown or dirty
-	elrDepTicket          uint64
-	rebaseSetSeq          uint64
-	snap                  *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture         backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	borrowedMatCapture    backenddb.NativeSemanticCapture
-	colInline             [2]*txnCollectionState
-	collections           map[string]*txnCollectionState
-	stagedWriteHints      map[string]int
-	rowLocks              map[txnKeyID]RowLockMode
-	rowLockCounts         map[string]int
-	borrowedMatInlineBuf  [2]*StoredDocumentJSONMaterializer
-	borrowedMaterializers []*StoredDocumentJSONMaterializer
-	hotScratch            *txnHotScratch
-	docCloneSlab          []byte
-	rowLockKeyScratch     *txnRowLockKeyScratch
-	docCloneSlabOff       uint32
-	rowLockKeyOff         uint32
-	cold                  *txnColdState
-	rowLockTable          *txnRowLockTable
-	commitState           *txnCommitShardTable
-	inFlightSlot          txnInFlightSlot
-	opts                  TransactionOptions
+	mu                     sync.Mutex
+	borrowedMatMu          sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
+	manager                *CollectionManager
+	startSeq               uint64
+	snapNonTxnCleanToken   uint64 // encodeSnapNonTxnCleanToken(begin, end, captured); 0 means unknown or dirty
+	elrDepTicket           uint64
+	rebaseSetSeq           uint64
+	snap                   *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture          backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	borrowedMatCapture     backenddb.NativeSemanticCapture
+	colInline              [2]*txnCollectionState
+	collections            map[string]*txnCollectionState
+	stagedWriteHints       map[string]int
+	rowLocks               map[txnKeyID]RowLockMode
+	rowLockCounts          map[string]int
+	borrowedMatInlineBuf   [2]*StoredDocumentJSONMaterializer
+	borrowedMaterializers  []*StoredDocumentJSONMaterializer
+	hotScratch             *txnHotScratch
+	docCloneSlab           []byte
+	rowLockKeyScratch      *txnRowLockKeyScratch
+	docCloneSlabOff        uint32
+	rowLockKeyOff          uint32
+	cold                   *txnColdState
+	rowLockTable           *txnRowLockTable
+	commitState            *txnCommitShardTable
+	inFlightSlot           txnInFlightSlot
+	opts                   TransactionOptions
 	colInlineCount         uint8
 	hasRowLocks            bool
 	rowLocksPoolTier       uint8
@@ -10877,7 +10876,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return false, err
 	}
-	ntx.fromMVCCTransaction = true
+	ntx.fromMVCCManager = m
 	if tx.cold != nil && tx.cold.testWrapNativeCore != nil {
 		ntx.core = tx.cold.testWrapNativeCore(ntx.core)
 	}

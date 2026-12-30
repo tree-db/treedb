@@ -3153,7 +3153,9 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 				}
-				nativeDBToCollectionManager.Store(database, manager)
+				if coord := collectionDBSchemaCoordinatorForDB(database); coord != nil {
+					coord.registerNativeManager(manager)
+				}
 				return manager
 			}
 			err = nativeErr
@@ -3251,7 +3253,9 @@ func (m *CollectionManager) closeManagerOwned() error {
 	m.closeTxnRowLocks()
 	txnManagerRebaseCounters.Delete(m)
 	if m.nativeJSON != nil && m.nativeJSON.db != nil {
-		nativeDBToCollectionManager.CompareAndDelete(m.nativeJSON.db, m)
+		if coord := collectionDBSchemaCoordinatorForDB(m.nativeJSON.db); coord != nil {
+			coord.unregisterNativeManager(m)
+		}
 	}
 	m.closeChangeStreams()
 	m.StopTTLSweeper()

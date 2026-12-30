@@ -389,6 +389,164 @@ func TestCommitNativeLocked_ChangeStreamOldDocPreservedOnFastPathRebase(t *testi
 	}
 }
 
+func TestNonTxnWriteDuringOpenTxn_RaftSourceAndMultiManager(t *testing.T) {
+	ctx := context.Background()
+	pubDB, mgr1, col1 := openTxnELRTestDBAt(t, t.TempDir(), "multi_mgr", true)
+	backend, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	if _, err := col1.Insert([]byte("B"), []byte(`{"balance":10}`)); err != nil {
+		t.Fatalf("seed B: %v", err)
+	}
+
+	// (a) Calling OpenCollectionForRaftSourceV1 must NOT overwrite/blind mgr1's
+	// non-txn primary write seqlock registration.
+	t.Run("raft_source_does_not_blind_primary_manager", func(t *testing.T) {
+		raftCol, err := OpenCollectionForRaftSourceV1(backend, "multi_mgr")
+		if err != nil {
+			t.Fatalf("OpenCollectionForRaftSourceV1: %v", err)
+		}
+		if raftCol == nil {
+			t.Fatalf("OpenCollectionForRaftSourceV1 returned nil collection")
+		}
+		tx, err := mgr1.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead, TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("mgr1 BeginTransaction: %v", err)
+		}
+		if _, found, err := tx.GetInto("multi_mgr", []byte("B"), nil); err != nil || !found {
+			_ = tx.Abort()
+			t.Fatalf("tx.GetInto B: found=%v err=%v", found, err)
+		}
+		if ok, err := tx.Replace("multi_mgr", []byte("B"), []byte(`{"balance":11}`)); err != nil || !ok {
+			_ = tx.Abort()
+			t.Fatalf("tx.Replace B: ok=%v err=%v", ok, err)
+		}
+		if ok, err := col1.Replace([]byte("B"), []byte(`{"balance":55}`)); err != nil || !ok {
+			_ = tx.Abort()
+			t.Fatalf("col1.Replace B: ok=%v err=%v", ok, err)
+		}
+		resetCommitLiveReadCounters()
+		err = tx.Commit(ctx)
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("Commit err=%v, want ErrTxnConflict", err)
+		}
+		if got := txnCommitLiveReadsPerformed.Load(); got == 0 {
+			t.Fatalf("expected non-txn seqlock fallback live read after OpenCollectionForRaftSourceV1, got 0")
+		}
+	})
+
+	// (b) A 2nd CollectionManager on the same DB committing an MVCC Transaction
+	// only updates its own txnCommitShards, so it must bump mgr1's non-txn seqlock.
+	t.Run("second_manager_mvcc_commit_caught_by_mgr1", func(t *testing.T) {
+		mgr2 := NewCollectionManager(backend)
+		t.Cleanup(func() {
+			if cerr := mgr2.Close(); cerr != nil {
+				t.Errorf("close mgr2: %v", cerr)
+			}
+		})
+		tx1, err := mgr1.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead, TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("mgr1 BeginTransaction: %v", err)
+		}
+		if _, found, err := tx1.GetInto("multi_mgr", []byte("B"), nil); err != nil || !found {
+			_ = tx1.Abort()
+			t.Fatalf("tx1.GetInto B: found=%v err=%v", found, err)
+		}
+		if ok, err := tx1.Replace("multi_mgr", []byte("B"), []byte(`{"balance":56}`)); err != nil || !ok {
+			_ = tx1.Abort()
+			t.Fatalf("tx1.Replace B: ok=%v err=%v", ok, err)
+		}
+
+		tx2, err := mgr2.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("mgr2 BeginTransaction: %v", err)
+		}
+		if ok, err := tx2.Replace("multi_mgr", []byte("B"), []byte(`{"balance":99}`)); err != nil || !ok {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatalf("tx2.Replace B: ok=%v err=%v", ok, err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("tx2.Commit: %v", err)
+		}
+
+		resetCommitLiveReadCounters()
+		err = tx1.Commit(ctx)
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("tx1 Commit err=%v, want ErrTxnConflict after mgr2 MVCC commit", err)
+		}
+		if got := txnCommitLiveReadsPerformed.Load(); got == 0 {
+			t.Fatalf("expected non-txn seqlock fallback live read after mgr2 MVCC commit, got 0")
+		}
+		if got := mustGetRebaseBalance(t, col1, "B"); got != 99 {
+			t.Fatalf("B balance=%d, want 99", got)
+		}
+	})
+}
+
+func TestRollbackToSavepoint_RestoresSnapNonTxnWhenNotExistedInSnap(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		existedInSnap bool
+		stagedCreated bool
+		hasWrites     bool
+	}{
+		{name: "not_existed_in_snap", existedInSnap: false, stagedCreated: true},
+		{name: "zero_snap_native_incarnation", existedInSnap: true, hasWrites: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "sp_anchor", true)
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			defer func() { _ = tx.Abort() }()
+
+			tx.mu.Lock()
+			st := getTxnCollectionState()
+			st.name = "phantom_col"
+			st.existedInSnap = tc.existedInSnap
+			st.stagedCreated = tc.stagedCreated
+			st.hasWrites = tc.hasWrites
+			st.nativeIncarnation = 0
+			wantToken := encodeSnapNonTxnCleanToken(11, 11, true)
+			st.snapNonTxnCleanToken = wantToken
+			st.snapNonTxnDocGen = 7
+			st.snapNonTxnDocGenSet = true
+			tx.setColLocked("phantom_col", st)
+			tx.mu.Unlock()
+
+			if err := tx.Savepoint("sp1"); err != nil {
+				t.Fatalf("Savepoint: %v", err)
+			}
+
+			tx.mu.Lock()
+			st.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(29, 30, false)
+			st.snapNonTxnDocGen = 42
+			st.snapNonTxnDocGenSet = false
+			tx.mu.Unlock()
+
+			if err := tx.RollbackToSavepoint("sp1"); err != nil {
+				t.Fatalf("RollbackToSavepoint: %v", err)
+			}
+
+			tx.mu.Lock()
+			got := tx.lookupColLocked("phantom_col")
+			tx.mu.Unlock()
+			if got == nil {
+				t.Fatalf("expected phantom_col state after rollback")
+			}
+			if got.snapNonTxnCleanToken != wantToken || got.snapNonTxnDocGen != 7 || !got.snapNonTxnDocGenSet {
+				t.Fatalf("snapNonTxn not restored for %s: token=%d (want %d) docGen=%d docGenSet=%v",
+					tc.name, got.snapNonTxnCleanToken, wantToken, got.snapNonTxnDocGen, got.snapNonTxnDocGenSet)
+			}
+		})
+	}
+}
+
 func BenchmarkTxnCommitNative_Uncontended256(b *testing.B) {
 	benchmarkTxnCommitNativeUncontended(b, 256)
 }

@@ -6130,5 +6130,59 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if retID != 1 {
 			t.Fatalf("control UPDATE RETURNING id = %d, want 1", retID)
 		}
+
+		// 6. Autoreview 6556885380 regressions:
+		//    - Row-dependent inner/outer paths on BSON DateTime wrapper extraction.
+		//    - Correlated LATERAL literal BSON wrapper extraction.
+		//    - Bracket-shaped literal key `[0]` holding BSON DateTime (`$.[0].$date`).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_wrap_dyn",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_wrap_dyn: %v", err)
+		}
+		bwdCol, _ := mgr.OpenCollection("ar_bson_wrap_dyn")
+		wantDateISO := time.UnixMilli(dtMs).UTC().Format(time.RFC3339Nano)
+		rawDyn, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "when", Value: bson.DateTime(dtMs)},
+			{Key: "[0]", Value: bson.DateTime(dtMs)},
+			{Key: "inner_p", Value: "$.when"},
+			{Key: "outer_p", Value: "$.$date"},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_wrap_dyn: %v", err)
+		}
+		if _, err := bwdCol.Insert([]byte("w1"), rawDyn); err != nil {
+			t.Fatalf("insert ar_bson_wrap_dyn: %v", err)
+		}
+		var dynInner, dynOuter, bracketDate, latDate string
+		if err := db.QueryRow(`
+			SELECT
+				JSON_EXTRACT(JSON_EXTRACT(_doc, inner_p), '$.$date'),
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), outer_p),
+				JSON_EXTRACT(_doc, '$.[0].$date')
+			FROM ar_bson_wrap_dyn
+		`).Scan(&dynInner, &dynOuter, &bracketDate); err != nil {
+			t.Fatalf("dynamic inner/outer and bracket key BSON wrapper extraction: %v", err)
+		}
+		if dynInner != wantDateISO || dynOuter != wantDateISO || bracketDate != wantDateISO {
+			t.Fatalf("BSON wrapper extraction got (dynInner=%q, dynOuter=%q, bracket=%q), want %q",
+				dynInner, dynOuter, bracketDate, wantDateISO)
+		}
+		if err := db.QueryRow(`
+			SELECT lat.d
+			FROM ar_bson_wrap_dyn AS s
+			CROSS JOIN LATERAL (
+				SELECT JSON_EXTRACT(JSON_EXTRACT(s._doc, '$.when'), '$.$date') AS d
+			) AS lat
+		`).Scan(&latDate); err != nil {
+			t.Fatalf("correlated LATERAL BSON wrapper extraction: %v", err)
+		}
+		if latDate != wantDateISO {
+			t.Fatalf("correlated LATERAL BSON wrapper extraction got %q, want %q", latDate, wantDateISO)
+		}
 	})
 }

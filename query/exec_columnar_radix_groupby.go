@@ -1246,12 +1246,86 @@ func evalRadixExtractBytes(field extractFieldKind, b []byte) (int64, bool) {
 	return 0, true
 }
 
-func evalRadixExtractInt64(field extractFieldKind, sec int64) (int64, bool) {
+func isRadixFastInt64ExtractField(field extractFieldKind) bool {
+	switch field {
+	case extractFieldSecond, extractFieldMinute, extractFieldHour, extractFieldDOW, extractFieldISODOW:
+		return true
+	default:
+		return false
+	}
+}
+
+// evalRadixFastInt64Extract evaluates second/minute/hour/dow/isodow directly
+// with Euclidean integer arithmetic for Unix timestamps inside
+// [radixDateTruncMinUnix, radixDateTruncMaxUnix], matching time.Unix(sec, 0).UTC()
+// identically (including negative pre-1970 timestamps) and falling back cleanly
+// outside that range.
+func evalRadixFastInt64Extract(field extractFieldKind, sec int64) int64 {
+	if sec < radixDateTruncMinUnix || sec > radixDateTruncMaxUnix {
+		v, _ := evalRadixExtractInt64Slow(field, sec)
+		return v
+	}
+	switch field {
+	case extractFieldSecond:
+		rem := sec % 60
+		if rem < 0 {
+			rem += 60
+		}
+		return rem
+	case extractFieldMinute:
+		rem := sec % 3600
+		if rem < 0 {
+			rem += 3600
+		}
+		return rem / 60
+	case extractFieldHour:
+		rem := sec % 86400
+		if rem < 0 {
+			rem += 86400
+		}
+		return rem / 3600
+	case extractFieldDOW:
+		days := sec / 86400
+		if sec%86400 < 0 {
+			days--
+		}
+		dow := (days + 4) % 7
+		if dow < 0 {
+			dow += 7
+		}
+		return dow
+	case extractFieldISODOW:
+		days := sec / 86400
+		if sec%86400 < 0 {
+			days--
+		}
+		dow := (days + 4) % 7
+		if dow < 0 {
+			dow += 7
+		}
+		if dow == 0 {
+			return 7
+		}
+		return dow
+	default:
+		v, _ := evalRadixExtractInt64Slow(field, sec)
+		return v
+	}
+}
+
+func evalRadixExtractInt64Slow(field extractFieldKind, sec int64) (int64, bool) {
 	v := extractFromTime(field, time.Unix(sec, 0).UTC())
 	if v.Kind == KindInt64 {
 		return v.I64, false
 	}
 	return 0, true
+}
+
+func evalRadixExtractInt64(field extractFieldKind, sec int64) (int64, bool) {
+	if isRadixFastInt64ExtractField(field) && sec >= radixDateTruncMinUnix && sec <= radixDateTruncMaxUnix {
+		return evalRadixFastInt64Extract(field, sec), false
+	}
+	return evalRadixExtractInt64Slow(field, sec)
 }
 
 const (
@@ -2826,6 +2900,11 @@ type radixPhase1Worker struct {
 	extractNull      [2][]uint8
 	extractValsI8    [2][]int8
 	extractI8HasNull [2]bool
+	extractSharedI8  [2]bool
+	extractSharedI64 [2]bool
+	lutCache         *radixComputedLUTCache
+	lastLUTKey       [2]radixComputedLUTKey
+	lastLUTEntry     [2]*radixComputedLUTEntry
 	localPreAgg      *radixLocalPreAgg
 	scratch          *ExecutorScratch
 	dictReg          *radixDictRefRegistry
@@ -4134,16 +4213,111 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 
 		// Dynamic run-observability sample on the first 64 rows: when consecutive
 		// duplicate hits == 0 (e.g. Q32 WatchID), take a tight non-RLE 32-way
-		// super-bucket loop emitting 40-byte records without allocating l1Rec4Stage.
+		// super-bucket loop emitting 32-byte half-cache-line packed int32 records
+		// whenever the sampled payloads fit in int32 (falling back per-row to 40B
+		// on int32 overflow, or using 40B stage5 directly when sampled payloads
+		// already exceed int32), cutting Phase-1/Phase-2 memory bandwidth by 20%.
 		rleSampleEnd := min(startRow+65, endRow)
 		hasConsecutiveDup := false
+		sampleFitsI32 := ((uint64(v0s[startRow])+0x80000000)|(uint64(v1s[startRow])+0x80000000))>>32 == 0
 		for sr := startRow + 1; sr < rleSampleEnd; sr++ {
 			if k0s[sr] == k0s[sr-1] && k1s[sr] == k1s[sr-1] {
 				hasConsecutiveDup = true
 				break
 			}
+			if sampleFitsI32 && ((uint64(v0s[sr])+0x80000000)|(uint64(v1s[sr])+0x80000000))>>32 != 0 {
+				sampleFitsI32 = false
+			}
 		}
 		if !hasConsecutiveDup {
+			if sampleFitsI32 {
+				if stage, ok := w.tryAcquireL1Rec4Stage(totalStage, store); ok {
+					flushSuper4 := func(sb int) error {
+						cnt := int(stageLen[sb])
+						if cnt == 0 {
+							return nil
+						}
+						stageLen[sb] = 0
+						baseOff := sb * l1SuperBucketCap
+						recs := stage[baseOff : baseOff+cnt]
+						parts := stagePart[baseOff : baseOff+cnt]
+						for i := range recs {
+							partIdx := int(parts[i])
+							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+							off := c.off
+							if uint64(32) > uint64(c.cap-off) {
+								if err := w.refillVarCursor(partIdx, c, 32, store); err != nil {
+									return err
+								}
+								off = c.off
+							}
+							r := recs[i]
+							writeRadixRec4U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3)
+							c.off = off + 32
+							c.count++
+						}
+						return nil
+					}
+					for blk := startRow; blk < endRow; blk += 4096 {
+						if blk > startRow {
+							if err := ctx.Err(); err != nil {
+								w.syncVarCursors(cursors)
+								return err
+							}
+						}
+						blkEnd := min(blk+4096, endRow)
+						for r := blk; r < blkEnd; r++ {
+							k0 := k0s[r]
+							k1 := k1s[r]
+							v0 := v0s[r]
+							v1 := v1s[r]
+							h := radixHashInt64Pair0(k0, k1)
+							partIdx := int(h >> shift)
+							if ((uint64(v0)+0x80000000)|(uint64(v1)+0x80000000))>>32 == 0 {
+								sb := partIdx >> subShift
+								n := int(stageLen[sb])
+								slot := sb*l1SuperBucketCap + n
+								stage[slot] = radixRec4U64{
+									w0: packRadixHdr(h, radixPackedI32PairFlag),
+									w1: uint64(k0),
+									w2: uint64(k1),
+									w3: uint64(uint32(int32(v0))) | (uint64(uint32(int32(v1))) << 32),
+								}
+								stagePart[slot] = uint16(partIdx)
+								n++
+								stageLen[sb] = uint16(n)
+								if n == l1SuperBucketCap {
+									if err := flushSuper4(sb); err != nil {
+										w.syncVarCursors(cursors)
+										return err
+									}
+								}
+							} else {
+								c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+								off := c.off
+								if uint64(40) > uint64(c.cap-off) {
+									if err := w.refillVarCursor(partIdx, c, 40, store); err != nil {
+										w.syncVarCursors(cursors)
+										return err
+									}
+									off = c.off
+								}
+								writeRadixRec5U64Ptr(unsafe.Add(c.base, uintptr(off)), h&radixHashPayloadMask, uint64(k0), uint64(k1), uint64(v0), uint64(v1))
+								c.off = off + 40
+								c.count++
+							}
+						}
+					}
+					for sb := 0; sb < l1SuperBuckets; sb++ {
+						if err := flushSuper4(sb); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
+					w.syncVarCursors(cursors)
+					return nil
+				}
+			}
 			if stage5, ok := w.tryAcquireL1PairStage(totalStage, store); ok {
 				flushSuper5 := func(sb int) error {
 					cnt := int(stageLen[sb])
@@ -4787,7 +4961,7 @@ func (w *radixPhase1Worker) flushAllFrom(ctx context.Context, store *radixSpillS
 			// Compact sparse end-of-Phase-1 tails via AppendChunk so multiple
 			// workers' tiny partial slabs coalesce into one shared partition
 			// chunk instead of pinning mostly-empty slabs under 512/1024 parts.
-			if len(ch) < cap(ch)/2 {
+			if len(ch) < (cap(ch)*3)/4 {
 				err := store.AppendChunk(p, ch, cnt)
 				releaseRadixSpillChunk(ch)
 				w.releaseOversizePart(p)
@@ -21085,6 +21259,7 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 	c1 *collections.ProjectedColumnSlice,
 	k1Codes []C1,
 	k1IsLUT bool,
+	k1IntExtField extractFieldKind,
 	lutVals []int64,
 	lutNulls []uint8,
 	strCodes []C2,
@@ -21117,32 +21292,6 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 		k0s = k0s[:n]
 		k1Codes = k1Codes[:n]
 		strCodes = strCodes[:n]
-		flushRunLUTI8 := func(pk0 int64, pC1 C1, pCode C2, runCnt int64) (bool, error) {
-			var k1 int64
-			var nm uint8
-			if uc1 := uint32(pC1); uc1 < uLutI8 {
-				k1 = int64(lutI8[uc1])
-			} else {
-				nm |= 2
-			}
-			var code uint32
-			if uc := uint32(pCode); uc < uDict {
-				code = uc
-			} else {
-				nm |= 4
-			}
-			idx, isNew := lp.findOrInsertI64I64Dict(pk0, k1, code, nm)
-			if isNew {
-				lp.counts[idx] = runCnt
-			} else {
-				lp.counts[idx] += runCnt
-			}
-			lp.windowRows += int(runCnt)
-			if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
-				return w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
-			}
-			return false, nil
-		}
 
 		prevK0 := k0s[0]
 		prevC1 := k1Codes[0]
@@ -21166,12 +21315,34 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 					runCount++
 					continue
 				}
-				bailed, herr := flushRunLUTI8(prevK0, prevC1, prevCode, runCount)
-				if herr != nil {
-					return false, 0, nil, herr
+				var k1 int64
+				var nm uint8
+				if uc1 := uint32(prevC1); uc1 < uLutI8 {
+					k1 = int64(lutI8[uc1])
+				} else {
+					nm |= 2
 				}
-				if bailed {
-					return false, iter, nil, nil
+				var code uint32
+				if uc := uint32(prevCode); uc < uDict {
+					code = uc
+				} else {
+					nm |= 4
+				}
+				idx, isNew := lp.findOrInsertI64I64Dict(prevK0, k1, code, nm)
+				if isNew {
+					lp.counts[idx] = runCount
+				} else {
+					lp.counts[idx] += runCount
+				}
+				lp.windowRows += int(runCount)
+				if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+					bailed, herr := w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+					if herr != nil {
+						return false, 0, nil, herr
+					}
+					if bailed {
+						return false, iter, nil, nil
+					}
 				}
 				prevK0 = k0
 				prevC1 = c1v
@@ -21180,12 +21351,34 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 			}
 			blk = blkEnd
 		}
-		bailed, herr := flushRunLUTI8(prevK0, prevC1, prevCode, runCount)
-		if herr != nil {
-			return false, 0, nil, herr
+		var k1 int64
+		var nm uint8
+		if uc1 := uint32(prevC1); uc1 < uLutI8 {
+			k1 = int64(lutI8[uc1])
+		} else {
+			nm |= 2
 		}
-		if bailed {
-			return true, 0, nil, nil
+		var code uint32
+		if uc := uint32(prevCode); uc < uDict {
+			code = uc
+		} else {
+			nm |= 4
+		}
+		idx, isNew := lp.findOrInsertI64I64Dict(prevK0, k1, code, nm)
+		if isNew {
+			lp.counts[idx] = runCount
+		} else {
+			lp.counts[idx] += runCount
+		}
+		lp.windowRows += int(runCount)
+		if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+			bailed, herr := w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+			if herr != nil {
+				return false, 0, nil, herr
+			}
+			if bailed {
+				return true, 0, nil, nil
+			}
 		}
 	} else {
 		uLut := uint32(len(lutVals))
@@ -21273,6 +21466,86 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 			if bailed {
 				return true, 0, nil, nil
 			}
+		} else if !k1IsLUT && k1IntExtField != 0 && !filtered {
+			k1s := c1.Int64s
+			k0s = k0s[:n]
+			k1s = k1s[:n]
+			strCodes = strCodes[:n]
+			prevK0 := k0s[0]
+			prevK1 := evalRadixFastInt64Extract(k1IntExtField, k1s[0])
+			prevCode := strCodes[0]
+			var runCount int64 = 1
+			for blk := 1; blk < n; {
+				if blk > 1 {
+					if err := ctx.Err(); err != nil {
+						return false, 0, nil, err
+					}
+				}
+				blkEnd := min(blk+4096, n)
+				_ = k0s[blkEnd-1]
+				_ = k1s[blkEnd-1]
+				_ = strCodes[blkEnd-1]
+				for iter := blk; iter < blkEnd; iter++ {
+					k0 := k0s[iter]
+					k1 := evalRadixFastInt64Extract(k1IntExtField, k1s[iter])
+					cv := strCodes[iter]
+					if k0 == prevK0 && k1 == prevK1 && cv == prevCode {
+						runCount++
+						continue
+					}
+					var nm uint8
+					var code uint32
+					if uc := uint32(prevCode); uc < uDict {
+						code = uc
+					} else {
+						nm |= 4
+					}
+					idx, isNew := lp.findOrInsertI64I64Dict(prevK0, prevK1, code, nm)
+					if isNew {
+						lp.counts[idx] = runCount
+					} else {
+						lp.counts[idx] += runCount
+					}
+					lp.windowRows += int(runCount)
+					if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+						bailed, herr := w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+						if herr != nil {
+							return false, 0, nil, herr
+						}
+						if bailed {
+							return false, iter, nil, nil
+						}
+					}
+					prevK0 = k0
+					prevK1 = k1
+					prevCode = cv
+					runCount = 1
+				}
+				blk = blkEnd
+			}
+			var nm uint8
+			var code uint32
+			if uc := uint32(prevCode); uc < uDict {
+				code = uc
+			} else {
+				nm |= 4
+			}
+			idx, isNew := lp.findOrInsertI64I64Dict(prevK0, prevK1, code, nm)
+			if isNew {
+				lp.counts[idx] = runCount
+			} else {
+				lp.counts[idx] += runCount
+			}
+			lp.windowRows += int(runCount)
+			if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+				bailed, herr := w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+				if herr != nil {
+					return false, 0, nil, herr
+				}
+				if bailed {
+					return true, 0, nil, nil
+				}
+			}
 		} else {
 			k1s := c1.Int64s
 			useI8Fallback := k1IsLUT && len(lutI8) > 0 && !w.extractI8HasNull[1]
@@ -21282,6 +21555,9 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 			}
 			readK1 := func(r int) (int64, uint8) {
 				if !k1IsLUT {
+					if k1IntExtField != 0 {
+						return evalRadixFastInt64Extract(k1IntExtField, k1s[r]), 0
+					}
 					return k1s[r], 0
 				}
 				uc1 := uint32(k1Codes[r])
@@ -21857,10 +22133,15 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		}
 	}
 	if plan.shape == radixShapeInt64Int64String && plan.countStarOnly && !plan.intKeys[0].isComputed() &&
-		(!plan.intKeys[1].isComputed() || hasExtLUT[1]) && batch.Visible == nil && !strNullable {
+		(!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) &&
+		batch.Visible == nil && !strNullable {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
-		k1IsLUT := plan.intKeys[1].isComputed()
+		k1IsLUT := hasExtLUT[1]
+		var k1IntExtField extractFieldKind
+		if !k1IsLUT && plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract {
+			k1IntExtField = plan.intKeys[1].extractField
+		}
 		c1OK := c1.Valid == nil && c1.Missing == nil &&
 			(filtered || (!k1IsLUT && len(c1.Int64s) >= batch.Rows) || (k1IsLUT && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows)))
 		if c0.Valid == nil && c0.Missing == nil && c1OK &&
@@ -21869,13 +22150,13 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			strU32 := len(strCodesU32) >= batch.Rows || (filtered && len(strCodesU32) > 0)
 			switch {
 			case k1U32 && strU32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, k1IntExtField, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			case strU32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, k1IntExtField, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			case k1U32:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, k1IntExtField, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			default:
-				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, k1IntExtField, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched, deferDictFlush)
 			}
 		}
 	}
@@ -23273,12 +23554,119 @@ func (b *radixBatchComputedLUTs) syncOpenScatterCursors(w *radixPhase1Worker) {
 	}
 }
 
+type radixComputedLUTKey struct {
+	dictKey      radixDictRefKey
+	isDateTrunc  bool
+	extractField extractFieldKind
+	dateTruncU   dateTruncUnit
+	isI8         bool
+}
+
+type radixComputedLUTEntry struct {
+	ready    chan struct{}
+	valsI8   []int8
+	vals     []int64
+	nulls    []uint8
+	hasLUT   bool
+	hasNull  bool
+	fallback bool
+}
+
+// radixComputedLUTCache shares immutable per-part extract/DATE_TRUNC dictionary
+// lookup tables across Phase-1 workers and zero-copy granule batches within a
+// single radix GROUP BY query pass. Strictly query-scoped and memory-budgeted,
+// accounting for both computed LUT storage and newly pinned immutable dictionary
+// backing slices (arena + offsets) retained via map keys.
+type radixComputedLUTCache struct {
+	mu          sync.Mutex
+	entries     map[radixComputedLUTKey]*radixComputedLUTEntry
+	pinnedDicts map[radixDictRefKey]struct{}
+	usedBytes   int64
+	maxBytes    int64 // 0 = unbounded, >0 = hard cap
+}
+
+func newRadixComputedLUTCache(maxBytes int64) *radixComputedLUTCache {
+	return &radixComputedLUTCache{
+		entries:     make(map[radixComputedLUTKey]*radixComputedLUTEntry, 8),
+		pinnedDicts: make(map[radixDictRefKey]struct{}, 8),
+		maxBytes:    maxBytes,
+	}
+}
+
+func makeRadixComputedLUTKey(
+	c *collections.ProjectedColumnSlice,
+	isDateTrunc bool,
+	extractField extractFieldKind,
+	dateTruncU dateTruncUnit,
+	isI8 bool,
+) (radixComputedLUTKey, int64, bool) {
+	if c == nil || !c.DictImmutable || len(c.DictOffsets) < 2 || len(c.DictArena) == 0 {
+		return radixComputedLUTKey{}, 0, false
+	}
+	dictRetainedBytes := int64(cap(c.DictArena)) + int64(cap(c.DictOffsets))*4
+	return radixComputedLUTKey{
+		dictKey: radixDictRefKey{
+			offPtr:   unsafe.Pointer(unsafe.SliceData(c.DictOffsets)),
+			offLen:   len(c.DictOffsets),
+			arenaPtr: unsafe.Pointer(unsafe.SliceData(c.DictArena)),
+			arenaLen: len(c.DictArena),
+		},
+		isDateTrunc:  isDateTrunc,
+		extractField: extractField,
+		dateTruncU:   dateTruncU,
+		isI8:         isI8,
+	}, dictRetainedBytes, true
+}
+
+func (c *radixComputedLUTCache) getOrBuild(
+	key radixComputedLUTKey,
+	estBytes int64,
+	dictRetainedBytes int64,
+	build func(e *radixComputedLUTEntry),
+) (*radixComputedLUTEntry, bool, bool) {
+	if c == nil || estBytes <= 0 {
+		return nil, false, false
+	}
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		<-existing.ready
+		return existing, true, false
+	}
+	const entryOverhead = 128
+	const dictPinOverhead = 64
+	need := estBytes + entryOverhead
+	_, dictPinned := c.pinnedDicts[key.dictKey]
+	if !dictPinned {
+		need += dictRetainedBytes + dictPinOverhead
+	}
+	if c.maxBytes > 0 && c.usedBytes+need > c.maxBytes {
+		c.mu.Unlock()
+		return nil, false, false
+	}
+	c.usedBytes += need
+	if !dictPinned {
+		c.pinnedDicts[key.dictKey] = struct{}{}
+	}
+	ent := &radixComputedLUTEntry{ready: make(chan struct{})}
+	c.entries[key] = ent
+	c.mu.Unlock()
+
+	build(ent)
+	close(ent.ready)
+	return ent, true, true
+}
+
 func (w *radixPhase1Worker) computedLUTRetainedBytes() int64 {
 	var total int64
 	for i := range w.extractVals {
-		total += int64(cap(w.extractVals[i])) * 8
-		total += int64(cap(w.extractNull[i]))
-		total += int64(cap(w.extractValsI8[i]))
+		if !w.extractSharedI64[i] {
+			total += int64(cap(w.extractVals[i])) * 8
+			total += int64(cap(w.extractNull[i]))
+		}
+		if !w.extractSharedI8[i] {
+			total += int64(cap(w.extractValsI8[i]))
+		}
 	}
 	return total
 }
@@ -23288,6 +23676,23 @@ func (w *radixPhase1Worker) releaseComputedLUTSlot(i int) {
 	w.extractNull[i] = nil
 	w.extractValsI8[i] = nil
 	w.extractI8HasNull[i] = false
+	w.extractSharedI8[i] = false
+	w.extractSharedI64[i] = false
+}
+
+func (w *radixPhase1Worker) detachSharedLUTI8(i int) {
+	if w.extractSharedI8[i] {
+		w.extractValsI8[i] = nil
+		w.extractSharedI8[i] = false
+	}
+}
+
+func (w *radixPhase1Worker) detachSharedLUTI64(i int) {
+	if w.extractSharedI64[i] {
+		w.extractVals[i] = nil
+		w.extractNull[i] = nil
+		w.extractSharedI64[i] = false
+	}
 }
 
 func prepareRadixBatchComputedLUTs(
@@ -23322,19 +23727,30 @@ func prepareRadixBatchComputedLUTsWithBudget(
 			if j == slot {
 				continue
 			}
-			otherBytes += int64(cap(w.extractVals[j])) * 8
-			otherBytes += int64(cap(w.extractNull[j]))
-			otherBytes += int64(cap(w.extractValsI8[j]))
+			if !w.extractSharedI64[j] {
+				otherBytes += int64(cap(w.extractVals[j])) * 8
+				otherBytes += int64(cap(w.extractNull[j]))
+			}
+			if !w.extractSharedI8[j] {
+				otherBytes += int64(cap(w.extractValsI8[j]))
+			}
 		}
-		i64Cap := cap(w.extractVals[slot])
+		i64Cap := 0
+		nullCap := 0
+		if !w.extractSharedI64[slot] {
+			i64Cap = cap(w.extractVals[slot])
+			nullCap = cap(w.extractNull[slot])
+		}
 		if wantI64 > i64Cap {
 			i64Cap = wantI64
 		}
-		nullCap := cap(w.extractNull[slot])
 		if wantNull > nullCap {
 			nullCap = wantNull
 		}
-		i8Cap := cap(w.extractValsI8[slot])
+		i8Cap := 0
+		if !w.extractSharedI8[slot] {
+			i8Cap = cap(w.extractValsI8[slot])
+		}
 		if wantI8 > i8Cap {
 			i8Cap = wantI8
 		}
@@ -23347,14 +23763,17 @@ func prepareRadixBatchComputedLUTsWithBudget(
 		if projected > budgetBytes {
 			if wantI64 == 0 {
 				w.extractVals[slot] = nil
+				w.extractSharedI64[slot] = false
 				i64Cap = 0
 			}
 			if wantNull == 0 {
 				w.extractNull[slot] = nil
+				w.extractSharedI64[slot] = false
 				nullCap = 0
 			}
 			if wantI8 == 0 {
 				w.extractValsI8[slot] = nil
+				w.extractSharedI8[slot] = false
 				i8Cap = 0
 			}
 			projected = otherBytes + int64(i64Cap)*8 + int64(nullCap) + int64(i8Cap)
@@ -23364,30 +23783,45 @@ func prepareRadixBatchComputedLUTsWithBudget(
 		}
 		// Avoid peak overlap exceeding budgetBytes when a populated LUT slot
 		// must allocate larger replacement slices before overwriting old fields.
-		peak := otherBytes + int64(cap(w.extractVals[slot]))*8 + int64(cap(w.extractNull[slot])) + int64(cap(w.extractValsI8[slot]))
-		if wantI64 > cap(w.extractVals[slot]) {
+		curI64Cap, curNullCap, curI8Cap := 0, 0, 0
+		if !w.extractSharedI64[slot] {
+			curI64Cap = cap(w.extractVals[slot])
+			curNullCap = cap(w.extractNull[slot])
+		}
+		if !w.extractSharedI8[slot] {
+			curI8Cap = cap(w.extractValsI8[slot])
+		}
+		peak := otherBytes + int64(curI64Cap)*8 + int64(curNullCap) + int64(curI8Cap)
+		if wantI64 > curI64Cap {
 			peak += int64(wantI64) * 8
 		}
-		if wantNull > cap(w.extractNull[slot]) {
+		if wantNull > curNullCap {
 			peak += int64(wantNull)
 		}
-		if wantI8 > cap(w.extractValsI8[slot]) {
+		if wantI8 > curI8Cap {
 			peak += int64(wantI8)
 		}
 		if peak > budgetBytes {
-			if wantI64 > cap(w.extractVals[slot]) || wantNull > cap(w.extractNull[slot]) {
+			if wantI64 > curI64Cap || wantNull > curNullCap {
 				// Keep value and null slices paired when clearing before growth.
 				w.extractVals[slot] = nil
 				w.extractNull[slot] = nil
+				w.extractSharedI64[slot] = false
 			}
-			if wantI8 > cap(w.extractValsI8[slot]) {
+			if wantI8 > curI8Cap {
 				w.extractValsI8[slot] = nil
+				w.extractSharedI8[slot] = false
 			}
 		}
 		return true
 	}
 	for i := 0; i < plan.numIntKeys; i++ {
-		w.extractValsI8[i] = w.extractValsI8[i][:0]
+		if w.extractSharedI8[i] {
+			w.extractValsI8[i] = nil
+			w.extractSharedI8[i] = false
+		} else {
+			w.extractValsI8[i] = w.extractValsI8[i][:0]
+		}
 		w.extractI8HasNull[i] = false
 		src := plan.intKeys[i]
 		if src.isExtract && src.isStrExtract {
@@ -23409,11 +23843,58 @@ func prepareRadixBatchComputedLUTsWithBudget(
 					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
 					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
 					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
-					if fitsSlot(i, 0, 0, dLen) {
+					cachedI8Rejected := false
+					if w.lutCache != nil {
+						if ck, dictBytes, okKey := makeRadixComputedLUTKey(c1, false, src.extractField, 0, true); okKey {
+							var ent *radixComputedLUTEntry
+							var cachedOK, didBuild bool
+							if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
+								ent = w.lastLUTEntry[i]
+								cachedOK = true
+							} else {
+								ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen), dictBytes, func(e *radixComputedLUTEntry) {
+									var vs []int8
+									okI8, hn := prepareExtractLUTI8(c1, src.extractField, &vs)
+									e.valsI8 = vs
+									e.hasLUT = okI8 && !hn
+									e.hasNull = hn
+								})
+								if cachedOK {
+									w.lastLUTKey[i] = ck
+									w.lastLUTEntry[i] = ent
+								}
+							}
+							if didBuild {
+								builtAny = true
+							}
+							if cachedOK {
+								if ent.hasLUT {
+									w.extractValsI8[i] = ent.valsI8
+									w.extractSharedI8[i] = true
+									w.extractI8HasNull[i] = false
+									if w.extractSharedI64[i] {
+										w.extractVals[i] = nil
+										w.extractNull[i] = nil
+										w.extractSharedI64[i] = false
+									} else {
+										w.extractVals[i] = w.extractVals[i][:0]
+										w.extractNull[i] = w.extractNull[i][:0]
+									}
+									out.hasExtLUT[i] = true
+									out.extLUTHasNull[i] = false
+									continue
+								}
+								cachedI8Rejected = true
+							}
+						}
+					}
+					if !cachedI8Rejected && fitsSlot(i, 0, 0, dLen) {
+						w.detachSharedLUTI8(i)
 						builtAny = true
 						okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
 						if okI8 && !hn {
 							w.extractI8HasNull[i] = false
+							w.detachSharedLUTI64(i)
 							w.extractVals[i] = w.extractVals[i][:0]
 							w.extractNull[i] = w.extractNull[i][:0]
 							out.hasExtLUT[i] = true
@@ -23425,10 +23906,47 @@ func prepareRadixBatchComputedLUTsWithBudget(
 					}
 				}
 			}
+			if w.lutCache != nil {
+				if ck, dictBytes, okKey := makeRadixComputedLUTKey(cSrc, false, src.extractField, 0, false); okKey {
+					var ent *radixComputedLUTEntry
+					var cachedOK, didBuild bool
+					if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
+						ent = w.lastLUTEntry[i]
+						cachedOK = true
+					} else {
+						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, dictBytes, func(e *radixComputedLUTEntry) {
+							var vs []int64
+							var ns []uint8
+							e.hasLUT = prepareExtractLUT(cSrc, src.extractField, &vs, &ns)
+							e.vals = vs
+							e.nulls = ns
+							if e.hasLUT && len(vs) > 0 {
+								e.hasNull = bytes.IndexByte(ns, 1) >= 0
+							}
+						})
+						if cachedOK {
+							w.lastLUTKey[i] = ck
+							w.lastLUTEntry[i] = ent
+						}
+					}
+					if didBuild {
+						builtAny = true
+					}
+					if cachedOK {
+						w.extractVals[i] = ent.vals
+						w.extractNull[i] = ent.nulls
+						w.extractSharedI64[i] = true
+						out.hasExtLUT[i] = ent.hasLUT
+						out.extLUTHasNull[i] = ent.hasNull
+						continue
+					}
+				}
+			}
 			if !fitsSlot(i, dLen, dLen, 0) {
 				w.releaseComputedLUTSlot(i)
 				continue
 			}
+			w.detachSharedLUTI64(i)
 			builtAny = true
 			out.hasExtLUT[i] = prepareExtractLUT(
 				cSrc,
@@ -23448,10 +23966,55 @@ func prepareRadixBatchComputedLUTsWithBudget(
 				}
 				continue
 			}
+			if w.lutCache != nil {
+				if ck, dictBytes, okKey := makeRadixComputedLUTKey(cSrc, true, 0, src.dateTruncUnit, false); okKey {
+					var ent *radixComputedLUTEntry
+					var cachedOK, didBuild bool
+					if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
+						ent = w.lastLUTEntry[i]
+						cachedOK = true
+					} else {
+						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, dictBytes, func(e *radixComputedLUTEntry) {
+							var vs []int64
+							var ns []uint8
+							hasLUT, ok := prepareDateTruncLUT(cSrc, src.dateTruncUnit, &vs, &ns)
+							if !ok {
+								e.fallback = true
+								return
+							}
+							e.hasLUT = hasLUT
+							e.vals = vs
+							e.nulls = ns
+							if hasLUT && len(vs) > 0 {
+								e.hasNull = bytes.IndexByte(ns, 1) >= 0
+							}
+						})
+						if cachedOK {
+							w.lastLUTKey[i] = ck
+							w.lastLUTEntry[i] = ent
+						}
+					}
+					if didBuild {
+						builtAny = true
+					}
+					if cachedOK {
+						if ent.fallback {
+							return radixBatchComputedLUTs{}, errRadixFallback
+						}
+						w.extractVals[i] = ent.vals
+						w.extractNull[i] = ent.nulls
+						w.extractSharedI64[i] = true
+						out.hasExtLUT[i] = ent.hasLUT
+						out.extLUTHasNull[i] = ent.hasNull
+						continue
+					}
+				}
+			}
 			if !fitsSlot(i, dLen, dLen, 0) {
 				w.releaseComputedLUTSlot(i)
 				continue
 			}
+			w.detachSharedLUTI64(i)
 			builtAny = true
 			hasLUT, ok := prepareDateTruncLUT(
 				cSrc,
@@ -24419,9 +24982,9 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		}
 	}
 
-	// Fast dense path for (Int64, Int64/LUT-Extract, DictBytes/FlatDict String) + COUNT(*) (e.g. Q18).
+	// Fast dense path for (Int64, Int64/LUT-Extract/Int64-Extract, DictBytes/FlatDict String) + COUNT(*) (e.g. Q18).
 	if batch.Visible == nil && plan.shape == radixShapeInt64Int64String && plan.countStarOnly &&
-		!plan.intKeys[0].isComputed() && (!plan.intKeys[1].isComputed() || hasExtLUT[1]) {
+		!plan.intKeys[0].isComputed() && (!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
@@ -24436,7 +24999,12 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 					denseHashBudget -= used
 				}
 			}
-			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, denseHashBudget, c0.Int64s, c1, plan.intKeys[1].isComputed(), sc, startRow, batch.Rows, filtered, matched)
+			k1IsLUT := hasExtLUT[1]
+			var k1IntExtField extractFieldKind
+			if !k1IsLUT && plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract {
+				k1IntExtField = plan.intKeys[1].extractField
+			}
+			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, denseHashBudget, c0.Int64s, c1, k1IsLUT, k1IntExtField, sc, startRow, batch.Rows, filtered, matched)
 		}
 	}
 
@@ -25336,6 +25904,7 @@ func scatterDenseI64I64Str(
 	k0s []int64,
 	c1 *collections.ProjectedColumnSlice,
 	k1IsLUT bool,
+	k1IntExtField extractFieldKind,
 	sc *collections.ProjectedColumnSlice,
 	startRow int,
 	batchRows int,
@@ -25346,13 +25915,13 @@ func scatterDenseI64I64Str(
 	strU32 := len(sc.DictCodesU32) >= batchRows || (filtered && len(sc.DictCodesU32) > 0)
 	switch {
 	case k1U32 && strU32:
-		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, k1IntExtField, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
 	case strU32:
-		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, k1IntExtField, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
 	case k1U32:
-		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, k1IntExtField, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
 	default:
-		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, k1IntExtField, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
 	}
 }
 
@@ -25367,6 +25936,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 	c1 *collections.ProjectedColumnSlice,
 	k1Codes []C1,
 	k1IsLUT bool,
+	k1IntExtField extractFieldKind,
 	sc *collections.ProjectedColumnSlice,
 	strCodes []C2,
 	startRow int,
@@ -25866,6 +26436,9 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					}
 					k0 := k0s[r]
 					k1 := k1s[r]
+					if k1IntExtField != 0 {
+						k1 = evalRadixFastInt64Extract(k1IntExtField, k1)
+					}
 					uc := uint32(strCodes[r])
 					if uc < uFlat {
 						strHash := refHashes[uc]
@@ -26152,7 +26725,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 		return nil
 	}
 
-	// Second hot path: flat DictArena+DictOffsets with direct int64 k1.
+	// Second hot path: flat DictArena+DictOffsets with direct int64 k1 (or fast int64 extract).
 	if useFlat {
 		if !filtered && batchRows > startRow {
 			_ = k0s[batchRows-1]
@@ -26175,6 +26748,9 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				}
 				k0 := k0s[r]
 				k1 := k1s[r]
+				if k1IntExtField != 0 {
+					k1 = evalRadixFastInt64Extract(k1IntExtField, k1)
+				}
 				uc := uint32(strCodes[r])
 				var sStart uint32
 				var strLen int
@@ -26269,6 +26845,9 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				}
 			} else {
 				k1 = k1s[r]
+				if k1IntExtField != 0 {
+					k1 = evalRadixFastInt64Extract(k1IntExtField, k1)
+				}
 			}
 			uc := uint32(strCodes[r])
 			var sb []byte
@@ -27743,6 +28322,14 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		if oversizeCap < 1 {
 			oversizeCap = 1
 		}
+		// Avoid false disk spills when dictPinCap/preAggMemCap deductions
+		// compressed store.spillTrigger below the actual remaining Phase-1
+		// headroom (oversizeCap = maxMem - zcStaging - phase1Reserved).
+		if store.spillTrigger > 0 && oversizeCap > store.spillTrigger {
+			if raised := min(oversizeCap, maxMem/2); raised > store.spillTrigger {
+				store.spillTrigger = raised
+			}
+		}
 		store.setPhase1SharedBudget(&oversizeMem, oversizeCap)
 	}
 
@@ -27757,6 +28344,17 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 			}
 		}
 	}()
+
+	var computedLUTCache *radixComputedLUTCache
+	var computedLUTCacheCap int64
+	hasStrComputedKey := (plan.numIntKeys >= 1 && plan.intKeys[0].isStrComputed()) ||
+		(plan.numIntKeys >= 2 && plan.intKeys[1].isStrComputed())
+	if hasStrComputedKey && (maxMem == 0 || preAggMemCap >= 32<<10) {
+		if maxMem > 0 {
+			computedLUTCacheCap = preAggMemCap / 2
+		}
+		computedLUTCache = newRadixComputedLUTCache(computedLUTCacheCap)
+	}
 
 	getWorker := func(workerID int) (*radixPhase1Worker, error) {
 		if workerID < 0 || workerID >= len(wStates) {
@@ -27796,6 +28394,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 			}
 		}
 		ws.dictReg = dictReg
+		ws.lutCache = computedLUTCache
 		if hasDictFilterPred {
 			if disableDictLUTs {
 				ws.partLUTs.setDisableLUT(true)
@@ -27866,10 +28465,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		plan.dictPreAggStr ||
 		plan.dictPreAggStrAggs ||
 		plan.dictPreAggStrNoAgg ||
-		plan.shape == radixShapeInt64String ||
-		plan.shape == radixShapeInt64Int64String ||
-		(plan.numIntKeys >= 1 && plan.intKeys[0].isStrComputed()) ||
-		(plan.numIntKeys >= 2 && plan.intKeys[1].isStrComputed())
+		(computedLUTCache == nil && hasStrComputedKey)
 
 	var (
 		preCols             []string
@@ -28017,8 +28613,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 
 		perWorkerPreAggBudget := int64(-1)
 		if maxMem > 0 {
-			if preAggMemCap > 0 {
-				perWorkerPreAggBudget = preAggMemCap / int64(phase1Workers)
+			remPreAgg := preAggMemCap - computedLUTCacheCap
+			if remPreAgg > 0 {
+				perWorkerPreAggBudget = remPreAgg / int64(phase1Workers)
 			} else {
 				perWorkerPreAggBudget = 0
 			}
@@ -28431,8 +29028,12 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		if ws != nil {
 			ws.partLUTs.release()
 			ws.releaseL1StageScratch()
+			ws.lutCache = nil
+			ws.lastLUTKey = [2]radixComputedLUTKey{}
+			ws.lastLUTEntry = [2]*radixComputedLUTEntry{}
 		}
 	}
+	computedLUTCache = nil
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil

@@ -601,3 +601,121 @@ func TestCheckpointContextSkipsOptionalFallbackConvergenceWhenWriteMuContended(t
 		t.Fatalf("expected nil for already-canceled optional convergence, got %v", err)
 	}
 }
+
+func TestCheckpointContextCancelsWhilePublishPrepareWriterWaitingAndPreservesStagedOps(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	key := []byte("test/staged/sysop/publish_prepare_wait")
+	wantVal := []byte("staged-value-wait")
+	var durable atomic.Bool
+	if err := d.StageSystemOps([]SystemKVOp{{Key: key, Value: wantVal}}, func() {
+		durable.Store(true)
+	}); err != nil {
+		t.Fatalf("StageSystemOps: %v", err)
+	}
+	if d.stagedSystemOpsCount.Load() == 0 {
+		t.Fatal("expected staged system op pending before CheckpointContext")
+	}
+
+	// Hold a publish-prepare reader and queue an exclusive writer (simulating
+	// value-log GC) so WaitWhileWriterWaitingContext would otherwise block.
+	d.publishPrepareMu.RLock()
+	writerAcquired := make(chan struct{})
+	writerRelease := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		d.publishPrepareMu.Lock()
+		close(writerAcquired)
+		<-writerRelease
+		d.publishPrepareMu.Unlock()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		d.publishPrepareMu.mu.Lock()
+		waiting := d.publishPrepareMu.writerWaiting > 0
+		d.publishPrepareMu.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			d.publishPrepareMu.RUnlock()
+			close(writerRelease)
+			<-writerDone
+			t.Fatal("timed out waiting for publishPrepareMu writerWaiting > 0")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.publishPrepareMu.RUnlock()
+			close(writerRelease)
+			<-writerDone
+			t.Fatalf("expected DeadlineExceeded while publishPrepareMu writer queued, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.publishPrepareMu.RUnlock()
+		close(writerRelease)
+		<-writerDone
+		t.Fatal("CheckpointContext blocked in publishPrepareMu.WaitWhileWriterWaitingContext after deadline")
+	}
+
+	// Staged system ops must be preserved (requeued) on cancellation.
+	if d.stagedSystemOpsCount.Load() == 0 {
+		d.publishPrepareMu.RUnlock()
+		close(writerRelease)
+		<-writerDone
+		t.Fatal("staged system op was dropped instead of requeued on publishPrepareMu wait cancellation")
+	}
+	if durable.Load() {
+		d.publishPrepareMu.RUnlock()
+		close(writerRelease)
+		<-writerDone
+		t.Fatal("staged system op callback fired despite cancellation")
+	}
+
+	// Release reader so the queued exclusive writer acquires the gate, and also
+	// verify RLockNestedContext cancels promptly while writerActive is true.
+	d.publishPrepareMu.RUnlock()
+	select {
+	case <-writerAcquired:
+	case <-time.After(2 * time.Second):
+		close(writerRelease)
+		<-writerDone
+		t.Fatal("queued publishPrepareMu writer did not acquire gate after reader unlock")
+	}
+
+	ctxNested, cancelNested := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelNested()
+	if err := d.publishPrepareMu.RLockNestedContext(ctxNested); !errors.Is(err, context.DeadlineExceeded) {
+		close(writerRelease)
+		<-writerDone
+		t.Fatalf("RLockNestedContext: expected DeadlineExceeded while writer active, got %v", err)
+	}
+
+	close(writerRelease)
+	<-writerDone
+
+	// Subsequent Checkpoint flushes the preserved staged system op cleanly.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after publishPrepareMu release: %v", err)
+	}
+	if d.stagedSystemOpsCount.Load() != 0 {
+		t.Fatalf("expected staged system ops drained after Checkpoint, got count=%d", d.stagedSystemOpsCount.Load())
+	}
+	if !durable.Load() {
+		t.Fatal("expected staged system op callback after Checkpoint")
+	}
+}

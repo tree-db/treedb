@@ -251,7 +251,9 @@ func (db *DB) publishCommandWALRootsWithConvergenceContext(ctx context.Context, 
 		defer db.teardownMu.RUnlock()
 	}
 	if !maintenanceCommit {
-		db.publishPrepareMu.WaitWhileWriterWaiting()
+		if err := db.publishPrepareMu.WaitWhileWriterWaitingContext(ctx); err != nil {
+			return err
+		}
 	}
 	builder, err := db.acquireCommandWALPublicationBuilderContextV1(ctx)
 	if err != nil {
@@ -296,7 +298,7 @@ func (db *DB) publishCommandWALRootsWithConvergenceContext(ctx context.Context, 
 	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so
 	// holding writeMu never blocks behind a waiting GC writer and never inverts
 	// against optimistic/rewrite publishers.
-	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNestedContext(ctx)
 	if err != nil {
 		return err
 	}

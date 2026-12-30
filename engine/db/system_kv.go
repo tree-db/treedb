@@ -1133,7 +1133,9 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx context.C
 		// already holds this lock and unlocks it inside onAccepted.
 		// Lock order: systemMetaPublishMu -> writeMu -> stagedSystemOpsMu -> db.mu.
 		if !maintenanceCommit {
-			db.publishPrepareMu.WaitWhileWriterWaiting()
+			if err := db.publishPrepareMu.WaitWhileWriterWaitingContext(ctx); err != nil {
+				return 0, false, false, false, nil, err
+			}
 		}
 		if touchesMetaRefs && !maintenanceCommit {
 			if err := lockRWMutexContext(ctx, &db.systemMetaPublishMu); err != nil {

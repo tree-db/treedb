@@ -3224,9 +3224,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 
 	var (
-		recs        []collections.DocumentRecord
-		tplEnc      collections.TemplateV1Encoder
-		needRewrite bool
+		changedRecs []collections.DocumentRecord
 	)
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -3242,28 +3240,12 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		if exErr != nil {
 			return false, exErr
 		}
-		idCopy := append([]byte(nil), rec.ID...)
 		if exists {
 			if err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal); err != nil {
 				return false, err
 			}
-			// Preserve existing field verbatim without evaluating or applying default.
-			switch format {
-			case collections.DocumentFormatTemplateV1:
-				if len(envDoc) > 0 {
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: envDoc})
-				} else if collections.IsStagedTemplateV1Envelope(baseDoc) {
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), baseDoc...)})
-				} else {
-					encoded, err := tplEnc.EncodeDocumentJSON(baseDoc)
-					if err != nil {
-						return false, err
-					}
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
-				}
-			default:
-				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
-			}
+			// Preserve existing field verbatim without retaining a copy or
+			// evaluating/applying default.
 			return true, nil
 		}
 		if evalDefault == nil {
@@ -3285,25 +3267,9 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			return false, evalErr
 		}
 		if defaultVal.IsNullOrMissing() {
-			switch format {
-			case collections.DocumentFormatTemplateV1:
-				if len(envDoc) > 0 {
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: envDoc})
-				} else if collections.IsStagedTemplateV1Envelope(baseDoc) {
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), baseDoc...)})
-				} else {
-					encoded, err := tplEnc.EncodeDocumentJSON(baseDoc)
-					if err != nil {
-						return false, err
-					}
-					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
-				}
-			default:
-				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
-			}
 			return true, nil
 		}
-		needRewrite = true
+		idCopy := append([]byte(nil), rec.ID...)
 		switch format {
 		case collections.DocumentFormatBSON:
 			goDefault := queryValueToGo(defaultVal)
@@ -3342,7 +3308,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			if err != nil {
 				return false, err
 			}
-			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: out})
+			changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: out})
 		case collections.DocumentFormatTemplateV1:
 			if mat != nil {
 				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
@@ -3367,7 +3333,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 						}
 					}
 				}
-				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
+				changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			} else {
 				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
 					Kind: updateOpSet,
@@ -3381,7 +3347,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				if pErr != nil {
 					return false, pErr
 				}
-				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
+				changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			}
 		default:
 			encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
@@ -3392,21 +3358,23 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			if err != nil {
 				return false, err
 			}
-			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: newJSON})
+			changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: newJSON})
 		}
 		return true, nil
 	})
 	if err != nil {
 		return err
 	}
-	if !needRewrite {
+	if len(changedRecs) == 0 {
 		return nil
 	}
-	if err := c.activeTx.StageReplaceAllDocuments(table, recs); err != nil {
+	if err := c.activeTx.StagePatchDocuments(table, changedRecs); err != nil {
 		return err
 	}
-	if format == collections.DocumentFormatTemplateV1 {
-		delete(c.stagedTemplateJSON, table)
+	if format == collections.DocumentFormatTemplateV1 && c.stagedTemplateJSON != nil {
+		for _, rec := range changedRecs {
+			deleteStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID)
+		}
 	}
 	return nil
 }

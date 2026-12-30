@@ -1264,6 +1264,36 @@ func loadAndBuildLegacySwapEntries(
 	isReplay bool,
 ) (map[string]systemTargetEntry, []legacySwapLoaded, []CollectionSwapInstalledState, bool, error) {
 	loaded := make([]legacySwapLoaded, len(swaps))
+	var (
+		nextLegacyInc      uint64
+		allocatedLegacyInc bool
+	)
+	allocateLegacyBackupIncarnation := func() ([]byte, error) {
+		if !allocatedLegacyInc {
+			rawNext, found, err := getSystemValue(snap, nativeCatalogNextIncarnationKey)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				v, err := nativeCatalogIdentityValue(rawNext, true)
+				if err != nil {
+					return nil, err
+				}
+				nextLegacyInc = v
+			}
+			if nextLegacyInc == 0 {
+				nextLegacyInc = 1
+			}
+			allocatedLegacyInc = true
+		}
+		inc := nextLegacyInc
+		nextLegacyInc++
+		rec, err := nativeCatalogIdentityRecord(inc, false)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.Clone(rec[:]), nil
+	}
 	for _, re := range readExpectations {
 		if !re.active {
 			continue
@@ -1412,17 +1442,23 @@ func loadAndBuildLegacySwapEntries(
 					}
 				}
 				if curTargetInc == 0 {
-					if spec.FenceBackupPrivateStaging {
-						return nil, nil, nil, false, fmt.Errorf("%w: cannot fence legacy backup %q for target %q without a persisted incarnation", ErrRenameCollectionUnsupported, spec.Backup, spec.Target)
-					}
 					var bakPol RLSPolicy
 					if spec.BackupRLSPolicy != nil {
 						bakPol = *spec.BackupRLSPolicy
 					} else if spec.PreserveTargetRLSOnBackup {
 						bakPol = m.CollectionRLSPolicy(spec.Target)
 					}
-					if bakPol.Enabled {
-						return nil, nil, nil, false, fmt.Errorf("%w: cannot bind temporary RLS policy to legacy backup %q for target %q without a persisted incarnation", ErrRenameCollectionUnsupported, spec.Backup, spec.Target)
+					if spec.FenceBackupPrivateStaging || bakPol.Enabled {
+						// Pre-incarnation legacy table: allocate a persisted
+						// unique incarnation for the backup atomically inside
+						// this swap commit so private-staging fencing and
+						// temporary RLS bindings are uniquely scoped.
+						encInc, incErr := allocateLegacyBackupIncarnation()
+						if incErr != nil {
+							return nil, nil, nil, false, incErr
+						}
+						item.targetIncarnation = encInc
+						item.hasTargetInc = true
 					}
 				}
 			}
@@ -1633,6 +1669,13 @@ func loadAndBuildLegacySwapEntries(
 			item.installedState.legacyBackupCatalogHash = bakHash
 			item.installedState.legacyBackupCatalogHashValid = true
 		}
+	}
+	if allocatedLegacyInc {
+		nextRec, err := nativeCatalogIdentityRecord(nextLegacyInc, true)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		setInline(nativeCatalogNextIncarnationKey, bytes.Clone(nextRec[:]))
 	}
 
 	installedStates := make([]CollectionSwapInstalledState, len(loaded))

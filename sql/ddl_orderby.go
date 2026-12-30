@@ -368,10 +368,18 @@ func formatShowCreateRowColumnDefWithOptions(col collections.RowColumnDef, vecto
 	return formatShowCreateRowColumnDefWithOptionsAndUserType(col, vectorDimsByCol, preserveDeclaredType, "")
 }
 
+func formatShowCreateUserTypeName(raw string) string {
+	schema, name, hasSchema := strings.Cut(raw, ".")
+	if !hasSchema {
+		return quoteShowCreateIdent("public") + "." + quoteShowCreateIdent(raw)
+	}
+	return quoteShowCreateIdent(schema) + "." + quoteShowCreateIdent(name)
+}
+
 func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool, userTypeName string) string {
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
 	if userTypeName != "" {
-		typeStr = quoteShowCreateIdent(userTypeName)
+		typeStr = formatShowCreateUserTypeName(userTypeName)
 	} else if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
 		if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
@@ -527,7 +535,7 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 		for _, field := range layout.Fields {
 			typeStr := formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
 			if ut := colUserTypes[field.Name]; ut != "" {
-				typeStr = quoteShowCreateIdent(ut)
+				typeStr = formatShowCreateUserTypeName(ut)
 			} else if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
 				d := strings.ToUpper(strings.TrimSpace(rawDecl))
 				if d == "DATE" || d == "UUID" ||

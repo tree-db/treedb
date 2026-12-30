@@ -5,6 +5,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1375,5 +1376,48 @@ func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T
 	}
 	if postName != "bob" || postScore != 15 {
 		t.Fatalf("post-commit got (%q, %d), want (bob, 15)", postName, postScore)
+	}
+
+	// 4. SHOW CREATE TABLE must explicitly qualify public user types (and quote
+	//    schema and type separately) so replay under a search_path with a
+	//    same-named domain earlier in search_path still binds to public.<domain>.
+	if _, err := db.Exec(`CREATE DOMAIN show_dom_q AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN public.show_dom_q: %v", err)
+	}
+	if _, err := db.Exec(`CREATE SCHEMA shadow_s`); err != nil {
+		t.Fatalf("CREATE SCHEMA shadow_s: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN shadow_s.show_dom_q AS TEXT CHECK (VALUE = 'only_text')`); err != nil {
+		t.Fatalf("CREATE DOMAIN shadow_s.show_dom_q: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE show_dom_src (id INT PRIMARY KEY, v show_dom_q NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE show_dom_src: %v", err)
+	}
+	var showTbl, showDDL string
+	if err := db.QueryRow(`SHOW CREATE TABLE show_dom_src`).Scan(&showTbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE show_dom_src: %v", err)
+	}
+	if !strings.Contains(showDDL, "public.show_dom_q") {
+		t.Fatalf("SHOW CREATE TABLE did not qualify public domain: %s", showDDL)
+	}
+	// Replay under SET search_path = shadow_s, public: must bind to public.show_dom_q (INT > 0), NOT shadow_s.show_dom_q (TEXT).
+	ctx := context.Background()
+	conn2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn2.Close()
+	if _, err := conn2.ExecContext(ctx, `SET search_path TO shadow_s, public`); err != nil {
+		t.Fatalf("SET search_path: %v", err)
+	}
+	replayDDL := strings.Replace(showDDL, "CREATE TABLE show_dom_src", "CREATE TABLE public.show_dom_replay", 1)
+	if _, err := conn2.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay SHOW CREATE TABLE under shadowing search_path (%s): %v", replayDDL, err)
+	}
+	if _, err := conn2.ExecContext(ctx, `INSERT INTO public.show_dom_replay (id, v) VALUES (1, 42)`); err != nil {
+		t.Fatalf("insert valid INT into replayed table failed (bound wrong domain?): %v", err)
+	}
+	if _, err := conn2.ExecContext(ctx, `INSERT INTO public.show_dom_replay (id, v) VALUES (2, -5)`); err == nil {
+		t.Fatalf("expected CHECK (VALUE > 0) violation on public.show_dom_q")
 	}
 }

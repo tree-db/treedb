@@ -14,6 +14,8 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 )
 
@@ -4613,5 +4615,98 @@ func TestCommitWithCollectionSwaps_SerializableScanOnWrittenCollectionDetectsCon
 	}
 	if gotB1, bErr := colB.Get([]byte("b1")); bErr == nil && len(gotB1) > 0 {
 		t.Fatalf("aborted b1 leaked into swap_b: %q", string(gotB1))
+	}
+}
+
+func TestCommitWithCollectionSwaps_LegacyTargetWithoutIncarnation(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, true)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "legacy_noinc",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection legacy_noinc: %v", err)
+	}
+	col, err := mgr.OpenCollection("legacy_noinc")
+	if err != nil {
+		t.Fatalf("OpenCollection legacy_noinc: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert legacy_noinc: %v", err)
+	}
+
+	// Ensure legacy_noinc has no persisted incarnation record (pre-incarnation legacy table).
+	snap0 := mgr.db.AcquireSnapshot()
+	if snap0 == nil {
+		t.Fatalf("AcquireSnapshot nil")
+	}
+	inc0, err := loadLegacyCatalogIncarnation(snap0, "legacy_noinc")
+	_ = snap0.Close()
+	if err != nil {
+		t.Fatalf("loadLegacyCatalogIncarnation: %v", err)
+	}
+	if inc0 != 0 {
+		// Remove persisted incarnation to simulate a pre-incarnation legacy collection.
+		if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+			return &systemTargetIterator{
+				entries: []systemTargetEntry{{
+					key:   []byte(nativeCatalogIncarnationPrefix + "legacy_noinc"),
+					flags: node.FlagTombstone,
+				}},
+			}, nil
+		}); err != nil {
+			t.Fatalf("clear incarnation: %v", err)
+		}
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	if _, err := tx.Get("legacy_noinc", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get legacy_noinc: %v", err)
+	}
+
+	stageCol, stageInc, _, lease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+		Name:    "legacy_noinc_stage",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil {
+		t.Fatalf("CreatePrivateStagingCollection: %v", err)
+	}
+	defer func() {
+		_, _ = lease.Drop()
+		lease.Release()
+	}()
+	if _, err := stageCol.Insert([]byte("k1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("stageCol.Insert: %v", err)
+	}
+
+	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:                         "legacy_noinc",
+		Replacement:                    "legacy_noinc_stage",
+		Backup:                         "legacy_noinc_bak",
+		ExpectedReplacementIncarnation: stageInc,
+		ReplacementLease:               lease,
+		FenceBackupPrivateStaging:      true,
+	}})
+	if err != nil {
+		t.Fatalf("CommitWithCollectionSwaps on pre-incarnation legacy target failed: %v", err)
+	}
+	if len(res.Installed) != 1 || res.Installed[0].BackupLease() == nil || res.Installed[0].BackupIncarnation() == 0 {
+		t.Fatalf("expected fenced backup with allocated incarnation, got %+v", res.Installed)
+	}
+	bakLease := res.Installed[0].BackupLease()
+	defer func() {
+		_, _ = bakLease.Drop()
+		bakLease.Release()
+	}()
+
+	got, err := col.Get([]byte("k1"))
+	if err != nil || string(got) != `{"v":2}` {
+		t.Fatalf("post-swap legacy_noinc k1 = (%q, %v), want {\"v\":2}", string(got), err)
 	}
 }

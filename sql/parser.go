@@ -6375,7 +6375,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if err != nil {
 			return "", 0, err
 		}
-		if strings.EqualFold(rawType, "public") || strings.EqualFold(rawType, "pg_catalog") {
+		if strings.EqualFold(rawType, "pg_catalog") {
 			rawType = second
 		} else {
 			rawType = rawType + "." + second

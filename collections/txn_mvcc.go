@@ -13419,6 +13419,52 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 	return nil
 }
 
+// StagePatchDocuments stages replacement documents for only the specified IDs
+// in collectionName without disturbing untouched rows (used when ALTER TABLE
+// backfills a subset of existing rows).
+func (tx *Transaction) StagePatchDocuments(collectionName string, docs []DocumentRecord) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runAndClearCleanups(&cleanups)
+	}()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	tx.clearLockedReadCacheLocked(st)
+	if st.hasAnyRebases() {
+		tx.rebaseSetSeq++
+		st.rebases = nil
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
+		st.oversizedMaps &^= txnStateOversizedRebases
+	}
+	tx.forceFullRefresh = true
+	for _, rec := range docs {
+		if err := tx.captureSnapshotBaselineLocked(st, rec.ID); err != nil {
+			return err
+		}
+		tx.stageWriteLocked(st, txnStagedWrite{
+			op:       txnOpPut,
+			changeOp: txnChangeOpReplace,
+			docID:    tx.cloneDocBytesLocked(rec.ID),
+			document: tx.cloneDocBytesLocked(rec.Document),
+		})
+	}
+	return nil
+}
+
 // HasStagedDDL reports whether this transaction has any staged DDL changes
 // (created, dropped, or schema-altered collections).
 func (tx *Transaction) HasStagedDDL() bool {
@@ -13926,7 +13972,7 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 			return txnCollectionFreshnessExpectation{}, nil, nil
 		}
 	} else {
-		if st.legacyDomain == nil || st.snapLegacyIncarnation == 0 {
+		if st.legacyDomain == nil || (st.snapLegacyIncarnation == 0 && !st.legacyCatalogHashValid) {
 			return txnCollectionFreshnessExpectation{}, nil, nil
 		}
 	}
@@ -14193,7 +14239,7 @@ func (e txnCollectionFreshnessExpectation) checkLegacyDomain(m *CollectionManage
 	if !e.active || e.skipLegacyDomainCheck {
 		return nil
 	}
-	if e.legacyDomain == nil || e.legacyIncarnation == 0 {
+	if e.legacyDomain == nil || (e.legacyIncarnation == 0 && !e.legacyCatalogHashValid) {
 		return ErrTxnConflict
 	}
 	owner := e.legacyManager
@@ -14210,12 +14256,15 @@ func (e txnCollectionFreshnessExpectation) checkLegacyIncarnation(snap *backendd
 	if !e.active {
 		return nil
 	}
-	if e.legacyIncarnation == 0 {
-		return ErrTxnConflict
-	}
 	liveInc, err := loadLegacyCatalogIncarnation(snap, name)
 	if err != nil {
 		return err
+	}
+	if e.legacyIncarnation == 0 {
+		if !e.legacyCatalogHashValid || liveInc != 0 {
+			return ErrTxnConflict
+		}
+		return nil
 	}
 	if liveInc == 0 || liveInc != e.legacyIncarnation {
 		return ErrTxnConflict

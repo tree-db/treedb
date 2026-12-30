@@ -4592,6 +4592,13 @@ func isDocColCoveredByAnySecondaryIndex(meta collections.CollectionMeta, colName
 				return true
 			}
 		}
+		if idx.PartialFilter != nil {
+			for _, cond := range idx.PartialFilter.Conditions {
+				if indexFieldCoversColumn(cond.Field, colName) {
+					return true
+				}
+			}
+		}
 	}
 	for _, tidx := range meta.TextIndexes {
 		for _, f := range tidx.Fields {
@@ -5604,7 +5611,10 @@ func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]
 	case *LiteralExpr, *ParamExpr, *IdentExpr:
 		return false
 	case *BinaryExpr:
-		if n.Op == query.OpOr || n.Op == query.OpDiv || n.Op == query.OpMod {
+		switch n.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpAnd, query.OpAdd, query.OpSub, query.OpMul:
+		default:
 			if exprReferencesFromIdent(n, targetQuals, targetColSet) {
 				return true
 			}
@@ -5944,10 +5954,11 @@ func cloneGuardParams(params []ParamValue) []ParamValue {
 	cp := make([]ParamValue, len(params))
 	for i, p := range params {
 		cp[i] = p
-		if len(p.Val.Bytes) > 0 {
-			b := make([]byte, len(p.Val.Bytes))
-			copy(b, p.Val.Bytes)
-			cp[i].Val.Bytes = b
+		cp[i].Val = cloneQueryValueOwned(p.Val)
+		if len(p.Vec) > 0 {
+			vec := make([]float32, len(p.Vec))
+			copy(vec, p.Vec)
+			cp[i].Vec = vec
 		}
 	}
 	return cp

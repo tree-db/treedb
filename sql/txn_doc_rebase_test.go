@@ -2118,6 +2118,196 @@ func TestDeltaRebase_UnguardedSmallintOverflowRetriesUnderLock(t *testing.T) {
 	}
 }
 
+func TestDeltaRebase_JSONBContainsInFromGuardFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE jb_acc (id INT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jb_acc (id, balance) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	targetQuals := map[string]struct{}{"jb_acc": {}}
+	targetCols := map[string]struct{}{"id": {}, "balance": {}}
+	jbExpr := &BinaryExpr{
+		Op: query.OpEq,
+		Left: &BinaryExpr{
+			Op:    query.OpGt,
+			Left:  &IdentExpr{Parts: []string{"jb_acc", "balance"}},
+			Right: &LiteralExpr{Val: query.Int64Value(0)},
+		},
+		Right: &BinaryExpr{
+			Op:    query.OpJSONBContains,
+			Left:  &IdentExpr{Parts: []string{"v", "j"}},
+			Right: &IdentExpr{Parts: []string{"v", "k"}},
+		},
+	}
+	if !fromGuardHasUnsafeBindExpr(jbExpr, targetQuals, targetCols) {
+		t.Fatal("expected OpJSONBContains in FROM guard to fail closed")
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE jb_acc SET balance = balance + v.d FROM (VALUES (1, 10, jsonb_build_object('a', 1), jsonb_build_object('a', 1))) AS v(id, d, j, k) WHERE jb_acc.id = v.id AND (jb_acc.balance > 0) = (v.j @> v.k)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE with JSONB @> in FROM guard failed: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("JSONB @> FROM guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 1 {
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+}
+
+func TestDeltaRebase_CloneGuardParamsDeepCopiesNestedArrayElems(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE arr_param_acc (id INT PRIMARY KEY, status TEXT NOT NULL, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_param_acc (id, status, balance) VALUES (1, 'open', 15)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	elemBytes := []byte("open")
+	origElems := []query.Value{{Kind: query.KindString, Bytes: elemBytes}}
+	params := []ParamValue{{Val: query.Value{Kind: query.KindArray, Elems: origElems}}}
+	cloned := cloneGuardParams(params)
+	// Mutate caller's element bytes and slice after cloning.
+	copy(elemBytes, "xxxx")
+	origElems[0] = query.StringValue("closed")
+	if string(cloned[0].Val.Elems[0].Bytes) != "open" {
+		t.Fatalf("cloneGuardParams did not deep-copy nested array element: got %q, want \"open\"", string(cloned[0].Val.Elems[0].Bytes))
+	}
+
+	// End-to-end check: mutate caller's nested array element between UPDATE and COMMIT.
+	stmt, err := Parse(`UPDATE arr_param_acc SET balance = balance + 10 WHERE id = 1 AND status = ANY($1)`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	uStmt := stmt.(*UpdateStmt)
+	rawTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = rawTx.Abort() }()
+	sc := &sqlConn{connector: conn, activeTx: rawTx}
+	var staged map[string]map[string][]byte
+
+	callBytes := []byte("open")
+	callElems := []query.Value{{Kind: query.KindString, Bytes: callBytes}}
+	callParams := []ParamValue{{Val: query.Value{Kind: query.KindArray, Elems: callElems}}}
+
+	affected, err := execUpdateInTx(ctx, sc, conn.mgr, rawTx, &staged, uStmt, callParams, query.QueryOptions{})
+	if err != nil || affected != 1 {
+		t.Fatalf("execUpdateInTx: affected=%d err=%v, want 1, nil", affected, err)
+	}
+
+	// Mutate caller's nested array element from "open" to "closed" before commit.
+	callElems[0] = query.StringValue("closed")
+	if _, err := db.ExecContext(ctx, `UPDATE arr_param_acc SET status = 'closed' WHERE id = 1`); err != nil {
+		t.Fatalf("competing update: %v", err)
+	}
+	if err := rawTx.Commit(ctx); !isDocRebaseTxnConflictErr(err) {
+		t.Fatalf("rawTx.Commit after nested param mutation: got err=%v, want ErrTxnConflict / 40001", err)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM arr_param_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 15 {
+		t.Fatalf("balance = %d, want 15", bal)
+	}
+}
+
+func TestDocEngineDeltaRebase_PartialIndexFilterColFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "pidx_doc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+				},
+			},
+		},
+		Indexes: []collections.IndexDefinition{
+			{
+				Name:   "pidx_email_pos_bal",
+				Field:  "email",
+				Unique: true,
+				PartialFilter: &collections.IndexPartialFilter{
+					Conditions: []collections.IndexPartialCondition{
+						{
+							Field: "balance",
+							Op:    collections.IndexPartialOpGt,
+							Value: int64(0),
+						},
+					},
+				},
+			},
+		},
+	}
+	if !isDocColCoveredByAnySecondaryIndex(meta, "balance") {
+		t.Fatal("expected isDocColCoveredByAnySecondaryIndex to return true for partial-index filter column")
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pidx_doc (id, email, balance) VALUES (1, 'a@example.com', 0)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE pidx_doc SET balance = balance + 10 WHERE id = 1`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("partial-index filter column delta rebase hits = %d, want 0", delta)
+	}
+}
+
 func BenchmarkDeltaRebaseHotRow(b *testing.B) {
 	cases := []struct {
 		name   string

@@ -1,7 +1,9 @@
 package collectionwal
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,38 +40,74 @@ func IsSegmentName(name string) bool {
 // does not consult cleanup metadata yet; until that reader exists, every
 // collection WAL segment is treated as requiring read-write recovery.
 func DirtySegments(dbDir string) ([]string, error) {
+	return DirtySegmentsContext(context.Background(), dbDir)
+}
+
+// DirtySegmentsContext is like DirtySegments but honors ctx cancellation at
+// entry and between directory read batches.
+func DirtySegmentsContext(ctx context.Context, dbDir string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	walDir := filepath.Join(dbDir, "wal")
-	entries, err := os.ReadDir(walDir)
+	f, err := os.Open(walDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	defer f.Close()
+	const dirBatchSize = 256
 	var dirty []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		name := entry.Name()
-		if IsSegmentName(name) {
-			dirty = append(dirty, filepath.Join(walDir, name))
+		entries, readErr := f.ReadDir(dirBatchSize)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if IsSegmentName(name) {
+				dirty = append(dirty, filepath.Join(walDir, name))
+			}
+		}
+		if readErr != nil {
+			if errorsIsEOF(readErr) {
+				break
+			}
+			return nil, readErr
 		}
 	}
 	sort.Strings(dirty)
 	return dirty, nil
 }
 
+func errorsIsEOF(err error) bool {
+	return err == io.EOF
+}
+
 func RequireCleanForReadOnlyOpen(dbDir string) error {
-	return requireNoDirtySegments(dbDir, "read-only open")
+	return requireNoDirtySegmentsContext(context.Background(), dbDir, "read-only open")
 }
 
 func RequireCleanForOfflineMaintenance(dbDir string) error {
-	return requireNoDirtySegments(dbDir, "offline maintenance")
+	return requireNoDirtySegmentsContext(context.Background(), dbDir, "offline maintenance")
 }
 
-func requireNoDirtySegments(dbDir, operation string) error {
-	dirty, err := DirtySegments(dbDir)
+// RequireCleanForOfflineMaintenanceContext is like
+// RequireCleanForOfflineMaintenance but honors ctx cancellation.
+func RequireCleanForOfflineMaintenanceContext(ctx context.Context, dbDir string) error {
+	return requireNoDirtySegmentsContext(ctx, dbDir, "offline maintenance")
+}
+
+func requireNoDirtySegmentsContext(ctx context.Context, dbDir, operation string) error {
+	dirty, err := DirtySegmentsContext(ctx, dbDir)
 	if err != nil {
 		return err
 	}

@@ -739,7 +739,15 @@ func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedI
 	return nil
 }
 
-func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) {
+func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stagingRootPath, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) {
+	if lockInfo != nil && lockBase != "" && nonce != "" && stageDirLockSupported {
+		if candRoot != nil {
+			_ = candRoot.Close()
+		}
+		finalBase := strings.TrimSuffix(lockBase, ".lock")
+		_, _ = removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, stageBase, finalBase, expectedInfo, nonce, lockInfo)
+		return
+	}
 	if candRoot != nil {
 		if lockInfo != nil {
 			// Clear non-nonce scaffold first, then remove nonce right before rmdir.
@@ -1223,12 +1231,24 @@ func checkLocalMaterializedSnapshotInRoot(srcRoot *os.Root, dir string) error {
 	return nil
 }
 
-func checkNoUnrecoveredWALInRoot(srcRoot *os.Root, dir string, srcDirInfo os.FileInfo) error {
+func checkNoUnrecoveredWALInRoot(ctx context.Context, srcRoot *os.Root, dir string, srcDirInfo os.FileInfo) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
 		return err
 	}
-	if err := collectionwal.RequireCleanForOfflineMaintenance(dir); err != nil {
+	if err := collectionwal.RequireCleanForOfflineMaintenanceContext(ctx, dir); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files: %w", dir, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
 		return err
@@ -1247,7 +1267,7 @@ func checkNoUnrecoveredWALInRoot(srcRoot *os.Root, dir string, srcDirInfo os.Fil
 		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files (wal)", dir)
 	}
 	var found string
-	walkErr := walkRootEntries(context.Background(), srcRoot, "wal", func(relSlash string, entry fs.DirEntry) error {
+	walkErr := walkRootEntries(ctx, srcRoot, "wal", func(relSlash string, entry fs.DirEntry) error {
 		if entry.IsDir() {
 			return nil
 		}
@@ -1541,16 +1561,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		pendingRootDir := filepath.Join(mktempRoot, pendingBase)
 		candRootDir := filepath.Join(mktempRoot, finalBase)
 		if _, existsErr := stagingRootHandle.Lstat(finalBase); existsErr == nil {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, pendingBase, "", candRoot, candRootInfo, "", nil)
 			continue
 		} else if !errors.Is(existsErr, os.ErrNotExist) {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, pendingBase, "", candRoot, candRootInfo, "", nil)
 			releaseRoot()
 			return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", candRootDir, existsErr)
 		}
 		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockInRootFunc(stagingRootHandle, finalBase, candRoot, pendingRootDir)
 		if lockErr != nil {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, "", nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, pendingBase, "", candRoot, candRootInfo, "", nil)
 			if errors.Is(lockErr, os.ErrExist) {
 				// Existing sibling owner file collided; leave it untouched and allocate a new name.
 				continue
@@ -1559,7 +1579,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", candRootDir, lockErr)
 		}
 		rollbackCand := func(releaseRootLock bool) {
-			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, lockBase, candRoot, candRootInfo, nonce, lockInfo)
+			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, pendingBase, lockBase, candRoot, candRootInfo, nonce, lockInfo)
 			if releaseRootLock {
 				releaseRoot()
 			}
@@ -1631,10 +1651,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if hasSiblingLock && stageNonce != "" && stageRootBase != "" {
 				rollbackPublishedStageInRoot(stagingRootHandle, stageRootDir, stageRootBase, stageRootBase+".lock", allocatedRootInfo, stageNonce, stageLockInf)
 			} else {
-				rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageRootBase+".lock", nil, allocatedRootInfo, stageNonce, stageLockInf)
+				rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, stageRootBase+".lock", nil, allocatedRootInfo, stageNonce, stageLockInf)
 			}
 		} else {
-			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, "", stageDirRoot, allocatedRootInfo, "", nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, mktempRoot, stageRootBase, "", stageDirRoot, allocatedRootInfo, "", nil)
 			stageDirRoot = nil
 		}
 		releaseRoot()
@@ -1958,7 +1978,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := checkNoUnfinishedIndexSwapInRoot(srcRoot); err != nil {
 			return "", nil, err
 		}
-		if err := checkNoUnrecoveredWALInRoot(srcRoot, resolvedDir, srcDirInfo); err != nil {
+		if err := checkNoUnrecoveredWALInRoot(ctx, srcRoot, resolvedDir, srcDirInfo); err != nil {
 			return "", nil, err
 		}
 		if err := populateSnapshotStageOnceFromRootWithHookAndSharedBudget(ctx, srcRoot, stageDirRoot, budget, nil); err != nil {

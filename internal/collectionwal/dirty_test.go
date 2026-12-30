@@ -1,6 +1,7 @@
 package collectionwal
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -59,5 +60,29 @@ func TestRequireCleanRejectsCollectionWALSegment(t *testing.T) {
 	err = RequireCleanForOfflineMaintenance(dir)
 	if !errors.Is(err, ErrCollectionWALRecoveryRequired) {
 		t.Fatalf("RequireCleanForOfflineMaintenance error=%v, want ErrCollectionWALRecoveryRequired", err)
+	}
+}
+
+func TestDirtySegmentsContextAndRequireCleanHonorCancellation(t *testing.T) {
+	dir := t.TempDir()
+	walDir := filepath.Join(dir, "wal")
+	if err := os.MkdirAll(walDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(wal): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(walDir, "collection-l0-000001.log"), []byte("collection"), 0o600); err != nil {
+		t.Fatalf("write collection segment: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := DirtySegmentsContext(canceledCtx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DirtySegmentsContext(canceled) err=%v, want context.Canceled", err)
+	}
+	if err := RequireCleanForOfflineMaintenanceContext(canceledCtx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RequireCleanForOfflineMaintenanceContext(canceled) err=%v, want context.Canceled", err)
+	}
+	if err := RequireCleanForOfflineMaintenanceContext(context.Background(), dir); !errors.Is(err, ErrCollectionWALRecoveryRequired) {
+		t.Fatalf("RequireCleanForOfflineMaintenanceContext(active) err=%v, want ErrCollectionWALRecoveryRequired", err)
 	}
 }

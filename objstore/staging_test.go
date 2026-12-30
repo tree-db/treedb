@@ -2724,3 +2724,32 @@ func TestOpenValidatedStagingRoot_RejectsSourceInodeOrPathSwap(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckNoUnrecoveredWALInRoot_HonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	walDir := filepath.Join(dir, "wal")
+	if err := os.MkdirAll(walDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(walDir, "commit-l0-000001.log"), []byte("wal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcRoot.Close()
+	srcInfo, err := srcRoot.Stat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := checkNoUnrecoveredWALInRoot(canceledCtx, srcRoot, dir, srcInfo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkNoUnrecoveredWALInRoot(canceled) err=%v, want context.Canceled", err)
+	}
+	if err := checkNoUnrecoveredWALInRoot(context.Background(), srcRoot, dir, srcInfo); err == nil || !strings.Contains(err.Error(), "unrecovered WAL") {
+		t.Fatalf("checkNoUnrecoveredWALInRoot(active) err=%v, want unrecovered WAL error", err)
+	}
+}

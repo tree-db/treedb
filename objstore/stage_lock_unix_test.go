@@ -3729,3 +3729,205 @@ func TestAcquireSharedSourceLockInRoot_RejectsFIFOWithoutBlocking(t *testing.T) 
 		t.Fatal("StageSnapshotDir blocked on FIFO LOCK")
 	}
 }
+
+func TestSweepQuarantinedPendingStage_RecoversAfterNonceUnlinked(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalBase := snapshotStageDirPrefix + "crashpending1"
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	reapDir := filepath.Join(stagingRoot, stageReapDirPrefix+nonce+"-0")
+	stageDir := filepath.Join(reapDir, "stage")
+	// Simulate crash AFTER unlinking .treedb-stage-nonce inside quarantined stage
+	// (only empty stage dir remains inside the mode=pending quarantine wrapper).
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(stageInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapSt := reapInfo.Sys().(*syscall.Stat_t)
+	stageSt := stageInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:      uint64(reapSt.Dev),
+		reapIno:      uint64(reapSt.Ino),
+		stageDev:     uint64(stageSt.Dev),
+		stageIno:     uint64(stageSt.Ino),
+		stageBase:    finalBase,
+		nonce:        nonce,
+		nonRecursive: true,
+	}
+	ownerPath := stageReapOwnerPath(reapDir)
+	if err := os.WriteFile(ownerPath, []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed=%d, want 1", removed)
+	}
+	for _, p := range []string{stageDir, reapDir, ownerPath, lockPath} {
+		if _, statErr := os.Lstat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q to be removed after pending quarantine recovery, statErr=%v", p, statErr)
+		}
+	}
+}
+
+func TestRemovePendingStageDirViaQuarantine_PreservesReplacedEntry(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "replacepending1"
+	pendingBase := snapshotStagePendingDirPrefix + id
+	finalBase := snapshotStageDirPrefix + id
+	pendingPath := filepath.Join(stagingRoot, pendingBase)
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	if err := os.Mkdir(pendingPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pendingPath, stageNonceFileName), []byte(nonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pendingInfo, err := os.Lstat(pendingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(pendingInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	asidePath := filepath.Join(stagingRoot, "moved-original-pending")
+	sentinelName := "user-important-file.txt"
+	origHook := beforePendingReapMove
+	beforePendingReapMove = func(parentFD int, base string) {
+		if base != pendingBase {
+			return
+		}
+		if err := os.Rename(pendingPath, asidePath); err != nil {
+			t.Errorf("rename original pending aside: %v", err)
+			return
+		}
+		if err := os.Mkdir(pendingPath, 0o700); err != nil {
+			t.Errorf("mkdir replacement pending: %v", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(pendingPath, sentinelName), []byte("keep-me"), 0o600); err != nil {
+			t.Errorf("write sentinel: %v", err)
+		}
+	}
+	t.Cleanup(func() { beforePendingReapMove = origHook })
+
+	rootHandle, err := os.OpenRoot(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
+
+	removed, rmErr := removePendingStageDirInRoot(rootHandle, stagingRoot, pendingBase, pendingInfo)
+	if rmErr == nil {
+		t.Fatal("expected error when pendingBase was replaced before quarantine move")
+	}
+	if removed {
+		t.Fatal("expected removed=false when pendingBase was replaced")
+	}
+	got, readErr := os.ReadFile(filepath.Join(pendingPath, sentinelName))
+	if readErr != nil {
+		t.Fatalf("expected replacement directory and sentinel file to be restored intact: %v", readErr)
+	}
+	if string(got) != "keep-me" {
+		t.Fatalf("sentinel content=%q, want keep-me", string(got))
+	}
+	if _, lockStatErr := os.Lstat(lockPath); lockStatErr != nil {
+		t.Fatalf("expected original lock %q to remain untouched: %v", lockPath, lockStatErr)
+	}
+}
+
+func TestSweepQuarantinedPendingStage_PreservesUnexpectedExtraFile(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalBase := snapshotStageDirPrefix + "extrapending1"
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	reapDir := filepath.Join(stagingRoot, stageReapDirPrefix+nonce+"-0")
+	stageDir := filepath.Join(reapDir, "stage")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, stageNonceFileName), []byte(nonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extraFile := filepath.Join(stageDir, "unexpected-extra.txt")
+	if err := os.WriteFile(extraFile, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(stageInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapSt := reapInfo.Sys().(*syscall.Stat_t)
+	stageSt := stageInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:      uint64(reapSt.Dev),
+		reapIno:      uint64(reapSt.Ino),
+		stageDev:     uint64(stageSt.Dev),
+		stageIno:     uint64(stageSt.Ino),
+		stageBase:    finalBase,
+		nonce:        nonce,
+		nonRecursive: true,
+	}
+	ownerPath := stageReapOwnerPath(reapDir)
+	if err := os.WriteFile(ownerPath, []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("removed=%d, want 0 for mode=pending quarantine with unexpected extra file", removed)
+	}
+	got, readErr := os.ReadFile(extraFile)
+	if readErr != nil || string(got) != "do-not-delete" {
+		t.Fatalf("expected extra file to be preserved untouched, got=%q err=%v", string(got), readErr)
+	}
+	if _, lockStatErr := os.Lstat(lockPath); lockStatErr != nil {
+		t.Fatalf("expected lock %q to remain preserved: %v", lockPath, lockStatErr)
+	}
+}

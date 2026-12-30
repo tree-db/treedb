@@ -35,6 +35,7 @@ var (
 	renameatNoReplaceFunc = renameatNoReplace
 	beforeFinalReapMove   func(parentFD int, base string)
 	afterFinalReapMove    func(parentFD int, base string)
+	beforePendingReapMove func(parentFD int, pendingBase string)
 )
 
 const (
@@ -659,12 +660,13 @@ const (
 )
 
 type stageReapOwnerRecord struct {
-	reapDev   uint64
-	reapIno   uint64
-	stageDev  uint64
-	stageIno  uint64
-	stageBase string
-	nonce     string
+	reapDev      uint64
+	reapIno      uint64
+	stageDev     uint64
+	stageIno     uint64
+	stageBase    string
+	nonce        string
+	nonRecursive bool
 }
 
 func stageReapOwnerPath(reapDir string) string {
@@ -672,8 +674,12 @@ func stageReapOwnerPath(reapDir string) string {
 }
 
 func formatStageReapOwnerRecord(rec stageReapOwnerRecord) string {
-	return fmt.Sprintf("%sreap=%d:%d\nstage=%d:%d\nbase=%s\nnonce=%s\n",
+	base := fmt.Sprintf("%sreap=%d:%d\nstage=%d:%d\nbase=%s\nnonce=%s\n",
 		stageReapOwnerHeaderV1, rec.reapDev, rec.reapIno, rec.stageDev, rec.stageIno, rec.stageBase, rec.nonce)
+	if rec.nonRecursive {
+		return base + "mode=pending\n"
+	}
+	return base
 }
 
 func writeStageReapOwnerAt(parentFD int, reapBase string, rec stageReapOwnerRecord) error {
@@ -685,8 +691,12 @@ func writeStageReapOwnerAt(parentFD int, reapBase string, rec stageReapOwnerReco
 	}
 	f := os.NewFile(uintptr(fd), name)
 	_, wErr := f.WriteString(body)
+	var sErr error
+	if wErr == nil {
+		sErr = f.Sync()
+	}
 	cErr := f.Close()
-	if err := errors.Join(wErr, cErr); err != nil {
+	if err := errors.Join(wErr, sErr, cErr); err != nil {
 		_ = unix.Unlinkat(parentFD, name, 0)
 		return err
 	}
@@ -699,7 +709,7 @@ func parseStageReapOwnerRecord(raw string) (stageReapOwnerRecord, bool) {
 		return rec, false
 	}
 	lines := strings.Split(strings.TrimSuffix(raw[len(stageReapOwnerHeaderV1):], "\n"), "\n")
-	if len(lines) != 4 {
+	if len(lines) != 4 && len(lines) != 5 {
 		return rec, false
 	}
 	if _, err := fmt.Sscanf(lines[0], "reap=%d:%d", &rec.reapDev, &rec.reapIno); err != nil {
@@ -721,6 +731,12 @@ func parseStageReapOwnerRecord(raw string) (stageReapOwnerRecord, bool) {
 	rec.nonce = strings.TrimPrefix(lines[3], "nonce=")
 	if !isValidStageNonce(rec.nonce) {
 		return rec, false
+	}
+	if len(lines) == 5 {
+		if lines[4] != "mode=pending" {
+			return rec, false
+		}
+		rec.nonRecursive = true
 	}
 	if raw != formatStageReapOwnerRecord(rec) {
 		return rec, false
@@ -1880,11 +1896,19 @@ func sweepQuarantineDirInRootUnix(stagingRootHandle *os.Root, stagingRootPath, r
 	lockBase := rec.stageBase + ".lock"
 	if len(entries) == 0 {
 		_ = unix.Close(reapFD)
-		// Only unlink <base>.lock when the original stage path is absent; if a
-		// crash happened after writing .owner and before Renameat, the original
-		// stage and its .lock must stay intact for normal sweep.
+		// Only unlink <base>.lock when both the final and pending stage paths
+		// are absent; if a crash happened after writing .owner and before
+		// moving the stage into quarantine, the original stage and its .lock
+		// must stay intact for normal sweep.
 		var origSt unix.Stat_t
-		if errors.Is(unix.Fstatat(parentFD, rec.stageBase, &origSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+		origMissing := errors.Is(unix.Fstatat(parentFD, rec.stageBase, &origSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT)
+		pendingMissing := true
+		if strings.HasPrefix(rec.stageBase, snapshotStageDirPrefix) {
+			pendingBase := snapshotStagePendingDirPrefix + strings.TrimPrefix(rec.stageBase, snapshotStageDirPrefix)
+			var pendSt unix.Stat_t
+			pendingMissing = errors.Is(unix.Fstatat(parentFD, pendingBase, &pendSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT)
+		}
+		if origMissing && pendingMissing {
 			lockNonce, lockInfo, release, locked, busy, lockErr := tryLockExistingStageDirForSweepWithIDInRoot(stagingRootHandle, rec.stageBase, rec.stageDev, rec.stageIno)
 			if lockErr != nil {
 				// Preserve empty wrapper + .owner so a future sweep retries.
@@ -1937,9 +1961,18 @@ func sweepQuarantineDirInRootUnix(stagingRootHandle *os.Root, stagingRootPath, r
 		release()
 		return false, nil
 	}
-	res, rmErr := finishQuarantinedStageRemovalAtFD(parentFD, reapDirPath, reapBase, "stage", reapDirInfo, stageInfo, rec.nonce, true, func() error {
+	rmLock := func() error {
 		return removeStageOwnerLockInRootFunc(stagingRootHandle, lockPath, lockBase, lockInfo)
-	})
+	}
+	var (
+		res   stageCleanupResult
+		rmErr error
+	)
+	if rec.nonRecursive {
+		res, rmErr = finishQuarantinedPendingStageRemovalAtFD(parentFD, reapDirPath, reapBase, "stage", reapDirInfo, stageInfo, rec.nonce, true, rmLock)
+	} else {
+		res, rmErr = finishQuarantinedStageRemovalAtFD(parentFD, reapDirPath, reapBase, "stage", reapDirInfo, stageInfo, rec.nonce, true, rmLock)
+	}
 	release()
 	return res.removed, rmErr
 }
@@ -1989,26 +2022,252 @@ func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase s
 	return true, nil
 }
 
-// removePendingStageDirInRoot removes an abandoned treedb-snap-pending-*
-// directory strictly inside stagingRoot while the caller holds LOCK_EX on the
-// staging root lock. It requires durable two-way ownership evidence (matching
-// unlocked sibling treedb-snap-<id>.lock bound to dev:ino+nonce AND matching
-// .treedb-stage-nonce inside pendingBase) and only removes the known pending
-// scaffold non-recursively (optional empty data/ subdir and nonce file).
-// Unmarked, actively locked, or unexpectedly populated directories are left
-// untouched.
-func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
+// verifyPendingStageScaffoldFD validates that dirFD contains ONLY the expected
+// pending-stage scaffold: optional regular .treedb-stage-nonce file (required
+// when requireNonce is true) and optional empty non-symlink data/ directory.
+// Any unexpected entry, symlink, non-regular nonce, or non-empty data/ causes
+// ok=false so callers leave the directory completely untouched.
+func verifyPendingStageScaffoldFD(dirFD int, requireNonce bool) (hasData bool, hasNonce bool, ok bool, err error) {
+	entries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		return false, false, false, err
+	}
+	for _, child := range entries {
+		switch child {
+		case stageNonceFileName:
+			var nst unix.Stat_t
+			if err := unix.Fstatat(dirFD, stageNonceFileName, &nst, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return false, false, false, err
+			}
+			if nst.Mode&unix.S_IFMT != unix.S_IFREG {
+				return false, false, false, nil
+			}
+			hasNonce = true
+		case "data":
+			var dst unix.Stat_t
+			if err := unix.Fstatat(dirFD, "data", &dst, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return false, false, false, err
+			}
+			if dst.Mode&unix.S_IFMT != unix.S_IFDIR {
+				return false, false, false, nil
+			}
+			dataFD, openErr := openDirAtNoFollow(dirFD, "data")
+			if openErr != nil {
+				if errors.Is(openErr, unix.ENOENT) {
+					continue
+				}
+				if errors.Is(openErr, unix.ELOOP) || errors.Is(openErr, unix.ENOTDIR) {
+					return false, false, false, nil
+				}
+				return false, false, false, openErr
+			}
+			dataEntries, readErr := readDirNamesFromFD(dataFD)
+			_ = unix.Close(dataFD)
+			if readErr != nil {
+				return false, false, false, readErr
+			}
+			if len(dataEntries) != 0 {
+				return false, false, false, nil
+			}
+			hasData = true
+		default:
+			return false, false, false, nil
+		}
+	}
+	if requireNonce && !hasNonce {
+		return false, false, false, nil
+	}
+	return hasData, hasNonce, true, nil
+}
+
+// finishQuarantinedPendingStageRemovalAtFD performs strictly non-recursive
+// cleanup of a quarantined pending stage directory (.treedb-reap-*/stage)
+// whose ownership is durably recorded in the sibling mode=pending .owner file.
+// Because ownership is already recorded on the quarantine wrapper, unlinking
+// .treedb-stage-nonce inside the isolated quarantine slot is crash-recoverable
+// and never subject to external replacement at pendingBase.
+func finishQuarantinedPendingStageRemovalAtFD(parentFD int, reapDir, reapBase, reapEntry string, expectedReapInfo, expectedInfo os.FileInfo, expectedNonce string, verifiedByOwnerRecord bool, removeOwnerLock func() error) (stageCleanupResult, error) {
+	reapFD, err := openDirAtNoFollow(parentFD, reapBase)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return stageCleanupResult{absent: true}, nil
+		}
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return stageCleanupResult{}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	defer func() {
+		if reapFD >= 0 {
+			_ = unix.Close(reapFD)
+		}
+	}()
+
+	var reapSt unix.Stat_t
+	if err := unix.Fstat(reapFD, &reapSt); err != nil {
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	if expectedReapInfo != nil && !sameStatFileInfo(&reapSt, expectedReapInfo) {
+		return stageCleanupResult{}, nil
+	}
+	if expectedReapInfo == nil {
+		if info, infoErr := fstatFileInfo(reapFD, reapDir); infoErr == nil {
+			expectedReapInfo = info
+		}
+	}
+	removeWrapper := func() error {
+		if reapFD >= 0 {
+			_ = unix.Close(reapFD)
+			reapFD = -1
+		}
+		return removeQuarantineWrapperAndOwnerAt(parentFD, reapBase, uint64(reapSt.Dev), uint64(reapSt.Ino), true, true)
+	}
+
+	dirFD, err := openDirAtNoFollow(reapFD, reapEntry)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			if removeOwnerLock != nil {
+				if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+					return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, lockErr
+				}
+			}
+			if rmWrapErr := removeWrapper(); rmWrapErr != nil {
+				return stageCleanupResult{absent: true, lockRemoved: true, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, rmWrapErr
+			}
+			return stageCleanupResult{absent: true, lockRemoved: true}, nil
+		}
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return stageCleanupResult{}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	defer func() {
+		if dirFD >= 0 {
+			_ = unix.Close(dirFD)
+		}
+	}()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return stageCleanupResult{}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
+		return stageCleanupResult{}, nil
+	}
+	nonceStatus, err := verifyStageDirNonceFD(dirFD, expectedNonce)
+	if err != nil {
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	if nonceStatus == stageNonceMismatch || (nonceStatus == stageNonceMissing && !verifiedByOwnerRecord) {
+		return stageCleanupResult{}, nil
+	}
+
+	hasData, _, scaffoldOK, err := verifyPendingStageScaffoldFD(dirFD, false)
+	if err != nil {
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	if !scaffoldOK {
+		return stageCleanupResult{}, nil
+	}
+	if hasData {
+		if rmDataErr := unix.Unlinkat(dirFD, "data", unix.AT_REMOVEDIR); rmDataErr != nil && !errors.Is(rmDataErr, unix.ENOENT) {
+			if errors.Is(rmDataErr, unix.ENOTEMPTY) || errors.Is(rmDataErr, unix.EEXIST) {
+				return stageCleanupResult{}, nil
+			}
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, rmDataErr
+		}
+	}
+
+	postEntries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	switch len(postEntries) {
+	case 0:
+	case 1:
+		if postEntries[0] != stageNonceFileName {
+			return stageCleanupResult{}, nil
+		}
+		if err := unix.Unlinkat(dirFD, stageNonceFileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+		}
+	default:
+		return stageCleanupResult{}, nil
+	}
+
+	var curSt unix.Stat_t
+	if err := unix.Fstatat(reapFD, reapEntry, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			if removeOwnerLock != nil {
+				if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+					return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, lockErr
+				}
+			}
+			_ = unix.Close(dirFD)
+			dirFD = -1
+			if rmWrapErr := removeWrapper(); rmWrapErr != nil {
+				return stageCleanupResult{absent: true, lockRemoved: true, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, rmWrapErr
+			}
+			return stageCleanupResult{absent: true, lockRemoved: true}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	if curSt.Mode&unix.S_IFMT != unix.S_IFDIR || curSt.Dev != st.Dev || curSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&curSt, expectedInfo)) {
+		return stageCleanupResult{}, fmt.Errorf("objstore: quarantined pending stage directory %q changed before final removal", reapDir)
+	}
+	if err := removeStageDirAtFunc(reapFD, reapEntry); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			if removeOwnerLock != nil {
+				if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+					return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, lockErr
+				}
+			}
+			_ = unix.Close(dirFD)
+			dirFD = -1
+			if rmWrapErr := removeWrapper(); rmWrapErr != nil {
+				return stageCleanupResult{absent: true, lockRemoved: true, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, rmWrapErr
+			}
+			return stageCleanupResult{absent: true, lockRemoved: true}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
+	}
+	_ = unix.Close(dirFD)
+	dirFD = -1
+	if removeOwnerLock != nil {
+		if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+			return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, lockErr
+		}
+	}
+	if rmWrapErr := removeWrapper(); rmWrapErr != nil {
+		return stageCleanupResult{removed: true, lockRemoved: true, reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, rmWrapErr
+	}
+	return stageCleanupResult{removed: true, lockRemoved: true}, nil
+}
+
+// removePendingStageDirViaQuarantineInRoot isolates a locked pending stage
+// directory inside a mode-0700 .treedb-reap-* quarantine wrapper backed by a
+// durably synced mode=pending .owner record BEFORE removing any scaffold
+// entries or unlinking .treedb-stage-nonce. The caller must already hold the
+// exclusive owner lock on finalBase+".lock" (matching lockInfo).
+func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase, finalBase string, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) (bool, error) {
 	if stagingRoot == nil {
 		return false, errors.New("objstore: nil staging root handle")
 	}
-	if !strings.HasPrefix(pendingBase, snapshotStagePendingDirPrefix) || strings.ContainsAny(pendingBase, "/\\") {
+	if pendingBase == "" || finalBase == "" || strings.ContainsAny(pendingBase, "/\\") || strings.ContainsAny(finalBase, "/\\") {
 		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
 	}
-	id := strings.TrimPrefix(pendingBase, snapshotStagePendingDirPrefix)
-	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+	if !isValidStageNonce(nonce) || lockInfo == nil {
 		return false, nil
 	}
-	finalBase := snapshotStageDirPrefix + id
 	lockBase := finalBase + ".lock"
 	lockPath := filepath.Join(stagingRootPath, lockBase)
 
@@ -2026,20 +2285,184 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingB
 		}
 		return false, err
 	}
-	defer func() {
-		if dirFD >= 0 {
-			_ = unix.Close(dirFD)
-		}
-	}()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(dirFD, &st); err != nil {
+		_ = unix.Close(dirFD)
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
 		}
 		return false, err
 	}
 	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
+		_ = unix.Close(dirFD)
+		return false, nil
+	}
+	stageInfo, infoErr := fstatFileInfo(dirFD, filepath.Join(stagingRootPath, pendingBase))
+	if infoErr != nil {
+		_ = unix.Close(dirFD)
+		return false, infoErr
+	}
+	nonceStatus, nonceErr := verifyStageDirNonceFD(dirFD, nonce)
+	if nonceErr != nil {
+		_ = unix.Close(dirFD)
+		return false, nonceErr
+	}
+	if nonceStatus != stageNonceMatch {
+		_ = unix.Close(dirFD)
+		return false, nil
+	}
+	_, _, scaffoldOK, scaffoldErr := verifyPendingStageScaffoldFD(dirFD, true)
+	_ = unix.Close(dirFD)
+	if scaffoldErr != nil {
+		return false, scaffoldErr
+	}
+	if !scaffoldOK {
+		return false, nil
+	}
+
+	var (
+		reapDirName string
+		reapFD      = -1
+		reapSt      unix.Stat_t
+		reapDirInfo os.FileInfo
+	)
+	for attempt := 0; attempt < 16; attempt++ {
+		cand := fmt.Sprintf("%s%s-%d", stageReapDirPrefix, nonce, attempt)
+		if mkErr := unix.Mkdirat(parentFD, cand, 0o700); mkErr != nil {
+			if errors.Is(mkErr, unix.EEXIST) {
+				continue
+			}
+			return false, mkErr
+		}
+		fd, openErr := openDirAtNoFollow(parentFD, cand)
+		if openErr != nil {
+			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
+			return false, openErr
+		}
+		if fErr := unix.Fstat(fd, &reapSt); fErr != nil {
+			_ = unix.Close(fd)
+			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
+			return false, fErr
+		}
+		info, infoErr := fstatFileInfo(fd, filepath.Join(stagingRootPath, cand))
+		if infoErr != nil {
+			_ = unix.Close(fd)
+			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
+			return false, infoErr
+		}
+		reapDirName = cand
+		reapFD = fd
+		reapDirInfo = info
+		break
+	}
+	if reapFD < 0 {
+		return false, errors.New("objstore: failed to allocate pending quarantine cleanup directory")
+	}
+	cleanupReapDir := func(unlinkOwner bool) error {
+		if reapFD >= 0 {
+			_ = unix.Close(reapFD)
+			reapFD = -1
+		}
+		return removeQuarantineWrapperAndOwnerAt(parentFD, reapDirName, uint64(reapSt.Dev), uint64(reapSt.Ino), true, unlinkOwner)
+	}
+	reapDirPath := filepath.Join(stagingRootPath, reapDirName)
+
+	rec := stageReapOwnerRecord{
+		reapDev:      uint64(reapSt.Dev),
+		reapIno:      uint64(reapSt.Ino),
+		stageDev:     uint64(st.Dev),
+		stageIno:     uint64(st.Ino),
+		stageBase:    finalBase,
+		nonce:        nonce,
+		nonRecursive: true,
+	}
+	if err := writeStageReapOwnerAt(parentFD, reapDirName, rec); err != nil {
+		_ = cleanupReapDir(false)
+		return false, err
+	}
+	if beforePendingReapMove != nil {
+		beforePendingReapMove(parentFD, pendingBase)
+	}
+	if err := renameatNoReplaceFunc(parentFD, pendingBase, reapFD, "stage"); err != nil {
+		rmWrapErr := cleanupReapDir(true)
+		if errors.Is(err, unix.ENOENT) {
+			return false, rmWrapErr
+		}
+		return false, errors.Join(err, rmWrapErr)
+	}
+
+	var movedSt unix.Stat_t
+	if err := unix.Fstatat(reapFD, "stage", &movedSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		_ = unix.Close(reapFD)
+		return false, err
+	}
+	if movedSt.Mode&unix.S_IFMT != unix.S_IFDIR || movedSt.Dev != st.Dev || movedSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&movedSt, expectedInfo)) {
+		// External process replaced pendingBase before quarantine move. Never
+		// delete its contents or finalBase.lock; restore atomically if vacant.
+		restoreErr := renameatNoReplaceFunc(reapFD, "stage", parentFD, pendingBase)
+		if restoreErr == nil {
+			_ = cleanupReapDir(true)
+			return false, fmt.Errorf("objstore: pending stage directory %q changed before removal (restored unrelated entry)", pendingBase)
+		}
+		_ = unix.Close(reapFD)
+		return false, fmt.Errorf("objstore: pending stage directory %q changed before removal (preserved at %q; restore failed: %v)", pendingBase, filepath.Join(reapDirPath, "stage"), restoreErr)
+	}
+	_ = unix.Close(reapFD)
+	reapFD = -1
+
+	res, rmErr := finishQuarantinedPendingStageRemovalAtFD(parentFD, reapDirPath, reapDirName, "stage", reapDirInfo, stageInfo, nonce, true, func() error {
+		return removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo)
+	})
+	return res.removed, rmErr
+}
+
+// removePendingStageDirInRoot removes an abandoned treedb-snap-pending-*
+// directory strictly inside stagingRoot while the caller holds LOCK_EX on the
+// staging root lock. It requires durable two-way ownership evidence (matching
+// unlocked sibling treedb-snap-<id>.lock bound to dev:ino+nonce AND matching
+// .treedb-stage-nonce inside pendingBase) and isolates pendingBase into a
+// mode=pending quarantine wrapper before removing the known pending scaffold
+// non-recursively. Unmarked, actively locked, or unexpectedly populated
+// directories are left untouched.
+func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
+	if stagingRoot == nil {
+		return false, errors.New("objstore: nil staging root handle")
+	}
+	if !strings.HasPrefix(pendingBase, snapshotStagePendingDirPrefix) || strings.ContainsAny(pendingBase, "/\\") {
+		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
+	}
+	id := strings.TrimPrefix(pendingBase, snapshotStagePendingDirPrefix)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return false, nil
+	}
+	finalBase := snapshotStageDirPrefix + id
+
+	parentFile, err := stagingRoot.Open(".")
+	if err != nil {
+		return false, err
+	}
+	defer parentFile.Close()
+	parentFD := int(parentFile.Fd())
+
+	dirFD, err := openDirAtNoFollow(parentFD, pendingBase)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		_ = unix.Close(dirFD)
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
+		_ = unix.Close(dirFD)
 		return false, nil
 	}
 
@@ -2047,14 +2470,17 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingB
 	// to this directory's exact (dev, ino) AND matching .treedb-stage-nonce.
 	lockNonce, lockInfo, release, locked, _, lockErr := tryLockExistingStageDirForSweepWithIDInRoot(stagingRoot, finalBase, uint64(st.Dev), uint64(st.Ino))
 	if lockErr != nil {
+		_ = unix.Close(dirFD)
 		return false, lockErr
 	}
 	if !locked {
+		_ = unix.Close(dirFD)
 		return false, nil
 	}
 	defer release()
 
 	nonceStatus, nonceErr := verifyStageDirNonceFD(dirFD, lockNonce)
+	_ = unix.Close(dirFD)
 	if nonceErr != nil {
 		return false, nonceErr
 	}
@@ -2062,88 +2488,7 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingB
 		return false, nil
 	}
 
-	entries, err := readDirNamesFromFD(dirFD)
-	if err != nil {
-		return false, err
-	}
-	hasNonce := false
-	hasData := false
-	for _, child := range entries {
-		switch child {
-		case stageNonceFileName:
-			hasNonce = true
-		case "data":
-			hasData = true
-		default:
-			// Never delete arbitrary or unexpected entries in a pending dir.
-			return false, nil
-		}
-	}
-	if !hasNonce {
-		return false, nil
-	}
-	if hasData {
-		var dataSt unix.Stat_t
-		if err := unix.Fstatat(dirFD, "data", &dataSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			if !errors.Is(err, unix.ENOENT) {
-				return false, err
-			}
-		} else {
-			if dataSt.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return false, nil
-			}
-			// Strictly non-recursive: if data/ contains unexpected files, leave
-			// nonce, pendingBase, and lockBase untouched.
-			if rmDataErr := unix.Unlinkat(dirFD, "data", unix.AT_REMOVEDIR); rmDataErr != nil && !errors.Is(rmDataErr, unix.ENOENT) {
-				if errors.Is(rmDataErr, unix.ENOTEMPTY) || errors.Is(rmDataErr, unix.EEXIST) {
-					return false, nil
-				}
-				return false, rmDataErr
-			}
-		}
-	}
-
-	// Re-check that only the nonce file remains before unlinking it.
-	postEntries, err := readDirNamesFromFD(dirFD)
-	if err != nil {
-		return false, err
-	}
-	if len(postEntries) != 1 || postEntries[0] != stageNonceFileName {
-		return false, nil
-	}
-	if err := unix.Unlinkat(dirFD, stageNonceFileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-		return false, err
-	}
-
-	var curSt unix.Stat_t
-	if err := unix.Fstatat(parentFD, pendingBase, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			_ = unix.Close(dirFD)
-			dirFD = -1
-			if rmLockErr := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
-				return false, rmLockErr
-			}
-			return false, nil
-		}
-		_ = restoreStageDirNonceFD(dirFD, lockNonce)
-		return false, err
-	}
-	if curSt.Mode&unix.S_IFMT != unix.S_IFDIR || curSt.Dev != st.Dev || curSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&curSt, expectedInfo)) {
-		_ = restoreStageDirNonceFD(dirFD, lockNonce)
-		return false, nil
-	}
-	if rmErr := removeStageDirAtFunc(parentFD, pendingBase); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
-		// Restore nonce and preserve lockBase so a later sweep still sees
-		// valid two-way ownership.
-		_ = restoreStageDirNonceFD(dirFD, lockNonce)
-		return false, rmErr
-	}
-	_ = unix.Close(dirFD)
-	dirFD = -1
-	if rmLockErr := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
-		return true, rmLockErr
-	}
-	return true, nil
+	return removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, pendingBase, finalBase, expectedInfo, lockNonce, lockInfo)
 }
 
 func readQuarantineStageBaseInRootUnix(stagingRoot *os.Root, reapBase string) (string, bool) {

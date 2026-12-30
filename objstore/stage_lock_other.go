@@ -491,6 +491,10 @@ func removePendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, e
 	return false, nil
 }
 
+func removePendingStageDirViaQuarantineInRoot(*os.Root, string, string, string, os.FileInfo, string, os.FileInfo) (bool, error) {
+	return false, nil
+}
+
 func readQuarantineStageBaseInRootUnix(*os.Root, string) (string, bool) {
 	return "", false
 }

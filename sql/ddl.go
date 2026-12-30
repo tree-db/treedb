@@ -4160,13 +4160,28 @@ func inferCTASProjectionSchema(
 				if pt, ok := sourceQualTypes[recordColumn{source: "", field: parts[0]}]; ok && pt == ctasTypeByteaArray {
 					uType = ctasTypeByteaArray
 				}
-			} else if len(parts) == 2 {
-				if pt, ok := sourceQualTypes[recordColumn{source: parts[0], field: parts[1]}]; ok && pt == ctasTypeByteaArray {
-					uType = ctasTypeByteaArray
+			} else {
+				matched := false
+				if len(parts) >= 3 {
+					if pt, ok := sourceQualTypes[recordColumn{source: parts[0] + "." + parts[1], field: parts[2]}]; ok {
+						matched = true
+						if pt == ctasTypeByteaArray {
+							uType = ctasTypeByteaArray
+						}
+					}
 				}
-			} else if len(parts) == 3 {
-				if pt, ok := sourceQualTypes[recordColumn{source: parts[0] + "." + parts[1], field: parts[2]}]; ok && pt == ctasTypeByteaArray {
-					uType = ctasTypeByteaArray
+				if !matched {
+					if pt, ok := sourceQualTypes[recordColumn{source: parts[0], field: parts[1]}]; ok {
+						matched = true
+						if pt == ctasTypeByteaArray {
+							uType = ctasTypeByteaArray
+						}
+					}
+				}
+				if !matched {
+					if pt, ok := sourceQualTypes[recordColumn{source: "", field: parts[0]}]; ok && pt == ctasTypeByteaArray {
+						uType = ctasTypeByteaArray
+					}
 				}
 			}
 		} else if pt, ok := lookupCTASSourceType(sourceTypes, sel.Unnest.Path); ok && pt == ctasTypeByteaArray {

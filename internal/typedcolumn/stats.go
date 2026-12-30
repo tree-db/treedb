@@ -500,7 +500,7 @@ func decodeColumnStatsSectionFromImage(image ColumnPartImage, desc ColumnPartDes
 	if err != nil || !ok {
 		return ColumnPartStats{}, err
 	}
-	stats, err := DecodeColumnPartStatsSection(image.sectionBytes(section))
+	stats, err := DecodeColumnPartStatsImageSection(section, image.sectionBytes(section))
 	if err != nil {
 		return ColumnPartStats{}, err
 	}

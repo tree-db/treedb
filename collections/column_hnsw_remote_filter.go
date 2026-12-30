@@ -645,7 +645,7 @@ func scanRemoteTypedColumnPartMatches(
 		return nil, 0, true, fmt.Errorf("collections: remote typed_column_part metadata/column read: %w", err)
 	}
 
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descBuf)
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descSec, descBuf)
 	if err != nil {
 		return nil, 0, true, fmt.Errorf("collections: remote typed_column_part decode descriptor: %w", err)
 	}

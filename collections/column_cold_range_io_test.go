@@ -175,7 +175,10 @@ func TestParseColumnPartLayoutChecksumsFastParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LayoutContractSection: %v", err)
 	}
-	contractBytes := raw[contractSec.Offset : contractSec.Offset+contractSec.Length]
+	contractBytes, err := typedcolumn.DecompressColumnPartLayoutContractSection(contractSec, raw[contractSec.Offset:contractSec.Offset+contractSec.Length])
+	if err != nil {
+		t.Fatalf("DecompressColumnPartLayoutContractSection: %v", err)
+	}
 
 	full, err := typedcolumn.DecodeColumnPartLayoutContract(contractBytes)
 	if err != nil {

@@ -668,7 +668,7 @@ func typedColumnPreparedReadImageAndDescriptorWithPrefetch(ref ColumnAssetRef, r
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
@@ -1125,7 +1125,7 @@ func typedColumnAttachPreparedSortKey(part *typedColumnPreparedPartState, image 
 	if err != nil {
 		return diag, err
 	}
-	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksSectionPayload(marksRaw)
+	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksImageSection(marksSection, marksRaw)
 	if err != nil {
 		return diag, err
 	}
@@ -2497,7 +2497,7 @@ func typedColumnAttachPreparedStats(part *typedColumnPreparedPartState, image ty
 	if err != nil {
 		return err
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw)
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw)
 	if err != nil {
 		return err
 	}

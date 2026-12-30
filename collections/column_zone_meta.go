@@ -3859,7 +3859,7 @@ func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache,
 		if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 			return out, false, fmt.Errorf("collections: column stats section out of bounds")
 		}
-		partStats, err = typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+		partStats, err = typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 		if err != nil {
 			return out, false, err
 		}
@@ -4317,7 +4317,11 @@ func verifyColumnPartMetadataSections(
 		if contractSec.Offset < 0 || contractSec.Length <= 0 || contractSec.Offset > len(pview.raw) || contractSec.Length > len(pview.raw)-contractSec.Offset {
 			return nil, fmt.Errorf("collections: column physical asset layout contract section [%d:%d] outside raw len=%d", contractSec.Offset, contractSec.Offset+contractSec.Length, len(pview.raw))
 		}
-		parsedLC, parseErr := parseColumnPartLayoutChecksumsFast(pview.raw[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		contractPayload, decErr := typedcolumn.DecompressColumnPartLayoutContractSection(contractSec, pview.raw[contractSec.Offset:contractSec.Offset+contractSec.Length])
+		if decErr != nil {
+			return nil, decErr
+		}
+		parsedLC, parseErr := parseColumnPartLayoutChecksumsFast(contractPayload)
 		if parseErr != nil {
 			return nil, parseErr
 		}

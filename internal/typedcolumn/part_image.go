@@ -580,7 +580,34 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 					}
 					b.sections[i] = tmp.sections[0]
 				}
+			case ColumnPartImageSectionLayoutContract:
+				// Handled after descriptor/stats/locators/pruning have been
+				// refreshed for partID so the initial layout contract entry is
+				// bit-for-bit identical to direct BuildColumnPartImage.
 			}
+		}
+		for i := range b.sections {
+			if b.sections[i].section.Kind != ColumnPartImageSectionLayoutContract {
+				continue
+			}
+			data, err := encodeColumnPartLayoutContractWithCapacity(b.part, b.opts, b.sections, 0, b.encoderCapacity)
+			if err != nil {
+				return ColumnPartImage{}, err
+			}
+			section := ColumnPartImageSection{
+				Kind:     ColumnPartImageSectionLayoutContract,
+				Category: ColumnPartImageCategoryLayoutContract,
+				Name:     "writer_layout_contract",
+				Rows:     b.part.Descriptor.RowCount,
+				Granules: len(b.part.Descriptor.Granules),
+				Blocks:   countColumnBlocks(b.part.Descriptor),
+			}
+			entry, err := b.selectSectionPayload(section, data, b.sectionCompression(section.Kind), b.sectionUsesAutoCodec(section.Kind))
+			if err != nil {
+				return ColumnPartImage{}, err
+			}
+			b.sections[i] = entry
+			break
 		}
 	}
 	return b.assemble()
@@ -816,7 +843,11 @@ func validateImageDescriptorMatchesPart(image ColumnPartImage, part *ColumnPart)
 	if err != nil {
 		return err
 	}
-	imageDesc, imageColumns, err := decodeColumnPartDescriptorSection(image.sectionBytes(descriptorSection))
+	descriptorBytes, err := image.descriptorSectionBytes(descriptorSection)
+	if err != nil {
+		return err
+	}
+	imageDesc, imageColumns, err := decodeColumnPartDescriptorSection(descriptorBytes)
 	if err != nil {
 		return err
 	}
@@ -1095,6 +1126,7 @@ func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageS
 		sections[i] = b.sections[i].section
 	}
 	manifestBytes := 0
+	layoutReserved := 0
 	for attempt := 0; attempt < 8; attempt++ {
 		manifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, manifestBytes, headerFlags, b.encoderCapacity)
 		if err != nil {
@@ -1106,16 +1138,23 @@ func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageS
 			b.sections[i].section.Offset = offset
 			b.sections[i].section.Length = b.sections[i].payloadLen()
 			sections[i] = b.sections[i].section
-			offset += b.sections[i].payloadLen()
+			advance := b.sections[i].payloadLen()
+			if b.sections[i].section.Kind == ColumnPartImageSectionLayoutContract && layoutReserved > advance {
+				advance = layoutReserved
+			}
+			offset += advance
 		}
-		if err := b.refreshLayoutContractSection(sections, len(manifest)); err != nil {
+		forceUncompressed := attempt >= 6
+		newReserved, layoutChanged, err := b.refreshLayoutContractSection(sections, len(manifest), layoutReserved, forceUncompressed)
+		if err != nil {
 			return nil, nil, err
 		}
+		layoutReserved = newReserved
 		finalManifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, len(manifest), headerFlags, b.encoderCapacity)
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(finalManifest) == len(manifest) {
+		if !layoutChanged && len(finalManifest) == len(manifest) {
 			return sections, finalManifest, nil
 		}
 		manifestBytes = len(finalManifest)
@@ -1270,15 +1309,15 @@ func (b *columnPartImageBuilder) addDescriptorSection() error {
 			enc.i64(granule.Max)
 		}
 	}
-	b.appendSection(ColumnPartImageSection{
+	section := ColumnPartImageSection{
 		Kind:     ColumnPartImageSectionDescriptor,
 		Category: ColumnPartImageCategoryDescriptor,
 		Name:     "part_descriptor",
 		Rows:     desc.RowCount,
 		Granules: len(desc.Granules),
 		Blocks:   countColumnBlocks(desc),
-	}, enc.bytes())
-	return nil
+	}
+	return b.appendSectionWithOptionalCompression(section, enc.bytes(), b.sectionCompression(section.Kind))
 }
 
 func columnDescriptorAllBlocksEncoding(column ColumnPartColumnDescriptor, encoding Encoding) bool {
@@ -1348,14 +1387,14 @@ func (b *columnPartImageBuilder) addSortKeyMarksSection() error {
 			encodeSortKeyBound(&enc, prefix.UpperExclusive)
 		}
 	}
-	b.appendSection(ColumnPartImageSection{
+	section := ColumnPartImageSection{
 		Kind:     ColumnPartImageSectionSortKeyMarks,
 		Category: ColumnPartImageCategoryMarks,
 		Name:     "sort_key_marks",
 		Rows:     b.part.Descriptor.RowCount,
 		Granules: len(b.part.Marks),
-	}, enc.bytes())
-	return nil
+	}
+	return b.appendSectionWithOptionalCompression(section, enc.bytes(), b.sectionCompression(section.Kind))
 }
 
 func (b *columnPartImageBuilder) addRowLocatorsSection() error {
@@ -1599,15 +1638,15 @@ func (b *columnPartImageBuilder) addColumnStatsSection() error {
 	if len(data) == 0 {
 		return nil
 	}
-	b.appendSection(ColumnPartImageSection{
+	section := ColumnPartImageSection{
 		Kind:     ColumnPartImageSectionColumnStats,
 		Category: ColumnPartImageCategoryColumnStats,
 		Name:     "column_stats",
 		Rows:     b.part.Descriptor.RowCount,
 		Granules: len(b.part.Descriptor.Granules),
 		Blocks:   countColumnBlocks(b.part.Descriptor),
-	}, data)
-	return nil
+	}
+	return b.appendSectionWithOptionalCompression(section, data, b.sectionCompression(section.Kind))
 }
 
 func (b *columnPartImageBuilder) addPruningMetadataSection() error {
@@ -2874,21 +2913,24 @@ func (b *columnPartImageBuilder) addLayoutContractSection() error {
 		Granules: len(b.part.Descriptor.Granules),
 		Blocks:   countColumnBlocks(b.part.Descriptor),
 	}
+	entry, err := b.selectSectionPayload(section, data, b.sectionCompression(section.Kind), b.sectionUsesAutoCodec(section.Kind))
+	if err != nil {
+		return err
+	}
 	insert := len(b.sections)
 	for i, existing := range b.sections {
-		if existing.section.Kind == ColumnPartImageSectionColumnData {
+		if existing.section.Kind == ColumnPartImageSectionDictionaries || existing.section.Kind == ColumnPartImageSectionColumnData {
 			insert = i
 			break
 		}
 	}
-	entry := columnPartImageSectionData{section: section, data: data}
 	b.sections = append(b.sections, columnPartImageSectionData{})
 	copy(b.sections[insert+1:], b.sections[insert:])
 	b.sections[insert] = entry
 	return nil
 }
 
-func (b *columnPartImageBuilder) refreshLayoutContractSection(sections []ColumnPartImageSection, manifestBytes int) error {
+func (b *columnPartImageBuilder) refreshLayoutContractSection(sections []ColumnPartImageSection, manifestBytes int, layoutReserved int, forceUncompressed bool) (int, bool, error) {
 	idx := -1
 	for i := range b.sections {
 		if b.sections[i].section.Kind == ColumnPartImageSectionLayoutContract {
@@ -2897,19 +2939,49 @@ func (b *columnPartImageBuilder) refreshLayoutContractSection(sections []ColumnP
 		}
 	}
 	if idx < 0 {
-		return fmt.Errorf("typedcolumn: missing layout contract section")
+		return layoutReserved, false, fmt.Errorf("typedcolumn: missing layout contract section")
 	}
 	data, err := encodeColumnPartLayoutContractWithCapacity(b.part, b.opts, b.sections, manifestBytes, b.encoderCapacity)
 	if err != nil {
-		return err
+		return layoutReserved, false, err
 	}
-	if len(data) != len(b.sections[idx].data) {
-		return fmt.Errorf("typedcolumn: layout contract bytes changed from %d to %d during layout", len(b.sections[idx].data), len(data))
+	prevOffset := b.sections[idx].section.Offset
+	prevSlot := b.sections[idx].payloadLen()
+	if layoutReserved > prevSlot {
+		prevSlot = layoutReserved
 	}
-	b.sections[idx].data = data
-	b.sections[idx].section.Length = len(data)
-	sections[idx] = b.sections[idx].section
-	return nil
+	section := ColumnPartImageSection{
+		Kind:     ColumnPartImageSectionLayoutContract,
+		Category: ColumnPartImageCategoryLayoutContract,
+		Name:     "writer_layout_contract",
+		Rows:     b.part.Descriptor.RowCount,
+		Granules: len(b.part.Descriptor.Granules),
+		Blocks:   countColumnBlocks(b.part.Descriptor),
+	}
+	var updated columnPartImageSectionData
+	if forceUncompressed {
+		section.Length = len(data)
+		section.RawBytes = len(data)
+		updated = columnPartImageSectionData{section: section, data: data}
+	} else {
+		updated, err = b.selectSectionPayload(section, data, b.sectionCompression(section.Kind), b.sectionUsesAutoCodec(section.Kind))
+		if err != nil {
+			return layoutReserved, false, err
+		}
+	}
+	updated.section.Offset = prevOffset
+	newLen := updated.payloadLen()
+	b.sections[idx] = updated
+	sections[idx] = updated.section
+	// When the refreshed layout contract fits within the already-laid-out slot
+	// (prevSlot), every downstream section offset remains valid and exact.
+	if newLen <= prevSlot {
+		return prevSlot, false, nil
+	}
+	// Reserve small monotonic headroom above newLen so the next pass stabilizes
+	// in one iteration without oscillating on +-8-byte compressed-size jitter.
+	nextReserved := alignColumnPartImageOffsetTo(newLen+64, b.sectionAlignment)
+	return nextReserved, true, nil
 }
 
 func (b *columnPartImageBuilder) appendSection(section ColumnPartImageSection, data []byte) {
@@ -2948,6 +3020,11 @@ func (b *columnPartImageBuilder) sectionUsesAutoCodec(kind ColumnPartImageSectio
 		return false
 	}
 	switch kind {
+	case ColumnPartImageSectionDescriptor,
+		ColumnPartImageSectionSortKeyMarks,
+		ColumnPartImageSectionColumnStats,
+		ColumnPartImageSectionLayoutContract:
+		return true
 	case ColumnPartImageSectionRowLocators:
 		return !b.opts.RowLocatorSectionCompressionSet
 	case ColumnPartImageSectionDictionaries:
@@ -3123,7 +3200,13 @@ func canCompressImageSectionWithAuto(section ColumnPartImageSection, rawBytes in
 		return false
 	}
 	switch section.Kind {
-	case ColumnPartImageSectionRowLocators, ColumnPartImageSectionDictionaries, ColumnPartImageSectionPruningMetadata:
+	case ColumnPartImageSectionDescriptor,
+		ColumnPartImageSectionSortKeyMarks,
+		ColumnPartImageSectionColumnStats,
+		ColumnPartImageSectionLayoutContract,
+		ColumnPartImageSectionRowLocators,
+		ColumnPartImageSectionDictionaries,
+		ColumnPartImageSectionPruningMetadata:
 		return true
 	default:
 		return false
@@ -3137,7 +3220,13 @@ func canCompressImageSection(section ColumnPartImageSection, rawBytes int, compr
 			return false
 		}
 		switch section.Kind {
-		case ColumnPartImageSectionRowLocators, ColumnPartImageSectionDictionaries, ColumnPartImageSectionPruningMetadata:
+		case ColumnPartImageSectionDescriptor,
+			ColumnPartImageSectionSortKeyMarks,
+			ColumnPartImageSectionColumnStats,
+			ColumnPartImageSectionLayoutContract,
+			ColumnPartImageSectionRowLocators,
+			ColumnPartImageSectionDictionaries,
+			ColumnPartImageSectionPruningMetadata:
 			return true
 		default:
 			return false

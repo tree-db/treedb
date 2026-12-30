@@ -1869,7 +1869,7 @@ func validateQueryReadyBasePartStructuresWithChecksum(image ColumnPartImage, ver
 		return err
 	}
 	descriptorRaw := image.sectionBytes(descriptorSection)
-	desc, columns, err := decodeColumnPartDescriptorSection(descriptorRaw)
+	desc, columns, err := DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return err
 	}

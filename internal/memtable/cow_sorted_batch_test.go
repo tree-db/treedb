@@ -871,6 +871,9 @@ func BenchmarkCOWSortedBatchLookup(b *testing.B) {
 // (MissAll).
 func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
 	bulk, hitLatest, hitOldest, missAll := makeBench16OverlappingRuns(true)
+	for i := range bulk.runs {
+		bulk.runs[i].sharedPrefix = cowSharedPrefixU16(bulk.runs[i].minKey, bulk.runs[i].maxKey)
+	}
 	sortKeys := func(s [][]byte) {
 		sort.Slice(s, func(i, j int) bool {
 			return string(s[i]) < string(s[j])
@@ -983,6 +986,21 @@ func TestCOWSortedBatchCursorL1LongSharedPrefixBacktrack(t *testing.T) {
 	check("back-to-chunk1", makeLong(44))
 	check("back-to-chunk0", makeLong(4))
 	check("back-to-chunk0-miss", makeLong(5))
+
+	// 2.5 Gap probe strictly between chunk 1's maxKey (62) and chunk 2's minKey (64):
+	//     after chunk 1 advances l1Chunk to 2, a repeated >64B same-prefix gap probe
+	//     must keep l1Chunk at 2 (no unnecessary rewind to chunk 0).
+	check("chunk1-last-hit", makeLong(62))
+	check("chunk1-gap-miss", makeLong(63))
+	if cur.l1Chunk != 2 {
+		t.Fatalf("expected l1Chunk=2 after gap miss past chunk 1, got %d", cur.l1Chunk)
+	}
+	check("chunk1-gap-miss-repeat", makeLong(63))
+	if cur.l1Chunk != 2 {
+		t.Fatalf("expected l1Chunk kept at 2 across inter-chunk gap probe, got %d", cur.l1Chunk)
+	}
+	// Key equal to chunk 1's maxKey (62) must rewind and hit cleanly.
+	check("chunk1-prev-max-hit", makeLong(62))
 
 	// 3. Exhaust L1 past maxKey, then backtrack to chunk 0 and chunk 3.
 	check("exhaust-l1", makeLong(9999))

@@ -113,6 +113,13 @@ func (c *COWSortedBatchCursor) revalidateTruncatedL0L1(r *COWRoot, key []byte) {
 			c.l1Entry = 0
 		} else if c.l1Chunk < len(r.l1.chunks) {
 			if cowKeyCompareFast(r.l1.chunks[c.l1Chunk].minKey, key) > 0 {
+				if c.l1Chunk > 0 {
+					prevEntries := r.l1.chunks[c.l1Chunk-1].entries
+					if len(prevEntries) > 0 && cowKeyCompareFast(prevEntries[len(prevEntries)-1].key, key) < 0 {
+						c.l1Entry = 0
+						return
+					}
+				}
 				c.l1Chunk = 0
 				c.l1Entry = 0
 			} else if c.l1Entry > 0 && c.l1Entry <= len(r.l1.chunks[c.l1Chunk].entries) &&

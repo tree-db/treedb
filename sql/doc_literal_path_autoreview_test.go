@@ -3988,6 +3988,14 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if len(legRes.Rows) != 2 || legRes.Rows[0].Values[0].I64 != 7 || legRes.Rows[1].Values[0].I64 != 8 {
 			t.Fatalf("legacy BSON arr.0.items got %+v, want [7, 8]", legRes.Rows)
 		}
+		// SQL route UNNEST(arr."0".items) over BSON also traverses canonical numeric array segment.
+		var sqlBsonSum int64
+		if err := db.QueryRow(`SELECT SUM(u) FROM ar6552_bson_legacy_num, UNNEST(arr."0".items) AS u`).Scan(&sqlBsonSum); err != nil {
+			t.Fatalf("SQL BSON UNNEST(arr.\"0\".items): %v", err)
+		}
+		if sqlBsonSum != 15 {
+			t.Fatalf("SQL BSON UNNEST(arr.\"0\".items) sum = %d, want 15", sqlBsonSum)
+		}
 
 		// 14l. Quoted dotted join alias "payload.child" must NOT shadow primary _doc->'payload'->'child' or JSON_EXTRACT(_doc, '$.payload.child').
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
@@ -4048,6 +4056,22 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if cteStrictHits != 0 {
 			t.Fatalf("CTE WHERE j.nested.m = 2 got %d rows, want 0 (nested string must stay strict)", cteStrictHits)
+		}
+
+		// 14n. Unaliased derived table with dotted column "a.b" keeps UNNEST("a.b") distinct from nested UNNEST(a.b).
+		var unaliasedLit int64
+		if err := db.QueryRow(`SELECT e FROM (SELECT ARRAY[2] AS "a.b"), UNNEST("a.b") AS e`).Scan(&unaliasedLit); err != nil {
+			t.Fatalf("unaliased derived UNNEST(\"a.b\"): %v", err)
+		}
+		if unaliasedLit != 2 {
+			t.Fatalf("unaliased derived UNNEST(\"a.b\") = %d, want 2", unaliasedLit)
+		}
+		var unaliasedNestedCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM (SELECT ARRAY[2] AS "a.b"), UNNEST(a.b) AS e`).Scan(&unaliasedNestedCnt); err != nil {
+			t.Fatalf("unaliased derived UNNEST(a.b): %v", err)
+		}
+		if unaliasedNestedCnt != 0 {
+			t.Fatalf("unaliased derived UNNEST(a.b) count = %d, want 0", unaliasedNestedCnt)
 		}
 	})
 }

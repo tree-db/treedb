@@ -204,6 +204,21 @@ func streamUnnestJSON(
 	return nil
 }
 
+func isCanonicalNonNegInt(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func lookupBSONUnnestPath(doc []byte, pathParts []string, literalKeys bool) (bsoncore.Value, bool) {
 	if len(pathParts) == 0 {
 		return bsoncore.Value{}, false
@@ -225,7 +240,7 @@ func lookupBSONUnnestPath(doc []byte, pathParts []string, literalKeys bool) (bso
 			var idxStr string
 			if len(part) >= 3 && part[0] == '[' && part[len(part)-1] == ']' {
 				idxStr = part[1 : len(part)-1]
-			} else if !literalKeys && len(part) > 0 {
+			} else if isCanonicalNonNegInt(part) || (!literalKeys && len(part) > 0) {
 				idxStr = part
 			} else {
 				return bsoncore.Value{}, false

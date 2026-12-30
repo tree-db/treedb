@@ -765,6 +765,9 @@ func (t *memTable) resolveIdentParts(id *IdentExpr) (int, []string, bool) {
 	if id == nil || len(id.Parts) == 0 {
 		return -1, nil, false
 	}
+	if len(t.populateCols) == 0 {
+		return t.resolveIdentPartsExact(id)
+	}
 	if slot, subParts, ok := t.resolveIdentPartsExact(id); ok && !t.isPopulateCol(slot) {
 		return slot, subParts, true
 	}
@@ -799,6 +802,16 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 		if hasColIdx {
 			return colIdxSlot, nil, true
 		}
+		if strings.ContainsRune(name, '.') {
+			if _, hasSyn := t.resolveSyntheticDocSlot(""); hasSyn {
+				if slot, subPath, ok := t.resolvePath(name); ok {
+					if subPath == "" {
+						return slot, nil, true
+					}
+					return slot, strings.Split(subPath, "."), true
+				}
+			}
+		}
 		return -1, nil, false
 	}
 	if len(t.qualIndex) > 0 {
@@ -825,8 +838,10 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 			}
 		}
 	} else {
-		if slot, exists := t.colIndex[id.Path()]; exists {
-			return slot, nil, true
+		if t.rootAliases[id.Parts[0]] || (len(id.Parts) >= 3 && t.rootAliases[id.Parts[0]+"."+id.Parts[1]]) {
+			if slot, exists := t.colIndex[id.Path()]; exists {
+				return slot, nil, true
+			}
 		}
 		if len(id.Parts) > 2 {
 			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
@@ -834,8 +849,10 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 					return slot, subParts, true
 				}
 			}
-			if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
-				return slot, id.Parts[2:], true
+			if t.rootAliases[id.Parts[0]] {
+				if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
+					return slot, id.Parts[2:], true
+				}
 			}
 		}
 	}

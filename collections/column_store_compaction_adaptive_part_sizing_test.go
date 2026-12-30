@@ -1448,3 +1448,59 @@ func TestResolveGlobalSortSplitThreshold_AutoCeilingClamp(t *testing.T) {
 		t.Fatalf("tiny target=1 splitThreshold=%d want 2", got)
 	}
 }
+
+func TestCompactSortBucketShouldSplit_SkewedWideDictByteGuard(t *testing.T) {
+	makeCols := func(n int) []ColumnStoreColumn {
+		cols := make([]ColumnStoreColumn, n)
+		for i := range cols {
+			cols[i] = ColumnStoreColumn{Name: fmt.Sprintf("s%02d", i), ValueType: ColumnStoreValueString}
+		}
+		return cols
+	}
+	wideCols := makeCols(globalSortAutoTargetWideStringColsThreshold)
+	wideTarget := int(globalSortAutoTargetWideStringMaxRows)
+	wideST := resolveGlobalSortSplitThreshold(wideTarget, true, wideCols)
+
+	makeBucket := func(rows, entries, arenaBytes int) *compactSortBucket {
+		b := &compactSortBucket{
+			rows: rows,
+			cols: make([]compactBucketColumn, 1),
+		}
+		b.cols[0].spec = wideCols[0]
+		b.cols[0].strDict.offsets = make([]uint32, entries+1)
+		b.cols[0].strDict.arena = make([]byte, arenaBytes)
+		return b
+	}
+
+	// 1. Low-cardinality skewed bucket (targetRows < rows <= 1.5*maxRows): stays unsplit.
+	lowCard := makeBucket(wideTarget+100_000, 64, 4<<10)
+	wantLowEst := int64(12 + 36 + len(wideCols[0].Name) + 4*64 + (4 << 10))
+	if got := estimateCompactSortBucketDictSectionBytes(lowCard); got != wantLowEst {
+		t.Fatalf("lowCard dict estimate=%d want %d", got, wantLowEst)
+	}
+	if compactSortBucketShouldSplit(lowCard, wideST, wideTarget) {
+		t.Fatalf("low-cardinality skewed bucket must preserve 1.5x headroom and stay unsplit")
+	}
+
+	// 2. High-cardinality skewed bucket (targetRows < rows <= 1.5*maxRows): splits at limit.
+	highCard := makeBucket(wideTarget+100_000, 1024, 64<<10)
+	highEst := estimateCompactSortBucketDictSectionBytes(highCard)
+	if compactSortBucketShouldSplitWithLimit(highCard, wideST, wideTarget, highEst+1) {
+		t.Fatalf("skewed bucket strictly below dict limit (est=%d limit=%d) must not split", highEst, highEst+1)
+	}
+	if !compactSortBucketShouldSplitWithLimit(highCard, wideST, wideTarget, highEst) {
+		t.Fatalf("high-cardinality skewed bucket at dict limit (est=%d limit=%d) must split", highEst, highEst)
+	}
+
+	// 3. Bucket at or below targetRows stays unsplit even if dict estimate hits limit.
+	atTarget := makeBucket(wideTarget, 1024, 64<<10)
+	if compactSortBucketShouldSplitWithLimit(atTarget, wideST, wideTarget, highEst) {
+		t.Fatalf("bucket at targetRows=%d must not trigger above-target dict-byte split guard", wideTarget)
+	}
+
+	// 4. Bucket above splitThreshold always splits even with empty dictionaries.
+	overST := makeBucket(wideST+1, 0, 0)
+	if !compactSortBucketShouldSplit(overST, wideST, wideTarget) {
+		t.Fatalf("bucket above splitThreshold=%d must always split", wideST)
+	}
+}

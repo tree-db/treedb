@@ -1734,6 +1734,11 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						}
 						return nil
 					},
+					release: func(n int64) {
+						if n > 0 {
+							rem += n
+						}
+					},
 					remaining: func() int64 { return rem },
 				}
 			}
@@ -3132,14 +3137,34 @@ func decodeJSONBytesAsObjectSelected(jsonDoc []byte, fields []string, decodeExtJ
 	for _, fn := range fields {
 		wanted[fn] = struct{}{}
 	}
-	var kv []Value
+	// Pass 1: count matching key occurrences (including duplicates) and total
+	// key bytes so we admit and allocate an exact-capacity kv slice with zero
+	// geometric over-allocation or overlapping backing arrays.
+	var (
+		matchCount int
+		keyBytes   int64
+	)
+	if err := jsonparser.ObjectEach(jsonDoc, func(key, _ []byte, _ jsonparser.ValueType, _ int) error {
+		if _, ok := wanted[string(key)]; !ok {
+			return nil
+		}
+		matchCount++
+		keyBytes += int64(len(key))
+		return nil
+	}); err != nil {
+		return NullValue(), err
+	}
+	if matchCount == 0 {
+		return ObjectValue(nil), nil
+	}
+	if err := budget.chargeBytes(int64(matchCount)*2*valueElemSize + keyBytes); err != nil {
+		return NullValue(), err
+	}
+	kv := make([]Value, 0, matchCount*2)
 	err := jsonparser.ObjectEach(jsonDoc, func(key, val []byte, dt jsonparser.ValueType, _ int) error {
 		k := string(key)
 		if _, ok := wanted[k]; !ok {
 			return nil
-		}
-		if err := budget.chargeBytes(2*valueElemSize + int64(len(k))); err != nil {
-			return err
 		}
 		qv, err := parseJSONParserValueCharged(val, dt, decodeExtJSON, budget)
 		if err != nil {
@@ -3178,11 +3203,34 @@ func decodeLookupRawDoc(
 		for _, fn := range fields {
 			want[fn] = struct{}{}
 		}
-		// Walk raw BSON bytes without calling Document.Elements() and charge
-		// every matching occurrence (including repeated keys with null values)
-		// BEFORE appending to kv.
+		// Pass 1: count matching key occurrences (including repeated keys) and
+		// key byte length so we admit and allocate an exact-capacity kv slice
+		// before decoding values (zero geometric over-allocation).
 		body := rawDoc[4 : len(rawDoc)-1]
-		var kv []Value
+		var (
+			matchCount int
+			keyBytes   int64
+		)
+		for scan := body; len(scan) > 0; {
+			el, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			scan = rest
+			k := el.Key()
+			if _, ok := want[k]; !ok {
+				continue
+			}
+			matchCount++
+			keyBytes += int64(len(k))
+		}
+		if matchCount == 0 {
+			return ObjectValue(nil), nil
+		}
+		if err := budget.chargeBytes(int64(matchCount)*2*valueElemSize + keyBytes); err != nil {
+			return Value{}, err
+		}
+		kv := make([]Value, 0, matchCount*2)
 		for len(body) > 0 {
 			el, rest, ok := bsoncore.ReadElement(body)
 			if !ok {
@@ -3192,9 +3240,6 @@ func decodeLookupRawDoc(
 			k := el.Key()
 			if _, ok := want[k]; !ok {
 				continue
-			}
-			if err := budget.chargeBytes(2*valueElemSize + int64(len(k))); err != nil {
-				return Value{}, err
 			}
 			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), nil, decodeExtJSON, budget)
 			if err != nil {

@@ -3,7 +3,6 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -1276,89 +1275,6 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 	return value.Value[lengthPrefixBytes : lengthPrefixBytes+n-1], true
 }
 
-// countingBSONExtJSONWriter measures the exact Extended JSON output length
-// with zero heap allocations while failing fast once output exceeds limit
-// (allowing a single trailing '\n' emitted by bson.NewExtJSONValueWriter).
-type countingBSONExtJSONWriter struct {
-	limit    int64
-	total    int64
-	lastByte byte
-}
-
-func (w *countingBSONExtJSONWriter) Write(p []byte) (int, error) {
-	if w.limit < 0 {
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if w.total > w.limit {
-		// A prior write already consumed the single trailing '\n' slot at
-		// w.limit+1, so any further bytes exceed w.limit.
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	// Guard against int64 overflow when w.limit is near math.MaxInt64.
-	if int64(len(p)) > w.limit-w.total {
-		if int64(len(p))-1 == w.limit-w.total && p[len(p)-1] == '\n' {
-			w.total = w.limit + 1
-			w.lastByte = '\n'
-			return len(p), nil
-		}
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	w.total += int64(len(p))
-	w.lastByte = p[len(p)-1]
-	return len(p), nil
-}
-
-// boundedBSONExtJSONWriter streams Extended JSON bytes into a pre-sized buffer
-// without growing past start + limit (stripping a single trailing '\n' emitted
-// by bson.NewExtJSONValueWriter).
-type boundedBSONExtJSONWriter struct {
-	buf       []byte
-	start     int
-	limit     int64
-	pendingNL bool
-}
-
-func (w *boundedBSONExtJSONWriter) Write(p []byte) (int, error) {
-	if w.limit < 0 {
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	origLen := len(p)
-	if origLen == 0 {
-		return 0, nil
-	}
-	if w.pendingNL {
-		// Another write arrived after a deferred trailing newline at the exact
-		// limit, so the newline was not trailing and output exceeds w.limit.
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	written := int64(len(w.buf) - w.start)
-	remaining := w.limit - written
-	if remaining < 0 {
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	if int64(len(p)) > remaining {
-		// Allow a single trailing '\n' emitted by bson.NewExtJSONValueWriter
-		// without growing w.buf past w.start + w.limit.
-		if p[len(p)-1] == '\n' && int64(len(p)-1) == remaining {
-			w.pendingNL = true
-			p = p[:len(p)-1]
-			if len(p) == 0 {
-				return origLen, nil
-			}
-		} else {
-			return 0, ErrIndexedRawDocBudgetExceeded
-		}
-	}
-	if len(w.buf)+len(p) > cap(w.buf) {
-		return 0, ErrIndexedRawDocBudgetExceeded
-	}
-	w.buf = append(w.buf, p...)
-	return origLen, nil
-}
-
 // AppendBSONExtJSONWithMaxBytes appends canonical Extended JSON for raw BSON
 // into dst while rejecting documents whose Extended JSON output exceeds
 // maxBytes (when > 0) before buffering output.
@@ -1378,59 +1294,7 @@ func appendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]
 }
 
 func appendBSONExtJSONWithMaxBytesMode(dst []byte, raw bson.Raw, maxBytes int64, canonical bool) ([]byte, error) {
-	if maxBytes < 0 {
-		return nil, ErrIndexedRawDocBudgetExceeded
-	}
-	if bsonExtJSONMinLenExceedsMode(raw, maxBytes, canonical) {
-		return nil, ErrIndexedRawDocBudgetExceeded
-	}
-	// Pass 1: measure the exact Extended JSON output length with zero output
-	// buffer allocation so exact-limit payloads succeed without doubling
-	// overshoot or rejecting undersized reusable buffers.
-	cw := countingBSONExtJSONWriter{limit: maxBytes}
-	cjw := bson.NewExtJSONValueWriter(&cw, canonical, false)
-	if err := bson.NewEncoder(cjw).Encode(raw); err != nil {
-		if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
-			return nil, ErrIndexedRawDocBudgetExceeded
-		}
-		return nil, err
-	}
-	exactLen := cw.total
-	if cw.total > 0 && cw.lastByte == '\n' {
-		exactLen--
-	}
-	if exactLen > maxBytes || exactLen > int64(math.MaxInt-len(dst)) {
-		return nil, ErrIndexedRawDocBudgetExceeded
-	}
-	start := len(dst)
-	need := start + int(exactLen)
-	if cap(dst) < need {
-		buf := make([]byte, start, need)
-		copy(buf, dst)
-		dst = buf
-	}
-	// Pass 2: encode directly into the exact-capacity buffer without regrowth.
-	w := boundedBSONExtJSONWriter{
-		buf:   dst,
-		start: start,
-		limit: exactLen,
-	}
-	jw := bson.NewExtJSONValueWriter(&w, canonical, false)
-	if err := bson.NewEncoder(jw).Encode(raw); err != nil {
-		if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
-			return nil, ErrIndexedRawDocBudgetExceeded
-		}
-		return nil, err
-	}
-	out := w.buf[w.start:]
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		w.buf = w.buf[:len(w.buf)-1]
-		out = w.buf[w.start:]
-	}
-	if int64(len(out)) > maxBytes {
-		return nil, ErrIndexedRawDocBudgetExceeded
-	}
-	return w.buf, nil
+	return appendBSONCoreDocExtJSONWithMaxBytesMode(dst, raw, maxBytes, canonical)
 }
 
 // bsonExtJSONMinLenExceeds reports whether canonical Extended JSON output for

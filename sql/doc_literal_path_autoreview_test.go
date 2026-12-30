@@ -7073,5 +7073,54 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if sub, data, ok := binVal.BinaryOK(); !ok || sub != wantBin.Subtype || !bytes.Equal(data, wantBin.Data) {
 			t.Fatalf("window written-back BSON binary = (ok=%v, sub=0x%x, data=%x), want (true, 0x%x, %x)", ok, sub, data, wantBin.Subtype, wantBin.Data)
 		}
+
+		// 3. PRRT_kwDOWSOVKs7KoTij: Mixed JSON_EXTRACT + SQL arrow on native
+		//    BSON ObjectID (`JSON_EXTRACT(_doc, '$.oid') ->> '$oid'`) returns hex.
+		var mixedOidHex string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.oid') ->> '$oid' FROM ar65644_oid_src`).Scan(&mixedOidHex); err != nil {
+			t.Fatalf("JSON_EXTRACT(_doc, '$.oid') ->> '$oid': %v", err)
+		}
+		if mixedOidHex != wantOID.Hex() {
+			t.Fatalf("JSON_EXTRACT(_doc, '$.oid') ->> '$oid' = %q, want %q", mixedOidHex, wantOID.Hex())
+		}
+
+		// 4. PRRT_kwDOWSOVKs7KoTiZ: Chained JSON arrows preserve combined
+		//    field+index (`-> 'items[0]'`), separate `-> 'items' -> '[0]'`, and
+		//    literal bracket-shaped object keys (`{"items[0]": ...}`).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656655_bracket_arrows",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656655_bracket_arrows: %v", err)
+		}
+		brCol, _ := mgr.OpenCollection("ar656655_bracket_arrows")
+		if _, err := brCol.Insert([]byte("arr_row"), []byte(`{"id":1,"payload":{"items":[{"name":"from_array"}]}}`)); err != nil {
+			t.Fatalf("insert arr_row: %v", err)
+		}
+		if _, err := brCol.Insert([]byte("lit_row"), []byte(`{"id":2,"payload":{"items[0]":{"name":"from_literal"}}}`)); err != nil {
+			t.Fatalf("insert lit_row: %v", err)
+		}
+		if _, err := brCol.Insert([]byte("top_arr"), []byte(`{"id":3,"items":[{"name":"top_array"}]}`)); err != nil {
+			t.Fatalf("insert top_arr: %v", err)
+		}
+		var combinedArr, splitArr, literalKey, topCombined string
+		if err := db.QueryRow(`SELECT _doc -> 'payload' -> 'items[0]' ->> 'name', _doc -> 'payload' -> 'items' -> '[0]' ->> 'name' FROM ar656655_bracket_arrows WHERE id = 1`).Scan(&combinedArr, &splitArr); err != nil {
+			t.Fatalf("arrow array indexing: %v", err)
+		}
+		if combinedArr != "from_array" || splitArr != "from_array" {
+			t.Fatalf("arrow array indexing got combined=%q split=%q, want from_array", combinedArr, splitArr)
+		}
+		if err := db.QueryRow(`SELECT _doc -> 'payload' -> 'items[0]' ->> 'name' FROM ar656655_bracket_arrows WHERE id = 2`).Scan(&literalKey); err != nil {
+			t.Fatalf("arrow literal bracket key: %v", err)
+		}
+		if literalKey != "from_literal" {
+			t.Fatalf("arrow literal bracket key got %q, want from_literal", literalKey)
+		}
+		if err := db.QueryRow(`SELECT _doc -> 'items[0]' ->> 'name' FROM ar656655_bracket_arrows WHERE id = 3`).Scan(&topCombined); err != nil {
+			t.Fatalf("top-level arrow combined bracket key: %v", err)
+		}
+		if topCombined != "top_array" {
+			t.Fatalf("top-level arrow combined bracket key got %q, want top_array", topCombined)
+		}
 	})
 }

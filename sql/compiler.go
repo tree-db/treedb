@@ -1627,7 +1627,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 					for i := range links {
 						fullSegs = append(fullSegs, links[i].Path...)
 					}
-					if len(fullSegs) > 0 && c.mustExtractPrimaryJSONPathFromRawDoc(fullSegs) {
+					if len(fullSegs) > 0 && (c.mustExtractPrimaryJSONPathFromRawDoc(fullSegs) || hasCombinedBracketPathSegment(firstLink.Path)) {
 						curExpr = makeJSONExtractKeysExpr(query.Field(query.PrimaryRawDocField), firstLink.Path)
 					} else {
 						curExpr = query.Field(firstEnc)
@@ -3226,6 +3226,16 @@ func (c *selectCompiler) isJoinLookupPostGroupExpr(e *query.Expr, groupKeyNames 
 	}
 	for _, gk := range groupKeyNames {
 		if gk.Name == e.Path && c.isJoinLookupGroupKey(gk) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCombinedBracketPathSegment(segs []string) bool {
+	for _, seg := range segs {
+		open := strings.IndexByte(seg, '[')
+		if open > 0 && seg[len(seg)-1] == ']' {
 			return true
 		}
 	}

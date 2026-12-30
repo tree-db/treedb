@@ -4612,5 +4612,128 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		if len(resLitBin.Rows) != 1 || !resLitBin.Rows[0].Values[0].IsNullOrMissing() {
 			t.Fatalf("literal Binary {\"$binary\":{}} $.$binary.base64 = %+v, want NULL", resLitBin.Rows)
 		}
+
+		// PRRT_kwDOWSOVKs7KoTiy + PRRT_kwDOWSOVKs7KoPkO / PRRT_kwDOWSOVKs7KoTi2:
+		// 1) Repeated matching key occurrences in selected RawDocFields must be
+		//    admitted upfront by exact count (no uncharged geometric slice growth).
+		// 2) tailBudget releases dead temporary TemplateV1 JSON buffers so later
+		//    allocations (e.g. RawBSONDocAs / foreign match retention) succeed
+		//    under tight MaxMemoryBytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656655_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656655_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656655_lk_right_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656655_lk_right_bson: %v", err)
+		}
+		lkLeft, _ := mgr.OpenCollection("ar656655_lk_left")
+		lkRightBSON, _ := mgr.OpenCollection("ar656655_lk_right_bson")
+		if _, err := lkLeft.Insert([]byte("l1"), []byte(`{"fk":"k1"}`)); err != nil {
+			t.Fatalf("insert lkLeft: %v", err)
+		}
+		// Build a BSON doc with 64 repeated "dup" keys (exact count = 64 -> 128 Value slots).
+		var dupElems bson.D
+		dupElems = append(dupElems, bson.E{Key: "fk", Value: "k1"})
+		for i := 0; i < 64; i++ {
+			dupElems = append(dupElems, bson.E{Key: "dup", Value: nil})
+		}
+		dupRaw, err := bson.Marshal(dupElems)
+		if err != nil {
+			t.Fatalf("marshal dupElems: %v", err)
+		}
+		if _, err := lkRightBSON.Insert([]byte("r1"), dupRaw); err != nil {
+			t.Fatalf("insert lkRightBSON: %v", err)
+		}
+		dupPlan := query.QueryPlan{
+			CollectionName: "ar656655_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar656655_lk_right_bson",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"fk"},
+				RawDocAs:          "raw_doc",
+				RawDocFields:      []string{"dup"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+			},
+		}
+		// Exact kv slice for 64 repeated keys is 128 * sizeof(Value) (~6 KiB),
+		// so a 2048B budget must reject cleanly before allocating.
+		cpDupTight, err := query.Compile(lkLeft, mgr, dupPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 2048,
+		})
+		if err != nil {
+			t.Fatalf("Compile dupPlan tight: %v", err)
+		}
+		if _, err := cpDupTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("dupPlan tight budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpDupOK, err := query.Compile(lkLeft, mgr, dupPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile dupPlan ok: %v", err)
+		}
+		if resDup, err := cpDupOK.Execute(ctx); err != nil || len(resDup.Rows) != 1 {
+			t.Fatalf("dupPlan ok = (%+v, %v), want 1 row", resDup.Rows, err)
+		}
+
+		// PRRT_kwDOWSOVKs7KoTiy: TemplateV1 foreign lookup with RawDocFields +
+		// tight budget that requires tailBudget.release to reclaim the temporary
+		// materialized JSON buffer (~4.2KB) before later allocations / match retention.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656655_lk_right_tpl",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656655_lk_right_tpl: %v", err)
+		}
+		lkRightTpl, _ := mgr.OpenCollection("ar656655_lk_right_tpl")
+		tplDoc := []byte(fmt.Sprintf(`{"fk":"k1","keep":"ok","pad":%q}`, strings.Repeat("T", 4096)))
+		if _, err := lkRightTpl.Insert([]byte("t1"), tplDoc); err != nil {
+			t.Fatalf("insert lkRightTpl: %v", err)
+		}
+		tplPlan := query.QueryPlan{
+			CollectionName: "ar656655_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar656655_lk_right_tpl",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"fk"},
+				RawDocAs:          "raw_doc",
+				RawDocFields:      []string{"keep"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "keep", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw_doc"), query.Lit(query.StringValue("keep")))},
+			},
+		}
+		// Budget 6600B: fits stored TemplateV1 doc + temporary 4.2KB JSON buffer
+		// (released once decoded), leaving enough headroom for retained match;
+		// without tailBudget.release, the dead 4.2KB JSON buffer stays charged.
+		cpTplTight, err := query.Compile(lkLeft, mgr, tplPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6600,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplPlan tight: %v", err)
+		}
+		resTpl, err := cpTplTight.Execute(ctx)
+		if err != nil {
+			t.Fatalf("tplPlan tight budget failed (tailBudget release missing?): %v", err)
+		}
+		if len(resTpl.Rows) != 1 || resTpl.Rows[0].Values[0].AsString() != "ok" {
+			t.Fatalf("tplPlan tight rows = %+v, want keep=ok", resTpl.Rows)
+		}
 	})
 }

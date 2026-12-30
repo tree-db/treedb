@@ -156,7 +156,15 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 				return err
 			}
 			if plan.Reprepare != nil {
-				prepared, prepareErr := plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				var (
+					prepared   backenddb.NativeFinalizedPublication
+					prepareErr error
+				)
+				if wr, ok := plan.Reprepare.(backenddb.NativeLogicalPlanWithReclaimer); ok {
+					prepared, prepareErr = wr.PrepareNativePublicationWithReclaimer(c.cut.semanticRootSet, c.cut.basis.snapshot, c)
+				} else {
+					prepared, prepareErr = plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
+				}
 				plan.State, plan.Projections = prepared.State, prepared.Projections
 				if prepareErr != nil {
 					if errors.Is(prepareErr, memtable.ErrCOWCapacity) {

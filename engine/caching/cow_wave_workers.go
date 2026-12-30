@@ -515,6 +515,14 @@ func (c *cowCache) reclaimGen() uint64 {
 	return c.waveWorkersReclaimGen.Load()
 }
 
+func (c *cowCache) WaveWorkerReclaimGen() uint64 {
+	return c.reclaimGen()
+}
+
+func (c *cowCache) ReleaseIdleWaveWorkersSince(genBefore uint64) bool {
+	return c.releaseIdleWaveWorkersSince(genBefore)
+}
+
 func (c *cowCache) releaseIdleWaveWorkers() bool {
 	return c.releaseIdleWaveWorkersSince(c.reclaimGen())
 }

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"errors"
 	"strings"
 	"unsafe"
 
@@ -50,31 +51,51 @@ func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, int
 		KnownBrandNewKeys: knownBrandNewKeys,
 		PrebuiltBulk:      prebuiltBulk,
 	}
+	reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
 	if base != nil && base.pending != nil {
-		return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		var gen uint64
+		if hasReclaimer {
+			gen = reclaimer.WaveWorkerReclaimGen()
+		}
+		root, err := base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+			root, err = base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+		}
+		return root, err
 	}
-	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
-	if err != nil {
-		return nil, err
-	}
-	var prepared *memtable.COWPrepared
-	if reportProjection {
-		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
-	} else {
-		prepared, err = writer.Prepare(entries, prepareOpts)
-	}
-	if err != nil {
+	prepareCold := func() (*memtable.COWRoot, error) {
+		writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
+		if err != nil {
+			return nil, err
+		}
+		var prepared *memtable.COWPrepared
+		if reportProjection {
+			prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
+		} else {
+			prepared, err = writer.Prepare(entries, prepareOpts)
+		}
+		if err != nil {
+			retirement := writer.Close()
+			writer = nil
+			retirement.Drain()
+			return nil, err
+		}
+		root := prepared.Publish()
+		prepared = nil
 		retirement := writer.Close()
 		writer = nil
 		retirement.Drain()
-		return nil, err
+		return root, nil
 	}
-	root := prepared.Publish()
-	prepared = nil
-	retirement := writer.Close()
-	writer = nil
-	retirement.Drain()
-	return root, nil
+	var gen uint64
+	if hasReclaimer {
+		gen = reclaimer.WaveWorkerReclaimGen()
+	}
+	root, err := prepareCold()
+	if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		root, err = prepareCold()
+	}
+	return root, err
 }
 
 func newNativeDomainStateFromPreparedRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, root *memtable.COWRoot, refund *cowbtree.OwnedMapRefund) *nativeDomainState {
@@ -251,8 +272,18 @@ func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, n
 			PrebuiltBulk:      prebuiltBulk,
 			RunParallel:       runParallel,
 		}
+		reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
+		var gen uint64
+		if hasReclaimer {
+			gen = reclaimer.WaveWorkerReclaimGen()
+		}
 		if err := base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection); err != nil {
-			return nil, nil, err
+			if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+				err = base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		staged.active = true
 		// Warm root is now staged in DeferredBytes (out of ReservedBytes /

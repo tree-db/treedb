@@ -194,7 +194,7 @@ func newNativeEngineVersion(names *cowbtree.OwnedMap[string, *nativeCollectionSt
 		return nil, err
 	}
 	refund := &nativeEngineRefund{lease: lease}
-	e := &nativeEngineVersion{names: names, collections: collections, pending: pending, nextIncarnation: nextIncarnation, allocator: allocator, maintenance: maintenance, refund: refund}
+	e := &nativeEngineVersion{names: names, collections: collections, pending: pending, nextIncarnation: nextIncarnation, allocator: rawNativeSemanticAllocator(allocator), maintenance: rawNativeSemanticAllocator(maintenance), refund: refund}
 	e.refs.Store(1)
 	e.cleanup.Work = e
 	return e, nil

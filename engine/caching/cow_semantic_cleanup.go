@@ -399,6 +399,39 @@ func (db *DB) joinSemanticCleanupFrontier() error {
 	return db.joinSemanticCleanupFrontierContext(context.Background())
 }
 
+// joinSemanticCleanupTarget waits until semanticCleanupLoop has finished
+// through target (never extending the wait to later unrelated enqueues).
+func (db *DB) joinSemanticCleanupTarget(target uint64) error {
+	c := db.cow
+	if c == nil || target == 0 {
+		return nil
+	}
+	c.semanticMu.Lock()
+	c.semanticWaiters++
+	c.semanticWaitersAtomic.Add(1)
+	wakeSemanticCleanup(c.flushWake)
+	defer func() {
+		c.semanticWaitersAtomic.Add(-1)
+		c.semanticWaiters--
+		c.semanticMu.Unlock()
+	}()
+	for {
+		if c.semanticFailed != nil {
+			return c.semanticFailed.Err
+		}
+		if c.semanticTerminalErr != nil {
+			return c.semanticTerminalErr
+		}
+		if c.semanticCompleted.Load() >= target {
+			return nil
+		}
+		if c.semanticStopped {
+			return memtable.ErrCOWClosed
+		}
+		c.semanticCond.Wait()
+	}
+}
+
 func (db *DB) joinSemanticCleanupFrontierContext(ctx context.Context) error {
 	c := db.cow
 	if ctx != nil && ctx.Done() != nil {

@@ -2285,7 +2285,13 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
 	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, runParallel)
 }
 
+var _ backenddb.NativeLogicalPlanWithReclaimer = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	return p.PrepareNativePublicationWithReclaimer(latest, exact, nil)
+}
+
+func (p *nativeJSONLogicalGroup) PrepareNativePublicationWithReclaimer(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, reclaimer backenddb.NativeWaveWorkerReclaimer) (backenddb.NativeFinalizedPublication, error) {
 	custody := p.custody
 	if p.returnCustodyOnInstall {
 		// The original custody is already owned by the cache. This preparation
@@ -2330,6 +2336,10 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 	if base == nil || base.inventory != nil {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
 	}
+	var alloc backenddb.NativeSemanticAllocator
+	if reclaimer != nil && base.allocator != nil {
+		alloc = reclaimAwareAllocator(reclaimer, base.allocator)
+	}
 	if p.count == 1 {
 		g := &p.bindings[0]
 		if g.plan != nil && len(g.plan.additional) == 0 && g.plan.typed == nil {
@@ -2338,7 +2348,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			if !ok || !nok || named.incarnation != g.incarnation {
 				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
 			}
-			next, replacement, err := prepareNativeSinglePrimaryUpdate(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary)
+			next, replacement, err := prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary, 1, nil, false, alloc)
 			if err != nil {
 				return backenddb.NativeFinalizedPublication{State: next}, err
 			}
@@ -2374,9 +2384,9 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 	var next *nativeEngineVersion
 	var err error
 	if count == 0 {
-		next, err = prepareNativeCommandWALNoop(base)
+		next, err = prepareNativeCommandWALNoopWithAllocator(base, alloc)
 	} else {
-		next, err = prepareNativeCollectionChanges(base, changes[:count], nil, p.reportProjectedGeneration)
+		next, err = prepareNativeCollectionChangesWithAllocator(base, changes[:count], nil, p.reportProjectedGeneration, alloc)
 	}
 	if err != nil {
 		return backenddb.NativeFinalizedPublication{State: next}, err

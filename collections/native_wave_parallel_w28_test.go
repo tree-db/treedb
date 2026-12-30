@@ -826,3 +826,127 @@ func TestPrepareNativeMultiPrimary_DeferredWarmRootsCancelLeavesHistoryUnchanged
 		t.Fatalf("release deferred2: %v", cerr)
 	}
 }
+
+type w28FakeReclaimer struct {
+	gen       atomic.Uint64
+	reclaimed atomic.Int64
+	shouldHit bool
+}
+
+func (r *w28FakeReclaimer) WaveWorkerReclaimGen() uint64 { return r.gen.Load() }
+func (r *w28FakeReclaimer) ReleaseIdleWaveWorkersSince(uint64) bool {
+	r.reclaimed.Add(1)
+	if !r.shouldHit {
+		return false
+	}
+	r.gen.Add(1)
+	return true
+}
+
+type w28ValueOnlyAllocator struct {
+	backenddb.NativeSemanticAllocator
+	valCalls atomic.Int64
+	failOnce atomic.Bool
+}
+
+func (a *w28ValueOnlyAllocator) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	a.valCalls.Add(1)
+	if a.failOnce.CompareAndSwap(true, false) {
+		return memtable.COWExternalLease{}, memtable.ErrCOWCapacity
+	}
+	return a.NativeSemanticAllocator.(nativeExternalValueAllocator).AcquireExternalValue(bytes)
+}
+
+type w28FullAllocator struct {
+	w28ValueOnlyAllocator
+	resCalls    atomic.Int64
+	failResOnce atomic.Bool
+}
+
+func (a *w28FullAllocator) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	a.resCalls.Add(1)
+	if a.failResOnce.CompareAndSwap(true, false) {
+		return memtable.COWExternalLease{}, memtable.ErrCOWCapacity
+	}
+	return a.NativeSemanticAllocator.(nativeExternalResizableValueAllocator).AcquireExternalResizableValue(bytes)
+}
+
+func TestReclaimAwareAllocator_PreservesValueAndResizableInterfaces(t *testing.T) {
+	budget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("value_only", func(t *testing.T) {
+		reclaimer := &w28FakeReclaimer{shouldHit: true}
+		inner := &w28ValueOnlyAllocator{NativeSemanticAllocator: budget}
+		inner.failOnce.Store(true)
+		wrapped := reclaimAwareAllocator(reclaimer, inner)
+
+		if raw := rawNativeSemanticAllocator(wrapped); raw != inner {
+			t.Fatalf("rawNativeSemanticAllocator mismatch: got %T want %T", raw, inner)
+		}
+		if _, ok := wrapped.(nativeExternalResizableValueAllocator); ok {
+			t.Fatal("value-only wrapped allocator must not advertise resizable interface")
+		}
+		valAlloc, ok := wrapped.(nativeExternalValueAllocator)
+		if !ok {
+			t.Fatal("reclaimAwareAllocator must preserve nativeExternalValueAllocator")
+		}
+		lease, err := valAlloc.AcquireExternalValue(128)
+		if err != nil {
+			t.Fatalf("AcquireExternalValue failed after reclaim retry: %v", err)
+		}
+		lease.Close()
+		if got := inner.valCalls.Load(); got != 2 {
+			t.Fatalf("valCalls=%d want 2", got)
+		}
+		if got := reclaimer.reclaimed.Load(); got != 1 {
+			t.Fatalf("reclaimed=%d want 1", got)
+		}
+	})
+
+	t.Run("value_and_resizable", func(t *testing.T) {
+		reclaimer := &w28FakeReclaimer{shouldHit: true}
+		inner := &w28FullAllocator{w28ValueOnlyAllocator: w28ValueOnlyAllocator{NativeSemanticAllocator: budget}}
+		inner.failOnce.Store(true)
+		inner.failResOnce.Store(true)
+		wrapped := reclaimAwareAllocator(reclaimer, inner)
+
+		if raw := rawNativeSemanticAllocator(wrapped); raw != inner {
+			t.Fatalf("rawNativeSemanticAllocator mismatch: got %T want %T", raw, inner)
+		}
+		valAlloc, ok := wrapped.(nativeExternalValueAllocator)
+		if !ok {
+			t.Fatal("reclaimAwareAllocator must preserve nativeExternalValueAllocator alongside resizable")
+		}
+		resAlloc, ok := wrapped.(nativeExternalResizableValueAllocator)
+		if !ok {
+			t.Fatal("reclaimAwareAllocator must preserve nativeExternalResizableValueAllocator alongside value")
+		}
+		vLease, err := valAlloc.AcquireExternalValue(128)
+		if err != nil {
+			t.Fatalf("AcquireExternalValue failed after reclaim retry: %v", err)
+		}
+		vLease.Close()
+		rLease, err := resAlloc.AcquireExternalResizableValue(128)
+		if err != nil {
+			t.Fatalf("AcquireExternalResizableValue failed after reclaim retry: %v", err)
+		}
+		rLease.Close()
+		if got := inner.valCalls.Load(); got != 2 {
+			t.Fatalf("valCalls=%d want 2", got)
+		}
+		if got := inner.resCalls.Load(); got != 2 {
+			t.Fatalf("resCalls=%d want 2", got)
+		}
+		if got := reclaimer.reclaimed.Load(); got != 2 {
+			t.Fatalf("reclaimed=%d want 2", got)
+		}
+	})
+
+	after := budget.Stats()
+	if after.ExternalLeases != 0 || after.ReservedBytes != 0 {
+		t.Fatalf("leaked budget stats: %+v", after)
+	}
+}

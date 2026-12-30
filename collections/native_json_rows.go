@@ -470,11 +470,63 @@ type reclaimAwareNativeAllocator struct {
 	reclaimer nativeWaveWorkerReclaimer
 }
 
+func (a reclaimAwareNativeAllocator) UnderlyingNativeSemanticAllocator() backenddb.NativeSemanticAllocator {
+	return a.NativeSemanticAllocator
+}
+
+func rawNativeSemanticAllocator(alloc backenddb.NativeSemanticAllocator) backenddb.NativeSemanticAllocator {
+	for alloc != nil {
+		u, ok := alloc.(interface {
+			UnderlyingNativeSemanticAllocator() backenddb.NativeSemanticAllocator
+		})
+		if !ok {
+			return alloc
+		}
+		next := u.UnderlyingNativeSemanticAllocator()
+		if next == nil || next == alloc {
+			return alloc
+		}
+		alloc = next
+	}
+	return nil
+}
+
+func (a reclaimAwareNativeAllocator) WaveWorkerReclaimGen() uint64 {
+	return a.reclaimer.WaveWorkerReclaimGen()
+}
+
+func (a reclaimAwareNativeAllocator) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	return a.reclaimer.ReleaseIdleWaveWorkersSince(gen)
+}
+
 func (a reclaimAwareNativeAllocator) AdmitNativeBytes(bytes uint64) (*memtable.COWExternalLease, error) {
 	gen := a.reclaimer.WaveWorkerReclaimGen()
 	l, err := a.NativeSemanticAllocator.AdmitNativeBytes(bytes)
 	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
 		l, err = a.NativeSemanticAllocator.AdmitNativeBytes(bytes)
+	}
+	return l, err
+}
+
+func (a reclaimAwareNativeAllocator) NewNativeCOWWriter(sourceOwnerBytes uint64) (*memtable.COWWriter, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	w, err := a.NativeSemanticAllocator.NewNativeCOWWriter(sourceOwnerBytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		w, err = a.NativeSemanticAllocator.NewNativeCOWWriter(sourceOwnerBytes)
+	}
+	return w, err
+}
+
+type reclaimAwareValueNativeAllocator struct {
+	reclaimAwareNativeAllocator
+	valAlloc nativeExternalValueAllocator
+}
+
+func (a reclaimAwareValueNativeAllocator) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.valAlloc.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.valAlloc.AcquireExternalValue(bytes)
 	}
 	return l, err
 }
@@ -493,6 +545,30 @@ func (a reclaimAwareResizableNativeAllocator) AcquireExternalResizableValue(byte
 	return l, err
 }
 
+type reclaimAwareFullNativeAllocator struct {
+	reclaimAwareNativeAllocator
+	valAlloc  nativeExternalValueAllocator
+	resizable nativeExternalResizableValueAllocator
+}
+
+func (a reclaimAwareFullNativeAllocator) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.valAlloc.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.valAlloc.AcquireExternalValue(bytes)
+	}
+	return l, err
+}
+
+func (a reclaimAwareFullNativeAllocator) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.resizable.AcquireExternalResizableValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.resizable.AcquireExternalResizableValue(bytes)
+	}
+	return l, err
+}
+
 func reclaimAwareAllocator(source any, alloc backenddb.NativeSemanticAllocator) backenddb.NativeSemanticAllocator {
 	if alloc == nil {
 		return nil
@@ -502,10 +578,18 @@ func reclaimAwareAllocator(source any, alloc backenddb.NativeSemanticAllocator) 
 		return alloc
 	}
 	base := reclaimAwareNativeAllocator{NativeSemanticAllocator: alloc, reclaimer: r}
-	if res, ok := alloc.(nativeExternalResizableValueAllocator); ok {
-		return reclaimAwareResizableNativeAllocator{reclaimAwareNativeAllocator: base, resizable: res}
+	valAlloc, hasVal := alloc.(nativeExternalValueAllocator)
+	resAlloc, hasRes := alloc.(nativeExternalResizableValueAllocator)
+	switch {
+	case hasVal && hasRes:
+		return reclaimAwareFullNativeAllocator{reclaimAwareNativeAllocator: base, valAlloc: valAlloc, resizable: resAlloc}
+	case hasVal:
+		return reclaimAwareValueNativeAllocator{reclaimAwareNativeAllocator: base, valAlloc: valAlloc}
+	case hasRes:
+		return reclaimAwareResizableNativeAllocator{reclaimAwareNativeAllocator: base, resizable: resAlloc}
+	default:
+		return base
 	}
-	return base
 }
 
 func resizeNativeLeaseWithReclaim(source any, lease *memtable.COWExternalLease, target uint64) error {

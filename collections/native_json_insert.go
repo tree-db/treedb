@@ -339,15 +339,22 @@ func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nat
 }
 
 func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64, runParallel func(tasks, work int, fn func(int)), deferWarmRoot bool) (*nativeEngineVersion, *nativeCollectionState, error) {
+	return prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, genDelta, runParallel, deferWarmRoot, nil)
+}
+
+func prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64, runParallel func(tasks, work int, fn func(int)), deferWarmRoot bool, overrideAlloc backenddb.NativeSemanticAllocator) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	next, err := newNativeEnginePreparation(base, 1, 1, base.allocator)
+	allocator := overrideAlloc
+	if allocator == nil {
+		allocator = base.allocator
+	}
+	next, err := newNativeEnginePreparation(base, 1, 1, allocator)
 	if err != nil {
 		return nil, nil, err
 	}
 	p := next.preparation
-	allocator := base.allocator
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
 	if base.catalog != nil {
 		(nativeDomainLifetime{}).Retain(base.catalog)
@@ -1043,7 +1050,7 @@ func unwindNativeMultiPrimaryStaging(
 // the stack, and guarantees exact refcount and COWExternalLease cleanup on
 // every failure path.
 func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
-	return prepareNativeMultiPrimaryUpdatesParallel(base, changes, reportProjection, false, nil, false)
+	return prepareNativeMultiPrimaryUpdatesParallelAllocator(base, changes, reportProjection, false, nil, false, nil)
 }
 
 func prepareNativeMultiPrimaryUpdatesParallel(
@@ -1054,11 +1061,26 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 	runParallel func(tasks, work int, fn func(int)),
 	deferWarmRoots bool,
 ) (*nativeEngineVersion, error) {
+	return prepareNativeMultiPrimaryUpdatesParallelAllocator(base, changes, reportProjection, sortAndCheck, runParallel, deferWarmRoots, nil)
+}
+
+func prepareNativeMultiPrimaryUpdatesParallelAllocator(
+	base *nativeEngineVersion,
+	changes []nativeJSONPrimaryChange,
+	reportProjection bool,
+	sortAndCheck bool,
+	runParallel func(tasks, work int, fn func(int)),
+	deferWarmRoots bool,
+	overrideAlloc backenddb.NativeSemanticAllocator,
+) (*nativeEngineVersion, error) {
 	count := len(changes)
 	if count == 0 || count > nativeMultiPrimaryFastMax {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	allocator := base.allocator
+	allocator := overrideAlloc
+	if allocator == nil {
+		allocator = base.allocator
+	}
 	if allocator == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1240,7 +1262,15 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 					KnownBrandNewKeys: change.knownBrandNewKeys,
 					PrebuiltBulk:      change.prebuiltPrimary,
 				}
+				reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
+				var gen uint64
+				if hasReclaimer {
+					gen = reclaimer.WaveWorkerReclaimGen()
+				}
 				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+				if errors.Is(rerr, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+					rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+				}
 			} else {
 				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 			}
@@ -1301,7 +1331,15 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 					PrebuiltBulk:      change.prebuiltPrimary,
 					RunParallel:       runParallel,
 				}
+				reclaimer, hasReclaimer := allocator.(nativeWaveWorkerReclaimer)
+				var gen uint64
+				if hasReclaimer {
+					gen = reclaimer.WaveWorkerReclaimGen()
+				}
 				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+				if errors.Is(rerr, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+					rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+				}
 			} else {
 				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 			}
@@ -1533,8 +1571,8 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 			next = &holder.fused.version
 			p := &holder.fused.prep
 			next.nextIncarnation = base.nextIncarnation
-			next.allocator = base.allocator
-			next.maintenance = base.maintenance
+			next.allocator = rawNativeSemanticAllocator(base.allocator)
+			next.maintenance = rawNativeSemanticAllocator(base.maintenance)
 			next.noPendingTyped = base.noPendingTyped
 			dualBatch.engineRefund.lease = &dualBatch.engineSlice
 			next.refund = &dualBatch.engineRefund
@@ -1558,8 +1596,8 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 			next = &holder.fused.version
 			p := &holder.fused.prep
 			next.nextIncarnation = base.nextIncarnation
-			next.allocator = base.allocator
-			next.maintenance = base.maintenance
+			next.allocator = rawNativeSemanticAllocator(base.allocator)
+			next.maintenance = rawNativeSemanticAllocator(base.maintenance)
 			next.noPendingTyped = base.noPendingTyped
 			multiBatch.engineRefund.lease = &multiBatch.engineSlice
 			next.refund = &multiBatch.engineRefund
@@ -2010,12 +2048,16 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 }
 
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {
+	return prepareNativeCollectionChangesWithAllocator(base, changes, named, reportProjection, nil)
+}
+
+func prepareNativeCollectionChangesWithAllocator(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool, overrideAlloc backenddb.NativeSemanticAllocator) (*nativeEngineVersion, error) {
 	count := len(changes) + len(named)
 	if base == nil || base.inventory != nil || count == 0 || (len(changes) != 0 && len(named) != 0) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
 	if len(changes) == 1 && len(changes[0].additional) == 0 && changes[0].typed == nil {
-		next, _, err := prepareNativeSinglePrimaryUpdate(base, changes[0].collection, changes[0].entries, changes[0].primaryPolicy, false, reportProjection, changes[0].knownBrandNewKeys, changes[0].prebuiltPrimary)
+		next, _, err := prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base, changes[0].collection, changes[0].entries, changes[0].primaryPolicy, false, reportProjection, changes[0].knownBrandNewKeys, changes[0].prebuiltPrimary, 1, nil, false, overrideAlloc)
 		return next, err
 	}
 	if len(changes) >= nativeMultiPrimaryFastMin && len(changes) <= nativeMultiPrimaryFastMax {
@@ -2038,7 +2080,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			}
 		}
 		if primaryOnly {
-			return prepareNativeMultiPrimaryUpdates(base, changes, reportProjection)
+			return prepareNativeMultiPrimaryUpdatesParallelAllocator(base, changes, reportProjection, false, nil, false, overrideAlloc)
 		}
 	}
 	domainCount := len(changes)
@@ -2054,7 +2096,11 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		}
 		domainCount += len(change.domains)
 	}
-	next, err := newNativeEnginePreparation(base, count, domainCount, base.allocator)
+	allocator := overrideAlloc
+	if allocator == nil {
+		allocator = base.allocator
+	}
+	next, err := newNativeEnginePreparation(base, count, domainCount, allocator)
 	if err != nil {
 		return nil, err
 	}
@@ -2066,7 +2112,6 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			cancelStagedNativeWarmRoots(stagedHead)
 		}
 	}()
-	allocator := base.allocator
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
 	if base.catalog != nil {
 		(nativeDomainLifetime{}).Retain(base.catalog)

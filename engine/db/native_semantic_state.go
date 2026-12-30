@@ -284,6 +284,21 @@ type NativeLogicalPlan interface {
 	PrepareNativePublication(latest NativeSemanticState, exact *Snapshot) (NativeFinalizedPublication, error)
 }
 
+// NativeWaveWorkerReclaimer exposes optional idle wave-worker reclamation so
+// standalone one-shot preparation can reclaim idle worker leases before
+// failing an individual COWBudget admission with ErrCOWCapacity.
+type NativeWaveWorkerReclaimer interface {
+	WaveWorkerReclaimGen() uint64
+	ReleaseIdleWaveWorkersSince(genBefore uint64) bool
+}
+
+// NativeLogicalPlanWithReclaimer is an optional extension of NativeLogicalPlan
+// that lets caching pass its cut-bound idle wave-worker reclaimer into a
+// one-shot publication preparation without retrying the whole plan.
+type NativeLogicalPlanWithReclaimer interface {
+	PrepareNativePublicationWithReclaimer(latest NativeSemanticState, exact *Snapshot, reclaimer NativeWaveWorkerReclaimer) (NativeFinalizedPublication, error)
+}
+
 // NativePrimaryBatchCombinable is an optional internal capability implemented
 // ONLY by primary-only native collection mutation plans that can coalesce
 // multiple pairwise-disjoint concurrent commits into a single combined

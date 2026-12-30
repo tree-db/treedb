@@ -2050,19 +2050,39 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 		unlockWriter()
 		releaseLeader()
+		var failedCleanupSeq uint64
+		hasFallback := false
+		if pendingState != nil || combinedCut != nil {
+			for _, r := range group {
+				if r.fallbackStandalone {
+					hasFallback = true
+					break
+				}
+			}
+		}
 		if pendingState != nil {
 			record := pendingState.Release()
 			pendingState = nil
-			c.semanticMu.Lock()
-			c.enqueueSemanticLocked(record)
-			c.semanticMu.Unlock()
-			c.wakeSemanticCleanup()
+			if record != nil {
+				c.semanticMu.Lock()
+				c.enqueueSemanticLocked(record)
+				if hasFallback {
+					failedCleanupSeq = c.semanticEnqueued
+				}
+				c.semanticMu.Unlock()
+				c.wakeSemanticCleanup()
+			}
 		}
 		if combinedCut != nil {
 			if cleanupErr := combinedCut.drainCancelled(); cleanupErr != nil {
 				db.reportError(cleanupErr)
 			}
 			combinedCut = nil
+			if hasFallback {
+				c.semanticMu.Lock()
+				failedCleanupSeq = c.semanticEnqueued
+				c.semanticMu.Unlock()
+			}
 		}
 		if scratch != nil {
 			for i := 0; i < detachedOpeningCount; i++ {
@@ -2082,6 +2102,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 		releaseNativeWaveScratch(scratch)
 		scratch = nil
+		if failedCleanupSeq != 0 {
+			// Wait for the failed parallel wave's refund strictly after
+			// unlocking writerMu and releasing leadership so standalone retries
+			// observe reclaimed COWBudget headroom immediately.
+			_ = db.joinSemanticCleanupTarget(failedCleanupSeq)
+		}
 		wakeFollowers()
 	}()
 
@@ -2445,8 +2471,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if pendingState != nil {
 			// Hand non-nil failed state to the guarded semanticCleanupLoop (via
 			// the function defer) instead of calling Finish() inline under
-			// writerMu, and skip serial retry while its reservation is awaiting
-			// cleanup.
+			// writerMu, skip serial retry while its reservation is awaiting
+			// cleanup, and wait for that cleanup record outside writerMu/leader
+			// before waking fallback members to retry standalone.
 			cancelNewlyReserved()
 			failPreLSNFallback()
 			return

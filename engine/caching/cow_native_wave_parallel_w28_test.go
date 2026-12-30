@@ -827,3 +827,94 @@ func TestNativeCOWFlatCombiner_DeferredRootsUnchangedOnPreLSNFailure(t *testing.
 		}
 	})
 }
+
+func TestNativeCOWFlatCombiner_ParallelCapacityFallbackWaitsForRefundBeforeStandalone(t *testing.T) {
+	cache, backend := nativeBridgeFixture(t, true)
+	defer func() { _ = cache.Close() }()
+	w10_5_SeedSemanticRoot(t, cache, backend)
+
+	var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+	cleanupEntered := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var enteredOnce sync.Once
+	var released atomic.Bool
+	const m = 8
+	const keysPerTxn = 8
+
+	onParallel := func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error) {
+		runParallel(2, 64, func(int) {})
+		lease, err := cache.cow.budget.AdmitNativeBytes(128 << 10)
+		if err != nil {
+			return backenddb.NativeFinalizedPublication{}, err
+		}
+		state := newTestSemanticState(func() error {
+			enteredOnce.Do(func() { close(cleanupEntered) })
+			<-releaseCleanup
+			released.Store(true)
+			return nil
+		})
+		state.refund = lease
+		return backenddb.NativeFinalizedPublication{State: state}, memtable.ErrCOWCapacity
+	}
+
+	txs := make([]backenddb.NativeConditionalTxn, m)
+	pubs := make([]*backenddb.NativePreparedPublication, m)
+	intents := make([]*backenddb.CommandWALIntent, m)
+	for i := 0; i < m; i++ {
+		tx, err := backend.BeginNativeConditionalTxn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs[i] = tx
+		pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallel)
+		intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-wait-refund-%02d", i))
+	}
+
+	cache.cow.writerMu.Lock()
+	var wg sync.WaitGroup
+	errs := make([]error, m)
+	for i := 0; i < m; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer txs[idx].Close()
+			_, errs[idx] = txs[idx].CommitNative(pubs[idx], intents[idx], false)
+		}(i)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	cache.cow.writerMu.Unlock()
+
+	select {
+	case <-cleanupEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseCleanup)
+		wg.Wait()
+		t.Fatal("timed out waiting for semanticCleanupLoop to enter failed wave cleanup")
+	}
+	// While the failed wave's refund is blocked in semanticCleanupLoop, no
+	// member may wake and retry standalone yet.
+	time.Sleep(15 * time.Millisecond)
+	if got := standaloneCalls.Load(); got != 0 {
+		close(releaseCleanup)
+		wg.Wait()
+		t.Fatalf("expected 0 standalone retries while failed wave cleanup is blocked, got %d", got)
+	}
+
+	close(releaseCleanup)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("member %d failed: %v", i, err)
+		}
+	}
+	if !released.Load() {
+		t.Fatal("expected failed wave state to be released before standalone retry")
+	}
+	if got := standaloneCalls.Load(); got != m {
+		t.Fatalf("expected %d standalone retries, got %d", m, got)
+	}
+}

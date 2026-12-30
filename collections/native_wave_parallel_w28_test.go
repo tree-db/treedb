@@ -130,9 +130,11 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 	w10_5_SeedDoc(t, mgr, "w28_accounts", "seed", []byte(`{"v":0}`))
 	w10_5_SeedDoc(t, mgr, "w28_transfers", "seed", []byte(`{"v":0}`))
 
-	// 16 concurrent multi-collection transactions, each inserting 2 accounts +
-	// 2 transfers = 4 mutations/tx -> 64 total mutations (>= parallel threshold).
-	const m = 16
+	// Run 32 concurrent multi-collection transactions (2 accounts + 2 transfers
+	// = 4 mutations/tx; waves of 16..32 txns exceed the >=64 parallel threshold).
+	// Assert that flat combining and the wave worker pool actually executed
+	// before snapshotting the DB directory for crash recovery.
+	const m = 32
 	const perCol = 2
 	var wg sync.WaitGroup
 	errs := make([]error, m)
@@ -169,6 +171,68 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 	for i, err := range errs {
 		if err != nil {
 			t.Fatalf("tx %d failed: %v", i, err)
+		}
+	}
+
+	stats := db.Stats()
+	if got := w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups"); got == 0 {
+		t.Fatalf("expected combined native wave groups > 0, stats: groups=%d coalesced=%d dispatches=%d",
+			got,
+			w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_coalesced_commits"),
+			w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches"),
+		)
+	}
+	if runtime.GOMAXPROCS(0) >= 2 {
+		if got := w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches"); got == 0 {
+			// Run a second deterministic wave of 16 larger (8-mutation) txns so
+			// >=128 mutations coalesce in one wave even on fast NVMe.
+			const m2 = 16
+			const perCol2 = 4
+			var wg2 sync.WaitGroup
+			errs2 := make([]error, m2)
+			start2 := make(chan struct{})
+			for i := 0; i < m2; i++ {
+				wg2.Add(1)
+				go func(idx int) {
+					defer wg2.Done()
+					<-start2
+					tx, err := mgr.BeginTransaction()
+					if err != nil {
+						errs2[idx] = err
+						return
+					}
+					for k := 0; k < perCol2; k++ {
+						aid := fmt.Sprintf("acc2-%02d-%02d", idx, k)
+						tid := fmt.Sprintf("trf2-%02d-%02d", idx, k)
+						if _, err := tx.Insert("w28_accounts", []byte(aid), []byte(fmt.Sprintf(`{"id":%q,"idx":%d}`, aid, idx))); err != nil {
+							_ = tx.Abort()
+							errs2[idx] = err
+							return
+						}
+						if _, err := tx.Insert("w28_transfers", []byte(tid), []byte(fmt.Sprintf(`{"id":%q,"idx":%d}`, tid, idx))); err != nil {
+							_ = tx.Abort()
+							errs2[idx] = err
+							return
+						}
+					}
+					errs2[idx] = tx.Commit(ctx)
+				}(i)
+			}
+			close(start2)
+			wg2.Wait()
+			for i, err := range errs2 {
+				if err != nil {
+					t.Fatalf("wave2 tx %d failed: %v", i, err)
+				}
+			}
+			stats = db.Stats()
+			if got = w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches"); got == 0 {
+				t.Fatalf("expected parallel Step B worker dispatches > 0 at GOMAXPROCS=%d (groups=%d coalesced=%d)",
+					runtime.GOMAXPROCS(0),
+					w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups"),
+					w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_coalesced_commits"),
+				)
+			}
 		}
 	}
 
@@ -506,5 +570,189 @@ func TestPrepareNativeMultiPrimary_TwoColLargeRunnerPanicZeroBudgetLeak(t *testi
 		after.HistoryBytes != before.HistoryBytes ||
 		after.ExternalLeases != before.ExternalLeases {
 		t.Fatalf("COWBudget leaked on 2-col large runner panic:\nbefore=%+v\nafter =%+v", before, after)
+	}
+}
+
+func TestPrepareNativeMultiPrimary_ParallelCapacityRetrySerial(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "w28_cap_acc", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "w28_cap_trf", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	owner, _, cols, _ := w7_1381_openFixture(t, metas)
+	initDoc := w7_1381_marshalDoc(t, "v", 1)
+	for i := range cols {
+		if _, err := cols[i].Insert([]byte("k0"), initDoc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture(metas[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+
+	bigDoc := make([]byte, 4096)
+	for i := range bigDoc {
+		bigDoc[i] = 'p'
+	}
+	makeEntries := func(prefix string, n int) []memtable.COWMutation {
+		out := make([]memtable.COWMutation, n)
+		for i := range out {
+			out[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%06d", prefix, i)),
+				Value: bigDoc,
+				Flags: node.FlagInline,
+			}
+		}
+		return out
+	}
+
+	// Measure serial PeakBytes for staging 2 warm collections so we can size
+	// MaxInFlightBytes to fit serial execution while rejecting concurrent
+	// parallel reservations (each root moves ReservedBytes -> DeferredBytes
+	// before the next root reserves in serial mode).
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		isoBudget.Close()
+		w7_1381_assertIsolatedBudgetZero(t, "cap retry close", isoBudget, true)
+	}()
+
+	seedChanges := make([]nativeJSONPrimaryChange, 2)
+	for i := range metas {
+		c, _ := coldBase.names.Get(metas[i].Name)
+		seedChanges[i] = nativeJSONPrimaryChange{collection: c, entries: makeEntries(fmt.Sprintf("s%d", i), 4)}
+	}
+	warmBase, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(coldBase, isoBudget), seedChanges, false)
+	if err != nil {
+		t.Fatalf("seed warmBase: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	acc, _ := warmBase.names.Get(metas[0].Name)
+	trf, _ := warmBase.names.Get(metas[1].Name)
+	const nPerCol = 64
+	changes := []nativeJSONPrimaryChange{
+		{collection: acc, entries: makeEntries("p0", nPerCol)},
+		{collection: trf, entries: makeEntries("p1", nPerCol)},
+	}
+
+	var ran atomic.Int64
+	runPar := func(tasks, _ int, fn func(int)) {
+		var wg sync.WaitGroup
+		for i := 0; i < tasks; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ran.Add(1)
+				fn(idx)
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	// Verify both parallel + serial-retry path succeed cleanly with zero leak.
+	next, err := prepareNativeMultiPrimaryUpdatesParallel(w7_1381_shallowEngine(warmBase, isoBudget), changes, false, true, runPar)
+	if err != nil || next == nil {
+		t.Fatalf("expected success with nil error, got next=%v err=%v", next, err)
+	}
+	if ran.Load() != 2 {
+		t.Fatalf("expected 2 parallel tasks invoked, got %d", ran.Load())
+	}
+	if cerr := finishPrivateNative(next.Release()); cerr != nil {
+		t.Fatalf("release next: %v", cerr)
+	}
+
+	// Now prove tight MaxInFlightBytes serial retry works on a cold-seeded
+	// tight budget that can hold 1 root's reservation peak at a time.
+	tightLimits := memtable.DefaultCOWLimits()
+	singleSeed := []nativeJSONPrimaryChange{
+		{collection: acc, entries: makeEntries("t0", nPerCol)},
+	}
+	probeBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleBase, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(coldBase, probeBudget), []nativeJSONPrimaryChange{
+		{collection: func() *nativeCollectionState { c, _ := coldBase.names.Get(metas[0].Name); return c }(), entries: makeEntries("t0", 1)},
+		{collection: func() *nativeCollectionState { c, _ := coldBase.names.Get(metas[1].Name); return c }(), entries: makeEntries("t1", 1)},
+	}, false)
+	if err != nil {
+		probeBudget.Close()
+		t.Fatal(err)
+	}
+	_ = singleSeed
+	probeBefore := probeBudget.Stats()
+	sbAcc, _ := singleBase.names.Get(metas[0].Name)
+	sbTrf, _ := singleBase.names.Get(metas[1].Name)
+	sbNext, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(singleBase, probeBudget), []nativeJSONPrimaryChange{
+		{collection: sbAcc, entries: makeEntries("q0", nPerCol)},
+		{collection: sbTrf, entries: makeEntries("q1", nPerCol)},
+	}, false)
+	if err != nil {
+		_ = finishPrivateNative(singleBase.Release())
+		probeBudget.Close()
+		t.Fatal(err)
+	}
+	serialGrowth := probeBudget.Stats().TotalBytes - probeBefore.TotalBytes
+	_ = finishPrivateNative(sbNext.Release())
+	_ = finishPrivateNative(singleBase.Release())
+	probeBudget.Close()
+
+	// Size MaxInFlightBytes just above serialGrowth (enough for 1 root peak at
+	// a time, tighter than 2 concurrent full preparations).
+	tightLimits.MaxInFlightBytes = serialGrowth + (256 << 10)
+	tightLimits.MaxGenerationBytes = tightLimits.MaxInFlightBytes
+	tightLimits.MaxRetiredBytes = tightLimits.MaxInFlightBytes * 4
+	tightLimits.MaxTotalBytes = tightLimits.MaxInFlightBytes * 4
+	tightBudget, err := memtable.NewCOWBudget(tightLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		tightBudget.Close()
+		w7_1381_assertIsolatedBudgetZero(t, "tight cap retry close", tightBudget, true)
+	}()
+	c0, _ := coldBase.names.Get(metas[0].Name)
+	c1, _ := coldBase.names.Get(metas[1].Name)
+	tbWarm, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(coldBase, tightBudget), []nativeJSONPrimaryChange{
+		{collection: c0, entries: makeEntries("u0", 1)},
+		{collection: c1, entries: makeEntries("u1", 1)},
+	}, false)
+	if err != nil {
+		t.Fatalf("seed tbWarm: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(tbWarm.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	t0, _ := tbWarm.names.Get(metas[0].Name)
+	t1, _ := tbWarm.names.Get(metas[1].Name)
+	tbNext, err := prepareNativeMultiPrimaryUpdatesParallel(
+		w7_1381_shallowEngine(tbWarm, tightBudget),
+		[]nativeJSONPrimaryChange{
+			{collection: t0, entries: makeEntries("r0", nPerCol)},
+			{collection: t1, entries: makeEntries("r1", nPerCol)},
+		},
+		false,
+		true,
+		runPar,
+	)
+	if err != nil || tbNext == nil {
+		t.Fatalf("expected serial retry under tight MaxInFlightBytes to succeed, got next=%v err=%v", tbNext, err)
+	}
+	if cerr := finishPrivateNative(tbNext.Release()); cerr != nil {
+		t.Fatalf("release tbNext: %v", cerr)
 	}
 }

@@ -732,7 +732,7 @@ func newCOWCacheMode(provider backendSnapshotProvider, shards int, limits memtab
 		}
 		return nil, joinCOWCleanupError(err, cleanupErr)
 	}
-	c := &cowCache{ordered: ordered, budget: budget, maintenance: maintenance, writers: make([]*memtable.COWWriter, shards), successors: make([]cowRawSuccessor, shards), lease: cacheLease, closeRetired: make([]memtable.COWRetirement, shards), pointStaging: newCOWPointStaging(shards), waveWorkers: newCOWWaveWorkerPool(0, defaultCOWWaveWorkerThreshold)}
+	c := &cowCache{ordered: ordered, budget: budget, maintenance: maintenance, writers: make([]*memtable.COWWriter, shards), successors: make([]cowRawSuccessor, shards), lease: cacheLease, closeRetired: make([]memtable.COWRetirement, shards), pointStaging: newCOWPointStaging(shards), waveWorkers: newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, budget)}
 	c.semanticCond.L = &c.semanticMu
 	cut := &cowReadCut{basis: admitted, lease: cutLease, cache: c}
 	cut.refs.Store(1)
@@ -1595,11 +1595,11 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 	for i, w := range c.writers {
 		retired[i] = w.Close()
 	}
+	c.writerMu.Unlock()
+	c.waveWorkers.Close()
 	if closeBudget {
 		c.budget.Close()
 	}
-	c.writerMu.Unlock()
-	c.waveWorkers.Close()
 	for i := range retired {
 		retired[i].Drain()
 		c.successors[i].drain()

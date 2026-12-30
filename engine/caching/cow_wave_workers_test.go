@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"treedb.dev/internal/memtable"
 )
 
 func waitForGoroutinesAtMost(t *testing.T, want int, timeout time.Duration) int {
@@ -520,6 +522,100 @@ func BenchmarkCOWWaveWorkerPool(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			pool.Run(16, 64, fn)
+		}
+	})
+}
+
+func TestCOWWaveWorkerPoolBudgetAccountingAndRefusalFallback(t *testing.T) {
+	t.Run("accounts_and_refunds_pool_and_worker_leases", func(t *testing.T) {
+		limits := memtable.DefaultCOWLimits()
+		budget, err := memtable.NewCOWBudget(limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer budget.Close()
+
+		pool := newCOWWaveWorkerPoolWithBudget(4, 64, budget)
+		if pool == nil {
+			t.Fatal("expected budgeted pool to allocate")
+		}
+		afterNew := budget.Stats()
+		if afterNew.ExternalLeases != 1 {
+			t.Fatalf("ExternalLeases after new = %d, want 1", afterNew.ExternalLeases)
+		}
+		// Below threshold: no worker lease admitted yet.
+		pool.Run(4, 16, func(int) {})
+		if got := budget.Stats().ExternalLeases; got != 1 {
+			t.Fatalf("ExternalLeases below threshold = %d, want 1", got)
+		}
+		// Above threshold: worker lease admitted on lazy startup.
+		pool.Run(4, 64, func(int) {})
+		if got := budget.Stats().ExternalLeases; got != 2 {
+			t.Fatalf("ExternalLeases after parallel Run = %d, want 2", got)
+		}
+		if pool.dispatchCount() == 0 {
+			t.Fatal("expected dispatchCount > 0 after parallel Run")
+		}
+		// Idempotent Close refunds both leases completely.
+		pool.Close()
+		pool.Close()
+		afterClose := budget.Stats()
+		if afterClose.ExternalLeases != 0 || afterClose.ReservedBytes != 0 {
+			t.Fatalf("COWBudget leaked after pool.Close: %+v", afterClose)
+		}
+	})
+
+	t.Run("refuses_cleanly_to_inline_under_tight_budget", func(t *testing.T) {
+		// Cannot fit pool struct charge -> returns nil cleanly.
+		budget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer budget.Close()
+		structCharge := cowWaveWorkerPoolStructCharge()
+		maxInFlight := budget.Limits().MaxInFlightBytes
+		filler, err := budget.AcquireExternal(maxInFlight - 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := newCOWWaveWorkerPoolWithBudget(4, 64, budget); p != nil {
+			p.Close()
+			filler.Close()
+			t.Fatal("expected nil pool when struct charge cannot be admitted")
+		}
+		filler.Close()
+		if st := budget.Stats(); st.ExternalLeases != 0 || st.ReservedBytes != 0 {
+			t.Fatalf("tiny budget leaked: %+v", st)
+		}
+
+		// Fits struct charge but not worker slice/channels -> runs inline safely.
+		// AcquireExternal also charges COWExternalLease control overhead; leave
+		// exact structCharge headroom using ReservedBytes from filler.
+		filler2, err := budget.AcquireExternal(maxInFlight - structCharge - 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := maxInFlight - budget.Stats().ReservedBytes; got < structCharge {
+			filler2.Close()
+			t.Fatalf("unexpected remaining headroom %d < structCharge %d", got, structCharge)
+		}
+		p := newCOWWaveWorkerPoolWithBudget(4, 64, budget)
+		if p == nil {
+			filler2.Close()
+			t.Fatal("expected pool struct to fit remaining headroom")
+		}
+		var sum atomic.Int64
+		p.Run(4, 128, func(idx int) { sum.Add(int64(idx + 1)) })
+		if sum.Load() != 10 {
+			t.Fatalf("inline fallback sum = %d, want 10", sum.Load())
+		}
+		if p.spawnedCount() != 0 || p.dispatchCount() != 0 {
+			t.Fatalf("expected 0 spawned/dispatched on worker-lease refusal, got %d/%d", p.spawnedCount(), p.dispatchCount())
+		}
+		p.Close()
+		filler2.Close()
+		if st := budget.Stats(); st.ExternalLeases != 0 || st.ReservedBytes != 0 {
+			t.Fatalf("tight budget leaked after Close: %+v", st)
 		}
 	})
 }

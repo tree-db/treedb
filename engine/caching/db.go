@@ -39492,6 +39492,7 @@ func (db *DB) Stats() map[string]string {
 		stats["treedb.cache.cow.native_combiner_groups"] = strconv.FormatUint(db.cowCombiner.nativeGroups.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.nativeCoalescedCommits.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.nativeFallbacks.Load(), 10)
+		stats["treedb.cache.cow.native_wave_worker_dispatches"] = strconv.FormatUint(db.cow.waveWorkers.dispatchCount(), 10)
 	}
 	backendVlogMmap := backendVlogMmapStatsSnapshot(stats)
 	stats["treedb.process.identity.wal_dir"] = db.dir

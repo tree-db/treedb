@@ -5,6 +5,9 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"unsafe"
+
+	"treedb.dev/internal/memtable"
 )
 
 const (
@@ -56,9 +59,36 @@ type cowWaveWorkerPool struct {
 	// and read by the leader strictly after remaining reaches 0.
 	hasPanic   atomic.Bool
 	panicValue any
+
+	// Observability and COWBudget accounting for retained pool/worker memory.
+	dispatches      atomic.Uint64
+	budget          *memtable.COWBudget
+	poolLease       memtable.COWExternalLease
+	hasPoolLease    bool
+	workersLease    memtable.COWExternalLease
+	hasWorkersLease bool
+}
+
+func cowWaveWorkerPoolStructCharge() uint64 {
+	return memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowWaveWorkerPool{})))
+}
+
+func cowWaveWorkerPoolWorkersCharge(maxWorkers int) uint64 {
+	helpers := maxWorkers - 1
+	if helpers <= 0 {
+		return 0
+	}
+	// Charge the workers slice plus conservative hchan allocations for
+	// stopCh, doneCh, and one buffered wake channel per helper goroutine.
+	return memtable.COWAllocationCharge(uint64(helpers)*uint64(unsafe.Sizeof(cowWaveWorkerState{}))) +
+		uint64(helpers+2)*memtable.COWAllocationCharge(128)
 }
 
 func newCOWWaveWorkerPool(maxWorkers, threshold int) *cowWaveWorkerPool {
+	return newCOWWaveWorkerPoolWithBudget(maxWorkers, threshold, nil)
+}
+
+func newCOWWaveWorkerPoolWithBudget(maxWorkers, threshold int, budget *memtable.COWBudget) *cowWaveWorkerPool {
 	if maxWorkers <= 0 {
 		maxWorkers = runtime.GOMAXPROCS(0)
 	}
@@ -70,10 +100,33 @@ func newCOWWaveWorkerPool(maxWorkers, threshold int) *cowWaveWorkerPool {
 	if threshold <= 0 {
 		threshold = defaultCOWWaveWorkerThreshold
 	}
-	return &cowWaveWorkerPool{
-		maxWorkers: maxWorkers,
-		threshold:  threshold,
+	var (
+		poolLease    memtable.COWExternalLease
+		hasPoolLease bool
+	)
+	if budget != nil {
+		var err error
+		poolLease, err = budget.AcquireExternalValue(cowWaveWorkerPoolStructCharge())
+		if err != nil {
+			// Fall back to inline execution rather than failing DB open.
+			return nil
+		}
+		hasPoolLease = true
 	}
+	return &cowWaveWorkerPool{
+		maxWorkers:   maxWorkers,
+		threshold:    threshold,
+		budget:       budget,
+		poolLease:    poolLease,
+		hasPoolLease: hasPoolLease,
+	}
+}
+
+func (p *cowWaveWorkerPool) dispatchCount() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.dispatches.Load()
 }
 
 func (p *cowWaveWorkerPool) spawnedCount() int {
@@ -119,6 +172,19 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 		wantHelpers = limit
 	}
 	if p.stopCh == nil {
+		if p.budget != nil {
+			lease, err := p.budget.AcquireExternalValue(cowWaveWorkerPoolWorkersCharge(p.maxWorkers))
+			if err != nil {
+				// Fall back inline when retained worker memory cannot be admitted.
+				p.runMu.Unlock()
+				for i := 0; i < numTasks; i++ {
+					fn(i)
+				}
+				return
+			}
+			p.workersLease = lease
+			p.hasWorkersLease = true
+		}
 		p.stopCh = make(chan struct{})
 		p.doneCh = make(chan struct{}, 1)
 		p.workers = make([]cowWaveWorkerState, p.maxWorkers-1)
@@ -151,6 +217,7 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 	for i := 0; i < wantHelpers; i++ {
 		p.workers[i].wake <- struct{}{}
 	}
+	p.dispatches.Add(1)
 
 	leaderFinished := false
 	defer func() {
@@ -256,8 +323,9 @@ func (p *cowWaveWorkerPool) workerLoop(idx int) {
 	}
 }
 
-// Close idempotently stops and joins all spawned worker goroutines. Any
-// subsequent Run calls execute synchronously on the caller goroutine.
+// Close idempotently stops and joins all spawned worker goroutines and refunds
+// any COWBudget leases retained by the pool. Any subsequent Run calls execute
+// synchronously on the caller goroutine.
 func (p *cowWaveWorkerPool) Close() {
 	if p == nil {
 		return
@@ -272,4 +340,34 @@ func (p *cowWaveWorkerPool) Close() {
 	}
 	p.runMu.Unlock()
 	p.wg.Wait()
+
+	var (
+		workersLease    memtable.COWExternalLease
+		hasWorkersLease bool
+		poolLease       memtable.COWExternalLease
+		hasPoolLease    bool
+	)
+	p.runMu.Lock()
+	p.workers = nil
+	p.stopCh = nil
+	p.doneCh = nil
+	if p.hasWorkersLease {
+		workersLease = p.workersLease
+		p.workersLease = memtable.COWExternalLease{}
+		p.hasWorkersLease = false
+		hasWorkersLease = true
+	}
+	if p.hasPoolLease {
+		poolLease = p.poolLease
+		p.poolLease = memtable.COWExternalLease{}
+		p.hasPoolLease = false
+		hasPoolLease = true
+	}
+	p.runMu.Unlock()
+	if hasWorkersLease {
+		workersLease.Close()
+	}
+	if hasPoolLease {
+		poolLease.Close()
+	}
 }

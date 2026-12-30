@@ -6528,11 +6528,13 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 								if wp.maxUpper < exactMin {
 									for k := wi; k < nw; k++ {
 										prunedDistinct += wave[k].distinct
+										store.ReleasePartition(int(wave[k].partIdx))
 									}
 									break
 								}
 								if singleOrderBy && wp.maxUpper == exactMin && int(wp.partIdx) > worstPartIdx {
 									prunedDistinct += wp.distinct
+									store.ReleasePartition(int(wp.partIdx))
 									wi++
 									continue
 								}
@@ -6571,6 +6573,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 								}
 								if fullHeap && !cur.overflow && singleOrderBy && cur.maxUpper == exactMin && int(cur.partIdx) > worstPartIdx {
 									prunedDistinct += cur.distinct
+									store.ReleasePartition(int(cur.partIdx))
 									wi++
 									continue
 								}
@@ -6889,6 +6892,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							}
 						} else {
 							prunedDistinct += o.distinct
+							store.ReleasePartition(p)
 						}
 					}
 					resetCollectorForCleanRestart()

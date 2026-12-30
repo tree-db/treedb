@@ -6141,6 +6141,170 @@ func TestIngestFiles_ParquetDictNumericCompactFastPathParity(t *testing.T) {
 		t.Fatalf("opt_f64[0] (NaN) = %v, want nil", gotDirect[0]["opt_f64"])
 	}
 
+	// Verify dictionary-encoded UINT64 values above MaxInt64 (which have negative
+	// physical INT64 representations) decode via dictInt64s and round-trip cleanly.
+	t.Run("HighBitUint64", func(t *testing.T) {
+		type hiU64Row struct {
+			ID  int64  `parquet:"id,dict"`
+			U64 uint64 `parquet:"u64,dict"`
+		}
+		wantVals := []uint64{math.MaxUint64, uint64(1)<<63 + 12345, uint64(math.MaxInt64) + 1, 0}
+		hiRows := make([]hiU64Row, 0, len(wantVals)*4)
+		for i := 0; i < len(wantVals)*4; i++ {
+			hiRows = append(hiRows, hiU64Row{
+				ID:  int64(i + 1),
+				U64: wantVals[i%len(wantVals)],
+			})
+		}
+		hiPath := filepath.Join(dir, "dict_hi_u64.parquet")
+		if err := parquet.WriteFile(hiPath, hiRows); err != nil {
+			t.Fatalf("write hi u64 parquet: %v", err)
+		}
+
+		hiCols := []ColumnStoreColumn{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+		}
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat:      DocumentFormatJSON,
+			Columns:             hiCols,
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+
+		// Confirm the u64 column uses pqFlatModeDictInt32 with dictInt64s populated.
+		hf, err := os.Open(hiPath)
+		if err != nil {
+			t.Fatalf("open hi u64 parquet: %v", err)
+		}
+		defer hf.Close()
+		hfi, err := hf.Stat()
+		if err != nil {
+			t.Fatalf("stat hi u64 parquet: %v", err)
+		}
+		hpfile, err := parquet.OpenFile(hf, hfi.Size())
+		if err != nil {
+			t.Fatalf("parquet.OpenFile: %v", err)
+		}
+		hDecl := buildIngestParquetDeclaredSchema(CollectionMeta{Name: "hi_u64", Options: colOpts})
+		hPlan, _, err := buildIngestParquetPlan(hiPath, hpfile, nil, nil, hDecl, IngestFilesOptions{Format: IngestFilesFormatParquet})
+		if err != nil {
+			t.Fatalf("buildIngestParquetPlan: %v", err)
+		}
+		hrg := hpfile.RowGroups()[0]
+		sawU64Dict := false
+		for _, node := range hPlan.topNodes {
+			if node.fullPath != "u64" {
+				continue
+			}
+			c := parquetFlatColumnCursor{node: node, pages: hrg.ColumnChunks()[node.leafIdx].Pages()}
+			ok, err := c.ensurePage()
+			if err != nil || !ok {
+				c.close()
+				t.Fatalf("ensurePage(u64): ok=%v err=%v", ok, err)
+			}
+			if c.mode == pqFlatModeDictInt32 && len(c.dictInt64s) > 0 {
+				sawU64Dict = true
+			}
+			c.close()
+		}
+		if !sawU64Dict {
+			t.Fatal("expected u64 column to use pqFlatModeDictInt32 with populated dictInt64s")
+		}
+
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(dir, "hi_u64_db"))
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupDB()
+		}()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "hi_u64", Options: colOpts}); err != nil {
+			t.Fatalf("create col: %v", err)
+		}
+		col, err := mgr.OpenCollection("hi_u64")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+		ingestTestDeclaredSlabAcquires.Store(0)
+		if res, err := col.IngestFiles(context.Background(), []string{hiPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		}); err != nil || res.RowsInserted != int64(len(hiRows)) {
+			t.Fatalf("IngestFiles hi u64: res=%+v err=%v", res, err)
+		}
+		if got := ingestTestDeclaredSlabAcquires.Load(); got != 0 {
+			t.Fatalf("hi u64 direct ingest called acquireColumnDeclaredValueSlab %d times, want 0", got)
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotView()
+		if err != nil {
+			t.Fatalf("prepareColumnPhysicalScanSnapshotView: %v", err)
+		}
+		defer closeView()
+		if len(view.TypedColumnPartRefs) == 0 {
+			t.Fatal("expected at least one typed column part")
+		}
+		readCache, err := newColumnPhysicalAssetReadCache(view.ColumnAssetRootDir, view.AssetNamespace)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+		}
+		defer func() { _ = readCache.close() }()
+		fields := []TypedStorageField{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+		}
+		gotByID := make(map[int64]uint64, len(hiRows))
+		for _, ref := range view.TypedColumnPartRefs {
+			raw, err := readCache.read(ref.Ref, nil)
+			if err != nil {
+				t.Fatalf("read typed part: %v", err)
+			}
+			part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+				Fields:        fields,
+				SchemaVersion: uint32(view.FullConfig.SchemaHash),
+			}, raw)
+			if err != nil {
+				t.Fatalf("decode typed part: %v", err)
+			}
+			var partBuf globalSortTypedPartBuffer
+			if err := partBuf.decodeFromPart(part); err != nil {
+				t.Fatalf("decodeFromPart: %v", err)
+			}
+			var idVal, u64Val columnDeclaredValue
+			for r := 0; r < partBuf.rows; r++ {
+				if err := partBuf.writeValueAt(0, r, &idVal); err != nil {
+					t.Fatalf("writeValueAt(id, %d): %v", r, err)
+				}
+				if err := partBuf.writeValueAt(1, r, &u64Val); err != nil {
+					t.Fatalf("writeValueAt(u64, %d): %v", r, err)
+				}
+				if !idVal.Present || idVal.Null || !u64Val.Present || u64Val.Null {
+					t.Fatalf("row %d unexpected null/missing: id=%+v u64=%+v", r, idVal, u64Val)
+				}
+				gotByID[idVal.Int64] = u64Val.Uint64
+			}
+		}
+		if len(gotByID) != len(hiRows) {
+			t.Fatalf("decoded rows=%d, want %d", len(gotByID), len(hiRows))
+		}
+		for _, want := range hiRows {
+			if got, ok := gotByID[want.ID]; !ok || got != want.U64 {
+				t.Fatalf("row id=%d u64=%d (ok=%v), want %d", want.ID, got, ok, want.U64)
+			}
+		}
+	})
+
 	// Verify overflow rejection still fires identically on dictionary-encoded columns.
 	t.Run("OverflowRejected", func(t *testing.T) {
 		type overflowRow struct {

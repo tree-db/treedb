@@ -165,10 +165,12 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	if idx == nil {
 		// Negative-cache deterministic build failure so repeated LIKE queries
 		// on an oversized immutable dictionary skip rebuilding until GC drops
-		// the arena.
+		// the arena. Account metadata bytes and enforce shard/global eviction.
+		const rejMetaBytes = int64(unsafe.Sizeof(dictTrigramIndex{})) + 256
 		rej := &dictTrigramIndex{
 			weakArena: weak.Make(basePtr),
 			arenaPtr:  uintptr(unsafe.Pointer(basePtr)),
+			memBytes:  rejMetaBytes,
 		}
 		sh.mu.Lock()
 		if existing, ok := sh.entries[key]; ok && existing.weakArena.Value() == basePtr {
@@ -184,7 +186,12 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 		}
 		sh.entries[key] = rej
 		sh.order = append(sh.order, key)
+		total := c.totalBytes.Add(rej.memBytes)
+		c.evictShardLocked(sh, &total)
 		sh.mu.Unlock()
+		if total > dictTrigramMaxCacheBytes {
+			c.evictOverflow()
+		}
 		return nil
 	}
 
@@ -201,35 +208,40 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	sh.order = append(sh.order, key)
 	total := c.totalBytes.Add(idx.memBytes)
 	// Opportunistically evict GC'd entries first, then oldest FIFO if over budget.
-	if total > dictTrigramMaxCacheBytes {
-		kept := sh.order[:0]
-		for _, okKey := range sh.order {
-			ent, exists := sh.entries[okKey]
-			if !exists {
-				continue
-			}
-			if ent.weakArena.Value() == nil {
-				delete(sh.entries, okKey)
-				total = c.totalBytes.Add(-ent.memBytes)
-				continue
-			}
-			kept = append(kept, okKey)
-		}
-		sh.order = kept
-		for total > dictTrigramMaxCacheBytes && len(sh.order) > 0 {
-			evKey := sh.order[0]
-			sh.order = sh.order[1:]
-			if ent, exists := sh.entries[evKey]; exists {
-				delete(sh.entries, evKey)
-				total = c.totalBytes.Add(-ent.memBytes)
-			}
-		}
-	}
+	c.evictShardLocked(sh, &total)
 	sh.mu.Unlock()
 	if total > dictTrigramMaxCacheBytes {
 		c.evictOverflow()
 	}
 	return idx
+}
+
+func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64) {
+	if *total <= dictTrigramMaxCacheBytes && len(sh.entries) <= dictTrigramMaxSeenPerShrd {
+		return
+	}
+	kept := sh.order[:0]
+	for _, okKey := range sh.order {
+		ent, exists := sh.entries[okKey]
+		if !exists {
+			continue
+		}
+		if ent.weakArena.Value() == nil {
+			delete(sh.entries, okKey)
+			*total = c.totalBytes.Add(-ent.memBytes)
+			continue
+		}
+		kept = append(kept, okKey)
+	}
+	sh.order = kept
+	for (*total > dictTrigramMaxCacheBytes || len(sh.entries) > dictTrigramMaxSeenPerShrd) && len(sh.order) > 0 {
+		evKey := sh.order[0]
+		sh.order = sh.order[1:]
+		if ent, exists := sh.entries[evKey]; exists {
+			delete(sh.entries, evKey)
+			*total = c.totalBytes.Add(-ent.memBytes)
+		}
+	}
 }
 
 func (sh *dictTrigramShard) removeOrderKeyLocked(k dictTrigramKey) {
@@ -474,6 +486,13 @@ func (idx *dictTrigramIndex) intersectTrigrams(grams []uint32, dst []uint64) boo
 	return true
 }
 
+func dictLikeBytePrefilterSound(col *collections.ProjectedColumnSlice, p *columnarFastPred) bool {
+	if p.caseInsensitive || p.likeFast != likeFastGeneral || len(p.prefilterLiteral) < 2 {
+		return false
+	}
+	return ((col.DictAllASCII || col.DictValidUTF8) && utf8.Valid(p.prefilterLiteral)) || isASCIIBytes(p.prefilterLiteral)
+}
+
 // tryBuildDictPredLUTWithTrigram attempts to accelerate buildDictPredLUT for
 // immutable high-cardinality dictionary LIKE/ILIKE/multi-LIKE predicates via
 // the 2nd-touch weak.Pointer-cached 24-bit trigram block skip index.
@@ -553,7 +572,7 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 	// If too many blocks remain active for a SIMD-eligible positive/negative
 	// literal scan (including general LIKE with a contiguous prefilter), hand
 	// back to the contiguous SIMD loop to avoid regression.
-	simdEligible := (p.kind == colPredDictLike && !p.caseInsensitive && (p.likeFast == likeFastContains || (p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2))) || p.kind == colPredDictMultiLike
+	simdEligible := (p.kind == colPredDictLike && !p.caseInsensitive && (p.likeFast == likeFastContains || dictLikeBytePrefilterSound(col, p))) || p.kind == colPredDictMultiLike
 	if simdEligible {
 		candBlocks := 0
 		for w := 0; w < numWords; w++ {

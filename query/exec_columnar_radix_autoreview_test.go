@@ -1419,8 +1419,15 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 				}
 				for ri := range resRef.Rows {
 					for ci := range resRef.Rows[ri].Values {
-						if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resRef.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
-							t.Fatalf("row %d col %d mismatch: tight=%v ref=%v", ri, ci, resTight.Rows[ri].Values[ci], resRef.Rows[ri].Values[ci])
+						gotV := resTight.Rows[ri].Values[ci]
+						wantV := resRef.Rows[ri].Values[ci]
+						if gotV.IsNullOrMissing() != wantV.IsNullOrMissing() {
+							t.Fatalf("row %d col %d NULL mismatch: tight=%v ref=%v", ri, ci, gotV, wantV)
+						}
+						if !gotV.IsNullOrMissing() {
+							if cmp, ok := CompareValues(gotV, wantV, NullSemanticsSQL); !ok || cmp != 0 {
+								t.Fatalf("row %d col %d mismatch: tight=%v ref=%v", ri, ci, gotV, wantV)
+							}
 						}
 					}
 				}
@@ -1527,8 +1534,15 @@ func TestRadixChunkedComputedKeyLUTsBuiltOncePerBatchAndFallback(t *testing.T) {
 	}
 	for ri := range resUnbounded.Rows {
 		for ci := range resUnbounded.Rows[ri].Values {
-			if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
-				t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+			gotV := resTight.Rows[ri].Values[ci]
+			wantV := resUnbounded.Rows[ri].Values[ci]
+			if gotV.IsNullOrMissing() != wantV.IsNullOrMissing() {
+				t.Fatalf("row %d col %d NULL mismatch: tight=%v unbounded=%v", ri, ci, gotV, wantV)
+			}
+			if !gotV.IsNullOrMissing() {
+				if cmp, ok := CompareValues(gotV, wantV, NullSemanticsSQL); !ok || cmp != 0 {
+					t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, gotV, wantV)
+				}
 			}
 		}
 	}
@@ -1677,8 +1691,15 @@ func TestRadixCombinedDictLUTFallbackEndToEnd(t *testing.T) {
 	}
 	for ri := range resUnbounded.Rows {
 		for ci := range resUnbounded.Rows[ri].Values {
-			if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
-				t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+			gotV := resTight.Rows[ri].Values[ci]
+			wantV := resUnbounded.Rows[ri].Values[ci]
+			if gotV.IsNullOrMissing() != wantV.IsNullOrMissing() {
+				t.Fatalf("row %d col %d NULL mismatch: tight=%v unbounded=%v", ri, ci, gotV, wantV)
+			}
+			if !gotV.IsNullOrMissing() {
+				if cmp, ok := CompareValues(gotV, wantV, NullSemanticsSQL); !ok || cmp != 0 {
+					t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, gotV, wantV)
+				}
 			}
 		}
 	}
@@ -2950,6 +2971,40 @@ func TestColumnarMixedFilter_UnaryNegPreservesPruningAndLateMatTopNPreservesOrde
 	//    a columnar store so buildColumnarLateTopNSpec handles Phase 1) must also
 	//    preserve left-to-right fallible WHERE evaluation order.
 	t.Run("columnar_late_topn_preserves_fallible_eval_order", func(t *testing.T) {
+		var topNOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "tag", "path": "tag", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+					{"name": "x", "path": "x", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+					{"name": "ord", "path": "ord", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+					{"name": "payload", "path": "payload", "value_type": "string", "nullable": false, "owner": "typed_column_part"}
+				]
+			}
+		}`), &topNOpts); err != nil {
+			t.Fatalf("unmarshal topNOpts: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "neg_latemat_guard_topn",
+			Options: topNOpts,
+		}); err != nil {
+			t.Fatalf("CreateCollection neg_latemat_guard_topn: %v", err)
+		}
+		topNCol, err := mgr.OpenCollection("neg_latemat_guard_topn")
+		if err != nil {
+			t.Fatalf("OpenCollection neg_latemat_guard_topn: %v", err)
+		}
+		if _, err := topNCol.InsertBatch(ids1, docs1); err != nil {
+			t.Fatalf("InsertBatch topN p1: %v", err)
+		}
+		if _, err := topNCol.InsertBatch(ids2, docs2); err != nil {
+			t.Fatalf("InsertBatch topN p2: %v", err)
+		}
 		plan := QueryPlan{
 			Filter: And(
 				Gt(Bin(OpMul, Field("x"), Field("x")), Lit(Int64Value(0))),
@@ -2962,14 +3017,15 @@ func TestColumnarMixedFilter_UnaryNegPreservesPruningAndLateMatTopNPreservesOrde
 			OrderBy: []OrderBySpec{{Field: "ord", Desc: false}},
 			Limit:   2,
 		}
-		cp, err := Compile(col, mgr, plan, opts)
+		cp, err := Compile(topNCol, mgr, plan, opts)
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
 		}
-		if cp.colTopN != nil {
-			if len(cp.colTopN.phase1FastFilter) != 0 {
-				t.Fatalf("expected phase1FastFilter cleared for fallible residual, got %d fast preds", len(cp.colTopN.phase1FastFilter))
-			}
+		if cp.colTopN == nil {
+			t.Fatalf("expected columnar late Top-N plan (cp.colTopN != nil)")
+		}
+		if len(cp.colTopN.phase1FastFilter) != 0 {
+			t.Fatalf("expected phase1FastFilter cleared for fallible residual, got %d fast preds", len(cp.colTopN.phase1FastFilter))
 		}
 		if _, err := cp.Execute(ctx); err == nil {
 			t.Fatalf("expected arithmetic overflow error in columnar late Top-N")
@@ -4541,6 +4597,68 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 		if got := extraMem.Load(); got != 0 {
 			t.Fatalf("rejected 2-pass stage left extraMem=%d, want 0", got)
+		}
+
+		// 4. Shared Phase 1 store budget: L1 scratch uses phase1BudgetMu via
+		//    tryReserveScratchMem, is excluded from releasable peer extra memory
+		//    in reserveOversize (no hang when peer holds retained scratch), and
+		//    a worker reclaims its own idle scratch before retrying admission.
+		sharedStore := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer sharedStore.Close()
+		var sharedExtra atomic.Int64
+		sharedStore.setPhase1SharedBudget(&sharedExtra, 400<<10)
+		wSelf := &radixPhase1Worker{
+			ctx:            context.Background(),
+			phase1Store:    sharedStore,
+			oversizeMem:    &sharedExtra,
+			oversizeCap:    400 << 10,
+			oversizeByPart: make([]int64, 8),
+		}
+		if _, ok := wSelf.tryAcquireL1PairStage(8192, sharedStore); !ok {
+			t.Fatalf("expected shared l1PairStage(8192) to fit in 400 KiB cap")
+		}
+		if got := sharedStore.phase1ScratchMem.Load(); got != 320<<10 {
+			t.Fatalf("phase1ScratchMem=%d, want %d", got, 320<<10)
+		}
+		// Worker requests 200 KiB oversize record: fits ONLY after reclaiming
+		// its own idle 320 KiB L1 scratch (must succeed immediately without hanging).
+		if err := wSelf.reserveOversizeBuf(0, 200<<10, sharedStore); err != nil {
+			t.Fatalf("reserveOversizeBuf after self L1 scratch reclaim: %v", err)
+		}
+		if wSelf.l1StageMem != 0 || sharedStore.phase1ScratchMem.Load() != 0 {
+			t.Fatalf("expected self L1 scratch reclaimed: l1StageMem=%d scratchMem=%d", wSelf.l1StageMem, sharedStore.phase1ScratchMem.Load())
+		}
+		wSelf.releaseOversizePart(0)
+
+		// Now peer holds 320 KiB retained L1 scratch; waiter requests 200 KiB
+		// oversize record (320 + 200 > 400 KiB). Because peer's scratch is
+		// retained until scan end (not transient), waiter must immediately return
+		// errRadixOversizeAdmission instead of parking indefinitely.
+		wPeer := &radixPhase1Worker{
+			ctx:         context.Background(),
+			phase1Store: sharedStore,
+			oversizeMem: &sharedExtra,
+			oversizeCap: 400 << 10,
+		}
+		if _, ok := wPeer.tryAcquireL1PairStage(8192, sharedStore); !ok {
+			t.Fatalf("expected peer l1PairStage(8192) to fit")
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- wSelf.reserveOversizeBuf(0, 200<<10, sharedStore)
+		}()
+		select {
+		case gotErr := <-errCh:
+			if !errors.Is(gotErr, errRadixOversizeAdmission) {
+				t.Fatalf("expected errRadixOversizeAdmission when only peer scratch is held, got %v", gotErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("reserveOversize hung waiting on retained peer L1 scratch")
+		}
+		wPeer.release()
+		wSelf.release()
+		if sharedExtra.Load() != 0 || sharedStore.phase1ScratchMem.Load() != 0 {
+			t.Fatalf("leaked shared mem after release: extra=%d scratch=%d", sharedExtra.Load(), sharedStore.phase1ScratchMem.Load())
 		}
 	})
 }

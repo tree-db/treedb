@@ -2938,6 +2938,15 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 				recordCharge()
 				return nil
 			}
+			// Reclaim this worker's own idle retained L1 scratch before evicting
+			// or waiting so a worker never blocks on its own scratch.
+			if w.l1StageMem > 0 {
+				w.releaseL1StageScratch()
+				if store.tryReserveExtraMem(delta) {
+					recordCharge()
+					return nil
+				}
+			}
 			if store.liveMemBytes.Load() > 0 {
 				target := store.phase1Cap - w.oversizeMem.Load() - delta
 				if target < 0 {
@@ -2969,7 +2978,10 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 				store.phase1BudgetMu.Unlock()
 				continue
 			}
-			peerExtra := curExtra - selfHeld
+			// Exclude retained per-worker L1 scratch (released only at scan end)
+			// from releasable peer extra memory so a worker only parks when
+			// transient peer oversized-record reservations can actually drain.
+			peerExtra := curExtra - store.phase1ScratchMem.Load() - selfHeld
 			if peerExtra <= 0 {
 				needEvict := liveNow > 0
 				store.phase1BudgetMu.Unlock()
@@ -3124,7 +3136,7 @@ func (w *radixPhase1Worker) releaseL1StageScratch() {
 		w.l1StageMem = 0
 		if w.oversizeMem != nil {
 			if w.phase1Store != nil && w.phase1Store.phase1ExtraMem == w.oversizeMem {
-				w.phase1Store.releaseExtraMem(n)
+				w.phase1Store.releaseScratchMem(n)
 			} else {
 				w.oversizeMem.Add(-n)
 			}
@@ -3140,6 +3152,14 @@ func (w *radixPhase1Worker) tryReserveL1StageBytes(wantBytes int64, store *radix
 		return true
 	}
 	delta := wantBytes - w.l1StageMem
+	if store != nil && store.phase1ExtraMem == w.oversizeMem && store.phase1Cap > 0 {
+		if !store.tryReserveScratchMem(delta) {
+			return false
+		}
+		w.phase1Store = store
+		w.l1StageMem += delta
+		return true
+	}
 	for {
 		live := int64(0)
 		if store != nil {

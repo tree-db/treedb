@@ -162,6 +162,7 @@ type radixSpillStore struct {
 	phase1BudgetCond *sync.Cond
 	phase1BudgetGen  uint64
 	phase1ExtraMem   *atomic.Int64
+	phase1ScratchMem atomic.Int64
 	phase1Cap        int64
 	spillMu          sync.Mutex
 	spillDir         string
@@ -522,6 +523,34 @@ func (s *radixSpillStore) releaseExtraMem(delta int64) {
 	}
 	s.phase1BudgetMu.Lock()
 	s.phase1ExtraMem.Add(-delta)
+	s.phase1BudgetGen++
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) tryReserveScratchMem(delta int64) bool {
+	if delta <= 0 || s == nil || s.phase1ExtraMem == nil || s.phase1Cap <= 0 {
+		return true
+	}
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	if s.liveMemBytes.Load()+s.phase1ExtraMem.Load()+delta > s.phase1Cap {
+		return false
+	}
+	s.phase1ExtraMem.Add(delta)
+	s.phase1ScratchMem.Add(delta)
+	return true
+}
+
+func (s *radixSpillStore) releaseScratchMem(delta int64) {
+	if s == nil || delta <= 0 || s.phase1ExtraMem == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1ExtraMem.Add(-delta)
+	s.phase1ScratchMem.Add(-delta)
 	s.phase1BudgetGen++
 	if s.phase1BudgetCond != nil {
 		s.phase1BudgetCond.Broadcast()

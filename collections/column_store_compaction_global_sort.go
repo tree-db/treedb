@@ -6064,6 +6064,9 @@ func writeCompactBucketSpillFrames(
 				return rawBuf, framesWritten, err
 			}
 			rawBuf = maybeReleaseOversizedSpillBuf(rawBuf, maxFramePayload)
+			if compBuf != nil {
+				*compBuf = maybeReleaseOversizedSpillBuf(*compBuf, maxFramePayload)
+			}
 			framesWritten++
 			start = end
 			break
@@ -7018,10 +7021,20 @@ func mergeSortedExternalRunsToParts(
 					shouldFlush = !compactSortBucketFitsBudget(retained, 0, emitScratch, memBudget-1)
 				} else {
 					// If the remaining headroom (or memBudget itself) cannot hold one
-					// minimum pooled declared slab, flushing below minUsefulBatchRows
-					// wastes the already-rounded slab and creates 1-row L1 parts
-					// without reducing peak allocation.
-					if outBucket.rows >= minUsefulBatchRows || (minSlabBytes < memBudget && saturatingAddInt64(outEst, emitScratch) >= memBudget) {
+					// minimum pooled declared slab, batch only as many rows as stay
+					// inside that minimum slab class so wide schemas do not grow the
+					// slab 32x while cursor memory is still live.
+					lowHeadroomBatchRows := minUsefulBatchRows
+					if hasDeclaredEmit && len(cols) > 0 {
+						minSlabRows := columnDeclaredValueSlabAllocCap(len(cols)) / len(cols)
+						if minSlabRows < 1 {
+							minSlabRows = 1
+						}
+						if minSlabRows < lowHeadroomBatchRows {
+							lowHeadroomBatchRows = minSlabRows
+						}
+					}
+					if outBucket.rows >= lowHeadroomBatchRows || (minSlabBytes < memBudget && saturatingAddInt64(outEst, emitScratch) >= memBudget) {
 						shouldFlush = true
 					}
 				}

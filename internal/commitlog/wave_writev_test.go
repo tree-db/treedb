@@ -1223,6 +1223,101 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("expected 1 recovered frame (LSN=1), got %d frames", len(frames))
 		}
 	})
+
+	t.Run("auto_flushed_earlier_record_preserved_on_short_flush", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		path := j.Path()
+
+		// Use the writer's real fileSink beneath a small bufio buffer so
+		// implicit bufio auto-flushes advance w.writtenFileBytes just like
+		// production. Wrap fileSink with a fault injector on write #2.
+		// Frame 1 fits completely inside 4 KiB; appending frame 2 fills 4 KiB
+		// so bufio auto-flushes frame 1 (plus a prefix of frame 2) on write #1,
+		// leaving frame 2's suffix buffered. Then AppendCommandWaveV2 triggers
+		// a short write #2 while flushing frame 2's suffix.
+		sw := &failOnWriteFileSink{
+			sink:         &j.writer.fileSink,
+			failWriteNum: 2,
+			limit:        8,
+			err:          errors.New("simulated short pre-wave flush after auto-flush"),
+		}
+		j.writer.bw = bufio.NewWriterSize(sw, 4096)
+		j.writer.bwConfiguredSize = 0 // keep fixed 4096B buffer so frame 2 triggers auto-flush
+
+		frame1 := makeWaveTestItems(t, 1, 1024, CommandDurabilityRelaxed)[0]
+		f1Env := frame1.Env
+		f1Env.LSN = 1
+		if err := j.writer.AppendCommandV2(f1Env); err != nil {
+			t.Fatalf("AppendCommandV2(frame1): %v", err)
+		}
+		frame1End := j.writer.size
+		if j.writer.lastCompleteRecordEnd != 0 {
+			t.Fatalf("expected lastCompleteRecordEnd=0 while frame1 buffered, got %d", j.writer.lastCompleteRecordEnd)
+		}
+
+		frame2 := makeWaveTestItems(t, 1, 3500, CommandDurabilityRelaxed)[0]
+		f2Env := frame2.Env
+		f2Env.LSN = 2
+		if err := j.writer.AppendCommandV2(f2Env); err != nil {
+			t.Fatalf("AppendCommandV2(frame2 auto-flush trigger): %v", err)
+		}
+		if sw.writes == 0 || j.writer.writtenFileBytes < frame1End || j.writer.bw.Buffered() == 0 {
+			t.Fatalf("expected frame1 auto-flushed and frame2 suffix buffered (writes=%d written=%d frame1End=%d buffered=%d)",
+				sw.writes, j.writer.writtenFileBytes, frame1End, j.writer.bw.Buffered())
+		}
+
+		wave := makeWaveTestItems(t, 2, 32, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(wave, false, nil)
+		if !errors.Is(err, sw.err) {
+			t.Fatalf("expected %v, got res=%+v err=%v", sw.err, res, err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != frame1End {
+			t.Fatalf("segment size = %d after auto-flush rollback, want %d (must preserve auto-flushed frame1)", info.Size(), frame1End)
+		}
+		_ = j.Close()
+
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("reopen after auto-flush rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after auto-flush rollback: %v", err)
+		}
+		if len(frames) != 1 || frames[0].LSN != 1 {
+			t.Fatalf("expected 1 recovered frame (LSN=1), got %d frames", len(frames))
+		}
+	})
+}
+
+type failOnWriteFileSink struct {
+	sink         *writerFileSink
+	writes       int
+	failWriteNum int
+	limit        int
+	err          error
+}
+
+func (s *failOnWriteFileSink) Write(p []byte) (int, error) {
+	s.writes++
+	if s.failWriteNum > 0 && s.writes >= s.failWriteNum {
+		n := len(p)
+		if s.limit > 0 && n > s.limit {
+			n = s.limit
+		}
+		written, _ := s.sink.Write(p[:n])
+		return written, s.err
+	}
+	return s.sink.Write(p)
 }
 
 type failOnWriteWriter struct {

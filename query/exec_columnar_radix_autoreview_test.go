@@ -1471,7 +1471,7 @@ func TestRadixChunkedComputedKeyLUTsBuiltOncePerBatchAndFallback(t *testing.T) {
 	docs := make([][]byte, total)
 	for i := 0; i < total; i++ {
 		ids[i] = []byte(fmt.Sprintf("ts-%05d", i))
-		docs[i] = []byte(fmt.Sprintf(`{"ts":"2026-01-%02d %02d:%02d:00","flag":%d}`, (i%28)+1, i%24, i%60, i%4))
+		docs[i] = []byte(fmt.Sprintf(`{"ts":"2026-01-%02d %02d:00:00","flag":%d}`, (i%3)+1, i%24, i%4))
 	}
 	if _, err := col.InsertBatch(ids, docs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
@@ -3956,6 +3956,161 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 		if totalRows != 2 {
 			t.Fatalf("dictFilterLUT generic fallback emitted %d rows, want 2", totalRows)
+		}
+	})
+
+	t.Run("SingleWorkerOversizeRetryDropsPreAggReserveOnly", func(t *testing.T) {
+		// Unfiltered string GROUP BY with SUM (dictPinCap=0, lutMemCap=0,
+		// preAggMemCap>0) on 1 worker: oversized string fits only once the
+		// pre-aggregation reserve is dropped on retry.
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "k", "path": "k", "value_type": "string", "dictionary": false, "nullable": false, "owner": "typed_column_part"},
+					{"name": "v", "path": "v", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "preagg_retry_1w", Options: colOpts}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("preagg_retry_1w")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+		// Compute a budget where maxMem=32 KiB gives preAggMemCap=4 KiB,
+		// dictPinCap=0 (non-dict string), lutMemCap=0 (no filter):
+		// a ~14 KiB record exceeds oversizeCap with preAggMemCap reserved,
+		// and fits once execRadixGroupByPass retries with allowOptionalDictReserve=false.
+		bigStr := strings.Repeat("Z", 14000)
+		ids := make([][]byte, 10)
+		docs := make([][]byte, 10)
+		for i := 0; i < 9; i++ {
+			ids[i] = []byte(fmt.Sprintf("r%02d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"k":"small-%d","v":%d}`, i%3, i+1))
+		}
+		ids[9] = []byte("r09")
+		docs[9] = []byte(fmt.Sprintf(`{"k":%q,"v":100}`, bigStr))
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+				Aggs: []AggSpec{{Name: "s", Op: AggSum, Expr: Field("v")}},
+			},
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 32 << 10})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("expected 1-worker oversize record to succeed after dropping preAggMemCap on retry, got err=%v", err)
+		}
+		if len(res.Rows) != 4 {
+			t.Fatalf("rows=%d, want 4", len(res.Rows))
+		}
+	})
+
+	t.Run("ComputedDictLUTRespectsBudgetAndRowByRowFallback", func(t *testing.T) {
+		// Large dictionary column with EXTRACT and DATE_TRUNC: when budget is
+		// smaller than dictLen*9, prepareRadixBatchComputedLUTsWithBudget must
+		// skip/release the LUT and hoistRadixIntKey must still evaluate rows
+		// accurately (including preserving DATE_TRUNC error fallback).
+		dict := make([]string, 512)
+		codes := make([]uint32, 4)
+		for i := range dict {
+			dict[i] = fmt.Sprintf("2024-01-%02d 12:34:56", (i%28)+1)
+		}
+		codes[0], codes[1], codes[2], codes[3] = 0, 1, 2, 3
+		batch := &collections.ProjectedColumnBatch{
+			Rows: 4,
+			Columns: []collections.ProjectedColumnSlice{{
+				Kind:         collections.ProjectedColumnString,
+				Dict:         dict,
+				DictCodesU32: codes,
+			}},
+		}
+		extPlan := &radixGroupByPlan{
+			numIntKeys: 1,
+			intKeys: [2]radixIntKeySource{{
+				colSlot:      0,
+				isExtract:    true,
+				isStrExtract: true,
+				extractField: extractFieldDay,
+			}},
+		}
+		w := &radixPhase1Worker{}
+		// Pre-populate retained slices to ensure they are dropped when over budget.
+		w.extractVals[0] = make([]int64, 0, 1024)
+		w.extractNull[0] = make([]uint8, 0, 1024)
+		// Budget 1024 bytes < 512*9 = 4608 bytes -> must skip LUT and release retained slices.
+		built, err := prepareRadixBatchComputedLUTsWithBudget(extPlan, batch, w, true, 1024)
+		if err != nil {
+			t.Fatalf("prepareRadixBatchComputedLUTsWithBudget extract: %v", err)
+		}
+		if built.hasExtLUT[0] {
+			t.Fatalf("expected hasExtLUT[0]=false under tight budget")
+		}
+		if cap(w.extractVals[0]) != 0 || cap(w.extractNull[0]) != 0 {
+			t.Fatalf("expected retained computed LUT slices released, got caps %d/%d", cap(w.extractVals[0]), cap(w.extractNull[0]))
+		}
+		hk := hoistRadixIntKey(&batch.Columns[0], extPlan.intKeys[0], built.hasExtLUT[0], w.extractVals[0], w.extractNull[0])
+		for r := 0; r < 4; r++ {
+			v, isNull := hk.read(r)
+			if isNull || v != int64(r+1) {
+				t.Fatalf("row-by-row dict EXTRACT row %d = (%d, %v), want (%d, false)", r, v, isNull, r+1)
+			}
+		}
+
+		// DATE_TRUNC with invalid timestamp under budget=0 must preserve fallback=true.
+		badDict := []string{"not-a-timestamp"}
+		badBatch := &collections.ProjectedColumnBatch{
+			Rows: 1,
+			Columns: []collections.ProjectedColumnSlice{{
+				Kind:         collections.ProjectedColumnString,
+				Dict:         badDict,
+				DictCodesU32: []uint32{0},
+			}},
+		}
+		dtPlan := &radixGroupByPlan{
+			numIntKeys: 1,
+			intKeys: [2]radixIntKeySource{{
+				colSlot:        0,
+				isDateTrunc:    true,
+				isStrDateTrunc: true,
+				dateTruncUnit:  dateUnitDay,
+			}},
+		}
+		builtDT, err := prepareRadixBatchComputedLUTsWithBudget(dtPlan, badBatch, w, true, 0)
+		if err != nil {
+			t.Fatalf("prepareRadixBatchComputedLUTsWithBudget date_trunc budget=0: %v", err)
+		}
+		if builtDT.hasExtLUT[0] {
+			t.Fatalf("expected hasExtLUT[0]=false for budget=0")
+		}
+		hkDT := hoistRadixIntKey(&badBatch.Columns[0], dtPlan.intKeys[0], builtDT.hasExtLUT[0], w.extractVals[0], w.extractNull[0])
+		_, _ = hkDT.read(0)
+		if !hkDT.fallback {
+			t.Fatalf("expected row-by-row dict DATE_TRUNC invalid timestamp to set fallback=true")
 		}
 	})
 }

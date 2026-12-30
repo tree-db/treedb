@@ -13206,9 +13206,14 @@ type radixHoistedIntKey struct {
 	dictCodesU32   []uint32
 	lutVals        []int64
 	lutNulls       []uint8
+	dictBytes      [][]byte
+	dictArena      []byte
+	dictOffsets    []uint32
+	dict           []string
 	strings        []string
 	extractField   extractFieldKind
 	dateTruncUnit  dateTruncUnit
+	strKind        uint8 // 0 = DictBytes, 1 = FlatDict, 2 = Dict, 3 = Strings
 	hasNull        bool
 	isExtract      bool
 	isDateTrunc    bool
@@ -13225,6 +13230,14 @@ func hoistRadixIntKey(
 	lutVals []int64,
 	lutNulls []uint8,
 ) radixHoistedIntKey {
+	var strKind uint8 = 3
+	if c.DictBytes != nil {
+		strKind = 0
+	} else if len(c.DictOffsets) > 1 {
+		strKind = 1
+	} else if c.Dict != nil {
+		strKind = 2
+	}
 	return radixHoistedIntKey{
 		int64s:         c.Int64s,
 		valid:          c.Valid,
@@ -13233,15 +13246,63 @@ func hoistRadixIntKey(
 		dictCodesU32:   c.DictCodesU32,
 		lutVals:        lutVals,
 		lutNulls:       lutNulls,
+		dictBytes:      c.DictBytes,
+		dictArena:      c.DictArena,
+		dictOffsets:    c.DictOffsets,
+		dict:           c.Dict,
 		strings:        c.Strings,
 		extractField:   src.extractField,
 		dateTruncUnit:  src.dateTruncUnit,
+		strKind:        strKind,
 		hasNull:        c.Valid != nil || c.Missing != nil,
 		isExtract:      src.isExtract,
 		isDateTrunc:    src.isDateTrunc,
 		hasLUT:         hasLUT,
 		isStrExtract:   src.isStrExtract,
 		isStrDateTrunc: src.isStrDateTrunc,
+	}
+}
+
+func (k *radixHoistedIntKey) readStrBytes(r int) ([]byte, bool) {
+	switch k.strKind {
+	case 0:
+		var code int64
+		if k.dictCodesU32 != nil {
+			code = int64(k.dictCodesU32[r])
+		} else {
+			code = k.dictCodes[r]
+		}
+		if uint64(code) >= uint64(len(k.dictBytes)) {
+			return nil, true
+		}
+		return k.dictBytes[code], false
+	case 1:
+		var code int64
+		if k.dictCodesU32 != nil {
+			code = int64(k.dictCodesU32[r])
+		} else {
+			code = k.dictCodes[r]
+		}
+		if uint64(code)+1 >= uint64(len(k.dictOffsets)) {
+			return nil, true
+		}
+		return k.dictArena[k.dictOffsets[code]:k.dictOffsets[code+1]], false
+	case 2:
+		var code int64
+		if k.dictCodesU32 != nil {
+			code = int64(k.dictCodesU32[r])
+		} else {
+			code = k.dictCodes[r]
+		}
+		if uint64(code) >= uint64(len(k.dict)) {
+			return nil, true
+		}
+		return []byte(k.dict[code]), false
+	default:
+		if uint64(r) >= uint64(len(k.strings)) {
+			return nil, true
+		}
+		return []byte(k.strings[r]), false
 	}
 }
 
@@ -13273,12 +13334,16 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 	}
 	if k.isDateTrunc {
 		if k.isStrDateTrunc {
-			v, isNull, ok := evalRadixDateTruncBytes(k.dateTruncUnit, []byte(k.strings[r]))
+			b, isNull := k.readStrBytes(r)
+			if isNull {
+				return 0, true
+			}
+			v, dtNull, ok := evalRadixDateTruncBytes(k.dateTruncUnit, b)
 			if !ok {
 				k.fallback = true
 				return 0, true
 			}
-			return v, isNull
+			return v, dtNull
 		}
 		v, ok := evalRadixDateTruncInt64(k.dateTruncUnit, k.int64s[r])
 		if !ok {
@@ -13288,7 +13353,11 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 		return v, false
 	}
 	if k.isStrExtract {
-		return evalRadixExtractBytes(k.extractField, []byte(k.strings[r]))
+		b, isNull := k.readStrBytes(r)
+		if isNull {
+			return 0, true
+		}
+		return evalRadixExtractBytes(k.extractField, b)
 	}
 	return evalRadixExtractInt64(k.extractField, k.int64s[r])
 }
@@ -16810,45 +16879,127 @@ func (b *radixBatchComputedLUTs) syncOpenScatterCursors(w *radixPhase1Worker) {
 	}
 }
 
+func (w *radixPhase1Worker) releaseComputedLUTSlot(i int) {
+	w.extractVals[i] = nil
+	w.extractNull[i] = nil
+	w.extractValsI8[i] = nil
+	w.extractI8HasNull[i] = false
+}
+
 func prepareRadixBatchComputedLUTs(
 	plan *radixGroupByPlan,
 	batch *collections.ProjectedColumnBatch,
 	w *radixPhase1Worker,
 	filtered bool,
 ) (radixBatchComputedLUTs, error) {
+	return prepareRadixBatchComputedLUTsWithBudget(plan, batch, w, filtered, -1)
+}
+
+func prepareRadixBatchComputedLUTsWithBudget(
+	plan *radixGroupByPlan,
+	batch *collections.ProjectedColumnBatch,
+	w *radixPhase1Worker,
+	filtered bool,
+	budgetBytes int64, // < 0 means unbounded; >= 0 bounds retained+projected LUT capacities
+) (radixBatchComputedLUTs, error) {
 	out := radixBatchComputedLUTs{prepared: true}
 	builtAny := false
+	fitsSlot := func(slot int, wantI64, wantNull, wantI8 int) bool {
+		if budgetBytes < 0 {
+			return true
+		}
+		var otherBytes int64
+		if w.localPreAgg != nil {
+			buckets := len(w.localPreAgg.slotMeta)
+			if w.localPreAgg.isFlatI64 {
+				buckets = len(w.localPreAgg.flatI64)
+			}
+			otherBytes += plan.localPreAggBytes(buckets, w.localPreAgg.maxEntries)
+		}
+		for j := range w.extractVals {
+			if j == slot {
+				continue
+			}
+			otherBytes += int64(cap(w.extractVals[j])) * 8
+			otherBytes += int64(cap(w.extractNull[j]))
+			otherBytes += int64(cap(w.extractValsI8[j]))
+		}
+		i64Cap := cap(w.extractVals[slot])
+		if wantI64 > i64Cap {
+			i64Cap = wantI64
+		}
+		nullCap := cap(w.extractNull[slot])
+		if wantNull > nullCap {
+			nullCap = wantNull
+		}
+		i8Cap := cap(w.extractValsI8[slot])
+		if wantI8 > i8Cap {
+			i8Cap = wantI8
+		}
+		projected := otherBytes + int64(i64Cap)*8 + int64(nullCap) + int64(i8Cap)
+		if projected <= budgetBytes {
+			return true
+		}
+		if wantI64 == 0 {
+			w.extractVals[slot] = nil
+			i64Cap = 0
+		}
+		if wantNull == 0 {
+			w.extractNull[slot] = nil
+			nullCap = 0
+		}
+		if wantI8 == 0 {
+			w.extractValsI8[slot] = nil
+			i8Cap = 0
+		}
+		return otherBytes+int64(i64Cap)*8+int64(nullCap)+int64(i8Cap) <= budgetBytes
+	}
 	for i := 0; i < plan.numIntKeys; i++ {
 		w.extractValsI8[i] = w.extractValsI8[i][:0]
 		w.extractI8HasNull[i] = false
 		src := plan.intKeys[i]
 		if src.isExtract && src.isStrExtract {
-			builtAny = true
+			cSrc := &batch.Columns[src.colSlot]
+			dLen := radixDictLen(cSrc)
+			if dLen == 0 {
+				if budgetBytes >= 0 {
+					w.releaseComputedLUTSlot(i)
+				}
+				continue
+			}
 			if i == 1 && !filtered && batch.Visible == nil &&
 				plan.shape == radixShapeInt64Int64String && plan.countStarOnly && plan.packHashMask &&
 				src.extractField >= extractFieldMonth && src.extractField <= extractFieldSecond {
 				sc := &batch.Columns[plan.strKeySlot]
 				c0 := &batch.Columns[plan.intKeys[0].colSlot]
-				c1 := &batch.Columns[src.colSlot]
+				c1 := cSrc
 				if !plan.intKeys[0].isComputed() &&
 					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
 					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
 					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
-					okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
-					if okI8 && !hn {
+					if fitsSlot(i, 0, 0, dLen) {
+						builtAny = true
+						okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
+						if okI8 && !hn {
+							w.extractI8HasNull[i] = false
+							w.extractVals[i] = w.extractVals[i][:0]
+							w.extractNull[i] = w.extractNull[i][:0]
+							out.hasExtLUT[i] = true
+							out.extLUTHasNull[i] = false
+							continue
+						}
+						w.extractValsI8[i] = w.extractValsI8[i][:0]
 						w.extractI8HasNull[i] = false
-						w.extractVals[i] = w.extractVals[i][:0]
-						w.extractNull[i] = w.extractNull[i][:0]
-						out.hasExtLUT[i] = true
-						out.extLUTHasNull[i] = false
-						continue
 					}
-					w.extractValsI8[i] = w.extractValsI8[i][:0]
-					w.extractI8HasNull[i] = false
 				}
 			}
+			if !fitsSlot(i, dLen, dLen, 0) {
+				w.releaseComputedLUTSlot(i)
+				continue
+			}
+			builtAny = true
 			out.hasExtLUT[i] = prepareExtractLUT(
-				&batch.Columns[src.colSlot],
+				cSrc,
 				src.extractField,
 				&w.extractVals[i],
 				&w.extractNull[i],
@@ -16857,9 +17008,21 @@ func prepareRadixBatchComputedLUTs(
 				out.extLUTHasNull[i] = bytes.IndexByte(w.extractNull[i], 1) >= 0
 			}
 		} else if src.isDateTrunc && src.isStrDateTrunc {
+			cSrc := &batch.Columns[src.colSlot]
+			dLen := radixDictLen(cSrc)
+			if dLen == 0 {
+				if budgetBytes >= 0 {
+					w.releaseComputedLUTSlot(i)
+				}
+				continue
+			}
+			if !fitsSlot(i, dLen, dLen, 0) {
+				w.releaseComputedLUTSlot(i)
+				continue
+			}
 			builtAny = true
 			hasLUT, ok := prepareDateTruncLUT(
-				&batch.Columns[src.colSlot],
+				cSrc,
 				src.dateTruncUnit,
 				&w.extractVals[i],
 				&w.extractNull[i],
@@ -17127,7 +17290,7 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		hasExtLUT = preparedLUTs.hasExtLUT
 		hasExtLUTNull = preparedLUTs.extLUTHasNull
 	} else {
-		built, lutErr := prepareRadixBatchComputedLUTs(plan, batch, w, filtered)
+		built, lutErr := prepareRadixBatchComputedLUTsWithBudget(plan, batch, w, filtered, perWorkerPreAggBudget)
 		if lutErr != nil {
 			return lutErr
 		}
@@ -20983,7 +21146,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil
 		}
-		canRetryDict := allowOptionalDictReserve && maxMem > 0 && (dictPinCap > 0 || lutMemCap > 0)
+		canRetryDict := allowOptionalDictReserve && maxMem > 0 && (dictPinCap > 0 || lutMemCap > 0 || preAggMemCap > 0)
 		canRetryFewerWorkers := maxMem > 0 && workers > 1
 		if errors.Is(err, errRadixOversizeAdmission) && !canRetryDict && !canRetryFewerWorkers {
 			return nil, true, false, ErrMemoryLimitExceeded

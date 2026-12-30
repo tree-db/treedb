@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 	"weak"
@@ -301,5 +302,85 @@ func BenchmarkBuildDictPredLUT_64KUrls(b *testing.B) {
 				_ = buildDictPredLUT(col, p, lut)
 			}
 		})
+	}
+}
+
+func TestDictTrigramEvictionResetsSeenAndHonorsBudgetAndUTF8Prefilter(t *testing.T) {
+	// 1. Valid UTF-8 non-ASCII literal without U+FFFD keeps byte prefilter even
+	// when dictionary UTF-8 validity is unknown; U+FFFD requires known validity.
+	unknownCol := &collections.ProjectedColumnSlice{DictAllASCII: false, DictValidUTF8: false}
+	predValidNonASCII := &columnarFastPred{
+		kind:             colPredDictLike,
+		likeFast:         likeFastGeneral,
+		prefilterLiteral: []byte("écl"),
+	}
+	if !dictLikeBytePrefilterSound(unknownCol, predValidNonASCII) {
+		t.Fatal("expected valid non-ASCII literal without U+FFFD to keep byte prefilter")
+	}
+	predWithFFFD := &columnarFastPred{
+		kind:             colPredDictLike,
+		likeFast:         likeFastGeneral,
+		prefilterLiteral: []byte("a\xef\xbf\xbdb"),
+	}
+	if dictLikeBytePrefilterSound(unknownCol, predWithFFFD) {
+		t.Fatal("expected literal containing U+FFFD to reject byte prefilter when validity is unknown")
+	}
+	validCol := &collections.ProjectedColumnSlice{DictAllASCII: false, DictValidUTF8: true}
+	if !dictLikeBytePrefilterSound(validCol, predWithFFFD) {
+		t.Fatal("expected literal containing U+FFFD to keep byte prefilter when DictValidUTF8 is true")
+	}
+
+	// 2. Eviction clears `seen`, so an evicted live entry requires fresh 2nd-touch admission.
+	const dictLen = 2500
+	col := buildTestURLDict(dictLen, nil)
+	key := makeDictTrigramKey(col.DictArena, col.DictOffsets, dictLen)
+	var tc dictTrigramCache
+	for i := range tc.shards {
+		tc.shards[i].seen = make(map[dictTrigramKey]struct{})
+		tc.shards[i].entries = make(map[dictTrigramKey]*dictTrigramIndex)
+	}
+	// First touch admits to seen; tight budget denies build without negative caching.
+	if got := tc.getOrBuild(col.DictArena, col.DictOffsets, dictLen, new(atomic.Int64), 1); got != nil {
+		t.Fatal("expected 1st touch to return nil")
+	}
+	var cur atomic.Int64
+	if got := tc.getOrBuild(col.DictArena, col.DictOffsets, dictLen, &cur, 1); got != nil {
+		t.Fatal("expected budget-denied build to return nil")
+	}
+	if cur.Load() != 0 {
+		t.Fatalf("expected budget counter refunded to 0, got %d", cur.Load())
+	}
+	sh := tc.shardFor(key)
+	sh.mu.Lock()
+	_, negCached := sh.entries[key]
+	sh.mu.Unlock()
+	if negCached {
+		t.Fatal("expected budget-denied build NOT to be negative-cached")
+	}
+	// Unrestricted 2nd touch builds cleanly; cache hit succeeds even under maxMem=1.
+	built := tc.getOrBuild(col.DictArena, col.DictOffsets, dictLen, nil, 0)
+	if built == nil {
+		t.Fatal("expected unrestricted build after budget denial to succeed")
+	}
+	var hitCur atomic.Int64
+	if hit := tc.getOrBuild(col.DictArena, col.DictOffsets, dictLen, &hitCur, 1); hit != built {
+		t.Fatal("expected cache hit to succeed even under maxMem=1")
+	}
+	if hitCur.Load() != 0 {
+		t.Fatalf("expected cache hit to reserve 0 bytes, got %d", hitCur.Load())
+	}
+	// Force eviction via evictShardLocked with a synthetic oversized total.
+	sh.mu.Lock()
+	total := int64(dictTrigramMaxCacheBytes + 1)
+	tc.evictShardLocked(sh, &total, dictTrigramKey{})
+	_, stillEntry := sh.entries[key]
+	_, stillSeen := sh.seen[key]
+	sh.mu.Unlock()
+	if stillEntry || stillSeen {
+		t.Fatalf("expected eviction to clear entry and seen (entry=%v seen=%v)", stillEntry, stillSeen)
+	}
+	// Next touch must re-admit via seen instead of rebuilding immediately.
+	if got := tc.getOrBuild(col.DictArena, col.DictOffsets, dictLen, nil, 0); got != nil {
+		t.Fatal("expected evicted key to require fresh 2nd-touch admission")
 	}
 }

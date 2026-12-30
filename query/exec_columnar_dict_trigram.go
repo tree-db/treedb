@@ -120,7 +120,9 @@ func (c *dictTrigramCache) shardFor(k dictTrigramKey) *dictTrigramShard {
 
 // getOrBuild returns the cached trigram index for an immutable dictionary on
 // 2nd+ touch, or nil on 1st touch (avoiding build cost for 1-off cold queries).
-func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) *dictTrigramIndex {
+// When curMem != nil && maxMem > 0, transient build allocations are reserved
+// against the caller's query memory budget and never negative-cached on denial.
+func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int, curMem *atomic.Int64, maxMem int64) *dictTrigramIndex {
 	if len(arena) < dictTrigramMinArenaBytes || dictLen < dictTrigramMinEntries || len(offs) != dictLen+1 {
 		return nil
 	}
@@ -141,8 +143,9 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 			}
 			return ent
 		}
-		// Stale GC'd entry whose address was reused: drop it and its FIFO slot.
+		// Stale GC'd entry whose address was reused: drop it, its FIFO slot, and admission state.
 		delete(sh.entries, key)
+		delete(sh.seen, key)
 		sh.removeOrderKeyLocked(key)
 		c.totalBytes.Add(-ent.memBytes)
 	}
@@ -160,9 +163,14 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 		dictTrigramBuildsInFlight.Add(-1)
 		return nil
 	}
-	idx := buildDictTrigramIndex(arena, offs, dictLen, basePtr)
+	idx, permanentFail := buildDictTrigramIndex(arena, offs, dictLen, basePtr, curMem, maxMem)
 	dictTrigramBuildsInFlight.Add(-1)
 	if idx == nil {
+		if !permanentFail {
+			// Transient query memory-budget denial: fall back to the existing
+			// scan without negative-caching the dictionary for other queries.
+			return nil
+		}
 		// Negative-cache deterministic build failure so repeated LIKE queries
 		// on an oversized immutable dictionary skip rebuilding until GC drops
 		// the arena. Account metadata bytes and enforce shard/global eviction.
@@ -229,6 +237,7 @@ func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64, 
 		}
 		if okKey != protectKey && ent.weakArena.Value() == nil {
 			delete(sh.entries, okKey)
+			delete(sh.seen, okKey)
 			*total = c.totalBytes.Add(-ent.memBytes)
 			continue
 		}
@@ -240,6 +249,7 @@ func (c *dictTrigramCache) evictShardLocked(sh *dictTrigramShard, total *int64, 
 		if (*total > dictTrigramMaxCacheBytes || len(sh.entries) > dictTrigramMaxSeenPerShrd) && evKey != protectKey {
 			if ent, exists := sh.entries[evKey]; exists {
 				delete(sh.entries, evKey)
+				delete(sh.seen, evKey)
 				*total = c.totalBytes.Add(-ent.memBytes)
 				continue
 			}
@@ -274,6 +284,7 @@ func (c *dictTrigramCache) evictOverflow() {
 			}
 			if ent.weakArena.Value() == nil {
 				delete(sh.entries, okKey)
+				delete(sh.seen, okKey)
 				c.totalBytes.Add(-ent.memBytes)
 				continue
 			}
@@ -285,6 +296,7 @@ func (c *dictTrigramCache) evictOverflow() {
 			sh.order = sh.order[1:]
 			if ent, exists := sh.entries[evKey]; exists {
 				delete(sh.entries, evKey)
+				delete(sh.seen, evKey)
 				c.totalBytes.Add(-ent.memBytes)
 			}
 		}
@@ -292,11 +304,37 @@ func (c *dictTrigramCache) evictOverflow() {
 	}
 }
 
-func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *byte) *dictTrigramIndex {
+type dictTrigramBuildBudget struct {
+	cur  *atomic.Int64
+	max  int64
+	held int64
+}
+
+func (b *dictTrigramBuildBudget) reserve(delta int64) bool {
+	if delta <= 0 || b.cur == nil || b.max <= 0 {
+		return true
+	}
+	if !tryReserveAtomicMem(b.cur, nil, delta, b.max) {
+		return false
+	}
+	b.held += delta
+	return true
+}
+
+func (b *dictTrigramBuildBudget) releaseAll() {
+	if b.held > 0 && b.cur != nil {
+		b.cur.Add(-b.held)
+		b.held = 0
+	}
+}
+
+func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *byte, curMem *atomic.Int64, maxMem int64) (*dictTrigramIndex, bool) {
 	numBlocks := (dictLen + dictTrigramBlockSize - 1) >> dictTrigramBlockShift
 	if numBlocks <= 0 || numBlocks > dictTrigramMaxBlocks {
-		return nil
+		return nil, true
 	}
+	budget := dictTrigramBuildBudget{cur: curMem, max: maxMem}
+	defer budget.releaseAll()
 	// Collect deduplicated (trigram<<16)|blockID pairs per block using a
 	// compact sort-and-dedup per block with a bounded pre-allocation cap so
 	// huge dictionaries never trigger an unbounded transient spike.
@@ -307,8 +345,13 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 	if initCap > 65536 {
 		initCap = 65536
 	}
+	if !budget.reserve(int64(initCap) * 8) {
+		return nil, false
+	}
 	pairs := make([]uint64, 0, initCap)
+	pairsReserved := int64(cap(pairs)) * 8
 	var blockBuf []uint32
+	var blockReserved int64
 	for b := 0; b < numBlocks; b++ {
 		start := b << dictTrigramBlockShift
 		end := start + dictTrigramBlockSize
@@ -324,7 +367,24 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 			s := arena[lo:hi]
 			for i := 0; i+2 < len(s); i++ {
 				if len(blockBuf) >= dictTrigramMaxBuildPairs {
-					return nil
+					return nil, true
+				}
+				if len(blockBuf) == cap(blockBuf) {
+					nextCap := cap(blockBuf) * 2
+					if nextCap < 256 {
+						nextCap = 256
+					}
+					if nextCap > dictTrigramMaxBuildPairs {
+						nextCap = dictTrigramMaxBuildPairs
+					}
+					need := int64(nextCap)*4 - blockReserved
+					if !budget.reserve(need) {
+						return nil, false
+					}
+					blockReserved += need
+					grown := make([]uint32, len(blockBuf), nextCap)
+					copy(grown, blockBuf)
+					blockBuf = grown
 				}
 				blockBuf = append(blockBuf, packTrigram(s[i], s[i+1], s[i+2]))
 			}
@@ -339,14 +399,28 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 			if tg != prev {
 				prev = tg
 				if len(pairs) >= dictTrigramMaxBuildPairs {
-					return nil
+					return nil, true
+				}
+				if len(pairs) == cap(pairs) {
+					nextCap := cap(pairs) * 2
+					if nextCap > dictTrigramMaxBuildPairs {
+						nextCap = dictTrigramMaxBuildPairs
+					}
+					need := int64(nextCap)*8 - pairsReserved
+					if !budget.reserve(need) {
+						return nil, false
+					}
+					pairsReserved += need
+					grown := make([]uint64, len(pairs), nextCap)
+					copy(grown, pairs)
+					pairs = grown
 				}
 				pairs = append(pairs, (uint64(tg)<<16)|bID)
 			}
 		}
 	}
 	if len(pairs) == 0 {
-		return nil
+		return nil, true
 	}
 	slices.Sort(pairs)
 
@@ -359,6 +433,10 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 			unique++
 			prevTG = tg
 		}
+	}
+	outBytes := int64(unique)*4 + int64(unique+1)*4 + int64(len(pairs))*2
+	if !budget.reserve(outBytes) {
+		return nil, false
 	}
 	keys := make([]uint32, unique)
 	offsets := make([]uint32, unique+1)
@@ -388,7 +466,7 @@ func buildDictTrigramIndex(arena []byte, offs []uint32, dictLen int, basePtr *by
 		offsets:     offsets,
 		blocks:      blocks,
 		memBytes:    memBytes,
-	}
+	}, false
 }
 
 func (idx *dictTrigramIndex) posting(tg uint32) ([]uint16, bool) {
@@ -495,13 +573,13 @@ func dictLikeBytePrefilterSound(col *collections.ProjectedColumnSlice, p *column
 	if p.caseInsensitive || p.likeFast != likeFastGeneral || len(p.prefilterLiteral) < 2 {
 		return false
 	}
-	return ((col.DictAllASCII || col.DictValidUTF8) && utf8.Valid(p.prefilterLiteral)) || isASCIIBytes(p.prefilterLiteral)
+	return utf8.Valid(p.prefilterLiteral) && (col.DictAllASCII || col.DictValidUTF8 || !bytes.ContainsRune(p.prefilterLiteral, utf8.RuneError))
 }
 
 // tryBuildDictPredLUTWithTrigram attempts to accelerate buildDictPredLUT for
 // immutable high-cardinality dictionary LIKE/ILIKE/multi-LIKE predicates via
 // the 2nd-touch weak.Pointer-cached 24-bit trigram block skip index.
-func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8, dictLen int) (int, bool) {
+func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8, dictLen int, curMem *atomic.Int64, maxMem int64) (int, bool) {
 	if !col.DictImmutable || dictLen < dictTrigramMinEntries || len(col.DictArena) < dictTrigramMinArenaBytes || len(col.DictOffsets) != dictLen+1 {
 		return 0, false
 	}
@@ -541,7 +619,7 @@ func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *co
 		}
 	}
 
-	idx := globalDictTrigramCache.getOrBuild(col.DictArena, col.DictOffsets, dictLen)
+	idx := globalDictTrigramCache.getOrBuild(col.DictArena, col.DictOffsets, dictLen, curMem, maxMem)
 	if idx == nil {
 		return 0, false
 	}

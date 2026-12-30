@@ -2531,7 +2531,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if lutErr != nil {
 					return lutErr
 				}
-				if buildDictPredLUT(keyCol, &fastFilter[0], lut) == 0 {
+				if buildDictPredLUTWithBudget(keyCol, &fastFilter[0], lut, workerPartLUTs[workerID].curMem, workerPartLUTs[workerID].maxMem) == 0 {
 					return nil
 				}
 				if len(fastFilter) > 1 {
@@ -2540,7 +2540,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return tmpErr
 					}
 					for pi := 1; pi < len(fastFilter); pi++ {
-						if buildDictPredLUT(keyCol, &fastFilter[pi], tmp) == 0 {
+						if buildDictPredLUTWithBudget(keyCol, &fastFilter[pi], tmp, workerPartLUTs[workerID].curMem, workerPartLUTs[workerID].maxMem) == 0 {
 							return nil
 						}
 						anyHit := false

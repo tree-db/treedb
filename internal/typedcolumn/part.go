@@ -2611,6 +2611,19 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 					if cand == EncodingFORBitpack || cand == EncodingRawInt64 || cand == targetEnc {
 						continue
 					}
+					if cand == EncodingPCO && alt.StoredBytes > 0 && rowsInBlock > 0 && rawBytes > 0 {
+						pcoCand := compresspolicy.CandidateID{CodecSlot: 1}
+						if skip, _ := compresspolicy.ShouldSkipExpensiveColumnarTrial(
+							intent.Goal,
+							compObj,
+							int64(rawBytes),
+							int64(alt.StoredBytes),
+							int64(rowsInBlock),
+							pcoCand,
+						); skip {
+							continue
+						}
+					}
 					candDef := def
 					candDef.Encoding = cand
 					candDef.Compression = CompressionNone

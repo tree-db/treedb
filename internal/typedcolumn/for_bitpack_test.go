@@ -1062,6 +1062,36 @@ func TestFORBitpackLateOutlierReconsidersCompactEncodings(t *testing.T) {
 			AutoCodecOptions: AutoCodecOptions{Profile: AutoCodecBalanced, Goal: compresspolicy.GoalBalanced, HasGoal: true},
 		},
 	}
+	// 1. Confirm the sampled prefix (2,048 rows) actually selects FORBitpack so
+	//    the full-block test proves the late-outlier retry path is exercised.
+	sampleOpts := opts
+	sampleOpts.PartPolicy = ColumnPartPolicy{RowsPerGranule: autoCodecJointSampleMaxRows}
+	samplePart, err := BuildColumnPart(208500, sampleOpts, Batch{
+		Rows:    autoCodecJointSampleMaxRows,
+		Columns: map[string][]int64{"id": ids[:autoCodecJointSampleMaxRows], "v": vals[:autoCodecJointSampleMaxRows]},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart(sample): %v", err)
+	}
+	if got := samplePart.Columns["v"].Blocks[0].Descriptor.Encoding; got != EncodingFORBitpack {
+		t.Fatalf("sample prefix encoding=%s want %s", got, EncodingFORBitpack)
+	}
+
+	// 2. Compare against the old fallback: RawInt64 with physical AutoCodec.
+	rawOpts := opts
+	rawOpts.Columns = []ColumnDefinition{
+		{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+		{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+	}
+	rawPart, err := BuildColumnPart(208502, rawOpts, Batch{
+		Rows:    blockRows,
+		Columns: map[string][]int64{"id": ids, "v": vals},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart(raw): %v", err)
+	}
+	rawDesc := rawPart.Columns["v"].Blocks[0].Descriptor
+
 	part, err := BuildColumnPart(208501, opts, Batch{
 		Rows:    blockRows,
 		Columns: map[string][]int64{"id": ids, "v": vals},
@@ -1074,12 +1104,13 @@ func TestFORBitpackLateOutlierReconsidersCompactEncodings(t *testing.T) {
 	if desc.Encoding == EncodingFORBitpack {
 		t.Fatalf("expected FORBitpack disqualified on >56-bit late outlier")
 	}
-	if desc.Encoding == EncodingRawInt64 && desc.Compression == CompressionNone {
-		t.Fatalf("expected compact non-FOR encoding reconsidered before uncompressed RawInt64 (stored=%d)", desc.StoredBytes)
+	if desc.Encoding == EncodingRawInt64 {
+		t.Fatalf("expected compact non-FOR logical encoding instead of RawInt64 (enc=%s comp=%s stored=%d rawAutoStored=%d)",
+			desc.Encoding, desc.Compression, desc.StoredBytes, rawDesc.StoredBytes)
 	}
-	if desc.StoredBytes >= blockRows*8/2 {
-		t.Fatalf("expected late-outlier block stored well below 50%% of raw (%d B), got %d B (enc=%s comp=%s)",
-			blockRows*8/2, desc.StoredBytes, desc.Encoding, desc.Compression)
+	if desc.StoredBytes >= rawDesc.StoredBytes {
+		t.Fatalf("expected reconsidered encoding (%s/%s, %d B) strictly smaller than auto-compressed RawInt64 (%s, %d B)",
+			desc.Encoding, desc.Compression, desc.StoredBytes, rawDesc.Compression, rawDesc.StoredBytes)
 	}
 	var reader GranuleReader
 	got, err := reader.DecodeInt64(blk.Granule)

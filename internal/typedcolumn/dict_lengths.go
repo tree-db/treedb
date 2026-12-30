@@ -128,29 +128,27 @@ func (i ColumnPartImage) DictLengthsSection() (ColumnPartImageSection, bool, err
 	return sections[0], true, nil
 }
 
-// EstimateDictLengthsSectionBytes returns a deterministic upper bound on the
-// uncompressed DLEN v1 section bytes for the given dense dictionaries.
+// EstimateDictLengthsSectionBytes returns a conservative, allocation-free upper
+// bound on the uncompressed DLEN v1 section bytes for the given dictionaries.
+// Sparse dictionaries may be included conservatively, and column names longer
+// than math.MaxUint16 bytes are skipped to match DLEN encoding.
 func EstimateDictLengthsSectionBytes(dictionaries map[string]map[string]int64) (int64, error) {
 	if len(dictionaries) == 0 {
 		return 0, nil
 	}
-	prepared := prepareDictionarySectionColumns(dictionaries)
 	total := int64(dictLengthsHeaderBytes)
 	included := 0
-	for _, col := range prepared.columns {
-		if col.entries != nil {
-			// Sparse non-dense code dictionary is omitted from DLEN.
+	for name, values := range dictionaries {
+		if len(name) > math.MaxUint16 {
+			// Names > MaxUint16 cannot fit in DLEN's uint16 name_len field.
 			continue
 		}
-		if len(col.name) > math.MaxUint16 {
-			return 0, fmt.Errorf("typedcolumn: dict lengths column name length=%d out of range", len(col.name))
-		}
-		n := len(col.denseValues)
+		n := len(values)
 		if uint64(n) > math.MaxUint32 {
-			return 0, fmt.Errorf("typedcolumn: dict lengths column %q entry count=%d exceeds uint32", col.name, n)
+			return 0, fmt.Errorf("typedcolumn: dict lengths column %q entry count=%d exceeds uint32", name, n)
 		}
 		included++
-		entryHeader := int64(dictLengthsEntryFixedSize) + int64(len(col.name))
+		entryHeader := int64(dictLengthsEntryFixedSize) + int64(len(name))
 		if entryHeader > math.MaxInt64-total {
 			return 0, fmt.Errorf("typedcolumn: dict lengths estimate overflow")
 		}
@@ -225,7 +223,8 @@ func (b *columnPartImageBuilder) encodeDictLengthsSection(prepared preparedDicti
 			continue
 		}
 		if len(col.name) > math.MaxUint16 {
-			return nil, fmt.Errorf("typedcolumn: dict lengths column name %q length=%d invalid", col.name, len(col.name))
+			// Skip names longer than uint16 from DLEN while keeping DICT intact.
+			continue
 		}
 		n := len(col.denseValues)
 		if uint64(n) > math.MaxUint32 {

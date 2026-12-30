@@ -5109,6 +5109,7 @@ func splitPureTargetPKJoinAndGuard(
 		}
 	}
 	hasPKJoin := false
+	hasExtraFromPred := false
 	pkConjuncts := make([]Expr, 0, len(conjuncts))
 	guardConjuncts = make([]Expr, 0, 2)
 	for _, c := range conjuncts {
@@ -5140,10 +5141,16 @@ func splitPureTargetPKJoinAndGuard(
 		if refsNonPKTarget {
 			guardConjuncts = append(guardConjuncts, c)
 		} else {
+			hasExtraFromPred = true
 			pkConjuncts = append(pkConjuncts, c)
 		}
 	}
 	if !hasPKJoin {
+		return nil, nil, false
+	}
+	// Do not reorder extra FROM-only conjuncts ahead of target guard conjuncts,
+	// preserving error/short-circuit evaluation order in the normal join path.
+	if hasExtraFromPred && len(guardConjuncts) > 0 {
 		return nil, nil, false
 	}
 	return conjoinExprs(pkConjuncts), guardConjuncts, true
@@ -5416,6 +5423,10 @@ func (g *sqlRCGuardSpec) newEvaluator(idx int, staged map[string]map[string][]by
 	return newTxWhereEvaluator(g.ctx, g.col, g.meta, staged, g.tableName, g.alias, expr, g.params, g.qOpts)
 }
 
+func isSpeculativeValuesJoinMemFallback(guardConjuncts []Expr, err error) bool {
+	return len(guardConjuncts) > 0 && errors.Is(err, query.ErrMemoryLimitExceeded)
+}
+
 func evalValuesJoinNoLockInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -5570,6 +5581,12 @@ func filterAndLockGuardedCandidates(
 			return nil, nil, nil, cErr
 		}
 		id := candidateIDs[fi]
+		if tx.HasStagedWrite(tableName, id) {
+			// st.writes already shadows the snapshot in tx.GetInto, and
+			// LockKeyForReadCommittedRefresh returns ErrTxnConflict when a
+			// key with a staged write conflicts.
+			continue
+		}
 		prevMode, hadLock := tx.RowLockInfo(tableName, id)
 		acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, tableName, id, collections.RowLockModeUpdate, false, false)
 		// Immediately release the temporary wait/refresh lock so deferred
@@ -6389,17 +6406,23 @@ func execUpdateInTx(
 						}
 						joinRes, usedPKFast, jErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
 						if jErr != nil {
-							return 0, jErr
+							if !isSpeculativeValuesJoinMemFallback(guardConjuncts, jErr) {
+								return 0, jErr
+							}
+							joinRes = nil
+							usedPKFast = false
 						}
-						defer joinRes.releaseIDChunks()
-						defer joinRes.releaseMatchedIDs()
-						defer joinRes.releaseJoinedSlab()
+						if joinRes != nil {
+							defer joinRes.releaseIDChunks()
+							defer joinRes.releaseMatchedIDs()
+							defer joinRes.releaseJoinedSlab()
+						}
 						if usedPKFast && joinRes.fromTbl != nil {
 							fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
 							for k := range joinRes.fromTbl.colIndex {
 								fromCols[k] = struct{}{}
 							}
-							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (!hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) {
+							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (!hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) && (len(guardConjuncts) == 0 || len(joinRes.matchedIDs) > 0) {
 								var guardSpec *sqlRCGuardSpec
 								guardOK := true
 								if len(guardConjuncts) > 0 && len(joinRes.matchedIDs) > 0 {
@@ -6517,9 +6540,11 @@ func execUpdateInTx(
 								}
 							}
 						}
-						joinRes.releaseJoinedSlab()
-						joinRes.releaseMatchedIDs()
-						joinRes.releaseIDChunks()
+						if joinRes != nil {
+							joinRes.releaseJoinedSlab()
+							joinRes.releaseMatchedIDs()
+							joinRes.releaseIDChunks()
+						}
 					}
 				}
 			}

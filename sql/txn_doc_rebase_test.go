@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1209,6 +1210,255 @@ func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
 	}
 	if b1 != 40 || b2 != 40 {
 		t.Fatalf("final balances = (%d, %d), want (40, 40)", b1, b2)
+	}
+}
+
+func TestDeltaRebase_GuardedValuesJoinMemLimitFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Verify predicate helper fails open only for ErrMemoryLimitExceeded on guarded joins.
+	if !isSpeculativeValuesJoinMemFallback([]Expr{&LiteralExpr{Val: query.BoolValue(true)}}, fmt.Errorf("wrap: %w", query.ErrMemoryLimitExceeded)) {
+		t.Fatal("expected fallback on guarded ErrMemoryLimitExceeded")
+	}
+	if isSpeculativeValuesJoinMemFallback(nil, query.ErrMemoryLimitExceeded) {
+		t.Fatal("unexpected fallback without guard conjuncts")
+	}
+	if isSpeculativeValuesJoinMemFallback([]Expr{&LiteralExpr{Val: query.BoolValue(true)}}, errors.New("other")) {
+		t.Fatal("unexpected fallback on non-memory error")
+	}
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mem_acc (id INT PRIMARY KEY, tag TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	const nRows = 256
+	var vals []string
+	var fromVals []string
+	skipTag := "skip_" + strings.Repeat("x", 128)
+	for i := 1; i <= nRows; i++ {
+		tag := skipTag
+		if i == 1 {
+			tag = "keep"
+		}
+		vals = append(vals, fmt.Sprintf("(%d, '%s', 100)", i, tag))
+		fromVals = append(fromVals, fmt.Sprintf("(%d, 10)", i))
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO mem_acc (id, tag, balance) VALUES `+strings.Join(vals, ", ")); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	qStr := `UPDATE mem_acc SET balance = balance - v.amt FROM (VALUES ` + strings.Join(fromVals, ", ") + `) AS v(id, amt) WHERE mem_acc.id = v.id AND mem_acc.tag = 'keep'`
+	parsed, err := Parse(qStr)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	uStmt := parsed.(*UpdateStmt)
+
+	// Measure the guard-free join budget vs the full-WHERE join budget so we
+	// pick a tight MaxMemoryBytes strictly between them.
+	rawTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = rawTx.Abort() }()
+	sc := &sqlConn{connector: conn, activeTx: rawTx}
+	var staged map[string]map[string][]byte
+
+	// Find a MaxMemoryBytes limit where the guard-free speculative join exceeds
+	// memory but the selective full-WHERE join fits and succeeds.
+	var pickedLimit int64
+	var lastSpecErr, lastFullErr error
+	for _, limit := range []int64{4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 262144} {
+		opts := query.QueryOptions{MaxMemoryBytes: limit}
+		pkOnlyWhere := &BinaryExpr{
+			Op:    query.OpEq,
+			Left:  &IdentExpr{Parts: []string{"mem_acc", "id"}},
+			Right: &IdentExpr{Parts: []string{"v", "id"}},
+		}
+		specRes, _, specErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, pkOnlyWhere, nil, opts)
+		lastSpecErr = specErr
+		if specErr == nil {
+			specRes.releaseJoinedSlab()
+			specRes.releaseMatchedIDs()
+			specRes.releaseIDChunks()
+			continue
+		}
+		if !errors.Is(specErr, query.ErrMemoryLimitExceeded) {
+			continue
+		}
+		fullRes, _, fullErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where, nil, opts)
+		lastFullErr = fullErr
+		if fullErr == nil {
+			fullRes.releaseJoinedSlab()
+			fullRes.releaseMatchedIDs()
+			fullRes.releaseIDChunks()
+			pickedLimit = limit
+			break
+		}
+	}
+	if pickedLimit == 0 {
+		t.Fatalf("failed to find a memory limit strictly between guard-free and full-WHERE join (lastSpecErr=%v lastFullErr=%v)", lastSpecErr, lastFullErr)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	affected, err := execUpdateInTx(ctx, sc, conn.mgr, rawTx, &staged, uStmt, nil, query.QueryOptions{MaxMemoryBytes: pickedLimit})
+	if err != nil {
+		t.Fatalf("execUpdateInTx with tight limit %d should fall back cleanly, got: %v", pickedLimit, err)
+	}
+	if err := rawTx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if affected != 1 {
+		t.Fatalf("affected = %d, want 1", affected)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("sqlReadCommittedDeltaRebaseHits delta = %d, want 0 after fallback", delta)
+	}
+	var b1, b2 int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM mem_acc WHERE id = 1`).Scan(&b1); err != nil {
+		t.Fatalf("SELECT 1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM mem_acc WHERE id = 2`).Scan(&b2); err != nil {
+		t.Fatalf("SELECT 2: %v", err)
+	}
+	if b1 != 90 || b2 != 100 {
+		t.Fatalf("balances = (%d, %d), want (90, 100)", b1, b2)
+	}
+}
+
+func TestDeltaRebase_StagedWriteSkipsTempRefreshLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "accounts",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx tx1: %v", err)
+	}
+	defer func() { _ = tx1.Rollback() }()
+	// Stage a delta rebase in tx1 draining balance from 100 -> 0 (no row lock held).
+	if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 100 WHERE id = 1`); err != nil {
+		t.Fatalf("tx1 stage drain: %v", err)
+	}
+
+	// Concurrently commit an unrelated update on id=1 so a refresh lock call
+	// on tx1's already-staged key would observe a conflict.
+	if _, err := db.ExecContext(ctx, `UPDATE accounts SET balance = balance + 20 WHERE id = 1`); err != nil {
+		t.Fatalf("concurrent update: %v", err)
+	}
+
+	// Guard sees RYOW balance=0 (fails balance >= 10); because id=1 has a staged
+	// write in tx1, filterAndLockGuardedCandidates skips LockKeyForReadCommittedRefresh
+	// and cleanly reports RowsAffected=0 with no ErrTxnConflict.
+	res, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
+	if err != nil {
+		t.Fatalf("tx1 guarded update with staged write failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("tx1 guarded RowsAffected = %d, want 0", n)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	var finalBal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&finalBal); err != nil {
+		t.Fatalf("SELECT final: %v", err)
+	}
+	if finalBal != 20 {
+		t.Fatalf("final balance = %d, want 20", finalBal)
+	}
+}
+
+func TestDeltaRebase_GuardedValuesExtraFromPredFallsBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.amt FROM (VALUES (1, 10)) AS v(id, amt) WHERE accounts.id = v.id AND accounts.balance >= 50 AND v.amt > 0`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("extra FROM pred + target guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 1 {
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+}
+
+func TestDeltaRebase_GuardedValuesZeroMatchFallsBackForErrors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_zero (id INT PRIMARY KEY, token UUID, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uuid_zero (id, token, balance) VALUES (1, '11111111-1111-1111-1111-111111111111', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	// PK 999 does not exist (matchedIDs == 0), so the speculative fast path must
+	// fall through to evalMultiDMLJoinWithRCLock to surface the invalid UUID literal error.
+	_, err = tx.ExecContext(ctx, `UPDATE uuid_zero SET balance = balance + v.d FROM (VALUES (999, 10)) AS v(id, d) WHERE uuid_zero.id = v.id AND uuid_zero.token = 'not-a-uuid'`)
+	_ = tx.Rollback()
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("zero-match guarded VALUES delta rebase hits = %d, want 0", delta)
+	}
+	if err == nil {
+		t.Fatal("expected error for invalid UUID literal on zero-match guarded VALUES update, got nil")
 	}
 }
 

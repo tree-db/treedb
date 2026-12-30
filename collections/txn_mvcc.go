@@ -3703,6 +3703,7 @@ type Transaction struct {
 	rowLockCountsOversized bool
 	borrowedMatClosed      bool
 	forceFullRefresh       bool
+	commandWALReplay       bool
 	closed                 bool
 	rowLockKeyRetained     bool
 }
@@ -9636,7 +9637,18 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		}
 		return st, nil
 	}
-	col, err := tx.manager.OpenCollectionShared(name)
+	var (
+		col *Collection
+		err error
+	)
+	if tx.commandWALReplay {
+		col, err = tx.manager.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+		if err == nil && col != nil {
+			col.commandWALReplay = true
+		}
+	} else {
+		col, err = tx.manager.OpenCollectionShared(name)
+	}
 	if err != nil {
 		return nil, err
 	}

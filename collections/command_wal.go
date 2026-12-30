@@ -1052,6 +1052,7 @@ func replayCollectionTxnBatchCommandWAL(db *backenddb.DB, env commitlog.CommandE
 	if err != nil {
 		return err
 	}
+	tx.commandWALReplay = true
 	defer func() { _ = tx.Abort() }()
 
 	for _, b := range batches {

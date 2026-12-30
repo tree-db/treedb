@@ -2434,6 +2434,7 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 	if err != nil {
 		return err
 	}
+	tx.commandWALReplay = true
 	defer func() { _ = tx.Abort() }()
 	for _, b := range p.TxnBatches {
 		for _, put := range b.Puts {

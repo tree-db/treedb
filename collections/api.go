@@ -587,6 +587,7 @@ type Collection struct {
 	openedNamespaceEpoch                 uint64
 	hasNamespaceEpoch                    bool
 	privateStagingLease                  *PrivateStagingLease
+	commandWALReplay                     bool
 	meta                                 atomic.Pointer[CollectionMeta]
 	catalogMu                            sync.RWMutex
 	catalogCommitSeq                     uint64
@@ -5897,6 +5898,9 @@ func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot,
 	if catalog == nil || !catalog.meta.PrivateStaging {
 		return true, nil
 	}
+	if c != nil && c.commandWALReplay {
+		return true, nil
+	}
 	if c == nil || c.privateStagingLease == nil || c.db == nil || snap == nil {
 		return false, nil
 	}
@@ -6205,6 +6209,8 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		}
 		if commandWALIntent == nil {
 			m.db.NotifyForegroundRead()
+		} else {
+			collection.commandWALReplay = true
 		}
 		return collection, nil
 	}
@@ -6251,6 +6257,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		name:                 catalog.meta.Name,
 		openedNamespaceEpoch: openedNamespaceEpoch,
 		hasNamespaceEpoch:    hasNamespaceEpoch,
+		commandWALReplay:     commandWALIntent != nil,
 	}
 	// Collection catalogs are immutable once loaded; public Meta returns a
 	// defensive copy, so handles can point at the catalog meta directly.

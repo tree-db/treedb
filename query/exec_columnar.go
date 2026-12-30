@@ -2234,6 +2234,38 @@ func (cp *CompiledPlan) execColumnarFallback(ctx context.Context, stats *Executi
 	return cp.execParallelProjectedScan(ctx, stats)
 }
 
+func (cp *CompiledPlan) execColumnarFallbackWithPriorScan(ctx context.Context, stats *ExecutionStats, priorScanned int64) ([]Row, error) {
+	if priorScanned <= 0 {
+		return cp.execColumnarFallback(ctx, stats)
+	}
+	maxScan := cp.opts.MaxScanDocs
+	if maxScan > 0 && priorScanned > maxScan {
+		return nil, ErrScanLimitExceeded
+	}
+	cpCopy := *cp
+	if maxScan > 0 {
+		if priorScanned == maxScan {
+			// Any row examined in the fallback executor exceeds maxScan;
+			// pass MaxScanDocs=1 so the scan aborts on the first row, then
+			// verify combined total below.
+			cpCopy.opts.MaxScanDocs = 1
+		} else {
+			cpCopy.opts.MaxScanDocs = maxScan - priorScanned
+		}
+	}
+	rows, err := cpCopy.execColumnarFallback(ctx, stats)
+	if err != nil {
+		return nil, err
+	}
+	if stats != nil {
+		stats.RowsExamined += priorScanned
+		if maxScan > 0 && stats.RowsExamined > maxScan {
+			return nil, ErrScanLimitExceeded
+		}
+	}
+	return rows, nil
+}
+
 func (cp *CompiledPlan) execColumnarGroupBy(
 	ctx context.Context,
 	workers int,
@@ -2267,27 +2299,43 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 		}
 	}
-	if rows, used, err := cp.tryExecColumnarRadixGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
+	var scanCount atomic.Int64
+	if rows, used, err := cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			return cp.execColumnarFallback(ctx, stats)
+			return cp.execColumnarFallbackWithPriorScan(ctx, stats, scanCount.Load())
 		}
 		return rows, err
 	}
-	if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, maxScan, stats); err != nil || used {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			return cp.execColumnarFallback(ctx, stats)
-		}
-		return rows, err
+	priorScanned := scanCount.Load()
+	if maxScan > 0 && priorScanned > maxScan {
+		return nil, ErrScanLimitExceeded
 	}
-	if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			return cp.execColumnarFallback(ctx, stats)
+	remMaxScan := maxScan
+	if maxScan > 0 && priorScanned > 0 {
+		remMaxScan = maxScan - priorScanned
+	}
+	if priorScanned == 0 || maxScan == 0 || remMaxScan > 0 {
+		if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, remMaxScan, stats); err != nil || used {
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
+			}
+			if err == nil && stats != nil && priorScanned > 0 {
+				stats.RowsExamined += priorScanned
+			}
+			return rows, err
 		}
-		return rows, err
+		if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, remMaxScan, stats); err != nil || used {
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
+			}
+			if err == nil && stats != nil && priorScanned > 0 {
+				stats.RowsExamined += priorScanned
+			}
+			return rows, err
+		}
 	}
 
 	var (
-		scanCount        atomic.Int64
 		totalMem         atomic.Int64
 		workerTbl        = make([]*arenaGroupTable, workers)
 		workerScr        = make([]*ExecutorScratch, workers)
@@ -2671,7 +2719,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			return cp.execColumnarFallback(ctx, stats)
+			return cp.execColumnarFallbackWithPriorScan(ctx, stats, scanCount.Load())
 		}
 		return nil, err
 	}

@@ -405,8 +405,13 @@ func TestColumnarRadixGroupBy_SampledPartitionLimitFastPathAndFallback(t *testin
 		if !wantSampledFast && tel.sampledFastPath {
 			t.Fatalf("expected sampledFastPath=false, got telemetry=%+v", tel)
 		}
-		if res.Stats.RowsExamined != fullStats.RowsExamined {
-			t.Fatalf("RowsExamined got=%d want=%d", res.Stats.RowsExamined, fullStats.RowsExamined)
+		wantRowsExamined := fullStats.RowsExamined
+		if wantSampledFallback {
+			// Sampled pass + full radix fallback share one cumulative scanCount.
+			wantRowsExamined = 2 * fullStats.RowsExamined
+		}
+		if res.Stats.RowsExamined != wantRowsExamined {
+			t.Fatalf("RowsExamined got=%d want=%d", res.Stats.RowsExamined, wantRowsExamined)
 		}
 		if len(res.Rows) != wantRowCount {
 			t.Fatalf("row count got=%d want=%d (telemetry=%+v)", len(res.Rows), wantRowCount, tel)

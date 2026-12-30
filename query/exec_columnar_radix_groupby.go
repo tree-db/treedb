@@ -13,6 +13,8 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26374,6 +26376,21 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
+	var scanCount atomic.Int64
+	return cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, stats)
+}
+
+func (cp *CompiledPlan) tryExecColumnarRadixGroupByWithScanCount(
+	ctx context.Context,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	scanCount *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if scanCount == nil {
+		scanCount = new(atomic.Int64)
+	}
 	plan, ok := cp.compileRadixGroupByPlan()
 	if !ok {
 		return nil, false, nil
@@ -26409,28 +26426,29 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 
 	sampleParts := chooseRadixSampleParts(numParts, mode, cp.havingExpr, keep)
 	if sampleParts > 0 {
-		rows, used, enough, err := cp.execRadixGroupByPass(
+		rows, used, enough, err := cp.execRadixGroupByPassWithScanCount(
 			ctx, plan, workers, maxMem, maxScan,
 			numParts, workerBufBytes, sampleParts,
-			mode, keep, offset, false, stats,
+			mode, keep, offset, false, scanCount, stats,
 		)
 		if err != nil || !used || enough {
 			return rows, used, err
 		}
 		// Sampled partitions yielded < offset+limit groups while matching rows
-		// existed: fall back cleanly to a full scan over all numParts partitions.
-		rows, used, _, err = cp.execRadixGroupByPass(
+		// existed: fall back cleanly to a full scan over all numParts partitions,
+		// carrying the same cumulative scanCount and MaxScanDocs budget.
+		rows, used, _, err = cp.execRadixGroupByPassWithScanCount(
 			ctx, plan, workers, maxMem, maxScan,
 			numParts, workerBufBytes, 0,
-			mode, keep, offset, true, stats,
+			mode, keep, offset, true, scanCount, stats,
 		)
 		return rows, used, err
 	}
 
-	rows, used, _, err := cp.execRadixGroupByPass(
+	rows, used, _, err := cp.execRadixGroupByPassWithScanCount(
 		ctx, plan, workers, maxMem, maxScan,
 		numParts, workerBufBytes, 0,
-		mode, keep, offset, false, stats,
+		mode, keep, offset, false, scanCount, stats,
 	)
 	return rows, used, err
 }
@@ -26458,6 +26476,7 @@ type radixLeadProbeMeta struct {
 }
 
 var radixLeadSampleStatsHook atomic.Pointer[func(radixLeadSampleTestStats)]
+var radixForceFallbackAfterScan atomic.Bool
 
 var errRadixSampleProbeDone = errors.New("query: radix leading-key sample probe done")
 
@@ -26544,12 +26563,31 @@ func (s *radixLeadKeySample) zonePredicates(colName string) []collections.Column
 	}
 }
 
+// radixColumnBlockCacheDisabled reports whether TREEDB_COLUMN_BLOCK_CACHE_MB
+// disables the column block cache (matching collections/column_block_cache.go).
+// When the block cache is disabled, ScanProjectedColumnsParallel cannot use
+// ZeroCopyGranules and falls back to decoding whole parts before invoking the
+// callback, so the leading-key value-set probe is skipped to avoid decoding
+// parts larger than its 65,536-row cap.
+func radixColumnBlockCacheDisabled() bool {
+	raw := strings.TrimSpace(os.Getenv("TREEDB_COLUMN_BLOCK_CACHE_MB"))
+	if raw == "" {
+		return false
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && mb == 0
+}
+
 // shouldProbeRadixLeadingKey reports whether the collection is large enough
-// (>= 16 parts, or > 8,192 rows / > 1 standard granule) for a bounded
-// leading-key value-set probe to amortize over subsequent zone/granule pruning
-// instead of rescanning a tiny table twice.
+// (>= 16 parts, or > 8,192 rows / > 1 standard granule) and supports bounded
+// granule-level decoding (block cache enabled and non-evolved parts) so a
+// leading-key value-set probe amortizes over subsequent zone/granule pruning
+// without decoding an entire >65,536-row part before the callback runs.
 func (cp *CompiledPlan) shouldProbeRadixLeadingKey(ctx context.Context) bool {
-	if cp == nil || cp.col == nil {
+	if cp == nil || cp.col == nil || radixColumnBlockCacheDisabled() {
+		return false
+	}
+	if meta := cp.col.MetaView(); meta.Options.ColumnStore != nil && meta.Options.ColumnStore.SchemaEvolved {
 		return false
 	}
 	parts, err := cp.col.ColumnStoreActivePartCount(ctx)
@@ -26778,7 +26816,8 @@ func (cp *CompiledPlan) probeRadixLeadingKeySample(
 			}
 		}
 
-		if len(picked) >= targetK || probeExamined >= maxProbeRows {
+		// Stop before decoding another granule that could overshoot maxProbeRows.
+		if len(picked) >= targetK || probeExamined+probeGranuleWindow > maxProbeRows {
 			return errRadixSampleProbeDone
 		}
 		return nil
@@ -27187,24 +27226,49 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
 	var sharedScanCount atomic.Int64
+	return cp.execRadixGroupByPassWithScanCount(
+		ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
+		sampleParts, mode, keep, offset, isFallbackFromSample, &sharedScanCount, stats,
+	)
+}
+
+func (cp *CompiledPlan) execRadixGroupByPassWithScanCount(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	numParts int,
+	workerBufBytes int,
+	sampleParts int, // > 0: only materialize partitions [0, sampleParts)
+	mode radixOutputMode,
+	keep int,
+	offset int,
+	isFallbackFromSample bool,
+	sharedScanCount *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, bool, bool, error) {
+	if sharedScanCount == nil {
+		sharedScanCount = new(atomic.Int64)
+	}
 	runAttempt := func(allowValueSetProbe bool) ([]Row, bool, bool, bool, error) {
 		var usedVS bool
 		rows, used, enough, err := cp.execRadixGroupByPassWithOpts(
 			ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-			sampleParts, mode, keep, offset, isFallbackFromSample, true, allowValueSetProbe, &usedVS, &sharedScanCount, stats,
+			sampleParts, mode, keep, offset, isFallbackFromSample, true, allowValueSetProbe, &usedVS, sharedScanCount, stats,
 		)
 		if errors.Is(err, errRadixOversizeAdmission) {
 			usedVS = false
 			rows, used, enough, err = cp.execRadixGroupByPassWithOpts(
 				ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, &sharedScanCount, stats,
+				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, sharedScanCount, stats,
 			)
 		}
 		if errors.Is(err, errRadixOversizeAdmission) && workers > 1 {
 			usedVS = false
 			rows, used, enough, err = cp.execRadixGroupByPassWithOpts(
 				ctx, plan, 1, maxMem, maxScan, numParts, workerBufBytes,
-				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, &sharedScanCount, stats,
+				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, sharedScanCount, stats,
 			)
 		}
 		if errors.Is(err, errRadixOversizeAdmission) {
@@ -27853,7 +27917,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		if batch.Rows == 0 {
 			return nil
 		}
-		if !batchMatchesRadixPlan(batch, plan) {
+		if !batchMatchesRadixPlan(batch, plan) || radixForceFallbackAfterScan.Load() {
 			return errRadixFallback
 		}
 

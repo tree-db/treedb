@@ -615,7 +615,7 @@ func collectionHalfPrecisionPreparedTraversalPackForReader(reader *columnVectorG
 		return nil, false
 	}
 	qdef, ok := findQuantizedVectorIndex(reader.def, quantizedIndexName)
-	if !ok || (qdef.Codec != QuantizedVectorCodecFloat16 && qdef.Codec != QuantizedVectorCodecBFloat16) || qdef.Version != 1 {
+	if !ok || (qdef.Codec != QuantizedVectorCodecFloat16 && qdef.Codec != QuantizedVectorCodecBFloat16 && qdef.Codec != QuantizedVectorCodecScaledBFloat16) || qdef.Version != 1 {
 		return nil, false
 	}
 	pack := reader.hnswSearchPack

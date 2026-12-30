@@ -107,6 +107,10 @@ func TestScaledBFloat16ScorePlaneAllMetricsRecallAndReopen(t *testing.T) {
 						_ = db.Close()
 						t.Fatalf("metric=%s mode=%s code_bytes_read=%d want %d (calls=%d)", metric, mode, resp.Stats.QuantizedCodeBytesRead, wantCodeBytes, resp.Stats.QuantizedScoreCalls)
 					}
+					if resp.Stats.PreparedGraphSearchViews == 0 {
+						_ = db.Close()
+						t.Fatalf("metric=%s mode=%s expected prepared traversal route (PreparedGraphSearchViews=0, stats=%+v)", metric, mode, resp.Stats)
+					}
 					ids := make([]string, len(resp.Results))
 					for i, r := range resp.Results {
 						ids[i] = string(r.ID)

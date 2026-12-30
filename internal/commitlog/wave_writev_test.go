@@ -480,6 +480,98 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		jA.fixedAhead = nil
 	})
 
+	t.Run("store_id_header_and_successor_prep_error_and_lookahead", func(t *testing.T) {
+		// (a) StoreID header (24B) counted on fresh empty stream: two frames
+		//     whose encoded sizes total exactly SegmentTargetBytes must fall back.
+		sidDir := t.TempDir()
+		jSID, err := OpenCommandJournal(sidDir, CommandJournalOptions{
+			PreferExt4Stream: true,
+			StoreID:          42,
+		})
+		if err != nil {
+			t.Fatalf("open jSID: %v", err)
+		}
+		defer func() { _ = jSID.Close() }()
+		two := makeWaveTestItems(t, 2, 128, CommandDurabilityRelaxed)
+		var exactWave int64
+		for i := range two {
+			p, err := prepareCommandFrameV2EncodingWithTrustOptions(CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				DurabilityClass: two[i].Env.DurabilityClass,
+				LSN:             1,
+				Kind:            two[i].Env.Kind,
+				Scope:           two[i].Env.Scope,
+				PayloadFormat:   two[i].Env.PayloadFormat,
+				Payload:         two[i].Env.Payload,
+			}, two[i].TrustedPayload, two[i].TrustedNoExternalRIDs)
+			if err != nil {
+				t.Fatalf("prepare[%d]: %v", i, err)
+			}
+			exactWave += int64(segmentHeaderSize + p.total)
+		}
+		jSID.segmentTargetBytes = exactWave
+		res, err := jSID.AppendCommandWaveV2(two, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected StoreID exact-boundary fallback: res=%+v err=%v", res, err)
+		}
+		if got := jSID.owner.nextLSNValue(false); got != 1 {
+			t.Fatalf("jSID nextLSN = %d, want 1", got)
+		}
+
+		// (b) Completed fixedWALAhead prep error rejects pre-LSN without reserving.
+		prepErr := errors.New("injected fixed-WAL ahead prep error")
+		jSID.segmentTargetBytes = 0
+		jSID.fixedAheadErr = prepErr
+		res, err = jSID.AppendCommandWaveV2(two, false, nil)
+		if !errors.Is(err, prepErr) || res.AssignedCount != 0 {
+			t.Fatalf("expected fixedAheadErr pre-LSN reject: res=%+v err=%v", res, err)
+		}
+		if got := jSID.owner.nextLSNValue(false); got != 1 {
+			t.Fatalf("jSID nextLSN after prep err = %d, want 1", got)
+		}
+
+		// (c) Accepted wave on bulkStream crossing ahead-start threshold triggers
+		//     bulk-return lookahead (maybeStartFixedWALAheadLocked).
+		if !FixedWALCreationSupported() {
+			return
+		}
+		laDir := t.TempDir()
+		jLA, err := OpenCommandJournal(laDir, CommandJournalOptions{
+			PreferExt4Stream: true,
+		})
+		if err != nil {
+			t.Fatalf("open jLA: %v", err)
+		}
+		defer func() {
+			jLA.mu.Lock()
+			if jLA.fixedAhead != nil {
+				jLA.cancelFixedWALAheadLocked()
+				done := jLA.fixedAhead.initDone
+				jLA.mu.Unlock()
+				if done != nil {
+					<-done
+				}
+			} else {
+				jLA.mu.Unlock()
+			}
+			_ = jLA.Close()
+		}()
+		jLA.writer.containerSelection.ext4Stream = false
+		jLA.writer.containerSelection.bulkStream = true
+		jLA.writer.fixedBudget = fixedWALDefaultCapacity
+		jLA.bulkStreamSmallPointStreak = bulkStreamSmallPointAheadStartThreshold - 2
+		res, err = jLA.AppendCommandWaveV2(two, false, nil)
+		if err != nil || res.AssignedCount != 2 {
+			t.Fatalf("AppendCommandWaveV2(lookahead): res=%+v err=%v", res, err)
+		}
+		if jLA.bulkStreamSmallPointStreak != bulkStreamSmallPointAheadStartThreshold {
+			t.Fatalf("streak = %d, want %d", jLA.bulkStreamSmallPointStreak, bulkStreamSmallPointAheadStartThreshold)
+		}
+		if jLA.fixedAhead == nil || !jLA.fixedAhead.fromBulkStream {
+			t.Fatalf("expected accepted wave to trigger fromBulkStream fixed-WAL lookahead")
+		}
+	})
+
 	t.Run("fixed_wal_wave_round_trip_and_capacity_fallback", func(t *testing.T) {
 		if !FixedWALCreationSupported() {
 			t.Skip("fixed-container WAL unsupported on this platform")

@@ -2352,6 +2352,27 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	if scratch.accepted[0].nativeHasBridge {
 		waveMembersActive = m
+		allowVectored := fc.onNativeWaveMidAppendForTest == nil && m >= 2
+		for i := 0; allowVectored && i < m; i++ {
+			if scratch.accepted[i].nativeReq.intent == nil {
+				allowVectored = false
+			}
+		}
+		var acquireWaveGuard func() (*backenddb.CommandWALStagingGuardV1, error)
+		if allowVectored {
+			b0 := scratch.accepted[0].b
+			o0 := scratch.accepted[0].nativeReq.owner
+			g := &scratch.activeGroup
+			acquireWaveGuard = func() (*backenddb.CommandWALStagingGuardV1, error) {
+				g.member0Attempted = true
+				g.cur = b0
+				defer func() { g.cur = nil }()
+				if err := b0.AcquireCOWAppendGuard(o0); err != nil {
+					return nil, err
+				}
+				return g.sharedGuard, nil
+			}
+		}
 		for i := 0; i < m; i++ {
 			ri := scratch.accepted[i]
 			nr := ri.nativeReq
@@ -2360,11 +2381,20 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			spare := nr.barrierSpare
 			nr.barrierSpare = rootpublication.AcceptedTicket{}
-			scratch.waveMembers[i] = backenddb.NativeCommandWALWaveMember{
+			member := backenddb.NativeCommandWALWaveMember{
 				Completion:  nr.completion,
 				AppendFrame: nr.waveAppendFn,
 				Spare:       spare,
 			}
+			if allowVectored {
+				member.AcquireGuard = acquireWaveGuard
+				member.Intent = nr.intent
+				bi, oi := ri.b, nr.owner
+				member.RecordAssigned = func(assigned backenddb.CommandWALLSNRange, appendErr error) error {
+					return bi.recordCOWAppendRange(oi, assigned, appendErr, false)
+				}
+			}
+			scratch.waveMembers[i] = member
 		}
 		waveComp := scratch.accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
 		walAppendInFlight = true

@@ -2036,15 +2036,20 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		}
 	}
 	activeBytes := j.writer.ActiveBytes()
+	pendingStoreIDBytes := int64(0)
+	if j.writer.fixed == nil && j.writer.storeID != 0 && !j.writer.streamStoreIDWritten && j.writer.size == 0 {
+		pendingStoreIDBytes = int64(segmentHeaderSize + 16)
+	}
 	if j.segmentTargetBytes > 0 {
 		if activeBytes > 0 {
 			if activeBytes >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-activeBytes {
 				return CommandJournalWaveResult{}, ErrCommandWaveFallback
 			}
-		} else if len(frameSizes) >= 2 && totalWaveBytes > j.segmentTargetBytes {
+		} else if len(frameSizes) >= 2 && (pendingStoreIDBytes > j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-pendingStoreIDBytes) {
 			// On an empty segment, only frame 0 may exceed SegmentTargetBytes; any
-			// subsequent frame whose cumulative bytes cross the target must fall
-			// back pre-LSN so rotation happens at the exact frame boundary.
+			// subsequent frame whose cumulative bytes (including any pending
+			// StoreID record) cross the target must fall back pre-LSN so rotation
+			// happens at the exact frame boundary.
 			return CommandJournalWaveResult{}, ErrCommandWaveFallback
 		}
 	}
@@ -2123,6 +2128,20 @@ func (j *CommandJournal) AppendCommandWaveV2(
 
 	if afterAppend != nil {
 		if err := afterAppend(first, last, nil); err != nil {
+			return CommandJournalWaveResult{
+				FirstLSN:      first,
+				LastLSN:       last,
+				AssignedCount: len(plans),
+			}, err
+		}
+	}
+	if lastTotal := frameSizes[len(frameSizes)-1]; j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+lastTotal < j.segmentTargetBytes {
+		lastRelaxed := plans[len(plans)-1].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
+		if err := j.maybeStartFixedWALAheadLocked(lastTotal, lastRelaxed); err != nil {
+			err = j.writer.poisonCommandBuffer(err)
+			if j.sharedOwner {
+				_ = j.fileSync.recordFailure(err)
+			}
 			return CommandJournalWaveResult{
 				FirstLSN:      first,
 				LastLSN:       last,

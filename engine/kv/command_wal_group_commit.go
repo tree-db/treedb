@@ -664,19 +664,37 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		}
 	}()
 
-	useVectored := len(members) >= 2 && members[0].Guard != nil && members[0].Intent != nil
+	useVectored := len(members) >= 2 && members[0].Intent != nil && (members[0].Guard != nil || members[0].AcquireGuard != nil)
 	var sharedGuard *backenddb.CommandWALStagingGuardV1
 	if useVectored {
 		sharedGuard = members[0].Guard
+		hasAcquire := members[0].AcquireGuard != nil
 		durableHomogeneous := comps[0].durable
 		for i := 1; i < len(members); i++ {
-			if members[i].Guard != sharedGuard || members[i].Intent == nil || comps[i].durable != durableHomogeneous {
+			if members[i].Intent == nil || comps[i].durable != durableHomogeneous {
+				useVectored = false
+				break
+			}
+			if hasAcquire {
+				if members[i].AcquireGuard == nil {
+					useVectored = false
+					break
+				}
+			} else if members[i].Guard != sharedGuard {
 				useVectored = false
 				break
 			}
 		}
 	}
 	if useVectored {
+		if sharedGuard == nil && members[0].AcquireGuard != nil {
+			var acqErr error
+			sharedGuard, acqErr = members[0].AcquireGuard()
+			if acqErr != nil {
+				returned = true
+				return 0, unlockFn, acqErr
+			}
+		}
 		if guardErr := sharedGuard.ValidateDBV1(tdb.backend); guardErr != nil {
 			returned = true
 			return 0, unlockFn, guardErr

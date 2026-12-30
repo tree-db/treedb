@@ -611,6 +611,150 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			}
 		}
 	})
+
+	t.Run("acquire_guard_runs_under_public_gates_and_preserves_spares_on_error", func(t *testing.T) {
+		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 64 << 20
+		opts.ValueLog.PointerThreshold = 1 << 30
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := database.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		backend, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		prefix, _, err := backend.PrivateCOWAcceptedPrefix(database.txnOwner)
+		if err != nil {
+			t.Fatalf("PrivateCOWAcceptedPrefix: %v", err)
+		}
+
+		// (a) AcquireGuard error returns assignedCount==0 with all spares intact.
+		acqErr := errors.New("injected AcquireGuard failure")
+		const m = 4
+		errComps := make([]backenddb.NativeCommandWALCompletion, m)
+		errMembers := make([]backenddb.NativeCommandWALWaveMember, m)
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			defer c.ReleaseNativeCommandWAL()
+			sp, err := prefix.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("acq-err-%d", i), 64)
+			errComps[i] = c
+			errMembers[i] = backenddb.NativeCommandWALWaveMember{
+				Completion: c,
+				AcquireGuard: func() (*backenddb.CommandWALStagingGuardV1, error) {
+					return nil, acqErr
+				},
+				Intent: intent,
+				Spare:  sp,
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("AppendFrame must not run on AcquireGuard error")
+					return 0, nil
+				},
+			}
+		}
+		assigned, unlock, err := errComps[0].(backenddb.NativeCommandWALWaveCompletion).RegisterNativeCommandWALWave(errMembers)
+		if unlock != nil {
+			unlock()
+		}
+		if !errors.Is(err, acqErr) || assigned != 0 {
+			t.Fatalf("AcquireGuard error expected assigned=0: assigned=%d err=%v", assigned, err)
+		}
+		for i := range errMembers {
+			if !errMembers[i].Spare.Valid() {
+				t.Fatalf("errMembers[%d].Spare unexpectedly consumed", i)
+			}
+			if cerr := errMembers[i].Spare.CancelAccepted(); cerr != nil {
+				t.Fatalf("cancel spare[%d]: %v", i, cerr)
+			}
+		}
+
+		// (b) Valid AcquireGuard succeeds via vectored path without AppendFrame.
+		var heldGuard *backenddb.CommandWALStagingGuardV1
+		acqCalls := 0
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		recorded := make([]backenddb.CommandWALLSNRange, m)
+		acquire := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			acqCalls++
+			g, err := backend.LockPrivateCOWStagingGuard(database.txnOwner)
+			if err != nil {
+				return nil, err
+			}
+			heldGuard = g
+			return g, nil
+		}
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			sp, err := prefix.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("acq-ok-%d", i), 128)
+			idx := i
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion:   c,
+				AcquireGuard: acquire,
+				Intent:       intent,
+				Spare:        sp,
+				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
+					if rerr != nil {
+						return rerr
+					}
+					recorded[idx] = r
+					return nil
+				},
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("AppendFrame must not run when AcquireGuard succeeds")
+					return 0, nil
+				},
+			}
+		}
+		assigned, unlock, err = comps[0].(backenddb.NativeCommandWALWaveCompletion).RegisterNativeCommandWALWave(members)
+		if err != nil {
+			if heldGuard != nil {
+				heldGuard.Release()
+			}
+			if unlock != nil {
+				unlock()
+			}
+			t.Fatalf("RegisterNativeCommandWALWave(AcquireGuard): %v", err)
+		}
+		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
+		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
+		heldGuard.Release()
+		unlock()
+		if assigned != m || acqCalls != 1 {
+			t.Fatalf("assigned=%d acqCalls=%d, want %d and 1", assigned, acqCalls, m)
+		}
+		for i := 0; i < m; i++ {
+			want := backenddb.CommandWALLSNRange{First: firstLSN + uint64(i), Last: firstLSN + uint64(i)}
+			if recorded[i] != want {
+				t.Fatalf("recorded[%d] = %+v, want %+v", i, recorded[i], want)
+			}
+			res, cerr := comps[i].CompleteNativeCommandWAL(nil)
+			if cerr != nil || !res.PhysicalCompleted {
+				t.Fatalf("CompleteNativeCommandWAL[%d]: res=%+v err=%v", i, res, cerr)
+			}
+		}
+	})
 }
 
 func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *testing.T) {

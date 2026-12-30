@@ -38,11 +38,16 @@ type NativeCommandWALSpareCompletion interface {
 // the append error, if any) so callers can record accepted-prefix and receipt
 // state without re-entering AppendFrame. It is not called on the sequential
 // AppendFrame fallback path (where AppendFrame already owns receipt recording).
+// AcquireGuard optionally acquires and returns the wave's shared staging
+// guard from inside RegisterNativeCommandWALWave (strictly AFTER acquiring
+// commandWALPublicOperationGate.RLock and commandWALPublicPublishMu.Lock,
+// preserving the exact lock order as AppendFrame).
 type NativeCommandWALWaveMember struct {
 	Completion     NativeCommandWALCompletion
 	AppendFrame    func(bool) (uint64, error)
 	Spare          rootpublication.AcceptedTicket
 	Guard          *CommandWALStagingGuardV1
+	AcquireGuard   func() (*CommandWALStagingGuardV1, error)
 	Intent         *CommandWALIntent
 	RecordAssigned func(CommandWALLSNRange, error) error
 }

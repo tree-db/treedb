@@ -805,6 +805,16 @@ func (v *textV2PositionValidation) decodeCompact(c textV2PositionPostingCompact)
 	return out
 }
 
+func shrinkTextV2Arena[T any](s []T) []T {
+	if len(s) == 0 {
+		return nil
+	}
+	if cap(s) >= 256 && len(s)*4 <= cap(s) {
+		return append(make([]T, 0, len(s)), s...)
+	}
+	return s
+}
+
 func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *textV2PositionPostingValidationPartition) {
 	m := make(map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry, max(2, int(partition.flatCount)+1))
 	if partition.flatCount > 0 {
@@ -843,7 +853,7 @@ func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *t
 			v.flatLive = 0
 			v.flat = nil
 		} else if wasFlatTail {
-			v.flat = v.flat[:flatStart]
+			v.flat = shrinkTextV2Arena(v.flat[:flatStart])
 		}
 		if v.fieldArenaLive <= 0 {
 			v.fieldArenaLive = 0
@@ -851,7 +861,7 @@ func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *t
 		} else if hasMulti && wasFlatTail && firstMultiOff+multiWords == len(v.fieldArena) {
 			// Truncate the field arena when the spilled tail run's payloads form
 			// a contiguous suffix of v.fieldArena so repeated tail spills reuse space.
-			v.fieldArena = v.fieldArena[:firstMultiOff]
+			v.fieldArena = shrinkTextV2Arena(v.fieldArena[:firstMultiOff])
 		}
 		partition.flatStart = 0
 		partition.flatCount = 0

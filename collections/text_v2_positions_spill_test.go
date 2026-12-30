@@ -99,4 +99,26 @@ func TestTextV2PositionValidation_SpillReclaimsArenasAndClonesMultiField(t *test
 		t.Fatalf("expected fieldArenaLive=2 len=%d after delta tail spill, got live=%d len=%d",
 			gammaFieldLen, v.fieldArenaLive, len(v.fieldArena))
 	}
+
+	// Large partial tail spill shrinks disproportionately oversized backing arrays.
+	for ord := uint64(1); ord <= 300; ord++ {
+		if err := v.add("omega", makeEntry(ord, 1, 200), fieldCount); err != nil {
+			t.Fatalf("add omega %d: %v", ord, err)
+		}
+	}
+	if cap(v.flat) < 256 || cap(v.fieldArena) < 256 {
+		t.Fatalf("expected large omega tail capacities >= 256, got flatCap=%d fieldCap=%d", cap(v.flat), cap(v.fieldArena))
+	}
+	if err := v.add("omega", makeEntry(1, 2, 300), fieldCount); err != nil {
+		t.Fatalf("spill omega: %v", err)
+	}
+	if len(v.flat) != 2 || cap(v.flat) >= 256 {
+		t.Fatalf("expected flat arena shrunk after large tail spill, got len=%d cap=%d", len(v.flat), cap(v.flat))
+	}
+	if len(v.fieldArena) != gammaFieldLen || cap(v.fieldArena) >= 256 {
+		t.Fatalf("expected field arena shrunk after large tail spill, got len=%d cap=%d", len(v.fieldArena), cap(v.fieldArena))
+	}
+	if gp, ok, dup := v.lookup("gamma", 2, 1); !ok || dup || gp.fieldFrequency(5) != 75 {
+		t.Fatalf("gamma (2,1) corrupted after arena shrink: ok=%v dup=%v f5=%d", ok, dup, gp.fieldFrequency(5))
+	}
 }

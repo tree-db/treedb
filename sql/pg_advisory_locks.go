@@ -643,6 +643,18 @@ func (c *sqlConn) HasXactAdvisoryLocks() bool {
 	return n > 0
 }
 
+// HasSessionAdvisoryLocks reports whether this connection currently holds any
+// session-level advisory locks.
+func (c *sqlConn) HasSessionAdvisoryLocks() bool {
+	if c == nil {
+		return false
+	}
+	c.advisoryMu.Lock()
+	n := len(c.sessAdvLocks)
+	c.advisoryMu.Unlock()
+	return n > 0
+}
+
 // RollbackXactAdvisoryLocksToTopSavepoint releases transaction-level advisory
 // locks acquired after the most recent savepoint while preserving pre-savepoint
 // transaction holds and all session-level holds.

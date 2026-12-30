@@ -263,7 +263,7 @@ func TestCOWSemanticGuardRefusalPoisonsWithoutUnsafeNotification(t *testing.T) {
 	c.enqueueSemanticLocked(sibling.Release())
 	c.semanticMu.Unlock()
 	db.drainSemanticCleanup() // bare test factory deliberately has no original guard
-	if db.backgroundError() != rootpublication.ErrPublisherProtocol || state.calls != 0 || sibling.calls != 0 || state.cleanup.Work != state || sibling.cleanup.Work != sibling || c.semanticFailed != &sibling.cleanup || sibling.cleanup.Next != &state.cleanup || c.semanticCompleted != 2 || notifications != 0 {
+	if db.backgroundError() != rootpublication.ErrPublisherProtocol || state.calls != 0 || sibling.calls != 0 || state.cleanup.Work != state || sibling.cleanup.Work != sibling || c.semanticFailed != &sibling.cleanup || sibling.cleanup.Next != &state.cleanup || c.semanticCompleted.Load() != 2 || notifications != 0 {
 		t.Fatal("guard refusal lost original terminal custody")
 	}
 }

@@ -29,7 +29,14 @@ const (
 	dictTrigramMaxSeenPerShrd = 4096
 )
 
-var dictTrigramBuildsInFlight atomic.Int32
+// dictTrigramAutoBuildEnabled gates foreground 2nd-touch trigram skip-index
+// construction. Disabled by default after ClickBench 192c Q20-Q23 showed
+// synchronous straggler builds (dictTrigramMaxBuilds=2 stalling 190 cores) and
+// 64 MiB cache thrashing adding +340 ms hot_min; see issue #2001.
+var (
+	dictTrigramAutoBuildEnabled atomic.Bool
+	dictTrigramBuildsInFlight   atomic.Int32
+)
 
 type dictTrigramKey struct {
 	arenaPtr uintptr
@@ -580,6 +587,9 @@ func dictLikeBytePrefilterSound(col *collections.ProjectedColumnSlice, p *column
 // immutable high-cardinality dictionary LIKE/ILIKE/multi-LIKE predicates via
 // the 2nd-touch weak.Pointer-cached 24-bit trigram block skip index.
 func tryBuildDictPredLUTWithTrigram(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8, dictLen int, curMem *atomic.Int64, maxMem int64) (int, bool) {
+	if !dictTrigramAutoBuildEnabled.Load() {
+		return 0, false
+	}
 	if !col.DictImmutable || dictLen < dictTrigramMinEntries || len(col.DictArena) < dictTrigramMinArenaBytes || len(col.DictOffsets) != dictLen+1 {
 		return 0, false
 	}

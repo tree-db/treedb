@@ -835,6 +835,7 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 		[]ColumnSortDirection{ColumnSortAscending},
 		1000,
 		1<<20,
+		len(runPaths),
 	)
 	if err != nil {
 		t.Fatalf("mergeExternalRunBatchToRunFile: %v", err)

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/rangehttp"
 	"treedb.dev/internal/snapshotmeta"
 )
 
@@ -77,10 +79,27 @@ func remoteObjectRefMatchesLocal(prevRef RemoteObjectRef, info fs.FileInfo) bool
 	return true
 }
 
-func publishConcurrency(opts PublishOptions) int {
+const (
+	verifyObjectChunkBytes        int64 = 1 << 20 // 1 MiB
+	maxConditionalConflictRetries       = 3
+)
+
+func isKnownConcurrencySafeBackend(b Backend) bool {
+	switch b.(type) {
+	case *HTTPBackend, *FSBackend, *MemoryBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+func publishConcurrency(opts PublishOptions, authBackend Backend) int {
 	c := opts.Concurrency
 	if c <= 0 {
-		return DefaultPublishConcurrency
+		if isKnownConcurrencySafeBackend(authBackend) {
+			return DefaultPublishConcurrency
+		}
+		return 1
 	}
 	if c > maxPublishConcurrency {
 		return maxPublishConcurrency
@@ -88,12 +107,1016 @@ func publishConcurrency(opts PublishOptions) int {
 	return c
 }
 
-// hashLocalFileStreaming opens absPath, hashes its contents via streaming
-// io.Copy (no full-file heap allocation), checks pre/post stat consistency
-// against initialInfo, rewinds the returned *os.File to offset 0, and returns
-// the exact byte count read, SHA-256 hex digest, and whether the file metadata
-// remained stable across the hash pass. On error, no file descriptor is left open.
-func hashLocalFileStreaming(absPath string, initialInfo fs.FileInfo) (f *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+func readAllWithSizeHint(r io.Reader, sizeHint int64) ([]byte, error) {
+	if sizeHint <= 0 || sizeHint > int64(math.MaxInt) {
+		return io.ReadAll(r)
+	}
+	const maxReadChunk = 1 << 20
+	buf := make([]byte, int(sizeHint))
+	n := 0
+	for n < len(buf) {
+		end := n + maxReadChunk
+		if end > len(buf) {
+			end = len(buf)
+		}
+		rn, err := r.Read(buf[n:end])
+		n += rn
+		if err != nil {
+			if err == io.EOF {
+				return buf[:n], nil
+			}
+			return nil, err
+		}
+	}
+	var probe [512]byte
+	for {
+		pn, err := r.Read(probe[:])
+		if pn > 0 {
+			buf = append(buf, probe[:pn]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
+}
+
+func readFileWithCtx(ctx context.Context, absPath string) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	var sizeHint int64
+	if info, statErr := f.Stat(); statErr == nil {
+		sizeHint = info.Size()
+	}
+	return readAllWithSizeHint(newCtxReader(ctx, f), sizeHint)
+}
+
+func sleepConditionalConflictBackoff(ctx context.Context, attempt int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	delay := time.Duration(10<<attempt) * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func putIfAbsentWithConflictRetry(ctx context.Context, cond ConditionalBackend, key string, data []byte, contentType string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
+		if attempt > 0 {
+			if err := sleepConditionalConflictBackoff(ctx, attempt-1); err != nil {
+				return "", err
+			}
+		}
+		etag, err := cond.PutIfAbsent(ctx, key, data, contentType)
+		if err == nil || !errors.Is(err, ErrConditionalRequestConflict) {
+			return etag, err
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
+	cur := b
+	didUnwrap := false
+	for depth := 0; depth < 16; depth++ {
+		if cur == nil {
+			return nil, false, errors.New("objstore: backend is nil")
+		}
+		fb, ok := cur.(*FailoverBackend)
+		if !ok {
+			return cur, didUnwrap, nil
+		}
+		if fb == nil || fb.primary == nil {
+			return nil, false, errors.New("objstore: failover primary backend is nil")
+		}
+		cur = fb.primary
+		didUnwrap = true
+	}
+	return nil, false, errors.New("objstore: failover wrapper nesting limit exceeded")
+}
+
+var testKnownVerifiedRangeBackend func(Backend) (VerifiedRangeBackend, bool)
+
+func isKnownGetWithETagBackend(b Backend) (GetWithETagBackend, bool) {
+	switch v := b.(type) {
+	case *HTTPBackend:
+		return v, true
+	case *FSBackend:
+		return v, true
+	case *MemoryBackend:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+// RoutedGetWithETagBackend is optionally implemented by wrapper backends whose
+// ETag-aware read is explicitly known to apply the same key routing and
+// coherence rules as Stat and Get. It uses a distinct method name so embedding
+// built-in backends (*HTTPBackend, *FSBackend, *MemoryBackend, or
+// *FailoverBackend) never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedGetWithETagBackend interface {
+	GetWithETagRouted(ctx context.Context, key string) (data []byte, etag string, err error)
+}
+
+// RoutedStreamGetWithETagBackend is optionally implemented by wrapper backends
+// whose streaming read applies the same key routing and coherence rules as
+// Stat and Get and returns the response ETag from the same object version
+// (empty if the server omits one). It uses a distinct method name so embedding
+// built-in backends never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedStreamGetWithETagBackend interface {
+	OpenGetWithETagRouted(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
+}
+
+type (
+	inventoryBoundedVerifyKey struct{}
+	skipRangeRetryKey         struct{}
+)
+
+func withInventoryBoundedVerify(ctx context.Context, bounded bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, inventoryBoundedVerifyKey{}, bounded)
+}
+
+func isInventoryBoundedVerify(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(inventoryBoundedVerifyKey{}).(bool)
+	return v
+}
+
+func withSkipRangeRetry(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipRangeRetryKey{}, true)
+}
+
+func shouldSkipRangeRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipRangeRetryKey{}).(bool)
+	return v
+}
+
+// errRangeValidatorUnavailable marks a strict strong-ETag range verification
+// failure caused solely by an unavailable validator (ErrMissingETag,
+// ErrRangeIgnored, empty, or weak response ETag), as distinct from a genuine
+// validator, size, or digest mismatch.
+var errRangeValidatorUnavailable = errors.New("objstore: range response missing strong ETag")
+
+// RoutedVerifiedRangeBackend is optionally implemented by wrapper backends
+// whose verified range read is explicitly known to apply the same key routing
+// and coherence rules as Stat and Get. It uses a distinct method name so
+// embedding built-in backends never accidentally promotes it to an outer
+// key-rewriting wrapper.
+type RoutedVerifiedRangeBackend interface {
+	GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error)
+}
+
+func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKey string, expectedSize int64, expectedSHA string, rangeFn func(ctx context.Context, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error)) (string, error) {
+	var verifiedETag string
+	h := sha256.New()
+	for off := int64(0); off < expectedSize; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		chunkLen := verifyObjectChunkBytes
+		if rem := expectedSize - off; rem < chunkLen {
+			chunkLen = rem
+		}
+		resp, vrErr := rangeFn(ctx, off, chunkLen, expectedSize, verifiedETag)
+		if vrErr != nil {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) || errors.Is(vrErr, rangehttp.ErrRangeIgnored) {
+				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w: %w", fullKey, vrErr, errRangeValidatorUnavailable, ErrPreconditionFailed)
+			}
+			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w", fullKey, vrErr, ErrPreconditionFailed)
+			}
+			return "", vrErr
+		}
+		if resp.TotalSize != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
+		}
+		respETag := normalizeETag(resp.ETag)
+		if !isStrongETag(respETag) {
+			return "", fmt.Errorf("objstore: immutable object %q range response missing strong ETag (got %q): %w: %w", fullKey, respETag, errRangeValidatorUnavailable, ErrPreconditionFailed)
+		}
+		if verifiedETag == "" {
+			verifiedETag = respETag
+		} else if !etagsMatch(respETag, verifiedETag) {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch %q != %q): %w", fullKey, respETag, verifiedETag, ErrPreconditionFailed)
+		}
+		if int64(len(resp.Data)) != chunkLen {
+			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
+		}
+		_, _ = h.Write(resp.Data)
+		off += chunkLen
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return verifiedETag, nil
+}
+
+// retryVerifiedRangeIfMissingStrongETag keeps full GET as the fast path. Only
+// when requireETag is true for a nonempty object and the full GET verified the
+// exact bytes without returning a strong ETag, it retries with bounded verified
+// ranges through the same authoritative backend and key routing. Strong-ETag
+// responses intentionally skip a per-object Range probe to avoid an extra
+// billable GET and RTT on S3/R2/GCS; remote-mount range support is verified at
+// mount time (or belongs in an explicit opt-in option if ever needed).
+func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA, etag string, requireETag bool) (string, error) {
+	etag = normalizeETag(etag)
+	if !requireETag || expectedSize <= 0 || isStrongETag(etag) || shouldSkipRangeRetry(ctx) {
+		return etag, nil
+	}
+	if hb, ok := b.(*HTTPBackend); ok {
+		return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return hb.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+		})
+	}
+	if rvr, ok := b.(RoutedVerifiedRangeBackend); ok {
+		rETag, rErr := verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return rvr.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
+		})
+		if !errors.Is(rErr, errors.ErrUnsupported) {
+			return rETag, rErr
+		}
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		if vr, ok := b.(VerifiedRangeBackend); ok {
+			return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+				return vr.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+			})
+		}
+	}
+	return etag, nil
+}
+
+func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.ReadCloser, etag string, expectedSize int64, expectedSHA string) (string, error) {
+	if rc == nil {
+		return "", errors.New("objstore: streaming verification reader is nil")
+	}
+	defer func() {
+		_ = rc.Close()
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(rc, expectedSize+1)))
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return normalizeETag(etag), nil
+}
+
+// RoutedConditionalStreamingPutBackend is optionally implemented by wrapper
+// backends whose streaming conditional create applies the same key routing as
+// Stat, Get, and PutIfAbsent. It uses a distinct method name so embedding a
+// built-in backend never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedConditionalStreamingPutBackend interface {
+	PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error)
+}
+
+// RoutedSinglePassVerifier is optionally implemented by wrapper backends whose
+// single-pass verifier applies the same key routing and coherence rules as
+// Stat and Get. It uses a distinct method name so embedding *FSBackend never
+// accidentally promotes FSBackend.VerifyObjectSHA256 to an outer key-rewriting
+// wrapper.
+type RoutedSinglePassVerifier interface {
+	VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (etag string, bytesRead int64, err error)
+}
+
+func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
+	ctx = withPrimaryOnlyReads(ctx)
+	if fsb, ok := b.(*FSBackend); ok {
+		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		return etag, err
+	}
+	if mb, ok := b.(*MemoryBackend); ok && expectedSize == 0 {
+		rc, readETag, streamErr := mb.OpenGetWithETag(ctx, fullKey)
+		if streamErr != nil {
+			return "", streamErr
+		}
+		return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+	}
+	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
+		etag, _, err := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
+		if err == nil {
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return "", err
+		}
+	}
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
+		if streamErr == nil {
+			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			if err != nil {
+				return "", err
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return "", streamErr
+		}
+	}
+	if expectedSize > 0 {
+		if vr, hasVR := isVerifiedRangeBackendForVerify(b); hasVR {
+			if rETag, rErr := verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); !errors.Is(rErr, errors.ErrUnsupported) {
+				return rETag, rErr
+			}
+		}
+		if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); handled {
+			return rETag, rErr
+		}
+	}
+	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+}
+
+func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
+	ctx = withPrimaryOnlyReads(ctx)
+	if isInventoryBoundedVerify(ctx) {
+		return "", fmt.Errorf("objstore: inventory verification for %q requires a bounded streaming or verified range verifier (buffered full reads cannot bound response allocation): %w", fullKey, errors.ErrUnsupported)
+	}
+	_, isBuiltin := isKnownGetWithETagBackend(b)
+	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+		existing, readETag, gweErr := rgwe.GetWithETagRouted(ctx, fullKey)
+		if gweErr == nil {
+			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, readETag, requireETag)
+		}
+		if !errors.Is(gweErr, errors.ErrUnsupported) {
+			return "", gweErr
+		}
+	} else if gwe, ok := isKnownGetWithETagBackend(b); ok {
+		existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
+		if gweErr == nil {
+			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, readETag, requireETag)
+		}
+		if !errors.Is(gweErr, errors.ErrUnsupported) {
+			return "", gweErr
+		}
+	}
+	if requireETag && !isBuiltin {
+		if _, hasVR := b.(VerifiedRangeBackend); hasVR {
+			return "", fmt.Errorf("objstore: verified staging for %q on a VerifiedRangeBackend wrapper requires RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend to preserve the object version ETag: %w", fullKey, errors.ErrUnsupported)
+		}
+	}
+	existing, getErr := b.Get(ctx, fullKey)
+	if getErr != nil {
+		return "", getErr
+	}
+	if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return "", nil
+}
+
+// SelfVerifyingRangeBackend is optionally implemented by wrapper backends that
+// supply their own GetRangeVerified verification independently of any embedded
+// *FailoverBackend or wrapped inner backend.
+type SelfVerifyingRangeBackend interface {
+	SelfVerifiesRange() bool
+}
+
+func embeddedFailoverBackend(b Backend) *FailoverBackend {
+	return embeddedFailoverBackendSeen(b, nil)
+}
+
+func embeddedFailoverBackendSeen(b Backend, seenPtrs map[uintptr]struct{}) *FailoverBackend {
+	if b == nil {
+		return nil
+	}
+	v := reflect.ValueOf(b)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return nil
+		}
+		if v.Kind() == reflect.Pointer {
+			ptr := v.Pointer()
+			if seenPtrs == nil {
+				seenPtrs = make(map[uintptr]struct{})
+			}
+			if _, dup := seenPtrs[ptr]; dup {
+				return nil
+			}
+			seenPtrs[ptr] = struct{}{}
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	t := v.Type()
+	fbType := reflect.TypeOf((*FailoverBackend)(nil))
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		if !fv.CanInterface() {
+			continue
+		}
+		if f.Type == fbType && !fv.IsNil() {
+			if fb, ok := fv.Interface().(*FailoverBackend); ok {
+				return fb
+			}
+		}
+		if f.Type.Kind() == reflect.Interface && !fv.IsNil() {
+			elem := fv.Elem()
+			if elem.IsValid() && elem.Type() == fbType && !elem.IsNil() {
+				if fb, ok := elem.Interface().(*FailoverBackend); ok {
+					return fb
+				}
+			}
+			if inner, ok := fv.Interface().(Backend); ok {
+				if fb := embeddedFailoverBackendSeen(inner, seenPtrs); fb != nil {
+					return fb
+				}
+			}
+		}
+		if f.Type.Kind() == reflect.Struct || (f.Type.Kind() == reflect.Pointer && !fv.IsNil()) {
+			if inner, ok := fv.Interface().(Backend); ok {
+				if fb := embeddedFailoverBackendSeen(inner, seenPtrs); fb != nil {
+					return fb
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isValueComparable(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.String, reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		return true
+	case reflect.Interface:
+		if v.IsNil() {
+			return true
+		}
+		return isValueComparable(v.Elem())
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if !isValueComparable(v.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !isValueComparable(v.Field(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	return primarySupportsVerifiedRangeWithSeen(b, nil, nil, 0)
+}
+
+func hasPrimarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if _, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+			return true
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			return false
+		}
+		cur = uw.UnwrapTransparentBackend()
+	}
+	if cur == nil {
+		return false
+	}
+	_, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool })
+	return ok
+}
+
+// leafSupportsRoutingSafeVerifiedRange reports whether b itself exposes a
+// routing-safe verified-range capability (via SelfVerifyingRangeBackend,
+// RoutedVerifiedRangeBackend, or a non-promoted VerifiedRangeBackend).
+func leafSupportsRoutingSafeVerifiedRange(b Backend) bool {
+	if b == nil {
+		return false
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
+	if _, hasRVR := b.(RoutedVerifiedRangeBackend); hasRVR {
+		return true
+	}
+	vr, ok := unroutedVerifiedRangeBackend(b)
+	return ok && vr != nil
+}
+
+func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*FailoverBackend]struct{}, seenWrappers map[any]struct{}, transparentDepth int) bool {
+	if cur == nil {
+		return false
+	}
+	// 1. Concrete *FailoverBackend: cycle-check and recurse on primary.
+	if fb, ok := cur.(*FailoverBackend); ok {
+		if fb == nil || fb.primary == nil {
+			return false
+		}
+		if seenFailover == nil {
+			seenFailover = make(map[*FailoverBackend]struct{})
+		}
+		if _, dup := seenFailover[fb]; dup {
+			return false
+		}
+		seenFailover[fb] = struct{}{}
+		return primarySupportsVerifiedRangeWithSeen(fb.primary, seenFailover, seenWrappers, 0)
+	}
+	// 2. Explicit opt-in self-verifying wrapper: honor before consulting any
+	// promoted PrimarySupportsVerifiedRange or unwrapping.
+	if sv, ok := cur.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := cur.(VerifiedRangeBackend)
+		return hasVR
+	}
+	// 3. Transparent wrapper.
+	if uw, ok := cur.(transparentBackendUnwrapper); ok {
+		if transparentDepth >= maxBackendUnwrapDepth {
+			return false
+		}
+		if fwd, ok := cur.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			next := uw.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			return primarySupportsVerifiedRangeWithSeen(next, seenFailover, seenWrappers, transparentDepth+1)
+		}
+		// Do not blindly treat a promoted FailoverBackend.GetRangeVerified as
+		// self-verifying on a transparent wrapper that embeds *FailoverBackend.
+		if fb := embeddedFailoverBackend(cur); fb != nil {
+			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
+		}
+		return leafSupportsRoutingSafeVerifiedRange(cur)
+	}
+	// 4. Opaque wrapper exposing PrimarySupportsVerifiedRange().
+	if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+		if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
+			return true
+		}
+		if fb := embeddedFailoverBackend(cur); fb != nil {
+			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
+		}
+		if rv := reflect.ValueOf(cur); rv.IsValid() && isValueComparable(rv) {
+			if seenWrappers == nil {
+				seenWrappers = make(map[any]struct{})
+			}
+			if _, dup := seenWrappers[cur]; dup {
+				return false
+			}
+			seenWrappers[cur] = struct{}{}
+		}
+		return pvr.PrimarySupportsVerifiedRange()
+	}
+	// 5. Leaf backend: only accept routing-safe verified-range implementations
+	// (never promoted VerifiedRangeBackend methods on opaque embedded wrappers).
+	return leafSupportsRoutingSafeVerifiedRange(cur)
+}
+
+// unroutedVerifiedRangeBackend returns b as a VerifiedRangeBackend when
+// calling b.GetRangeVerified directly is safe: either b explicitly opts in via
+// SelfVerifyingRangeBackend or b does not inherit VerifiedRangeBackend through
+// an opaque embedded struct.
+func unroutedVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	return unroutedVerifiedRangeBackendWithDepth(b, 0)
+}
+
+func unroutedVerifiedRangeBackendWithDepth(b Backend, depth int) (VerifiedRangeBackend, bool) {
+	if b == nil {
+		return nil, false
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		vr, hasVR := b.(VerifiedRangeBackend)
+		return vr, hasVR
+	}
+	if uw, ok := b.(transparentBackendUnwrapper); ok {
+		if depth >= maxBackendUnwrapDepth {
+			return nil, false
+		}
+		if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			vr, hasVR := b.(VerifiedRangeBackend)
+			if !hasVR {
+				return nil, false
+			}
+			if _, innerOK := unroutedVerifiedRangeBackendWithDepth(uw.UnwrapTransparentBackend(), depth+1); innerOK {
+				return vr, true
+			}
+			return nil, false
+		}
+	}
+	if canUseUnroutedOptionalMethod(b, verifiedRangeBackendType) {
+		vr, hasVR := b.(VerifiedRangeBackend)
+		return vr, hasVR
+	}
+	return nil, false
+}
+
+func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	if testKnownVerifiedRangeBackend != nil {
+		if vr, ok := testKnownVerifiedRangeBackend(b); ok {
+			return vr, true
+		}
+	}
+	switch v := b.(type) {
+	case *FSBackend:
+		return v, true
+	case *MemoryBackend:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+// verifyExistingObjectWithRangeSHA256 verifies expectedSize bytes and SHA-256
+// using bounded 1 MiB VerifiedRangeBackend.GetRangeVerified chunks. If any
+// range response omits its ETag (including rangehttp.ErrMissingETag when HEAD
+// returned one) or reports HTTP 200 (ignored Range), partial verification is
+// discarded and the object is verified with verifyExistingFullRead instead.
+// Genuine validator mismatches are rejected with ErrPreconditionFailed.
+func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
+	if vr, ok := isKnownVerifiedRangeBackend(b); ok {
+		return vr, true
+	}
+	return unroutedVerifiedRangeBackend(b)
+}
+
+func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, error) {
+	var verifiedETag string
+	anyNonStrongETag := false
+	if isStrongETag(meta.ETag) {
+		verifiedETag = normalizeETag(meta.ETag)
+	}
+	h := sha256.New()
+	singleChunk := expectedSize <= verifyObjectChunkBytes
+	for off := int64(0); off < expectedSize; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		chunkLen := verifyObjectChunkBytes
+		if rem := expectedSize - off; rem < chunkLen {
+			chunkLen = rem
+		}
+		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
+		if !requireETag && singleChunk && verifiedETag != "" && errors.Is(vrErr, rangehttp.ErrMissingETag) {
+			// Single-chunk digest-only verification: retry once without a
+			// validator so a coherent single-response untagged 206 still
+			// verifies exact size and SHA-256. Multi-chunk reads must not
+			// stitch untagged chunks across versions.
+			verifiedETag = ""
+			anyNonStrongETag = true
+			resp, vrErr = vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, "")
+		}
+		if vrErr != nil {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
+				if !requireETag && !singleChunk {
+					if etag, fErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false); !errors.Is(fErr, errors.ErrUnsupported) {
+						return etag, fErr
+					}
+					return "", fmt.Errorf("objstore: immutable object %q multi-chunk verification missing strong ETag: %w: %w", fullKey, errRangeValidatorUnavailable, ErrPreconditionFailed)
+				}
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
+			}
+			if !requireETag && (errors.Is(vrErr, errors.ErrUnsupported) || errors.Is(vrErr, rangehttp.ErrContentEncoding)) {
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false)
+			}
+			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				if errors.Is(vrErr, rangehttp.ErrRangeIgnored) {
+					return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
+				}
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
+			}
+			return "", vrErr
+		}
+		if resp.TotalSize != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
+		}
+		respETag := normalizeETag(resp.ETag)
+		if !isStrongETag(respETag) {
+			if requireETag || !singleChunk {
+				if !requireETag {
+					if etag, fErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false); !errors.Is(fErr, errors.ErrUnsupported) {
+						return etag, fErr
+					}
+					return "", fmt.Errorf("objstore: immutable object %q multi-chunk verification missing strong ETag: %w: %w", fullKey, errRangeValidatorUnavailable, ErrPreconditionFailed)
+				}
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, true)
+			}
+			// Single-chunk digest-only metadata verification (requireETag == false):
+			// one coherent response supplied all bytes, so hash without requiring
+			// a strong ETag while keeping total-size and final SHA-256 checks.
+			anyNonStrongETag = true
+		} else if !anyNonStrongETag {
+			if verifiedETag == "" {
+				verifiedETag = respETag
+			} else if !etagsMatch(respETag, verifiedETag) {
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
+			}
+		}
+		if int64(len(resp.Data)) != chunkLen {
+			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
+		}
+		_, _ = h.Write(resp.Data)
+		off += chunkLen
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	if anyNonStrongETag {
+		return "", nil
+	}
+	return verifiedETag, nil
+}
+
+// verifyExistingObjectSHA256 verifies that the existing object at fullKey has
+// exact byte length expectedSize and SHA-256 digest expectedSHA, using Stat
+// first to reject known size mismatches before downloading bytes (treating
+// negative sizes as unknown, such as HTTP HEAD responses without
+// Content-Length). Concrete *FailoverBackend wrappers are unwrapped so
+// verification never reads from a fallback mirror.
+//
+//   - On *HTTPBackend (or wrappers implementing RoutedStreamGetWithETagBackend),
+//     uses a single bounded streaming GET (accepting HTTP 200 without requiring
+//     HTTP 206 Range support) and binds the GET response ETag.
+//   - On concrete *FSBackend and *MemoryBackend for expectedSize > 0, uses
+//     bounded 1 MiB GetRangeVerified chunks (never blindly invoking promoted
+//     GetRangeVerified methods on custom wrappers that may rewrite keys).
+//     If a range response omits its ETag or ignores Range with HTTP 200,
+//     falls back to a single full read and binds only that read's ETag.
+//   - On unknown/custom wrappers (or when Stat fails on conflict verification,
+//     or for expectedSize == 0), performs a single complete read via
+//     RoutedGetWithETagBackend (when implemented) or GetWithETag on built-in
+//     backends (falling back to Get returning "" only when the wrapper does not
+//     implement VerifiedRangeBackend; VerifiedRangeBackend wrappers must opt
+//     into RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend so an
+//     empty ETag cannot allow a subsequent range read to latch a replacement).
+//     Full-read fallback is intentionally retained for non-streaming custom
+//     Backend wrappers on non-inventory / metadata paths to preserve
+//     objstore.Backend compatibility; built-in backends (*HTTPBackend,
+//     *FSBackend, *MemoryBackend) and meter.WrapBackend always verify via
+//     bounded streaming or single-pass reads (<= expectedSize+1 bytes).
+func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
+	return verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, true)
+}
+
+type routedRangeAdapter struct {
+	rvr RoutedVerifiedRangeBackend
+}
+
+func (a routedRangeAdapter) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (a routedRangeAdapter) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{}, errors.ErrUnsupported
+}
+func (a routedRangeAdapter) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	return a.rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func tryRoutedVerifiedRangeFallback(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, bool, error) {
+	if expectedSize <= 0 {
+		return "", false, nil
+	}
+	rvr, ok := b.(RoutedVerifiedRangeBackend)
+	if !ok {
+		return "", false, nil
+	}
+	var (
+		etag string
+		err  error
+	)
+	if requireETag {
+		etag, err = verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return rvr.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
+		})
+	} else {
+		etag, err = verifyExistingObjectWithRangeSHA256(ctx, b, routedRangeAdapter{rvr: rvr}, fullKey, expectedSize, expectedSHA, meta, false)
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return "", false, nil
+	}
+	if requireETag && errors.Is(err, errRangeValidatorUnavailable) {
+		if _, hasRGWE := b.(RoutedGetWithETagBackend); hasRGWE {
+			fullETag, fullErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
+			if fullErr == nil && isStrongETag(normalizeETag(fullETag)) {
+				return fullETag, true, nil
+			}
+			if fullErr != nil && !errors.Is(fullErr, errors.ErrUnsupported) {
+				return "", true, fullErr
+			}
+		}
+	}
+	return etag, true, err
+}
+
+func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	ctx = withPrimaryOnlyReads(ctx)
+	ctx = withRawNonIdentityEncoding(ctx, !requireETag)
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return "", err
+	}
+	if didUnwrap {
+		// Never trust Stat metadata that may have come from a failover mirror.
+		hasMeta = false
+		meta = ObjectMeta{}
+		b = primary
+	}
+	if hasMeta && meta.Size >= 0 && meta.Size != expectedSize {
+		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
+	}
+	if hb, ok := b.(*HTTPBackend); ok {
+		etag, err := hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
+		if err != nil {
+			return "", err
+		}
+		return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+	}
+	if fsb, ok := b.(*FSBackend); ok {
+		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		return etag, err
+	}
+	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
+		etag, _, spvErr := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
+		if spvErr == nil {
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(spvErr, errors.ErrUnsupported) {
+			return "", spvErr
+		}
+	}
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
+		if streamErr == nil {
+			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			if err != nil {
+				return "", err
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return "", streamErr
+		}
+	}
+	if !hasMeta {
+		meta, err = b.Stat(ctx, fullKey)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			// After a conditional create conflict, fall through to a streaming
+			// or full read even if Stat returns ErrNotFound (e.g. HEAD returns
+			// 404 while GET serves the object). If GET also returns ErrNotFound,
+			// propagate it. When a self-verifying or built-in range backend
+			// lacks a routed full read, fall back to verified ranges.
+			etag, streamErr := verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+			if errors.Is(streamErr, errors.ErrUnsupported) && expectedSize > 0 {
+				if vr, hasVR := isVerifiedRangeBackendForVerify(b); hasVR {
+					return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag)
+				}
+				if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); handled {
+					return rETag, rErr
+				}
+			}
+			return etag, streamErr
+		}
+		if meta.Size >= 0 && meta.Size != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
+		}
+	}
+
+	vr, hasVR := isVerifiedRangeBackendForVerify(b)
+	if expectedSize > 0 && hasVR {
+		if rETag, rErr := verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag); !errors.Is(rErr, errors.ErrUnsupported) {
+			return rETag, rErr
+		}
+	}
+	if mb, ok := b.(*MemoryBackend); ok && expectedSize == 0 {
+		rc, readETag, streamErr := mb.OpenGetWithETag(ctx, fullKey)
+		if streamErr != nil {
+			return "", streamErr
+		}
+		return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+	}
+	if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
+		return rETag, rErr
+	}
+	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+}
+
+func isStrongETag(etag string) bool {
+	trimmed := normalizeETag(etag)
+	return trimmed != "" && trimmed != "*" && !isWeakETag(trimmed)
+}
+
+// verifyExistingRemoteObjectSHA256 verifies a range-backed object reference
+// (segment or column asset) via verifyExistingObjectSHA256Mode. When
+// requireETag is true (the original un-unwrapped serving backend implements
+// VerifiedRangeBackend), a strong nonempty ETag from the verifying read is
+// required, preventing an unpinned or weak RemoteObjectRef from letting a
+// later range reader accept a same-size replacement. Metadata archive
+// verification calls verifyExistingObjectSHA256Mode directly with
+// requireETag=false.
+func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
+	verifiedETag, err := verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, requireETag)
+	if err != nil {
+		return "", err
+	}
+	verifiedETag = normalizeETag(verifiedETag)
+	if requireETag && !isStrongETag(verifiedETag) {
+		return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a strong nonempty ETag from the verifying read (got %q): %w", fullKey, verifiedETag, ErrPreconditionFailed)
+	}
+	return verifiedETag, nil
+}
+
+// hashLocalFileOnly streams absPath directly into a SHA-256 hasher without
+// creating any temporary file (checking ctx cancellation between chunks). It
+// checks pre/post stat consistency against initialInfo, retrying once on
+// concurrent modification.
+func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileInfo) (size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+	opened, size, sha, info, stableRef, err := hashLocalFileOnlyKeepOpen(ctx, absPath, initialInfo)
+	if opened != nil {
+		_ = opened.Close()
+	}
+	return size, sha, info, stableRef, err
+}
+
+func hashLocalFileOnlyKeepOpen(ctx context.Context, absPath string, initialInfo fs.FileInfo) (srcFile *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, "", nil, false, err
+		}
+	}
 	info = initialInfo
 	for readAttempt := 0; readAttempt < 2; readAttempt++ {
 		if readAttempt > 0 {
@@ -108,13 +1131,13 @@ func hashLocalFileStreaming(absPath string, initialInfo fs.FileInfo) (f *os.File
 		}
 		openInfo, openStatErr := opened.Stat()
 		h := sha256.New()
-		n, copyErr := io.Copy(h, opened)
+		n, copyErr := io.Copy(h, newCtxReader(ctx, opened))
+		fdPostInfo, fdStatErr := opened.Stat()
 		if copyErr != nil {
 			_ = opened.Close()
 			return nil, 0, "", nil, false, copyErr
 		}
 		postInfo, statPostErr := os.Stat(absPath)
-		fdPostInfo, fdStatErr := opened.Stat()
 		isStable := openStatErr == nil &&
 			statPostErr == nil &&
 			fdStatErr == nil &&
@@ -128,15 +1151,102 @@ func hashLocalFileStreaming(absPath string, initialInfo fs.FileInfo) (f *os.File
 			os.SameFile(info, postInfo) &&
 			os.SameFile(info, fdPostInfo)
 		if isStable || readAttempt == 1 {
-			if _, seekErr := opened.Seek(0, io.SeekStart); seekErr != nil {
-				_ = opened.Close()
-				return nil, 0, "", nil, false, seekErr
-			}
 			return opened, n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
 		}
 		_ = opened.Close()
 	}
 	return nil, 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
+}
+
+func copyAndHashToTemp(ctx context.Context, r io.Reader, tempDir string) (tmp *os.File, cleanup func(), size int64, sha string, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, "", err
+		}
+	}
+	tmp, err = os.CreateTemp(tempDir, ".objstore-stage-*.tmp")
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
+	tmpPath := tmp.Name()
+	discardTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, r))
+	if copyErr != nil {
+		discardTmp()
+		return nil, nil, 0, "", copyErr
+	}
+	var once sync.Once
+	clean := func() {
+		once.Do(discardTmp)
+	}
+	return tmp, clean, n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// spoolImmutableCopy copies up to expectedSize bytes from absPath into an
+// immutable temporary file under tempDir (or os.TempDir() when empty) while
+// recomputing its SHA-256 digest (checking ctx cancellation between chunks).
+// It verifies the spooled prefix matches expectedSize and expectedSHA so
+// concurrent in-place mutations between the dedup hash pass and upload can
+// never commit mismatched bytes under the content-addressed key; if absPath
+// grew past expectedSize (append), staging still succeeds with stableRef=false
+// so the ref cannot be reused as a whole-file match. Callers must invoke
+// cleanup to close and remove the temp file.
+func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+	opened, openErr := os.Open(absPath)
+	if openErr != nil {
+		return nil, nil, nil, false, openErr
+	}
+	defer func() { _ = opened.Close() }()
+	return spoolImmutableCopyFromFile(ctx, opened, absPath, expectedSize, expectedSHA, initialInfo, tempDir)
+}
+
+func spoolImmutableCopyFromFile(ctx context.Context, opened *os.File, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+	info = initialInfo
+	if _, seekErr := opened.Seek(0, io.SeekStart); seekErr != nil {
+		return nil, nil, nil, false, seekErr
+	}
+	openInfo, openStatErr := opened.Stat()
+	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize), tempDir)
+	fdPostInfo, fdStatErr := opened.Stat()
+	if copyErr != nil {
+		return nil, nil, nil, false, copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
+		clean()
+		return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", absPath, expectedSize, n, ErrPreconditionFailed)
+	}
+	postInfo, statPostErr := os.Stat(absPath)
+	isStable := openStatErr == nil &&
+		statPostErr == nil &&
+		fdStatErr == nil &&
+		n == info.Size() &&
+		openInfo.Size() == info.Size() &&
+		fdPostInfo.Size() == info.Size() &&
+		postInfo.Size() == info.Size() &&
+		postInfo.ModTime().Equal(info.ModTime()) &&
+		fdPostInfo.ModTime().Equal(info.ModTime()) &&
+		os.SameFile(info, openInfo) &&
+		os.SameFile(info, postInfo) &&
+		os.SameFile(info, fdPostInfo)
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		clean()
+		return nil, nil, nil, false, seekErr
+	}
+	return tmp, clean, info, isStable, nil
 }
 
 // SnapshotManifest is the atomic manifest published for a quiesced TreeDB
@@ -179,9 +1289,17 @@ type PublishOptions struct {
 	VerifyPriorObjects bool
 	// Concurrency bounds the number of concurrent immutable segment and column
 	// asset uploads (and associated Stat probes) performed by
-	// StageIncrementalSnapshot. Defaults to DefaultPublishConcurrency (4) when
-	// <= 0, and is capped at 32. Setting Concurrency == 1 executes sequentially.
+	// StageIncrementalSnapshot. When <= 0, built-in concurrency-safe backends
+	// (*HTTPBackend, *FSBackend, *MemoryBackend, optionally wrapped by
+	// *FailoverBackend) default to DefaultPublishConcurrency (4), while
+	// unknown/custom backends default to 1 (serial). Setting Concurrency > 1
+	// explicitly opts a custom backend into parallel calls; values are capped
+	// at 32. Setting Concurrency == 1 executes sequentially.
 	Concurrency int
+	// TempDir optionally selects the scratch directory used when spooling
+	// immutable copies of local segment and column asset files for streaming
+	// upload. When empty, os.TempDir() is used.
+	TempDir string
 	// PartitionID optionally records the partition identifier for consensus-backed
 	// snapshots. Omitted from JSON when empty.
 	PartitionID string
@@ -217,6 +1335,13 @@ type OpenOptions struct {
 	// Range GET pass-through on remote segments and column assets while keeping
 	// local metadata (meta.tar.zst / split footers) hydrated.
 	DisableDataCache bool
+	// AllowRepeatedFullObjectVerify allows mounted remote readers to repeat
+	// full-object SHA-256 verification passes when an unpinned replica lacks a
+	// strong ETag and verified bytes cannot be retained locally (e.g.
+	// DisableDataCache is true or the object exceeds the verified spool budget).
+	// By default (false), subsequent uncached misses fail closed with
+	// errors.ErrUnsupported after one unretained full-object verification pass.
+	AllowRepeatedFullObjectVerify bool
 	// BlockSize overrides manifest.BlockSize when > 0.
 	BlockSize int64
 	// PrefetchBlocks configures sequential coalesced prefetching on misses.
@@ -246,6 +1371,7 @@ type RemoteHandle struct {
 	backend            Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 }
 
 // Close closes the underlying TreeDB instance and all remote readers.
@@ -305,6 +1431,34 @@ func (h *RemoteHandle) ColumnAssetReader(relPath string) (*CachedRangeReaderAt, 
 	return rd, ok
 }
 
+func remoteObjectRefMatches(a, b RemoteObjectRef) bool {
+	aKey, aErr := cleanObjectKey(a.ObjectKey)
+	bKey, bErr := cleanObjectKey(b.ObjectKey)
+	if aErr != nil || bErr != nil || aKey != bKey {
+		return false
+	}
+	return a.Bytes == b.Bytes &&
+		strings.EqualFold(strings.TrimSpace(a.SHA256), strings.TrimSpace(b.SHA256)) &&
+		normalizeETag(a.ETag) == normalizeETag(b.ETag)
+}
+
+func snapshotManifestContainsRef(m *SnapshotManifest, ref RemoteObjectRef) bool {
+	if m == nil {
+		return false
+	}
+	for _, seg := range m.RemoteSegments {
+		if remoteObjectRefMatches(seg, ref) {
+			return true
+		}
+	}
+	for _, asset := range m.RemoteColumnAssets {
+		if remoteObjectRefMatches(asset, ref) {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenRemoteAssetReader opens a CachedRangeReaderAt for ref using this handle's
 // backend, prefix, cache, and DisableDataCache configuration, registering it so
 // Stats, ResetStats, and Close include it.
@@ -312,7 +1466,11 @@ func (h *RemoteHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*CachedRangeR
 	if h == nil {
 		return nil, errors.New("objstore: RemoteHandle is nil")
 	}
-	rd, err := OpenRemoteAssetReader(h.backend, h.prefix, ref, h.readerOpts)
+	pinReplica := ""
+	if snapshotManifestContainsRef(h.Manifest, ref) {
+		pinReplica = h.manifestReplica
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.backend, h.prefix, ref, h.readerOpts, pinReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -346,6 +1504,7 @@ type RemoteBackendHandle struct {
 	storageBackend     Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 }
 
 // Close closes the underlying backend DB and all remote readers.
@@ -416,7 +1575,11 @@ func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*Cache
 	if h == nil {
 		return nil, errors.New("objstore: RemoteBackendHandle is nil")
 	}
-	rd, err := OpenRemoteAssetReader(h.storageBackend, h.prefix, ref, h.readerOpts)
+	pinReplica := ""
+	if snapshotManifestContainsRef(h.Manifest, ref) {
+		pinReplica = h.manifestReplica
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.storageBackend, h.prefix, ref, h.readerOpts, pinReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -438,6 +1601,10 @@ func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*Cache
 // using backend and opts, sharing the same DisableDataCache, telemetry, and
 // ETag/Content-Range verification path as mounted snapshot segments.
 func OpenRemoteAssetReader(backend Backend, prefix string, ref RemoteObjectRef, opts RangeReaderOptions) (*CachedRangeReaderAt, error) {
+	return openRemoteAssetReaderWithReplicaPin(backend, prefix, ref, opts, "")
+}
+
+func openRemoteAssetReaderWithReplicaPin(backend Backend, prefix string, ref RemoteObjectRef, opts RangeReaderOptions, initialPinReplica string) (*CachedRangeReaderAt, error) {
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
@@ -447,7 +1614,7 @@ func OpenRemoteAssetReader(backend Backend, prefix string, ref RemoteObjectRef, 
 	if opts.ETag == "" {
 		opts.ETag = ref.ETag
 	}
-	return NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, ref.ObjectKey), ref.SHA256, ref.Bytes, opts)
+	return newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, ref.ObjectKey), ref.SHA256, ref.Bytes, opts, initialPinReplica)
 }
 
 func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
@@ -666,6 +1833,27 @@ func verifyDBDirMatches(d *treedb.DB, localDir string) error {
 // new content-addressed segments/assets and snapshots/<snapID>/meta.tar.zst,
 // and returns the populated SnapshotManifest WITHOUT writing
 // snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+//
+// Pass *FailoverBackend directly for authoritative primary-only verification;
+// custom structs embedding *FailoverBackend cannot safely be unwrapped without
+// risking bypassing overridden key-routing methods.
+//
+// Inventory-backed retries (opts.Inventory != nil) never fall back to
+// buffered full reads (Get or GetWithETagRouted) for segments, column assets,
+// or meta.tar.zst because buffered reads cannot bound response allocation
+// before length checking. Custom wrappers used with inventory-backed retries
+// must provide one of:
+//   - RoutedStreamGetWithETagBackend (streaming bounded GET),
+//   - RoutedSinglePassVerifier (single-pass bounded SHA-256 verification), or
+//   - RoutedVerifiedRangeBackend / SelfVerifyingRangeBackend (with
+//     VerifiedRangeBackend) for nonempty objects.
+//
+// Built-in *HTTPBackend, *FSBackend, *MemoryBackend, and meter.WrapBackend
+// around them satisfy these bounded paths natively. A buffered ETag-aware read
+// (RoutedGetWithETagBackend) alone is insufficient for inventory-backed
+// retries, though it remains supported for non-inventory conditional-create
+// conflict verification on key-rewriting VerifiedRangeBackend wrappers so
+// strong ETags are preserved.
 func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -673,6 +1861,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = withPrimaryOnlyReads(ctx)
 	if strings.TrimSpace(localDir) == "" {
 		return nil, errors.New("objstore: localDir is empty")
 	}
@@ -700,10 +1889,33 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err != nil {
 		return nil, err
 	}
+	conflictRequireETag := primarySupportsVerifiedRangeThroughTransparent(backend) ||
+		primarySupportsVerifiedRangeThroughTransparent(authBackend)
+	requireRangeETag := expected != nil && conflictRequireETag
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
+	authCondStreamRouted, hasAuthCondStreamRouted := authBackend.(RoutedConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
-	useStream := (hasAuthCond && hasAuthCondStream) || (!hasAuthCond && hasAuthStream)
+	if hasAuthCondStreamRouted && !supportsConditionalStreamingPutThroughTransparent(authBackend) {
+		// Transparent wrappers such as meter.WrapBackend advertise
+		// RoutedConditionalStreamingPutBackend uniformly; inspect the inner
+		// backend before creating a spool temp file for byte-only backends.
+		authCondStreamRouted = nil
+		hasAuthCondStreamRouted = false
+	}
+	if hasAuthCondStream && !canUseUnroutedOptionalMethod(authBackend, condStreamPutBackendType) {
+		// An opaque wrapper embedding a backend that implements
+		// ConditionalStreamingPutBackend can inherit PutReaderIfAbsent while
+		// overriding PutIfAbsent for key routing; never stream through a
+		// promoted optional method.
+		authCondStream = nil
+		hasAuthCondStream = false
+	}
+	if hasAuthStream && !canUseUnroutedOptionalMethod(authBackend, streamPutBackendType) {
+		authStream = nil
+		hasAuthStream = false
+	}
+	useStream := (hasAuthCond && (hasAuthCondStreamRouted || hasAuthCondStream)) || (!hasAuthCond && hasAuthStream)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
 	if err != nil {
 		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
@@ -912,6 +2124,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		metaBytes = metaBuf.Bytes()
 		break
 	}
+	if expected != nil && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
+		if !supportsInventoryBoundedVerifyThroughTransparent(backend) && !supportsInventoryBoundedVerifyThroughTransparent(authBackend) {
+			return nil, fmt.Errorf("objstore: inventory-backed staging requires a bounded streaming or verified range verifier: %w", errors.ErrUnsupported)
+		}
+		if isFailoverThroughTransparent(backend) || hasPrimarySupportsVerifiedRangeThroughTransparent(backend) {
+			if !primarySupportsVerifiedRangeThroughTransparent(backend) {
+				return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
+			}
+		}
+	}
 	metaSHA := sha256HexBytes(metaBytes)
 
 	nowUTC := time.Now().UTC()
@@ -938,6 +2160,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := workCtx.Err(); err != nil {
 			return RemoteObjectRef{}, err
 		}
+		if expected != nil {
+			workCtx = withInventoryBoundedVerify(workCtx, true)
+		}
 		// Stat AFTER meta.tar.zst capture so any append-only growth
 		// referenced by the captured metadata is guaranteed to be reflected
 		// in info.Size() and info.ModTime().
@@ -955,7 +2180,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
 				meta, statErr := authBackend.Stat(workCtx, fullPrevKey)
 				if statErr == nil && meta.Size == prevRef.Bytes {
-					prevRef.ETag = meta.ETag
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, verifyErr
+						}
+						prevRef.ETag = verifiedETag
+					} else {
+						prevRef.ETag = meta.ETag
+					}
 				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
 				} else {
@@ -968,11 +2201,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		}
 
 		if useStream {
-			f, size, sha, stableInfo, stableRef, openErr := hashLocalFileStreaming(wf.absPath, info)
-			if openErr != nil {
-				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, openErr)
+			srcFile, size, sha, stableInfo, stableRef, hashErr := hashLocalFileOnlyKeepOpen(workCtx, wf.absPath, info)
+			if hashErr != nil {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, hashErr)
 			}
-			defer func() { _ = f.Close() }()
+			defer func() {
+				if srcFile != nil {
+					_ = srcFile.Close()
+				}
+			}()
 			if err := checkExpected(wf.relSlash, size, sha); err != nil {
 				return RemoteObjectRef{}, err
 			}
@@ -980,49 +2217,209 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
 			fullKey := joinPrefixKey(prefix, objRelKey)
 
-			// Content-addressed + size deduplication: skip upload when already present.
-			var etag string
-			meta, statErr := authBackend.Stat(workCtx, fullKey)
-			if statErr == nil && expected != nil {
-				existing, getErr := authBackend.Get(workCtx, fullKey)
-				if getErr != nil {
-					return RemoteObjectRef{}, getErr
-				}
-				if int64(len(existing)) != size || !strings.EqualFold(sha256HexBytes(existing), sha) {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
-				}
-				etag = meta.ETag
-			} else if statErr == nil && meta.Size == size {
-				etag = meta.ETag
-			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
-				return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
-			} else if hasAuthCond {
-				putETag, putErr := authCondStream.PutReaderIfAbsent(workCtx, fullKey, f, size, "application/octet-stream")
-				if putErr == nil {
-					etag = putETag
-				} else if errors.Is(putErr, ErrPreconditionFailed) {
-					existing, getErr := authBackend.Get(workCtx, fullKey)
-					if getErr != nil {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
+			// Content-addressed + size deduplication: skip spooling and upload when already present.
+			// For inventory-backed single-pass verifiers (*FSBackend or opt-in
+			// RoutedSinglePassVerifier), verify directly before calling Stat so
+			// dedup hits are hashed once and size mismatches read zero bytes.
+			var (
+				etag            string
+				needUpload      bool
+				alreadyVerified bool
+			)
+			if expected != nil {
+				var (
+					vETag string
+					vErr  error
+					tried bool
+				)
+				if fsb, ok := authBackend.(*FSBackend); ok {
+					tried = true
+					vETag, _, vErr = fsb.VerifyObjectSHA256(workCtx, fullKey, size, sha)
+				} else if rspv, ok := authBackend.(RoutedSinglePassVerifier); ok {
+					vETag, _, vErr = rspv.VerifyObjectSHA256Routed(workCtx, fullKey, size, sha)
+					if !errors.Is(vErr, errors.ErrUnsupported) {
+						tried = true
 					}
-					if int64(len(existing)) != size || !strings.EqualFold(sha256HexBytes(existing), sha) {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+				}
+				if tried {
+					if vErr == nil {
+						vETag, vErr = retryVerifiedRangeIfMissingStrongETag(workCtx, authBackend, fullKey, size, sha, vETag, requireRangeETag)
+						if vErr != nil {
+							return RemoteObjectRef{}, vErr
+						}
+						vETag = normalizeETag(vETag)
+						if requireRangeETag && !isStrongETag(vETag) {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: verified staging for range-backed object %q requires a strong nonempty ETag from the verifying read (got %q): %w", fullKey, vETag, ErrPreconditionFailed)
+						}
+						etag = vETag
+						alreadyVerified = true
+					} else if errors.Is(vErr, ErrNotFound) {
+						needUpload = true
+					} else if !errors.Is(vErr, ErrPreconditionFailed) &&
+						!errors.Is(vErr, ErrRemoteSnapshotStale) &&
+						!errors.Is(vErr, context.Canceled) &&
+						!errors.Is(vErr, context.DeadlineExceeded) &&
+						workCtx.Err() == nil {
+						// Some endpoints return a non-404 error on GET (e.g. 403)
+						// while HEAD reports 404 and conditional PUT succeeds.
+						// Fall back to Stat strictly for existence probing; if Stat
+						// does not report ErrNotFound, preserve the original error.
+						if _, statErr := authBackend.Stat(workCtx, fullKey); errors.Is(statErr, ErrNotFound) {
+							needUpload = true
+						} else {
+							return RemoteObjectRef{}, vErr
+						}
+					} else {
+						return RemoteObjectRef{}, vErr
 					}
-					if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
-						etag = postMeta.ETag
+				}
+			}
+			if !alreadyVerified && !needUpload {
+				meta, statErr := authBackend.Stat(workCtx, fullKey)
+				if statErr == nil && expected != nil {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, requireRangeETag)
+					if verifyErr != nil {
+						return RemoteObjectRef{}, verifyErr
+					}
+					etag = verifiedETag
+					alreadyVerified = true
+				} else if statErr == nil && meta.Size == size {
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, false)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, verifyErr
+						}
+						// Non-inventory dedup accepts an exact size + SHA-256
+						// match even when the backend omits ETags (subsequent
+						// unpinned reads rely on retained verified bytes or
+						// AllowRepeatedFullObjectVerify).
+						etag = verifiedETag
+					} else {
+						etag = meta.ETag
+					}
+					alreadyVerified = true
+				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+				} else {
+					needUpload = true
+				}
+			}
+			if needUpload {
+				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopyFromFile(workCtx, srcFile, wf.absPath, size, sha, stableInfo, opts.TempDir)
+				_ = srcFile.Close()
+				srcFile = nil
+				if spoolErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: spool remote object %q: %w", wf.relSlash, spoolErr)
+				}
+				defer cleanup()
+				stableInfo = spoolInfo
+				stableRef = stableRef && spoolStable
+				uploadCtx := withPrecomputedSHA256(workCtx, f, 0, size, sha)
+
+				if hasAuthCond {
+					runCondStream := func(fn func(context.Context, string, io.Reader, int64, string) (string, error)) (string, error) {
+						var (
+							etag string
+							err  error
+						)
+						for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
+							if attempt > 0 {
+								if err := sleepConditionalConflictBackoff(workCtx, attempt-1); err != nil {
+									return "", err
+								}
+								if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+									return "", fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
+								}
+							}
+							etag, err = fn(uploadCtx, fullKey, f, size, "application/octet-stream")
+							if err == nil || !errors.Is(err, ErrConditionalRequestConflict) {
+								break
+							}
+						}
+						return etag, err
+					}
+					var (
+						putETag string
+						putErr  error
+					)
+					if hasAuthCondStreamRouted {
+						putETag, putErr = runCondStream(authCondStreamRouted.PutReaderIfAbsentRouted)
+						if errors.Is(putErr, errors.ErrUnsupported) && hasAuthCondStream {
+							if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
+							}
+							putETag, putErr = runCondStream(authCondStream.PutReaderIfAbsent)
+						}
+					} else {
+						putETag, putErr = runCondStream(authCondStream.PutReaderIfAbsent)
+					}
+					if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
+						putETag = normalizeETag(putETag)
+						missingETag := errors.Is(putErr, ErrConditionalPutMissingETag)
+						if missingETag || (expected != nil && requireRangeETag && !isStrongETag(putETag)) {
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
+							if verifyErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+							}
+							etag = verifiedETag
+						} else {
+							etag = putETag
+						}
+					} else if errors.Is(putErr, errors.ErrUnsupported) {
+						if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
+						}
+						raw, readErr := readAllWithSizeHint(newCtxReader(workCtx, f), size)
+						if readErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: read staged object %q: %w", fullKey, readErr)
+						}
+						fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
+						if fbErr == nil || errors.Is(fbErr, ErrConditionalPutMissingETag) {
+							fbETag = normalizeETag(fbETag)
+							missingETag := errors.Is(fbErr, ErrConditionalPutMissingETag)
+							if missingETag || (expected != nil && requireRangeETag && !isStrongETag(fbETag)) {
+								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
+								if verifyErr != nil {
+									return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+								}
+								etag = verifiedETag
+							} else {
+								etag = fbETag
+							}
+						} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
+							if verifyErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
+							}
+							etag = verifiedETag
+						} else {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, fbErr)
+						}
+					} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
+						}
+						etag = verifiedETag
+					} else {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 					}
 				} else {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
-				}
-			} else {
-				putETag, putErr := authStream.PutReader(workCtx, fullKey, f, size, "application/octet-stream")
-				if putErr != nil {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
-				}
-				if putETag != "" {
-					etag = putETag
-				} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
-					etag = postMeta.ETag
+					putETag, putErr := authStream.PutReader(uploadCtx, fullKey, f, size, "application/octet-stream")
+					if putErr != nil {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
+					}
+					if expected != nil && requireRangeETag {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q: %w", fullKey, verifyErr)
+						}
+						etag = verifiedETag
+					} else if putETag != "" {
+						etag = putETag
+					} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+						etag = postMeta.ETag
+					}
 				}
 			}
 
@@ -1054,7 +2451,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
 				}
 			}
-			raw, err = os.ReadFile(wf.absPath)
+			raw, err = readFileWithCtx(workCtx, wf.absPath)
 			if err != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
 			}
@@ -1080,33 +2477,46 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		var etag string
 		meta, statErr := authBackend.Stat(workCtx, fullKey)
 		if statErr == nil && expected != nil {
-			existing, getErr := authBackend.Get(workCtx, fullKey)
-			if getErr != nil {
-				return RemoteObjectRef{}, getErr
+			verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, requireRangeETag)
+			if verifyErr != nil {
+				return RemoteObjectRef{}, verifyErr
 			}
-			if !bytes.Equal(existing, raw) {
-				return RemoteObjectRef{}, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
-			}
-			etag = meta.ETag
+			etag = verifiedETag
 		} else if statErr == nil && meta.Size == int64(len(raw)) {
-			etag = meta.ETag
+			if conflictRequireETag && !isStrongETag(meta.ETag) {
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, false)
+				if verifyErr != nil {
+					return RemoteObjectRef{}, verifyErr
+				}
+				// Non-inventory dedup accepts an exact size + SHA-256 match
+				// even when the backend omits ETags (subsequent unpinned reads
+				// rely on retained verified bytes or AllowRepeatedFullObjectVerify).
+				etag = verifiedETag
+			} else {
+				etag = meta.ETag
+			}
 		} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 			return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
 		} else if hasAuthCond {
-			putETag, putErr := authCond.PutIfAbsent(workCtx, fullKey, raw, "application/octet-stream")
-			if putErr == nil {
-				etag = putETag
-			} else if errors.Is(putErr, ErrPreconditionFailed) {
-				existing, getErr := authBackend.Get(workCtx, fullKey)
-				if getErr != nil {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
+			putETag, putErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
+			if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
+				putETag = normalizeETag(putETag)
+				missingETag := errors.Is(putErr, ErrConditionalPutMissingETag)
+				if missingETag || (expected != nil && requireRangeETag && !isStrongETag(putETag)) {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, conflictRequireETag)
+					if verifyErr != nil {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+					}
+					etag = verifiedETag
+				} else {
+					etag = putETag
 				}
-				if !bytes.Equal(existing, raw) {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, conflictRequireETag)
+				if verifyErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 				}
-				if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
-					etag = postMeta.ETag
-				}
+				etag = verifiedETag
 			} else {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 			}
@@ -1114,7 +2524,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if err := authBackend.Put(workCtx, fullKey, raw, "application/octet-stream"); err != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
 			}
-			if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+			if expected != nil && requireRangeETag {
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, true)
+				if verifyErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q: %w", fullKey, verifyErr)
+				}
+				etag = verifiedETag
+			} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
 				etag = postMeta.ETag
 			}
 		}
@@ -1153,13 +2569,21 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 
 	if len(jobs) > 0 {
-		workers := publishConcurrency(opts)
+		runUploadOneRecovered := func(workCtx context.Context, job uploadJob) (ref RemoteObjectRef, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("objstore: upload worker panic: %v", r)
+				}
+			}()
+			return uploadOne(workCtx, job.wf, job.prevRef, job.hasPrev)
+		}
+		workers := publishConcurrency(opts, authBackend)
 		if workers > len(jobs) {
 			workers = len(jobs)
 		}
 		if workers == 1 {
 			for _, job := range jobs {
-				ref, err := uploadOne(ctx, job.wf, job.prevRef, job.hasPrev)
+				ref, err := runUploadOneRecovered(ctx, job)
 				if err != nil {
 					return nil, err
 				}
@@ -1197,7 +2621,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							return
 						}
 						job := jobs[j]
-						ref, err := uploadOne(workCtx, job.wf, job.prevRef, job.hasPrev)
+						ref, err := runUploadOneRecovered(workCtx, job)
 						if err != nil {
 							setErr(err)
 							return
@@ -1263,7 +2687,19 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					if meta.Size != prevRef.Bytes {
 						return nil, fmt.Errorf("objstore: hybrid remote %s %q size mismatch: got %d want %d", kind, fullPrevKey, meta.Size, prevRef.Bytes)
 					}
-					prevRef.ETag = meta.ETag
+					if conflictRequireETag && !isStrongETag(meta.ETag) {
+						verifyCtx := ctx
+						if expected != nil {
+							verifyCtx = withInventoryBoundedVerify(ctx, true)
+						}
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(verifyCtx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
+						if verifyErr != nil {
+							return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, verifyErr)
+						}
+						prevRef.ETag = verifiedETag
+					} else {
+						prevRef.ETag = meta.ETag
+					}
 				}
 				localRefs = append(localRefs, prevRef)
 			}
@@ -1282,28 +2718,25 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
+	metaVerifyCtx := ctx
+	if expected != nil {
+		metaVerifyCtx = withInventoryBoundedVerify(ctx, true)
+	}
 	if hasAuthCond {
-		if _, putErr := authCond.PutIfAbsent(ctx, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
-			if !errors.Is(putErr, ErrPreconditionFailed) {
+		if _, putErr := putIfAbsentWithConflictRetry(ctx, authCond, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
+			isConflict := errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict)
+			if !isConflict && !errors.Is(putErr, ErrConditionalPutMissingETag) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			existing, getErr := authBackend.Get(ctx, metaFullKey)
-			if getErr != nil {
-				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, getErr)
-			}
-			if !bytes.Equal(existing, metaBytes) {
-				return nil, fmt.Errorf("objstore: metadata archive %q already exists with different content: %w", metaFullKey, ErrPreconditionFailed)
+			if _, verifyErr := verifyExistingObjectSHA256Mode(metaVerifyCtx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false, false); verifyErr != nil {
+				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, verifyErr)
 			}
 		}
 	} else {
-		_, statErr := authBackend.Stat(ctx, metaFullKey)
+		meta, statErr := authBackend.Stat(ctx, metaFullKey)
 		if statErr == nil {
-			existing, getErr := authBackend.Get(ctx, metaFullKey)
-			if getErr != nil {
-				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, getErr)
-			}
-			if !bytes.Equal(existing, metaBytes) {
-				return nil, fmt.Errorf("objstore: metadata archive %q already exists with different content: %w", metaFullKey, ErrPreconditionFailed)
+			if _, verifyErr := verifyExistingObjectSHA256Mode(metaVerifyCtx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true, false); verifyErr != nil {
+				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, verifyErr)
 			}
 		} else if !errors.Is(statErr, ErrNotFound) {
 			return nil, fmt.Errorf("objstore: stat metadata archive %q: %w", metaFullKey, statErr)
@@ -1491,6 +2924,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	if backend == nil {
 		return "", errors.New("objstore: backend is nil")
 	}
+	ctx = withPrimaryOnlyReads(ctx)
 	if err := validateManifest(manifest); err != nil {
 		return "", err
 	}
@@ -1511,6 +2945,15 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		authAny = unwrapped
 	}
+	authBackend, _ := authAny.(Backend)
+	authGWE, hasAuthGWE := authAny.(GetWithETagBackend)
+	if hasAuthGWE && !canUseUnroutedFallbackGetter(authGWE) {
+		// Never call a GetWithETag method promoted from an embedded Backend,
+		// which may bypass an opaque wrapper's key routing.
+		authGWE = nil
+		hasAuthGWE = false
+	}
+	_ = hasAuthGWE
 	if _, ok := authAny.(ConditionalBackend); !ok {
 		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
@@ -1535,22 +2978,34 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 				return "", fmt.Errorf("objstore: check existing pointer manifest %q: %w", pointerKey, getErr)
 			}
 		}
-		if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
-			if !errors.Is(err, ErrPreconditionFailed) {
+		if _, err := putIfAbsentWithConflictRetry(ctx, backend, versionedKey, versionedJSON, "application/json"); err != nil {
+			missingETag := errors.Is(err, ErrConditionalPutMissingETag)
+			if (!errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionalRequestConflict)) && !missingETag {
 				return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 			}
 			if !hasGetter {
-				return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
-			}
-			existing, getErr := getter.Get(ctx, versionedKey)
-			if getErr != nil {
-				return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
-			}
-			if !bytes.Equal(existing, versionedJSON) {
-				return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+				if !missingETag {
+					return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
+				}
+			} else {
+				existing, getErr := getter.Get(ctx, versionedKey)
+				if getErr != nil {
+					return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
+				}
+				if !bytes.Equal(existing, versionedJSON) {
+					return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+				}
 			}
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
+		if errors.Is(err, ErrConditionalPutMissingETag) {
+			var recErr error
+			newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, versionedJSON)
+			if recErr != nil {
+				return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
+			}
+			return newETag, nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -1565,10 +3020,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		curETag string
 		getErr  error
 	)
-	if gwe, ok := authAny.(GetWithETagBackend); ok {
-		curRaw, curETag, getErr = gwe.GetWithETag(ctx, pointerKey)
-	} else {
+	curRaw, curETag, getErr = readAuthoritativeBytesWithETag(ctx, authBackend, authGWE, pointerKey, -1)
+	if errors.Is(getErr, errors.ErrUnsupported) {
 		curRaw, getErr = getter.Get(ctx, pointerKey)
+		curETag = ""
 	}
 	if getErr != nil {
 		if errors.Is(getErr, ErrNotFound) {
@@ -1616,6 +3071,14 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		// Commit pointerKey directly via PutIfMatch without calling
 		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
+		if errors.Is(err, ErrConditionalPutMissingETag) {
+			var recErr error
+			newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
+			if recErr != nil {
+				return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
+			}
+			return newETag, nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -1663,6 +3126,14 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	}
 
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
+	if errors.Is(err, ErrConditionalPutMissingETag) {
+		pubFenceETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, fencedCurJSON)
+		if err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			cleanupCommittedLease(cleanupCtx, backend, authBackend, authGWE, pointerKey, fencedCurJSON, unfencedCurJSON)
+			cancel()
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
 	}
@@ -1678,7 +3149,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if _, relErr := backend.PutIfMatch(releaseCtx, pointerKey, unfencedCurJSON, "application/json", pubFenceETag); relErr != nil && retErr == nil {
+		if _, relErr := backend.PutIfMatch(releaseCtx, pointerKey, unfencedCurJSON, "application/json", pubFenceETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
 			retErr = fmt.Errorf("objstore: release publish lease on %q: %w", pointerKey, relErr)
 		}
 	}()
@@ -1688,8 +3159,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	}
 	putCtx, putCancel := context.WithDeadline(ctx, pubLeaseExpires)
 	defer putCancel()
-	if _, err := backend.PutIfAbsent(putCtx, versionedKey, versionedJSON, "application/json"); err != nil {
-		if !errors.Is(err, ErrPreconditionFailed) {
+	if _, err := putIfAbsentWithConflictRetry(putCtx, backend, versionedKey, versionedJSON, "application/json"); err != nil {
+		if (!errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionalRequestConflict)) && !errors.Is(err, ErrConditionalPutMissingETag) {
 			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 		}
 		existing, getErr := getter.Get(putCtx, versionedKey)
@@ -1705,11 +3176,372 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		return "", fmt.Errorf("objstore: publish lease %q expired at %s before committing %q: %w", pubLeaseID, pubLeaseExpires.Format(time.RFC3339Nano), pointerKey, ErrPreconditionFailed)
 	}
 	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
+	if errors.Is(err, ErrConditionalPutMissingETag) {
+		committed = true
+		var recErr error
+		newETag, recErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
+		if recErr != nil {
+			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w: recover committed pointer ETag: %w", pointerKey, ErrConditionalPutMissingETag, recErr)
+		}
+		return newETag, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 	}
 	committed = true
 	return newETag, nil
+}
+
+// cleanupCommittedLease performs a bounded detached release of a lease whose
+// acquiring CAS committed without returning an ETag when ETag recovery failed.
+// It verifies exact fenced bytes and a strong ETag before issuing the unfenced
+// CAS write.
+func cleanupCommittedLease(cleanupCtx context.Context, cb ConditionalBackend, authBackend Backend, authGWE GetWithETagBackend, key string, fencedJSON, unfencedJSON []byte) {
+	fenceETag, recErr := recoverCommittedPointerETagWithGetter(cleanupCtx, authBackend, authGWE, key, fencedJSON)
+	if recErr != nil {
+		return
+	}
+	_, _ = cb.PutIfMatch(cleanupCtx, key, unfencedJSON, "application/json", fenceETag)
+}
+
+var (
+	getWithETagBackendType   = reflect.TypeOf((*GetWithETagBackend)(nil)).Elem()
+	streamPutBackendType     = reflect.TypeOf((*StreamingPutBackend)(nil)).Elem()
+	condStreamPutBackendType = reflect.TypeOf((*ConditionalStreamingPutBackend)(nil)).Elem()
+	verifiedRangeBackendType = reflect.TypeOf((*VerifiedRangeBackend)(nil)).Elem()
+)
+
+// canUseUnroutedOptionalMethod reports whether the optional method set
+// identified by ifaceType is safe to call directly on b without bypassing an
+// opaque wrapper's overridden base key routing. It unwraps explicit
+// transparent wrappers (such as meter.WrapBackend), allows built-in concrete
+// backends, and otherwise returns false only when b anonymously embeds a field
+// (directly or through nested anonymous structs) that implements ifaceType.
+// Embedding base Backend alone cannot promote optional methods, so wrappers
+// embedding base Backend and implementing ifaceType explicitly are allowed.
+// Wrappers that embed a backend implementing ifaceType must opt into the
+// corresponding explicit Routed* interface (or UnwrapTransparentBackend) even
+// if they override the unrouted method, because Go reflection provides no
+// spec-guaranteed way to distinguish explicit overrides from promoted methods.
+func canUseUnroutedOptionalMethod(b Backend, ifaceType reflect.Type) bool {
+	if b == nil {
+		return false
+	}
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if t, isTransparent := cur.(interface{ UnwrapTransparentBackend() Backend }); isTransparent {
+			next := t.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			cur = next
+			continue
+		}
+		break
+	}
+	if _, stillTransparent := cur.(interface{ UnwrapTransparentBackend() Backend }); stillTransparent {
+		return false
+	}
+	switch cur.(type) {
+	case *HTTPBackend, *FSBackend, *MemoryBackend, *FailoverBackend:
+		return true
+	}
+	v := reflect.ValueOf(cur)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return false
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return true
+	}
+	return !hasEmbeddedMethod(v.Type(), ifaceType, nil)
+}
+
+// supportsInventoryBoundedVerifyThroughTransparent reports whether b (after
+// unwrapping any transparent forwarding wrappers such as meter.WrapBackend or
+// authoritative failover primaries, without unwrapping opaque key-routing
+// wrappers) exposes a routing-safe bounded verification capability accepted by
+// verifyExistingObjectSHA256Mode.
+func supportsInventoryBoundedVerifyThroughTransparent(b Backend) bool {
+	return supportsInventoryBoundedVerifyWithSeen(b, nil, 0)
+}
+
+func supportsInventoryBoundedVerifyWithSeen(b Backend, seenFailover map[*FailoverBackend]struct{}, transparentDepth int) bool {
+	if b == nil {
+		return false
+	}
+	if fb, ok := b.(*FailoverBackend); ok {
+		if fb == nil || fb.primary == nil {
+			return false
+		}
+		if seenFailover == nil {
+			seenFailover = make(map[*FailoverBackend]struct{})
+		}
+		if _, dup := seenFailover[fb]; dup {
+			return false
+		}
+		seenFailover[fb] = struct{}{}
+		return supportsInventoryBoundedVerifyWithSeen(fb.primary, seenFailover, 0)
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
+	if uw, ok := b.(transparentBackendUnwrapper); ok {
+		if transparentDepth >= maxBackendUnwrapDepth {
+			return false
+		}
+		if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			next := uw.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			return supportsInventoryBoundedVerifyWithSeen(next, seenFailover, transparentDepth+1)
+		}
+		if leafSupportsInventoryBoundedVerify(b) {
+			return true
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		return supportsInventoryBoundedVerifyWithSeen(next, seenFailover, transparentDepth+1)
+	}
+	if leafSupportsInventoryBoundedVerify(b) {
+		return true
+	}
+	if fb := embeddedFailoverBackend(b); fb != nil {
+		return supportsInventoryBoundedVerifyWithSeen(fb, seenFailover, 0)
+	}
+	return false
+}
+
+func leafSupportsInventoryBoundedVerify(b Backend) bool {
+	switch b.(type) {
+	case *HTTPBackend, *FSBackend, *MemoryBackend:
+		return true
+	}
+	if _, ok := b.(RoutedSinglePassVerifier); ok {
+		return true
+	}
+	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		return true
+	}
+	if _, ok := b.(RoutedVerifiedRangeBackend); ok {
+		return true
+	}
+	if _, ok := isVerifiedRangeBackendForVerify(b); ok {
+		return true
+	}
+	return false
+}
+
+func supportsConditionalStreamingPutThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			break
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		cur = next
+	}
+	if _, stillTransparent := cur.(transparentBackendUnwrapper); stillTransparent {
+		return false
+	}
+	if _, ok := cur.(RoutedConditionalStreamingPutBackend); ok {
+		return true
+	}
+	if _, ok := cur.(ConditionalStreamingPutBackend); ok && canUseUnroutedOptionalMethod(cur, condStreamPutBackendType) {
+		return true
+	}
+	return false
+}
+
+func canUseUnroutedFallbackGetter(g GetWithETagBackend) bool {
+	if g == nil {
+		return false
+	}
+	if b, ok := g.(Backend); ok {
+		return canUseUnroutedOptionalMethod(b, getWithETagBackendType)
+	}
+	return true
+}
+
+func hasEmbeddedMethod(t reflect.Type, ifaceType reflect.Type, seen map[reflect.Type]struct{}) bool {
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[reflect.Type]struct{})
+	}
+	if _, dup := seen[t]; dup {
+		return false
+	}
+	seen[t] = struct{}{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		ft := f.Type
+		if ft.Implements(ifaceType) || reflect.PointerTo(ft).Implements(ifaceType) {
+			return true
+		}
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct && hasEmbeddedMethod(ft, ifaceType, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// canReadAuthoritativeWithETag reports whether b supports a route-safe
+// authoritative bytes+ETag read.
+func canReadAuthoritativeWithETag(b Backend) bool {
+	if b == nil {
+		return false
+	}
+	if _, ok := b.(RoutedGetWithETagBackend); ok {
+		return true
+	}
+	if _, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		return true
+	}
+	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
+		_, ok := b.(GetWithETagBackend)
+		return ok
+	}
+	return false
+}
+
+// readAuthoritativeBytesWithETag reads bytes and ETag from the authoritative
+// primary backend while keeping opaque wrappers on their explicit routed
+// methods. When maxBytes >= 0, bounded streaming reads are preferred over
+// buffered reads and stop at maxBytes+1 bytes.
+func readAuthoritativeBytesWithETag(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, maxBytes int64) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	ctx = withPrimaryOnlyReads(ctx)
+	readStream := func(rc io.ReadCloser) ([]byte, error) {
+		defer func() { _ = rc.Close() }()
+		if maxBytes >= 0 {
+			return readAllWithSizeHint(io.LimitReader(newCtxReader(ctx, rc), maxBytes+1), maxBytes)
+		}
+		return io.ReadAll(newCtxReader(ctx, rc))
+	}
+	if b == nil {
+		if canUseUnroutedFallbackGetter(fallbackGetter) {
+			return fallbackGetter.GetWithETag(ctx, key)
+		}
+		return nil, "", errors.ErrUnsupported
+	}
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return nil, "", err
+	}
+	if didUnwrap {
+		b = primary
+	}
+	tryStream := func() ([]byte, string, bool, error) {
+		if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+			rc, etag, streamErr := rs.OpenGetWithETagRouted(ctx, key)
+			if streamErr == nil {
+				data, readErr := readStream(rc)
+				return data, etag, true, readErr
+			}
+			if !errors.Is(streamErr, errors.ErrUnsupported) {
+				return nil, "", true, streamErr
+			}
+		}
+		if hb, ok := b.(*HTTPBackend); ok && maxBytes >= 0 {
+			rc, etag, streamErr := hb.OpenGetWithETag(ctx, key)
+			if streamErr != nil {
+				return nil, "", true, streamErr
+			}
+			data, readErr := readStream(rc)
+			return data, etag, true, readErr
+		}
+		return nil, "", false, nil
+	}
+	tryBuffered := func() ([]byte, string, bool, error) {
+		if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+			data, etag, readErr := rgwe.GetWithETagRouted(ctx, key)
+			if !errors.Is(readErr, errors.ErrUnsupported) {
+				return data, etag, true, readErr
+			}
+		}
+		return nil, "", false, nil
+	}
+	if maxBytes >= 0 {
+		if data, etag, handled, readErr := tryStream(); handled {
+			return data, etag, readErr
+		}
+		if data, etag, handled, readErr := tryBuffered(); handled {
+			return data, etag, readErr
+		}
+	} else {
+		if data, etag, handled, readErr := tryBuffered(); handled {
+			return data, etag, readErr
+		}
+		if data, etag, handled, readErr := tryStream(); handled {
+			return data, etag, readErr
+		}
+	}
+	if canUseUnroutedOptionalMethod(b, getWithETagBackendType) {
+		if gwe, ok := b.(GetWithETagBackend); ok {
+			return gwe.GetWithETag(ctx, key)
+		}
+	}
+	if canUseUnroutedFallbackGetter(fallbackGetter) {
+		return fallbackGetter.GetWithETag(ctx, key)
+	}
+	return nil, "", errors.ErrUnsupported
+}
+
+// recoverCommittedPointerETagWithGetter recovers a strong ETag after a
+// conditional PUT committed (2xx) without returning an ETag header. It always
+// reads from the authoritative primary backend (never a failover mirror),
+// verifies exact byte equality against expectedBytes, and requires a strong
+// ETag. When b lacks a built-in or routed ETag-bearing read interface,
+// fallbackGetter (if route-safe) is used.
+func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, expectedBytes []byte) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	got, etag, readErr := readAuthoritativeBytesWithETag(ctx, b, fallbackGetter, key, int64(len(expectedBytes)))
+	if readErr != nil {
+		if errors.Is(readErr, errors.ErrUnsupported) {
+			return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)
+		}
+		return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, readErr)
+	}
+	if !bytes.Equal(got, expectedBytes) {
+		return "", fmt.Errorf("objstore: committed object %q changed before ETag recovery: %w", key, ErrPreconditionFailed)
+	}
+	etag = normalizeETag(etag)
+	if !isStrongETag(etag) {
+		return "", fmt.Errorf("objstore: recover ETag for %q returned non-strong ETag %q: %w", key, etag, ErrConditionalPutMissingETag)
+	}
+	return etag, nil
 }
 
 func validateManifest(m *SnapshotManifest) error {
@@ -2182,6 +4014,7 @@ type preparedRemoteOpen struct {
 	backend            Backend
 	prefix             string
 	readerOpts         RangeReaderOptions
+	manifestReplica    string
 	dbOpts             treedb.Options
 }
 
@@ -2220,7 +4053,8 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		manifestRelKey = DefaultManifestFileName
 	}
 	manifestFullKey := joinPrefixKey(prefix, manifestRelKey)
-	manifestRaw, err := backend.Get(ctx, manifestFullKey)
+	manifestRec := &replicaPathRecorder{}
+	manifestRaw, err := backend.Get(withReplicaPathRecorder(ctx, manifestRec), manifestFullKey)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
 	}
@@ -2370,12 +4204,13 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	baseReaderOpts := RangeReaderOptions{
-		BlockSize:           blockSize,
-		PrefetchBlocks:      opts.PrefetchBlocks,
-		PrefetchConcurrency: opts.PrefetchConcurrency,
-		RAMCache:            ramCache,
-		DiskCache:           diskCache,
-		DisableDataCache:    opts.DisableDataCache,
+		BlockSize:                     blockSize,
+		PrefetchBlocks:                opts.PrefetchBlocks,
+		PrefetchConcurrency:           opts.PrefetchConcurrency,
+		RAMCache:                      ramCache,
+		DiskCache:                     diskCache,
+		DisableDataCache:              opts.DisableDataCache,
+		AllowRepeatedFullObjectVerify: opts.AllowRepeatedFullObjectVerify,
 	}
 
 	readers := make([]*CachedRangeReaderAt, 0, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))
@@ -2394,7 +4229,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	for _, seg := range manifest.RemoteSegments {
 		segOpts := baseReaderOpts
 		segOpts.ETag = seg.ETag
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, segOpts)
+		rd, err := newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, segOpts, manifestRec.path)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for segment %q: %w", seg.Path, err)
@@ -2411,7 +4246,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	for _, asset := range manifest.RemoteColumnAssets {
 		assetOpts := baseReaderOpts
 		assetOpts.ETag = asset.ETag
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, assetOpts)
+		rd, err := newCachedRangeReaderAtWithReplicaPin(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, assetOpts, manifestRec.path)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for column asset %q: %w", asset.Path, err)
@@ -2454,6 +4289,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		backend:            backend,
 		prefix:             prefix,
 		readerOpts:         baseReaderOpts,
+		manifestReplica:    manifestRec.path,
 		dbOpts:             dbOpts,
 	}, nil
 }
@@ -2495,6 +4331,7 @@ func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backe
 		backend:            prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }
 
@@ -2540,6 +4377,7 @@ func OpenHybridSnapshot(ctx context.Context, localDir string, backend Backend, p
 		backend:            prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }
 
@@ -2581,5 +4419,6 @@ func OpenRemoteBackend(ctx context.Context, localIndexDir string, backend Backen
 		storageBackend:     prep.backend,
 		prefix:             prep.prefix,
 		readerOpts:         prep.readerOpts,
+		manifestReplica:    prep.manifestReplica,
 	}, nil
 }

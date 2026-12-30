@@ -48,12 +48,15 @@ func (radixSpillReadBudgetDeniedError) Unwrap() error { return ErrMemoryLimitExc
 var errRadixSpillReadBudgetDenied error = radixSpillReadBudgetDeniedError{}
 
 type radixSpillTestHooks struct {
-	forcePartitions  int // if > 0 and power-of-two, override partition count
-	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
-	forceL2SubParts  int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
-	forceDisable     bool
-	onSpillDir       func(dir string)
-	onComplete       func(stats radixExecTelemetry)
+	forcePartitions       int // if > 0 and power-of-two, override partition count
+	forceSampleParts      int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceL2SubParts       int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
+	forceDisable          bool
+	onSpillDir            func(dir string)
+	onComplete            func(stats radixExecTelemetry)
+	onCombinedLUTFallback func()
+	onComputedLUTBuild    func()
+	onSelectionChunk      func()
 }
 
 type radixExecTelemetry struct {
@@ -166,10 +169,16 @@ type radixSpillStore struct {
 	spillWriterBufBytes int
 	spillReaderBufBytes int
 
-	liveMemBytes atomic.Int64
-	spillMu      sync.Mutex
-	spillDir     string
-	parentDir    string
+	liveMemBytes     atomic.Int64
+	phase1BudgetMu   sync.Mutex
+	phase1BudgetCond *sync.Cond
+	phase1BudgetGen  uint64
+	phase1ExtraMem   *atomic.Int64
+	phase1ScratchMem atomic.Int64
+	phase1Cap        int64
+	spillMu          sync.Mutex
+	spillDir         string
+	parentDir        string
 
 	spillCount   atomic.Int64
 	spilledParts atomic.Int64
@@ -230,9 +239,10 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = radixDefaultPartitions
 	// On high-core hosts (>= 64 workers), keep radixDefaultPartitions (512)
-	// rather than doubling to 1024 so workers*numParts stays bounded (512 still
+	// rather than doubling to 1024 so p1Workers*numParts stays bounded (512 still
 	// gives 2.67 partitions/core across 192 cores while cutting scatter streams
 	// and Phase-2 fan-in in half and preserving larger zero-copy slabs).
 	if maxMem >= radixLargeMemThreshold && workers < radixHighCoreWorkersThreshold {
@@ -252,7 +262,7 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 	}
 
 	if maxMem > 0 {
-		// Keep total per-worker staging buffers <= maxMem/4 so tight budgets
+		// Keep total per-worker Phase-1 staging buffers <= maxMem/4 so tight budgets
 		// leave ample room for partition buffering and Phase 2 hash tables.
 		stageBudget := maxMem / 4
 		if stageBudget < int64(radixMinPartitions*radixMinWorkerBufBytes) {
@@ -260,14 +270,14 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 			workerBufBytes = radixMinWorkerBufBytes
 			return numParts, workerBufBytes
 		}
-		for numParts > radixMinPartitions && int64(workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
+		for numParts > radixMinPartitions && int64(p1Workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
 			if workerBufBytes > radixMinWorkerBufBytes*2 {
 				workerBufBytes /= 2
 			} else {
 				numParts /= 2
 			}
 		}
-		for workerBufBytes > radixMinWorkerBufBytes && int64(workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
+		for workerBufBytes > radixMinWorkerBufBytes && int64(p1Workers)*int64(numParts)*int64(workerBufBytes) > stageBudget {
 			workerBufBytes /= 2
 		}
 	}
@@ -549,7 +559,7 @@ func (s *radixSpillStore) AppendFramedRecordDirect(partIdx int, recHdr, payload 
 			s.spillMu.Unlock()
 			return err
 		}
-		if err := s.spillPartitionLocked(partIdx, dir); err != nil {
+		if err := s.spillPartitionLocked(partIdx, dir, 0); err != nil {
 			s.spillMu.Unlock()
 			return err
 		}
@@ -604,6 +614,162 @@ func (p *radixPartition) appendChunkLocked(chunk []byte) {
 // AppendChunk appends a chunk of complete packed tuples (rows tuples) into
 // partition partIdx. data is never retained after AppendChunk returns so the
 // caller may immediately reuse its staging buffer.
+func (s *radixSpillStore) setPhase1SharedBudget(extraMem *atomic.Int64, capBytes int64) {
+	if s == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1ExtraMem = extraMem
+	s.phase1Cap = capBytes
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) effectivePhase1CapLocked() int64 {
+	capBytes := s.spillTrigger
+	if s.phase1Cap > 0 && (capBytes <= 0 || s.phase1Cap < capBytes) {
+		capBytes = s.phase1Cap
+	}
+	return capBytes
+}
+
+func (s *radixSpillStore) readPhase1BudgetGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.phase1BudgetMu.Lock()
+	gen := s.phase1BudgetGen
+	s.phase1BudgetMu.Unlock()
+	return gen
+}
+
+func (s *radixSpillStore) broadcastPhase1Budget() {
+	if s == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1BudgetGen++
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) releaseExtraMem(delta int64) {
+	if s == nil || delta <= 0 || s.phase1ExtraMem == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1ExtraMem.Add(-delta)
+	s.phase1BudgetGen++
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) tryReserveScratchMem(delta int64) bool {
+	if delta <= 0 || s == nil || s.phase1ExtraMem == nil || s.phase1Cap <= 0 {
+		return true
+	}
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	if s.liveMemBytes.Load()+s.phase1ExtraMem.Load()+delta > s.phase1Cap {
+		return false
+	}
+	s.phase1ExtraMem.Add(delta)
+	s.phase1ScratchMem.Add(delta)
+	return true
+}
+
+func (s *radixSpillStore) releaseScratchMem(delta int64) {
+	if s == nil || delta <= 0 || s.phase1ExtraMem == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1ExtraMem.Add(-delta)
+	s.phase1ScratchMem.Add(-delta)
+	s.phase1BudgetGen++
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) maybeRestoreSpillWriterBufLocked(p *radixPartition) {
+	if p.spillBuf == nil && p.spillFile != nil && s.spillWriterBufBytes > 0 && s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+		p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+		p.spillBufBytes = int64(s.spillWriterBufBytes)
+	}
+}
+
+func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	capBytes := s.effectivePhase1CapLocked()
+	if capBytes <= 0 {
+		s.liveMemBytes.Add(delta)
+		return true
+	}
+	var extra int64
+	if s.phase1ExtraMem != nil {
+		extra = s.phase1ExtraMem.Load()
+	}
+	if s.liveMemBytes.Load()+extra+delta > capBytes {
+		return false
+	}
+	s.liveMemBytes.Add(delta)
+	return true
+}
+
+func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int64) bool {
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	capBytes := s.effectivePhase1CapLocked()
+	if capBytes <= 0 {
+		if releaseExtra > 0 && s.phase1ExtraMem != nil {
+			s.phase1ExtraMem.Add(-releaseExtra)
+		}
+		if addLive > 0 {
+			s.liveMemBytes.Add(addLive)
+		}
+		return true
+	}
+	var extra int64
+	if s.phase1ExtraMem != nil {
+		extra = s.phase1ExtraMem.Load()
+	}
+	postExtra := extra - releaseExtra
+	if postExtra < 0 {
+		postExtra = 0
+	}
+	if s.liveMemBytes.Load()+postExtra+addLive > capBytes {
+		return false
+	}
+	if releaseExtra > 0 && s.phase1ExtraMem != nil {
+		s.phase1ExtraMem.Add(-releaseExtra)
+	}
+	if addLive > 0 {
+		s.liveMemBytes.Add(addLive)
+	}
+	return true
+}
+
+func (s *radixSpillStore) tryReserveExtraMem(delta int64) bool {
+	if delta <= 0 || s == nil || s.phase1ExtraMem == nil || s.phase1Cap <= 0 {
+		return true
+	}
+	s.phase1BudgetMu.Lock()
+	defer s.phase1BudgetMu.Unlock()
+	if s.liveMemBytes.Load()+s.phase1ExtraMem.Load()+delta > s.phase1Cap {
+		return false
+	}
+	s.phase1ExtraMem.Add(delta)
+	return true
+}
+
 func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) error {
 	if len(data) == 0 || rows <= 0 {
 		return nil
@@ -618,6 +784,7 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 	p.rowCount += rows
 	p.totalBytes += n
 	if p.spilled {
+		s.maybeRestoreSpillWriterBufLocked(p)
 		err := writeFramedChunkLocked(p, data)
 		if err == nil {
 			p.diskBytes += n
@@ -663,19 +830,104 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 			if int64(slabCap) > perPartCap {
 				slabCap = int(perPartCap)
 			}
+			// Never allocate a slab larger than spillTrigger when the incoming
+			// chunk itself fits within spillTrigger.
+			if int64(slabCap) > s.spillTrigger {
+				slabCap = int(s.spillTrigger)
+			}
 		}
 		if len(data) > slabCap {
 			slabCap = len(data)
 		}
+		// Atomically reserve slab capacity against the shared Phase-1 budget
+		// (live spill chunks + oversize worker staging) and optional shared
+		// live-chunk collector budget BEFORE allocating a new in-memory slab:
+		// evict existing partitions first, and if the new slab still cannot
+		// fit, spill directly to disk with zero new slab allocation.
+		reservedSlab := false
+		if s.spillTrigger > 0 || s.phase1Cap > 0 {
+			reservedSlab = s.tryReservePhase1Mem(int64(slabCap))
+			if !reservedSlab {
+				capBytes := s.spillTrigger
+				if s.phase1Cap > 0 && (capBytes <= 0 || s.phase1Cap < capBytes) {
+					capBytes = s.phase1Cap
+				}
+				var extra int64
+				if s.phase1ExtraMem != nil {
+					extra = s.phase1ExtraMem.Load()
+				}
+				// If the incoming slab cannot fit under capBytes alongside
+				// staging memory that remains charged until AppendChunk returns,
+				// spill directly without evicting unrelated resident partitions.
+				if extra+int64(slabCap) > capBytes {
+					p.mu.Unlock()
+					return s.spillAndWriteDirect(partIdx, data)
+				}
+				p.mu.Unlock()
+				target := capBytes - extra - int64(slabCap)
+				if s.spillTrigger > 0 && s.liveMemBytes.Load()+int64(slabCap) > s.spillTrigger {
+					if lowTarget := s.spillEvictTarget() - int64(slabCap); lowTarget < target {
+						target = lowTarget
+					}
+				}
+				if target < 0 {
+					target = 0
+				}
+				if err := s.evictToTarget(target); err != nil {
+					return err
+				}
+				p.mu.Lock()
+				if p.spilled {
+					err := writeFramedChunkLocked(p, data)
+					if err == nil {
+						p.diskBytes += n
+						s.spilledBytes.Add(n)
+						s.spillCount.Add(1)
+					}
+					p.mu.Unlock()
+					return err
+				}
+				if len(p.chunks) > 0 {
+					last := p.chunks[len(p.chunks)-1]
+					if cap(last)-len(last) >= len(data) {
+						p.chunks[len(p.chunks)-1] = append(last, data...)
+						p.mu.Unlock()
+						return nil
+					}
+				}
+				reservedSlab = s.tryReservePhase1Mem(int64(slabCap))
+				if !reservedSlab {
+					p.mu.Unlock()
+					return s.spillAndWriteDirect(partIdx, data)
+				}
+			}
+		}
 		if !s.chargeSharedLive(int64(slabCap)) {
+			if reservedSlab {
+				s.liveMemBytes.Add(-int64(slabCap))
+			}
 			p.mu.Unlock()
-			return s.spillPartitionAndAppendDirect(partIdx, data)
+			return s.spillAndWriteDirect(partIdx, data)
 		}
 		chunk := acquireRadixSpillChunk(slabCap)[:len(data)]
+		if int64(cap(chunk)) > int64(slabCap) && s.sharedLiveBudget != nil && s.sharedLiveBudget.maxMem > 0 {
+			extra := int64(cap(chunk)) - int64(slabCap)
+			if !s.chargeSharedLive(extra) {
+				releaseRadixSpillChunks([][]byte{chunk})
+				chunk = make([]byte, len(data), slabCap)
+			}
+		}
 		copy(chunk, data)
 		p.appendChunkLocked(chunk)
-		addedMem = int64(cap(chunk))
-		p.memBytes += addedMem
+		chunkCap := int64(cap(chunk))
+		if reservedSlab {
+			if diff := chunkCap - int64(slabCap); diff != 0 {
+				s.liveMemBytes.Add(diff)
+			}
+		} else {
+			addedMem = chunkCap
+		}
+		p.memBytes += chunkCap
 		p.memBytesAtomic.Store(p.memBytes)
 	}
 	live := s.liveMemBytes.Add(addedMem)
@@ -699,11 +951,27 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 // of its backing array (e.g. from acquireRadixSpillChunk or make([]byte, ...)),
 // never a sub-slice of a larger staging slab.
 func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64) error {
+	return s.AppendOwnedChunkTransfer(partIdx, chunk, rows, 0)
+}
+
+// AppendOwnedChunkTransfer behaves like AppendOwnedChunk while atomically
+// transferring releaseExtra bytes from phase1ExtraMem into resident store
+// liveMemBytes (or releasing releaseExtra after spilling directly to disk if
+// combined resident + extra memory cannot fit within the shared Phase-1 cap).
+func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, rows int64, releaseExtra int64) error {
+	releaseExtraIfAny := func() {
+		if releaseExtra > 0 {
+			s.releaseExtraMem(releaseExtra)
+			releaseExtra = 0
+		}
+	}
 	if len(chunk) == 0 || rows <= 0 {
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return nil
 	}
 	if s.closed.Load() {
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return errors.New("query: radix spill store closed")
 	}
@@ -714,6 +982,7 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 	p.rowCount += rows
 	p.totalBytes += n
 	if p.spilled {
+		s.maybeRestoreSpillWriterBufLocked(p)
 		err := writeFramedChunkLocked(p, chunk)
 		if err == nil {
 			p.diskBytes += n
@@ -721,6 +990,7 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 			s.spillCount.Add(1)
 		}
 		p.mu.Unlock()
+		releaseExtraIfAny()
 		releaseRadixSpillChunk(chunk)
 		return err
 	}
@@ -733,19 +1003,110 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 		if cap(last)-len(last) >= len(chunk) {
 			p.chunks[len(p.chunks)-1] = append(last, chunk...)
 			p.mu.Unlock()
+			releaseExtraIfAny()
 			releaseRadixSpillChunk(chunk)
 			return nil
 		}
 	}
 
+	addedMem := int64(cap(chunk))
+	if s.phase1Cap > 0 {
+		reserved := s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem)
+		if !reserved {
+			capBytes := s.spillTrigger
+			if capBytes <= 0 || s.phase1Cap < capBytes {
+				capBytes = s.phase1Cap
+			}
+			var extra int64
+			if s.phase1ExtraMem != nil {
+				extra = s.phase1ExtraMem.Load()
+			}
+			postExtra := extra - releaseExtra
+			if postExtra < 0 {
+				postExtra = 0
+			}
+			if postExtra+addedMem > capBytes {
+				p.mu.Unlock()
+				err := s.spillAndWriteDirect(partIdx, chunk)
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			p.mu.Unlock()
+			target := capBytes - postExtra - addedMem
+			if s.spillTrigger > 0 && s.liveMemBytes.Load()+addedMem > s.spillTrigger {
+				if lowTarget := s.spillEvictTarget() - addedMem; lowTarget < target {
+					target = lowTarget
+				}
+			}
+			if target < 0 {
+				target = 0
+			}
+			if err := s.evictToTarget(target); err != nil {
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			p.mu.Lock()
+			if p.spilled {
+				s.maybeRestoreSpillWriterBufLocked(p)
+				err := writeFramedChunkLocked(p, chunk)
+				if err == nil {
+					p.diskBytes += n
+					s.spilledBytes.Add(n)
+					s.spillCount.Add(1)
+				}
+				p.mu.Unlock()
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+			if len(chunk) < cap(chunk)/2 && len(p.chunks) > 0 {
+				last := p.chunks[len(p.chunks)-1]
+				if cap(last)-len(last) >= len(chunk) {
+					p.chunks[len(p.chunks)-1] = append(last, chunk...)
+					p.mu.Unlock()
+					releaseExtraIfAny()
+					releaseRadixSpillChunk(chunk)
+					return nil
+				}
+			}
+			if !s.tryTransferExtraToPhase1Mem(releaseExtra, addedMem) {
+				p.mu.Unlock()
+				err := s.spillAndWriteDirect(partIdx, chunk)
+				releaseExtraIfAny()
+				releaseRadixSpillChunk(chunk)
+				return err
+			}
+		}
+		hadReleaseExtra := releaseExtra > 0
+		releaseExtra = 0
+		p.appendChunkLocked(chunk)
+		p.memBytes += addedMem
+		p.memBytesAtomic.Store(p.memBytes)
+		live := s.liveMemBytes.Load()
+		p.mu.Unlock()
+		if hadReleaseExtra {
+			// Notify parked Phase-1 waiters ONLY after the chunk is published
+			// and evictable so they cannot miss the newly evictable bytes.
+			s.broadcastPhase1Budget()
+		}
+		if s.spillTrigger > 0 && live > s.spillTrigger {
+			if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Zero-copy ownership handoff: store chunk directly in p.chunks and charge
 	// its full backing-array capacity to liveMemBytes.
 	p.appendChunkLocked(chunk)
-	addedMem := int64(cap(chunk))
 	p.memBytes += addedMem
 	p.memBytesAtomic.Store(p.memBytes)
 	live := s.liveMemBytes.Add(addedMem)
 	p.mu.Unlock()
+	releaseExtraIfAny()
 
 	if s.spillTrigger > 0 && live > s.spillTrigger {
 		if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
@@ -778,55 +1139,87 @@ func (s *radixSpillStore) evictToTarget(targetBytes int64) error {
 			}
 		}
 		if bestIdx < 0 || bestBytes == 0 {
-			return nil
+			// No in-memory partition chunks remain, but liveMemBytes may still
+			// hold open spill-writer bufio buffers. Flush and drop writer
+			// buffers (keeping spillFile open for unbuffered appends) until
+			// liveMemBytes <= targetBytes or no writer buffers remain.
+			reclaimedAny := false
+			for i := range s.parts {
+				if s.liveMemBytes.Load() <= targetBytes {
+					return nil
+				}
+				p := &s.parts[i]
+				p.mu.Lock()
+				if p.spillBuf != nil {
+					err := p.spillBuf.Flush()
+					freedBuf := p.spillBufBytes
+					p.spillBuf = nil
+					p.spillBufBytes = 0
+					p.mu.Unlock()
+					if freedBuf > 0 {
+						s.liveMemBytes.Add(-freedBuf)
+					}
+					if err != nil {
+						return fmt.Errorf("query: flush spill partition %d writer buffer: %w", i, err)
+					}
+					reclaimedAny = true
+				} else {
+					p.mu.Unlock()
+				}
+			}
+			if !reclaimedAny {
+				return nil
+			}
+			continue
 		}
 		dir, err := s.ensureSpillDirLocked()
 		if err != nil {
 			return err
 		}
-		if err := s.spillPartitionLocked(bestIdx, dir); err != nil {
+		if err := s.spillPartitionLocked(bestIdx, dir, targetBytes); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *radixSpillStore) spillPartitionAndAppendDirect(partIdx int, data []byte) error {
+func (s *radixSpillStore) spillAndWriteDirect(partIdx int, data []byte) error {
 	s.spillMu.Lock()
-	defer s.spillMu.Unlock()
 	dir, err := s.ensureSpillDirLocked()
 	if err != nil {
+		s.spillMu.Unlock()
 		return err
 	}
 	p := &s.parts[partIdx]
 	p.mu.Lock()
-	var freed int64
 	if !p.spilled {
 		path := filepath.Join(dir, fmt.Sprintf("part_%04d.bin", partIdx))
-		f, err := os.Create(path)
-		if err != nil {
+		f, cErr := os.Create(path)
+		if cErr != nil {
 			p.mu.Unlock()
-			return fmt.Errorf("query: create spill partition file: %w", err)
+			s.spillMu.Unlock()
+			return fmt.Errorf("query: create spill partition file: %w", cErr)
 		}
 		p.spillPath = path
 		p.spillFile = f
-		if s.spillWriterBufBytes > 0 && s.chargeSharedLive(int64(s.spillWriterBufBytes)) {
-			p.spillBuf = bufio.NewWriterSize(f, s.spillWriterBufBytes)
-			p.spillBufBytes = int64(s.spillWriterBufBytes)
-			s.liveMemBytes.Add(p.spillBufBytes)
-		}
 		p.spilled = true
 		s.spilledParts.Add(1)
 	}
-	var written int64
-	for _, ch := range p.chunks {
-		if err := writeFramedChunkLocked(p, ch); err != nil {
-			p.mu.Unlock()
-			return fmt.Errorf("query: write spill partition chunk: %w", err)
+	// Flush and release existing in-memory chunks FIRST so their memory is
+	// reclaimed before deciding whether a buffered writer fits in the Phase-1
+	// and shared-live budgets. When no headroom fits the writer buffer, write
+	// unbuffered directly to p.spillFile from the caller's staging buffer.
+	var freed int64
+	if len(p.chunks) > 0 {
+		var written int64
+		for _, ch := range p.chunks {
+			if wErr := writeFramedChunkLocked(p, ch); wErr != nil {
+				p.mu.Unlock()
+				s.spillMu.Unlock()
+				return fmt.Errorf("query: write spill partition chunk: %w", wErr)
+			}
+			written += int64(len(ch))
 		}
-		written += int64(len(ch))
-	}
-	if p.memBytes > 0 || len(p.chunks) > 0 {
 		freed = p.memBytes
 		p.diskBytes += written
 		chunks := p.chunks
@@ -835,25 +1228,36 @@ func (s *radixSpillStore) spillPartitionAndAppendDirect(partIdx int, data []byte
 		p.memBytesAtomic.Store(0)
 		releaseRadixSpillChunks(chunks)
 		clear(p.chunksInline[:])
-		s.liveMemBytes.Add(-freed)
-		s.spilledBytes.Add(written)
-		s.spillCount.Add(1)
+		if freed > 0 {
+			s.liveMemBytes.Add(-freed)
+			s.refundSharedLive(freed)
+		}
+		if written > 0 {
+			s.spilledBytes.Add(written)
+			s.spillCount.Add(1)
+		}
 	}
-	err = writeFramedChunkLocked(p, data)
-	if err == nil {
+	if p.spillBuf == nil && s.spillWriterBufBytes > 0 && s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+		if s.chargeSharedLive(int64(s.spillWriterBufBytes)) {
+			p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+			p.spillBufBytes = int64(s.spillWriterBufBytes)
+		} else {
+			s.liveMemBytes.Add(-int64(s.spillWriterBufBytes))
+		}
+	}
+	wErr := writeFramedChunkLocked(p, data)
+	if wErr == nil {
 		n := int64(len(data))
 		p.diskBytes += n
 		s.spilledBytes.Add(n)
 		s.spillCount.Add(1)
 	}
 	p.mu.Unlock()
-	if freed > 0 {
-		s.refundSharedLive(freed)
-	}
-	return err
+	s.spillMu.Unlock()
+	return wErr
 }
 
-func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
+func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string, targetBytes int64) error {
 	p := &s.parts[partIdx]
 	p.mu.Lock()
 
@@ -870,11 +1274,6 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 		}
 		p.spillPath = path
 		p.spillFile = f
-		if s.spillWriterBufBytes > 0 && s.chargeSharedLive(int64(s.spillWriterBufBytes)) {
-			p.spillBuf = bufio.NewWriterSize(f, s.spillWriterBufBytes)
-			p.spillBufBytes = int64(s.spillWriterBufBytes)
-			s.liveMemBytes.Add(p.spillBufBytes)
-		}
 		p.spilled = true
 		s.spilledParts.Add(1)
 	}
@@ -894,13 +1293,23 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 	p.memBytesAtomic.Store(0)
 	releaseRadixSpillChunks(chunks)
 	clear(p.chunksInline[:])
-	s.liveMemBytes.Add(-freed)
+	if freed > 0 {
+		s.liveMemBytes.Add(-freed)
+		s.refundSharedLive(freed)
+	}
+	if p.spillBuf == nil && s.spillWriterBufBytes > 0 &&
+		s.liveMemBytes.Load()+int64(s.spillWriterBufBytes) <= targetBytes &&
+		s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+		if s.chargeSharedLive(int64(s.spillWriterBufBytes)) {
+			p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+			p.spillBufBytes = int64(s.spillWriterBufBytes)
+		} else {
+			s.liveMemBytes.Add(-int64(s.spillWriterBufBytes))
+		}
+	}
 	s.spilledBytes.Add(written)
 	s.spillCount.Add(1)
 	p.mu.Unlock()
-	if freed > 0 {
-		s.refundSharedLive(freed)
-	}
 	return nil
 }
 

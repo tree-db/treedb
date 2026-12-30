@@ -549,6 +549,7 @@ type CollectionManager struct {
 	rlsAnyEnabled        atomic.Bool
 	rlsMu                sync.RWMutex
 	rlsPolicies          map[string]*rlsPolicySlot
+	rlsBitmapCache       rlsTenantBitmapCache
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
 	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
@@ -34652,6 +34653,7 @@ const (
 	QuantizedVectorCodecScalarU8           = "scalar_u8"
 	QuantizedVectorCodecFloat16            = "float16"
 	QuantizedVectorCodecBFloat16           = "bfloat16"
+	QuantizedVectorCodecScaledBFloat16     = "scaled_bfloat16"
 	QuantizedVectorCodecFP8E4M3            = "fp8_e4m3"
 	QuantizedVectorCodecSQ4                = "sq4"
 	QuantizedVectorCodecRaBitQ1BitFastScan = "rabitq_1bit_fastscan"
@@ -34683,7 +34685,7 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 			q.Codec = QuantizedVectorCodecBFloat16
 		case "fp8":
 			q.Codec = QuantizedVectorCodecFP8E4M3
-		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecFP8E4M3, QuantizedVectorCodecSQ4, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan, brq.CodecName:
+		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecScaledBFloat16, QuantizedVectorCodecFP8E4M3, QuantizedVectorCodecSQ4, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan, brq.CodecName:
 		default:
 			return nil, fmt.Errorf("collections: vector index %q quantized index %q codec %q is unsupported", def.Name, q.Name, q.Codec)
 		}
@@ -34707,6 +34709,10 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 		case QuantizedVectorCodecBFloat16:
 			if q.Version != 1 {
 				return nil, fmt.Errorf("collections: vector index %q quantized index %q bfloat16 version=%d is unsupported", def.Name, q.Name, q.Version)
+			}
+		case QuantizedVectorCodecScaledBFloat16:
+			if q.Version != 1 {
+				return nil, fmt.Errorf("collections: vector index %q quantized index %q scaled_bfloat16 version=%d is unsupported", def.Name, q.Name, q.Version)
 			}
 		case QuantizedVectorCodecFP8E4M3:
 			if q.Version != 1 {

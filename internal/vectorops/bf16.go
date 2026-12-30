@@ -27,6 +27,95 @@ func BFloat16ToFloat32(dst []float32, src []uint16) {
 	bfloat16ToFloat32(dst[:len(src)], src)
 }
 
+// TryEncodeScaledBFloat16 encodes vec into dst as row-scaled bfloat16 values
+// with a shared float32 scale factor such that dst[i] * scale approximates (or
+// exactly reconstructs) vec[i]. When all elements already have zero low-16 FP32
+// mantissa bits, scale is 1.0 and losslessExact is true. Otherwise, scale is
+// chosen as max_i |vec[i]| (preserving dynamic range across extreme exponents
+// and subnormals), and losslessExact reports whether every element round-trips
+// IEEE-754 bit-exactly via bfloat16ToFloat32(dst[i]) * scale.
+// Panics if len(dst) < len(vec).
+func TryEncodeScaledBFloat16(dst []uint16, vec []float32) (scale float32, losslessExact bool) {
+	if len(dst) < len(vec) {
+		panic("vectorops: TryEncodeScaledBFloat16 dst shorter than vec")
+	}
+	n := len(vec)
+	if n == 0 {
+		return 1.0, true
+	}
+	dst = dst[:n]
+	allExactBF16 := true
+	var maxAbs float32
+	for _, v := range vec {
+		bits := math.Float32bits(v)
+		if (bits & 0xffff) != 0 {
+			allExactBF16 = false
+		}
+		if (bits & 0x7fffffff) > 0x7f800000 {
+			// Preserve non-finite values without dividing by NaN.
+			Float32ToBFloat16(dst, vec)
+			return 1.0, false
+		}
+		av := float32(math.Float32frombits(bits & 0x7fffffff))
+		if av > maxAbs {
+			maxAbs = av
+		}
+	}
+	if allExactBF16 {
+		for i, v := range vec {
+			dst[i] = uint16(math.Float32bits(v) >> 16)
+		}
+		return 1.0, true
+	}
+	if maxAbs == 0 {
+		for i, v := range vec {
+			dst[i] = uint16(math.Float32bits(v) >> 16)
+		}
+		return 1.0, true
+	}
+	if math.IsInf(float64(maxAbs), 0) {
+		Float32ToBFloat16(dst, vec)
+		return 1.0, false
+	}
+	scale = maxAbs
+	losslessExact = true
+	underflowed := false
+	for i, v := range vec {
+		q := float32ToBFloat16One(v / scale)
+		dst[i] = q
+		if v != 0 && (q&0x7fff) == 0 {
+			underflowed = true
+		}
+		if math.Float32bits(bfloat16ToFloat32One(q)*scale) != math.Float32bits(v) {
+			losslessExact = false
+		}
+	}
+	if underflowed {
+		// Try unscaled BF16 (which shares float32's full 8-bit exponent range)
+		// when maxAbs scaling underflows a nonzero component to zero.
+		canUseUnscaled := true
+		for _, v := range vec {
+			q := float32ToBFloat16One(v)
+			if (v != 0 && (q&0x7fff) == 0) || (q&0x7f80) == 0x7f80 {
+				canUseUnscaled = false
+				break
+			}
+		}
+		if canUseUnscaled {
+			scale = 1.0
+			losslessExact = true
+			for i, v := range vec {
+				q := float32ToBFloat16One(v)
+				dst[i] = q
+				if math.Float32bits(bfloat16ToFloat32One(q)) != math.Float32bits(v) {
+					losslessExact = false
+				}
+			}
+		}
+	}
+	return scale, losslessExact
+}
+
 // DotBFloat16Float32 computes the dot product of a bfloat16 vector a and an
 // IEEE-754 float32 vector b, returning the result as float64.
 func DotBFloat16Float32(a []uint16, b []float32) float64 {

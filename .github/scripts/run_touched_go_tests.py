@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -831,6 +832,64 @@ def _active_package_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) 
     return active, ""
 
 
+SKIP_LINE_RE = re.compile(r"^\s*--- SKIP:\s+(\S+)\s+\(")
+
+
+def parse_skipped_tests(output: str) -> list[str]:
+    """Return deduplicated Go test/subtest names that emitted `--- SKIP:` in order."""
+    skipped: list[str] = []
+    seen: set[str] = set()
+    for line in output.splitlines():
+        m = SKIP_LINE_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        if name not in seen:
+            seen.add(name)
+            skipped.append(name)
+    return skipped
+
+
+def _escape_gha_message(msg: str) -> str:
+    return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _report_short_skips(
+    module_dir: str,
+    pkg_arg: str,
+    skipped: list[str],
+    run_regex: str,
+) -> None:
+    if not skipped:
+        return
+    names = ", ".join(skipped)
+    base_cmd = f"go test -race -count=1 {pkg_arg} -run '{run_regex}'"
+    if module_dir not in ("", "."):
+        rerun_cmd = f"(cd {shlex.quote(module_dir)} && {base_cmd})"
+    else:
+        rerun_cmd = base_cmd
+    print(
+        f"[warn-short-skip] module={module_dir} pkg={pkg_arg}: "
+        f"{len(skipped)} selected test(s) called t.Skip under -short: {names}; "
+        f"rerun without -short: {rerun_cmd}",
+        flush=True,
+    )
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        title = "Touched Go test skipped under -short"
+        msg = f"module={module_dir} pkg={pkg_arg} skipped {len(skipped)} test(s) under -short: {names}"
+        print(f"::warning title={title}::{_escape_gha_message(msg)}", flush=True)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(f"### Skipped touched Go tests under `-short` (`{module_dir}` `{pkg_arg}`)\n\n")
+                for name in skipped:
+                    fh.write(f"- `{name}`\n")
+                fh.write(f"\nRerun without `-short`:\n```sh\n{rerun_cmd}\n```\n\n")
+        except OSError as exc:
+            print(f"[warn-short-skip] failed to write GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr, flush=True)
+
+
 def execute_plans(
     repo_root: str,
     plans: Iterable[PackagePlan],
@@ -898,9 +957,38 @@ def execute_plans(
                 f"[run-touched-tests] (module={plan.module_dir}) {' '.join(cmd)}",
                 flush=True,
             )
-            res = subprocess.run(cmd, cwd=mod_cwd, env=env, check=False)
-            if res.returncode != 0:
-                return res.returncode
+            if short:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=mod_cwd,
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                skipped: list[str] = []
+                seen_skipped: set[str] = set()
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    m = SKIP_LINE_RE.match(line)
+                    if m:
+                        name = m.group(1)
+                        if name not in seen_skipped:
+                            seen_skipped.add(name)
+                            skipped.append(name)
+                rc = proc.wait()
+                if skipped:
+                    _report_short_skips(plan.module_dir, plan.package, skipped, run_regex)
+                if rc != 0:
+                    return rc
+            else:
+                res = subprocess.run(cmd, cwd=mod_cwd, env=env, check=False)
+                if res.returncode != 0:
+                    return res.returncode
         else:
             with tempfile.TemporaryDirectory(prefix="treedb-touched-test-") as tmpdir:
                 out_bin = os.path.join(tmpdir, "pkg.test")

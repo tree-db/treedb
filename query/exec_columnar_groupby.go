@@ -3220,25 +3220,26 @@ func choosePairL2Layout(workers int, maxMem int64) (numParts, stageCap, chunkCap
 	if workers < 1 {
 		workers = 1
 	}
+	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, pairL2DefaultParts, pairL2MaxParts)
 	stageCap = pairL2DefaultStage
 	chunkCap = pairL2DefaultChunk
 	if maxMem > 0 {
 		stageBudget := maxMem / 4
-		for numParts > 16 && int64(workers)*int64(numParts) > stageBudget/(8*16) {
+		for numParts > 16 && int64(p1Workers)*int64(numParts) > stageBudget/(8*16) {
 			numParts >>= 1
 		}
-		if int64(workers)*int64(numParts) > stageBudget/(8*16) {
+		if int64(p1Workers)*int64(numParts) > stageBudget/(8*16) {
 			numParts = 16
-			if int64(workers)*16 > stageBudget/(4*16) {
+			if int64(p1Workers)*16 > stageBudget/(4*16) {
 				numParts = 1
 			}
 		}
-		for stageCap > 4 && int64(workers)*int64(numParts)*int64(stageCap) > stageBudget/16 {
+		for stageCap > 4 && int64(p1Workers)*int64(numParts)*int64(stageCap) > stageBudget/16 {
 			stageCap >>= 1
 		}
 		chunkBudget := maxMem / 2
-		for chunkCap > stageCap && int64(workers)*int64(numParts)*int64(chunkCap) > chunkBudget/16 {
+		for chunkCap > stageCap && int64(p1Workers)*int64(numParts)*int64(chunkCap) > chunkBudget/16 {
 			chunkCap >>= 1
 		}
 		if chunkCap < stageCap {
@@ -3431,17 +3432,23 @@ func resolveSameColDictFilter(
 		return cache.filterMode, cache.filterCode, cache.filterHits, cache.sameColLUT, nil
 	}
 
+	borrowedFromPreFilter := false
 	if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 		if len(cachedOrder) == 1 {
-			lut := cachedLuts[cachedOrder[0]]
-			hits := 0
-			for _, b := range lut {
-				if b != 0 {
-					hits++
+			predIdx := cachedOrder[0]
+			lut := cachedLuts[predIdx]
+			hits, ok := preFilter.cachedLUTHits(workerID, predIdx)
+			if !ok {
+				hits = 0
+				for _, b := range lut {
+					if b != 0 {
+						hits++
+					}
 				}
 			}
 			filterLUT = lut
 			filterHits = hits
+			borrowedFromPreFilter = true
 		} else {
 			if err := cache.ensureScratch(1, lutScratch, dictLen); err != nil {
 				return dictFilterEmpty, 0, 0, nil, err
@@ -3514,7 +3521,17 @@ func resolveSameColDictFilter(
 	} else {
 		filterMode, filterCode = classifyDictFilterLUT(filterLUT, filterHits, dictLen)
 	}
+	// Never retain a borrowed PREWHERE LUT slice across callbacks: a subsequent
+	// PREWHERE budget retry drops and refunds worker LUT buffers before the next
+	// scan callback runs. Scalar modes (empty/all/single) do not need the slice.
+	if borrowedFromPreFilter && filterMode == dictFilterLUTMode {
+		canCache = false
+	}
 	if canCache {
+		cachedLUT := filterLUT
+		if borrowedFromPreFilter {
+			cachedLUT = nil
+		}
 		curMem := cache.curMem
 		maxMem := cache.maxMem
 		acc1 := cache.scratch1Acc
@@ -3530,7 +3547,7 @@ func resolveSameColDictFilter(
 			filterMode:     filterMode,
 			filterCode:     filterCode,
 			filterHits:     filterHits,
-			sameColLUT:     filterLUT,
+			sameColLUT:     cachedLUT,
 			curMem:         curMem,
 			maxMem:         maxMem,
 			scratch1Acc:    acc1,
@@ -3538,6 +3555,7 @@ func resolveSameColDictFilter(
 		}
 	} else if cache != nil {
 		cache.valid = false
+		cache.sameColLUT = nil
 	}
 	return filterMode, filterCode, filterHits, filterLUT, nil
 }
@@ -3604,6 +3622,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		)
 	}
 
+	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, stageCap, chunkCap := choosePairL2Layout(workers, maxMem)
 	partShift := uint(64 - bits.TrailingZeros(uint(numParts)))
 	stageShift := uint(bits.TrailingZeros(uint(stageCap)))
@@ -3659,7 +3678,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		lutScratch2            []uint8
 	}
 
-	workerStates := make([]*workerDistinctState, workers)
+	workerStates := make([]*workerDistinctState, phase1Workers)
 	var (
 		scanCount   atomic.Int64
 		usedMem     atomic.Int64
@@ -3870,7 +3889,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	workerCompactThreshold := int64(0)
 	if maxMem > 0 {
 		compactTrigger = maxMem / 2
-		workerCompactThreshold = max(int64(chunkCap)*16*2, maxMem/(int64(workers)*4))
+		workerCompactThreshold = max(int64(chunkCap)*16*2, maxMem/(int64(phase1Workers)*4))
 	}
 
 	flushStageToChunk := func(ws *workerDistinctState, pi uint64, src []pairHashKV) error {
@@ -3949,7 +3968,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	}
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, sem, workers, false)
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, sem, phase1Workers, false)
 		preFilter.setMemoryBudget(&usedMem, maxMem)
 		defer preFilter.release()
 	}
@@ -3959,7 +3978,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		workerSelRows  [][]int
 	)
 	if hasFastFilter {
-		workerPartLUTs = make([]columnarPartLUTCache, workers)
+		workerPartLUTs = make([]columnarPartLUTCache, phase1Workers)
 		for i := range workerPartLUTs {
 			workerPartLUTs[i].setMemoryBudget(&usedMem, maxMem)
 		}
@@ -3968,9 +3987,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				workerPartLUTs[i].release()
 			}
 		}()
-		workerSelRows = make([][]int, workers)
+		workerSelRows = make([][]int, phase1Workers)
 		if sameColDictFilter {
-			sameColCaches = make([]sameColDictFilterCache, workers)
+			sameColCaches = make([]sameColDictFilterCache, phase1Workers)
 			for i := range sameColCaches {
 				sameColCaches[i].setMemoryBudget(&usedMem, maxMem)
 			}
@@ -3989,7 +4008,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	useZeroCopyGranules := preFilter == nil
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
-		Workers:                       workers,
+		Workers:                       phase1Workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
@@ -4005,7 +4024,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if fallbackHit.Load() {
 			return errUnnestEarlyStop
 		}
-		if workerID < 0 || workerID >= workers {
+		if workerID < 0 || workerID >= phase1Workers {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
 		if batch.Rows == 0 {
@@ -4182,7 +4201,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					ws.dictPairCache = acquireDictPairCache()
 				}
 			}
-			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(workers)*partPairDedupBytes <= maxMem/4) {
+			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(phase1Workers)*partPairDedupBytes <= maxMem/4) {
 				if pairHashChargeMem(&usedMem, &peakMem, maxMem, partPairDedupBytes) {
 					ws.partDedup = acquirePartPairDedupTable()
 					ws.partDedupBytes = partPairDedupBytes
@@ -4201,7 +4220,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				if len(p.keySlots) == 1 && lockedKeyKinds[0] == collections.ProjectedColumnString && filterMode != dictFilterSingleIncl {
 					if dl := dictColumnLen(&batch.Columns[p.keySlots[0]]); dl > 64 {
 						cand := min(pairHashCapForItems(dl), 1<<17)
-						if maxMem <= 0 || int64(cand)*24 <= maxMem/int64(workers*8) {
+						if maxMem <= 0 || int64(cand)*24 <= maxMem/int64(phase1Workers*8) {
 							initKeyCap = cand
 						}
 					}
@@ -4212,7 +4231,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					if avail < 1 {
 						avail = 1
 					}
-					keyBudget = avail / int64(max(workers*2, 2))
+					keyBudget = avail / int64(max(phase1Workers*2, 2))
 					if keyBudget < 1 {
 						keyBudget = 1
 					}
@@ -5988,19 +6007,29 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	// per-partition counts including tail entries still resident in ws.stage
 	// (read zero-copy by Phase 2 without allocating tail chunks).
 	var (
-		partTotalsStack [pairL2DefaultParts]int
-		partTotals      = partTotalsStack[:]
-		totalPairs      int64
+		partTotalsStack   [pairL2DefaultParts]int
+		nonEmptyPartStack [pairL2DefaultParts]int
+		partTotals        = partTotalsStack[:]
+		nonEmptyPartIDs   = nonEmptyPartStack[:]
+		totalPairs        int64
 	)
 	if numParts > pairL2DefaultParts {
-		partTotals = make([]int, numParts)
+		buf := make([]int, numParts*2)
+		partTotals = buf[:numParts]
+		nonEmptyPartIDs = buf[numParts:]
 	} else {
 		partTotals = partTotals[:numParts]
+		nonEmptyPartIDs = nonEmptyPartIDs[:numParts]
 	}
+
+	var activeP1Stack [phase1ScatterMaxWorkers]*workerDistinctState
+	activeP1 := activeP1Stack[:0]
 	for _, ws := range workerStates {
-		if ws == nil {
-			continue
+		if ws != nil {
+			activeP1 = append(activeP1, ws)
 		}
+	}
+	flushWorkerState := func(ws *workerDistinctState) {
 		releaseWorkerCaches(ws)
 		for pi := 0; pi < numParts; pi++ {
 			if ws.cur[pi] != nil {
@@ -6013,9 +6042,42 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}
 				ws.cur[pi] = nil
 			}
+		}
+	}
+	if len(activeP1) >= 8 && numParts >= 64 {
+		var flushWG sync.WaitGroup
+		flushWG.Add(len(activeP1) - 1)
+		for i := 1; i < len(activeP1); i++ {
+			ws := activeP1[i]
+			go func() {
+				defer flushWG.Done()
+				flushWorkerState(ws)
+			}()
+		}
+		flushWorkerState(activeP1[0])
+		flushWG.Wait()
+	} else {
+		for _, ws := range activeP1 {
+			flushWorkerState(ws)
+		}
+	}
+	for _, ws := range activeP1 {
+		for pi := 0; pi < numParts; pi++ {
 			cnt := ws.partCounts[pi] + int(ws.stageLen[pi])
 			partTotals[pi] += cnt
 			totalPairs += int64(cnt)
+		}
+	}
+	nonEmptyCount := 0
+	for pi := 0; pi < numParts; pi++ {
+		if partTotals[pi] > 0 {
+			nonEmptyPartIDs[nonEmptyCount] = pi
+			nonEmptyCount++
+		}
+	}
+	if totalPairs == 0 {
+		for _, ws := range activeP1 {
+			releaseWorkerStage(ws)
 		}
 	}
 
@@ -6024,8 +6086,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	tupleCols := numKeys + numAggs
 
 	partWorkers := workers
-	if partWorkers > numParts {
-		partWorkers = numParts
+	if partWorkers > nonEmptyCount {
+		partWorkers = nonEmptyCount
 	}
 	if partWorkers < 1 {
 		partWorkers = 1
@@ -6049,10 +6111,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}
 			}
 			releasePartChunksA := func(pi int) {
-				for _, ws := range workerStates {
-					if ws == nil {
-						continue
-					}
+				for _, ws := range activeP1 {
 					for ws.heads[pi] != nil {
 						ch := ws.heads[pi]
 						ws.heads[pi] = ch.next
@@ -6102,23 +6161,18 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 							recordErr(err)
 							break
 						}
-						pi := int(nextPart.Add(1) - 1)
-						if pi >= numParts {
+						idx := int(nextPart.Add(1) - 1)
+						if idx >= nonEmptyCount {
 							break
 						}
+						pi := nonEmptyPartIDs[idx]
 						n := partTotals[pi]
-						if n == 0 {
-							continue
-						}
 						if err := ensureLocalCounts(); err != nil {
 							recordErr(err)
 							break
 						}
 						if n == 1 {
-							for _, ws := range workerStates {
-								if ws == nil {
-									continue
-								}
+							for _, ws := range activeP1 {
 								if ws.heads[pi] != nil {
 									ch := ws.heads[pi]
 									ws.heads[pi] = ch.next
@@ -6155,10 +6209,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 							recordErr(err)
 							break
 						}
-						for _, ws := range workerStates {
-							if ws == nil {
-								continue
-							}
+						for _, ws := range activeP1 {
 							for ws.heads[pi] != nil {
 								ch := ws.heads[pi]
 								ws.heads[pi] = ch.next
@@ -6212,7 +6263,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}(w)
 			}
 			wg.Wait()
-			for _, ws := range workerStates {
+			for _, ws := range activeP1 {
 				releaseWorkerStage(ws)
 			}
 			if me := mergeErr.Load(); me != nil {
@@ -6767,7 +6818,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			shardOffsets[s+1] = shardOffsets[s] + len(shardTbls[s].keyHashes)
 		}
 		totalGroups = shardOffsets[numKeyShards]
-		for _, wi := range activeWorkers {
+		finalizeRemapWorker := func(wi int) {
 			ws := workerStates[wi]
 			rm := remap[wi]
 			for li, h := range ws.keys.keyHashes {
@@ -6778,6 +6829,23 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			ws.keys = nil
 			usedMem.Add(-(ws.keysBytes + srcAggStrCap))
 			ws.keysBytes = 0
+		}
+		if len(activeWorkers) >= 4 && totalWorkerKeys >= 65536 {
+			var rwg sync.WaitGroup
+			rwg.Add(len(activeWorkers) - 1)
+			for i := 1; i < len(activeWorkers); i++ {
+				wi := activeWorkers[i]
+				go func() {
+					defer rwg.Done()
+					finalizeRemapWorker(wi)
+				}()
+			}
+			finalizeRemapWorker(activeWorkers[0])
+			rwg.Wait()
+		} else {
+			for _, wi := range activeWorkers {
+				finalizeRemapWorker(wi)
+			}
 		}
 	}
 
@@ -6897,14 +6965,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						recordErr(err)
 						return
 					}
-					pi := int(nextPart.Add(1) - 1)
-					if pi >= numParts {
+					idx := int(nextPart.Add(1) - 1)
+					if idx >= nonEmptyCount {
 						break
 					}
+					pi := nonEmptyPartIDs[idx]
 					n := partTotals[pi]
-					if n == 0 {
-						continue
-					}
 					if n == 1 {
 						for _, wi := range activeWorkers {
 							ws := workerStates[wi]

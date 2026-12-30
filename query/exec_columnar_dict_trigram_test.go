@@ -41,7 +41,29 @@ func buildTestURLDict(n int, extra []string) *collections.ProjectedColumnSlice {
 	}
 }
 
+func enableDictTrigramAutoBuildForTest(tb testing.TB) {
+	tb.Helper()
+	prev := dictTrigramAutoBuildEnabled.Swap(true)
+	tb.Cleanup(func() { dictTrigramAutoBuildEnabled.Store(prev) })
+}
+
+func TestDictTrigramAutoBuildDefaultOff(t *testing.T) {
+	if dictTrigramAutoBuildEnabled.Load() {
+		t.Fatal("dictTrigramAutoBuildEnabled must default to false (see #2001)")
+	}
+	col := buildTestURLDict(2560, []string{"https://rare.example/needle_default_off/hit"})
+	lut := make([]uint8, 2560)
+	p := &columnarFastPred{kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("needle_default_off"), likePattern: []byte("%needle_default_off%")}
+	if hits, ok := tryBuildDictPredLUTWithTrigram(col, p, lut, 2560, nil, 0); ok || hits != 0 {
+		t.Fatalf("expected trigram fast path disabled by default, got hits=%d ok=%v", hits, ok)
+	}
+	if hits := buildDictPredLUT(col, p, lut); hits != 1 {
+		t.Fatalf("expected fallback SIMD scan hits=1, got %d", hits)
+	}
+}
+
 func TestDictTrigramLikeParityAndUnicode(t *testing.T) {
+	enableDictTrigramAutoBuildForTest(t)
 	extras := []string{
 		"https://turk.example/İstanbul/index.html",
 		"https://sci.example/300K/kelvin",
@@ -198,6 +220,7 @@ func TestDictTrigramLikeParityAndUnicode(t *testing.T) {
 }
 
 func TestDictTrigramWeakPointerRelease(t *testing.T) {
+	enableDictTrigramAutoBuildForTest(t)
 	col := buildTestURLDict(2560, nil)
 	wp := weak.Make(&col.DictArena[0])
 	lut := make([]uint8, 2560)
@@ -224,6 +247,7 @@ func TestDictTrigramWeakPointerRelease(t *testing.T) {
 }
 
 func FuzzDictTrigramLikeParity(f *testing.F) {
+	enableDictTrigramAutoBuildForTest(f)
 	f.Add([]byte("istanbul"), true, false)
 	f.Add([]byte("300k"), true, true)
 	f.Add([]byte("google"), false, false)
@@ -267,6 +291,7 @@ func FuzzDictTrigramLikeParity(f *testing.F) {
 }
 
 func BenchmarkBuildDictPredLUT_64KUrls(b *testing.B) {
+	enableDictTrigramAutoBuildForTest(b)
 	const dictLen = 65536
 	col := buildTestURLDict(dictLen, []string{"https://rare.example/needle_99999/hit"})
 	colRef := *col
@@ -306,6 +331,7 @@ func BenchmarkBuildDictPredLUT_64KUrls(b *testing.B) {
 }
 
 func TestDictTrigramEvictionResetsSeenAndHonorsBudgetAndUTF8Prefilter(t *testing.T) {
+	enableDictTrigramAutoBuildForTest(t)
 	// 1. Valid UTF-8 non-ASCII literal without U+FFFD keeps byte prefilter even
 	// when dictionary UTF-8 validity is unknown; U+FFFD requires known validity.
 	unknownCol := &collections.ProjectedColumnSlice{DictAllASCII: false, DictValidUTF8: false}

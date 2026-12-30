@@ -381,7 +381,6 @@ func TestNoUnpairedAMD64Assembly(t *testing.T) {
 	// Any entry whose *_arm64.s peer now exists fails this test so stale entries are
 	// removed immediately.
 	allowlist := map[string]string{
-		"internal/vectorops/dot_amd64.s":              "ARM64 uses internal/vectorops/dot_arm64.go via simd-go",
 		"internal/tree/internal_route_search_amd64.s": "B-tree point-lookup route helper",
 	}
 	seenAllowlist := make(map[string]bool, len(allowlist))

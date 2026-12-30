@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
+
+	"treedb.dev/internal/ordinalset"
 )
 
 type packOrdinalIdentity struct {
@@ -116,9 +119,37 @@ func (f *PreparedVectorOrdinalFilter) EligibleBaseCount() int {
 		return 0
 	}
 	if cur := f.compiled.Load(); cur != nil {
-		return len(cur.filter.ordinals)
+		return cur.filter.EligibleCount()
 	}
 	return 0
+}
+
+// MemBytes returns the approximate retained byte footprint of the compiled
+// ordinal set (0 if not yet compiled or empty).
+func (f *PreparedVectorOrdinalFilter) MemBytes() uint64 {
+	if f == nil {
+		return 0
+	}
+	if cur := f.compiled.Load(); cur != nil {
+		return cur.filter.MemBytes()
+	}
+	return 0
+}
+
+func buildOrdinalSetFromUnsortedU32(ordinals []uint32) (*ordinalset.Set, error) {
+	if len(ordinals) == 0 {
+		return ordinalset.Empty(), nil
+	}
+	sorted := slices.Clone(ordinals)
+	slices.Sort(sorted)
+	w := 1
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i] != sorted[i-1] {
+			sorted[w] = sorted[i]
+			w++
+		}
+	}
+	return ordinalset.FromSortedU32(sorted[:w])
 }
 
 func (f *PreparedVectorOrdinalFilter) recompileCount() uint64 {
@@ -162,16 +193,21 @@ func (f *PreparedVectorOrdinalFilter) resolveForPack(
 	if cur := f.compiled.Load(); cur != nil && cur.packID == packID && cur.onlineID == onlineID {
 		return cur
 	}
-	var ordinals []uint32
-	var bitmap []uint64
+	var ordSet *ordinalset.Set
 	if pack != nil && pack.Header.Rows > 0 && len(f.allowSet.IDs) > 0 {
-		ordinals, bitmap = pack.resolveDocIDsInto(
+		ordinals, _ := pack.resolveDocIDsInto(
 			f.allowSet.IDs,
 			onlineSnap.TombstoneBitset(),
 			onlineSnap.baseExcludedDocIDs(),
 			nil,
 			nil,
 		)
+		var err error
+		ordSet, err = buildOrdinalSetFromUnsortedU32(ordinals)
+		if err != nil {
+			// uint32 sorted/deduped inputs only fail on the 512 MiB bitmap cap.
+			panic(fmt.Sprintf("collections: build prepared vector ordinal set: %v", err))
+		}
 	}
 	next := &preparedVectorOrdinalSnapshot{
 		packID:   packID,
@@ -181,8 +217,7 @@ func (f *PreparedVectorOrdinalFilter) resolveForPack(
 			baseManifestGen:      packID.baseManifestGen,
 			baseManifestChecksum: packID.baseManifestChecksum,
 			membershipDigest:     packID.membershipDigest,
-			ordinals:             ordinals,
-			bitmap:               bitmap,
+			set:                  ordSet,
 		},
 	}
 	f.compiled.Store(next)

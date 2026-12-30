@@ -1349,6 +1349,119 @@ func (b *cowBulkRuns) getRecord(key []byte) (COWRecord, bool) {
 	return e.value.record(e.key), true
 }
 
+// advanceGet searches bulk runs from newest (len-1) to oldest (0) for key
+// using per-run lower-bound cursors, run [minKey, maxKey] range pruning,
+// entered/exhausted bitmasks, lazy per-run revalidation via revalMask (for
+// >64B / truncated-prefix keys), shared-prefix skipping, and Bloom filter fast
+// negative skips. Callers must guarantee key >= previous query key (or pass
+// non-zero revalMask bits for any runs requiring lazy revalidation).
+func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered, revalMask *uint32, bulkSkip int, key []byte) (COWRecord, bool, bool) {
+	if b == nil || len(b.runs) == 0 {
+		*revalMask = 0
+		return COWRecord{}, true, false
+	}
+	if cowKeyCompare(b.maxKey, key) < 0 {
+		*revalMask = 0
+		return COWRecord{}, true, false
+	}
+	if (*entered == 0 || *revalMask != 0) && cowKeyCompare(b.minKey, key) > 0 {
+		return COWRecord{}, false, false
+	}
+	// b.minKey <= key <= b.maxKey is now established; every run's minKey and
+	// maxKey shares bulkSkip bytes with key.
+	var rem []byte
+	if bulkSkip > 0 && len(key) >= bulkSkip {
+		rem = key[bulkSkip:]
+	} else {
+		bulkSkip = 0
+		rem = key
+	}
+	var wordHash uint
+	var mask uint64
+	hashed := false
+	for i := len(b.runs) - 1; i >= 0; i-- {
+		run := &b.runs[i]
+		if i < cowBulkMaxRuns {
+			bit := uint32(1) << uint(i)
+			if *revalMask&bit != 0 {
+				*revalMask &^= bit
+				if *exhausted&bit != 0 && cowCompareShortTail(run.maxKey[bulkSkip:], rem) >= 0 {
+					*exhausted &^= bit
+					*entered &^= bit
+					pos[i] = 0
+				} else if *entered&bit != 0 && cowCompareShortTail(run.minKey[bulkSkip:], rem) > 0 {
+					*entered &^= bit
+					pos[i] = 0
+				} else if pos[i] > 0 && pos[i] <= len(run.entries) &&
+					cowKeyCompareFast(run.entries[pos[i]-1].key, key) >= 0 {
+					pos[i] = 0
+				}
+			}
+			if *exhausted&bit != 0 {
+				continue
+			}
+			if cowCompareShortTail(run.maxKey[bulkSkip:], rem) < 0 {
+				*exhausted |= bit
+				continue
+			}
+			if *entered&bit == 0 {
+				if cowCompareShortTail(run.minKey[bulkSkip:], rem) > 0 {
+					continue
+				}
+				*entered |= bit
+			}
+			if !run.bloom.empty() {
+				if !hashed {
+					h := cowBulkBloomHashBytes(key)
+					wordHash = uint(h >> 16)
+					mask = cowBulkBloomMask(uint32(h))
+					hashed = true
+				}
+				if !run.bloom.mayContainPrepared(wordHash, mask) {
+					continue
+				}
+			}
+			idx, ok := cowDeltaAdvanceFindSkip(run.entries, pos[i], key, int(run.sharedPrefix))
+			pos[i] = idx
+			if idx >= len(run.entries) {
+				*exhausted |= bit
+			}
+			if ok {
+				e := run.entries[idx]
+				if run.rawInline {
+					return cowRawInlineRecord(e.key, e.value), false, true
+				}
+				return e.value.record(e.key), false, true
+			}
+			continue
+		}
+		// Defensive fallback if len(runs) ever exceeds cowBulkMaxRuns.
+		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
+			continue
+		}
+		if !run.bloom.empty() {
+			if !hashed {
+				h := cowBulkBloomHashBytes(key)
+				wordHash = uint(h >> 16)
+				mask = cowBulkBloomMask(uint32(h))
+				hashed = true
+			}
+			if !run.bloom.mayContainPrepared(wordHash, mask) {
+				continue
+			}
+		}
+		if idx, ok := cowDeltaFindSkip(run.entries, key, int(run.sharedPrefix)); ok {
+			e := run.entries[idx]
+			if run.rawInline {
+				return cowRawInlineRecord(e.key, e.value), false, true
+			}
+			return e.value.record(e.key), false, true
+		}
+	}
+	allExhausted := *revalMask == 0 && len(b.runs) <= cowBulkMaxRuns && *exhausted == (uint32(1)<<uint(len(b.runs)))-1
+	return COWRecord{}, allExhausted, false
+}
+
 func (b *cowBulkRuns) hasKey(key []byte) bool {
 	_, _, ok := b.get(key)
 	return ok

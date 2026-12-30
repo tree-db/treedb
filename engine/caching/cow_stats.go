@@ -58,9 +58,9 @@ func (db *DB) cowStatsInto(stats map[string]string) {
 	}
 	c.semanticMu.Lock()
 	semanticEnqueued := c.semanticEnqueued
-	semanticCompleted := c.semanticCompleted
+	semanticCompleted := c.semanticCompleted.Load()
 	semanticFailed := uint64(0)
-	if c.semanticFailed != nil {
+	if c.semanticFailed != nil || c.semanticTerminalErr != nil {
 		semanticFailed = 1
 	}
 	c.semanticMu.Unlock()

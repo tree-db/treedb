@@ -2931,6 +2931,7 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			}
 		}()
 		for {
+			genBeforeEvict := store.readPhase1BudgetGen()
 			if store.tryReserveExtraMem(delta) {
 				recordCharge()
 				return nil
@@ -2961,6 +2962,10 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 				store.phase1BudgetMu.Unlock()
 				recordCharge()
 				return nil
+			}
+			if store.phase1BudgetGen != genBeforeEvict {
+				store.phase1BudgetMu.Unlock()
+				continue
 			}
 			peerExtra := curExtra - selfHeld
 			if peerExtra <= 0 {

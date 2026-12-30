@@ -160,6 +160,7 @@ type radixSpillStore struct {
 	liveMemBytes     atomic.Int64
 	phase1BudgetMu   sync.Mutex
 	phase1BudgetCond *sync.Cond
+	phase1BudgetGen  uint64
 	phase1ExtraMem   *atomic.Int64
 	phase1Cap        int64
 	spillMu          sync.Mutex
@@ -488,11 +489,22 @@ func (s *radixSpillStore) effectivePhase1CapLocked() int64 {
 	return capBytes
 }
 
+func (s *radixSpillStore) readPhase1BudgetGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.phase1BudgetMu.Lock()
+	gen := s.phase1BudgetGen
+	s.phase1BudgetMu.Unlock()
+	return gen
+}
+
 func (s *radixSpillStore) broadcastPhase1Budget() {
 	if s == nil {
 		return
 	}
 	s.phase1BudgetMu.Lock()
+	s.phase1BudgetGen++
 	if s.phase1BudgetCond != nil {
 		s.phase1BudgetCond.Broadcast()
 	}
@@ -505,6 +517,7 @@ func (s *radixSpillStore) releaseExtraMem(delta int64) {
 	}
 	s.phase1BudgetMu.Lock()
 	s.phase1ExtraMem.Add(-delta)
+	s.phase1BudgetGen++
 	if s.phase1BudgetCond != nil {
 		s.phase1BudgetCond.Broadcast()
 	}
@@ -569,9 +582,6 @@ func (s *radixSpillStore) tryTransferExtraToPhase1Mem(releaseExtra, addLive int6
 	}
 	if addLive > 0 {
 		s.liveMemBytes.Add(addLive)
-	}
-	if releaseExtra > 0 && s.phase1BudgetCond != nil {
-		s.phase1BudgetCond.Broadcast()
 	}
 	return true
 }
@@ -867,12 +877,18 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 				return err
 			}
 		}
+		hadReleaseExtra := releaseExtra > 0
 		releaseExtra = 0
 		p.appendChunkLocked(chunk)
 		p.memBytes += addedMem
 		p.memBytesAtomic.Store(p.memBytes)
 		live := s.liveMemBytes.Load()
 		p.mu.Unlock()
+		if hadReleaseExtra {
+			// Notify parked Phase-1 waiters ONLY after the chunk is published
+			// and evictable so they cannot miss the newly evictable bytes.
+			s.broadcastPhase1Budget()
+		}
 		if s.spillTrigger > 0 && live > s.spillTrigger {
 			if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
 				return err

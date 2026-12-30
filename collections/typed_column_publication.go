@@ -965,6 +965,7 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 			if cacheErr != nil {
 				return typedColumnPartVisibleValues{}, cacheErr
 			}
+			localReadCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 			localReadCache.operationLocal = c.nativeOperationLocalReads
 			readCache = &localReadCache
 			closeReadCache = true

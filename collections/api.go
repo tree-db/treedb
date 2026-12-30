@@ -589,6 +589,10 @@ type Collection struct {
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
 	manifestRowBoundCache                atomic.Pointer[cachedColumnManifestRowBound]
+	pendingGenSummaryGen                 atomic.Uint64
+	pendingGenSummaryChecksum            atomic.Uint64
+	pendingGenSummaryReady               atomic.Bool
+	pendingGenSummaryDeferDepth          atomic.Int32
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
@@ -610,15 +614,17 @@ type Collection struct {
 	vectorPreparedSearchWaits            uint64
 	vectorPreparedSearchBuilds           uint64
 
-	vectorBufferedSearchMu            sync.RWMutex
-	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
-	vectorBufferedSearchHits          atomic.Uint64
-	vectorBufferedSearchMisses        uint64
-	vectorBufferedSearchWaits         uint64
-	vectorBufferedSearchBuilds        uint64
-	vectorBufferedSearchInvalidations uint64
-	vectorBufferedSearchCloses        uint64
-	vectorBufferedSearchErrors        uint64
+	vectorBufferedSearchMu              sync.RWMutex
+	vectorBufferedSearch                map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
+	vectorBufferedCapturedBaseClosingMu sync.Mutex
+	vectorBufferedCapturedBaseClosing   []capturedBaseClosingEntry
+	vectorBufferedSearchHits            atomic.Uint64
+	vectorBufferedSearchMisses          uint64
+	vectorBufferedSearchWaits           uint64
+	vectorBufferedSearchBuilds          uint64
+	vectorBufferedSearchInvalidations   uint64
+	vectorBufferedSearchCloses          uint64
+	vectorBufferedSearchErrors          uint64
 
 	typedColumnOneShotMu            sync.Mutex
 	typedColumnOneShot              map[collectionTypedColumnOneShotCacheSlot]*collectionTypedColumnOneShotCacheEntry
@@ -3034,7 +3040,9 @@ type collectionWriteDomain struct {
 	// mutationMu serializes root descriptor publishes for handles opened
 	// through the same manager so optimistic retries do not starve under
 	// sustained collection write contention.
-	mutationMu       sync.Mutex
+	mutationMu             sync.Mutex
+	mutationHeld           atomic.Bool
+	pendingGenSummaryOwner atomic.Pointer[Collection]
 	mu               sync.RWMutex
 	indexedAsyncMu   sync.Mutex
 	indexedAsyncCond *sync.Cond
@@ -5307,7 +5315,9 @@ func (c *Collection) lockMutation() collectionMutationUnlock {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}
 	}
-	return lockCollectionDomainMutation(c.writeDomain)
+	unlock := lockCollectionDomainMutation(c.writeDomain)
+	unlock.col = c
+	return unlock
 }
 
 func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMutationUnlock, error) {
@@ -5315,12 +5325,17 @@ func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMut
 		return collectionMutationUnlock{}, nil
 	}
 	if ctx == nil || ctx.Done() == nil {
-		return lockCollectionDomainMutation(c.writeDomain), nil
+		unlock := lockCollectionDomainMutation(c.writeDomain)
+		unlock.col = c
+		unlock.ctx = ctx
+		return unlock, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return collectionMutationUnlock{}, err
 	}
 	if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+		unlock.col = c
+		unlock.ctx = ctx
 		return unlock, nil
 	}
 	delay := time.Millisecond
@@ -5332,6 +5347,8 @@ func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMut
 			return collectionMutationUnlock{}, ctx.Err()
 		case <-timer.C:
 			if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+				unlock.col = c
+				unlock.ctx = ctx
 				return unlock, nil
 			}
 			if delay < 10*time.Millisecond {
@@ -5349,11 +5366,17 @@ func (c *Collection) tryLockMutation() (collectionMutationUnlock, bool) {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}, false
 	}
-	return tryLockCollectionDomainMutation(c.writeDomain)
+	unlock, ok := tryLockCollectionDomainMutation(c.writeDomain)
+	if ok {
+		unlock.col = c
+	}
+	return unlock, ok
 }
 
 type collectionMutationUnlock struct {
 	domain    *collectionWriteDomain
+	col       *Collection
+	ctx       context.Context
 	holdStart time.Time
 	wait      time.Duration
 }
@@ -5365,6 +5388,7 @@ func lockCollectionDomainMutation(domain *collectionWriteDomain) collectionMutat
 	domain.mutationWaiters.Add(1)
 	lockStart := time.Now()
 	domain.mutationMu.Lock()
+	domain.mutationHeld.Store(true)
 	domain.mutationWaiters.Add(-1)
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -5378,6 +5402,7 @@ func tryLockCollectionDomainMutation(domain *collectionWriteDomain) (collectionM
 	if !domain.mutationMu.TryLock() {
 		return collectionMutationUnlock{}, false
 	}
+	domain.mutationHeld.Store(true)
 	return collectionMutationUnlock{domain: domain, holdStart: time.Now()}, true
 }
 
@@ -5386,8 +5411,21 @@ func (unlock collectionMutationUnlock) Unlock() {
 		return
 	}
 	hold := time.Since(unlock.holdStart)
+	unlock.domain.mutationHeld.Store(false)
 	unlock.domain.mutationMu.Unlock()
 	unlock.domain.observeMutationLock(unlock.wait, hold)
+	if unlock.col != nil && unlock.col.pendingGenSummaryDeferDepth.Load() == 0 && unlock.col.pendingGenSummaryReady.Load() {
+		unlock.domain.pendingGenSummaryOwner.CompareAndSwap(unlock.col, nil)
+		unlock.col.flushPendingColumnGenerationSummary(unlock.ctx)
+	}
+	if owner := unlock.domain.pendingGenSummaryOwner.Swap(nil); owner != nil && owner != unlock.col {
+		if owner.pendingGenSummaryDeferDepth.Load() == 0 && owner.pendingGenSummaryReady.Load() {
+			owner.flushPendingColumnGenerationSummary(unlock.ctx)
+		} else {
+			// Restore owner if it is still deferred so a subsequent unlock drains it.
+			unlock.domain.pendingGenSummaryOwner.CompareAndSwap(nil, owner)
+		}
+	}
 }
 
 // CreateCollection publishes a collection catalog entry.
@@ -27443,6 +27481,7 @@ func (c *Collection) rememberCatalogAtSystemRootWithCommitSeq(systemRoot, commit
 	c.catalogSystemRoot = systemRoot
 	c.catalog = catalog
 	c.catalogMu.Unlock()
+	c.scheduleOrRefreshPendingColumnGenerationSummary(catalog)
 }
 
 func (c *Collection) noteWriteDomainCatalog(systemRoot uint64, catalog *collectionCatalog) {

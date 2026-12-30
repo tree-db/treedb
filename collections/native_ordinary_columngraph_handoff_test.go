@@ -136,6 +136,9 @@ func TestNativeOrdinaryColumnGraphRecipeAcrossCapturedHandoff(t *testing.T) {
 			codec := nativeOrdinaryGraphPendingCodec(typedcolumn.CompressionZSTD) + 1
 			f.built[0].ordinaryGraphSourceCodecs |= (codec | codec<<8).sourceCodecs()
 		}, wantError: true},
+		{name: "unpromised-metadata-zstd-codec", edit: func(f *nativeOrdinaryGraphHandoffFixture) {
+			f.built[0].ordinaryGraphSourceCodecs |= nativeOrdinaryGraphSourceMetaZSTDBit
+		}, wantError: true},
 		{name: "invalid-codec-promise", edit: func(f *nativeOrdinaryGraphHandoffFixture) {
 			f.original.data.graph.pendingSourceCodec = 0x0505
 		}, wantError: true},

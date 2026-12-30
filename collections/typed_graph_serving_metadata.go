@@ -36,6 +36,7 @@ func (b *typedGraphServingBaseMetadata) openPhysicalReader(c *Collection, snap *
 	}
 	view := b.view
 	view.snapshot = snap
+	view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
 	reader, err := c.openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap, view.Catalog.meta.VectorIndexes[0], b.graph, view, opts, b.preparedKey)
 	if err != nil {
 		return nil, err
@@ -56,6 +57,7 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		return nil, errors.Join(ErrVectorIndexSnapshotMismatch, pin.Close())
 	}
 	def := b.view.Catalog.meta.VectorIndexes[0]
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      b.graph,
@@ -63,8 +65,11 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		quantizedAssetStatus:       make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		useResourceQuantizedAssets: opts.UseResourceQuantizedAssets,
 		skipQuantizedAssets:        opts.SkipQuantizedAssets,
+		cipher:                     cipher,
+		cipherBound:                cipherBound,
+		cipherStamp:                cipherStamp,
 	}
-	capability, err := b.acquireServingHolderWithOwnedPin(ctx, c, pin, limits)
+	capability, err := b.acquireServingHolderWithOwnedPinAndBuildModeAndCipher(ctx, c, pin, limits, false, nil, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		_ = reader.Close()
 		return nil, err
@@ -73,7 +78,11 @@ func (b *typedGraphServingBaseMetadata) openServingPhysicalReaderWithOwnedPin(ct
 		return nil, errors.Join(err, capability.Close(), reader.Close())
 	}
 	if !reader.skipQuantizedAssets {
-		c.prepareColumnVectorGraphQuantizedAssetsForReader(reader, b.view)
+		view := b.view
+		view.cipher = cipher
+		view.cipherBound = cipherBound
+		view.cipherStamp = cipherStamp
+		c.prepareColumnVectorGraphQuantizedAssetsForReader(reader, view)
 	}
 	return reader, nil
 }
@@ -286,7 +295,7 @@ func prepareTypedGraphMaterializerMetadata(view columnPhysicalScanSnapshotView, 
 	return columnPhysicalScanSnapshotView{
 		CollectionName: view.Catalog.meta.Name, Catalog: view.Catalog,
 		Config: rowConfig, FullConfig: cfg, ColumnStoreEnabled: true,
-		ColumnAssetRootDir: view.ColumnAssetRootDir, AssetNamespace: cfg.AssetManager.Namespace,
+		ColumnAssetRootDir: view.ColumnAssetRootDir, AssetNamespace: cfg.AssetManager.Namespace, cipher: view.cipher, cipherBound: view.cipherBound,
 		AssetRefs: refs, TypedColumnPartRefs: typedRefs, GraphAssetRefs: graphRefs,
 		SegmentOwnership: manifest.SegmentOwnership, AggregateMetadata: manifest.AggregateMetadata, DictionaryCodes: manifest.DictionaryCodes, Int64Values: manifest.Int64Values,
 		MutationParts: mutations, ManifestCatalogBytes: manifest.ManifestBytes,
@@ -506,7 +515,7 @@ func (s *typedGraphPublicationState) prepareServingRefs(records []columnManifest
 	materializer := b.materializerView
 	if !collectionMetaValuesEqual(b.view.Catalog.meta, meta) {
 		materializer, err = prepareTypedGraphMaterializerMetadata(columnPhysicalScanSnapshotView{
-			Catalog: &collectionCatalog{meta: meta}, ColumnAssetRootDir: b.view.ColumnAssetRootDir, graphOwnerRecords: records,
+			Catalog: &collectionCatalog{meta: meta}, ColumnAssetRootDir: b.view.ColumnAssetRootDir, graphOwnerRecords: records, cipher: b.view.cipher, cipherBound: b.view.cipherBound,
 		}, cold)
 		if err != nil {
 			return err

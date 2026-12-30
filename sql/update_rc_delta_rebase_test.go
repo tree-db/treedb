@@ -145,6 +145,8 @@ func TestSQLReadCommittedDeltaRebaseEligibilityMatrix(t *testing.T) {
 		{"int2_point", `UPDATE acc_types SET bal_i2 = bal_i2 + 1 WHERE id = 1`},
 		{"int4_point", `UPDATE acc_types SET bal_i4 = bal_i4 + 2 WHERE id = 1`},
 		{"int8_point", `UPDATE acc_types SET bal_i8 = bal_i8 + 3 WHERE id = 1`},
+		{"where_row_local_guard_point", `UPDATE acc SET balance = balance + 1 WHERE id = 1 AND balance >= 100`},
+		{"where_row_local_guard_from", `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id AND acc.balance >= 100`},
 	}
 	for _, tc := range eligible {
 		t.Run("eligible/"+tc.name, func(t *testing.T) {
@@ -160,8 +162,6 @@ func TestSQLReadCommittedDeltaRebaseEligibilityMatrix(t *testing.T) {
 		sql      string
 		allowErr bool
 	}{
-		{"where_non_pk_point", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + 1 WHERE id = 1 AND balance >= 100`, false},
-		{"where_non_pk_from", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id AND acc.balance >= 100`, false},
 		{"where_top_level_or", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id OR v.delta = 999`, false},
 		{"where_subquery", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id AND EXISTS (SELECT 1 FROM acc_chk WHERE id = 1)`, false},
 		{"returning_point", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + 1 WHERE id = 1 RETURNING id, balance`, false},
@@ -662,7 +662,7 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 			t.Fatalf("tx1 Begin: %v", err)
 		}
 		before := sqlReadCommittedDeltaRebaseHits.Load()
-		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 100 WHERE id = 1 AND balance >= 100`); err != nil {
+		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 100 WHERE balance >= 100`); err != nil {
 			_ = tx1.Rollback()
 			t.Fatalf("tx1 UPDATE: %v", err)
 		}
@@ -680,7 +680,7 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 				return
 			}
 			close(tx2Started)
-			if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = balance - 50 WHERE id = 1 AND balance >= 100`); err != nil {
+			if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = balance - 50 WHERE balance >= 100`); err != nil {
 				_ = tx2.Rollback()
 				tx2Done <- err
 				return

@@ -2289,7 +2289,7 @@ func parseLowCardinalityHeaderCardinality(encoding Encoding, raw []byte, rows in
 		if len(raw) < uint32PFORHeaderBytes {
 			return 0, errUint32PFORTruncatedHeader()
 		}
-		if raw[0] != uint32PFORVersion {
+		if !isValidUint32PFORVersion(raw[0]) {
 			return 0, errUint32PFORInvalidVersion(raw[0])
 		}
 		cardinality := binary.LittleEndian.Uint32(raw[1:5])
@@ -6381,6 +6381,17 @@ func validateImageSectionCompression(section ColumnPartImageSection) error {
 		default:
 			return fmt.Errorf("typedcolumn: section %s compression=%s is unsupported", section.Kind, section.Compression)
 		}
+	case ColumnPartImageSectionDictLengths:
+		if section.Encoding != 0 {
+			return fmt.Errorf("typedcolumn: dict lengths encoding=%s is unsupported", section.Encoding)
+		}
+		if section.Compression != CompressionNone {
+			return fmt.Errorf("typedcolumn: section %s compression=%s is unsupported (must be uncompressed outer section)", section.Kind, section.Compression)
+		}
+		if section.RawBytes != 0 && section.RawBytes != section.Length {
+			return fmt.Errorf("typedcolumn: section %s raw bytes=%d length=%d for uncompressed section", section.Kind, section.RawBytes, section.Length)
+		}
+		return nil
 	case ColumnPartImageSectionDictionaries:
 		switch section.Encoding {
 		case 0, EncodingDictionaryDense:
@@ -6528,6 +6539,7 @@ func validateImageSectionMultiplicity(sections []ColumnPartImageSection) error {
 		ColumnPartImageSectionSortKeyMetadata,
 		ColumnPartImageSectionSortKeyMarks,
 		ColumnPartImageSectionRowLocators,
+		ColumnPartImageSectionDictLengths,
 		ColumnPartImageSectionDictionaries,
 		ColumnPartImageSectionLayoutContract,
 		ColumnPartImageSectionColumnStats,
@@ -6564,6 +6576,8 @@ func expectedImageSectionCategory(kind ColumnPartImageSectionKind) (ColumnPartIm
 		return ColumnPartImageCategoryColumnStats, true
 	case ColumnPartImageSectionPruningMetadata:
 		return ColumnPartImageCategoryPruningMetadata, true
+	case ColumnPartImageSectionDictLengths:
+		return ColumnPartImageCategoryDictionaries, true
 	case ColumnPartImageSectionDictionaries:
 		return ColumnPartImageCategoryDictionaries, true
 	case ColumnPartImageSectionLayoutContract:

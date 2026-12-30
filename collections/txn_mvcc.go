@@ -5939,6 +5939,9 @@ func (tx *Transaction) stageReadCommittedRebase(
 					prevIdx := int(prevWrite.rebaseBatchIdx)
 					prevRebase = func(live []byte) ([]byte, bool, error) {
 						prevBatch.needsCleanup = true
+						if prevBatch.onRebaseResolved != nil {
+							prevBatch.needsRelease = true
+						}
 						return prevBatch.commitFn(prevIdx, live)
 					}
 					chainRebase = true

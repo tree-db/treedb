@@ -377,8 +377,11 @@ type onlineVectorIndexState struct {
 	cleanBase         atomic.Pointer[onlineCleanBaseToken]
 	verifiedOnline    atomic.Pointer[onlineVerifiedSnapToken]
 
-	baseQuantizedMu sync.Mutex
-	baseQuantized   *onlineBaseQuantizedView
+	baseQuantizedMu              sync.Mutex
+	baseQuantized                *onlineBaseQuantizedView
+	baseQuantizedInvalidateEpoch uint64
+	baseQuantizedRetiring        map[chan struct{}]struct{} // guarded by cs.baseQuantizedRetireMu
+	baseQuantizedRetireNotify    chan struct{}              // guarded by cs.baseQuantizedRetireMu; closed & cleared on every retirement completion
 }
 
 type onlineCleanBaseToken struct {
@@ -398,6 +401,7 @@ type onlineBaseQuantizedView struct {
 	mu                  sync.RWMutex
 	baseGraphGeneration uint64
 	schemaGeneration    uint64
+	cipherStamp         columnAssetCipherStamp
 	reader              *columnVectorGraphPhysicalRowReader
 	lifecyclePin        *ColumnAssetLifecyclePinSet
 	routeStats          vectorIndexSearchRouteStats
@@ -427,13 +431,25 @@ func (v *onlineBaseQuantizedView) close() error {
 }
 
 func (s *onlineVectorIndexState) closeBaseQuantizedView() error {
+	return s.closeBaseQuantizedViewWithTracker(nil)
+}
+
+func (s *onlineVectorIndexState) closeBaseQuantizedViewWithTracker(cs *onlineVectorCollectionState) error {
 	if s == nil {
 		return nil
 	}
 	s.baseQuantizedMu.Lock()
+	s.baseQuantizedInvalidateEpoch++
 	old := s.baseQuantized
 	s.baseQuantized = nil
+	var finish func()
+	if old != nil && cs != nil {
+		finish = cs.registerBaseQuantizedViewRetirement(s)
+	}
 	s.baseQuantizedMu.Unlock()
+	if finish != nil {
+		defer finish()
+	}
 	return old.close()
 }
 
@@ -715,14 +731,110 @@ func (s *onlineVectorIndexState) shouldAutoCompactLocked() bool {
 // onlineVectorCollectionState holds per-collection online vector index states
 // and coordinates background compaction lifecycle cleanly on Close.
 type onlineVectorCollectionState struct {
-	mu         sync.RWMutex
-	indexes    map[string]*onlineVectorIndexState
-	compactSem chan struct{}
-	bgMu       sync.Mutex
-	bgCtx      context.Context
-	bgCancel   context.CancelFunc
-	bgWG       sync.WaitGroup
-	closed     atomic.Bool
+	mu                    sync.RWMutex
+	indexes               map[string]*onlineVectorIndexState
+	compactSem            chan struct{}
+	bgMu                  sync.Mutex
+	bgCtx                 context.Context
+	bgCancel              context.CancelFunc
+	bgWG                  sync.WaitGroup
+	baseQuantizedRetireMu sync.Mutex
+	baseQuantizedRetiring map[chan struct{}]struct{}
+	closed                atomic.Bool
+}
+
+// registerBaseQuantizedViewRetirement records an in-flight base quantized view
+// close under the leaf baseQuantizedRetireMu (both collection-wide and
+// per-index) so concurrent drains wait for it to finish and per-index async
+// retirement caps can bound memory/FD retention. Callers MUST invoke this
+// BEFORE releasing st.baseQuantizedMu when detaching a cached view.
+func (cs *onlineVectorCollectionState) registerBaseQuantizedViewRetirement(st *onlineVectorIndexState) func() {
+	if cs == nil {
+		return func() {}
+	}
+	doneCh := make(chan struct{})
+	cs.baseQuantizedRetireMu.Lock()
+	if cs.baseQuantizedRetiring == nil {
+		cs.baseQuantizedRetiring = make(map[chan struct{}]struct{})
+	}
+	cs.baseQuantizedRetiring[doneCh] = struct{}{}
+	if st != nil {
+		if st.baseQuantizedRetiring == nil {
+			st.baseQuantizedRetiring = make(map[chan struct{}]struct{})
+		}
+		st.baseQuantizedRetiring[doneCh] = struct{}{}
+	}
+	cs.baseQuantizedRetireMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cs.baseQuantizedRetireMu.Lock()
+			delete(cs.baseQuantizedRetiring, doneCh)
+			if st != nil {
+				delete(st.baseQuantizedRetiring, doneCh)
+				if st.baseQuantizedRetireNotify != nil {
+					close(st.baseQuantizedRetireNotify)
+					st.baseQuantizedRetireNotify = nil
+				}
+			}
+			cs.baseQuantizedRetireMu.Unlock()
+			close(doneCh)
+		})
+	}
+}
+
+// peekBaseQuantizedRetireNotify returns a per-index broadcast notification
+// channel when st has reached or exceeded limit concurrent async retirements,
+// or nil when below the cap. The returned channel is closed as soon as any
+// pending retirement on st finishes.
+func (cs *onlineVectorCollectionState) peekBaseQuantizedRetireNotify(st *onlineVectorIndexState, limit int) chan struct{} {
+	if cs == nil || st == nil || limit <= 0 {
+		return nil
+	}
+	cs.baseQuantizedRetireMu.Lock()
+	defer cs.baseQuantizedRetireMu.Unlock()
+	if len(st.baseQuantizedRetiring) < limit {
+		return nil
+	}
+	if st.baseQuantizedRetireNotify == nil {
+		st.baseQuantizedRetireNotify = make(chan struct{})
+	}
+	return st.baseQuantizedRetireNotify
+}
+
+// waitBaseQuantizedViewRetirements waits for all base quantized view
+// retirements registered before this call to finish closing. It snapshots the
+// active completion channels under the leaf mutex and waits outside the lock so
+// concurrent live drains and new retirements never panic or livelock.
+func (cs *onlineVectorCollectionState) waitBaseQuantizedViewRetirements() {
+	if cs == nil {
+		return
+	}
+	cs.baseQuantizedRetireMu.Lock()
+	pending := make([]chan struct{}, 0, len(cs.baseQuantizedRetiring))
+	for ch := range cs.baseQuantizedRetiring {
+		pending = append(pending, ch)
+	}
+	cs.baseQuantizedRetireMu.Unlock()
+	for _, ch := range pending {
+		<-ch
+	}
+}
+
+func retireBaseQuantizedViewAsync(v *onlineBaseQuantizedView, finish func()) {
+	if v == nil {
+		if finish != nil {
+			finish()
+		}
+		return
+	}
+	go func() {
+		if finish != nil {
+			defer finish()
+		}
+		_ = v.close()
+	}()
 }
 
 func newOnlineVectorCollectionState() *onlineVectorCollectionState {
@@ -784,8 +896,9 @@ func (cs *onlineVectorCollectionState) closeBaseQuantizedViews() error {
 	cs.mu.RUnlock()
 	var closeErr error
 	for _, st := range states {
-		closeErr = errors.Join(closeErr, st.closeBaseQuantizedView())
+		closeErr = errors.Join(closeErr, st.closeBaseQuantizedViewWithTracker(cs))
 	}
+	cs.waitBaseQuantizedViewRetirements()
 	return closeErr
 }
 
@@ -819,7 +932,7 @@ func (cs *onlineVectorCollectionState) markAllUnhydrated() {
 	for _, st := range states {
 		st.cleanBase.Store(nil)
 		st.verifiedOnline.Store(nil)
-		_ = st.closeBaseQuantizedView()
+		_ = st.closeBaseQuantizedViewWithTracker(cs)
 		st.mu.Lock()
 		st.mutationEpoch++
 		st.hydrated = false
@@ -1943,7 +2056,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 		if onPartLoad != nil {
 			onPartLoad(gen)
 		}
-		part, _, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRoot(
+		part, _, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(
 			rootDir,
 			catalog.meta.Name,
 			*cfg,
@@ -1953,6 +2066,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 			adapterColumn,
 			manager,
 			nil,
+			handleColumnAssetCipher(c.db),
 		)
 		release := func() {
 			if part != nil && part.handle != nil {
@@ -2463,75 +2577,225 @@ func (c *Collection) openOnlineBaseQuantizedView(ctx context.Context, def Vector
 	if c.db == nil {
 		return nil, VectorIndexStatus{}, 0, errCollectionDBNil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, VectorIndexStatus{}, 0, err
+	}
 	var view *onlineBaseQuantizedView
 	var status VectorIndexStatus
 	var openedGen uint64
 	err := WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		snap := c.db.AcquireSnapshot()
 		if snap == nil {
 			return backenddb.ErrClosed
 		}
 		defer func() { _ = snap.Close() }()
 		var openErr error
-		view, status, openedGen, openErr = c.openOnlineBaseQuantizedViewAtSnapshot(def.Name, snap, wantGen)
+		view, status, openedGen, openErr = c.openOnlineBaseQuantizedViewAtSnapshot(ctx, def.Name, snap, wantGen)
 		return openErr
 	})
 	if err != nil {
+		if view != nil {
+			_ = view.close()
+			view = nil
+		}
 		return nil, status, openedGen, err
 	}
 	return view, status, openedGen, nil
 }
+
+const defaultMaxPendingOnlineBaseQuantizedRetirements = 4
+
+var (
+	maxPendingOnlineBaseQuantizedRetirements    = defaultMaxPendingOnlineBaseQuantizedRetirements
+	onlineBaseQuantizedBeforeLockHookForTest    func()
+	onlineBaseQuantizedBeforePublishHookForTest func()
+)
 
 func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineSnap *onlineVectorIndexSnapshot) (*onlineBaseQuantizedView, func(), VectorIndexStatus, uint64, error) {
 	cs := c.getOnlineVectorCollectionState()
 	if cs == nil {
 		return nil, nil, VectorIndexStatus{}, 0, errCollectionNil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	st := cs.getOrCreate(onlineSnap.def)
 
-	// Fast path: reuse cached immutable quantized base reader for this generation.
-	st.baseQuantizedMu.Lock()
-	if v := st.baseQuantized; v != nil && v.baseGraphGeneration == onlineSnap.baseGraphGeneration && v.schemaGeneration == onlineSnap.def.SchemaGeneration {
-		v.mu.RLock()
-		if !v.closed {
-			st.baseQuantizedMu.Unlock()
-			return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
+	const maxStampRetries = 4
+	admittedAfterOwnRotation := false
+	for stampRetries := 0; stampRetries < maxStampRetries; {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, VectorIndexStatus{}, 0, err
 		}
-		v.mu.RUnlock()
-	}
-	st.baseQuantizedMu.Unlock()
+		if hook := onlineBaseQuantizedBeforeLockHookForTest; hook != nil {
+			hook()
+		}
 
-	newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
-	if err != nil {
-		return nil, nil, status, openedGen, err
-	}
-	if newView == nil || openedGen != onlineSnap.baseGraphGeneration {
-		return nil, nil, status, openedGen, nil
-	}
-
-	st.baseQuantizedMu.Lock()
-	if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
+		// Fast path: reuse cached immutable quantized base reader only when
+		// generation, schema generation, and handle cipher stamp all match.
+		// Resolve wantStamp under st.baseQuantizedMu so a delayed caller with a
+		// stale pre-lock stamp can never evict a view installed under a newer stamp.
+		var (
+			stale       *onlineBaseQuantizedView
+			staleFinish func()
+			openEpoch   uint64
+		)
+		st.baseQuantizedMu.Lock()
+		wantStamp := resolveHandleColumnAssetCipherStamp(c.db)
+		openEpoch = st.baseQuantizedInvalidateEpoch
+		limit := maxPendingOnlineBaseQuantizedRetirements
+		if v := st.baseQuantized; v != nil {
+			if v.baseGraphGeneration == onlineSnap.baseGraphGeneration &&
+				v.schemaGeneration == onlineSnap.def.SchemaGeneration &&
+				v.cipherStamp == wantStamp {
+				v.mu.RLock()
+				if !v.closed {
+					st.baseQuantizedMu.Unlock()
+					return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
+				}
+				v.mu.RUnlock()
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, limit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
+			}
+			if v.cipherStamp != wantStamp {
+				stale = v
+				st.baseQuantized = nil
+				staleFinish = cs.registerBaseQuantizedViewRetirement(st)
+				admittedAfterOwnRotation = true
+			} else {
+				admittedAfterOwnRotation = false
+			}
+		} else {
+			checkLimit := limit
+			if admittedAfterOwnRotation && checkLimit > 0 {
+				checkLimit++
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, checkLimit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
+			}
+		}
 		st.baseQuantizedMu.Unlock()
-		_ = newView.close()
-		return nil, nil, status, openedGen, backenddb.ErrClosed
-	}
-	if existing := st.baseQuantized; existing != nil && existing.baseGraphGeneration == newView.baseGraphGeneration && existing.schemaGeneration == newView.schemaGeneration {
-		existing.mu.RLock()
-		if !existing.closed {
+		if stale != nil {
+			retireBaseQuantizedViewAsync(stale, staleFinish)
+		}
+
+		newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
+		if err != nil {
+			return nil, nil, status, openedGen, err
+		}
+		if newView == nil || openedGen != onlineSnap.baseGraphGeneration {
+			if newView != nil {
+				_ = newView.close()
+			}
+			return nil, nil, status, openedGen, nil
+		}
+
+		if hook := onlineBaseQuantizedBeforePublishHookForTest; hook != nil {
+			hook()
+		}
+
+		curStamp := resolveHandleColumnAssetCipherStamp(c.db)
+		if newView.cipherStamp != curStamp {
+			_ = newView.close()
+			stampRetries++
+			continue
+		}
+
+		st.baseQuantizedMu.Lock()
+		if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
 			st.baseQuantizedMu.Unlock()
 			_ = newView.close()
-			return existing, existing.mu.RUnlock, status, existing.baseGraphGeneration, nil
+			return nil, nil, status, openedGen, backenddb.ErrClosed
 		}
-		existing.mu.RUnlock()
+		if curStamp = resolveHandleColumnAssetCipherStamp(c.db); newView.cipherStamp != curStamp {
+			st.baseQuantizedMu.Unlock()
+			_ = newView.close()
+			stampRetries++
+			continue
+		}
+		// Fence against concurrent cache invalidation (CloseVectorIndexPreparedSearchCache
+		// or RebuildVectorIndex): do not repopulate st.baseQuantized with a view
+		// whose open raced across an invalidation boundary; return it strictly
+		// uncached for this search and close it on release.
+		if st.baseQuantizedInvalidateEpoch != openEpoch {
+			st.baseQuantizedMu.Unlock()
+			return newView, func() { _ = newView.close() }, status, openedGen, nil
+		}
+		if existing := st.baseQuantized; existing != nil &&
+			existing.baseGraphGeneration == newView.baseGraphGeneration &&
+			existing.schemaGeneration == newView.schemaGeneration &&
+			existing.cipherStamp == newView.cipherStamp {
+			existing.mu.RLock()
+			if !existing.closed {
+				st.baseQuantizedMu.Unlock()
+				_ = newView.close()
+				return existing, existing.mu.RUnlock, status, existing.baseGraphGeneration, nil
+			}
+			existing.mu.RUnlock()
+		}
+		old := st.baseQuantized
+		var oldFinish func()
+		pubLimit := maxPendingOnlineBaseQuantizedRetirements
+		if old != nil {
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, pubLimit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				_ = newView.close()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
+			}
+			oldFinish = cs.registerBaseQuantizedViewRetirement(st)
+		} else {
+			checkLimit := pubLimit
+			if admittedAfterOwnRotation && checkLimit > 0 {
+				checkLimit++
+			}
+			if waitCh := cs.peekBaseQuantizedRetireNotify(st, checkLimit); waitCh != nil {
+				st.baseQuantizedMu.Unlock()
+				_ = newView.close()
+				admittedAfterOwnRotation = false
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, VectorIndexStatus{}, 0, ctx.Err()
+				}
+			}
+		}
+		st.baseQuantized = newView
+		newView.mu.RLock()
+		st.baseQuantizedMu.Unlock()
+		if old != nil {
+			retireBaseQuantizedViewAsync(old, oldFinish)
+		}
+		return newView, newView.mu.RUnlock, status, openedGen, nil
 	}
-	old := st.baseQuantized
-	st.baseQuantized = newView
-	newView.mu.RLock()
-	st.baseQuantizedMu.Unlock()
-	if old != nil {
-		_ = old.close()
-	}
-	return newView, newView.mu.RUnlock, status, openedGen, nil
+	return nil, nil, VectorIndexStatus{}, 0, fmt.Errorf("%w: column_graph %q handle cipher policy changed concurrently while opening online quantized view", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
 }
 
 func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onlineBaseQuantizedView) {
@@ -2549,14 +2813,18 @@ func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onli
 		return
 	}
 	st.baseQuantizedMu.Lock()
-	var evicted *onlineBaseQuantizedView
+	var (
+		evicted *onlineBaseQuantizedView
+		finish  func()
+	)
 	if st.baseQuantized == target {
 		evicted = st.baseQuantized
 		st.baseQuantized = nil
+		finish = cs.registerBaseQuantizedViewRetirement(st)
 	}
 	st.baseQuantizedMu.Unlock()
 	if evicted != nil {
-		_ = evicted.close()
+		retireBaseQuantizedViewAsync(evicted, finish)
 	}
 }
 
@@ -2826,12 +3094,22 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 			}
 			releaseView()
 		} else if onlineSnap.baseRowCount > onlineSnap.tombstoneCount && baseTopK > 0 {
+			searchCtx := opts.Context
+			if searchCtx == nil {
+				searchCtx = context.Background()
+			}
+			if err := searchCtx.Err(); err != nil {
+				return baseResp, err
+			}
 			snap := c.db.AcquireSnapshot()
 			if snap == nil {
 				return baseResp, backenddb.ErrClosed
 			}
-			pack, openedGen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(onlineSnap.def, snap)
+			pack, openedGen, ok, packErr := c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(searchCtx, onlineSnap.def, snap)
 			_ = snap.Close()
+			if packErr != nil {
+				return baseResp, packErr
+			}
 			if !ok || pack == nil {
 				baseResp.Path = ""
 				baseResp.Status = VectorIndexStatus{
@@ -2857,10 +3135,6 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 				}
 				onlineSnap = refreshed
 				continue
-			}
-			searchCtx := opts.Context
-			if searchCtx == nil {
-				searchCtx = context.Background()
 			}
 			rawBase, searchStats, searchErr := pack.searchCosineWithContext(searchCtx, opts.Query, columnVectorGraphNativeSearchOptions{
 				TopK:                      baseTopK,

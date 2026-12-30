@@ -11,6 +11,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
@@ -1485,7 +1486,7 @@ func (c *Collection) loadColumnManifestRecordsForPublish(rootID uint64, collecti
 }
 
 func (c *Collection) prepareColumnPhysicalAssetsForCommand(input columnWritePublishInput, hookInput ColumnPublishAssetPrepareInput) (ColumnPublishPreparedAssets, error) {
-	return (columnPhysicalAssetBuildContext{rootDir: c.db.ColumnAssetRootDir(), registry: c.db.StableResourceIdentityPinRegistry()}).prepareAssets(input, hookInput)
+	return (columnPhysicalAssetBuildContext{rootDir: c.db.ColumnAssetRootDir(), registry: c.db.StableResourceIdentityPinRegistry(), cipher: handleColumnAssetWriteCipher(c.db), cipherBound: true}).prepareAssets(input, hookInput)
 }
 
 // Both ordinary and captured native publication use the same operation/source
@@ -1654,12 +1655,14 @@ type columnPhysicalAssetBuildContext struct {
 	recovery     StableResourceCaptureRecoveryRetainer
 	codec        *typedcolumn.BuildCodec
 	singleOutput bool
+	cipher       *crypto.FrameCipher
+	cipherBound  bool
 	// Borrowed only for this synchronous preparation; never retained by assets.
 	typedColumnOptionsValidator typedColumnPartOptionsValidator
 }
 
 func (c *Collection) prepareColumnPhysicalAssetRowsAtIdentityFromSources(prepared ColumnPublishPreparedAssets, input columnWritePublishInput, hookInput ColumnPublishAssetPrepareInput, rows []columnDeclaredRow, rowSource columnDeclaredRowSource, typedSource typedColumnAdapterRowSource, generation, rowPartID, typedPartID uint64) (ColumnPublishPreparedAssets, error) {
-	return (columnPhysicalAssetBuildContext{rootDir: c.db.ColumnAssetRootDir(), registry: c.db.StableResourceIdentityPinRegistry()}).prepareRows(prepared, input, hookInput, rows, rowSource, typedSource, generation, rowPartID, typedPartID)
+	return (columnPhysicalAssetBuildContext{rootDir: c.db.ColumnAssetRootDir(), registry: c.db.StableResourceIdentityPinRegistry(), cipher: handleColumnAssetWriteCipher(c.db), cipherBound: true}).prepareRows(prepared, input, hookInput, rows, rowSource, typedSource, generation, rowPartID, typedPartID)
 }
 
 func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublishPreparedAssets, input columnWritePublishInput, hookInput ColumnPublishAssetPrepareInput, rows []columnDeclaredRow, rowSource columnDeclaredRowSource, typedSource typedColumnAdapterRowSource, generation, rowPartID, typedPartID uint64) (_ ColumnPublishPreparedAssets, retErr error) {
@@ -1776,6 +1779,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 			}
 			appendOpenDuration += time.Since(appendStart)
 			session.candidateAdmission = input.candidateAdmission
+			session.setCipherBound(context.cipher, context.cipherBound)
 			defer func() {
 				if retErr != nil && !closed {
 					retErr = errors.Join(retErr, session.abort())

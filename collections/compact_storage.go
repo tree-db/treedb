@@ -173,13 +173,17 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 		colName: rootResult.stats,
 	}
 	tsStats, err := c.compactTypedStorage(ctx, opts)
-	if err != nil {
-		return stats, err
-	}
 	if tsStats.Enabled {
 		stats.TypedStorage = map[string]TypedStorageCompactionStats{
 			colName: tsStats,
 		}
+	}
+	var blockedErr error
+	if err != nil {
+		if !errors.Is(err, errInsertOnlyRecompressBlocked) {
+			return stats, err
+		}
+		blockedErr = err
 	}
 	needCheckpoint := rootResult.systemRootID != 0 ||
 		(!tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0))
@@ -187,6 +191,9 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 		if err := checkpointBackendAllowingStaleCleanupProof(c.db); err != nil {
 			return stats, err
 		}
+	}
+	if blockedErr != nil {
+		return stats, blockedErr
 	}
 	storage, err := c.db.CompactStorage(ctx, backenddb.CompactStorageOptions(opts))
 	if err != nil {
@@ -261,6 +268,7 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 	stats.RootOverlays = make(map[string]CollectionRootOverlayCompactionStats, len(metas))
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
 	typedStorageMutatedWithoutCheckpoint := false
+	var blockedErr error
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -277,9 +285,6 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		rootResults = append(rootResults, rootResult)
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 			tsStats, err := collection.compactTypedStorage(ctx, opts)
-			if err != nil {
-				return stats, err
-			}
 			if tsStats.Enabled {
 				if stats.TypedStorage == nil {
 					stats.TypedStorage = make(map[string]TypedStorageCompactionStats)
@@ -287,6 +292,14 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 				stats.TypedStorage[meta.Name] = tsStats
 				if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
 					typedStorageMutatedWithoutCheckpoint = true
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, errInsertOnlyRecompressBlocked) {
+					return stats, err
+				}
+				if blockedErr == nil {
+					blockedErr = err
 				}
 			}
 		}
@@ -298,6 +311,9 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		if err := checkpointBackendAllowingStaleCleanupProof(m.db); err != nil {
 			return stats, err
 		}
+	}
+	if blockedErr != nil {
+		return stats, blockedErr
 	}
 	storage, err := m.db.CompactStorage(ctx, backenddb.CompactStorageOptions(opts))
 	if err != nil {
@@ -389,11 +405,49 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 	liveParts := len(livePartGens)
 	partCompactionNeeded := mutationParts > 0
 	if !partCompactionNeeded && liveParts > DefaultTypedStorageCompactPartThreshold {
-		windows, hasMut, err := planInsertOnlyCompactionMergeWindows(records, 0, false)
-		if err != nil {
-			return typedStorageManifestSummary{}, err
+		if c.nativeJSON != nil {
+			// Native handles rewrite on MergeInsertOnlyParts when multiple data
+			// generations exist and do not use the ordinary window planner.
+			partCompactionNeeded = true
+		} else {
+			state := columnStoreCompactionState{
+				snap:     snap,
+				catalog:  catalog,
+				meta:     catalog.meta,
+				cfg:      *cfg,
+				rootName: rootName,
+				baseRoot: baseRoot,
+				manifest: manifest,
+				records:  records,
+			}
+			if state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+				preEvolGens, preErr := c.columnStoreCompactionPreEvolutionGenerationsFromDisk(state, "")
+				if preErr != nil {
+					return typedStorageManifestSummary{}, preErr
+				}
+				partCompactionNeeded = len(preEvolGens) > 0
+			}
+			if !partCompactionNeeded {
+				useCompactBucketMerge := false
+				if len(cfg.AggregateMetadata) == 0 && columnStoreHasTypedColumnPartOwners(*cfg) {
+					if _, expectedRowCols, _, routeErr := state.buildInsertOnlyColumnRoutes(); routeErr == nil && expectedRowCols == 0 {
+						useCompactBucketMerge = true
+					}
+				}
+				targetRows, maxWindowMemBytes, estimateWindowMem := resolveInsertOnlyAutoWindowPlanParamsWithInputs(
+					manifest.RowCount,
+					cfg.Columns,
+					useCompactBucketMerge,
+					0,
+					resolveGlobalSortRawAutoTotalBudgetBytes(),
+				)
+				windows, blocked, hasMut, err := planInsertOnlyCompactionMergeWindowsWithBlocked(records, targetRows, false, nil, maxWindowMemBytes, estimateWindowMem)
+				if err != nil {
+					return typedStorageManifestSummary{}, err
+				}
+				partCompactionNeeded = hasMut || len(windows) > 0 || len(blocked) > 0
+			}
 		}
-		partCompactionNeeded = hasMut || len(windows) > 0
 	}
 
 	var capturedBaseGen uint64
@@ -868,6 +922,7 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 
 	var allSuperseded []ColumnAssetRef
 	var loadedVectorIndexes []string
+	var partialBlockedErr error
 
 	if stats.PartCompactionNeeded {
 		loadedVectorIndexes, err = c.builtColumnGraphVectorIndexNames(ctx)
@@ -878,10 +933,20 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 			MergeInsertOnlyParts: true,
 		}, rewriteLockTimeout)
 		if err != nil {
-			return stats, err
+			if errors.Is(err, errInsertOnlyRecompressBlocked) {
+				stats.PartsCompacted = compactStats.Compacted
+				stats.RemainingPartCompactionDebt = true
+				allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
+				// Preserve foreground rewrite/GC eligibility even when no
+				// parts compacted; return the blocked error after cleanup.
+				partialBlockedErr = err
+			} else {
+				return stats, err
+			}
+		} else {
+			stats.PartsCompacted = compactStats.Compacted
+			allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
 		}
-		stats.PartsCompacted = compactStats.Compacted
-		allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
 	}
 
 	// When called from autonomous background maintenance (skipStandaloneGC=true)
@@ -1095,23 +1160,29 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 	}
 
 	if skipStandaloneGC {
+		if partialBlockedErr != nil {
+			return stats, partialBlockedErr
+		}
 		return stats, nil
 	}
 
 	after, err := c.planTypedStorageCompaction(ctx)
 	if err != nil {
+		if partialBlockedErr != nil {
+			return stats, partialBlockedErr
+		}
 		return stats, err
 	}
 	stats.MutationPartsAfter = after.MutationPartsBefore
 	stats.LivePartsAfter = after.LivePartsBefore
-	stats.RemainingPartCompactionDebt = after.PartCompactionNeeded
+	stats.RemainingPartCompactionDebt = after.PartCompactionNeeded || partialBlockedErr != nil
 	stats.RemainingRewriteSegments = after.RewriteEligibleSegments
 	stats.RemainingRewriteBytes = after.RewriteReclaimableBytes
 	stats.RemainingGCSegments = after.GCReclaimableSegmentsBefore
 	stats.RemainingGCBytes = after.GCReclaimableBytesBefore
 	stats.RemoteImmutableSkippedSegments = after.RemoteImmutableSkippedSegments
 	stats.RemoteImmutableSkippedBytes = after.RemoteImmutableSkippedBytes
-	return stats, nil
+	return stats, partialBlockedErr
 }
 
 func checkpointBackendAllowingStaleCleanupProof(db *backenddb.DB) error {
@@ -1520,9 +1591,11 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					break
 				}
 				if err != nil {
-					if isLocalDeadlineOnlyError(ctx, err) {
+					if isLocalDeadlineOnlyError(ctx, err) || errors.Is(err, errInsertOnlyRecompressBlocked) {
 						typedSkipVector = true
-						m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+						if isLocalDeadlineOnlyError(ctx, err) {
+							m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+						}
 						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseCompaction, meta.Name)
 						if tsStats.Enabled && tsMutated {
 							didWork = true
@@ -1760,8 +1833,8 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 		}
 		if rwErr != nil {
-			if isLocalDeadlineOnlyError(ctx, rwErr) {
-				if !rwMutated {
+			if isLocalDeadlineOnlyError(ctx, rwErr) || errors.Is(rwErr, errInsertOnlyRecompressBlocked) {
+				if !rwMutated || errors.Is(rwErr, errInsertOnlyRecompressBlocked) {
 					m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseRewrite, rwCol.Name())
 				}
 				continue

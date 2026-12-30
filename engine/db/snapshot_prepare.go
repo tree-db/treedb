@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
@@ -30,6 +31,9 @@ type SnapshotPolicy struct {
 	// ReadOnlySource requires VerifyOnly and shares an existing LOCK without
 	// creating or modifying it. Use this when copying a borrowed source.
 	ReadOnlySource bool
+	// EncryptionKeyRing optionally supplies decryption keys for VerifyOnly
+	// inspection of encrypted stores.
+	EncryptionKeyRing crypto.KeyRing
 	// Stage may read the verified files while the database lock is held.
 	// It must not reopen or modify the DB. Publish only after PrepareSnapshot succeeds.
 	Stage func(context.Context, SnapshotPreparation) error
@@ -112,6 +116,9 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if !fi.Mode().IsRegular() {
 		return out, errors.New("snapshot requires regular index.db")
 	}
+	if policy.EncryptionKeyRing != nil && !policy.VerifyOnly {
+		return out, errors.New("snapshot encryption key ring requires VerifyOnly")
+	}
 	acquire := lockfile.Acquire
 	if policy.ReadOnlySource {
 		if !policy.VerifyOnly {
@@ -139,7 +146,14 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if err != nil {
 		return out, err
 	}
-	opts := Options{Dir: dir, ResolvedProfile: profile, ReadOnly: true, DisableBackgroundPrune: true, ChunkSize: defaultChunkSize}
+	opts := Options{
+		Dir:                    dir,
+		ResolvedProfile:        profile,
+		ReadOnly:               true,
+		DisableBackgroundPrune: true,
+		ChunkSize:              defaultChunkSize,
+		EncryptionKeyRing:      policy.EncryptionKeyRing,
+	}
 	if err := applyFormatConfigForMaintenanceWithOptions(&opts, policy.VerifyOnly); err != nil {
 		return out, err
 	}

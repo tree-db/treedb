@@ -63,7 +63,7 @@ func (s *VectorPartitionPagedSourceSessionV2) OpenDomainV2(ctx context.Context, 
 	var assets []VectorPartitionAssetV1
 	var retained uint64
 	err = walkVectorPartitionDirectoryV2(ctx, s.manifest.PagedRootV2.MetadataDirectory, "metadata", vectorPartitionDirectoryDomainPrefixV2(owner, uint64(domain)), func(a VectorPartitionAssetV1) ([]byte, error) {
-		return readVectorPartitionDirectoryAssetV2(c.db.ColumnAssetRootDir(), a)
+		return readVectorPartitionDirectoryAssetWithCipherV2(c.db.ColumnAssetRootDir(), a, handleColumnAssetCipher(c.db))
 	}, nil, func(r VectorPartitionDirectoryRecordV2) error {
 		if r.Owner != owner || r.DomainID != uint64(domain) {
 			return fmt.Errorf("%w: selected domain", ErrVectorPartitionManifestInvalid)

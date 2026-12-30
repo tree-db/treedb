@@ -3,9 +3,12 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -276,7 +279,7 @@ func TestPhysicalAccountingRejectsTypedPartManifestMismatch2118(t *testing.T) {
 
 	rowsMismatch := base
 	rowsMismatch.Rows++
-	_, err = columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, rowsMismatch, ColumnStorePhysicalAccountingOptions{})
+	_, err = columnStoreTypedColumnPartAccountingFromRef(view.ColumnAssetRootDir, rowsMismatch, ColumnStorePhysicalAccountingOptions{}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "image rows") {
 		t.Fatalf("rows mismatch error=%v, want image rows mismatch", err)
 	}
@@ -296,7 +299,7 @@ func TestPhysicalAccountingRejectsTypedPartManifestMismatch2118(t *testing.T) {
 	}
 	partIDMismatch := base
 	partIDMismatch.Ref = copiedRef
-	_, err = columnStoreTypedColumnPartAccountingFromRef(copyRoot, partIDMismatch, ColumnStorePhysicalAccountingOptions{})
+	_, err = columnStoreTypedColumnPartAccountingFromRef(copyRoot, partIDMismatch, ColumnStorePhysicalAccountingOptions{}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "image part_id") {
 		t.Fatalf("part_id mismatch error=%v, want image part_id mismatch", err)
 	}
@@ -434,4 +437,194 @@ func columnStorePhysicalAccountingHasKind(kinds []ColumnStorePhysicalAssetKindAc
 		}
 	}
 	return false
+}
+
+func TestColumnStorePhysicalAccountingEncryptedConflictingSecondReader(t *testing.T) {
+	events := columnPhysicalJSONBenchParityEventsP0()
+	_, collection, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, events)
+	defer closeFn()
+
+	srcView, closeSrcView, err := collection.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanAllSidecars())
+	if err != nil {
+		t.Fatalf("prepare snapshot view: %v", err)
+	}
+	if len(srcView.AssetRefs) != 1 || len(srcView.TypedColumnPartRefs) != 1 {
+		closeSrcView()
+		t.Fatalf("fixture refs row=%d typed=%d want 1/1", len(srcView.AssetRefs), len(srcView.TypedColumnPartRefs))
+	}
+	rowAsset := srcView.AssetRefs[0]
+	typedAsset := srcView.TypedColumnPartRefs[0]
+	rowPlain, err := readColumnPhysicalAssetFromManager(srcView.ColumnAssetRootDir, rowAsset.Ref)
+	if err != nil {
+		closeSrcView()
+		t.Fatalf("read row asset: %v", err)
+	}
+	typedPlain, err := readColumnPhysicalAssetFromManager(srcView.ColumnAssetRootDir, typedAsset.Ref)
+	if err != nil {
+		closeSrcView()
+		t.Fatalf("read typed part asset: %v", err)
+	}
+	cfg := srcView.FullConfig
+	scanCfg := srcView.Config
+	collectionName := srcView.CollectionName
+	namespace := srcView.AssetNamespace
+	closeSrcView()
+
+	makeKey := func(seed byte) []byte {
+		k := make([]byte, crypto.AES256KeySize)
+		for i := range k {
+			k[i] = seed + byte(i)
+		}
+		return k
+	}
+	ring1, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{
+		1: makeKey(0x41),
+		2: makeKey(0x52),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring2Conflicting, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{
+		1: makeKey(0x41),
+		2: makeKey(0x99),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	colAssetCipher, err := crypto.NewFrameCipher(testTCAKeyRing(t, 2, 0x52))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	if err := rw.SetSync([]byte("k"), []byte("v")); err != nil {
+		_ = rw.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	rootDir := rw.ColumnAssetRootDir()
+	RegisterColumnAssetCipher(rootDir, colAssetCipher)
+	appender, appErr := newColumnPhysicalAssetSegmentAppender(rootDir, cfg, columnAssetM12ASegmentFileID)
+	if appErr != nil {
+		UnregisterColumnAssetCipher(rootDir)
+		_ = rw.Close()
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender: %v", appErr)
+	}
+	encRefs, err := appender.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: rowPlain, kind: rowAsset.Ref.Kind, generation: rowAsset.Ref.Generation, partID: rowAsset.Ref.PartID},
+		{payload: typedPlain, kind: typedAsset.Ref.Kind, generation: typedAsset.Ref.Generation, partID: typedAsset.Ref.PartID},
+	})
+	closeErr := appender.close()
+	UnregisterColumnAssetCipher(rootDir)
+	if err != nil || closeErr != nil || len(encRefs) != 2 {
+		_ = rw.Close()
+		t.Fatalf("append encrypted accounting assets: err=%v closeErr=%v refs=%d", err, closeErr, len(encRefs))
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+	encRowAsset := rowAsset
+	encRowAsset.Ref = encRefs[0]
+	encTypedAsset := typedAsset
+	encTypedAsset.Ref = encRefs[1]
+	if encRowAsset.Ref.Length != int64(len(rowPlain))+columnAssetEncryptedOverhead {
+		t.Fatalf("encrypted row ref length=%d want %d", encRowAsset.Ref.Length, int64(len(rowPlain))+columnAssetEncryptedOverhead)
+	}
+	if encTypedAsset.Ref.Length != int64(len(typedPlain))+columnAssetEncryptedOverhead {
+		t.Fatalf("encrypted typed ref length=%d want %d", encTypedAsset.Ref.Length, int64(len(typedPlain))+columnAssetEncryptedOverhead)
+	}
+
+	ro1, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		ReadOnly:          true,
+		EncryptionKeyRing: ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(ro1): %v", err)
+	}
+	defer func() { _ = ro1.Close() }()
+
+	ro2, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		ReadOnly:          true,
+		EncryptionKeyRing: ring2Conflicting,
+	})
+	if err != nil {
+		t.Fatalf("Open(ro2, conflicting col-asset key): %v", err)
+	}
+	defer func() { _ = ro2.Close() }()
+
+	encView := columnPhysicalScanSnapshotView{
+		CollectionName:      collectionName,
+		AssetNamespace:      namespace,
+		ColumnAssetRootDir:  ro1.ColumnAssetRootDir(),
+		Config:              scanCfg,
+		FullConfig:          cfg,
+		AssetRefs:           []columnManifestAssetRefForScan{encRowAsset},
+		TypedColumnPartRefs: []columnManifestAssetRefForScan{encTypedAsset},
+	}
+	opts := ColumnStorePhysicalAccountingOptions{
+		DetailedSections: true,
+		ReadIntegrity:    ColumnAssetReadIntegrityVerify,
+	}
+
+	// Without view.cipher, the directory-wide cipher is shadowed by ro2 and fails.
+	if _, err := physicalAccountingFromScanView(context.Background(), encView, opts); err == nil {
+		t.Fatal("expected physicalAccountingFromScanView without view.cipher to fail while ro2 shadows keyID=2")
+	}
+
+	// With view.cipher bound to ro1.FrameCipher(), both row and typed-column
+	// accounting succeed, validate decrypted lengths, and report on-disk lengths.
+	encView.cipher = ro1.FrameCipher()
+	accounting, err := physicalAccountingFromScanView(context.Background(), encView, opts)
+	if err != nil {
+		t.Fatalf("physicalAccountingFromScanView with ro1.FrameCipher(): %v", err)
+	}
+	if !accounting.Complete {
+		t.Fatal("Complete=false")
+	}
+	if got, want := accounting.Totals.RowAssetBytes, encRowAsset.Ref.Length; got != want {
+		t.Fatalf("RowAssetBytes=%d want encrypted on-disk length %d", got, want)
+	}
+	if got, want := accounting.Totals.TypedColumnPartBytes, encTypedAsset.Ref.Length; got != want {
+		t.Fatalf("TypedColumnPartBytes=%d want encrypted on-disk length %d", got, want)
+	}
+	if got, want := accounting.Totals.ReferencedAssetBytes, encRowAsset.Ref.Length+encTypedAsset.Ref.Length; got != want {
+		t.Fatalf("ReferencedAssetBytes=%d want %d", got, want)
+	}
+	if got, want := accounting.RowAssets[0].Asset.Bytes, encRowAsset.Ref.Length; got != want {
+		t.Fatalf("row asset Bytes=%d want encrypted on-disk length %d", got, want)
+	}
+	if got, want := accounting.RowAssets[0].Payload.SerializedAssetBytes, int64(len(rowPlain)); got != want {
+		t.Fatalf("row payload SerializedAssetBytes=%d want decrypted length %d", got, want)
+	}
+	if got, want := accounting.TypedColumnParts[0].Asset.Bytes, encTypedAsset.Ref.Length; got != want {
+		t.Fatalf("typed part asset Bytes=%d want encrypted on-disk length %d", got, want)
+	}
+	if got, want := accounting.TypedColumnParts[0].Image.SerializedImageBytes, int64(len(typedPlain)); got != want {
+		t.Fatalf("typed part SerializedImageBytes=%d want decrypted length %d", got, want)
+	}
+
+	// Unbound nil view resolves explicitly registered column-asset cipher,
+	// whereas bound-nil view fails closed with crypto.ErrMissingKeyRing.
+	RegisterColumnAssetCipher(ro1.ColumnAssetRootDir(), colAssetCipher)
+	defer UnregisterColumnAssetCipher(ro1.ColumnAssetRootDir())
+	unboundView := encView
+	unboundView.cipher = nil
+	unboundView.cipherBound = false
+	if _, err := physicalAccountingFromScanView(context.Background(), unboundView, opts); err != nil {
+		t.Fatalf("expected unbound nil view to resolve RegisterColumnAssetCipher, got %v", err)
+	}
+	boundNilView := encView
+	boundNilView.cipher = nil
+	boundNilView.cipherBound = true
+	if _, err := physicalAccountingFromScanView(context.Background(), boundNilView, opts); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil view to fail with ErrMissingKeyRing, got %v", err)
+	}
 }

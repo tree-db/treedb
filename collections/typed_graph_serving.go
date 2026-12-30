@@ -259,6 +259,104 @@ func (c *Collection) retireTypedGraphCapturedBaseKeepers(index string) {
 	}
 }
 
+// retireTypedGraphStaleCipherKeepers retires idle cache-owned captured-base
+// keepers matching key's DB and logical identity whose cipherStamp differs
+// from the authoritative current stamp for key.db, and waits (cancelably) for
+// matching detached keeper closes to finish releasing capacity before
+// replacement reservation. Delayed callers carrying an older stamp never evict
+// a keeper built for the current stamp, and independently held read-view owners
+// retain their own references and remain valid.
+func (c *Collection) retireTypedGraphStaleCipherKeepers(ctx context.Context, key columnVectorGraphSharedPreparedSearchKey) error {
+	if c == nil || key.family != columnVectorGraphSharedPreparedSearchKeyServing || key.db == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, _, currentStamp := resolveHandleColumnAssetCipherWithStamp(key.db)
+	if key.cipherStamp != currentStamp {
+		// Delayed request carrying a superseded stamp must not evict current keepers.
+		return nil
+	}
+	handles := []*Collection{c}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		for _, domain := range coord.snapshotDomains() {
+			m := domain.manager
+			if m == nil {
+				continue
+			}
+			m.collectionsMu.RLock()
+			for handle := range m.collections {
+				if handle != c && handle.db == key.db && handle.collectionName() == key.collection {
+					handles = append(handles, handle)
+				}
+			}
+			m.collectionsMu.RUnlock()
+		}
+	}
+	var retireErr error
+	targetBase := key.withoutCipherStamp()
+	for _, handle := range handles {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(retireErr, err)
+		}
+		type detachedKeeper struct {
+			prepared *collectionVectorIndexPreparedSearch
+			handle   *capturedBaseClosingHandle
+		}
+		var detached []detachedKeeper
+		// Perform authoritative stamp validation and exact-entry detachment
+		// atomically under vectorBufferedSearchMu -> explicitColumnAssetCiphersMu.RLock
+		// without acquiring old.mu.RLock (so blocked readers never stall cancel).
+		handle.vectorBufferedSearchMu.Lock()
+		explicitColumnAssetCiphersMu.RLock()
+		latestStamp := resolveHandleColumnAssetCipherStampLocked(key.db)
+		if latestStamp != key.cipherStamp {
+			explicitColumnAssetCiphersMu.RUnlock()
+			handle.vectorBufferedSearchMu.Unlock()
+			return retireErr
+		}
+		for slot, entry := range handle.vectorBufferedSearch {
+			if slot.family != collectionVectorIndexPreparedSearchFamilyCapturedBase || entry == nil || entry.building || entry.prepared == nil {
+				continue
+			}
+			if entry.cipherStamp == latestStamp {
+				continue
+			}
+			if capturedBaseKeyWithoutStamp(entry.prepared) != targetBase {
+				continue
+			}
+			delete(handle.vectorBufferedSearch, slot)
+			handle.vectorBufferedSearchInvalidations++
+			closeHandle := handle.registerCapturedBaseClosing(entry.prepared)
+			detached = append(detached, detachedKeeper{prepared: entry.prepared, handle: closeHandle})
+		}
+		explicitColumnAssetCiphersMu.RUnlock()
+		handle.vectorBufferedSearchMu.Unlock()
+		detachedHandles := make([]*capturedBaseClosingHandle, 0, len(detached))
+		for _, item := range detached {
+			detachedHandles = append(detachedHandles, item.handle)
+			go func(h *Collection, p *collectionVectorIndexPreparedSearch, d *capturedBaseClosingHandle) {
+				var closeErr error
+				defer func() {
+					h.finishCapturedBaseClosing(d, closeErr)
+				}()
+				closeErr = p.Close()
+			}(handle, item.prepared, item.handle)
+		}
+		if err := handle.waitCapturedBaseClosingContext(ctx, targetBase, detachedHandles...); err != nil {
+			retireErr = errors.Join(retireErr, err)
+			if ctx.Err() != nil {
+				return retireErr
+			}
+		}
+	}
+	return retireErr
+}
+
 // A build may finish after another handle's fold has swept idle keepers, even
 // before this handle first registers with its manager. Recheck the completed
 // keeper against current immutable base identity; suffix-only advances keep
@@ -277,6 +375,9 @@ func (c *Collection) invalidateTypedGraphStaleBaseKeeper(index string) {
 		stale := true
 		if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingAdmitted && state.servingBase != nil && !old.closed && old.capturedBase != nil && old.capturedBase.holderRef() != nil {
 			currentKey, err := state.servingBase.servingPreparedSearchKey(c)
+			if err == nil {
+				_, _, currentKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+			}
 			stale = state.servingBase.graph.RowCount == 0 || err != nil || currentKey != old.capturedBase.holderRef().key
 		}
 		old.mu.RUnlock()

@@ -144,7 +144,7 @@ func (s *VectorPartitionPagedSourceSessionV2) buildVectorPartitionANNDirectoryV2
 			return nil
 		}
 		err := walkVectorPartitionDirectoryV2(ctx, intent, "metadata", "", func(a VectorPartitionAssetV1) ([]byte, error) {
-			return readVectorPartitionDirectoryAssetV2(s.collection.db.ColumnAssetRootDir(), a)
+			return readVectorPartitionDirectoryAssetWithCipherV2(s.collection.db.ColumnAssetRootDir(), a, handleColumnAssetCipher(s.collection.db))
 		}, nil, func(r VectorPartitionDirectoryRecordV2) error {
 			if r.Domain != nil {
 				if err := flush(); err != nil {

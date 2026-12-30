@@ -618,3 +618,143 @@ func copyDirExcludingLock(src, dst string) error {
 		return os.WriteFile(target, data, 0o600)
 	})
 }
+
+func TestEncryption_ReadOnlyHandleIsolationAndOutOfOrderClose(t *testing.T) {
+	dir := t.TempDir()
+	ring1 := newTestEncryptionKeyRing(t, 1, 0x41)
+	ringBadSameID := newTestEncryptionKeyRing(t, 1, 0x99)
+	ring2 := newTestEncryptionKeyRing(t, 2, 0x52)
+
+	rw, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+		EncryptionKeyRing:      ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	want := []byte("encrypted-ro-isolation-val")
+	if err := rw.SetSync([]byte("k1"), want); err != nil {
+		_ = rw.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		_ = rw.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	snapDir := t.TempDir()
+	if err := copyDirExcludingLock(dir, snapDir); err != nil {
+		_ = rw.Close()
+		t.Fatalf("copyDirExcludingLock: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+
+	fc1, err := crypto.NewFrameCipher(ring1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aadBuf [16]byte
+	aad := crypto.AppendValueLogAAD(aadBuf[:0], 77, uint64(len(want)))
+	ct1, err := fc1.SealFrame(nil, want, aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open first valid read-only handle.
+	ro1, err := Open(Options{
+		Dir:               snapDir,
+		ReadOnly:          true,
+		CommandWAL:        true,
+		EncryptionKeyRing: ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(ro1): %v", err)
+	}
+
+	// (a) Overlapping read-only open with conflicting key material under the
+	// same keyID fails validation without ever publishing to DirCipher(snapDir).
+	if roBad, err := Open(Options{
+		Dir:               snapDir,
+		ReadOnly:          true,
+		CommandWAL:        true,
+		EncryptionKeyRing: ringBadSameID,
+	}); err == nil {
+		_ = roBad.Close()
+		t.Fatal("expected conflicting key read-only open to fail")
+	}
+	dcAfterBad := crypto.DirCipher(snapDir)
+	if dcAfterBad == nil {
+		_ = ro1.Close()
+		t.Fatal("expected ro1 DirCipher preserved after failed conflicting open")
+	}
+	if pt, err := dcAfterBad.OpenFrame(nil, ct1, aad); err != nil || !bytes.Equal(pt, want) {
+		_ = ro1.Close()
+		t.Fatalf("expected ro1 DirCipher unaffected after conflicting open, err=%v", err)
+	}
+	if got, err := ro1.Get([]byte("k1")); err != nil || !bytes.Equal(got, want) {
+		_ = ro1.Close()
+		t.Fatalf("ro1.Get(k1) failed after conflicting open: err=%v len=%d", err, len(got))
+	}
+
+	// (b) Open second read-only handle carrying both keyID=1 (valid) and
+	// extra keyID=2. Closing OLDER ro1 first must preserve ro2's keyID=2.
+	var key1, key2 [crypto.AES256KeySize]byte
+	for i := range key1 {
+		key1[i] = 0x41 ^ byte(i)
+		key2[i] = 0x52 ^ byte(i)
+	}
+	ro2Ring, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{
+		1: key1[:],
+		2: key2[:],
+	})
+	if err != nil {
+		_ = ro1.Close()
+		t.Fatal(err)
+	}
+	ro2, err := Open(Options{
+		Dir:               snapDir,
+		ReadOnly:          true,
+		CommandWAL:        true,
+		EncryptionKeyRing: ro2Ring,
+	})
+	if err != nil {
+		_ = ro1.Close()
+		t.Fatalf("Open(ro2): %v", err)
+	}
+	fc2, err := crypto.NewFrameCipher(ring2)
+	if err != nil {
+		_ = ro1.Close()
+		_ = ro2.Close()
+		t.Fatal(err)
+	}
+	ct2, err := fc2.SealFrame(nil, []byte("key2-secret"), aad)
+	if err != nil {
+		_ = ro1.Close()
+		_ = ro2.Close()
+		t.Fatal(err)
+	}
+
+	// Close older ro1 FIRST.
+	if err := ro1.Close(); err != nil {
+		_ = ro2.Close()
+		t.Fatalf("Close(ro1): %v", err)
+	}
+	dcSurviving := crypto.DirCipher(snapDir)
+	if dcSurviving == nil {
+		_ = ro2.Close()
+		t.Fatal("expected surviving DirCipher while ro2 remains open")
+	}
+	if pt2, err := dcSurviving.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "key2-secret" {
+		_ = ro2.Close()
+		t.Fatalf("expected surviving ro2 keyID=2 active after ro1 closed, got (%q, %v)", pt2, err)
+	}
+	if err := ro2.Close(); err != nil {
+		t.Fatalf("Close(ro2): %v", err)
+	}
+	if crypto.DirCipher(snapDir) != nil {
+		t.Fatal("expected DirCipher nil after both handles closed")
+	}
+}

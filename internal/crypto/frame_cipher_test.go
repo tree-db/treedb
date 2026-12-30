@@ -2,8 +2,11 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
@@ -175,4 +178,237 @@ func BenchmarkFrameCipherSealOpen4096(b *testing.B) {
 			b.Fatal("length mismatch")
 		}
 	}
+}
+
+func TestRegisterDirCipherHandle_UnregistersExactHandleOutOfOrder(t *testing.T) {
+	dir := t.TempDir()
+	ring1, err := NewSingleKeyRing(1, testKey(0x11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring2, err := NewSingleKeyRing(2, testKey(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1, err := NewFrameCipher(ring1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc2, err := NewFrameCipher(ring2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var aadBuf [16]byte
+	aad := AppendValueLogAAD(aadBuf[:0], 9, 128)
+	ct1, err := fc1.SealFrame(nil, []byte("from-ring-1"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct2, err := fc2.SealFrame(nil, []byte("from-ring-2"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unreg1 := RegisterDirCipherHandle(dir, fc1)
+	unreg2 := RegisterDirCipherHandle(dir, fc2)
+	t.Cleanup(func() {
+		unreg2()
+		unreg1()
+	})
+
+	// While both handles are open, merged cipher decrypts both keys.
+	merged := DirCipher(dir)
+	if merged == nil {
+		t.Fatal("expected merged DirCipher")
+	}
+	if pt1, err := merged.OpenFrame(nil, ct1, aad); err != nil || string(pt1) != "from-ring-1" {
+		t.Fatalf("merged OpenFrame(ct1) = (%q, %v)", pt1, err)
+	}
+	if pt2, err := merged.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "from-ring-2" {
+		t.Fatalf("merged OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+
+	// Close OLDER handle first: newer handle's key 2 MUST remain active while
+	// closed handle's key 1 is removed. Calling unreg1 again must be a no-op.
+	unreg1()
+	unreg1()
+	after := DirCipher(dir)
+	if after == nil {
+		t.Fatal("expected surviving DirCipher after closing older handle")
+	}
+	if pt2, err := after.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "from-ring-2" {
+		t.Fatalf("surviving OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+	if _, err := after.OpenFrame(nil, ct1, aad); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected closed handle key 1 removed (ErrKeyNotFound), got %v", err)
+	}
+
+	unreg2()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after all handles closed, got %v", got)
+	}
+}
+
+func TestRegisterDirCipher_LegacyUnregisterSkipsHandleRegistrations(t *testing.T) {
+	dir := t.TempDir()
+	ring1, err := NewSingleKeyRing(1, testKey(0x31))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring2, err := NewSingleKeyRing(2, testKey(0x42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1, err := NewFrameCipher(ring1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc2, err := NewFrameCipher(ring2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aadBuf [16]byte
+	aad := AppendValueLogAAD(aadBuf[:0], 3, 64)
+	ct1, err := fc1.SealFrame(nil, []byte("legacy"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct2, err := fc2.SealFrame(nil, []byte("handle"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register legacy first, then handle.
+	RegisterDirCipher(dir, fc1)
+	unregHandle := RegisterDirCipherHandle(dir, fc2)
+	t.Cleanup(func() {
+		unregHandle()
+		UnregisterDirCipher(dir)
+	})
+
+	// Legacy unregister MUST pop only legacy fc1 and preserve handle fc2.
+	UnregisterDirCipher(dir)
+	got := DirCipher(dir)
+	if got == nil {
+		t.Fatal("expected handle registration preserved after legacy UnregisterDirCipher")
+	}
+	if pt2, err := got.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "handle" {
+		t.Fatalf("handle OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+	if _, err := got.OpenFrame(nil, ct1, aad); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected legacy key 1 removed (ErrKeyNotFound), got %v", err)
+	}
+
+	// Calling legacy UnregisterDirCipher again with no legacy entries must be a no-op.
+	UnregisterDirCipher(dir)
+	if got := DirCipher(dir); got == nil {
+		t.Fatal("expected extra legacy UnregisterDirCipher not to pop handle registration")
+	}
+	unregHandle()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after handle unregister, got %v", got)
+	}
+}
+
+type reentrantKeyRing struct {
+	inner KeyRing
+	dir   string
+	calls atomic.Int64
+}
+
+func (r *reentrantKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	r.calls.Add(1)
+	_ = DirCipher(r.dir)
+	return r.inner.ActiveKey()
+}
+
+func (r *reentrantKeyRing) KeyByID(keyID uint32) (cipher.AEAD, error) {
+	return r.inner.KeyByID(keyID)
+}
+
+func TestDirCipherRegistrationNoActiveKeyCallbackUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	base1, err := NewSingleKeyRing(1, testKey(0x61))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base2, err := NewSingleKeyRing(2, testKey(0x72))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring1 := &reentrantKeyRing{inner: base1, dir: dir}
+	ring2 := &reentrantKeyRing{inner: base2, dir: dir}
+	fc1 := newFrameCipherNoCheck(ring1)
+	fc2 := newFrameCipherNoCheck(ring2)
+
+	RegisterDirCipher(dir, fc1)
+	unreg := RegisterDirCipherHandle(dir, fc2)
+	if calls := ring1.calls.Load() + ring2.calls.Load(); calls != 0 {
+		unreg()
+		UnregisterDirCipher(dir)
+		t.Fatalf("expected 0 ActiveKey callbacks during registration, got %d", calls)
+	}
+
+	// Unregistering while multiple entries exist also rebuilds without calling ActiveKey.
+	unregExtra := RegisterDirCipherHandle(dir, fc1)
+	unreg()
+	if calls := ring1.calls.Load() + ring2.calls.Load(); calls != 0 {
+		unregExtra()
+		UnregisterDirCipher(dir)
+		t.Fatalf("expected 0 ActiveKey callbacks during handle unregister, got %d", calls)
+	}
+	UnregisterDirCipher(dir)
+	unregExtra()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after all unregisters, got %v", got)
+	}
+}
+
+func TestDirCipherUnregisterClearsBackingArray(t *testing.T) {
+	dir := t.TempDir()
+	r1, err := NewSingleKeyRing(1, testKey(0x11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := NewSingleKeyRing(2, testKey(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1 := newFrameCipherNoCheck(r1)
+	fc2 := newFrameCipherNoCheck(r2)
+
+	// Legacy unregister clears the popped tail slot in the retained backing array.
+	RegisterDirCipher(dir, fc1)
+	RegisterDirCipher(dir, fc2)
+	UnregisterDirCipher(dir)
+	dirCipherMu.RLock()
+	entry := dirCiphers[filepath.Clean(dir)]
+	if len(entry.regs) != 1 || cap(entry.regs) < 2 {
+		dirCipherMu.RUnlock()
+		t.Fatalf("unexpected legacy regs len=%d cap=%d", len(entry.regs), cap(entry.regs))
+	}
+	tail := entry.regs[:cap(entry.regs)][1]
+	dirCipherMu.RUnlock()
+	if tail != (dirCipherRegistration{}) {
+		t.Fatalf("expected cleared tail slot after UnregisterDirCipher, got %+v", tail)
+	}
+	UnregisterDirCipher(dir)
+
+	// Handle-bound unregister clears the removed tail slot in the retained backing array.
+	unreg1 := RegisterDirCipherHandle(dir, fc1)
+	unreg2 := RegisterDirCipherHandle(dir, fc2)
+	unreg1()
+	dirCipherMu.RLock()
+	entry = dirCiphers[filepath.Clean(dir)]
+	if len(entry.regs) != 1 || cap(entry.regs) < 2 {
+		dirCipherMu.RUnlock()
+		t.Fatalf("unexpected handle regs len=%d cap=%d", len(entry.regs), cap(entry.regs))
+	}
+	tail = entry.regs[:cap(entry.regs)][1]
+	dirCipherMu.RUnlock()
+	if tail != (dirCipherRegistration{}) {
+		t.Fatalf("expected cleared tail slot after handle unregister, got %+v", tail)
+	}
+	unreg2()
 }

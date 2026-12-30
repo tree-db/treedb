@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
@@ -570,12 +572,32 @@ func (db *DB) GetUnsafe(key []byte) ([]byte, error) {
 	return db.Get(key)
 }
 
+func statOpenDirInfo(dir string) (os.FileInfo, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("treedb: %q is not a directory", dir)
+	}
+	return info, nil
+}
+
 // Dir returns the on-disk directory backing the DB.
 func (db *DB) Dir() string {
 	if db == nil {
 		return ""
 	}
 	return db.dir
+}
+
+// DirInfo returns the open-time os.FileInfo captured for db.Dir(), or nil when
+// db is nil or was not opened from disk.
+func (db *DB) DirInfo() os.FileInfo {
+	if db == nil {
+		return nil
+	}
+	return db.dirInfo
 }
 
 // ColumnAssetRootDir returns the isolated physical root for typed column asset
@@ -588,6 +610,17 @@ func (db *DB) ColumnAssetRootDir() string {
 		return db.columnAssetRootDir
 	}
 	return ColumnAssetRootDirPath(db.dir)
+}
+
+// FrameCipher returns the FrameCipher owned by this DB handle, or nil when
+// encryption is not configured. Callers that hold a *DB handle should prefer
+// this over the directory-wide crypto.DirCipher registry so conflicting key
+// material registered by another handle cannot shadow this handle's keys.
+func (db *DB) FrameCipher() *crypto.FrameCipher {
+	if db == nil {
+		return nil
+	}
+	return db.frameCipher
 }
 
 // CheckStorageMaintenanceReady verifies this handle may run destructive storage

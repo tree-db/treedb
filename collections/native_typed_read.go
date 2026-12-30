@@ -215,7 +215,8 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxOutputByte
 	// Inspect compressed string dictionary lengths under this original read
 	// receipt before decoder/output allocation. Preflight owns no retained cache
 	// or file alias, and releases its scratch before semantic decoding starts.
-	extra, typedJSON, err := nativeTypedFamilyReadCapacity(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), nil, func(n uint64) error {
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(r.database)
+	extra, typedJSON, err := nativeTypedFamilyReadCapacityWithCipherBound(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), capCipher, capCipherBound, nil, func(n uint64) error {
 		if e := nativeTypedCheckedAdd(&n, charge); e != nil {
 			return e
 		}
@@ -486,7 +487,8 @@ func (r *NativeJSONRead) typedRowEqual(id, retained []byte, wanted []columnDecla
 		catalog = nil
 		lease.Close()
 	}()
-	extra, _, err := nativeTypedFamilyReadCapacity(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), nil, func(n uint64) error {
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(r.database)
+	extra, _, err := nativeTypedFamilyReadCapacityWithCipherBound(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), capCipher, capCipherBound, nil, func(n uint64) error {
 		if e := nativeTypedCheckedAdd(&n, header); e != nil {
 			return e
 		}

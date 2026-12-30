@@ -1931,7 +1931,8 @@ func (c *Collection) validateVectorPartitionAssetMembershipBindingsForGraphVaria
 			}
 			continue
 		}
-		raw, err := readColumnPhysicalAssetFromManager(c.db.ColumnAssetRootDir(), asset.Ref)
+		assetCipher, assetCipherBound := resolveHandleColumnAssetCipher(c.db)
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(c.db.ColumnAssetRootDir(), asset.Ref, nil, ColumnAssetReadIntegrityVerify, assetCipher, assetCipherBound)
 		if err != nil {
 			return fmt.Errorf("%w: native membership asset partition=%d: %v", ErrVectorPartitionSearchUnavailable, asset.PartitionID, err)
 		}
@@ -3523,15 +3524,16 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 		_ = h.Release()
 		return nil, err
 	}
-	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
+	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), DecryptCipher: packCipher, DecryptCipherBound: packCipherBound, ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
 	var view *columnHNSWSearchPackPreparedView
 	if len(assetGroup) == 1 {
-		view, err = newColumnHNSWSearchPackPreparedViewFromHandle(manager, h, decodeOpts)
+		view, err = newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx, manager, h, decodeOpts)
 	} else {
 		rootRaw := h.Bytes()
 		if hasColumnAssetEncryptedEnvelope(rootRaw) {
 			hk := h.Key()
-			rootRaw, err = OpenColumnAssetBlock(columnAssetCipherForRoot(decodeOpts.DecryptRootDir), hk.FileID, hk.Offset, rootRaw)
+			rootRaw, err = OpenColumnAssetBlock(decodeOpts.decryptCipher(), hk.FileID, hk.Offset, rootRaw)
 		}
 		if err != nil {
 			// handled below

@@ -4640,11 +4640,1578 @@ func (s *sqlPatchDocSlab) copy(src []byte) []byte {
 	return s.chunk[start:end:end]
 }
 
+func docConstraintsEffectiveRowSchema(dc *collections.DocumentConstraints) *collections.RowSchema {
+	if dc == nil {
+		return nil
+	}
+	cols := make([]collections.RowColumnDef, len(dc.Columns))
+	for i, c := range dc.Columns {
+		cols[i] = c.ToRowColumnDef()
+	}
+	return &collections.RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	}
+}
+
+func isDocColCoveredByAnySecondaryIndex(meta collections.CollectionMeta, colName string) bool {
+	for _, idx := range meta.Indexes {
+		if indexFieldCoversColumn(idx.Field, colName) {
+			return true
+		}
+		for _, comp := range idx.Components {
+			if indexFieldCoversColumn(comp.Field, colName) {
+				return true
+			}
+		}
+		if idx.PartialFilter != nil {
+			for _, cond := range idx.PartialFilter.Conditions {
+				if indexFieldCoversColumn(cond.Field, colName) {
+					return true
+				}
+			}
+		}
+	}
+	for _, tidx := range meta.TextIndexes {
+		for _, f := range tidx.Fields {
+			if indexFieldCoversColumn(f.Field, colName) {
+				return true
+			}
+		}
+	}
+	for _, vidx := range meta.VectorIndexes {
+		if indexFieldCoversColumn(vidx.Field, colName) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeltaRebaseOpsEligible(ops []compiledUpdateOp, assignmentCount int, meta collections.CollectionMeta) bool {
+	if meta.Options.RowSchema != nil {
+		return isCommutativeSignedIntDeltaOps(ops, assignmentCount, meta)
+	}
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(ops) == 0 || len(ops) != assignmentCount {
+		return false
+	}
+	var seen map[string]struct{}
+	for i, op := range ops {
+		if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
+			return false
+		}
+		if op.RowCol.Nullable || op.RowCol.PrimaryKey || op.RowCol.GeneratedExpr != "" || op.Path != op.RowCol.Name {
+			return false
+		}
+		if docConstraintsColumnIndexByName(dc, op.RowCol.Name) < 0 {
+			return false
+		}
+		if !isSignedIntKind(TypeFromRowColumn(*op.RowCol).Kind) {
+			return false
+		}
+		if isDocColCoveredByAnySecondaryIndex(meta, op.RowCol.Name) {
+			return false
+		}
+		if len(ops) > 1 {
+			if seen == nil {
+				seen = make(map[string]struct{}, len(ops))
+				for j := 0; j < i; j++ {
+					seen[ops[j].RowCol.Name] = struct{}{}
+				}
+			}
+			if _, dup := seen[op.RowCol.Name]; dup {
+				return false
+			}
+			seen[op.RowCol.Name] = struct{}{}
+		}
+	}
+	return true
+}
+
+func rowOpsHaveNotNullInc(ops []compiledUpdateOp) bool {
+	for _, op := range ops {
+		if op.Kind == updateOpInc && op.RowCol != nil && !op.RowCol.Nullable {
+			return true
+		}
+	}
+	return false
+}
+
+func checkDocConstraintsNotNullOnIncOps(ops []compiledUpdateOp, effSchema *collections.RowSchema, tuple []query.Value) error {
+	if effSchema == nil || len(ops) == 0 || len(tuple) == 0 {
+		return nil
+	}
+	for _, op := range ops {
+		if op.Kind != updateOpInc || op.RowCol == nil || op.RowCol.Nullable {
+			continue
+		}
+		idx := -1
+		for ci, sc := range effSchema.Columns {
+			if sc.Name == op.RowCol.Name {
+				idx = ci
+				break
+			}
+		}
+		if idx >= 0 && idx < len(tuple) && tuple[idx].IsNullOrMissing() {
+			return errDocNotNullViolation(op.RowCol.Name)
+		}
+	}
+	return nil
+}
+
+const maxDeltaRebaseGuardConjuncts = 32
+
+func flattenTopLevelAndConjuncts(where Expr, maxConjuncts int) ([]Expr, bool) {
+	if where == nil || maxConjuncts <= 0 {
+		return nil, false
+	}
+	stack := []Expr{where}
+	out := make([]Expr, 0, 4)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if bin, ok := cur.(*BinaryExpr); ok && bin != nil && bin.Op == query.OpAnd {
+			// Push right first so left is popped first, preserving order.
+			stack = append(stack, bin.Right, bin.Left)
+			if len(out)+len(stack) > maxConjuncts {
+				return nil, false
+			}
+			continue
+		}
+		out = append(out, cur)
+		if len(out) > maxConjuncts {
+			return nil, false
+		}
+	}
+	return out, len(out) > 0
+}
+
+func conjoinExprs(exprs []Expr) Expr {
+	if len(exprs) == 0 {
+		return nil
+	}
+	cur := exprs[0]
+	for _, e := range exprs[1:] {
+		cur = &BinaryExpr{Op: query.OpAnd, Left: cur, Right: e}
+	}
+	return cur
+}
+
+func isRankedSearchFuncName(name string) bool {
+	upper := strings.TrimPrefix(strings.ToUpper(name), "PG_CATALOG.")
+	switch upper {
+	case "MATCH", "BM25", "BM25_SCORE", "TEXT_SEARCH", "FULLTEXT",
+		"VECTOR_DISTANCE", "VECTOR_SEARCH", "HYBRID_SEARCH", "RRF_SCORE":
+		return true
+	default:
+		return false
+	}
+}
+
+func guardExprHasRankedSearch(expr Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *BinaryExpr:
+		return guardExprHasRankedSearch(n.Left) || guardExprHasRankedSearch(n.Right)
+	case *UnaryExpr:
+		return guardExprHasRankedSearch(n.Child)
+	case *CastExpr:
+		return guardExprHasRankedSearch(n.Expr)
+	case *FuncExpr:
+		if isRankedSearchFuncName(n.Name) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if guardExprHasRankedSearch(arg) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if guardExprHasRankedSearch(n.Operand) || guardExprHasRankedSearch(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if guardExprHasRankedSearch(w.Cond) || guardExprHasRankedSearch(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return guardExprHasRankedSearch(n.Child) || guardExprHasRankedSearch(n.Low) || guardExprHasRankedSearch(n.High)
+	case *InExpr:
+		if guardExprHasRankedSearch(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if guardExprHasRankedSearch(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return guardExprHasRankedSearch(n.Child) || guardExprHasRankedSearch(n.Pattern)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if guardExprHasRankedSearch(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return guardExprHasRankedSearch(n.Target) || guardExprHasRankedSearch(n.Index)
+	case *JSONPathExpr:
+		return guardExprHasRankedSearch(n.Target)
+	default:
+		// Fail closed on unknown AST nodes.
+		return true
+	}
+}
+
+func exprReferencesUUIDTargetCol(expr Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta) bool {
+	if expr == nil {
+		return false
+	}
+	var uuidCols map[string]struct{}
+	addUUID := func(name, declared string) {
+		if isUUIDDeclaredType(declared) {
+			if uuidCols == nil {
+				uuidCols = make(map[string]struct{}, 2)
+			}
+			uuidCols[name] = struct{}{}
+		}
+	}
+	if schema := meta.Options.RowSchema; schema != nil {
+		for _, c := range schema.Columns {
+			addUUID(c.Name, c.DeclaredType)
+		}
+	} else if dc := meta.Options.DocumentConstraints; dc != nil {
+		for _, c := range dc.Columns {
+			addUUID(c.Name, c.DeclaredType)
+		}
+	}
+	if len(uuidCols) == 0 {
+		return false
+	}
+	found := false
+	exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; isT {
+				if _, isU := uuidCols[id.Parts[1]]; isU {
+					found = true
+				}
+			}
+		case 1:
+			if _, isT := targetColSet[id.Parts[0]]; isT {
+				if _, isU := uuidCols[id.Parts[0]]; isU {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func valuesHasDuplicateJoinKeys(
+	fromRef *TableRef,
+	pkJoinWhere Expr,
+	targetTable string,
+	targetAlias string,
+	pkCol collections.RowColumnDef,
+	targetCols []string,
+	params []ParamValue,
+	maxMem int64,
+) (hasDup bool, ok bool) {
+	if fromRef == nil || fromRef.Subquery == nil {
+		return false, false
+	}
+	if len(fromRef.Subquery.Values) <= 1 {
+		return false, true
+	}
+	if len(fromRef.ColumnAliases) == 0 {
+		return false, false
+	}
+	conjuncts, okConj := flattenTopLevelAndConjuncts(pkJoinWhere, maxDeltaRebaseGuardConjuncts)
+	if !okConj {
+		return false, false
+	}
+	targetQuals := buildDMLTargetQuals(targetTable, targetAlias)
+	targetColSet := make(map[string]struct{}, len(targetCols)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+	isTargetPKIdent := func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; isT {
+				return id.Parts[1] == pkCol.Name
+			}
+		case 1:
+			return id.Parts[0] == pkCol.Name
+		}
+		return false
+	}
+	fromColName := ""
+	for _, c := range conjuncts {
+		bin, isBin := c.(*BinaryExpr)
+		if !isBin || bin == nil || bin.Op != query.OpEq {
+			continue
+		}
+		lid, lok := bin.Left.(*IdentExpr)
+		rid, rok := bin.Right.(*IdentExpr)
+		if !lok || !rok {
+			continue
+		}
+		var fid *IdentExpr
+		if isTargetPKIdent(lid) {
+			fid = rid
+		} else if isTargetPKIdent(rid) {
+			fid = lid
+		} else {
+			continue
+		}
+		col := ""
+		if len(fid.Parts) == 2 {
+			if fromRef.Alias != "" && fid.Parts[0] != fromRef.Alias {
+				return false, false
+			}
+			col = fid.Parts[1]
+		} else if len(fid.Parts) == 1 {
+			if _, isT := targetColSet[fid.Parts[0]]; isT {
+				return false, false
+			}
+			col = fid.Parts[0]
+		} else {
+			return false, false
+		}
+		if fromColName != "" && fromColName != col {
+			return false, false
+		}
+		fromColName = col
+	}
+	if fromColName == "" {
+		return false, false
+	}
+	colIdx := -1
+	for i, alias := range fromRef.ColumnAliases {
+		if alias == fromColName || strings.EqualFold(alias, fromColName) {
+			colIdx = i
+			break
+		}
+	}
+	if colIdx < 0 {
+		return false, false
+	}
+	limit := maxMem
+	if limit <= 0 {
+		limit = query.DefaultMaxMemoryBytes
+	}
+	nRows := int64(len(fromRef.Subquery.Values))
+	const mapEntryEstBytes int64 = 64
+	if nRows > math.MaxInt64/mapEntryEstBytes {
+		return false, false
+	}
+	used := nRows * mapEntryEstBytes
+	if used > limit {
+		return false, false
+	}
+	seen := make(map[string]struct{}, len(fromRef.Subquery.Values))
+	var pkBuf [16]byte
+	for _, row := range fromRef.Subquery.Values {
+		if colIdx >= len(row) || row[colIdx] == nil {
+			return false, false
+		}
+		v, err := evalDMLExpr(row[colIdx], params)
+		if err != nil {
+			return false, false
+		}
+		if v.IsNullOrMissing() {
+			continue
+		}
+		enc, encOK := encodePKQueryValueForPushdownInto(pkCol, v, &pkBuf)
+		if !encOK {
+			return false, false
+		}
+		if int64(len(enc)) > limit-used {
+			return false, false
+		}
+		used += int64(len(enc))
+		s := string(enc)
+		if _, dup := seen[s]; dup {
+			return true, true
+		}
+		seen[s] = struct{}{}
+	}
+	return false, true
+}
+
+func normalizeGuardDeclaredBaseType(decl string) string {
+	s := strings.ToUpper(strings.TrimSpace(decl))
+	if idx := strings.IndexByte(s, '('); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func isGuardNativeScalarColumn(col collections.RowColumnDef) bool {
+	if col.ArrayElementType != "" {
+		return false
+	}
+	base := normalizeGuardDeclaredBaseType(col.DeclaredType)
+	if strings.HasSuffix(base, "[]") {
+		return false
+	}
+	switch col.Type {
+	case collections.RowColInt64, collections.RowColUint64:
+		switch base {
+		case "", "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColFloat64:
+		switch base {
+		case "", "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT8", "FLOAT":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColBool:
+		switch base {
+		case "", "BOOLEAN", "BOOL":
+			return true
+		default:
+			return false
+		}
+	case collections.RowColString:
+		switch base {
+		case "", "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func guardRefsOnlyNativeScalarTargetCols(expr Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta) bool {
+	if expr == nil {
+		return true
+	}
+	effSchema := meta.Options.RowSchema
+	if effSchema == nil && meta.Options.DocumentConstraints != nil {
+		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	}
+	if effSchema == nil {
+		return false
+	}
+	colByName := make(map[string]collections.RowColumnDef, len(effSchema.Columns))
+	for _, c := range effSchema.Columns {
+		colByName[c.Name] = c
+	}
+	return exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		var colName string
+		switch len(id.Parts) {
+		case 1:
+			if _, isTarget := targetColSet[id.Parts[0]]; !isTarget {
+				return true
+			}
+			colName = id.Parts[0]
+		case 2:
+			if _, isTarget := targetQuals[id.Parts[0]]; !isTarget {
+				return true
+			}
+			colName = id.Parts[1]
+		default:
+			return false
+		}
+		c, ok := colByName[colName]
+		if !ok {
+			return false
+		}
+		return isGuardNativeScalarColumn(c)
+	})
+}
+
+func isPureRowLocalGuardExpr(expr Expr, tableName, tableAlias string, meta collections.CollectionMeta) bool {
+	if expr == nil || guardExprHasRankedSearch(expr) {
+		return false
+	}
+	targetQuals := buildDMLTargetQuals(tableName, tableAlias)
+	targetCols := collectionDeclaredColumnNames(meta)
+	targetColSet := make(map[string]struct{}, len(targetCols)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+	if !exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 1:
+			_, ok := targetColSet[id.Parts[0]]
+			return ok
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; !isT {
+				return false
+			}
+			_, ok := targetColSet[id.Parts[1]]
+			return ok
+		default:
+			return false
+		}
+	}) {
+		return false
+	}
+	return guardRefsOnlyNativeScalarTargetCols(expr, targetQuals, targetColSet, meta)
+}
+
+func splitPointIDAndRowLocalGuard(
+	where Expr,
+	params []ParamValue,
+	meta collections.CollectionMeta,
+	tableName string,
+	tableAlias string,
+	pkBuf *[16]byte,
+) (pointID []byte, guard Expr, ok bool, err error) {
+	if pid, matched, e := extractPointIDPredicateForMetaInto(where, params, meta, tableName, tableAlias, pkBuf); e != nil {
+		return nil, nil, false, e
+	} else if matched {
+		return pid, nil, true, nil
+	}
+	conjuncts, okConj := flattenTopLevelAndConjuncts(where, maxDeltaRebaseGuardConjuncts)
+	if !okConj || len(conjuncts) < 2 {
+		return nil, nil, false, nil
+	}
+	pkIdx := -1
+	for i, c := range conjuncts {
+		pid, matched, e := extractPointIDPredicateForMetaInto(c, params, meta, tableName, tableAlias, pkBuf)
+		if e != nil {
+			return nil, nil, false, e
+		}
+		if matched {
+			pointID = pid
+			pkIdx = i
+			break
+		}
+	}
+	if pkIdx < 0 {
+		return nil, nil, false, nil
+	}
+	rest := make([]Expr, 0, len(conjuncts)-1)
+	for i, c := range conjuncts {
+		if i != pkIdx {
+			rest = append(rest, c)
+		}
+	}
+	guard = conjoinExprs(rest)
+	if !isPureRowLocalGuardExpr(guard, tableName, tableAlias, meta) {
+		return nil, nil, false, nil
+	}
+	return pointID, guard, true, nil
+}
+
+func splitPureTargetPKJoinAndGuard(
+	where Expr,
+	targetTable string,
+	targetAlias string,
+	pkColName string,
+	targetCols []string,
+	fromCols map[string]struct{},
+) (pkJoinWhere Expr, guardConjuncts []Expr, ok bool) {
+	if where == nil || pkColName == "" {
+		return nil, nil, false
+	}
+	conjuncts, okConj := flattenTopLevelAndConjuncts(where, maxDeltaRebaseGuardConjuncts)
+	if !okConj || len(conjuncts) == 0 {
+		return nil, nil, false
+	}
+	targetQuals := buildDMLTargetQuals(targetTable, targetAlias)
+	targetColSet := make(map[string]struct{}, len(targetCols)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+	fromHasIdent := func(id *IdentExpr) bool {
+		if fromCols == nil {
+			return true
+		}
+		if len(id.Parts) == 2 {
+			if _, ok := fromCols[id.Parts[0]+"."+id.Parts[1]]; ok {
+				return true
+			}
+			_, ok := fromCols[id.Parts[1]]
+			return ok
+		}
+		if _, ok := fromCols[id.Parts[0]]; ok {
+			return true
+		}
+		_, ok := fromCols[strings.ToLower(id.Parts[0])]
+		return ok
+	}
+	resolveJoinIdent := func(id *IdentExpr) (isTargetPK, isTargetNonPK, isFrom bool) {
+		if id == nil {
+			return false, false, false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isTarget := targetQuals[id.Parts[0]]; isTarget {
+				if id.Parts[1] == pkColName {
+					return true, false, false
+				}
+				_, isDeclared := targetColSet[id.Parts[1]]
+				return false, isDeclared, false
+			}
+			return false, false, fromHasIdent(id)
+		case 1:
+			col := id.Parts[0]
+			_, isTargetCol := targetColSet[col]
+			if fromCols != nil && isTargetCol && fromHasIdent(id) {
+				// Ambiguous unqualified column present in both target and FROM;
+				// fail closed so evalMultiDMLJoin reports the ambiguity error.
+				return false, false, false
+			}
+			if isTargetCol {
+				if col == pkColName {
+					return true, false, false
+				}
+				return false, true, false
+			}
+			return false, false, fromHasIdent(id)
+		default:
+			return false, false, false
+		}
+	}
+	hasPKJoin := false
+	hasExtraFromPred := false
+	pkConjuncts := make([]Expr, 0, len(conjuncts))
+	guardConjuncts = make([]Expr, 0, 2)
+	for _, c := range conjuncts {
+		if bin, isBin := c.(*BinaryExpr); isBin && bin != nil && bin.Op == query.OpEq {
+			lid, lok := bin.Left.(*IdentExpr)
+			rid, rok := bin.Right.(*IdentExpr)
+			if lok && rok {
+				lPK, _, lFrom := resolveJoinIdent(lid)
+				rPK, _, rFrom := resolveJoinIdent(rid)
+				if (lPK && rFrom) || (rPK && lFrom) {
+					hasPKJoin = true
+					pkConjuncts = append(pkConjuncts, c)
+					continue
+				}
+			}
+		}
+		refsNonPKTarget := false
+		pure := exprHasOnlyPureNodes(c, func(id *IdentExpr) bool {
+			isPK, isNonPK, isFrom := resolveJoinIdent(id)
+			if isNonPK {
+				refsNonPKTarget = true
+				return true
+			}
+			return isPK || isFrom
+		})
+		if !pure || guardExprHasRankedSearch(c) {
+			return nil, nil, false
+		}
+		if refsNonPKTarget {
+			guardConjuncts = append(guardConjuncts, c)
+		} else {
+			hasExtraFromPred = true
+			pkConjuncts = append(pkConjuncts, c)
+		}
+	}
+	if !hasPKJoin {
+		return nil, nil, false
+	}
+	// Do not reorder extra FROM-only conjuncts ahead of target guard conjuncts,
+	// preserving error/short-circuit evaluation order in the normal join path.
+	if hasExtraFromPred && len(guardConjuncts) > 0 {
+		return nil, nil, false
+	}
+	return conjoinExprs(pkConjuncts), guardConjuncts, true
+}
+
+func exprReferencesFromIdent(expr Expr, targetQuals, targetColSet map[string]struct{}) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	exprHasOnlyPureNodes(expr, func(id *IdentExpr) bool {
+		if id == nil {
+			return false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isT := targetQuals[id.Parts[0]]; !isT {
+				found = true
+			}
+		case 1:
+			if _, isT := targetColSet[id.Parts[0]]; !isT {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func queryValueToLiteralExpr(v query.Value) (*LiteralExpr, bool) {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return &LiteralExpr{Val: query.NullValue()}, true
+	case query.KindBool:
+		return &LiteralExpr{Val: query.BoolValue(v.Bool)}, true
+	case query.KindInt64:
+		return &LiteralExpr{Val: query.Int64Value(v.I64)}, true
+	case query.KindUint64:
+		return &LiteralExpr{Val: query.Uint64Value(v.U64)}, true
+	case query.KindFloat64:
+		return &LiteralExpr{Val: query.Float64Value(v.F64)}, true
+	case query.KindString:
+		return &LiteralExpr{Val: query.StringValue(string(v.Bytes))}, true
+	default:
+		return nil, false
+	}
+}
+
+func cloneQueryValueOwned(v query.Value) query.Value {
+	cp := v
+	if len(v.Bytes) > 0 {
+		b := make([]byte, len(v.Bytes))
+		copy(b, v.Bytes)
+		cp.Bytes = b
+	}
+	if len(v.Elems) > 0 {
+		elems := make([]query.Value, len(v.Elems))
+		for i, el := range v.Elems {
+			elems[i] = cloneQueryValueOwned(el)
+		}
+		cp.Elems = elems
+	}
+	return cp
+}
+
+func cloneGuardExprOwned(expr Expr) (Expr, bool) {
+	if expr == nil {
+		return nil, true
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr:
+		cp := *n
+		cp.Val = cloneQueryValueOwned(n.Val)
+		return &cp, true
+	case *ParamExpr:
+		cp := *n
+		return &cp, true
+	case *IdentExpr:
+		parts := make([]string, len(n.Parts))
+		for i, p := range n.Parts {
+			parts[i] = strings.Clone(p)
+		}
+		var quoted []bool
+		if len(n.quotedParts) > 0 {
+			quoted = make([]bool, len(n.quotedParts))
+			copy(quoted, n.quotedParts)
+		}
+		return &IdentExpr{Parts: parts, quotedParts: quoted}, true
+	case *BinaryExpr:
+		l, lok := cloneGuardExprOwned(n.Left)
+		r, rok := cloneGuardExprOwned(n.Right)
+		if !lok || !rok {
+			return nil, false
+		}
+		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, true
+	case *UnaryExpr:
+		ch, ok := cloneGuardExprOwned(n.Child)
+		if !ok {
+			return nil, false
+		}
+		return &UnaryExpr{Op: n.Op, Child: ch}, true
+	case *InExpr:
+		ch, ok := cloneGuardExprOwned(n.Child)
+		if !ok {
+			return nil, false
+		}
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			c, cok := cloneGuardExprOwned(item)
+			if !cok {
+				return nil, false
+			}
+			list[i] = c
+		}
+		return &InExpr{Child: ch, List: list, Negated: n.Negated}, true
+	case *BetweenExpr:
+		ch, ok1 := cloneGuardExprOwned(n.Child)
+		lo, ok2 := cloneGuardExprOwned(n.Low)
+		hi, ok3 := cloneGuardExprOwned(n.High)
+		if !ok1 || !ok2 || !ok3 {
+			return nil, false
+		}
+		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, true
+	case *LikeExpr:
+		ch, ok1 := cloneGuardExprOwned(n.Child)
+		pat, ok2 := cloneGuardExprOwned(n.Pattern)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, true
+	case *JSONPathExpr:
+		tgt, ok := cloneGuardExprOwned(n.Target)
+		if !ok {
+			return nil, false
+		}
+		path := make([]string, len(n.Path))
+		for i, p := range n.Path {
+			path[i] = strings.Clone(p)
+		}
+		return &JSONPathExpr{Target: tgt, Path: path, AsText: n.AsText}, true
+	case *FuncExpr:
+		if len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+			return nil, false
+		}
+		args := make([]Expr, len(n.Args))
+		for i, a := range n.Args {
+			c, cok := cloneGuardExprOwned(a)
+			if !cok {
+				return nil, false
+			}
+			args[i] = c
+		}
+		return &FuncExpr{Name: strings.Clone(n.Name), Args: args, Distinct: n.Distinct, Star: n.Star}, true
+	case *CastExpr:
+		ch, ok := cloneGuardExprOwned(n.Expr)
+		if !ok {
+			return nil, false
+		}
+		return &CastExpr{Expr: ch, TargetType: strings.Clone(n.TargetType)}, true
+	case *ArrayExpr:
+		elems := make([]Expr, len(n.Elements))
+		for i, el := range n.Elements {
+			c, cok := cloneGuardExprOwned(el)
+			if !cok {
+				return nil, false
+			}
+			elems[i] = c
+		}
+		return &ArrayExpr{Elements: elems}, true
+	case *SubscriptExpr:
+		tgt, ok1 := cloneGuardExprOwned(n.Target)
+		idx, ok2 := cloneGuardExprOwned(n.Index)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		return &SubscriptExpr{Target: tgt, Index: idx}, true
+	case *CaseExpr:
+		opExpr, ok1 := cloneGuardExprOwned(n.Operand)
+		elseExpr, ok2 := cloneGuardExprOwned(n.Else)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		whens := make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			c, cok := cloneGuardExprOwned(w.Cond)
+			r, rok := cloneGuardExprOwned(w.Result)
+			if !cok || !rok {
+				return nil, false
+			}
+			whens[i] = CaseWhen{Cond: c, Result: r}
+		}
+		return &CaseExpr{Operand: opExpr, Whens: whens, Else: elseExpr}, true
+	default:
+		return nil, false
+	}
+}
+
+func countGuardExprNodes(expr Expr) (int64, bool) {
+	if expr == nil {
+		return 0, true
+	}
+	var count int64
+	var walk func(e Expr) bool
+	walk = func(e Expr) bool {
+		if e == nil {
+			return true
+		}
+		if count == math.MaxInt64 {
+			return false
+		}
+		count++
+		switch n := e.(type) {
+		case *LiteralExpr, *ParamExpr, *IdentExpr:
+			return true
+		case *BinaryExpr:
+			return walk(n.Left) && walk(n.Right)
+		case *UnaryExpr:
+			return walk(n.Child)
+		case *InExpr:
+			if !walk(n.Child) {
+				return false
+			}
+			for _, item := range n.List {
+				if !walk(item) {
+					return false
+				}
+			}
+			return true
+		case *BetweenExpr:
+			return walk(n.Child) && walk(n.Low) && walk(n.High)
+		case *LikeExpr:
+			return walk(n.Child) && walk(n.Pattern)
+		case *JSONPathExpr:
+			return walk(n.Target)
+		case *FuncExpr:
+			for _, a := range n.Args {
+				if !walk(a) {
+					return false
+				}
+			}
+			return true
+		case *CastExpr:
+			return walk(n.Expr)
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				if !walk(el) {
+					return false
+				}
+			}
+			return true
+		case *SubscriptExpr:
+			return walk(n.Target) && walk(n.Index)
+		case *CaseExpr:
+			if !walk(n.Operand) || !walk(n.Else) {
+				return false
+			}
+			for _, w := range n.Whens {
+				if !walk(w.Cond) || !walk(w.Result) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(expr) {
+		return 0, false
+	}
+	return count, true
+}
+
+func guardExprHasJSONPath(expr Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *JSONPathExpr:
+		return true
+	case *BinaryExpr:
+		return guardExprHasJSONPath(n.Left) || guardExprHasJSONPath(n.Right)
+	case *UnaryExpr:
+		return guardExprHasJSONPath(n.Child)
+	case *CastExpr:
+		return guardExprHasJSONPath(n.Expr)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if guardExprHasJSONPath(a) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if guardExprHasJSONPath(n.Operand) || guardExprHasJSONPath(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if guardExprHasJSONPath(w.Cond) || guardExprHasJSONPath(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return guardExprHasJSONPath(n.Child) || guardExprHasJSONPath(n.Low) || guardExprHasJSONPath(n.High)
+	case *InExpr:
+		if guardExprHasJSONPath(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if guardExprHasJSONPath(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return guardExprHasJSONPath(n.Child) || guardExprHasJSONPath(n.Pattern)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if guardExprHasJSONPath(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return guardExprHasJSONPath(n.Target) || guardExprHasJSONPath(n.Index)
+	default:
+		return true
+	}
+}
+
+func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]struct{}) bool {
+	if expr == nil {
+		return false
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpAnd, query.OpAdd, query.OpSub, query.OpMul:
+		default:
+			if exprReferencesFromIdent(n, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return fromGuardHasUnsafeBindExpr(n.Left, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Right, targetQuals, targetColSet)
+	case *UnaryExpr:
+		return fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet)
+	case *CastExpr:
+		// Fail closed for any cast in a FROM-referencing guard (including
+		// target casts like CAST(t.txt AS UUID) = v.txt) so literal binding
+		// never changes comparison coercion.
+		return true
+	case *FuncExpr:
+		if exprReferencesFromIdent(n, targetQuals, targetColSet) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if fromGuardHasUnsafeBindExpr(arg, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if fromGuardHasUnsafeBindExpr(n.Operand, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Else, targetQuals, targetColSet) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if fromGuardHasUnsafeBindExpr(w.Cond, targetQuals, targetColSet) ||
+				fromGuardHasUnsafeBindExpr(w.Result, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Low, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.High, targetQuals, targetColSet)
+	case *InExpr:
+		if fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprReferencesFromIdent(item, targetQuals, targetColSet) ||
+				fromGuardHasUnsafeBindExpr(item, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		if fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet) {
+			return true
+		}
+		return exprReferencesFromIdent(n.Pattern, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Pattern, targetQuals, targetColSet)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if fromGuardHasUnsafeBindExpr(el, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return fromGuardHasUnsafeBindExpr(n.Target, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Index, targetQuals, targetColSet)
+	case *JSONPathExpr:
+		// Fail closed so FROM-alias JSON-path binding (e.g. v->>'gate') never
+		// collides with a column named v after literal substitution.
+		return true
+	default:
+		return true
+	}
+}
+
+func perRowGuardExpansionFitsBudget(
+	rawGuard Expr,
+	targetQuals map[string]struct{},
+	targetColSet map[string]struct{},
+	joinedTbl *memTable,
+	nTarget int,
+	rows [][]query.Value,
+	maxMem int64,
+	joinUsedBytes int64,
+) bool {
+	limit := maxMem
+	if limit <= 0 {
+		limit = query.DefaultMaxMemoryBytes
+	}
+	if joinUsedBytes < 0 {
+		joinUsedBytes = 0
+	}
+	if joinUsedBytes >= limit {
+		return false
+	}
+	limit -= joinUsedBytes
+	nodeCount, okCount := countGuardExprNodes(rawGuard)
+	const guardNodeEstBytes int64 = 128
+	if !okCount || nodeCount > math.MaxInt64/guardNodeEstBytes {
+		return false
+	}
+	perRowBytes := nodeCount * guardNodeEstBytes
+	nCand := int64(len(rows))
+	if nCand > 0 && perRowBytes > math.MaxInt64/nCand {
+		return false
+	}
+	total := nCand * perRowBytes
+	if total > limit {
+		return false
+	}
+	// Collect FROM column indices with multiplicity so repeated references
+	// charge every copied string/bytes payload per candidate row.
+	var fromColIdxs []int
+	okRefs := true
+	exprHasOnlyPureNodes(rawGuard, func(id *IdentExpr) bool {
+		if id == nil {
+			okRefs = false
+			return false
+		}
+		isFrom := false
+		if len(id.Parts) == 2 {
+			_, isT := targetQuals[id.Parts[0]]
+			isFrom = !isT
+		} else if len(id.Parts) == 1 {
+			_, isT := targetColSet[id.Parts[0]]
+			isFrom = !isT
+		}
+		if !isFrom {
+			return true
+		}
+		idx, ok := joinedTbl.colIndex[id.Path()]
+		if !ok || idx < nTarget {
+			okRefs = false
+			return false
+		}
+		fromColIdxs = append(fromColIdxs, idx)
+		return true
+	})
+	if !okRefs {
+		return false
+	}
+	if len(fromColIdxs) > 0 {
+		for _, row := range rows {
+			for _, idx := range fromColIdxs {
+				if idx < len(row) {
+					add := int64(len(row[idx].Bytes))
+					if add > limit-total {
+						return false
+					}
+					total += add
+				}
+			}
+		}
+	}
+	return true
+}
+
+func substFromColsWithRowLiterals(
+	expr Expr,
+	targetQuals map[string]struct{},
+	targetColSet map[string]struct{},
+	joinedTbl *memTable,
+	nTarget int,
+	row []query.Value,
+) (Expr, bool) {
+	if expr == nil {
+		return nil, true
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr:
+		return n, true
+	case *IdentExpr:
+		isFrom := false
+		if len(n.Parts) == 2 {
+			_, isT := targetQuals[n.Parts[0]]
+			isFrom = !isT
+		} else if len(n.Parts) == 1 {
+			_, isT := targetColSet[n.Parts[0]]
+			isFrom = !isT
+		} else {
+			return nil, false
+		}
+		if !isFrom {
+			return n, true
+		}
+		idx, ok := joinedTbl.colIndex[n.Path()]
+		if !ok || idx < nTarget || idx >= len(row) {
+			return nil, false
+		}
+		lit, ok := queryValueToLiteralExpr(row[idx])
+		if !ok {
+			return nil, false
+		}
+		return lit, true
+	case *BinaryExpr:
+		l, lok := substFromColsWithRowLiterals(n.Left, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		r, rok := substFromColsWithRowLiterals(n.Right, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !lok || !rok {
+			return nil, false
+		}
+		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, true
+	case *UnaryExpr:
+		ch, ok := substFromColsWithRowLiterals(n.Child, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok {
+			return nil, false
+		}
+		return &UnaryExpr{Op: n.Op, Child: ch}, true
+	case *CastExpr:
+		ch, ok := substFromColsWithRowLiterals(n.Expr, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok {
+			return nil, false
+		}
+		cp := *n
+		cp.Expr = ch
+		return &cp, true
+	case *FuncExpr:
+		args := make([]Expr, len(n.Args))
+		for i, a := range n.Args {
+			sub, ok := substFromColsWithRowLiterals(a, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !ok {
+				return nil, false
+			}
+			args[i] = sub
+		}
+		cp := *n
+		cp.Args = args
+		return &cp, true
+	case *CaseExpr:
+		var opExpr Expr
+		if n.Operand != nil {
+			var ok bool
+			opExpr, ok = substFromColsWithRowLiterals(n.Operand, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !ok {
+				return nil, false
+			}
+		}
+		whens := make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			c, cok := substFromColsWithRowLiterals(w.Cond, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			r, rok := substFromColsWithRowLiterals(w.Result, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !cok || !rok {
+				return nil, false
+			}
+			whens[i] = CaseWhen{Cond: c, Result: r}
+		}
+		var elseExpr Expr
+		if n.Else != nil {
+			var ok bool
+			elseExpr, ok = substFromColsWithRowLiterals(n.Else, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !ok {
+				return nil, false
+			}
+		}
+		cp := *n
+		cp.Operand = opExpr
+		cp.Whens = whens
+		cp.Else = elseExpr
+		return &cp, true
+	case *BetweenExpr:
+		ch, ok1 := substFromColsWithRowLiterals(n.Child, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		lo, ok2 := substFromColsWithRowLiterals(n.Low, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		hi, ok3 := substFromColsWithRowLiterals(n.High, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok1 || !ok2 || !ok3 {
+			return nil, false
+		}
+		cp := *n
+		cp.Child = ch
+		cp.Low = lo
+		cp.High = hi
+		return &cp, true
+	case *InExpr:
+		ch, ok := substFromColsWithRowLiterals(n.Child, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok {
+			return nil, false
+		}
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			sub, ok := substFromColsWithRowLiterals(item, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !ok {
+				return nil, false
+			}
+			list[i] = sub
+		}
+		cp := *n
+		cp.Child = ch
+		cp.List = list
+		return &cp, true
+	case *LikeExpr:
+		ch, ok1 := substFromColsWithRowLiterals(n.Child, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		pat, ok2 := substFromColsWithRowLiterals(n.Pattern, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		cp := *n
+		cp.Child = ch
+		cp.Pattern = pat
+		return &cp, true
+	case *ArrayExpr:
+		elems := make([]Expr, len(n.Elements))
+		for i, el := range n.Elements {
+			sub, ok := substFromColsWithRowLiterals(el, targetQuals, targetColSet, joinedTbl, nTarget, row)
+			if !ok {
+				return nil, false
+			}
+			elems[i] = sub
+		}
+		cp := *n
+		cp.Elements = elems
+		return &cp, true
+	case *SubscriptExpr:
+		tgt, ok1 := substFromColsWithRowLiterals(n.Target, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		idx, ok2 := substFromColsWithRowLiterals(n.Index, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		cp := *n
+		cp.Target = tgt
+		cp.Index = idx
+		return &cp, true
+	case *JSONPathExpr:
+		tgt, ok := substFromColsWithRowLiterals(n.Target, targetQuals, targetColSet, joinedTbl, nTarget, row)
+		if !ok {
+			return nil, false
+		}
+		cp := *n
+		cp.Target = tgt
+		return &cp, true
+	default:
+		return nil, false
+	}
+}
+
+func cloneGuardParams(params []ParamValue) []ParamValue {
+	if len(params) == 0 {
+		return nil
+	}
+	cp := make([]ParamValue, len(params))
+	for i, p := range params {
+		cp[i] = p
+		cp[i].Val = cloneQueryValueOwned(p.Val)
+		if len(p.Vec) > 0 {
+			vec := make([]float32, len(p.Vec))
+			copy(vec, p.Vec)
+			cp[i].Vec = vec
+		}
+	}
+	return cp
+}
+
+type sqlRCGuardSpec struct {
+	ctx          context.Context
+	col          *collections.Collection
+	meta         collections.CollectionMeta
+	tableName    string
+	alias        string
+	params       []ParamValue
+	qOpts        query.QueryOptions
+	singleGuard  Expr
+	perRowGuards []Expr
+}
+
+func (g *sqlRCGuardSpec) guardForRow(idx int) Expr {
+	if g == nil {
+		return nil
+	}
+	if g.singleGuard != nil {
+		return g.singleGuard
+	}
+	if idx >= 0 && idx < len(g.perRowGuards) {
+		return g.perRowGuards[idx]
+	}
+	return nil
+}
+
+func (g *sqlRCGuardSpec) newEvaluator(idx int, staged map[string]map[string][]byte) (*txWhereEvaluator, error) {
+	expr := g.guardForRow(idx)
+	if expr == nil {
+		return nil, nil
+	}
+	return newTxWhereEvaluator(g.ctx, g.col, g.meta, staged, g.tableName, g.alias, expr, g.params, g.qOpts)
+}
+
+func isSpeculativeValuesJoinMemFallback(guardConjuncts []Expr, err error) bool {
+	return len(guardConjuncts) > 0 && errors.Is(err, query.ErrMemoryLimitExceeded)
+}
+
+func evalValuesJoinNoLockInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	targetTable string,
+	targetAlias string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (*multiDMLJoinResult, bool, int64, error) {
+	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
+	}
+	pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
+		return loadCollectionRowsByIDs(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, candIDs, b)
+	}
+	budget := newMemBudget(qOpts)
+	joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(withMultiDMLSkipRCLock(ctx), pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	return joinRes, joinRes.usedPKFastPath, budget.used, nil
+}
+
+func hasDuplicateTargetIDs(ids [][]byte) bool {
+	if len(ids) <= 1 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		s := string(id)
+		if _, dup := seen[s]; dup {
+			return true
+		}
+		seen[s] = struct{}{}
+	}
+	return false
+}
+
+func filterGuardedCandidates(
+	ctx context.Context,
+	tx *collections.Transaction,
+	tableName string,
+	stagedTemplateJSON map[string]map[string][]byte,
+	candidateIDs [][]byte,
+	rowOpsList [][]compiledUpdateOp,
+	guardSpec *sqlRCGuardSpec,
+) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, err error) {
+	if guardSpec == nil || len(candidateIDs) == 0 {
+		return candidateIDs, rowOpsList, nil, nil
+	}
+	var sharedEval *txWhereEvaluator
+	defer func() {
+		if sharedEval != nil {
+			sharedEval.close()
+		}
+	}()
+	evalRow := func(idx int, id, doc []byte) (bool, error) {
+		if guardSpec.singleGuard != nil {
+			return sharedEval.evalBool(id, doc)
+		}
+		ev, eErr := guardSpec.newEvaluator(idx, stagedTemplateJSON)
+		if eErr != nil {
+			return false, eErr
+		}
+		defer ev.close()
+		return ev.evalBool(id, doc)
+	}
+	// Compile and validate a shared guard BEFORE checking row existence so
+	// compile/type errors (e.g. invalid UUID literal) surface even when the
+	// target PK is absent.
+	if guardSpec.singleGuard != nil {
+		ev, eErr := guardSpec.newEvaluator(0, stagedTemplateJSON)
+		if eErr != nil {
+			return nil, nil, nil, eErr
+		}
+		sharedEval = ev
+	}
+	var curBuf []byte
+	passedIdx := make([]int, 0, len(candidateIDs))
+	for i, id := range candidateIDs {
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, nil, nil, cErr
+		}
+		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
+		if gErr != nil {
+			return nil, nil, nil, gErr
+		}
+		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
+			curBuf = cur[:0]
+		} else {
+			curBuf = nil
+		}
+		if !found {
+			continue
+		}
+		ok, eErr := evalRow(i, id, cur)
+		if eErr != nil {
+			return nil, nil, nil, eErr
+		}
+		if ok {
+			passedIdx = append(passedIdx, i)
+		}
+	}
+	if len(passedIdx) == len(candidateIDs) {
+		return candidateIDs, rowOpsList, guardSpec.perRowGuards, nil
+	}
+	if len(passedIdx) == 0 {
+		return nil, nil, nil, nil
+	}
+	idsOut := make([][]byte, len(passedIdx))
+	if rowOpsList != nil {
+		keptOps = make([][]compiledUpdateOp, len(passedIdx))
+	}
+	if guardSpec.perRowGuards != nil {
+		keptGuards = make([]Expr, len(passedIdx))
+	}
+	for k, idx := range passedIdx {
+		idsOut[k] = candidateIDs[idx]
+		if rowOpsList != nil {
+			keptOps[k] = rowOpsList[idx]
+		}
+		if guardSpec.perRowGuards != nil {
+			keptGuards[k] = guardSpec.perRowGuards[idx]
+		}
+	}
+	return idsOut, keptOps, keptGuards, nil
+}
+
 type sqlRCRebaseBatchState struct {
 	rebaseCtx       context.Context
 	mgr             *collections.CollectionManager
 	col             *collections.Collection
 	schema          *collections.RowSchema
+	dc              *collections.DocumentConstraints
+	effSchema       *collections.RowSchema
 	tx              *collections.Transaction
 	tableName       string
 	targetIDs       [][]byte
@@ -4655,11 +6222,14 @@ type sqlRCRebaseBatchState struct {
 	hasDomainInc    bool
 	hasNarrowIntInc bool
 	hasChecks       bool
+	hasNotNullInc   bool
 	incPaths        []string
+	guardSpec       *sqlRCGuardSpec
 
 	stagePatchSlab  sqlPatchDocSlab
 	commitMat       *collections.StoredDocumentJSONMaterializer
 	commitProj      *collections.RowFieldProjector
+	commitGuardEval *txWhereEvaluator
 	commitPatchSlab sqlPatchDocSlab
 }
 
@@ -4740,24 +6310,43 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		}
 		return nil, false, pErr
 	}
+	rowHasNotNullInc := s.hasNotNullInc && (s.single != nil || rowOpsHaveNotNullInc(rowOps))
 	if !chg {
+		if rowHasNotNullInc {
+			nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, docBytes, nil, false, id, s.effSchema)
+			if tErr != nil {
+				return nil, false, tErr
+			}
+			if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, s.effSchema, nt); nnErr != nil {
+				return nil, false, nnErr
+			}
+		}
 		return nil, false, nil
 	}
 	if dst != nil {
 		repl = patchSlab.finish(dst, repl)
 	}
 	if s.hasDomainInc {
-		if dErr := validateDomainIncOpsOnTxDoc(s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, repl, patchedJSON, rowOps); dErr != nil {
+		if dErr := validateDomainIncOpsOnTxDocWithDC(s.rebaseCtx, s.mgr, s.col, s.schema, s.dc, s.tableName, id, s.format, repl, patchedJSON, rowOps); dErr != nil {
 			return nil, false, dErr
 		}
 	}
-	if rowNarrow || s.hasChecks {
-		nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, repl, patchedJSON, len(patchedJSON) > 0, id, s.schema)
+	if rowNarrow || s.hasChecks || rowHasNotNullInc {
+		effSchema := s.effSchema
+		if effSchema == nil {
+			effSchema = s.schema
+		}
+		nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 		if tErr != nil {
 			return nil, false, tErr
 		}
+		if rowHasNotNullInc {
+			if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
+				return nil, false, nnErr
+			}
+		}
 		if rowNarrow {
-			if wErr := checkSignedIntWidthBounds(rowOps, s.schema, nt); wErr != nil {
+			if wErr := checkSignedIntWidthBounds(rowOps, effSchema, nt); wErr != nil {
 				return nil, false, wErr
 			}
 		}
@@ -4771,6 +6360,44 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 }
 
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
+	id := s.targetIDs[idx]
+	if s.guardSpec != nil {
+		var (
+			ev   *txWhereEvaluator
+			gErr error
+		)
+		if s.guardSpec.singleGuard != nil {
+			if s.commitGuardEval == nil {
+				s.commitGuardEval, gErr = s.guardSpec.newEvaluator(0, nil)
+				if gErr != nil {
+					return nil, false, gErr
+				}
+			}
+			ev = s.commitGuardEval
+		} else {
+			ev, gErr = s.guardSpec.newEvaluator(idx, nil)
+			if gErr != nil {
+				return nil, false, gErr
+			}
+			defer ev.close()
+		}
+		ok, eErr := ev.evalBool(id, docBytes)
+		if eErr != nil && s.guardSpec.singleGuard != nil && isTemplateV1NotFoundError(eErr) {
+			s.commitGuardEval.close()
+			s.commitGuardEval = nil
+			s.commitGuardEval, gErr = s.guardSpec.newEvaluator(0, nil)
+			if gErr != nil {
+				return nil, false, gErr
+			}
+			ok, eErr = s.commitGuardEval.evalBool(id, docBytes)
+		}
+		if eErr != nil {
+			return nil, false, eErr
+		}
+		if !ok {
+			return nil, false, collections.ErrTxnConflict
+		}
+	}
 	var activeMat *collections.StoredDocumentJSONMaterializer
 	if !s.ownStmtMat {
 		activeMat = lookupCachedTxMaterializer(s.tx, s.col)
@@ -4779,7 +6406,6 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 		}
 	}
 	useLazyCommitMat := activeMat == nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil
-	id := s.targetIDs[idx]
 	rowOps := s.single
 	if s.perRow != nil {
 		rowOps = s.perRow[idx]
@@ -4848,6 +6474,10 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 func (s *sqlRCRebaseBatchState) releaseCommitReaders() {
 	if s == nil {
 		return
+	}
+	if s.commitGuardEval != nil {
+		s.commitGuardEval.close()
+		s.commitGuardEval = nil
 	}
 	if s.commitMat != nil {
 		_ = s.commitMat.Close()
@@ -4918,23 +6548,41 @@ func execUpdateInTx(
 			}
 		}
 	}
+	rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 	deltaRebaseBaseEligible := tx != nil &&
 		tx.Isolation() == collections.IsolationReadCommitted &&
 		!hasStagedTableDDL &&
 		col != nil &&
-		meta.Options.RowSchema != nil &&
+		(meta.Options.RowSchema != nil || meta.Options.DocumentConstraints != nil) &&
 		len(stmt.Returning) == 0 &&
 		!touchesPK &&
 		partGuard == nil &&
 		!tableHasTriggers(mgr, stmt.Table) &&
-		!hasFKs
+		!hasFKs &&
+		!rlsEnabled
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
 
-	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp) (int64, error) {
+	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp, guardSpec *sqlRCGuardSpec) (int64, error) {
 		schema := meta.Options.RowSchema
-		hasChecks := len(schema.CheckConstraints) > 0
+		dc := meta.Options.DocumentConstraints
+		effSchema := schema
+		if effSchema == nil && dc != nil {
+			effSchema = docConstraintsEffectiveRowSchema(dc)
+		}
+		hasChecks := schema != nil && len(schema.CheckConstraints) > 0
+		hasNotNullInc := schema == nil && dc != nil && func() bool {
+			if single != nil {
+				return rowOpsHaveNotNullInc(single)
+			}
+			for _, rOps := range perRow {
+				if rowOpsHaveNotNullInc(rOps) {
+					return true
+				}
+			}
+			return false
+		}()
 		rebaseCtx := context.WithoutCancel(ctx)
 		hasNarrowIntInc := false
 		if single != nil {
@@ -5054,6 +6702,8 @@ func execUpdateInTx(
 					mgr:             mgr,
 					col:             col,
 					schema:          schema,
+					dc:              dc,
+					effSchema:       effSchema,
 					tx:              tx,
 					tableName:       stmt.Table,
 					targetIDs:       targetIDs,
@@ -5064,7 +6714,9 @@ func execUpdateInTx(
 					hasDomainInc:    hasDomainInc,
 					hasNarrowIntInc: hasNarrowIntInc,
 					hasChecks:       hasChecks,
+					hasNotNullInc:   hasNotNullInc,
 					incPaths:        incPaths,
+					guardSpec:       guardSpec,
 					stagePatchSlab:  stagePatchSlab,
 					commitPatchSlab: newPooledSQLPatchDocSlab(len(targetIDs)),
 				}
@@ -5132,6 +6784,7 @@ func execUpdateInTx(
 					rowOps = perRow[i]
 				}
 				rowNarrow := opsHaveNarrowSignedIntInc(rowOps)
+				rowHasNotNullInc := hasNotNullInc && (single != nil || rowOpsHaveNotNullInc(rowOps))
 				rowMat := stmtMat
 				// Commit-time safe rebase closure: reuses statement-scoped
 				// materializer/projector while stagingActive is true, and during
@@ -5140,6 +6793,20 @@ func execUpdateInTx(
 				// stale template misses auto-refresh via replaceOrReuseRegisteredTxMaterializer).
 				// Never mutates docBytes and always returns newly allocated repl.
 				rebaseFn := func(docBytes []byte) ([]byte, bool, error) {
+					if guardSpec != nil && !stagingActive.Load() {
+						ev, gErr := guardSpec.newEvaluator(i, nil)
+						if gErr != nil {
+							return nil, false, gErr
+						}
+						defer ev.close()
+						ok, eErr := ev.evalBool(id, docBytes)
+						if eErr != nil {
+							return nil, false, eErr
+						}
+						if !ok {
+							return nil, false, collections.ErrTxnConflict
+						}
+					}
 					var (
 						activeMat       *collections.StoredDocumentJSONMaterializer
 						activeProj      *collections.RowFieldProjector
@@ -5164,20 +6831,34 @@ func execUpdateInTx(
 						return nil, false, pErr
 					}
 					if !chg {
+						if rowHasNotNullInc {
+							nt, tErr := extractSchemaTupleFromTxDoc(col, format, docBytes, nil, false, id, effSchema)
+							if tErr != nil {
+								return nil, false, tErr
+							}
+							if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
+								return nil, false, nnErr
+							}
+						}
 						return nil, false, nil
 					}
 					if hasDomainInc {
-						if dErr := validateDomainIncOpsOnTxDoc(rebaseCtx, mgr, col, schema, stmt.Table, id, format, repl, patchedJSON, rowOps); dErr != nil {
+						if dErr := validateDomainIncOpsOnTxDocWithDC(rebaseCtx, mgr, col, schema, dc, stmt.Table, id, format, repl, patchedJSON, rowOps); dErr != nil {
 							return nil, false, dErr
 						}
 					}
-					if rowNarrow || hasChecks {
-						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+					if rowNarrow || hasChecks || rowHasNotNullInc {
+						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 						if tErr != nil {
 							return nil, false, tErr
 						}
+						if rowHasNotNullInc {
+							if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
+								return nil, false, nnErr
+							}
+						}
 						if rowNarrow {
-							if wErr := checkSignedIntWidthBounds(rowOps, schema, nt); wErr != nil {
+							if wErr := checkSignedIntWidthBounds(rowOps, effSchema, nt); wErr != nil {
 								return nil, false, wErr
 							}
 						}
@@ -5202,7 +6883,7 @@ func execUpdateInTx(
 			}
 			return nil
 		}
-		if conn != nil && (len(targetIDs) > 1 || hasChecks || hasNarrowIntInc || hasDomainInc) {
+		if conn != nil && (len(targetIDs) > 1 || hasChecks || hasNarrowIntInc || hasDomainInc || hasNotNullInc) {
 			if err := conn.withStmtSavepoint(run); err != nil {
 				return 0, err
 			}
@@ -5222,6 +6903,13 @@ func execUpdateInTx(
 		}
 		var se *SQLStateError
 		return errors.As(e, &se) && se.Code == "23514"
+	}
+	isNumericOverflow := func(e error) bool {
+		if e == nil {
+			return false
+		}
+		var se *SQLStateError
+		return errors.As(e, &se) && se.Code == "22003"
 	}
 
 	var (
@@ -5253,11 +6941,202 @@ func execUpdateInTx(
 		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
-		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
 		joinCtx := ctx
 		if !includeDoc {
 			joinCtx = withMultiDMLOmitDoc(ctx)
+		}
+		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 && isPureValuesFromRef(stmt.From) {
+			effSchema := meta.Options.RowSchema
+			if effSchema == nil && meta.Options.DocumentConstraints != nil {
+				effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+			}
+			pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+			if meta.Options.RowSchema != nil {
+				pkCol, hasPK = rowSchemaPKCol(effSchema)
+			}
+			if hasPK {
+				schemaColNames := collectionDeclaredColumnNames(meta)
+				needsCustomValuesRebase := meta.Options.RowSchema == nil ||
+					!isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
+				if needsCustomValuesRebase &&
+					isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, effSchema, meta) {
+					pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
+					if okSplit && len(guardConjuncts) > 0 {
+						hasDup, dupOK := valuesHasDuplicateJoinKeys(stmt.From, pkJoinWhere, stmt.Table, stmt.Alias, pkCol, schemaColNames, params, qOpts.MaxMemoryBytes)
+						if !dupOK || hasDup {
+							okSplit = false
+						}
+					}
+					if okSplit {
+						var docJoinCtx context.Context = joinCtx
+						if len(guardConjuncts) > 0 {
+							docJoinCtx = withMultiDMLOmitDoc(ctx)
+						}
+						joinRes, usedPKFast, joinUsedBytes, jErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
+						if jErr != nil {
+							if !isSpeculativeValuesJoinMemFallback(guardConjuncts, jErr) {
+								return 0, jErr
+							}
+							joinRes = nil
+							usedPKFast = false
+						}
+						if joinRes != nil {
+							defer joinRes.releaseIDChunks()
+							defer joinRes.releaseMatchedIDs()
+							defer joinRes.releaseJoinedSlab()
+						}
+						if usedPKFast && joinRes.fromTbl != nil {
+							fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
+							for k := range joinRes.fromTbl.colIndex {
+								fromCols[k] = struct{}{}
+							}
+							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (!hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) && (len(guardConjuncts) == 0 || len(joinRes.matchedIDs) > 0) {
+								var guardSpec *sqlRCGuardSpec
+								guardOK := true
+								if len(guardConjuncts) > 0 && len(joinRes.matchedIDs) > 0 {
+									targetQuals := buildDMLTargetQuals(stmt.Table, stmt.Alias)
+									targetColSet := make(map[string]struct{}, len(schemaColNames)+1)
+									targetColSet["_id"] = struct{}{}
+									for _, cn := range schemaColNames {
+										targetColSet[cn] = struct{}{}
+									}
+									rawGuard := conjoinExprs(guardConjuncts)
+									guardSpec = &sqlRCGuardSpec{
+										ctx:       context.WithoutCancel(ctx),
+										col:       col,
+										meta:      meta,
+										tableName: stmt.Table,
+										alias:     stmt.Alias,
+										params:    cloneGuardParams(params),
+										qOpts:     qOpts,
+									}
+									if !guardRefsOnlyNativeScalarTargetCols(rawGuard, targetQuals, targetColSet, meta) || guardExprHasJSONPath(rawGuard) {
+										// Fail closed outside native uncoerced scalar target columns
+										// (e.g. BYTEA/INTERVAL/NUMERIC/JSON/arrays) and for any
+										// JSONPathExpr in an UPDATE ... FROM guard so alias binding
+										// and JSON-to-SQL coercion always match the normal join path.
+										guardOK = false
+									} else if !exprReferencesFromIdent(rawGuard, targetQuals, targetColSet) {
+										ownedGuard, okClone := cloneGuardExprOwned(rawGuard)
+										if !okClone {
+											guardOK = false
+										} else {
+											guardSpec.singleGuard = ownedGuard
+										}
+									} else if exprReferencesUUIDTargetCol(rawGuard, targetQuals, targetColSet, meta) || fromGuardHasUnsafeBindExpr(rawGuard, targetQuals, targetColSet) {
+										// Preserve field-to-field UUID comparison coercion and
+										// short-circuit/cast/div/mod evaluation order on FROM-bound guards.
+										guardOK = false
+									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
+										ownedBase, okBase := cloneGuardExprOwned(rawGuard)
+										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
+											guardOK = false
+										} else {
+											perRow := make([]Expr, len(joinRes.matchedIDs))
+											for ri, row := range joinRes.joinedTbl.rows {
+												sub, sOK := substFromColsWithRowLiterals(ownedBase, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, row)
+												if !sOK {
+													guardOK = false
+													break
+												}
+												perRow[ri] = sub
+											}
+											if guardOK {
+												guardSpec.perRowGuards = perRow
+											}
+										}
+									} else {
+										guardOK = false
+									}
+								}
+								if guardOK {
+									poolDeltaOps := canAttachTxUpdateOpsLease(conn, tx)
+									deltaOps, deltaLease, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, stmt.Assignments, params, effSchema, poolDeltaOps)
+									if dErr != nil {
+										return 0, dErr
+									}
+									keepDeltaLease := false
+									defer func() {
+										if !keepDeltaLease {
+											deltaLease.release()
+										}
+									}()
+									if deltaOK {
+										allCommutative := true
+										for _, rOps := range deltaOps {
+											if !isDeltaRebaseOpsEligible(rOps, len(stmt.Assignments), meta) {
+												allCommutative = false
+												break
+											}
+										}
+										anyExclLocked := false
+										for _, mid := range joinRes.matchedIDs {
+											if prevMode, hadLock := tx.RowLockInfo(stmt.Table, mid); hadLock && (prevMode == collections.RowLockModeUpdate || prevMode == collections.RowLockModeNoKeyUpdate) {
+												anyExclLocked = true
+												break
+											}
+										}
+										if allCommutative && !anyExclLocked {
+											if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, deltaOps); err != nil {
+												return 0, err
+											}
+											stageIDs := joinRes.matchedIDs
+											stageOps := deltaOps
+											if guardSpec != nil && len(stageIDs) > 0 {
+												var (
+													keptGuards []Expr
+													fErr       error
+												)
+												// Keep UPDATE ... FROM rebases strictly within the initial
+												// qualifying set (matching normal RC UPDATE ... FROM semantics).
+												stageIDs, stageOps, keptGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
+												if fErr != nil {
+													return 0, fErr
+												}
+												if len(stageIDs) == 0 {
+													// Leave deltaLease and joinRes pooled buffers statement-owned
+													// so defers immediately recycle them when every guard rejects.
+													return 0, nil
+												}
+												if guardSpec.perRowGuards != nil {
+													guardSpec.perRowGuards = keptGuards
+												}
+											}
+											if poolDeltaOps {
+												if !deltaLease.isEmpty() {
+													attachTxUpdateOpsLease(tx, deltaLease)
+													keepDeltaLease = true
+												}
+												attachTxJoinResultBuffers(tx, joinRes)
+											} else {
+												joinRes.pooledMatchedIDs = nil
+												joinRes.pooledIDChunks = nil
+											}
+											affected, err := stageDeltaRebases(stageIDs, nil, stageOps, guardSpec)
+											if err == nil {
+												lockTracker.commit()
+												return affected, nil
+											}
+											if !isCheckViolation(err) && !isNumericOverflow(err) {
+												return 0, err
+											}
+										}
+									}
+									if !keepDeltaLease {
+										deltaLease.release()
+									}
+								}
+							}
+						}
+						if joinRes != nil {
+							joinRes.releaseJoinedSlab()
+							joinRes.releaseMatchedIDs()
+							joinRes.releaseIDChunks()
+						}
+					}
+				}
+			}
 		}
 		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 && isPureValuesFromRef(stmt.From) {
 			if pkCol, hasPK := rowSchemaPKCol(meta.Options.RowSchema); hasPK {
@@ -5329,7 +7208,7 @@ func execUpdateInTx(
 										joinRes.pooledMatchedIDs = nil
 										joinRes.pooledIDChunks = nil
 									}
-									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
+									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps, nil)
 									if err == nil {
 										lockTracker.commit()
 										return affected, nil
@@ -5394,111 +7273,171 @@ func execUpdateInTx(
 			return 0, err
 		}
 
-		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+		// Fast path: WHERE _id = ? or WHERE <pk_col> = ? (with optional deterministic row-local guard)
 		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
-			if pointID, ok, err := extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
+			var (
+				pointID   []byte
+				guardExpr Expr
+				ok        bool
+				err       error
+			)
+			if deltaRebaseBaseEligible {
+				pointID, guardExpr, ok, err = splitPointIDAndRowLocalGuard(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf)
+			} else {
+				pointID, ok, err = extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf)
+			}
+			if err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
+					if guardExpr == nil {
+						return 0, nil
+					}
+					// Validate the guard even for empty IDs so invalid literals
+					// (e.g. WHERE _id = '' AND uuid_col = 'not-a-uuid') still error.
+					ev, eErr := newTxWhereEvaluator(ctx, col, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, guardExpr, params, qOpts)
+					if eErr != nil {
+						return 0, eErr
+					}
+					if ev != nil {
+						ev.close()
+					}
 					return 0, nil
 				}
-				prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
-				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
-					// stageDeltaRebases retains pointID and singleOps past execUpdateInTx
-					// return (inside commit-time rebase closures), so copy into tx-scoped
-					// owned storage rather than borrowing pooled updScratch.
-					idCopy, opsCopy := cloneSingleDeltaRebaseInputs(conn, tx, pointID, singleOps)
-					var singleIDBuf [1][]byte
-					singleIDBuf[0] = idCopy
-					affected, err := stageDeltaRebases(singleIDBuf[:], opsCopy, nil)
-					if err == nil {
-						lockTracker.commit()
-						return affected, nil
-					}
-					if !isCheckViolation(err) {
-						return 0, err
-					}
-					// Speculative CHECK failed without holding the row lock;
-					// retry under the #1150 lock-and-refresh path before
-					// reporting SQLSTATE 23514.
-				}
-				if !hasConstraints {
-					if rcLock {
-						lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
-						defer releasePooledStmtRowLockTracker(lockTracker)
-						prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
-						acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
-						if lErr != nil {
-							return 0, lErr
-						}
-						if !acquired {
-							return 0, nil
-						}
-						if refreshed && format == collections.DocumentFormatTemplateV1 && col != nil {
-							conn.invalidateTxMaterializer(tx, col)
-						}
-						lockTracker.recordKeyCopy(pointID, prevMode, hadLock)
-					}
-					var newRawJSON []byte
-					stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-					if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
-						defer drainRetiredTxMaterializers(tx)
-					}
-					matched, changed, err := tx.UpdateBorrowed(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+				if len(pointID) > 0 {
+					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+					if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isDeltaRebaseOpsEligible(singleOps, len(stmt.Assignments), meta) {
 						var (
-							txMat    *collections.StoredDocumentJSONMaterializer
-							txPooled collections.PooledBorrowedMaterializer
-							ownTxMat bool
+							guardSpec   *sqlRCGuardSpec
+							singleIDBuf [1][]byte
 						)
-						if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
-							var mErr error
-							txMat, txPooled, ownTxMat, mErr = conn.acquireTxMaterializer(tx, col)
-							if mErr != nil {
-								return nil, false, mErr
-							}
-							if ownTxMat {
-								defer releaseTxMatRef(txMat, txPooled)
-							}
-						}
-						var singleDst []byte
-						if format == collections.DocumentFormatTemplateV1 && col != nil {
-							singleDst = updScratch.dst[:0]
-						}
-						repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProjInto(singleDst, ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps, txMat, nil, nil)
-						if pErr != nil {
-							return nil, false, pErr
-						}
-						if chg {
-							if dErr := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
-								return nil, false, dErr
-							}
-							if partGuard != nil {
-								if bErr := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, [][]byte{pointID}, [][]byte{repl}, qOpts); bErr != nil {
-									return nil, false, bErr
+						stageIDs := singleIDBuf[:]
+						singleIDBuf[0] = pointID
+						guardCloneOK := true
+						if guardExpr != nil {
+							ownedGuard, okClone := cloneGuardExprOwned(guardExpr)
+							if !okClone {
+								guardCloneOK = false
+							} else {
+								guardSpec = &sqlRCGuardSpec{
+									ctx:         context.WithoutCancel(ctx),
+									col:         col,
+									meta:        meta,
+									tableName:   stmt.Table,
+									alias:       stmt.Alias,
+									params:      cloneGuardParams(params),
+									qOpts:       qOpts,
+									singleGuard: ownedGuard,
+								}
+								var fErr error
+								// Keep guarded point updates within the initial qualifying set
+								// (matching ordinary UPDATE ... RETURNING semantics) while keeping
+								// commit-time guard re-evaluation (40001 on concurrent invalidation).
+								stageIDs, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec)
+								if fErr != nil {
+									return 0, fErr
+								}
+								if len(stageIDs) == 0 {
+									return 0, nil
 								}
 							}
-							newRawJSON = patchedJSON
 						}
-						return repl, chg, nil
-					})
-					if err != nil {
-						return 0, err
-					}
-					if matched && changed && format == collections.DocumentFormatTemplateV1 {
-						if len(newRawJSON) > 0 {
-							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
-							if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
-								conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+						if guardCloneOK {
+							// Copy into tx-scoped owned storage only after guards accept so
+							// rejected point updates never allocate in the tx arena.
+							idCopy, opsCopy := cloneSingleDeltaRebaseInputs(conn, tx, pointID, singleOps)
+							singleIDBuf[0] = idCopy
+							affected, err := stageDeltaRebases(singleIDBuf[:], opsCopy, nil, guardSpec)
+							if err == nil {
+								lockTracker.commit()
+								return affected, nil
 							}
-						} else {
-							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+							if !isCheckViolation(err) && !isNumericOverflow(err) {
+								return 0, err
+							}
 						}
+						// Speculative CHECK failed without holding the row lock;
+						// retry under the #1150 lock-and-refresh path before
+						// reporting SQLSTATE 23514.
 					}
-					if matched {
-						lockTracker.commit()
-						return 1, nil
+					if !hasConstraints && guardExpr == nil {
+						if rcLock {
+							lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+							defer releasePooledStmtRowLockTracker(lockTracker)
+							prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+							acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
+							if lErr != nil {
+								return 0, lErr
+							}
+							if !acquired {
+								return 0, nil
+							}
+							if refreshed && format == collections.DocumentFormatTemplateV1 && col != nil {
+								conn.invalidateTxMaterializer(tx, col)
+							}
+							lockTracker.recordKeyCopy(pointID, prevMode, hadLock)
+						}
+						var newRawJSON []byte
+						stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+						if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
+							defer drainRetiredTxMaterializers(tx)
+						}
+						matched, changed, err := tx.UpdateBorrowed(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+							var (
+								txMat    *collections.StoredDocumentJSONMaterializer
+								txPooled collections.PooledBorrowedMaterializer
+								ownTxMat bool
+							)
+							if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
+								var mErr error
+								txMat, txPooled, ownTxMat, mErr = conn.acquireTxMaterializer(tx, col)
+								if mErr != nil {
+									return nil, false, mErr
+								}
+								if ownTxMat {
+									defer releaseTxMatRef(txMat, txPooled)
+								}
+							}
+							var singleDst []byte
+							if format == collections.DocumentFormatTemplateV1 && col != nil {
+								singleDst = updScratch.dst[:0]
+							}
+							repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProjInto(singleDst, ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps, txMat, nil, nil)
+							if pErr != nil {
+								return nil, false, pErr
+							}
+							if chg {
+								if dErr := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+									return nil, false, dErr
+								}
+								if partGuard != nil {
+									if bErr := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, [][]byte{pointID}, [][]byte{repl}, qOpts); bErr != nil {
+										return nil, false, bErr
+									}
+								}
+								newRawJSON = patchedJSON
+							}
+							return repl, chg, nil
+						})
+						if err != nil {
+							return 0, err
+						}
+						if matched && changed && format == collections.DocumentFormatTemplateV1 {
+							if len(newRawJSON) > 0 {
+								setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+								if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+									conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+								}
+							} else {
+								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+							}
+						}
+						if matched {
+							lockTracker.commit()
+							return 1, nil
+						}
+						return 0, nil
 					}
-					return 0, nil
 				}
 			}
 		}
@@ -6611,6 +8550,9 @@ func newTxWhereEvaluator(
 	plan, err := sc.buildPlan()
 	if err != nil {
 		return nil, err
+	}
+	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
+		return nil, fmt.Errorf("%w: ranked search is not supported in transactional WHERE evaluation", ErrUnsupportedSQL)
 	}
 	if plan.Filter == nil {
 		return nil, nil

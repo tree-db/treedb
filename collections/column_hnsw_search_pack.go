@@ -13,6 +13,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 )
 
 // hnsw_search_pack_v1 is the durable, vector-index-owned serving artifact for
@@ -268,6 +269,15 @@ type columnHNSWSearchPackDecodeOptions struct {
 	MaxNeighbors             uint64
 	MaxDocumentIDBytes       uint64
 	DecryptRootDir           string
+	DecryptCipher            *crypto.FrameCipher
+	DecryptCipherBound       bool
+}
+
+func (opts columnHNSWSearchPackDecodeOptions) decryptCipher() *crypto.FrameCipher {
+	if opts.DecryptCipherBound || opts.DecryptCipher != nil {
+		return opts.DecryptCipher
+	}
+	return columnAssetCipherForRoot(opts.DecryptRootDir)
 }
 
 type columnHNSWSearchPack struct {

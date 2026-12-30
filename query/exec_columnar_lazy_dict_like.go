@@ -489,6 +489,15 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		if hasZoneMask && fastPredAlwaysTrue(batch, p, semantics) {
 			continue
 		}
+		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+				return dstRows[:0], true
+			}
+			if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+				continue
+			}
+		}
 		if isExpensiveDictLikePred(p) {
 			c.likeOrder = append(c.likeOrder, i)
 		} else {
@@ -564,6 +573,10 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			c.cheapLUTs[pi] = nil
+			continue
+		}
 		dLen := dictColumnLen(col)
 		if dLen == 0 {
 			return dstRows[:0], true
@@ -881,6 +894,15 @@ func refineMatchedByFastPred(
 			}
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+		if lut == nil && isLightDictEmptyPred(col, p) {
+			isEq := p.kind == colPredDictEq
+			if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+				w = evalDictEmptyPredRefine(codesU32, col, isEq, nullable, out)
+			} else {
+				w = evalDictEmptyPredRefine(col.DictCodes, col, isEq, nullable, out)
+			}
+			break
+		}
 		if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
 			w = evalDictPredRefine(codesU32, col, lut, nullable, out)
 		} else {

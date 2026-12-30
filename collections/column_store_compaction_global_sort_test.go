@@ -3434,3 +3434,176 @@ func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
 		t.Fatalf("expected curKey cleared at EOF, got len=%d bytes=%d", len(rc.curKey), rc.curKeyBytes())
 	}
 }
+
+func TestResolveAutoTargetMergedPartRows_CoreAndWideStringScaling(t *testing.T) {
+	makeSchema := func(totalCols, strCols, strListCols int) []ColumnStoreColumn {
+		cols := make([]ColumnStoreColumn, totalCols)
+		for i := 0; i < totalCols; i++ {
+			var vt ColumnStoreValueType
+			switch {
+			case i < strCols:
+				vt = ColumnStoreValueString
+			case i < strCols+strListCols:
+				vt = ColumnStoreValueStringList
+			case i%4 == 0:
+				vt = ColumnStoreValueInt64
+			case i%4 == 1:
+				vt = ColumnStoreValueInt32
+			case i%4 == 2:
+				vt = ColumnStoreValueInt16
+			default:
+				vt = ColumnStoreValueInt8
+			}
+			cols[i] = ColumnStoreColumn{
+				Name:       fmt.Sprintf("col_%03d", i),
+				Path:       fmt.Sprintf("col_%03d", i),
+				ValueType:  vt,
+				Dictionary: vt == ColumnStoreValueString,
+				Owner:      TypedStorageOwnerColumnPart,
+			}
+		}
+		return cols
+	}
+
+	// 1. CPU-core-aware desiredParts curve (floor=32, cap=128, overflow-safe).
+	desiredCases := []struct {
+		maxProcs int
+		want     int64
+	}{
+		{-1, 32},
+		{0, 32},
+		{2, 32},
+		{16, 32},
+		{32, 32},
+		{48, 32},
+		{64, 42},
+		{96, 64},
+		{128, 85},
+		{192, 128},
+		{256, 128},
+		{math.MaxInt, 128},
+	}
+	for _, tc := range desiredCases {
+		if got := resolveGlobalSortAutoTargetDesiredParts(tc.maxProcs); got != tc.want {
+			t.Fatalf("resolveGlobalSortAutoTargetDesiredParts(%d)=%d want %d", tc.maxProcs, got, tc.want)
+		}
+	}
+
+	// 2. Narrow schema (0 string cols) scales desiredParts from 32 (16c) to 128 (192c),
+	// while keeping the full 4,096,000 ceiling on very large tables.
+	narrowCols := makeSchema(8, 0, 0)
+	const rows100M = 100_000_000
+	narrow16c := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, narrowCols, 0, 96<<30, 16)
+	narrow192c := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, narrowCols, 0, 96<<30, 192)
+	wantNarrow16c := (((rows100M-1)/32 + 1) / globalSortAutoTargetGranuleAlignRows) * globalSortAutoTargetGranuleAlignRows
+	wantNarrow192c := (((rows100M-1)/128 + 1) / globalSortAutoTargetGranuleAlignRows) * globalSortAutoTargetGranuleAlignRows
+	if narrow16c != wantNarrow16c {
+		t.Fatalf("narrow 16c 100M target=%d want %d", narrow16c, wantNarrow16c)
+	}
+	if narrow192c != wantNarrow192c {
+		t.Fatalf("narrow 192c 100M target=%d want %d", narrow192c, wantNarrow192c)
+	}
+	if narrow16c%globalSortAutoTargetGranuleAlignRows != 0 || narrow192c%globalSortAutoTargetGranuleAlignRows != 0 {
+		t.Fatalf("narrow targets not granule-aligned: 16c=%d 192c=%d", narrow16c, narrow192c)
+	}
+	if narrow1B := resolveAutoTargetMergedPartRowsWithInputsAndProcs(1_000_000_000, narrowCols, 0, 96<<30, 192); narrow1B != globalSortAutoTargetMaxRows {
+		t.Fatalf("narrow 192c 1B target=%d want %d", narrow1B, globalSortAutoTargetMaxRows)
+	}
+
+	// 3. Medium string schema (8..15 string cols, including string_list) caps at 1,048,576.
+	medCols := makeSchema(24, 6, 2) // 8 string-like cols
+	med16c := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, medCols, 0, 96<<30, 16)
+	if med16c != globalSortAutoTargetMediumStringMaxRows {
+		t.Fatalf("medium string schema 16c target=%d want %d", med16c, globalSortAutoTargetMediumStringMaxRows)
+	}
+	if med16c%globalSortAutoTargetGranuleAlignRows != 0 {
+		t.Fatalf("medium target=%d not granule-aligned", med16c)
+	}
+	med192c := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, medCols, 0, 96<<30, 192)
+	if med192c != wantNarrow192c {
+		t.Fatalf("medium string schema 192c 100M target=%d want %d", med192c, wantNarrow192c)
+	}
+	if med1B := resolveAutoTargetMergedPartRowsWithInputsAndProcs(1_000_000_000, medCols, 0, 96<<30, 192); med1B != globalSortAutoTargetMediumStringMaxRows {
+		t.Fatalf("medium string schema 192c 1B target=%d want %d", med1B, globalSortAutoTargetMediumStringMaxRows)
+	}
+
+	// 4. Wide string-heavy schema (105 cols, 33 string cols) across host sizes:
+	//    - 16c / 32 GiB: <= 786,432 (protects 256 MiB dict cap & ZSTD/FSST)
+	//    - 192c / 377 GiB: <= 786,432 (~128 parts -> saturates 192 cores)
+	//    - 2c / 2 GiB: <= 512,000 (and == DefaultTargetMergedPartRows for wide schema)
+	wide33Cols := makeSchema(105, 33, 0)
+	wide33_16c32G := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, wide33Cols, 0, 8<<30, 16)
+	wide33_192c377G := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, wide33Cols, 0, (377<<30)/4, 192)
+	wide33_2c2G := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, wide33Cols, 0, 512<<20, 2)
+
+	if wide33_16c32G <= DefaultTargetMergedPartRows || wide33_16c32G > globalSortAutoTargetWideStringMaxRows {
+		t.Fatalf("wide33 16c/32GiB target=%d want in (%d, %d]", wide33_16c32G, DefaultTargetMergedPartRows, globalSortAutoTargetWideStringMaxRows)
+	}
+	if wide33_16c32G%globalSortAutoTargetGranuleAlignRows != 0 {
+		t.Fatalf("wide33 16c/32GiB target=%d not granule-aligned", wide33_16c32G)
+	}
+	if wide33_192c377G <= DefaultTargetMergedPartRows || wide33_192c377G > globalSortAutoTargetWideStringMaxRows {
+		t.Fatalf("wide33 192c/377GiB target=%d want in (%d, %d]", wide33_192c377G, DefaultTargetMergedPartRows, globalSortAutoTargetWideStringMaxRows)
+	}
+	if wide33_192c377G%globalSortAutoTargetGranuleAlignRows != 0 {
+		t.Fatalf("wide33 192c/377GiB target=%d not granule-aligned", wide33_192c377G)
+	}
+	if wide33_2c2G > globalSortAutoTargetLowRAMMaxRows || wide33_2c2G != DefaultTargetMergedPartRows {
+		t.Fatalf("wide33 2c/2GiB target=%d want %d (<= %d)", wide33_2c2G, DefaultTargetMergedPartRows, globalSortAutoTargetLowRAMMaxRows)
+	}
+	// Verify low-RAM narrow schema stays capped at <= 512,000 and granule-aligned.
+	narrow2c2G := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, narrowCols, 0, 512<<20, 2)
+	if narrow2c2G > globalSortAutoTargetLowRAMMaxRows {
+		t.Fatalf("narrow 2c/2GiB target=%d exceeds low-RAM cap %d", narrow2c2G, globalSortAutoTargetLowRAMMaxRows)
+	}
+	if narrow2c2G > DefaultTargetMergedPartRows && narrow2c2G%globalSortAutoTargetGranuleAlignRows != 0 {
+		t.Fatalf("narrow 2c/2GiB target=%d not granule-aligned", narrow2c2G)
+	}
+
+	// 5. Phase-3 worker/budget check on 192c / 377 GiB and 16c / 32 GiB for wide33:
+	//    192c/377GiB must run >= 8 concurrent bucket workers with perWorkerBudget
+	//    >= 1.5x base working set (covering splitThreshold skew without EBS spill).
+	raw377G := int64(377<<30) / 4
+	estParts192c := (rows100M + wide33_192c377G - 1) / wide33_192c377G
+	if estParts192c < 127 || estParts192c > 132 {
+		t.Fatalf("wide33 192c/377GiB estParts=%d want in [127, 132]", estParts192c)
+	}
+	w192, perW192 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, estParts192c, 192, 0, raw377G, wide33Cols, wide33_192c377G,
+	)
+	baseWorking192 := int64(wide33_192c377G) * estimateGlobalSortAutoTargetRowWorkingBytes(wide33Cols)
+	skewWorking192 := baseWorking192 + baseWorking192/2
+	phase3_377G := resolveGlobalSortPhase3AutoTotalBudgetBytes(raw377G)
+	if w192 < 8 || w192 > 16 {
+		t.Fatalf("wide33 192c/377GiB Phase-3 workers=%d want in [8, 16]", w192)
+	}
+	if perW192 < skewWorking192 {
+		t.Fatalf("wide33 192c/377GiB perWorkerBudget=%d MiB < 1.5x working set=%d MiB", perW192>>20, skewWorking192>>20)
+	}
+	if int64(w192)*perW192 > phase3_377G {
+		t.Fatalf("wide33 192c/377GiB aggregate Phase-3 budget exceeded: %d * %d > %d", w192, perW192, phase3_377G)
+	}
+
+	// 16c / 32 GiB Phase-3 check: perWorkerBudget must cover base working set.
+	estParts16c := (rows100M + wide33_16c32G - 1) / wide33_16c32G
+	w16, perW16 := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, estParts16c, 16, 0, 8<<30, wide33Cols, wide33_16c32G,
+	)
+	baseWorking16 := int64(wide33_16c32G) * estimateGlobalSortAutoTargetRowWorkingBytes(wide33Cols)
+	if w16 < 1 || w16 > 4 {
+		t.Fatalf("wide33 16c/32GiB Phase-3 workers=%d want in [1, 4]", w16)
+	}
+	if perW16 < baseWorking16 {
+		t.Fatalf("wide33 16c/32GiB perWorkerBudget=%d MiB < base working set=%d MiB", perW16>>20, baseWorking16>>20)
+	}
+
+	// 6. Edge case: target in (DefaultTargetMergedPartRows, 131072) must round
+	//    down cleanly to DefaultTargetMergedPartRows instead of returning an
+	//    unaligned value.
+	wide20Cols := makeSchema(105, 20, 0)
+	edgeBudget := 2 * int64(DefaultTargetMergedPartRows+1500) * estimateGlobalSortAutoTargetRowWorkingBytes(wide20Cols)
+	edgeTarget := resolveAutoTargetMergedPartRowsWithInputsAndProcs(rows100M, wide20Cols, edgeBudget, 0, 16)
+	if edgeTarget != DefaultTargetMergedPartRows {
+		t.Fatalf("edge target in (128000, 131072) got=%d want %d (granule-safe floor)", edgeTarget, DefaultTargetMergedPartRows)
+	}
+}

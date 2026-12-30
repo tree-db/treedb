@@ -120,6 +120,7 @@ type AutoCodecOptions struct {
 	MinCompressBytes      int
 	MinSavingsRatio       float64
 	ZSTDExtraSavingsRatio float64
+	MaxReadAmpFactor      float64
 	MaxDecodeBytes        int
 }
 
@@ -396,29 +397,36 @@ func resolveAutoCodecIntent(opts AutoCodecOptions) (compresspolicy.Intent, error
 	if !opts.BalanceProfile.Valid() {
 		return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec balance profile %d", opts.BalanceProfile)
 	}
+	if math.IsNaN(opts.MaxReadAmpFactor) || math.IsInf(opts.MaxReadAmpFactor, 0) || opts.MaxReadAmpFactor < 0 {
+		return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: autocodec max_read_amp_factor=%v must be non-negative finite", opts.MaxReadAmpFactor)
+	}
+	var intent compresspolicy.Intent
 	if opts.HasGoal {
 		if !opts.Goal.Valid() {
 			return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec compression goal %d", opts.Goal)
 		}
-		return compresspolicy.Intent{
+		intent = compresspolicy.Intent{
 			Goal:           opts.Goal,
 			Tier:           opts.Tier,
 			BalanceProfile: opts.BalanceProfile,
-		}, nil
+		}
+	} else {
+		switch opts.Profile {
+		case AutoCodecBalanced:
+			intent, _ = compresspolicy.ColumnarProfileIntent("balanced")
+		case AutoCodecSpeed:
+			intent, _ = compresspolicy.ColumnarProfileIntent("speed")
+		case AutoCodecDensity:
+			intent, _ = compresspolicy.ColumnarProfileIntent("density")
+		default:
+			return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
+		}
+		if opts.BalanceProfile != compresspolicy.BalanceAuto {
+			intent.BalanceProfile = opts.BalanceProfile
+		}
 	}
-	var intent compresspolicy.Intent
-	switch opts.Profile {
-	case AutoCodecBalanced:
-		intent, _ = compresspolicy.ColumnarProfileIntent("balanced")
-	case AutoCodecSpeed:
-		intent, _ = compresspolicy.ColumnarProfileIntent("speed")
-	case AutoCodecDensity:
-		intent, _ = compresspolicy.ColumnarProfileIntent("density")
-	default:
-		return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
-	}
-	if opts.BalanceProfile != compresspolicy.BalanceAuto {
-		intent.BalanceProfile = opts.BalanceProfile
+	if opts.MaxReadAmpFactor > 0 {
+		intent.ObjectiveOverrides.MaxReadAmpFactor = opts.MaxReadAmpFactor
 	}
 	return intent, nil
 }
@@ -648,6 +656,96 @@ func eligibleZSTDLevelsForStream(dst *[3]compresspolicy.ZSTDLevelHint, intent co
 	return dst[:count], minlzEligible
 }
 
+func isValidPositiveFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
+// autoCodecEffectiveMaxReadAmpFactor computes the effective read-amplification
+// ceiling matching compresspolicy.CompeteCandidatesWithProfile for
+// (intent, role, lim). Explicit Intent.ObjectiveOverrides.MaxReadAmpFactor
+// (already folded into objSpec.MaxReadAmpFactor by ResolveBalanceObjective)
+// takes highest precedence, followed by an explicit caller
+// CompetitionLimits.MaxReadAmpFactor, then the semantic BalanceObjectiveSpec
+// resolved for (intent, role) (e.g. 8.0 for SectionRoleFullDictionary under
+// GoalBalanced/GoalAuto -> BalanceReadHeavyFullSection, vs 4.0 for
+// BalanceFastestPreferSpeed / BalanceReadLatency / BalanceBalanced).
+func autoCodecEffectiveMaxReadAmpFactor(
+	intent compresspolicy.Intent,
+	balProfile compresspolicy.BalanceProfile,
+	objSpec compresspolicy.BalanceObjectiveSpec,
+	lim compresspolicy.CompetitionLimits,
+) float64 {
+	if isValidPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) {
+		return objSpec.MaxReadAmpFactor
+	}
+	if isValidPositiveFloat(lim.MaxReadAmpFactor) {
+		return lim.MaxReadAmpFactor
+	}
+	// Preserve hot L0 ingest's 4.0 read-amp ceiling for ephemeral L0 large
+	// dictionaries unless the caller explicitly pinned a BalanceProfile or
+	// MaxReadAmpFactor, while keeping BalanceReadHeavyFullSection (8.0) for
+	// L1 / ColdCompact.
+	if intent.Tier == compresspolicy.TierGen0ColumnL0 &&
+		intent.BalanceProfile == compresspolicy.BalanceAuto &&
+		(intent.Goal == compresspolicy.GoalBalanced || intent.Goal == compresspolicy.GoalAuto) {
+		return compresspolicy.DefaultMaxHotReadAmpFactor
+	}
+	if isValidPositiveFloat(objSpec.MaxReadAmpFactor) {
+		return objSpec.MaxReadAmpFactor
+	}
+	if competitionObjectiveForBalanceProfile(balProfile) == compresspolicy.ObjectiveNetBytesCold {
+		return compresspolicy.DefaultMaxColdReadAmpFactor
+	}
+	return compresspolicy.DefaultMaxHotReadAmpFactor
+}
+
+// allowOverMinLZCapDictZSTDReadAmp reports whether a >8 MiB dictionary payload
+// (where MinLZ is physically unavailable because minlz.MaxEncodedLen(rawLen) < 0)
+// should lift the implicit large-dictionary read-amp ceiling to
+// DefaultMaxColdReadAmpFactor so Raw vs ZSTD can compete instead of falling
+// back to uncompressed CompressionNone.
+//
+// Fail-closed invariants:
+//   - Only applies when minlz.MaxEncodedLen(rawLen) < 0 (MinLZ physically unavailable).
+//   - Never overrides an explicit caller intent.ObjectiveOverrides.MaxReadAmpFactor
+//     or an explicit lim.MaxReadAmpFactor below DefaultLargeDictReadAmpFactor.
+//   - Never lifts explicit latency/speed/disabled balance profiles
+//     (BalanceReadLatency, BalanceFastestPreferSpeed, BalanceOff).
+func allowOverMinLZCapDictZSTDReadAmp(
+	rawLen int,
+	intent compresspolicy.Intent,
+	balProfile compresspolicy.BalanceProfile,
+	lim compresspolicy.CompetitionLimits,
+) bool {
+	if rawLen <= minlz.MaxBlockSize || minlz.MaxEncodedLen(rawLen) >= 0 {
+		return false
+	}
+	if isValidPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) {
+		return false
+	}
+	if isValidPositiveFloat(lim.MaxReadAmpFactor) && lim.MaxReadAmpFactor < compresspolicy.DefaultLargeDictReadAmpFactor {
+		return false
+	}
+	// Preserve hot L0 ingest's 4.0 read-amp ceiling for ephemeral L0 >8 MiB
+	// dictionaries unless the caller explicitly pinned a BalanceProfile or
+	// MaxReadAmpFactor.
+	if intent.Tier == compresspolicy.TierGen0ColumnL0 &&
+		intent.BalanceProfile == compresspolicy.BalanceAuto &&
+		(intent.Goal == compresspolicy.GoalBalanced || intent.Goal == compresspolicy.GoalAuto) {
+		return false
+	}
+	switch balProfile {
+	case compresspolicy.BalanceAuto,
+		compresspolicy.BalanceBalanced,
+		compresspolicy.BalanceBalancedPreferFast,
+		compresspolicy.BalanceReadHeavyFullSection,
+		compresspolicy.BalanceBestCompressionBoundedSlow:
+		return true
+	default:
+		return false
+	}
+}
+
 func competitionObjectiveForBalanceProfile(prof compresspolicy.BalanceProfile) compresspolicy.CompetitionObjective {
 	switch prof {
 	case compresspolicy.BalanceFastestPreferSpeed, compresspolicy.BalanceReadLatency:
@@ -715,15 +813,25 @@ func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte
 			int64(len(raw)),
 			false,
 		) == compresspolicy.CandidateExcludeNone
-	if opts.ZSTDExtraSavingsRatio > 0 && zstdLegal {
+	if opts.ZSTDExtraSavingsRatio > 0 && zstdLegal && !isValidPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) {
 		// An explicit caller ZSTDExtraSavingsRatio opts into controlling the
-		// MinLZ-vs-ZSTD margin directly, including on large logical string
-		// dictionaries where default balanced/hot limits enforce 4.0 read-amp.
+		// MinLZ-vs-ZSTD margin directly unless the caller also pinned an
+		// explicit MaxReadAmpFactor ceiling.
 		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
+	if class == compresspolicy.ColumnarBlockDictionary && zstdLegal &&
+		allowOverMinLZCapDictZSTDReadAmp(len(raw), intent, balProfile, lim) &&
+		lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		// MinLZ is physically unavailable above minlz.MaxBlockSize (8 MiB), so
+		// the only remaining choices are Raw vs ZSTD. Lift the implicit 4.0
+		// read-amp ceiling to DefaultMaxColdReadAmpFactor unless the caller
+		// pinned an explicit MaxReadAmpFactor or selected a latency/speed profile.
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
+	}
+	effMaxReadAmp := autoCodecEffectiveMaxReadAmpFactor(intent, balProfile, objSpec, lim)
 	zstdReadAmpRejected := dataClass == compresspolicy.ColumnarClassLargeDictionary &&
 		classSize >= compresspolicy.DefaultColumnarBalancedLargeBlockBytes &&
-		compresspolicy.DefaultLargeDictReadAmpFactor > compresspolicy.ColumnarEffectiveMaxReadAmpFactor(intent, lim)
+		compresspolicy.DefaultLargeDictReadAmpFactor > effMaxReadAmp
 	zstdEligible := zstdLegal && !zstdReadAmpRejected
 
 	var zstdLevelBuf [3]compresspolicy.ZSTDLevelHint
@@ -1050,6 +1158,27 @@ func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte
 				for _, s := range fullEncodedZSTD {
 					putAutoCodecScratch(s)
 				}
+				if useSampleProbe && minlzMeetsMinSavings {
+					// If the bounded 16 KiB micro-probe under-estimated full-block
+					// compressibility (e.g. wide-vocabulary dictionaries whose
+					// matches span beyond 4 KiB segments), re-evaluate Raw vs the
+					// already-computed exact full-block MinLZ payload so a noisy
+					// sample never discards a verified full-block MinLZ win.
+					exactCands := [2]compresspolicy.CandidateObservation{
+						makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, len(raw), len(raw), false, cal),
+						makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, len(raw), minlzLen, false, cal),
+					}
+					exactRes, exactSummary, eErr := competeColumnarWithProfile(intent, role, classSize, dataClass, lim, exactCands[:])
+					if eErr != nil {
+						return CompressionNone, nil, AutoCodecDecision{}, 0, eErr
+					}
+					if columnarCandidateToCompression(exactRes.Winner) == CompressionMinLZ {
+						exactSummary.ActualCodec = "minlz"
+						exactSummary.Counters.WinnerCodec = "minlz"
+						return CompressionMinLZ, minlzOut, exactSummary, 0, nil
+					}
+					summary = exactSummary
+				}
 				summary.ActualCodec = "raw"
 				summary.Counters.WinnerCodec = "raw"
 				setRawFallbackReason(&summary, minlzMeetsMinSavings || anyZSTDMeetsSavings)
@@ -1079,6 +1208,7 @@ func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte
 		}
 		sample := raw[:sampleLen]
 		sampleNeed := minlz.MaxEncodedLen(sampleLen)
+		minlzRejected := false
 		if sampleNeed >= 0 {
 			scratch := getAutoCodecScratch(sampleNeed)
 			sampleBuf := (*scratch)[:sampleNeed]
@@ -1090,15 +1220,45 @@ func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte
 			if err != nil && !errors.Is(err, minlz.ErrTooLarge) {
 				return CompressionNone, nil, AutoCodecDecision{}, 0, fmt.Errorf("typedcolumn: autocodec minlz probe: %w", err)
 			}
-			if err != nil || len(sampleOut) >= sampleLen {
-				dec := autoCodecResultToDecision(intent, incompressibleObservedClass(dataClass), 2, CompressionNone, 0, "incompressible")
-				return CompressionNone, append(dst[:0], raw...), dec, 0, nil
-			}
+			minlzRejected = err != nil || len(sampleOut) >= sampleLen
+		}
+		if minlzRejected && (class != compresspolicy.ColumnarBlockDictionary || len(raw) <= sampleLen) {
+			dec := autoCodecResultToDecision(intent, incompressibleObservedClass(dataClass), 2, CompressionNone, 0, "incompressible")
+			return CompressionNone, append(dst[:0], raw...), dec, 0, nil
 		}
 		trialLevel := spec.ZSTDLevel
 		zstdEnc, err := getZstdEncoderForLevel(trialLevel)
 		if err != nil {
 			return CompressionNone, nil, AutoCodecDecision{}, 0, fmt.Errorf("typedcolumn: autocodec zstd encoder: %w", err)
+		}
+		if minlzRejected {
+			// On >8 MiB dictionaries, a noisy leading 4 KiB prefix can mask a
+			// compressible remainder. Run a bounded multi-offset ZSTD probe
+			// before fast-rejecting to raw.
+			maxOff := len(raw) - sampleLen
+			offsets := [3]int{maxOff / 4, maxOff / 2, (maxOff * 3) / 4}
+			var probeDst []byte
+			compressible := false
+			prevOff := 0
+			for _, off := range offsets {
+				if off <= prevOff || off > maxOff {
+					continue
+				}
+				prevOff = off
+				if stats != nil {
+					stats.zstdProbes++
+				}
+				probeDst = zstdEnc.EncodeAll(raw[off:off+sampleLen], probeDst[:0])
+				if len(probeDst) < sampleLen {
+					compressible = true
+					break
+				}
+			}
+			if !compressible {
+				putZstdEncoderForLevel(trialLevel, zstdEnc)
+				dec := autoCodecResultToDecision(intent, incompressibleObservedClass(dataClass), 2, CompressionNone, 0, "incompressible")
+				return CompressionNone, append(dst[:0], raw...), dec, 0, nil
+			}
 		}
 		if stats != nil {
 			stats.zstdTrials++
@@ -1131,9 +1291,20 @@ func finalizeColumnarRawVsZSTD(raw, zstdOut []byte, intent compresspolicy.Intent
 	if minSave <= 0 {
 		minSave = compresspolicy.PromotionMinCompressibilitySave
 	}
+	role := compresspolicy.SectionRoleDataGranule
+	if dataClass == compresspolicy.ColumnarClassLargeDictionary {
+		role = compresspolicy.SectionRoleFullDictionary
+	}
+	balProfile, objSpec := compresspolicy.ResolveBalanceObjective(intent, role)
+	if dataClass == compresspolicy.ColumnarClassLargeDictionary &&
+		allowOverMinLZCapDictZSTDReadAmp(len(raw), intent, balProfile, lim) &&
+		lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
+	}
+	effMaxReadAmp := autoCodecEffectiveMaxReadAmpFactor(intent, balProfile, objSpec, lim)
 	zstdEligible := dataClass != compresspolicy.ColumnarClassLargeDictionary ||
 		len(raw) < compresspolicy.DefaultColumnarBalancedLargeBlockBytes ||
-		compresspolicy.DefaultLargeDictReadAmpFactor <= compresspolicy.ColumnarEffectiveMaxReadAmpFactor(intent, lim)
+		compresspolicy.DefaultLargeDictReadAmpFactor <= effMaxReadAmp
 	zstdMetSavings := autoCodecMeetsSavings(len(zstdOut), len(raw), minSave)
 	if !zstdMetSavings && zstdEligible {
 		dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionNone, 0, "below_min_savings")
@@ -1143,10 +1314,6 @@ func finalizeColumnarRawVsZSTD(raw, zstdOut []byte, intent compresspolicy.Intent
 	cands := [2]compresspolicy.CandidateObservation{
 		makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, len(raw), len(raw), false, cal),
 		makeCalibratedColumnarCandidateObservation(zID, len(raw), len(zstdOut), !zstdMetSavings, cal),
-	}
-	role := compresspolicy.SectionRoleDataGranule
-	if dataClass == compresspolicy.ColumnarClassLargeDictionary {
-		role = compresspolicy.SectionRoleFullDictionary
 	}
 	res, summary, err := competeColumnarWithProfile(intent, role, len(raw), dataClass, lim, cands[:])
 	if err != nil {
@@ -1179,8 +1346,9 @@ func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy
 	defer putZstdEncoderForLevel(trialLevel, zstdEnc)
 
 	if len(raw) > autoCodecDensitySampleBytes {
-		sample := raw[:autoCodecDensitySampleBytes]
-		scratch := getAutoCodecScratch(autoCodecDensitySampleBytes)
+		sampleLen := autoCodecDensitySampleBytes
+		sample := raw[:sampleLen]
+		scratch := getAutoCodecScratch(sampleLen)
 		if stats != nil {
 			stats.zstdProbes++
 		}
@@ -1189,6 +1357,29 @@ func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy
 		observeColumnarEncodeBounded(cal, compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: trialLevel}, int64(len(sample)), time.Since(zStart).Nanoseconds())
 		*scratch = probeOut
 		probeOK := autoCodecMeetsSavings(len(probeOut), len(sample), spec.MinSavingsRatio)
+		if !probeOK && class == compresspolicy.ColumnarBlockDictionary && len(raw) > minlz.MaxBlockSize {
+			// On >8 MiB dictionaries, a noisy leading 4 KiB prefix can mask a
+			// compressible remainder under Density too; probe bounded interior
+			// offsets before rejecting to raw.
+			maxOff := len(raw) - sampleLen
+			offsets := [3]int{maxOff / 4, maxOff / 2, (maxOff * 3) / 4}
+			prevOff := 0
+			for _, off := range offsets {
+				if off <= prevOff || off > maxOff {
+					continue
+				}
+				prevOff = off
+				if stats != nil {
+					stats.zstdProbes++
+				}
+				probeOut = zstdEnc.EncodeAll(raw[off:off+sampleLen], probeOut[:0])
+				*scratch = probeOut
+				if autoCodecMeetsSavings(len(probeOut), sampleLen, spec.MinSavingsRatio) {
+					probeOK = true
+					break
+				}
+			}
+		}
 		putAutoCodecScratch(scratch)
 		if !probeOK {
 			dec := autoCodecResultToDecision(intent, incompressibleObservedClass(dataClass), 2, CompressionNone, 0, "incompressible_probe")

@@ -1275,8 +1275,11 @@ func (c *Collection) openVectorPartitionRouterManifestWithContextV1(ctx context.
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, handle.Release())
 	}
+	routerCipher, routerCipherBound := resolveHandleColumnAssetCipher(c.db)
 	view, err := openVectorPartitionRouterPreparedViewWithContextV1(ctx, manager, handle, columnHNSWSearchPackDecodeOptions{
-		DecryptRootDir: c.db.ColumnAssetRootDir(),
+		DecryptRootDir:     c.db.ColumnAssetRootDir(),
+		DecryptCipher:      routerCipher,
+		DecryptCipherBound: routerCipherBound,
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: manifest.SourceGeneration,
 			ManifestChecksum:   manifest.SourceChecksum,

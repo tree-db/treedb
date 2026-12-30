@@ -20,6 +20,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/rangehttp"
+	"treedb.dev/internal/remotereader"
 	"treedb.dev/readonly/remote"
 )
 
@@ -9243,10 +9244,98 @@ func TestCachedRangeReaderAt_SharedRAMCacheEvictionRespectsRepeatGuard(t *testin
 	shaA := sha256HexBytes(dataA)
 	shaB := sha256HexBytes(dataB)
 
+	evictWithReaderB := func(t *testing.T, sharedRAM *SharedRangeBlockCache) {
+		t.Helper()
+		memB := NewMemoryBackend()
+		if err := memB.Put(ctx, "b.log", dataB, "application/octet-stream"); err != nil {
+			t.Fatalf("Put B: %v", err)
+		}
+		rB, err := NewCachedRangeReaderAt(memB, "b.log", shaB, int64(len(dataB)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  sharedRAM,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt B: %v", err)
+		}
+		defer func() { _ = rB.Close() }()
+		if _, err := rB.ReadAt(make([]byte, 32), 0); err != nil {
+			t.Fatalf("rB ReadAt block 0: %v", err)
+		}
+		if _, err := rB.ReadAt(make([]byte, 32), blockSize); err != nil {
+			t.Fatalf("rB ReadAt block 1: %v", err)
+		}
+	}
+
+	// Case 1: spool budget is available -> reader A retains its budgeted
+	// reader-owned spool alongside shared RAMCache population, so reader B
+	// evicting shared RAMCache never causes ErrUnsupported or re-downloads;
+	// Close() releases the spool budget.
+	t.Run("with_spool_budget_stays_readable_after_eviction", func(t *testing.T) {
+		usedBefore := baseVerifySpoolUsedBytes.Load()
+		sharedRAM := NewSharedRangeBlockCache(2 * blockSize)
+		primaryA := &countingGatedBaseBackend{data: dataA, etag: ""}
+		fbA, err := NewFailoverBackend(primaryA, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend A: %v", err)
+		}
+		rA, err := NewCachedRangeReaderAt(fbA, "a.log", shaA, int64(len(dataA)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  sharedRAM,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt A: %v", err)
+		}
+
+		gotA0 := make([]byte, 32)
+		if _, err := rA.ReadAt(gotA0, 0); err != nil {
+			_ = rA.Close()
+			t.Fatalf("rA ReadAt block 0: %v", err)
+		}
+		if !bytes.Equal(gotA0, dataA[:32]) {
+			_ = rA.Close()
+			t.Fatalf("rA block 0 mismatch")
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != int64(len(dataA)) {
+			_ = rA.Close()
+			t.Fatalf("expected budgeted spool reservation=%d, got delta=%d", len(dataA), gotUsed)
+		}
+
+		evictWithReaderB(t, sharedRAM)
+
+		// Even after sharedRAM eviction, reader A serves block 1 from its
+		// budgeted spool with zero re-downloads and zero ErrUnsupported!
+		gotAfter := make([]byte, 32)
+		if _, err := rA.ReadAt(gotAfter, blockSize); err != nil {
+			_ = rA.Close()
+			t.Fatalf("rA post-eviction ReadAt with spool budget err=%v", err)
+		}
+		if !bytes.Equal(gotAfter, dataA[blockSize:blockSize+32]) {
+			_ = rA.Close()
+			t.Fatalf("rA post-eviction bytes mismatch")
+		}
+		if primaryA.rangeCalls.Load() != 1 {
+			_ = rA.Close()
+			t.Fatalf("expected 1 total download with budgeted spool, got %d", primaryA.rangeCalls.Load())
+		}
+		if err := rA.Close(); err != nil {
+			t.Fatalf("rA Close: %v", err)
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != 0 {
+			t.Fatalf("spool budget not released on Close: delta=%d", gotUsed)
+		}
+	})
+
+	// Case 2: spool budget is unavailable (object exceeds per-object spool cap)
+	// -> no reader-owned spool can be retained, so after shared RAMCache
+	// eviction the repeat guard fails closed unless AllowRepeatedFullObjectVerify is true.
 	for _, allow := range []bool{false, true} {
-		t.Run(fmt.Sprintf("allow_repeated_%v", allow), func(t *testing.T) {
-			// Shared RAMCache fits object A (2 blocks) but reading object B (2 blocks)
-			// evicts all of object A's blocks from the shared LRU.
+		t.Run(fmt.Sprintf("without_spool_budget_allow_repeated_%v", allow), func(t *testing.T) {
+			origObjCap := maxBaseVerifySpoolObjectBytes
+			maxBaseVerifySpoolObjectBytes = blockSize
+			t.Cleanup(func() { maxBaseVerifySpoolObjectBytes = origObjCap })
+
 			sharedRAM := NewSharedRangeBlockCache(2 * blockSize)
 			primaryA := &countingGatedBaseBackend{data: dataA, etag: ""}
 			fbA, err := NewFailoverBackend(primaryA, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
@@ -9264,7 +9353,6 @@ func TestCachedRangeReaderAt_SharedRAMCacheEvictionRespectsRepeatGuard(t *testin
 			}
 			defer func() { _ = rA.Close() }()
 
-			// First read populates sharedRAM with both blocks of A.
 			gotA0 := make([]byte, 32)
 			if _, err := rA.ReadAt(gotA0, 0); err != nil {
 				t.Fatalf("rA ReadAt block 0: %v", err)
@@ -9272,44 +9360,11 @@ func TestCachedRangeReaderAt_SharedRAMCacheEvictionRespectsRepeatGuard(t *testin
 			if !bytes.Equal(gotA0, dataA[:32]) {
 				t.Fatalf("rA block 0 mismatch")
 			}
-			// While still resident in sharedRAM, block 1 is served from cache with 0 extra downloads.
-			gotA1 := make([]byte, 32)
-			if _, err := rA.ReadAt(gotA1, blockSize); err != nil {
-				t.Fatalf("rA ReadAt block 1 (cache hit): %v", err)
-			}
-			if !bytes.Equal(gotA1, dataA[blockSize:blockSize+32]) {
-				t.Fatalf("rA block 1 mismatch")
-			}
-			if primaryA.rangeCalls.Load() != 1 {
-				t.Fatalf("expected 1 download before eviction, got %d", primaryA.rangeCalls.Load())
-			}
 
-			// Reader B fills sharedRAM and evicts A's blocks.
-			memB := NewMemoryBackend()
-			if err := memB.Put(ctx, "b.log", dataB, "application/octet-stream"); err != nil {
-				t.Fatalf("Put B: %v", err)
-			}
-			rB, err := NewCachedRangeReaderAt(memB, "b.log", shaB, int64(len(dataB)), RangeReaderOptions{
-				BlockSize: blockSize,
-				RAMCache:  sharedRAM,
-				Context:   ctx,
-			})
-			if err != nil {
-				t.Fatalf("NewCachedRangeReaderAt B: %v", err)
-			}
-			defer func() { _ = rB.Close() }()
-			if _, err := rB.ReadAt(make([]byte, 32), 0); err != nil {
-				t.Fatalf("rB ReadAt block 0: %v", err)
-			}
-			if _, err := rB.ReadAt(make([]byte, 32), blockSize); err != nil {
-				t.Fatalf("rB ReadAt block 1: %v", err)
-			}
+			evictWithReaderB(t, sharedRAM)
 
-			// Now A's blocks are evicted from sharedRAM:
-			// allow=false must fail closed with ErrUnsupported and zero 2nd download;
-			// allow=true re-verifies cleanly.
 			gotAfter := make([]byte, 32)
-			_, err = rA.ReadAt(gotAfter, blockSize)
+			_, err = rA.ReadAt(gotAfter, 0)
 			if !allow {
 				if !errors.Is(err, errors.ErrUnsupported) {
 					t.Fatalf("rA post-eviction ReadAt err=%v, want ErrUnsupported", err)
@@ -9321,7 +9376,7 @@ func TestCachedRangeReaderAt_SharedRAMCacheEvictionRespectsRepeatGuard(t *testin
 				if err != nil {
 					t.Fatalf("rA post-eviction ReadAt allow=true err=%v", err)
 				}
-				if !bytes.Equal(gotAfter, dataA[blockSize:blockSize+32]) {
+				if !bytes.Equal(gotAfter, dataA[:32]) {
 					t.Fatalf("rA post-eviction bytes mismatch")
 				}
 				if primaryA.rangeCalls.Load() != 2 {
@@ -9703,4 +9758,173 @@ func TestCachedRangeReaderAt_DirectUnpinnedMissingETagVerifiesSHA256(t *testing.
 			t.Fatalf("corrupt bytes must not be cached: ramLen=%d", badCache.Len())
 		}
 	})
+}
+
+func TestCachedRangeReaderAt_RAMFitVerifyRespectsGlobalSpoolBudget(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const objSize = 2 * blockSize
+	usedBefore := baseVerifySpoolUsedBytes.Load()
+
+	origGlobalCap := maxBaseVerifySpoolGlobalBytes
+	// Allow only ONE 128 KiB verification buffer/spool globally at a time even
+	// though RAMCache is large enough to fit multiple objects.
+	maxBaseVerifySpoolGlobalBytes = usedBefore + objSize
+	t.Cleanup(func() { maxBaseVerifySpoolGlobalBytes = origGlobalCap })
+
+	sharedRAM := NewSharedRangeBlockCache(4 << 20)
+	makeData := func(seed byte) []byte {
+		b := make([]byte, objSize)
+		for i := range b {
+			b[i] = byte((int(seed)*31 + i*17) & 0xff)
+		}
+		return b
+	}
+	data1 := makeData(1)
+	data2 := makeData(2)
+
+	p1 := &countingGatedBaseBackend{data: data1, etag: ""}
+	fb1, err := NewFailoverBackend(p1, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend 1: %v", err)
+	}
+	r1, err := NewCachedRangeReaderAt(fb1, "obj1.log", sha256HexBytes(data1), objSize, RangeReaderOptions{
+		BlockSize: blockSize,
+		RAMCache:  sharedRAM,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt 1: %v", err)
+	}
+
+	p2 := &countingGatedBaseBackend{data: data2, etag: ""}
+	fb2, err := NewFailoverBackend(p2, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend 2: %v", err)
+	}
+	r2, err := NewCachedRangeReaderAt(fb2, "obj2.log", sha256HexBytes(data2), objSize, RangeReaderOptions{
+		BlockSize: blockSize,
+		RAMCache:  sharedRAM,
+		Context:   ctx,
+	})
+	if err != nil {
+		_ = r1.Close()
+		t.Fatalf("NewCachedRangeReaderAt 2: %v", err)
+	}
+
+	// Reader 1 reserves the entire global spool budget (objSize).
+	if _, err := r1.ReadAt(make([]byte, 32), 0); err != nil {
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("r1 ReadAt block 0: %v", err)
+	}
+	if cur := baseVerifySpoolUsedBytes.Load(); cur != usedBefore+objSize {
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("expected spool used=%d, got %d", usedBefore+objSize, cur)
+	}
+
+	// Reader 2 also fits in sharedRAM (4 MiB), yet must NOT exceed the global
+	// spool budget: block 0 succeeds via unretained full digest verify, spool
+	// usage stays capped at usedBefore+objSize, and block 1 fails closed.
+	if _, err := r2.ReadAt(make([]byte, 32), 0); err != nil {
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("r2 ReadAt block 0: %v", err)
+	}
+	if cur := baseVerifySpoolUsedBytes.Load(); cur > maxBaseVerifySpoolGlobalBytes {
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("RAM-fit verification exceeded global spool budget: used=%d cap=%d", cur, maxBaseVerifySpoolGlobalBytes)
+	}
+	if _, err := r2.ReadAt(make([]byte, 32), blockSize); !errors.Is(err, errors.ErrUnsupported) {
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("r2 unbudgeted block 1 err=%v, want ErrUnsupported", err)
+	}
+
+	_ = r1.Close()
+	_ = r2.Close()
+	if cur := baseVerifySpoolUsedBytes.Load(); cur != usedBefore {
+		t.Fatalf("spool budget not restored after Close: used=%d want=%d", cur, usedBefore)
+	}
+}
+
+func TestCachedRangeReaderAt_TryCacheWrongLengthDiskBlockDoesNotPoisonRAMCache(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*43 + 9) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	ramCache := NewSharedRangeBlockCache(4 << 20)
+	diskCache, err := NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+
+	// Seed a CRC-valid but wrong-length entry for block 0 in DiskRangeBlockCache.
+	blk0Key := remotereader.BlockKey{
+		SegmentSHA256: sha,
+		BlockSize:     blockSize,
+		BlockIdx:      0,
+	}
+	wrongLenPayload := []byte("short-crc-valid-wrong-length-block")
+	diskCache.Put(blk0Key, wrongLenPayload)
+
+	// Verify tryCache rejects the wrong-length disk block WITHOUT promoting it into RAMCache!
+	primary := &countingGatedBaseBackend{data: want, etag: ""}
+	fb, err := NewFailoverBackend(primary, &plainNoVRFOBackend{inner: NewMemoryBackend()}, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	src := &rangeSource{
+		backend:   fb,
+		failover:  fb,
+		key:       "seg.log",
+		sha:       sha,
+		size:      int64(len(want)),
+		blockSize: blockSize,
+		ramCache:  ramCache,
+		diskCache: diskCache,
+	}
+	if _, ok := src.tryCache(0, blockSize); ok {
+		t.Fatalf("tryCache unexpectedly accepted wrong-length disk block")
+	}
+	if gotRAM, ok := ramCache.Get(blk0Key); ok {
+		t.Fatalf("tryCache poisoned RAMCache with wrong-length disk block (len=%d)", len(gotRAM))
+	}
+
+	// End-to-end ReadRanges + subsequent ReadAt must fetch valid bytes and never
+	// serve the wrong-length disk entry from RAMCache.
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		RAMCache:  ramCache,
+		DiskCache: diskCache,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	dst := [][]byte{make([]byte, 32)}
+	if err := r.ReadRanges(ctx, []int64{0}, []int64{32}, dst); err != nil {
+		t.Fatalf("ReadRanges: %v", err)
+	}
+	if !bytes.Equal(dst[0], want[:32]) {
+		t.Fatalf("ReadRanges mismatch")
+	}
+	gotAt := make([]byte, 32)
+	if _, err := r.ReadAt(gotAt, 0); err != nil {
+		t.Fatalf("ReadAt after ReadRanges: %v", err)
+	}
+	if !bytes.Equal(gotAt, want[:32]) {
+		t.Fatalf("ReadAt mismatch after ReadRanges")
+	}
+	if gotRAM, ok := ramCache.Get(blk0Key); ok && int64(len(gotRAM)) != blockSize {
+		t.Fatalf("RAMCache contains wrong-length entry after reads: len=%d want=%d", len(gotRAM), blockSize)
+	}
 }

@@ -602,13 +602,6 @@ func (r *rangeSource) prepareSpool(totalSize int64) *verifiedSpool {
 	if skip {
 		return nil
 	}
-	fitsInRAM := r.ramCache != nil && totalSize <= r.ramCache.MaxBytes()
-	if fitsInRAM && totalSize <= maxInMemoryVerifyBufferBytes {
-		return &verifiedSpool{
-			mem:  make([]byte, 0, totalSize),
-			size: totalSize,
-		}
-	}
 	if !reserveBaseVerifySpoolBudget(totalSize) {
 		return nil
 	}
@@ -641,11 +634,10 @@ func (r *rangeSource) onVerified(spool *verifiedSpool) bool {
 		return false
 	}
 	// If the entire object fits in RAMCache without self-eviction, populate
-	// RAMCache as best-effort caching (keeping DiskRangeBlockCache strictly
-	// demand-driven) and release the temporary buffer/spool immediately.
-	// Because another reader can evict entries from the shared LRU at any
-	// time, report retained=false so callers record the completed unretained
-	// pass while still serving cache hits via tryCache before the repeat guard.
+	// RAMCache for cross-reader sharing (keeping DiskRangeBlockCache strictly
+	// demand-driven) while also retaining the budgeted reader-owned spool
+	// until Close() so eviction from the shared LRU never breaks subsequent
+	// reads on this reader when AllowRepeatedFullObjectVerify is false.
 	if r.ramCache != nil && spool.size <= r.ramCache.MaxBytes() {
 		for blkIdx, off := int64(0), int64(0); off < spool.size; blkIdx, off = blkIdx+1, off+r.blockSize {
 			blkLen := min(r.blockSize, spool.size-off)
@@ -660,14 +652,7 @@ func (r *rangeSource) onVerified(spool *verifiedSpool) bool {
 				BlockIdx:      blkIdx,
 			}, buf)
 		}
-		spool.release()
-		return false
 	}
-	// Otherwise retain the bounded verified spool on this reader until Close()
-	// so sequential reads over objects larger than RAMCache (or readers with
-	// DiskCache-only or no block cache) avoid re-downloading the full object
-	// without thrashing RAM or eagerly writing unrequested blocks to
-	// persistent DiskRangeBlockCache.
 	r.spoolMu.Lock()
 	if r.closed {
 		r.spoolMu.Unlock()
@@ -707,10 +692,17 @@ func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
 		r.spoolMu.RUnlock()
 	}
 
-	out := make([]byte, wantEnd-offset)
+	if r.ramCache == nil && r.diskCache == nil {
+		return nil, false
+	}
+
 	firstBlk := offset / r.blockSize
 	lastBlk := (wantEnd - 1) / r.blockSize
+	blocks := make([][]byte, 0, int(lastBlk-firstBlk+1))
 	for blkIdx := firstBlk; blkIdx <= lastBlk; blkIdx++ {
+		blkStart := blkIdx * r.blockSize
+		blkEnd := min(blkStart+r.blockSize, r.size)
+		wantLen := blkEnd - blkStart
 		blkKey := remotereader.BlockKey{
 			SegmentSHA256: r.sha,
 			BlockSize:     r.blockSize,
@@ -722,21 +714,32 @@ func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
 		)
 		if r.ramCache != nil {
 			blk, ok = r.ramCache.Get(blkKey)
+			if ok && int64(len(blk)) != wantLen {
+				return nil, false
+			}
 		}
 		if !ok && r.diskCache != nil {
 			blk, ok = r.diskCache.Get(blkKey)
-			if ok && r.ramCache != nil {
-				r.ramCache.Put(blkKey, blk)
+			if ok {
+				if int64(len(blk)) != wantLen {
+					return nil, false
+				}
+				if r.ramCache != nil {
+					r.ramCache.Put(blkKey, blk)
+				}
 			}
 		}
 		if !ok {
 			return nil, false
 		}
+		blocks = append(blocks, blk)
+	}
+
+	out := make([]byte, wantEnd-offset)
+	for i, blk := range blocks {
+		blkIdx := firstBlk + int64(i)
 		blkStart := blkIdx * r.blockSize
 		blkEnd := min(blkStart+r.blockSize, r.size)
-		if int64(len(blk)) != blkEnd-blkStart {
-			return nil, false
-		}
 		ovStart := max(offset, blkStart)
 		ovEnd := min(wantEnd, blkEnd)
 		copy(out[ovStart-offset:ovEnd-offset], blk[ovStart-blkStart:ovEnd-blkStart])

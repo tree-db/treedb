@@ -233,10 +233,11 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 		ret.Drain()
 		return next, nil
 	}
+	claimedDeltaTail := r.tryClaimDeltaTail(entries, opts)
 	w := COWWriter{
 		private:           r.tree,
 		delta:             r.delta[:len(r.delta):len(r.delta)],
-		deltaTail:         r.tryClaimDeltaTail(entries, opts),
+		deltaTail:         claimedDeltaTail,
 		l1:                r.l1,
 		bulk:              r.bulk,
 		deltaAdded:        r.deltaAdded,
@@ -248,11 +249,19 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 	if r.tree.Len() > 0 {
 		w.privateMaxKey, _, w.hasPrivateMax = r.tree.Max()
 	}
+	prepareSucceeded := false
+	defer func() {
+		if !prepareSucceeded && claimedDeltaTail != nil {
+			clear(claimedDeltaTail[len(r.delta):cap(claimedDeltaTail)])
+			r.deltaTailClaimed.Store(false)
+		}
+	}()
 	var prep COWPrepared
 	prepared, err := w.prepare(&prep, entries, opts, observeProjected)
 	if err != nil {
 		return nil, err
 	}
+	prepareSucceeded = true
 	return prepared.Publish(), nil
 }
 
@@ -265,12 +274,13 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 // Cancel once; Cancel refunds all staging charges (and any staged fork header
 // charge) and releases the retained owner root.
 type COWRootPrepared struct {
-	owner      *COWRoot
-	writer     COWWriter
-	forked     *COWWriter
-	forkCharge uint64
-	prep       COWPrepared
-	prepared   *COWPrepared
+	owner            *COWRoot
+	writer           COWWriter
+	forked           *COWWriter
+	forkCharge       uint64
+	prep             COWPrepared
+	prepared         *COWPrepared
+	deltaTailClaimed bool
 }
 
 func (p *COWPrepared) moveReservedToStaged() {
@@ -379,11 +389,12 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 		forkCommitted = true
 		return nil
 	}
+	claimedDeltaTail := r.tryClaimDeltaTail(entries, opts)
 	dst.owner = r
 	dst.writer = COWWriter{
 		private:           r.tree,
 		delta:             r.delta[:len(r.delta):len(r.delta)],
-		deltaTail:         r.tryClaimDeltaTail(entries, opts),
+		deltaTail:         claimedDeltaTail,
 		l1:                r.l1,
 		bulk:              r.bulk,
 		deltaAdded:        r.deltaAdded,
@@ -398,9 +409,14 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 	prepareCommitted := false
 	defer func() {
 		if !prepareCommitted {
+			if claimedDeltaTail != nil {
+				clear(claimedDeltaTail[len(r.delta):cap(claimedDeltaTail)])
+				r.deltaTailClaimed.Store(false)
+			}
 			dst.owner = nil
 			dst.writer = COWWriter{}
 			dst.prep = COWPrepared{}
+			dst.deltaTailClaimed = false
 			retired := r.Release()
 			retired.Drain()
 		}
@@ -411,6 +427,7 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 	}
 	prepared.moveReservedToStaged()
 	dst.prepared = prepared
+	dst.deltaTailClaimed = claimedDeltaTail != nil
 	prepareCommitted = true
 	return nil
 }
@@ -435,6 +452,7 @@ func (p *COWRootPrepared) Publish() *COWRoot {
 		ret.Drain()
 	}
 	p.writer = COWWriter{}
+	p.deltaTailClaimed = false
 	owner := p.owner
 	p.owner = nil
 	if owner != nil {
@@ -451,6 +469,8 @@ func (p *COWRootPrepared) Cancel() {
 	if p == nil || p.prepared == nil {
 		return
 	}
+	deltaTailClaimed := p.deltaTailClaimed
+	p.deltaTailClaimed = false
 	ret := p.prepared.Cancel()
 	p.prepared = nil
 	p.prep = COWPrepared{}
@@ -468,6 +488,11 @@ func (p *COWRootPrepared) Cancel() {
 	owner := p.owner
 	p.owner = nil
 	if owner != nil {
+		if deltaTailClaimed {
+			// p.prepared.Cancel() cleared the tentative tail suffix and
+			// ret.Drain() finished any deferred cleanup before releasing the claim.
+			owner.deltaTailClaimed.Store(false)
+		}
 		oret := owner.Release()
 		oret.Drain()
 	}

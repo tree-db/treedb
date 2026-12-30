@@ -276,3 +276,101 @@ func TestCOWWriterPrepare_RunParallelPanicRefundsBudget(t *testing.T) {
 	ret := okPrep.Cancel()
 	ret.Drain()
 }
+
+func TestCOWRootPrepareInto_ReleasesDeltaTailClaimOnFailAndCancel(t *testing.T) {
+	limits := DefaultCOWLimits()
+	budget, err := NewCOWBudget(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer budget.Close()
+
+	w, err := NewCOWWriter(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ret := w.Close()
+		ret.Drain()
+	}()
+
+	// Seed >= cowBulkMinTreeEntries so L0 delta-tail append is eligible.
+	seed := make([]COWMutation, cowBulkMinTreeEntries)
+	for i := range seed {
+		seed[i] = COWMutation{
+			Key:   []byte(fmt.Sprintf("a-%06d", i)),
+			Value: []byte("seed-v"),
+			Flags: node.FlagInline,
+		}
+	}
+	sp, err := w.Prepare(seed, COWPrepareOptions{})
+	if err != nil {
+		t.Fatalf("seed Prepare: %v", err)
+	}
+	baseRoot := sp.Publish()
+	defer func() {
+		ret := baseRoot.Release()
+		ret.Drain()
+	}()
+
+	// Stage one strictly-greater key via baseRoot.PrepareAndPublish (transferDeltaTail=true)
+	// to attach the L0 delta-tail backing onto rootWithTail.
+	rootWithTail, err := baseRoot.PrepareAndPublish([]COWMutation{{Key: []byte("m-000001"), Value: []byte("v1"), Flags: node.FlagInline}}, COWPrepareOptions{}, false)
+	if err != nil {
+		t.Fatalf("tail alloc Prepare: %v", err)
+	}
+	defer func() {
+		ret := rootWithTail.Release()
+		ret.Drain()
+	}()
+	if len(rootWithTail.delta) == 0 || cap(rootWithTail.delta) <= len(rootWithTail.delta) {
+		t.Fatalf("expected rootWithTail to have spare L0 deltaTail capacity: len=%d cap=%d", len(rootWithTail.delta), cap(rootWithTail.delta))
+	}
+
+	next := []COWMutation{{Key: []byte("z-000001"), Value: []byte("v2"), Flags: node.FlagInline}}
+
+	// 1. Cancelled PrepareInto must return the delta-tail claim.
+	var staged1 COWRootPrepared
+	if err := rootWithTail.PrepareInto(&staged1, next, COWPrepareOptions{}, false); err != nil {
+		t.Fatalf("PrepareInto #1: %v", err)
+	}
+	if !staged1.deltaTailClaimed {
+		t.Fatal("expected PrepareInto #1 to claim L0 deltaTail")
+	}
+	staged1.Cancel()
+	if rootWithTail.deltaTailClaimed.Load() {
+		t.Fatal("expected Cancel() to release unpublished L0 deltaTail claim")
+	}
+
+	// 2. Failed PrepareInto (oversized value forcing ErrCOWCapacity) must also return the claim.
+	huge := make([]byte, limits.MaxGenerationBytes+1)
+	var stagedFail COWRootPrepared
+	if err := rootWithTail.PrepareInto(&stagedFail, []COWMutation{{Key: []byte("z-000002"), Value: huge, Flags: node.FlagInline}}, COWPrepareOptions{}, false); err == nil {
+		stagedFail.Cancel()
+		t.Fatal("expected oversized PrepareInto to fail")
+	}
+	if rootWithTail.deltaTailClaimed.Load() {
+		t.Fatal("expected failed PrepareInto to release unpublished L0 deltaTail claim")
+	}
+
+	// 3. Subsequent PrepareInto still claims the tail (zero new delta backing),
+	// and Publish keeps the claim consumed.
+	var staged2 COWRootPrepared
+	if err := rootWithTail.PrepareInto(&staged2, next, COWPrepareOptions{}, false); err != nil {
+		t.Fatalf("PrepareInto #2: %v", err)
+	}
+	if !staged2.deltaTailClaimed {
+		t.Fatal("expected PrepareInto #2 to reclaim L0 deltaTail after fail+cancel")
+	}
+	pubRoot := staged2.Publish()
+	defer func() {
+		ret := pubRoot.Release()
+		ret.Drain()
+	}()
+	if !rootWithTail.deltaTailClaimed.Load() {
+		t.Fatal("expected Publish() to leave L0 deltaTail claim consumed")
+	}
+	if len(pubRoot.delta) == 0 || &pubRoot.delta[0] != &rootWithTail.delta[0] {
+		t.Fatal("expected published child root to reuse parent's L0 deltaTail backing")
+	}
+}

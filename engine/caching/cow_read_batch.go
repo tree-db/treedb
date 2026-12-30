@@ -103,7 +103,7 @@ func (s *Snapshot) SeekGEVersionRanges(starts, ends [][]byte, results []mvcckey.
 		return nil
 	}
 	fresh := *owner == nil
-	w, err := basis.workspaceLocked(owner, s.cowCache.budget, s.cowCache.readLimits())
+	w, err := basis.workspaceLockedWithCache(owner, s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 	if err == nil {
 		_, err = w.pointScratch()
 	}

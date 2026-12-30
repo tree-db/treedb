@@ -524,7 +524,7 @@ func (s *Snapshot) cowPhysicalSuccessorLocked(start, end []byte, inspected *cowS
 				continue
 			}
 			fresh := slot.reader == nil
-			w, err := basis.workspaceLocked(&slot.reader, s.cowCache.budget, s.cowCache.readLimits())
+			w, err := basis.workspaceLockedWithCache(&slot.reader, s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 			var best pointSuccessorCandidate
 			if err == nil {
 				best, err = s.cowWorkspacePhysicalSuccessorLocked(w, start, end, inspected)
@@ -610,7 +610,7 @@ func (f *cowFreshReadOwner) refund() bool {
 // that lock before invoking a cut-local fallback, which can perform its own I/O.
 func (s *Snapshot) cowBasisPhysicalSuccessorLocked(start, end []byte, inspected *cowSuccessorInspection) (pointSuccessorCandidate, error) {
 	basis := s.cowCut.basis
-	w, err := basis.physicalWorkspaceLocked(s.cowCache.budget, s.cowCache.readLimits())
+	w, err := basis.physicalWorkspaceLockedWithCache(s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 	if err != nil {
 		return pointSuccessorCandidate{}, err
 	}

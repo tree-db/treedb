@@ -158,7 +158,7 @@ func (db *DB) cowGetMany(keys [][]byte) ([][]byte, error) {
 			defer s.endReadStripe(stripe)
 			mu, slotReader := basis.lockReadLane(uint32(workerID))
 			fresh := *slotReader == nil
-			w, werr := basis.workspaceLocked(slotReader, s.cowCache.budget, s.cowCache.readLimits())
+			w, werr := basis.workspaceLockedWithCache(slotReader, s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 			var point *cowPointScratch
 			if werr == nil {
 				point, werr = w.pointScratch()
@@ -550,7 +550,7 @@ func (s *Snapshot) cowGetManyViewParallel(keys [][]byte, fn tree.GetManyViewFunc
 				}
 				mu, slotReader := basis.lockReadLane(uint32(workerID))
 				fresh := *slotReader == nil
-				w, werr := basis.workspaceLocked(slotReader, s.cowCache.budget, s.cowCache.readLimits())
+				w, werr := basis.workspaceLockedWithCache(slotReader, s.cowCache, s.cowCache.budget, s.cowCache.readLimits())
 				var point *cowPointScratch
 				if werr == nil {
 					point, werr = w.pointScratch()

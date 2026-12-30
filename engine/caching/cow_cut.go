@@ -87,19 +87,29 @@ func (b *cowBackendBasis) lockReadLane(seed uint32) (*sync.Mutex, **cowReadWorks
 // traversal and, for successor reads, bounded Snappy/LZ4 leaf decoding. Generic
 // dictionary-free decoding belongs to the original cowCache.
 func (b *cowBackendBasis) physicalWorkspaceLocked(budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
-	return b.workspaceLocked(&b.reader, budget, limits)
+	return b.workspaceLockedWithCache(&b.reader, nil, budget, limits)
+}
+
+func (b *cowBackendBasis) physicalWorkspaceLockedWithCache(cache *cowCache, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
+	return b.workspaceLockedWithCache(&b.reader, cache, budget, limits)
 }
 
 // The original basis retains authority; each slot owns only admitted scratch.
 // Its own mutex protects both lazy admission and the caller's inspection limits.
 func (b *cowBackendBasis) workspaceLocked(reader **cowReadWorkspace, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
+	return b.workspaceLockedWithCache(reader, nil, budget, limits)
+}
+
+func (b *cowBackendBasis) workspaceLockedWithCache(reader **cowReadWorkspace, cache *cowCache, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
 	if *reader == nil {
-		w, err := admitCOWReadWorkspace(budget, limits)
+		w, err := admitCOWReadWorkspaceReclaim(cache, budget, limits)
 		if err != nil {
 			return nil, err
 		}
 		w.basis = b.snapshot
 		*reader = w
+	} else if cache != nil && (*reader).reclaimCache == nil {
+		(*reader).reclaimCache = cache
 	}
 	(*reader).limits = limits
 	return *reader, nil
@@ -642,7 +652,7 @@ func (c *cowCache) tryLockPhysicalLane(seed uint32) (*sync.Mutex, **cowReadWorks
 // snapshot/basis remain nil even across physical handoffs.
 func (c *cowCache) physicalWorkspaceSlotLocked(reader **cowReadWorkspace, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
 	if *reader == nil {
-		w, err := admitCOWReadWorkspace(c.budget, limits)
+		w, err := admitCOWReadWorkspaceReclaim(c, c.budget, limits)
 		if err != nil {
 			return nil, err
 		}

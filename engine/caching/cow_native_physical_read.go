@@ -36,7 +36,7 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(key)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return node.LeafEntry{}, err
 		}
@@ -49,7 +49,7 @@ func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider c
 	}
 	// All basis read lanes are busy: admit a bounded per-call temporary
 	// workspace so concurrent readers never serialize.
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return node.LeafEntry{}, err
 	}
@@ -253,7 +253,7 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 	if b.readMu.TryLock() {
 		defer b.readMu.Unlock()
 		fresh := b.reader == nil
-		w, err := b.physicalWorkspaceLocked(cache.budget, limits)
+		w, err := b.physicalWorkspaceLockedWithCache(cache, cache.budget, limits)
 		if err != nil {
 			return nil, err
 		}
@@ -288,7 +288,7 @@ func (b *cowBackendBasis) nativeSeekLiveKeyAtRoot(cache *cowCache, provider cowD
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return nil, false, err
 		}
@@ -299,7 +299,7 @@ func (b *cowBackendBasis) nativeSeekLiveKeyAtRoot(cache *cowCache, provider cowD
 		}
 		return key, found, err
 	}
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return nil, false, err
 	}
@@ -373,7 +373,7 @@ func (b *cowBackendBasis) nativeScanLiveKeysAtRoot(cache *cowCache, provider cow
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return err
 		}
@@ -384,7 +384,7 @@ func (b *cowBackendBasis) nativeScanLiveKeysAtRoot(cache *cowCache, provider cow
 		}
 		return err
 	}
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return err
 	}

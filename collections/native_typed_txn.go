@@ -125,7 +125,7 @@ func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, 
 	if err != nil {
 		return err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return err
 	}
 	if err = nativeTypedValidateResidual(g.probe.meta, rows, residual); err != nil {
@@ -724,7 +724,7 @@ func (t *NativeJSONTxn) stageNativeTypedBatch(g *nativeJSONTxnBinding, ids, reta
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return nil, 0, err
 	}
 	if len(rows) != 0 {

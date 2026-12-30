@@ -508,17 +508,21 @@ func reclaimAwareAllocator(source any, alloc backenddb.NativeSemanticAllocator) 
 	return base
 }
 
-func (t *NativeJSONTxn) resizeLease(target uint64) error {
-	reclaimer, hasReclaimer := t.core.(nativeWaveWorkerReclaimer)
+func resizeNativeLeaseWithReclaim(source any, lease *memtable.COWExternalLease, target uint64) error {
+	reclaimer, hasReclaimer := source.(nativeWaveWorkerReclaimer)
 	var gen uint64
 	if hasReclaimer {
 		gen = reclaimer.WaveWorkerReclaimGen()
 	}
-	err := t.lease.Resize(target)
+	err := lease.Resize(target)
 	if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
-		err = t.lease.Resize(target)
+		err = lease.Resize(target)
 	}
 	return err
+}
+
+func (t *NativeJSONTxn) resizeLease(target uint64) error {
+	return resizeNativeLeaseWithReclaim(t.core, t.lease, target)
 }
 
 func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
@@ -560,18 +564,8 @@ func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
 		}
 		t.stageLeases[index] = lease
 	} else {
-		reclaimer, hasReclaimer := t.core.(nativeWaveWorkerReclaimer)
-		var gen uint64
-		if hasReclaimer {
-			gen = reclaimer.WaveWorkerReclaimGen()
-		}
-		if err := t.stageLeases[index].Resize(next); err != nil {
-			if !errors.Is(err, memtable.ErrCOWCapacity) || !hasReclaimer || !reclaimer.ReleaseIdleWaveWorkersSince(gen) {
-				return err
-			}
-			if retryErr := t.stageLeases[index].Resize(next); retryErr != nil {
-				return retryErr
-			}
+		if err := resizeNativeLeaseWithReclaim(t.core, t.stageLeases[index], next); err != nil {
+			return err
 		}
 	}
 	g.stageCharge = next
@@ -733,7 +727,7 @@ func (t *NativeJSONTxn) prepareValidation(g *nativeJSONTxnBinding, doc []byte) e
 	if !hadLease {
 		g.validationLease, err = reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(n)
 	} else {
-		err = g.validationLease.Resize(g.validationCharge + n)
+		err = resizeNativeLeaseWithReclaim(t.core, g.validationLease, g.validationCharge+n)
 	}
 	if err != nil {
 		return err
@@ -761,7 +755,7 @@ func (t *NativeJSONTxn) prepareValidation(g *nativeJSONTxnBinding, doc []byte) e
 	}
 	if hadLease {
 		// Replacement detached every old arena alias before the original charge shrinks.
-		if err = g.validationLease.Resize(n); err != nil {
+		if err = resizeNativeLeaseWithReclaim(t.core, g.validationLease, n); err != nil {
 			return err
 		}
 	}

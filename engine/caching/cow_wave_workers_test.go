@@ -998,6 +998,66 @@ func TestNativeConditionalTxn_ReclaimMethods(t *testing.T) {
 	lease.Close()
 }
 
+func TestCOWBasisWorkspacePointScratchReclaimsIdleWaveWorkers(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 512 << 20
+	limits.MaxInFlightBytes = 64 << 20
+	cache, _ := nativeBridgeFixtureWithLimits(t, false, limits)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers")
+	}
+	poolAndWorkersCharge := cowWaveWorkerPoolStructCharge() + cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
+
+	// Admit a basis workspace (w.snapshot == nil, w.reclaimCache == cache.cow).
+	w, err := admitCOWReadWorkspaceReclaim(cache.cow, cache.cow.budget, cache.cow.readLimits())
+	if err != nil {
+		t.Fatalf("admitCOWReadWorkspaceReclaim: %v", err)
+	}
+	defer w.close()
+	if w.snapshot != nil {
+		t.Fatal("basis workspace must keep w.snapshot == nil")
+	}
+
+	scratchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPointScratch{})))
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	used := cache.cow.budget.Stats().ReservedBytes
+	if maxInFlight <= used+scratchCharge {
+		t.Fatalf("unexpectedly tight fixture budget: max=%d used=%d scratch=%d", maxInFlight, used, scratchCharge)
+	}
+	bump := scratchCharge / 2
+	if half := poolAndWorkersCharge / 2; half < bump {
+		bump = half
+	}
+	if bump == 0 {
+		bump = 1
+	}
+	fillBytes := maxInFlight - used - scratchCharge + bump
+	filler, err := cache.cow.budget.AcquireExternalValue(fillBytes)
+	if err != nil {
+		t.Fatalf("acquire filler: %v", err)
+	}
+	defer filler.Close()
+
+	if _, err := w.pointScratch(); err != nil {
+		t.Fatalf("w.pointScratch failed instead of reclaiming idle waveWorkers via reclaimCache: %v", err)
+	}
+	if cache.cow.waveWorkers.Load() != nil {
+		t.Fatal("expected idle waveWorkers reclaimed by basis workspace pointScratch")
+	}
+}
+
 func TestCOWSnapshotFromCutReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		return

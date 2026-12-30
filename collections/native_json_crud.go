@@ -1970,7 +1970,7 @@ func (t *NativeJSONTxn) scanNativeUpdateUnique(g *nativeJSONTxnBinding, runtimes
 		}
 		totalCharge := depBacking + arenaCharge
 		if totalCharge > 0 {
-			if err := t.lease.Resize(t.charge + totalCharge); err != nil {
+			if err := t.resizeLease(t.charge + totalCharge); err != nil {
 				return err
 			}
 			t.charge += totalCharge

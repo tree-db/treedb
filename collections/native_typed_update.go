@@ -139,7 +139,7 @@ func (t *NativeJSONTxn) validateNativeTypedUpdateReplacement(g *nativeJSONTxnBin
 	if err != nil {
 		return err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return err
 	}
 	if err = nativeTypedValidateResidual(g.probe.meta, rows, residual); err != nil {

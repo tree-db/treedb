@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"sync"
 	"unsafe"
 
@@ -117,7 +118,11 @@ func (c *cowCache) admitDictionaryRead(s dictdb.DictionaryReadAllocationSizes) (
 		memtable.COWAllocationCharge(s.Definition) + memtable.COWAllocationCharge(s.Payload) + memtable.COWAllocationCharge(s.Pin) +
 		memtable.COWAllocationCharge(3*uint64(unsafe.Sizeof(uintptr(0)))) +
 		cowSnapshotRetentionCharge(s.Snapshot)
+	reclaimGen := c.reclaimGen()
 	lease, metadata, err := admitCOWSnapshotRetention(c.budget, bytes, s.Snapshot)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+		lease, metadata, err = admitCOWSnapshotRetention(c.budget, bytes, s.Snapshot)
+	}
 	if err != nil {
 		return nil, err
 	}

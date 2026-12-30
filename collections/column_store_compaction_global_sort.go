@@ -1557,22 +1557,24 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 }
 
 type compactSortBucket struct {
-	rows                 int
-	approxBytes          int64
-	declaredStrCopyBytes int64
-	idArena              []byte
-	idOffsets            []uint32
-	cols                 []compactBucketColumn
-	colByPath            map[string]int
-	colByName            map[string]int
+	rows                      int
+	approxBytes               int64
+	declaredStrCopyBytes      int64
+	declaredStrCopyBytesValid bool
+	idArena                   []byte
+	idOffsets                 []uint32
+	cols                      []compactBucketColumn
+	colByPath                 map[string]int
+	colByName                 map[string]int
 }
 
 func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
 	b := &compactSortBucket{
-		idOffsets: make([]uint32, 1, rowHint+1),
-		cols:      make([]compactBucketColumn, len(specs)),
-		colByPath: make(map[string]int, len(specs)),
-		colByName: make(map[string]int, len(specs)),
+		declaredStrCopyBytesValid: true,
+		idOffsets:                 make([]uint32, 1, rowHint+1),
+		cols:                      make([]compactBucketColumn, len(specs)),
+		colByPath:                 make(map[string]int, len(specs)),
+		colByName:                 make(map[string]int, len(specs)),
 	}
 	for i, sp := range specs {
 		b.cols[i].spec = sp
@@ -1725,6 +1727,7 @@ func (b *compactSortBucket) reset(maxRetainBytes int64) {
 	}
 	b.rows = 0
 	b.declaredStrCopyBytes = 0
+	b.declaredStrCopyBytesValid = true
 	b.idArena = b.idArena[:0]
 	b.idOffsets = append(b.idOffsets[:0], 0)
 	for i := range b.cols {
@@ -3142,6 +3145,10 @@ func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows in
 	var dictScratch int64
 	var packedExtra int64
 	var declaredStrCopyBytes int64
+	useCachedDeclaredStr := declaredEmit && emitRows == b.rows && b.declaredStrCopyBytesValid
+	if useCachedDeclaredStr {
+		declaredStrCopyBytes = b.declaredStrCopyBytes
+	}
 	dictEntryScratchBytes := int64(17) + int64(unsafe.Sizeof(compactDictSortEntry{}))
 	for i := range b.cols {
 		col := &b.cols[i]
@@ -3156,12 +3163,7 @@ func estimateCompactSortBucketEmitStagingBytes(b *compactSortBucket, emitRows in
 			dictScratch = saturatingAddInt64(dictScratch, saturatingMulInt64(int64(col.strDict.count()), dictEntryScratchBytes))
 			if declaredEmit && col.strDict.count() > 0 && len(col.codes) > 0 {
 				if emitRows == b.rows {
-					// Use incrementally tracked sum when available (O(1) in merge loops);
-					// fall back to scanning only if bucket rows were populated directly
-					// without calling appendRowFrom/recomputeEstimatedBytes.
-					if b.declaredStrCopyBytes > 0 {
-						declaredStrCopyBytes = saturatingAddInt64(declaredStrCopyBytes, b.declaredStrCopyBytes)
-					} else {
+					if !useCachedDeclaredStr {
 						limit := b.rows
 						if len(col.codes) < limit {
 							limit = len(col.codes)
@@ -4078,6 +4080,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 	if n == 0 {
 		return nil
 	}
+	bucket.declaredStrCopyBytesValid = false
 	baseRows := bucket.rows
 	baseOff := len(bucket.idOffsets)
 	bucket.idOffsets = slices.Grow(bucket.idOffsets, n)[:baseOff+n]
@@ -4937,7 +4940,6 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		return 0
 	}
 	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*4
-	var declStrSum int64
 	for i := range b.cols {
 		c := &b.cols[i]
 		total += int64(len(c.flags))
@@ -4955,6 +4957,18 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		total += int64(len(c.codes)) * 4
 		total += c.strDict.estimatedBytes()
 		total += c.fallbackBytes
+	}
+	b.approxBytes = total
+	return total
+}
+
+func (b *compactSortBucket) recomputeDeclaredStrCopyBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	var declStrSum int64
+	for i := range b.cols {
+		c := &b.cols[i]
 		if c.spec.ValueType == ColumnStoreValueString && c.strDict.count() > 0 && len(c.codes) > 0 {
 			limit := b.rows
 			if len(c.codes) < limit {
@@ -4971,9 +4985,9 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 			}
 		}
 	}
-	b.approxBytes = total
 	b.declaredStrCopyBytes = declStrSum
-	return total
+	b.declaredStrCopyBytesValid = true
+	return declStrSum
 }
 
 func (b *compactSortBucket) estimatedBytes() int64 {
@@ -6058,6 +6072,11 @@ func writeCompactBucketSpillFrames(
 	return rawBuf, framesWritten, nil
 }
 
+const (
+	globalSortMinCursorFrameBytes        int64 = 64 << 10
+	globalSortPerCursorFrameMultiplier   int64 = 3 // raw frame + compressed buffer + decoded bucket/scratch
+)
+
 func resolveGlobalSortMergeMemoryAwareFanIn(fdMaxFanIn int, memBudget int64) int {
 	if fdMaxFanIn < 2 {
 		fdMaxFanIn = 2
@@ -6066,10 +6085,12 @@ func resolveGlobalSortMergeMemoryAwareFanIn(fdMaxFanIn int, memBudget int64) int
 		return fdMaxFanIn
 	}
 	// Reserve half of the worker budget for output accumulation + staging;
-	// size cursor fan-in against the reader buffer footprint (min 2 so
-	// multi-pass external merges always make forward progress).
+	// size cursor fan-in against each cursor's reader buffer plus minimum
+	// raw/compressed/decoded frame footprint (min 2 so multi-pass external
+	// merges always make forward progress).
 	cursorPoolBudget := memBudget / 2
-	memMaxFanIn := int(cursorPoolBudget / globalSortSpillReadBufBytes)
+	minPerCursor := int64(globalSortSpillReadBufBytes) + globalSortPerCursorFrameMultiplier*globalSortMinCursorFrameBytes
+	memMaxFanIn := int(cursorPoolBudget / minPerCursor)
 	if memMaxFanIn < 2 {
 		memMaxFanIn = 2
 	}
@@ -6084,11 +6105,14 @@ func resolveGlobalSortPerCursorFrameBudget(memBudget int64, fanIn int) int64 {
 	if memBudget <= 0 || fanIn <= 0 {
 		return defaultMax
 	}
-	// Share half of the worker budget across concurrently open run cursors.
-	allowance := memBudget / (2 * int64(fanIn))
-	const minFrameAllowance int64 = 64 << 10
-	if allowance < minFrameAllowance {
-		allowance = minFrameAllowance
+	// Derive per-cursor frame payload from the same half-budget cursor pool
+	// after subtracting each cursor's reader buffer, dividing the remainder
+	// across raw frame + compressed buffer + decoded bucket/scratch state.
+	cursorPoolBudget := memBudget / 2
+	perCursorBudget := cursorPoolBudget / int64(fanIn)
+	allowance := (perCursorBudget - int64(globalSortSpillReadBufBytes)) / globalSortPerCursorFrameMultiplier
+	if allowance < globalSortMinCursorFrameBytes {
+		allowance = globalSortMinCursorFrameBytes
 	}
 	if allowance < defaultMax {
 		return allowance
@@ -6395,6 +6419,7 @@ func mergeExternalRunBatchToRunFile(
 	sortDirs []ColumnSortDirection,
 	chunkRows int,
 	memBudget int64,
+	downstreamMaxFanIn int,
 ) error {
 	globalSortMergeIntermediatePasses.Add(1)
 	if chunkRows <= 0 {
@@ -6453,7 +6478,11 @@ func mergeExternalRunBatchToRunFile(
 		}
 	}()
 	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
-	maxFramePayload := resolveGlobalSortPerCursorFrameBudget(memBudget, len(batchPaths))
+	frameFanIn := downstreamMaxFanIn
+	if frameFanIn < len(batchPaths) {
+		frameFanIn = len(batchPaths)
+	}
+	maxFramePayload := resolveGlobalSortPerCursorFrameBudget(memBudget, frameFanIn)
 	var rawBuf []byte
 	var compBuf []byte
 	var orderBuf []uint32
@@ -6852,7 +6881,7 @@ func mergeSortedExternalRunsToParts(
 			}
 			mergedPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_pass_%02d_run_%04d.spill", bucketIdx, mergePass, len(nextRuns)))
 			*cleanupRuns = append(*cleanupRuns, mergedPath)
-			if err := mergeExternalRunBatchToRunFile(ctx, batch, mergedPath, cols, sortColIdxInAll, sortDirs, runChunkRows, memBudget); err != nil {
+			if err := mergeExternalRunBatchToRunFile(ctx, batch, mergedPath, cols, sortColIdxInAll, sortDirs, runChunkRows, memBudget, maxFanIn); err != nil {
 				return err
 			}
 			nextRuns = append(nextRuns, mergedPath)
@@ -6979,17 +7008,19 @@ func mergeSortedExternalRunsToParts(
 					outRetained = outEst
 				}
 				emitScratch := estimateCompactSortBucketEmitStagingBytes(outBucket, outBucket.rows, hasDeclaredEmit)
-				if inputBaseline < memBudget {
+				minSlabBytes := int64(0)
+				if hasDeclaredEmit && len(cols) > 0 {
+					minSlabBytes = saturatingMulInt64(int64(columnDeclaredValueSlabAllocCap(len(cols))), int64(unsafe.Sizeof(columnDeclaredValue{})))
+				}
+				remaining := memBudget - inputBaseline
+				if inputBaseline < memBudget && (minSlabBytes == 0 || remaining >= minSlabBytes) {
 					retained := saturatingAddInt64(inputBaseline, outRetained)
 					shouldFlush = !compactSortBucketFitsBudget(retained, 0, emitScratch, memBudget-1)
 				} else {
-					// If memBudget cannot even hold one minimum pooled declared slab,
-					// flushing below minUsefulBatchRows wastes the already-rounded slab
-					// and creates 1-row L1 parts without reducing peak allocation.
-					minSlabBytes := int64(0)
-					if hasDeclaredEmit && len(cols) > 0 {
-						minSlabBytes = saturatingMulInt64(int64(columnDeclaredValueSlabAllocCap(len(cols))), int64(unsafe.Sizeof(columnDeclaredValue{})))
-					}
+					// If the remaining headroom (or memBudget itself) cannot hold one
+					// minimum pooled declared slab, flushing below minUsefulBatchRows
+					// wastes the already-rounded slab and creates 1-row L1 parts
+					// without reducing peak allocation.
 					if outBucket.rows >= minUsefulBatchRows || (minSlabBytes < memBudget && saturatingAddInt64(outEst, emitScratch) >= memBudget) {
 						shouldFlush = true
 					}
@@ -10878,6 +10909,7 @@ func appendGlobalSortRefsToCompactBucket(
 	if n == 0 {
 		return nil
 	}
+	bucket.declaredStrCopyBytesValid = false
 	if scratch == nil {
 		scratch = &globalSortSpillEncodeScratch{}
 	}

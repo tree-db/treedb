@@ -3114,6 +3114,7 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 		repBucket.rows++
 	}
 	repBucket.recomputeEstimatedBytes()
+	repBucket.recomputeDeclaredStrCopyBytes()
 	repDeclared := estimateCompactSortBucketEmitStagingBytes(repBucket, repBucket.rows, true)
 	if repDeclared < int64(64*(8<<10)) {
 		t.Fatalf("repeated declared string emitEst=%d want >= %d", repDeclared, int64(64*(8<<10)))
@@ -3149,9 +3150,10 @@ func TestGlobalSortInMemAndSpillEmitStagingReservation(t *testing.T) {
 }
 
 func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
-	// 1. Memory-aware fan-in clamps FD cap when memory budget is tighter than descriptors.
-	if got := resolveGlobalSortMergeMemoryAwareFanIn(64, 16<<20); got != 8 {
-		t.Fatalf("fanIn(fd=64, mem=16MiB)=%d want 8", got)
+	// 1. Memory-aware fan-in and per-cursor frame budget share the same half-budget cursor pool.
+	// At 16 MiB (8 MiB pool), 6 cursors * (1 MiB reader + 3*111 KiB frame/comp/decode) fits inside 8 MiB.
+	if got := resolveGlobalSortMergeMemoryAwareFanIn(64, 16<<20); got != 6 {
+		t.Fatalf("fanIn(fd=64, mem=16MiB)=%d want 6", got)
 	}
 	if got := resolveGlobalSortMergeMemoryAwareFanIn(64, 256<<10); got != 2 {
 		t.Fatalf("fanIn(fd=64, mem=256KiB)=%d want floor 2", got)
@@ -3163,9 +3165,16 @@ func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
 		t.Fatalf("fanIn(fd=4, mem=256MiB)=%d want fd cap 4", got)
 	}
 
-	// 2. Per-cursor frame allowance shares half the worker budget across active fan-in (min 64 KiB).
-	if got := resolveGlobalSortPerCursorFrameBudget(16<<20, 8); got != 1<<20 {
-		t.Fatalf("frameBudget(16MiB, fanIn=8)=%d want 1 MiB", got)
+	// 2. Per-cursor frame allowance shares half the worker budget across active fan-in (min 64 KiB)
+	// after reserving each cursor's reader buffer and multiplier for compressed/decoded state.
+	fan16 := resolveGlobalSortMergeMemoryAwareFanIn(64, 16<<20)
+	frame16 := resolveGlobalSortPerCursorFrameBudget(16<<20, fan16)
+	startup16 := int64(fan16) * (int64(globalSortSpillReadBufBytes) + globalSortPerCursorFrameMultiplier*frame16)
+	if startup16 > (16<<20)/2 {
+		t.Fatalf("16MiB startup cursor budget=%d exceeds half budget %d (fanIn=%d frame=%d)", startup16, (16<<20)/2, fan16, frame16)
+	}
+	if frame16 < globalSortMinCursorFrameBytes {
+		t.Fatalf("frame16=%d < min %d", frame16, globalSortMinCursorFrameBytes)
 	}
 	if got := resolveGlobalSortPerCursorFrameBudget(256<<10, 8); got != 64<<10 {
 		t.Fatalf("frameBudget(256KiB, fanIn=8)=%d want floor 64 KiB", got)
@@ -3185,7 +3194,8 @@ func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
 	src.cols[0].codes = append(src.cols[0].codes, code)
 	src.rows = 1
 	src.recomputeEstimatedBytes()
-	if src.declaredStrCopyBytes != int64(len(bigVal)) {
+	// recomputeEstimatedBytes must not populate declaredStrCopyBytes (avoids O(N^2) rescans).
+	if src.recomputeDeclaredStrCopyBytes() != int64(len(bigVal)) {
 		t.Fatalf("declaredStrCopyBytes=%d want %d", src.declaredStrCopyBytes, len(bigVal))
 	}
 
@@ -3196,7 +3206,8 @@ func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
 		t.Fatalf("write oversize row run: %v", err)
 	}
 
-	// 4. Incremental declaredStrCopyBytes tracks appendRowFrom and resets cleanly.
+	// 4. Incremental declaredStrCopyBytes tracks appendRowFrom, is charged once across
+	// multiple string columns, handles known zero-byte buckets, and resets cleanly.
 	dst := newCompactSortBucket(cols, 2)
 	if err := dst.appendRowFrom(src, 0); err != nil {
 		t.Fatalf("appendRowFrom 0: %v", err)
@@ -3204,12 +3215,202 @@ func TestGlobalSortMergeMemoryAwareFanInAndCurKeyAccounting(t *testing.T) {
 	if err := dst.appendRowFrom(src, 0); err != nil {
 		t.Fatalf("appendRowFrom 1: %v", err)
 	}
-	if dst.declaredStrCopyBytes != int64(2*len(bigVal)) {
-		t.Fatalf("dst declaredStrCopyBytes=%d want %d", dst.declaredStrCopyBytes, 2*len(bigVal))
+	if !dst.declaredStrCopyBytesValid || dst.declaredStrCopyBytes != int64(2*len(bigVal)) {
+		t.Fatalf("dst declaredStrCopyBytes=%d valid=%v want %d true", dst.declaredStrCopyBytes, dst.declaredStrCopyBytesValid, 2*len(bigVal))
 	}
 	dst.reset(0)
-	if dst.declaredStrCopyBytes != 0 {
-		t.Fatalf("after reset declaredStrCopyBytes=%d want 0", dst.declaredStrCopyBytes)
+	if !dst.declaredStrCopyBytesValid || dst.declaredStrCopyBytes != 0 {
+		t.Fatalf("after reset declaredStrCopyBytes=%d valid=%v want 0 true", dst.declaredStrCopyBytes, dst.declaredStrCopyBytesValid)
+	}
+
+	multiCols := []ColumnStoreColumn{
+		{Name: "s0", Path: "s0", ValueType: ColumnStoreValueString},
+		{Name: "s1", Path: "s1", ValueType: ColumnStoreValueString},
+		{Name: "s2", Path: "s2", ValueType: ColumnStoreValueString},
+		{Name: "s3", Path: "s3", ValueType: ColumnStoreValueString},
+	}
+	multiSrc := newCompactSortBucket(multiCols, 1)
+	multiSrc.idOffsets = append(multiSrc.idOffsets[:0], 0, 2)
+	multiSrc.idArena = append(multiSrc.idArena[:0], "m0"...)
+	val4 := strings.Repeat("q", 4096)
+	for i := range multiSrc.cols {
+		multiSrc.cols[i].strDict.init()
+		c, _, iErr := multiSrc.cols[i].strDict.intern([]byte(val4))
+		if iErr != nil {
+			t.Fatalf("intern multi col %d: %v", i, iErr)
+		}
+		multiSrc.cols[i].codes = append(multiSrc.cols[i].codes, c)
+	}
+	multiSrc.rows = 1
+	multiSrc.recomputeEstimatedBytes()
+	multiSrc.recomputeDeclaredStrCopyBytes()
+	multiDst := newCompactSortBucket(multiCols, 1)
+	if err := multiDst.appendRowFrom(multiSrc, 0); err != nil {
+		t.Fatalf("multiDst appendRowFrom: %v", err)
+	}
+	wantTotalStr := int64(4 * len(val4))
+	if !multiDst.declaredStrCopyBytesValid || multiDst.declaredStrCopyBytes != wantTotalStr {
+		t.Fatalf("multiDst declaredStrCopyBytes=%d valid=%v want %d true", multiDst.declaredStrCopyBytes, multiDst.declaredStrCopyBytesValid, wantTotalStr)
+	}
+	cachedEst := estimateCompactSortBucketEmitStagingBytes(multiDst, multiDst.rows, true)
+	multiDst.declaredStrCopyBytesValid = false
+	scannedEst := estimateCompactSortBucketEmitStagingBytes(multiDst, multiDst.rows, true)
+	if cachedEst != scannedEst {
+		t.Fatalf("cached multi-col staging=%d != scanned=%d (bucket-wide sum must be added once)", cachedEst, scannedEst)
+	}
+
+	// Known zero-byte cached total agrees with uncached scan.
+	zeroSrc := newCompactSortBucket(multiCols, 1)
+	zeroSrc.idOffsets = append(zeroSrc.idOffsets[:0], 0, 2)
+	zeroSrc.idArena = append(zeroSrc.idArena[:0], "z0"...)
+	for i := range zeroSrc.cols {
+		zeroSrc.cols[i].strDict.init()
+		c, _, iErr := zeroSrc.cols[i].strDict.intern(nil)
+		if iErr != nil {
+			t.Fatalf("intern empty %d: %v", i, iErr)
+		}
+		zeroSrc.cols[i].codes = append(zeroSrc.cols[i].codes, c)
+	}
+	zeroSrc.rows = 1
+	zeroSrc.recomputeEstimatedBytes()
+	zeroSrc.recomputeDeclaredStrCopyBytes()
+	zeroCached := estimateCompactSortBucketEmitStagingBytes(zeroSrc, zeroSrc.rows, true)
+	zeroSrc.declaredStrCopyBytesValid = false
+	zeroScanned := estimateCompactSortBucketEmitStagingBytes(zeroSrc, zeroSrc.rows, true)
+	if zeroCached != zeroScanned {
+		t.Fatalf("zero cached staging=%d != scanned=%d", zeroCached, zeroScanned)
+	}
+
+	// 4b. mergeSortedExternalRunsToParts keeps batching when inputBaseline < memBudget
+	// leaves less than one minimum pooled declared slab of headroom.
+	headroomCols := []ColumnStoreColumn{{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64}}
+	headroomSrc := newCompactSortBucket(headroomCols, 128)
+	for i := 0; i < 128; i++ {
+		if len(headroomSrc.idOffsets) == 0 {
+			headroomSrc.idOffsets = append(headroomSrc.idOffsets, 0)
+		}
+		id := fmt.Sprintf("h-%04d", i)
+		headroomSrc.idArena = append(headroomSrc.idArena, id...)
+		headroomSrc.idOffsets = append(headroomSrc.idOffsets, uint32(len(headroomSrc.idArena)))
+		headroomSrc.cols[0].i64 = append(headroomSrc.cols[0].i64, int64(i))
+		headroomSrc.rows++
+	}
+	headroomSrc.recomputeEstimatedBytes()
+	headroomOrder := make([]uint32, headroomSrc.rows)
+	for i := range headroomOrder {
+		headroomOrder[i] = uint32(i)
+	}
+	hrPath := filepath.Join(dir, "headroom.spill")
+	if err := writeSortedExternalRunFile(hrPath, headroomSrc, headroomOrder, 64, &enc); err != nil {
+		t.Fatalf("write headroom run: %v", err)
+	}
+	// Set memBudget slightly above the cursor baseline (reader + chunk + key) by less than minSlabBytes.
+	hrWS := newGlobalSortBucketWorkerState(headroomCols)
+	hrWS.curBucket = newCompactSortBucket(headroomCols, 0)
+	hrMinSlab := int64(columnDeclaredValueSlabAllocCap(len(headroomCols))) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	// Measure baseline with one cursor open, then give it half a slab of headroom.
+	hrRS, err := openGlobalSortSpillStream(hrPath)
+	if err != nil {
+		t.Fatalf("open headroom spill: %v", err)
+	}
+	hrRC := &externalRunCursor{path: hrPath, stream: hrRS, cols: headroomCols, pos: -1}
+	if _, err := hrRC.advance([]int{0}); err != nil {
+		t.Fatalf("advance headroom cursor: %v", err)
+	}
+	hrBaseline := hrRC.retainedBytes() + hrRC.curKeyBytes()
+	_ = hrRC.stream.close()
+	hrRC.stream.releaseBuffers()
+	hrBudget := hrBaseline + hrMinSlab/2
+	var hrCleanup []string
+	var hrBatches, hrTotal int
+	if err := mergeSortedExternalRunsToParts(
+		context.Background(),
+		[]string{hrPath},
+		&hrCleanup,
+		dir,
+		0,
+		headroomCols,
+		nil,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		128,
+		128,
+		hrBudget,
+		4,
+		nil,
+		true,
+		hrWS,
+		func(view *compactBucketRowView, _ *compactBucketBatchScratch) error {
+			hrBatches++
+			hrTotal += view.Len()
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("headroom mergeSortedExternalRunsToParts: %v", err)
+	}
+	if hrTotal != 128 || hrBatches > 2 {
+		t.Fatalf("headroom merge emitted hrBatches=%d for hrTotal=%d rows (want <= 2, no 1-row L1 parts)", hrBatches, hrTotal)
+	}
+
+	// 4c. Intermediate tail batch sizes frames for downstreamMaxFanIn, not len(batchPaths).
+	tailFrameBudget := resolveGlobalSortPerCursorFrameBudget(16<<20, 6)
+	wideFrameBudget := resolveGlobalSortPerCursorFrameBudget(16<<20, 2)
+	if tailFrameBudget >= wideFrameBudget {
+		t.Fatalf("expected fanIn=6 frame budget (%d) < fanIn=2 frame budget (%d)", tailFrameBudget, wideFrameBudget)
+	}
+	tailSrc := newCompactSortBucket(cols, 16)
+	tailSrc.cols[0].strDict.init()
+	tailVal := strings.Repeat("t", 20<<10)
+	for i := 0; i < 16; i++ {
+		id := fmt.Sprintf("t-%03d", i)
+		rowVal := id + "-" + tailVal
+		tc, _, iErr := tailSrc.cols[0].strDict.intern([]byte(rowVal))
+		if iErr != nil {
+			t.Fatalf("intern tailVal %d: %v", i, iErr)
+		}
+		tailSrc.idArena = append(tailSrc.idArena, id...)
+		tailSrc.idOffsets = append(tailSrc.idOffsets, uint32(len(tailSrc.idArena)))
+		tailSrc.cols[0].codes = append(tailSrc.cols[0].codes, tc)
+		tailSrc.rows++
+	}
+	tailSrc.recomputeEstimatedBytes()
+	tailOrder := make([]uint32, tailSrc.rows)
+	for i := range tailOrder {
+		tailOrder[i] = uint32(i)
+	}
+	tailA := filepath.Join(dir, "tail_a.spill")
+	tailB := filepath.Join(dir, "tail_b.spill")
+	tailOut := filepath.Join(dir, "tail_merged.spill")
+	if err := writeSortedExternalRunFileWithMaxFrame(tailA, tailSrc, tailOrder, 16, tailFrameBudget, &enc); err != nil {
+		t.Fatalf("write tailA: %v", err)
+	}
+	if err := writeSortedExternalRunFileWithMaxFrame(tailB, tailSrc, tailOrder, 16, tailFrameBudget, &enc); err != nil {
+		t.Fatalf("write tailB: %v", err)
+	}
+	if err := mergeExternalRunBatchToRunFile(context.Background(), []string{tailA, tailB}, tailOut, cols, []int{0}, []ColumnSortDirection{ColumnSortAscending}, 64, 16<<20, 6); err != nil {
+		t.Fatalf("merge tail batch: %v", err)
+	}
+	tailStream, err := openGlobalSortSpillStream(tailOut)
+	if err != nil {
+		t.Fatalf("open tailOut: %v", err)
+	}
+	defer func() { _ = tailStream.close() }()
+	tailFrames := 0
+	for {
+		raw, ok, err := tailStream.nextChunk()
+		if err != nil {
+			t.Fatalf("nextChunk tailOut: %v", err)
+		}
+		if !ok {
+			break
+		}
+		tailFrames++
+		if int64(len(raw)) > tailFrameBudget {
+			t.Fatalf("tail batch frame payload=%d exceeds downstream fanIn=6 budget=%d", len(raw), tailFrameBudget)
+		}
+	}
+	if tailFrames < 2 {
+		t.Fatalf("expected tail batch to split into >= 2 frames under fanIn=6 budget, got %d", tailFrames)
 	}
 
 	// 5. externalRunCursor.curKeyBytes tracks copied string key bytes and clears on EOF.

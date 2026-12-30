@@ -6019,17 +6019,22 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 
 	// Open a snapshot transaction BEFORE reading source metadata/rows so the
 	// autocommit swap validates freshness against the exact baseline copied.
-	// Legacy managers on template-v1 collections that reject multi-document
-	// transactions fall back cleanly to the direct scan + SwapCollections path.
+	// Collections that reject multi-document transactions (legacy template-v1
+	// managers or RLS-enabled tables, whose bypass authorization is checked
+	// below on the ctx-aware scan/swap path) fall back cleanly.
 	var snapTx *collections.Transaction
-	if candTx, txErr := mgr.BeginTransaction(); txErr == nil {
-		if _, gErr := candTx.Get(stmt.Table, []byte{0}); gErr == nil {
-			snapTx = candTx
-			defer func() { _ = snapTx.Abort() }()
-		} else {
-			_ = candTx.Abort()
-			if !errors.Is(gErr, collections.ErrTxnUnsupportedSchema) && !errors.Is(gErr, collections.ErrCollectionNotFound) {
-				return gErr
+	if !mgr.CollectionRLSPolicy(stmt.Table).Enabled {
+		if candTx, txErr := mgr.BeginTransaction(); txErr == nil {
+			if _, gErr := candTx.Get(stmt.Table, []byte{0}); gErr == nil {
+				snapTx = candTx
+				defer func() { _ = snapTx.Abort() }()
+			} else {
+				_ = candTx.Abort()
+				if !errors.Is(gErr, collections.ErrTxnUnsupportedSchema) &&
+					!errors.Is(gErr, collections.ErrCollectionNotFound) &&
+					!errors.Is(gErr, collections.ErrRLSMissingPrincipal) {
+					return gErr
+				}
 			}
 		}
 	}

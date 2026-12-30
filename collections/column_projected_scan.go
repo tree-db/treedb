@@ -840,6 +840,66 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	totalParts := len(tasks)
 
+	// Wave B1b: When a verified compact generation-level zone & stats summary
+	// exists (insert-only, non-Verify integrity), prune non-matching integer
+	// zone parts BEFORE opening, statting, or mmapping any pruned .tca file!
+	hasNonStringZonePredEarly := false
+	for _, zp := range opts.ZonePredicates {
+		if !zp.IsString {
+			hasNonStringZonePredEarly = true
+			break
+		}
+	}
+	wantGenSummaryForZoneOrder := false
+	{
+		zCol := opts.OrderByZoneColumn
+		if zCol == "" && opts.TopKBound != nil && opts.TopKBound.Column != "" {
+			zCol = opts.TopKBound.Column
+		}
+		if zCol != "" {
+			if f, ok := fieldByName[zCol]; ok && ColumnarZoneOrderSupportsField(f) && !columnMetadataAggSupportsStringStats(f) {
+				wantGenSummaryForZoneOrder = true
+			}
+		}
+	}
+	var (
+		genSummary            *ColumnGenerationSummary
+		genSummaryPrunedParts int64
+		genSummaryPrunedGran  int64
+	)
+	if visState == nil &&
+		readIntegrity != ColumnAssetReadIntegrityVerify &&
+		!hasAlwaysEmptyZonePred &&
+		(hasNonStringZonePredEarly || wantGenSummaryForZoneOrder) {
+		gs, hasGS, gsErr := loadColumnGenerationSummaryForView(view)
+		if gsErr != nil {
+			return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, gsErr
+		}
+		if hasGS {
+			genSummary = gs
+			if hasNonStringZonePredEarly {
+				surviving := tasks[:0]
+				for _, task := range tasks {
+					partSum, ok := genSummary.partByRef(task.typedRef.Ref)
+					if ok && partSum.HasIntStats && !columnGenerationPartSummaryMatchesNonStringZone(genSummary, partSum, fieldByName, opts.ZonePredicates) {
+						genSummaryPrunedParts++
+						genSummaryPrunedGran += int64(partSum.Granules)
+						continue
+					}
+					surviving = append(surviving, task)
+				}
+				tasks = surviving
+				if len(tasks) == 0 {
+					return ColumnarBatchScanStats{
+						PartsTotal:     int64(totalParts),
+						PartsPruned:    genSummaryPrunedParts,
+						GranulesPruned: genSummaryPrunedGran,
+					}, nil
+				}
+			}
+		}
+	}
+
 	blockCache := activeColumnBlockCache()
 	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
 	allowHeaderMetaCache := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
@@ -1044,6 +1104,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				cancelFlag.Store(true)
 			})
 		}
+	}
+	if genSummaryPrunedParts > 0 {
+		partsPruned.Store(genSummaryPrunedParts)
+	}
+	if genSummaryPrunedGran > 0 {
+		granulesPruned.Store(genSummaryPrunedGran)
 	}
 
 	var requestedDictReqs map[string]ProjectedDictRequirement
@@ -1372,6 +1438,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			zoneOrderDesc,
 			zoneOrderNullsLast,
 			workers,
+			genSummary,
 		); err != nil {
 			return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, err
 		}
@@ -3418,6 +3485,37 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		if workers > len(tasks) {
 			workers = len(tasks)
 		}
+		var (
+			scanPrefetcher       *columnPartLookaheadPrefetcher
+			scanPrefetchSeedOnce sync.Once
+		)
+		if len(tasks) > 1 &&
+			readIntegrity == ColumnAssetReadIntegrityCachedVerify &&
+			!columnProjectedScanForceReadAtFallback.Load() &&
+			!(opts.IncludeDocIDs && hasSortKey) &&
+			!hasAlwaysEmptyZonePred {
+			taskRefs := make([]ColumnAssetRef, len(tasks))
+			for i := range tasks {
+				taskRefs[i] = tasks[i].typedRef.Ref
+			}
+			prefetchCols := resolvedNames
+			if hasAnyPreFilter {
+				prefetchCols = preNames
+			}
+			enableStage2 := opts.TopKBound == nil &&
+				(!hasNonStringZonePred || genSummary != nil) &&
+				!hasStringZonePred &&
+				opts.PartDictFilter == nil
+			scanPrefetcher = newColumnPartLookaheadPrefetcher(
+				taskRefs,
+				workers,
+				prefetchCols,
+				len(dictModes) > 0,
+				enableStage2,
+				cleanRootDir,
+				allowHeaderMetaCache,
+			)
+		}
 		for w := 0; w < workers; w++ {
 			var initialWS *projectedWorkerState
 			if w == 0 && seedWS != nil {
@@ -3437,6 +3535,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				defer releaseWorkerState(ws)
 
+				if scanPrefetcher != nil {
+					scanPrefetchSeedOnce.Do(func() {
+						scanPrefetcher.seedInitial(&ws.rc)
+					})
+				}
+
 				for {
 					if cancelFlag.Load() || ctx.Err() != nil {
 						if ctx.Err() != nil {
@@ -3448,7 +3552,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					if idx >= len(tasks) {
 						return
 					}
-					if !processTask(workerID, ws, tasks[idx]) {
+					if scanPrefetcher != nil {
+						scanPrefetcher.onTaskStart(idx, &ws.rc)
+					}
+					ok := processTask(workerID, ws, tasks[idx])
+					if scanPrefetcher != nil {
+						scanPrefetcher.onTaskDone(idx)
+					}
+					if !ok {
 						return
 					}
 				}
@@ -4482,22 +4593,28 @@ func populateAndOrderProjectedPartTasksByZone(
 	desc bool,
 	nullsLast bool,
 	workers int,
+	genSummary *ColumnGenerationSummary,
 ) error {
 	var (
 		warmRC    columnPhysicalAssetReadCache
 		hasWarmRC bool
 	)
-	if headerCacheable && !isString {
-		if rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity); rcErr == nil {
-			rc.returnViews = true
-			warmRC = rc
-			hasWarmRC = true
-			defer func() { _ = warmRC.close() }()
-		}
-	}
 	var coldIndices []int
 	for i := range tasks {
+		if !isString && genSummary != nil {
+			if partSum, ok := genSummary.partByRef(tasks[i].typedRef.Ref); ok && applyPartTaskZoneSummaryFromGenSummary(&tasks[i], genSummary, partSum, colName) {
+				continue
+			}
+		}
 		if headerCacheable {
+			if !isString && !hasWarmRC {
+				if rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity); rcErr == nil {
+					rc.returnViews = true
+					warmRC = rc
+					hasWarmRC = true
+					defer func() { _ = warmRC.close() }()
+				}
+			}
 			if isString {
 				if nullable {
 					if key, ok := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, tasks[i].typedRef.Ref); ok {

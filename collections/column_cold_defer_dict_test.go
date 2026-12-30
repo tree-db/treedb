@@ -839,18 +839,25 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		}
 		afterBytes := columnAssetSectionChecksumBytes.Load()
 
-		if len(events) != len(cols) {
-			t.Fatalf("expected %d upfront madvise calls, got %d: %+v", len(cols), len(events), events)
+		if len(events) == 0 || len(events) > len(cols) {
+			t.Fatalf("expected 1..%d upfront coalesced madvise calls, got %d: %+v", len(cols), len(events), events)
 		}
 		var wantSum int64
-		for i, name := range cols {
+		for _, name := range cols {
 			sec := lc.Columns[name].Section
 			wantSum += int64(sec.Length)
-			if events[i].off != int64(sec.Offset) || events[i].length != int64(sec.Length) {
-				t.Fatalf("event %d (%s): got (%d,%d) want (%d,%d)", i, name, events[i].off, events[i].length, sec.Offset, sec.Length)
+			covered := false
+			for _, ev := range events {
+				if ev.checksumBytes != beforeBytes {
+					t.Fatalf("madvise issued AFTER CRC32 started (checksumBytes=%d want %d)", ev.checksumBytes, beforeBytes)
+				}
+				if ev.off <= int64(sec.Offset) && ev.off+ev.length >= int64(sec.Offset+sec.Length) {
+					covered = true
+					break
+				}
 			}
-			if events[i].checksumBytes != beforeBytes {
-				t.Fatalf("event %d (%s): madvise issued AFTER CRC32 started (checksumBytes=%d want %d)", i, name, events[i].checksumBytes, beforeBytes)
+			if !covered {
+				t.Fatalf("section %s [%d:%d] not covered by coalesced upfront madvise events=%+v", name, sec.Offset, sec.Offset+sec.Length, events)
 			}
 		}
 		if afterBytes-beforeBytes != wantSum {
@@ -917,9 +924,9 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 		if err := verifyColumnPartDictionaryModesIfCompact(&rc, ref, pview, img, nil, lc, modes); err != nil {
 			t.Fatalf("verifyColumnPartDictionaryModesIfCompact: %v", err)
 		}
-		// Expect metadata dict + d0 + d1 + d2 = 4 upfront madvise calls, all before any CRC32!
-		if len(events) != 4 {
-			t.Fatalf("expected 4 upfront dict madvise calls (meta + d0,d1,d2), got %d: %+v", len(events), events)
+		// Expect coalesced upfront dict madvise call(s) covering meta + d0,d1,d2 before any CRC32!
+		if len(events) == 0 || len(events) > 4 {
+			t.Fatalf("expected 1..4 upfront coalesced dict madvise calls (meta + d0,d1,d2), got %d: %+v", len(events), events)
 		}
 		for i, ev := range events {
 			if ev.checksumBytes != beforeBytes {
@@ -1012,20 +1019,24 @@ func TestVerifyColumnPartSections_TwoPassMadviseWillNeedAndCorruption(t *testing
 			t.Fatalf("scan: %v", err)
 		}
 
-		// Both heavy_str and aux_str data sections must have been advised in the same
-		// 2-pass verifyPayloadData batch (identical checksumBytes snapshot at advise time!).
+		// Both heavy_str and aux_str data sections must have been covered upfront in the same
+		// 2-pass verifyPayloadData batch (either as coalesced run or separate runs with identical checksumBytes!).
+		heavyStart := partRef.Offset + int64(heavyDataSec.Offset)
+		heavyEnd := heavyStart + int64(heavyDataSec.Length)
+		auxStart := partRef.Offset + int64(auxDataSec.Offset)
+		auxEnd := auxStart + int64(auxDataSec.Length)
 		var heavyEv, auxEv *madviseEvent
 		for i := range events {
 			ev := &events[i]
-			if ev.off == partRef.Offset+int64(heavyDataSec.Offset) && ev.length == int64(heavyDataSec.Length) {
+			if ev.off <= heavyStart && ev.off+ev.length >= heavyEnd {
 				heavyEv = ev
 			}
-			if ev.off == partRef.Offset+int64(auxDataSec.Offset) && ev.length == int64(auxDataSec.Length) {
+			if ev.off <= auxStart && ev.off+ev.length >= auxEnd {
 				auxEv = ev
 			}
 		}
 		if heavyEv == nil || auxEv == nil {
-			t.Fatalf("expected upfront madvise events for both heavy_str and aux_str data sections, got events=%+v", events)
+			t.Fatalf("expected upfront madvise events covering both heavy_str [%d:%d] and aux_str [%d:%d], got events=%+v", heavyStart, heavyEnd, auxStart, auxEnd, events)
 		}
 		if heavyEv.checksumBytes != auxEv.checksumBytes {
 			t.Fatalf("expected heavy_str (%d) and aux_str (%d) data sections advised upfront in the same 2-pass batch before either CRC32 ran", heavyEv.checksumBytes, auxEv.checksumBytes)

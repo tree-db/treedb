@@ -1115,6 +1115,10 @@ func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta,
 		}
 		updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
 	}
+	if cs := updatedMeta.Options.ColumnStore; cs != nil && cs.Enabled && cs.PhysicalMutationParts == 0 && cs.ActiveManifest != nil && cs.ActiveManifest.Generation != 0 && cs.ActiveManifest.Checksum != 0 {
+		c.pendingGenSummaryGen.Store(cs.ActiveManifest.Generation)
+		c.pendingGenSummaryChecksum.Store(cs.ActiveManifest.Checksum)
+	}
 	return buildSystemDeltaIterator(updates)
 }
 

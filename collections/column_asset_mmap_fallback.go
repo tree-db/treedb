@@ -21,4 +21,8 @@ func munmapColumnPhysicalAssetFile(_ []byte) error {
 	return nil
 }
 
+const columnAssetMadvisePrefetchMinBytes int64 = 4 << 10
+
 func madviseColumnAssetWillNeed(_ []byte, _, _ int64) {}
+
+func madviseColumnAssetWillNeedMin(_ []byte, _, _, _ int64) {}

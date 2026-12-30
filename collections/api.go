@@ -589,6 +589,8 @@ type Collection struct {
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
 	manifestRowBoundCache                atomic.Pointer[cachedColumnManifestRowBound]
+	pendingGenSummaryGen                 atomic.Uint64
+	pendingGenSummaryChecksum            atomic.Uint64
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
@@ -27293,6 +27295,7 @@ func (c *Collection) rememberCatalogAtSystemRootWithCommitSeq(systemRoot, commit
 	c.catalogSystemRoot = systemRoot
 	c.catalog = catalog
 	c.catalogMu.Unlock()
+	c.maybeRefreshPendingColumnGenerationSummary(catalog)
 }
 
 func (c *Collection) noteWriteDomainCatalog(systemRoot uint64, catalog *collectionCatalog) {

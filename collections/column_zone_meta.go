@@ -634,6 +634,24 @@ func (c *Collection) queryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{Values: out}, nil
 	}
 
+	// Wave B1b: When a verified compact generation-level zone & stats summary
+	// covers all live immutable parts (insert-only, no RLS, no string dict
+	// aggregates), answer directly from the single <100 KB summary with 0 .tca
+	// part opens or reads. Fail closed if the sidecar is present and corrupted.
+	if !rlsTenantFilter && len(stringCols) == 0 {
+		genSummary, hasGenSummary, genSummaryErr := loadColumnGenerationSummaryForView(view)
+		if genSummaryErr != nil {
+			return ColumnMetadataAggResult{}, genSummaryErr
+		}
+		if hasGenSummary {
+			taskRefs := make([]ColumnAssetRef, len(tasks))
+			for i := range tasks {
+				taskRefs[i] = tasks[i].typedRef.Ref
+			}
+			return evaluateMetadataAggregatesFromGenerationSummary(genSummary, taskRefs, specs, resolvedCols)
+		}
+	}
+
 	type aggAcc struct {
 		count  int64
 		sumBig *big.Int
@@ -681,7 +699,28 @@ func (c *Collection) queryColumnMetadataAggregates(
 		cancelFlag       atomic.Bool
 		sawMixed         atomic.Bool
 		sawInvalidBounds atomic.Bool
+		prefetchSeedOnce sync.Once
 	)
+	var metaPrefetcher *columnPartLookaheadPrefetcher
+	if len(tasks) > 1 {
+		metaTaskRefs := make([]ColumnAssetRef, len(tasks))
+		for i := range tasks {
+			metaTaskRefs[i] = tasks[i].typedRef.Ref
+		}
+		cleanMetaRoot := ""
+		if view.ColumnAssetRootDir != "" {
+			cleanMetaRoot = filepath.Clean(view.ColumnAssetRootDir)
+		}
+		metaPrefetcher = newColumnPartLookaheadPrefetcher(
+			metaTaskRefs,
+			workers,
+			nil,
+			len(stringCols) > 0,
+			false,
+			cleanMetaRoot,
+			view.ColumnAssetRootDir != "",
+		)
+	}
 	setErr := func(e error) {
 		if e != nil {
 			errOnce.Do(func() {
@@ -700,6 +739,12 @@ func (c *Collection) queryColumnMetadataAggregates(
 		rc.returnViews = true
 		defer func() { _ = rc.close() }()
 
+		if metaPrefetcher != nil {
+			prefetchSeedOnce.Do(func() {
+				metaPrefetcher.seedInitial(&rc)
+			})
+		}
+
 		var ws columnMetaWorkerScratch
 		defer ws.close()
 
@@ -717,7 +762,18 @@ func (c *Collection) queryColumnMetadataAggregates(
 			missedVals = make([]columnMetaStringMinMax, len(stringCols))
 		}
 
+		prevTaskIdx := -1
+		defer func() {
+			if metaPrefetcher != nil && prevTaskIdx >= 0 {
+				metaPrefetcher.onTaskDone(prevTaskIdx)
+			}
+		}()
+
 		for {
+			if metaPrefetcher != nil && prevTaskIdx >= 0 {
+				metaPrefetcher.onTaskDone(prevTaskIdx)
+				prevTaskIdx = -1
+			}
 			if cancelFlag.Load() || ctx.Err() != nil {
 				if ctx.Err() != nil {
 					setErr(ctx.Err())
@@ -727,6 +783,10 @@ func (c *Collection) queryColumnMetadataAggregates(
 			taskIdx := int(nextTask.Add(1) - 1)
 			if taskIdx >= len(tasks) {
 				break
+			}
+			prevTaskIdx = taskIdx
+			if metaPrefetcher != nil {
+				metaPrefetcher.onTaskStart(taskIdx, &rc)
 			}
 			ref := tasks[taskIdx].typedRef.Ref
 			partCacheable := cacheable && ref.Checksum != 0 && ref.Length > 0
@@ -4317,31 +4377,56 @@ func verifyColumnPartSectionChecksumsBatch(
 		advised = make([]bool, len(unverified))
 	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
-		var advisedBytes int64
-		for ui, idx := range unverified {
+		var rawRangesStack [16]columnAssetByteRange
+		rawRanges := rawRangesStack[:0]
+		for _, idx := range unverified {
 			sec := pending[idx].sec
-			dup := false
-			for prev := 0; prev < ui; prev++ {
-				if !advised[prev] {
+			if sec.Length <= 0 {
+				continue
+			}
+			rawRanges = append(rawRanges, columnAssetByteRange{
+				off:    ref.Offset + int64(sec.Offset),
+				length: int64(sec.Length),
+			})
+		}
+		var coalescedStack [16]columnAssetByteRange
+		coalesced := coalesceColumnAssetMadviseRanges(
+			rawRanges,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			columnAssetBatchMadviseMaxBytes,
+			coalescedStack[:0],
+		)
+		for _, r := range coalesced {
+			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
+		}
+		if len(coalesced) > 0 {
+			for ui, idx := range unverified {
+				sec := pending[idx].sec
+				if sec.Length <= 0 {
+					advised[ui] = true
 					continue
 				}
-				prevSec := pending[unverified[prev]].sec
-				if prevSec.Offset == sec.Offset && prevSec.Length == sec.Length {
-					dup = true
-					break
+				sStart := ref.Offset + int64(sec.Offset)
+				sEnd := sStart + int64(sec.Length)
+				// Check whether all bytes of [sStart, sEnd) are covered by the
+				// sorted coalesced runs (a large section may span multiple <= 2 MiB runs).
+				covered := sStart
+				for _, r := range coalesced {
+					rEnd := r.off + r.length
+					if rEnd <= covered {
+						continue
+					}
+					if r.off > covered {
+						break
+					}
+					covered = rEnd
+					if covered >= sEnd {
+						advised[ui] = true
+						break
+					}
 				}
 			}
-			if dup {
-				advised[ui] = true
-				continue
-			}
-			secLen := int64(sec.Length)
-			if advisedBytes > 0 && advisedBytes+secLen > columnAssetBatchMadviseMaxBytes {
-				continue
-			}
-			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(sec.Offset), secLen)
-			advised[ui] = true
-			advisedBytes += secLen
 		}
 	}
 	for ui, idx := range unverified {
@@ -4861,18 +4946,28 @@ func verifyColumnPartBlockChecksumsBatch(
 		}
 	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
-		var advisedBytes int64
+		var rawRangesStack [32]columnAssetByteRange
+		rawRanges := rawRangesStack[:0]
 		for i := range pending {
 			p := pending[i]
-			if p.length == 0 {
+			if p.length <= 0 {
 				continue
 			}
-			blkLen := int64(p.length)
-			if advisedBytes > 0 && advisedBytes+blkLen > columnAssetBatchMadviseMaxBytes {
-				continue
-			}
-			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(p.offset), blkLen)
-			advisedBytes += blkLen
+			rawRanges = append(rawRanges, columnAssetByteRange{
+				off:    ref.Offset + int64(p.offset),
+				length: int64(p.length),
+			})
+		}
+		var coalescedStack [32]columnAssetByteRange
+		coalesced := coalesceColumnAssetMadviseRanges(
+			rawRanges,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			columnAssetBatchMadviseMaxBytes,
+			coalescedStack[:0],
+		)
+		for _, r := range coalesced {
+			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
 		}
 	}
 	for i := range pending {

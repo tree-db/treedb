@@ -47,9 +47,17 @@ func mmapColumnPhysicalAssetFilePrefix(file *os.File, size int64) ([]byte, error
 }
 
 const columnAssetMadviseWillNeedMinBytes int64 = 64 << 10
+const columnAssetMadvisePrefetchMinBytes int64 = 4 << 10
 
 func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (start, alignedEnd int64, ok bool) {
-	if mappedLen <= 0 || length < columnAssetMadviseWillNeedMinBytes || off < 0 || off >= mappedLen {
+	return columnAssetMadviseWillNeedRangeWithMin(mappedLen, off, length, pageSize, columnAssetMadviseWillNeedMinBytes)
+}
+
+func columnAssetMadviseWillNeedRangeWithMin(mappedLen, off, length, pageSize, minBytes int64) (start, alignedEnd int64, ok bool) {
+	if minBytes < 1 {
+		minBytes = 1
+	}
+	if mappedLen <= 0 || length < minBytes || off < 0 || off >= mappedLen {
 		return 0, 0, false
 	}
 	end := off + length
@@ -75,7 +83,11 @@ func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (st
 }
 
 func madviseColumnAssetWillNeed(mapped []byte, off, length int64) {
-	start, alignedEnd, ok := columnAssetMadviseWillNeedRange(int64(len(mapped)), off, length, int64(os.Getpagesize()))
+	madviseColumnAssetWillNeedMin(mapped, off, length, columnAssetMadviseWillNeedMinBytes)
+}
+
+func madviseColumnAssetWillNeedMin(mapped []byte, off, length, minBytes int64) {
+	start, alignedEnd, ok := columnAssetMadviseWillNeedRangeWithMin(int64(len(mapped)), off, length, int64(os.Getpagesize()), minBytes)
 	if !ok {
 		return
 	}

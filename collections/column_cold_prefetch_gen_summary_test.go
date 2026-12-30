@@ -1,0 +1,994 @@
+package collections
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/internal/typedcolumn"
+)
+
+func resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir string) {
+	resetAllColdColumnCachesForRoot(rootDir)
+	globalColumnGenerationSummaryCache.invalidateRoot(rootDir)
+}
+
+func TestCoalesceColumnAssetMadviseRanges(t *testing.T) {
+	t.Run("CoalesceSmallGapsAndKeepLargeGapsSeparate", func(t *testing.T) {
+		in := []columnAssetByteRange{
+			{off: 300 << 10, length: 40 << 10}, // [300K, 340K)
+			{off: 10 << 10, length: 50 << 10},  // [10K, 60K)
+			{off: 100 << 10, length: 40 << 10}, // [100K, 140K) gap=40K <= 64K -> merges with [10K, 60K)
+			{off: 140 << 10, length: 20 << 10}, // [140K, 160K) adjacent -> merges
+			{off: 20 << 10, length: 10 << 10},  // duplicate/contained -> absorbed
+			{off: -5, length: 100},             // invalid -> dropped
+			{off: 500, length: 0},              // empty -> dropped
+		}
+		got := coalesceColumnAssetMadviseRanges(
+			in,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			columnAssetBatchMadviseMaxBytes,
+			nil,
+		)
+		// [10K, 160K) and [300K, 340K) are separated by 140K > 64K -> 2 runs.
+		if len(got) != 2 {
+			t.Fatalf("got %d runs (%+v), want 2", len(got), got)
+		}
+		if got[0].off != 10<<10 || got[0].length != 150<<10 {
+			t.Fatalf("run[0]=%+v want off=%d len=%d", got[0], 10<<10, 150<<10)
+		}
+		if got[1].off != 300<<10 || got[1].length != 40<<10 {
+			t.Fatalf("run[1]=%+v want off=%d len=%d", got[1], 300<<10, 40<<10)
+		}
+	})
+
+	t.Run("SplitLargeRunsAt2MiBAndRespectStrictBudget", func(t *testing.T) {
+		in := []columnAssetByteRange{
+			{off: 0, length: 5 << 20},                  // 5 MiB contiguous
+			{off: (5 << 20) + 32<<10, length: 1 << 20}, // merges across 32 KiB gap -> 6 MiB + 32 KiB
+		}
+		got := coalesceColumnAssetMadviseRanges(
+			in,
+			columnAssetMadviseCoalesceGapBytes,
+			columnAssetMadviseCoalesceMaxRunBytes,
+			5<<20, // strict 5 MiB total cap
+			nil,
+		)
+		if len(got) != 3 {
+			t.Fatalf("got %d runs (%+v), want 3 (2 MiB + 2 MiB + 1 MiB)", len(got), got)
+		}
+		var total int64
+		for i, r := range got {
+			if r.length <= 0 || r.length > columnAssetMadviseCoalesceMaxRunBytes {
+				t.Fatalf("run[%d]=%+v violates maxRun=%d", i, r, columnAssetMadviseCoalesceMaxRunBytes)
+			}
+			total += r.length
+		}
+		if total != 5<<20 {
+			t.Fatalf("total advised bytes=%d want strict budget %d", total, 5<<20)
+		}
+	})
+}
+
+func TestColumnLookaheadPrefetchBudgetScalingAndSlidingWindow(t *testing.T) {
+	t.Run("BudgetScalesWithHostAndBlockCacheMemory", func(t *testing.T) {
+		// 2 GiB small host (e.g. t3a.small): tight window & <= 8 MiB in-flight.
+		small := resolveColumnLookaheadPrefetchBudget(2<<30, 0, 16, 64)
+		if small.windowParts != 2 || small.maxInFlightBytes != 8<<20 {
+			t.Fatalf("2 GiB budget=%+v want windowParts=2 maxInFlight=8MiB", small)
+		}
+		// 4 GiB medium host (e.g. c6a.large): <= 4 parts & <= 16 MiB in-flight.
+		med := resolveColumnLookaheadPrefetchBudget(4<<30, 0, 16, 64)
+		if med.windowParts != 4 || med.maxInFlightBytes != 16<<20 {
+			t.Fatalf("4 GiB budget=%+v want windowParts=4 maxInFlight=16MiB", med)
+		}
+		// 16 GiB host: <= 6 parts & <= 32 MiB in-flight.
+		mid := resolveColumnLookaheadPrefetchBudget(16<<30, 0, 16, 64)
+		if mid.windowParts != 6 || mid.maxInFlightBytes != 32<<20 {
+			t.Fatalf("16 GiB budget=%+v want windowParts=6 maxInFlight=32MiB", mid)
+		}
+		// 192 GiB large host: <= 8 parts & <= 64 MiB in-flight.
+		big := resolveColumnLookaheadPrefetchBudget(192<<30, 0, 48, 64)
+		if big.windowParts != 8 || big.maxInFlightBytes != 64<<20 {
+			t.Fatalf("192 GiB budget=%+v want windowParts=8 maxInFlight=64MiB", big)
+		}
+		// Explicit tight block-cache budget (12 MiB) caps maxInFlight to 6 MiB.
+		capped := resolveColumnLookaheadPrefetchBudget(192<<30, 12<<20, 48, 64)
+		if capped.maxInFlightBytes != 6<<20 {
+			t.Fatalf("block-cache-capped budget=%+v want maxInFlight=6MiB", capped)
+		}
+	})
+
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap lookahead requires unix platform")
+	}
+
+	ctx := context.Background()
+	col, d, cleanup := buildColdRangeIOWideCollection(t, 6, 1024, 9)
+	defer cleanup()
+	rootDir := d.ColumnAssetRootDir()
+
+	// Exercise both small-RAM (2 GiB) and large-RAM (64 GiB) tiers end-to-end.
+	for _, tc := range []struct {
+		name    string
+		mem     int64
+		workers int
+	}{
+		{name: "small_2GiB_1w", mem: 2 << 30, workers: 1},
+		{name: "large_64GiB_4w", mem: 64 << 30, workers: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prevOverride := columnLookaheadHostMemOverride.Swap(tc.mem)
+			defer columnLookaheadHostMemOverride.Store(prevOverride)
+
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+
+			var mu sync.Mutex
+			var madviseCount int
+			var maxSingleRun int64
+			fn := func(_ []byte, _ int64, length int64) {
+				mu.Lock()
+				madviseCount++
+				if length > maxSingleRun {
+					maxSingleRun = length
+				}
+				mu.Unlock()
+			}
+			columnAssetMadviseWillNeedHook.Store(&fn)
+			defer columnAssetMadviseWillNeedHook.Store(nil)
+
+			var rowSum int64
+			var sumMu sync.Mutex
+			stats, err := col.ScanProjectedColumnsParallel(ctx, []string{"event_time", "wide_000", "wide_003"}, ColumnarBatchScanOptions{
+				Workers:          tc.workers,
+				ZeroCopyGranules: true,
+			}, func(_ int, batch *ProjectedColumnBatch) error {
+				var local int64
+				for _, v := range batch.Columns[0].Int64s {
+					local += v
+				}
+				sumMu.Lock()
+				rowSum += local
+				sumMu.Unlock()
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+			}
+			if stats.RowsScanned != 6*1024 || stats.PartsScanned != 6 {
+				t.Fatalf("unexpected stats=%+v", stats)
+			}
+			if madviseCount == 0 {
+				t.Fatalf("expected lookahead + coalesced MADV_WILLNEED calls > 0")
+			}
+			if maxSingleRun > columnAssetMadviseCoalesceMaxRunBytes {
+				t.Fatalf("madvise run=%d exceeded 2 MiB coalescing cap", maxSingleRun)
+			}
+
+			// Verify cold QueryColumnMetadataAggregates fallback also works cleanly with lookahead.
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+			agg, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+				{Op: ColumnMetadataAggCountStar},
+				{Op: ColumnMetadataAggSum, Column: "event_time"},
+			})
+			if err != nil {
+				t.Fatalf("QueryColumnMetadataAggregates: %v", err)
+			}
+			if !agg.Values[0].HasValue || agg.Values[0].Int64 != 6*1024 {
+				t.Fatalf("COUNT(*)=%+v want %d", agg.Values[0], 6*1024)
+			}
+			if !agg.Values[1].HasValue || agg.Values[1].Int64 != rowSum {
+				t.Fatalf("SUM(event_time)=%+v want %d", agg.Values[1], rowSum)
+			}
+		})
+	}
+
+	// Verify lookahead NEVER weakens fail-closed corruption detection on a later part.
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	targetRef := view.TypedColumnPartRefs[len(view.TypedColumnPartRefs)-1].Ref
+	closeView()
+
+	rawPart, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir, targetRef, nil, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("read target part: %v", err)
+	}
+	img, err := typedcolumn.ParseColumnPartImage(rawPart)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+	colSec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "wide_000")
+	if !ok || colSec.Length == 0 {
+		t.Fatalf("missing wide_000 section")
+	}
+	restoreCorrupt := flipSegmentByteAt(t, rootDir, targetRef, colSec.Offset+colSec.Length/2)
+	defer restoreCorrupt()
+
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"event_time", "wide_000"}, ColumnarBatchScanOptions{
+		Workers:          2,
+		ZeroCopyGranules: true,
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("expected fail-closed checksum error on corrupt later part under lookahead, got err=%v", err)
+	}
+}
+
+func TestColumnGenerationSummary_RoundTripAndFailClosedCorruption(t *testing.T) {
+	orig := &ColumnGenerationSummary{
+		ManifestGeneration:     42,
+		ActiveManifestChecksum: 0xdeadbeefcafebabe,
+		SchemaHash:             0x123456789abcdef0,
+		ColNames:               []string{"a_metric", "b_signed", "c_huge"},
+		Parts: []ColumnGenerationPartSummary{
+			{
+				Ref: ColumnAssetRef{
+					Generation: 10,
+					PartID:     2,
+					FileID:     7,
+					Offset:     4096,
+					Length:     123456,
+					Checksum:   0xaabbccdd,
+				},
+				Rows:             1000,
+				Granules:         2,
+				HasIntStats:      true,
+				HasSortKeyBounds: true,
+				SortKeyMin:       -500,
+				SortKeyMax:       999999,
+				intColIndices:    []uint32{0, 1, 2},
+				intColStats: []ColumnGenerationInt64ColumnStats{
+					{
+						Count:        1000,
+						ValueCount:   1000,
+						HasMinMax:    true,
+						Min:          0,
+						Max:          500,
+						SumValid:     true,
+						Sum:          250000,
+						HasZeroCount: true,
+						ZeroCount:    123,
+					},
+					{
+						Count:        1000,
+						NullCount:    50,
+						DefaultCount: 10,
+						ValueCount:   940,
+						HasMinMax:    true,
+						Min:          -9999,
+						Max:          8888,
+						SumValid:     true,
+						Sum:          -42,
+						HasZeroCount: true,
+						ZeroCount:    7,
+					},
+					{
+						Count:      1000,
+						ValueCount: 1000,
+						HasMinMax:  true,
+						Min:        math.MaxInt64 - 10,
+						Max:        math.MaxInt64,
+						SumValid:   false,
+						HasSum128:  true,
+						Sum128Lo:   0x1122334455667788,
+						Sum128Hi:   17,
+					},
+				},
+			},
+			{
+				Ref: ColumnAssetRef{
+					Generation: 11,
+					PartID:     2,
+					FileID:     8,
+					Offset:     0,
+					Length:     65536,
+					Checksum:   0x11223344,
+				},
+				Rows:        250,
+				Granules:    1,
+				HasIntStats: false,
+			},
+		},
+	}
+	orig.PartsDigest = columnGenerationSummaryPartsDigestFromSummary(orig.Parts)
+	orig.buildIndexes()
+
+	encoded, err := encodeColumnGenerationSummary(orig)
+	if err != nil {
+		t.Fatalf("encodeColumnGenerationSummary: %v", err)
+	}
+	decoded, err := decodeColumnGenerationSummary(encoded)
+	if err != nil {
+		t.Fatalf("decodeColumnGenerationSummary: %v", err)
+	}
+	if decoded.ManifestGeneration != orig.ManifestGeneration ||
+		decoded.ActiveManifestChecksum != orig.ActiveManifestChecksum ||
+		decoded.SchemaHash != orig.SchemaHash ||
+		decoded.PartsDigest != orig.PartsDigest ||
+		len(decoded.Parts) != len(orig.Parts) ||
+		len(decoded.ColNames) != len(orig.ColNames) {
+		t.Fatalf("header mismatch: got %+v want %+v", decoded, orig)
+	}
+	p0, ok := decoded.partByRef(orig.Parts[0].Ref)
+	if !ok {
+		t.Fatalf("missing part 0 after round-trip")
+	}
+	if !p0.HasSortKeyBounds || p0.SortKeyMin != -500 || p0.SortKeyMax != 999999 || p0.Granules != 2 {
+		t.Fatalf("part 0 sort-key/granule mismatch: %+v", p0)
+	}
+	st0, ok := decoded.int64Column(p0, "a_metric")
+	if !ok || st0 != orig.Parts[0].intColStats[0] {
+		t.Fatalf("a_metric stats mismatch: got %+v want %+v", st0, orig.Parts[0].intColStats[0])
+	}
+	st1, ok := decoded.int64Column(p0, "b_signed")
+	if !ok || st1 != orig.Parts[0].intColStats[1] {
+		t.Fatalf("b_signed stats mismatch: got %+v want %+v", st1, orig.Parts[0].intColStats[1])
+	}
+	st2, ok := decoded.int64Column(p0, "c_huge")
+	if !ok || st2 != orig.Parts[0].intColStats[2] {
+		t.Fatalf("c_huge stats mismatch: got %+v want %+v", st2, orig.Parts[0].intColStats[2])
+	}
+
+	// Corruption cases MUST fail closed.
+	t.Run("TruncatedHeader", func(t *testing.T) {
+		if _, err := decodeColumnGenerationSummary(encoded[:columnGenerationSummaryHeaderBytes-1]); err == nil {
+			t.Fatalf("expected error on truncated header")
+		}
+	})
+	t.Run("BadMagic", func(t *testing.T) {
+		bad := append([]byte(nil), encoded...)
+		bad[0] ^= 0xff
+		if _, err := decodeColumnGenerationSummary(bad); err == nil {
+			t.Fatalf("expected error on bad magic")
+		}
+	})
+	t.Run("FlippedHeaderByte", func(t *testing.T) {
+		bad := append([]byte(nil), encoded...)
+		bad[12] ^= 0x01
+		if _, err := decodeColumnGenerationSummary(bad); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("expected header checksum error, got %v", err)
+		}
+	})
+	t.Run("FlippedPayloadByte", func(t *testing.T) {
+		bad := append([]byte(nil), encoded...)
+		bad[columnGenerationSummaryHeaderBytes+len(bad[columnGenerationSummaryHeaderBytes:])/2] ^= 0x80
+		if _, err := decodeColumnGenerationSummary(bad); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("expected payload checksum error, got %v", err)
+		}
+	})
+	t.Run("TrailingBytes", func(t *testing.T) {
+		bad := append(append([]byte(nil), encoded...), 0x00)
+		if _, err := decodeColumnGenerationSummary(bad); err == nil {
+			t.Fatalf("expected error on trailing bytes")
+		}
+	})
+}
+
+func TestColumnGenerationSummary_ColdMetadataAggregatesZeroPartOpens(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	cols := []ColumnStoreColumn{
+		{Name: "user_id", Path: "user_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "event_time", Path: "event_time", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "adv_engine_id", Path: "adv_engine_id", ValueType: ColumnStoreValueInt16, Owner: TypedStorageOwnerColumnPart},
+		{Name: "metric", Path: "metric", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "nullable_val", Path: "nullable_val", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "tenant", Path: "tenant", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+
+	openCol := func() (*Collection, func()) {
+		d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		col, err := mgr.OpenCollection("gen_summary_meta")
+		if err != nil {
+			_ = cleanupErr()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		return col, func() {
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+			_ = cleanupErr()
+		}
+	}
+
+	// 1. Create collection, insert 6 batches, and compact (auto-persists gen_summary_v1.tcs).
+	var wantCount, wantNZ, wantZero, wantMetricSum int64
+	wantMinTime := int64(math.MaxInt64)
+	wantMaxTime := int64(math.MinInt64)
+	var rootDir, assetNamespace string
+	{
+		d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat:      DocumentFormatJSON,
+			Columns:             cols,
+			SortKey:             []ColumnSortKey{{Column: "user_id"}},
+			RetainedPayload:     ColumnRetainedPayloadNone,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			_ = cleanupErr()
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "gen_summary_meta", Options: colOpts}); err != nil {
+			_ = cleanupErr()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("gen_summary_meta")
+		if err != nil {
+			_ = cleanupErr()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		for p := 0; p < 6; p++ {
+			const n = 300
+			ids := make([][]byte, n)
+			docs := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				uid := int64(p*10000 + i)
+				et := int64(1_700_000_000 + p*100_000 + i*7)
+				adv := int16(0)
+				if i%4 == 0 {
+					adv = int16((p + i) % 19)
+				}
+				if adv == 0 {
+					wantZero++
+				} else {
+					wantNZ++
+				}
+				m := int64(p*100 - i)
+				wantCount++
+				wantMetricSum += m
+				if et < wantMinTime {
+					wantMinTime = et
+				}
+				if et > wantMaxTime {
+					wantMaxTime = et
+				}
+				row := map[string]any{
+					"user_id":       uid,
+					"event_time":    et,
+					"adv_engine_id": adv,
+					"metric":        m,
+					"tenant":        fmt.Sprintf("t%d", p%2),
+				}
+				if i%3 != 0 {
+					row["nullable_val"] = int64(i)
+				}
+				raw, err := json.Marshal(row)
+				if err != nil {
+					t.Fatalf("json.Marshal: %v", err)
+				}
+				ids[i] = []byte(fmt.Sprintf("p%d_r%04d", p, i))
+				docs[i] = raw
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %d: %v", p, err)
+			}
+		}
+		if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			TargetMergedPartRows: 450,
+		}); err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		rootDir = view.ColumnAssetRootDir
+		assetNamespace = view.AssetNamespace
+		closeView()
+
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+		if err := cleanupErr(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+
+	// Verify gen_summary_v1.tcs was automatically persisted by ColumnStoreCompact and is compact (< 100 KB).
+	summaryPath, ns, err := columnGenerationSummaryFilePath(rootDir, assetNamespace)
+	if err != nil {
+		t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+	}
+	summaryInfo, err := os.Stat(summaryPath)
+	if err != nil {
+		t.Fatalf("expected gen_summary_v1.tcs after ColumnStoreCompact: %v", err)
+	}
+	if summaryInfo.Size() <= 0 || summaryInfo.Size() >= 100<<10 {
+		t.Fatalf("unexpected gen_summary_v1.tcs size=%d", summaryInfo.Size())
+	}
+
+	specs := []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggCount, Column: "metric"},
+		{Op: ColumnMetadataAggCountNonZero, Column: "adv_engine_id"},
+		{Op: ColumnMetadataAggCountZero, Column: "adv_engine_id"},
+		{Op: ColumnMetadataAggSum, Column: "metric"},
+		{Op: ColumnMetadataAggSumAddConst, Column: "metric", Const: 10},
+		{Op: ColumnMetadataAggSumSubConst, Column: "metric", Const: 5},
+		{Op: ColumnMetadataAggSumMulConst, Column: "metric", Const: 3},
+		{Op: ColumnMetadataAggAvg, Column: "metric"},
+		{Op: ColumnMetadataAggMin, Column: "event_time"},
+		{Op: ColumnMetadataAggMax, Column: "event_time"},
+	}
+
+	// 2. Reopen COLD and temporarily move ALL .tca segment files out of segments/
+	// to physically prove QueryColumnMetadataAggregates performs 0 .tca opens/reads!
+	col, cleanupReopen := openCol()
+	defer cleanupReopen()
+
+	hiddenDir := filepath.Join(t.TempDir(), "hidden_segments")
+	if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll hiddenDir: %v", err)
+	}
+	segEntries, err := os.ReadDir(ns.SegmentDir)
+	if err != nil {
+		t.Fatalf("ReadDir segments: %v", err)
+	}
+	var movedFiles []string
+	restoreSegments := func() {
+		for _, name := range movedFiles {
+			_ = os.Rename(filepath.Join(hiddenDir, name), filepath.Join(ns.SegmentDir, name))
+		}
+		movedFiles = nil
+	}
+	defer restoreSegments()
+	for _, e := range segEntries {
+		if strings.HasSuffix(e.Name(), ".tca") {
+			if err := os.Rename(filepath.Join(ns.SegmentDir, e.Name()), filepath.Join(hiddenDir, e.Name())); err != nil {
+				t.Fatalf("hide segment %s: %v", e.Name(), err)
+			}
+			movedFiles = append(movedFiles, e.Name())
+		}
+	}
+	if len(movedFiles) == 0 {
+		t.Fatalf("expected at least one .tca segment file")
+	}
+
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	fullBefore := columnAssetFullChecksumBytes.Load()
+	secBefore := columnAssetSectionChecksumBytes.Load()
+
+	resGen, err := col.QueryColumnMetadataAggregates(ctx, specs)
+	if err != nil {
+		t.Fatalf("cold QueryColumnMetadataAggregates via generation summary failed with hidden .tca files: %v", err)
+	}
+	if columnAssetFullChecksumBytes.Load() != fullBefore || columnAssetSectionChecksumBytes.Load() != secBefore {
+		t.Fatalf("expected 0 .tca CRC bytes via generation summary")
+	}
+	if resGen.RowsExamined != wantCount {
+		t.Fatalf("RowsExamined=%d want %d", resGen.RowsExamined, wantCount)
+	}
+
+	// Verify exact values.
+	wantIntVals := map[int]int64{
+		0:  wantCount,
+		1:  wantCount,
+		2:  wantNZ,
+		3:  wantZero,
+		4:  wantMetricSum,
+		5:  wantMetricSum + wantCount*10,
+		6:  wantMetricSum - wantCount*5,
+		7:  wantMetricSum * 3,
+		9:  wantMinTime,
+		10: wantMaxTime,
+	}
+	for idx, want := range wantIntVals {
+		if !resGen.Values[idx].HasValue || resGen.Values[idx].Int64 != want {
+			t.Fatalf("spec[%d]=%+v want %d", idx, resGen.Values[idx], want)
+		}
+	}
+	wantAvg := float64(wantMetricSum) / float64(wantCount)
+	if !resGen.Values[8].HasValue || !resGen.Values[8].IsFloat || math.Abs(resGen.Values[8].Float64-wantAvg) > 1e-9 {
+		t.Fatalf("AVG=%+v want %v", resGen.Values[8], wantAvg)
+	}
+
+	// Nullable int64 column (omits Int64ColumnStats) MUST still return ErrColumnQueryPlanUnsupported.
+	if _, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountNonZero, Column: "nullable_val"}}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("nullable_val err=%v want ErrColumnQueryPlanUnsupported", err)
+	}
+
+	// 3. Restore .tca files, tamper with gen_summary_v1.tcs -> MUST fail closed!
+	restoreSegments()
+	origSummaryBytes, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile summary: %v", err)
+	}
+	tampered := append([]byte(nil), origSummaryBytes...)
+	tampered[len(tampered)-1] ^= 0xff
+	if err := os.WriteFile(summaryPath, tampered, 0o600); err != nil {
+		t.Fatalf("WriteFile tampered summary: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	if _, err := col.QueryColumnMetadataAggregates(ctx, specs); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("expected fail-closed checksum error on tampered gen_summary_v1.tcs, got %v", err)
+	}
+
+	// 4. Remove gen_summary_v1.tcs (simulating legacy generation) -> MUST fall back cleanly with exact parity!
+	if err := os.Remove(summaryPath); err != nil {
+		t.Fatalf("Remove summary: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	resFallback, err := col.QueryColumnMetadataAggregates(ctx, specs)
+	if err != nil {
+		t.Fatalf("legacy fallback QueryColumnMetadataAggregates: %v", err)
+	}
+	if resFallback.RowsExamined != resGen.RowsExamined || len(resFallback.Values) != len(resGen.Values) {
+		t.Fatalf("fallback/summary mismatch: fallback=%+v summary=%+v", resFallback, resGen)
+	}
+	for i := range resGen.Values {
+		if resFallback.Values[i] != resGen.Values[i] {
+			t.Fatalf("spec[%d] mismatch: fallback=%+v summary=%+v", i, resFallback.Values[i], resGen.Values[i])
+		}
+	}
+}
+
+func TestColumnGenerationSummary_ColdProjectedScanIntegerZonePruningZeroPrunedPartOpens(t *testing.T) {
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "user_id", Path: "user_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "event_time", Path: "event_time", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "payload", Path: "payload", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, _, cleanup := openColdV4TestCollection(t, "gen_summary_zone_prune", cols, []ColumnSortKey{{Column: "user_id"}}, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	// Insert 8 parts with strictly disjoint user_id ranges [p*10000 .. p*10000+299].
+	const numParts = 8
+	const rowsPerPart = 300
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			uid := int64(p*10000 + i)
+			row := map[string]any{
+				"user_id":    uid,
+				"event_time": int64(1_700_000_000 + p*10_000 + i),
+				"payload":    uid * 11,
+			}
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ids[i] = []byte(fmt.Sprintf("p%d_r%04d", p, i))
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", p, err)
+		}
+	}
+
+	// Build generation summary explicitly for the 8-part insert-only generation.
+	built, err := col.BuildColumnGenerationSummary(ctx)
+	if err != nil || !built {
+		t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+	}
+
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	rootDir := view.ColumnAssetRootDir
+	assetNamespace := view.AssetNamespace
+	if len(view.TypedColumnPartRefs) != numParts {
+		closeView()
+		t.Fatalf("expected %d parts, got %d", numParts, len(view.TypedColumnPartRefs))
+	}
+	partRefs := make([]ColumnAssetRef, numParts)
+	for i := range view.TypedColumnPartRefs {
+		partRefs[i] = view.TypedColumnPartRefs[i].Ref
+	}
+	closeView()
+
+	summaryPath, ns, err := columnGenerationSummaryFilePath(rootDir, assetNamespace)
+	if err != nil {
+		t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+	}
+
+	// Target row in Part 5: user_id == 50123.
+	const targetPart = 5
+	const targetUID = int64(targetPart*10000 + 123)
+	targetFileID := partRefs[targetPart].FileID
+
+	// Hide every segment file that is NOT targetFileID so any attempt to open,
+	// stat, or mmap a pruned part's segment would immediately fail!
+	hiddenDir := filepath.Join(t.TempDir(), "hidden_pruned_segments")
+	if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var moved []string
+	restoreMoved := func() {
+		for _, name := range moved {
+			_ = os.Rename(filepath.Join(hiddenDir, name), filepath.Join(ns.SegmentDir, name))
+		}
+		moved = nil
+	}
+	defer restoreMoved()
+	seenFile := map[uint32]bool{targetFileID: true}
+	for _, ref := range partRefs {
+		if seenFile[ref.FileID] {
+			continue
+		}
+		seenFile[ref.FileID] = true
+		name := columnAssetSegmentFileName(ref.FileID)
+		if err := os.Rename(filepath.Join(ns.SegmentDir, name), filepath.Join(hiddenDir, name)); err != nil {
+			t.Fatalf("hide pruned segment %s: %v", name, err)
+		}
+		moved = append(moved, name)
+	}
+
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	var matched int64
+	var gotPayload int64
+	stats, err := col.ScanProjectedColumnsParallel(ctx, []string{"user_id", "event_time", "payload"}, ColumnarBatchScanOptions{
+		Workers:           4,
+		ZeroCopyGranules:  true,
+		OrderByZoneColumn: "event_time",
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpEq, IntVal: targetUID},
+		},
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		for i, u := range batch.Columns[0].Int64s {
+			if u == targetUID {
+				matched++
+				gotPayload = batch.Columns[2].Int64s[i]
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel with gen summary failed: %v", err)
+	}
+	if matched != 1 || gotPayload != targetUID*11 {
+		t.Fatalf("matched=%d payload=%d want matched=1 payload=%d", matched, gotPayload, targetUID*11)
+	}
+	if stats.PartsTotal != numParts || stats.PartsPruned != numParts-1 || stats.PartsScanned != 1 {
+		t.Fatalf("unexpected stats=%+v want PartsTotal=%d PartsPruned=%d PartsScanned=1", stats, numParts, numParts-1)
+	}
+
+	// Verify 100%-pruned query (user_id == 999999999) opens 0 parts even when ALL .tca files are hidden!
+	targetSegName := columnAssetSegmentFileName(targetFileID)
+	if err := os.Rename(filepath.Join(ns.SegmentDir, targetSegName), filepath.Join(hiddenDir, targetSegName)); err != nil {
+		t.Fatalf("hide target segment: %v", err)
+	}
+	moved = append(moved, targetSegName)
+
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	emptyStats, err := col.ScanProjectedColumnsParallel(ctx, []string{"user_id"}, ColumnarBatchScanOptions{
+		Workers:          4,
+		ZeroCopyGranules: true,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpEq, IntVal: 999999999},
+		},
+	}, func(_ int, _ *ProjectedColumnBatch) error {
+		t.Fatalf("callback must not be invoked when all parts pruned")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("all-pruned ScanProjectedColumnsParallel: %v", err)
+	}
+	if emptyStats.PartsTotal != numParts || emptyStats.PartsPruned != numParts || emptyStats.PartsScanned != 0 {
+		t.Fatalf("all-pruned stats=%+v want PartsTotal=%d PartsPruned=%d PartsScanned=0", emptyStats, numParts, numParts)
+	}
+
+	// Restore segments and verify surviving-part corruption STILL fails closed!
+	restoreMoved()
+	if i2MmapPoolPlatformSupportsMmap() {
+		rawSurviving, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir, partRefs[targetPart], nil, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			t.Fatalf("read surviving part: %v", err)
+		}
+		imgSurviving, err := typedcolumn.ParseColumnPartImage(rawSurviving)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		paySec, ok := findColumnPartImageColumnSection(imgSurviving, typedcolumn.ColumnPartImageSectionColumnData, "payload")
+		if !ok || paySec.Length == 0 {
+			t.Fatalf("missing payload section")
+		}
+		restoreCorrupt := flipSegmentByteAt(t, rootDir, partRefs[targetPart], paySec.Offset+paySec.Length/2)
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+		_, corruptErr := col.ScanProjectedColumnsParallel(ctx, []string{"user_id", "payload"}, ColumnarBatchScanOptions{
+			Workers:          2,
+			ZeroCopyGranules: true,
+			ZonePredicates: []ColumnZonePredicate{
+				{Column: "user_id", Op: ColumnZoneOpEq, IntVal: targetUID},
+			},
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		restoreCorrupt()
+		if corruptErr == nil || !strings.Contains(corruptErr.Error(), "checksum") {
+			t.Fatalf("surviving-part corruption err=%v want checksum failure", corruptErr)
+		}
+	}
+
+	// Verify tampered gen_summary_v1.tcs fails closed in ScanProjectedColumnsParallel!
+	origBytes, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile summary: %v", err)
+	}
+	tampered := append([]byte(nil), origBytes...)
+	tampered[columnGenerationSummaryHeaderBytes] ^= 0xff
+	if err := os.WriteFile(summaryPath, tampered, 0o600); err != nil {
+		t.Fatalf("WriteFile tampered: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"user_id"}, ColumnarBatchScanOptions{
+		Workers:          2,
+		ZeroCopyGranules: true,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpEq, IntVal: targetUID},
+		},
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("tampered summary in ScanProjectedColumnsParallel err=%v want checksum failure", err)
+	}
+
+	// Restore valid summary; verify ReadIntegrityVerify bypasses summary and checks all parts cleanly.
+	if err := os.WriteFile(summaryPath, origBytes, 0o600); err != nil {
+		t.Fatalf("restore summary: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	var verifyMatched int64
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"user_id"}, ColumnarBatchScanOptions{
+		Workers:       2,
+		ReadIntegrity: ColumnAssetReadIntegrityVerify,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpEq, IntVal: targetUID},
+		},
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		for _, u := range batch.Columns[0].Int64s {
+			if u == targetUID {
+				verifyMatched++
+			}
+		}
+		return nil
+	})
+	if err != nil || verifyMatched != 1 {
+		t.Fatalf("Verify mode scan: matched=%d err=%v", verifyMatched, err)
+	}
+}
+
+func TestColumnGenerationSummary_MutationsRLSLegacyFallbackParity(t *testing.T) {
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "user_id", Path: "user_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "val", Path: "val", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "tenant", Path: "tenant", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "gen_summary_mut_rls", cols, nil, ColumnRetainedPayloadNonColumn)
+	defer cleanup()
+
+	// Insert 3 parts (tenant "a" in parts 0,2; tenant "b" in part 1).
+	for p := 0; p < 3; p++ {
+		const n = 100
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		tenant := "a"
+		if p == 1 {
+			tenant = "b"
+		}
+		for i := 0; i < n; i++ {
+			uid := int64(p*1000 + i)
+			raw, err := json.Marshal(map[string]any{
+				"user_id": uid,
+				"val":     int64(p*10 + 1),
+				"tenant":  tenant,
+			})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ids[i] = []byte(fmt.Sprintf("p%d_r%03d", p, i))
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", p, err)
+		}
+	}
+	built, err := col.BuildColumnGenerationSummary(ctx)
+	if err != nil || !built {
+		t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+	}
+
+	// 1. RLS enabled: QueryColumnMetadataAggregates MUST enforce RLS (NOT bypass via global summary)!
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant",
+	})
+	ctxTenantA := WithPrincipal(ctx, Principal{TenantID: "a"})
+	resA, err := col.QueryColumnMetadataAggregates(ctxTenantA, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "val"},
+	})
+	if err != nil {
+		t.Fatalf("RLS QueryColumnMetadataAggregates tenant a: %v", err)
+	}
+	// Part 0: 100 rows * val=1 = 100; Part 2: 100 rows * val=21 = 2100 -> count=200, sum=2200.
+	if !resA.Values[0].HasValue || resA.Values[0].Int64 != 200 || !resA.Values[1].HasValue || resA.Values[1].Int64 != 2200 {
+		t.Fatalf("RLS tenant a got %+v want count=200 sum=2200", resA.Values)
+	}
+
+	// ScanProjectedColumnsParallel with EnforceRLS must also return only tenant a rows!
+	var rlsRows atomic.Int64
+	_, err = col.ScanProjectedColumnsParallel(ctxTenantA, []string{"user_id"}, ColumnarBatchScanOptions{
+		Workers:          2,
+		ZeroCopyGranules: true,
+		EnforceRLS:       true,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpGte, IntVal: 0},
+		},
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		if batch.Visible == nil {
+			rlsRows.Add(int64(batch.Rows))
+		} else {
+			var local int64
+			for _, v := range batch.Visible {
+				if v {
+					local++
+				}
+			}
+			rlsRows.Add(local)
+		}
+		return nil
+	})
+	if err != nil || rlsRows.Load() != 200 {
+		t.Fatalf("RLS projected scan rows=%d err=%v want 200", rlsRows.Load(), err)
+	}
+
+	// Clear RLS, then delete a row (creating a mutation part).
+	col.SetRLSPolicy(RLSPolicy{})
+	if err := col.Delete([]byte("p0_r000")); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+
+	// After Delete, QueryColumnMetadataAggregates MUST return ErrColumnQueryPlanUnsupported!
+	if _, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("after Delete, QueryColumnMetadataAggregates err=%v want ErrColumnQueryPlanUnsupported", err)
+	}
+	// ScanProjectedColumnsParallel MUST fall back cleanly and return exact 299 visible rows!
+	var postDelRows int64
+	var postDelMu sync.Mutex
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"user_id"}, ColumnarBatchScanOptions{
+		Workers: 2,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "user_id", Op: ColumnZoneOpGte, IntVal: 0},
+		},
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		var local int64
+		if batch.Visible == nil {
+			local = int64(batch.Rows)
+		} else {
+			for _, v := range batch.Visible {
+				if v {
+					local++
+				}
+			}
+		}
+		postDelMu.Lock()
+		postDelRows += local
+		postDelMu.Unlock()
+		return nil
+	})
+	if err != nil || postDelRows != 299 {
+		t.Fatalf("post-delete projected scan rows=%d err=%v want 299", postDelRows, err)
+	}
+}

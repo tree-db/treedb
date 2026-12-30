@@ -1812,6 +1812,9 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("Stage2LookaheadSkipsVerifiedWholePayloadSections", func(t *testing.T) {
+		if !i2MmapPoolPlatformSupportsMmap() {
+			t.Skip("mmap-backed Stage 2 lookahead requires platform mmap support")
+		}
 		cols := []ColumnStoreColumn{
 			{Name: "a", Path: "a", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 			{Name: "b", Path: "b", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
@@ -1944,6 +1947,19 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		})
 		if !errors.Is(scanErr, context.Canceled) {
 			t.Fatalf("ScanProjectedColumnsParallel (all-pruned) with canceled ctx = %v, want context.Canceled", scanErr)
+		}
+
+		// 4. All-pruned ScanProjectedColumnsParallel with invalid ReadIntegrity must return an error before pruning.
+		_, badIntegrityErr := col.ScanProjectedColumnsParallel(ctx, []string{"k"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrity("bogus_integrity"),
+			ZonePredicates: []ColumnZonePredicate{
+				{Column: "k", Op: ColumnZoneOpEq, IntVal: 999999},
+			},
+		}, func(_ int, _ *ProjectedColumnBatch) error {
+			return nil
+		})
+		if badIntegrityErr == nil || !strings.Contains(badIntegrityErr.Error(), "unsupported column asset read integrity") {
+			t.Fatalf("ScanProjectedColumnsParallel (all-pruned, bogus ReadIntegrity) = %v, want unsupported integrity error", badIntegrityErr)
 		}
 	})
 }

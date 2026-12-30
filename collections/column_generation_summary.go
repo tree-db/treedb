@@ -669,6 +669,18 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	if ref.Length <= 0 {
 		return
 	}
+	// Keep speculative Stage 2 off uncached header parsing on scan workers:
+	// only proceed when the parsed header is already cached.
+	if !p.allowHeaderCache || p.cleanRootDir == "" {
+		return
+	}
+	hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref)
+	if !ok {
+		return
+	}
+	if _, hit := globalColumnPartHeaderCache.get(hk); !hit {
+		return
+	}
 	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref, true)
 	if !ok || !pview.sectionScoped {
 		if releaseView != nil {
@@ -2100,6 +2112,34 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
+	// Track decoded-memory budget incrementally during extraction so oversized
+	// summaries abort before extracting every part or packing/indexing.
+	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
+	perPartOverhead := int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48
+	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	var (
+		budgetMu       sync.Mutex
+		budgetBytes    = int64(unsafe.Sizeof(ColumnGenerationSummary{}))
+		budgetColSeen  = make(map[string]struct{}, 64)
+		budgetExceeded atomic.Bool
+	)
+	chargeExtractedPart := func(ep *extractedColumnGenPart) bool {
+		budgetMu.Lock()
+		defer budgetMu.Unlock()
+		budgetBytes += perPartOverhead + int64(len(ep.intStats))*perStatBytes
+		for colName := range ep.intStats {
+			if _, seen := budgetColSeen[colName]; !seen {
+				budgetColSeen[colName] = struct{}{}
+				budgetBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+			}
+		}
+		if budgetBytes > maxDecodedBytes {
+			budgetExceeded.Store(true)
+			return false
+		}
+		return true
+	}
+
 	extracted := make([]extractedColumnGenPart, len(view.TypedColumnPartRefs))
 	missingIndices := make([]int, 0, len(view.TypedColumnPartRefs))
 
@@ -2111,7 +2151,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				for j, cIdx := range reused.intColIndices {
 					m[prevSummary.ColNames[cIdx]] = reused.intColStats[j]
 				}
-				extracted[i] = extractedColumnGenPart{
+				ep := extractedColumnGenPart{
 					ref:              ref,
 					rows:             reused.Rows,
 					granules:         reused.Granules,
@@ -2121,6 +2161,10 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 					sortKeyMax:       reused.SortKeyMax,
 					intStats:         m,
 				}
+				if !chargeExtractedPart(&ep) {
+					return false, nil
+				}
+				extracted[i] = ep
 				continue
 			}
 		}
@@ -2128,11 +2172,35 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 
 	if len(missingIndices) > 0 {
+		// Group missing parts by segment FileID so each worker opens a segment
+		// reader once, extracts all its parts, and closes it immediately.
+		sort.Slice(missingIndices, func(a, b int) bool {
+			ra := view.TypedColumnPartRefs[missingIndices[a]].Ref
+			rb := view.TypedColumnPartRefs[missingIndices[b]].Ref
+			if ra.FileID != rb.FileID {
+				return ra.FileID < rb.FileID
+			}
+			return ra.Offset < rb.Offset
+		})
+		type segmentGroup struct {
+			start int
+			end   int
+		}
+		groups := make([]segmentGroup, 0, len(missingIndices))
+		for i := 0; i < len(missingIndices); {
+			fid := view.TypedColumnPartRefs[missingIndices[i]].Ref.FileID
+			j := i + 1
+			for j < len(missingIndices) && view.TypedColumnPartRefs[missingIndices[j]].Ref.FileID == fid {
+				j++
+			}
+			groups = append(groups, segmentGroup{start: i, end: j})
+			i = j
+		}
 		workers := 1
-		if len(missingIndices) >= 4 {
+		if len(groups) >= 2 {
 			workers = runtime.GOMAXPROCS(0)
-			if workers > len(missingIndices) {
-				workers = len(missingIndices)
+			if workers > len(groups) {
+				workers = len(groups)
 			}
 			if workers > 16 {
 				workers = 16
@@ -2142,7 +2210,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			}
 		}
 		var (
-			nextIdx    atomic.Int64
+			nextGroup  atomic.Int64
 			firstErr   error
 			errOnce    sync.Once
 			cancelFlag atomic.Bool
@@ -2155,15 +2223,39 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				})
 			}
 		}
-		extractWorker := func() {
+		extractSegmentGroup := func(grp segmentGroup, rawScratch []byte) ([]byte, bool) {
 			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
 			if rcErr != nil {
 				setErr(rcErr)
-				return
+				return rawScratch, false
 			}
 			rc.returnViews = true
 			defer func() { _ = rc.close() }()
 
+			for mi := grp.start; mi < grp.end; mi++ {
+				if cancelFlag.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setErr(ctx.Err())
+					}
+					return rawScratch, false
+				}
+				partIdx := missingIndices[mi]
+				ref := view.TypedColumnPartRefs[partIdx].Ref
+				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
+				if extractErr != nil {
+					setErr(extractErr)
+					return nextScratch, false
+				}
+				rawScratch = nextScratch
+				if !chargeExtractedPart(&ep) {
+					cancelFlag.Store(true)
+					return rawScratch, false
+				}
+				extracted[partIdx] = ep
+			}
+			return rawScratch, true
+		}
+		extractWorker := func() {
 			var rawScratch []byte
 			for {
 				if cancelFlag.Load() || ctx.Err() != nil {
@@ -2172,19 +2264,15 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 					}
 					return
 				}
-				mi := int(nextIdx.Add(1) - 1)
-				if mi >= len(missingIndices) {
+				gi := int(nextGroup.Add(1) - 1)
+				if gi >= len(groups) {
 					return
 				}
-				partIdx := missingIndices[mi]
-				ref := view.TypedColumnPartRefs[partIdx].Ref
-				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
-				if extractErr != nil {
-					setErr(extractErr)
+				var ok bool
+				rawScratch, ok = extractSegmentGroup(groups[gi], rawScratch)
+				if !ok {
 					return
 				}
-				rawScratch = nextScratch
-				extracted[partIdx] = ep
 			}
 		}
 		if workers == 1 {
@@ -2199,6 +2287,9 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				}()
 			}
 			wg.Wait()
+		}
+		if budgetExceeded.Load() {
+			return false, nil
 		}
 		if firstErr != nil {
 			return false, firstErr

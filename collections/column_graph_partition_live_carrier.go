@@ -685,6 +685,31 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrier(forceColdCar
 	return release
 }
 
+func tryMutexLockWithContext(ctx context.Context, mu *sync.Mutex) error {
+	if ctx == nil || ctx.Done() == nil {
+		mu.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mu.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
 func tryRWMutexRLockWithContext(ctx context.Context, mu *sync.RWMutex) error {
 	if ctx == nil || ctx.Done() == nil {
 		mu.RLock()
@@ -854,28 +879,42 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrierAndContext(ct
 }
 
 func (c *Collection) lockVectorIndexPublicationAdmission() func() {
+	unlock, _ := c.lockVectorIndexPublicationAdmissionContext(context.Background())
+	return unlock
+}
+
+func (c *Collection) lockVectorIndexPublicationAdmissionContext(ctx context.Context) (func(), error) {
 	if c == nil || c.writeDomain == nil {
-		return func() {}
+		return func() {}, nil
 	}
 	domain := c.writeDomain
 	admissionMu := c.nativeVectorAdmissionMutex()
-	admissionMu.RLock()
+	if err := tryRWMutexRLockWithContext(ctx, admissionMu); err != nil {
+		return nil, err
+	}
 	coord := domain.schemaCoordinator
 	hasMaintainedVectorIndexes := coord != nil && (coord.hasNativeVectorIndexes.Load() || coord.hasPartitionLiveCarrier())
 	domain.nativeVectorIndexesMu.RLock()
 	hasMaintainedVectorIndexes = hasMaintainedVectorIndexes || len(domain.nativeVectorIndexes) != 0
 	domain.nativeVectorIndexesMu.RUnlock()
 	if !hasMaintainedVectorIndexes {
-		return admissionMu.RUnlock
+		return admissionMu.RUnlock, nil
 	}
 	admissionMu.RUnlock()
-	admissionMu.Lock()
-	return admissionMu.Unlock
+	if err := tryRWMutexLockWithContext(ctx, admissionMu); err != nil {
+		return nil, err
+	}
+	return admissionMu.Unlock, nil
 }
 
 func (c *Collection) lockVectorIndexSynchronousPublicationAdmission() func() {
+	unlock, _ := c.lockVectorIndexSynchronousPublicationAdmissionContext(context.Background())
+	return unlock
+}
+
+func (c *Collection) lockVectorIndexSynchronousPublicationAdmissionContext(ctx context.Context) (func(), error) {
 	if c == nil || c.writeDomain == nil {
-		return func() {}
+		return func() {}, nil
 	}
 	domains := []*collectionWriteDomain{c.writeDomain}
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
@@ -883,17 +922,27 @@ func (c *Collection) lockVectorIndexSynchronousPublicationAdmission() func() {
 	}
 	for {
 		for _, domain := range domains {
-			domain.waitIndexedAsyncFlush()
+			if err := domain.waitIndexedAsyncFlushContext(ctx); err != nil {
+				return nil, err
+			}
 		}
-		unlock := c.lockVectorIndexPublicationAdmission()
+		unlock, err := c.lockVectorIndexPublicationAdmissionContext(ctx)
+		if err != nil {
+			return nil, err
+		}
 		running := false
 		for _, domain := range domains {
 			running = running || domain.indexedAsyncFlushRunning()
 		}
 		if !running {
-			return unlock
+			return unlock, nil
 		}
 		unlock()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 }
 

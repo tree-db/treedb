@@ -2894,51 +2894,52 @@ type collectionWriteDomain struct {
 	// starts and ask the worker to yield after its prepared publication.
 	indexedSyncDrainWaiters int
 	// Protected by mu: queued work starts only as its admission owner exits.
-	indexedAsyncFlushDeferred bool
-	indexedAsyncErr           error
-	indexedPrepareCond        *sync.Cond
-	indexedPrepareFreezes     int
-	updateCombineMu           sync.Mutex
-	updateCombiner            *collectionUpdateCombiner
-	updateDraining            *collectionUpdateCombiner
-	updateCombineDone         bool
-	updateCombineTTL          time.Duration
-	updateCombineShards       int
-	updateCombineLaneWorkers  bool
-	onlineVectorStateMu       sync.Mutex
-	onlineVectorState         *onlineVectorCollectionState
-	closingWrites             atomic.Bool
-	dropped                   atomic.Bool
-	loaded                    bool
-	meta                      CollectionMeta
-	catalog                   *collectionCatalog
-	catalogCache              atomic.Pointer[cachedCollectionCatalog]
-	bufferedEmpty             atomic.Bool
-	baseCommitSeq             uint64
-	baseSystemRoot            uint64
-	primaryRoot               uint64
-	templateRoot              uint64
-	storagePolicy             backenddb.OrderedRootStoragePolicy
-	commandWALCoordinator     atomic.Pointer[collectionCommandWALCoordinator]
-	schemaCoordinator         *collectionSchemaCoordinator
-	table                     memtable.Table
-	templateTable             memtable.Table
-	indexedPublishingUnits    []indexedFlushUnit
-	indexedFlushUnits         []indexedFlushUnit
-	rootRuns                  map[string][]memtable.Table
-	rootMutableRuns           map[string]memtable.Table
-	rootPolicies              map[string]backenddb.OrderedRootStoragePolicy
-	rootBaseIDs               map[string]uint64
-	rootValueArenas           [][]byte
-	primaryOverlay            *bufferedPrimaryOverlay
-	fullDocumentOverlay       *bufferedPrimaryOverlay
-	primaryCache              *bufferedPrimaryOverlay
-	primaryCacheSystemRoot    uint64
-	primaryCacheCollection    string
-	primaryCacheDirty         bool
-	primaryIDIndex            *bufferedUniqueValueIndex
-	nativeVectorIndexLoadMu   sync.Mutex
-	nativeVectorMutationMu    sync.Mutex
+	indexedAsyncFlushDeferred     bool
+	indexedAsyncFlushDeferredHint atomic.Bool
+	indexedAsyncErr               error
+	indexedPrepareCond            *sync.Cond
+	indexedPrepareFreezes         int
+	updateCombineMu               sync.Mutex
+	updateCombiner                *collectionUpdateCombiner
+	updateDraining                *collectionUpdateCombiner
+	updateCombineDone             bool
+	updateCombineTTL              time.Duration
+	updateCombineShards           int
+	updateCombineLaneWorkers      bool
+	onlineVectorStateMu           sync.Mutex
+	onlineVectorState             *onlineVectorCollectionState
+	closingWrites                 atomic.Bool
+	dropped                       atomic.Bool
+	loaded                        bool
+	meta                          CollectionMeta
+	catalog                       *collectionCatalog
+	catalogCache                  atomic.Pointer[cachedCollectionCatalog]
+	bufferedEmpty                 atomic.Bool
+	baseCommitSeq                 uint64
+	baseSystemRoot                uint64
+	primaryRoot                   uint64
+	templateRoot                  uint64
+	storagePolicy                 backenddb.OrderedRootStoragePolicy
+	commandWALCoordinator         atomic.Pointer[collectionCommandWALCoordinator]
+	schemaCoordinator             *collectionSchemaCoordinator
+	table                         memtable.Table
+	templateTable                 memtable.Table
+	indexedPublishingUnits        []indexedFlushUnit
+	indexedFlushUnits             []indexedFlushUnit
+	rootRuns                      map[string][]memtable.Table
+	rootMutableRuns               map[string]memtable.Table
+	rootPolicies                  map[string]backenddb.OrderedRootStoragePolicy
+	rootBaseIDs                   map[string]uint64
+	rootValueArenas               [][]byte
+	primaryOverlay                *bufferedPrimaryOverlay
+	fullDocumentOverlay           *bufferedPrimaryOverlay
+	primaryCache                  *bufferedPrimaryOverlay
+	primaryCacheSystemRoot        uint64
+	primaryCacheCollection        string
+	primaryCacheDirty             bool
+	primaryIDIndex                *bufferedUniqueValueIndex
+	nativeVectorIndexLoadMu       sync.Mutex
+	nativeVectorMutationMu        sync.Mutex
 	// ponytail: share non-vector admission but serialize vector writes so every
 	// acknowledgment is published; use cohorts only if vector writes prove limiting.
 	nativeVectorAdmissionMu sync.RWMutex
@@ -4357,16 +4358,51 @@ func (domain *collectionWriteDomain) finishIndexedAsyncFlush(err error) {
 	domain.indexedAsyncMu.Unlock()
 }
 
+func (domain *collectionWriteDomain) setIndexedAsyncFlushDeferredLocked(v bool) {
+	domain.indexedAsyncFlushDeferred = v
+	domain.indexedAsyncFlushDeferredHint.Store(v)
+}
+
 func (domain *collectionWriteDomain) waitIndexedAsyncFlush() {
+	_ = domain.waitIndexedAsyncFlushContext(context.Background())
+}
+
+func (domain *collectionWriteDomain) waitIndexedAsyncFlushContext(ctx context.Context) error {
 	if domain == nil {
-		return
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	var waitStart time.Time
-	domain.indexedAsyncMu.Lock()
+	if err := tryMutexLockWithContext(ctx, &domain.indexedAsyncMu); err != nil {
+		return err
+	}
+	if !domain.indexedAsyncRun {
+		domain.indexedAsyncMu.Unlock()
+		return nil
+	}
 	if domain.indexedAsyncCond == nil {
 		domain.indexedAsyncCond = sync.NewCond(&domain.indexedAsyncMu)
 	}
+	var stop func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			domain.indexedAsyncMu.Lock()
+			domain.indexedAsyncCond.Broadcast()
+			domain.indexedAsyncMu.Unlock()
+		})
+	}
+	var waitErr error
 	for domain.indexedAsyncRun {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				waitErr = err
+				break
+			}
+		}
 		if waitStart.IsZero() {
 			waitStart = time.Now()
 		}
@@ -4374,9 +4410,13 @@ func (domain *collectionWriteDomain) waitIndexedAsyncFlush() {
 		domain.indexedAsyncCond.Wait()
 	}
 	domain.indexedAsyncMu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	if !waitStart.IsZero() {
 		domain.indexedAsyncFlushWaitTotalNs.Add(durationToAtomicNs(collectionObservedElapsedSince(waitStart)))
 	}
+	return waitErr
 }
 
 func (domain *collectionWriteDomain) indexedAsyncFlushRunning() bool {
@@ -4413,17 +4453,44 @@ func (domain *collectionWriteDomain) finishIndexedPrepareFreezeLocked() {
 }
 
 func (domain *collectionWriteDomain) waitIndexedPrepareFreezeLocked() time.Duration {
+	elapsed, _ := domain.waitIndexedPrepareFreezeLockedContext(context.Background())
+	return elapsed
+}
+
+// waitIndexedPrepareFreezeLockedContext waits for in-flight prepare freezes to
+// finish while honoring ctx. Caller must hold domain.mu.Lock() on entry;
+// domain.mu remains locked on return (including when ctx cancels).
+func (domain *collectionWriteDomain) waitIndexedPrepareFreezeLockedContext(ctx context.Context) (time.Duration, error) {
 	if domain == nil || domain.indexedPrepareFreezes <= 0 {
-		return 0
+		return 0, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	if domain.indexedPrepareCond == nil {
 		domain.indexedPrepareCond = sync.NewCond(&domain.mu)
 	}
+	var stop func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			domain.mu.Lock()
+			domain.indexedPrepareCond.Broadcast()
+			domain.mu.Unlock()
+		})
+		defer stop()
+	}
 	start := time.Now()
 	for domain.indexedPrepareFreezes > 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return time.Since(start), err
+			}
+		}
 		domain.indexedPrepareCond.Wait()
 	}
-	return time.Since(start)
+	return time.Since(start), nil
 }
 
 func (domain *collectionWriteDomain) clearIndexedAsyncFlushError() {
@@ -4840,7 +4907,9 @@ func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.domainMu.RLock()
+	if err := tryRWMutexRLockWithContext(ctx, &m.domainMu); err != nil {
+		return err
+	}
 	domains := make([]*collectionWriteDomain, 0, len(m.domains))
 	for _, domain := range m.domains {
 		if domain != nil {
@@ -4848,7 +4917,9 @@ func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 		}
 	}
 	m.domainMu.RUnlock()
-	m.collectionsMu.RLock()
+	if err := tryRWMutexRLockWithContext(ctx, &m.collectionsMu); err != nil {
+		return err
+	}
 	collections := make([]*Collection, 0, len(m.collections))
 	for collection := range m.collections {
 		if collection != nil {
@@ -4858,18 +4929,17 @@ func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 	m.collectionsMu.RUnlock()
 
 	if !m.db.CommandWALEnabled() {
-		defer m.holdIndexedAsyncFlushForSync(domains)()
+		defer m.holdIndexedAsyncFlushForSyncContext(ctx, domains)()
 	}
 	var errs []error
 	for _, domain := range domains {
-		if err := ctx.Err(); err != nil {
+		if err := domain.waitIndexedAsyncFlushContext(ctx); err != nil {
 			return err
 		}
-		domain.waitIndexedAsyncFlush()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+		if err := flushCollectionWriteDomainContext(ctx, m.db, domain); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return err
+			}
 			errs = append(errs, err)
 		}
 	}
@@ -4890,6 +4960,10 @@ func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 // use their existing condition mutex. No domain/admission/teardown lease is held
 // while changing waiter counts or waiting for a prepared publication to finish.
 func (m *CollectionManager) holdIndexedAsyncFlushForSync(domains []*collectionWriteDomain) func() {
+	return m.holdIndexedAsyncFlushForSyncContext(nil, domains)
+}
+
+func (m *CollectionManager) holdIndexedAsyncFlushForSyncContext(ctx context.Context, domains []*collectionWriteDomain) func() {
 	coordinators := make(map[*collectionSchemaCoordinator]struct{}, len(domains))
 	var uncoordinated []*collectionWriteDomain
 	for _, domain := range domains {
@@ -4927,7 +5001,30 @@ func (m *CollectionManager) holdIndexedAsyncFlushForSync(domains []*collectionWr
 		}
 		// Preserve queued work after failures or later refills. A new waiter
 		// racing this release makes the existing scheduler defer it again.
+		canceled := ctx != nil && ctx.Err() != nil
 		for _, domain := range resume {
+			if canceled {
+				if !domain.indexedAsyncFlushDeferredHint.Load() {
+					continue
+				}
+				if domain.mu.TryLock() {
+					if domain.indexedAsyncFlushDeferred {
+						domain.setIndexedAsyncFlushDeferredLocked(false)
+						if len(domain.indexedFlushUnits) != 0 && hasBufferedIndexedPendingWrites(domain) {
+							meta := domain.meta
+							col := &Collection{db: m.db, writeDomain: domain, name: meta.Name}
+							col.setMeta(meta)
+							col.scheduleIndexedAsyncFlush(domain)
+						}
+					}
+					domain.mu.Unlock()
+				} else {
+					go func(db *backenddb.DB, d *collectionWriteDomain) {
+						collectionForWriteDomainPublication(db, d).startDeferredIndexedAsyncFlush()
+					}(m.db, domain)
+				}
+				continue
+			}
 			collectionForWriteDomainPublication(m.db, domain).startDeferredIndexedAsyncFlush()
 		}
 	}
@@ -5053,16 +5150,27 @@ func (m *CollectionManager) syncCollectionStorageBoundary() (physicalSync bool, 
 // A domain publisher has no public handle to supply its catalog identity or
 // stored-document format. Bind both before admission without retaining mu.
 func collectionForWriteDomainPublication(db *backenddb.DB, domain *collectionWriteDomain) *Collection {
-	domain.mu.RLock()
+	col, _ := collectionForWriteDomainPublicationContext(context.Background(), db, domain)
+	return col
+}
+
+func collectionForWriteDomainPublicationContext(ctx context.Context, db *backenddb.DB, domain *collectionWriteDomain) (*Collection, error) {
+	if err := tryRWMutexRLockWithContext(ctx, &domain.mu); err != nil {
+		return nil, err
+	}
 	meta := domain.meta
 	domain.mu.RUnlock()
 	col := &Collection{db: db, writeDomain: domain, name: meta.Name}
 	col.setMeta(meta)
-	return col
+	return col, nil
 }
 
 func flushCollectionWriteDomain(db *backenddb.DB, domain *collectionWriteDomain) error {
 	return flushCollectionWriteDomainWithRawPublishState(db, domain, false)
+}
+
+func flushCollectionWriteDomainContext(ctx context.Context, db *backenddb.DB, domain *collectionWriteDomain) error {
+	return flushCollectionWriteDomainWithTypedReconcileContext(ctx, db, domain, false, nil)
 }
 
 func flushCollectionWriteDomainWithHeldCommandWALRawPublishLock(db *backenddb.DB, domain *collectionWriteDomain) error {
@@ -5074,17 +5182,40 @@ func flushCollectionWriteDomainWithRawPublishState(db *backenddb.DB, domain *col
 }
 
 func flushCollectionWriteDomainWithTypedReconcile(db *backenddb.DB, domain *collectionWriteDomain, rawPublishLocked bool, token *typedGraphReconcileToken) error {
+	return flushCollectionWriteDomainWithTypedReconcileContext(context.Background(), db, domain, rawPublishLocked, token)
+}
+
+func flushCollectionWriteDomainWithTypedReconcileContext(ctx context.Context, db *backenddb.DB, domain *collectionWriteDomain, rawPublishLocked bool, token *typedGraphReconcileToken) error {
 	if db == nil || domain == nil {
 		return nil
 	}
-	collection := collectionForWriteDomainPublication(db, domain)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	collection, err := collectionForWriteDomainPublicationContext(ctx, db, domain)
+	if err != nil {
+		return err
+	}
 	collection.commandWALRawPublishLocked = rawPublishLocked
 	collection.typedGraphReconcile = token
-	unlockAdmission := collection.lockVectorIndexSynchronousPublicationAdmission()
+	unlockAdmission, err := collection.lockVectorIndexSynchronousPublicationAdmissionContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer unlockAdmission()
-	unlockMutation := lockCollectionDomainMutation(domain)
+	unlockMutation, err := collection.lockMutationWithContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer unlockMutation.Unlock()
-	return collection.flushBufferedWritesWithRawPublishStateAndCoverage(rawPublishLocked, false, true, false)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return collection.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, rawPublishLocked, false, true, false)
 }
 
 func flushCollectionWriteDomainAsync(db *backenddb.DB, domain *collectionWriteDomain) error {
@@ -5097,7 +5228,7 @@ func flushCollectionWriteDomainAsync(db *backenddb.DB, domain *collectionWriteDo
 		if !db.CommandWALEnabled() && domain.indexedSyncDrainPending() {
 			domain.mu.Lock()
 			if len(domain.indexedFlushUnits) != 0 {
-				domain.indexedAsyncFlushDeferred = true
+				domain.setIndexedAsyncFlushDeferredLocked(true)
 			}
 			domain.mu.Unlock()
 			return nil
@@ -5136,12 +5267,12 @@ func (c *Collection) scheduleIndexedAsyncFlush(domain *collectionWriteDomain) bo
 	admissionHeld := domain.nativeVectorAsyncAdmissionHeld
 	domain.nativeVectorActiveMu.Unlock()
 	if admissionHeld {
-		domain.indexedAsyncFlushDeferred = true
+		domain.setIndexedAsyncFlushDeferredLocked(true)
 		return true
 	}
 	if !domain.beginIndexedAsyncFlush() {
 		if !c.db.CommandWALEnabled() && domain.indexedSyncDrainPending() {
-			domain.indexedAsyncFlushDeferred = true
+			domain.setIndexedAsyncFlushDeferredLocked(true)
 			return true
 		}
 		return false
@@ -5167,7 +5298,7 @@ func (c *Collection) startDeferredIndexedAsyncFlush() {
 	if !domain.indexedAsyncFlushDeferred {
 		return
 	}
-	domain.indexedAsyncFlushDeferred = false
+	domain.setIndexedAsyncFlushDeferredLocked(false)
 	if len(domain.indexedFlushUnits) != 0 && hasBufferedIndexedPendingWrites(domain) {
 		c.scheduleIndexedAsyncFlush(domain)
 	}
@@ -7485,7 +7616,11 @@ func (c *Collection) compactRootOverlays(ctx context.Context) (collectionRootOve
 		return result, err
 	}
 	if c.writeDomain != nil {
-		c.writeDomain.waitIndexedAsyncFlush()
+		if err := c.writeDomain.waitIndexedAsyncFlushContext(ctx); err != nil {
+			unlockMutation.Unlock()
+			unlockSchema()
+			return result, err
+		}
 	}
 	plan, err := c.captureRootOverlayCompactionPlanLocked(ctx)
 	unlockMutation.Unlock()
@@ -8453,10 +8588,20 @@ func (c *Collection) flushBufferedWritesWithVectorMutationLocked() error {
 }
 
 func (c *Collection) tryFastEmptyFlushBufferedWrites(domain *collectionWriteDomain) bool {
+	return c.tryFastEmptyFlushBufferedWritesContext(nil, domain)
+}
+
+func (c *Collection) tryFastEmptyFlushBufferedWritesContext(ctx context.Context, domain *collectionWriteDomain) bool {
 	if domain == nil || !domain.bufferedEmpty.Load() {
 		return false
 	}
-	domain.mu.RLock()
+	if ctx != nil && ctx.Done() != nil {
+		if !domain.mu.TryRLock() {
+			return false
+		}
+	} else {
+		domain.mu.RLock()
+	}
 	if domain.count != 0 || domain.indexedPrepareFreezes != 0 {
 		domain.mu.RUnlock()
 		return false
@@ -8490,6 +8635,10 @@ func (c *Collection) tryFastEmptyFlushBufferedWrites(domain *collectionWriteDoma
 }
 
 func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublishLocked, coverageLocked, admissionLocked, vectorMutationLocked bool) error {
+	return c.flushBufferedWritesWithRawPublishStateAndCoverageContext(context.Background(), rawPublishLocked, coverageLocked, admissionLocked, vectorMutationLocked)
+}
+
+func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx context.Context, rawPublishLocked, coverageLocked, admissionLocked, vectorMutationLocked bool) error {
 	domain := c.writeDomain
 	if domain == nil {
 		return nil
@@ -8501,15 +8650,27 @@ func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublis
 		}
 	}()
 	for {
-		domain.waitIndexedAsyncFlush()
-		if !admissionLocked && c.tryFastEmptyFlushBufferedWrites(domain) {
+		if err := domain.waitIndexedAsyncFlushContext(ctx); err != nil {
+			return err
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if !admissionLocked && c.tryFastEmptyFlushBufferedWritesContext(ctx, domain) {
 			return nil
 		}
-		domain.mu.Lock()
+		if err := tryRWMutexLockWithContext(ctx, &domain.mu); err != nil {
+			return err
+		}
 		// Waiting for a table freeze releases domain.mu. The writer can
 		// schedule an async publisher before we reacquire it, so finish the
 		// wait before checking ownership or capturing publication coverage.
-		domain.waitIndexedPrepareFreezeLocked()
+		if _, err := domain.waitIndexedPrepareFreezeLockedContext(ctx); err != nil {
+			domain.mu.Unlock()
+			return err
+		}
 		if domain.indexedAsyncFlushRunning() {
 			domain.mu.Unlock()
 			continue
@@ -8527,9 +8688,19 @@ func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublis
 		publishedPrimary := hasBufferedPrimaryWritesLocked(domain, domain.meta.Name)
 		if publishedPrimary && !admissionLocked {
 			domain.mu.Unlock()
-			unlockAdmission = c.lockVectorIndexSynchronousPublicationAdmission()
+			var err error
+			unlockAdmission, err = c.lockVectorIndexSynchronousPublicationAdmissionContext(ctx)
+			if err != nil {
+				return err
+			}
 			admissionLocked = true
 			continue
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				domain.mu.Unlock()
+				return err
+			}
 		}
 		proof, err := c.captureBufferedVectorPublicationLocked(domain, nil)
 		if err != nil {

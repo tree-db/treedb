@@ -397,13 +397,16 @@ type typedColumnL0BufferState struct {
 	name       string
 	collection *Collection
 
-	mu              sync.Mutex
-	flushMu         sync.Mutex
-	batches         []bufferedColumnarBatch
-	bufferedRows    int
-	bufferedBytes   int64
-	pendingRows     atomic.Int64
-	inFlightFlushes atomic.Int64
+	mu            sync.Mutex
+	flushMu       sync.Mutex
+	batches       []bufferedColumnarBatch
+	bufferedRows  int
+	bufferedBytes int64
+	// uncommittedRows is the single atomic count of all buffered and in-flight
+	// rows that have not yet been durably committed, permanently rejected, or
+	// discarded on collection drop. Keeping queued, in-flight, and requeued
+	// rows under one counter prevents any TOCTOU zero-work gap during requeue.
+	uncommittedRows atomic.Int64
 
 	totalFlushes      atomic.Uint64
 	totalRowsFlushed  atomic.Uint64
@@ -497,6 +500,10 @@ func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0Buffe
 	return state
 }
 
+func (s *typedColumnL0BufferState) hasUncommittedWork() bool {
+	return s != nil && s.uncommittedRows.Load() > 0
+}
+
 func (s *typedColumnL0BufferState) ensureHooks() {
 	if s == nil || s.collection == nil || s.collection.db == nil {
 		return
@@ -504,11 +511,11 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 	s.hooksOnce.Do(func() {
 		db := s.collection.db
 		s.unregisterBarrier = db.RegisterCommandWALRawPublishBarrier(func() error {
-			// Keep both queued and in-flight buffered flushes visible to
+			// Keep queued, in-flight, and requeued buffered flushes visible to
 			// checkpoint barriers (including after a transient close-time
-			// flush failure) so DB.Checkpoint() never seals before buffered
-			// rows reach WAL and published roots.
-			if s.pendingRows.Load() <= 0 && s.inFlightFlushes.Load() <= 0 {
+			// flush failure) via a single atomic counter so DB.Checkpoint()
+			// never seals before buffered rows reach WAL and published roots.
+			if !s.hasUncommittedWork() {
 				return nil
 			}
 			return &commandwalbarrier.PendingDrain{
@@ -559,7 +566,7 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 		return nil
 	}
 	_, cleanup, flushErr := col.flushColumnarBufferLocked(s)
-	remaining := s.pendingRows.Load()
+	remaining := s.uncommittedRows.Load()
 	if remaining > 0 {
 		// Reopen buffer state for a live sibling handle on the same DB while
 		// the closing manager's own handles remain rejected by isClosing().
@@ -651,7 +658,7 @@ func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state
 	state.batches = nil
 	state.bufferedRows = 0
 	state.bufferedBytes = 0
-	state.pendingRows.Store(0)
+	state.uncommittedRows.Store(0)
 	state.mu.Unlock()
 	state.flushMu.Unlock()
 
@@ -801,7 +808,7 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 	state.bufferedBytes += batchBytes
 	curRows := state.bufferedRows
 	curBytes := state.bufferedBytes
-	state.pendingRows.Store(int64(curRows))
+	state.uncommittedRows.Add(int64(len(clonedDocs)))
 	shouldFlush := (cfg.WriteBufferRows > 0 && curRows >= cfg.WriteBufferRows) ||
 		(cfg.WriteBufferBytes > 0 && curBytes >= cfg.WriteBufferBytes)
 	state.mu.Unlock()
@@ -870,10 +877,7 @@ func (c *Collection) flushColumnarBufferWithContext(ctx context.Context) (TypedC
 		return TypedColumnL0BufferFlushStats{}, err
 	}
 	state := getTypedColumnL0BufferState(c, false)
-	if state == nil {
-		return TypedColumnL0BufferFlushStats{}, nil
-	}
-	if state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0 {
+	if state == nil || !state.hasUncommittedWork() {
 		return TypedColumnL0BufferFlushStats{}, nil
 	}
 	if !state.flushMu.TryLock() {
@@ -916,13 +920,16 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	state.batches = nil
 	state.bufferedRows = 0
 	state.bufferedBytes = 0
-	// Increment inFlightFlushes BEFORE clearing pendingRows so a concurrent
-	// checkpoint barrier never observes a zero-pending gap while InsertBatch
-	// is still executing.
-	state.inFlightFlushes.Add(1)
-	state.pendingRows.Store(0)
+	// Keep all claimed rows accounted for in uncommittedRows across claim,
+	// in-flight InsertBatch, and any requeue on transient/canceled error;
+	// subtract only rows that durably commit or are permanently dropped.
 	state.mu.Unlock()
-	defer state.inFlightFlushes.Add(-1)
+	settledRows := 0
+	defer func() {
+		if settledRows > 0 {
+			state.uncommittedRows.Add(-int64(settledRows))
+		}
+	}()
 
 	allIDs := make([][]byte, 0, totalRows)
 	allDocs := make([][]byte, 0, totalRows)
@@ -972,6 +979,7 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 		}
 	}
 	if err == nil {
+		settledRows = totalRows
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(totalRows))
 		state.totalBytesFlushed.Add(uint64(totalBytes))
@@ -995,7 +1003,9 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	// dropped so they never poison future Flush/Checkpoint/Close calls, whereas
 	// transiently failed batches are retained in the buffer for retry.
 	if len(batches) == 1 {
-		if !isPermanentColumnarBatchError(err) {
+		if isPermanentColumnarBatchError(err) {
+			settledRows = totalRows
+		} else {
 			requeueColumnarBatches(state, batches)
 		}
 		return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
@@ -1015,6 +1025,7 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 
 	var committedIDs [][]byte
 	var committedRows int
+	var droppedRows int
 	var committedBytes int64
 	var retryBatches []bufferedColumnarBatch
 	var batchErrs []error
@@ -1039,7 +1050,9 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 				batchErrs = append(batchErrs, bErr)
 				break
 			}
-			if !isPermanentColumnarBatchError(bErr) {
+			if isPermanentColumnarBatchError(bErr) {
+				droppedRows += len(b.docs)
+			} else {
 				retryBatches = append(retryBatches, b)
 			}
 			batchErrs = append(batchErrs, bErr)
@@ -1052,6 +1065,7 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	if len(retryBatches) > 0 {
 		requeueColumnarBatches(state, retryBatches)
 	}
+	settledRows = committedRows + droppedRows
 	if committedRows > 0 {
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(committedRows))
@@ -1086,7 +1100,6 @@ func requeueColumnarBatches(state *typedColumnL0BufferState, retry []bufferedCol
 	state.batches = append(retry, state.batches...)
 	state.bufferedRows += rows
 	state.bufferedBytes += totalBytes
-	state.pendingRows.Store(int64(state.bufferedRows))
 	state.mu.Unlock()
 }
 

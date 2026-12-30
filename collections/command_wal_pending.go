@@ -409,7 +409,9 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishStateC
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		coord.mu.Lock()
+		if err := tryMutexLockWithContext(ctx, &coord.mu); err != nil {
+			return nil, err
+		}
 		owner := coord.owner
 		if owner == nil {
 			return coord.mu.Unlock, nil
@@ -433,7 +435,7 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishStateC
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		err := flushCollectionWriteDomain(m.db, owner)
+		err := flushCollectionWriteDomainContext(ctx, m.db, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -468,14 +470,16 @@ func (m *CollectionManager) flushPendingCommandWALBeforeRawPublish() error {
 		return nil
 	}
 	coord := m.commandWALCoordinator
-	coord.mu.Lock()
-	owner := coord.owner
-	coord.mu.Unlock()
-	if owner == nil {
-		return nil
-	}
-	if hook := m.testCommandWALRawDomainDrainHook.Load(); hook != nil {
-		(*hook)(owner)
+	var owner *collectionWriteDomain
+	if coord.mu.TryLock() {
+		owner = coord.owner
+		coord.mu.Unlock()
+		if owner == nil {
+			return nil
+		}
+		if hook := m.testCommandWALRawDomainDrainHook.Load(); hook != nil {
+			(*hook)(owner)
+		}
 	}
 	// Mutation, vector admission and stage reservations can all be owned by a
 	// foreground publisher waiting for raw publication. Do not wait for any of
@@ -503,13 +507,20 @@ func (m *CollectionManager) flushPendingCommandWALBeforeRawPublish() error {
 
 // hasPendingCheckpointWrites observes local state outside backend teardown
 // leases. Publication can acquire backend leases while holding local locks.
+// Contended locks are treated as pending work so CheckpointContext delegates
+// waiting to the context-aware FlushAllContext path instead of blocking here.
 func (m *CollectionManager) hasPendingCheckpointWrites() bool {
-	m.domainMu.RLock()
+	if !m.domainMu.TryRLock() {
+		return true
+	}
 	for _, domain := range m.domains {
 		if domain == nil {
 			continue
 		}
-		domain.mu.RLock()
+		if !domain.mu.TryRLock() {
+			m.domainMu.RUnlock()
+			return true
+		}
 		pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) || hasBufferedIndexedPendingWrites(domain)
 		domain.mu.RUnlock()
 		if pending || domain.indexedAsyncFlushRunning() {
@@ -518,7 +529,9 @@ func (m *CollectionManager) hasPendingCheckpointWrites() bool {
 		}
 	}
 	m.domainMu.RUnlock()
-	m.collectionsMu.RLock()
+	if !m.collectionsMu.TryRLock() {
+		return true
+	}
 	defer m.collectionsMu.RUnlock()
 	for collection := range m.collections {
 		if collection != nil && collection.hasDirtyNativeVectorIndex() {
@@ -529,15 +542,31 @@ func (m *CollectionManager) hasPendingCheckpointWrites() bool {
 }
 
 func collectionCommandWALPendingDomainDrain(db *backenddb.DB, owner *collectionWriteDomain) error {
-	return &commandwalbarrier.PendingDrain{Drain: func() error {
-		coord := owner.commandWALCoordinator.Load()
-		if coord != nil {
-			coord.mu.Lock()
-			coord.waitForCommandWALStageReservationLocked(owner)
-			coord.mu.Unlock()
-		}
-		return flushCollectionWriteDomain(db, owner)
-	}}
+	return &commandwalbarrier.PendingDrain{
+		Drain: func() error {
+			coord := owner.commandWALCoordinator.Load()
+			if coord != nil {
+				coord.mu.Lock()
+				coord.waitForCommandWALStageReservationLocked(owner)
+				coord.mu.Unlock()
+			}
+			return flushCollectionWriteDomain(db, owner)
+		},
+		DrainContext: func(ctx context.Context) error {
+			coord := owner.commandWALCoordinator.Load()
+			if coord != nil {
+				if err := tryMutexLockWithContext(ctx, &coord.mu); err != nil {
+					return err
+				}
+				err := coord.waitForCommandWALStageReservationLockedContext(ctx, owner)
+				coord.mu.Unlock()
+				if err != nil {
+					return err
+				}
+			}
+			return flushCollectionWriteDomainContext(ctx, db, owner)
+		},
+	}
 }
 
 func collectionCommandWALPendingDrain(err error) *commandwalbarrier.PendingDrain {

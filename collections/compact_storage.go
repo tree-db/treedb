@@ -2822,7 +2822,7 @@ func (m *CollectionManager) drainPendingColumnarBuffersWithContext(ctx context.C
 			return false, openErr
 		}
 		state := getTypedColumnL0BufferState(col, false)
-		if state == nil || (state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0) {
+		if !state.hasUncommittedWork() {
 			continue
 		}
 		drainCtx, drainCancel := autoMaintainBoundedSubContext(ctx, lockTimeout)

@@ -266,7 +266,11 @@ func (st *cowPointStaging) prepareInlinePointLocked() (err error) {
 			return succErr
 		}
 	}
+	stagedGen := c.reclaimGen()
 	staged, err := c.writers[shard].PrepareInto(&st.preparedStorage, st.predictionStorage[:1], memtable.COWPrepareOptions{})
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(stagedGen) {
+		staged, err = c.writers[shard].PrepareInto(&st.preparedStorage, st.predictionStorage[:1], memtable.COWPrepareOptions{})
+	}
 	if err != nil {
 		return err
 	}
@@ -419,8 +423,14 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 		return true, err
 	}
 	c := db.cow
+	reclaimGen := c.reclaimGen()
 	if stats, limits := c.budget.Stats(), c.budget.Limits(); stats.ReservedBytes >= limits.MaxInFlightBytes || stats.TotalBytes >= limits.MaxTotalBytes {
-		return true, memtable.ErrCOWCapacity
+		if !c.releaseIdleWaveWorkersSince(reclaimGen) {
+			return true, memtable.ErrCOWCapacity
+		}
+		if stats, limits = c.budget.Stats(), c.budget.Limits(); stats.ReservedBytes >= limits.MaxInFlightBytes || stats.TotalBytes >= limits.MaxTotalBytes {
+			return true, memtable.ErrCOWCapacity
+		}
 	}
 	var accepted rootpublication.AcceptedTicket
 	if c.prefix != nil {
@@ -485,9 +495,16 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 			leaseWaitStart = time.Now()
 			hasWaitStart = true
 		}
+		rolloverGen := c.reclaimGen()
 		rollover, pressure, pressureRollover, rollErr := st.owner.batch.cowGenerationRollover(!pressureRolloverUsed)
 		if pressureRollover {
 			pressureRolloverUsed = true
+		}
+		if pressure && c.releaseIdleWaveWorkersSince(rolloverGen) {
+			rollover, pressure, pressureRollover, rollErr = st.owner.batch.cowGenerationRollover(!pressureRolloverUsed)
+			if pressureRollover {
+				pressureRolloverUsed = true
+			}
 		}
 		if pressure {
 			st.clearLocked(shard)

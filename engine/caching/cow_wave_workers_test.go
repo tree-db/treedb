@@ -14,6 +14,7 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 )
 
@@ -1055,6 +1056,121 @@ func TestCOWBasisWorkspacePointScratchReclaimsIdleWaveWorkers(t *testing.T) {
 	}
 	if cache.cow.waveWorkers.Load() != nil {
 		t.Fatal("expected idle waveWorkers reclaimed by basis workspace pointScratch")
+	}
+}
+
+func TestWritePrivateCOWInlinePoint_ReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 512 << 20
+	limits.MaxInFlightBytes = 64 << 20
+	cache, _ := nativeBridgeFixtureWithLimits(t, false, limits)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers")
+	}
+	poolAndWorkersCharge := cowWaveWorkerPoolStructCharge() + cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
+
+	// Compute exact inline point write demand so the write hits in-flight
+	// pressure while idle waveWorkers are held, then succeeds after reclaim.
+	st := cache.cow.pointStaging
+	entry := batch.Entry{Type: batch.OpDelete, Key: []byte("pt-reclaim-k"), Revision: page.LegacyEntryRevision}
+	shard := cache.shardIndex(entry.Key)
+	cache.cow.writerMu.Lock()
+	st.bindLocked(cache, shard, entry)
+	groups, n, pointers := st.owner.batch.cowPopulatePredictionGroups(false, nil, false)
+	control, err := st.owner.batch.cowKnownControlChargeWithPreflight(groups, n, pointers, 0, false)
+	if err != nil {
+		st.clearLocked(shard)
+		cache.cow.writerMu.Unlock()
+		t.Fatal(err)
+	}
+	need := control
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		est, estErr := cache.cow.writers[i].Estimate(g, memtable.COWPrepareOptions{})
+		if estErr != nil {
+			st.clearLocked(shard)
+			cache.cow.writerMu.Unlock()
+			t.Fatal(estErr)
+		}
+		need += est.Total()
+	}
+	st.clearLocked(shard)
+	cache.cow.writerMu.Unlock()
+
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	used := cache.cow.budget.Stats().ReservedBytes
+	if maxInFlight <= used+need {
+		t.Fatalf("unexpectedly tight fixture budget: max=%d used=%d need=%d", maxInFlight, used, need)
+	}
+	bump := need / 2
+	if half := poolAndWorkersCharge / 2; half < bump {
+		bump = half
+	}
+	if bump == 0 {
+		bump = 1
+	}
+	targetFree := need - bump
+	var fillers []memtable.COWExternalLease
+	defer func() {
+		for _, fl := range fillers {
+			fl.Close()
+		}
+	}()
+	for {
+		curReserved := cache.cow.budget.Stats().ReservedBytes
+		if curReserved >= maxInFlight {
+			break
+		}
+		free := maxInFlight - curReserved
+		if free <= targetFree {
+			break
+		}
+		excess := free - targetFree
+		chunk := uint64(1 << 20)
+		for chunk > 64 && memtable.COWAllocationCharge(chunk) > excess {
+			chunk /= 2
+		}
+		if memtable.COWAllocationCharge(chunk) > excess {
+			break
+		}
+		fl, ferr := cache.cow.budget.AcquireExternalValue(chunk)
+		if ferr != nil {
+			t.Fatalf("acquire filler chunk=%d: %v", chunk, ferr)
+		}
+		fillers = append(fillers, fl)
+	}
+	stAfterFill := cache.cow.budget.Stats()
+	if maxInFlight > stAfterFill.ReservedBytes && maxInFlight-stAfterFill.ReservedBytes >= need {
+		t.Fatalf("fillers did not constrain headroom below need: free=%d need=%d", maxInFlight-stAfterFill.ReservedBytes, need)
+	}
+
+	// Use an inline delete so ValueLogPointerThreshold=1 in nativeBridgeFixture
+	// does not route the point write to the value log before admission.
+	handled, err := cache.WritePrivateCOWInlinePoint(cache.cow.txnOwner, []byte("pt-reclaim-k"), nil, false)
+	stAfter := cache.cow.budget.Stats()
+	if !handled {
+		t.Fatal("expected WritePrivateCOWInlinePoint to handle the write")
+	}
+	if err != nil {
+		t.Fatalf("WritePrivateCOWInlinePoint failed instead of reclaiming idle waveWorkers: %v (max=%d used=%d need=%d pool=%d targetFree=%d afterFill=%d afterReserved=%d afterTotal=%d waveWorkersNil=%v)",
+			err, maxInFlight, used, need, poolAndWorkersCharge, targetFree, stAfterFill.ReservedBytes, stAfter.ReservedBytes, stAfter.TotalBytes, cache.cow.waveWorkers.Load() == nil)
+	}
+	if cache.cow.waveWorkers.Load() != nil {
+		t.Fatal("expected idle waveWorkers reclaimed by WritePrivateCOWInlinePoint")
 	}
 }
 

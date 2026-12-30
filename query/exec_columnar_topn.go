@@ -1302,17 +1302,22 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		zonePreds = filteredZone
 	}
 
+	phase1Fields := make([]string, len(spec.phase1FullSlots))
+	for i, fullSlot := range spec.phase1FullSlots {
+		if fullSlot >= 0 && fullSlot < len(cp.projectedFields) {
+			phase1Fields[i] = cp.projectedFields[fullSlot]
+		}
+	}
+	var dictReqs map[string]collections.ProjectedDictRequirement
+	if len(phase1FastFilter) > 0 && !useOrderFirstPF {
+		dictReqs = cp.computeRowScanDictRequirements(phase1Fields, spec.phase1Cols, spec.phase1Filter, phase1FastFilter, spec.phase1ResidualFilter, spec.phase1OrderBy, false)
+		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+	}
 	if len(phase1FastFilter) > 0 {
 		bindColumnarFastPredsToZone(phase1FastFilter, spec.phase1Cols, zonePreds)
 	}
 	var filterOnlyCols []bool
 	if len(phase1FastFilter) > 0 && len(zonePreds) > 0 {
-		phase1Fields := make([]string, len(spec.phase1FullSlots))
-		for i, fullSlot := range spec.phase1FullSlots {
-			if fullSlot >= 0 && fullSlot < len(cp.projectedFields) {
-				phase1Fields[i] = cp.projectedFields[fullSlot]
-			}
-		}
 		nonFilterSlots := make(map[int]bool, len(spec.phase1Cols))
 		for _, re := range spec.phase1ResidualFilter {
 			collectCompiledExprSlots(re, nonFilterSlots)
@@ -1376,6 +1381,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		SeedTopKBound:                 orderFirstPF != nil && topKBound != nil && orderByZoneCol != "" && !lateTopNProgressiveSeedDisable.Load(),
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilterCols,
@@ -2673,6 +2679,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 					return err
 				}
 				continue
+			}
+			if spec.phase1Filter != nil && batchHasLightDictOnlyColumn(batch) {
+				return recordFatal(collections.ErrColumnQueryPlanUnsupported)
 			}
 			fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
 			if spec.phase1Filter != nil {

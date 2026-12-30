@@ -762,7 +762,19 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		if fastPredAlwaysTrue(batch, p, semantics) || !isDictPredKind(p.kind) {
 			continue
 		}
-		dLen := dictColumnLen(&batch.Columns[p.slotIdx])
+		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+				c.valid = canCachePart
+				c.impossible = true
+				c.partIdx = batch.PartIdx
+				c.gen = batch.Generation
+				c.partID = batch.PartID
+				return nil, nil, false, true, true
+			}
+			continue
+		}
+		dLen := dictColumnLen(col)
 		if dLen == 0 {
 			c.valid = canCachePart
 			c.impossible = true
@@ -827,12 +839,27 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 			if fastPredAlwaysTrue(batch, p, semantics) {
 				continue
 			}
+			col := &batch.Columns[p.slotIdx]
+			if isLightDictEmptyPred(col, p) {
+				if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+					c.valid = canCachePart
+					c.impossible = true
+					c.partIdx = batch.PartIdx
+					c.gen = batch.Generation
+					c.partID = batch.PartID
+					return nil, nil, false, true, true
+				}
+				if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+					continue
+				}
+				c.order = append(c.order, i)
+				continue
+			}
 			oi := len(c.order)
 			c.order = append(c.order, i)
 			if !isDictPredKind(p.kind) {
 				continue
 			}
-			col := &batch.Columns[p.slotIdx]
 			dLen := dictColumnLen(col)
 			if dLen == 0 {
 				c.valid = canCachePart
@@ -1038,6 +1065,13 @@ func countColumnarDictFilterMatchesWithLUTs(
 			lut := luts[pi]
 			nullable0 := col0.Valid != nil || col0.Missing != nil
 			vis := batch.Visible
+			if lut == nil && isLightDictEmptyPred(col0, p0) {
+				isEq := p0.kind == colPredDictEq
+				if codesU32 := col0.DictCodesU32; len(codesU32) == batch.Rows {
+					return countDictEmptyPredSingle(codesU32, col0, isEq, vis, nullable0, batch.Rows)
+				}
+				return countDictEmptyPredSingle(col0.DictCodes, col0, isEq, vis, nullable0, batch.Rows)
+			}
 			var cnt int64
 			if codesU32 := col0.DictCodesU32; len(codesU32) == batch.Rows {
 				uLutLen32 := uint32(len(lut))
@@ -1602,12 +1636,22 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 				if fastPredAlwaysTrue(batch, p, pf.semantics) {
 					continue
 				}
+				col := &batch.Columns[p.slotIdx]
+				if isLightDictEmptyPred(col, p) {
+					if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+						return false, nil
+					}
+					if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+						continue
+					}
+					activeWS.order = append(activeWS.order, i)
+					continue
+				}
 				oi := len(activeWS.order)
 				activeWS.order = append(activeWS.order, i)
 				if !isDictPredKind(p.kind) {
 					continue
 				}
-				col := &batch.Columns[p.slotIdx]
 				dLen := dictColumnLen(col)
 				if dLen == 0 {
 					return false, nil
@@ -1771,7 +1815,22 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			if fastPredAlwaysTrue(batch, p, pf.semantics) || !isDictPredKind(p.kind) {
 				continue
 			}
-			dLen := dictColumnLen(&batch.Columns[p.slotIdx])
+			col := &batch.Columns[p.slotIdx]
+			if isLightDictEmptyPred(col, p) {
+				if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+					if ws != nil {
+						ws.partIdx = batch.PartIdx
+						ws.gen = batch.Generation
+						ws.partID = batch.PartID
+						ws.valid = canCachePart
+						ws.granuleMode = true
+						ws.impossible = true
+					}
+					return false, nil
+				}
+				continue
+			}
+			dLen := dictColumnLen(col)
 			if dLen == 0 {
 				if ws != nil {
 					ws.partIdx = batch.PartIdx
@@ -1831,12 +1890,28 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 				if fastPredAlwaysTrue(batch, p, pf.semantics) {
 					continue
 				}
+				col := &batch.Columns[p.slotIdx]
+				if isLightDictEmptyPred(col, p) {
+					if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+						activeWS.partIdx = batch.PartIdx
+						activeWS.gen = batch.Generation
+						activeWS.partID = batch.PartID
+						activeWS.valid = canCachePart
+						activeWS.granuleMode = true
+						activeWS.impossible = true
+						return false, nil
+					}
+					if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+						continue
+					}
+					activeWS.order = append(activeWS.order, i)
+					continue
+				}
 				oi := len(activeWS.order)
 				activeWS.order = append(activeWS.order, i)
 				if !isDictPredKind(p.kind) {
 					continue
 				}
-				col := &batch.Columns[p.slotIdx]
 				dLen := dictColumnLen(col)
 				if dLen == 0 {
 					activeWS.partIdx = batch.PartIdx
@@ -1972,8 +2047,19 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 		if fastPredAlwaysTrue(batch, p, pf.semantics) {
 			continue
 		}
+		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+				return nil, nil, false
+			}
+			if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+				continue
+			}
+			ws.fnOrder = append(ws.fnOrder, i)
+			continue
+		}
 		if isDictPredKind(p.kind) {
-			if len(ws.luts[i]) != dictColumnLen(&batch.Columns[p.slotIdx]) {
+			if len(ws.luts[i]) != dictColumnLen(col) {
 				return nil, nil, false
 			}
 		}
@@ -2430,11 +2516,20 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		cheapZone = append(cheapZone, negLikeZone...)
 		zonePreds = cheapZone
 	}
+	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
+	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
+	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, hasDictEvalPlan)
+	hasLightDictLengths := false
+	for _, req := range dictReqs {
+		if req == collections.ProjectedDictLengthsOnly {
+			hasLightDictLengths = true
+			break
+		}
+	}
+	zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
-	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
-	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
 	var filterOnlyCols []bool
 	if hasPushedFilter && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
@@ -2465,6 +2560,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	partDictBeneficial := hasDictEvalPlan || fastSingleStrKey
 	usePreFilterGranule := preFilter != nil && !partDictBeneficial
 	useZeroCopyGranules := preFilter == nil && !partDictBeneficial
+	populateDictHashes := wantPopulateDictHashes((fastSingleStrKey || dictEvalRawStrKey) && len(dictReqs) == 0)
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
 		Workers:                       workers,
@@ -2472,8 +2568,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
-		PopulateDictHashes:            wantPopulateDictHashes(fastSingleStrKey || dictEvalRawStrKey),
+		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalNeedsPopulateRuneLens(dictEvalPlan, cp.columnarFields, dictReqs),
+		PopulateDictHashes:            populateDictHashes,
+		DictRequirements:              dictReqs,
 		AcceptDictCodesU32:            isCountOnlyFastPath && wantAcceptDictCodesU32(),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
@@ -2483,7 +2580,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
 	}
-	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
+	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && fastFilterHasNonEmptyDictPred(fastFilter, cp.columnarFields, dictReqs)
 	if useCountOnlyPartDictFilter {
 		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
 			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, cp.opts.NullSemantics, lookup)
@@ -2603,6 +2700,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 						return err
 					}
 				}
+				if hasLightDictLengths && batchHasLightDictOnlyColumn(batch) {
+					return collections.ErrColumnQueryPlanUnsupported
+				}
 				for _, r := range matched {
 					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 					for _, pp := range cp.preProject {
@@ -2678,6 +2778,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 				return nil
 			}
+		}
+		if batchHasLightDictOnlyColumn(batch) {
+			return collections.ErrColumnQueryPlanUnsupported
 		}
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
@@ -2924,6 +3027,11 @@ func (cp *CompiledPlan) execColumnarRows(
 	}
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
+	var dictReqs map[string]collections.ProjectedDictRequirement
+	if hasPushedFilter && (maxScan <= 0 || !canEarlyStop) {
+		dictReqs = cp.computeRowScanDictRequirements(cp.projectedFields, cp.columnarFields, cp.filterExpr, fastFilter, residualFilter, cp.orderBy, true)
+		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+	}
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -2967,6 +3075,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
@@ -3244,6 +3353,9 @@ func (cp *CompiledPlan) execColumnarRows(
 			}
 		}
 
+		if batchHasLightDictOnlyColumn(batch) {
+			return recordFatal(collections.ErrColumnQueryPlanUnsupported)
+		}
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {

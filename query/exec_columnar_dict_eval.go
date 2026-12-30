@@ -51,7 +51,13 @@ func dictColumnLen(col *collections.ProjectedColumnSlice) int {
 	if len(col.DictOffsets) > 1 {
 		return len(col.DictOffsets) - 1
 	}
-	return len(col.Dict)
+	if col.Dict != nil {
+		return len(col.Dict)
+	}
+	if len(col.DictRuneLens) > 0 {
+		return len(col.DictRuneLens)
+	}
+	return len(col.DictByteLens)
 }
 
 func dictColumnBytesAt(col *collections.ProjectedColumnSlice, code int) []byte {
@@ -570,6 +576,10 @@ func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []co
 			if (col.Valid != nil && len(col.Valid) < n) || (col.Missing != nil && len(col.Missing) < n) {
 				return false
 			}
+		} else if isLightDictEmptyPred(col, p) {
+			if !isDictColumnCodeReady(col, n) {
+				return false
+			}
 		} else if isDictPredKind(p.kind) {
 			if !isDictStringColumn(col, n) {
 				return false
@@ -592,10 +602,7 @@ func buildActiveDictPredLUTs(
 	lutScratch *[]uint8,
 	semantics NullSemantics,
 ) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool) {
-	if batch.AlwaysTrueZoneMask == 0 && len(batch.AlwaysTrueZonePreds) == 0 {
-		luts, order, impossible = buildAllDictPredLUTs(batch, preds, lutScratch)
-		return luts, order, false, impossible
-	}
+	hasZoneMask := batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0
 	var stackOrder [16]int
 	if len(preds) <= len(stackOrder) {
 		order = stackOrder[:0]
@@ -603,9 +610,20 @@ func buildActiveDictPredLUTs(
 		order = make([]int, 0, len(preds))
 	}
 	for i := range preds {
-		if !fastPredAlwaysTrue(batch, &preds[i], semantics) {
-			order = append(order, i)
+		p := &preds[i]
+		if hasZoneMask && fastPredAlwaysTrue(batch, p, semantics) {
+			continue
 		}
+		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+				return nil, nil, false, true
+			}
+			if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+				continue
+			}
+		}
+		order = append(order, i)
 	}
 	if len(order) == 0 {
 		return nil, nil, true, false
@@ -621,6 +639,9 @@ func buildActiveDictPredLUTs(
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			continue
+		}
 		dLen := dictColumnLen(col)
 		if dLen == 0 {
 			return nil, nil, false, true
@@ -686,6 +707,12 @@ func buildAllDictPredLUTs(
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
+		if isLightDictEmptyPred(col, p) {
+			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+				return nil, nil, true
+			}
+			continue
+		}
 		dLen := dictColumnLen(col)
 		if dLen == 0 {
 			return nil, nil, true
@@ -981,7 +1008,14 @@ func evalColumnarDictFilterMaskWithLUTsRangePrepared(
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		lut := luts[p0Idx]
-		if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+		if lut == nil && isLightDictEmptyPred(col0, p0) {
+			isEq := p0.kind == colPredDictEq
+			if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+				out = evalDictEmptyPredFirstRange(codesU32, col0, isEq, vis, nullable0, start, end, out)
+			} else {
+				out = evalDictEmptyPredFirstRange(col0.DictCodes, col0, isEq, vis, nullable0, start, end, out)
+			}
+		} else if codesU32 := col0.DictCodesU32; len(codesU32) == n {
 			out = evalDictPredFirstRange(codesU32, col0, lut, vis, nullable0, start, end, out)
 		} else {
 			out = evalDictPredFirstRange(col0.DictCodes, col0, lut, vis, nullable0, start, end, out)
@@ -1073,7 +1107,14 @@ func evalColumnarDictFilterMaskWithLUTsRangePrepared(
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			lut := luts[pi]
-			if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+			if lut == nil && isLightDictEmptyPred(col, p) {
+				isEq := p.kind == colPredDictEq
+				if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+					w = evalDictEmptyPredRefine(codesU32, col, isEq, nullable, out)
+				} else {
+					w = evalDictEmptyPredRefine(col.DictCodes, col, isEq, nullable, out)
+				}
+			} else if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
 				w = evalDictPredRefine(codesU32, col, lut, nullable, out)
 			} else {
 				w = evalDictPredRefine(col.DictCodes, col, lut, nullable, out)
@@ -1110,6 +1151,9 @@ func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *colu
 		_, ok := p.intSet[col.Int64s[r]]
 		return ok != p.negated
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+		if lut == nil && isLightDictEmptyPred(col, p) {
+			return rowMatchesDictEmptyPred(col, p.kind == colPredDictEq, r)
+		}
 		c, ok := colDictCodeAt(col, r)
 		return ok && uint64(c) < uint64(len(lut)) && lut[c] != 0
 	default:
@@ -1314,6 +1358,13 @@ func rangeHasColumnarDictFilterMatch(
 			return false
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			lut := luts[p0Idx]
+			if lut == nil && isLightDictEmptyPred(col0, p0) {
+				isEq := p0.kind == colPredDictEq
+				if codesU32 := col0.DictCodesU32; len(codesU32) >= end {
+					return rangeHasDictEmptyPredSingle(codesU32, col0, isEq, vis, nullable0, start, end)
+				}
+				return rangeHasDictEmptyPredSingle(col0.DictCodes, col0, isEq, vis, nullable0, start, end)
+			}
 			if codesU32 := col0.DictCodesU32; len(codesU32) >= end {
 				return rangeHasDictPredSingle(codesU32, col0, lut, vis, nullable0, start, end)
 			}
@@ -1408,6 +1459,18 @@ func rangeHasColumnarDictFilterMatch(
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		lut := luts[p0Idx]
+		if lut == nil && isLightDictEmptyPred(col0, p0) {
+			isEq := p0.kind == colPredDictEq
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				if rowMatchesDictEmptyPred(col0, isEq, r) && restMatches(r) {
+					return true
+				}
+			}
+			return false
+		}
 		if codesU32 := col0.DictCodesU32; len(codesU32) >= end {
 			uLutLen32 := uint32(len(lut))
 			for r := start; r < end; r++ {
@@ -1474,6 +1537,13 @@ func countColumnarDictFilterMatches(
 		vis := batch.Visible
 		nullable0 := col0.Valid != nil || col0.Missing != nil
 		if isDictPredKind(p0.kind) {
+			if isLightDictEmptyPred(col0, p0) {
+				isEq := p0.kind == colPredDictEq
+				if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+					return countDictEmptyPredSingle(codesU32, col0, isEq, vis, nullable0, n), true
+				}
+				return countDictEmptyPredSingle(col0.DictCodes, col0, isEq, vis, nullable0, n), true
+			}
 			dLen := dictColumnLen(col0)
 			if dLen == 0 {
 				return 0, true
@@ -1611,6 +1681,7 @@ type dictEvalAggSpec struct {
 	op      AggOp
 	kind    dictEvalAggKind
 	colSlot int // -1 for CountStar
+	lenMode dictEvalLenMode
 }
 
 type columnarDictEvalPlan struct {
@@ -1688,8 +1759,8 @@ func (cp *CompiledPlan) compileColumnarDictEvalPlan() (columnarDictEvalPlan, boo
 		case AggCountStar:
 			p.aggs[i] = dictEvalAggSpec{op: AggCountStar, kind: dictEvalAggCountStar, colSlot: -1}
 		case AggCount, AggSum, AggAvg, AggMin, AggMax:
-			if slot, ok := extractDirectLengthSlot(a.expr); ok {
-				p.aggs[i] = dictEvalAggSpec{op: a.op, kind: dictEvalAggLength, colSlot: slot}
+			if slot, lenMode, ok := extractDirectDictLenFuncSlot(a.expr); ok {
+				p.aggs[i] = dictEvalAggSpec{op: a.op, kind: dictEvalAggLength, colSlot: slot, lenMode: lenMode}
 				p.hasLenAgg = true
 				usesDictFeature = true
 				if slot != p.keySlot {
@@ -2403,21 +2474,27 @@ func accumulateSameDictColPart(
 						}
 					}
 				case dictEvalAggLength:
+					lenVal := runeLen
+					if a.lenMode == dictEvalLenBytes {
+						lenVal = int64(len(rawBytes))
+					} else if a.lenMode == dictEvalLenBits {
+						lenVal = int64(len(rawBytes)) * 8
+					}
 					switch a.op {
 					case AggCount:
 						acc.count += cnt
 					case AggSum, AggAvg:
-						hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+						hi, lo := bits.Mul64(uint64(lenVal), uint64(cnt))
 						delta := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 						acc.mergeInt(&delta, a.op)
 					case AggMin:
-						if acc.count == 0 || runeLen < acc.ext {
-							acc.ext = runeLen
+						if acc.count == 0 || lenVal < acc.ext {
+							acc.ext = lenVal
 						}
 						acc.count += cnt
 					case AggMax:
-						if acc.count == 0 || runeLen > acc.ext {
-							acc.ext = runeLen
+						if acc.count == 0 || lenVal > acc.ext {
+							acc.ext = lenVal
 						}
 						acc.count += cnt
 					}
@@ -2583,17 +2660,23 @@ func accumulateSameDictColPart(
 						}
 					}
 				case dictEvalAggLength:
+					lenVal := runeLen
+					if a.lenMode == dictEvalLenBytes {
+						lenVal = int64(len(rawBytes))
+					} else if a.lenMode == dictEvalLenBits {
+						lenVal = int64(len(rawBytes)) * 8
+					}
 					switch a.op {
 					case AggCount:
 						st.count += cnt
 					case AggSum, AggAvg:
-						hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+						hi, lo := bits.Mul64(uint64(lenVal), uint64(cnt))
 						acc := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 						if err := acc.applyToArenaState(tbl, st, a.op); err != nil {
 							return true, err
 						}
 					case AggMin, AggMax:
-						if err := tbl.updateAggState(st, Int64Value(runeLen)); err != nil {
+						if err := tbl.updateAggState(st, Int64Value(lenVal)); err != nil {
 							return true, err
 						}
 					}
@@ -2650,13 +2733,14 @@ func prepareDictLenCaches(
 				return nil, false
 			}
 			col := &batch.Columns[a.colSlot]
-			if !isDictStringColumn(col, n) {
+			if !isDictColumnLenReady(col, n, a.lenMode) {
 				releaseDictLenCaches(plan.aggs[:i], caches[:i])
 				return nil, false
 			}
-			// O(1) rune length via cached DictRuneLens or DictAllASCII:
-			// zero memo slab allocation and zero byte scanning.
-			if col.DictAllASCII || len(col.DictRuneLens) >= dictColumnLen(col) {
+			// O(1) length via DictByteLens/offsets (octet_length/bit_length) or
+			// cached DictRuneLens/DictAllASCII: zero memo slab allocation and
+			// zero byte scanning.
+			if a.lenMode != dictEvalLenRunes || col.DictAllASCII || len(col.DictRuneLens) >= dictColumnLen(col) {
 				continue
 			}
 			// Share a single cache slice when multiple aggregates reference the same dict slot
@@ -2748,7 +2832,7 @@ func updateDictLenAggsRow(
 			if lenCaches != nil {
 				cache = lenCaches[ai]
 			}
-			v := dictColumnRuneLenMemoAt(col, int(c), cache)
+			v := dictColumnLenMemoAt(col, int(c), a.lenMode, cache)
 			switch a.op {
 			case AggSum, AggAvg:
 				acc.addInt(v)
@@ -2808,6 +2892,8 @@ func accumulateGlobalDictLenPart(
 	// active dictionary entry instead of once per row.
 	singleSlot := -1
 	canBatchDict := true
+	needRunes := false
+	needBytes := false
 	for _, a := range plan.aggs {
 		switch a.kind {
 		case dictEvalAggCountStar:
@@ -2817,13 +2903,20 @@ func accumulateGlobalDictLenPart(
 			} else if singleSlot != a.colSlot {
 				canBatchDict = false
 			}
+			if a.lenMode == dictEvalLenRunes {
+				needRunes = true
+			} else {
+				needBytes = true
+			}
 		default:
 			canBatchDict = false
 		}
 	}
 	if canBatchDict && singleSlot >= 0 && singleSlot < len(batch.Columns) {
 		col := &batch.Columns[singleSlot]
-		if isDictStringColumn(col, batch.Rows) {
+		lenReady := (!needRunes || isDictColumnLenReady(col, batch.Rows, dictEvalLenRunes)) &&
+			(!needBytes || isDictColumnLenReady(col, batch.Rows, dictEvalLenBytes))
+		if lenReady {
 			dictLen := dictColumnLen(col)
 			if tbl.maxMemBytes <= 0 || int64(dictLen)*8 <= tbl.maxMemBytes/2 {
 				codeCounts := acquireInt64Slab(dictLen)
@@ -2849,6 +2942,8 @@ func accumulateGlobalDictLenPart(
 				hasFlat := len(dictOffsets) > 1
 				dictRuneLens := col.DictRuneLens
 				hasRuneLens := len(dictRuneLens) >= dictLen
+				dictByteLens := col.DictByteLens
+				hasByteLens := len(dictByteLens) >= dictLen
 				allASCII := !hasRuneLens && col.DictAllASCII
 				validUTF8 := !hasRuneLens && !allASCII && col.DictValidUTF8
 				for ci, cnt := range codeCounts {
@@ -2861,51 +2956,71 @@ func accumulateGlobalDictLenPart(
 						}
 					}
 					var runeLen int64
-					if hasRuneLens {
-						runeLen = int64(dictRuneLens[ci])
-					} else if allASCII {
-						if hasFlat {
-							runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
+					if needRunes {
+						if hasRuneLens {
+							runeLen = int64(dictRuneLens[ci])
+						} else if allASCII {
+							if hasFlat {
+								runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
+							} else if dictBytes != nil {
+								runeLen = int64(len(dictBytes[ci]))
+							} else {
+								runeLen = int64(len(col.Dict[ci]))
+							}
+						} else if validUTF8 {
+							if hasFlat {
+								runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+							} else if dictBytes != nil {
+								runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+							} else {
+								runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
+							}
+						} else if hasFlat {
+							runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
 						} else if dictBytes != nil {
-							runeLen = int64(len(dictBytes[ci]))
+							runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
 						} else {
-							runeLen = int64(len(col.Dict[ci]))
+							runeLen = int64(dictRuneCountString(col.Dict[ci]))
 						}
-					} else if validUTF8 {
-						if hasFlat {
-							runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+					}
+					var byteLen int64
+					if needBytes {
+						if hasByteLens {
+							byteLen = int64(dictByteLens[ci])
+						} else if hasFlat {
+							byteLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
 						} else if dictBytes != nil {
-							runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+							byteLen = int64(len(dictBytes[ci]))
 						} else {
-							runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
+							byteLen = int64(len(col.Dict[ci]))
 						}
-					} else if hasFlat {
-						runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
-					} else if dictBytes != nil {
-						runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
-					} else {
-						runeLen = int64(dictRuneCountString(col.Dict[ci]))
 					}
 					for ai, a := range plan.aggs {
 						if a.kind != dictEvalAggLength {
 							continue
+						}
+						lenVal := runeLen
+						if a.lenMode == dictEvalLenBytes {
+							lenVal = byteLen
+						} else if a.lenMode == dictEvalLenBits {
+							lenVal = byteLen * 8
 						}
 						acc := &partAggs[ai]
 						switch a.op {
 						case AggCount:
 							acc.count += cnt
 						case AggSum, AggAvg:
-							hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+							hi, lo := bits.Mul64(uint64(lenVal), uint64(cnt))
 							delta := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 							acc.mergeInt(&delta, a.op)
 						case AggMin:
-							if acc.count == 0 || runeLen < acc.ext {
-								acc.ext = runeLen
+							if acc.count == 0 || lenVal < acc.ext {
+								acc.ext = lenVal
 							}
 							acc.count += cnt
 						case AggMax:
-							if acc.count == 0 || runeLen > acc.ext {
-								acc.ext = runeLen
+							if acc.count == 0 || lenVal > acc.ext {
+								acc.ext = lenVal
 							}
 							acc.count += cnt
 						}
@@ -3029,7 +3144,22 @@ func accumulateConstInt64KeySingleDictLenPart(
 	scratch *ExecutorScratch,
 ) (bool, error) {
 	col := &batch.Columns[singleSlot]
-	if !isDictStringColumn(col, batch.Rows) {
+	needRunes := false
+	needBytes := false
+	hasNonRuneMode := false
+	for _, a := range plan.aggs {
+		if a.kind != dictEvalAggLength {
+			continue
+		}
+		if a.lenMode == dictEvalLenRunes {
+			needRunes = true
+		} else {
+			needBytes = true
+			hasNonRuneMode = true
+		}
+	}
+	if (needRunes && !isDictColumnLenReady(col, batch.Rows, dictEvalLenRunes)) ||
+		(needBytes && !isDictColumnLenReady(col, batch.Rows, dictEvalLenBytes)) {
 		return false, nil
 	}
 	dictLen := dictColumnLen(col)
@@ -3038,6 +3168,11 @@ func accumulateConstInt64KeySingleDictLenPart(
 	hasRuneLens := len(dictRuneLens) >= dictLen
 	if hasRuneLens {
 		dictRuneLens = dictRuneLens[:dictLen]
+	}
+	dictByteLens := col.DictByteLens
+	hasByteLens := len(dictByteLens) >= dictLen
+	if hasByteLens {
+		dictByteLens = dictByteLens[:dictLen]
 	}
 	dictOffsets := col.DictOffsets
 	dictArena := col.DictArena
@@ -3068,7 +3203,7 @@ func accumulateConstInt64KeySingleDictLenPart(
 		partAggs = make([]fastIntAggAccum, numAggs)
 	}
 
-	if !hasMinMax && (hasRuneLens || (allASCII && hasFlat)) && batch.Rows <= 1<<30 {
+	if !hasMinMax && !hasNonRuneMode && (hasRuneLens || (allASCII && hasFlat)) && batch.Rows <= 1<<30 {
 		var (
 			rowsSeen int64
 			validCnt int64
@@ -3150,51 +3285,71 @@ func accumulateConstInt64KeySingleDictLenPart(
 				}
 			}
 			var runeLen int64
-			if hasRuneLens {
-				runeLen = int64(dictRuneLens[ci])
-			} else if allASCII {
-				if hasFlat {
-					runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
+			if needRunes {
+				if hasRuneLens {
+					runeLen = int64(dictRuneLens[ci])
+				} else if allASCII {
+					if hasFlat {
+						runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
+					} else if dictBytes != nil {
+						runeLen = int64(len(dictBytes[ci]))
+					} else {
+						runeLen = int64(len(col.Dict[ci]))
+					}
+				} else if validUTF8 {
+					if hasFlat {
+						runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+					} else if dictBytes != nil {
+						runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+					} else {
+						runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
+					}
+				} else if hasFlat {
+					runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
 				} else if dictBytes != nil {
-					runeLen = int64(len(dictBytes[ci]))
+					runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
 				} else {
-					runeLen = int64(len(col.Dict[ci]))
+					runeLen = int64(dictRuneCountString(col.Dict[ci]))
 				}
-			} else if validUTF8 {
-				if hasFlat {
-					runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+			}
+			var byteLen int64
+			if needBytes {
+				if hasByteLens {
+					byteLen = int64(dictByteLens[ci])
+				} else if hasFlat {
+					byteLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
 				} else if dictBytes != nil {
-					runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+					byteLen = int64(len(dictBytes[ci]))
 				} else {
-					runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
+					byteLen = int64(len(col.Dict[ci]))
 				}
-			} else if hasFlat {
-				runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
-			} else if dictBytes != nil {
-				runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
-			} else {
-				runeLen = int64(dictRuneCountString(col.Dict[ci]))
 			}
 			for ai, a := range plan.aggs {
 				if a.kind != dictEvalAggLength {
 					continue
+				}
+				lenVal := runeLen
+				if a.lenMode == dictEvalLenBytes {
+					lenVal = byteLen
+				} else if a.lenMode == dictEvalLenBits {
+					lenVal = byteLen * 8
 				}
 				acc := &partAggs[ai]
 				switch a.op {
 				case AggCount:
 					acc.count += cnt
 				case AggSum, AggAvg:
-					hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+					hi, lo := bits.Mul64(uint64(lenVal), uint64(cnt))
 					delta := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 					acc.mergeInt(&delta, a.op)
 				case AggMin:
-					if acc.count == 0 || runeLen < acc.ext {
-						acc.ext = runeLen
+					if acc.count == 0 || lenVal < acc.ext {
+						acc.ext = lenVal
 					}
 					acc.count += cnt
 				case AggMax:
-					if acc.count == 0 || runeLen > acc.ext {
-						acc.ext = runeLen
+					if acc.count == 0 || lenVal > acc.ext {
+						acc.ext = lenVal
 					}
 					acc.count += cnt
 				}
@@ -3300,15 +3455,15 @@ func accumulateInt64KeyDictLenPart(
 	specLenIdx := -1
 	specCntIdx := -1
 	if !keyNullable && (numAggs == 1 || numAggs == 2) {
-		if numAggs == 1 && plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) {
+		if numAggs == 1 && plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].lenMode == dictEvalLenRunes && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) {
 			specLenIdx = 0
 		} else if numAggs == 2 {
-			if plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) &&
+			if plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].lenMode == dictEvalLenRunes && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) &&
 				plan.aggs[1].kind == dictEvalAggCountStar {
 				specLenIdx = 0
 				specCntIdx = 1
 			} else if plan.aggs[0].kind == dictEvalAggCountStar &&
-				plan.aggs[1].kind == dictEvalAggLength && (plan.aggs[1].op == AggAvg || plan.aggs[1].op == AggSum) {
+				plan.aggs[1].kind == dictEvalAggLength && plan.aggs[1].lenMode == dictEvalLenRunes && (plan.aggs[1].op == AggAvg || plan.aggs[1].op == AggSum) {
 				specCntIdx = 0
 				specLenIdx = 1
 			}
@@ -3447,6 +3602,9 @@ var fusedDictNeqFastPathHits atomic.Int64
 // When cachedLUT is non-nil (from PREWHERE), uses SIMD bytes.IndexByte to locate
 // the unique zero entry without re-scanning dictionary strings.
 func findSingleDictNeqExclCode(col *collections.ProjectedColumnSlice, target []byte, cachedLUT []uint8) (int64, bool) {
+	if len(target) == 0 && col.HasDictEmptyCode {
+		return int64(col.DictEmptyCode), true
+	}
 	dictLen := dictColumnLen(col)
 	if dictLen == 0 {
 		return -1, true
@@ -3582,16 +3740,21 @@ func tryAccumulateColumnarDictEvalFusedNeqPart(
 	if filterNullable && semantics != NullSemanticsSQL {
 		return false, nil
 	}
-	if !isDictStringColumn(filterCol, batch.Rows) {
+	isLightEmpty := isLightDictEmptyPred(filterCol, p)
+	if isLightEmpty {
+		if !isDictColumnCodeReady(filterCol, batch.Rows) {
+			return false, nil
+		}
+	} else if !isDictStringColumn(filterCol, batch.Rows) {
 		return false, nil
 	}
 	dictLen := dictColumnLen(filterCol)
-	if dictLen == 0 {
+	if dictLen == 0 && !isLightEmpty {
 		fusedDictNeqFastPathHits.Add(1)
 		return true, nil
 	}
 	var cachedLUT []uint8
-	if activeIdx < len(cachedLUTs) && len(cachedLUTs[activeIdx]) == dictLen {
+	if dictLen > 0 && activeIdx < len(cachedLUTs) && len(cachedLUTs[activeIdx]) == dictLen {
 		cachedLUT = cachedLUTs[activeIdx]
 	}
 	_ = cachedOrder
@@ -3662,15 +3825,15 @@ func accumulateInt64KeyDictLenFusedNeqPart(
 	specLenIdx := -1
 	specCntIdx := -1
 	if !keyNullable && (numAggs == 1 || numAggs == 2) {
-		if numAggs == 1 && plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) {
+		if numAggs == 1 && plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].lenMode == dictEvalLenRunes && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) {
 			specLenIdx = 0
 		} else if numAggs == 2 {
-			if plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) &&
+			if plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].lenMode == dictEvalLenRunes && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) &&
 				plan.aggs[1].kind == dictEvalAggCountStar {
 				specLenIdx = 0
 				specCntIdx = 1
 			} else if plan.aggs[0].kind == dictEvalAggCountStar &&
-				plan.aggs[1].kind == dictEvalAggLength && (plan.aggs[1].op == AggAvg || plan.aggs[1].op == AggSum) {
+				plan.aggs[1].kind == dictEvalAggLength && plan.aggs[1].lenMode == dictEvalLenRunes && (plan.aggs[1].op == AggAvg || plan.aggs[1].op == AggSum) {
 				specCntIdx = 0
 				specLenIdx = 1
 			}
@@ -3692,6 +3855,7 @@ func accumulateInt64KeyDictLenFusedNeqPart(
 	filterCodes := filterCol.DictCodes
 	useFilterU32 := len(filterCodesU32) == n
 	uFilterDict := uint64(dictColumnLen(filterCol))
+	checkFilterBounds := uFilterDict > 0 || !filterCol.HasDictEmptyCode
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
 	var lastKey int64
@@ -3715,7 +3879,7 @@ func accumulateInt64KeyDictLenFusedNeqPart(
 		} else {
 			fc = filterCodes[r]
 		}
-		if fc == exclCode || uint64(fc) >= uFilterDict {
+		if fc == exclCode || (checkFilterBounds && uint64(fc) >= uFilterDict) {
 			continue
 		}
 		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
@@ -6355,13 +6519,15 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		fastFilter    []columnarFastPred
 		hasFastFilter bool
 		zonePreds     []collections.ColumnZonePredicate
+		dictReqs      map[string]collections.ProjectedDictRequirement
 	)
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
 		if !hasFastFilter {
 			return nil, false, nil
 		}
-		zonePreds = cp.extractColumnarZonePredicates()
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds = stripLightDictZonePreds(cp.extractColumnarZonePredicates(), dictReqs)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 
@@ -6971,7 +7137,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PopulateDictHashes:            wantPopulateDictHashes(true),
+		PopulateDictHashes:            wantPopulateDictHashes(len(dictReqs) == 0),
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              preFilter == nil,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 	}

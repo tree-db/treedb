@@ -2112,6 +2112,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	if !ok || !plan.sameColOnly {
 		return nil, false, nil
 	}
+	for _, a := range plan.aggs {
+		if a.kind == dictEvalAggLength && a.lenMode != dictEvalLenRunes {
+			return nil, false, nil
+		}
+	}
 	if plan.keyKind != dictEvalKeyRegexpReplace && plan.keyKind != dictEvalKeyField {
 		return nil, false, nil
 	}
@@ -2440,7 +2445,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 
 	// Phase 1: lock-free parallel columnar scan, local collapse & 64-way scatter.
+	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	var filterOnlyCols []bool
@@ -2485,7 +2493,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
-		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter)),
+		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter) && len(dictReqs) == 0),
+		DictRequirements:              dictReqs,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

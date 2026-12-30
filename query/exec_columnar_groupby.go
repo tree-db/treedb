@@ -3584,7 +3584,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	if cp.filterExpr != nil && !hasFastFilter {
 		return nil, false, nil
 	}
+	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 
@@ -4013,6 +4016,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

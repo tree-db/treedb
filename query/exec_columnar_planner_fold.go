@@ -696,6 +696,12 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	if cp.filterExpr != nil && !hasFastFilter && !isInfallibleRadixExpr(cp.filterExpr) {
 		zonePreds = nil
 	}
+	var dictReqs map[string]collections.ProjectedDictRequirement
+	if hasFastFilter && maxScan <= 0 {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+	}
 	singleKeySlot := -1
 	if len(cp.groupKeys) == 1 && len(cp.preProject) == 0 {
 		singleKeySlot = cp.groupKeys[0].fastSlot
@@ -708,6 +714,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		DictRequirements:              dictReqs,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if earlyStopped.Load() {
 			return errUnnestEarlyStop
@@ -838,6 +845,9 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 			}
 		}
 
+		if batchHasLightDictOnlyColumn(batch) {
+			return recordFatal(collections.ErrColumnQueryPlanUnsupported)
+		}
 		var localScanned int64
 		flushScanned := func() {
 			if maxScan <= 0 && localScanned > 0 {

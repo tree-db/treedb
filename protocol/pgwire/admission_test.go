@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -1478,6 +1479,228 @@ func TestPGWire_AdmissionControl_MaxConcurrent1_PressureTrimRaceFree(t *testing.
 		if err != nil {
 			t.Fatalf("concurrent heavy query under MaxConcurrentQueries=1 failed: %v", err)
 		}
+	}
+	if len(srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))
+	}
+}
+
+func TestSmallHostPressureReclaimer_ThresholdsAndCooldown(t *testing.T) {
+	if (*smallHostPressureReclaimer)(nil).maybeReclaim() {
+		t.Fatal("nil reclaimer must not reclaim")
+	}
+	if (*queryAdmissionGate)(nil).reclaimSmallHostPressure() {
+		t.Fatal("nil admission gate must not reclaim")
+	}
+	if g := newQueryAdmissionGate(3); g.pressureReclaimer != nil || g.reclaimSmallHostPressure() {
+		t.Fatalf("expected nil pressureReclaimer when limit=3, got non-nil")
+	}
+	if g := newQueryAdmissionGate(2); g.pressureReclaimer == nil {
+		t.Fatalf("expected non-nil pressureReclaimer when limit=2")
+	}
+
+	now := time.Unix(1700000000, 0)
+	var limit int64 = 4 << 30 // 4 GiB small host (<= 5 GiB)
+	var used int64 = 3 << 30  // 75% > 65%
+	usedOK := true
+	reclaimCount := 0
+
+	r := newSmallHostPressureReclaimer()
+	r.memLimitFn = func() int64 { return limit }
+	r.runtimeUsedFn = func() (int64, bool) { return used, usedOK }
+	r.reclaimFn = func() {
+		reclaimCount++
+		now = now.Add(50 * time.Millisecond)
+	}
+	r.nowFn = func() time.Time { return now }
+
+	// Unlimited, zero, or negative GOMEMLIMIT never reclaims.
+	for _, badLimit := range []int64{math.MaxInt64, 0, -1} {
+		limit = badLimit
+		if r.maybeReclaim() || reclaimCount != 0 {
+			t.Fatalf("limit=%d must not reclaim (count=%d)", badLimit, reclaimCount)
+		}
+	}
+
+	// Large-host GOMEMLIMIT (> 5 GiB) never reclaims.
+	limit = smallHostPressureReclaimMaxGoMemLimitBytes + 1
+	if r.maybeReclaim() || reclaimCount != 0 {
+		t.Fatalf(">5 GiB limit must not reclaim (count=%d)", reclaimCount)
+	}
+
+	// Exact inclusive boundary (5 GiB) reclaims when usage exceeds 65%.
+	limit = smallHostPressureReclaimMaxGoMemLimitBytes
+	used = (limit/100)*smallHostPressureReclaimHighWaterPct +
+		((limit%100)*smallHostPressureReclaimHighWaterPct)/100 + 1
+	if !r.maybeReclaim() || reclaimCount != 1 {
+		t.Fatalf("exact 5 GiB inclusive boundary should reclaim (count=%d)", reclaimCount)
+	}
+	now = now.Add(smallHostPressureReclaimMinInterval)
+
+	// Small-host GOMEMLIMIT (4 GiB) at or below 65% never reclaims.
+	limit = 4 << 30
+	highWater := (limit/100)*smallHostPressureReclaimHighWaterPct +
+		((limit%100)*smallHostPressureReclaimHighWaterPct)/100
+	used = highWater
+	if r.maybeReclaim() || reclaimCount != 1 {
+		t.Fatalf("usage at highWater must not reclaim (count=%d)", reclaimCount)
+	}
+
+	// Unavailable runtime metrics never reclaim.
+	used = highWater + 1
+	usedOK = false
+	if r.maybeReclaim() || reclaimCount != 1 {
+		t.Fatalf("unavailable metrics must not reclaim (count=%d)", reclaimCount)
+	}
+	usedOK = true
+
+	// Above 65% on a small host triggers reclaim.
+	if !r.maybeReclaim() || reclaimCount != 2 {
+		t.Fatalf("expected reclaim above highWater (count=%d)", reclaimCount)
+	}
+
+	// Immediately calling again within minInterval (250 ms) is throttled.
+	now = now.Add(100 * time.Millisecond)
+	if r.maybeReclaim() || reclaimCount != 2 {
+		t.Fatalf("expected cooldown throttle (count=%d)", reclaimCount)
+	}
+
+	// Once cooldown elapses, high pressure reclaims again.
+	now = now.Add(smallHostPressureReclaimMinInterval)
+	if !r.maybeReclaim() || reclaimCount != 3 {
+		t.Fatalf("expected reclaim after cooldown (count=%d)", reclaimCount)
+	}
+
+	// Concurrent callers serialize on r.mu and cooldown throttles duplicate reclaims.
+	concGate := newQueryAdmissionGate(2)
+	var concReclaims atomic.Int32
+	fixedNow := time.Unix(1700001000, 0)
+	concGate.pressureReclaimer.memLimitFn = func() int64 { return 4 << 30 }
+	concGate.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 3 << 30, true }
+	concGate.pressureReclaimer.nowFn = func() time.Time { return fixedNow }
+	concGate.pressureReclaimer.reclaimFn = func() {
+		concReclaims.Add(1)
+		time.Sleep(10 * time.Millisecond)
+	}
+	var concWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		concWG.Add(1)
+		go func() {
+			defer concWG.Done()
+			concGate.reclaimSmallHostPressure()
+		}()
+	}
+	concWG.Wait()
+	if got := concReclaims.Load(); got != 1 {
+		t.Fatalf("concurrent reclaim calls within cooldown = %d, want 1", got)
+	}
+
+	// Exercise real runtime/metrics reader without custom runtimeUsedFn.
+	realReader := newSmallHostPressureReclaimer()
+	realReader.mu.Lock()
+	realUsed, ok := realReader.readRuntimeMemUsageLocked()
+	realReader.mu.Unlock()
+	if !ok || realUsed <= 0 {
+		t.Fatalf("real runtime/metrics read failed: used=%d ok=%v", realUsed, ok)
+	}
+}
+
+func TestPGWire_AdmissionControl_SmallHostReclaimBeforeWakeup(t *testing.T) {
+	q1Started := make(chan struct{})
+	q1Release := make(chan struct{})
+	var reclaimDone atomic.Bool
+	var q2SawReclaim atomic.Bool
+	var reclaimCalls atomic.Int32
+
+	drv := &disconnectTestDriver{
+		onQuery: func(ctx context.Context, query string) (driver.Rows, error) {
+			if strings.Contains(query, "q1_heavy") {
+				close(q1Started)
+				<-q1Release
+				return &disconnectStaticRows{vals: []string{"q1"}}, nil
+			}
+			if strings.Contains(query, "q2_queued") {
+				q2SawReclaim.Store(reclaimDone.Load())
+				return &disconnectStaticRows{vals: []string{"q2"}}, nil
+			}
+			return &disconnectStaticRows{vals: []string{"ok"}}, nil
+		},
+	}
+	srv, addr := startAdmissionTestServer(t, drv, 1)
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return 4 << 30 }
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 3 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() {
+		reclaimCalls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		reclaimDone.Store(true)
+	}
+
+	c1 := dialPG(t, "tcp", addr, false)
+	c2 := dialPG(t, "tcp", addr, false)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+		c1.close()
+		c2.close()
+	})
+
+	q1Res := make(chan queryResult, 1)
+	q2Res := make(chan queryResult, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q1Res <- c1.simpleQuery("SELECT ok FROM q1_heavy")
+	}()
+	select {
+	case <-q1Started:
+	case <-time.After(3 * time.Second):
+		close(q1Release)
+		t.Fatal("timed out waiting for q1 to start")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q2Res <- c2.simpleQuery("SELECT ok FROM q2_queued")
+	}()
+	// Wait deterministically until c2's query has entered handleSimpleQuery
+	// (activeCancel registered on its backend) and is blocked on admission.
+	q2Queued := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		h := srv.backends[backendKey{pid: c2.pid, secret: c2.secret}]
+		srv.mu.Unlock()
+		if h != nil {
+			h.activeMu.Lock()
+			armed := h.activeCancel != nil
+			h.activeMu.Unlock()
+			if armed {
+				q2Queued = true
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !q2Queued {
+		close(q1Release)
+		t.Fatal("timed out waiting for q2 to queue behind q1")
+	}
+	close(q1Release)
+	wg.Wait()
+
+	if r1 := <-q1Res; r1.err != nil || len(r1.rows) != 1 || string(r1.rows[0][0]) != "q1" {
+		t.Fatalf("q1 unexpected result: %+v", r1)
+	}
+	if r2 := <-q2Res; r2.err != nil || len(r2.rows) != 1 || string(r2.rows[0][0]) != "q2" {
+		t.Fatalf("q2 unexpected result: %+v", r2)
+	}
+	if !q2SawReclaim.Load() {
+		t.Fatal("q2 started before q1's small-host pressure reclaim completed")
+	}
+	if got := reclaimCalls.Load(); got < 2 {
+		t.Fatalf("expected reclaim calls >= 2 (after q1 and q2), got %d", got)
 	}
 	if len(srv.admission.sem) != 0 {
 		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))

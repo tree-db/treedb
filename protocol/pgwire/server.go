@@ -1700,8 +1700,9 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		var released atomic.Bool
 		rel = func() {
 			if released.CompareAndSwap(false, true) {
+				defer origRel()
 				collections.TrimGlobalColumnBlockCacheForPressure()
-				origRel()
+				c.srv.admission.reclaimSmallHostPressure()
 			}
 		}
 	}

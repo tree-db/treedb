@@ -5660,15 +5660,44 @@ type mkWordLocalTable struct {
 
 var mkWordLocalTablePool sync.Pool
 
+func mkWordLocalTableFreshBytes(k int) int64 {
+	return int64(mkWordLocalBuckets)*4 +
+		int64(mkWordLocalMaxEntries*k)*8 +
+		int64(mkWordLocalMaxEntries)*8
+}
+
+func (t *mkWordLocalTable) approxBytesAfterGrow(k int) int64 {
+	keysCap := cap(t.keys)
+	if keysCap < mkWordLocalMaxEntries*k {
+		keysCap = mkWordLocalMaxEntries * k
+	}
+	return int64(len(t.buckets))*4 +
+		int64(keysCap)*8 +
+		int64(cap(t.counts))*8
+}
+
+func tryReuseMKWordLocalTable(t *mkWordLocalTable, k int, maxBudget int64) bool {
+	if t == nil {
+		return false
+	}
+	if maxBudget > 0 {
+		limit := max(maxBudget, mkWordLocalTableFreshBytes(k))
+		if t.approxBytesAfterGrow(k) > limit {
+			return false
+		}
+	}
+	t.k = k
+	if cap(t.keys) < mkWordLocalMaxEntries*k {
+		t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+	}
+	t.reset()
+	return true
+}
+
 func acquireMKWordLocalTable(k int, maxBudget int64) *mkWordLocalTable {
 	if p := mkWordLocalTablePool.Get(); p != nil {
 		t := p.(*mkWordLocalTable)
-		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
-			t.k = k
-			if cap(t.keys) < mkWordLocalMaxEntries*k {
-				t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
-			}
-			t.reset()
+		if tryReuseMKWordLocalTable(t, k, maxBudget) {
 			return t
 		}
 		mkWordLocalTablePool.Put(t)
@@ -6625,24 +6654,75 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 
 var mkLocalTablePool sync.Pool
 
+func mkLocalTableFreshBytes(stride, numStrAggs int) int64 {
+	bytes := int64(mkLocalBuckets)*4 +
+		int64(mkLocalMaxEntries)*8 +
+		int64(mkLocalMaxEntries+1)*8 +
+		int64(32<<10)
+	if stride > 0 {
+		bytes += int64(mkLocalMaxEntries*stride) * 8
+	}
+	if numStrAggs > 0 {
+		bytes += int64(mkLocalMaxEntries*numStrAggs)*mkStrAggSlotSize + int64(32<<10)
+	}
+	return bytes
+}
+
+func (t *mkLocalTable) approxBytesAfterGrow(stride, numStrAggs int) int64 {
+	bytes := int64(len(t.buckets))*4 +
+		int64(cap(t.hashes))*8 +
+		int64(cap(t.keyOffs))*8 +
+		int64(cap(t.keyArena))
+	aggWordsCap := cap(t.aggWords)
+	if stride > 0 && aggWordsCap < mkLocalMaxEntries*stride {
+		aggWordsCap = mkLocalMaxEntries * stride
+	}
+	bytes += int64(aggWordsCap) * 8
+	strAggsCap := cap(t.strAggs)
+	strArenaCap := cap(t.strArena)
+	if numStrAggs > 0 {
+		if strAggsCap < mkLocalMaxEntries*numStrAggs {
+			strAggsCap = mkLocalMaxEntries * numStrAggs
+		}
+		if strArenaCap == 0 {
+			strArenaCap = 32 << 10
+		}
+	}
+	bytes += int64(strAggsCap)*mkStrAggSlotSize + int64(strArenaCap)
+	return bytes
+}
+
+func tryReuseMKLocalTable(t *mkLocalTable, stride, numStrAggs int, maxBudget int64) bool {
+	if t == nil {
+		return false
+	}
+	if maxBudget > 0 {
+		limit := max(maxBudget, mkLocalTableFreshBytes(stride, numStrAggs))
+		if t.approxBytesAfterGrow(stride, numStrAggs) > limit {
+			return false
+		}
+	}
+	t.stride = stride
+	t.numStrAggs = numStrAggs
+	if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
+		t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
+	}
+	if numStrAggs > 0 {
+		if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
+			t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+		}
+		if cap(t.strArena) == 0 {
+			t.strArena = make([]byte, 0, 32<<10)
+		}
+	}
+	t.reset()
+	return true
+}
+
 func acquireMKLocalTable(stride, numStrAggs int, maxBudget int64) *mkLocalTable {
 	if p := mkLocalTablePool.Get(); p != nil {
 		t := p.(*mkLocalTable)
-		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
-			t.stride = stride
-			t.numStrAggs = numStrAggs
-			if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
-				t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
-			}
-			if numStrAggs > 0 {
-				if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
-					t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
-				}
-				if cap(t.strArena) == 0 {
-					t.strArena = make([]byte, 0, 32<<10)
-				}
-			}
-			t.reset()
+		if tryReuseMKLocalTable(t, stride, numStrAggs, maxBudget) {
 			return t
 		}
 		mkLocalTablePool.Put(t)

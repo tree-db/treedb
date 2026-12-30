@@ -4850,6 +4850,7 @@ func valuesHasDuplicateJoinKeys(
 	pkCol collections.RowColumnDef,
 	targetCols []string,
 	params []ParamValue,
+	maxMem int64,
 ) (hasDup bool, ok bool) {
 	if fromRef == nil || fromRef.Subquery == nil {
 		return false, false
@@ -4935,6 +4936,19 @@ func valuesHasDuplicateJoinKeys(
 	if colIdx < 0 {
 		return false, false
 	}
+	limit := maxMem
+	if limit <= 0 {
+		limit = query.DefaultMaxMemoryBytes
+	}
+	nRows := int64(len(fromRef.Subquery.Values))
+	const mapEntryEstBytes int64 = 64
+	if nRows > math.MaxInt64/mapEntryEstBytes {
+		return false, false
+	}
+	used := nRows * mapEntryEstBytes
+	if used > limit {
+		return false, false
+	}
 	seen := make(map[string]struct{}, len(fromRef.Subquery.Values))
 	var pkBuf [16]byte
 	for _, row := range fromRef.Subquery.Values {
@@ -4952,6 +4966,10 @@ func valuesHasDuplicateJoinKeys(
 		if !encOK {
 			return false, false
 		}
+		if int64(len(enc)) > limit-used {
+			return false, false
+		}
+		used += int64(len(enc))
 		s := string(enc)
 		if _, dup := seen[s]; dup {
 			return true, true
@@ -5501,7 +5519,10 @@ func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]
 	case *UnaryExpr:
 		return fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet)
 	case *CastExpr:
-		return exprReferencesFromIdent(n, targetQuals, targetColSet)
+		// Fail closed for any cast in a FROM-referencing guard (including
+		// target casts like CAST(t.txt AS UUID) = v.txt) so literal binding
+		// never changes comparison coercion.
+		return true
 	case *FuncExpr:
 		return exprReferencesFromIdent(n, targetQuals, targetColSet)
 	case *CaseExpr:
@@ -5562,11 +5583,19 @@ func perRowGuardExpansionFitsBudget(
 	nTarget int,
 	rows [][]query.Value,
 	maxMem int64,
+	joinUsedBytes int64,
 ) bool {
 	limit := maxMem
 	if limit <= 0 {
 		limit = query.DefaultMaxMemoryBytes
 	}
+	if joinUsedBytes < 0 {
+		joinUsedBytes = 0
+	}
+	if joinUsedBytes >= limit {
+		return false
+	}
+	limit -= joinUsedBytes
 	nodeCount, okCount := countGuardExprNodes(rawGuard)
 	const guardNodeEstBytes int64 = 128
 	if !okCount || nodeCount > math.MaxInt64/guardNodeEstBytes {
@@ -5868,7 +5897,7 @@ func evalValuesJoinNoLockInTx(
 	where Expr,
 	params []ParamValue,
 	qOpts query.QueryOptions,
-) (*multiDMLJoinResult, bool, error) {
+) (*multiDMLJoinResult, bool, int64, error) {
 	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
 	}
@@ -5878,9 +5907,9 @@ func evalValuesJoinNoLockInTx(
 	budget := newMemBudget(qOpts)
 	joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(withMultiDMLSkipRCLock(ctx), pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
-	return joinRes, joinRes.usedPKFastPath, nil
+	return joinRes, joinRes.usedPKFastPath, budget.used, nil
 }
 
 func hasDuplicateTargetIDs(ids [][]byte) bool {
@@ -5898,20 +5927,14 @@ func hasDuplicateTargetIDs(ids [][]byte) bool {
 	return false
 }
 
-func filterAndLockGuardedCandidates(
+func filterGuardedCandidates(
 	ctx context.Context,
-	conn *sqlConn,
 	tx *collections.Transaction,
-	meta collections.CollectionMeta,
-	col *collections.Collection,
-	format collections.DocumentFormat,
 	tableName string,
-	tableAlias string,
 	stagedTemplateJSON map[string]map[string][]byte,
 	candidateIDs [][]byte,
 	rowOpsList [][]compiledUpdateOp,
 	guardSpec *sqlRCGuardSpec,
-	restrictToInitialMatches bool,
 ) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, err error) {
 	if guardSpec == nil || len(candidateIDs) == 0 {
 		return candidateIDs, rowOpsList, nil, nil
@@ -5924,13 +5947,6 @@ func filterAndLockGuardedCandidates(
 	}()
 	evalRow := func(idx int, id, doc []byte) (bool, error) {
 		if guardSpec.singleGuard != nil {
-			if sharedEval == nil {
-				ev, eErr := guardSpec.newEvaluator(0, stagedTemplateJSON)
-				if eErr != nil {
-					return false, eErr
-				}
-				sharedEval = ev
-			}
 			return sharedEval.evalBool(id, doc)
 		}
 		ev, eErr := guardSpec.newEvaluator(idx, stagedTemplateJSON)
@@ -5939,30 +5955,6 @@ func filterAndLockGuardedCandidates(
 		}
 		defer ev.close()
 		return ev.evalBool(id, doc)
-	}
-	compact := func(indices []int) ([][]byte, [][]compiledUpdateOp, []Expr) {
-		if len(indices) == 0 {
-			return nil, nil, nil
-		}
-		idsOut := make([][]byte, len(indices))
-		var opsOut [][]compiledUpdateOp
-		if rowOpsList != nil {
-			opsOut = make([][]compiledUpdateOp, len(indices))
-		}
-		var guardsOut []Expr
-		if guardSpec.perRowGuards != nil {
-			guardsOut = make([]Expr, len(indices))
-		}
-		for k, idx := range indices {
-			idsOut[k] = candidateIDs[idx]
-			if rowOpsList != nil {
-				opsOut[k] = rowOpsList[idx]
-			}
-			if guardSpec.perRowGuards != nil {
-				guardsOut[k] = guardSpec.perRowGuards[idx]
-			}
-		}
-		return idsOut, opsOut, guardsOut
 	}
 	// Compile and validate a shared guard BEFORE checking row existence so
 	// compile/type errors (e.g. invalid UUID literal) surface even when the
@@ -5976,7 +5968,6 @@ func filterAndLockGuardedCandidates(
 	}
 	var curBuf []byte
 	passedIdx := make([]int, 0, len(candidateIDs))
-	var failedIdx []int
 	for i, id := range candidateIDs {
 		if cErr := ctx.Err(); cErr != nil {
 			return nil, nil, nil, cErr
@@ -5999,88 +5990,31 @@ func filterAndLockGuardedCandidates(
 		}
 		if ok {
 			passedIdx = append(passedIdx, i)
-		} else {
-			failedIdx = append(failedIdx, i)
 		}
 	}
-	if len(failedIdx) == 0 || restrictToInitialMatches {
-		if len(failedIdx) == 0 && len(passedIdx) == len(candidateIDs) {
-			return candidateIDs, rowOpsList, guardSpec.perRowGuards, nil
-		}
-		keptIDs, keptOps, keptGuards = compact(passedIdx)
-		return keptIDs, keptOps, keptGuards, nil
+	if len(passedIdx) == len(candidateIDs) {
+		return candidateIDs, rowOpsList, guardSpec.perRowGuards, nil
 	}
-	if len(failedIdx) > 1 {
-		sort.Slice(failedIdx, func(a, b int) bool {
-			return bytes.Compare(candidateIDs[failedIdx[a]], candidateIDs[failedIdx[b]]) < 0
-		})
+	if len(passedIdx) == 0 {
+		return nil, nil, nil, nil
 	}
-	anyRefreshed := false
-	for _, fi := range failedIdx {
-		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, cErr
+	idsOut := make([][]byte, len(passedIdx))
+	if rowOpsList != nil {
+		keptOps = make([][]compiledUpdateOp, len(passedIdx))
+	}
+	if guardSpec.perRowGuards != nil {
+		keptGuards = make([]Expr, len(passedIdx))
+	}
+	for k, idx := range passedIdx {
+		idsOut[k] = candidateIDs[idx]
+		if rowOpsList != nil {
+			keptOps[k] = rowOpsList[idx]
 		}
-		id := candidateIDs[fi]
-		if tx.HasStagedWrite(tableName, id) {
-			// st.writes already shadows the snapshot in tx.GetInto, and
-			// LockKeyForReadCommittedRefresh returns ErrTxnConflict when a
-			// key with a staged write conflicts.
-			continue
-		}
-		prevMode, hadLock := tx.RowLockInfo(tableName, id)
-		acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, tableName, id, collections.RowLockModeUpdate, false, false)
-		// Immediately release the temporary wait/refresh lock so deferred
-		// delta rebasing never retains RowLockModeUpdate in tx.rowLocks.
-		if acquired {
-			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
-		}
-		if lErr != nil {
-			return nil, nil, nil, lErr
-		}
-		if refreshed {
-			anyRefreshed = true
-			if format == collections.DocumentFormatTemplateV1 && col != nil && conn != nil {
-				conn.invalidateTxMaterializer(tx, col)
-			}
-			if sharedEval != nil {
-				sharedEval.close()
-				sharedEval = nil
-			}
+		if guardSpec.perRowGuards != nil {
+			keptGuards[k] = guardSpec.perRowGuards[idx]
 		}
 	}
-	if !anyRefreshed {
-		keptIDs, keptOps, keptGuards = compact(passedIdx)
-		return keptIDs, keptOps, keptGuards, nil
-	}
-	// Re-evaluate all candidates once against the final refreshed snapshot
-	// in original index order.
-	finalIdx := make([]int, 0, len(candidateIDs))
-	for i, id := range candidateIDs {
-		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, cErr
-		}
-		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
-		if gErr != nil {
-			return nil, nil, nil, gErr
-		}
-		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
-			curBuf = cur[:0]
-		} else {
-			curBuf = nil
-		}
-		if !found {
-			continue
-		}
-		ok, eErr := evalRow(i, id, cur)
-		if eErr != nil {
-			return nil, nil, nil, eErr
-		}
-		if ok {
-			finalIdx = append(finalIdx, i)
-		}
-	}
-	keptIDs, keptOps, keptGuards = compact(finalIdx)
-	return keptIDs, keptOps, keptGuards, nil
+	return idsOut, keptOps, keptGuards, nil
 }
 
 type sqlRCRebaseBatchState struct {
@@ -6782,6 +6716,13 @@ func execUpdateInTx(
 		var se *SQLStateError
 		return errors.As(e, &se) && se.Code == "23514"
 	}
+	isNumericOverflow := func(e error) bool {
+		if e == nil {
+			return false
+		}
+		var se *SQLStateError
+		return errors.As(e, &se) && se.Code == "22003"
+	}
 
 	var (
 		ids        [][]byte
@@ -6834,7 +6775,7 @@ func execUpdateInTx(
 					isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, effSchema, meta) {
 					pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
 					if okSplit && len(guardConjuncts) > 0 {
-						hasDup, dupOK := valuesHasDuplicateJoinKeys(stmt.From, pkJoinWhere, stmt.Table, stmt.Alias, pkCol, schemaColNames, params)
+						hasDup, dupOK := valuesHasDuplicateJoinKeys(stmt.From, pkJoinWhere, stmt.Table, stmt.Alias, pkCol, schemaColNames, params, qOpts.MaxMemoryBytes)
 						if !dupOK || hasDup {
 							okSplit = false
 						}
@@ -6844,7 +6785,7 @@ func execUpdateInTx(
 						if len(guardConjuncts) > 0 {
 							docJoinCtx = withMultiDMLOmitDoc(ctx)
 						}
-						joinRes, usedPKFast, jErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
+						joinRes, usedPKFast, joinUsedBytes, jErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
 						if jErr != nil {
 							if !isSpeculativeValuesJoinMemFallback(guardConjuncts, jErr) {
 								return 0, jErr
@@ -6901,7 +6842,7 @@ func execUpdateInTx(
 										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
 										ownedBase, okBase := cloneGuardExprOwned(rawGuard)
-										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes) {
+										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
 											guardOK = false
 										} else {
 											perRow := make([]Expr, len(joinRes.matchedIDs))
@@ -6961,7 +6902,7 @@ func execUpdateInTx(
 												)
 												// Keep UPDATE ... FROM rebases strictly within the initial
 												// qualifying set (matching normal RC UPDATE ... FROM semantics).
-												stageIDs, stageOps, keptGuards, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, stageOps, guardSpec, true)
+												stageIDs, stageOps, keptGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
 												if fErr != nil {
 													return 0, fErr
 												}
@@ -6989,7 +6930,7 @@ func execUpdateInTx(
 												lockTracker.commit()
 												return affected, nil
 											}
-											if !isCheckViolation(err) {
+											if !isCheckViolation(err) && !(len(guardConjuncts) > 0 && isNumericOverflow(err)) {
 												return 0, err
 											}
 										}
@@ -7204,7 +7145,7 @@ func execUpdateInTx(
 								// Keep guarded point updates within the initial qualifying set
 								// (matching ordinary UPDATE ... RETURNING semantics) while keeping
 								// commit-time guard re-evaluation (40001 on concurrent invalidation).
-								stageIDs, _, _, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, nil, guardSpec, true)
+								stageIDs, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec)
 								if fErr != nil {
 									return 0, fErr
 								}
@@ -7223,7 +7164,7 @@ func execUpdateInTx(
 								lockTracker.commit()
 								return affected, nil
 							}
-							if !isCheckViolation(err) {
+							if !isCheckViolation(err) && !(guardExpr != nil && isNumericOverflow(err)) {
 								return 0, err
 							}
 						}

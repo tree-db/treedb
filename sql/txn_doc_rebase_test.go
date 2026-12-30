@@ -1246,7 +1246,7 @@ func TestDeltaRebase_GuardedValuesJoinMemLimitFallback(t *testing.T) {
 			Left:  &IdentExpr{Parts: []string{"mem_acc", "id"}},
 			Right: &IdentExpr{Parts: []string{"v", "id"}},
 		}
-		specRes, _, specErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, pkOnlyWhere, nil, opts)
+		specRes, _, _, specErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, pkOnlyWhere, nil, opts)
 		lastSpecErr = specErr
 		if specErr == nil {
 			specRes.releaseJoinedSlab()
@@ -1257,7 +1257,7 @@ func TestDeltaRebase_GuardedValuesJoinMemLimitFallback(t *testing.T) {
 		if !errors.Is(specErr, query.ErrMemoryLimitExceeded) {
 			continue
 		}
-		fullRes, _, fullErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where, nil, opts)
+		fullRes, _, _, fullErr := evalValuesJoinNoLockInTx(withMultiDMLOmitDoc(ctx), conn.mgr, rawTx, staged, uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where, nil, opts)
 		lastFullErr = fullErr
 		if fullErr == nil {
 			fullRes.releaseJoinedSlab()
@@ -1803,6 +1803,125 @@ func TestDocEngineDeltaRebase_NullableDocFieldFallsBackPreservingNull(t *testing
 	}
 	if !strings.Contains(string(js), `"n":null`) {
 		t.Fatalf("expected explicit \"n\":null after nullable fallback update, got %s", string(js))
+	}
+}
+
+func TestDeltaRebase_CastTargetUUIDFromGuardFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE cu_acc (id INT PRIMARY KEY, txt TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO cu_acc (id, txt, balance) VALUES (1, '11111111-1111-1111-1111-111111111111', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE cu_acc SET balance = balance + v.d FROM (VALUES (1, 10, 'not-a-uuid')) AS v(id, d, txt) WHERE cu_acc.id = v.id AND CAST(cu_acc.txt AS UUID) = v.txt`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CAST(target AS UUID) = v.txt with non-UUID should not error: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("CAST(target AS UUID) FROM guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 0 {
+		t.Fatalf("RowsAffected = %d, want 0", n)
+	}
+}
+
+func TestDeltaRebase_ValuesDupPreflightBoundedByMemLimit(t *testing.T) {
+	from := &TableRef{
+		Alias:         "v",
+		ColumnAliases: []string{"id", "d"},
+		Subquery: &SelectStmt{
+			Values: [][]Expr{
+				{&LiteralExpr{Val: query.Int64Value(1)}, &LiteralExpr{Val: query.Int64Value(1)}},
+				{&LiteralExpr{Val: query.Int64Value(2)}, &LiteralExpr{Val: query.Int64Value(1)}},
+				{&LiteralExpr{Val: query.Int64Value(3)}, &LiteralExpr{Val: query.Int64Value(1)}},
+			},
+		},
+	}
+	pkJoin := &BinaryExpr{
+		Op:    query.OpEq,
+		Left:  &IdentExpr{Parts: []string{"t", "id"}},
+		Right: &IdentExpr{Parts: []string{"v", "id"}},
+	}
+	pkCol := collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}
+	if _, ok := valuesHasDuplicateJoinKeys(from, pkJoin, "t", "", pkCol, []string{"id", "bal"}, nil, 64); ok {
+		t.Fatal("expected duplicate-key preflight to fail closed under tight 64-byte budget")
+	}
+	hasDup, ok := valuesHasDuplicateJoinKeys(from, pkJoin, "t", "", pkCol, []string{"id", "bal"}, nil, 4096)
+	if !ok || hasDup {
+		t.Fatalf("expected ok=true hasDup=false under 4096-byte budget, got ok=%v hasDup=%v", ok, hasDup)
+	}
+}
+
+func TestDeltaRebase_SpeculativeSmallintOverflowRetriesUnderLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sm_acc (id INT PRIMARY KEY, balance SMALLINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sm_acc (id, balance) VALUES (1, 32767)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx tx1: %v", err)
+	}
+	if _, err := tx1.ExecContext(ctx, `UPDATE sm_acc SET balance = 32766 WHERE id = 1`); err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("tx1 decrement: %v", err)
+	}
+
+	tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		_ = tx1.Rollback()
+		t.Fatalf("BeginTx tx2: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		// tx2's snapshot sees 32767 -> speculative increment overflows SMALLINT (22003),
+		// so it retries under lock, waits for tx1 to commit 32766, and succeeds with 32767.
+		if _, err := tx2.ExecContext(ctx, `UPDATE sm_acc SET balance = balance + 1 WHERE id = 1 AND balance >= 0`); err != nil {
+			_ = tx2.Rollback()
+			done <- err
+			return
+		}
+		done <- tx2.Commit()
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("tx2 guarded SMALLINT increment should retry under lock and succeed, got: %v", err)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM sm_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 32767 {
+		t.Fatalf("balance = %d, want 32767", bal)
 	}
 }
 

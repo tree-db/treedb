@@ -331,6 +331,8 @@ func TestCompileAnchoredPrefixCaptureRegexp_RejectsUnsupported(t *testing.T) {
 		{"opt_prefix_ends_with_delim", `^(?:prod-)?([^-]+)-.*$`, repl},
 		{"prefix_contains_rune_error", "^\ufffd([^/]+)/.*$", repl},
 		{"opt_prefix_contains_rune_error", "^http://(?:\ufffd)?([^/]+)/.*$", repl},
+		{"prefix_contains_escaped_surrogate", `^\x{D800}([^/]+)/.*$`, repl},
+		{"opt_prefix_contains_escaped_surrogate", `^http://(?:\x{D800})?([^/]+)/.*$`, repl},
 		{"too_many_prefix_alts", `^(?:a|b|c|d|e|f|g|h|i)/([^/]+)/.*$`, repl},
 		{"capture_star_not_plus", `^http://([^/]*)/.*$`, repl},
 		{"tail_plus_not_star", `^http://([^/]+)/.+$`, repl},

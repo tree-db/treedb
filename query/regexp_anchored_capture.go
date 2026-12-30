@@ -280,9 +280,9 @@ func parseAnchoredDelimStarSuffix(elems []*syntax.Regexp, delim byte) (dotMatche
 	}
 }
 
-func runesContainRuneError(runes []rune) bool {
+func runesContainUnsafePrefixRune(runes []rune) bool {
 	for _, r := range runes {
-		if r == utf8.RuneError {
+		if r == utf8.RuneError || !utf8.ValidRune(r) {
 			return true
 		}
 	}
@@ -294,7 +294,7 @@ func extractTrailingOptLiteral(re *syntax.Regexp, delim byte) ([]byte, bool) {
 		return nil, false
 	}
 	sub := re.Sub[0]
-	if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 || len(sub.Rune) == 0 || runesContainRuneError(sub.Rune) {
+	if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 || len(sub.Rune) == 0 || runesContainUnsafePrefixRune(sub.Rune) {
 		return nil, false
 	}
 	raw := []byte(string(sub.Rune))
@@ -339,7 +339,7 @@ func expandExactPrefixNode(re *syntax.Regexp, maxAlts int) ([][]byte, bool) {
 	case syntax.OpEmptyMatch:
 		return [][]byte{nil}, true
 	case syntax.OpLiteral:
-		if re.Flags&syntax.FoldCase != 0 || runesContainRuneError(re.Rune) {
+		if re.Flags&syntax.FoldCase != 0 || runesContainUnsafePrefixRune(re.Rune) {
 			return nil, false
 		}
 		return [][]byte{[]byte(string(re.Rune))}, true

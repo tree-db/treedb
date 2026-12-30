@@ -2579,18 +2579,30 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		// Stage domain/user-type column bindings for swapped tables directly into
 		// tx BEFORE computing hasOtherCommittedWork so they publish atomically in
-		// the same storage transaction as the collection swaps and so ambiguous
-		// publication errors cannot selectively reverse only the catalog swaps
-		// while leaving published domain bindings intact.
+		// the same storage transaction as the collection swaps, staging failures
+		// abort before publication, and ambiguous publication errors cannot
+		// selectively reverse only the catalog swaps while leaving published
+		// domain bindings intact.
+		stagedTypeBindingMutation := false
 		for tbl, cols := range typeBindings {
 			if droppedSet[tbl] || !swappedTargetNames[tbl] {
 				continue
 			}
 			key := []byte("col:" + tbl)
 			if len(cols) == 0 {
-				if _, err := tx.Delete(reservedTypesCollection, key); err == nil {
-					atomicSwappedTypeBindings[tbl] = true
+				deleted, dErr := tx.Delete(reservedTypesCollection, key)
+				if dErr != nil {
+					if errors.Is(dErr, collections.ErrCollectionNotFound) {
+						// Confirmed absent type catalog -> successful no-op.
+						atomicSwappedTypeBindings[tbl] = true
+						continue
+					}
+					return errors.Join(dErr, cleanupStagedTemps(), runUndo())
 				}
+				if deleted {
+					stagedTypeBindingMutation = true
+				}
+				atomicSwappedTypeBindings[tbl] = true
 				continue
 			}
 			payload, mErr := json.Marshal(persistedTableTypeBindings{Table: tbl, Columns: cols})
@@ -2598,13 +2610,16 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				return errors.Join(mErr, cleanupStagedTemps(), runUndo())
 			}
 			replaced, rErr := tx.Replace(reservedTypesCollection, key, payload)
-			if rErr == nil && replaced {
-				atomicSwappedTypeBindings[tbl] = true
-			} else if rErr == nil {
-				if _, iErr := tx.Insert(reservedTypesCollection, key, payload); iErr == nil {
-					atomicSwappedTypeBindings[tbl] = true
+			if rErr != nil {
+				return errors.Join(rErr, cleanupStagedTemps(), runUndo())
+			}
+			if !replaced {
+				if _, iErr := tx.Insert(reservedTypesCollection, key, payload); iErr != nil {
+					return errors.Join(iErr, cleanupStagedTemps(), runUndo())
 				}
 			}
+			stagedTypeBindingMutation = true
+			atomicSwappedTypeBindings[tbl] = true
 		}
 		// Track whether this combined commit also includes co-committed DML on
 		// other collections (including staged domain/type bindings) or newly
@@ -2612,7 +2627,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		// published/ambiguous error without CommitPublicationAccepted, we must
 		// NOT reverse only the catalog swaps or drop newly created tables (which
 		// would leave other tables' DML or domain metadata half-committed).
-		hasOtherCommittedWork := len(undoFns) > 0 || len(atomicSwappedTypeBindings) > 0
+		hasOtherCommittedWork := len(undoFns) > 0 || stagedTypeBindingMutation
 		if !hasOtherCommittedWork {
 			for _, tblName := range tx.PendingWriteCollections() {
 				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
@@ -2628,6 +2643,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				swapRes = hookRes
 				swapErr = hookErr
 			}
+		}
+		if stagedTypeBindingMutation && (swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+			// Invalidate cached type-catalog bindings immediately upon publication
+			// or ambiguous outcome so no early return in post-commit steps can
+			// leave stale cached bindings visible.
+			invalidateTypesCatalogCache()
 		}
 		if swapErr != nil {
 			if backenddb.CommitPublicationAccepted(swapErr) || (hasOtherCommittedWork && swapRes.Published) {

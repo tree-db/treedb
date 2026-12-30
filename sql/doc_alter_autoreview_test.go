@@ -2717,16 +2717,22 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 			t.Fatalf("deep JSON sibling or domain defaults missing after backfill: len=%d", len(afterDJ))
 		}
 
-		// 5. Codex P1 regression: tx-only ALTER ADD COLUMN with a domain type
-		//    must count staged reservedTypesCollection writes in hasOtherCommittedWork
-		//    so an ambiguous post-publication error without CommitPublicationAccepted
-		//    does NOT reverse the catalog swap while leaving published domain bindings.
+		// 5. Codex P1 + autoreview regressions:
+		//    - tx-only ALTER ADD COLUMN with a domain type counts staged
+		//      reservedTypesCollection writes in hasOtherCommittedWork so an
+		//      ambiguous post-publication error without CommitPublicationAccepted
+		//      does NOT reverse the catalog swap while leaving published bindings;
+		//    - type-catalog cache is invalidated immediately on swap publication
+		//      even when pre-warmed with cached absence of bindings;
+		//    - built-in drop-and-recreate on a DB with no _treedb_sql_types
+		//      collection succeeds cleanly as a confirmed absent no-op.
 		if _, err := db2.ExecContext(ctx, `CREATE DOMAIN pos_score_dom AS INT DEFAULT 7 CHECK (VALUE > 0)`); err != nil {
 			t.Fatalf("CREATE DOMAIN pos_score_dom: %v", err)
 		}
 		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_ambig (id INT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
 			t.Fatalf("CREATE doc_dom_ambig: %v", err)
 		}
+		// Pre-warm the type-catalog cache with cached absence of bindings for doc_dom_ambig.
 		if _, err := db2.ExecContext(ctx, `INSERT INTO doc_dom_ambig (id) VALUES (1)`); err != nil {
 			t.Fatalf("INSERT doc_dom_ambig: %v", err)
 		}
@@ -2747,7 +2753,7 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 			t.Fatalf("txDomAmbig.Commit() = %v, want ErrCommitAmbiguous", commitErr)
 		}
 		// Because storage publication happened alongside reservedTypesCollection writes,
-		// the swap MUST remain installed (matching the published domain binding).
+		// the swap MUST remain installed and the type-catalog cache MUST be invalidated.
 		var gotScore int
 		if err := db2.QueryRowContext(ctx, `SELECT score FROM doc_dom_ambig WHERE id = 1`).Scan(&gotScore); err != nil {
 			t.Fatalf("SELECT score after ambiguous published domain swap (swap erroneously reversed?): %v", err)
@@ -2757,6 +2763,28 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 		}
 		if _, err := db2.ExecContext(ctx, `INSERT INTO doc_dom_ambig (id, score) VALUES (2, -5)`); err == nil {
 			t.Fatalf("expected domain CHECK constraint to reject score=-5 after published domain swap")
+		}
+
+		// Built-in drop-and-recreate in a fresh DB that has never created _treedb_sql_types.
+		_, dbNoTypes, cleanNoTypes := openDocAlterTestDB(t, false)
+		defer cleanNoTypes()
+		if _, err := dbNoTypes.ExecContext(ctx, `CREATE TABLE plain_swap_tbl (id INT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE plain_swap_tbl: %v", err)
+		}
+		txPlain, err := dbNoTypes.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx txPlain: %v", err)
+		}
+		if _, err := txPlain.ExecContext(ctx, `DROP TABLE plain_swap_tbl`); err != nil {
+			_ = txPlain.Rollback()
+			t.Fatalf("DROP plain_swap_tbl: %v", err)
+		}
+		if _, err := txPlain.ExecContext(ctx, `CREATE TABLE plain_swap_tbl (id INT NOT NULL, note TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			_ = txPlain.Rollback()
+			t.Fatalf("recreate plain_swap_tbl: %v", err)
+		}
+		if err := txPlain.Commit(); err != nil {
+			t.Fatalf("txPlain Commit on DB without _treedb_sql_types: %v", err)
 		}
 	})
 }

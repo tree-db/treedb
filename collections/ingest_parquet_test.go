@@ -5874,3 +5874,420 @@ func TestIngestCompactMemoryPolicyHighRAMAndGoMemLimit(t *testing.T) {
 		}
 	})
 }
+
+type parquetDictNumericTestRow struct {
+	ID       int64    `parquet:"id,dict"`
+	I8       int32    `parquet:"i8,dict"`
+	I16      int32    `parquet:"i16,dict"`
+	I32      int32    `parquet:"i32,dict"`
+	I64      int64    `parquet:"i64,dict"`
+	U8       uint32   `parquet:"u8,dict"`
+	U16      uint32   `parquet:"u16,dict"`
+	U32      uint32   `parquet:"u32,dict"`
+	U64      uint64   `parquet:"u64,dict"`
+	F32      float32  `parquet:"f32,dict"`
+	F64      float64  `parquet:"f64,dict"`
+	OptI32   *int32   `parquet:"opt_i32,optional,dict"`
+	OptF64   *float64 `parquet:"opt_f64,optional,dict"`
+	U32ToI64 uint32   `parquet:"u32_to_i64,dict"`
+	I32ToU64 int32    `parquet:"i32_to_u64,dict"`
+	Tag      string   `parquet:"tag,dict"`
+}
+
+func TestIngestFiles_ParquetDictNumericCompactFastPathParity(t *testing.T) {
+	dir := t.TempDir()
+	pqPath := filepath.Join(dir, "dict_numeric.parquet")
+
+	const nRows = 128
+	rows := make([]parquetDictNumericTestRow, nRows)
+	for i := 0; i < nRows; i++ {
+		k := i % 7
+		r := parquetDictNumericTestRow{
+			ID:       int64(i + 1),
+			I8:       int32(k*10 - 30),
+			I16:      int32(k*1000 - 3000),
+			I32:      int32(k*100000 - 300000),
+			I64:      int64(k)*1_000_000_000_000 - 3_000_000_000_000,
+			U8:       uint32(k * 30),
+			U16:      uint32(k * 9000),
+			U32:      uint32(0x80000000 + uint32(k)*1000),
+			U64:      uint64(1)<<60 + uint64(k)*777,
+			F32:      float32(k)*1.25 - 2.5,
+			F64:      float64(k)*3.125 - 5.5,
+			U32ToI64: uint32(0x90000000 + uint32(k)*17),
+			I32ToU64: int32(k * 42),
+			Tag:      fmt.Sprintf("tag_%d", k),
+		}
+		if i%3 != 0 {
+			v := int32(k*11 - 22)
+			r.OptI32 = &v
+		}
+		if i%5 == 0 {
+			nan := math.NaN()
+			r.OptF64 = &nan
+		} else if i%2 == 0 {
+			fv := float64(k) * 0.5
+			r.OptF64 = &fv
+		}
+		rows[i] = r
+	}
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	makeCols := func() []ColumnStoreColumn {
+		return []ColumnStoreColumn{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i8", Path: "i8", ValueType: ColumnStoreValueInt8, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i16", Path: "i16", ValueType: ColumnStoreValueInt16, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i32", Path: "i32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i64", Path: "i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u16", Path: "u16", ValueType: ColumnStoreValueUint16, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u32", Path: "u32", ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f32", Path: "f32", ValueType: ColumnStoreValueFloat32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f64", Path: "f64", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_i32", Path: "opt_i32", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_f64", Path: "opt_f64", ValueType: ColumnStoreValueDouble, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u32_to_i64", Path: "u32_to_i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i32_to_u64", Path: "i32_to_u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		}
+	}
+
+	// Verify cursor actually populates direct typed dictionary slices on this file.
+	pf, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer pf.Close()
+	fi, err := pf.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pfile, err := parquet.OpenFile(pf, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+	colOptsForPlan, err := NewColumnCollectionOptions(EnginePresetConfig{
+		DocumentFormat:      DocumentFormatJSON,
+		Columns:             makeCols(),
+		RetainedPayload:     ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	declSchema := buildIngestParquetDeclaredSchema(CollectionMeta{Name: "dict_numeric", Options: colOptsForPlan})
+	plan, _, err := buildIngestParquetPlan(pqPath, pfile, nil, nil, declSchema, IngestFilesOptions{Format: IngestFilesFormatParquet})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	rg := pfile.RowGroups()[0]
+	var sawDictI32, sawDictI64, sawDictF32, sawDictF64 bool
+	for _, node := range plan.topNodes {
+		chunk := rg.ColumnChunks()[node.leafIdx]
+		c := parquetFlatColumnCursor{node: node, pages: chunk.Pages()}
+		ok, err := c.ensurePage()
+		if err != nil || !ok {
+			c.close()
+			t.Fatalf("ensurePage(%s): ok=%v err=%v", node.fullPath, ok, err)
+		}
+		if c.mode == pqFlatModeDictInt32 {
+			if len(c.dictInt32s) > 0 {
+				sawDictI32 = true
+			}
+			if len(c.dictInt64s) > 0 {
+				sawDictI64 = true
+			}
+			if len(c.dictFloats) > 0 {
+				sawDictF32 = true
+			}
+			if len(c.dictDoubles) > 0 {
+				sawDictF64 = true
+			}
+		}
+		c.close()
+	}
+	if !sawDictI32 || !sawDictI64 || !sawDictF32 || !sawDictF64 {
+		t.Fatalf("expected all typed dict slices populated: i32=%v i64=%v f32=%v f64=%v",
+			sawDictI32, sawDictI64, sawDictF32, sawDictF64)
+	}
+
+	openDurableCol := func(name string, omitPK bool) (*Collection, func()) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(dir, name))
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open backend %s: %v", name, err)
+		}
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat:      DocumentFormatJSON,
+			Columns:             makeCols(),
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: omitPK,
+		})
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("NewColumnCollectionOptions %s: %v", name, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
+			_ = cleanupDB()
+			t.Fatalf("create collection %s: %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("open collection %s: %v", name, err)
+		}
+		return col, func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupDB()
+		}
+	}
+
+	directCol, cleanupDirect := openDurableCol("dict_num_direct", true)
+	defer cleanupDirect()
+	if !directCol.canBulkAtomicCommitIngestColumnBatch(directCol.currentMeta()) {
+		t.Fatal("expected directCol to be eligible for bulk atomic commit")
+	}
+	fallbackCol, cleanupFallback := openDurableCol("dict_num_fallback", false)
+	defer cleanupFallback()
+
+	ingestOpts := IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		Workers:   1,
+		BatchSize: 32,
+	}
+	ingestTestDeclaredSlabAcquires.Store(0)
+	if res, err := directCol.IngestFiles(context.Background(), []string{pqPath}, ingestOpts); err != nil || res.RowsInserted != nRows {
+		t.Fatalf("direct IngestFiles: res=%+v err=%v", res, err)
+	}
+	if got := ingestTestDeclaredSlabAcquires.Load(); got != 0 {
+		t.Fatalf("direct columnar Parquet ingest called acquireColumnDeclaredValueSlab %d times, want 0", got)
+	}
+	if res, err := fallbackCol.IngestFiles(context.Background(), []string{pqPath}, ingestOpts); err != nil || res.RowsInserted != nRows {
+		t.Fatalf("fallback IngestFiles: res=%+v err=%v", res, err)
+	}
+
+	cols := makeCols()
+	colNames := make([]string, len(cols))
+	for i, c := range cols {
+		colNames[i] = c.Name
+	}
+	readRows := func(col *Collection) []map[string]any {
+		var out []map[string]any
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), colNames, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				if batch.Visible != nil && !batch.Visible[r] {
+					continue
+				}
+				m := make(map[string]any, len(colNames))
+				for ci := range batch.Columns {
+					cs := &batch.Columns[ci]
+					if (cs.Missing != nil && cs.Missing[r]) || (cs.Valid != nil && !cs.Valid[r]) {
+						m[cs.Name] = nil
+						continue
+					}
+					switch cs.Kind {
+					case ProjectedColumnInt64:
+						m[cs.Name] = cs.Int64s[r]
+					case ProjectedColumnFloat64:
+						m[cs.Name] = cs.Float64s[r]
+					case ProjectedColumnString:
+						if cs.Strings != nil {
+							m[cs.Name] = cs.Strings[r]
+						} else if cs.Dict != nil && cs.DictCodes != nil {
+							m[cs.Name] = cs.Dict[cs.DictCodes[r]]
+						} else if cs.DictBytes != nil && cs.DictCodes != nil {
+							m[cs.Name] = string(cs.DictBytes[cs.DictCodes[r]])
+						}
+					}
+				}
+				out = append(out, m)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i]["id"].(int64) < out[j]["id"].(int64)
+		})
+		return out
+	}
+
+	gotDirect := readRows(directCol)
+	gotFallback := readRows(fallbackCol)
+	if len(gotDirect) != len(gotFallback) {
+		t.Fatalf("row count mismatch: direct=%d fallback=%d", len(gotDirect), len(gotFallback))
+	}
+	for i := range gotDirect {
+		if !reflect.DeepEqual(gotDirect[i], gotFallback[i]) {
+			t.Fatalf("direct vs fallback mismatch at row %d:\ndirect  =%#v\nfallback=%#v", i, gotDirect[i], gotFallback[i])
+		}
+	}
+	// Spot-check unsigned-to-int64 conversion preserved full uint32 (> MaxInt32) without sign extension.
+	if got := gotDirect[0]["u32_to_i64"].(int64); got != int64(uint32(0x90000000)) {
+		t.Fatalf("u32_to_i64[0]=%d want %d", got, int64(uint32(0x90000000)))
+	}
+	if gotDirect[0]["opt_f64"] != nil {
+		t.Fatalf("opt_f64[0] (NaN) = %v, want nil", gotDirect[0]["opt_f64"])
+	}
+
+	// Verify overflow rejection still fires identically on dictionary-encoded columns.
+	t.Run("OverflowRejected", func(t *testing.T) {
+		type overflowRow struct {
+			ID int64 `parquet:"id,dict"`
+			I8 int32 `parquet:"i8,dict"`
+		}
+		ovPath := filepath.Join(dir, "dict_overflow.parquet")
+		if err := parquet.WriteFile(ovPath, []overflowRow{{ID: 1, I8: 300}}); err != nil {
+			t.Fatalf("write overflow parquet: %v", err)
+		}
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(dir, "ov_db"))
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupDB()
+		}()
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat: DocumentFormatJSON,
+			Columns: []ColumnStoreColumn{
+				{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "i8", Path: "i8", ValueType: ColumnStoreValueInt8, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "ov", Options: colOpts}); err != nil {
+			t.Fatalf("create col: %v", err)
+		}
+		col, err := mgr.OpenCollection("ov")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+		if _, err := col.IngestFiles(context.Background(), []string{ovPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		}); err == nil || !strings.Contains(err.Error(), "overflow") {
+			t.Fatalf("expected int8 overflow error, got %v", err)
+		}
+	})
+}
+
+func BenchmarkIngestFiles_ParquetDictNumericCompact(b *testing.B) {
+	dir := b.TempDir()
+	pqPath := filepath.Join(dir, "bench_dict_numeric.parquet")
+	const nRows = 50000
+	rows := make([]parquetDictNumericTestRow, nRows)
+	for i := 0; i < nRows; i++ {
+		k := i % 128
+		v := int32(k*3 - 100)
+		fv := float64(k) * 0.25
+		rows[i] = parquetDictNumericTestRow{
+			ID:       int64(i + 1),
+			I8:       int32(k%100 - 50),
+			I16:      int32(k*100 - 5000),
+			I32:      int32(k * 1000),
+			I64:      int64(k) * 1_000_000,
+			U8:       uint32(k % 200),
+			U16:      uint32(k * 200),
+			U32:      uint32(k * 5000),
+			U64:      uint64(k) * 1_000_000,
+			F32:      float32(k) * 0.5,
+			F64:      float64(k) * 1.5,
+			OptI32:   &v,
+			OptF64:   &fv,
+			U32ToI64: uint32(k * 7),
+			I32ToU64: int32(k * 9),
+			Tag:      fmt.Sprintf("t%d", k%32),
+		}
+	}
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		b.Fatalf("write parquet: %v", err)
+	}
+	colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+		DocumentFormat: DocumentFormatJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i8", Path: "i8", ValueType: ColumnStoreValueInt8, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i16", Path: "i16", ValueType: ColumnStoreValueInt16, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i32", Path: "i32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i64", Path: "i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u16", Path: "u16", ValueType: ColumnStoreValueUint16, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u32", Path: "u32", ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f32", Path: "f32", ValueType: ColumnStoreValueFloat32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f64", Path: "f64", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_i32", Path: "opt_i32", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_f64", Path: "opt_f64", ValueType: ColumnStoreValueDouble, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u32_to_i64", Path: "u32_to_i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i32_to_u64", Path: "i32_to_u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		},
+		RetainedPayload:     ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		b.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		dbDir := filepath.Join(dir, fmt.Sprintf("db_%d", i))
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dbDir)
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			b.Fatalf("open backend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "bench", Options: colOpts}); err != nil {
+			_ = cleanupDB()
+			b.Fatalf("create col: %v", err)
+		}
+		col, err := mgr.OpenCollection("bench")
+		if err != nil {
+			_ = cleanupDB()
+			b.Fatalf("open col: %v", err)
+		}
+		if !col.canBulkAtomicCommitIngestColumnBatch(col.currentMeta()) {
+			_ = cleanupDB()
+			b.Fatal("expected benchmark collection to use direct compact Parquet path")
+		}
+		b.StartTimer()
+		if _, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		}); err != nil {
+			b.Fatalf("ingest: %v", err)
+		}
+		b.StopTimer()
+		_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+		if bc := activeColumnBlockCache(); bc != nil {
+			bc.InvalidateRoot(d.ColumnAssetRootDir())
+		}
+		_ = cleanupDB()
+	}
+}

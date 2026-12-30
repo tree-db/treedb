@@ -22,6 +22,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -6426,5 +6427,280 @@ func TestNonCapturedPreparedSearchInvalidationTrackedByCloseAndReplacement(t *te
 	oldPrepared.mu.RUnlock()
 	if !closed {
 		t.Fatal("expected invalidated non-captured entry to be closed after drain returned")
+	}
+}
+
+func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBudget(t *testing.T) {
+	if !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("stable relative namespace unavailable")
+	}
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	cols := make([]ColumnStoreColumn, 8)
+	for i := range cols {
+		name := fmt.Sprintf("metric_col_%02d", i)
+		cols[i] = ColumnStoreColumn{
+			Name:      name,
+			Path:      name,
+			ValueType: ColumnStoreValueInt64,
+			Owner:     TypedStorageOwnerColumnPart,
+		}
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "native_meta_budget",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns:                 cols,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_meta_budget")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const generations = 16
+	for g := 0; g < generations; g++ {
+		id := []byte(fmt.Sprintf("doc-%03d", g))
+		doc := []byte(fmt.Sprintf(
+			`{"metric_col_00":%d,"metric_col_01":%d,"metric_col_02":%d,"metric_col_03":%d,"metric_col_04":%d,"metric_col_05":%d,"metric_col_06":%d,"metric_col_07":%d}`,
+			g, g+1, g+2, g+3, g+4, g+5, g+6, g+7,
+		))
+		if _, err := col.InsertBatch([][]byte{id}, [][]byte{doc}); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", g, err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(%d): %v", g, err)
+		}
+	}
+
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(unconstrained): %v", err)
+	}
+	if len(parts) != generations {
+		t.Fatalf("expected %d generations, got %d", generations, len(parts))
+	}
+
+	var totalSummaryBytes uint64
+	var maxPartBytes uint64
+	for _, p := range parts {
+		sz, sizeErr := compactedPartMetadataSummaryRetainedBytes(p)
+		if sizeErr != nil {
+			t.Fatalf("compactedPartMetadataSummaryRetainedBytes: %v", sizeErr)
+		}
+		totalSummaryBytes += sz
+		if p.TypedPartBytes > 0 && uint64(p.TypedPartBytes) > maxPartBytes {
+			maxPartBytes = uint64(p.TypedPartBytes)
+		}
+	}
+	if totalSummaryBytes == 0 || maxPartBytes == 0 {
+		t.Fatalf("expected non-zero summary and part sizes: summary=%d maxPart=%d", totalSummaryBytes, maxPartBytes)
+	}
+
+	// Capture manifestCharge and COWBudget so we can size headroom to allow
+	// manifestCharge + 16*maxPartBytes while rejecting cumulative retained summaries.
+	read, err := col.nativeJSON.Capture(col.name)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	manifest, ok := read.collection.domains.Get("column/manifest")
+	if !ok || manifest.baseRoot == 0 {
+		_ = read.Close()
+		t.Fatal("missing column/manifest root")
+	}
+	manifestCharge, err := nativeTypedReadManifestCapacity(read.capture.Snapshot(), manifest.baseRoot, nil)
+	if err != nil {
+		_ = read.Close()
+		t.Fatalf("nativeTypedReadManifestCapacity: %v", err)
+	}
+	budget, ok := read.capture.NativeAllocator().(*memtable.COWBudget)
+	if !ok || budget == nil {
+		_ = read.Close()
+		t.Fatalf("expected *memtable.COWBudget, got %T", read.capture.NativeAllocator())
+	}
+	_ = read.Close()
+
+	baseStats := budget.Stats()
+	limitBytes := budget.Limits().MaxInFlightBytes
+	if limitBytes <= baseStats.ReservedBytes {
+		t.Fatalf("unexpected tight baseline budget: limit=%d stats=%+v", limitBytes, baseStats)
+	}
+	available := limitBytes - baseStats.ReservedBytes
+	partScratch := maxPartBytes * 16
+	// Allow manifest + 16x single-part scratch + half of cumulative summaries.
+	desiredHeadroom := manifestCharge + partScratch + totalSummaryBytes/2
+	if available <= desiredHeadroom {
+		t.Fatalf("insufficient budget headroom for test: available=%d desired=%d", available, desiredHeadroom)
+	}
+	holdBytes := available - desiredHeadroom
+	holdLease, err := budget.AdmitNativeBytes(holdBytes)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes(%d): %v", holdBytes, err)
+	}
+
+	_, err = col.InspectTypedColumnPartMetadata(context.Background())
+	holdLease.Close()
+	if err == nil {
+		t.Fatalf("expected InspectTypedColumnPartMetadata to fail closed when cumulative summaries (%d B) exceed headroom (%d B)", totalSummaryBytes, desiredHeadroom)
+	}
+	if !strings.Contains(err.Error(), "native typed-column metadata summary reserve") {
+		t.Fatalf("expected summary reserve budget error (after manifest+16x part scratch succeeded), got: %v", err)
+	}
+
+	// After releasing the hold, inspection succeeds again and leaves zero leaked leases.
+	partsAfter, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil || len(partsAfter) != generations {
+		t.Fatalf("InspectTypedColumnPartMetadata after releasing hold: len=%d err=%v", len(partsAfter), err)
+	}
+	afterStats := budget.Stats()
+	if afterStats.ExternalLeases != baseStats.ExternalLeases || afterStats.ReservedBytes != baseStats.ReservedBytes {
+		t.Fatalf("expected allocator leases/bytes restored: before=%+v after=%+v", baseStats, afterStats)
+	}
+}
+
+func TestServingGraphReadViewMaterializerUsesCapturedCipherAfterUnregister(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	_, db, col := openTypedMinimaCollectionMeta(t, meta)
+	t.Cleanup(func() { _ = db.Close() })
+
+	fc := testTCAFrameCipher(t, 241, 0xe1)
+	RegisterColumnAssetCipher(db.ColumnAssetRootDir(), fc)
+	t.Cleanup(func() { UnregisterColumnAssetCipher(db.ColumnAssetRootDir()) })
+
+	const n = 8
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("srv-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, fmt.Sprintf("encrypted-content-%d", i))
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("user-%02d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	if err := col.EnsureColumnGraphServing(context.Background(), "embedding_graph", typedGraphPublicTestOptions()); err != nil {
+		t.Fatalf("EnsureColumnGraphServing: %v", err)
+	}
+
+	// Capture expected documents while cipher is still registered.
+	refView, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView(ref): %v", err)
+	}
+	wantDocs, err := refView.FetchDocumentsByID(ids, DocumentFetchOptions{})
+	if err != nil {
+		_ = refView.Close()
+		t.Fatalf("FetchDocumentsByID(ref): %v", err)
+	}
+	if err := refView.Close(); err != nil {
+		t.Fatalf("refView.Close: %v", err)
+	}
+
+	query := VectorIndexSearchOptions{
+		IndexName: "embedding_graph",
+		Query:     columns[0].Float32Vectors[0],
+		TopK:      n,
+		EfSearch:  16,
+		StatsMode: VectorIndexSearchStatsModeMinimal,
+	}
+
+	// Open BOTH a normal serving view (mapped borrow) and a ReadAt-fallback
+	// serving view while the cipher is registered, BEFORE fetching documents.
+	var bufMapped VectorIndexSearchBuffer
+	_, mappedView, err := col.SearchVectorIndexWithBufferReadView(query, &bufMapped)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBufferReadView(mapped): %v", err)
+	}
+	defer func() { _ = mappedView.Close() }()
+
+	var bufReadAt VectorIndexSearchBuffer
+	_, readAtView, err := col.SearchVectorIndexWithBufferReadView(query, &bufReadAt)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBufferReadView(readAt): %v", err)
+	}
+	defer func() { _ = readAtView.Close() }()
+	readAtView.forceAssetReadAtFallbackForTest = true
+
+	if mappedView.typedGraphOwner == nil || mappedView.typedGraphOwner.overlay == nil || mappedView.typedGraphOwner.overlay.base == nil || mappedView.typedGraphOwner.overlay.base.reader == nil {
+		t.Fatal("expected graph-owned serving read view")
+	}
+	wantStamp := mappedView.typedGraphOwner.overlay.base.reader.cipherStamp
+
+	// Unregister the explicit handle cipher while both serving views remain open.
+	UnregisterColumnAssetCipher(db.ColumnAssetRootDir())
+
+	// 1. Mapped/borrowed serving view must materialize using the serving reader's captured cipher.
+	gotMapped, err := mappedView.FetchDocumentsByID(ids, DocumentFetchOptions{})
+	if err != nil {
+		t.Fatalf("mapped serving view FetchDocumentsByID after cipher unregister failed: %v", err)
+	}
+	if len(gotMapped.Results) != len(wantDocs.Results) {
+		t.Fatalf("mapped serving results len=%d want %d", len(gotMapped.Results), len(wantDocs.Results))
+	}
+	for i := range wantDocs.Results {
+		if !bytes.Equal(gotMapped.Results[i].Document, wantDocs.Results[i].Document) {
+			t.Fatalf("mapped doc[%d] mismatch: got=%s want=%s", i, gotMapped.Results[i].Document, wantDocs.Results[i].Document)
+		}
+	}
+	if mappedView.rowAssetCipherStamp != wantStamp || mappedView.typedColumnAssetCipherStamp != wantStamp {
+		t.Fatalf("expected mapped serving materializer stamps=%+v, got row=%+v typed=%+v", wantStamp, mappedView.rowAssetCipherStamp, mappedView.typedColumnAssetCipherStamp)
+	}
+
+	// 2. ReadAt-fallback serving view must also materialize using the serving reader's captured cipher.
+	gotReadAt, err := readAtView.FetchDocumentsByID(ids, DocumentFetchOptions{})
+	if err != nil {
+		t.Fatalf("ReadAt-fallback serving view FetchDocumentsByID after cipher unregister failed: %v", err)
+	}
+	if gotReadAt.Stats.AssetReadAtFallbacks == 0 {
+		t.Fatalf("expected AssetReadAtFallbacks > 0 on forced ReadAt serving view, got stats=%+v", gotReadAt.Stats)
+	}
+	if len(gotReadAt.Results) != len(wantDocs.Results) {
+		t.Fatalf("readAt serving results len=%d want %d", len(gotReadAt.Results), len(wantDocs.Results))
+	}
+	for i := range wantDocs.Results {
+		if !bytes.Equal(gotReadAt.Results[i].Document, wantDocs.Results[i].Document) {
+			t.Fatalf("readAt doc[%d] mismatch: got=%s want=%s", i, gotReadAt.Results[i].Document, wantDocs.Results[i].Document)
+		}
+	}
+	if readAtView.rowAssetCipherStamp != wantStamp || readAtView.typedColumnAssetCipherStamp != wantStamp {
+		t.Fatalf("expected readAt serving materializer stamps=%+v, got row=%+v typed=%+v", wantStamp, readAtView.rowAssetCipherStamp, readAtView.typedColumnAssetCipherStamp)
+	}
+
+	// 3. A newly opened non-graph-owned read view must still resolve live policy and fail closed.
+	plainView, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView(plain): %v", err)
+	}
+	defer func() { _ = plainView.Close() }()
+	if _, err := plainView.FetchDocumentsByID(ids, DocumentFetchOptions{}); err == nil {
+		t.Fatal("expected non-graph-owned CollectionReadView to fail closed after cipher unregister")
 	}
 }

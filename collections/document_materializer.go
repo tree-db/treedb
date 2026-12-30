@@ -13,6 +13,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
@@ -781,10 +782,26 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 	}
 	rootDir := v.collection.db.ColumnAssetRootDir()
 	namespace := cfg.AssetManager.Namespace
-	handleCipher, handleCipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(v.collection.db)
 	servingAccess, err := v.materializerServingSourceAccess()
 	if err != nil {
 		return err
+	}
+	var (
+		handleCipher      *crypto.FrameCipher
+		handleCipherBound bool
+		cipherStamp       columnAssetCipherStamp
+	)
+	if v.typedGraphOwner != nil &&
+		v.typedGraphOwner.overlay != nil &&
+		v.typedGraphOwner.overlay.base != nil &&
+		v.typedGraphOwner.overlay.base.reader != nil &&
+		v.typedGraphOwner.overlay.base.reader.cipherBound {
+		reader := v.typedGraphOwner.overlay.base.reader
+		handleCipher = reader.cipher
+		handleCipherBound = reader.cipherBound
+		cipherStamp = reader.cipherStamp
+	} else {
+		handleCipher, handleCipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(v.collection.db)
 	}
 	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace && v.rowAssetCipherStamp == cipherStamp {
 		if err := v.rowAssetReadCache.useServingSourceAccess(servingAccess); err != nil {

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalbarrier"
@@ -211,12 +212,12 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 			}
 		}
 	}
+	totalCharge := manifestCharge
 	if maxPartBytes > 0 {
 		partScratch, mulErr := nativeTypedCheckedMul(maxPartBytes, 16)
 		if mulErr != nil {
 			return nil, mulErr
 		}
-		totalCharge := manifestCharge
 		if addErr := nativeTypedCheckedAdd(&totalCharge, partScratch); addErr != nil {
 			return nil, addErr
 		}
@@ -224,7 +225,49 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 			return nil, fmt.Errorf("native typed-column metadata part reserve %d bytes: %w", totalCharge, err)
 		}
 	}
-	return inspectTypedColumnPartMetadataFromRecords(ctx, read.database, cfg, records, true)
+	chargeSummary := func(summaryBytes uint64) error {
+		if addErr := nativeTypedCheckedAdd(&totalCharge, summaryBytes); addErr != nil {
+			return addErr
+		}
+		if err := lease.Resize(totalCharge); err != nil {
+			return fmt.Errorf("native typed-column metadata summary reserve %d bytes: %w", totalCharge, err)
+		}
+		return nil
+	}
+	return inspectTypedColumnPartMetadataFromRecordsWithCharge(ctx, read.database, cfg, records, true, chargeSummary)
+}
+
+func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {
+	total := uint64(unsafe.Sizeof(summary))
+	if summary.ColumnCodecs != nil {
+		// Account for Go map header + per-entry map bucket/string overhead +
+		// section column name and codec string backing bytes.
+		if err := nativeTypedCheckedAdd(&total, 64); err != nil {
+			return 0, err
+		}
+		for colName, codec := range summary.ColumnCodecs {
+			entryBytes := uint64(64)
+			if err := nativeTypedCheckedAdd(&entryBytes, uint64(len(colName))); err != nil {
+				return 0, err
+			}
+			if err := nativeTypedCheckedAdd(&entryBytes, uint64(unsafe.Sizeof(codec))); err != nil {
+				return 0, err
+			}
+			if err := nativeTypedCheckedAdd(&total, entryBytes); err != nil {
+				return 0, err
+			}
+		}
+	}
+	for _, aggName := range summary.AggregateMetadataNames {
+		entryBytes := uint64(unsafe.Sizeof(aggName))
+		if err := nativeTypedCheckedAdd(&entryBytes, uint64(len(aggName))); err != nil {
+			return 0, err
+		}
+		if err := nativeTypedCheckedAdd(&total, entryBytes); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 func inspectTypedColumnPartMetadataFromRecords(
@@ -233,6 +276,17 @@ func inspectTypedColumnPartMetadataFromRecords(
 	cfg ColumnStoreConfig,
 	records []columnManifestRecord,
 	operationLocal bool,
+) ([]CompactedPartMetadataSummary, error) {
+	return inspectTypedColumnPartMetadataFromRecordsWithCharge(ctx, handle, cfg, records, operationLocal, nil)
+}
+
+func inspectTypedColumnPartMetadataFromRecordsWithCharge(
+	ctx context.Context,
+	handle *backenddb.DB,
+	cfg ColumnStoreConfig,
+	records []columnManifestRecord,
+	operationLocal bool,
+	chargeSummary func(uint64) error,
 ) ([]CompactedPartMetadataSummary, error) {
 	genRows := make(map[uint64]int)
 	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
@@ -284,7 +338,10 @@ func inspectTypedColumnPartMetadataFromRecords(
 	readCache.operationLocal = operationLocal
 	defer func() { _ = readCache.close() }()
 
-	summaries := make([]CompactedPartMetadataSummary, 0, len(gens))
+	var summaries []CompactedPartMetadataSummary
+	if chargeSummary == nil {
+		summaries = make([]CompactedPartMetadataSummary, 0, len(gens))
+	}
 	var rawScratch []byte
 	var activeFileID uint32
 	for _, gen := range gens {
@@ -355,6 +412,15 @@ func inspectTypedColumnPartMetadataFromRecords(
 				summary.HasFullMinMax = allMinMax
 			} else if hasStats {
 				summary.HasFullMinMax = true
+			}
+		}
+		if chargeSummary != nil {
+			summaryBytes, sizeErr := compactedPartMetadataSummaryRetainedBytes(summary)
+			if sizeErr != nil {
+				return nil, sizeErr
+			}
+			if err := chargeSummary(summaryBytes); err != nil {
+				return nil, err
 			}
 		}
 		summaries = append(summaries, summary)

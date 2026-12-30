@@ -3514,3 +3514,97 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoreview6563010547_LateMaterializedTopNBoundsWinnerReadsAndTemplateV1(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		format collections.DocumentFormat
+	}{
+		{name: "json", format: collections.DocumentFormatJSON},
+		{name: "template_v1", format: collections.DocumentFormatTemplateV1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := treedb.Open(treedb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+			mgr := collections.NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
+
+			colName := "late_topn_" + tc.name
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: colName,
+				Options: collections.CollectionOptions{
+					DocumentFormat: tc.format,
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString},
+					{Name: "idx_rank", Field: "rank", ValueType: collections.IndexValueInt64},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(colName)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			bigPayload := strings.Repeat("Z", 8192)
+			for i := 1; i <= 3; i++ {
+				id := []byte(fmt.Sprintf("doc-%d", i))
+				raw := []byte(fmt.Sprintf(`{"grp":"g1","rank":%d,"nested":{"big":"%s"}}`, i, bigPayload))
+				if tc.format == collections.DocumentFormatTemplateV1 {
+					raw, err = collections.EncodeTemplateV1DocumentJSON(raw)
+					if err != nil {
+						t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+					}
+				}
+				if _, err := col.Insert(id, raw); err != nil {
+					t.Fatalf("Insert(%s): %v", id, err)
+				}
+			}
+
+			plan := query.QueryPlan{
+				CollectionName: colName,
+				Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+				Sort:           []query.SortField{{Field: "rank", Desc: false}},
+				Limit:          2,
+				PostProject: []query.NamedExpr{
+					{Name: "rank", Expr: query.Field("rank")},
+					{Name: "nested", Expr: query.Field("nested")},
+				},
+			}
+
+			// Tight MaxMemoryBytes: enough for winnerIDs, too small for an 8 KiB
+			// late-materialized winner doc or its TemplateV1 JSON expansion.
+			cpTight, err := query.Compile(col, mgr, plan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 2048,
+			})
+			if err != nil {
+				t.Fatalf("Compile(tight): %v", err)
+			}
+			if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+				t.Fatalf("Execute(tight MaxMemoryBytes=2048) err = %v, want ErrMemoryLimitExceeded", err)
+			}
+
+			// Sufficient MaxMemoryBytes: succeeds and returns both winners in rank order.
+			cpOK, err := query.Compile(col, mgr, plan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 256 << 10,
+			})
+			if err != nil {
+				t.Fatalf("Compile(ok): %v", err)
+			}
+			res, err := cpOK.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute(ok) err = %v", err)
+			}
+			if len(res.Rows) != 2 || res.Rows[0].Values[0].I64 != 1 || res.Rows[1].Values[0].I64 != 2 {
+				t.Fatalf("Execute(ok) rows = %+v, want 2 rows ranked 1, 2", res.Rows)
+			}
+		})
+	}
+}

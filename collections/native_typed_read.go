@@ -285,6 +285,7 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 			return nil, err
 		}
 	}
+	var residualObj map[string]any
 	if locator {
 		source, ok := r.collection.domains.Get("retained/semantic-stream-v1")
 		if !ok {
@@ -356,7 +357,7 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 				return nil, err
 			}
 		}
-		residual, err = decodeColumnRetainedSemanticStreamV1BlockRowJSON(block, row)
+		residualObj, err = decodeColumnRetainedSemanticStreamV1BlockRowObject(block, row)
 		block = nil
 		entry = node.LeafEntry{}
 		domain = nativeDomainRead{}
@@ -374,9 +375,9 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 	if err != nil {
 		return nil, err
 	}
-	// Resolver sees an already resolved residual JSON object, so it cannot
-	// allocate/decode the stream a second time through an unadmitted snapshot Get.
-	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotBounded(r.capture.Snapshot(), catalog, id, residual, maxBytes)
+	// Pass decoded semantic-stream retained object directly to the bounded
+	// reconstruction writer without allocating an intermediate JSON marshal.
+	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotWithObjectBounded(r.capture.Snapshot(), catalog, id, residual, residualObj, maxBytes)
 	if err != nil {
 		return nil, err
 	}

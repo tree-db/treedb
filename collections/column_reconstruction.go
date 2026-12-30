@@ -206,20 +206,25 @@ func ColumnRetainedPayloadFromJSONDocument(cfg ColumnStoreConfig, document []byt
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte) ([]byte, error) {
-	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, 0)
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, nil, 0)
 	return out, err
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxBytes int64) ([]byte, error) {
-	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, maxBytes)
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, nil, maxBytes)
+	return out, err
+}
+
+func (c *Collection) reconstructColumnDocumentAtSnapshotWithObjectBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, retainedObj map[string]any, maxBytes int64) ([]byte, error) {
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, retainedObj, maxBytes)
 	return out, err
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnostics(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte) ([]byte, columnDocumentReconstructionDiagnostics, error) {
-	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, 0)
+	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, nil, 0)
 }
 
-func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxBytes int64) ([]byte, columnDocumentReconstructionDiagnostics, error) {
+func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, retainedObj map[string]any, maxBytes int64) ([]byte, columnDocumentReconstructionDiagnostics, error) {
 	var diag columnDocumentReconstructionDiagnostics
 	if catalog == nil || catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
 		if maxBytes > 0 && int64(len(retained)) > maxBytes {
@@ -234,14 +239,27 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(s
 		}
 		return bytes.Clone(retained), diag, nil
 	}
-	resolvedRetained, err := resolveColumnRetainedPayloadAtSnapshot(snap, catalog, cfg, retained)
-	if err != nil {
-		return nil, diag, err
-	}
-	retained = resolvedRetained
-	if maxBytes > 0 && hasTemplateV1Magic(retained, templateV1StoredMagic) {
-		if _, err := templateV1StoredDocumentJSONLen(retained, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes); err != nil {
+	if retainedObj == nil && columnStoreRetainedPayloadUsesSemanticStreamV1(&cfg) && cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
+		// Decode semantic-stream retained payload directly to map[string]any
+		// so bounded reconstruction never marshals an intermediate JSON copy.
+		obj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshot(snap, catalog, cfg, retained)
+		if err != nil {
 			return nil, diag, err
+		}
+		if ok {
+			retainedObj = obj
+		}
+	}
+	if retainedObj == nil {
+		resolvedRetained, err := resolveColumnRetainedPayloadAtSnapshot(snap, catalog, cfg, retained)
+		if err != nil {
+			return nil, diag, err
+		}
+		retained = resolvedRetained
+		if maxBytes > 0 && hasTemplateV1Magic(retained, templateV1StoredMagic) {
+			if _, err := templateV1StoredDocumentJSONLen(retained, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes); err != nil {
+				return nil, diag, err
+			}
 		}
 	}
 	if cfg.Reconstruction != ColumnReconstructionRetainedPayloadAndColumns {
@@ -278,7 +296,17 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(s
 	if err != nil {
 		return nil, diag, err
 	}
-	_, out, err := reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(nil, cfg, retained, row, fullValues, nil, nil, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes)
+	var out []byte
+	if retainedObj != nil {
+		if maxBytes > 0 {
+			if err := columnDeclaredValuesMinJSONBytes(cfg, fullValues, maxBytes); err != nil {
+				return nil, diag, err
+			}
+		}
+		_, out, err = reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(nil, 0, cfg, retainedObj, fullValues, nil, nil, maxBytes)
+	} else {
+		_, out, err = reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(nil, cfg, retained, row, fullValues, nil, nil, columnRetainedPayloadTemplateResolver(snap, catalog), maxBytes)
+	}
 	if err != nil {
 		return nil, diag, err
 	}

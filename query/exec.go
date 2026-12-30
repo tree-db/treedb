@@ -1532,7 +1532,22 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		var found bool
 		var rowFmt collections.DocumentFormat
 		var err error
-		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormatContext(ctx, wid, scratch.DocBuf[:0])
+		if maxMem > 0 {
+			remFn := func() (int64, error) {
+				rem := maxMem - outMem
+				if rem <= 0 {
+					return 0, collections.ErrIndexedRawDocBudgetExceeded
+				}
+				return rem, nil
+			}
+			scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormatBoundedContext(ctx, wid, scratch.DocBuf[:0], 0, remFn)
+			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+				scratch.DocBuf = nil
+				return nil, ErrMemoryLimitExceeded
+			}
+		} else {
+			scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormatContext(ctx, wid, scratch.DocBuf[:0])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1540,8 +1555,42 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		if !found {
 			continue
 		}
+		docLiveBytes := int64(len(scratch.DocBuf))
+		if maxMem > 0 && outMem+docLiveBytes > maxMem {
+			scratch.DocBuf = nil
+			return nil, ErrMemoryLimitExceeded
+		}
+		if used := outMem + docLiveBytes; used > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = used
+		}
 		stats.FullDocsMaterialized++
 		clear(scratch.Tuple)
+		winnerLive := outMem + docLiveBytes
+		var winnerBudget *lookupMemBudget
+		if maxMem > 0 {
+			winnerBudget = &lookupMemBudget{
+				charge: func(n int64) error {
+					if winnerLive+n > maxMem {
+						return ErrMemoryLimitExceeded
+					}
+					winnerLive += n
+					if winnerLive > stats.MemoryBytesUsed {
+						stats.MemoryBytesUsed = winnerLive
+					}
+					return nil
+				},
+				release: func(n int64) {
+					winnerLive -= n
+				},
+				remaining: func() int64 {
+					rem := maxMem - winnerLive
+					if rem < 0 {
+						return 0
+					}
+					return rem
+				},
+			}
+		}
 		if outProj != nil && len(scratch.DocBuf) > 0 {
 			if _, err := outProj.Extract(scratch.DocBuf, scratch.Projected[:len(cp.projectedFields)]); err != nil {
 				return nil, err
@@ -1554,8 +1603,17 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							return nil, err
 						}
 					}
-					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					var v Value
+					if winnerBudget != nil {
+						v, err = extractLookupStructuredFieldValueBounded(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, winnerBudget)
+					} else {
+						v, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					}
 					if err != nil {
+						if maxMem > 0 {
+							scratch.DocBuf = nil
+							scratch.JSONBuf = nil
+						}
 						return nil, err
 					}
 					scratch.Tuple[pi] = v
@@ -1572,6 +1630,11 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		var rowBytes int64 = int64(len(wid))
 		var docCopy []byte
 		if cp.needsFullDoc && len(scratch.DocBuf) > 0 {
+			if maxMem > 0 && winnerLive+rowBytes+int64(len(scratch.DocBuf)) > maxMem {
+				scratch.DocBuf = nil
+				scratch.JSONBuf = nil
+				return nil, ErrMemoryLimitExceeded
+			}
 			docCopy = bytes.Clone(scratch.DocBuf)
 			rowBytes += int64(len(docCopy))
 		}
@@ -1585,6 +1648,11 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 				outVals[pi] = CloneValueOwned(v)
 				rowBytes += ValueApproxBytes(outVals[pi])
+				if maxMem > 0 && winnerLive+rowBytes > maxMem {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return nil, ErrMemoryLimitExceeded
+				}
 			}
 		} else {
 			outVals = make([]Value, len(cp.projectedFields))
@@ -1592,10 +1660,20 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			for pi := range cp.projectedFields {
 				outVals[pi] = CloneValueOwned(scratch.Tuple[pi])
 				rowBytes += ValueApproxBytes(outVals[pi])
+				if maxMem > 0 && winnerLive+rowBytes > maxMem {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return nil, ErrMemoryLimitExceeded
+				}
 			}
+		}
+		if used := winnerLive + rowBytes; used > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = used
 		}
 		outMem += rowBytes
 		if maxMem > 0 && outMem > maxMem {
+			scratch.DocBuf = nil
+			scratch.JSONBuf = nil
 			return nil, ErrMemoryLimitExceeded
 		}
 		rows = append(rows, Row{
@@ -1604,6 +1682,10 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			Values:   outVals,
 			Document: docCopy,
 		})
+		if maxMem > 0 {
+			scratch.DocBuf = nil
+			scratch.JSONBuf = nil
+		}
 		scratch.RowArena.Reset()
 	}
 	if err := ctx.Err(); err != nil {

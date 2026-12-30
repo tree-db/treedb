@@ -787,3 +787,247 @@ func TestIndexedRowQuery_OrderedPageBoundsColumnReconstruction(t *testing.T) {
 		t.Fatalf("ordered page 1-row recon = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
 	}
 }
+
+func TestAutoreview6563010547_RLSMaxDecodeInlineResidualOrderedOverlapAndSemanticStream(t *testing.T) {
+	t.Run("template_v1_inline_rls_ignores_max_decode_bytes", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Khx2N: MaxDecodeBytes is scoped strictly to external
+		// value-log decodes; an inline TemplateV1 document under RLS must not
+		// be rejected solely because its expanded JSON exceeds MaxDecodeBytes.
+		dir := t.TempDir()
+		d := evolveSidecarOpenDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar6563_tpl_rls",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatTemplateV1,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		mgr.SetCollectionRLSPolicy(meta.Name, RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+		})
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		rawJSON := []byte(`{"tenant":"t1","grp":"g1","pad":"` + strings.Repeat("A", 256) + `"}`)
+		encoded, err := EncodeTemplateV1DocumentJSON(rawJSON)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+		if _, err := col.InsertContext(ctx, []byte("d1"), encoded); err != nil {
+			t.Fatalf("InsertContext: %v", err)
+		}
+		res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			IncludeRawDoc:  true,
+			MaxDecodeBytes: 32, // smaller than expanded JSON; inline doc must succeed
+		})
+		if err != nil || len(res.Rows) != 1 {
+			t.Fatalf("inline TemplateV1 RLS with small MaxDecodeBytes = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+		}
+	})
+
+	t.Run("inline_residual_admits_before_clone_and_refunds_on_drop", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Khx2e: Inline primary rows must check live raw-byte
+		// headroom BEFORE cloning even when Residual is set, and refund bytes
+		// when Residual drops the row.
+		dir := t.TempDir()
+		d := evolveSidecarOpenDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar6563_inline_resid",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		doc := []byte(`{"grp":"g1","keep":false,"pad":"` + strings.Repeat("R", 512) + `"}`)
+		if _, err := col.Insert([]byte("d1"), doc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		// Tight live budget (128B < len(doc)): must fail BEFORE cloning even
+		// though residual would drop the row.
+		var live int64
+		const tightMax = 128
+		_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			ResidualFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{
+					{Field: "keep", Op: IndexPartialOpEq, Value: true},
+				},
+			},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				if live+delta > tightMax {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				live += delta
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("inline residual exceeding live budget err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if live != 0 {
+			t.Fatalf("leaked live bytes after error: got %d, want 0", live)
+		}
+
+		// Sufficient live budget: residual drops row and refunds all charged bytes.
+		live = 0
+		var peak int64
+		res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			ResidualFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{
+					{Field: "keep", Op: IndexPartialOpEq, Value: true},
+				},
+			},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				live += delta
+				if live > peak {
+					peak = live
+				}
+				return nil
+			},
+		})
+		if err != nil || len(res.Rows) != 0 {
+			t.Fatalf("inline residual sufficient budget = (rows=%d, err=%v), want (0, nil)", len(res.Rows), err)
+		}
+		if peak < int64(len(doc)) || live != 0 {
+			t.Fatalf("inline residual live accounting = (peak=%d, final=%d), want (peak>=%d, final=0)", peak, live, len(doc))
+		}
+	})
+
+	t.Run("ordered_pass2_overlap_headroom_and_semantic_stream_bounded", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Khx2Z + PRRT_kwDOWSOVKs7Khx2U + Cross-file 1:
+		// Ordered pass-2 reconstruction reserves retained payload while both
+		// retained and reconstructed buffers are live, and semantic-stream
+		// retained payload feeds directly into bounded reconstruction.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		dir := t.TempDir()
+		d := evolveSidecarOpenDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "ar6563_ord_overlap",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+					},
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				},
+			},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		retPad := strings.Repeat("r", 700)
+		colPad := strings.Repeat("c", 900)
+		doc := []byte(`{"grp":"g1","ord":1,"ret":"` + retPad + `","big":"` + colPad + `"}`)
+		if _, err := col.Insert([]byte("d1"), doc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		if _, err := col.CreateIndex(IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+
+		// Reconstructed doc is ~1660B; retained payload is ~730B (or compact
+		// semantic-stream locator); tight liveMax=1000 must reject before full
+		// output allocation, while generous liveMax=4096 succeeds and matches.
+		var live int64
+		const tightLiveMax = 1000
+		_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			OrderBy:       []SortSpec{{Field: "ord"}},
+			Limit:         1,
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				return tightLiveMax - live, nil
+			},
+			ChargeLiveRawBytes: func(delta int64) error {
+				if live+delta > tightLiveMax {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				live += delta
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("ordered semantic-stream recon exceeding liveMax=1000 err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if live != 0 {
+			t.Fatalf("ordered recon leaked live bytes on error: got %d, want 0", live)
+		}
+
+		live = 0
+		const generousMax = 8192
+		res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			OrderBy:       []SortSpec{{Field: "ord"}},
+			Limit:         1,
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				return generousMax - live, nil
+			},
+			ChargeLiveRawBytes: func(delta int64) error {
+				if live+delta > generousMax {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				live += delta
+				return nil
+			},
+		})
+		if err != nil || len(res.Rows) != 1 {
+			t.Fatalf("ordered semantic-stream recon generous budget = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+		}
+		if !bytes.Contains(res.Rows[0].RawDoc, []byte(retPad)) || !bytes.Contains(res.Rows[0].RawDoc, []byte(colPad)) {
+			t.Fatalf("reconstructed semantic-stream doc missing expected fields: %s", res.Rows[0].RawDoc)
+		}
+	})
+}

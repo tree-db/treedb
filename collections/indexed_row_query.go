@@ -980,9 +980,10 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					break
 				}
 				var inlineCharged int64
-				if req.ChargeLiveRawBytes != nil && compiledResidual == nil && actual > 0 {
+				if req.ChargeLiveRawBytes != nil && actual > 0 {
 					// Admit known inline document bytes outside r.mu BEFORE cloning
-					// so an oversized inline row cannot exceed the live budget.
+					// regardless of whether a residual filter is present; dropped
+					// rows release their charge in projectResolvedPrimaryDocsChunk.
 					// Never carry borrowed entry.Value bytes across unlockRead():
 					// re-read from the pinned snapshot under the reacquired lock
 					// before cloning.
@@ -1604,7 +1605,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					break
 				}
 				var inlineCharged int64
-				if req.ChargeLiveRawBytes != nil && compiledResidual == nil && actual > 0 {
+				if req.ChargeLiveRawBytes != nil && actual > 0 {
 					if cErr := chargeLive(actual); cErr != nil {
 						return res, nil, cErr
 					}
@@ -1895,7 +1896,8 @@ func projectResolvedPrimaryDocsChunk(
 			}
 			var rlsMatCap int64
 			if hasTemplateV1Magic(rawDoc, templateV1StoredMagic) || hasTemplateV1Magic(rawDoc, templateV1InputMagic) {
-				rlsMatCap = req.MaxDecodeBytes
+				// Keep MaxDecodeBytes strictly on external value-log reads;
+				// bound TemplateV1 RLS expansion only by live headroom.
 				if req.RemainingDecodeBytes != nil {
 					rem, remErr := req.RemainingDecodeBytes()
 					if remErr != nil {
@@ -1909,9 +1911,7 @@ func projectResolvedPrimaryDocsChunk(
 						releaseDoc(i)
 						return false, ErrIndexedRawDocBudgetExceeded
 					}
-					if rlsMatCap <= 0 || rem < rlsMatCap {
-						rlsMatCap = rem
-					}
+					rlsMatCap = rem
 				}
 			}
 			allowed, err := rlsCheck(rawDoc, rlsMatCap)
@@ -2302,6 +2302,26 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 		}
 		reconstructedJSON := columnStoreCanReconstructDocument(viewMeta)
 		var pageRawBytes int64
+		var orderedLiveCharged int64
+		var orderedChargeLive func(int64) error
+		if req.ChargeLiveRawBytes != nil {
+			orderedChargeLive = func(delta int64) error {
+				if delta == 0 {
+					return nil
+				}
+				if err := req.ChargeLiveRawBytes(delta); err != nil {
+					return err
+				}
+				orderedLiveCharged += delta
+				return nil
+			}
+			defer func() {
+				if orderedLiveCharged != 0 {
+					_ = req.ChargeLiveRawBytes(-orderedLiveCharged)
+					orderedLiveCharged = 0
+				}
+			}()
+		}
 		for _, candidate := range res.Rows[req.Offset : req.Offset+take] {
 			if err := ctx.Err(); err != nil {
 				return IndexedRowQueryResult{}, err
@@ -2323,43 +2343,40 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 					maxExtDecodeCap = pageRem
 				}
 			}
-			var remExternalDecode func() (int64, error)
+			var remLiveHeadroom func() (int64, error)
 			if req.RemainingDecodeBytes != nil {
-				remExternalDecode = func() (int64, error) {
+				remLiveHeadroom = func() (int64, error) {
 					rem, remErr := req.RemainingDecodeBytes()
 					if remErr != nil {
 						return 0, remErr
 					}
 					// Earlier winners remain live in page; subtract their retained bytes
-					// from the live decode headroom before admitting the next external read.
-					return rem - pageRawBytes, nil
-				}
-				if reconstructedJSON {
-					rem, remErr := req.RemainingDecodeBytes()
-					if remErr != nil {
-						return IndexedRowQueryResult{}, remErr
+					// (when not already reflected in orderedLiveCharged) before admitting
+					// the next external read or reconstruction.
+					if orderedChargeLive == nil {
+						return rem - pageRawBytes, nil
 					}
-					liveRem := rem - pageRawBytes
-					if liveRem <= 0 {
-						return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
-					}
-					if maxReconstructCap <= 0 || liveRem < maxReconstructCap {
-						maxReconstructCap = liveRem
-					}
+					return rem, nil
 				}
 			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
-			// OFFSET/LIMIT. Apply external decode caps ONLY to external pointer
-			// reads so inline documents remain bounded by MaxRawDocBytes.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remExternalDecode, maxReconstructCap)
+			// OFFSET/LIMIT. Keep external decode caps, live overlapping-buffer
+			// headroom, and returned-page MaxRawDocBytes separate.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, maxReconstructCap, orderedChargeLive)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}
 			if !found {
 				continue
 			}
-			pageRawBytes += int64(len(raw))
+			rowLen := int64(len(raw))
+			if orderedChargeLive != nil && rowLen > 0 {
+				if cErr := orderedChargeLive(rowLen); cErr != nil {
+					return IndexedRowQueryResult{}, cErr
+				}
+			}
+			pageRawBytes += rowLen
 			if req.MaxRawDocBytes > 0 && pageRawBytes > req.MaxRawDocBytes {
 				return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
 			}

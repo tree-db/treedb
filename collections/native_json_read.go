@@ -780,10 +780,16 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 // getIntoWithFormat reads one document into dst using this pinned native read
 // snapshot without acquiring a new capture.
 func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return r.getIntoWithFormatBounded(id, dst, 0, nil, 0)
+	return r.getIntoWithFormatBounded(id, dst, 0, nil, 0, nil)
 }
 
-func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error), maxReconstructBytes int64) ([]byte, DocumentFormat, bool, error) {
+func (r *NativeJSONRead) getIntoWithFormatBounded(
+	id, dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingLiveBytes func() (int64, error),
+	maxReconstructBytes int64,
+	chargeLive func(int64) error,
+) ([]byte, DocumentFormat, bool, error) {
 	if r == nil {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
@@ -806,7 +812,31 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 			if row == nil {
 				return dst[:0], format, false, nil
 			}
-			value, err := r.reconstructPendingTypedBounded(row, residual, maxReconstructBytes)
+			reconCap := maxReconstructBytes
+			if remainingLiveBytes != nil {
+				// Keep caller budget callbacks strictly outside read locks.
+				unlock()
+				rem, remErr := remainingLiveBytes()
+				if remErr != nil {
+					return dst[:0], format, false, remErr
+				}
+				if rem <= 0 {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+				if reconCap <= 0 || rem < reconCap {
+					reconCap = rem
+				}
+				r.mu.Lock()
+				locked = true
+				if r.capture == nil || r.failure != nil || r.closing {
+					return dst[:0], format, false, backenddb.ErrClosed
+				}
+				row, residual, ok = r.lookupPendingTypedLocked(id)
+				if !ok || row == nil {
+					return dst[:0], format, false, nil
+				}
+			}
+			value, err := r.reconstructPendingTypedBounded(row, residual, reconCap)
 			if err != nil {
 				if errors.Is(err, tree.ErrKeyNotFound) {
 					return dst[:0], format, false, nil
@@ -831,7 +861,7 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 		err = memErr
 	} else if r.domain.domain.baseRoot == 0 {
 		return dst[:0], format, false, nil
-	} else if physicalInto, ok := r.capture.(nativePhysicalEntryIntoReader); ok && dst != nil && !reconstruct {
+	} else if physicalInto, ok := r.capture.(nativePhysicalEntryIntoReader); ok && dst != nil && !reconstruct && remainingLiveBytes == nil {
 		entry, err = physicalInto.NativeEntryAtRootInto(r.domain.domain.baseRoot, id, dst[:0])
 		owned = true
 		copiedToDst = true
@@ -850,11 +880,11 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 	var out []byte
 	if entry.Flags&node.FlagPointer != 0 {
 		extCap := maxExternalDecodeBytes
-		if remainingExternalDecodeBytes != nil {
+		if remainingLiveBytes != nil {
 			// Keep the caller's decode-budget hook strictly outside read locks
 			// and invoke it ONLY after identifying an external ValuePtr.
 			unlock()
-			rem, remErr := remainingExternalDecodeBytes()
+			rem, remErr := remainingLiveBytes()
 			if remErr != nil {
 				return dst[:0], format, false, remErr
 			}
@@ -915,18 +945,99 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 		if err != nil {
 			return dst[:0], format, false, err
 		}
-	} else if copiedToDst {
-		out = entry.Value
-		if out == nil {
-			out = dst[:0]
-		}
-	} else if owned && dst == nil && !reconstruct {
-		out = entry.Value
 	} else {
-		out = append(dst[:0], entry.Value...)
+		if remainingLiveBytes != nil {
+			inlineLen := int64(len(entry.Value))
+			unlock()
+			rem, remErr := remainingLiveBytes()
+			if remErr != nil {
+				return dst[:0], format, false, remErr
+			}
+			if inlineLen > rem {
+				return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+			}
+			r.mu.Lock()
+			locked = true
+			if r.capture == nil || r.failure != nil || r.closing {
+				return dst[:0], format, false, backenddb.ErrClosed
+			}
+			if !owned {
+				// Re-read borrowed inline entry under r.mu so r.scratch.leaf
+				// cannot have been overwritten while unlocked.
+				entry, resolved, memErr = r.domain.memoryEntry(id)
+				if resolved {
+					err = memErr
+				} else {
+					entry, owned, err = r.lookupEntry(id, true)
+				}
+				if err != nil {
+					if errors.Is(err, tree.ErrKeyNotFound) {
+						return dst[:0], format, false, nil
+					}
+					return dst[:0], format, false, err
+				}
+				if entry.Flags&node.FlagTombstone != 0 {
+					return dst[:0], format, false, nil
+				}
+				if int64(len(entry.Value)) > rem {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+			}
+		}
+		if copiedToDst {
+			out = entry.Value
+			if out == nil {
+				out = dst[:0]
+			}
+		} else if owned && dst == nil && !reconstruct {
+			out = entry.Value
+		} else {
+			out = append(dst[:0], entry.Value...)
+		}
 	}
 	if reconstruct {
-		reconstructed, rerr := r.reconstructColumnDocumentBounded(id, out, maxReconstructBytes)
+		// Account for retained payload bytes while both retained and
+		// reconstructed buffers are live, keeping callbacks strictly outside r.mu.
+		retLen := int64(len(out))
+		var retCharged int64
+		reconCap := maxReconstructBytes
+		if chargeLive != nil || remainingLiveBytes != nil {
+			unlock()
+			if chargeLive != nil && retLen > 0 {
+				if cErr := chargeLive(retLen); cErr != nil {
+					return dst[:0], format, false, cErr
+				}
+				retCharged = retLen
+				defer func() {
+					unlock()
+					if retCharged != 0 {
+						_ = chargeLive(-retCharged)
+					}
+				}()
+			}
+			if remainingLiveBytes != nil {
+				rem, remErr := remainingLiveBytes()
+				if remErr != nil {
+					return dst[:0], format, false, remErr
+				}
+				avail := rem
+				if retCharged == 0 {
+					avail -= retLen
+				}
+				if avail <= 0 {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+				if reconCap <= 0 || avail < reconCap {
+					reconCap = avail
+				}
+			}
+			r.mu.Lock()
+			locked = true
+			if r.capture == nil || r.failure != nil || r.closing {
+				return dst[:0], format, false, backenddb.ErrClosed
+			}
+		}
+		reconstructed, rerr := r.reconstructColumnDocumentBounded(id, out, reconCap)
 		if rerr != nil {
 			return dst[:0], format, false, rerr
 		}

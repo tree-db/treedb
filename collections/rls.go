@@ -1475,6 +1475,82 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 	return val, fmtID, true, nil
 }
 
+// GetIntoWithFormatBoundedContext reads one document by primary ID into dst
+// while enforcing Row-Level Security and bounding external value-log decodes,
+// inline/reconstructed document reads, and TemplateV1 RLS materialization to
+// the caller's remaining live headroom.
+func (c *Collection) GetIntoWithFormatBoundedContext(
+	ctx context.Context,
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingLiveBytes func() (int64, error),
+) ([]byte, DocumentFormat, bool, error) {
+	if maxExternalDecodeBytes <= 0 && remainingLiveBytes == nil {
+		return c.GetIntoWithFormatContext(ctx, documentID, dst)
+	}
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
+	if c.RLSEnabled() {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return dst[:0], "", false, err
+		}
+	} else {
+		bypass = true
+	}
+	view, err := c.openCollectionReadViewUncheckedContext(ctx)
+	if err != nil {
+		return dst[:0], "", false, err
+	}
+	defer func() {
+		_ = view.Close()
+	}()
+	// Read into a private buffer for non-bypass callers so unauthorized document
+	// bytes are never written into caller-owned dst backing arrays.
+	readDst := dst
+	if !bypass {
+		readDst = nil
+	}
+	val, fmtID, found, err := view.getIntoWithFormatUncheckedBounded(documentID, readDst, maxExternalDecodeBytes, remainingLiveBytes, 0, nil)
+	if err != nil || !found {
+		if !bypass {
+			return dst[:0], fmtID, found, err
+		}
+		return val, fmtID, found, err
+	}
+	if !bypass {
+		var rlsMatCap int64
+		if remainingLiveBytes != nil && (hasTemplateV1Magic(val, templateV1StoredMagic) || hasTemplateV1Magic(val, templateV1InputMagic)) {
+			rem, remErr := remainingLiveBytes()
+			if remErr != nil {
+				return dst[:0], "", false, remErr
+			}
+			// Account for val still being live while TemplateV1 RLS materializes JSON.
+			avail := rem - int64(len(val))
+			if avail <= 0 {
+				return dst[:0], "", false, ErrIndexedRawDocBudgetExceeded
+			}
+			rlsMatCap = avail
+		}
+		allowed, checkErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, normalizedDocumentFormat(fmtID), val, nil, nil, rlsMatCap)
+		if checkErr != nil {
+			return dst[:0], "", false, checkErr
+		}
+		if !allowed {
+			return dst[:0], "", false, nil
+		}
+		if cap(dst) >= len(val) {
+			val = append(dst[:0], val...)
+		}
+	}
+	return val, fmtID, true, nil
+}
+
 // GetContext reads a document by ID while enforcing Row-Level Security using
 // the Principal in ctx. When RLS is disabled, this delegates directly to Get
 // with zero extra overhead. When RLS is enabled, missing principals return

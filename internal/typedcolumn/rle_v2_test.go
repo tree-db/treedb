@@ -425,6 +425,40 @@ func TestInt64RLEv2ScratchReuseOver1024Runs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs/run reusing >1024-run RLE v2 scratch, got %v", allocs)
 	}
+
+	// Small v2 granule (<= 1,024 runs) with empty reader scratch must keep its
+	// [1024]int64 stack buffer off the heap (0 allocs even on fresh readers).
+	const smallRuns = 256
+	smallVals := make([]int64, 0, smallRuns*2)
+	for i := 0; i < smallRuns; i++ {
+		v := int64(500 + i*2)
+		smallVals = append(smallVals, v, v)
+	}
+	smallRaw := encodeInt64RLE(nil, smallVals)
+	smallG := EncodedGranule{
+		Rows:        len(smallVals),
+		Encoding:    EncodingInt64RLE,
+		Compression: CompressionNone,
+		RawBytes:    len(smallRaw),
+		StoredBytes: len(smallRaw),
+		PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(smallRaw)},
+		Payload:     smallRaw,
+	}
+	var maskBuf [64]byte
+	if allocs := testing.AllocsPerRun(20, func() {
+		var fresh GranuleReader
+		if _, _, err := fresh.CountSumInt64(smallG); err != nil {
+			t.Fatalf("small CountSumInt64: %v", err)
+		}
+		if _, err := fresh.RangeScanCountInt64(smallG, 600, 900); err != nil {
+			t.Fatalf("small RangeScanCountInt64: %v", err)
+		}
+		if _, _, err := filterRangeInt64RLEWithScratch(maskBuf[:0], &fresh.rleVals, smallRaw, len(smallVals), 600, 900); err != nil {
+			t.Fatalf("small filterRangeInt64RLEWithScratch: %v", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/run for <=1024-run RLE v2 with empty scratch, got %v", allocs)
+	}
 }
 
 func BenchmarkInt64RLEv2CountSumOver1024Runs(b *testing.B) {

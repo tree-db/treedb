@@ -1,6 +1,7 @@
 package typedcolumn
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -307,5 +308,60 @@ func TestQueryReadyStreamingEmitCompressedMetadataAndBudget(t *testing.T) {
 		if len(opened.Parts) != 1 || opened.Parts[0].Image.Rows != part.Descriptor.RowCount {
 			t.Fatalf("reopened parts=%d rows=%d want 1/%d", len(opened.Parts), opened.Parts[0].Image.Rows, part.Descriptor.RowCount)
 		}
+	}
+}
+
+func TestPrepareColumnPartImageRepeatedFinalizeMatchesDirectBuild(t *testing.T) {
+	for _, comp := range []Compression{CompressionZSTD, CompressionLZ4} {
+		t.Run(comp.String(), func(t *testing.T) {
+			part, dicts := buildWideMetadataTestPart(t, 32, 2048, 128)
+			opts := ColumnPartImageOptions{
+				Dictionaries:       dicts,
+				SectionCompression: comp,
+			}
+			prep, err := PrepareColumnPartImage(part, opts)
+			if err != nil {
+				t.Fatalf("PrepareColumnPartImage: %v", err)
+			}
+			for _, id := range []uint64{1001, 1001, 2002, 2002, 3003} {
+				got, err := prep.Finalize(id)
+				if err != nil {
+					t.Fatalf("Finalize(%d): %v", id, err)
+				}
+				freshPart, freshDicts := buildWideMetadataTestPart(t, 32, 2048, 128)
+				freshPart.Descriptor.PartID = id
+				if !freshPart.ColumnStats.Empty() {
+					freshPart.ColumnStats.PartID = id
+					for k, st := range freshPart.ColumnStats.Int64 {
+						st.Envelope.PartID = id
+						freshPart.ColumnStats.Int64[k] = st
+					}
+				}
+				if !freshPart.PruningMetadata.Empty() {
+					freshPart.PruningMetadata.PartID = id
+					for k, pr := range freshPart.PruningMetadata.Int64 {
+						pr.Envelope.PartID = id
+						freshPart.PruningMetadata.Int64[k] = pr
+					}
+				}
+				if freshPart.Locators != nil {
+					for k, loc := range freshPart.Locators {
+						loc.PartID = id
+						freshPart.Locators[k] = loc
+					}
+				}
+				freshOpts := ColumnPartImageOptions{
+					Dictionaries:       freshDicts,
+					SectionCompression: comp,
+				}
+				want, err := BuildColumnPartImage(freshPart, freshOpts)
+				if err != nil {
+					t.Fatalf("BuildColumnPartImage(%d): %v", id, err)
+				}
+				if !bytes.Equal(got.Bytes, want.Bytes) {
+					t.Fatalf("Finalize(%d) len=%d differs from fresh direct build len=%d", id, len(got.Bytes), len(want.Bytes))
+				}
+			}
+		})
 	}
 }

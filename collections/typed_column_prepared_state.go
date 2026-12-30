@@ -23,7 +23,7 @@ const (
 	maxTypedColumnPreparedMetadataBatchGapBytes      = 8 << 10
 	maxTypedColumnPreparedMetadataBatchOverreadBytes = 8 << 10
 	maxTypedColumnPreparedMetadataBatchSpanBytes     = 64 << 10
-	maxTypedColumnPreparedMetadataBatchSections      = 6
+	maxTypedColumnPreparedMetadataBatchSections      = 7
 	maxTypedColumnPreparedRangeCacheEntries          = 8
 	maxTypedColumnPreparedRangeCacheEntryBytes       = maxTypedColumnPreparedMetadataBatchSpanBytes
 )
@@ -604,6 +604,13 @@ func typedColumnPreparedPrefetchMetadataSections(image typedcolumn.ColumnPartIma
 		}
 		if ok {
 			if err := appendSection(pruningSection); err != nil {
+				return err
+			}
+		}
+	}
+	if contractSection, err := image.LayoutContractSection(); err == nil {
+		if contractSection.Length <= maxTypedColumnPreparedRangeCacheEntryBytes {
+			if err := appendSection(contractSection); err != nil {
 				return err
 			}
 		}

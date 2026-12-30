@@ -581,34 +581,37 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 					b.sections[i] = tmp.sections[0]
 				}
 			case ColumnPartImageSectionLayoutContract:
-				// Handled after descriptor/stats/locators/pruning have been
-				// refreshed for partID so the initial layout contract entry is
-				// bit-for-bit identical to direct BuildColumnPartImage.
+				// Handled unconditionally below after refreshing partID so repeated
+				// Finalize calls (same-ID or different-ID) always start from zeroed
+				// offsets and a fresh layout seed matching BuildColumnPartImage.
 			}
 		}
-		for i := range b.sections {
-			if b.sections[i].section.Kind != ColumnPartImageSectionLayoutContract {
-				continue
-			}
-			data, err := encodeColumnPartLayoutContractWithCapacity(b.part, b.opts, b.sections, 0, b.encoderCapacity)
-			if err != nil {
-				return ColumnPartImage{}, err
-			}
-			section := ColumnPartImageSection{
-				Kind:     ColumnPartImageSectionLayoutContract,
-				Category: ColumnPartImageCategoryLayoutContract,
-				Name:     "writer_layout_contract",
-				Rows:     b.part.Descriptor.RowCount,
-				Granules: len(b.part.Descriptor.Granules),
-				Blocks:   countColumnBlocks(b.part.Descriptor),
-			}
-			entry, err := b.selectSectionPayload(section, data, b.sectionCompression(section.Kind), b.sectionUsesAutoCodec(section.Kind))
-			if err != nil {
-				return ColumnPartImage{}, err
-			}
-			b.sections[i] = entry
-			break
+	}
+	for i := range b.sections {
+		b.sections[i].section.Offset = 0
+	}
+	for i := range b.sections {
+		if b.sections[i].section.Kind != ColumnPartImageSectionLayoutContract {
+			continue
 		}
+		data, err := encodeColumnPartLayoutContractWithCapacity(b.part, b.opts, b.sections, 0, b.encoderCapacity)
+		if err != nil {
+			return ColumnPartImage{}, err
+		}
+		section := ColumnPartImageSection{
+			Kind:     ColumnPartImageSectionLayoutContract,
+			Category: ColumnPartImageCategoryLayoutContract,
+			Name:     "writer_layout_contract",
+			Rows:     b.part.Descriptor.RowCount,
+			Granules: len(b.part.Descriptor.Granules),
+			Blocks:   countColumnBlocks(b.part.Descriptor),
+		}
+		entry, err := b.selectSectionPayload(section, data, b.sectionCompression(section.Kind), b.sectionUsesAutoCodec(section.Kind))
+		if err != nil {
+			return ColumnPartImage{}, err
+		}
+		b.sections[i] = entry
+		break
 	}
 	return b.assemble()
 }

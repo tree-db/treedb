@@ -1003,6 +1003,65 @@ func TestSQLTxnDDL_AlterAddColumnDomainDefault_VolatileAndNotNull(t *testing.T) 
 		t.Fatalf("Commit doc_tx_null_dom: %v", err)
 	}
 	checkNullDomRows("post-commit", db)
+
+	// 6. Newly staged template-v1 table in a transaction: BYTEA domain default
+	//    must read as native bytes (not base64 string) both in RYOW and post-commit,
+	//    and SHOW CREATE TABLE must retain the bound domain name in-tx and post-commit.
+	if _, err := db.Exec(`CREATE DOMAIN bin_def_dom AS BYTEA DEFAULT '\xdeadbeef'::bytea`); err != nil {
+		t.Fatalf("CREATE DOMAIN bin_def_dom: %v", err)
+	}
+	txBin, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txBin: %v", err)
+	}
+	if _, err := txBin.Exec(`CREATE TABLE doc_tx_tpl_bin (id BIGINT PRIMARY KEY) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		_ = txBin.Rollback()
+		t.Fatalf("CREATE TABLE doc_tx_tpl_bin: %v", err)
+	}
+	if _, err := txBin.Exec(`INSERT INTO doc_tx_tpl_bin (id) VALUES (1)`); err != nil {
+		_ = txBin.Rollback()
+		t.Fatalf("INSERT doc_tx_tpl_bin: %v", err)
+	}
+	if _, err := txBin.Exec(`ALTER TABLE doc_tx_tpl_bin ADD COLUMN payload bin_def_dom`); err != nil {
+		_ = txBin.Rollback()
+		t.Fatalf("ALTER TABLE doc_tx_tpl_bin ADD COLUMN payload bin_def_dom: %v", err)
+	}
+	wantBin := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+	var ryowBin []byte
+	if err := txBin.QueryRow(`SELECT payload FROM doc_tx_tpl_bin WHERE id = 1`).Scan(&ryowBin); err != nil {
+		_ = txBin.Rollback()
+		t.Fatalf("RYOW SELECT payload: %v", err)
+	}
+	if !bytes.Equal(ryowBin, wantBin) {
+		_ = txBin.Rollback()
+		t.Fatalf("RYOW BYTEA domain default = %x (%q), want %x", ryowBin, string(ryowBin), wantBin)
+	}
+	var tblName, showTxDDL string
+	if err := txBin.QueryRow(`SHOW CREATE TABLE doc_tx_tpl_bin`).Scan(&tblName, &showTxDDL); err != nil {
+		_ = txBin.Rollback()
+		t.Fatalf("in-tx SHOW CREATE TABLE doc_tx_tpl_bin: %v", err)
+	}
+	if !bytes.Contains([]byte(showTxDDL), []byte("bin_def_dom")) {
+		_ = txBin.Rollback()
+		t.Fatalf("in-tx SHOW CREATE TABLE lost domain binding: %s", showTxDDL)
+	}
+	if err := txBin.Commit(); err != nil {
+		t.Fatalf("Commit txBin: %v", err)
+	}
+	var postBin []byte
+	if err := db.QueryRow(`SELECT payload FROM doc_tx_tpl_bin WHERE id = 1`).Scan(&postBin); err != nil {
+		t.Fatalf("post-commit SELECT payload: %v", err)
+	}
+	if !bytes.Equal(postBin, wantBin) {
+		t.Fatalf("post-commit BYTEA domain default = %x (%q), want %x", postBin, string(postBin), wantBin)
+	}
+	var showPostDDL string
+	if err := db.QueryRow(`SHOW CREATE TABLE doc_tx_tpl_bin`).Scan(&tblName, &showPostDDL); err != nil {
+		t.Fatalf("post-commit SHOW CREATE TABLE doc_tx_tpl_bin: %v", err)
+	}
+	if !bytes.Contains([]byte(showPostDDL), []byte("bin_def_dom")) {
+		t.Fatalf("post-commit SHOW CREATE TABLE lost domain binding: %s", showPostDDL)
+	}
 }
 
 func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {

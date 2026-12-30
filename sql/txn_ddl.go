@@ -227,6 +227,23 @@ func extractDocFieldsWithoutColForTx(
 		}
 		return nil
 	}
+	if docFmt == collections.DocumentFormatTemplateV1 && collections.IsStagedTemplateV1Envelope(doc) {
+		scalars := make([]collections.ProjectedScalar, len(paths))
+		if _, err := collections.ExtractStagedTemplateV1Fields(doc, paths, scalars); err != nil {
+			return err
+		}
+		for i, sc := range scalars {
+			v := query.ValueFromProjectedScalar(sc)
+			if v.Kind != query.KindMissing {
+				v = query.CloneValueOwned(v)
+			}
+			if rowSchema != nil && i < len(paths) {
+				v = coerceRowSchemaQueryValue(rowSchema, paths[i], v)
+			}
+			out[i] = v
+		}
+		return nil
+	}
 	return extractJSONFieldsForTx(doc, paths, rowSchema, out)
 }
 
@@ -3189,9 +3206,8 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 
 	var (
-		recs     []collections.DocumentRecord
-		rawJSONs [][]byte
-		tplEnc   collections.TemplateV1Encoder
+		recs   []collections.DocumentRecord
+		tplEnc collections.TemplateV1Encoder
 	)
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -3211,19 +3227,20 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 						return false, pErr
 					}
 					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: env})
+				} else if collections.IsStagedTemplateV1Envelope(rec.Document) {
+					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
 				} else {
 					var jsonDoc []byte
 					if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-						jsonDoc = append([]byte(nil), stagedRaw...)
+						jsonDoc = stagedRaw
 					} else {
-						jsonDoc = append([]byte(nil), rec.Document...)
+						jsonDoc = rec.Document
 					}
 					encoded, err := tplEnc.EncodeDocumentJSON(jsonDoc)
 					if err != nil {
 						return false, err
 					}
 					recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
-					rawJSONs = append(rawJSONs, jsonDoc)
 				}
 			default:
 				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: append([]byte(nil), rec.Document...)})
@@ -3291,26 +3308,25 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				}
 				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			} else {
-				var jsonDoc []byte
-				if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
-					jsonDoc = stagedRaw
-				} else {
-					jsonDoc = rec.Document
+				baseDoc := rec.Document
+				if !collections.IsStagedTemplateV1Envelope(baseDoc) {
+					if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+						baseDoc = stagedRaw
+					}
 				}
-				encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
-				if err != nil {
-					return false, err
+				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+					Kind: updateOpSet,
+					Path: colName,
+					Val:  defaultVal,
+				}})
+				if pErr != nil {
+					return false, pErr
 				}
-				newJSON, err := patchJSONDocumentSetField(jsonDoc, colName, encodedJSONDefault)
-				if err != nil {
-					return false, err
+				patched, _, pErr := collections.PatchStagedTemplateV1Document(baseDoc, tplPatches)
+				if pErr != nil {
+					return false, pErr
 				}
-				encoded, err := tplEnc.EncodeDocumentJSON(newJSON)
-				if err != nil {
-					return false, err
-				}
-				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
-				rawJSONs = append(rawJSONs, newJSON)
+				recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: patched})
 			}
 		default:
 			encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
@@ -3333,11 +3349,6 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	}
 	if format == collections.DocumentFormatTemplateV1 {
 		delete(c.stagedTemplateJSON, table)
-		if mat == nil {
-			for i := range recs {
-				setStagedTemplateJSON(&c.stagedTemplateJSON, table, recs[i].ID, rawJSONs[i])
-			}
-		}
 	}
 	return nil
 }

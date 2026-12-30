@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
@@ -364,8 +365,14 @@ func formatShowCreateRowColumnDef(col collections.RowColumnDef, vectorDimsByCol 
 }
 
 func formatShowCreateRowColumnDefWithOptions(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {
+	return formatShowCreateRowColumnDefWithOptionsAndUserType(col, vectorDimsByCol, preserveDeclaredType, "")
+}
+
+func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool, userTypeName string) string {
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
-	if col.AutoIncrement && col.Type == collections.RowColInt64 {
+	if userTypeName != "" {
+		typeStr = quoteShowCreateIdent(userTypeName)
+	} else if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
 		if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
 			switch strings.ToUpper(strings.TrimSpace(col.DeclaredType)) {
@@ -433,6 +440,10 @@ func formatShowCreateUniqueConstraints(indexes []collections.IndexDefinition) []
 }
 
 func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile) string {
+	return formatShowCreateTableWithProfileAndDefaultAndTypes(meta, profile, defaultProfile, nil)
+}
+
+func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile, colUserTypes map[string]string) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
 	b.WriteString(quoteShowCreateTableName(meta.Name))
@@ -454,7 +465,7 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 	var colDefs []string
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		for _, col := range meta.Options.RowSchema.Columns {
-			colDefs = append(colDefs, formatShowCreateRowColumnDef(col, vectorDimsByCol))
+			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(col, vectorDimsByCol, false, colUserTypes[col.Name]))
 		}
 		for _, cc := range meta.Options.RowSchema.CheckConstraints {
 			var cb strings.Builder
@@ -509,13 +520,15 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
 		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptions(cc.ToRowColumnDef(), vectorDimsByCol, true))
+			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[cc.Name]))
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
 			typeStr := formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
-			if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
+			if ut := colUserTypes[field.Name]; ut != "" {
+				typeStr = quoteShowCreateIdent(ut)
+			} else if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
 				d := strings.ToUpper(strings.TrimSpace(rawDecl))
 				if d == "DATE" || d == "UUID" ||
 					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
@@ -618,7 +631,35 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
 	return nil
 }
 
+func resolveShowCreateColumnUserTypes(mgr *collections.CollectionManager, txTypeBindings map[string]map[string]string, table string) map[string]string {
+	if txTypeBindings != nil {
+		if cols, ok := txTypeBindings[table]; ok {
+			return cols
+		}
+	}
+	if mgr == nil {
+		return nil
+	}
+	typesCol, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil || typesCol == nil {
+		return nil
+	}
+	raw, err := typesCol.Get([]byte("col:" + table))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var rec persistedTableTypeBindings
+	if json.Unmarshal(raw, &rec) != nil {
+		return nil
+	}
+	return rec.Columns
+}
+
 func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
+	return execShowCreateTableInTxWithDefaultAndTypes(ctx, mgr, tx, table, defaultProfile, nil)
+}
+
+func execShowCreateTableInTxWithDefaultAndTypes(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile, txTypeBindings map[string]map[string]string) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -633,9 +674,10 @@ func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.Co
 			if err := validateShowCreateTableSupported(st.Meta); err != nil {
 				return nil, err
 			}
+			colUserTypes := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
-				createDDL: formatShowCreateTableWithProfileAndDefault(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile),
+				createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile, colUserTypes),
 			}, nil
 		}
 	}
@@ -661,8 +703,9 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 	if err := validateShowCreateTableSupported(meta); err != nil {
 		return nil, err
 	}
+	colUserTypes := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
 	return &showCreateTableRows{
 		table:     meta.Name,
-		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),
+		createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile, colUserTypes),
 	}, nil
 }

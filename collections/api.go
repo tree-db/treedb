@@ -1673,6 +1673,80 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(dst, docu
 	return out, true, nil
 }
 
+// IsStagedTemplateV1Envelope reports whether doc starts with a self-contained
+// template-v1 ingest envelope header (TD1I or TD1H).
+func IsStagedTemplateV1Envelope(doc []byte) bool {
+	return hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic)
+}
+
+// PatchStagedTemplateV1Document applies native TemplateV1FieldPatch operations
+// to a staged JSON or self-contained TD1I/TD1H template-v1 document without
+// requiring a committed collection materializer, returning a self-contained
+// TD1I+TD1H ingest envelope that preserves native typed values (including raw bytes).
+func PatchStagedTemplateV1Document(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
+	base := document
+	if !IsStagedTemplateV1Envelope(base) {
+		var enc TemplateV1Encoder
+		encoded, err := enc.EncodeDocumentJSON(base)
+		if err != nil {
+			return nil, false, err
+		}
+		base = encoded
+	}
+	storedDoc, resolver, err := prepareStagedTemplateV1ForLocalPatch(base, nil, materializerLocalTemplateIDBaseInput)
+	if err != nil {
+		return nil, false, err
+	}
+	patched, changed, _, err := PatchTemplateV1StoredDocumentInto(nil, storedDoc, patches, resolver, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return base, false, nil
+	}
+	patchedStored := patched
+	patchedResolver := resolver
+	if IsStagedTemplateV1Envelope(patched) {
+		preparedDoc, nextResolver, pErr := prepareStagedTemplateV1ForLocalPatch(patched, resolver, materializerLocalTemplateIDBasePatched)
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		patchedStored = preparedDoc
+		patchedResolver = nextResolver
+	}
+	m := &StoredDocumentJSONMaterializer{documentFormat: DocumentFormatTemplateV1}
+	out, err := m.storedTemplateV1ToIngestEnvelopeInto(nil, patchedStored, patchedResolver, false, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+// MaterializeStagedTemplateV1JSON decodes a self-contained TD1I/TD1H staged
+// template-v1 envelope into canonical JSON without requiring a committed collection.
+func MaterializeStagedTemplateV1JSON(document []byte) ([]byte, error) {
+	return materializeTemplateV1InputEnvelopeJSON(document)
+}
+
+// ExtractStagedTemplateV1Fields projects native scalar fields (including raw
+// bytes) from a self-contained TD1I/TD1H staged template-v1 envelope without
+// requiring a committed collection.
+func ExtractStagedTemplateV1Fields(document []byte, paths []string, out []ProjectedScalar) (bool, error) {
+	if len(paths) == 0 {
+		return true, nil
+	}
+	root, _, err := buildProjectorTrieCached(paths)
+	if err != nil {
+		return false, err
+	}
+	p := &RowFieldProjector{
+		format:   DocumentFormatTemplateV1,
+		numPaths: len(paths),
+		root:     root,
+	}
+	return p.extractTemplateV1(document, out)
+}
+
 // StoredDocumentTemplateV1IngestEnvelope converts a stored (TD1D) or ingest
 // (TD1I/TD1H) template-v1 document into a caller-owned self-contained
 // TD1I+TD1H ingest envelope carrying all referenced template definitions,

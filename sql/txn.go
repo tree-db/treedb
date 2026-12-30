@@ -6895,7 +6895,7 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		if argCount != 0 {
 			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, argCount)
 		}
-		return execShowCreateTableInTxWithDefault(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile)
+		return execShowCreateTableInTxWithDefaultAndTypes(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile, c.txTypeBindings)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if argCount != 0 {
@@ -7306,13 +7306,22 @@ func loadCollectionToMemTableInTx(
 				}
 				return stagedRaw, query.NullValue(), true, nil
 			}
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-				if mErr != nil {
-					return nil, query.Value{}, false, mErr
+			if len(raw) > 0 && raw[0] != '{' {
+				if mat != nil {
+					var mErr error
+					matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+					if mErr != nil {
+						return nil, query.Value{}, false, mErr
+					}
+					raw = matBuf
+				} else if collections.IsStagedTemplateV1Envelope(raw) {
+					var mErr error
+					matBuf, mErr = collections.MaterializeStagedTemplateV1JSON(raw)
+					if mErr != nil {
+						return nil, query.Value{}, false, mErr
+					}
+					raw = matBuf
 				}
-				raw = matBuf
 			}
 			if len(raw) > 0 {
 				return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil

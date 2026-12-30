@@ -5979,13 +5979,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
-	if err != nil {
-		return err
-	}
-	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
-		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
-	}
 
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
@@ -5993,11 +5986,53 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	defer unlockBarrier()
 
+	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
+	if err != nil {
+		return err
+	}
+	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
+		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
+	}
+	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+	if uErr != nil {
+		return uErr
+	}
+	resolvedUTName := ""
+	if isUserType {
+		resolvedUTName = colUT.Name
+	}
+
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+
+	// Ensure reservedTypesCollection exists BEFORE opening the copy snapshot
+	// transaction so CommitWithCollectionSwaps can stage the domain/user-type
+	// binding atomically in the same transaction.
+	if resolvedUTName != "" {
+		if _, err := openOrCreateTypesCollection(mgr); err != nil {
+			return err
+		}
+	}
+
+	// Open a snapshot transaction BEFORE reading source metadata/rows so the
+	// autocommit swap validates freshness against the exact baseline copied.
+	// Legacy managers on template-v1 collections that reject multi-document
+	// transactions fall back cleanly to the direct scan + SwapCollections path.
+	var snapTx *collections.Transaction
+	if candTx, txErr := mgr.BeginTransaction(); txErr == nil {
+		if _, gErr := candTx.Get(stmt.Table, []byte{0}); gErr == nil {
+			snapTx = candTx
+			defer func() { _ = snapTx.Abort() }()
+		} else {
+			_ = candTx.Abort()
+			if !errors.Is(gErr, collections.ErrTxnUnsupportedSchema) && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+				return gErr
+			}
+		}
+	}
 
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
@@ -6086,10 +6121,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
-			if uErr != nil {
-				return uErr
-			}
 			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
 			var docNonEmptyVal bool
 			if isUserType && colUT.Kind == UserTypeDomain {
@@ -6130,7 +6161,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					return dv, nil
 				}
 			}
-			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, col, meta, stmt.Table, colDef, nextDC, evalRowDefault)
+			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, col, meta, stmt.Table, colDef, resolvedUTName, nextDC, evalRowDefault)
 		}
 	}
 
@@ -6182,10 +6213,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return err
 		}
 	}
-	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
-	if uErr != nil {
-		return uErr
-	}
 	hasDomainDefaultExpr := colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
 	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty && !hasDomainDefaultExpr {
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
@@ -6228,39 +6255,59 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	var savedIDs [][]byte
 	var savedRows [][]collections.RowValue
 	if nonEmpty {
-		postProj := make([]query.NamedExpr, 0, len(oldCols)+1)
-		postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
-		for _, c := range oldCols {
-			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		var (
+			srcIDs  [][]byte
+			srcRows [][]collections.RowValue
+		)
+		if snapTx != nil {
+			var extErr error
+			srcIDs, srcRows, extErr = extractRowSchemaValuesFromTx(ctx, col, snapTx, nil, stmt.Table, meta)
+			if extErr != nil {
+				return extErr
+			}
+		} else {
+			postProj := make([]query.NamedExpr, 0, len(oldCols)+1)
+			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
+			for _, c := range oldCols {
+				postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+			}
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				CollectionName: stmt.Table,
+				PostProject:    postProj,
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				return err
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				return err
+			}
+			srcIDs = make([][]byte, len(res.Rows))
+			srcRows = make([][]collections.RowValue, len(res.Rows))
+			for rIdx, r := range res.Rows {
+				srcIDs[rIdx] = []byte(r.Values[0].AsString())
+				oldVals := make([]collections.RowValue, len(oldCols))
+				for cIdx, c := range oldCols {
+					rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
+					if convErr != nil {
+						return convErr
+					}
+					oldVals[cIdx] = rv
+				}
+				srcRows[rIdx] = oldVals
+			}
 		}
-		cp, err := query.Compile(col, mgr, query.QueryPlan{
-			CollectionName: stmt.Table,
-			PostProject:    postProj,
-		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-		if err != nil {
-			return err
-		}
-		res, err := cp.Execute(ctx)
-		if err != nil {
-			return err
-		}
-		savedIDs = make([][]byte, len(res.Rows))
-		savedRows = make([][]collections.RowValue, len(res.Rows))
+		savedIDs = make([][]byte, len(srcIDs))
+		savedRows = make([][]collections.RowValue, len(srcRows))
 		var seenCanonicalIDs map[string]struct{}
 		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
-			seenCanonicalIDs = make(map[string]struct{}, len(res.Rows))
+			seenCanonicalIDs = make(map[string]struct{}, len(srcIDs))
 		}
-		for rIdx, r := range res.Rows {
-			idStr := r.Values[0].AsString()
+		for rIdx, oldRow := range srcRows {
+			idStr := string(srcIDs[rIdx])
 			savedIDs[rIdx] = []byte(idStr)
 			rowVals := make([]collections.RowValue, len(newCols))
-			for cIdx, c := range oldCols {
-				rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
-				if convErr != nil {
-					return convErr
-				}
-				rowVals[cIdx] = rv
-			}
+			copy(rowVals, oldRow)
 			if colDef.Name == "_id" {
 				idVal := idStr
 				if seenCanonicalIDs != nil {
@@ -6394,7 +6441,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		ReplacementLease:               tempLease,
 		ClearReplacementRLSIncarnation: tempInc,
 	}
-	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, stmt.Table, &colDef, swapSpec); err != nil {
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, snapTx, stmt.Table, resolvedUTName, &colDef, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6481,16 +6528,18 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, col, meta, table, ColumnDef{Name: colName}, meta.Options.DocumentConstraints, nil)
+	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, nil, col, meta, table, ColumnDef{Name: colName}, "", meta.Options.DocumentConstraints, nil)
 }
 
 func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
+	snapTx *collections.Transaction,
 	col *collections.Collection,
 	meta collections.CollectionMeta,
 	table string,
 	colDef ColumnDef,
+	resolvedUTName string,
 	nextDC *collections.DocumentConstraints,
 	evalDefault func() (query.Value, error),
 ) error {
@@ -6511,43 +6560,66 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		}
 	}
 
-	// Read all existing document IDs (honoring RLS) and copy raw payloads
-	// losslessly across all formats: BSON/JSON bytes are copied bit-for-bit,
-	// and template-v1 stored documents are re-enveloped as self-contained
-	// TD1I+TD1H with their template definitions so native types (including
-	// raw bytes, int64, uint64, etc.) are preserved without JSON round-trips.
-	cp, err := query.Compile(col, mgr, query.QueryPlan{
-		CollectionName: table,
-		PostProject: []query.NamedExpr{
-			{Name: "_id", Expr: query.Field("_id")},
-		},
-	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-	if err != nil {
-		return err
-	}
-	res, err := cp.Execute(ctx)
-	if err != nil {
-		return err
+	// Read all existing documents from snapTx (when available) so the swap
+	// validates freshness against the exact copied snapshot, preserving raw
+	// payloads losslessly across all formats: BSON/JSON bytes are copied
+	// bit-for-bit, and template-v1 stored documents are re-enveloped as
+	// self-contained TD1I+TD1H with their template definitions.
+	var srcRecs []collections.DocumentRecord
+	if snapTx != nil {
+		if _, sErr := snapTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			srcRecs = append(srcRecs, collections.DocumentRecord{
+				ID:       append([]byte(nil), rec.ID...),
+				Document: append([]byte(nil), rec.Document...),
+			})
+			return true, nil
+		}); sErr != nil {
+			return sErr
+		}
+	} else {
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: table,
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return err
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			return err
+		}
+		srcRecs = make([]collections.DocumentRecord, len(res.Rows))
+		for i, r := range res.Rows {
+			idBytes := []byte(r.Values[0].AsString())
+			rawDoc, getErr := col.GetContext(ctx, idBytes)
+			if getErr != nil {
+				return getErr
+			}
+			srcRecs[i] = collections.DocumentRecord{ID: idBytes, Document: rawDoc}
+		}
 	}
 
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 && len(res.Rows) > 0 {
-		mat, err = col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return err
+	if format == collections.DocumentFormatTemplateV1 && len(srcRecs) > 0 {
+		var mErr error
+		mat, mErr = col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return mErr
 		}
 		defer func() { _ = mat.Close() }()
 	}
 
-	savedIDs := make([][]byte, len(res.Rows))
-	savedDocs := make([][]byte, len(res.Rows))
-	for i, r := range res.Rows {
-		idBytes := []byte(r.Values[0].AsString())
-		rawDoc, getErr := col.GetContext(ctx, idBytes)
-		if getErr != nil {
-			return getErr
-		}
+	savedIDs := make([][]byte, len(srcRecs))
+	savedDocs := make([][]byte, len(srcRecs))
+	for i, src := range srcRecs {
+		idBytes := src.ID
+		rawDoc := src.Document
 		var (
 			rowHasDefault bool
 			rowDefaultVal query.Value
@@ -6577,16 +6649,18 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 					return pErr
 				}
 				if !changed {
-					patched, pErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-					if pErr != nil {
-						return pErr
+					var envErr error
+					patched, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+					if envErr != nil {
+						return envErr
 					}
 				}
 				rawDoc = patched
 			} else {
-				rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-				if getErr != nil {
-					return getErr
+				var envErr error
+				rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+				if envErr != nil {
+					return envErr
 				}
 			}
 		} else if rowHasDefault && format == collections.DocumentFormatJSON {
@@ -6718,7 +6792,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	if colDef.TypeName != "" {
 		bindCol = &colDef
 	}
-	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, table, bindCol, swapSpec); err != nil {
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, snapTx, table, resolvedUTName, bindCol, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6731,68 +6805,64 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 }
 
 // publishAutocommitAlterSwapWithUserType atomically publishes a private-staging
-// ALTER TABLE collection swap together with any domain/user-type column binding
-// in reservedTypesCollection using CommitWithCollectionSwaps so the schema and
-// domain binding are either both published or both absent.
+// ALTER TABLE collection swap validated against snapTx (when non-nil) together
+// with any domain/user-type column binding resolved under the DDL barrier.
 func publishAutocommitAlterSwapWithUserType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
+	snapTx *collections.Transaction,
 	table string,
+	resolvedUTName string,
 	colDef *ColumnDef,
 	swapSpec collections.CollectionSwapSpec,
 ) error {
-	var utName string
-	if colDef != nil && colDef.TypeName != "" {
-		if _, err := mapSQLColumnType(*colDef); err != nil {
-			ut, ok, lErr := lookupUserType(mgr, colDef.TypeName)
-			if lErr != nil {
-				return lErr
-			}
-			if ok {
-				utName = ut.Name
-			}
-		}
-	}
-	if utName == "" {
+	if snapTx == nil {
+		// Legacy fallback (e.g. template-v1 on legacy manager where multi-doc
+		// transactions are unsupported): swap directly, then persist binding
+		// without holding reservedTypesCollection lock twice.
 		if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{swapSpec}); err != nil {
 			if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
 				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
 			}
 			return err
 		}
+		if resolvedUTName != "" && colDef != nil {
+			return addTableColumnUserType(ctx, mgr, table, *colDef)
+		}
 		return nil
 	}
 
+	if resolvedUTName == "" {
+		// Swap-only atomic commit validating snapTx's target freshness against
+		// concurrent writes committed after the copy began.
+		if _, swapErr := snapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec}); swapErr != nil {
+			if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+			}
+			return swapErr
+		}
+		return nil
+	}
+
+	if colDef == nil {
+		return fmt.Errorf("treedb/sql: missing column definition for user-defined type %q", resolvedUTName)
+	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if _, err := openOrCreateTypesCollection(mgr); err != nil {
-		return err
-	}
-	tx, err := mgr.BeginTransaction()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Abort() }()
-	// Observe the target table in tx's snapshot so CommitWithCollectionSwaps
-	// validates target freshness and atomically co-commits the swap with the
-	// domain/user-type binding update in reservedTypesCollection.
-	if _, gErr := tx.Get(table, []byte{0}); gErr != nil {
-		return gErr
-	}
 	key := []byte("col:" + table)
 	rec := persistedTableTypeBindings{
 		Table:   table,
-		Columns: map[string]string{colDef.Name: utName},
+		Columns: map[string]string{colDef.Name: resolvedUTName},
 	}
-	if raw, gErr := tx.Get(reservedTypesCollection, key); gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+	if raw, gErr := snapTx.Get(reservedTypesCollection, key); gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
 		return gErr
 	} else if len(raw) > 0 {
 		var existing persistedTableTypeBindings
 		if json.Unmarshal(raw, &existing) == nil && existing.Columns != nil {
-			existing.Columns[colDef.Name] = utName
+			existing.Columns[colDef.Name] = resolvedUTName
 			rec.Columns = existing.Columns
 		}
 	}
@@ -6800,16 +6870,16 @@ func publishAutocommitAlterSwapWithUserType(
 	if err != nil {
 		return err
 	}
-	replaced, err := tx.Replace(reservedTypesCollection, key, payload)
+	replaced, err := snapTx.Replace(reservedTypesCollection, key, payload)
 	if err != nil {
 		return err
 	}
 	if !replaced {
-		if _, err := tx.Insert(reservedTypesCollection, key, payload); err != nil {
+		if _, err := snapTx.Insert(reservedTypesCollection, key, payload); err != nil {
 			return err
 		}
 	}
-	swapRes, swapErr := tx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec})
+	swapRes, swapErr := snapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec})
 	if swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
 		invalidateTypesCatalogCache()
 	}

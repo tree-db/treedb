@@ -197,6 +197,40 @@ func TestAutocommitAlterAddColumn_PrivateStagingInvisibilityAndCrashReclaim(t *t
 			if _, leaked := persisted.Columns["n2"]; leaked {
 				t.Fatalf("crashed phase-2 ALTER leaked domain binding for n2 on %s: %v", tc.table, persisted.Columns)
 			}
+
+			// Phase 3: Concurrent direct collection write committed after copy
+			// begins must be rejected by snapTx freshness validation so the
+			// concurrent write is never silently discarded by the swap.
+			liveCol, oErr := mgr2.OpenCollection(tc.table)
+			if oErr != nil {
+				t.Fatalf("OpenCollection(%s) phase 3: %v", tc.table, oErr)
+			}
+			var concErr error
+			hook3 := func(_ string) error {
+				if tc.name == "document" {
+					_, concErr = liveCol.Insert([]byte("conc99"), []byte(`{"id":99,"v":999,"n":7}`))
+				} else {
+					_, concErr = liveCol.InsertRowBatch([][]byte{[]byte("8000000000000063")}, [][]collections.RowValue{{
+						collections.RowInt64(99),
+						collections.RowInt64(999),
+						collections.RowInt64(7),
+					}})
+				}
+				return nil
+			}
+			testBeforeAutocommitAlterPublishHook.Store(&hook3)
+			_, conflictErr := db2.Exec(`ALTER TABLE ` + tc.table + ` ADD COLUMN extra_plain BIGINT`)
+			testBeforeAutocommitAlterPublishHook.Store(nil)
+			if concErr != nil {
+				t.Fatalf("phase 3 concurrent direct write failed: %v", concErr)
+			}
+			if conflictErr == nil {
+				t.Fatalf("phase 3 expected autocommit ALTER to fail on concurrent write conflict")
+			}
+			var got99 int64
+			if err := db2.QueryRow(`SELECT v FROM ` + tc.table + ` WHERE id = 99`).Scan(&got99); err != nil || got99 != 999 {
+				t.Fatalf("phase 3 concurrent direct write was lost: got (%d, %v), want (999, nil)", got99, err)
+			}
 		})
 	}
 }

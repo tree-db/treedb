@@ -1962,7 +1962,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						mut.dictEmptyCode = meta.EmptyCode
 						mut.hasDictEmptyCode = true
 						if req == ProjectedDictLengthsOnly {
-							dl, okDL, dlErr := loadColumnPartDictLengthsColumn(dlenSec, dlenIdx, raw, cur.Definition.Name, blockCache, partKey, cacheable)
+							var dlenMapped []byte
+							if usedLazy && pview.reader != nil {
+								dlenMapped = pview.reader.mmap
+							}
+							dl, okDL, dlErr := loadColumnPartDictLengthsColumn(dlenSec, dlenIdx, raw, dlenMapped, task.typedRef.Ref.Offset, cur.Definition.Name, blockCache, partKey, cacheable)
 							if dlErr != nil {
 								return fmt.Errorf("collections: columnar scan %s decode generation=%d part_id=%d col=%q: %w", phaseLabel, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, cur.Definition.Name, dlErr)
 							}

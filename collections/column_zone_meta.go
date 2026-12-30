@@ -4519,6 +4519,9 @@ func verifyColumnPartMetadataSections(
 		if contractSec.Offset < 0 || contractSec.Length <= 0 || contractSec.Offset > len(pview.raw) || contractSec.Length > len(pview.raw)-contractSec.Offset {
 			return nil, fmt.Errorf("collections: column physical asset layout contract section [%d:%d] outside raw len=%d", contractSec.Offset, contractSec.Offset+contractSec.Length, len(pview.raw))
 		}
+		if pview.reader != nil && len(pview.reader.mmap) > 0 {
+			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, ref.Offset+int64(contractSec.Offset), int64(contractSec.Length), columnAssetMadvisePrefetchMinBytes)
+		}
 		contractPayload, decErr := typedcolumn.DecompressColumnPartLayoutContractSection(contractSec, pview.raw[contractSec.Offset:contractSec.Offset+contractSec.Length])
 		if decErr != nil {
 			return nil, decErr
@@ -5475,6 +5478,8 @@ func loadColumnPartDictLengthsColumn(
 	dlenSec typedcolumn.ColumnPartImageSection,
 	idx *typedcolumn.DictLengthsIndex,
 	raw []byte,
+	mapped []byte,
+	partOffset int64,
 	colName string,
 	cache *columnBlockCache,
 	partKey columnBlockPartKey,
@@ -5501,6 +5506,9 @@ func loadColumnPartDictLengthsColumn(
 	}
 	var payload []byte
 	if meta.PayloadLen > 0 {
+		if len(mapped) > 0 && partOffset >= 0 && int64(start) <= math.MaxInt64-partOffset {
+			madviseColumnAssetWillNeedMinWithHook(mapped, partOffset+int64(start), int64(meta.PayloadLen), columnAssetMadvisePrefetchMinBytes)
+		}
 		payload = raw[start:end]
 		columnAssetSectionChecksumBytes.Add(int64(len(payload)))
 	}
@@ -6019,25 +6027,50 @@ func collectColumnPartStage2PrefetchRangesWithCachedHeader(
 		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDescriptor); ok {
 			addSec(sec)
 		}
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionColumnStats); ok {
-			addSec(sec)
-		}
 	}
 	if includeDict {
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= perPartCapBytes/2 {
-			// For v3+ indexed dictionaries (lc.HasDictIndexHeader), partial entry
-			// verification must NOT be treated as whole-section verification.
-			wholeDictVerified := false
-			if lc != nil && !lc.HasDictIndexHeader {
-				for _, colLC := range lc.Columns {
-					if colLC.HasDictionary && sectionAlreadyVerified(sec, colLC.Dictionary) {
-						wholeDictVerified = true
-						break
-					}
+		if lc != nil && lc.HasDictIndexHeader {
+			// For v3+ indexed dictionaries, advise only the index header,
+			// adapter metadata entry, and requested projected columns' blocks
+			// rather than pulling in the whole multi-column section.
+			addContractSec := func(cs typedcolumn.ColumnPartLayoutContractSection) {
+				if cs.Offset < 0 || cs.Length <= 0 || cs.Offset > len(pview.raw) || cs.Length > len(pview.raw)-cs.Offset {
+					return
+				}
+				if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, cs.Offset, cs.Length, cs.Checksum) {
+					return
+				}
+				ranges = append(ranges, columnAssetByteRange{
+					off:    ref.Offset + int64(cs.Offset),
+					length: int64(cs.Length),
+				})
+			}
+			addContractSec(lc.DictionaryIndexHeader)
+			if metaSec, ok := lc.AuxDictionaries[typedColumnAdapterMetadataDictionary]; ok {
+				addContractSec(metaSec)
+			}
+			for _, colName := range projectedCols {
+				if colLC, ok := lc.Columns[colName]; ok && colLC.HasDictionary {
+					addContractSec(colLC.Dictionary)
 				}
 			}
-			if !wholeDictVerified {
-				addSec(sec)
+		} else if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= perPartCapBytes/2 {
+			// Legacy v2 monolithic dictionary section (only when layout
+			// contract confirms non-indexed format, or a small <= 64 KiB
+			// section when lc is unavailable).
+			if lc != nil || int64(sec.Length) <= 64<<10 {
+				wholeDictVerified := false
+				if lc != nil {
+					for _, colLC := range lc.Columns {
+						if colLC.HasDictionary && sectionAlreadyVerified(sec, colLC.Dictionary) {
+							wholeDictVerified = true
+							break
+						}
+					}
+				}
+				if !wholeDictVerified {
+					addSec(sec)
+				}
 			}
 		}
 	}

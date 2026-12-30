@@ -33,7 +33,7 @@ func TestColumnAssetMmapMadviseWillNeedRange(t *testing.T) {
 			wantOK:    false,
 		},
 		{
-			name:      "below_64KiB_noop",
+			name:      "below_4KiB_noop",
 			mappedLen: 1 << 20,
 			off:       0,
 			length:    minLen - 1,
@@ -65,13 +65,23 @@ func TestColumnAssetMmapMadviseWillNeedRange(t *testing.T) {
 			wantOK:    false,
 		},
 		{
-			name:      "exact_64KiB_aligned",
+			name:      "exact_4KiB_aligned",
 			mappedLen: 1 << 20,
 			off:       8192,
 			length:    minLen,
 			pageSize:  pageSize,
 			wantStart: 8192,
 			wantEnd:   8192 + minLen,
+			wantOK:    true,
+		},
+		{
+			name:      "small_12KiB_section_advised",
+			mappedLen: 1 << 20,
+			off:       5000,  // page 1 (4096)
+			length:    12288, // end = 17288 -> rounds up to 20480 (5 * 4096)
+			pageSize:  pageSize,
+			wantStart: 4096,
+			wantEnd:   20480,
 			wantOK:    true,
 		},
 		{
@@ -98,7 +108,7 @@ func TestColumnAssetMmapMadviseWillNeedRange(t *testing.T) {
 			name:      "clamp_to_non_page_multiple_mapped_len",
 			mappedLen: 100000,
 			off:       50000, // rounds down to 49152
-			length:    minLen,
+			length:    65536, // end = 115536 -> clamps to 100000
 			pageSize:  pageSize,
 			wantStart: 49152,
 			wantEnd:   100000,
@@ -165,7 +175,8 @@ func TestColumnAssetMmapMadviseWillNeedRealMmapRoundTrip(t *testing.T) {
 
 	// Exercise boundary and valid calls without panics or data corruption.
 	madviseColumnAssetWillNeed(nil, 0, 128<<10)
-	madviseColumnAssetWillNeed(mapped, 0, 4096)                               // < 64 KiB no-op
+	madviseColumnAssetWillNeed(mapped, 0, 4095)                               // < 4 KiB no-op
+	madviseColumnAssetWillNeed(mapped, 0, 4096)                               // exact 4 KiB
 	madviseColumnAssetWillNeed(mapped, -10, 128<<10)                          // negative offset no-op
 	madviseColumnAssetWillNeed(mapped, int64(len(mapped)), 128<<10)           // out-of-bounds no-op
 	madviseColumnAssetWillNeed(mapped, 0, 64<<10)                             // aligned 64 KiB

@@ -30,18 +30,21 @@ import (
 // ============================================================================
 
 const (
-	// Coalesce adjacent/nearby unverified ranges within <= 64 KiB gaps into
-	// sequential madvise(MADV_WILLNEED) runs up to 2 MiB per syscall so block
-	// storage sees large sequential reads at high queue depth instead of
-	// fragmented small page faults.
-	columnAssetMadviseCoalesceGapBytes    int64 = 64 << 10
+	// Coalesce adjacent/nearby unverified ranges within <= 8 KiB (2 pages)
+	// gaps into sequential madvise(MADV_WILLNEED) runs up to 2 MiB per syscall
+	// so block storage sees large sequential reads at high queue depth without
+	// bridging across 10-64 KiB of unrequested neighboring columns/sections.
+	columnAssetMadviseCoalesceGapBytes    int64 = 8 << 10
 	columnAssetMadviseCoalesceMaxRunBytes int64 = 2 << 20
 
 	// Stage 1 zero-fault metadata prefix + tail LayoutContract suffix sizes.
-	// Modern v4 parts place Manifest + Descriptor + SortKeyMarks + ColumnStats
-	// at the start of the part and LayoutContract at the very end.
-	columnLookaheadMetaPrefixBytes int64 = 256 << 10
-	columnLookaheadMetaTailBytes   int64 = 128 << 10
+	// Modern v4 parts place Manifest + Descriptor in the leading ~100-128 KiB
+	// (followed by ColumnStats + PrimaryIDLocators) and LayoutContract at EOF.
+	// Keep the speculative tail tight (32 KiB) so narrow/medium parts do not
+	// overshoot LayoutContract into part_dict_lengths; verifyColumnPartMetadataSections
+	// issues an exact-range MADV_WILLNEED for the full LayoutContract section.
+	columnLookaheadMetaPrefixBytes int64 = 128 << 10
+	columnLookaheadMetaTailBytes   int64 = 32 << 10
 
 	columnLookaheadMinInFlightBytes int64 = 4 << 20
 	columnLookaheadMaxInFlightBytes int64 = 64 << 20

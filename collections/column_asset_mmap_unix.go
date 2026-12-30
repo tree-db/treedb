@@ -44,11 +44,12 @@ func mmapColumnPhysicalAssetFilePrefix(file *os.File, size int64) ([]byte, error
 	// Leave OS default MADV_NORMAL adaptive readahead enabled: Linux keeps
 	// small scattered header/metadata reads tight while ramping sequential
 	// multi-page section scans to 128-256 KiB instead of forcing 4 KiB
-	// single-page faults under blanket MADV_RANDOM.
+	// single-page faults under blanket MADV_RANDOM (which severely throttles
+	// IOPS-limited block storage such as gp2 EBS on cold scans).
 	return mapped, nil
 }
 
-const columnAssetMadviseWillNeedMinBytes int64 = 64 << 10
+const columnAssetMadviseWillNeedMinBytes int64 = 4 << 10
 const columnAssetMadvisePrefetchMinBytes int64 = 4 << 10
 
 func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (start, alignedEnd int64, ok bool) {

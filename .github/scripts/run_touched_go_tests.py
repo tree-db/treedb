@@ -518,6 +518,7 @@ def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
     text = source.lstrip("\ufeff")
     for raw_line in text.split("\n"):
         line = raw_line.strip()
+        started_outside_block = not in_block_comment and not line.startswith("/*")
         if in_block_comment:
             end_idx = line.find("*/")
             if end_idx == -1:
@@ -535,7 +536,8 @@ def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
 
         # Any `/* ... */` block comment terminates the legacy `// +build` header
         # boundary (un-separated pending `// +build` lines become doc comments),
-        # while `//go:build` scanning continues until the `package` clause.
+        # while `//go:build` scanning continues on subsequent physical lines until
+        # the `package` clause.
         if line.startswith("/*"):
             allow_plus_build = False
             plus_pending.clear()
@@ -550,10 +552,11 @@ def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
                 continue
 
         if line.startswith("//"):
-            if _GO_BUILD_LINE_RE.match(line):
-                go_build.append(" ".join(line.split()))
-            elif allow_plus_build and _PLUS_BUILD_LINE_RE.match(line):
-                plus_pending.append(" ".join(line.split()))
+            if started_outside_block:
+                if _GO_BUILD_LINE_RE.match(line):
+                    go_build.append(" ".join(line.split()))
+                elif allow_plus_build and _PLUS_BUILD_LINE_RE.match(line):
+                    plus_pending.append(" ".join(line.split()))
             continue
 
         # Any non-comment, non-blank token (normally `package ...`) ends the

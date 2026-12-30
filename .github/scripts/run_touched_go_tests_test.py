@@ -872,6 +872,19 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
             )
         )
 
+    def test_go_build_after_block_comment_terminator_on_same_line_ignored(self) -> None:
+        # Go ignores //go:build when preceded by /* ... */ on the same physical line
+        # (both single-line and multiline block-comment terminators).
+        single_line = '/* note */ //go:build !race\npackage pkg\n'
+        multi_line = '/* note\n*/ //go:build !race\npackage pkg\n'
+        standalone = '/* note */\n//go:build !race\npackage pkg\n'
+        self.assertEqual(run_touched_go_tests._extract_build_constraint_lines(single_line), ())
+        self.assertEqual(run_touched_go_tests._extract_build_constraint_lines(multi_line), ())
+        self.assertEqual(
+            run_touched_go_tests._extract_build_constraint_lines(standalone),
+            ("go:build", "//go:build !race"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

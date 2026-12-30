@@ -6704,3 +6704,290 @@ func TestServingGraphReadViewMaterializerUsesCapturedCipherAfterUnregister(t *te
 		t.Fatal("expected non-graph-owned CollectionReadView to fail closed after cipher unregister")
 	}
 }
+
+func TestSameStampCapturedBaseReplacementRetiresOldKeeperBeforeBuild(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	_, db, col := openTypedMinimaCollectionMeta(t, meta)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const n = 8
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("same-stamp-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, fmt.Sprintf("content-%d", i))
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("user-%02d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	limits := typedGraphOverlapLimits()
+	limits.Owners = 1 // strict 1-owner budget
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+
+	// Warm initial captured-base keeper and pin its read lock to simulate an active borrower.
+	oldKeeper, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("initial acquireTypedGraphCapturedBaseCacheWithContext: %v", err)
+	}
+	oldKeeper.mu.RLock()
+	pinned := true
+	unpin := func() {
+		if pinned {
+			pinned = false
+			oldKeeper.mu.RUnlock()
+		}
+	}
+	defer func() {
+		unpin()
+		_ = col.CloseVectorIndexPreparedSearchCache()
+	}()
+
+	// 1. Suffix-only advance under the SAME base and SAME cipher stamp must
+	// reuse oldKeeper in place without rebuilding or hitting the 1-owner budget.
+	if _, _, err := col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("same-stamp-suffix")},
+		[][]byte{[]byte(`{"id":"same-stamp-suffix"}`)},
+		[]TypedColumnBatch{
+			{Name: "embedding", Float32Vectors: [][]float32{vectorBenchmarkEmbedding(n+1, 8)}},
+			{Name: "content", Strings: []string{"suffix"}},
+			{Name: "user", Strings: []string{"u-suffix"}},
+			{Name: "path", Strings: []string{"source"}},
+		},
+	); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats(suffix): %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("db.Checkpoint: %v", err)
+	}
+	reusedKeeper, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("suffix-only refresh on 1-owner budget failed: %v", err)
+	}
+	if reusedKeeper != oldKeeper {
+		t.Fatal("expected suffix-only refresh to reuse oldKeeper without rebuilding base")
+	}
+
+	// 2. Real base cutover under the SAME cipher stamp (rebuild + install new
+	// serving state while oldKeeper remains cached and pinned by borrower):
+	// same-stamp miss MUST detach oldKeeper via retirement tracking, wait
+	// cancelably (DeadlineExceeded, NOT errTypedGraphOwnerBudget), and succeed
+	// cleanly on the 1-owner budget once the borrower releases oldKeeper.
+	disableTypedGraphServingPolicyForInternalRebuild(t, col)
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex(cutover): %v", err)
+	}
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = col.acquireTypedGraphCapturedBaseCacheWithContext(shortCtx, "embedding_graph", limits)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while same-stamp old keeper is retiring, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("same-stamp replacement blocked past ctx deadline (elapsed=%v)", elapsed)
+	}
+
+	// Once the borrower releases oldKeeper, replacement succeeds cleanly on the 1-owner budget!
+	unpin()
+	newKeeper, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("replacement acquireTypedGraphCapturedBaseCacheWithContext after unpin: %v", err)
+	}
+	if newKeeper == oldKeeper {
+		t.Fatal("expected distinct replacement keeper after base cutover")
+	}
+	oldKeeper.mu.RLock()
+	oldClosed := oldKeeper.closed
+	oldKeeper.mu.RUnlock()
+	if !oldClosed {
+		t.Fatal("expected old same-stamp keeper to be closed after retirement")
+	}
+}
+
+func TestTypedGraphOwnerBudgetWaitsForAnyRetiringKeeperOnSameAccounting(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	_, db, col := openTypedMinimaCollectionMeta(t, meta)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const n = 8
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("budget-retire-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, fmt.Sprintf("content-%d", i))
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("user-%02d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	limits := typedGraphOverlapLimits()
+	limits.Owners = 1 // strict 1-owner budget
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+	coord := col.collectionSchemaCoordinator()
+	slot := collectionVectorIndexPreparedSearchCacheSlot{
+		family:    collectionVectorIndexPreparedSearchFamilyCapturedBase,
+		indexName: "embedding_graph",
+	}
+
+	// Warm keeper k1 for base key1 and pin k1.mu.RLock() so its retirement blocks.
+	k1, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("acquire k1: %v", err)
+	}
+	key1 := capturedBaseKeyWithoutStamp(k1)
+	k1.mu.RLock()
+	k1Pinned := true
+	unpinK1 := func() {
+		if k1Pinned {
+			k1Pinned = false
+			k1.mu.RUnlock()
+		}
+	}
+	defer func() {
+		unpinK1()
+		_ = col.CloseVectorIndexPreparedSearchCache()
+	}()
+
+	// Detach k1 asynchronously via invalidation so k1 is retiring on coord.typedGraphOwners.
+	invDone := make(chan struct{})
+	go func() {
+		defer close(invDone)
+		col.invalidateCollectionVectorIndexPreparedSearch(slot, k1)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		coord.typedGraphOwners.retiringKeepersMu.Lock()
+		nRetiring := len(coord.typedGraphOwners.retiringKeepers)
+		coord.typedGraphOwners.retiringKeepersMu.Unlock()
+		if nRetiring > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for k1 retirement registration on coord.typedGraphOwners")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Fold/rebuild a brand-new base (key2 != key1) while k1 is still retiring!
+	if _, _, err := col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("budget-retire-fold")},
+		[][]byte{[]byte(`{"id":"budget-retire-fold"}`)},
+		[]TypedColumnBatch{
+			{Name: "embedding", Float32Vectors: [][]float32{vectorBenchmarkEmbedding(n+2, 8)}},
+			{Name: "content", Strings: []string{"folded"}},
+			{Name: "user", Strings: []string{"u-folded"}},
+			{Name: "path", Strings: []string{"source"}},
+		},
+	); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats(fold): %v", err)
+	}
+	if err := col.foldTypedGraph(context.Background(), limits.Cold, 128, typedGraphFoldTestAssetLimits(), nil); err != nil {
+		t.Fatalf("foldTypedGraph: %v", err)
+	}
+	if state := coord.typedPublication.Load(); state == nil || state.servingBase == nil {
+		t.Fatal("expected folded servingBase published")
+	} else if key2, keyErr := state.servingBase.servingPreparedSearchKey(col); keyErr != nil || key2.withoutCipherStamp() == key1 {
+		t.Fatalf("expected distinct folded base key2 != key1: key1=%+v key2=%+v err=%v", key1, key2, keyErr)
+	}
+
+	// 1. Short-deadline warm on key2 and short-deadline read-owner open MUST
+	// wait cancelably on k1's retirement (DeadlineExceeded, NOT errTypedGraphOwnerBudget).
+	shortCtx1, cancel1 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel1()
+	if _, err := col.acquireTypedGraphCapturedBaseCacheWithContext(shortCtx1, "embedding_graph", limits); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected warm on key2 to wait cancelably for k1 retirement, got %v", err)
+	}
+	shortCtx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if owner, err := col.openTypedGraphReadOwnerWithContext(shortCtx2, limits); !errors.Is(err, context.DeadlineExceeded) {
+		if owner != nil {
+			_ = owner.Close()
+		}
+		t.Fatalf("expected read-owner open on key2 to wait cancelably for k1 retirement, got %v", err)
+	}
+
+	// 2. Concurrent warm on key2 waits for k1's retirement and succeeds once k1 unpins!
+	warmDone := make(chan error, 1)
+	go func() {
+		_, warmErr := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+		warmDone <- warmErr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	unpinK1()
+	<-invDone
+	if err := <-warmDone; err != nil {
+		t.Fatalf("concurrent warm on key2 failed after k1 retired: %v", err)
+	}
+
+	// 3. Repeat for read-owner admission: pin k2, start retiring k2, launch a
+	// public read-owner open on the same accounting, release k2 -> read-owner succeeds!
+	k2, err := col.acquireTypedGraphCapturedBaseCacheWithContext(context.Background(), "embedding_graph", limits)
+	if err != nil {
+		t.Fatalf("acquire k2: %v", err)
+	}
+	k2.mu.RLock()
+	inv2Done := make(chan struct{})
+	go func() {
+		defer close(inv2Done)
+		col.invalidateCollectionVectorIndexPreparedSearch(slot, k2)
+	}()
+	deadline2 := time.Now().Add(2 * time.Second)
+	for {
+		coord.typedGraphOwners.retiringKeepersMu.Lock()
+		nRetiring := len(coord.typedGraphOwners.retiringKeepers)
+		coord.typedGraphOwners.retiringKeepersMu.Unlock()
+		if nRetiring > 0 {
+			break
+		}
+		if time.Now().After(deadline2) {
+			k2.mu.RUnlock()
+			t.Fatal("timed out waiting for k2 retirement registration")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	type ownerRes struct {
+		o   *typedGraphReadOwner
+		err error
+	}
+	ownerCh := make(chan ownerRes, 1)
+	go func() {
+		o, oErr := col.openTypedGraphReadOwnerWithContext(context.Background(), limits)
+		ownerCh <- ownerRes{o: o, err: oErr}
+	}()
+	time.Sleep(30 * time.Millisecond)
+	k2.mu.RUnlock()
+	<-inv2Done
+
+	gotOwner := <-ownerCh
+	if gotOwner.err != nil {
+		t.Fatalf("public read-owner open failed after retiring keeper released budget: %v", gotOwner.err)
+	}
+	if gotOwner.o != nil {
+		_ = gotOwner.o.Close()
+	}
+}

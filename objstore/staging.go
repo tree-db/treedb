@@ -275,11 +275,18 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	removed := 0
 	var errs []error
 	var retainedReapStageBases map[string]struct{}
+	var orphanQuarantineOwnerCandidates []string
 	var orphanLockCandidates []string
 	skipOrphanLockSweep := false
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".treedb-reap-") {
+			if strings.HasSuffix(name, ".owner") {
+				if !entry.Type().IsDir() {
+					orphanQuarantineOwnerCandidates = append(orphanQuarantineOwnerCandidates, name)
+				}
+				continue
+			}
 			if !entry.Type().IsDir() {
 				continue
 			}
@@ -385,6 +392,11 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		}
 		if removedDir {
 			removed++
+		}
+	}
+	for _, ownerName := range orphanQuarantineOwnerCandidates {
+		if qOwnerErr := sweepOrphanedQuarantineOwnerInRootUnix(stagingRootHandle, stagingRoot, ownerName); qOwnerErr != nil {
+			errs = append(errs, fmt.Errorf("objstore: sweep orphaned quarantine owner %q: %w", filepath.Join(stagingRoot, ownerName), qOwnerErr))
 		}
 	}
 	if !skipOrphanLockSweep {

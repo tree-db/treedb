@@ -222,7 +222,20 @@ func (c *Collection) openTypedGraphCapturedBaseCacheWithCipher(ctx context.Conte
 			return nil, err
 		}
 	}
-	if err := r.reserve(&coord.typedGraphOwners, limits); err != nil {
+	for {
+		err = r.reserve(&coord.typedGraphOwners, limits)
+		if !errors.Is(err, errTypedGraphOwnerBudget) {
+			break
+		}
+		waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersContext(ctx)
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if !waited {
+			break
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	var commitSeq, systemRoot uint64

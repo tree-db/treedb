@@ -53,6 +53,59 @@ type typedGraphReadOwnerAccounting struct {
 	baseAssetBytes         int64
 	baseDescriptorBytes    int64
 	baseBackingBytes       int64
+	retiringKeepersMu      sync.Mutex
+	retiringKeepers        map[chan struct{}]struct{}
+}
+
+func (a *typedGraphReadOwnerAccounting) registerRetiringKeeper(done chan struct{}) {
+	if a == nil || done == nil {
+		return
+	}
+	a.retiringKeepersMu.Lock()
+	if a.retiringKeepers == nil {
+		a.retiringKeepers = make(map[chan struct{}]struct{})
+	}
+	a.retiringKeepers[done] = struct{}{}
+	a.retiringKeepersMu.Unlock()
+}
+
+func (a *typedGraphReadOwnerAccounting) unregisterRetiringKeeper(done chan struct{}) {
+	if a == nil || done == nil {
+		return
+	}
+	a.retiringKeepersMu.Lock()
+	delete(a.retiringKeepers, done)
+	a.retiringKeepersMu.Unlock()
+}
+
+// waitRetiringKeepersContext waits cancelably for any detached retiring
+// captured-base keepers charged to a to finish closing and releasing their
+// budget. It never waits on active read owners.
+func (a *typedGraphReadOwnerAccounting) waitRetiringKeepersContext(ctx context.Context) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.retiringKeepersMu.Lock()
+	if len(a.retiringKeepers) == 0 {
+		a.retiringKeepersMu.Unlock()
+		return false, nil
+	}
+	waits := make([]chan struct{}, 0, len(a.retiringKeepers))
+	for done := range a.retiringKeepers {
+		waits = append(waits, done)
+	}
+	a.retiringKeepersMu.Unlock()
+	for _, done := range waits {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return true, ctx.Err()
+		}
+	}
+	return true, nil
 }
 
 type typedGraphReadOwner struct {
@@ -574,20 +627,33 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		if drain {
 			continue
 		}
-		if errors.Is(err, errTypedGraphOwnerBudget) && !retiredStaleForOwnerBudget {
-			retiredStaleForOwnerBudget = true
-			// Retire stale cache-owned cipher keepers outside the storage barrier
-			// before retrying logical owner admission so a 1-owner budget can
-			// replace an idle sibling or local keeper without blocking warm paths.
-			if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingBase != nil && state.servingBase.preparedKey != "" {
-				if preKey, keyErr := state.servingBase.servingPreparedSearchKey(c); keyErr == nil {
-					_, _, preKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
-					if retireErr := c.retireTypedGraphStaleCipherKeepers(ctx, preKey); retireErr != nil {
-						return nil, retireErr
+		if errors.Is(err, errTypedGraphOwnerBudget) {
+			if !retiredStaleForOwnerBudget {
+				retiredStaleForOwnerBudget = true
+				// Retire stale cache-owned cipher keepers outside the storage barrier
+				// before retrying logical owner admission so a 1-owner budget can
+				// replace an idle sibling or local keeper without blocking warm paths.
+				if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingBase != nil && state.servingBase.preparedKey != "" {
+					if preKey, keyErr := state.servingBase.servingPreparedSearchKey(c); keyErr == nil {
+						_, _, preKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+						if retireErr := c.retireTypedGraphStaleCipherKeepers(ctx, preKey); retireErr != nil {
+							return nil, retireErr
+						}
 					}
 				}
+				if _, waitErr := coord.typedGraphOwners.waitRetiringKeepersContext(ctx); waitErr != nil {
+					return nil, waitErr
+				}
+				retry = true
+			} else {
+				waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersContext(ctx)
+				if waitErr != nil {
+					return nil, waitErr
+				}
+				if waited {
+					retry = true
+				}
 			}
-			retry = true
 		}
 		if !retry {
 			return owner, err

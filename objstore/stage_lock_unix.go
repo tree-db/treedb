@@ -32,6 +32,9 @@ var (
 	removeQuarantineWrapperAtFunc = func(parentFD int, base string) error {
 		return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
 	}
+	removeQuarantineOwnerAtFunc = func(parentFD int, name string) error {
+		return unix.Unlinkat(parentFD, name, 0)
+	}
 	renameatNoReplaceFunc     = renameatNoReplace
 	syncDirFDFunc             = syncDirFD
 	readQuarantineOwnerAtFunc = readOptionalRegularFileAt
@@ -1103,7 +1106,9 @@ func removeQuarantineWrapperAndOwnerAt(parentFD int, reapBase string, wantDev, w
 	if err := unix.Fstatat(parentFD, reapBase, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			if unlinkOwner {
-				_ = unix.Unlinkat(parentFD, reapBase+stageReapOwnerSuffix, 0)
+				if uErr := removeQuarantineOwnerAtFunc(parentFD, reapBase+stageReapOwnerSuffix); uErr != nil && !errors.Is(uErr, unix.ENOENT) && !errors.Is(uErr, os.ErrNotExist) {
+					return uErr
+				}
 			}
 			return nil
 		}
@@ -1116,7 +1121,85 @@ func removeQuarantineWrapperAndOwnerAt(parentFD int, reapBase string, wantDev, w
 		return rmErr
 	}
 	if unlinkOwner {
-		_ = unix.Unlinkat(parentFD, reapBase+stageReapOwnerSuffix, 0)
+		if uErr := removeQuarantineOwnerAtFunc(parentFD, reapBase+stageReapOwnerSuffix); uErr != nil && !errors.Is(uErr, unix.ENOENT) && !errors.Is(uErr, os.ErrNotExist) {
+			return uErr
+		}
+	}
+	return nil
+}
+
+// sweepOrphanedQuarantineOwnerInRootUnix reclaims a valid orphaned
+// .treedb-reap-<id>.owner record when its corresponding .treedb-reap-<id>
+// wrapper is confirmed absent. Unrelated, malformed, oversized, non-regular,
+// or paired files (even paired with an unrelated replacement at reapBase) are
+// strictly preserved.
+func sweepOrphanedQuarantineOwnerInRootUnix(stagingRootHandle *os.Root, _ string, ownerName string) error {
+	if stagingRootHandle == nil || !strings.HasPrefix(ownerName, stageReapDirPrefix) || !strings.HasSuffix(ownerName, stageReapOwnerSuffix) {
+		return nil
+	}
+	reapBase := strings.TrimSuffix(ownerName, stageReapOwnerSuffix)
+	if reapBase == "" || reapBase == "." || reapBase == ".." || strings.ContainsAny(reapBase, "/\\") {
+		return nil
+	}
+	if _, statErr := stagingRootHandle.Lstat(reapBase); statErr == nil {
+		// Wrapper or replacement entry still exists at reapBase; preserve .owner.
+		return nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	f, err := openFileInRootNoFollow(stagingRootHandle, ownerName, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EISDIR) || errors.Is(err, unix.ENOTDIR) {
+			return nil
+		}
+		return err
+	}
+	var st unix.Stat_t
+	if fErr := unix.Fstat(int(f.Fd()), &st); fErr != nil {
+		_ = f.Close()
+		return fErr
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxStageOwnerRecordBytes {
+		_ = f.Close()
+		return nil
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxStageOwnerRecordBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if int64(len(raw)) > maxStageOwnerRecordBytes {
+		return nil
+	}
+	if _, ok := parseStageReapOwnerRecord(string(raw)); !ok {
+		return nil
+	}
+	parentFile, err := stagingRootHandle.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parentFile.Close()
+	parentFD := int(parentFile.Fd())
+
+	var wrapSt unix.Stat_t
+	if wrapErr := unix.Fstatat(parentFD, reapBase, &wrapSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(wrapErr, unix.ENOENT) {
+		if wrapErr == nil {
+			return nil
+		}
+		return wrapErr
+	}
+	var curSt unix.Stat_t
+	if curErr := unix.Fstatat(parentFD, ownerName, &curSt, unix.AT_SYMLINK_NOFOLLOW); curErr != nil {
+		if errors.Is(curErr, unix.ENOENT) {
+			return nil
+		}
+		return curErr
+	}
+	if curSt.Mode&unix.S_IFMT != unix.S_IFREG || curSt.Dev != st.Dev || curSt.Ino != st.Ino {
+		return nil
+	}
+	if uErr := removeQuarantineOwnerAtFunc(parentFD, ownerName); uErr != nil && !errors.Is(uErr, unix.ENOENT) && !errors.Is(uErr, os.ErrNotExist) {
+		return uErr
 	}
 	return nil
 }

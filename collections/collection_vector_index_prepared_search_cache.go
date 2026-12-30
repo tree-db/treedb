@@ -17,9 +17,33 @@ import (
 
 type capturedBaseClosingEntry struct {
 	base          columnVectorGraphSharedPreparedSearchKey
+	accounting    *typedGraphReadOwnerAccounting
 	slot          collectionVectorIndexPreparedSearchCacheSlot
 	isNonCaptured bool
 	done          chan struct{}
+}
+
+func (c *Collection) currentTypedGraphServingBaseKeyWithoutStamp(indexName string) (columnVectorGraphSharedPreparedSearchKey, bool) {
+	if c == nil || indexName == "" {
+		return columnVectorGraphSharedPreparedSearchKey{}, false
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return columnVectorGraphSharedPreparedSearchKey{}, false
+	}
+	state := coord.typedPublication.Load()
+	if state == nil || state.invalid || state.servingBase == nil || state.servingBase.preparedKey == "" {
+		return columnVectorGraphSharedPreparedSearchKey{}, false
+	}
+	base := state.servingBase
+	if base.view.Catalog == nil || len(base.view.Catalog.meta.VectorIndexes) != 1 || base.view.Catalog.meta.VectorIndexes[0].Name != indexName {
+		return columnVectorGraphSharedPreparedSearchKey{}, false
+	}
+	key, err := base.servingPreparedSearchKey(c)
+	if err != nil {
+		return columnVectorGraphSharedPreparedSearchKey{}, false
+	}
+	return key.withoutCipherStamp(), true
 }
 
 func capturedBaseKeyWithoutStamp(prepared *collectionVectorIndexPreparedSearch) columnVectorGraphSharedPreparedSearchKey {
@@ -35,8 +59,19 @@ func capturedBaseKeyWithoutStamp(prepared *collectionVectorIndexPreparedSearch) 
 func (c *Collection) registerCapturedBaseClosing(prepared *collectionVectorIndexPreparedSearch) chan struct{} {
 	done := make(chan struct{})
 	base := capturedBaseKeyWithoutStamp(prepared)
+	var accounting *typedGraphReadOwnerAccounting
+	if prepared != nil && prepared.capturedBase != nil {
+		accounting = prepared.capturedBase.accounting
+	}
+	if accounting != nil {
+		accounting.registerRetiringKeeper(done)
+	}
 	c.vectorBufferedCapturedBaseClosingMu.Lock()
-	c.vectorBufferedCapturedBaseClosing = append(c.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{base: base, done: done})
+	c.vectorBufferedCapturedBaseClosing = append(c.vectorBufferedCapturedBaseClosing, capturedBaseClosingEntry{
+		base:       base,
+		accounting: accounting,
+		done:       done,
+	})
 	c.vectorBufferedCapturedBaseClosingMu.Unlock()
 	return done
 }
@@ -57,9 +92,11 @@ func (c *Collection) finishCapturedBaseClosing(done chan struct{}) {
 	if done == nil {
 		return
 	}
+	var accounting *typedGraphReadOwnerAccounting
 	c.vectorBufferedCapturedBaseClosingMu.Lock()
 	for i, entry := range c.vectorBufferedCapturedBaseClosing {
 		if entry.done == done {
+			accounting = entry.accounting
 			copy(c.vectorBufferedCapturedBaseClosing[i:], c.vectorBufferedCapturedBaseClosing[i+1:])
 			c.vectorBufferedCapturedBaseClosing[len(c.vectorBufferedCapturedBaseClosing)-1] = capturedBaseClosingEntry{}
 			c.vectorBufferedCapturedBaseClosing = c.vectorBufferedCapturedBaseClosing[:len(c.vectorBufferedCapturedBaseClosing)-1]
@@ -67,6 +104,9 @@ func (c *Collection) finishCapturedBaseClosing(done chan struct{}) {
 		}
 	}
 	c.vectorBufferedCapturedBaseClosingMu.Unlock()
+	if accounting != nil {
+		accounting.unregisterRetiringKeeper(done)
+	}
 	close(done)
 }
 
@@ -445,7 +485,20 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			}
 			continue
 		}
-		if entry != nil && entry.nativeIdentity == identity && entry.cipherStamp == cipherStamp && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
+		capturedBaseUnchanged := false
+		if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase &&
+			entry != nil && entry.err == nil && entry.prepared != nil &&
+			entry.nativeIdentity == identity && entry.cipherStamp == cipherStamp {
+			if curBaseKey, ok := c.currentTypedGraphServingBaseKeyWithoutStamp(slot.indexName); ok &&
+				capturedBaseKeyWithoutStamp(entry.prepared) == curBaseKey {
+				capturedBaseUnchanged = true
+			}
+		}
+		if entry != nil && entry.nativeIdentity == identity && entry.cipherStamp == cipherStamp && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot) || capturedBaseUnchanged) {
+			if capturedBaseUnchanged {
+				entry.commitSeq = commitSeq
+				entry.systemRoot = systemRoot
+			}
 			if entry.err != nil {
 				delete(c.vectorBufferedSearch, slot)
 				c.vectorBufferedSearchErrors++
@@ -479,7 +532,6 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
 			continue
 		}
-		var oldEntryCipherStamp columnAssetCipherStamp
 		var oldCloseDone chan struct{}
 		var oldSlotCloseDone chan struct{}
 		var oldCloseBase columnVectorGraphSharedPreparedSearchKey
@@ -501,14 +553,11 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 			if entry != nil {
 				delete(c.vectorBufferedSearch, slot)
 				oldPrepared = entry.prepared
-				oldEntryCipherStamp = entry.cipherStamp
 				c.vectorBufferedSearchInvalidations++
 				if oldPrepared != nil {
 					if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-						if oldEntryCipherStamp != cipherStamp {
-							oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
-							oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
-						}
+						oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
+						oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
 					} else {
 						oldSlotCloseDone = c.registerBufferedSearchClosing(slot)
 					}
@@ -518,14 +567,11 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		} else if entry != nil {
 			delete(c.vectorBufferedSearch, slot)
 			oldPrepared = entry.prepared
-			oldEntryCipherStamp = entry.cipherStamp
 			c.vectorBufferedSearchInvalidations++
 			if oldPrepared != nil {
 				if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-					if oldEntryCipherStamp != cipherStamp {
-						oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
-						oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
-					}
+					oldCloseBase = capturedBaseKeyWithoutStamp(oldPrepared)
+					oldCloseDone = c.registerCapturedBaseClosing(oldPrepared)
 				} else {
 					oldSlotCloseDone = c.registerBufferedSearchClosing(slot)
 				}
@@ -597,9 +643,6 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		collectionVectorIndexPreparedSearchBuildHookForTest.mu.Unlock()
 		if afterBuild != nil && buildErr == nil {
 			afterBuild(prepared)
-		}
-		if oldPrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-			buildErr = errors.Join(buildErr, oldPrepared.Close())
 		}
 		if prepared != nil {
 			entry.commitSeq = prepared.commitSeq

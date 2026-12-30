@@ -4709,3 +4709,119 @@ func TestWalkRootEntries_UnrelatedCWDClassifiesEntriesViaFstatat(t *testing.T) {
 		t.Fatalf("walkRootEntries(nested) unexpected results: %v", subGot)
 	}
 }
+
+func TestSweepOrphanedQuarantineOwnerAndUnlinkErrorPropagation(t *testing.T) {
+	validNonce := strings.Repeat("a", stageNonceHexLen)
+	validOwnerBody := stageReapOwnerHeaderV1 +
+		"reap=1:2\nstage=1:3\nbase=" + snapshotStageDirPrefix + "abc\nnonce=" + validNonce + "\n"
+
+	t.Run("reclaims_valid_orphaned_owner_when_wrapper_absent", func(t *testing.T) {
+		stagingRoot := t.TempDir()
+		ownerPath := filepath.Join(stagingRoot, stageReapDirPrefix+"orphan1"+stageReapOwnerSuffix)
+		if err := os.WriteFile(ownerPath, []byte(validOwnerBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if _, statErr := os.Lstat(ownerPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected valid orphaned .owner to be reclaimed, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("preserves_malformed_orphaned_owner", func(t *testing.T) {
+		stagingRoot := t.TempDir()
+		ownerPath := filepath.Join(stagingRoot, stageReapDirPrefix+"malformed"+stageReapOwnerSuffix)
+		if err := os.WriteFile(ownerPath, []byte("not-a-treedb-owner-record\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if _, statErr := os.Lstat(ownerPath); statErr != nil {
+			t.Fatalf("expected malformed .owner to be preserved, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("preserves_valid_owner_when_unrelated_entry_exists_at_reapBase", func(t *testing.T) {
+		for _, kind := range []string{"file", "dir"} {
+			t.Run(kind, func(t *testing.T) {
+				stagingRoot := t.TempDir()
+				reapBase := stageReapDirPrefix + "replaced-" + kind
+				reapPath := filepath.Join(stagingRoot, reapBase)
+				ownerPath := filepath.Join(stagingRoot, reapBase+stageReapOwnerSuffix)
+				if kind == "file" {
+					if err := os.WriteFile(reapPath, []byte("keep-me"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.Mkdir(reapPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(ownerPath, []byte(validOwnerBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+					t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+				}
+				if _, statErr := os.Lstat(reapPath); statErr != nil {
+					t.Fatalf("expected unrelated %s at reapBase preserved, statErr=%v", kind, statErr)
+				}
+				if _, statErr := os.Lstat(ownerPath); statErr != nil {
+					t.Fatalf("expected .owner preserved while unrelated %s exists at reapBase, statErr=%v", kind, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("propagates_owner_unlink_error_from_removeQuarantineWrapperAndOwnerAt", func(t *testing.T) {
+		stagingRoot := t.TempDir()
+		reapBase := stageReapDirPrefix + "unlinkerr"
+		reapPath := filepath.Join(stagingRoot, reapBase)
+		ownerPath := filepath.Join(stagingRoot, reapBase+stageReapOwnerSuffix)
+		if err := os.Mkdir(reapPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ownerPath, []byte(validOwnerBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		parentFD, err := openDirNoFollow(stagingRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(parentFD)
+
+		origUnlinkOwner := removeQuarantineOwnerAtFunc
+		removeQuarantineOwnerAtFunc = func(int, string) error {
+			return syscall.EIO
+		}
+		t.Cleanup(func() { removeQuarantineOwnerAtFunc = origUnlinkOwner })
+
+		// Wrapper removal succeeds, .owner unlink returns EIO -> error MUST be returned!
+		if err := removeQuarantineWrapperAndOwnerAt(parentFD, reapBase, 0, 0, false, true); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected syscall.EIO from removeQuarantineWrapperAndOwnerAt, got %v", err)
+		}
+		if _, statErr := os.Lstat(reapPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected wrapper removed, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(ownerPath); statErr != nil {
+			t.Fatalf("expected .owner still present after EIO unlink error, statErr=%v", statErr)
+		}
+
+		// When wrapper is already absent, retry must ALSO propagate EIO on .owner unlink.
+		if err := removeQuarantineWrapperAndOwnerAt(parentFD, reapBase, 0, 0, false, true); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected syscall.EIO on absent-wrapper retry, got %v", err)
+		}
+
+		// Clearing the fault lets SweepStaleSnapshotStageDirs reclaim the orphaned .owner cleanly.
+		removeQuarantineOwnerAtFunc = origUnlinkOwner
+		if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs recovery: %v", err)
+		}
+		if _, statErr := os.Lstat(ownerPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected orphaned .owner reclaimed by sweeper after fault cleared, statErr=%v", statErr)
+		}
+	})
+}

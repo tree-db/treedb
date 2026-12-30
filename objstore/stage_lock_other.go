@@ -282,6 +282,10 @@ func sweepQuarantineDirInRootUnix(*os.Root, string, string) (bool, error) {
 	return false, nil
 }
 
+func sweepOrphanedQuarantineOwnerInRootUnix(*os.Root, string, string) error {
+	return nil
+}
+
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
 	res, err := removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "", nil, removeOwnerLock)
 	return res.removed, err

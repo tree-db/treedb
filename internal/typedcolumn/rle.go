@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 const (
-	int64RLEVersion = 1
+	int64RLEVersion   = 1
+	int64RLEVersionV2 = 2
 	// int64RLEHeaderFixedBytes is the 1-byte version tag.
 	int64RLEHeaderFixedBytes = 1
 	// int64RLEMaxRunCountBytes is the worst-case uvarint width for runCount.
@@ -18,6 +20,11 @@ const (
 	// int64RLEMaxLengthBytes is the worst-case uvarint width for one run length
 	// when rows <= math.MaxUint32 (maxGranuleDecodeRows = 1<<20 needs <= 3 bytes).
 	int64RLEMaxLengthBytes = 5
+
+	// v2 run-value payload modes (emitted only when strictly smaller than v1):
+	int64RLEValModeDeltaZigzag  byte = 1
+	int64RLEValModeFORBitpack   byte = 2
+	int64RLEValModeDeltaBitpack byte = 3
 )
 
 // maxInt64RLERawBytesChecked returns the checked worst-case raw payload size
@@ -143,9 +150,69 @@ func readUvarintFast(raw []byte, pos int) (uint64, int, bool) {
 	return u, n, true
 }
 
-// encodeInt64RLE encodes values into the v1 int64_rle wire format:
+func deltaBitpackEncodedBytes(values []int64) int {
+	nVals := len(values)
+	if nVals == 0 {
+		return 0
+	}
+	total := deltaBitpackHeaderBytes
+	if nVals == 1 {
+		return total
+	}
+	prev := values[0]
+	for pos := 1; pos < nVals; {
+		n := nVals - pos
+		if n > deltaBitpackBlockSize {
+			n = deltaBitpackBlockSize
+		}
+		block := values[pos : pos+n]
+		d0 := block[0] - prev
+		minD, maxD := d0, d0
+		prev = block[0]
+		for j := 1; j < n; j++ {
+			v := block[j]
+			d := v - prev
+			if d < minD {
+				minD = d
+			}
+			if d > maxD {
+				maxD = d
+			}
+			prev = v
+		}
+		span := uint64(maxD) - uint64(minD)
+		bw := bits.Len64(span)
+		total += deltaBitpackBlockHeaderBytes
+		if bw > 0 {
+			total += (n*bw + 7) / 8
+		}
+		pos += n
+	}
+	return total
+}
+
+func appendInt64RLELengths(dst []byte, values []int64) []byte {
+	prev := values[0]
+	runLen := uint64(1)
+	for _, v := range values[1:] {
+		if v == prev {
+			runLen++
+			continue
+		}
+		dst = appendUvarintFast(dst, runLen)
+		prev = v
+		runLen = 1
+	}
+	return appendUvarintFast(dst, runLen)
+}
+
+// encodeInt64RLE encodes values into the v1 or v2 int64_rle wire format:
 //
-//	version (1B = 1) | runCount (uvarint) | values[] (zigzag varint × runCount) | lengths[] (uvarint × runCount)
+//	v1: version (1B = 1) | runCount (uvarint) | values[] (zigzag varint × runCount) | lengths[] (uvarint × runCount)
+//	v2: version (1B = 2) | valMode (1B) | runCount (uvarint) | valuesLen (uvarint) | valuesPayload | lengths[] (uvarint × runCount)
+//
+// v2 is emitted only when strictly smaller than v1, guaranteeing that every
+// encoded payload respects maxInt64RLERawBytesChecked(len(values)).
 func encodeInt64RLE(dst []byte, values []int64) []byte {
 	if len(values) == 0 {
 		return append(dst[:0], int64RLEVersion, 0)
@@ -158,53 +225,274 @@ func encodeInt64RLE(dst []byte, values []int64) []byte {
 			prev = v
 		}
 	}
-	initCap := 1 + binary.MaxVarintLen64 + runs*4
+
+	// Small run counts rarely benefit from v2 headers, and run-less data
+	// (runs > 75% of rows) is not RLE-shaped and should not smuggle bitpacked
+	// singletons past RawInt64/FORBitpack auto-selection guards.
+	if runs <= 4 || runs > len(values)*3/4 {
+		initCap := 1 + binary.MaxVarintLen64 + runs*4
+		if cap(dst) < initCap {
+			dst = make([]byte, 0, initCap)
+		} else {
+			dst = dst[:0]
+		}
+		dst = append(dst, int64RLEVersion)
+		dst = appendUvarintFast(dst, uint64(runs))
+		prev = values[0]
+		dst = appendZigzagVarint(dst, prev)
+		for _, v := range values[1:] {
+			if v != prev {
+				dst = appendZigzagVarint(dst, v)
+				prev = v
+			}
+		}
+		return appendInt64RLELengths(dst, values)
+	}
+
+	// Extract distinct run values into a stack buffer for typical granules.
+	var stackVals [1024]int64
+	var runVals []int64
+	if runs <= len(stackVals) {
+		runVals = stackVals[:runs]
+	} else {
+		runVals = make([]int64, runs)
+	}
+	runVals[0] = values[0]
+	minV, maxV := values[0], values[0]
+	ri := 1
+	prev = values[0]
+	for _, v := range values[1:] {
+		if v != prev {
+			runVals[ri] = v
+			ri++
+			prev = v
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+	}
+
+	// Compare exact header+values byte sizes across v1 and v2 modes.
+	runCountBytes := uvarintLen(uint64(runs))
+	v1ValBytes := 0
+	dzValBytes := uvarintLen(zigzag(runVals[0]))
+	for i, v := range runVals {
+		v1ValBytes += uvarintLen(zigzag(v))
+		if i > 0 {
+			dzValBytes += uvarintLen(zigzag(v - runVals[i-1]))
+		}
+	}
+	forValBytes := forBitpackEncodedBytes(minV, maxV, runs)
+	dbpValBytes := deltaBitpackEncodedBytes(runVals)
+
+	bestMode := byte(0) // 0 = v1
+	bestValBytes := v1ValBytes
+	bestTotal := 1 + runCountBytes + v1ValBytes
+
+	if dzTotal := 2 + runCountBytes + uvarintLen(uint64(dzValBytes)) + dzValBytes; dzTotal < bestTotal {
+		bestMode = int64RLEValModeDeltaZigzag
+		bestValBytes = dzValBytes
+		bestTotal = dzTotal
+	}
+	if forTotal := 2 + runCountBytes + uvarintLen(uint64(forValBytes)) + forValBytes; forTotal < bestTotal {
+		bestMode = int64RLEValModeFORBitpack
+		bestValBytes = forValBytes
+		bestTotal = forTotal
+	}
+	if dbpTotal := 2 + runCountBytes + uvarintLen(uint64(dbpValBytes)) + dbpValBytes; dbpTotal < bestTotal {
+		bestMode = int64RLEValModeDeltaBitpack
+		bestValBytes = dbpValBytes
+		bestTotal = dbpTotal
+	}
+
+	initCap := bestTotal + runs*2
 	if cap(dst) < initCap {
 		dst = make([]byte, 0, initCap)
 	} else {
 		dst = dst[:0]
 	}
-	dst = append(dst, int64RLEVersion)
-	dst = appendUvarintFast(dst, uint64(runs))
 
-	// Emit run values[].
-	prev = values[0]
-	dst = appendZigzagVarint(dst, prev)
-	for _, v := range values[1:] {
-		if v != prev {
+	if bestMode == 0 {
+		dst = append(dst, int64RLEVersion)
+		dst = appendUvarintFast(dst, uint64(runs))
+		for _, v := range runVals {
 			dst = appendZigzagVarint(dst, v)
-			prev = v
+		}
+		return appendInt64RLELengths(dst, values)
+	}
+
+	dst = append(dst, int64RLEVersionV2, bestMode)
+	dst = appendUvarintFast(dst, uint64(runs))
+	dst = appendUvarintFast(dst, uint64(bestValBytes))
+
+	switch bestMode {
+	case int64RLEValModeDeltaZigzag:
+		dst = appendZigzagVarint(dst, runVals[0])
+		for i := 1; i < len(runVals); i++ {
+			dst = appendZigzagVarint(dst, runVals[i]-runVals[i-1])
+		}
+	case int64RLEValModeFORBitpack:
+		valStart := len(dst)
+		dst = append(dst, make([]byte, bestValBytes)...)
+		encoded := encodeFORBitpack(dst[valStart:valStart], runVals)
+		if len(encoded) != bestValBytes {
+			dst = append(dst[:valStart], encoded...)
+		}
+	case int64RLEValModeDeltaBitpack:
+		valStart := len(dst)
+		dst = append(dst, make([]byte, bestValBytes)...)
+		encoded := encodeDeltaBitpack(dst[valStart:valStart], runVals)
+		if len(encoded) != bestValBytes {
+			dst = append(dst[:valStart], encoded...)
 		}
 	}
 
-	// Emit run lengths[] (each >= 1, sum == len(values)).
-	prev = values[0]
-	runLen := uint64(1)
-	for _, v := range values[1:] {
-		if v == prev {
-			runLen++
-			continue
-		}
-		dst = appendUvarintFast(dst, runLen)
-		prev = v
-		runLen = 1
-	}
-	dst = appendUvarintFast(dst, runLen)
-	return dst
+	return appendInt64RLELengths(dst, values)
 }
 
-// parseInt64RLEHeaderAndValues validates the v1 header, runCount, and that
-// exactly runCount well-formed value varints precede lengths[].
-func parseInt64RLEHeaderAndValues(raw []byte, rows int) (runCount int, valuesOffset int, lengthsOffset int, err error) {
+type int64RLEHeader struct {
+	version       byte
+	valMode       byte
+	runCount      int
+	valuesOffset  int
+	valuesEnd     int
+	lengthsOffset int
+}
+
+func errInt64RLEInvalidValMode(mode byte) error {
+	return fmt.Errorf("typedcolumn: int64_rle invalid v2 value mode %d", mode)
+}
+
+// parseInt64RLEHeader validates the v1 or v2 header, runCount, and value slice bounds.
+func parseInt64RLEHeader(raw []byte, rows int) (int64RLEHeader, error) {
 	if err := validateGranuleDecodeRows(rows); err != nil {
-		return 0, 0, 0, err
+		return int64RLEHeader{}, err
 	}
 	if len(raw) < int64RLEHeaderFixedBytes {
-		return 0, 0, 0, errInt64RLETruncatedHeader()
+		return int64RLEHeader{}, errInt64RLETruncatedHeader()
 	}
-	if raw[0] != int64RLEVersion {
-		return 0, 0, 0, errInt64RLEInvalidVersion(raw[0])
+	ver := raw[0]
+	if ver == int64RLEVersion {
+		rc, valPos, lenPos, err := parseInt64RLEv1HeaderAndValues(raw, rows)
+		if err != nil {
+			return int64RLEHeader{}, err
+		}
+		return int64RLEHeader{
+			version:       int64RLEVersion,
+			runCount:      rc,
+			valuesOffset:  valPos,
+			valuesEnd:     lenPos,
+			lengthsOffset: lenPos,
+		}, nil
 	}
+	if ver != int64RLEVersionV2 {
+		return int64RLEHeader{}, errInt64RLEInvalidVersion(ver)
+	}
+	if len(raw) < 2 {
+		return int64RLEHeader{}, errInt64RLETruncatedHeader()
+	}
+	valMode := raw[1]
+	if valMode != int64RLEValModeDeltaZigzag && valMode != int64RLEValModeFORBitpack && valMode != int64RLEValModeDeltaBitpack {
+		return int64RLEHeader{}, errInt64RLEInvalidValMode(valMode)
+	}
+	pos := 2
+	rc, n, ok := readUvarintFast(raw, pos)
+	if !ok {
+		return int64RLEHeader{}, errInt64RLEMalformedRunCount()
+	}
+	pos += n
+	vLen, n, ok := readUvarintFast(raw, pos)
+	if !ok {
+		return int64RLEHeader{}, errInt64RLETruncatedPayload()
+	}
+	pos += n
+	if rows == 0 {
+		if rc != 0 {
+			return int64RLEHeader{}, errInt64RLENonZeroRunCount(rc)
+		}
+		if vLen != 0 || pos != len(raw) {
+			return int64RLEHeader{}, errInt64RLETrailingBytes()
+		}
+		return int64RLEHeader{
+			version:       int64RLEVersionV2,
+			valMode:       valMode,
+			runCount:      0,
+			valuesOffset:  pos,
+			valuesEnd:     pos,
+			lengthsOffset: pos,
+		}, nil
+	}
+	if rc == 0 {
+		return int64RLEHeader{}, errInt64RLEZeroRunCount(rows)
+	}
+	if rc > uint64(rows) {
+		return int64RLEHeader{}, errInt64RLERunCountExceedsRows(rc, rows)
+	}
+	rem := uint64(len(raw) - pos)
+	if vLen > rem || rc > rem-vLen {
+		return int64RLEHeader{}, errInt64RLETruncatedPayload()
+	}
+	valEnd := pos + int(vLen)
+	return int64RLEHeader{
+		version:       int64RLEVersionV2,
+		valMode:       valMode,
+		runCount:      int(rc),
+		valuesOffset:  pos,
+		valuesEnd:     valEnd,
+		lengthsOffset: valEnd,
+	}, nil
+}
+
+func decodeInt64RLEv2Values(dst []int64, valMode byte, valBytes []byte, runCount int) ([]int64, error) {
+	if runCount == 0 {
+		if len(valBytes) != 0 {
+			return nil, errInt64RLETrailingBytes()
+		}
+		return dst[:0], nil
+	}
+	switch valMode {
+	case int64RLEValModeDeltaZigzag:
+		out := dst[:0]
+		if cap(out) < runCount {
+			out = make([]int64, runCount)
+		} else {
+			out = out[:runCount]
+		}
+		pos := 0
+		var prev int64
+		for i := 0; i < runCount; i++ {
+			u, n, ok := readUvarintFast(valBytes, pos)
+			if !ok {
+				return nil, errInt64RLEMalformedValue()
+			}
+			pos += n
+			d := unzigzag(u)
+			if i == 0 {
+				prev = d
+			} else {
+				prev += d
+			}
+			out[i] = prev
+		}
+		if pos != len(valBytes) {
+			return nil, errInt64RLETrailingBytes()
+		}
+		return out, nil
+	case int64RLEValModeFORBitpack:
+		return decodeFORBitpack(dst, valBytes, runCount)
+	case int64RLEValModeDeltaBitpack:
+		return decodeDeltaBitpack(dst, valBytes, runCount)
+	default:
+		return nil, errInt64RLEInvalidValMode(valMode)
+	}
+}
+
+// parseInt64RLEv1HeaderAndValues validates the v1 header, runCount, and that
+// exactly runCount well-formed value varints precede lengths[].
+func parseInt64RLEv1HeaderAndValues(raw []byte, rows int) (runCount int, valuesOffset int, lengthsOffset int, err error) {
 	rc, n, ok := readUvarintFast(raw, int64RLEHeaderFixedBytes)
 	if !ok {
 		return 0, 0, 0, errInt64RLEMalformedRunCount()
@@ -255,9 +543,9 @@ func parseInt64RLEHeaderAndValues(raw []byte, rows int) (runCount int, valuesOff
 	return runCount, valuesOffset, lengthsOffset, nil
 }
 
-// decodeInt64RLE decodes a v1 int64_rle payload into dst with full fail-closed validation.
+// decodeInt64RLE decodes a v1 or v2 int64_rle payload into dst with full fail-closed validation.
 func decodeInt64RLE(dst []int64, raw []byte, rows int) ([]int64, error) {
-	runCount, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, rows)
+	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -270,9 +558,44 @@ func decodeInt64RLE(dst []int64, raw []byte, rows int) ([]int64, error) {
 	} else {
 		out = out[:rows]
 	}
+	if hdr.version == int64RLEVersionV2 {
+		var stackVals [1024]int64
+		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+		if err != nil {
+			return nil, err
+		}
+		lenPos := hdr.lengthsOffset
+		var sum uint64
+		row := 0
+		for i := 0; i < hdr.runCount; i++ {
+			uLen, nLen, ok := readUvarintFast(raw, lenPos)
+			if !ok {
+				return nil, errInt64RLEMalformedLength()
+			}
+			lenPos += nLen
+			if uLen == 0 {
+				return nil, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(rows)-sum {
+				return nil, errInt64RLERunSumOverflow(rows)
+			}
+			sum += uLen
+			end := row + int(uLen)
+			fillConstantInt64(out[row:end], runVals[i])
+			row = end
+		}
+		if sum != uint64(rows) {
+			return nil, errInt64RLERunSumMismatch(sum, rows)
+		}
+		if lenPos != len(raw) {
+			return nil, errInt64RLETrailingBytes()
+		}
+		return out, nil
+	}
+	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
 	var sum uint64
 	row := 0
-	for i := 0; i < runCount; i++ {
+	for i := 0; i < hdr.runCount; i++ {
 		uVal, nVal, ok := readUvarintFast(raw, valPos)
 		if !ok {
 			return nil, errInt64RLEMalformedValue()
@@ -295,10 +618,7 @@ func decodeInt64RLE(dst []int64, raw []byte, rows int) ([]int64, error) {
 
 		val := unzigzag(uVal)
 		end := row + int(uLen)
-		runOut := out[row:end]
-		for j := range runOut {
-			runOut[j] = val
-		}
+		fillConstantInt64(out[row:end], val)
 		row = end
 	}
 	if sum != uint64(rows) {
@@ -346,7 +666,7 @@ func addCountSumInt64Run(sum *int64, value int64, runLen uint64) error {
 // countSumInt64RLE computes (rows, sum) directly over runs without materializing
 // per-row values, enforcing exact int64 overflow semantics and full validation.
 func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
-	runCount, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, rows)
+	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -355,7 +675,40 @@ func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
 	}
 	var sum int64
 	var totalRows uint64
-	for i := 0; i < runCount; i++ {
+	if hdr.version == int64RLEVersionV2 {
+		var stackVals [1024]int64
+		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+		if err != nil {
+			return 0, 0, err
+		}
+		lenPos := hdr.lengthsOffset
+		for i := 0; i < hdr.runCount; i++ {
+			uLen, nLen, ok := readUvarintFast(raw, lenPos)
+			if !ok {
+				return 0, 0, errInt64RLEMalformedLength()
+			}
+			lenPos += nLen
+			if uLen == 0 {
+				return 0, 0, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(rows)-totalRows {
+				return 0, 0, errInt64RLERunSumOverflow(rows)
+			}
+			totalRows += uLen
+			if err := addCountSumInt64Run(&sum, runVals[i], uLen); err != nil {
+				return 0, 0, err
+			}
+		}
+		if totalRows != uint64(rows) {
+			return 0, 0, errInt64RLERunSumMismatch(totalRows, rows)
+		}
+		if lenPos != len(raw) {
+			return 0, 0, errInt64RLETrailingBytes()
+		}
+		return rows, sum, nil
+	}
+	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
+	for i := 0; i < hdr.runCount; i++ {
 		uVal, nVal, ok := readUvarintFast(raw, valPos)
 		if !ok {
 			return 0, 0, errInt64RLEMalformedValue()
@@ -391,7 +744,7 @@ func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
 
 // countRangeInt64RLE counts rows with value in [lo, hi] directly at run granularity.
 func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
-	runCount, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, rows)
+	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return 0, err
 	}
@@ -401,7 +754,43 @@ func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
 	emptyRange := lo > hi
 	var totalRows uint64
 	var count int
-	for i := 0; i < runCount; i++ {
+	if hdr.version == int64RLEVersionV2 {
+		var stackVals [1024]int64
+		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+		if err != nil {
+			return 0, err
+		}
+		lenPos := hdr.lengthsOffset
+		for i := 0; i < hdr.runCount; i++ {
+			uLen, nLen, ok := readUvarintFast(raw, lenPos)
+			if !ok {
+				return 0, errInt64RLEMalformedLength()
+			}
+			lenPos += nLen
+			if uLen == 0 {
+				return 0, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(rows)-totalRows {
+				return 0, errInt64RLERunSumOverflow(rows)
+			}
+			totalRows += uLen
+			if !emptyRange {
+				v := runVals[i]
+				if v >= lo && v <= hi {
+					count += int(uLen)
+				}
+			}
+		}
+		if totalRows != uint64(rows) {
+			return 0, errInt64RLERunSumMismatch(totalRows, rows)
+		}
+		if lenPos != len(raw) {
+			return 0, errInt64RLETrailingBytes()
+		}
+		return count, nil
+	}
+	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
+	for i := 0; i < hdr.runCount; i++ {
 		uVal, nVal, ok := readUvarintFast(raw, valPos)
 		if !ok {
 			return 0, errInt64RLEMalformedValue()
@@ -442,7 +831,7 @@ func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
 // LSB-first selection bitmask into dst (sized (rows+7)/8 bytes), guaranteeing
 // that unused tail bits in the final byte are zero. Returns (dst, matchCount, err).
 func filterRangeInt64RLE(dst []byte, raw []byte, rows int, lo, hi int64) ([]byte, int, error) {
-	runCount, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, rows)
+	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -459,7 +848,46 @@ func filterRangeInt64RLE(dst []byte, raw []byte, rows int, lo, hi int64) ([]byte
 	emptyRange := lo > hi
 	var totalRows uint64
 	matchCount := 0
-	for i := 0; i < runCount; i++ {
+	if hdr.version == int64RLEVersionV2 {
+		var stackVals [1024]int64
+		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+		if err != nil {
+			return nil, 0, err
+		}
+		lenPos := hdr.lengthsOffset
+		for i := 0; i < hdr.runCount; i++ {
+			uLen, nLen, ok := readUvarintFast(raw, lenPos)
+			if !ok {
+				return nil, 0, errInt64RLEMalformedLength()
+			}
+			lenPos += nLen
+			if uLen == 0 {
+				return nil, 0, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(rows)-totalRows {
+				return nil, 0, errInt64RLERunSumOverflow(rows)
+			}
+			rowStart := int(totalRows)
+			totalRows += uLen
+			rowEnd := int(totalRows)
+			if !emptyRange {
+				v := runVals[i]
+				if v >= lo && v <= hi {
+					setBitRangeLSB(dst, rowStart, rowEnd)
+					matchCount += int(uLen)
+				}
+			}
+		}
+		if totalRows != uint64(rows) {
+			return nil, 0, errInt64RLERunSumMismatch(totalRows, rows)
+		}
+		if lenPos != len(raw) {
+			return nil, 0, errInt64RLETrailingBytes()
+		}
+		return dst, matchCount, nil
+	}
+	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
+	for i := 0; i < hdr.runCount; i++ {
 		uVal, nVal, ok := readUvarintFast(raw, valPos)
 		if !ok {
 			return nil, 0, errInt64RLEMalformedValue()
@@ -518,10 +946,121 @@ func setBitRangeLSB(dst []byte, start, end int) {
 	dst[lastByte] |= byte((uint16(1) << (endBit + 1)) - 1)
 }
 
+// decodeInt64RLEv2ValueAt validates the entire v2 value payload fail-closed and
+// returns only the value at targetRun without heap-allocating an int64 slice
+// proportional to runCount.
+func decodeInt64RLEv2ValueAt(valMode byte, valBytes []byte, runCount int, targetRun int) (int64, error) {
+	if targetRun < 0 || targetRun >= runCount {
+		return 0, fmt.Errorf("typedcolumn: int64_rle target run %d outside runCount=%d", targetRun, runCount)
+	}
+	switch valMode {
+	case int64RLEValModeDeltaZigzag:
+		pos := 0
+		var prev int64
+		var targetVal int64
+		for i := 0; i < runCount; i++ {
+			u, n, ok := readUvarintFast(valBytes, pos)
+			if !ok {
+				return 0, errInt64RLEMalformedValue()
+			}
+			pos += n
+			d := unzigzag(u)
+			if i == 0 {
+				prev = d
+			} else {
+				prev += d
+			}
+			if i == targetRun {
+				targetVal = prev
+			}
+		}
+		if pos != len(valBytes) {
+			return 0, errInt64RLETrailingBytes()
+		}
+		return targetVal, nil
+
+	case int64RLEValModeFORBitpack:
+		bitWidth, minVal, payload, err := parseFORBitpackHeader(valBytes, runCount)
+		if err != nil {
+			return 0, err
+		}
+		if err := validateFORBitpackOffsets(payload, runCount, bitWidth, minVal); err != nil {
+			return 0, err
+		}
+		return decodeFORBitpackAt(valBytes, runCount, targetRun)
+
+	case int64RLEValModeDeltaBitpack:
+		if err := validateGranuleDecodeRows(runCount); err != nil {
+			return 0, err
+		}
+		if len(valBytes) < deltaBitpackHeaderBytes {
+			return 0, errDeltaBitpackTruncatedHeader()
+		}
+		if valBytes[0] != deltaBitpackVersion {
+			return 0, errDeltaBitpackInvalidVersion(valBytes[0])
+		}
+		prev := int64(binary.LittleEndian.Uint64(valBytes[1:9]))
+		var targetVal int64
+		if targetRun == 0 {
+			targetVal = prev
+		}
+		pos := deltaBitpackHeaderBytes
+		idx := 1
+		var blockBuf [deltaBitpackBlockSize]int64
+		for idx < runCount {
+			if pos+deltaBitpackBlockHeaderBytes > len(valBytes) {
+				return 0, errDeltaBitpackTruncatedBlockHeader()
+			}
+			bitWidth := valBytes[pos]
+			if bitWidth > 64 {
+				return 0, errDeltaBitpackInvalidBitWidth(bitWidth)
+			}
+			minDelta := int64(binary.LittleEndian.Uint64(valBytes[pos+1 : pos+9]))
+			pos += deltaBitpackBlockHeaderBytes
+			n := runCount - idx
+			if n > deltaBitpackBlockSize {
+				n = deltaBitpackBlockSize
+			}
+			if bitWidth == 0 {
+				if targetRun >= idx && targetRun < idx+n {
+					targetVal = prev + int64(targetRun-idx+1)*minDelta
+				}
+				prev += int64(n) * minDelta
+				idx += n
+				continue
+			}
+			payloadBytes := (n*int(bitWidth) + 7) / 8
+			if pos+payloadBytes > len(valBytes) {
+				return 0, errDeltaBitpackTruncatedPayload()
+			}
+			payload := valBytes[pos : pos+payloadBytes]
+			pos += payloadBytes
+			blockOut := blockBuf[:n]
+			if err := unpackDeltaBitpackBlock(blockOut, payload, n, bitWidth, minDelta); err != nil {
+				return 0, err
+			}
+			blockOut[0] += prev
+			prefixSumInt64Order1(blockOut)
+			if targetRun >= idx && targetRun < idx+n {
+				targetVal = blockOut[targetRun-idx]
+			}
+			prev = blockOut[n-1]
+			idx += n
+		}
+		if pos != len(valBytes) {
+			return 0, errDeltaBitpackTrailingBytes()
+		}
+		return targetVal, nil
+
+	default:
+		return 0, errInt64RLEInvalidValMode(valMode)
+	}
+}
+
 // decodeInt64RLEAt returns the int64 value at row without materializing the full
 // granule slice, while still validating the full payload structure fail-closed.
 func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
-	runCount, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, rows)
+	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return 0, err
 	}
@@ -532,7 +1071,39 @@ func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
 	var totalRows uint64
 	var targetVal int64
 	found := false
-	for i := 0; i < runCount; i++ {
+	if hdr.version == int64RLEVersionV2 {
+		lenPos := hdr.lengthsOffset
+		targetRun := -1
+		for i := 0; i < hdr.runCount; i++ {
+			uLen, nLen, ok := readUvarintFast(raw, lenPos)
+			if !ok {
+				return 0, errInt64RLEMalformedLength()
+			}
+			lenPos += nLen
+			if uLen == 0 {
+				return 0, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(rows)-totalRows {
+				return 0, errInt64RLERunSumOverflow(rows)
+			}
+			if targetRun < 0 && target < totalRows+uLen {
+				targetRun = i
+			}
+			totalRows += uLen
+		}
+		if totalRows != uint64(rows) {
+			return 0, errInt64RLERunSumMismatch(totalRows, rows)
+		}
+		if lenPos != len(raw) {
+			return 0, errInt64RLETrailingBytes()
+		}
+		if targetRun < 0 {
+			return 0, fmt.Errorf("typedcolumn: row %d not found in int64_rle rows=%d", row, rows)
+		}
+		return decodeInt64RLEv2ValueAt(hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount, targetRun)
+	}
+	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
+	for i := 0; i < hdr.runCount; i++ {
 		uLen, nLen, ok := readUvarintFast(raw, lenPos)
 		if !ok {
 			return 0, errInt64RLEMalformedLength()

@@ -367,7 +367,7 @@ func TestUint32PFORFailClosedCorruptInputs(t *testing.T) {
 		{name: "empty_header", raw: nil, rows: 0},
 		{name: "short_header_4", raw: []byte{1, 1, 0, 0}, rows: 0},
 		{name: "invalid_version_0", raw: makeHeader(0, 1), rows: 0},
-		{name: "invalid_version_2", raw: makeHeader(2, 1), rows: 0},
+		{name: "invalid_version_3", raw: makeHeader(3, 1), rows: 0},
 		{name: "cardinality_zero", raw: makeHeader(1, 0), rows: 0},
 		{name: "cardinality_over_cap", raw: makeHeader(1, maxCodeCardinality+1), rows: 0},
 		{name: "cardinality_max_uint32", raw: makeHeader(1, math.MaxUint32), rows: 0},

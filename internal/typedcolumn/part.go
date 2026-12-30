@@ -2488,10 +2488,10 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			logicalDecCostNs = rowsInSample * 3
 		case EncodingDeltaBitpack:
 			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 2
+			logicalDecCostNs = rowsInSample * 1
 		case EncodingUint32PFOR:
 			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 2
+			logicalDecCostNs = rowsInSample * 1
 		case EncodingPCO:
 			logicalEncCostNs = rowsInSample * 10
 			logicalDecCostNs = rowsInSample * 6

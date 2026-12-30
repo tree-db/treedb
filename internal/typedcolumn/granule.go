@@ -440,13 +440,24 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 			cursor.offset = len(raw)
 		}
 	case EncodingInt64RLE:
-		rc, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, g.Rows)
+		hdr, err := parseInt64RLEHeader(raw, g.Rows)
 		if err != nil {
 			return int64Cursor{}, err
 		}
-		cursor.rleRunCount = rc
-		cursor.rleValPos = valPos
-		cursor.rleLenPos = lenPos
+		cursor.rleRunCount = hdr.runCount
+		cursor.rleValPos = hdr.valuesOffset
+		cursor.rleLenPos = hdr.lengthsOffset
+		if hdr.version == int64RLEVersionV2 {
+			vals, err := decodeInt64RLEv2Values(r.values[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return int64Cursor{}, err
+			}
+			r.values = vals
+			cursor.rleValues = vals
+		}
+		if g.Rows == 0 {
+			cursor.offset = len(raw)
+		}
 	case EncodingPCO:
 		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
@@ -910,6 +921,7 @@ type int64Cursor struct {
 	rleRunRem    uint64
 	rleRunVal    int64
 	rleSumRows   uint64
+	rleValues    []int64
 	pcoValues    []int64
 }
 
@@ -1056,10 +1068,6 @@ func (c *int64Cursor) Next() (int64, error) {
 			if c.rleRunIdx >= c.rleRunCount {
 				return 0, errInt64RLERunCountMismatch()
 			}
-			uVal, nVal, ok := readUvarintFast(c.raw, c.rleValPos)
-			if !ok {
-				return 0, errInt64RLEMalformedValue()
-			}
 			uLen, nLen, ok := readUvarintFast(c.raw, c.rleLenPos)
 			if !ok {
 				return 0, errInt64RLEMalformedLength()
@@ -1070,9 +1078,17 @@ func (c *int64Cursor) Next() (int64, error) {
 			if uLen > uint64(c.rows)-c.rleSumRows {
 				return 0, errInt64RLERunSumOverflow(c.rows)
 			}
-			c.rleRunVal = unzigzag(uVal)
+			if c.rleValues != nil {
+				c.rleRunVal = c.rleValues[c.rleRunIdx]
+			} else {
+				uVal, nVal, ok := readUvarintFast(c.raw, c.rleValPos)
+				if !ok {
+					return 0, errInt64RLEMalformedValue()
+				}
+				c.rleRunVal = unzigzag(uVal)
+				c.rleValPos += nVal
+			}
 			c.rleRunRem = uLen
-			c.rleValPos += nVal
 			c.rleLenPos += nLen
 			c.rleSumRows += uLen
 			c.rleRunIdx++

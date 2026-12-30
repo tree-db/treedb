@@ -180,6 +180,64 @@ func TestRLSBitmapCache_ManagerPurgeReadCaches(t *testing.T) {
 	}
 }
 
+func TestRLSBitmapCache_CompactsVectorDeltaAndAmortizesFIFO(t *testing.T) {
+	s, err := ordinalset.FromSortedU32([]uint32{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate-heavy NewSortedDocIDSet + oversized backing buffer per ID.
+	bigBuf := make([]byte, 4096)
+	copy(bigBuf, "doc-a")
+	raw := make([][]byte, 0, 128)
+	for i := 0; i < 64; i++ {
+		raw = append(raw, bigBuf[:5])
+	}
+	dupSet := NewSortedDocIDSet(raw)
+	if len(dupSet.IDs) != 1 || cap(dupSet.IDs) <= 1 || cap(dupSet.IDs[0]) <= len(dupSet.IDs[0]) {
+		t.Fatalf("expected oversized backing on dupSet: len=%d cap=%d idCap=%d", len(dupSet.IDs), cap(dupSet.IDs), cap(dupSet.IDs[0]))
+	}
+	var cache rlsTenantBitmapCache
+	vk := rlsVectorBitmapKey{collectionName: "docs", indexName: "vec", tenantID: "t1"}
+	if !cache.PutVector(vk, rlsVectorBitmapEntry{basePackRows: s, onlineDeltaDocIDs: dupSet}) {
+		t.Fatal("PutVector failed")
+	}
+	got, ok := cache.GetVector(vk)
+	if !ok || len(got.onlineDeltaDocIDs.IDs) != 1 {
+		t.Fatalf("GetVector ok=%v len=%d", ok, len(got.onlineDeltaDocIDs.IDs))
+	}
+	if cap(got.onlineDeltaDocIDs.IDs) != 1 || cap(got.onlineDeltaDocIDs.IDs[0]) != 5 {
+		t.Fatalf("expected compacted storage: sliceCap=%d idCap=%d", cap(got.onlineDeltaDocIDs.IDs), cap(got.onlineDeltaDocIDs.IDs[0]))
+	}
+	if string(got.onlineDeltaDocIDs.IDs[0]) != "doc-a" {
+		t.Fatalf("got ID %q want doc-a", got.onlineDeltaDocIDs.IDs[0])
+	}
+
+	// Steady-capacity FIFO eviction should advance orderHead and compact amortized.
+	k0 := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: "t-000"}
+	unit := rlsTextEntryBytes(k0, s)
+	fifo := rlsTenantBitmapCache{maxBytes: unit * 80}
+	for i := 0; i < 120; i++ {
+		k := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: fmt.Sprintf("t-%03d", i)}
+		if !fifo.PutText(k, s) {
+			t.Fatalf("PutText %d failed", i)
+		}
+	}
+	if fifo.Len() != 80 {
+		t.Fatalf("fifo.Len()=%d want 80", fifo.Len())
+	}
+	if fifo.orderHead != 40 {
+		t.Fatalf("fifo.orderHead=%d want 40 (no premature shift)", fifo.orderHead)
+	}
+	// Evict 24 more to trigger amortized compaction (head 64, len 144 -> 80? Wait: 64*2 < 144; 80 more compacts cleanly).
+	for i := 120; i < 200; i++ {
+		k := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: fmt.Sprintf("t-%03d", i)}
+		fifo.PutText(k, s)
+	}
+	if fifo.Len() != 80 || fifo.orderHead >= 80 {
+		t.Fatalf("unexpected fifo post-compaction: len=%d head=%d", fifo.Len(), fifo.orderHead)
+	}
+}
+
 func BenchmarkRLSBitmapCache_Lookup(b *testing.B) {
 	var cache rlsTenantBitmapCache
 	sets := make([]*ordinalset.Set, 4)

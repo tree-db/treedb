@@ -74,6 +74,7 @@ type rlsTenantBitmapCache struct {
 	usedBytes    uint64
 	entries      map[rlsCacheKey]*rlsCachedEntry
 	order        []rlsCacheKey
+	orderHead    int
 	policyEpochs map[string]uint64
 	entriesCount atomic.Int64
 }
@@ -128,7 +129,7 @@ func (c *rlsTenantBitmapCache) InvalidateCollection(collectionName string) {
 	c.policyEpochs[collectionName]++
 	if len(c.entries) > 0 {
 		kept := c.order[:0]
-		for _, k := range c.order {
+		for _, k := range c.order[c.orderHead:] {
 			if k.collectionName() == collectionName {
 				if e, ok := c.entries[k]; ok {
 					c.subtractBytesLocked(e.bytes)
@@ -140,6 +141,7 @@ func (c *rlsTenantBitmapCache) InvalidateCollection(collectionName string) {
 		}
 		clear(c.order[len(kept):])
 		c.order = kept
+		c.orderHead = 0
 		c.entriesCount.Store(int64(len(c.entries)))
 	}
 	c.mu.Unlock()
@@ -154,6 +156,7 @@ func (c *rlsTenantBitmapCache) Purge() {
 	c.mu.Lock()
 	clear(c.entries)
 	c.order = nil
+	c.orderHead = 0
 	c.usedBytes = 0
 	c.entriesCount.Store(0)
 	c.mu.Unlock()
@@ -192,16 +195,30 @@ func rlsTextEntryBytes(key rlsTextBitmapKey, set *ordinalset.Set) uint64 {
 		rlsOrdinalSetBytes(set)
 }
 
-func rlsVectorEntryBytes(key rlsVectorBitmapKey, entry rlsVectorBitmapEntry) uint64 {
-	var deltaBytes uint64
-	for _, id := range entry.onlineDeltaDocIDs.IDs {
-		deltaBytes += uint64(len(id)) + uint64(unsafe.Sizeof(id))
+func rlsVectorDeltaBytes(ids SortedDocIDSet) (totalIDBytes uint64, accounted uint64) {
+	for _, id := range ids.IDs {
+		totalIDBytes += uint64(len(id))
 	}
-	return uint64(unsafe.Sizeof(rlsCachedEntry{})) +
-		uint64(unsafe.Sizeof(rlsCacheKey{})) +
-		uint64(len(key.collectionName)+len(key.indexName)+len(key.tenantID)) +
-		rlsOrdinalSetBytes(entry.basePackRows) +
-		deltaBytes
+	accounted = uint64(len(ids.IDs))*uint64(unsafe.Sizeof([]byte(nil))) + totalIDBytes
+	return totalIDBytes, accounted
+}
+
+func cloneCompactSortedDocIDSet(src SortedDocIDSet, totalIDBytes uint64) SortedDocIDSet {
+	if len(src.IDs) == 0 {
+		return SortedDocIDSet{}
+	}
+	out := make([][]byte, len(src.IDs))
+	if totalIDBytes == 0 {
+		return SortedDocIDSet{IDs: out}
+	}
+	arena := make([]byte, totalIDBytes)
+	off := 0
+	for i, id := range src.IDs {
+		n := copy(arena[off:], id)
+		out[i] = arena[off : off+n : off+n]
+		off += n
+	}
+	return SortedDocIDSet{IDs: out}
 }
 
 func (c *rlsTenantBitmapCache) storeLocked(key rlsCacheKey, entry *rlsCachedEntry) bool {
@@ -229,19 +246,26 @@ func (c *rlsTenantBitmapCache) storeLocked(key rlsCacheKey, entry *rlsCachedEntr
 }
 
 func (c *rlsTenantBitmapCache) evictOverflowLocked(maxBytes uint64) {
-	head := 0
-	for c.usedBytes > maxBytes && head < len(c.order) {
-		k := c.order[head]
-		head++
+	for c.usedBytes > maxBytes && c.orderHead < len(c.order) {
+		idx := c.orderHead
+		k := c.order[idx]
+		c.order[idx] = rlsCacheKey{}
+		c.orderHead++
 		if e, ok := c.entries[k]; ok {
 			c.subtractBytesLocked(e.bytes)
 			delete(c.entries, k)
 		}
 	}
-	if head > 0 {
-		remaining := copy(c.order, c.order[head:])
+	if c.orderHead == len(c.order) {
+		c.order = c.order[:0]
+		c.orderHead = 0
+		return
+	}
+	if c.orderHead >= 64 && c.orderHead*2 >= len(c.order) {
+		remaining := copy(c.order, c.order[c.orderHead:])
 		clear(c.order[remaining:])
 		c.order = c.order[:remaining]
+		c.orderHead = 0
 	}
 }
 
@@ -301,11 +325,24 @@ func (c *rlsTenantBitmapCache) PutVector(key rlsVectorBitmapKey, vecEntry rlsVec
 	if c == nil || vecEntry.basePackRows == nil || key.collectionName == "" || key.tenantID == "" {
 		return false
 	}
+	totalIDBytes, deltaBytes := rlsVectorDeltaBytes(vecEntry.onlineDeltaDocIDs)
+	entryBytes := uint64(unsafe.Sizeof(rlsCachedEntry{})) +
+		uint64(unsafe.Sizeof(rlsCacheKey{})) +
+		uint64(len(key.collectionName)+len(key.indexName)+len(key.tenantID)) +
+		rlsOrdinalSetBytes(vecEntry.basePackRows) +
+		deltaBytes
+	if entryBytes > c.effectiveMaxBytes() {
+		return false
+	}
+	compactEntry := rlsVectorBitmapEntry{
+		basePackRows:      vecEntry.basePackRows,
+		onlineDeltaDocIDs: cloneCompactSortedDocIDSet(vecEntry.onlineDeltaDocIDs, totalIDBytes),
+	}
 	entry := &rlsCachedEntry{
 		key:            rlsCacheKey{domain: rlsDomainVectorPack, vector: key},
 		collectionName: key.collectionName,
-		vectorEntry:    vecEntry,
-		bytes:          rlsVectorEntryBytes(key, vecEntry),
+		vectorEntry:    compactEntry,
+		bytes:          entryBytes,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -4163,12 +4163,15 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
 		store := newRadixSpillStore(8, 64<<20, t.TempDir())
 		defer store.Close()
-		w := newRadixPhase1Worker(8, 1024, false, nil)
-		defer func() {
-			if w.localPreAgg != nil {
-				releaseRadixLocalPreAgg(w.localPreAgg)
-			}
-		}()
+		st := acquireRadixPhase1StagingBounded(8, 1024)
+		w := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     st,
+			bufs:        st.bufs,
+			counts:      st.counts,
+			oversizeCap: 1,
+		}
+		defer w.release()
 		if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, batch, w, store, 61, 8, false, workerBudget, false, nil, nil, nil); err != nil {
 			t.Fatalf("partitionBatchRadixWithLUTs: %v", err)
 		}

@@ -13667,7 +13667,7 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(
 				case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
 					supported = true
 				case ColumnStoreValueString:
-					supported = field.Dictionary && (col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || (allowPendingPayloadDict && pc.Definition.Cardinality > 0))
+					supported = field.Dictionary && (col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0 || col.hasDictEmptyCode || (allowPendingPayloadDict && pc.Definition.Cardinality > 0))
 				}
 			} else {
 				switch field.ValueType {
@@ -13713,6 +13713,98 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(
 		}
 	}
 	return true, keptRows, keptBlocks, decodedGranules
+}
+
+// typedColumnAdapterDecodeProjectedBatchWillPruneBlocks reports whether
+// typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip is guaranteed to honor
+// keepBlock (reading only blocks where keepBlock[bi] is true) rather than
+// falling back to scanning all blocks of any projected column.
+func typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	keepBlock []bool,
+	cache *columnBlockCache,
+	cacheable bool,
+	scratch *typedColumnProjectedBatchScratch,
+) bool {
+	if part == nil || part.Part == nil || len(keepBlock) == 0 || len(names) == 0 {
+		return false
+	}
+	cachedPath := cache != nil && cache.enabled() && cacheable && scratch != nil
+	prunedUsed, _, _, _ := typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, names, fields, skipCols, keepBlock, cachedPath, false)
+	if !prunedUsed {
+		return false
+	}
+	for i, name := range names {
+		if len(skipCols) > i && skipCols[i] {
+			continue
+		}
+		col := part.columnPtrByName(name)
+		if col == nil {
+			return false
+		}
+		partCol, hasPartCol := part.Part.Columns[col.Definition.Name]
+		if !hasPartCol {
+			return false
+		}
+		if cachedPath && !typedColumnAdapterCanCacheColumnGranules(fields[i], col, partCol) {
+			return false
+		}
+		// Dictionary string columns without any decoded dictionary or light
+		// metadata fall back to full-column scanColumnValues.
+		if fields[i].ValueType == ColumnStoreValueString &&
+			col.cachedProjectedDict.count() == 0 &&
+			!col.hasDictEmptyCode &&
+			len(col.DictionaryValuesByCode) == 0 &&
+			len(col.Dictionary) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// typedColumnAdapterCanZeroCopyGranulesColumns reports whether the zero-copy
+// granule scanner's column-level eligibility checks can honor keepBlock for
+// names/fields without immediately falling back to batch decode.
+func typedColumnAdapterCanZeroCopyGranulesColumns(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	keepBlock []bool,
+	cache *columnBlockCache,
+	cacheable bool,
+	scratch *typedColumnProjectedBatchScratch,
+) bool {
+	if !cacheable || cache == nil || !cache.enabled() || scratch == nil || part == nil || part.Part == nil || len(names) == 0 || len(keepBlock) == 0 {
+		return false
+	}
+	for i, name := range names {
+		col := part.columnPtrByName(name)
+		if col == nil {
+			return false
+		}
+		partCol, hasPartCol := part.Part.Columns[col.Definition.Name]
+		if !hasPartCol || len(partCol.Blocks) != len(keepBlock) {
+			return false
+		}
+		if len(skipCols) > i && skipCols[i] {
+			continue
+		}
+		if !typedColumnAdapterCanCacheColumnGranules(fields[i], col, partCol) {
+			return false
+		}
+		if fields[i].ValueType == ColumnStoreValueString &&
+			col.cachedProjectedDict.count() == 0 &&
+			!col.hasDictEmptyCode &&
+			len(col.DictionaryValuesByCode) == 0 &&
+			len(col.Dictionary) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func typedColumnAdapterDecodeGranuleMiss(

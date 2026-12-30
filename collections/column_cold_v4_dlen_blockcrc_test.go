@@ -594,6 +594,121 @@ func TestColdV4SelectivePerBlockPayloadCRC32(t *testing.T) {
 	}
 }
 
+func TestColdV4SelectivePerBlockPayloadCRC32_FallbackWholeSectionVerify(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap view requires unix platform")
+	}
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "grp_id", Path: "grp_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "payload_a", Path: "payload_a", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "raw_str", Path: "raw_str", ValueType: ColumnStoreValueString, Dictionary: false, Owner: TypedStorageOwnerColumnPart},
+		{Name: "narrow_i32", Path: "narrow_i32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "v4_blockcrc_fallback", cols, []ColumnSortKey{{Column: "grp_id"}}, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	// Build a single part with 16 granules (16 * 8192 = 131072 rows) where
+	// payload_a is > 64 KiB so selective per-block CRC32 would trigger if the
+	// projection were block-pruning eligible, while raw_str (non-dictionary
+	// string) and narrow_i32 (int32) force full-part batch decode fallback.
+	const (
+		numGranules    = 16
+		rowsPerGranule = 8192
+		totalRows      = numGranules * rowsPerGranule
+	)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	var rng uint64 = 0x517cc1b727220a95
+	nextRand := func() int64 {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		return int64(rng & 0x7fffffffffffffff)
+	}
+	for g := 0; g < numGranules; g++ {
+		for r := 0; r < rowsPerGranule; r++ {
+			idx := g*rowsPerGranule + r
+			pa := nextRand()
+			ids[idx] = []byte(fmt.Sprintf("k%06d", idx))
+			docs[idx] = []byte(fmt.Sprintf(`{"grp_id":%d,"payload_a":%d,"raw_str":"s%d","narrow_i32":%d}`, g, pa, g, r))
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	ref, _, lc := inspectPartLayoutChecksumsAt(t, col, d, 0)
+	colA, ok := lc.Columns["payload_a"]
+	if !ok || !colA.HasBlockCRC32() || colA.BlockCount != numGranules || colA.Section.Length < 64<<10 {
+		t.Fatalf("payload_a layout mismatch: ok=%v hasCRC=%v blocks=%d len=%d", ok, colA.HasBlockCRC32(), colA.BlockCount, colA.Section.Length)
+	}
+
+	const (
+		targetBlock = 5
+		otherBlock  = 11
+	)
+	brA11, ok := lc.ColumnBlockRange("payload_a", otherBlock)
+	if !ok || brA11.Length == 0 {
+		t.Fatalf("missing block range for payload_a block %d", otherBlock)
+	}
+
+	// Corrupt non-matching block 11 of payload_a. Because projecting raw_str
+	// (non-dict string) or narrow_i32 disables block-pruned decode and falls
+	// back to decoding all blocks of payload_a, the scan MUST verify the whole
+	// section and fail closed with a checksum error on BOTH ZeroCopyGranules=false and true.
+	restoreBlk11 := flipSegmentByteAt(t, rootDir, ref, int(brA11.Offset)+int(brA11.Length)/2)
+	for _, proj := range [][]string{
+		{"grp_id", "payload_a", "raw_str"},
+		{"grp_id", "payload_a", "narrow_i32"},
+	} {
+		for _, zc := range []bool{false, true} {
+			resetAllColdColumnCachesForRoot(rootDir)
+			_, err := col.ScanProjectedColumnsParallel(ctx, proj, ColumnarBatchScanOptions{
+				Workers:          1,
+				ZeroCopyGranules: zc,
+				ZonePredicates: []ColumnZonePredicate{
+					{Column: "grp_id", Op: ColumnZoneOpEq, IntVal: targetBlock},
+				},
+			}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+			if err == nil || !strings.Contains(err.Error(), "checksum") {
+				restoreBlk11()
+				t.Fatalf("proj=%v ZeroCopyGranules=%v: expected whole-section checksum failure for corrupt non-matching block 11, got err=%v", proj, zc, err)
+			}
+		}
+	}
+	restoreBlk11()
+
+	// After restoring block 11, both modes succeed and verify/cache the full payload_a section.
+	for _, zc := range []bool{false, true} {
+		resetAllColdColumnCachesForRoot(rootDir)
+		var scannedRows int64
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"grp_id", "payload_a", "raw_str"}, ColumnarBatchScanOptions{
+			Workers:          1,
+			ZeroCopyGranules: zc,
+			ZonePredicates: []ColumnZonePredicate{
+				{Column: "grp_id", Op: ColumnZoneOpEq, IntVal: targetBlock},
+			},
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			scannedRows += int64(batch.Rows)
+			if len(batch.Columns) != 3 || len(batch.Columns[2].Strings) != batch.Rows {
+				return fmt.Errorf("unexpected raw_str column len=%d rows=%d", len(batch.Columns[2].Strings), batch.Rows)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ZeroCopyGranules=%v clean scan err=%v", zc, err)
+		}
+		if scannedRows != totalRows {
+			t.Fatalf("ZeroCopyGranules=%v clean fallback scan rows=%d want %d", zc, scannedRows, totalRows)
+		}
+		if !sectionCacheStateForRef(t, col, rootDir, ref, colA.Section) {
+			t.Fatalf("ZeroCopyGranules=%v: expected whole payload_a section to be verified and cached on fallback scan", zc)
+		}
+	}
+}
+
 func TestColdV4DLEN_EmptyOnlyLengthsOnlyCacheAndFailClosed(t *testing.T) {
 	if !i2MmapPoolPlatformSupportsMmap() {
 		t.Skip("demand-paged mmap view requires unix platform")
@@ -1077,4 +1192,240 @@ func TestColdV4DLEN_VerifyAndParseLegacyV3ReturnsFalse(t *testing.T) {
 	}
 	// Ensure clean path handling on temp root.
 	_ = filepath.Clean(rootDir)
+}
+
+func TestColdV4StatsPruning_MismatchedBlockBoundariesNotFalsePruned(t *testing.T) {
+	// Column a has block boundaries [0..5) and [5..10); column b has [0..6) and [6..10).
+	// Row 5 (a=100, b=200) is in a.Blocks[1] and b.Blocks[0], so combining by block index
+	// would falsely prune the part even though row 5 satisfies a==100 AND b==200.
+	stats := typedcolumn.ColumnPartStats{
+		Rows: 10,
+		Int64: map[string]typedcolumn.Int64ColumnStats{
+			"a": {
+				Count: 10, ValueCount: 10, HasMinMax: true, Min: 1, Max: 100,
+				Blocks: []typedcolumn.Int64BlockStats{
+					{FirstRow: 0, RowCount: 5, ValueCount: 5, HasMinMax: true, Min: 1, Max: 5},
+					{FirstRow: 5, RowCount: 5, ValueCount: 5, HasMinMax: true, Min: 100, Max: 100},
+				},
+			},
+			"b": {
+				Count: 10, ValueCount: 10, HasMinMax: true, Min: 10, Max: 200,
+				Blocks: []typedcolumn.Int64BlockStats{
+					{FirstRow: 0, RowCount: 6, ValueCount: 6, HasMinMax: true, Min: 200, Max: 200},
+					{FirstRow: 6, RowCount: 4, ValueCount: 4, HasMinMax: true, Min: 10, Max: 20},
+				},
+			},
+		},
+	}
+	fieldByName := map[string]TypedStorageField{
+		"a": {Name: "a", ValueType: ColumnStoreValueInt64},
+		"b": {Name: "b", ValueType: ColumnStoreValueInt64},
+	}
+	preds := []ColumnZonePredicate{
+		{Column: "a", Op: ColumnZoneOpEq, IntVal: 100},
+		{Column: "b", Op: ColumnZoneOpEq, IntVal: 200},
+	}
+	if !columnPartStatsMatchesNonStringZone(stats, 10, fieldByName, preds, nil, false, true, false) {
+		t.Fatalf("mismatched block boundaries falsely pruned a matching part")
+	}
+
+	// Aligned blocks [0..5) and [5..10) with disjoint ranges MUST still prune!
+	stats.Int64["b"] = typedcolumn.Int64ColumnStats{
+		Count: 10, ValueCount: 10, HasMinMax: true, Min: 10, Max: 200,
+		Blocks: []typedcolumn.Int64BlockStats{
+			{FirstRow: 0, RowCount: 5, ValueCount: 5, HasMinMax: true, Min: 200, Max: 200},
+			{FirstRow: 5, RowCount: 5, ValueCount: 5, HasMinMax: true, Min: 10, Max: 20},
+		},
+	}
+	if columnPartStatsMatchesNonStringZone(stats, 10, fieldByName, preds, nil, false, true, false) {
+		t.Fatalf("aligned blocks with disjoint predicate ranges should have pruned the part")
+	}
+}
+
+func TestColdV4BatchPreFilter_NullableDLENPayloadRowAligned(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap view requires unix platform")
+	}
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "grp_id", Path: "grp_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "opt_tag", Path: "opt_tag", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "v4_prewhere_nullable_dlen", cols, []ColumnSortKey{{Column: "grp_id"}}, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	// 4 granules of 8192 rows: granule 0..2 have opt_tag="", granule 3 has opt_tag="match_3" (or NULL).
+	const (
+		numGranules    = 4
+		rowsPerGranule = 8192
+		totalRows      = numGranules * rowsPerGranule
+	)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	wantNonEmpty := int64(0)
+	wantNull := int64(0)
+	for g := 0; g < numGranules; g++ {
+		for r := 0; r < rowsPerGranule; r++ {
+			idx := g*rowsPerGranule + r
+			ids[idx] = []byte(fmt.Sprintf("k%06d", idx))
+			if g == 3 {
+				if r%4 == 0 {
+					docs[idx] = []byte(fmt.Sprintf(`{"grp_id":%d,"opt_tag":null}`, g))
+					wantNull++
+				} else {
+					docs[idx] = []byte(fmt.Sprintf(`{"grp_id":%d,"opt_tag":"match_3"}`, g))
+					wantNonEmpty++
+				}
+			} else {
+				docs[idx] = []byte(fmt.Sprintf(`{"grp_id":%d,"opt_tag":""}`, g))
+			}
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	cache := newColumnBlockCache(64 << 20)
+	restoreCache := setGlobalColumnBlockCacheForTest(cache)
+	defer restoreCache()
+	resetAllColdColumnCachesForRoot(rootDir)
+
+	var gotRows, gotNonEmpty, gotNull int64
+	_, err := col.ScanProjectedColumnsParallel(ctx, []string{"grp_id", "opt_tag"}, ColumnarBatchScanOptions{
+		Workers:          1,
+		ZeroCopyGranules: false,
+		DictRequirements: map[string]ProjectedDictRequirement{
+			"opt_tag": ProjectedDictEmptyOnly,
+		},
+		PreFilterColumns: []string{"grp_id"},
+		PreFilter: func(_ int, batch *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+			any := false
+			for g := range keepGranules {
+				s := batch.GranuleRowOffsets[g]
+				keep := batch.Columns[0].Int64s[s] == 3
+				keepGranules[g] = keep
+				if keep {
+					any = true
+				}
+			}
+			return any, nil
+		},
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		if len(batch.Columns) != 2 {
+			return fmt.Errorf("unexpected columns=%d", len(batch.Columns))
+		}
+		tagCol := batch.Columns[1]
+		if !tagCol.HasDictEmptyCode {
+			return fmt.Errorf("expected HasDictEmptyCode=true on nullable DLEN column")
+		}
+		nCodes := len(tagCol.DictCodes)
+		if nCodes == 0 {
+			nCodes = len(tagCol.DictCodesU32)
+		}
+		if batch.Rows != rowsPerGranule || nCodes != batch.Rows {
+			return fmt.Errorf("misaligned payload rows: batch.Rows=%d codes=%d want=%d", batch.Rows, nCodes, rowsPerGranule)
+		}
+		gotRows += int64(batch.Rows)
+		for i := 0; i < batch.Rows; i++ {
+			if len(tagCol.Valid) > i && !tagCol.Valid[i] {
+				gotNull++
+				continue
+			}
+			var code int32
+			if len(tagCol.DictCodesU32) > i {
+				code = int32(tagCol.DictCodesU32[i])
+			} else {
+				code = int32(tagCol.DictCodes[i])
+			}
+			if code != tagCol.DictEmptyCode {
+				gotNonEmpty++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("batch PREWHERE nullable DLEN scan err=%v", err)
+	}
+	if gotRows != rowsPerGranule || gotNonEmpty != wantNonEmpty || gotNull != wantNull {
+		t.Fatalf("got rows=%d nonEmpty=%d null=%d want rows=%d nonEmpty=%d null=%d",
+			gotRows, gotNonEmpty, gotNull, rowsPerGranule, wantNonEmpty, wantNull)
+	}
+}
+
+func TestColdV4StatsVerificationProvenance_TopKAndWarmCacheFailClosed(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("demand-paged mmap view requires unix platform")
+	}
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "score", Path: "score", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "val", Path: "val", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "v4_stats_provenance", cols, []ColumnSortKey{{Column: "score"}}, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	for p := 0; p < 2; p++ {
+		const n = 200
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			ids[i] = []byte(fmt.Sprintf("p%d_%04d", p, i))
+			docs[i] = []byte(fmt.Sprintf(`{"score":%d,"val":%d}`, p*1000+i, i))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	ref0, _, lc0 := inspectPartLayoutChecksumsAt(t, col, d, 0)
+	if !lc0.HasColumnStats {
+		t.Fatalf("expected v4 HasColumnStats=true")
+	}
+
+	// 1. Corrupting column_stats MUST fail closed during Top-K zone ordering
+	// (populateAndOrderProjectedPartTasksByZone) BEFORE any part pruning occurs!
+	restoreStats := flipSegmentByteAt(t, rootDir, ref0, lc0.ColumnStats.Offset+lc0.ColumnStats.Length/2)
+	resetAllColdColumnCachesForRoot(rootDir)
+	_, err := col.ScanProjectedColumnsParallel(ctx, []string{"score", "val"}, ColumnarBatchScanOptions{
+		Workers:           1,
+		OrderByZoneColumn: "score",
+		OrderByZoneDesc:   true,
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+	restoreStats()
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("Top-K zone ordering with corrupt column_stats err=%v want checksum failure", err)
+	}
+
+	// 2. Poisoning globalColumnPartHeaderCache with an unverified stats entry
+	// MUST NOT be reused by QueryColumnMetadataAggregates even when part_descriptor
+	// metadata is warm — it must re-verify and reparse the real stats!
+	resetAllColdColumnCachesForRoot(rootDir)
+	hk0, ok := columnPartHeaderCacheKeyForRef(rootDir, ref0)
+	if !ok {
+		t.Fatalf("expected cacheable header key")
+	}
+	bogusStats := typedcolumn.ColumnPartStats{
+		PartID: ref0.PartID,
+		Rows:   200,
+		Int64: map[string]typedcolumn.Int64ColumnStats{
+			"score": {Count: 200, ValueCount: 200, SumValid: true, Sum: 999999999, HasMinMax: true, Min: 0, Max: 199, HasZeroCount: true, ZeroCount: 199},
+		},
+	}
+	bogusMeta := map[string]typedColumnAdapterInt64MetaStat{
+		"score": {ValueCount: 200, SumValid: true, Sum: 999999999, HasMinMax: true, Min: 0, Max: 199, HasZeroCount: true, ZeroCount: 199},
+	}
+	globalColumnPartHeaderCache.putHeaderAndStats(hk0, typedcolumn.ColumnPartImage{PartID: ref0.PartID, Rows: 200}, true, bogusStats, bogusMeta)
+
+	res, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountZero, Column: "score"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates: %v", err)
+	}
+	// True score==0 count across both parts is exactly 1 (p=0, i=0), NOT 199!
+	if !res.Values[0].HasValue || res.Values[0].Int64 != 1 {
+		t.Fatalf("QueryColumnMetadataAggregates reused unverified cached stats: got %+v want 1", res.Values[0])
+	}
 }

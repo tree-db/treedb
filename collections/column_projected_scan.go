@@ -1549,7 +1549,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 							lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
 						}
 						columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-						partStats, hasPartStats, statsErr := lookupOrParseColumnPartStatsCached(cleanRootDir, task.typedRef.Ref, hdrImg, raw, metaCacheable)
+						statsVerif := columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+							statsOffset:  lc.ColumnStats.Offset,
+							statsLength:  lc.ColumnStats.Length,
+							statsCRC32:   lc.ColumnStats.Checksum,
+						}
+						partStats, hasPartStats, statsErr := lookupOrParseColumnPartStatsCached(cleanRootDir, task.typedRef.Ref, hdrImg, raw, metaCacheable, statsVerif)
 						if statsErr != nil {
 							setErr(fmt.Errorf("collections: columnar scan stats decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, statsErr))
 							return false
@@ -2419,7 +2426,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 			if usedLazy && pview.sectionScoped && lc != nil {
-				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre, keepBlock); err != nil {
+				preZCVerifyKeepBlock := keepBlock
+				if len(preZCVerifyKeepBlock) > 0 && !typedColumnAdapterCanZeroCopyGranulesColumns(part, preNames, preFields, skipPre, preZCVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+					preZCVerifyKeepBlock = nil
+				}
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre, preZCVerifyKeepBlock); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
@@ -2631,7 +2642,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					effectiveSkipPre = markMissingProjectedColumnsInSkipMask(part, preNames, skipPre, &ws.physSkipPre)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre, keepBlock); err != nil {
+					preVerifyKeepBlock := keepBlock
+					if len(preVerifyKeepBlock) > 0 && !typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, preNames, preFields, effectiveSkipPre, preVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+						preVerifyKeepBlock = nil
+					}
+					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre, preVerifyKeepBlock); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
@@ -2989,15 +3004,24 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					effectiveSkipPayload = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.physSkipPayload)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload, payloadKeepBlock); err != nil {
+					payloadVerifyKeepBlock := payloadKeepBlock
+					if len(payloadVerifyKeepBlock) > 0 && !typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, payloadNames, payloadFields, effectiveSkipPayload, payloadVerifyKeepBlock, blockCache, cacheable, &ws.batchScratch) {
+						payloadVerifyKeepBlock = nil
+					}
+					if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload, payloadVerifyKeepBlock); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
 				}
 				ws.payloadBatch.Rows = rowCount
 				ws.payloadBatch.Granules = granuleCount
-				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, effectiveSkipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
+				_, payloadPrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, effectiveSkipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch)
+				if err != nil {
 					setErr(err)
+					return false
+				}
+				if len(payloadKeepBlock) > 0 && !payloadPrunedUsed {
+					setErr(fmt.Errorf("collections: columnar scan payload block pruning rejected for aligned prefilter batch generation=%d part_id=%d", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID))
 					return false
 				}
 				if partMissingAnyPayload {
@@ -3091,13 +3115,26 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if partMissingAnyResolved {
 				effectiveSkipResolved = markMissingProjectedColumnsInSkipMask(part, resolvedNames, skipResolved, &ws.physSkipResolved)
 			}
+			tryZeroCopy := opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved
+			canPruneBatchDecode := len(keepBlock) > 0 && typedColumnAdapterDecodeProjectedBatchWillPruneBlocks(part, resolvedNames, resolvedFields, effectiveSkipResolved, keepBlock, blockCache, cacheable, &ws.batchScratch)
+			verifiedWholeResolved := false
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
-				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, keepBlock); err != nil {
+				verifyKeepBlock := keepBlock
+				if len(verifyKeepBlock) > 0 && !canPruneBatchDecode {
+					canZeroCopy := tryZeroCopy && typedColumnAdapterCanZeroCopyGranulesColumns(part, resolvedNames, resolvedFields, effectiveSkipResolved, verifyKeepBlock, blockCache, cacheable, &ws.batchScratch)
+					if !canZeroCopy {
+						verifyKeepBlock = nil
+					}
+				}
+				if len(verifyKeepBlock) == 0 {
+					verifiedWholeResolved = true
+				}
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, verifyKeepBlock); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
 			}
-			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved {
+			if tryZeroCopy {
 				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
 					part,
 					resolvedNames,
@@ -3154,6 +3191,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			// sub-task to execute the full part so rows are never duplicated.
 			if grp != nil && !grp.fallbackClaimed.CompareAndSwap(false, true) {
 				return true
+			}
+			// If ZeroCopyGranules was ineligible and fell back to batch decode
+			// without block pruning, verify whole column sections before decoding.
+			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 && !verifiedWholeResolved && len(keepBlock) > 0 && !canPruneBatchDecode {
+				if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved, nil); err != nil {
+					setErr(fmt.Errorf("collections: columnar scan fallback verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+					return false
+				}
 			}
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
@@ -4438,6 +4483,18 @@ func populateAndOrderProjectedPartTasksByZone(
 	nullsLast bool,
 	workers int,
 ) error {
+	var (
+		warmRC    columnPhysicalAssetReadCache
+		hasWarmRC bool
+	)
+	if headerCacheable && !isString {
+		if rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity); rcErr == nil {
+			rc.returnViews = true
+			warmRC = rc
+			hasWarmRC = true
+			defer func() { _ = warmRC.close() }()
+		}
+	}
 	var coldIndices []int
 	for i := range tasks {
 		if headerCacheable {
@@ -4488,12 +4545,21 @@ func populateAndOrderProjectedPartTasksByZone(
 			} else {
 				if key, ok := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, tasks[i].typedRef.Ref); ok {
 					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed {
-						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[i], snap.imageHeader, snap.partStats, colName) {
-							continue
+						statsTrusted := !hasWarmRC || !warmRC.verifyChecksum
+						if !statsTrusted && hasWarmRC {
+							poolIdent, fullVerif, metaVerif, idErr := warmRC.verifiedPersistentPoolIdentity(tasks[i].typedRef.Ref)
+							if idErr == nil && (fullVerif || metaVerif) && snap.statsVerif.verifiedForPersistentPool(warmRC.rootDir, tasks[i].typedRef.Ref, poolIdent, fullVerif) {
+								statsTrusted = true
+							}
 						}
-						if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit && !s.isString {
-							applyPartTaskZoneSummary(&tasks[i], s)
-							continue
+						if statsTrusted {
+							if snap.hasIntStats && applyPartTaskZoneStats(&tasks[i], snap.imageHeader, snap.partStats, colName) {
+								continue
+							}
+							if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit && !s.isString {
+								applyPartTaskZoneSummary(&tasks[i], s)
+								continue
+							}
 						}
 					}
 				}
@@ -4660,17 +4726,62 @@ func populateAndOrderProjectedPartTasksByZone(
 			}
 
 			var (
-				image typedcolumn.ColumnPartImage
-				key   columnPartHeaderCacheKey
-				hasK  bool
+				statsVerif columnPartStatsVerification
+				image      typedcolumn.ColumnPartImage
+				key        columnPartHeaderCacheKey
+				hasK       bool
 			)
+			if usedLazy && pview.sectionScoped {
+				if lc != nil {
+					if lc.HasColumnStats {
+						if statsErr := verifyColumnPartColumnStatsSection(rc, ref, pview, lazyHeaderImg, lc); statsErr != nil {
+							return rawScratch, fmt.Errorf("collections: columnar zone stats verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, statsErr)
+						}
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+							statsOffset:  lc.ColumnStats.Offset,
+							statsLength:  lc.ColumnStats.Length,
+							statsCRC32:   lc.ColumnStats.Checksum,
+						}
+					} else if _, hasStats, secErr := lazyHeaderImg.ColumnStatsSection(); secErr != nil {
+						return rawScratch, fmt.Errorf("collections: columnar zone stats section generation=%d part_id=%d: %w", ref.Generation, ref.PartID, secErr)
+					} else if hasStats {
+						if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
+							return rawScratch, fmt.Errorf("collections: columnar zone stats full verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, fullErr)
+						}
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fullPart:     true,
+							fileIdentity: pview.fileIdentity,
+						}
+					} else {
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fileIdentity: pview.fileIdentity,
+						}
+					}
+				} else {
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fullPart:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				}
+			} else {
+				statsVerif = columnPartStatsVerification{
+					verified:     true,
+					fullPart:     true,
+					fileIdentity: pview.fileIdentity,
+				}
+			}
 			if headerCacheable {
-				if _, _, err := lookupOrParseColumnPartMetadataSummaryCached(view.ColumnAssetRootDir, ref, raw, true); err != nil {
+				if _, _, err := lookupOrParseColumnPartMetadataSummaryVerifiedCached(view.ColumnAssetRootDir, ref, raw, true, statsVerif); err != nil {
 					return rawScratch, fmt.Errorf("collections: columnar zone stats parse generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
 				}
 				key, hasK = columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref)
 				if hasK {
-					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed {
+					if snap, hit := globalColumnPartHeaderCache.get(key); hit && snap.statsParsed && snap.statsVerif.matches(statsVerif) {
 						image = snap.imageHeader
 						image.Bytes = raw
 						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[taskIdx], snap.imageHeader, snap.partStats, colName) {

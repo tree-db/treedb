@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -769,11 +770,12 @@ func (c *Collection) queryColumnMetadataAggregates(
 			// When the segment is already verified in the persistent mmap pool,
 			// consult cross-query metadata caches before reading or re-parsing
 			// raw part bytes.
-			verifiedInPool, verifyErr := rc.isVerifiedOrSectionMetaVerifiedInPersistentPool(ref)
+			poolIdent, fullVerifiedInPool, metaVerifiedInPool, verifyErr := rc.verifiedPersistentPoolIdentity(ref)
 			if verifyErr != nil {
 				setErr(verifyErr)
 				return
 			}
+			verifiedInPool := fullVerifiedInPool || metaVerifiedInPool
 			if verifiedInPool {
 				if len(stringCols) > 0 {
 					lookupStringMinMax()
@@ -785,7 +787,7 @@ func (c *Collection) queryColumnMetadataAggregates(
 				if hasHeaderKey {
 					if cached, ok := globalColumnPartHeaderCache.get(headerKey); ok {
 						if needIntStats {
-							if cached.statsParsed {
+							if cached.statsParsed && cached.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerifiedInPool) {
 								metaSummary = typedColumnAdapterMetadataPartSummary{
 									Rows:        cached.imageHeader.Rows,
 									HasIntStats: cached.hasIntStats,
@@ -817,6 +819,7 @@ func (c *Collection) queryColumnMetadataAggregates(
 				var lc *columnPartLayoutChecksums
 				var lazyHeaderImg typedcolumn.ColumnPartImage
 				var hasLazyHeaderImg bool
+				var statsVerif columnPartStatsVerification
 				if usedLazy {
 					raw = pview.raw
 					if pview.sectionScoped {
@@ -841,8 +844,34 @@ func (c *Collection) queryColumnMetadataAggregates(
 										setErr(statsErr)
 										return
 									}
+									statsVerif = columnPartStatsVerification{
+										verified:     true,
+										fileIdentity: pview.fileIdentity,
+										statsOffset:  lc.ColumnStats.Offset,
+										statsLength:  lc.ColumnStats.Length,
+										statsCRC32:   lc.ColumnStats.Checksum,
+									}
+								} else if _, hasStats, secErr := hdrImg.ColumnStatsSection(); secErr != nil {
+									setErr(secErr)
+									return
+								} else if hasStats {
+									// Legacy v2/v3 layout contracts omit a ColumnStats CRC32.
+									// Verify the full part fail-closed before reading or caching stats.
+									if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
+										setErr(fullErr)
+										return
+									}
+									statsVerif = columnPartStatsVerification{
+										verified:     true,
+										fullPart:     true,
+										fileIdentity: pview.fileIdentity,
+									}
 								} else {
 									verifyDesc = true
+									statsVerif = columnPartStatsVerification{
+										verified:     true,
+										fileIdentity: pview.fileIdentity,
+									}
 								}
 							} else if lc.Version < typedcolumn.ColumnPartLayoutContractVersionV4 {
 								verifyDesc = true
@@ -857,6 +886,19 @@ func (c *Collection) queryColumnMetadataAggregates(
 								lc = globalColumnPartHeaderCache.putLayoutChecksums(headerKey, lc)
 							}
 							columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+						} else {
+							// verifyColumnPartMetadataSections fell back to full-part verification.
+							statsVerif = columnPartStatsVerification{
+								verified:     true,
+								fullPart:     true,
+								fileIdentity: pview.fileIdentity,
+							}
+						}
+					} else {
+						statsVerif = columnPartStatsVerification{
+							verified:     true,
+							fullPart:     true,
+							fileIdentity: pview.fileIdentity,
 						}
 					}
 				} else {
@@ -866,6 +908,10 @@ func (c *Collection) queryColumnMetadataAggregates(
 						return
 					}
 					rawScratch = raw
+					statsVerif = columnPartStatsVerification{
+						verified: true,
+						fullPart: true,
+					}
 				}
 
 				if len(stringCols) > 0 && !verifiedInPool {
@@ -873,7 +919,7 @@ func (c *Collection) queryColumnMetadataAggregates(
 				}
 
 				if needIntStats && !haveIntMeta {
-					metaSummary, _, err = lookupOrParseColumnPartMetadataSummaryCached(view.ColumnAssetRootDir, ref, raw, true)
+					metaSummary, _, err = lookupOrParseColumnPartMetadataSummaryVerifiedCached(view.ColumnAssetRootDir, ref, raw, true, statsVerif)
 					if err != nil {
 						setErr(err)
 						return
@@ -3045,9 +3091,110 @@ type columnPartHeaderCacheKey struct {
 	verifiedChecksum uint32
 }
 
+type columnPartStatsVerification struct {
+	verified     bool
+	fullPart     bool
+	fileIdentity columnAssetVerifiedChecksumFileIdentity
+	statsOffset  int
+	statsLength  int
+	statsCRC32   uint32
+}
+
+func (v columnPartStatsVerification) matches(want columnPartStatsVerification) bool {
+	if !v.verified || !want.verified {
+		return false
+	}
+	if want.fileIdentity.valid && v.fileIdentity != want.fileIdentity {
+		return false
+	}
+	if want.fullPart {
+		return v.fullPart
+	}
+	if v.fullPart {
+		return true
+	}
+	return v.statsOffset == want.statsOffset && v.statsLength == want.statsLength && v.statsCRC32 == want.statsCRC32
+}
+
+func (v columnPartStatsVerification) verifiedForPersistentPool(
+	rootDir string,
+	ref ColumnAssetRef,
+	poolIdent columnAssetVerifiedChecksumFileIdentity,
+	fullVerifiedInPool bool,
+) bool {
+	if !v.verified {
+		return false
+	}
+	if poolIdent.valid && v.fileIdentity != poolIdent {
+		return false
+	}
+	if fullVerifiedInPool {
+		return true
+	}
+	if v.fullPart {
+		return false
+	}
+	if v.statsLength == 0 {
+		return true
+	}
+	return columnAssetVerifiedSectionCacheContains(rootDir, ref, poolIdent, v.statsOffset, v.statsLength, v.statsCRC32)
+}
+
+func (c *columnPhysicalAssetReadCache) verifiedPersistentPoolIdentity(ref ColumnAssetRef) (columnAssetVerifiedChecksumFileIdentity, bool, bool, error) {
+	if c == nil || !c.returnViews || c.forceReadAtFallback || c.operationLocal || c.servingSourceAccess != nil {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if c.readIntegrity != ColumnAssetReadIntegrityCachedVerify || !c.verifyChecksum {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if ref.Checksum == 0 || ref.Length <= 0 || ref.Offset < 0 {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, err
+	}
+	if ref.Namespace != c.namespace {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
+	}
+	if columnAssetCipherForRoot(c.rootDir) != nil {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, err
+	} else if borrow {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if c.isRemoteRef(ref) {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	reader, err := c.fileForRef(ref)
+	if err != nil {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, err
+	}
+	if reader == nil || reader.poolLease == nil || len(reader.mmap) == 0 || !reader.identity.valid {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	if !c.trustCachedVerifyFileIdentity && reader.poolLease.entry != nil {
+		currentInfo, statErr := os.Stat(reader.poolLease.entry.key)
+		if statErr != nil || !columnAssetFileInfoMatches(reader.poolLease.entry.fileInfo, currentInfo) {
+			reader.identity = columnAssetVerifiedChecksumFileIdentity{}
+			_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
+			return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+		}
+	}
+	end := ref.Offset + ref.Length
+	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return columnAssetVerifiedChecksumFileIdentity{}, false, false, nil
+	}
+	fullVerified := columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity)
+	metaVerified := columnAssetVerifiedSectionCacheContains(c.rootDir, ref, reader.identity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+	return reader.identity, fullVerified, metaVerified, nil
+}
+
 type columnPartHeaderCacheSnapshot struct {
 	imageHeader typedcolumn.ColumnPartImage
 	statsParsed bool
+	statsVerif  columnPartStatsVerification
 	hasIntStats bool
 	partStats   typedcolumn.ColumnPartStats
 	intMeta     map[string]typedColumnAdapterInt64MetaStat
@@ -3343,6 +3490,7 @@ type columnPartHeaderCacheEntry struct {
 	hasHeader       bool
 	imageHeader     typedcolumn.ColumnPartImage
 	statsParsed     bool
+	statsVerif      columnPartStatsVerification
 	hasIntStats     bool
 	partStats       typedcolumn.ColumnPartStats
 	intMeta         map[string]typedColumnAdapterInt64MetaStat
@@ -3444,6 +3592,7 @@ func (c *columnPartHeaderCache) get(key columnPartHeaderCacheKey) (columnPartHea
 	snap := columnPartHeaderCacheSnapshot{
 		imageHeader: entry.imageHeader,
 		statsParsed: entry.statsParsed,
+		statsVerif:  entry.statsVerif,
 		hasIntStats: entry.hasIntStats,
 		partStats:   entry.partStats,
 		intMeta:     entry.intMeta,
@@ -3485,6 +3634,17 @@ func (c *columnPartHeaderCache) putHeaderAndStats(
 	partStats typedcolumn.ColumnPartStats,
 	intMeta map[string]typedColumnAdapterInt64MetaStat,
 ) {
+	c.putHeaderAndStatsVerified(key, imageHeader, hasIntStats, partStats, intMeta, columnPartStatsVerification{})
+}
+
+func (c *columnPartHeaderCache) putHeaderAndStatsVerified(
+	key columnPartHeaderCacheKey,
+	imageHeader typedcolumn.ColumnPartImage,
+	hasIntStats bool,
+	partStats typedcolumn.ColumnPartStats,
+	intMeta map[string]typedColumnAdapterInt64MetaStat,
+	statsVerif columnPartStatsVerification,
+) {
 	if c == nil {
 		return
 	}
@@ -3495,6 +3655,7 @@ func (c *columnPartHeaderCache) putHeaderAndStats(
 		existing.hasHeader = true
 		existing.imageHeader = imageHeader
 		existing.statsParsed = true
+		existing.statsVerif = statsVerif
 		existing.hasIntStats = hasIntStats
 		existing.partStats = partStats
 		existing.intMeta = intMeta
@@ -3508,6 +3669,7 @@ func (c *columnPartHeaderCache) putHeaderAndStats(
 		hasHeader:   true,
 		imageHeader: imageHeader,
 		statsParsed: true,
+		statsVerif:  statsVerif,
 		hasIntStats: hasIntStats,
 		partStats:   partStats,
 		intMeta:     intMeta,
@@ -3884,24 +4046,35 @@ func lookupOrParseColumnPartImageInCache(cache *columnPartHeaderCache, rootDir s
 }
 
 func lookupOrParseColumnPartMetadataSummaryCached(rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
-	return lookupOrParseColumnPartMetadataSummaryInCache(globalColumnPartHeaderCache, rootDir, ref, raw, needIntStats)
+	return lookupOrParseColumnPartMetadataSummaryVerifiedInCache(globalColumnPartHeaderCache, rootDir, ref, raw, needIntStats, columnPartStatsVerification{})
+}
+
+func lookupOrParseColumnPartMetadataSummaryVerifiedCached(rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool, statsVerif columnPartStatsVerification) (typedColumnAdapterMetadataPartSummary, bool, error) {
+	return lookupOrParseColumnPartMetadataSummaryVerifiedInCache(globalColumnPartHeaderCache, rootDir, ref, raw, needIntStats, statsVerif)
 }
 
 func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
+	return lookupOrParseColumnPartMetadataSummaryVerifiedInCache(cache, rootDir, ref, raw, needIntStats, columnPartStatsVerification{})
+}
+
+func lookupOrParseColumnPartMetadataSummaryVerifiedInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool, statsVerif columnPartStatsVerification) (typedColumnAdapterMetadataPartSummary, bool, error) {
 	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
 	var cachedHeader *typedcolumn.ColumnPartImage
 	if cacheable && cache != nil {
 		if snap, ok := cache.get(key); ok {
-			if !needIntStats || snap.statsParsed {
+			statsOK := !needIntStats || (snap.statsParsed && (!statsVerif.verified || snap.statsVerif.matches(statsVerif)))
+			if statsOK {
 				return typedColumnAdapterMetadataPartSummary{
 					Rows:        snap.imageHeader.Rows,
 					HasIntStats: snap.hasIntStats,
 					IntStats:    snap.intMeta,
 				}, true, nil
 			}
-			hdr := snap.imageHeader
-			hdr.Bytes = raw
-			cachedHeader = &hdr
+			if !statsVerif.verified || !snap.statsParsed {
+				hdr := snap.imageHeader
+				hdr.Bytes = raw
+				cachedHeader = &hdr
+			}
 		}
 	}
 	var image typedcolumn.ColumnPartImage
@@ -3962,7 +4135,7 @@ func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache,
 		}
 	}
 	if cacheable && cache != nil {
-		cache.putHeaderAndStats(key, image, out.HasIntStats, partStats, out.IntStats)
+		cache.putHeaderAndStatsVerified(key, image, out.HasIntStats, partStats, out.IntStats, statsVerif)
 	}
 	return out, false, nil
 }
@@ -4322,13 +4495,14 @@ func lookupOrParseColumnPartStatsCached(
 	image typedcolumn.ColumnPartImage,
 	raw []byte,
 	cacheable bool,
+	statsVerif columnPartStatsVerification,
 ) (typedcolumn.ColumnPartStats, bool, error) {
 	var hk columnPartHeaderCacheKey
 	var hasHK bool
 	if cacheable && cleanRootDir != "" {
 		hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref)
 		if hasHK {
-			if snap, ok := globalColumnPartHeaderCache.get(hk); ok && snap.statsParsed {
+			if snap, ok := globalColumnPartHeaderCache.get(hk); ok && snap.statsParsed && (!statsVerif.verified || snap.statsVerif.matches(statsVerif)) {
 				return snap.partStats, snap.hasIntStats, nil
 			}
 		}
@@ -4339,7 +4513,7 @@ func lookupOrParseColumnPartStatsCached(
 	}
 	if !ok {
 		if hasHK {
-			globalColumnPartHeaderCache.putHeaderAndStats(hk, image, false, typedcolumn.ColumnPartStats{}, nil)
+			globalColumnPartHeaderCache.putHeaderAndStatsVerified(hk, image, false, typedcolumn.ColumnPartStats{}, nil, statsVerif)
 		}
 		return typedcolumn.ColumnPartStats{}, false, nil
 	}
@@ -4377,7 +4551,7 @@ func lookupOrParseColumnPartStatsCached(
 		}
 	}
 	if hasHK {
-		globalColumnPartHeaderCache.putHeaderAndStats(hk, image, true, partStats, intMeta)
+		globalColumnPartHeaderCache.putHeaderAndStatsVerified(hk, image, true, partStats, intMeta, statsVerif)
 	}
 	return partStats, true, nil
 }
@@ -4573,9 +4747,49 @@ func columnPartStatsMatchesNonStringZone(
 		return true
 	}
 
-	// Check whether at least one block survives all integer predicates (and
-	// Top-K block bound if enabled). If zero blocks survive, prune the entire
-	// part without touching part_descriptor.
+	// Only combine per-block stats across columns whose block row boundaries
+	// (FirstRow and RowCount) match identically. Columns with different block
+	// layouts fall back to the conservative part-level check already run above.
+	var refBlocks []typedcolumn.Int64BlockStats
+	for _, pred := range preds {
+		if pred.IsString {
+			continue
+		}
+		f, ok := fieldByName[pred.Column]
+		if !ok || projectedColumnKindForValueType(f.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
+		physName := f.Name
+		if physName == "" {
+			physName = f.Path
+		}
+		if st, ok := partStats.Int64Column(physName); ok && len(st.Blocks) == numBlocks {
+			refBlocks = st.Blocks
+			break
+		}
+	}
+	if len(refBlocks) == 0 && enableTopKBlockPruning && hasTopKStats && len(topKStats.Blocks) == numBlocks {
+		refBlocks = topKStats.Blocks
+	}
+	if len(refBlocks) != numBlocks {
+		return true
+	}
+	blockLayoutMatchesRef := func(cand []typedcolumn.Int64BlockStats) bool {
+		if len(cand) != len(refBlocks) {
+			return false
+		}
+		for i := range refBlocks {
+			if cand[i].FirstRow != refBlocks[i].FirstRow || cand[i].RowCount != refBlocks[i].RowCount {
+				return false
+			}
+		}
+		return true
+	}
+	topKBlockAligned := enableTopKBlockPruning && hasTopKStats && blockLayoutMatchesRef(topKStats.Blocks)
+
+	// Check whether at least one block survives all aligned integer predicates
+	// (and Top-K block bound if enabled & aligned). If zero blocks survive,
+	// prune the entire part without touching part_descriptor.
 	for bi := 0; bi < numBlocks; bi++ {
 		blockOK := true
 		for _, pred := range preds {
@@ -4591,7 +4805,7 @@ func columnPartStatsMatchesNonStringZone(
 				physName = f.Path
 			}
 			st, ok := partStats.Int64Column(physName)
-			if !ok || len(st.Blocks) != numBlocks {
+			if !ok || !blockLayoutMatchesRef(st.Blocks) {
 				continue
 			}
 			blk := st.Blocks[bi]
@@ -4604,7 +4818,7 @@ func columnPartStatsMatchesNonStringZone(
 				break
 			}
 		}
-		if blockOK && enableTopKBlockPruning && hasTopKStats && len(topKStats.Blocks) == numBlocks {
+		if blockOK && topKBlockAligned {
 			_ = topKField
 			blk := topKStats.Blocks[bi]
 			bHasNull := blk.NullCount > 0 || blk.ValueCount < blk.RowCount

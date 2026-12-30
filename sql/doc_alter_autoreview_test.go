@@ -4730,6 +4730,31 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 		t.Fatalf("LIKE ar65647_promoted_like accepted NULL for NOT NULL column req")
 	}
 
+	// Codex P2 PRRT_kwDOWSOVKs7Knggq: CREATE TABLE LIKE on a fully constrained
+	// nullable document table (document_constraints = 'strict') and on a table
+	// with EXCLUDING DEFAULTS must preserve DocumentConstraints type enforcement.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_strict_nullable (v INT) ENGINE = document WITH (document_constraints = 'strict')`); err != nil {
+		t.Fatalf("CREATE ar65647_strict_nullable: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_strict_nullable_like (LIKE ar65647_strict_nullable) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE LIKE ar65647_strict_nullable: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_strict_nullable_like (v) VALUES ('not_an_int')`); err == nil {
+		t.Fatalf("LIKE ar65647_strict_nullable_like accepted non-integer string; expected DocumentConstraints enforcement")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_strict_nullable_like (v) VALUES (42)`); err != nil {
+		t.Fatalf("LIKE ar65647_strict_nullable_like valid INSERT failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_def_only (v INT DEFAULT 1) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_def_only: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_def_excl_like (LIKE ar65647_def_only EXCLUDING DEFAULTS) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE LIKE ar65647_def_only EXCLUDING DEFAULTS: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_def_excl_like (v) VALUES ('not_an_int')`); err == nil {
+		t.Fatalf("LIKE ar65647_def_excl_like accepted non-integer string after EXCLUDING DEFAULTS")
+	}
+
 	// PRRT_kwDOWSOVKs7Km0gZ: Array modifiers (VARCHAR(12)[]) and fixed vector
 	// dimensions (VECTOR(3)) round-trip cleanly in document SHOW CREATE (both
 	// declaration-only and constrained).

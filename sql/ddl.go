@@ -2565,11 +2565,11 @@ func expandCreateTableLikes(
 	expanded.Likes = nil
 
 	var (
-		copiedIndexes       []collections.IndexDefinition
-		copiedTextIndexes   []collections.TextIndexDefinition
-		copiedVectorIndexes []collections.VectorIndexDefinition
-		inheritedDCCols     []string
-		hasPartialDocLike   bool
+		copiedIndexes        []collections.IndexDefinition
+		copiedTextIndexes    []collections.TextIndexDefinition
+		copiedVectorIndexes  []collections.VectorIndexDefinition
+		inheritedDCCols      []string
+		hasDocConstraintLike bool
 	)
 
 	likeIdx := 0
@@ -2597,10 +2597,7 @@ func expandCreateTableLikes(
 			}
 			if srcMeta.Options.RowSchema == nil && collections.InferCollectionEngine(srcMeta) == collections.EngineDocument &&
 				srcMeta.Options.DocumentConstraints != nil && len(srcMeta.Options.DocumentConstraints.Columns) > 0 {
-				orderedSrcCols := documentDeclaredAndConstrainedColumns(srcMeta)
-				if len(srcMeta.Options.DocumentConstraints.Columns) < len(orderedSrcCols) {
-					hasPartialDocLike = true
-				}
+				hasDocConstraintLike = true
 				for _, cc := range srcMeta.Options.DocumentConstraints.Columns {
 					inheritedDCCols = append(inheritedDCCols, cc.Name)
 				}
@@ -2697,7 +2694,7 @@ func expandCreateTableLikes(
 		expanded.TablePrimaryKey = ""
 	}
 
-	if hasPartialDocLike && strings.EqualFold(strings.TrimSpace(expanded.Engine), "document") && !hasExplicitDocConstraintsOption(expanded.Options) {
+	if hasDocConstraintLike && strings.EqualFold(strings.TrimSpace(expanded.Engine), "document") && !hasExplicitDocConstraintsOption(expanded.Options) {
 		seenDC := make(map[string]struct{}, len(inheritedDCCols)+len(expanded.Columns))
 		dcList := make([]string, 0, len(inheritedDCCols)+len(expanded.Columns))
 		for _, name := range inheritedDCCols {
@@ -2714,7 +2711,7 @@ func expandCreateTableLikes(
 				}
 			}
 		}
-		if len(dcList) > 0 && len(dcList) < len(expanded.Columns) {
+		if len(dcList) > 0 {
 			opts := append([]DDLOption(nil), expanded.Options...)
 			opts = append(opts, DDLOption{Key: "document_constraints", IsList: true, List: dcList})
 			expanded.Options = opts

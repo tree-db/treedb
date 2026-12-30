@@ -1141,9 +1141,25 @@ func TestRadixComputedLUTCache_CachedCompactI8RejectionSkipsLocalRebuild(t *test
 		t.Fatalf("exec generic: %v / %v", err, err2)
 	}
 
-	var lutBuilds atomic.Int64
+	var (
+		cachedI8Builds  atomic.Int64
+		localI8Builds   atomic.Int64
+		cachedI64Builds atomic.Int64
+		localI64Builds  atomic.Int64
+	)
 	radixTestHooks.Store(&radixSpillTestHooks{
-		onComputedLUTBuild: func() { lutBuilds.Add(1) },
+		onComputedLUTCacheBuild: func(isI8, cached bool) {
+			switch {
+			case isI8 && cached:
+				cachedI8Builds.Add(1)
+			case isI8 && !cached:
+				localI8Builds.Add(1)
+			case !isI8 && cached:
+				cachedI64Builds.Add(1)
+			default:
+				localI64Builds.Add(1)
+			}
+		},
 	})
 	cpGot, err := Compile(col, mgr, plan, QueryOptions{
 		NullSemantics:  NullSemanticsSQL,
@@ -1159,11 +1175,12 @@ func TestRadixComputedLUTCache_CachedCompactI8RejectionSkipsLocalRebuild(t *test
 	if err != nil {
 		t.Fatalf("exec got: %v", err)
 	}
-	// Expect exactly 1 build callback for the first batch (which populates both the
-	// cached i8 rejection and the cached i64 LUT, firing onComputedLUTBuild once),
-	// and ZERO rebuilds across all remaining granules and workers.
-	if gotBuilds := lutBuilds.Load(); gotBuilds != 1 {
-		t.Fatalf("expected 1 computed LUT build across 8 workers despite compact i8 rejection, got %d", gotBuilds)
+	// Each shared cache key (rejected i8 entry and fallback i64 LUT) must build
+	// exactly once across all 8 workers regardless of goroutine interleaving,
+	// with zero local rebuilds.
+	if ci8, li8, ci64, li64 := cachedI8Builds.Load(), localI8Builds.Load(), cachedI64Builds.Load(), localI64Builds.Load(); ci8 != 1 || li8 != 0 || ci64 != 1 || li64 != 0 {
+		t.Fatalf("unexpected LUT builds across 8 workers: cachedI8=%d localI8=%d cachedI64=%d localI64=%d (want 1, 0, 1, 0)",
+			ci8, li8, ci64, li64)
 	}
 	assertQ32Q18TopKParity(t, "bad_ts_cached_i8_reject", gotRes, genRes, fullRes, 3, 3)
 }

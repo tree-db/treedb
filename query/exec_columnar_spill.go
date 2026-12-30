@@ -55,8 +55,9 @@ type radixSpillTestHooks struct {
 	onSpillDir            func(dir string)
 	onComplete            func(stats radixExecTelemetry)
 	onCombinedLUTFallback func()
-	onComputedLUTBuild    func()
-	onSelectionChunk      func()
+	onComputedLUTBuild      func()
+	onComputedLUTCacheBuild func(isI8, cached bool)
+	onSelectionChunk        func()
 }
 
 type radixExecTelemetry struct {

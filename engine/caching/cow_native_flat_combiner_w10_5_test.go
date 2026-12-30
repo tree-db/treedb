@@ -408,12 +408,15 @@ func TestW10_5_NativeFlatCombinerPostAssignPoisonAndPanicUnwind(t *testing.T) {
 }
 
 type w10_5_WaveBridge struct {
-	mu                     sync.Mutex
-	wavePreLSNFail         error
-	wavePreLSNFailOnce     atomic.Bool
-	waveCalls              atomic.Int64
-	standaloneSpareCalls   atomic.Int64
-	standaloneNoSpareCalls atomic.Int64
+	mu                         sync.Mutex
+	cache                      *DB
+	wavePreLSNFail             error
+	wavePreLSNFailOnce         atomic.Bool
+	waveSeqFallbackFailMember0 atomic.Bool
+	waveCalls                  atomic.Int64
+	waveSawVectored            atomic.Bool
+	standaloneSpareCalls       atomic.Int64
+	standaloneNoSpareCalls     atomic.Int64
 }
 
 func (*w10_5_WaveBridge) NativeCommandWALCompletionBytes() uint64 {
@@ -427,9 +430,14 @@ func (b *w10_5_WaveBridge) PrepareNativeCommandWAL(_ int, _ bool) (backenddb.Nat
 type w10_5_WaveBridgeReq struct {
 	bridge      *w10_5_WaveBridge
 	assignedLSN uint64
+	consumed    bool
 }
 
 func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWAL(appendFrame func(bool) (uint64, error)) error {
+	if r.consumed {
+		return backenddb.ErrClosed
+	}
+	r.consumed = true
 	r.bridge.standaloneNoSpareCalls.Add(1)
 	lsn, err := appendFrame(false)
 	r.assignedLSN = lsn
@@ -437,6 +445,10 @@ func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWAL(appendFrame func(bool) (u
 }
 
 func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWithSpare(appendFrame func(bool) (uint64, error), spare rootpublication.AcceptedTicket) error {
+	if r.consumed {
+		return backenddb.ErrClosed
+	}
+	r.consumed = true
 	r.bridge.standaloneSpareCalls.Add(1)
 	if spare.Valid() {
 		if err := spare.CancelAccepted(); err != nil {
@@ -446,6 +458,33 @@ func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWithSpare(appendFrame func
 	lsn, err := appendFrame(false)
 	r.assignedLSN = lsn
 	return err
+}
+
+func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWaveWithGuard(
+	members []backenddb.NativeCommandWALWaveMember,
+	acquireGuard func() (*backenddb.CommandWALStagingGuardV1, error),
+) (int, func(), error) {
+	if acquireGuard != nil && len(members) > 0 && members[0].Intent != nil && members[0].SharesGuard {
+		r.bridge.waveSawVectored.Store(true)
+	}
+	if r.bridge.waveSeqFallbackFailMember0.CompareAndSwap(true, false) && len(members) > 0 {
+		r.bridge.waveCalls.Add(1)
+		r.bridge.mu.Lock()
+		if req, ok := members[0].Completion.(*w10_5_WaveBridgeReq); ok {
+			req.consumed = true
+		}
+		// Simulate ErrCommandWaveFallback dropping into the sequential loop,
+		// consuming member 0, and failing pre-LSN with ErrCOWUnsupported.
+		saved := r.bridge.cache.cowCombiner.activeGroup
+		r.bridge.cache.cowCombiner.activeGroup = nil
+		lsn, err := members[0].AppendFrame(false)
+		r.bridge.cache.cowCombiner.activeGroup = saved
+		if lsn != 0 {
+			return 1, func() { r.bridge.mu.Unlock() }, err
+		}
+		return 0, func() { r.bridge.mu.Unlock() }, err
+	}
+	return r.RegisterNativeCommandWALWave(members)
 }
 
 func (r *w10_5_WaveBridgeReq) RegisterNativeCommandWALWave(members []backenddb.NativeCommandWALWaveMember) (int, func(), error) {
@@ -519,10 +558,12 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 		{name: "bridged_mid_step_c_panic", mode: "mid_panic"},
 		{name: "bridged_after_assign_panic", mode: "after_assign_panic"},
 		{name: "bridged_assigned0_fallback_preserves_barrier_spare", mode: "assigned0_spare_preserve"},
+		{name: "bridged_vectored_pre_lsn_reject_falls_back_standalone", mode: "vectored_pre_lsn_reject"},
+		{name: "bridged_vectored_seq_fallback_member0_err_preserved", mode: "vectored_seq_fallback_member0_err"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache, backend := nativeBridgeFixture(t, true)
-			bridge := &w10_5_WaveBridge{}
+			bridge := &w10_5_WaveBridge{cache: cache}
 			if err := backend.BindNativeCommandWALCompletion(cache.cow.txnOwner, bridge); err != nil {
 				t.Fatal(err)
 			}
@@ -551,6 +592,10 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 				}
 			case "assigned0_spare_preserve":
 				bridge.wavePreLSNFail = memtable.ErrCOWCapacity
+			case "vectored_pre_lsn_reject":
+				bridge.wavePreLSNFail = commitlog.ErrRecordTooLarge
+			case "vectored_seq_fallback_member0_err":
+				bridge.waveSeqFallbackFailMember0.Store(true)
 			}
 
 			const workers = 4
@@ -609,9 +654,46 @@ func TestW10_5_NativeFlatCombinerBridgedWaveFaultsAndSparePreservation(t *testin
 				t.Fatal("expected RegisterNativeCommandWALWave to be called")
 			}
 
-			if tc.mode == "assigned0_spare_preserve" {
+			if tc.mode == "vectored_seq_fallback_member0_err" {
+				if !bridge.waveSawVectored.Load() {
+					t.Fatal("expected vectored wave (RegisterNativeCommandWALWaveWithGuard)")
+				}
 				if cache.cowCombiner.poisoned.Load() {
-					t.Fatal("assignedCount==0 ErrCOWCapacity must NOT poison combiner")
+					t.Fatal("sequential pre-LSN failure on member 0 must NOT poison combiner")
+				}
+				member0Errs := 0
+				committed := 0
+				for i := 0; i < workers; i++ {
+					if errs[i] != nil {
+						if !errors.Is(errs[i], ErrCOWUnsupported) {
+							t.Fatalf("worker %d got masked/unexpected err=%v, want ErrCOWUnsupported", i, errs[i])
+						}
+						member0Errs++
+						continue
+					}
+					if !results[i].LogicalInstalled || !results[i].Assigned || results[i].Uncertain {
+						t.Fatalf("worker %d fallback failed: res=%+v", i, results[i])
+					}
+					committed++
+				}
+				if member0Errs != 1 || committed != workers-1 {
+					t.Fatalf("member0Errs=%d committed=%d, want 1 and %d", member0Errs, committed, workers-1)
+				}
+				if got := bridge.standaloneSpareCalls.Load(); got != workers-1 {
+					t.Fatalf("standaloneSpareCalls=%d, want %d", got, workers-1)
+				}
+				if err := cache.Close(); err != nil {
+					t.Fatalf("close after sequential fallback member0 err: %v", err)
+				}
+				return
+			}
+
+			if tc.mode == "assigned0_spare_preserve" || tc.mode == "vectored_pre_lsn_reject" {
+				if tc.mode == "vectored_pre_lsn_reject" && !bridge.waveSawVectored.Load() {
+					t.Fatal("expected vectored wave (RegisterNativeCommandWALWaveWithGuard)")
+				}
+				if cache.cowCombiner.poisoned.Load() {
+					t.Fatalf("assignedCount==0 %v must NOT poison combiner", bridge.wavePreLSNFail)
 				}
 				for i := 0; i < workers; i++ {
 					if errs[i] != nil || !results[i].LogicalInstalled || !results[i].Assigned || results[i].Uncertain {

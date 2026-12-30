@@ -621,7 +621,7 @@ func TestW8B_ZeroCopyGranules_AllQueryPathsParityAndSafety(t *testing.T) {
 			plan: QueryPlan{
 				GroupBy: &GroupBySpec{
 					Keys: []NamedExpr{
-						{Name: "host", Expr: Call("regexp_replace", Field("referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))},
+						{Name: "host", Expr: Call("regexp_replace", Field("referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))},
 					},
 					Aggs: []AggSpec{
 						{Name: "avg_len", Op: AggAvg, Expr: Call("length", Field("referer"))},

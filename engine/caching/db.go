@@ -15350,6 +15350,13 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		if err := cowOwner.bindAcceptedPrefix(provider); err != nil {
 			return nil, err
 		}
+		// Enable lazy wave worker pool creation strictly after required startup
+		// allocations and mandatory accepted-prefix binding have succeeded.
+		// No pool object or COWBudget lease is reserved until an eligible
+		// parallel dispatch runs with GOMAXPROCS >= 2.
+		cowOwner.waveWorkersMu.Lock()
+		cowOwner.waveWorkersEnabled = true
+		cowOwner.waveWorkersMu.Unlock()
 	}
 	var (
 		indexer        *memtable.HashSortedIndexer
@@ -39492,6 +39499,7 @@ func (db *DB) Stats() map[string]string {
 		stats["treedb.cache.cow.native_combiner_groups"] = strconv.FormatUint(db.cowCombiner.nativeGroups.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.nativeCoalescedCommits.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.nativeFallbacks.Load(), 10)
+		stats["treedb.cache.cow.native_wave_worker_dispatches"] = strconv.FormatUint(db.cow.waveWorkersDispatches.Load(), 10)
 	}
 	backendVlogMmap := backendVlogMmapStatsSnapshot(stats)
 	stats["treedb.process.identity.wal_dir"] = db.dir
@@ -46517,7 +46525,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			}
 			return err
 		}
-		if err := b.cowPrepareWriteStorage(); err != nil {
+		reclaimGen := b.db.cow.reclaimGen()
+		err := b.cowPrepareWriteStorage()
+		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
+			err = b.cowPrepareWriteStorage()
+		}
+		if err != nil {
 			unlockWriteMu()
 			return err
 		}
@@ -46575,13 +46588,32 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			soloCombinerLeader = soloLeader
 			writerMuHeld = held
 		} else if nativeReq, ok := b.eligibleForCOWFlatCombinerNative(syncWrite); ok {
-			handled, soloLeader, held, err := b.tryCOWFlatCombinerNative(
+			handled, soloLeader, held, cleanupTarget, err := b.tryCOWFlatCombinerNative(
 				nativeReq,
 				syncWrite,
 				unlockWriteMu,
 			)
 			if handled {
 				return err
+			}
+			if cleanupTarget != 0 {
+				// Release shared write admission before waiting on semanticCleanupLoop
+				// so exclusive Close()/writeMu.Lock() cannot block behind waiting
+				// fallback members.
+				unlockWriteMu()
+				if waitErr := b.db.joinSemanticCleanupTarget(cleanupTarget); waitErr != nil {
+					if b.db.closing.Load() {
+						return backenddb.ErrClosed
+					}
+					return waitErr
+				}
+				if b.db.closing.Load() {
+					return backenddb.ErrClosed
+				}
+				if waitErr := b.db.beginDirectWriteWithCOWRefreshWait(b.rawTxnPairAdmission() != nil); waitErr != nil {
+					return waitErr
+				}
+				unlockWriteMu = b.db.writeMu.RUnlock
 			}
 			soloCombinerLeader = soloLeader
 			writerMuHeld = held
@@ -46592,9 +46624,16 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			} else {
 				b.db.cow.writerMu.Lock()
 			}
+			reclaimGen := b.db.cow.reclaimGen()
 			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
+			}
+			if pressure && b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
+				rollover, pressure, pressureRollover, err = b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
+				if pressureRollover {
+					pressureRolloverUsed = true
+				}
 			}
 			if pressure {
 				statsNow := b.db.cow.budget.Stats()

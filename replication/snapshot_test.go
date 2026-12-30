@@ -34,6 +34,10 @@ func (b *hookConditionalBackend) PutIfAbsent(ctx context.Context, key string, da
 	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
 }
 
+func (b *hookConditionalBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
 type plainNonConditionalBackend struct {
 	inner *objstore.MemoryBackend
 }

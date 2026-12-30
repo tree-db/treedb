@@ -1108,7 +1108,7 @@ func (s *Snapshot) iterate(start, end []byte, reverse bool, fn func(key, value [
 		value := it.Value()
 		var callbackLease *memtable.COWExternalLease
 		if s.cowCache != nil {
-			callbackLease, err = s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(len(key))) + memtable.COWAllocationCharge(uint64(len(value))))
+			callbackLease, err = s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(len(key))) + memtable.COWAllocationCharge(uint64(len(value))))
 			if err != nil {
 				iterErr = err
 				break

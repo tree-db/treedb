@@ -34,8 +34,9 @@ const (
 	defaultColumnBlockCacheMaxBytes64           int64  = 1536 << 20                            // 1.5 GiB fallback when host RAM is unknown
 	defaultColumnBlockCacheMaxBytes32           int64  = 64 << 20                              // 64 MiB on 32-bit
 	defaultColumnBlockCacheScaledMaxBytes       int64  = 64 << 30                              // 64 GiB ceiling on large 64-bit hosts
-	defaultColumnBlockCacheScaleRampStart       int64  = 6 << 30                               // 6 GiB host RAM where 1/4 transitions linearly to 1/3
+	defaultColumnBlockCacheScaleRampStart       int64  = 10 << 30                              // 10 GiB host RAM where 1/10 transitions linearly to 1/3
 	defaultColumnBlockCacheScaleRampEnd         int64  = 12 << 30                              // 12 GiB host RAM where full 1/3 scaling begins
+	defaultColumnBlockCacheSmallMemLimitCutoff  int64  = 6 << 30                               // <= 6 GiB GOMEMLIMIT caps block cache at 1/3 instead of 1/2
 	defaultColumnBlockCacheMinBytes             int64  = 64 << 20                              // 64 MiB floor when host RAM or GOMEMLIMIT is tight
 	defaultColumnBlockCacheMemTrimFloorLimitDiv int64  = 16                                    // emergency trim floor <= GOMEMLIMIT/16
 	defaultColumnBlockCacheMemTrimFloorMaxBytes int64  = defaultColumnBlockCacheMaxBytes64 / 4 // 384 MiB emergency trim floor cap
@@ -2507,9 +2508,11 @@ type columnBlockCache struct {
 }
 
 const (
-	columnBlockCacheMemCheckIntervalNS int64 = int64(50 * time.Millisecond)
-	columnBlockCacheMemHighWaterPct    int64 = 78
-	columnBlockCacheMemTargetPct       int64 = 65
+	columnBlockCacheMemCheckIntervalNS   int64 = int64(50 * time.Millisecond)
+	columnBlockCacheMemHighWaterPct      int64 = 78
+	columnBlockCacheMemTargetPct         int64 = 65
+	columnBlockCachePressureHighWaterPct int64 = 65
+	columnBlockCachePressureTargetPct    int64 = 50
 )
 
 func (c *columnBlockCache) dictColSoftCap() int64 {
@@ -2714,23 +2717,28 @@ func resolveDefaultColumnBlockCacheMaxBytesWithInputs(hostMemBytes, goMemLimitBy
 			budget = defaultColumnBlockCacheScaledMaxBytes
 		}
 	} else if hostMemBytes > defaultColumnBlockCacheScaleRampStart {
-		// Smooth linear transition from 1.5 GiB at 6 GiB to 4 GiB at 12 GiB
-		// (slope 5/12) so there is no step cliff across container/host tiers.
+		// Smooth linear transition from 1 GiB (10 GiB / 10) at 10 GiB to 4 GiB
+		// (12 GiB / 3) at 12 GiB (slope 3/2) so there is no step cliff across
+		// host tiers while >= 12 GiB remains identical.
+		base := defaultColumnBlockCacheScaleRampStart / 10
 		delta := hostMemBytes - defaultColumnBlockCacheScaleRampStart
-		budget = defaultColumnBlockCacheMaxBytes64 + (delta*5)/12
+		budget = base + (delta*3)/2
 	} else if hostMemBytes > 0 {
-		// Prevent small containers (e.g. 2-4 GiB cgroup limit) from inheriting
-		// the 1.5 GiB baseline without GOMEMLIMIT set.
-		hostCap := hostMemBytes / 4
-		if hostCap < defaultColumnBlockCacheMinBytes {
-			hostCap = defaultColumnBlockCacheMinBytes
-		}
-		if budget > hostCap {
-			budget = hostCap
+		// Small hosts/containers (<= 10 GiB, e.g. 2-8 GiB VMs): cap at 1/10 of
+		// host RAM (64 MiB floor) so cached string dictionaries do not pin >50%
+		// of GOMEMLIMIT across multi-query bursts and trigger kernel OOM kills.
+		budget = hostMemBytes / 10
+		if budget < defaultColumnBlockCacheMinBytes {
+			budget = defaultColumnBlockCacheMinBytes
 		}
 	}
 	if goMemLimitBytes >= 0 && goMemLimitBytes < math.MaxInt64 {
-		memLimitCap := goMemLimitBytes / 2
+		var memLimitCap int64
+		if goMemLimitBytes <= defaultColumnBlockCacheSmallMemLimitCutoff {
+			memLimitCap = goMemLimitBytes / 3
+		} else {
+			memLimitCap = goMemLimitBytes / 2
+		}
 		if memLimitCap < defaultColumnBlockCacheMinBytes {
 			memLimitCap = defaultColumnBlockCacheMinBytes
 		}
@@ -4166,57 +4174,79 @@ func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
 // the soft limit, preventing GC thrashing during memory-intensive query phases
 // while keeping the hot working set resident.
 func (c *columnBlockCache) maybeTrimForMemoryLimit() {
+	c.trimForMemoryLimit(true, columnBlockCacheMemHighWaterPct, columnBlockCacheMemTargetPct)
+}
+
+// trimForPressure proactively sheds cold entries when runtime memory exceeds
+// 65% of GOMEMLIMIT, evicting down toward 50% of GOMEMLIMIT (bounded by
+// memTrimFloorBytes). Unlike maybeTrimForMemoryLimit, it bypasses the 50ms
+// check interval throttle while remaining non-blocking via memTrimMu.TryLock.
+func (c *columnBlockCache) trimForPressure() int64 {
+	return c.trimForMemoryLimit(false, columnBlockCachePressureHighWaterPct, columnBlockCachePressureTargetPct)
+}
+
+// TrimGlobalColumnBlockCacheForPressure proactively evicts cold entries from
+// the process-global column block cache when an explicit GOMEMLIMIT is active
+// and Go's runtime memory footprint exceeds 65% of GOMEMLIMIT, shedding down
+// toward 50% of GOMEMLIMIT (bounded by the cache trim floor). Safe for
+// concurrent callers (non-blocking if a trim is already in progress).
+func TrimGlobalColumnBlockCacheForPressure() {
+	globalColumnBlockCache.Load().trimForPressure()
+}
+
+func (c *columnBlockCache) trimForMemoryLimit(throttled bool, highWaterPct, targetPct int64) int64 {
 	if c == nil || c.closed.Load() || c.usedBytes.Load() <= 0 {
-		return
+		return 0
 	}
-	if c.memUsageFn == nil {
+	if throttled && c.memUsageFn == nil {
 		now := time.Now().UnixNano()
 		last := c.lastMemCheckNS.Load()
 		if now-last < columnBlockCacheMemCheckIntervalNS {
-			return
+			return 0
 		}
 		if !c.lastMemCheckNS.CompareAndSwap(last, now) {
-			return
+			return 0
 		}
 	}
 	limit := c.currentMemLimit()
 	if limit < 0 || limit == math.MaxInt64 {
-		return
+		return 0
 	}
 	if !c.memTrimMu.TryLock() {
-		return
+		return 0
 	}
 	defer c.memTrimMu.Unlock()
 
 	runtimeUsed, gcCycle, ok := c.readRuntimeMemUsageLocked()
 	if !ok {
-		return
+		return 0
 	}
 	// Wait for at least one full post-eviction GC cycle to complete after a trim
 	// (postCycle+2 because Go's cycle counter increments on completion, so
 	// postCycle+1 may have already been marking concurrently before unlink).
 	if c.hasTrimmed.Load() && (gcCycle <= c.lastTrimGCCycle.Load() || gcCycle < c.minNextTrimGCCycle.Load()) {
-		return
+		return 0
 	}
-	highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
+	highWater := (limit/100)*highWaterPct + ((limit%100)*highWaterPct)/100
 	if highWater < 0 || runtimeUsed <= highWater {
-		return
+		return 0
 	}
-	targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100
+	targetUsed := (limit/100)*targetPct + ((limit%100)*targetPct)/100
 	excess := runtimeUsed - targetUsed
 	if excess <= 0 {
-		return
+		return 0
 	}
 	minFloor := c.memTrimFloorBytes(limit)
 	curCache := c.usedBytes.Load()
 	avail := curCache - minFloor
 	if avail <= 0 {
-		return
+		return 0
 	}
 	if excess > avail {
 		excess = avail
 	}
-	if freed := c.evictColdBytes(excess, avail); freed > 0 {
+	freed := c.evictColdBytes(excess, avail)
+	if freed > 0 {
 		postCycle := gcCycle
 		if _, afterCycle, afterOK := c.readRuntimeMemUsageLocked(); afterOK && afterCycle > postCycle {
 			postCycle = afterCycle
@@ -4229,6 +4259,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		c.minNextTrimGCCycle.Store(nextCycle)
 		c.hasTrimmed.Store(true)
 	}
+	return freed
 }
 
 // evictColdBytes evicts up to targetBytes of the globally oldest LRU entries

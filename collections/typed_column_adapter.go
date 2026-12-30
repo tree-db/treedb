@@ -1872,35 +1872,38 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
-		for i := range columns {
-			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
-			if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
-				continue
+	for i := range columns {
+		// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+		if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
+			continue
+		}
+		field := columns[i].Field
+		def := &partOpts.Columns[i+1]
+		if field.ValueType == ColumnStoreValueInt64 &&
+			!field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault &&
+			!opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
+			def.Encoding = 0
+			continue
+		}
+		if !opts.AutoCodec {
+			continue
+		}
+		switch field.ValueType {
+		case ColumnStoreValueFloat32Vector:
+			if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
+				def.Encoding = 0
 			}
-			field := columns[i].Field
-			def := &partOpts.Columns[i+1]
-			switch field.ValueType {
-			case ColumnStoreValueFloat32Vector:
-				if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueInt64:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault && !opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueFloat32:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueDouble:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueString:
-				if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					def.Encoding = 0
-				}
+		case ColumnStoreValueFloat32:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueDouble:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueString:
+			if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				def.Encoding = 0
 			}
 		}
 	}
@@ -1908,12 +1911,23 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
+	syncDefs := opts.AutoCodec
+	if !syncDefs {
+		for i := range columns {
+			if built, ok := part.Columns[columns[i].Definition.Name]; ok && built.Definition.Encoding != columns[i].Definition.Encoding {
+				syncDefs = true
+				break
+			}
+		}
+	}
+	if syncDefs {
 		synced := append([]typedColumnAdapterColumn(nil), columns...)
 		for i := range synced {
 			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
 				synced[i].Definition.Encoding = built.Definition.Encoding
-				synced[i].Definition.Compression = built.Definition.Compression
+				if opts.AutoCodec {
+					synced[i].Definition.Compression = built.Definition.Compression
+				}
 			}
 		}
 		columns = synced
@@ -10113,7 +10127,11 @@ func typedColumnAdapterPrepareInt64PredicateAggregateTargetedPartFromSections(fi
 	if image.PartID != refPartID || image.Rows != typedRows || image.Rows != physicalRows {
 		return nil, fmt.Errorf("collections: typed_column_part aggregate image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d physical_rows=%d", image.PartID, refPartID, image.Rows, typedRows, physicalRows)
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	descriptorSection, err := typedColumnAdapterImageSingleSection(image, typedcolumn.ColumnPartImageSectionDescriptor)
+	if err != nil {
+		return nil, err
+	}
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -12149,23 +12167,44 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 				}
 				return typedColumnAdapterLookupDictCode(col, target)
 			}
-			pruneAll := func() ([]bool, int, int, bool) {
+			blockHasNullOrDef := func(blk typedcolumn.ColumnBlock) bool {
+				return col.Field.Nullable && (blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0)
+			}
+			pruneAll := func() bool {
+				if pred.RequireNoNullsToPrune && col.Field.Nullable {
+					allPruned := true
+					for bi, blk := range pc.Blocks {
+						if !blockHasNullOrDef(blk) {
+							keepBlock[bi] = false
+						} else if keepBlock[bi] {
+							allPruned = false
+						}
+					}
+					return allPruned
+				}
 				for i := range keepBlock {
 					keepBlock[i] = false
 				}
-				return keepBlock, 0, totalBlocks, true
+				return true
 			}
 			switch op {
 			case ColumnZoneOpEq:
 				code, exists := lookupCode(pred.StrVal)
 				if !exists {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12193,14 +12232,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					continue
 				}
 				if lb == 0 {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				lb64 := int64(lb)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12221,14 +12267,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					ub++
 				}
 				if ub == 0 {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				ub64 := int64(ub)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12249,14 +12302,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					ub++
 				}
 				if ub >= n {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				ub64 := int64(ub)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12273,14 +12333,21 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					continue
 				}
 				if lb >= n {
-					return pruneAll()
+					if pruneAll() {
+						return keepBlock, 0, totalBlocks, true
+					}
+					continue
 				}
 				lb64 := int64(lb)
 				for bi, blk := range pc.Blocks {
 					if !keepBlock[bi] {
 						continue
 					}
-					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+					if pred.RequireNoNullsToPrune {
+						if blockHasNullOrDef(blk) {
+							continue
+						}
+					} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 						keepBlock[bi] = false
 						continue
 					}
@@ -12300,13 +12367,20 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 				}
 				if !neg {
 					if len(codes) == 0 {
-						return pruneAll()
+						if pruneAll() {
+							return keepBlock, 0, totalBlocks, true
+						}
+						continue
 					}
 					for bi, blk := range pc.Blocks {
 						if !keepBlock[bi] {
 							continue
 						}
-						if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						if pred.RequireNoNullsToPrune {
+							if blockHasNullOrDef(blk) {
+								continue
+							}
+						} else if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 							keepBlock[bi] = false
 							continue
 						}
@@ -12369,7 +12443,11 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 			if !keepBlock[bi] {
 				continue
 			}
-			if colMeta.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+			if pred.RequireNoNullsToPrune {
+				if colMeta.Field.Nullable && (blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0) {
+					continue
+				}
+			} else if colMeta.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
 				keepBlock[bi] = false
 				continue
 			}
@@ -16848,6 +16926,12 @@ func evalStringZoneMatchesMinMax(
 	if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.StrSet) == 0 {
 		return false
 	}
+	// When the caller requires proof that every row evaluates FALSE (never NULL)
+	// before pruning (e.g. a leading SQL AND conjunct ahead of a fallible RHS),
+	// any part containing NULL or missing/default rows must not be pruned.
+	if pred.RequireNoNullsToPrune && (allNull || hasNull) {
+		return true
+	}
 	if nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 		return true
 	}
@@ -17131,6 +17215,22 @@ func typedColumnAdapterPartMatchesZone(
 			if col.Field.Nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 				continue
 			}
+			if pred.RequireNoNullsToPrune && col.Field.Nullable {
+				pc, hasPC := part.Part.Columns[col.Definition.Name]
+				if !hasPC || len(pc.Blocks) == 0 {
+					continue
+				}
+				hasNullOrDef := false
+				for _, blk := range pc.Blocks {
+					if blk.Granule.NullCount > 0 || blk.Granule.DefaultCount > 0 {
+						hasNullOrDef = true
+						break
+					}
+				}
+				if hasNullOrDef {
+					continue
+				}
+			}
 			if !evalStringColumnZonePredicate(col, pred) {
 				return false
 			}
@@ -17162,7 +17262,11 @@ func typedColumnAdapterPartMatchesZone(
 		if !ok {
 			continue
 		}
-		if st.allNull {
+		if pred.RequireNoNullsToPrune {
+			if st.allNull || (colMeta.Field.Nullable && st.nullOrDefCnt > 0) {
+				continue
+			}
+		} else if st.allNull {
 			switch op {
 			case ColumnZoneOpEq, ColumnZoneOpLt, ColumnZoneOpLte, ColumnZoneOpGt, ColumnZoneOpGte:
 				return false
@@ -17382,7 +17486,7 @@ func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, 
 	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, fmt.Errorf("collections: column stats section out of bounds")
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 	if err != nil {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
 	}
@@ -17428,7 +17532,7 @@ func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, strin
 			if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 				return out, fmt.Errorf("collections: column stats section out of bounds")
 			}
-			partStats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+			partStats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 			if err != nil {
 				return out, err
 			}
@@ -18569,7 +18673,7 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 		if err != nil {
 			return nil, true, err
 		}
-		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 		if err != nil {
 			return nil, true, err
 		}
@@ -18974,6 +19078,9 @@ func ZoneMapPredicateFromColumnZonePredicates(preds []ColumnZonePredicate) *type
 	}
 	children := make([]*typedcolumn.ZoneMapPredicate, 0, len(preds))
 	for _, pred := range preds {
+		if pred.RequireNoNullsToPrune {
+			continue
+		}
 		var leaf *typedcolumn.ZoneMapPredicate
 		if pred.IsString {
 			switch pred.Op {

@@ -18,7 +18,7 @@ import (
 )
 
 func TestW11_ExtractURLHostBytesNoNewlineAndEdgeCases(t *testing.T) {
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 	repl := []byte("${1}")
 
 	cases := [][]byte{
@@ -62,22 +62,22 @@ func TestW11_ExtractURLHostBytesNoNewlineAndEdgeCases(t *testing.T) {
 	check := func(src []byte) {
 		t.Helper()
 		want := re.ReplaceAll(src, repl)
-		host, ok := extractURLHostBytes(src)
+		host, ok := testURLHostCapture.Extract(src)
 		got := src
 		if ok {
 			got = host
 		}
 		if !bytes.Equal(got, want) {
-			t.Fatalf("extractURLHostBytes(%q): got %q (ok=%v), want %q", src, got, ok, want)
+			t.Fatalf("Extract(%q): got %q (ok=%v), want %q", src, got, ok, want)
 		}
 		if bytes.IndexByte(src, '\n') < 0 {
-			host2, ok2 := extractURLHostBytesNoNewline(src)
+			host2, ok2 := testURLHostCapture.ExtractNoNewline(src)
 			got2 := src
 			if ok2 {
 				got2 = host2
 			}
 			if ok2 != ok || !bytes.Equal(got2, want) {
-				t.Fatalf("extractURLHostBytesNoNewline(%q): got %q (ok=%v), want %q (ok=%v)", src, got2, ok2, want, ok)
+				t.Fatalf("ExtractNoNewline(%q): got %q (ok=%v), want %q (ok=%v)", src, got2, ok2, want, ok)
 			}
 		}
 	}
@@ -295,7 +295,7 @@ func TestW11_DictEvalPartitioned_HavingOpsAndNewlineFallbackParity(t *testing.T)
 		}
 	}
 
-	hostExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenExpr := Call("LENGTH", Field("Referer"))
 	havings := []struct {
 		name string
@@ -614,24 +614,24 @@ func BenchmarkW11_ExtractURLHost(b *testing.B) {
 		}
 	}
 
-	b.Run("extractURLHostBytes", func(b *testing.B) {
+	b.Run("Extract", func(b *testing.B) {
 		var sink int
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			for _, u := range urls {
-				if h, ok := extractURLHostBytes(u); ok {
+				if h, ok := testURLHostCapture.Extract(u); ok {
 					sink += len(h)
 				}
 			}
 		}
 		_ = sink
 	})
-	b.Run("extractURLHostBytesNoNewline", func(b *testing.B) {
+	b.Run("ExtractNoNewline", func(b *testing.B) {
 		var sink int
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			for _, u := range urls {
-				if h, ok := extractURLHostBytesNoNewline(u); ok {
+				if h, ok := testURLHostCapture.ExtractNoNewline(u); ok {
 					sink += len(h)
 				}
 			}

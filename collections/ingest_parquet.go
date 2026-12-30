@@ -1924,7 +1924,12 @@ type parquetFlatColumnCursor struct {
 	flbaSize  int
 
 	dict                parquet.Dictionary
+	dictLen             int
 	dictIdxs            []int32
+	dictInt32s          []int32
+	dictInt64s          []int64
+	dictFloats          []float32
+	dictDoubles         []float64
 	dictStrs            []string
 	dictReady           []bool
 	compactDictCodes    []uint32
@@ -2001,15 +2006,43 @@ func (c *parquetFlatColumnCursor) ensurePage() (bool, error) {
 			data := p.Data()
 			if data.Kind() == encoding.Int32 {
 				c.mode = pqFlatModeDictInt32
-				if c.dict != dict {
-					c.dict = dict
-					c.dictStrs = nil
-					c.dictReady = nil
-					c.compactDictCodes = nil
-					c.compactDictReadyGen = nil
-				} else if len(c.dictStrs) < dict.Len() {
-					c.dictStrs = nil
-					c.dictReady = nil
+				if c.dict != dict || c.dictLen != dict.Len() {
+					if c.dict != dict {
+						c.dict = dict
+						c.dictStrs = nil
+						c.dictReady = nil
+						c.compactDictCodes = nil
+						c.compactDictReadyGen = nil
+					} else if len(c.dictStrs) < dict.Len() {
+						c.dictStrs = nil
+						c.dictReady = nil
+					}
+					c.dictLen = dict.Len()
+					c.dictInt32s = nil
+					c.dictInt64s = nil
+					c.dictFloats = nil
+					c.dictDoubles = nil
+					if dp := dict.Page(); dp != nil {
+						dd := dp.Data()
+						switch dd.Kind() {
+						case encoding.Int32:
+							if c.node.physKind == parquet.Int32 {
+								c.dictInt32s = dd.Int32()
+							}
+						case encoding.Int64:
+							if c.node.physKind == parquet.Int64 {
+								c.dictInt64s = dd.Int64()
+							}
+						case encoding.Float:
+							if c.node.physKind == parquet.Float {
+								c.dictFloats = dd.Float()
+							}
+						case encoding.Double:
+							if c.node.physKind == parquet.Double {
+								c.dictDoubles = dd.Double()
+							}
+						}
+					}
 				}
 				c.dictIdxs = data.Int32()
 				return true, nil
@@ -3512,6 +3545,86 @@ func (c *parquetFlatColumnCursor) stageCompactStringCol(
 	return nil
 }
 
+func (c *parquetFlatColumnCursor) peekFlatInt64() (int64, bool, error) {
+	if c.mode == pqFlatModeInt64 {
+		if c.nonNullIx >= len(c.int64s) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.int64s[c.nonNullIx], true, nil
+	}
+	if c.mode == pqFlatModeDictInt32 && len(c.dictInt64s) > 0 {
+		if c.nonNullIx >= len(c.dictIdxs) {
+			return 0, false, errParquetShortColumnPage
+		}
+		idx := c.dictIdxs[c.nonNullIx]
+		if idx < 0 || int(idx) >= len(c.dictInt64s) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.dictInt64s[idx], true, nil
+	}
+	return 0, false, nil
+}
+
+func (c *parquetFlatColumnCursor) peekFlatInt32() (int32, bool, error) {
+	if c.mode == pqFlatModeInt32 {
+		if c.nonNullIx >= len(c.int32s) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.int32s[c.nonNullIx], true, nil
+	}
+	if c.mode == pqFlatModeDictInt32 && len(c.dictInt32s) > 0 {
+		if c.nonNullIx >= len(c.dictIdxs) {
+			return 0, false, errParquetShortColumnPage
+		}
+		idx := c.dictIdxs[c.nonNullIx]
+		if idx < 0 || int(idx) >= len(c.dictInt32s) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.dictInt32s[idx], true, nil
+	}
+	return 0, false, nil
+}
+
+func (c *parquetFlatColumnCursor) peekFlatFloat64() (float64, bool, error) {
+	if c.mode == pqFlatModeDouble {
+		if c.nonNullIx >= len(c.doubles) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.doubles[c.nonNullIx], true, nil
+	}
+	if c.mode == pqFlatModeDictInt32 && len(c.dictDoubles) > 0 {
+		if c.nonNullIx >= len(c.dictIdxs) {
+			return 0, false, errParquetShortColumnPage
+		}
+		idx := c.dictIdxs[c.nonNullIx]
+		if idx < 0 || int(idx) >= len(c.dictDoubles) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.dictDoubles[idx], true, nil
+	}
+	return 0, false, nil
+}
+
+func (c *parquetFlatColumnCursor) peekFlatFloat32() (float32, bool, error) {
+	if c.mode == pqFlatModeFloat {
+		if c.nonNullIx >= len(c.floats) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.floats[c.nonNullIx], true, nil
+	}
+	if c.mode == pqFlatModeDictInt32 && len(c.dictFloats) > 0 {
+		if c.nonNullIx >= len(c.dictIdxs) {
+			return 0, false, errParquetShortColumnPage
+		}
+		idx := c.dictIdxs[c.nonNullIx]
+		if idx < 0 || int(idx) >= len(c.dictFloats) {
+			return 0, false, errParquetShortColumnPage
+		}
+		return c.dictFloats[idx], true, nil
+	}
+	return 0, false, nil
+}
+
 // decodeIntoCompactBucketCol decodes the current row from c directly into a
 // pointer-free column-major slice inside compactBucketColumn without allocating
 // row-major columnDeclaredValue slabs or boxing parquet.Value on common types.
@@ -3549,107 +3662,117 @@ func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
 		}
 		switch spec.ValueType {
 		case ColumnStoreValueInt64:
-			if c.mode == pqFlatModeInt64 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int64s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int64s[c.nonNullIx]
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.i64 = append(col.i64, v)
-				return extra, nil
-			}
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := int64(c.int32s[c.nonNullIx])
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.i64 = append(col.i64, v)
-				return extra, nil
-			}
-		case ColumnStoreValueInt32:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.i32 = append(col.i32, v)
-				return extra, nil
-			}
-		case ColumnStoreValueInt16:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				if v >= math.MinInt16 && v <= math.MaxInt16 {
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt64(); err != nil {
+					return 0, err
+				} else if ok {
+					if n.logical != pqLogUnsignedInt || v >= 0 {
+						c.nonNullIx++
+						c.pagePos++
+						c.consumedRow = rowNum
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+						col.i64 = append(col.i64, v)
+						return extra, nil
+					}
+				} else if v32, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok {
+					var iv int64
+					if n.logical == pqLogUnsignedInt {
+						iv = int64(uint32(v32))
+					} else {
+						iv = int64(v32)
+					}
 					c.nonNullIx++
 					c.pagePos++
 					c.consumedRow = rowNum
 					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-					col.i16 = append(col.i16, int16(v))
+					col.i64 = append(col.i64, iv)
 					return extra, nil
+				}
+			}
+		case ColumnStoreValueInt32:
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok && (n.logical != pqLogUnsignedInt || v >= 0) {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.i32 = append(col.i32, v)
+					return extra, nil
+				}
+			}
+		case ColumnStoreValueInt16:
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok {
+					var iv int64
+					if n.logical == pqLogUnsignedInt {
+						iv = int64(uint32(v))
+					} else {
+						iv = int64(v)
+					}
+					if iv >= math.MinInt16 && iv <= math.MaxInt16 {
+						c.nonNullIx++
+						c.pagePos++
+						c.consumedRow = rowNum
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+						col.i16 = append(col.i16, int16(iv))
+						return extra, nil
+					}
 				}
 			}
 		case ColumnStoreValueInt8:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				if v >= math.MinInt8 && v <= math.MaxInt8 {
-					c.nonNullIx++
-					c.pagePos++
-					c.consumedRow = rowNum
-					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-					col.i8 = append(col.i8, int8(v))
-					return extra, nil
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok {
+					var iv int64
+					if n.logical == pqLogUnsignedInt {
+						iv = int64(uint32(v))
+					} else {
+						iv = int64(v)
+					}
+					if iv >= math.MinInt8 && iv <= math.MaxInt8 {
+						c.nonNullIx++
+						c.pagePos++
+						c.consumedRow = rowNum
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+						col.i8 = append(col.i8, int8(iv))
+						return extra, nil
+					}
 				}
 			}
 		case ColumnStoreValueUint64:
-			if c.mode == pqFlatModeInt64 && n.logical == pqLogUnsignedInt {
-				if c.nonNullIx >= len(c.int64s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := uint64(c.int64s[c.nonNullIx])
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.u64 = append(col.u64, v)
-				return extra, nil
-			}
-			if c.mode == pqFlatModeInt64 && n.logical != pqLogDecimal {
-				if c.nonNullIx >= len(c.int64s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int64s[c.nonNullIx]
-				if v >= 0 {
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt64(); err != nil {
+					return 0, err
+				} else if ok && (n.logical == pqLogUnsignedInt || v >= 0) {
 					c.nonNullIx++
 					c.pagePos++
 					c.consumedRow = rowNum
 					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 					col.u64 = append(col.u64, uint64(v))
 					return extra, nil
+				} else if v32, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok && (n.logical == pqLogUnsignedInt || v32 >= 0) {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.u64 = append(col.u64, uint64(uint32(v32)))
+					return extra, nil
 				}
 			}
 		case ColumnStoreValueUint32:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				if n.logical == pqLogUnsignedInt || v >= 0 {
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok && (n.logical == pqLogUnsignedInt || v >= 0) {
 					c.nonNullIx++
 					c.pagePos++
 					c.consumedRow = rowNum
@@ -3659,92 +3782,92 @@ func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
 				}
 			}
 		case ColumnStoreValueUint16:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				var u uint32
-				if n.logical == pqLogUnsignedInt {
-					u = uint32(v)
-				} else if v >= 0 {
-					u = uint32(v)
-				} else {
-					u = math.MaxUint32
-				}
-				if u <= math.MaxUint16 {
-					c.nonNullIx++
-					c.pagePos++
-					c.consumedRow = rowNum
-					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-					col.u16 = append(col.u16, uint16(u))
-					return extra, nil
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok {
+					var u uint32
+					if n.logical == pqLogUnsignedInt {
+						u = uint32(v)
+					} else if v >= 0 {
+						u = uint32(v)
+					} else {
+						u = math.MaxUint32
+					}
+					if u <= math.MaxUint16 {
+						c.nonNullIx++
+						c.pagePos++
+						c.consumedRow = rowNum
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+						col.u16 = append(col.u16, uint16(u))
+						return extra, nil
+					}
 				}
 			}
 		case ColumnStoreValueUint8:
-			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
-				if c.nonNullIx >= len(c.int32s) {
-					return 0, errParquetShortColumnPage
-				}
-				v := c.int32s[c.nonNullIx]
-				var u uint32
-				if n.logical == pqLogUnsignedInt {
-					u = uint32(v)
-				} else if v >= 0 {
-					u = uint32(v)
-				} else {
-					u = math.MaxUint32
-				}
-				if u <= math.MaxUint8 {
-					c.nonNullIx++
-					c.pagePos++
-					c.consumedRow = rowNum
-					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-					col.u8 = append(col.u8, uint8(u))
-					return extra, nil
+			if n.logical != pqLogDecimal {
+				if v, ok, err := c.peekFlatInt32(); err != nil {
+					return 0, err
+				} else if ok {
+					var u uint32
+					if n.logical == pqLogUnsignedInt {
+						u = uint32(v)
+					} else if v >= 0 {
+						u = uint32(v)
+					} else {
+						u = math.MaxUint32
+					}
+					if u <= math.MaxUint8 {
+						c.nonNullIx++
+						c.pagePos++
+						c.consumedRow = rowNum
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+						col.u8 = append(col.u8, uint8(u))
+						return extra, nil
+					}
 				}
 			}
 		case ColumnStoreValueDouble:
-			if c.mode == pqFlatModeDouble && n.logical == pqLogNone {
-				if c.nonNullIx >= len(c.doubles) {
-					return 0, errParquetShortColumnPage
-				}
-				f := c.doubles[c.nonNullIx]
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					if spec.Nullable {
-						extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
-						appendCompactBucketColZero(col)
-						return extra, nil
+			if n.logical == pqLogNone {
+				if f, ok, err := c.peekFlatFloat64(); err != nil {
+					return 0, err
+				} else if ok {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						if spec.Nullable {
+							extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+							appendCompactBucketColZero(col)
+							return extra, nil
+						}
+						return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
 					}
-					return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.f64 = append(col.f64, f)
+					return extra, nil
 				}
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.f64 = append(col.f64, f)
-				return extra, nil
 			}
 		case ColumnStoreValueFloat32:
-			if c.mode == pqFlatModeFloat && n.logical == pqLogNone {
-				if c.nonNullIx >= len(c.floats) {
-					return 0, errParquetShortColumnPage
-				}
-				f := c.floats[c.nonNullIx]
-				c.nonNullIx++
-				c.pagePos++
-				c.consumedRow = rowNum
-				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
-					if spec.Nullable {
-						extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
-						appendCompactBucketColZero(col)
-						return extra, nil
+			if n.logical == pqLogNone {
+				if f, ok, err := c.peekFlatFloat32(); err != nil {
+					return 0, err
+				} else if ok {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+						if spec.Nullable {
+							extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+							appendCompactBucketColZero(col)
+							return extra, nil
+						}
+						return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
 					}
-					return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.f32 = append(col.f32, f)
+					return extra, nil
 				}
-				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
-				col.f32 = append(col.f32, f)
-				return extra, nil
 			}
 		case ColumnStoreValueBool:
 			if c.mode == pqFlatModeBool {

@@ -2166,11 +2166,16 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "DATE", "JSON", "JSONB":
+	case "TEXT", "STRING", "JSON", "JSONB":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "TEXT", nil
+	case "DATE":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "DATE", nil
 	case "UUID":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
@@ -3195,6 +3200,28 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 		b.WriteString("])")
 		return b.String()
 	case *resolvedExistsExpr:
+		var b strings.Builder
+		if n.Int64Domain != nil {
+			fmt.Fprintf(&b, "res_ex_dom:%v(", n.Negated)
+			for i, oe := range n.OuterExprs {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+			}
+			fmt.Fprintf(&b, ":[%d:%d:%d:%x:", n.Int64Domain.MinKey(), n.Int64Domain.MaxKey(), n.Int64Domain.Len(), n.Int64Domain.Hash64())
+			first := true
+			n.Int64Domain.ForEach(func(k int64) bool {
+				if !first {
+					b.WriteByte(',')
+				}
+				first = false
+				fmt.Fprintf(&b, "%d", k)
+				return true
+			})
+			b.WriteString("])")
+			return b.String()
+		}
 		var tupleKeys []string
 		for _, bucket := range n.KeySet {
 			for _, tup := range bucket {
@@ -3209,7 +3236,6 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 			}
 		}
 		sort.Strings(tupleKeys)
-		var b strings.Builder
 		fmt.Fprintf(&b, "res_ex:%v(", n.Negated)
 		for i, oe := range n.OuterExprs {
 			if i > 0 {
@@ -3223,6 +3249,47 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 				b.WriteByte(',')
 			}
 			b.WriteString(tk)
+		}
+		b.WriteString("])")
+		return b.String()
+	case *resolvedScalarAggSubqueryExpr:
+		var entryKeys []string
+		if n.Int64Map != nil {
+			entryKeys = make([]string, 0, len(n.Int64Map))
+			for k, v := range n.Int64Map {
+				entryKeys = append(entryKeys, canonicalQueryValueKey(query.Int64Value(k))+"=>"+canonicalQueryValueKey(v))
+			}
+		} else if n.ValMap != nil {
+			for _, bucket := range n.ValMap {
+				for _, entry := range bucket {
+					var eb strings.Builder
+					for i, kv := range entry.key {
+						if i > 0 {
+							eb.WriteByte('|')
+						}
+						eb.WriteString(canonicalQueryValueKey(kv))
+					}
+					eb.WriteString("=>")
+					eb.WriteString(canonicalQueryValueKey(entry.val))
+					entryKeys = append(entryKeys, eb.String())
+				}
+			}
+		}
+		sort.Strings(entryKeys)
+		var b strings.Builder
+		fmt.Fprintf(&b, "res_sagg:%s(", canonicalQueryValueKey(n.EmptyVal))
+		for i, oe := range n.OuterExprs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+		}
+		b.WriteString(":[")
+		for i, ek := range entryKeys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(ek)
 		}
 		b.WriteString("])")
 		return b.String()

@@ -20,8 +20,11 @@ type OwnedCallbackCloseGuard struct {
 // CheckClose must precede any Close side effect or wait.
 func (g *OwnedCallbackCloseGuard) CheckClose() error {
 	if g != nil {
-		if caller := currentGoroutineID(); caller != 0 && (g.caller.Load() == caller || g.cleanup.Load() == caller || g.checkpoint.Load() == caller || g.reconcile.Load() == caller) {
-			return errPublicationCallbackCloseV6
+		c0, c1, c2, c3 := g.caller.Load(), g.cleanup.Load(), g.checkpoint.Load(), g.reconcile.Load()
+		if (c0 | c1 | c2 | c3) != 0 {
+			if caller := currentGoroutineID(); caller != 0 && (c0 == caller || c1 == caller || c2 == caller || c3 == caller) {
+				return errPublicationCallbackCloseV6
+			}
 		}
 	}
 	return nil

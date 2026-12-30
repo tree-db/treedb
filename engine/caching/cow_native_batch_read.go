@@ -234,7 +234,7 @@ func (b *cowBackendBasis) nativeEntriesAtRootWithAdmit(cache *cowCache, provider
 	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(keys[0])); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
-		w, err := b.workspaceLocked(owner, cache.budget, limits)
+		w, err := b.workspaceLockedWithCache(owner, cache, cache.budget, limits)
 		if err != nil {
 			return slab, err
 		}
@@ -247,7 +247,7 @@ func (b *cowBackendBasis) nativeEntriesAtRootWithAdmit(cache *cowCache, provider
 	}
 	// All basis read lanes are busy: admit a bounded per-call temporary
 	// workspace so concurrent readers never serialize.
-	w, err := admitCOWReadWorkspace(cache.budget, limits)
+	w, err := admitCOWReadWorkspaceReclaim(cache, cache.budget, limits)
 	if err != nil {
 		return slab, err
 	}

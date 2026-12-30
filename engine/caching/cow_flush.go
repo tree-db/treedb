@@ -654,7 +654,7 @@ func (db *DB) flushCOWFrozenCutWithColumnCompaction(syncFlush bool, publish *che
 	if err = backend.DrainRetiredIndexGenerations(h.guard); err != nil {
 		return err
 	}
-	merge, err := openCOWFrozenMerge(c.budget, cut.frozen)
+	merge, err := openCOWFrozenMerge(c, cut.frozen)
 	if err != nil {
 		return err
 	}
@@ -761,7 +761,7 @@ func (db *DB) flushCOWFrozenCutWithColumnCompaction(syncFlush bool, publish *che
 	if err != nil {
 		return errors.Join(cowGenerationAdmissionError(generationPressure, err), group.Close())
 	}
-	tail, err := writeCOWFrozenRawChunks(cut.frozen, &merge, chunkCap, func(ops []batch.Entry) error {
+	tail, err := writeCOWFrozenRawChunks(c, cut.frozen, &merge, chunkCap, func(ops []batch.Entry) error {
 		return db.writeCanonicalFlushRunOpsChunk(ops, syncFlush, publish, group, false, flushCollectionBackground)
 	})
 	var finalBatch batch.Interface

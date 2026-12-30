@@ -546,7 +546,7 @@ func (p *nativeJSONDropPlan) PrepareNativePublication(latest backenddb.NativeSem
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrRootPublicationBasisMismatch
 	}
 	next, err := prepareNativeCatalogReplacement(base, existing, nil, p.effects)
-	return backenddb.NativeFinalizedPublication{State: next}, err
+	return nativeFinalizedPublication(next), err
 }
 
 func (p *nativeJSONDropPlan) close() error {

@@ -373,7 +373,7 @@ func TestDictRuneLens_UnitAndAccumulatorsParity(t *testing.T) {
 		}
 
 		reExpr, err := CompileExpr(
-			Call("REGEXP_REPLACE", Field("u"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+			Call("REGEXP_REPLACE", Field("u"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 			func(p string) int { return 0 },
 			nil,
 		)
@@ -790,7 +790,7 @@ func TestColumnarPreWhere_EndToEndParityAndPruning(t *testing.T) {
 					GroupBy: &GroupBySpec{
 						Keys: []NamedExpr{{
 							Name: "host",
-							Expr: Call("REGEXP_REPLACE", Field("URL"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+							Expr: Call("REGEXP_REPLACE", Field("URL"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 						}},
 						Aggs: []AggSpec{
 							{Name: "avg_len", Op: AggAvg, Expr: Call("LENGTH", Field("URL"))},

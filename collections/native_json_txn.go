@@ -1303,7 +1303,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			charge += memtable.COWAllocationCharge(n)
 		}
 	}
-	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(core.NativeAllocator(), charge)
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(reclaimAwareAllocator(core, core.NativeAllocator()), charge)
 	if err != nil {
 		return nil, joinErrors(err, releaseNativeConditionalCore(core))
 	}
@@ -1364,7 +1364,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 	if base.inventory != nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	t.custody, err = newNativeMutationCustody(0, count, core.NativeAllocator())
+	t.custody, err = newNativeMutationCustody(0, count, reclaimAwareAllocator(core, core.NativeAllocator()))
 	if err != nil {
 		return nil, err
 	}
@@ -1549,7 +1549,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 		}
 	}
 	if backing+keyCharge != 0 {
-		if err := t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+		if err := t.resizeLease(t.charge + backing + keyCharge); err != nil {
 			if useNewSlab && errors.Is(err, memtable.ErrCOWCapacity) {
 				useNewSlab = false
 				idCharge := memtable.COWAllocationCharge(uint64(len(id)))
@@ -1561,7 +1561,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 				if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
 					return memtable.ErrCOWCapacity
 				}
-				if err = t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+				if err = t.resizeLease(t.charge + backing + keyCharge); err != nil {
 					return err
 				}
 			} else {
@@ -1836,7 +1836,7 @@ func (t *NativeJSONTxn) trackPointDependenciesSliceInto(namespace txnhistory.Nam
 		return memtable.ErrCOWCapacity
 	}
 	if backing != 0 {
-		if err := t.lease.Resize(t.charge + backing); err != nil {
+		if err := t.resizeLease(t.charge + backing); err != nil {
 			return err
 		}
 		t.charge += backing
@@ -1998,7 +1998,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		return memtable.ErrCOWCapacity
 	}
 	if backing+keySlabCharge != 0 {
-		if err := t.lease.Resize(t.charge + backing + keySlabCharge); err != nil {
+		if err := t.resizeLease(t.charge + backing + keySlabCharge); err != nil {
 			return err
 		}
 		t.charge += backing + keySlabCharge
@@ -2311,11 +2311,28 @@ func (p *nativeJSONLogicalGroup) InspectNativePrimaryBatch(latest backenddb.Nati
 	return true
 }
 
+var _ backenddb.NativePrimaryBatchParallelCombinable = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatch(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, plans []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
 	return prepareCombinedNativePrimaryUpdates(latest, exact, plans)
 }
 
+func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, runParallel)
+}
+
+var _ backenddb.NativeLogicalPlanWithReclaimer = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	return p.PrepareNativePublicationWithReclaimer(latest, exact, nil)
+}
+
+func (p *nativeJSONLogicalGroup) PrepareNativePublicationWithReclaimer(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, reclaimer backenddb.NativeWaveWorkerReclaimer) (backenddb.NativeFinalizedPublication, error) {
 	custody := p.custody
 	if p.returnCustodyOnInstall {
 		// The original custody is already owned by the cache. This preparation
@@ -2359,6 +2376,10 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 	}
 	if base == nil || base.inventory != nil {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	var alloc backenddb.NativeSemanticAllocator
+	if reclaimer != nil && base.allocator != nil {
+		alloc = reclaimAwareAllocator(reclaimer, base.allocator)
 	}
 	if p.swapPlan != nil {
 		var valReader backenddb.NativePhysicalValueReader
@@ -2433,15 +2454,15 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 		if count == 0 {
 			next = mid
 		} else {
-			next, err = prepareNativeCollectionChanges(mid, changes[:count], nil, p.reportProjectedGeneration)
+			next, err = prepareNativeCollectionChangesWithAllocator(mid, changes[:count], nil, p.reportProjectedGeneration, alloc)
 			midRelErr := finishPrivateNative(mid.Release())
 			if err != nil || midRelErr != nil {
-				return backenddb.NativeFinalizedPublication{State: next}, joinErrors(err, midRelErr)
+				return nativeFinalizedPublication(next), joinErrors(err, midRelErr)
 			}
 		}
 		if !next.noPendingTyped {
 			if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-				return backenddb.NativeFinalizedPublication{State: next}, err
+				return nativeFinalizedPublication(next), err
 			}
 		}
 		for i := 0; i < count; i++ {
@@ -2468,13 +2489,13 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			if !ok || !nok || named.incarnation != g.incarnation {
 				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
 			}
-			next, replacement, err := prepareNativeSinglePrimaryUpdate(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary)
+			next, replacement, err := prepareNativeSinglePrimaryUpdateWithDeltaParallelAllocator(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary, 1, nil, false, alloc)
 			if err != nil {
-				return backenddb.NativeFinalizedPublication{State: next}, err
+				return nativeFinalizedPublication(next), err
 			}
 			if !next.noPendingTyped {
 				if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-					return backenddb.NativeFinalizedPublication{State: next}, err
+					return nativeFinalizedPublication(next), err
 				}
 			}
 			(nativeCollectionLifetime{}).Retain(replacement)
@@ -2504,16 +2525,16 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 	var next *nativeEngineVersion
 	var err error
 	if count == 0 {
-		next, err = prepareNativeCommandWALNoop(base)
+		next, err = prepareNativeCommandWALNoopWithAllocator(base, alloc)
 	} else {
-		next, err = prepareNativeCollectionChanges(base, changes[:count], nil, p.reportProjectedGeneration)
+		next, err = prepareNativeCollectionChangesWithAllocator(base, changes[:count], nil, p.reportProjectedGeneration, alloc)
 	}
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{State: next}, err
+		return nativeFinalizedPublication(next), err
 	}
 	if !next.noPendingTyped {
 		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-			return backenddb.NativeFinalizedPublication{State: next}, err
+			return nativeFinalizedPublication(next), err
 		}
 	}
 	if next.preparation != nil && len(next.preparation.ownedCollections) == count {
@@ -2663,7 +2684,7 @@ func (t *NativeJSONTxn) admitCommit(bytes uint64) error {
 	if charge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + charge); err != nil {
+	if err := t.resizeLease(t.charge + charge); err != nil {
 		return err
 	}
 	t.charge += charge
@@ -2927,7 +2948,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	if commitCharge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + commitCharge); err != nil {
+	if err := t.resizeLease(t.charge + commitCharge); err != nil {
 		return err
 	}
 	t.charge += commitCharge
@@ -3142,7 +3163,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		return joinErrors(err, cancelPrivateNativePublication(native))
 	}
 	if sealed {
-		if err = intent.PrepareSealedReceiptWithAdmission(t.core.NativeAllocator()); err != nil {
+		if err = intent.PrepareSealedReceiptWithAdmission(reclaimAwareAllocator(t.core, t.core.NativeAllocator())); err != nil {
 			if pooledIntent {
 				intent.Release()
 			}

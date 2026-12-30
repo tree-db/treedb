@@ -92,7 +92,7 @@ func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactiono
 		return memtable.ErrCOWCapacity
 	}
 	charge += extraCharge
-	lease, err := c.budget.AcquireExternalResizableValue(charge)
+	lease, err := c.acquireExternalResizableValue(charge)
 	if err != nil {
 		return err
 	}
@@ -141,8 +141,17 @@ func (tx *ConditionalTxn) cowAdmit(bytes uint64) error {
 	if bytes > ^uint64(0)-tx.cow.charged {
 		return memtable.ErrCOWCapacity
 	}
+	var reclaimGen uint64
+	if tx.db != nil && tx.db.cow != nil {
+		reclaimGen = tx.db.cow.reclaimGen()
+	}
 	if err := tx.cow.lease.Resize(tx.cow.charged + bytes); err != nil {
-		return err
+		if !errors.Is(err, memtable.ErrCOWCapacity) || tx.db == nil || tx.db.cow == nil || !tx.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
+			return err
+		}
+		if retryErr := tx.cow.lease.Resize(tx.cow.charged + bytes); retryErr != nil {
+			return retryErr
+		}
 	}
 	tx.cow.charged += bytes
 	return nil
@@ -227,7 +236,7 @@ func (tx *ConditionalTxn) cowIterator(start, end []byte, reverse bool) (publicit
 	}
 	n := len(tx.batch.entries)
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnIterator{}))) + memtable.COWAllocationCharge(uint64(n)*uint64(unsafe.Sizeof(batch.Entry{}))) + memtable.COWAllocationCharge(uint64(len(start))) + memtable.COWAllocationCharge(uint64(len(end)))
-	lease, err := tx.db.cow.budget.AcquireExternal(charge)
+	lease, err := tx.db.cow.acquireExternal(charge)
 	if err != nil {
 		return nil, err
 	}

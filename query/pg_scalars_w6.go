@@ -789,17 +789,16 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 		return ArrayValue([]Value{}), nil
 	}
 	elemPayload := expandedScalarBytesW6(fillVal)
-	allocBytes := totalSlots*int64(unsafe.Sizeof(Value{})) + totalHeaders*int64(unsafe.Sizeof([]Value{}))
+	backingBytes := totalSlots * int64(unsafe.Sizeof(Value{}))
+	expandedBytes := backingBytes + totalHeaders*int64(unsafe.Sizeof([]Value{}))
 	if elemPayload > 0 {
-		if prefix > int64(maxScalarStringBytes)/elemPayload || allocBytes > int64(maxScalarStringBytes)-prefix*elemPayload {
+		if prefix > int64(maxScalarStringBytes)/elemPayload || expandedBytes > int64(maxScalarStringBytes)-prefix*elemPayload {
 			return Value{}, fmt.Errorf("%w: array_fill expanded payload exceeds maximum size", ErrMemoryLimitExceeded)
 		}
-		allocBytes += prefix * elemPayload
+		expandedBytes += prefix * elemPayload
 	}
-	if arena != nil {
-		if lim := arena.maxContiguousAlloc(); lim >= 0 && allocBytes > lim {
-			return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
-		}
+	if arena != nil && !arena.reserveHeapBytes(backingBytes) {
+		return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
 	}
 	return buildFilledArray(fillVal, dims), nil
 }

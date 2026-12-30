@@ -460,6 +460,155 @@ func finishNativeJSONFinalRowsPlanWithSchemaPooled(name string, schema *nativeSc
 	return buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRoot, indexStateRoot, opts, runtimes, changed, stateEntries, roots)
 }
 
+type nativeWaveWorkerReclaimer interface {
+	WaveWorkerReclaimGen() uint64
+	ReleaseIdleWaveWorkersSince(uint64) bool
+}
+
+type reclaimAwareNativeAllocator struct {
+	backenddb.NativeSemanticAllocator
+	reclaimer nativeWaveWorkerReclaimer
+}
+
+func (a reclaimAwareNativeAllocator) UnderlyingNativeSemanticAllocator() backenddb.NativeSemanticAllocator {
+	return a.NativeSemanticAllocator
+}
+
+func rawNativeSemanticAllocator(alloc backenddb.NativeSemanticAllocator) backenddb.NativeSemanticAllocator {
+	for alloc != nil {
+		u, ok := alloc.(interface {
+			UnderlyingNativeSemanticAllocator() backenddb.NativeSemanticAllocator
+		})
+		if !ok {
+			return alloc
+		}
+		next := u.UnderlyingNativeSemanticAllocator()
+		if next == nil || next == alloc {
+			return alloc
+		}
+		alloc = next
+	}
+	return nil
+}
+
+func (a reclaimAwareNativeAllocator) WaveWorkerReclaimGen() uint64 {
+	return a.reclaimer.WaveWorkerReclaimGen()
+}
+
+func (a reclaimAwareNativeAllocator) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	return a.reclaimer.ReleaseIdleWaveWorkersSince(gen)
+}
+
+func (a reclaimAwareNativeAllocator) AdmitNativeBytes(bytes uint64) (*memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.NativeSemanticAllocator.AdmitNativeBytes(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.NativeSemanticAllocator.AdmitNativeBytes(bytes)
+	}
+	return l, err
+}
+
+func (a reclaimAwareNativeAllocator) NewNativeCOWWriter(sourceOwnerBytes uint64) (*memtable.COWWriter, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	w, err := a.NativeSemanticAllocator.NewNativeCOWWriter(sourceOwnerBytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		w, err = a.NativeSemanticAllocator.NewNativeCOWWriter(sourceOwnerBytes)
+	}
+	return w, err
+}
+
+type reclaimAwareValueNativeAllocator struct {
+	reclaimAwareNativeAllocator
+	valAlloc nativeExternalValueAllocator
+}
+
+func (a reclaimAwareValueNativeAllocator) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.valAlloc.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.valAlloc.AcquireExternalValue(bytes)
+	}
+	return l, err
+}
+
+type reclaimAwareResizableNativeAllocator struct {
+	reclaimAwareNativeAllocator
+	resizable nativeExternalResizableValueAllocator
+}
+
+func (a reclaimAwareResizableNativeAllocator) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.resizable.AcquireExternalResizableValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.resizable.AcquireExternalResizableValue(bytes)
+	}
+	return l, err
+}
+
+type reclaimAwareFullNativeAllocator struct {
+	reclaimAwareNativeAllocator
+	valAlloc  nativeExternalValueAllocator
+	resizable nativeExternalResizableValueAllocator
+}
+
+func (a reclaimAwareFullNativeAllocator) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.valAlloc.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.valAlloc.AcquireExternalValue(bytes)
+	}
+	return l, err
+}
+
+func (a reclaimAwareFullNativeAllocator) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := a.reclaimer.WaveWorkerReclaimGen()
+	l, err := a.resizable.AcquireExternalResizableValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && a.reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		l, err = a.resizable.AcquireExternalResizableValue(bytes)
+	}
+	return l, err
+}
+
+func reclaimAwareAllocator(source any, alloc backenddb.NativeSemanticAllocator) backenddb.NativeSemanticAllocator {
+	if alloc == nil {
+		return nil
+	}
+	r, ok := source.(nativeWaveWorkerReclaimer)
+	if !ok {
+		return alloc
+	}
+	base := reclaimAwareNativeAllocator{NativeSemanticAllocator: alloc, reclaimer: r}
+	valAlloc, hasVal := alloc.(nativeExternalValueAllocator)
+	resAlloc, hasRes := alloc.(nativeExternalResizableValueAllocator)
+	switch {
+	case hasVal && hasRes:
+		return reclaimAwareFullNativeAllocator{reclaimAwareNativeAllocator: base, valAlloc: valAlloc, resizable: resAlloc}
+	case hasVal:
+		return reclaimAwareValueNativeAllocator{reclaimAwareNativeAllocator: base, valAlloc: valAlloc}
+	case hasRes:
+		return reclaimAwareResizableNativeAllocator{reclaimAwareNativeAllocator: base, resizable: resAlloc}
+	default:
+		return base
+	}
+}
+
+func resizeNativeLeaseWithReclaim(source any, lease *memtable.COWExternalLease, target uint64) error {
+	reclaimer, hasReclaimer := source.(nativeWaveWorkerReclaimer)
+	var gen uint64
+	if hasReclaimer {
+		gen = reclaimer.WaveWorkerReclaimGen()
+	}
+	err := lease.Resize(target)
+	if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+		err = lease.Resize(target)
+	}
+	return err
+}
+
+func (t *NativeJSONTxn) resizeLease(target uint64) error {
+	return resizeNativeLeaseWithReclaim(t.core, t.lease, target)
+}
+
 func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
 	index := 0
 	for &t.bindings[index] != g {
@@ -470,8 +619,18 @@ func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
 	}
 	next := g.stageCharge + n
 	if t.stageLeases[index] == nil {
-		alloc := t.core.NativeAllocator()
+		alloc := reclaimAwareAllocator(t.core, t.core.NativeAllocator())
 		if index < len(t.stageLeaseVals) {
+			if resAlloc, ok := t.core.(nativeExternalResizableValueAllocator); ok {
+				v, err := resAlloc.AcquireExternalResizableValue(next)
+				if err != nil {
+					return err
+				}
+				t.stageLeaseVals[index] = v
+				t.stageLeases[index] = &t.stageLeaseVals[index]
+				g.stageCharge = next
+				return nil
+			}
 			if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
 				v, err := resAlloc.AcquireExternalResizableValue(next)
 				if err != nil {
@@ -488,8 +647,10 @@ func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
 			return err
 		}
 		t.stageLeases[index] = lease
-	} else if err := t.stageLeases[index].Resize(next); err != nil {
-		return err
+	} else {
+		if err := resizeNativeLeaseWithReclaim(t.core, t.stageLeases[index], next); err != nil {
+			return err
+		}
 	}
 	g.stageCharge = next
 	return nil
@@ -648,9 +809,9 @@ func (t *NativeJSONTxn) prepareValidation(g *nativeJSONTxnBinding, doc []byte) e
 	}
 	hadLease := g.validationLease != nil
 	if !hadLease {
-		g.validationLease, err = t.core.NativeAllocator().AdmitNativeBytes(n)
+		g.validationLease, err = reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(n)
 	} else {
-		err = g.validationLease.Resize(g.validationCharge + n)
+		err = resizeNativeLeaseWithReclaim(t.core, g.validationLease, g.validationCharge+n)
 	}
 	if err != nil {
 		return err
@@ -678,7 +839,7 @@ func (t *NativeJSONTxn) prepareValidation(g *nativeJSONTxnBinding, doc []byte) e
 	}
 	if hadLease {
 		// Replacement detached every old arena alias before the original charge shrinks.
-		if err = g.validationLease.Resize(n); err != nil {
+		if err = resizeNativeLeaseWithReclaim(t.core, g.validationLease, n); err != nil {
 			return err
 		}
 	}
@@ -902,7 +1063,7 @@ func (t *NativeJSONTxn) admitMemberCompressionWorkspace(g *nativeJSONTxnBinding,
 	if ws == 0 {
 		return nil, nil
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(ws)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -2319,7 +2480,7 @@ func (t *NativeJSONTxn) appendNativeMember(g *nativeJSONTxnBinding, kind commitl
 		if n > ^uint64(0)-t.charge {
 			return memtable.ErrCOWCapacity
 		}
-		if err := t.lease.Resize(t.charge + n); err != nil {
+		if err := t.resizeLease(t.charge + n); err != nil {
 			return err
 		}
 		t.charge += n

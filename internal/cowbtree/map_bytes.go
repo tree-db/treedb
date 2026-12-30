@@ -51,6 +51,12 @@ const (
 )
 
 func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
+	return searchStringBytesWithSkip(n, key, 0)
+}
+
+// searchStringBytesWithSkip searches n.items for key when callers guarantee that
+// key and every item in n share the first skipHint bytes (skipHint >= 0).
+func searchStringBytesWithSkip[V any](n *mapNode[string, V], key []byte, skipHint int) (int, bool) {
 	items := n.items
 	lo, hi := 0, len(items)
 	if lo >= hi {
@@ -58,7 +64,9 @@ func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 	}
 	if len(key) >= 8 {
 		skip := 0
-		if hi >= minSearchPrefixSkipItems {
+		if skipHint > 0 && len(key) >= skipHint {
+			skip = skipHint
+		} else if hi >= minSearchPrefixSkipItems {
 			first := items[0].key
 			last := items[hi-1].key
 			if len(first) >= 8 && len(last) >= 8 {
@@ -241,6 +249,184 @@ func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 		if c < 0 {
 			lo = mid + 1
 		} else if c > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+// compareStringBytesFast compares s and b lexicographically without calling
+// runtime.cmpbody for short keys or keys differing in an 8-byte word.
+func compareStringBytesFast(s string, b []byte) int {
+	ns, nb := len(s), len(b)
+	n := ns
+	if nb < n {
+		n = nb
+	}
+	i := 0
+	for i+8 <= n {
+		vs := stringPrefix8At(s, i)
+		vb := binary.BigEndian.Uint64(b[i : i+8])
+		if vs != vb {
+			if vs < vb {
+				return -1
+			}
+			return 1
+		}
+		i += 8
+	}
+	for i < n {
+		if s[i] != b[i] {
+			if s[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+		i++
+	}
+	if ns < nb {
+		return -1
+	}
+	if ns > nb {
+		return 1
+	}
+	return 0
+}
+
+// searchStringBytesFrom returns the lower-bound index >= start of key in sorted
+// items using shared-prefix skipping, exponential galloping, and binary search.
+// Callers must guarantee 0 <= start <= len(items). Zero heap allocations.
+func searchStringBytesFrom[V any](items []mapPair[string, V], start int, key []byte) (int, bool) {
+	n := len(items)
+	if start >= n {
+		return n, false
+	}
+	// Fast endpoint shared-prefix skip (same 8-byte block strategy as searchStringBytes).
+	skip := 0
+	if n-start >= minSearchPrefixSkipItems && len(key) >= 8 {
+		first := items[start].key
+		last := items[n-1].key
+		if len(first) >= 8 && len(last) >= 8 {
+			fp0 := stringPrefix8At(first, 0)
+			if fp0 == stringPrefix8At(last, 0) {
+				kp0 := binary.BigEndian.Uint64(key[:8])
+				if kp0 < fp0 {
+					return start, false
+				}
+				if kp0 > fp0 {
+					return n, false
+				}
+				skip = 8
+				for skip < maxSearchPrefixSkip && skip+8 <= len(first) && skip+8 <= len(last) {
+					fp := stringPrefix8At(first, skip)
+					if fp != stringPrefix8At(last, skip) {
+						break
+					}
+					if len(key) < skip+8 {
+						if compareStringBytesFast(first, key) > 0 {
+							return start, false
+						}
+						return n, false
+					}
+					kp := binary.BigEndian.Uint64(key[skip : skip+8])
+					if kp < fp {
+						return start, false
+					}
+					if kp > fp {
+						return n, false
+					}
+					skip += 8
+				}
+			}
+		}
+	}
+	rem := key[skip:]
+	var remP8 uint64
+	var remTail []byte
+	useP8 := len(rem) >= 8
+	if useP8 {
+		remP8 = binary.BigEndian.Uint64(rem[:8])
+		remTail = rem[8:]
+	}
+	cmpAt := func(idx int) int {
+		s := items[idx].key
+		if useP8 && len(s)-skip >= 8 {
+			sp := stringPrefix8At(s, skip)
+			if sp < remP8 {
+				return -1
+			}
+			if sp > remP8 {
+				return 1
+			}
+			if len(s)-skip == 8 && len(remTail) == 0 {
+				return 0
+			}
+			return compareStringBytesFast(s[skip+8:], remTail)
+		}
+		return compareStringBytesFast(s[skip:], rem)
+	}
+	c := cmpAt(start)
+	if c >= 0 {
+		return start, c == 0
+	}
+	lo := start + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cmpAt(lo)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		ch := cmpAt(hi)
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cm := cmpAt(mid)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+// searchStringBytesSlice returns the lower-bound index of key in sorted items.
+func searchStringBytesSlice[V any](items []mapPair[string, V], key []byte) (int, bool) {
+	lo, hi := 0, len(items)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cm := compareStringBytesFast(items[mid].key, key)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
 			hi = mid
 		} else {
 			return mid, true

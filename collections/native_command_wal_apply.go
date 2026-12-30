@@ -242,7 +242,15 @@ func (tx *NativeJSONTxn) stageNativeCommandWALMutation(name string, kind commitl
 // A no-effect accepted command needs its own physical build ledger while sharing
 // the same immutable directory/domain edges. No logical data or schema changes.
 func prepareNativeCommandWALNoop(base *nativeEngineVersion) (*nativeEngineVersion, error) {
-	next, err := newNativeEnginePreparation(base, 0, 0, base.allocator)
+	return prepareNativeCommandWALNoopWithAllocator(base, nil)
+}
+
+func prepareNativeCommandWALNoopWithAllocator(base *nativeEngineVersion, overrideAlloc backenddb.NativeSemanticAllocator) (*nativeEngineVersion, error) {
+	alloc := overrideAlloc
+	if alloc == nil {
+		alloc = base.allocator
+	}
+	next, err := newNativeEnginePreparation(base, 0, 0, alloc)
 	if err != nil {
 		return nil, err
 	}

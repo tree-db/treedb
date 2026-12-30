@@ -23,7 +23,7 @@ const (
 	maxTypedColumnPreparedMetadataBatchGapBytes      = 8 << 10
 	maxTypedColumnPreparedMetadataBatchOverreadBytes = 8 << 10
 	maxTypedColumnPreparedMetadataBatchSpanBytes     = 64 << 10
-	maxTypedColumnPreparedMetadataBatchSections      = 6
+	maxTypedColumnPreparedMetadataBatchSections      = 7
 	maxTypedColumnPreparedRangeCacheEntries          = 8
 	maxTypedColumnPreparedRangeCacheEntryBytes       = maxTypedColumnPreparedMetadataBatchSpanBytes
 )
@@ -608,6 +608,13 @@ func typedColumnPreparedPrefetchMetadataSections(image typedcolumn.ColumnPartIma
 			}
 		}
 	}
+	if contractSection, err := image.LayoutContractSection(); err == nil {
+		if contractSection.Length <= maxTypedColumnPreparedRangeCacheEntryBytes {
+			if err := appendSection(contractSection); err != nil {
+				return err
+			}
+		}
+	}
 	if typedColumnPreparedRequestsIncludeDictionaries(requests) {
 		dictionarySection, err := typedColumnAdapterImageSingleSection(image, typedcolumn.ColumnPartImageSectionDictionaries)
 		if err != nil {
@@ -668,7 +675,7 @@ func typedColumnPreparedReadImageAndDescriptorWithPrefetch(ref ColumnAssetRef, r
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
@@ -1012,11 +1019,13 @@ func buildTypedColumnPreparedColumnState(plan typedColumnPreparedColumnPlan, col
 	if offset != sectionEnd {
 		return nil, diag, fmt.Errorf("collections: typed-column prepared state column %q consumed=%d section=%d", plan.Definition.Name, offset-section.Offset, section.Length)
 	}
-	if partSel, hasPart, err := typedColumnBuildPartRowSelectionFromBlocks(state.BlockPlans); err != nil {
-		return nil, diag, err
-	} else if hasPart {
-		state.PartSelection = partSel
-		state.HasPartSelection = true
+	if plan.Definition.Type != "bool" {
+		if partSel, hasPart, err := typedColumnBuildPartRowSelectionFromBlocks(state.BlockPlans); err != nil {
+			return nil, diag, err
+		} else if hasPart {
+			state.PartSelection = partSel
+			state.HasPartSelection = true
+		}
 	}
 	return state, diag, nil
 }
@@ -1123,7 +1132,7 @@ func typedColumnAttachPreparedSortKey(part *typedColumnPreparedPartState, image 
 	if err != nil {
 		return diag, err
 	}
-	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksSectionPayload(marksRaw)
+	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksImageSection(marksSection, marksRaw)
 	if err != nil {
 		return diag, err
 	}
@@ -1288,13 +1297,20 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 		oldNonEmpty := !block.CandidateSelection.IsEmpty()
 		var newSelection typedcolumn.RowSelection
 		if hasNextPartSel {
-			// ProjectBlock returns owned, non-aliasing slices so stored per-block
-			// selections never alias caller scratch across blocks.
-			projected, err := nextPartSel.ProjectBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
-			if err != nil {
-				return err
+			// Reuse compact candidates directly; project dense sparse candidates
+			// through nextPartSel so fragmented matches exceeding the bitmap
+			// crossover stay stored as a compact bitmap.
+			if block.CandidateSelection.IsAll() && (candidate.Selection.Kind() != typedcolumn.RowSelectionSparse || candidate.Selection.Count() <= (block.Descriptor.RowCount-1)/64) {
+				newSelection = candidate.Selection
+			} else {
+				// ProjectBlock returns owned, non-aliasing slices so stored per-block
+				// selections never alias caller scratch across blocks.
+				projected, err := nextPartSel.ProjectBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
+				if err != nil {
+					return err
+				}
+				newSelection = projected
 			}
-			newSelection = projected
 		} else {
 			newSelection = candidate.Selection
 			if oldNonEmpty && !block.CandidateSelection.IsAll() {
@@ -2488,7 +2504,7 @@ func typedColumnAttachPreparedStats(part *typedColumnPreparedPartState, image ty
 	if err != nil {
 		return err
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw)
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw)
 	if err != nil {
 		return err
 	}

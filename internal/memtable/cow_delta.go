@@ -115,11 +115,11 @@ type cowDeltaEntrySlab131072 struct {
 }
 
 const (
-	cowDeltaEntryFreelistLargeClassStart        = 9                                                                      // class 9 = 8192 entries (~256 KiB) .. class 13 (~4 MiB)
-	cowDeltaEntryFreelistSmallMaxBytes    int64 = 12 << 20                                                               // classes 0..8 (576 B .. 128 KiB)
-	cowDeltaEntryFreelistSmallPerClassMax int64 = 4 << 20                                                                // per-class cap for small/medium tier
-	cowDeltaEntryFreelistLargeMaxBytes    int64 = 20 << 20                                                               // classes 9..13 (256 KiB .. 4 MiB)
-	cowDeltaEntryFreelistLargePerClassMax int64 = 9 << 20                                                                // allows 2x class-13 (4 MiB+8 KiB), 4x class-12 (2 MiB+8 KiB), 8x class-11
+	cowDeltaEntryFreelistLargeClassStart        = 9                                                                       // class 9 = 8192 entries (~256 KiB) .. class 13 (~4 MiB)
+	cowDeltaEntryFreelistSmallMaxBytes    int64 = 12 << 20                                                                // classes 0..8 (576 B .. 128 KiB)
+	cowDeltaEntryFreelistSmallPerClassMax int64 = 4 << 20                                                                 // per-class cap for small/medium tier
+	cowDeltaEntryFreelistLargeMaxBytes    int64 = 20 << 20                                                                // classes 9..13 (256 KiB .. 4 MiB)
+	cowDeltaEntryFreelistLargePerClassMax int64 = 9 << 20                                                                 // allows 2x class-13 (4 MiB+8 KiB), 4x class-12 (2 MiB+8 KiB), 8x class-11
 	cowDeltaEntryFreelistGlobalMaxBytes   int64 = cowDeltaEntryFreelistSmallMaxBytes + cowDeltaEntryFreelistLargeMaxBytes // 32 MiB
 )
 
@@ -647,6 +647,522 @@ func cowDeltaFindSkip(delta []cowDeltaEntry, key []byte, skip int) (int, bool) {
 	return lo, false
 }
 
+// cowDeltaAdvanceFindSkip advances startIdx in sorted delta to the lower-bound
+// index >= key using exponential galloping search followed by binary search.
+// When skip > 0 && len(key) >= skip, callers must guarantee that key and every
+// delta[i].key share the same skip-byte prefix (for example after confirming
+// minKey <= key <= maxKey with skip <= lcp(minKey, maxKey)). Zero allocations.
+func cowDeltaAdvanceFindSkip(delta []cowDeltaEntry, startIdx int, key []byte, skip int) (int, bool) {
+	n := len(delta)
+	if startIdx >= n {
+		return n, false
+	}
+	if skip <= 0 || len(key) < skip {
+		return cowDeltaAdvanceFindNoSkip(delta, startIdx, key)
+	}
+	rem := key[skip:]
+	if len(rem) >= 8 {
+		return cowDeltaAdvanceFindSkip8(delta, startIdx, skip, rem)
+	}
+	if len(rem) >= 4 && bytesToStringZeroCopy {
+		return cowDeltaAdvanceFindSkip4(delta, startIdx, skip, rem)
+	}
+	return cowDeltaAdvanceFindSkipTail(delta, startIdx, skip, rem)
+}
+
+// cowCompareShortTail compares short byte strings inline without calling
+// runtime.cmpbody. Fast-paths exact 0..3 byte lengths.
+func cowCompareShortTail(a string, b []byte) int {
+	na, nb := len(a), len(b)
+	if na == nb {
+		switch na {
+		case 0:
+			return 0
+		case 1:
+			if a[0] < b[0] {
+				return -1
+			}
+			if a[0] > b[0] {
+				return 1
+			}
+			return 0
+		case 2:
+			va := uint16(a[0])<<8 | uint16(a[1])
+			vb := uint16(b[0])<<8 | uint16(b[1])
+			if va < vb {
+				return -1
+			}
+			if va > vb {
+				return 1
+			}
+			return 0
+		case 3:
+			va := uint32(a[0])<<16 | uint32(a[1])<<8 | uint32(a[2])
+			vb := uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+			if va < vb {
+				return -1
+			}
+			if va > vb {
+				return 1
+			}
+			return 0
+		}
+	}
+	n := na
+	if nb < n {
+		n = nb
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
+	return 0
+}
+
+// cowKeyCompareFast compares s and b lexicographically using 8-byte big-endian
+// word compares (when zero-copy views are enabled) and inline short-tail checks,
+// avoiding runtime.cmpbody call overhead.
+func cowKeyCompareFast(s string, b []byte) int {
+	if !bytesToStringZeroCopy {
+		return cowKeyCompare(s, b)
+	}
+	ns, nb := len(s), len(b)
+	n := ns
+	if nb < n {
+		n = nb
+	}
+	i := 0
+	for i+8 <= n {
+		vs := cowKeyPrefix8At(s, i)
+		vb := binary.BigEndian.Uint64(b[i : i+8])
+		if vs != vb {
+			if vs < vb {
+				return -1
+			}
+			return 1
+		}
+		i += 8
+	}
+	for i < n {
+		if s[i] != b[i] {
+			if s[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+		i++
+	}
+	if ns < nb {
+		return -1
+	}
+	if ns > nb {
+		return 1
+	}
+	return 0
+}
+
+// cowBytesCompareFast compares two byte slices lexicographically using 8-byte
+// big-endian word compares, avoiding runtime.cmpbody call overhead on short keys.
+func cowBytesCompareFast(a, b []byte) int {
+	na, nb := len(a), len(b)
+	n := na
+	if nb < n {
+		n = nb
+	}
+	i := 0
+	for i+8 <= n {
+		va := binary.BigEndian.Uint64(a[i : i+8])
+		vb := binary.BigEndian.Uint64(b[i : i+8])
+		if va != vb {
+			if va < vb {
+				return -1
+			}
+			return 1
+		}
+		i += 8
+	}
+	for i < n {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+		i++
+	}
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
+	return 0
+}
+
+func cowDeltaAdvanceFindNoSkip(delta []cowDeltaEntry, startIdx int, key []byte) (int, bool) {
+	n := len(delta)
+	c := cowKeyCompareFast(delta[startIdx].key, key)
+	if c >= 0 {
+		return startIdx, c == 0
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cowKeyCompareFast(delta[lo].key, key)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		ch := cowKeyCompareFast(delta[hi].key, key)
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cm := cowKeyCompareFast(delta[mid].key, key)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+func cowDeltaCmpSkip8(k string, skip int, rem []byte, remP8 uint64, remTail []byte) int {
+	if len(k)-skip >= 8 {
+		ep8 := cowKeyPrefix8At(k, skip)
+		if ep8 < remP8 {
+			return -1
+		}
+		if ep8 > remP8 {
+			return 1
+		}
+		if len(remTail) == 0 {
+			if len(k)-skip == 8 {
+				return 0
+			}
+			return 1
+		}
+		return cowKeyCompareFast(k[skip+8:], remTail)
+	}
+	return cowKeyCompareFast(k[skip:], rem)
+}
+
+func cowDeltaAdvanceFindSkip8(delta []cowDeltaEntry, startIdx, skip int, rem []byte) (int, bool) {
+	n := len(delta)
+	remP8 := binary.BigEndian.Uint64(rem[:8])
+	remTail := rem[8:]
+	c := cowDeltaCmpSkip8(delta[startIdx].key, skip, rem, remP8, remTail)
+	if c >= 0 {
+		return startIdx, c == 0
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cowDeltaCmpSkip8(delta[lo].key, skip, rem, remP8, remTail)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		ch := cowDeltaCmpSkip8(delta[hi].key, skip, rem, remP8, remTail)
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cm := cowDeltaCmpSkip8(delta[mid].key, skip, rem, remP8, remTail)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+func cowDeltaCmpSkip4(k string, skip int, rem []byte, remP4 uint32, remTail []byte) int {
+	if len(k)-skip >= 4 {
+		ep4 := binary.BigEndian.Uint32(stringToBytesNoCopy(k[skip : skip+4]))
+		if ep4 < remP4 {
+			return -1
+		}
+		if ep4 > remP4 {
+			return 1
+		}
+		if len(remTail) == 0 {
+			if len(k)-skip == 4 {
+				return 0
+			}
+			return 1
+		}
+		return cowCompareShortTail(k[skip+4:], remTail)
+	}
+	return cowCompareShortTail(k[skip:], rem)
+}
+
+func cowDeltaAdvanceFindSkip4(delta []cowDeltaEntry, startIdx, skip int, rem []byte) (int, bool) {
+	n := len(delta)
+	remP4 := binary.BigEndian.Uint32(rem[:4])
+	remTail := rem[4:]
+	c := cowDeltaCmpSkip4(delta[startIdx].key, skip, rem, remP4, remTail)
+	if c >= 0 {
+		return startIdx, c == 0
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cowDeltaCmpSkip4(delta[lo].key, skip, rem, remP4, remTail)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		ch := cowDeltaCmpSkip4(delta[hi].key, skip, rem, remP4, remTail)
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cm := cowDeltaCmpSkip4(delta[mid].key, skip, rem, remP4, remTail)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+func cowDeltaAdvanceFindSkipTail(delta []cowDeltaEntry, startIdx, skip int, rem []byte) (int, bool) {
+	n := len(delta)
+	// Fast specialized path for 2-byte suffixes (e.g. 64-bit big-endian IDs
+	// sharing 22 bytes of prefix), with zero closure or runtime.cmpbody overhead.
+	if len(rem) == 2 {
+		target := uint16(rem[0])<<8 | uint16(rem[1])
+		ks := delta[startIdx].key[skip:]
+		var c int
+		if len(ks) == 2 {
+			v := uint16(ks[0])<<8 | uint16(ks[1])
+			if v < target {
+				c = -1
+			} else if v > target {
+				c = 1
+			}
+		} else {
+			c = cowCompareShortTail(ks, rem)
+		}
+		if c >= 0 {
+			return startIdx, c == 0
+		}
+		lo := startIdx + 1
+		if lo >= n {
+			return n, false
+		}
+		ks = delta[lo].key[skip:]
+		c = 0
+		if len(ks) == 2 {
+			v := uint16(ks[0])<<8 | uint16(ks[1])
+			if v < target {
+				c = -1
+			} else if v > target {
+				c = 1
+			}
+		} else {
+			c = cowCompareShortTail(ks, rem)
+		}
+		if c >= 0 {
+			return lo, c == 0
+		}
+		lo++
+		step := 1
+		hi := lo
+		for hi < n {
+			ks = delta[hi].key[skip:]
+			ch := 0
+			if len(ks) == 2 {
+				v := uint16(ks[0])<<8 | uint16(ks[1])
+				if v < target {
+					ch = -1
+				} else if v > target {
+					ch = 1
+				}
+			} else {
+				ch = cowCompareShortTail(ks, rem)
+			}
+			if ch >= 0 {
+				if ch == 0 {
+					return hi, true
+				}
+				if hi == lo {
+					return lo, false
+				}
+				break
+			}
+			lo = hi + 1
+			if lo >= n {
+				return n, false
+			}
+			if step >= (n-lo)>>1 {
+				hi = n
+				break
+			}
+			step <<= 1
+			hi = lo + step
+		}
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			ks = delta[mid].key[skip:]
+			cm := 0
+			if len(ks) == 2 {
+				v := uint16(ks[0])<<8 | uint16(ks[1])
+				if v < target {
+					cm = -1
+				} else if v > target {
+					cm = 1
+				}
+			} else {
+				cm = cowCompareShortTail(ks, rem)
+			}
+			if cm < 0 {
+				lo = mid + 1
+			} else if cm > 0 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+		}
+		return lo, false
+	}
+	c := cowCompareShortTail(delta[startIdx].key[skip:], rem)
+	if c >= 0 {
+		return startIdx, c == 0
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cowCompareShortTail(delta[lo].key[skip:], rem)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		ch := cowCompareShortTail(delta[hi].key[skip:], rem)
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cm := cowCompareShortTail(delta[mid].key[skip:], rem)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
 // cowDeltaFind returns the index of key in sorted delta if found, or its sorted
 // insertion position if absent. Uses cowKeyCompare for zero-alloc treedb_safe.
 func cowDeltaFind(delta []cowDeltaEntry, key []byte) (int, bool) {
@@ -798,6 +1314,85 @@ func (l1 *cowDeltaL1) get(key []byte) (cowDeltaEntry, bool) {
 		return entries[idx], true
 	}
 	return cowDeltaEntry{}, false
+}
+
+// advanceGet finds key in l1 starting from (chunkIdx, entryIdx), galloping
+// forward across chunks and within the target chunk using l1.sharedPrefix().
+// Callers must guarantee key >= previous query key (or pass 0, 0).
+func (l1 *cowDeltaL1) advanceGet(chunkIdx, entryIdx int, key []byte) (entry cowDeltaEntry, nextChunk, nextEntry int, exhausted, found bool) {
+	if l1 == nil || len(l1.chunks) == 0 {
+		return cowDeltaEntry{}, 0, 0, true, false
+	}
+	if cowKeyCompare(l1.maxKey, key) < 0 {
+		return cowDeltaEntry{}, len(l1.chunks), 0, true, false
+	}
+	chunks := l1.chunks
+	if chunkIdx >= len(chunks) {
+		return cowDeltaEntry{}, len(chunks), 0, true, false
+	}
+	// Once key >= chunks[0].minKey and key <= l1.maxKey, every chunk key and
+	// entry key shares l1.sharedPrefix() bytes with key.
+	if cowKeyCompare(chunks[0].minKey, key) > 0 {
+		return cowDeltaEntry{}, chunkIdx, entryIdx, false, false
+	}
+	skip := int(l1.sharedPrefix())
+	var rem []byte
+	if skip > 0 && len(key) >= skip {
+		rem = key[skip:]
+	} else {
+		skip = 0
+		rem = key
+	}
+	if cowCompareShortTail(chunks[chunkIdx].minKey[skip:], rem) > 0 {
+		return cowDeltaEntry{}, chunkIdx, entryIdx, false, false
+	}
+	ci := chunkIdx
+	if ci+1 < len(chunks) && cowCompareShortTail(chunks[ci+1].minKey[skip:], rem) <= 0 {
+		lo := ci + 1
+		n := len(chunks)
+		step := 1
+		hi := lo + step
+		for hi < n && cowCompareShortTail(chunks[hi].minKey[skip:], rem) <= 0 {
+			lo = hi + 1
+			if lo >= n {
+				hi = n
+				break
+			}
+			if step >= (n-lo)>>1 {
+				hi = n
+				break
+			}
+			step <<= 1
+			hi = lo + step
+		}
+		if hi > n {
+			hi = n
+		}
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if cowCompareShortTail(chunks[mid].minKey[skip:], rem) <= 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		ci = lo - 1
+	}
+	if ci != chunkIdx {
+		entryIdx = 0
+	}
+	entries := chunks[ci].entries
+	idx, ok := cowDeltaAdvanceFindSkip(entries, entryIdx, key, skip)
+	if ok {
+		return entries[idx], ci, idx, false, true
+	}
+	if idx >= len(entries) {
+		if ci+1 < len(chunks) {
+			return cowDeltaEntry{}, ci + 1, 0, false, false
+		}
+		return cowDeltaEntry{}, len(chunks), 0, true, false
+	}
+	return cowDeltaEntry{}, ci, idx, false, false
 }
 
 func (l1 *cowDeltaL1) hasKey(key []byte) bool {

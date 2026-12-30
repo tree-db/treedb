@@ -170,13 +170,19 @@ func MirrorSnapshot(ctx context.Context, src, dst Backend, prefix string, opts M
 
 				needCopy := true
 				var dstETag string
+				// Keep destination existence checks, content verification, and
+				// post-Put ETag lookups strictly on primary so MirrorSnapshot
+				// never skips copying an object missing on dst.primary because
+				// it existed on a failover mirror, and never records a mirror's
+				// ETag in dst.primary's manifest.
+				dstCtx := withPrimaryOnlyReads(workCtx)
 
-				meta, statErr := dst.Stat(workCtx, item.fullKey)
+				meta, statErr := dst.Stat(dstCtx, item.fullKey)
 				if statErr == nil && meta.Size == item.expectedBytes {
 					needCopy = false
 					dstETag = meta.ETag
 					if opts.VerifyDestination {
-						dstData, getErr := dst.Get(workCtx, item.fullKey)
+						dstData, getErr := dst.Get(dstCtx, item.fullKey)
 						if getErr != nil {
 							if errors.Is(getErr, ErrNotFound) {
 								needCopy = true
@@ -222,7 +228,7 @@ func MirrorSnapshot(ctx context.Context, src, dst Backend, prefix string, opts M
 					setErr(fmt.Errorf("objstore: mirror put dst %q: %w", item.fullKey, err))
 					return
 				}
-				if postMeta, postErr := dst.Stat(workCtx, item.fullKey); postErr == nil {
+				if postMeta, postErr := dst.Stat(dstCtx, item.fullKey); postErr == nil {
 					if opts.VerifyDestination && postMeta.Size != item.expectedBytes {
 						setErr(fmt.Errorf("objstore: mirror post-put dst size mismatch for %q: got %d want %d", item.fullKey, postMeta.Size, item.expectedBytes))
 						return

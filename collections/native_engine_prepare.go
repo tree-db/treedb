@@ -88,8 +88,8 @@ func newNativeEnginePreparation(base *nativeEngineVersion, collectionCount, doma
 	e := &holder.version
 	p := &holder.prep
 	e.nextIncarnation = base.nextIncarnation
-	e.allocator = base.allocator
-	e.maintenance = base.maintenance
+	e.allocator = rawNativeSemanticAllocator(base.allocator)
+	e.maintenance = rawNativeSemanticAllocator(base.maintenance)
 	e.noPendingTyped = base.noPendingTyped
 	refund := &nativeEngineRefund{}
 	if useVal {

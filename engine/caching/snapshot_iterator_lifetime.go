@@ -58,7 +58,7 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 	var lease *memtable.COWExternalLease
 	if s.cowCache != nil {
 		var err error
-		lease, err = s.cowCache.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(snapshotBoundIterator{}))))
+		lease, err = s.cowCache.acquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(snapshotBoundIterator{}))))
 		if err != nil {
 			return nil, err
 		}

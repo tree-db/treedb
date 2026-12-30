@@ -9,6 +9,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
@@ -548,6 +549,7 @@ func (tdb *DB) unlockPublicCommandWALNativeWaveGates() {
 func (tdb *DB) registerPublicCommandWALNativeWave(
 	comps []*nativePublicCommandWALCompletion,
 	members []backenddb.NativeCommandWALWaveMember,
+	acquireGuard func() (*backenddb.CommandWALStagingGuardV1, error),
 ) (assignedCount int, unlock func(), err error) {
 	cancelRemainingSpares := func() error {
 		var cerr error
@@ -662,6 +664,197 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 			reservedBarrier = rootpublication.AcceptedTicket{}
 		}
 	}()
+
+	useVectored := acquireGuard != nil && len(members) >= 2 && members[0].Intent != nil && members[0].SharesGuard
+	if useVectored {
+		durableHomogeneous := comps[0].durable
+		for i := 1; i < len(members); i++ {
+			if members[i].Intent == nil || !members[i].SharesGuard || comps[i].durable != durableHomogeneous {
+				useVectored = false
+				break
+			}
+		}
+	}
+	if useVectored {
+		sharedGuard, acqErr := acquireGuard()
+		if acqErr != nil {
+			returned = true
+			return 0, unlockFn, acqErr
+		}
+		if guardErr := sharedGuard.ValidateDBV1(tdb.backend); guardErr != nil {
+			returned = true
+			return 0, unlockFn, guardErr
+		}
+		var stackIntents [32]*backenddb.CommandWALIntent
+		var intents []*backenddb.CommandWALIntent
+		if len(members) <= len(stackIntents) {
+			intents = stackIntents[:len(members)]
+		} else {
+			intents = make([]*backenddb.CommandWALIntent, len(members))
+		}
+		for i := range members {
+			intents[i] = members[i].Intent
+		}
+		// registerPublicCommandWALNativeWave executes on the public DB bridge, so
+		// hasBridge is always true (matching cow_native_semantic.go:1097); passing
+		// anyDurable here would falsely force ErrCommandWaveFallback on every
+		// all-relaxed wave.
+		lsnRange, waveAssigned, waveErr := sharedGuard.AppendNativeWaveParticipants(intents, true, false)
+		pendingRangeRecorded := false
+		recordPendingRange := func(firstLSN, lastLSN uint64) {
+			if pendingRangeRecorded {
+				return
+			}
+			pendingRangeRecorded = true
+			tdb.recordPublicCommandWALPendingLSNRange(firstLSN, lastLSN)
+		}
+		if waveAssigned > 0 && lsnRange.First != 0 {
+			defer func() {
+				if returned {
+					return
+				}
+				// RecordAssigned panicked (or exited via runtime.Goexit) after WAL
+				// LSNs were already assigned: fail closed while public gates are
+				// still held, without re-entering RecordAssigned or swallowing panic.
+				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
+				recordPendingRange(lsnRange.First, lastAssigned)
+				for i := 0; i < waveAssigned && i < len(members); i++ {
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+				}
+				for i := range comps {
+					comps[i].withdrawIntent()
+				}
+				poisonGroup(backenddb.ErrCommandWALRejected)
+				_ = cancelRemainingSpares()
+			}()
+		}
+		if errors.Is(waveErr, commitlog.ErrCommandWaveFallback) && waveAssigned == 0 {
+			// Pre-LSN fallback (cipher, segment boundary, compression, external
+			// deps, mixed hooks, or pool): drop into the sequential AppendFrame
+			// loop below with every caller-supplied Spare ticket intact.
+		} else if waveErr != nil {
+			if waveAssigned > 0 && lsnRange.First != 0 {
+				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
+				recordPendingRange(lsnRange.First, lastAssigned)
+				for i := 0; i < waveAssigned && i < len(members); i++ {
+					lsn := lsnRange.First + uint64(i)
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsn
+					if fn := members[i].RecordAssigned; fn != nil {
+						if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, waveErr); rerr != nil {
+							waveErr = errors.Join(waveErr, rerr)
+						}
+					}
+				}
+				for i := range comps {
+					comps[i].withdrawIntent()
+				}
+				poisonGroup(waveErr)
+				waveErr = errors.Join(waveErr, cancelRemainingSpares())
+			}
+			returned = true
+			return waveAssigned, unlockFn, waveErr
+		} else if waveAssigned != len(members) || lsnRange.First == 0 || lsnRange.Last != lsnRange.First+uint64(len(members))-1 {
+			failErr := backenddb.ErrCommandWALRejected
+			if waveAssigned > 0 && lsnRange.First != 0 {
+				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
+				recordPendingRange(lsnRange.First, lastAssigned)
+				for i := 0; i < waveAssigned && i < len(members); i++ {
+					lsn := lsnRange.First + uint64(i)
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsn
+					if fn := members[i].RecordAssigned; fn != nil {
+						if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, failErr); rerr != nil {
+							failErr = errors.Join(failErr, rerr)
+						}
+					}
+				}
+				for i := range comps {
+					comps[i].withdrawIntent()
+				}
+				poisonGroup(failErr)
+				failErr = errors.Join(failErr, cancelRemainingSpares())
+			}
+			returned = true
+			return waveAssigned, unlockFn, failErr
+		} else {
+			recordPendingRange(lsnRange.First, lsnRange.Last)
+			var recordErr error
+			for i := range members {
+				if fn := members[i].RecordAssigned; fn != nil {
+					lsn := lsnRange.First + uint64(i)
+					if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, nil); rerr != nil {
+						recordErr = errors.Join(recordErr, rerr)
+					}
+				}
+			}
+			if recordErr != nil {
+				for i := range members {
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+					mc.withdrawIntent()
+				}
+				poisonGroup(recordErr)
+				recordErr = errors.Join(recordErr, cancelRemainingSpares())
+				returned = true
+				return len(members), unlockFn, recordErr
+			}
+			var waveBarrier rootpublication.AcceptedTicket
+			if needsBarrier {
+				if barrierMemberIdx >= 0 {
+					waveBarrier = members[barrierMemberIdx].Spare
+				} else if reservedBarrier.Valid() {
+					waveBarrier = reservedBarrier
+				}
+			}
+			firstTicket, firstLeader, regErr := group.registerCollectedWave(comps, true, waveBarrier)
+			if regErr != nil {
+				for i := range members {
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+					mc.withdrawIntent()
+				}
+				poisonGroup(regErr)
+				regErr = errors.Join(regErr, cancelRemainingSpares())
+				returned = true
+				return len(members), unlockFn, regErr
+			}
+			if waveBarrier.Valid() {
+				if barrierMemberIdx >= 0 {
+					members[barrierMemberIdx].Spare = rootpublication.AcceptedTicket{}
+				} else {
+					reservedBarrier = rootpublication.AcceptedTicket{}
+				}
+			}
+			for i := range members {
+				mc := comps[i]
+				mc.registered = true
+				mc.registration = publicCommandWALRegistration{
+					publicCommandWALPublication: publicCommandWALPublication{ticket: firstTicket + uint64(i)},
+					assignedLSN:                 lsnRange.First + uint64(i),
+					leader:                      i == 0 && firstLeader,
+					awaiting:                    true,
+					observeWait:                 true,
+					durable:                     mc.durable,
+					alreadyInstalled:            true,
+				}
+				mc.withdrawIntent()
+			}
+			if cancelErr := cancelRemainingSpares(); cancelErr != nil {
+				poisonGroup(cancelErr)
+				returned = true
+				return len(members), unlockFn, cancelErr
+			}
+			returned = true
+			return len(members), unlockFn, nil
+		}
+	}
 
 	barrierConsumed := false
 	for i := range members {
@@ -887,6 +1080,103 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 		group.triggerLocked(&group.triggerBytes)
 	}
 	return ticket, leader, nil
+}
+
+// registerCollectedWave allocates contiguous tickets for all members of a
+// vectored native wave under ONE group.mu.Lock() acquisition, adopting at most
+// one pre-reserved barrier spare into group.pendingBarrier.
+func (group *publicCommandWALGroupCommit) registerCollectedWave(
+	comps []*nativePublicCommandWALCompletion,
+	alreadyInstalled bool,
+	barrier rootpublication.AcceptedTicket,
+) (firstTicket uint64, firstLeader bool, err error) {
+	if group == nil || len(comps) == 0 {
+		return 0, false, ErrClosed
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	group.initLocked()
+	if group.terminalErr != nil {
+		return 0, false, group.terminalErr
+	}
+	limit := publicCommandWALFastRelaxedAppendedTicket - 1
+	if group.nextTicket >= limit || uint64(len(comps)) > limit-group.nextTicket {
+		group.setTerminalErrLocked(fmt.Errorf("treedb: command wal publication ticket space exhausted"))
+		return 0, false, group.terminalErr
+	}
+	firstTicket = group.nextTicket + 1
+	lastTicket := group.nextTicket + uint64(len(comps))
+	group.nextTicket = lastTicket
+	group.nextTicketAtomic.Store(lastTicket)
+	if !alreadyInstalled {
+		group.serializedHighWater = lastTicket
+	}
+	anyDurable := false
+	durableCount := 0
+	totalBytes := 0
+	bulkCohort := false
+	bulkActive := group.bulkDurableIntents.Load() > 0
+	for _, mc := range comps {
+		b := mc.bytes
+		if b < 0 {
+			b = 0
+		}
+		totalBytes += b
+		if mc.durable {
+			anyDurable = true
+			durableCount++
+			if bulkActive && b >= defaultPublicCommandWALGroupBulkCohortMinBytes {
+				bulkCohort = true
+			}
+		}
+	}
+	if !anyDurable && !group.leaderActive && group.pendingCount == 0 {
+		group.bypassRelaxedNoGroup.Add(uint64(len(comps)))
+		group.setCompletedTicketLocked(lastTicket)
+		if alreadyInstalled && group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && group.publishTicket == firstTicket {
+			group.setPublishTicketLocked(lastTicket + 1)
+		}
+		group.cond.Broadcast()
+		return firstTicket, false, nil
+	}
+	group.initWakeLocked()
+	var now time.Time
+	if group.pendingCount == 0 {
+		now = time.Now()
+		group.pendingFirstTicket = firstTicket
+		group.pendingDeadline = now.Add(group.arrivalDelayLocked())
+		group.pendingQueuedBehindLeader = group.leaderActive
+	}
+	firstLeader = comps[0].durable && !group.leaderActive && group.pendingCount == 0
+	followers := uint64(len(comps))
+	if firstLeader {
+		followers--
+	}
+	if followers > 0 {
+		group.followers.Add(followers)
+	}
+	group.pendingCount += len(comps)
+	if durableCount > 0 {
+		group.pendingCommits += durableCount
+		if now.IsZero() {
+			now = time.Now()
+		}
+		group.pendingLastJoin = now
+		if bulkCohort {
+			group.pendingBulkCohort = true
+		}
+		if barrier.Valid() {
+			group.pendingBarrier = barrier
+		}
+	}
+	group.pendingBytes += totalBytes
+	switch {
+	case group.pendingCount >= group.maxCommits:
+		group.triggerLocked(&group.triggerCommits)
+	case group.pendingBytes >= group.maxBytes:
+		group.triggerLocked(&group.triggerBytes)
+	}
+	return firstTicket, firstLeader, nil
 }
 
 func (group *publicCommandWALGroupCommit) allocateTicketLocked() (uint64, error) {

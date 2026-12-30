@@ -176,6 +176,7 @@ func (b *Batch) cowGenerationRolloverWithPreflight(allowPressureRollover bool, p
 			rotate = true
 		}
 	}
+	reclaimGen := c.reclaimGen()
 	limits, stats := c.budget.Limits(), c.budget.Stats()
 	if stats.Sources > limits.MaxSources || successors > limits.MaxSources-stats.Sources ||
 		stats.Generations > limits.MaxGenerations || successors > limits.MaxGenerations-stats.Generations {
@@ -184,21 +185,30 @@ func (b *Batch) cowGenerationRolloverWithPreflight(allowPressureRollover bool, p
 	// This aggregate is conservative; canonical preparation remains the final
 	// admission authority. A real promised rollover can change its writer basis,
 	// but does not refund source/generation slots or caller-held reservations.
-	inFlightPressure := stats.ReservedBytes > limits.MaxInFlightBytes || total > limits.MaxInFlightBytes-stats.ReservedBytes
-	// Match retirementFitsLocked's History+Reserved+Deferred arithmetic without
-	// overflowing. Producer resource identities are not known yet; their exact
-	// admission remains with the original canonical prepare, never this trigger.
-	remaining := limits.MaxRetiredBytes
-	for _, n := range [...]uint64{stats.HistoryBytes, stats.ReservedBytes, stats.DeferredBytes, total} {
-		if n > remaining {
-			return nil, true, false, nil
+	computeBytePressure := func(st memtable.COWStats) (inFlight, retired, totalOver bool) {
+		inFlight = st.ReservedBytes > limits.MaxInFlightBytes || total > limits.MaxInFlightBytes-st.ReservedBytes
+		// Match retirementFitsLocked's History+Reserved+Deferred arithmetic without
+		// overflowing. Producer resource identities are not known yet; their exact
+		// admission remains with the original canonical prepare, never this trigger.
+		remaining := limits.MaxRetiredBytes
+		for _, n := range [...]uint64{st.HistoryBytes, st.ReservedBytes, st.DeferredBytes, total} {
+			if n > remaining {
+				retired = true
+				break
+			}
+			remaining -= n
 		}
-		remaining -= n
+		totalOver = st.TotalBytes > limits.MaxTotalBytes || total > limits.MaxTotalBytes-st.TotalBytes
+		return inFlight, retired, totalOver
 	}
-	if stats.TotalBytes > limits.MaxTotalBytes || total > limits.MaxTotalBytes-stats.TotalBytes {
+	inFlightPressure, retiredPressure, totalPressure := computeBytePressure(stats)
+	requiredRollover := rotate || b.db.mutableBytes.Load() > b.db.mutableFlushThreshold()
+	if !requiredRollover && (inFlightPressure || retiredPressure || totalPressure) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+		inFlightPressure, retiredPressure, totalPressure = computeBytePressure(c.budget.Stats())
+	}
+	if retiredPressure || totalPressure {
 		return nil, true, false, nil
 	}
-	requiredRollover := rotate || b.db.mutableBytes.Load() > b.db.mutableFlushThreshold()
 	pressureRollover = !requiredRollover && inFlightPressure && allowPressureRollover && usefulPressureRollover
 	if !requiredRollover && !pressureRollover {
 		return nil, inFlightPressure, false, nil

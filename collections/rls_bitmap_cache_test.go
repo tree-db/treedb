@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/internal/ordinalset"
 )
@@ -93,6 +94,47 @@ func TestRLSBitmapCache_DomainSeparationAndPolicyInvalidation(t *testing.T) {
 	cache.Purge()
 	if cache.Len() != 0 || cache.Bytes() != 0 {
 		t.Fatalf("Purge left len=%d bytes=%d", cache.Len(), cache.Bytes())
+	}
+	if cache.entries != nil || cache.order != nil || cache.orderHead != 0 {
+		t.Fatalf("Purge must nil entries/order and reset orderHead: entriesNil=%v orderNil=%v head=%d",
+			cache.entries == nil, cache.order == nil, cache.orderHead)
+	}
+	if cache.PolicyGeneration("docs") != 1 {
+		t.Fatalf("Purge must preserve policyEpochs: got %d want 1", cache.PolicyGeneration("docs"))
+	}
+
+	// Emptying via InvalidateCollection also nils entries/order while preserving policyEpochs.
+	otherKey.policyGeneration = cache.PolicyGeneration("other")
+	if !cache.PutText(otherKey, textSet) {
+		t.Fatal("PutText otherKey failed")
+	}
+	cache.InvalidateCollection("other")
+	if cache.entries != nil || cache.order != nil || cache.orderHead != 0 {
+		t.Fatalf("emptying InvalidateCollection must nil entries/order: entriesNil=%v orderNil=%v head=%d",
+			cache.entries == nil, cache.order == nil, cache.orderHead)
+	}
+	if cache.PolicyGeneration("other") != 1 {
+		t.Fatalf("InvalidateCollection epoch mismatch: got %d want 1", cache.PolicyGeneration("other"))
+	}
+
+	// Byte accounting includes both external rlsCacheKey copies (map key + FIFO order slot).
+	wantTextBytes := uint64(unsafe.Sizeof(rlsCachedEntry{})) +
+		2*uint64(unsafe.Sizeof(rlsCacheKey{})) +
+		uint64(len(tKey.collectionName)+len(tKey.indexName)+len(tKey.tenantID)) +
+		rlsOrdinalSetBytes(textSet)
+	if got := rlsTextEntryBytes(tKey, textSet); got != wantTextBytes {
+		t.Fatalf("rlsTextEntryBytes=%d want %d", got, wantTextBytes)
+	}
+	wantVecBytes := uint64(unsafe.Sizeof(rlsCachedEntry{})) +
+		2*uint64(unsafe.Sizeof(rlsCacheKey{})) +
+		uint64(len(vKey.collectionName)+len(vKey.indexName)+len(vKey.tenantID)) +
+		rlsOrdinalSetBytes(vecSet)
+	vKey.policyGeneration = cache.PolicyGeneration("docs")
+	if !cache.PutVector(vKey, rlsVectorBitmapEntry{basePackRows: vecSet}) {
+		t.Fatal("PutVector check failed")
+	}
+	if got := cache.Bytes(); got != wantVecBytes {
+		t.Fatalf("vector cached bytes=%d want %d", got, wantVecBytes)
 	}
 }
 

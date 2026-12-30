@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"math"
 	"time"
 	"unsafe"
@@ -160,7 +161,7 @@ func (db *DB) AcquireCOWAllocation(bytes uint64) (*memtable.COWExternalLease, er
 	if db == nil || db.cow == nil {
 		return nil, ErrCOWUnsupported
 	}
-	return db.cow.budget.AcquireExternal(bytes)
+	return db.cow.acquireExternal(bytes)
 }
 
 // The immutable constructor reservation is derivable without keeping a second
@@ -243,7 +244,7 @@ func (db *DB) newCOWBatch(hint int) *Batch {
 			return b
 		}
 	}
-	lease, err := db.cow.budget.AcquireExternal(charge)
+	lease, err := db.cow.acquireExternal(charge)
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -285,7 +286,7 @@ func (db *DB) newCOWBatchAdaptive() *Batch {
 			return b
 		}
 	}
-	lease, err := db.cow.budget.AcquireExternal(charge)
+	lease, err := db.cow.acquireExternal(charge)
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -316,7 +317,7 @@ func (db *DB) newCOWBatchAdaptive() *Batch {
 func (db *DB) newCOWBatchDeferred() *Batch {
 	guardReserved := db.externalCommandWAL && db.cow.txnOwner != nil
 	charge := cowBatchBaseBytes(guardReserved)
-	lease, err := db.cow.budget.AcquireExternal(charge)
+	lease, err := db.cow.acquireExternal(charge)
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -338,7 +339,7 @@ func (db *DB) newCOWBatchDeferred() *Batch {
 func (db *DB) initCOWBatchDeferredInto(owner *cowBatchOwner) *Batch {
 	guardReserved := db.externalCommandWAL && db.cow.txnOwner != nil
 	charge := cowBatchBaseBytes(guardReserved)
-	lease, err := db.cow.budget.AcquireExternalResizableValue(charge)
+	lease, err := db.cow.acquireExternalResizableValue(charge)
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -370,8 +371,17 @@ func (b *Batch) cowAdmitStorage(bytes uint64) error {
 	if storageBytes > ^uint64(0)-baseBytes {
 		return memtable.ErrCOWCapacity
 	}
+	var reclaimGen uint64
+	if b.db != nil && b.db.cow != nil {
+		reclaimGen = b.db.cow.reclaimGen()
+	}
 	if err := b.cowState.lease.Resize(baseBytes + storageBytes); err != nil {
-		return err
+		if !errors.Is(err, memtable.ErrCOWCapacity) || b.db == nil || b.db.cow == nil || !b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
+			return err
+		}
+		if retryErr := b.cowState.lease.Resize(baseBytes + storageBytes); retryErr != nil {
+			return retryErr
+		}
 	}
 	b.cowState.storageBytes = storageBytes
 	return nil

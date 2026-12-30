@@ -35,7 +35,15 @@ const (
 	pendingAppendBatchMaxPayload     = defaultBufferSize - segmentHeaderSize
 	fixedWALBufioSize                = 4096
 	initialStreamBufioSize           = 64 << 10
+	maxWritevIOVec                   = 1024
 )
+
+// ErrCommandWaveFallback is returned pre-LSN (AssignedCount == 0) when a
+// vectored multi-frame wave append cannot run on the fast path (for example:
+// encryption enabled, extension sections present, segment rotation boundary,
+// fixed-WAL capacity exceeded, or unsupported durability/pool mode) and the
+// caller should fall back transparently to sequential per-member appends.
+var ErrCommandWaveFallback = errors.New("commitlog: command wave append requires sequential fallback")
 
 var syncDirFn = syncDir
 
@@ -234,6 +242,8 @@ type Writer struct {
 	fileSink               writerFileSink
 	scratch                []byte
 	encScratch             []byte
+	waveHdrScratch         []byte
+	wavePartsScratch       [][]byte
 	commandBuf             []byte
 	commandBufLimit        int
 	commandBufRetain       int
@@ -254,6 +264,8 @@ type Writer struct {
 	dsyncUnsupported       bool
 	writebackHintOffset    int64
 	writtenFileBytes       int64
+	lastCompleteRecordEnd  int64
+	pendingRecordEnds      []int64
 	compress               bool
 	enc                    *zstd.Encoder
 	cipher                 *crypto.FrameCipher
@@ -264,6 +276,7 @@ type Writer struct {
 	cipherPlainScratch     []byte
 	cipherOutScratch       []byte
 	syncFn                 func(*os.File) error
+	writevFn               func(*os.File, [][]byte) (writevStats, error)
 	journalFileSync        *journalFileSync
 	closeRotateFn          func(*os.File) error
 	fileSyncCalls          atomic.Uint64
@@ -289,6 +302,19 @@ type writerFileSink struct {
 	dstFile dstFile
 }
 
+const walWritebackChunkBytes = 2 << 20
+
+func (w *Writer) recordStreamFileBytesWritten(n int64) {
+	if w == nil || n <= 0 || w.fixed != nil {
+		return
+	}
+	w.writtenFileBytes += n
+	if w.dstFile == nil && w.f != nil && w.writtenFileBytes-w.writebackHintOffset >= walWritebackChunkBytes {
+		w.writebackHintOffset = w.writtenFileBytes
+		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
+	}
+}
+
 func (s *writerFileSink) Write(p []byte) (int, error) {
 	if s == nil || (s.file == nil && s.dstFile == nil) {
 		return 0, os.ErrInvalid
@@ -301,8 +327,12 @@ func (s *writerFileSink) Write(p []byte) (int, error) {
 		n, err := writeWorldFile(s.dstFile, p)
 		if s.owner != nil {
 			s.owner.observeWriteSyscalls(1, uint64(max(n, 0)), time.Since(start), err)
-			if err == nil && n > 0 {
-				s.owner.writtenFileBytes += int64(n)
+			if n > 0 {
+				if err == nil {
+					s.owner.recordStreamFileBytesWritten(int64(n))
+				} else if s.owner.fixed == nil {
+					s.owner.writtenFileBytes += int64(n)
+				}
 			}
 		}
 		return n, err
@@ -315,12 +345,11 @@ func (s *writerFileSink) Write(p []byte) (int, error) {
 	n, err := s.file.Write(p)
 	if s.owner != nil {
 		s.owner.observeWriteSyscalls(1, uint64(max(n, 0)), time.Since(start), err)
-		if err == nil && n > 0 && s.owner.fixed == nil {
-			s.owner.writtenFileBytes += int64(n)
-			const walWritebackChunkBytes = 2 << 20
-			if s.owner.writtenFileBytes-s.owner.writebackHintOffset >= walWritebackChunkBytes {
-				s.owner.writebackHintOffset = s.owner.writtenFileBytes
-				_ = stableio.BeginWriteback(s.file, uint64(s.owner.writtenFileBytes))
+		if n > 0 {
+			if err == nil {
+				s.owner.recordStreamFileBytesWritten(int64(n))
+			} else if s.owner.fixed == nil {
+				s.owner.writtenFileBytes += int64(n)
 			}
 		}
 	}
@@ -505,6 +534,9 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.size = info.Size()
 	if w.fixed != nil {
 		w.size = w.fixed.logical
+	} else {
+		w.writtenFileBytes = info.Size()
+		w.lastCompleteRecordEnd = info.Size()
 	}
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
@@ -651,10 +683,35 @@ func (w *Writer) writev(parts [][]byte) error {
 	}
 
 	start := time.Now()
-	stats, err := writevFull(w.f, parts)
-	w.observeWriteSyscalls(stats.syscalls, stats.bytes, time.Since(start), err)
+	var totalStats writevStats
+	var err error
+	remaining := parts
+	for len(remaining) > 0 {
+		chunk := remaining
+		if len(chunk) > maxWritevIOVec {
+			chunk = remaining[:maxWritevIOVec]
+		}
+		var stats writevStats
+		var werr error
+		if w.writevFn != nil {
+			stats, werr = w.writevFn(w.f, chunk)
+		} else {
+			stats, werr = writevFull(w.f, chunk)
+		}
+		totalStats.syscalls += stats.syscalls
+		totalStats.bytes += stats.bytes
+		if werr != nil {
+			err = werr
+			break
+		}
+		remaining = remaining[len(chunk):]
+	}
+	w.observeWriteSyscalls(totalStats.syscalls, totalStats.bytes, time.Since(start), err)
 	if err != nil {
 		return w.poisonCommandBuffer(err)
+	}
+	if totalStats.bytes > 0 {
+		w.recordStreamFileBytesWritten(int64(totalStats.bytes))
 	}
 	return nil
 }
@@ -1204,6 +1261,8 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	w.cleanEmptySynced = syncCurrent && size == 0
 	w.dirSyncPending = created && !syncCurrent && (state == nil || !syncPreparedParent)
 	w.writtenFileBytes = size
+	w.lastCompleteRecordEnd = size
+	w.pendingRecordEnds = w.pendingRecordEnds[:0]
 	w.writebackHintOffset = size
 	if state != nil && oldFixed == nil {
 		w.syncFn = syncWALData
@@ -1247,6 +1306,7 @@ func (w *Writer) ensureStreamBufioCapacity(incomingBytes int) error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	w.markStreamRecordsFlushed()
 	if w.bwPooledSize > 0 {
 		releaseWriterBufio(w.bw, w.bwPooledSize)
 	}
@@ -1745,11 +1805,8 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
-	if err := w.ensureStreamStoreIDHeader(); err != nil {
-		return err
-	}
-	if err := w.bw.Flush(); err != nil {
-		return err
+	if err := w.flushStreamBufioWithRollback(); err != nil {
+		return w.poisonCommandBuffer(err)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
@@ -1791,6 +1848,66 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 		return w.poisonCommandBuffer(err)
 	}
 	w.size += int64(segmentHeaderSize + plan.total)
+	w.markStreamRecordsFlushed()
+	return nil
+}
+
+// appendStreamCommandV2Wave stamps m fixed headers in stack/scratch memory
+// using any precomputed payload CRCs and writes [hdr_0, payload_0, ...,
+// hdr_{m-1}, payload_{m-1}] directly via writev with zero payload memcpy.
+// Callers must guarantee w.cipher == nil, w.fixed == nil, and no plan carries
+// external refs, preconditions, or result assertions.
+func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error {
+	if len(plans) == 0 {
+		return nil
+	}
+	if w.pendingBatchRecs != 0 {
+		if err := w.flushPendingBatch(); err != nil {
+			return err
+		}
+	}
+	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.flushStreamBufioWithRollback(); err != nil {
+		return err
+	}
+	const hdrBytes = segmentHeaderSize + commandFrameHeaderSize
+	needHdr := len(plans) * hdrBytes
+	if cap(w.waveHdrScratch) < needHdr {
+		w.waveHdrScratch = make([]byte, needHdr)
+	}
+	hdrBuf := w.waveHdrScratch[:needHdr]
+	needParts := 2 * len(plans)
+	if cap(w.wavePartsScratch) < needParts {
+		w.wavePartsScratch = make([][]byte, needParts)
+	}
+	parts := w.wavePartsScratch[:needParts]
+	defer clear(parts)
+	var totalBytes int64
+	for i := range plans {
+		plan := &plans[i]
+		hdr := hdrBuf[i*hdrBytes : (i+1)*hdrBytes]
+		frameHeader := hdr[segmentHeaderSize:]
+		plan.encodeHeaderTo(frameHeader)
+		binary.LittleEndian.PutUint32(hdr[0:4], uint32(plan.total))
+		var sum uint32
+		if plan.hasPayloadCRC {
+			sum = crc32IEEECombine(crc.Checksum(frameHeader), plan.payloadCRC, len(plan.env.Payload))
+		} else {
+			sum = crc.ChecksumParts(frameHeader, plan.env.Payload)
+		}
+		binary.LittleEndian.PutUint32(hdr[4:8], sum)
+		parts[2*i] = hdr
+		parts[2*i+1] = plan.env.Payload
+		totalBytes += int64(segmentHeaderSize + plan.total)
+	}
+	if err := w.writev(parts); err != nil {
+		return w.poisonCommandBuffer(err)
+	}
+	w.cleanEmptySynced = false
+	w.size += totalBytes
+	w.markStreamRecordsFlushed()
 	return nil
 }
 
@@ -2194,6 +2311,7 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 	}
 	w.streamWrittenBytes += int64(total)
 	w.size += int64(total)
+	w.recordBufferedStreamRecordEnd()
 	return nil
 }
 
@@ -2263,6 +2381,7 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 		}
 		w.streamWrittenBytes += int64(total)
 		w.size += int64(total)
+		w.recordBufferedStreamRecordEnd()
 		return nil
 	}
 	off, err := w.reserveCommandBufferSpace(total)
@@ -2481,11 +2600,13 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		w.markStreamRecordsFlushed()
 		parts := [2][]byte{prefix[:], payload}
 		if err := w.writev(parts[:]); err != nil {
 			return w.poisonCommandBuffer(err)
 		}
 		w.size += int64(segmentHeaderSize + size)
+		w.markStreamRecordsFlushed()
 		return nil
 	}
 	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
@@ -2499,6 +2620,7 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 	}
 	w.streamWrittenBytes += int64(segmentHeaderSize + size)
 	w.size += int64(segmentHeaderSize + size)
+	w.recordBufferedStreamRecordEnd()
 	return nil
 }
 
@@ -2544,6 +2666,7 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	w.markStreamRecordsFlushed()
 	if err := w.writeFull(prefix[:]); err != nil {
 		return w.poisonCommandBuffer(err)
 	}
@@ -2587,6 +2710,7 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	}
 	w.scratch = scratch[:0]
 	w.size += int64(segmentHeaderSize + size)
+	w.markStreamRecordsFlushed()
 	return nil
 }
 
@@ -2620,11 +2744,13 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		w.markStreamRecordsFlushed()
 		parts := [2][]byte{prefix[:], payload}
 		if err := w.writev(parts[:]); err != nil {
 			return w.poisonCommandBuffer(err)
 		}
 		w.size += int64(segmentHeaderSize + size)
+		w.markStreamRecordsFlushed()
 		return nil
 	}
 	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
@@ -2638,6 +2764,7 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 	}
 	w.streamWrittenBytes += int64(segmentHeaderSize + size)
 	w.size += int64(segmentHeaderSize + size)
+	w.recordBufferedStreamRecordEnd()
 	return nil
 }
 
@@ -2731,11 +2858,8 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	if w.f == nil && w.dstFile == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
 	}
-	if err := w.ensureStreamStoreIDHeader(); err != nil {
-		return w.poisonCommandBuffer(err)
-	}
 	if w.cipher != nil {
-		if err := w.bw.Flush(); err != nil {
+		if err := w.flushStreamBufioWithRollback(); err != nil {
 			return w.poisonCommandBuffer(err)
 		}
 		for off := 0; off < len(w.commandBuf); {
@@ -2767,6 +2891,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 				return w.poisonCommandBuffer(err)
 			}
 			w.size += int64(segmentHeaderSize) + int64(len(sealed))
+			w.markStreamRecordsFlushed()
 			off = frameEnd
 		}
 		w.trimCommandBufferAfterFlush()
@@ -2790,7 +2915,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 		binary.LittleEndian.PutUint32(w.commandBuf[off+4:off+8], crc.Checksum(frame))
 		off = frameEnd
 	}
-	if err := w.bw.Flush(); err != nil {
+	if err := w.flushStreamBufioWithRollback(); err != nil {
 		return w.poisonCommandBuffer(err)
 	}
 	flushed := len(w.commandBuf)
@@ -2798,8 +2923,82 @@ func (w *Writer) flushBufferedCommandFrames() error {
 		return w.poisonCommandBuffer(err)
 	}
 	w.size += int64(flushed)
+	w.markStreamRecordsFlushed()
 	w.trimCommandBufferAfterFlush()
 	return nil
+}
+
+// flushStreamBufioWithRollback ensures the stream StoreID header (if needed)
+// and flushes w.bw. On error it rolls back uncommitted StoreID metadata and
+// clamps w.size to w.lastCompleteRecordEnd so poisonCommandBuffer truncates
+// strictly back to the last complete on-disk record boundary even if bufio
+// previously auto-flushed a prefix of an in-progress record.
+func (w *Writer) flushStreamBufioWithRollback() error {
+	preStoreIDWritten := w.streamStoreIDWritten
+	preStoreIDStreamBytes := w.streamWrittenBytes
+	rollback := func() {
+		if !preStoreIDWritten && w.streamStoreIDWritten {
+			w.streamWrittenBytes = preStoreIDStreamBytes
+			w.streamStoreIDWritten = false
+		}
+		if w.fixed == nil {
+			// Advance lastCompleteRecordEnd to the latest complete record that
+			// bufio already flushed onto disk (e.g., via implicit auto-flush)
+			// before clamping w.size so already-written complete earlier records
+			// are preserved on rollback.
+			for _, end := range w.pendingRecordEnds {
+				if end <= w.writtenFileBytes && end > w.lastCompleteRecordEnd {
+					w.lastCompleteRecordEnd = end
+				}
+			}
+			w.pendingRecordEnds = w.pendingRecordEnds[:0]
+			if w.lastCompleteRecordEnd < w.size {
+				w.size = w.lastCompleteRecordEnd
+			}
+		}
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		rollback()
+		return err
+	}
+	if err := w.bw.Flush(); err != nil {
+		rollback()
+		return err
+	}
+	w.markStreamRecordsFlushed()
+	return nil
+}
+
+func (w *Writer) recordBufferedStreamRecordEnd() {
+	if w.fixed != nil {
+		return
+	}
+	if w.writtenFileBytes >= w.size && (w.bw == nil || w.bw.Buffered() == 0) {
+		w.markStreamRecordsFlushed()
+		return
+	}
+	if len(w.pendingRecordEnds) > 0 && w.writtenFileBytes >= w.pendingRecordEnds[0] {
+		consumed := 0
+		for consumed < len(w.pendingRecordEnds) && w.pendingRecordEnds[consumed] <= w.writtenFileBytes {
+			w.lastCompleteRecordEnd = w.pendingRecordEnds[consumed]
+			consumed++
+		}
+		if consumed == len(w.pendingRecordEnds) {
+			w.pendingRecordEnds = w.pendingRecordEnds[:0]
+		} else {
+			n := copy(w.pendingRecordEnds, w.pendingRecordEnds[consumed:])
+			w.pendingRecordEnds = w.pendingRecordEnds[:n]
+		}
+	}
+	w.pendingRecordEnds = append(w.pendingRecordEnds, w.size)
+}
+
+func (w *Writer) markStreamRecordsFlushed() {
+	if w.fixed != nil {
+		return
+	}
+	w.lastCompleteRecordEnd = w.size
+	w.pendingRecordEnds = w.pendingRecordEnds[:0]
 }
 
 func (w *Writer) trimCommandBufferAfterFlush() {
@@ -2917,6 +3116,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		w.markStreamRecordsFlushed()
 		if writeRawLenPrefix {
 			if err := w.writev([][]byte{header, rawLenPrefix, stored}); err != nil {
 				return err
@@ -2925,6 +3125,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 			return err
 		}
 		w.size += int64(segmentHeaderSize) + int64(storedLen)
+		w.markStreamRecordsFlushed()
 		return nil
 	}
 
@@ -2944,7 +3145,15 @@ func (w *Writer) writeSegment(payload []byte) error {
 	}
 	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
 	w.size += int64(segmentHeaderSize) + int64(storedLen)
+	w.recordBufferedStreamRecordEnd()
 	return nil
+}
+
+func (w *Writer) pendingStreamStoreIDBytes() int64 {
+	if w == nil || w.fixed != nil || w.storeID == 0 || w.streamStoreIDWritten || w.size != 0 {
+		return 0
+	}
+	return int64(segmentHeaderSize + 16)
 }
 
 func (w *Writer) ensureStreamStoreIDHeader() error {
@@ -3026,10 +3235,12 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		w.markStreamRecordsFlushed()
 		if err := w.writev([][]byte{header, payload}); err != nil {
 			return err
 		}
 		w.size += int64(segmentHeaderSize) + int64(storedLen)
+		w.markStreamRecordsFlushed()
 		return nil
 	}
 
@@ -3044,6 +3255,7 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 	}
 	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
 	w.size += int64(segmentHeaderSize) + int64(storedLen)
+	w.recordBufferedStreamRecordEnd()
 	return nil
 }
 
@@ -3092,6 +3304,7 @@ func (w *Writer) Flush() error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	w.markStreamRecordsFlushed()
 	return w.flushFixed()
 }
 
@@ -3127,6 +3340,7 @@ func (w *Writer) Sync() error {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		w.markStreamRecordsFlushed()
 		if w.dirSyncPending {
 			if err := syncWorldDir(w, filepath.Dir(worldFileName(w.dstFile))); err != nil {
 				return err
@@ -3146,6 +3360,7 @@ func (w *Writer) Sync() error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	w.markStreamRecordsFlushed()
 	if fused, err := w.tryFlushFixedDSync(); err != nil {
 		return err
 	} else if fused {
@@ -3268,6 +3483,9 @@ func (w *Writer) HasRetainedIdleBuffers() bool {
 		cap(w.pendingBatch) > 0 ||
 		cap(w.cipherPlainScratch) > 0 ||
 		cap(w.cipherOutScratch) > 0 ||
+		cap(w.waveHdrScratch) > 0 ||
+		cap(w.wavePartsScratch) > 0 ||
+		cap(w.pendingRecordEnds) > 0 ||
 		w.hasOversizedStreamBufio()
 }
 
@@ -3295,6 +3513,9 @@ func (w *Writer) PurgeIdleBuffers() {
 	w.pendingBatch = nil
 	w.cipherPlainScratch = nil
 	w.cipherOutScratch = nil
+	w.waveHdrScratch = nil
+	w.wavePartsScratch = nil
+	w.pendingRecordEnds = nil
 	if w.hasOversizedStreamBufio() {
 		releaseWriterBufio(w.bw, w.bwPooledSize)
 		w.streamWrittenBytes = 0

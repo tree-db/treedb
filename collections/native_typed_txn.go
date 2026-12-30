@@ -63,11 +63,11 @@ func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, 
 	if err != nil {
 		return err
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(retained)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(retained)
 	if err != nil {
 		return err
 	}
-	work, err := t.core.NativeAllocator().AdmitNativeBytes(scratch)
+	work, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(scratch)
 	if err != nil {
 		lease.Close()
 		return err
@@ -125,7 +125,7 @@ func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, 
 	if err != nil {
 		return err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return err
 	}
 	if err = nativeTypedValidateResidual(g.probe.meta, rows, residual); err != nil {
@@ -186,7 +186,7 @@ func nativeTypedDocumentRows(meta CollectionMeta, docs []columnWriteDocument) ([
 }
 
 func (t *NativeJSONTxn) adoptNativeTyped(g *nativeJSONTxnBinding, rows []columnDeclaredRow, residual, deleted [][]byte, operation ColumnPublishOperation, capacity uint64, lease *memtable.COWExternalLease) error {
-	header, err := t.core.NativeAllocator().AdmitNativeBytes(nativeTypedDeltaHeaderCharge())
+	header, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(nativeTypedDeltaHeaderCharge())
 	if err != nil {
 		return err
 	} // caller still owns the input receipt on refusal
@@ -569,11 +569,11 @@ func (t *NativeJSONTxn) stageNativeTypedBatch(g *nativeJSONTxnBinding, ids, reta
 	if err != nil {
 		return nil, 0, err
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(owned)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(owned)
 	if err != nil {
 		return nil, 0, fmt.Errorf("collections: native typed batch owned bytes=%d: %w", owned, err)
 	}
-	work, err := t.core.NativeAllocator().AdmitNativeBytes(scratch)
+	work, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(scratch)
 	if err != nil {
 		lease.Close()
 		return nil, 0, fmt.Errorf("collections: native typed batch scratch bytes=%d: %w", scratch, err)
@@ -724,7 +724,7 @@ func (t *NativeJSONTxn) stageNativeTypedBatch(g *nativeJSONTxnBinding, ids, reta
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return nil, 0, err
 	}
 	if len(rows) != 0 {

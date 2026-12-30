@@ -278,10 +278,11 @@ type SplitEntry struct {
 	opened       bool
 	closed       bool
 
-	storageBackend Backend
-	splitPrefix    string
-	openOpts       OpenOptions
-	openBackend    bool
+	storageBackend  Backend
+	splitPrefix     string
+	openOpts        OpenOptions
+	openBackend     bool
+	manifestReplica string
 }
 
 // Handle returns the opened *RemoteHandle for this split, or nil if the split
@@ -314,9 +315,10 @@ func (e *SplitEntry) baseReaderOptions() RangeReaderOptions {
 		blockSize = DefaultBlockSize
 	}
 	opts := RangeReaderOptions{
-		BlockSize:        blockSize,
-		PrefetchBlocks:   e.openOpts.PrefetchBlocks,
-		DisableDataCache: e.openOpts.DisableDataCache,
+		BlockSize:                     blockSize,
+		PrefetchBlocks:                e.openOpts.PrefetchBlocks,
+		DisableDataCache:              e.openOpts.DisableDataCache,
+		AllowRepeatedFullObjectVerify: e.openOpts.AllowRepeatedFullObjectVerify,
 	}
 	if !e.openOpts.DisableDataCache {
 		opts.RAMCache = e.openOpts.RAMCache
@@ -435,7 +437,7 @@ func (e *SplitEntry) Open(ctx context.Context) error {
 				}
 			}
 		}
-		rd, err := OpenRemoteAssetReader(e.storageBackend, e.splitPrefix, asset, readerOpts)
+		rd, err := openRemoteAssetReaderWithReplicaPin(e.storageBackend, e.splitPrefix, asset, readerOpts, e.manifestReplica)
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("objstore: open split %q asset %q: %w", e.Descriptor.SplitID, asset.ObjectKey, err)
@@ -514,7 +516,14 @@ func (e *SplitEntry) OpenAssetReader(ref RemoteObjectRef) (*CachedRangeReaderAt,
 	}
 	e.mu.RUnlock()
 
-	rd, err := OpenRemoteAssetReader(e.storageBackend, e.splitPrefix, ref, e.baseReaderOptions())
+	pinReplica := ""
+	for _, asset := range e.Descriptor.Assets {
+		if remoteObjectRefMatches(asset, ref) {
+			pinReplica = e.manifestReplica
+			break
+		}
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(e.storageBackend, e.splitPrefix, ref, e.baseReaderOptions(), pinReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -616,8 +625,9 @@ type SplitSetHandle struct {
 	DiskCache     *DiskRangeBlockCache
 	LocalCacheDir string
 
-	splits    []*SplitEntry
-	splitByID map[string]*SplitEntry
+	splits          []*SplitEntry
+	splitByID       map[string]*SplitEntry
+	manifestReplica string
 }
 
 // OpenSplitSet downloads and verifies <prefix>/splitset.json, initializes
@@ -640,7 +650,8 @@ func OpenSplitSet(ctx context.Context, localCacheDir string, backend Backend, pr
 		manifestRelKey = DefaultSplitSetFileName
 	}
 	manifestFullKey := joinPrefixKey(prefix, manifestRelKey)
-	raw, err := backend.Get(ctx, manifestFullKey)
+	manifestRec := &replicaPathRecorder{}
+	raw, err := backend.Get(withReplicaPathRecorder(ctx, manifestRec), manifestFullKey)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: fetch splitset manifest %q: %w", manifestFullKey, err)
 	}
@@ -685,24 +696,26 @@ func OpenSplitSet(ctx context.Context, localCacheDir string, backend Backend, pr
 		}
 		splitPrefix := joinPrefixKey(prefix, desc.Prefix)
 		entry := &SplitEntry{
-			Descriptor:     desc,
-			LocalDir:       splitLocalDir,
-			storageBackend: backend,
-			splitPrefix:    splitPrefix,
-			openOpts:       sharedOpenOpts,
-			openBackend:    opts.OpenBackend,
+			Descriptor:      desc,
+			LocalDir:        splitLocalDir,
+			storageBackend:  backend,
+			splitPrefix:     splitPrefix,
+			openOpts:        sharedOpenOpts,
+			openBackend:     opts.OpenBackend,
+			manifestReplica: manifestRec.path,
 		}
 		splits[i] = entry
 		splitByID[desc.SplitID] = entry
 	}
 
 	h := &SplitSetHandle{
-		Manifest:      &manifest,
-		RAMCache:      ramCache,
-		DiskCache:     diskCache,
-		LocalCacheDir: cleanCacheDir,
-		splits:        splits,
-		splitByID:     splitByID,
+		Manifest:        &manifest,
+		RAMCache:        ramCache,
+		DiskCache:       diskCache,
+		LocalCacheDir:   cleanCacheDir,
+		splits:          splits,
+		splitByID:       splitByID,
+		manifestReplica: manifestRec.path,
 	}
 
 	if opts.OpenSplits && len(splits) > 0 {

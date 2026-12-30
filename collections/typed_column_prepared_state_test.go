@@ -465,7 +465,8 @@ func TestTypedColumnPreparedMetadataPrefetchUsesFullSectionBudget3417(t *testing
 		{Kind: typedcolumn.ColumnPartImageSectionSortKeyMarks, Offset: 116, Length: 8},
 		{Kind: typedcolumn.ColumnPartImageSectionColumnStats, Offset: 124, Length: 8},
 		{Kind: typedcolumn.ColumnPartImageSectionPruningMetadata, Offset: 132, Length: 8},
-		{Kind: typedcolumn.ColumnPartImageSectionDictionaries, Offset: 140, Length: 8},
+		{Kind: typedcolumn.ColumnPartImageSectionLayoutContract, Offset: 140, Length: 8},
+		{Kind: typedcolumn.ColumnPartImageSectionDictionaries, Offset: 148, Length: 8},
 	}}
 	type readCall struct {
 		offset int
@@ -492,8 +493,18 @@ func TestTypedColumnPreparedMetadataPrefetchUsesFullSectionBudget3417(t *testing
 	if err := typedColumnPreparedPrefetchMetadataSections(image, requests, cache); err != nil {
 		t.Fatalf("prefetch metadata: %v", err)
 	}
-	if len(calls) != 1 || calls[0] != (readCall{offset: 100, length: 48}) {
+	if len(calls) != 1 || calls[0] != (readCall{offset: 100, length: 56}) {
 		t.Fatalf("prefetch calls=%+v want one full-budget coalesced metadata read", calls)
+	}
+	gotContract, err := cache.read(140, 8, true)
+	if err != nil {
+		t.Fatalf("cache.read(layout_contract): %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected colocated layout_contract to hit prefetch cache without extra read, got calls=%+v", calls)
+	}
+	if string(gotContract) != string(raw[140:148]) {
+		t.Fatalf("cached layout_contract bytes mismatch")
 	}
 }
 

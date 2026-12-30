@@ -429,7 +429,7 @@ func TestPhase2PartitionParity_192CoreAndTightBudget_AllExecutors(t *testing.T) 
 
 	hostKeyExpr := Call("REGEXP_REPLACE",
 		Field("Referer"),
-		Lit(StringValue(clickBenchURLHostPattern)),
+		Lit(StringValue(testURLHostPattern)),
 		Lit(StringValue(`\1`)),
 	)
 	lenRefExpr := Call("LENGTH", Field("Referer"))
@@ -732,7 +732,7 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 
 	hostKeyExpr := Call("REGEXP_REPLACE",
 		Field("Referer"),
-		Lit(StringValue(clickBenchURLHostPattern)),
+		Lit(StringValue(testURLHostPattern)),
 		Lit(StringValue(`\1`)),
 	)
 	lenRefExpr := Call("LENGTH", Field("Referer"))
@@ -928,6 +928,184 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state")
 		}
 		assertRowsExactMatch(t, "MultiKey_Tight_1MiB", gotRes.Rows, refRes.Rows, true)
+
+		// End-to-end parity check for #1995 with oversized legal pooled local
+		// tables (rejection itself is tested deterministically in
+		// TestAcquireMKLocalTable_RespectsMaxBudget without depending on sync.Pool
+		// surviving GC or P scheduling).
+		var prevPool []*mkLocalTable
+		for {
+			p := mkLocalTablePool.Get()
+			if p == nil {
+				break
+			}
+			prevPool = append(prevPool, p.(*mkLocalTable))
+		}
+		seeded := make(map[*mkLocalTable]struct{}, 8)
+		for i := 0; i < 8; i++ {
+			st := newMKLocalTable(4, 0)
+			st.keyArena = make([]byte, 0, 512<<10)
+			st.strArena = make([]byte, 0, 192<<10)
+			seeded[st] = struct{}{}
+			mkLocalTablePool.Put(st)
+		}
+		t.Cleanup(func() {
+			var keep []*mkLocalTable
+			for {
+				p := mkLocalTablePool.Get()
+				if p == nil {
+					break
+				}
+				lt := p.(*mkLocalTable)
+				if _, isSeeded := seeded[lt]; !isSeeded {
+					keep = append(keep, lt)
+				}
+			}
+			for _, lt := range prevPool {
+				mkLocalTablePool.Put(lt)
+			}
+			for _, lt := range keep {
+				mkLocalTablePool.Put(lt)
+			}
+		})
+		var obsSeeded mkFlushTestObserver
+		mkFlushObserver.Store(&obsSeeded)
+		beforeSeededHits := multiKeyFastExecHits.Load()
+		seededRes, err := cpTight.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tight with oversized pooled local tables: %v", err)
+		}
+		if multiKeyFastExecHits.Load() <= beforeSeededHits {
+			t.Fatalf("expected tryExecColumnarMultiKeyGroupBy fast path to complete with oversized pooled local tables")
+		}
+		if !obsSeeded.hadPendingLocal.Load() {
+			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state (oversized pool)")
+		}
+		assertRowsExactMatch(t, "MultiKey_Tight_1MiB_OversizedPool", seededRes.Rows, refRes.Rows, true)
+	})
+}
+
+func TestAcquireMKLocalTable_RespectsMaxBudget(t *testing.T) {
+	t.Run("ByteLocalTable", func(t *testing.T) {
+		for _, tc := range []struct {
+			stride     int
+			numStrAggs int
+		}{
+			{0, 0},
+			{4, 0},
+			{4, 2},
+		} {
+			fresh := newMKLocalTable(tc.stride, tc.numStrAggs)
+			if got, want := mkLocalTableFreshBytes(tc.stride, tc.numStrAggs), fresh.approxBytes(); got != want {
+				t.Fatalf("mkLocalTableFreshBytes(%d,%d)=%d want %d", tc.stride, tc.numStrAggs, got, want)
+			}
+		}
+
+		var obs mkFlushTestObserver
+		mkFlushObserver.Store(&obs)
+		defer mkFlushObserver.Store(nil)
+
+		// Oversized retained arenas are rejected by the acquisition path and
+		// replaced without mutating the candidate.
+		big := newMKLocalTable(0, 0)
+		big.keyArena = make([]byte, 0, 512<<10)
+		big.strArena = make([]byte, 0, 192<<10)
+		gotBig := acquireMKLocalTableWithCandidate(big, 4, 2, 64<<10)
+		if gotBig == big {
+			t.Fatalf("expected oversized byte local table to be replaced under 64 KiB budget")
+		}
+		if obs.rejectedLocalTables.Load() != 1 {
+			t.Fatalf("rejectedLocalTables=%d want 1", obs.rejectedLocalTables.Load())
+		}
+		if big.stride != 0 || big.numStrAggs != 0 || cap(big.aggWords) != 0 || cap(big.strAggs) != 0 {
+			t.Fatalf("rejected oversized candidate was mutated: stride=%d numStrAggs=%d capAggWords=%d capStrAggs=%d",
+				big.stride, big.numStrAggs, cap(big.aggWords), cap(big.strAggs))
+		}
+
+		// Candidate small enough before growth but oversized after required growth
+		// must be rejected before allocating aggregate storage.
+		growOver := newMKLocalTable(0, 0)
+		growOver.strArena = make([]byte, 0, 32<<10)
+		if growOver.approxBytes() > mkLocalTableFreshBytes(4, 0) {
+			t.Fatalf("expected pre-growth bytes %d <= fresh(4,0) %d", growOver.approxBytes(), mkLocalTableFreshBytes(4, 0))
+		}
+		gotGrow := acquireMKLocalTableWithCandidate(growOver, 4, 0, 64<<10)
+		if gotGrow == growOver {
+			t.Fatalf("expected candidate exceeding limit after growth (%d > %d) to be replaced",
+				growOver.approxBytesAfterGrow(4, 0), mkLocalTableFreshBytes(4, 0))
+		}
+		if obs.rejectedLocalTables.Load() != 2 {
+			t.Fatalf("rejectedLocalTables=%d want 2", obs.rejectedLocalTables.Load())
+		}
+		if growOver.stride != 0 || growOver.numStrAggs != 0 || cap(growOver.aggWords) != 0 {
+			t.Fatalf("rejected post-growth candidate was mutated: stride=%d numStrAggs=%d capAggWords=%d",
+				growOver.stride, growOver.numStrAggs, cap(growOver.aggWords))
+		}
+
+		// An exact fresh-footprint table is still reused even when maxBudget is lower.
+		exact := newMKLocalTable(4, 0)
+		if gotExact := acquireMKLocalTableWithCandidate(exact, 4, 0, 64<<10); gotExact != exact {
+			t.Fatalf("expected fresh-sized byte local table (%d bytes) to be reused under 64 KiB budget", exact.approxBytes())
+		}
+		if obs.rejectedLocalTables.Load() != 2 {
+			t.Fatalf("rejectedLocalTables=%d want 2 after exact reuse", obs.rejectedLocalTables.Load())
+		}
+
+		// Unbounded budget reuses even oversized tables.
+		if gotUnbounded := acquireMKLocalTableWithCandidate(big, 4, 0, 0); gotUnbounded != big {
+			t.Fatalf("expected unbounded reuse to accept oversized byte local table")
+		}
+	})
+
+	t.Run("WordLocalTable", func(t *testing.T) {
+		for _, k := range []int{1, 2, mkWordMaxKeys} {
+			fresh := &mkWordLocalTable{
+				buckets: make([]uint32, mkWordLocalBuckets),
+				keys:    make([]uint64, 0, mkWordLocalMaxEntries*k),
+				counts:  make([]uint64, 0, mkWordLocalMaxEntries),
+				k:       k,
+			}
+			if got, want := mkWordLocalTableFreshBytes(k), fresh.approxBytes(); got != want {
+				t.Fatalf("mkWordLocalTableFreshBytes(%d)=%d want %d", k, got, want)
+			}
+		}
+
+		var obs mkFlushTestObserver
+		mkFlushObserver.Store(&obs)
+		defer mkFlushObserver.Store(nil)
+
+		big := &mkWordLocalTable{
+			buckets: make([]uint32, mkWordLocalBuckets),
+			keys:    make([]uint64, 0, mkWordLocalMaxEntries*mkWordMaxKeys),
+			counts:  make([]uint64, 0, mkWordLocalMaxEntries),
+			k:       mkWordMaxKeys,
+		}
+		if gotBig := acquireMKWordLocalTableWithCandidate(big, 2, 160<<10); gotBig == big {
+			t.Fatalf("expected oversized word local table (%d bytes) to be replaced under 160 KiB budget", big.approxBytes())
+		}
+		if obs.rejectedWordLocalTables.Load() != 1 {
+			t.Fatalf("rejectedWordLocalTables=%d want 1", obs.rejectedWordLocalTables.Load())
+		}
+		if big.k != mkWordMaxKeys {
+			t.Fatalf("rejected oversized word candidate was mutated: k=%d want %d", big.k, mkWordMaxKeys)
+		}
+
+		exact := &mkWordLocalTable{
+			buckets: make([]uint32, mkWordLocalBuckets),
+			keys:    make([]uint64, 0, mkWordLocalMaxEntries*2),
+			counts:  make([]uint64, 0, mkWordLocalMaxEntries),
+			k:       2,
+		}
+		if gotExact := acquireMKWordLocalTableWithCandidate(exact, 2, 64<<10); gotExact != exact {
+			t.Fatalf("expected fresh-sized word local table (%d bytes) to be reused under 64 KiB budget", exact.approxBytes())
+		}
+		if obs.rejectedWordLocalTables.Load() != 1 {
+			t.Fatalf("rejectedWordLocalTables=%d want 1 after exact reuse", obs.rejectedWordLocalTables.Load())
+		}
+
+		if gotUnbounded := acquireMKWordLocalTableWithCandidate(big, 2, 0); gotUnbounded != big {
+			t.Fatalf("expected unbounded reuse to accept oversized word local table")
+		}
 	})
 }
 

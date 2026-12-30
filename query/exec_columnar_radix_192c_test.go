@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -637,6 +638,78 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 				t.Fatalf("worker %d state not cleanly released: bufs=%v zcMeta=%v staging=%v localPreAgg=%v",
 					wi, w.bufs != nil, w.zcMeta != nil, w.staging != nil, w.localPreAgg != nil)
 			}
+		}
+	})
+
+	t.Run("ProductionCoordinator_MidFlushSpillErrorAndReleaseL1Scratch", func(t *testing.T) {
+		const numParts = 64
+		const numWorkers = 16
+
+		blocker := filepath.Join(t.TempDir(), "not_a_dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write blocker: %v", err)
+		}
+		store := newRadixSpillStore(numParts, 256, filepath.Join(blocker, "spill"))
+		defer store.Close()
+		store.spillTrigger = 1
+
+		wStates := make([]*radixPhase1Worker, numWorkers)
+		workersCopy := make([]*radixPhase1Worker, numWorkers)
+		for wi := 0; wi < numWorkers; wi++ {
+			st := acquireRadixPhase1Staging(numParts, radixMinWorkerBufBytes)
+			ws := &radixPhase1Worker{
+				staging: st,
+				bufs:    st.bufs,
+				counts:  st.counts,
+			}
+			for p := 0; p < numParts; p++ {
+				ws.bufs[p] = append(ws.bufs[p], make([]byte, 24)...)
+				ws.counts[p] = 1
+			}
+			wStates[wi] = ws
+			workersCopy[wi] = ws
+		}
+		err := flushRadixPhase1Workers(context.Background(), wStates, store, 0, numParts)
+		if err == nil {
+			t.Fatalf("expected spill error from production flush coordinator")
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("expected original spill error, got context.Canceled: %v", err)
+		}
+		for wi := range wStates {
+			if wStates[wi] != nil {
+				t.Fatalf("worker %d slot not cleared before coordinator returned", wi)
+			}
+			if workersCopy[wi].staging != nil || workersCopy[wi].bufs != nil {
+				t.Fatalf("worker %d staging buffers not released before coordinator returned", wi)
+			}
+		}
+
+		// Verify releaseL1StageScratch returns idle scatter scratch to the shared
+		// Phase-1 budget before draining so resident chunks avoid false spills.
+		store2 := newRadixSpillStore(4, 16<<10, t.TempDir())
+		defer store2.Close()
+		var extraMem atomic.Int64
+		store2.phase1ExtraMem = &extraMem
+		store2.phase1Cap = 16 << 10
+		ws2 := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 16 << 10,
+			phase1Store: store2,
+		}
+		if !ws2.tryReserveL1StageDelta(12<<10, store2) {
+			t.Fatalf("reserve L1 stage scratch failed")
+		}
+		ws2.l1StageMem = 12 << 10
+		ws2.releaseL1StageScratch()
+		if extraMem.Load() != 0 || ws2.l1StageMem != 0 {
+			t.Fatalf("releaseL1StageScratch did not release scratch: extraMem=%d l1StageMem=%d", extraMem.Load(), ws2.l1StageMem)
+		}
+		if err := store2.AppendChunk(0, make([]byte, 4096), 1); err != nil {
+			t.Fatalf("AppendChunk after releasing scratch: %v", err)
+		}
+		if store2.spilledBytes.Load() != 0 {
+			t.Fatalf("expected 4KiB chunk to remain resident after releasing L1 scratch, spilledBytes=%d", store2.spilledBytes.Load())
 		}
 	})
 }

@@ -157,7 +157,7 @@ func CertifyColumnPartLayoutContractFromImage(image ColumnPartImage) (ColumnPart
 		return ColumnPartLayoutCertification{}, err
 	}
 	descriptorRaw := image.sectionBytes(descriptorSection)
-	desc, columns, err := decodeColumnPartDescriptorSection(descriptorRaw)
+	desc, columns, err := DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return ColumnPartLayoutCertification{}, err
 	}
@@ -308,7 +308,7 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 	if len(contractRaw) != contractSection.Length {
 		return ColumnPartLayoutCertification{}, fmt.Errorf("typedcolumn: layout contract bytes=%d want section length=%d", len(contractRaw), contractSection.Length)
 	}
-	contract, err := DecodeColumnPartLayoutContract(contractRaw)
+	contract, err := DecodeColumnPartLayoutContractImageSection(contractSection, contractRaw)
 	if err != nil {
 		return ColumnPartLayoutCertification{}, err
 	}
@@ -963,7 +963,7 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 		// values are byte-aligned and never reinterpreted as text.
 		direct := def.Compression == CompressionNone && def.FixedWidthElements == 0 && logicalType == "bytes" && def.Type == ColumnTypeBytes
 		return columnPartContractLayout{elementSize: 1, alignment: 1, endian: ColumnPartLayoutEndianLittle, lengthMultiple: 1, direct: direct}
-	case EncodingDeltaVarint, EncodingDoubleDeltaVarint, EncodingDeltaBitpack:
+	case EncodingDeltaVarint, EncodingDoubleDeltaVarint, EncodingDeltaBitpack, EncodingFORBitpack:
 		streaming := logicalType == "int64"
 		statsPruning := streaming
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined, streaming: streaming, stats: statsPruning, pruning: statsPruning}

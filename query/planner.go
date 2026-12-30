@@ -1111,6 +1111,13 @@ func extractRawDocSimpleJSONPath(e *Expr, params []Value) (string, bool) {
 	if p == "" || strings.ContainsAny(p, "[]*\"'\\") || strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".") || strings.Contains(p, "..") {
 		return "", false
 	}
+	// Do not derive a physical scalar index prefilter for BSON Extended JSON
+	// wrapper paths (e.g. "oid.$oid", "bin.$binary.base64"): BSON evaluation
+	// synthesizes "$..." members on typed BSON values that physical indexes do
+	// not store, so prefiltering on them would exclude matching rows.
+	if strings.Contains(p, ".$") {
+		return "", false
+	}
 	if isMetadataField(p) {
 		return "", false
 	}

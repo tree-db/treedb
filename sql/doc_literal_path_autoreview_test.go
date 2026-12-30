@@ -5156,5 +5156,152 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		checkQualDotVal("native declared t.\"a.b\"", `SELECT t.id, t."a.b" FROM ar_declared_qual_dot AS t`, 99)
 		checkQualDotVal("materialized declared t.\"a.b\"", `SELECT id, ab FROM (SELECT t.id AS id, t."a.b" AS ab, ROW_NUMBER() OVER (ORDER BY t.id) AS rn FROM ar_declared_qual_dot AS t) sub`, 99)
+
+		// 20. Schema-qualified foreign _doc on BSON with conflicting stored _doc
+		//     and projected non-BSON lookup join JSON_EXTRACT(r._doc, '$.name').
+		var qualForeignBSONX int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(public.ar_bson_nested_doc._doc, '$.x') FROM ar_join_left_nested AS l INNER JOIN ar_bson_nested_doc ON l.fk = ar_bson_nested_doc.id`).Scan(&qualForeignBSONX); err != nil {
+			t.Fatalf("schema-qualified foreign BSON _doc: %v", err)
+		}
+		if qualForeignBSONX != 10 {
+			t.Fatalf("schema-qualified foreign BSON _doc = %d, want 10", qualForeignBSONX)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_json_rhs_proj",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_json_rhs_proj: %v", err)
+		}
+		jRhsCol, err := mgr.OpenCollection("ar_json_rhs_proj")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_json_rhs_proj: %v", err)
+		}
+		if _, err := jRhsCol.Insert([]byte("jr1"), []byte(`{"id":1,"name":"alice"}`)); err != nil {
+			t.Fatalf("insert jr1: %v", err)
+		}
+		var rhsName string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(r._doc, '$.name') FROM ar_join_left_nested AS l INNER JOIN ar_json_rhs_proj AS r ON l.fk = r.id`).Scan(&rhsName); err != nil {
+			t.Fatalf("non-BSON lookup JSON_EXTRACT(r._doc, '$.name'): %v", err)
+		}
+		if rhsName != "alice" {
+			t.Fatalf("non-BSON lookup JSON_EXTRACT(r._doc, '$.name') = %q, want alice", rhsName)
+		}
+
+		// 21. Grouped arrow-target identifier must traverse identifier suffixes
+		//     strictly without reparsing JSON text strings before applying ->>.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_grp_strict_arrow",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_grp_strict_arrow: %v", err)
+		}
+		gsaCol, err := mgr.OpenCollection("ar_grp_strict_arrow")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_grp_strict_arrow: %v", err)
+		}
+		if _, err := gsaCol.Insert([]byte("g1"), []byte(`{"payload":{"a":"{\"b\":{\"x\":7}}"}}`)); err != nil {
+			t.Fatalf("insert g1: %v", err)
+		}
+		var strictArrowVal stdsql.NullString
+		var strictArrowCnt int64
+		if err := db.QueryRow(`SELECT payload.a.b->>'x', COUNT(*) FROM ar_grp_strict_arrow GROUP BY payload`).Scan(&strictArrowVal, &strictArrowCnt); err != nil {
+			t.Fatalf("grouped payload.a.b->>'x': %v", err)
+		}
+		if strictArrowVal.Valid || strictArrowCnt != 1 {
+			t.Fatalf("grouped payload.a.b->>'x' = (%v, %d), want (NULL, 1)", strictArrowVal, strictArrowCnt)
+		}
+		var aliasStrictVal stdsql.NullString
+		var aliasStrictCnt int64
+		var aliasPayload string
+		if err := db.QueryRow(`SELECT payload AS p, p.a.b->>'x', COUNT(*) FROM ar_grp_strict_arrow GROUP BY payload`).Scan(&aliasPayload, &aliasStrictVal, &aliasStrictCnt); err != nil {
+			t.Fatalf("grouped alias p.a.b->>'x': %v", err)
+		}
+		if aliasStrictVal.Valid || aliasStrictCnt != 1 {
+			t.Fatalf("grouped alias p.a.b->>'x' = (%v, %d), want (NULL, 1)", aliasStrictVal, aliasStrictCnt)
+		}
+
+		// 22. BSON Extended JSON wrapper path ($.oid.$oid) must not prefilter via
+		//     a physical scalar index on oid.$oid during filtered vector search
+		//     (for both = and IN), while independent indexed conjuncts still work.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_oid_vec_filter",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{
+				{
+					Name:       "idx_oid_wrapper",
+					ValueType:  collections.IndexValueBSONOrderedV2,
+					Components: []collections.IndexComponent{{Field: "oid.$oid", Direction: 1}},
+				},
+				{
+					Name:       "idx_tag",
+					ValueType:  collections.IndexValueBSONOrderedV2,
+					Components: []collections.IndexComponent{{Field: "tag", Direction: 1}},
+				},
+			},
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "idx_vec", Field: "vec", Dimensions: 2, Metric: collections.VectorMetricL2},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_oid_vec_filter: %v", err)
+		}
+		bvCol, err := mgr.OpenCollection("ar_bson_oid_vec_filter")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_oid_vec_filter: %v", err)
+		}
+		bvOID := bson.NewObjectID()
+		bvOIDHex := bvOID.Hex()
+		bvRaw, err := bson.Marshal(bson.D{
+			{Key: "tag", Value: "hot"},
+			{Key: "oid", Value: bvOID},
+			{Key: "vec", Value: bson.A{float64(1), float64(0)}},
+		})
+		if err != nil {
+			t.Fatalf("marshal bvRaw: %v", err)
+		}
+		if _, err := bvCol.Insert([]byte("bv1"), bvRaw); err != nil {
+			t.Fatalf("insert bv1: %v", err)
+		}
+		for _, tc := range []struct {
+			name   string
+			filter *query.Expr
+		}{
+			{
+				name: "eq",
+				filter: query.And(
+					query.Eq(query.Field("tag"), query.Lit(query.StringValue("hot"))),
+					query.Eq(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.oid.$oid"))), query.Lit(query.StringValue(bvOIDHex))),
+				),
+			},
+			{
+				name: "in",
+				filter: query.And(
+					query.Eq(query.Field("tag"), query.Lit(query.StringValue("hot"))),
+					query.In(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.oid.$oid"))), query.StringValue(bvOIDHex), query.StringValue("000000000000000000000000")),
+				),
+			},
+		} {
+			cp, err := query.Compile(bvCol, mgr, query.QueryPlan{
+				CollectionName: "ar_bson_oid_vec_filter",
+				Filter:         tc.filter,
+				VectorSearch: &query.VectorSearchSpec{
+					IndexName: "idx_vec",
+					Query:     []float32{1, 0},
+					TopK:      5,
+				},
+				PostProject: []query.NamedExpr{{Name: "tag", Expr: query.Field("tag")}},
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("filtered vector search %s compile: %v", tc.name, err)
+			}
+			res, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("filtered vector search %s exec: %v", tc.name, err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].AsString() != "hot" {
+				t.Fatalf("filtered vector search %s rows=%+v, want 1 row with tag=hot", tc.name, res.Rows)
+			}
+		}
 	})
 }

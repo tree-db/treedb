@@ -1579,11 +1579,12 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 						}
 						// Post-group slots hold decoded group values rather than
 						// document projector paths, so traverse any remaining
-						// identifier suffix and JSON arrow segments with literal
-						// keys (avoiding projector backslash double-escaping).
+						// identifier suffix strictly before applying JSON arrow
+						// segments (so JSON text in an intermediate member is not
+						// reparsed as an object during ordinary member access).
 						curExpr = query.Field(key.Name)
 						if k < len(id.Parts) {
-							curExpr = makeJSONExtractKeysExpr(curExpr, id.Parts[k:])
+							curExpr = makeJSONExtractKeysStrictExpr(curExpr, id.Parts[k:])
 						}
 						break
 					}
@@ -1597,8 +1598,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 						curExpr = makeJSONExtractKeysExpr(query.Field(c.joinRawDocAlias()), firstLink.Path)
 						startLink = 1
 					} else {
-						suffix := append(append([]string(nil), id.Parts[1:]...), firstLink.Path...)
-						curExpr = makeJSONExtractKeysExpr(aliased, suffix)
+						curExpr = aliased
+						if len(id.Parts) > 1 {
+							curExpr = makeJSONExtractKeysStrictExpr(curExpr, id.Parts[1:])
+						}
+						curExpr = makeJSONExtractKeysExpr(curExpr, firstLink.Path)
 						startLink = 1
 					}
 				}
@@ -2068,7 +2072,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						c.joinNeedsRawBSONDoc = true
 						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
 					}
-					if isReservedJSONMetadataName(segs[0]) {
+					if isReservedJSONMetadataName(segs[0]) || (len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc") {
 						c.requireJoinRawDocField(segs[0])
 						return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 					}

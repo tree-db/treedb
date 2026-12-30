@@ -8,10 +8,11 @@ import (
 )
 
 func naiveMatches(sub Subscription, ev Event) bool {
-	if sub.ExactCollection != "" && ev.Collection != sub.ExactCollection {
+	evColl := ev.routingScope()
+	if sub.ExactCollection != "" && evColl != sub.ExactCollection {
 		return false
 	}
-	if sub.PrefixCollection != "" && (len(ev.Collection) < len(sub.PrefixCollection) || ev.Collection[:len(sub.PrefixCollection)] != sub.PrefixCollection) {
+	if sub.PrefixCollection != "" && (len(evColl) < len(sub.PrefixCollection) || evColl[:len(sub.PrefixCollection)] != sub.PrefixCollection) {
 		return false
 	}
 	if ev.IsLifecycle {
@@ -120,23 +121,76 @@ func TestSubmatcherSoundnessRules(t *testing.T) {
 		},
 	})
 
-	// Rule 1: update event with status="bad" prunes Sub 1 (updateLookup=true) but keeps Sub 2 (no updateLookup).
-	upd := Event{
+	// Rule 1: at fan-out time (FullDocAfterLookup==false), update events must keep
+	// ALL watchers (including updateLookup=true) as candidates because delivery-time
+	// lookup may observe a newer document than the committed event.
+	updFanout := Event{
 		OperationType: "update",
 		Collection:    "orders",
 		FullDocFields: []EventField{{Field: "status", Values: []ScalarKey{StringKey("bad")}}},
 	}
-	got := m.Match(upd)
+	gotFanout := m.Match(updFanout)
+	if !slices.Contains(gotFanout, 1) || !slices.Contains(gotFanout, 2) || !slices.Contains(gotFanout, 3) {
+		t.Fatalf("update fan-out must keep updateLookup watcher 1: got=%v", gotFanout)
+	}
+	// After lookup (FullDocAfterLookup==true), updateLookup=true may be pruned while default stays candidate.
+	updLookup := Event{
+		OperationType:      "update",
+		Collection:         "orders",
+		FullDocAfterLookup: true,
+		FullDocFields:      []EventField{{Field: "status", Values: []ScalarKey{StringKey("bad")}}},
+	}
+	got := m.Match(updLookup)
 	if slices.Contains(got, 1) || !slices.Contains(got, 2) || !slices.Contains(got, 3) {
-		t.Fatalf("update soundness mismatch: got=%v", got)
+		t.Fatalf("post-lookup update soundness mismatch: got=%v", got)
 	}
 
-	// Rule 2: lifecycle event ignores opType/fullDocument filters and delivers to all scoped subs.
-	inv := Event{OperationType: "invalidate", Collection: "orders", IsLifecycle: true}
+	// Rule 2: lifecycle event ignores opType/fullDocument filters and routes by exact/prefix scope equality.
+	inv := Event{OperationType: "invalidate", ScopeKey: "orders", Collection: "orders", IsLifecycle: true}
 	gotInv := m.Match(inv)
-	wantInv := []uint32{1, 2, 3, 4}
+	wantInv := []uint32{1, 2, 4} // Sub 3 watches prefix "ord", NOT exact "orders"
 	if !slices.Equal(gotInv, wantInv) {
-		t.Fatalf("lifecycle got=%v want=%v", gotInv, wantInv)
+		t.Fatalf("invalidate exact routing got=%v want=%v", gotInv, wantInv)
+	}
+	// Repeated EventFields preserve earlier matching values and HasComplex flags in both orders.
+	rep1 := Event{
+		OperationType: "insert",
+		Collection:    "orders",
+		FullDocFields: []EventField{
+			{Field: "status", Values: []ScalarKey{StringKey("ok")}},
+			{Field: "status", Values: []ScalarKey{StringKey("bad")}},
+		},
+	}
+	if !slices.Contains(m.Match(rep1), 1) {
+		t.Fatalf("repeated scalar EventField dropped match: got=%v", m.Match(rep1))
+	}
+	rep2 := Event{
+		OperationType: "insert",
+		Collection:    "orders",
+		FullDocFields: []EventField{
+			{Field: "status", HasComplex: true},
+			{Field: "status", Values: []ScalarKey{StringKey("bad")}},
+		},
+	}
+	if !slices.Contains(m.Match(rep2), 1) {
+		t.Fatalf("repeated complex EventField dropped match: got=%v", m.Match(rep2))
+	}
+
+	// Separate ScopeKey ("db.orders") from presented Mongo ns.coll ("orders").
+	m.Upsert(Subscription{
+		ID:              5,
+		ExactCollection: "db.orders",
+		Clauses:         []Clause{{Attr: AttrCollection, Values: []ScalarKey{StringKey("orders")}}},
+	})
+	m.Upsert(Subscription{
+		ID:              6,
+		ExactCollection: "db.orders",
+		Clauses:         []Clause{{Attr: AttrCollection, Values: []ScalarKey{StringKey("orders")}, Negate: true}},
+	})
+	sepEv := Event{OperationType: "insert", ScopeKey: "db.orders", Collection: "orders"}
+	gotSep := m.Match(sepEv)
+	if !slices.Contains(gotSep, 5) || slices.Contains(gotSep, 6) {
+		t.Fatalf("ScopeKey vs ns.coll mismatch: got=%v", gotSep)
 	}
 
 	// Rule 3: array element + canonicalized float64(200.0) matches Sub 4.
@@ -186,9 +240,12 @@ func TestSubmatcherThresholdAndConcurrency(t *testing.T) {
 	for i := uint32(1); i <= 15; i++ {
 		m.Upsert(Subscription{ID: i, ExactCollection: "other"})
 	}
-	// Below threshold (15 < 16): returns all active IDs.
+	// Below threshold (15 < 16): ordinary events return all active IDs, lifecycle events enforce scope.
 	if got := len(m.Match(Event{Collection: "orders"})); got != 15 {
 		t.Fatalf("below threshold len=%d want 15", got)
+	}
+	if got := m.Match(Event{OperationType: "invalidate", ScopeKey: "orders", IsLifecycle: true}); len(got) != 0 {
+		t.Fatalf("below threshold lifecycle leaked out-of-scope subs: got=%v", got)
 	}
 	m.Upsert(Subscription{ID: 16, ExactCollection: "orders"})
 	// At threshold (16): scopes down to ID 16.

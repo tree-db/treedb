@@ -4,13 +4,17 @@
 // Soundness contract (0 false negatives allowed):
 //   - Callers MUST still run RLS, projection, and full residual $match
 //     evaluation on every candidate subscription ID returned by Match.
-//   - Positive fullDocument.<field> clauses are scoped separately for
-//     insert/replace vs update+updateLookup so update watchers without
-//     fullDocument:"updateLookup" are never falsely pruned.
+//   - On update events, fullDocument.<field> clauses are bypassed unless the
+//     caller sets FullDocAfterLookup=true (because ChangeStream.TryNext may
+//     read a newer document in maybePopulateUpdateLookup than the committed
+//     event at fan-out time).
 //   - Negations (NotIn) are indexed ONLY on immutable top-level envelope
 //     attributes (operationType and ns.coll), never on fullDocument.*.
 //   - Lifecycle control events (invalidate, drop, rename, dropDatabase) are
-//     filtered strictly by collection/prefix scope, bypassing $match clauses.
+//     filtered strictly by operation-specific scope rules, bypassing $match
+//     clauses (even below the activation threshold).
+//   - ScopeKey (qualified routing key e.g. "db.orders") is strictly separated
+//     from Collection (presented Mongo ns.coll e.g. "orders").
 //   - Non-integral floats, complex/nested values, and unknown types mark the
 //     event field as wildcard-present so all watchers on that field remain
 //     candidates.
@@ -28,7 +32,8 @@ import (
 )
 
 // DefaultActivationThreshold is the minimum number of active subscriptions
-// before Roaring CNF indexing is used instead of returning all active IDs.
+// before Roaring CNF indexing is used instead of returning all active IDs for
+// non-lifecycle events.
 const DefaultActivationThreshold = 16
 
 // Attr identifies an indexed subscription attribute.
@@ -40,8 +45,6 @@ const (
 	AttrDatabase
 	AttrDocID
 	// AttrFullDocField indexes top-level fullDocument.<field> positive clauses.
-	// On update events, only watchers with FullDocumentUpdateLookup=true are
-	// eligible to be pruned by these clauses.
 	AttrFullDocField
 )
 
@@ -109,16 +112,15 @@ type Clause struct {
 // Subscription describes one watcher's sound superset pre-filter.
 type Subscription struct {
 	ID                       uint32
-	ExactCollection          string // if non-empty, only exact collection matches
-	PrefixCollection         string // if non-empty, only collections with this prefix match
+	ExactCollection          string // if non-empty, qualified exact scope key (e.g. "db.orders")
+	PrefixCollection         string // if non-empty, qualified prefix scope key (e.g. "db.")
 	FullDocumentUpdateLookup bool   // true if watcher delivers fullDocument on update
 	Clauses                  []Clause
 }
 
 // EventField describes a single top-level fullDocument.<field> extracted from
-// an event. Scalar/array values are placed in Values; if the field contains a
-// nested/complex/non-integral value, HasComplex must be true so watchers
-// constraining that field remain candidates.
+// an event. Repeated EventFields for the same Field name are merged (values
+// combined, HasComplex OR-ed).
 type EventField struct {
 	Field      string
 	Values     []ScalarKey
@@ -127,13 +129,22 @@ type EventField struct {
 
 // Event describes a committed ChangeStream event for pre-filtering.
 type Event struct {
-	OperationType string
-	Collection    string
-	Database      string
-	DocID         ScalarKey
-	HasDocID      bool
-	IsLifecycle   bool // invalidate, drop, rename, dropDatabase
-	FullDocFields []EventField
+	OperationType      string
+	ScopeKey           string // qualified routing scope (e.g. "db.orders"); falls back to Collection if empty
+	Collection         string // presented ns.coll (e.g. "orders") for AttrCollection clauses
+	Database           string
+	DocID              ScalarKey
+	HasDocID           bool
+	IsLifecycle        bool // invalidate, drop, rename, dropDatabase
+	FullDocAfterLookup bool // true ONLY when FullDocFields came from the delivered post-lookup document
+	FullDocFields      []EventField
+}
+
+func (ev Event) routingScope() string {
+	if ev.ScopeKey != "" {
+		return ev.ScopeKey
+	}
+	return ev.Collection
 }
 
 type fieldKey struct {
@@ -142,13 +153,9 @@ type fieldKey struct {
 	val   ScalarKey
 }
 
-type compiledNegClause struct {
-	attr Attr
-	val  ScalarKey
-}
-
-type fieldConstraint struct {
-	field string
+type mergedEventField struct {
+	values     []ScalarKey
+	hasComplex bool
 }
 
 // Snapshot is an immutable compiled subscription index safe for concurrent reads.
@@ -160,20 +167,13 @@ type Snapshot struct {
 	prefixScope map[string]*ordinalset.Set
 	anyScope    *ordinalset.Set
 
-	// Inverted index: positive (attr, field, val) -> watchers matching that term.
-	posIndex map[fieldKey]*ordinalset.Set
-	// Watchers that do NOT constrain a given attr/field (wildcards).
-	wildcards map[string]*ordinalset.Set
-	// Negative index (strictly AttrOpType and AttrCollection): watchers excluding val.
+	posIndex  map[fieldKey]*ordinalset.Set
 	negOpType map[ScalarKey]*ordinalset.Set
 	negColl   map[ScalarKey]*ordinalset.Set
 
-	// Watchers with positive fullDocument.<field> constraints that lack updateLookup.
-	nonUpdateLookupFullDoc *ordinalset.Set
-	// Per-field set of watchers constraining fullDocument.<field>.
 	fullDocFieldConstrained map[string]*ordinalset.Set
-	// Per-attr set of watchers constraining AttrOpType, AttrCollection, AttrDatabase, AttrDocID.
-	attrConstrained map[Attr]*ordinalset.Set
+	attrConstrained         map[Attr]*ordinalset.Set
+	nonUpdateLookupFullDoc  *ordinalset.Set
 }
 
 // Matcher manages live subscriptions and atomically publishes immutable Snapshots.
@@ -237,85 +237,109 @@ func (m *Matcher) Match(ev Event) []uint32 {
 	return s.Match(ev)
 }
 
-// Match evaluates ev against the immutable Snapshot and appends candidate IDs.
+// Match evaluates ev against the immutable Snapshot and returns candidate IDs.
 func (s *Snapshot) Match(ev Event) []uint32 {
 	if s == nil || len(s.activeIDs) == 0 {
 		return nil
 	}
+
+	// Rule 2: lifecycle control events enforce operation-specific scope routing
+	// even BELOW the activation threshold, and bypass all $match clauses.
+	if ev.IsLifecycle {
+		cands, owned := s.lifecycleScopeCandidates(ev.OperationType, ev.routingScope())
+		if owned {
+			defer ordinalset.ReleaseSet(cands)
+		}
+		return ordinalSetToSortedU32(cands)
+	}
+
 	if len(s.activeIDs) < s.threshold {
 		out := make([]uint32, len(s.activeIDs))
 		copy(out, s.activeIDs)
 		return out
 	}
 
-	// Scope filter applies to ALL events including lifecycle control events.
-	candidates := s.scopeCandidates(ev.Collection)
+	candidates, candOwned := s.scopeCandidates(ev.routingScope())
 	if candidates.IsEmpty() {
+		if candOwned {
+			ordinalset.ReleaseSet(candidates)
+		}
 		return nil
 	}
-
-	// Rule 2: lifecycle events bypass all opType/document $match clauses.
-	if ev.IsLifecycle {
-		return ordinalSetToSortedU32(candidates)
-	}
-
-	var scratch *ordinalset.Set
 	defer func() {
-		if scratch != nil {
-			ordinalset.ReleaseSet(scratch)
+		if candOwned && candidates != nil {
+			ordinalset.ReleaseSet(candidates)
 		}
 	}()
-	// Rule 1 & 3: build candidate set as a guaranteed superset.
-	// Start from scoped candidates; intersect with (matches_attr_clause OR unconstrained_on_attr).
-	// For negative clauses on immutable envelope attrs (OpType, Collection), exclude via AndNot.
-	applyAnd := func(allow *ordinalset.Set) {
-		if allow == nil || allow.IsEmpty() {
-			candidates = ordinalset.Empty()
-			return
-		}
-		dst := ordinalset.AcquireSet()
-		next := ordinalset.And(dst, candidates, allow)
-		if scratch != nil {
-			ordinalset.ReleaseSet(scratch)
-		}
-		if next == dst {
-			scratch = dst
-		} else {
-			ordinalset.ReleaseSet(dst)
-			scratch = nil
+
+	setCandidates := func(next *ordinalset.Set, owned bool) {
+		if candOwned && candidates != nil && candidates != next {
+			ordinalset.ReleaseSet(candidates)
 		}
 		candidates = next
+		candOwned = owned
 	}
+
+	// pruneMissing subtracts (constrained \ allow) from candidates without
+	// ever materializing a global (allIDs \ constrained) complement.
+	pruneMissing := func(constrained, allow *ordinalset.Set) {
+		if constrained == nil || constrained.IsEmpty() || candidates.IsEmpty() {
+			return
+		}
+		if ordinalset.AndCount(candidates, constrained) == 0 {
+			return
+		}
+		var drop *ordinalset.Set
+		var dropOwned bool
+		if allow == nil || allow.IsEmpty() {
+			drop = constrained
+		} else {
+			dst := ordinalset.AcquireSet()
+			drop = ordinalset.AndNot(dst, constrained, allow)
+			dropOwned = (drop == dst)
+			if !dropOwned {
+				ordinalset.ReleaseSet(dst)
+			}
+		}
+		if drop != nil && !drop.IsEmpty() {
+			dst := ordinalset.AcquireSet()
+			next := ordinalset.AndNot(dst, candidates, drop)
+			if next == dst {
+				setCandidates(next, true)
+			} else {
+				ordinalset.ReleaseSet(dst)
+				setCandidates(next, false)
+			}
+		}
+		if dropOwned {
+			ordinalset.ReleaseSet(drop)
+		}
+	}
+
 	applyAndNot := func(exclude *ordinalset.Set) {
 		if exclude == nil || exclude.IsEmpty() || candidates.IsEmpty() {
 			return
 		}
+		if ordinalset.AndCount(candidates, exclude) == 0 {
+			return
+		}
 		dst := ordinalset.AcquireSet()
 		next := ordinalset.AndNot(dst, candidates, exclude)
-		if scratch != nil {
-			ordinalset.ReleaseSet(scratch)
-		}
 		if next == dst {
-			scratch = dst
+			setCandidates(next, true)
 		} else {
 			ordinalset.ReleaseSet(dst)
-			scratch = nil
+			setCandidates(next, false)
 		}
-		candidates = next
 	}
 
 	// 1. Envelope immutable attributes: operationType & ns.coll (positive + negative).
 	if ev.OperationType != "" {
 		opKey := StringKey(ev.OperationType)
-		if constrained := s.attrConstrained[AttrOpType]; constrained != nil && !constrained.IsEmpty() {
-			matched := s.posIndex[fieldKey{attr: AttrOpType, val: opKey}]
-			unconstrained := notIn(s.allIDs, constrained)
-			allow := unionTwo(matched, unconstrained)
-			applyAnd(allow)
-			releaseTemp(unconstrained)
-			releaseTemp(allow)
+		if constrained := s.attrConstrained[AttrOpType]; constrained != nil {
+			pruneMissing(constrained, s.posIndex[fieldKey{attr: AttrOpType, val: opKey}])
 		}
-		if excl := s.negOpType[opKey]; excl != nil && !excl.IsEmpty() {
+		if excl := s.negOpType[opKey]; excl != nil {
 			applyAndNot(excl)
 		}
 	}
@@ -325,15 +349,10 @@ func (s *Snapshot) Match(ev Event) []uint32 {
 
 	if ev.Collection != "" {
 		collKey := StringKey(ev.Collection)
-		if constrained := s.attrConstrained[AttrCollection]; constrained != nil && !constrained.IsEmpty() {
-			matched := s.posIndex[fieldKey{attr: AttrCollection, val: collKey}]
-			unconstrained := notIn(s.allIDs, constrained)
-			allow := unionTwo(matched, unconstrained)
-			applyAnd(allow)
-			releaseTemp(unconstrained)
-			releaseTemp(allow)
+		if constrained := s.attrConstrained[AttrCollection]; constrained != nil {
+			pruneMissing(constrained, s.posIndex[fieldKey{attr: AttrCollection, val: collKey}])
 		}
-		if excl := s.negColl[collKey]; excl != nil && !excl.IsEmpty() {
+		if excl := s.negColl[collKey]; excl != nil {
 			applyAndNot(excl)
 		}
 	}
@@ -342,13 +361,8 @@ func (s *Snapshot) Match(ev Event) []uint32 {
 	}
 
 	if ev.Database != "" {
-		if constrained := s.attrConstrained[AttrDatabase]; constrained != nil && !constrained.IsEmpty() {
-			matched := s.posIndex[fieldKey{attr: AttrDatabase, val: StringKey(ev.Database)}]
-			unconstrained := notIn(s.allIDs, constrained)
-			allow := unionTwo(matched, unconstrained)
-			applyAnd(allow)
-			releaseTemp(unconstrained)
-			releaseTemp(allow)
+		if constrained := s.attrConstrained[AttrDatabase]; constrained != nil {
+			pruneMissing(constrained, s.posIndex[fieldKey{attr: AttrDatabase, val: StringKey(ev.Database)}])
 		}
 	}
 	if candidates.IsEmpty() {
@@ -356,73 +370,81 @@ func (s *Snapshot) Match(ev Event) []uint32 {
 	}
 
 	if ev.HasDocID {
-		if constrained := s.attrConstrained[AttrDocID]; constrained != nil && !constrained.IsEmpty() {
-			matched := s.posIndex[fieldKey{attr: AttrDocID, val: ev.DocID}]
-			unconstrained := notIn(s.allIDs, constrained)
-			allow := unionTwo(matched, unconstrained)
-			applyAnd(allow)
-			releaseTemp(unconstrained)
-			releaseTemp(allow)
+		if constrained := s.attrConstrained[AttrDocID]; constrained != nil {
+			pruneMissing(constrained, s.posIndex[fieldKey{attr: AttrDocID, val: ev.DocID}])
 		}
 	}
 	if candidates.IsEmpty() {
 		return nil
 	}
 
-	// 2. fullDocument.<field> positive clauses (Rule 1: on "update", keep
-	// non-updateLookup watchers with fullDocument constraints as candidates).
+	// 2. fullDocument.<field> positive clauses.
+	// Rule 1: at fan-out time on update events (FullDocAfterLookup==false),
+	// bypass fullDocument pruning entirely because maybePopulateUpdateLookup
+	// may later read a newer document than the committed event.
 	isUpdate := ev.OperationType == "update"
-	if len(s.fullDocFieldConstrained) > 0 {
-		present := make(map[string]EventField, len(ev.FullDocFields))
-		for _, ef := range ev.FullDocFields {
-			present[ef.Field] = ef
+	if len(s.fullDocFieldConstrained) > 0 && (!isUpdate || ev.FullDocAfterLookup) {
+		var present map[string]mergedEventField
+		if len(ev.FullDocFields) > 0 {
+			present = make(map[string]mergedEventField, len(ev.FullDocFields))
+			for _, ef := range ev.FullDocFields {
+				prev := present[ef.Field]
+				prev.hasComplex = prev.hasComplex || ef.HasComplex
+				if len(ef.Values) > 0 {
+					prev.values = append(prev.values, ef.Values...)
+				}
+				present[ef.Field] = prev
+			}
 		}
 		for field, constrained := range s.fullDocFieldConstrained {
 			if constrained == nil || constrained.IsEmpty() {
 				continue
 			}
-			ef, hasField := present[field]
-			// If complex/non-integral value present, every watcher on this field stays a candidate.
-			if hasField && ef.HasComplex {
+			if ordinalset.AndCount(candidates, constrained) == 0 {
 				continue
 			}
-			// Build set of watchers satisfied by this event's field values.
-			var matched *ordinalset.Set
-			var matchedOwned bool
-			if hasField {
-				for _, val := range ef.Values {
-					hit := s.posIndex[fieldKey{attr: AttrFullDocField, field: field, val: val}]
-					if hit == nil || hit.IsEmpty() {
-						continue
-					}
-					if matched == nil {
-						matched = hit
-						continue
-					}
-					next := ordinalset.Or(nil, matched, hit)
-					if matchedOwned {
-						ordinalset.ReleaseSet(matched)
-					}
-					matched = next
-					matchedOwned = true
+			ef, hasField := present[field]
+			if hasField && ef.hasComplex {
+				continue
+			}
+			var allow *ordinalset.Set
+			var allowOwned bool
+			addAllow := func(set *ordinalset.Set) {
+				if set == nil || set.IsEmpty() {
+					return
+				}
+				if allow == nil {
+					allow = set
+					return
+				}
+				dst := ordinalset.AcquireSet()
+				next := ordinalset.Or(dst, allow, set)
+				if allowOwned {
+					ordinalset.ReleaseSet(allow)
+				}
+				if next == dst {
+					allow = next
+					allowOwned = true
+				} else {
+					ordinalset.ReleaseSet(dst)
+					allow = next
+					allowOwned = false
 				}
 			}
-			// Always keep unconstrained watchers.
-			unconstrained := notIn(s.allIDs, constrained)
-			allow := unionTwo(matched, unconstrained)
-			if matchedOwned {
-				ordinalset.ReleaseSet(matched)
+			if hasField {
+				for _, val := range ef.values {
+					addAllow(s.posIndex[fieldKey{attr: AttrFullDocField, field: field, val: val}])
+				}
 			}
-			releaseTemp(unconstrained)
-			// Rule 1: on update events, non-updateLookup watchers see fullDocument=nil,
-			// so never prune them via fullDocument positive clauses.
+			// On post-lookup update evaluation, non-updateLookup watchers still
+			// see fullDocument=nil and must not be pruned by fullDocument clauses.
 			if isUpdate && s.nonUpdateLookupFullDoc != nil && !s.nonUpdateLookupFullDoc.IsEmpty() {
-				next := unionTwo(allow, s.nonUpdateLookupFullDoc)
-				releaseTemp(allow)
-				allow = next
+				addAllow(s.nonUpdateLookupFullDoc)
 			}
-			applyAnd(allow)
-			releaseTemp(allow)
+			pruneMissing(constrained, allow)
+			if allowOwned {
+				ordinalset.ReleaseSet(allow)
+			}
 			if candidates.IsEmpty() {
 				return nil
 			}
@@ -432,7 +454,51 @@ func (s *Snapshot) Match(ev Event) []uint32 {
 	return ordinalSetToSortedU32(candidates)
 }
 
-func (s *Snapshot) scopeCandidates(coll string) *ordinalset.Set {
+func (s *Snapshot) lifecycleScopeCandidates(opType, scopeKey string) (*ordinalset.Set, bool) {
+	switch opType {
+	case "invalidate", "dropDatabase":
+		// Match collections.matchesWatchEvent semantics:
+		// exact match on exactScope or prefixScope equality (never arbitrary
+		// prefix containment, so dropping "db.orders" does not invalidate "db.").
+		var out *ordinalset.Set
+		var owned bool
+		add := func(set *ordinalset.Set) {
+			if set == nil || set.IsEmpty() {
+				return
+			}
+			if out == nil {
+				out = set
+				return
+			}
+			dst := ordinalset.AcquireSet()
+			next := ordinalset.Or(dst, out, set)
+			if owned {
+				ordinalset.ReleaseSet(out)
+			}
+			if next == dst {
+				out = next
+				owned = true
+			} else {
+				ordinalset.ReleaseSet(dst)
+				out = next
+				owned = false
+			}
+		}
+		add(s.anyScope)
+		if scopeKey != "" {
+			add(s.exactScope[scopeKey])
+			add(s.prefixScope[scopeKey])
+		}
+		if out == nil {
+			return ordinalset.Empty(), false
+		}
+		return out, owned
+	default:
+		return s.scopeCandidates(scopeKey)
+	}
+}
+
+func (s *Snapshot) scopeCandidates(scopeKey string) (*ordinalset.Set, bool) {
 	var out *ordinalset.Set
 	var owned bool
 	add := func(set *ordinalset.Set) {
@@ -443,57 +509,33 @@ func (s *Snapshot) scopeCandidates(coll string) *ordinalset.Set {
 			out = set
 			return
 		}
-		next := ordinalset.Or(nil, out, set)
+		dst := ordinalset.AcquireSet()
+		next := ordinalset.Or(dst, out, set)
 		if owned {
 			ordinalset.ReleaseSet(out)
 		}
-		out = next
-		owned = true
+		if next == dst {
+			out = next
+			owned = true
+		} else {
+			ordinalset.ReleaseSet(dst)
+			out = next
+			owned = false
+		}
 	}
 	add(s.anyScope)
-	if coll != "" {
-		add(s.exactScope[coll])
+	if scopeKey != "" {
+		add(s.exactScope[scopeKey])
 		for prefix, set := range s.prefixScope {
-			if strings.HasPrefix(coll, prefix) {
+			if strings.HasPrefix(scopeKey, prefix) {
 				add(set)
 			}
 		}
 	}
 	if out == nil {
-		return ordinalset.Empty()
+		return ordinalset.Empty(), false
 	}
-	return out
-}
-
-func notIn(universe, sub *ordinalset.Set) *ordinalset.Set {
-	if universe == nil || universe.IsEmpty() {
-		return ordinalset.Empty()
-	}
-	if sub == nil || sub.IsEmpty() {
-		return universe.Clone()
-	}
-	dst := ordinalset.AcquireSet()
-	return ordinalset.AndNot(dst, universe, sub)
-}
-
-func unionTwo(a, b *ordinalset.Set) *ordinalset.Set {
-	if a == nil || a.IsEmpty() {
-		if b == nil || b.IsEmpty() {
-			return ordinalset.Empty()
-		}
-		return b.Clone()
-	}
-	if b == nil || b.IsEmpty() {
-		return a.Clone()
-	}
-	dst := ordinalset.AcquireSet()
-	return ordinalset.Or(dst, a, b)
-}
-
-func releaseTemp(s *ordinalset.Set) {
-	if s != nil {
-		ordinalset.ReleaseSet(s)
-	}
+	return out, owned
 }
 
 func ordinalSetToSortedU32(s *ordinalset.Set) []uint32 {
@@ -601,15 +643,12 @@ func buildSnapshot(subs map[uint32]Subscription, threshold int) *Snapshot {
 			anyScopeB.AddU32(id)
 		}
 
-		// Track whether an attribute already has a positive clause for this sub;
-		// multiple clauses on the same attribute stay sound (AND of constraints).
 		hasFullDoc := false
 		for _, c := range sub.Clauses {
 			if len(c.Values) == 0 {
 				continue
 			}
 			if c.Negate {
-				// Rule 1: honor negations strictly on immutable envelope attrs.
 				switch c.Attr {
 				case AttrOpType:
 					for _, v := range c.Values {

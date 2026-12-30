@@ -5233,6 +5233,9 @@ type TransactionCollectionScan struct {
 // staged writes sorted once up front). Subsequent StagePatchDocuments calls on
 // completed pages do not force re-copying or re-sorting staged writes.
 func (tx *Transaction) BeginCollectionScan(collectionName string) (*TransactionCollectionScan, error) {
+	if tx == nil {
+		return nil, ErrTxnClosed
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -5309,8 +5312,6 @@ func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentR
 		if tx.shouldTrackReadsLocked() {
 			tx.recordReadLocked(st, id)
 		}
-		emitted++
-		s.afterID = append(s.afterID[:0], id...)
 		cont, cbErr := fn(DocumentRecord{
 			ID:       append([]byte(nil), id...),
 			Document: cloneTxnDocumentBytes(doc),
@@ -5319,6 +5320,8 @@ func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentR
 			stopped = true
 			return false, cbErr
 		}
+		emitted++
+		s.afterID = append(s.afterID[:0], id...)
 		if !cont {
 			stopped = true
 			return false, nil
@@ -5353,7 +5356,14 @@ func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentR
 		return emitRecord(rec.ID, rec.Document)
 	}
 
-	if err := tx.scanViewAfterLocked(st, s.afterID, visitSnapshot); err != nil {
+	// Snapshot the page start cursor into an independent slice because
+	// underlying iterators (e.g. primaryIterator) retain start by reference
+	// across Next() while emitRecord mutates s.afterID in place.
+	var pageAfterID []byte
+	if len(s.afterID) > 0 {
+		pageAfterID = append([]byte(nil), s.afterID...)
+	}
+	if err := tx.scanViewAfterLocked(st, pageAfterID, visitSnapshot); err != nil {
 		return false, err
 	}
 

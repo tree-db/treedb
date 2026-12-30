@@ -3491,7 +3491,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			if defaultVal.IsNullOrMissing() {
 				continue
 			}
-			// Transaction.ScanAfter already clones rec.ID and rec.Document.
+			// TransactionCollectionScan.NextPage already clones rec.ID and rec.Document.
 			patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, item.baseDoc, envDoc)
 			if pErr != nil {
 				rollbackStaged()

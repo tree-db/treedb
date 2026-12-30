@@ -7342,3 +7342,105 @@ func TestSwapCollections_CommandWALReplayAllowsRequiresRLSTxnBatch(t *testing.T)
 		t.Fatalf("wal_rls_tgt Get(k1) = (%q, %v), want ({v:swapped}, nil)", string(doc), err)
 	}
 }
+
+func TestTransactionCollectionScan_CursorAliasingAndCallbackErrorRetry(t *testing.T) {
+	// Nil receiver must return ErrTxnClosed cleanly.
+	var nilTx *Transaction
+	if _, err := nilTx.BeginCollectionScan("any"); !errors.Is(err, ErrTxnClosed) {
+		t.Fatalf("nilTx.BeginCollectionScan err = %v, want ErrTxnClosed", err)
+	}
+
+	dir := t.TempDir()
+	db := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "scan_cursor_alias",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Seed keys where page 1 ends on longer key "a999" and page 2 starts with
+	// shorter key "b" followed by keys strictly inside ("b", "b999").
+	wantIDs := []string{"a000", "a999", "b", "b0", "b1", "ba", "c"}
+	for i, id := range wantIDs {
+		if _, insErr := col.Insert([]byte(id), []byte(`{"id":"`+id+`"}`)); insErr != nil {
+			t.Fatalf("Insert(%s): %v", id, insErr)
+		}
+		if i == 2 {
+			if cpErr := db.Checkpoint(); cpErr != nil {
+				t.Fatalf("Checkpoint: %v", cpErr)
+			}
+		}
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	scan, err := tx.BeginCollectionScan(meta.Name)
+	if err != nil {
+		t.Fatalf("BeginCollectionScan: %v", err)
+	}
+
+	// Page 1 (size 2): emits "a000", "a999" -> s.afterID == "a999" (len 4).
+	var got []string
+	more, err := scan.NextPage(2, func(rec DocumentRecord) (bool, error) {
+		got = append(got, string(rec.ID))
+		return true, nil
+	})
+	if err != nil || !more {
+		t.Fatalf("page 1 = (more=%v, err=%v), want (true, nil)", more, err)
+	}
+
+	// Page 2 (size 4): emits "b" (mutating s.afterID in place to len 1), then
+	// injects a transient error on "b0" -> must NOT drop "b0" or corrupt iterator start.
+	sentinel := errors.New("transient callback failure")
+	injected := false
+	_, err = scan.NextPage(4, func(rec DocumentRecord) (bool, error) {
+		id := string(rec.ID)
+		if id == "b0" && !injected {
+			injected = true
+			return false, sentinel
+		}
+		got = append(got, id)
+		return true, nil
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("page 2 injected error = %v, want %v", err, sentinel)
+	}
+
+	// Retry remaining pages: must resume at "b0" and emit "b0", "b1", "ba", "c".
+	for {
+		more, err = scan.NextPage(3, func(rec DocumentRecord) (bool, error) {
+			got = append(got, string(rec.ID))
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("retry NextPage err = %v", err)
+		}
+		if !more {
+			break
+		}
+	}
+
+	if len(got) != len(wantIDs) {
+		t.Fatalf("scanned IDs = %v, want %v", got, wantIDs)
+	}
+	for i := range wantIDs {
+		if got[i] != wantIDs[i] {
+			t.Fatalf("scanned IDs[%d] = %q (all=%v), want %q (all=%v)", i, got[i], got, wantIDs[i], wantIDs)
+		}
+	}
+}

@@ -4177,8 +4177,8 @@ func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Comp
 		if err != nil {
 			return nil, scratch, err
 		}
-		nextScratch := scratch
-		if cap(out) <= zstdDecoderRingMaxMemory {
+		nextScratch := scratch[:0]
+		if cap(out) > cap(scratch) && cap(out) <= dictBlockLargeScratchMaxCap {
 			nextScratch = out[:0]
 		}
 		return out, nextScratch, nil
@@ -4188,8 +4188,8 @@ func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Comp
 		if err != nil {
 			return nil, scratch, err
 		}
-		nextScratch := scratch
-		if cap(out) <= zstdDecoderRingMaxMemory {
+		nextScratch := scratch[:0]
+		if cap(out) > cap(scratch) && cap(out) <= dictBlockLargeScratchMaxCap {
 			nextScratch = out[:0]
 		}
 		return out, nextScratch, nil
@@ -4256,7 +4256,26 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 		return nil, err
 	}
 	out := make(map[string]map[string]int64, len(table))
-	var scratch []byte
+	maxPoolableNeedCap := 0
+	for _, col := range table {
+		if col.codec == CompressionNone || col.rawLen <= 0 {
+			continue
+		}
+		needCap := dictBlockNeededScratchCap(col.codec, col.rawLen)
+		if needCap <= dictBlockLargeScratchMaxCap && needCap > maxPoolableNeedCap {
+			maxPoolableNeedCap = needCap
+		}
+	}
+	var (
+		scratchHolder *[]byte
+		scratch       []byte
+	)
+	if maxPoolableNeedCap > 0 {
+		scratchHolder, scratch = getDictBlockScratchFor(maxPoolableNeedCap)
+		defer func() {
+			putDictBlockScratch(scratchHolder, scratch)
+		}()
+	}
 	for _, col := range table {
 		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
 		scratch = nextScratch
@@ -4339,9 +4358,36 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 	return out, nil
 }
 
-var dictBlockScratchPool sync.Pool
+// dictBlockLargeScratchMaxCap caps buffers stored in dictBlockLargeScratchPool
+// at DefaultAutoCodecMaxDecodeBytes (64 MiB) plus 64 KiB slack so 64 MiB ZSTD
+// dictionary blocks (whose decode buffer rounds rawLen+zstdDecodeFastSlack up
+// to an 8 KiB page) are still reusable across parts.
+const dictBlockLargeScratchMaxCap = DefaultAutoCodecMaxDecodeBytes + 64<<10
+
+var (
+	dictBlockScratchPool      sync.Pool // scratch buffers with cap <= zstdDecoderRingMaxMemory (8 MiB)
+	dictBlockLargeScratchPool sync.Pool // scratch buffers with cap in (8 MiB, dictBlockLargeScratchMaxCap]
+)
+
+func dictBlockNeededScratchCap(codec Compression, rawLen int) int {
+	if codec == CompressionZSTD && rawLen > 0 && rawLen <= math.MaxInt-zstdDecodeFastSlack {
+		return rawLen + zstdDecodeFastSlack
+	}
+	return rawLen
+}
 
 func getDictBlockScratch() (*[]byte, []byte) {
+	return getDictBlockScratchFor(0)
+}
+
+func getDictBlockScratchFor(needCap int) (*[]byte, []byte) {
+	if needCap > zstdDecoderRingMaxMemory && needCap <= dictBlockLargeScratchMaxCap {
+		if p, ok := dictBlockLargeScratchPool.Get().(*[]byte); ok && p != nil {
+			return p, (*p)[:0]
+		}
+		var b []byte
+		return &b, nil
+	}
 	if p, ok := dictBlockScratchPool.Get().(*[]byte); ok && p != nil {
 		return p, (*p)[:0]
 	}
@@ -4350,11 +4396,15 @@ func getDictBlockScratch() (*[]byte, []byte) {
 }
 
 func putDictBlockScratch(p *[]byte, b []byte) {
-	if p == nil || cap(b) == 0 || cap(b) > zstdDecoderRingMaxMemory {
+	if p == nil || cap(b) == 0 || cap(b) > dictBlockLargeScratchMaxCap {
 		return
 	}
 	*p = b[:0]
-	dictBlockScratchPool.Put(p)
+	if cap(b) <= zstdDecoderRingMaxMemory {
+		dictBlockScratchPool.Put(p)
+		return
+	}
+	dictBlockLargeScratchPool.Put(p)
 }
 
 func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
@@ -4377,10 +4427,30 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		}
 	}
 	var out DecodedDictionaries
-	scratchHolder, scratch := getDictBlockScratch()
-	defer func() {
-		putDictBlockScratch(scratchHolder, scratch)
-	}()
+	maxPoolableNeedCap := 0
+	for _, col := range table {
+		mode := dictionaryDecodeModeFor(modes, col.name)
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && !mode.FlatValuesByCode {
+			continue
+		}
+		if col.codec == CompressionNone || col.rawLen <= 0 {
+			continue
+		}
+		needCap := dictBlockNeededScratchCap(col.codec, col.rawLen)
+		if needCap <= dictBlockLargeScratchMaxCap && needCap > maxPoolableNeedCap {
+			maxPoolableNeedCap = needCap
+		}
+	}
+	var (
+		scratchHolder *[]byte
+		scratch       []byte
+	)
+	if maxPoolableNeedCap > 0 {
+		scratchHolder, scratch = getDictBlockScratchFor(maxPoolableNeedCap)
+		defer func() {
+			putDictBlockScratch(scratchHolder, scratch)
+		}()
+	}
 	for _, col := range table {
 		mode := dictionaryDecodeModeFor(modes, col.name)
 		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && !mode.FlatValuesByCode {
@@ -4407,16 +4477,11 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		// decodeZstdPayload clips cap(blockBytes) to rawLen+zstdDecodeFastSlack;
 		// track the true backing capacity before clipping so dense ownership
 		// checks never pin an oversized pooled scratch array to a small dictionary.
-		reusedPrevZstd := false
 		trueCap := cap(blockBytes)
 		if col.codec == CompressionZSTD && cap(prevScratch) > trueCap {
-			needCap := col.rawLen
-			if col.rawLen <= math.MaxInt-zstdDecodeFastSlack {
-				needCap = col.rawLen + zstdDecodeFastSlack
-			}
+			needCap := dictBlockNeededScratchCap(col.codec, col.rawLen)
 			if cap(prevScratch) >= needCap {
 				trueCap = cap(prevScratch)
-				reusedPrevZstd = true
 			}
 		}
 		cardinality, isLowCard := lowCardinality[col.name]
@@ -4424,15 +4489,9 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 			if err := DecodeIndexedFSSTDictionaryColumnBlock(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
 			}
-			if reusedPrevZstd {
-				scratch = prevScratch[:0]
-			}
 		} else if col.flags == dictionaryIndexedFlagFrontCoded {
 			if err := decodeIndexedFrontCodedColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
-			}
-			if reusedPrevZstd {
-				scratch = prevScratch[:0]
 			}
 		} else if col.flags&dictionaryIndexedFlagDense != 0 {
 			ownedBlock := col.codec != CompressionNone
@@ -4449,15 +4508,13 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 			}
 			if consumed {
 				scratch = nil
-			} else if reusedPrevZstd {
-				scratch = prevScratch[:0]
+				if scratchHolder != nil {
+					*scratchHolder = nil
+				}
 			}
 		} else {
 			if err := decodeIndexedRawColumnBlockForMode(col.name, blockBytes, col.entryCount, isLowCard, cardinality, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
-			}
-			if reusedPrevZstd {
-				scratch = prevScratch[:0]
 			}
 		}
 	}
@@ -5492,7 +5549,29 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		return nil, err
 	}
 	out := make(map[string]string, len(codes))
-	var scratch []byte
+	maxPoolableNeedCap := 0
+	for _, col := range table {
+		if _, needed := codes[col.name]; !needed {
+			continue
+		}
+		if col.codec == CompressionNone || col.rawLen <= 0 {
+			continue
+		}
+		needCap := dictBlockNeededScratchCap(col.codec, col.rawLen)
+		if needCap <= dictBlockLargeScratchMaxCap && needCap > maxPoolableNeedCap {
+			maxPoolableNeedCap = needCap
+		}
+	}
+	var (
+		scratchHolder *[]byte
+		scratch       []byte
+	)
+	if maxPoolableNeedCap > 0 {
+		scratchHolder, scratch = getDictBlockScratchFor(maxPoolableNeedCap)
+		defer func() {
+			putDictBlockScratch(scratchHolder, scratch)
+		}()
+	}
 	for _, col := range table {
 		targetCode, needed := codes[col.name]
 		if !needed {
@@ -6150,8 +6229,8 @@ func (i ColumnPartImage) dictionarySectionBytesInto(section ColumnPartImageSecti
 		if err != nil {
 			return nil, scratch, err
 		}
-		nextScratch := scratch
-		if cap(out) <= zstdDecoderRingMaxMemory {
+		nextScratch := scratch[:0]
+		if cap(out) > cap(scratch) && cap(out) <= dictBlockLargeScratchMaxCap {
 			nextScratch = out[:0]
 		}
 		return out, nextScratch, nil

@@ -1571,16 +1571,14 @@ func (r *GranuleReader) decompressPayload(g EncodedGranule) ([]byte, error) {
 		}
 		return out, nil
 	case CompressionZSTD:
-		if cap(r.raw) < g.RawBytes {
-			r.raw = make([]byte, 0, g.RawBytes)
-		} else {
-			r.raw = r.raw[:0]
-		}
-		out, err := decodeZstdPayload("granule", g.Payload, g.RawBytes, r.raw)
+		prev := r.raw
+		out, err := decodeZstdPayload("granule", g.Payload, g.RawBytes, prev)
 		if err != nil {
 			return nil, err
 		}
-		r.raw = out
+		if cap(out) > cap(prev) {
+			r.raw = out
+		}
 		return out, nil
 	case CompressionMinLZ:
 		out, err := decodeMinLZPayload("granule", g.Payload, g.RawBytes, r.raw)

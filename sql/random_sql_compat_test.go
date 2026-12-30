@@ -461,3 +461,509 @@ func TestRandomSQLCompat_DateCastValidationAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestRandomSQLCompat_SetOpColumnarNativeFastPath(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	// Create a columnar table whose raw row payload (~1.5 MiB across 1500 rows)
+	// far exceeds tightDB's 512 KiB MaxMemoryBytes budget. If any set-op branch
+	// falls back to full-table memTable materialization instead of taking
+	// evalNativeSelect over columnar parts, tightDB fails with ErrMemoryLimitExceeded.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE hits_col (
+		id BIGINT NOT NULL,
+		UserID BIGINT NOT NULL,
+		WithHash BIGINT NOT NULL,
+		IsDownload BIGINT NOT NULL,
+		IsRefresh BIGINT NOT NULL,
+		DontCountHits BIGINT NOT NULL,
+		EventDate DATE NOT NULL,
+		Payload TEXT NOT NULL
+	) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE hits_col: %v", err)
+	}
+	payload := strings.Repeat("x", 1024)
+	var (
+		wantWithHash       int64
+		wantDownload       int64
+		wantLanded         int64
+		landedUsers        = make(map[int64]struct{})
+		hashUsers          = make(map[int64]struct{})
+		earlyUsers         = make(map[int64]struct{})
+		lateUsers          = make(map[int64]struct{})
+		downloadUsers      = make(map[int64]struct{})
+		batchInsertBuilder strings.Builder
+	)
+	const totalRows = 1500
+	batchInsertBuilder.WriteString(`INSERT INTO hits_col (id, UserID, WithHash, IsDownload, IsRefresh, DontCountHits, EventDate, Payload) VALUES `)
+	for i := 1; i <= totalRows; i++ {
+		uid := int64(1 + (i % 12)) // 1..12
+		withHash := int64(0)
+		if i%3 == 0 {
+			withHash = 1
+			wantWithHash++
+			hashUsers[uid] = struct{}{}
+		}
+		isDownload := int64(0)
+		if i%5 == 0 {
+			isDownload = 1
+			wantDownload++
+			downloadUsers[uid] = struct{}{}
+		}
+		isRefresh := int64(0)
+		dontCount := int64(0)
+		if i%4 == 0 {
+			isRefresh = 1
+		}
+		if i%7 == 0 {
+			dontCount = 1
+		}
+		if isRefresh == 0 && dontCount == 0 {
+			wantLanded++
+			landedUsers[uid] = struct{}{}
+		}
+		evDate := "2013-07-15"
+		if i%2 == 0 {
+			evDate = "2013-07-17"
+			lateUsers[uid] = struct{}{}
+		} else {
+			earlyUsers[uid] = struct{}{}
+		}
+		if i > 1 {
+			batchInsertBuilder.WriteString(", ")
+		}
+		fmt.Fprintf(&batchInsertBuilder, "(%d, %d, %d, %d, %d, %d, '%s', '%s')",
+			i, uid, withHash, isDownload, isRefresh, dontCount, evDate, payload)
+	}
+	if _, err := db.ExecContext(ctx, batchInsertBuilder.String()); err != nil {
+		t.Fatalf("INSERT hits_col: %v", err)
+	}
+	if col, err := mgr.OpenCollection("hits_col"); err != nil {
+		t.Fatalf("OpenCollection hits_col: %v", err)
+	} else if err := col.Flush(); err != nil {
+		t.Fatalf("Flush hits_col: %v", err)
+	}
+
+	// Small companion tables for extended-feature / JOIN / correlated tests.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE small_a (id BIGINT PRIMARY KEY, val BIGINT, tag TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE small_a: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE small_b (id BIGINT PRIMARY KEY, extra BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE small_b: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO small_a (id, val, tag) VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')`); err != nil {
+		t.Fatalf("INSERT small_a: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO small_b (id, extra) VALUES (1, 100), (2, -5), (3, 300)`); err != nil {
+		t.Fatalf("INSERT small_b: %v", err)
+	}
+
+	// 512 KiB budget (with 2 workers for host-independent scratch sizing): well
+	// below the ~1.5 MiB raw table size of hits_col, proving native columnar
+	// execution skips full-table memTable materialization.
+	tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(512*1024), tdbsql.WithWorkers(2))
+	defer func() { _ = tightDB.Close() }()
+
+	// Sanity check: forcing the extended executor (window function) on hits_col
+	// DOES exceed the 512 KiB budget, confirming our budget threshold discriminates
+	// native columnar execution from memTable full-table materialization.
+	if _, err := tightDB.QueryContext(ctx, `SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hits_col`); err == nil {
+		t.Fatalf("expected full-table extended window query on hits_col to exceed 512 KiB budget, but it succeeded")
+	}
+
+	// 1. R62 shape: constant literal + COUNT(*) in UNION ALL (both branches native columnar).
+	t.Run("R62_literal_plus_count_union_all", func(t *testing.T) {
+		q := `SELECT 'with_hash' AS flag, COUNT(*) AS cnt FROM hits_col WHERE WithHash = 1
+			UNION ALL
+			SELECT 'download', COUNT(*) FROM hits_col WHERE IsDownload = 1`
+		rows, err := tightDB.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("R62 tightDB query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		cols, err := rows.Columns()
+		if err != nil {
+			t.Fatalf("Columns: %v", err)
+		}
+		if !reflect.DeepEqual(cols, []string{"flag", "cnt"}) {
+			t.Fatalf("cols = %v, want [flag cnt]", cols)
+		}
+		type rec struct {
+			flag string
+			cnt  int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.flag, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := []rec{{"with_hash", wantWithHash}, {"download", wantDownload}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("R62 got = %+v, want %+v", got, want)
+		}
+	})
+
+	// 2. R62 zero-matching-rows global aggregate branch returns ('none', 0).
+	t.Run("R62_zero_match_global_agg_union_all", func(t *testing.T) {
+		q := `SELECT 'none' AS flag, COUNT(*) AS cnt FROM hits_col WHERE WithHash = 999
+			UNION ALL
+			SELECT 'with_hash', COUNT(*) FROM hits_col WHERE WithHash = 1`
+		rows, err := tightDB.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("zero-match tightDB query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			flag string
+			cnt  int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.flag, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := []rec{{"none", 0}, {"with_hash", wantWithHash}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("zero-match got = %+v, want %+v", got, want)
+		}
+	})
+
+	// 3. R71 shape: multi-literal + COUNT(*) + COUNT(DISTINCT UserID) in UNION ALL.
+	t.Run("R71_multi_literal_count_and_count_distinct_union_all", func(t *testing.T) {
+		q := `SELECT 1 AS stage_no, 'landed' AS stage, COUNT(*) AS hits_cnt, COUNT(DISTINCT UserID) AS users
+			FROM hits_col WHERE IsRefresh = 0 AND DontCountHits = 0
+			UNION ALL
+			SELECT 2, 'with_hash', COUNT(*), COUNT(DISTINCT UserID)
+			FROM hits_col WHERE WithHash = 1
+			ORDER BY stage_no`
+		rows, err := tightDB.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("R71 tightDB query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			no    int64
+			stage string
+			cnt   int64
+			users int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.no, &r.stage, &r.cnt, &r.users); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := []rec{
+			{1, "landed", wantLanded, int64(len(landedUsers))},
+			{2, "with_hash", wantWithHash, int64(len(hashUsers))},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("R71 got = %+v, want %+v", got, want)
+		}
+	})
+
+	// 4. R14 shape: GROUP BY UserID (no aggregates) in INTERSECT / UNION / EXCEPT.
+	t.Run("R14_groupby_no_agg_intersect_union_except", func(t *testing.T) {
+		queryInt64s := func(q string) []int64 {
+			t.Helper()
+			rows, err := tightDB.QueryContext(ctx, q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer func() { _ = rows.Close() }()
+			var out []int64
+			for rows.Next() {
+				var v int64
+				if err := rows.Scan(&v); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
+				out = append(out, v)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err: %v", err)
+			}
+			return out
+		}
+
+		// INTERSECT: earlyUsers ∩ lateUsers.
+		gotIntersect := queryInt64s(`
+			SELECT UserID FROM hits_col WHERE EventDate < '2013-07-16' GROUP BY UserID
+			INTERSECT
+			SELECT UserID FROM hits_col WHERE EventDate >= '2013-07-16' GROUP BY UserID
+			ORDER BY UserID`)
+		var wantIntersect []int64
+		for u := int64(1); u <= 12; u++ {
+			if _, ok1 := earlyUsers[u]; ok1 {
+				if _, ok2 := lateUsers[u]; ok2 {
+					wantIntersect = append(wantIntersect, u)
+				}
+			}
+		}
+		if !reflect.DeepEqual(gotIntersect, wantIntersect) {
+			t.Fatalf("INTERSECT got = %v, want %v", gotIntersect, wantIntersect)
+		}
+
+		// UNION (dedup): hashUsers ∪ downloadUsers.
+		gotUnion := queryInt64s(`
+			SELECT UserID FROM hits_col WHERE WithHash = 1 GROUP BY UserID
+			UNION
+			SELECT UserID FROM hits_col WHERE IsDownload = 1 GROUP BY UserID
+			ORDER BY UserID`)
+		var wantUnion []int64
+		for u := int64(1); u <= 12; u++ {
+			_, ok1 := hashUsers[u]
+			_, ok2 := downloadUsers[u]
+			if ok1 || ok2 {
+				wantUnion = append(wantUnion, u)
+			}
+		}
+		if !reflect.DeepEqual(gotUnion, wantUnion) {
+			t.Fatalf("UNION got = %v, want %v", gotUnion, wantUnion)
+		}
+
+		// EXCEPT: hashUsers \ downloadUsers.
+		gotExcept := queryInt64s(`
+			SELECT UserID FROM hits_col WHERE WithHash = 1 GROUP BY UserID
+			EXCEPT
+			SELECT UserID FROM hits_col WHERE IsDownload = 1 GROUP BY UserID
+			ORDER BY UserID`)
+		var wantExcept []int64
+		for u := int64(1); u <= 12; u++ {
+			_, ok1 := hashUsers[u]
+			_, ok2 := downloadUsers[u]
+			if ok1 && !ok2 {
+				wantExcept = append(wantExcept, u)
+			}
+		}
+		if !reflect.DeepEqual(gotExcept, wantExcept) {
+			t.Fatalf("EXCEPT got = %v, want %v", gotExcept, wantExcept)
+		}
+
+		// Trailing extended ORDER BY on RHS hoisted by extractTrailingModifiers must
+		// NOT leave stale HasExtended=true on br.rhs.
+		gotHoisted := queryInt64s(`
+			SELECT UserID FROM hits_col WHERE WithHash = 1 GROUP BY UserID
+			UNION
+			SELECT UserID FROM hits_col WHERE IsDownload = 1 GROUP BY UserID
+			ORDER BY UserID + (SELECT 0)`)
+		if !reflect.DeepEqual(gotHoisted, wantUnion) {
+			t.Fatalf("hoisted extended ORDER BY got = %v, want %v", gotHoisted, wantUnion)
+		}
+	})
+
+	// 5. CTE-backed UNION ALL and CTE shadowing a real disk table.
+	t.Run("CTE_backed_and_shadowing_union_all", func(t *testing.T) {
+		// LHS queries columnar table natively; RHS reads CTE from memTable.
+		qMixed := `WITH extra(flag, cnt) AS (SELECT 'from_cte', 42)
+			SELECT 'with_hash' AS flag, COUNT(*) AS cnt FROM hits_col WHERE WithHash = 1
+			UNION ALL
+			SELECT flag, cnt FROM extra`
+		rows, err := tightDB.QueryContext(ctx, qMixed)
+		if err != nil {
+			t.Fatalf("CTE mixed UNION ALL: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			flag string
+			cnt  int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.flag, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := []rec{{"with_hash", wantWithHash}, {"from_cte", 42}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("CTE mixed got = %+v, want %+v", got, want)
+		}
+
+		// CTE with the same name as disk table hits_col must NOT misroute to disk!
+		qShadow := `WITH hits_col AS (SELECT 999 AS UserID)
+			SELECT UserID FROM hits_col
+			UNION ALL
+			SELECT UserID FROM hits_col`
+		rows2, err := tightDB.QueryContext(ctx, qShadow)
+		if err != nil {
+			t.Fatalf("CTE shadow UNION ALL: %v", err)
+		}
+		defer func() { _ = rows2.Close() }()
+		var got2 []int64
+		for rows2.Next() {
+			var v int64
+			if err := rows2.Scan(&v); err != nil {
+				t.Fatalf("scan shadow: %v", err)
+			}
+			got2 = append(got2, v)
+		}
+		if err := rows2.Err(); err != nil {
+			t.Fatalf("rows2.Err: %v", err)
+		}
+		if !reflect.DeepEqual(got2, []int64{999, 999}) {
+			t.Fatalf("CTE shadow got = %v, want [999 999]", got2)
+		}
+	})
+
+	// 6. Left branch with genuine extended features keeps HasExtended=true and
+	// produces exact results (window, scalar subquery, VALUES, LATERAL, EXISTS,
+	// parenthesized JOIN + foreign WHERE fallback, correlated EXISTS over UNION).
+	t.Run("extended_left_branches_and_correlated_setop", func(t *testing.T) {
+		queryPairs := func(q string) [][2]int64 {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer func() { _ = rows.Close() }()
+			var out [][2]int64
+			for rows.Next() {
+				var a, b int64
+				if err := rows.Scan(&a, &b); err != nil {
+					t.Fatalf("scan %q: %v", q, err)
+				}
+				out = append(out, [2]int64{a, b})
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err %q: %v", q, err)
+			}
+			return out
+		}
+
+		// Window function on LHS.
+		gotWin := queryPairs(`
+			SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM small_a
+			UNION ALL
+			SELECT 99, 99
+			ORDER BY 1`)
+		wantWin := [][2]int64{{1, 1}, {2, 2}, {3, 3}, {99, 99}}
+		if !reflect.DeepEqual(gotWin, wantWin) {
+			t.Fatalf("window LHS got = %v, want %v", gotWin, wantWin)
+		}
+
+		// Scalar subquery on LHS.
+		gotSub := queryPairs(`
+			SELECT id, (SELECT MAX(val) FROM small_a) FROM small_a WHERE id = 1
+			UNION ALL
+			SELECT id, val FROM small_a WHERE id = 2
+			ORDER BY 1`)
+		wantSub := [][2]int64{{1, 30}, {2, 20}}
+		if !reflect.DeepEqual(gotSub, wantSub) {
+			t.Fatalf("scalar subquery LHS got = %v, want %v", gotSub, wantSub)
+		}
+
+		// VALUES on LHS + columnar native COUNT(*) on RHS under tightDB.
+		rowsVals, err := tightDB.QueryContext(ctx, `
+			VALUES ('seed', 7)
+			UNION ALL
+			SELECT 'with_hash', COUNT(*) FROM hits_col WHERE WithHash = 1`)
+		if err != nil {
+			t.Fatalf("VALUES LHS tightDB: %v", err)
+		}
+		defer func() { _ = rowsVals.Close() }()
+		type sv struct {
+			s string
+			v int64
+		}
+		var gotVals []sv
+		for rowsVals.Next() {
+			var r sv
+			if err := rowsVals.Scan(&r.s, &r.v); err != nil {
+				t.Fatalf("scan VALUES: %v", err)
+			}
+			gotVals = append(gotVals, r)
+		}
+		if err := rowsVals.Err(); err != nil {
+			t.Fatalf("rowsVals.Err: %v", err)
+		}
+		if wantVals := []sv{{"seed", 7}, {"with_hash", wantWithHash}}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("VALUES LHS got = %+v, want %+v", gotVals, wantVals)
+		}
+
+		// LATERAL on LHS.
+		gotLat := queryPairs(`
+			SELECT s.id, l.v FROM small_a s, LATERAL (SELECT s.val * 2 AS v) l WHERE s.id <= 2
+			UNION ALL
+			SELECT 3, 60
+			ORDER BY 1`)
+		wantLat := [][2]int64{{1, 20}, {2, 40}, {3, 60}}
+		if !reflect.DeepEqual(gotLat, wantLat) {
+			t.Fatalf("LATERAL LHS got = %v, want %v", gotLat, wantLat)
+		}
+
+		// WHERE EXISTS on LHS (keeps HasExtended=true so tryExecNativeDecorrelatedWhere
+		// runs on hits_col under tightDB!).
+		var gotExists []int64
+		rowsEx, err := tightDB.QueryContext(ctx, `
+			SELECT COUNT(*) FROM hits_col WHERE EXISTS (SELECT 1 FROM small_a WHERE small_a.id = hits_col.WithHash)
+			UNION ALL
+			SELECT COUNT(*) FROM hits_col WHERE IsDownload = 1`)
+		if err != nil {
+			t.Fatalf("EXISTS LHS tightDB: %v", err)
+		}
+		defer func() { _ = rowsEx.Close() }()
+		for rowsEx.Next() {
+			var c int64
+			if err := rowsEx.Scan(&c); err != nil {
+				t.Fatalf("scan EXISTS: %v", err)
+			}
+			gotExists = append(gotExists, c)
+		}
+		if err := rowsEx.Err(); err != nil {
+			t.Fatalf("rowsEx.Err: %v", err)
+		}
+		if wantExists := []int64{wantWithHash, wantDownload}; !reflect.DeepEqual(gotExists, wantExists) {
+			t.Fatalf("EXISTS LHS got = %v, want %v", gotExists, wantExists)
+		}
+
+		// Parenthesized JOIN with WHERE referencing joined table on LHS: native
+		// compiler returns ErrUnsupportedSQL, evalSetOpBranch falls back cleanly.
+		gotJoin := queryPairs(`
+			SELECT a.id, b.extra FROM (small_a a JOIN small_b b ON a.id = b.id) WHERE b.extra > 0
+			UNION ALL
+			SELECT 9, 900
+			ORDER BY 1`)
+		wantJoin := [][2]int64{{1, 100}, {3, 300}, {9, 900}}
+		if !reflect.DeepEqual(gotJoin, wantJoin) {
+			t.Fatalf("JOIN foreign WHERE LHS got = %v, want %v", gotJoin, wantJoin)
+		}
+
+		// LATERAL join containing a UNION ALL set-op referencing outer columns.
+		gotCorr := queryPairs(`
+			SELECT a.id, l.v FROM small_a a,
+			LATERAL (
+				SELECT b.extra AS v FROM small_b b WHERE b.id = a.id AND b.extra > 0
+				UNION ALL
+				SELECT a.val AS v
+			) l
+			ORDER BY a.id, l.v`)
+		wantCorr := [][2]int64{{1, 10}, {1, 100}, {2, 20}, {3, 30}, {3, 300}}
+		if !reflect.DeepEqual(gotCorr, wantCorr) {
+			t.Fatalf("LATERAL UNION ALL got = %v, want %v", gotCorr, wantCorr)
+		}
+	})
+}

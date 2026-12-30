@@ -2,6 +2,7 @@ package sql
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -303,6 +304,9 @@ func extractTrailingModifiers(s *SelectStmt) (*SelectStmt, setOpTrailingModifier
 	cp.Limit = nil
 	cp.Offset = nil
 	cp.Locking = nil
+	if cp.HasExtended {
+		cp.HasExtended = selectStmtNeedsExtended(&cp)
+	}
 	return &cp, mods
 }
 
@@ -536,6 +540,88 @@ func (ec *extendedExecCtx) evalValuesSource(stmt *SelectStmt, outer *outerScope)
 	return ec.evalValuesList(stmt, outer)
 }
 
+// selectStmtNeedsExtended reports whether s requires the extended SQL executor
+// (memTable pipeline) rather than the native single/join query compiler path.
+// It conservatively mirrors every condition that sets SelectStmt.HasExtended in
+// the parser and rewriters, plus root-alias JSON extraction which relies on
+// memTable.rootAliases.
+func selectStmtNeedsExtended(s *SelectStmt) bool {
+	if s == nil {
+		return false
+	}
+	if s.setOp != nil || s.recursive != nil || len(s.With) > 0 || s.Values != nil {
+		return true
+	}
+	if s.From.Name == "" || s.From.Subquery != nil || s.From.TableFunc != nil || s.From.Lateral || len(s.From.ColumnAliases) > 0 {
+		return true
+	}
+	if len(s.ExtraJoins) > 0 {
+		return true
+	}
+	if j := s.Join; j != nil {
+		if j.Table == "" || j.IsRight || j.IsFull || j.IsCross || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || j.Lateral || len(j.ColumnAliases) > 0 {
+			return true
+		}
+	}
+	if s.Unnest != nil && postJoinUnnestNeedsExtended(s, s.Unnest) {
+		return true
+	}
+	if selectExprsNeedExtended(s) || exprNeedsExtended(s.Limit) || exprNeedsExtended(s.Offset) {
+		return true
+	}
+	alias := s.From.Alias
+	if alias == "" {
+		alias = s.From.Name
+	}
+	for _, item := range s.Select {
+		if !item.Star && exprHasRootJSONExtract(item.Expr, alias, s.From.Name) {
+			return true
+		}
+	}
+	if exprHasRootJSONExtract(s.Where, alias, s.From.Name) || exprHasRootJSONExtract(s.Having, alias, s.From.Name) {
+		return true
+	}
+	for _, ge := range s.GroupBy {
+		if exprHasRootJSONExtract(ge, alias, s.From.Name) {
+			return true
+		}
+	}
+	for _, ob := range s.OrderBy {
+		if exprHasRootJSONExtract(ob.Expr, alias, s.From.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// evalSetOpBranch evaluates a single branch of a set operation, recomputing
+// stale HasExtended flags so eligible single/join branches take the native
+// columnar fast path in evalSelectWithMode (with fail-closed fallback on
+// ErrUnsupportedSQL). When outer != nil, HasExtended stays true so correlated
+// outer references are never bypassed by evalNativeSelect.
+func (ec *extendedExecCtx) evalSetOpBranch(branch *SelectStmt, outer *outerScope) (*memTable, error) {
+	if outer != nil {
+		if branch != nil && !branch.HasExtended && branch.setOp == nil && branch.recursive == nil {
+			extCopy := *branch
+			extCopy.HasExtended = true
+			return ec.evalSelect(&extCopy, outer)
+		}
+		return ec.evalSelect(branch, outer)
+	}
+	if branch != nil && branch.HasExtended && !selectStmtNeedsExtended(branch) {
+		nativeCopy := *branch
+		nativeCopy.HasExtended = false
+		tbl, err := ec.evalSelect(&nativeCopy, nil)
+		if err == nil || !errors.Is(err, ErrUnsupportedSQL) {
+			return tbl, err
+		}
+		extCopy := *branch
+		extCopy.HasExtended = true
+		return ec.evalSelect(&extCopy, nil)
+	}
+	return ec.evalSelect(branch, nil)
+}
+
 // evalValuesSetOp evaluates a UNION / UNION ALL query left-to-right and applies
 // any trailing ORDER BY / LIMIT / OFFSET.
 func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
@@ -549,7 +635,9 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 	lhsStmt := *stmt
 	lhsStmt.setOp = nil
 	lhsStmt.With = nil
-	lhsTbl, err := ec.evalSelect(&lhsStmt, outer)
+	lhsStmt.Explain = false
+	lhsStmt.ExplainOpts = nil
+	lhsTbl, err := ec.evalSetOpBranch(&lhsStmt, outer)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +663,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 	}
 
 	for _, br := range plan.branches {
-		rhsTbl, err := ec.evalSelect(br.rhs, outer)
+		rhsTbl, err := ec.evalSetOpBranch(br.rhs, outer)
 		if err != nil {
 			return nil, err
 		}

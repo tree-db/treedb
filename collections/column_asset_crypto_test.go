@@ -7711,3 +7711,76 @@ func TestTypedGraphOwnerAdmissionRetriesWhenKeeperRetiresBeforeWait(t *testing.T
 		}
 	})
 }
+
+func TestCollectionColumnAssetCipherPolicyStampNativeHandle(t *testing.T) {
+	var nilCol *Collection
+	if got := nilCol.ColumnAssetCipherPolicyStamp(); got != (ColumnAssetCipherPolicyStamp{}) {
+		t.Fatalf("expected zero stamp for nil *Collection, got %+v", got)
+	}
+
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	meta := typedMinimaCollectionMeta()
+	meta.Indexes = nil
+	meta.TextIndexes = nil
+	meta.Options.ColumnStore.Columns = []ColumnStoreColumn{
+		{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: 8},
+		{Name: "content", Path: "content", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.db != nil || col.nativeJSON == nil || col.nativeJSON.db == nil {
+		t.Fatalf("expected native collection handle (db==nil, nativeJSON.db!=nil), got db=%v nativeJSON=%v", col.db != nil, col.nativeJSON != nil)
+	}
+
+	rootDir := col.nativeJSON.db.ColumnAssetRootDir()
+	t.Cleanup(func() { UnregisterColumnAssetCipher(rootDir) })
+
+	s0 := col.ColumnAssetCipherPolicyStamp()
+	if want := (ColumnAssetCipherPolicyStamp{stamp: resolveHandleColumnAssetCipherStamp(col.nativeJSON.db)}); s0 != want {
+		t.Fatalf("before registration: got %+v, want %+v", s0, want)
+	}
+
+	fcA := testTCAFrameCipher(t, 261, 0x61)
+	RegisterColumnAssetCipher(rootDir, fcA)
+	s1 := col.ColumnAssetCipherPolicyStamp()
+	if s1 == s0 {
+		t.Fatalf("expected stamp to change after cipher registration: before=%+v after=%+v", s0, s1)
+	}
+	if want := (ColumnAssetCipherPolicyStamp{stamp: resolveHandleColumnAssetCipherStamp(col.nativeJSON.db)}); s1 != want {
+		t.Fatalf("after registration: got %+v, want %+v", s1, want)
+	}
+
+	UnregisterColumnAssetCipher(rootDir)
+	s2 := col.ColumnAssetCipherPolicyStamp()
+	if s2 == s1 {
+		t.Fatalf("expected stamp to change after cipher unregistration: before=%+v after=%+v", s1, s2)
+	}
+	if want := (ColumnAssetCipherPolicyStamp{stamp: resolveHandleColumnAssetCipherStamp(col.nativeJSON.db)}); s2 != want {
+		t.Fatalf("after unregistration: got %+v, want %+v", s2, want)
+	}
+
+	fcB := testTCAFrameCipher(t, 262, 0x62)
+	RegisterColumnAssetCipher(rootDir, fcB)
+	s3 := col.ColumnAssetCipherPolicyStamp()
+	if s3 == s1 || s3 == s2 {
+		t.Fatalf("expected re-registration stamp to differ from s1 and s2: s1=%+v s2=%+v s3=%+v", s1, s2, s3)
+	}
+}

@@ -826,13 +826,60 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 	})
 
 	t.Run("MultiKey_TightBudget_SerialFlushFallbackParity", func(t *testing.T) {
-		// Multi-part collection under tight MaxMemoryBytes exercises chooseMKParts
-		// first-slab budget sizing + the serial post-Phase-1 flush guard (when
-		// headroom < worst-case concurrent destination slab reservations) on real
-		// populated fixture keys (Host, Src) and verifies the multikey fast path
-		// completed via serial flush with pending local state.
-		mgrMK, colMK, cleanupMK := openPhase2PartitionTestCollection(t, "p2_mk_tight", 6, 400)
-		defer cleanupMK()
+		// Multi-part collection with repeated (Host, Src) keys (48 distinct pairs
+		// across 6 parts x 500 rows) keeps adaptive Phase-1 local pre-aggregation
+		// active on multiple workers all the way to post-Phase-1 flush; under a
+		// tight finite MaxMemoryBytes budget where headroom < worst-case concurrent
+		// destination slab reservations, verify the serial flush branch runs and
+		// the multikey fast path completes with exact row parity.
+		opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		defer cleanupDB()
+		mgrMK := collections.NewCollectionManager(d)
+		defer func() { _ = mgrMK.Close() }()
+
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "Host", "path": "Host", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+					{"name": "Src", "path": "Src", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+					{"name": "Metric", "path": "Metric", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "Tag", "path": "Tag", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal colOpts: %v", err)
+		}
+		if _, err := mgrMK.CreateCollection(&collections.CollectionMeta{Name: "p2_mk_tight", Options: colOpts}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		colMK, err := mgrMK.OpenCollection("p2_mk_tight")
+		if err != nil {
+			t.Fatalf("open collection: %v", err)
+		}
+		for part := 0; part < 6; part++ {
+			ids := make([][]byte, 500)
+			docs := make([][]byte, 500)
+			for j := 0; j < 500; j++ {
+				i := part*500 + j
+				ids[j] = []byte(fmt.Sprintf("p%02d_%05d", part, j))
+				docs[j] = []byte(fmt.Sprintf(`{"Host":"host-%02d.example.com","Src":"src-%d","Metric":%d,"Tag":%d}`, i%12, i%4, (i%31)+1, (i%4)+1))
+			}
+			if _, err := colMK.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("insert part %d: %v", part, err)
+			}
+		}
 
 		plan := QueryPlan{
 			Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
@@ -847,7 +894,7 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 				},
 			},
 			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "h", Desc: false}, {Field: "src", Desc: false}},
-			Limit:   40,
+			Limit:   60,
 		}
 		refCP, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
 		if err != nil {
@@ -858,9 +905,9 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("exec ref: %v", err)
 		}
 
-		// With 16 workers and 2 MiB budget, chooseMKParts picks 16 parts (16*16*4KiB = 1 MiB)
-		// and headroom < worstDestBytes across 6 active workers with pending local state,
-		// so the serial post-Phase-1 flush branch runs while staying on the multikey fast path.
+		// With 16 workers and 2 MiB budget, chooseMKParts picks 16 parts and
+		// headroom < worstDestBytes across active workers with pending local state,
+		// so the serial post-Phase-1 flush branch runs while staying on the fast path.
 		cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 16, MaxMemoryBytes: 2 << 20})
 		if err != nil {
 			t.Fatalf("compile tight: %v", err)

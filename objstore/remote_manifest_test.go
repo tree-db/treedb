@@ -10421,3 +10421,161 @@ func TestCachedRangeReaderAt_FailoverPublishesStrongPinBeforeRetiringFlight(t *t
 		t.Fatalf("expected Miss 2 to use published strong pin via 1 short read, got %d", primary.shortReadCount.Load())
 	}
 }
+
+func TestCachedRangeReaderAt_BaseOnlyPrimaryDigestFallbackWhenVerifiedMirrorUnavailable(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*41 + 9) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	t.Run("pinned_initial_read_tries_mirror_first_then_digest_verifies_base_primary", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{data: want, etag: `"primary-base-v1"`}
+		mirror := &customETagVerifiedBackend{
+			data:     want,
+			etag:     `"mirror-v1"`,
+			rangeErr: context.DeadlineExceeded,
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-base-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got0 := make([]byte, 32)
+		if _, err := r.ReadAt(got0, 0); err != nil {
+			t.Fatalf("ReadAt with unavailable verified mirror: %v", err)
+		}
+		if !bytes.Equal(got0, want[:32]) {
+			t.Fatalf("block 0 mismatch")
+		}
+		if mirror.verifiedCalls.Load() != 1 {
+			t.Fatalf("expected verified mirror to be preferred first (calls=%d, want 1)", mirror.verifiedCalls.Load())
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("expected base-only primary digest verification after mirror failed (calls=%d, want 1)", primary.rangeCalls.Load())
+		}
+		// Standalone GetRangeVerified contract remains unchanged (still fails when mirror fails, never raw base primary).
+		if _, err := fb.GetRangeVerified(ctx, "seg.log", 0, 32, int64(len(want)), `"primary-base-v1"`); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("standalone GetRangeVerified err=%v, want DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("latched_verified_mode_falls_back_to_base_primary_and_preserves_repeat_guard", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{data: want, etag: `"primary-base-v1"`}
+		mirror := &customETagVerifiedBackend{
+			data: want,
+			etag: `"mirror-v1"`,
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize:        blockSize,
+			ETag:             `"primary-base-v1"`,
+			DisableDataCache: true,
+			Context:          ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		// Read 0: healthy verified mirror serves and latches verified mode.
+		if _, err := r.ReadAt(make([]byte, 32), 0); err != nil {
+			t.Fatalf("ReadAt block 0 via healthy mirror: %v", err)
+		}
+		if primary.rangeCalls.Load() != 0 {
+			t.Fatalf("healthy mirror should be preferred over base primary: primaryCalls=%d", primary.rangeCalls.Load())
+		}
+
+		// Mirror goes down: Read 1 falls back to base-only primary's full-digest path (with replica-local ETag check).
+		mirror.rangeErr = errors.New("mirror outage")
+		got1 := make([]byte, 32)
+		if _, err := r.ReadAt(got1, blockSize); err != nil {
+			t.Fatalf("ReadAt block 1 after mirror outage: %v", err)
+		}
+		if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+			t.Fatalf("block 1 mismatch")
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("expected 1 base-primary digest pass, got %d", primary.rangeCalls.Load())
+		}
+
+		// Read 2 with DisableDataCache=true and AllowRepeatedFullObjectVerify=false must still
+		// obey the repeat guard on the base-only primary (zero 2nd full download!).
+		if _, err := r.ReadAt(make([]byte, 32), 0); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ReadAt block 0 repeat-guard err=%v, want ErrUnsupported", err)
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("repeat guard bypassed on base primary fallback: calls=%d, want 1", primary.rangeCalls.Load())
+		}
+	})
+
+	t.Run("replica_local_etag_mismatch_and_primary_only_preserved", func(t *testing.T) {
+		primary := &countingGatedBaseBackend{data: want, etag: `"different-primary-etag"`}
+		mirror := &customETagVerifiedBackend{
+			data:     want,
+			etag:     `"mirror-v1"`,
+			rangeErr: errors.New("mirror outage"),
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"expected-primary-etag"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		// Base-only primary's replica-local ETag check rejects mismatch with ErrRemoteSnapshotStale!
+		if _, err := r.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("mismatched primary ETag err=%v, want ErrRemoteSnapshotStale", err)
+		}
+
+		// primaryOnlyReads stays strictly on primary (never touches mirror):
+		// mismatched ETag returns ErrRemoteSnapshotStale, matching ETag succeeds on primary,
+		// and standalone GetRangeVerified returns ErrUnsupported.
+		prevMirrorCalls := mirror.verifiedCalls.Load()
+		rPO, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"expected-primary-etag"`,
+			Context:   withPrimaryOnlyReads(ctx),
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt primaryOnly: %v", err)
+		}
+		defer func() { _ = rPO.Close() }()
+		if _, err := rPO.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("primaryOnly mismatched ETag ReadAt err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		if _, err := fb.GetRangeVerified(withPrimaryOnlyReads(ctx), "seg.log", 0, 32, int64(len(want)), `"expected-primary-etag"`); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("primaryOnly GetRangeVerified err=%v, want ErrUnsupported", err)
+		}
+		if mirror.verifiedCalls.Load() != prevMirrorCalls {
+			t.Fatalf("primaryOnly touched mirror: before=%d after=%d", prevMirrorCalls, mirror.verifiedCalls.Load())
+		}
+	})
+}

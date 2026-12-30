@@ -5216,3 +5216,140 @@ func TestStageIncrementalSnapshot_MeteredByteOnlyCondNoSpool(t *testing.T) {
 		t.Fatalf("putIfAbsentHits=%d, want 2", raw.putIfAbsentHits.Load())
 	}
 }
+
+type failingPinnedPrimaryBackend struct {
+	data       []byte
+	etag       string
+	rangeErr   error
+	rangeCalls atomic.Int64
+}
+
+func (b *failingPinnedPrimaryBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *failingPinnedPrimaryBackend) GetRangeVerified(_ context.Context, _ string, _, _, _ int64, _ string) (objstore.RangeResponse, error) {
+	b.rangeCalls.Add(1)
+	return objstore.RangeResponse{}, b.rangeErr
+}
+
+type baseOnlySpoolMirrorBackend struct {
+	data []byte
+}
+
+func (b *baseOnlySpoolMirrorBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *baseOnlySpoolMirrorBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *baseOnlySpoolMirrorBackend) GetRange(_ context.Context, _ string, off, n int64) ([]byte, error) {
+	end := min(off+n, int64(len(b.data)))
+	return append([]byte(nil), b.data[off:end]...), nil
+}
+func (b *baseOnlySpoolMirrorBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data))}, nil
+}
+
+func TestMeteredFailover_FailedPrimaryFollowedBySpoolHitDoesNotChargeEgress(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*19 + 3) & 0xff)
+	}
+	sum := sha256.Sum256(want)
+	sha := hex.EncodeToString(sum[:])
+
+	var clockMu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	primary := &failingPinnedPrimaryBackend{
+		data:     want,
+		etag:     `"pinned-primary-v1"`,
+		rangeErr: context.DeadlineExceeded,
+	}
+	mirror := &baseOnlySpoolMirrorBackend{data: want}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{
+		FailureThreshold: 1,
+		Cooldown:         5 * time.Second,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, mb := WrapBackend(fb, Meta{Provider: "s3"})
+
+	// No RAMCache so read 0 populates reader-owned verifiedSpool via mirror,
+	// and read 1 misses remotereader's cache and enters rangeSource.read!
+	r, err := objstore.NewCachedRangeReaderAt(wrapped, "seg.log", sha, int64(len(want)), objstore.RangeReaderOptions{
+		BlockSize: blockSize,
+		ETag:      `"pinned-primary-v1"`,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Read 0: primary fails (1 range call, 0 bytes), mirror downloads full 128 KiB and retains spool.
+	got0 := make([]byte, 32)
+	if _, err := r.ReadAt(got0, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	if !bytes.Equal(got0, want[:32]) {
+		t.Fatalf("block 0 mismatch")
+	}
+
+	// Snapshot baseline after read 0, then advance past cooldown so read 1 probes
+	// pinned primary (fails with 1 range call, 0 bytes) and falls back to local spool!
+	snapBefore := mb.Snapshot()
+	bytesBefore := snapBefore.TotalBytesDown + snapBefore.VerificationBytesDown
+	advance(10 * time.Second)
+
+	got1 := make([]byte, 32)
+	if _, err := r.ReadAt(got1, blockSize); err != nil {
+		t.Fatalf("ReadAt block 1 (failed primary -> spool hit): %v", err)
+	}
+	if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+		t.Fatalf("block 1 mismatch")
+	}
+	if primary.rangeCalls.Load() != 2 {
+		t.Fatalf("expected primary to be probed on read 1, got rangeCalls=%d", primary.rangeCalls.Load())
+	}
+
+	snapAfter := mb.Snapshot()
+	bytesAfter := snapAfter.TotalBytesDown + snapAfter.VerificationBytesDown
+	if bytesAfter != bytesBefore {
+		t.Fatalf("spool hit charged egress: before=%d after=%d (TotalBytesDown %d->%d, VerificationBytesDown %d->%d)",
+			bytesBefore, bytesAfter, snapBefore.TotalBytesDown, snapAfter.TotalBytesDown, snapBefore.VerificationBytesDown, snapAfter.VerificationBytesDown)
+	}
+	// The failed primary range request itself MUST still be counted as 1 request!
+	deltaCalls := (snapAfter.Ops[OpGetRange].Calls + snapAfter.Ops[OpGetRangeVerified].Calls) -
+		(snapBefore.Ops[OpGetRange].Calls + snapBefore.Ops[OpGetRangeVerified].Calls)
+	deltaVerRange := snapAfter.VerificationRangeCalls - snapBefore.VerificationRangeCalls
+	deltaVerCredited := snapAfter.VerificationCreditedCalls - snapBefore.VerificationCreditedCalls
+	effectiveReqs := deltaCalls + deltaVerRange - deltaVerCredited
+	if effectiveReqs != 1 {
+		t.Fatalf("expected 1 effective range request counted for failed primary probe, got %d (deltaCalls=%d deltaVerRange=%d deltaVerCredited=%d)",
+			effectiveReqs, deltaCalls, deltaVerRange, deltaVerCredited)
+	}
+}

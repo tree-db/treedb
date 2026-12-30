@@ -1188,25 +1188,17 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			baseVerify:          r,
 		}
 		start := time.Now()
-		data, etag, rp, verified, attempted, ferr := r.failover.readRangeForCachedReader(ctx, req)
+		fres, ferr := r.failover.readRangeForCachedReader(ctx, req)
 		elapsed := time.Since(start)
-		if attempted || ferr != nil {
-			hasExtraVerifyIO := ioCounter != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 1 || ioCounter.bytesDown > int64(len(data)) || (ferr != nil && (ioCounter.statCalls > 0 || ioCounter.rangeCalls > 0 || ioCounter.bytesDown > 0)))
-			for _, m := range r.failoverMeters {
-				m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)
-				if hasExtraVerifyIO {
-					m.RecordTransparentVerificationIO(ioCounter.statCalls, ioCounter.rangeCalls, ioCounter.bytesDown, 1, int64(len(data)))
-				}
-			}
-		}
+		recordFailoverMeters(r.failoverMeters, ioCounter, fres, elapsed, ferr)
 		if ferr != nil {
 			return nil, ferr
 		}
-		raw = data
-		respETag = etag
-		servedReplica = rp
+		raw = fres.data
+		respETag = fres.etag
+		servedReplica = fres.servedRP
 		handled = true
-		verifiedOK = verified
+		verifiedOK = fres.verified
 	}
 	skipDirectVerify := false
 	if !handled && r.failover == nil && (r.routedVerified != nil || r.verified != nil) {

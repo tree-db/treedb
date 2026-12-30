@@ -2820,6 +2820,7 @@ type radixPhase1Worker struct {
 	oversizeMem      *atomic.Int64
 	oversizeCap      int64
 	oversizeByPart   []int64
+	onBudgetWait     func() // optional test hook invoked under store.phase1BudgetMu right before Cond.Wait
 }
 
 func (w *radixPhase1Worker) selfOversizeBytes() int64 {
@@ -2981,6 +2982,9 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			}
 			if stopCancel == nil && w.ctx != nil {
 				stopCancel = context.AfterFunc(w.ctx, store.broadcastPhase1Budget)
+			}
+			if w.onBudgetWait != nil {
+				w.onBudgetWait()
 			}
 			store.phase1BudgetCond.Wait()
 			store.phase1BudgetMu.Unlock()

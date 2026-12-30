@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	treedb "treedb.dev"
@@ -262,7 +263,7 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 		keyOffset:     8,
 	}
 	lp := &radixLocalPreAgg{plan: plan}
-	const totalEntries = 400
+	const totalEntries = 2048
 	lp.entI64I64Dict = make([]radixLocalEntryI64I64Dict, totalEntries)
 	lp.counts = make([]int64, totalEntries)
 	for i := 0; i < totalEntries; i++ {
@@ -286,6 +287,7 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 
 	seenNull := 0
 	seenDict := 0
+	seenUnalignedDict := 0
 	var scratchBuf []byte
 	for p := 0; p < numParts; p++ {
 		if err := store.ForEachChunk(p, &scratchBuf, func(chunk []byte) error {
@@ -296,6 +298,9 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 				if hf&radixDictRefFlag != 0 {
 					if pos+32 > len(chunk) {
 						return fmt.Errorf("truncated compact dict record at part=%d pos=%d len=%d", p, pos, len(chunk))
+					}
+					if pos%8 == 4 {
+						seenUnalignedDict++
 					}
 					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+8 : pos+16]))
 					k1 := int64(binary.LittleEndian.Uint64(chunk[pos+16 : pos+24]))
@@ -327,6 +332,9 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 	}
 	if seenNull+seenDict != totalEntries || seenNull == 0 || seenDict == 0 {
 		t.Fatalf("record count mismatch: seenNull=%d seenDict=%d want total=%d", seenNull, seenDict, totalEntries)
+	}
+	if seenUnalignedDict == 0 {
+		t.Fatalf("expected at least one compact dict record at pos%%8 == 4 (after odd count of 36-byte inline NULL records), got 0 (seenNull=%d seenDict=%d)", seenNull, seenDict)
 	}
 }
 
@@ -3281,17 +3289,53 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 	// 13. Concurrent peer contention on shared Phase-1 oversize budget: worker 2
 	//     must wait cleanly while worker 1 temporarily holds 6 KiB of an 8 KiB
 	//     cap, then succeed once worker 1 releases; individually oversized records
-	//     (> 8 KiB) still fail immediately, and context cancellation unblocks wait.
+	//     (> 8 KiB) still fail immediately, and context cancellation unblocks wait
+	//     after the waiter has actually parked in Cond.Wait.
 	if err := wTwo.reserveOversizeBuf(0, 6144, twoStore); err != nil {
 		t.Fatalf("worker 1 reserveOversizeBuf(6144): %v", err)
 	}
+	wTwoHeld := true
+	defer func() {
+		if wTwoHeld {
+			wTwo.releaseOversizePart(0)
+			wTwoHeld = false
+		}
+	}()
+	peerCtx, peerCancel := context.WithCancel(context.Background())
+	defer peerCancel()
+	peerParked := make(chan struct{}, 1)
+	wPeer.ctx = peerCtx
+	wPeer.onBudgetWait = func() {
+		select {
+		case peerParked <- struct{}{}:
+		default:
+		}
+	}
 	peerDone := make(chan error, 1)
+	peerJoined := false
+	defer func() {
+		if !peerJoined {
+			peerCancel()
+			twoStore.broadcastPhase1Budget()
+			<-peerDone
+		}
+		wPeer.onBudgetWait = nil
+		wPeer.ctx = nil
+	}()
 	go func() {
 		peerDone <- wPeer.reserveOversizeBuf(1, 6144, twoStore)
 	}()
-	// Cancelled third worker must unblock cleanly with context.Canceled.
+	select {
+	case <-peerParked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for peer worker to park in Cond.Wait")
+	}
+	// Cancelled third worker must park in Cond.Wait while worker 1 holds the
+	// budget charge, then unblock cleanly with context.Canceled upon cancel().
 	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	stCancel := acquireRadixPhase1StagingBounded(2, 256)
+	cancelParked := make(chan struct{}, 1)
 	wCancel := &radixPhase1Worker{
 		ctx:         cancelCtx,
 		staging:     stCancel,
@@ -3299,22 +3343,56 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		counts:      stCancel.counts,
 		oversizeMem: &twoExtra,
 		oversizeCap: 8192,
+		onBudgetWait: func() {
+			select {
+			case cancelParked <- struct{}{}:
+			default:
+			}
+		},
 	}
 	defer wCancel.release()
 	cancelDone := make(chan error, 1)
+	cancelJoined := false
+	defer func() {
+		if !cancelJoined {
+			cancel()
+			twoStore.broadcastPhase1Budget()
+			<-cancelDone
+		}
+	}()
 	go func() {
 		cancelDone <- wCancel.reserveOversizeBuf(1, 6144, twoStore)
 	}()
+	select {
+	case <-cancelParked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cancelled worker to park in Cond.Wait")
+	}
 	cancel()
-	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled peer reserveOversizeBuf = %v, want context.Canceled", err)
+	select {
+	case err := <-cancelDone:
+		cancelJoined = true
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled peer reserveOversizeBuf = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cancelled peer reserveOversizeBuf to unblock")
 	}
 	// Release worker 1 -> waiting peer worker 2 must wake and succeed.
 	wTwo.releaseOversizePart(0)
-	if err := <-peerDone; err != nil {
-		t.Fatalf("waiting peer reserveOversizeBuf failed: %v", err)
+	wTwoHeld = false
+	select {
+	case err := <-peerDone:
+		peerJoined = true
+		if err != nil {
+			t.Fatalf("waiting peer reserveOversizeBuf failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for peer reserveOversizeBuf to wake after release")
 	}
 	wPeer.releaseOversizePart(1)
+	wPeer.onBudgetWait = nil
+	wPeer.ctx = nil
 	// Individually oversized record (> 8 KiB) still fails immediately.
 	if err := wPeer.reserveOversizeBuf(1, 9000, twoStore); !errors.Is(err, ErrMemoryLimitExceeded) {
 		t.Fatalf("individually oversized reserveOversizeBuf(9000) = %v, want ErrMemoryLimitExceeded", err)
@@ -3573,27 +3651,55 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("wakeStore tryReserveExtraMem(6 KiB) failed")
 		}
 		stWaiter := acquireRadixPhase1StagingBounded(2, 256)
+		waiterCtx, waiterCancel := context.WithCancel(context.Background())
+		defer waiterCancel()
+		waiterParked := make(chan struct{}, 1)
 		wWaiter := &radixPhase1Worker{
-			ctx:         context.Background(),
+			ctx:         waiterCtx,
 			staging:     stWaiter,
 			bufs:        stWaiter.bufs,
 			counts:      stWaiter.counts,
 			oversizeMem: &wakeExtra,
 			oversizeCap: 8 << 10,
 			phase1Store: wakeStore,
+			onBudgetWait: func() {
+				select {
+				case waiterParked <- struct{}{}:
+				default:
+				}
+			},
 		}
 		defer wWaiter.release()
 		waitDone := make(chan error, 1)
+		waitJoined := false
+		defer func() {
+			if !waitJoined {
+				waiterCancel()
+				wakeStore.broadcastPhase1Budget()
+				<-waitDone
+			}
+		}()
 		go func() {
 			waitDone <- wWaiter.reserveOversizeBuf(1, 6<<10, wakeStore)
 		}()
+		select {
+		case <-waiterParked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for equal-size transfer waiter to park in Cond.Wait")
+		}
 		// Transfer the 6 KiB staging charge into a 6 KiB owned chunk (releaseExtra == addLive).
 		ch6K := make([]byte, 6<<10)
 		if err := wakeStore.AppendOwnedChunkTransfer(0, ch6K, 1, 6<<10); err != nil {
 			t.Fatalf("wakeStore AppendOwnedChunkTransfer(6 KiB): %v", err)
 		}
-		if err := <-waitDone; err != nil {
-			t.Fatalf("waiting peer reserveOversizeBuf failed to wake on equal-size transfer: %v", err)
+		select {
+		case err := <-waitDone:
+			waitJoined = true
+			if err != nil {
+				t.Fatalf("waiting peer reserveOversizeBuf failed to wake on equal-size transfer: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for equal-size transfer to wake parked reserveOversizeBuf waiter")
 		}
 		wWaiter.releaseOversizePart(1)
 	})

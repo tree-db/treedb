@@ -16034,19 +16034,43 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			if c.maxMem <= 0 || delta <= 0 {
 				return true
 			}
+			tryNow := func() bool {
+				if !localHeld {
+					if c.tryReserveActiveMemHeld(delta) {
+						localHeld = true
+						localReserved += delta
+						return true
+					}
+					return false
+				}
+				if c.tryReserveActiveMem(delta) {
+					localReserved += delta
+					return true
+				}
+				return false
+			}
+			if tryNow() {
+				return true
+			}
+			if scratch != nil && scratch.RowArena.AllocatedBytes() > 0 && scratch.RowArena.UsedBytes() == 0 {
+				scratch.RowArena.Release()
+				if tryNow() {
+					return true
+				}
+			}
 			aHolders := int32(0)
 			if arenaHeldFlag {
 				aHolders = 1
 			}
 			if !localHeld {
-				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
+				if c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
 					localHeld = true
 					localReserved += delta
 					return true
 				}
 				return false
 			}
-			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
+			if c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
 				localReserved += delta
 				return true
 			}
@@ -17907,19 +17931,43 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			if c.maxMem <= 0 || delta <= 0 {
 				return true
 			}
+			tryNow := func() bool {
+				if !localHeld {
+					if c.tryReserveActiveMemHeld(delta) {
+						localHeld = true
+						localReserved += delta
+						return true
+					}
+					return false
+				}
+				if c.tryReserveActiveMem(delta) {
+					localReserved += delta
+					return true
+				}
+				return false
+			}
+			if tryNow() {
+				return true
+			}
+			if scratch != nil && scratch.RowArena.AllocatedBytes() > 0 && scratch.RowArena.UsedBytes() == 0 {
+				scratch.RowArena.Release()
+				if tryNow() {
+					return true
+				}
+			}
 			aHolders := int32(0)
 			if arenaHeldFlag {
 				aHolders = 1
 			}
 			if !localHeld {
-				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
+				if c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
 					localHeld = true
 					localReserved += delta
 					return true
 				}
 				return false
 			}
-			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
+			if c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
 				localReserved += delta
 				return true
 			}

@@ -96,6 +96,9 @@ func (a *ByteArena) maxContiguousAlloc() int64 {
 	if a == nil || a.maxBytes <= 0 {
 		return -1
 	}
+	if a.allocatedBytes > 0 && a.UsedBytes() == 0 {
+		return a.maxBytes
+	}
 	curFree := int64(cap(a.cur) - len(a.cur))
 	remBudget := a.maxBytes - a.allocatedBytes
 	if remBudget > curFree {
@@ -105,6 +108,12 @@ func (a *ByteArena) maxContiguousAlloc() int64 {
 }
 
 func (a *ByteArena) ensureChunk(minCap int) error {
+	// If Reset() retained an empty first chunk that is too small for minCap,
+	// release it (including its shared-budget charge) before reserving a larger
+	// replacement chunk so an empty retained chunk cannot cause spurious OOM.
+	if a.allocatedBytes > 0 && a.UsedBytes() == 0 {
+		a.Release()
+	}
 	if len(a.chunks) == 0 && minCap <= defaultByteArenaChunkSize {
 		if a.maxBytes > 0 && int64(defaultByteArenaChunkSize) > a.maxBytes {
 			// Allocate an exact smaller chunk if the configured cap is < 64 KiB.

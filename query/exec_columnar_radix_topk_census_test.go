@@ -5845,4 +5845,112 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("ExecutorScratch.Release left hooks installed on RowArena")
 		}
 	})
+
+	t.Run("byteArenaReclaimsEmptyChunkOnGrowthAndMaxContiguousAlloc", func(t *testing.T) {
+		const capBytes = 96 << 10
+		a := NewByteArena(capBytes)
+		var shared, peak int64
+		if err := a.SetBudgetHooks(
+			func(d int64) bool {
+				if shared+d > capBytes {
+					return false
+				}
+				shared += d
+				if shared > peak {
+					peak = shared
+				}
+				return true
+			},
+			func(d int64) { shared -= d },
+		); err != nil {
+			t.Fatalf("SetBudgetHooks: %v", err)
+		}
+		defer a.Release()
+
+		if _, err := a.Alloc(64); err != nil {
+			t.Fatalf("Alloc(64): %v", err)
+		}
+		a.Reset()
+		if a.UsedBytes() != 0 || a.AllocatedBytes() != 64<<10 {
+			t.Fatalf("after Reset: used=%d allocated=%d, want 0 and 65536", a.UsedBytes(), a.AllocatedBytes())
+		}
+		if lim := a.maxContiguousAlloc(); lim != capBytes {
+			t.Fatalf("maxContiguousAlloc after Reset = %d, want %d", lim, capBytes)
+		}
+		buf, err := a.Alloc(80 << 10)
+		if err != nil {
+			t.Fatalf("Alloc(80 KiB) after Reset with 96 KiB cap failed: %v", err)
+		}
+		if len(buf) != 80<<10 {
+			t.Fatalf("len(buf) = %d, want %d", len(buf), 80<<10)
+		}
+		if peak > capBytes || shared != 80<<10 {
+			t.Fatalf("shared=%d peak=%d, want shared=%d peak<=%d", shared, peak, 80<<10, capBytes)
+		}
+	})
+
+	t.Run("harvestReleasesIdleRowArenaAfterHavingInAllAndUnorderedLimit", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			origKeyRole:   []uint8{radixKeyRoleStr},
+			aggs:          []radixAggSpec{{op: AggCountStar}},
+			countStarOnly: true,
+		}
+		makeTbl := func() *radixPartTable {
+			tbl := &radixPartTable{
+				plan:     plan,
+				count:    1,
+				counts:   []int64{1},
+				entStr:   []radixEntryStr{{off: 0, length: 4}},
+				strArena: []byte("abcd"),
+			}
+			return tbl
+		}
+		// HAVING LOWER(k) = 'abcd' allocates in scratch.RowArena during EvalBool,
+		// then RowArena.Reset() retains a 64 KiB empty chunk charged to activeHTMem.
+		havingCE, err := CompileExpr(
+			Eq(Call("LOWER", Field("k")), Lit(StringValue("abcd"))),
+			func(string) int { return 0 },
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("CompileExpr HAVING: %v", err)
+		}
+		cp := &CompiledPlan{
+			opts:       QueryOptions{NullSemantics: NullSemanticsSQL},
+			havingExpr: havingCE,
+		}
+
+		for _, tc := range []struct {
+			name string
+			mode radixOutputMode
+			keep int
+		}{
+			{name: "radixOutAll", mode: radixOutAll, keep: 0},
+			{name: "radixOutUnorderedLimit", mode: radixOutUnorderedLimit, keep: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// 64 KiB + 128 B leaves only 128 B headroom while the idle 64 KiB
+				// RowArena chunk stays charged, smaller than a 512+ B output row/slab.
+				const tightMax = (64 << 10) + 128
+				c := &radixPhase2Collector{
+					cp:     cp,
+					mode:   tc.mode,
+					keep:   tc.keep,
+					maxMem: tightMax,
+				}
+				var s ExecutorScratch
+				defer s.Release()
+				if err := c.harvestTable(context.Background(), makeTbl(), 0, &s); err != nil {
+					t.Fatalf("harvestTable(%s) with idle post-HAVING RowArena failed: %v", tc.name, err)
+				}
+				if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+					t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+				}
+				if len(c.partRows) != 1 || len(c.partRows[0].rows) != 1 {
+					t.Fatalf("expected 1 harvested row, got %+v", c.partRows)
+				}
+			})
+		}
+	})
 }

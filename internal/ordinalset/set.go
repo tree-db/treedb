@@ -2023,24 +2023,30 @@ func clipBitmapRange(src *goaring.Bitmap, lo, hiExcl uint64) (*goaring.Bitmap, e
 			}
 			if firstErr == nil && uint64(buf[n-1]) < hiExcl-1 {
 				if nextV, more := cur.Next(); more && uint64(nextV) < hiExcl {
-					mb := acquireBuilder()
-					mb.AddRange(uint64(nextV), hiExcl)
-					mask := acquireBitmap()
-					mb.Bitmap(mask)
-					tail := acquireBitmap()
-					goaring.And(tail, src, mask)
-					releaseBitmap(mask)
-					releaseBuilder(mb, 0, 0, false)
-					if tail.MemSize() < 0 || uint64(tail.MemSize()) > maxTotalMaterializedBytes {
-						firstErr = ErrOrdinalSetMemoryLimit
-					} else {
-						for rLo, rHi := range tail.Ranges() {
-							if !addRange(rLo, rHi) {
-								break
+					maskHi := hiExcl
+					if maxV, ok := src.Max(); ok && uint64(maxV)+1 < maskHi {
+						maskHi = uint64(maxV) + 1
+					}
+					if uint64(nextV) < maskHi {
+						mb := acquireBuilder()
+						mb.AddRange(uint64(nextV), maskHi)
+						mask := acquireBitmap()
+						mb.Bitmap(mask)
+						tail := acquireBitmap()
+						goaring.And(tail, src, mask)
+						releaseBitmap(mask)
+						releaseBuilder(mb, 0, 0, false)
+						if tail.MemSize() < 0 || uint64(tail.MemSize()) > maxTotalMaterializedBytes {
+							firstErr = ErrOrdinalSetMemoryLimit
+						} else {
+							for rLo, rHi := range tail.Ranges() {
+								if !addRange(rLo, rHi) {
+									break
+								}
 							}
 						}
+						releaseBitmap(tail)
 					}
-					releaseBitmap(tail)
 				}
 			}
 		} else {
@@ -2685,13 +2691,40 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 	if dst == nil {
 		dst = AcquireSet()
 	}
-	// Fast path: collect non-empty operands without mutating input slice.
+	// Fast path: collect non-empty, pointer-deduplicated operands without mutating input slice.
 	var nonEmptyBuf [16]*Set
 	nonEmpty := nonEmptyBuf[:0]
+	var seenSet map[*Set]struct{}
 	for _, s := range sets {
-		if !s.IsEmpty() {
-			nonEmpty = append(nonEmpty, s)
+		if s.IsEmpty() {
+			continue
 		}
+		dup := false
+		if seenSet != nil {
+			if _, ok := seenSet[s]; ok {
+				dup = true
+			}
+		} else {
+			for _, prev := range nonEmpty {
+				if prev == s {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		if seenSet == nil && len(nonEmpty) == 16 {
+			seenSet = make(map[*Set]struct{}, len(sets))
+			for _, prev := range nonEmpty {
+				seenSet[prev] = struct{}{}
+			}
+		}
+		if seenSet != nil {
+			seenSet[s] = struct{}{}
+		}
+		nonEmpty = append(nonEmpty, s)
 	}
 	switch len(nonEmpty) {
 	case 0:
@@ -2719,17 +2752,19 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		// iter.Pull2 so dense runs extend in O(runs log K) with zero
 		// per-ordinal iteration and zero Rank() prefix rescans.
 		type tailEntry struct {
-			lo, hi  uint64 // inclusive [lo, hi]
-			s       *Set
-			smallI  int
-			epI     int
-			pull    func() (uint64, uint64, bool)
-			stop    func()
-			clipped *goaring.Bitmap
+			lo, hi       uint64 // inclusive [lo, hi]
+			s            *Set
+			smallI       int
+			epI          int
+			pull         func() (uint64, uint64, bool)
+			stop         func()
+			clipped      *goaring.Bitmap
+			clippedBytes uint64
 		}
 		var heapBuf [16]tailEntry
 		h := heapBuf[:0]
 		var tailClipErr error
+		var clipBytesUsed uint64
 		stopEntry := func(e *tailEntry) {
 			if e.stop != nil {
 				e.stop()
@@ -2737,9 +2772,37 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 				e.pull = nil
 			}
 			if e.clipped != nil {
+				clipBytesUsed -= e.clippedBytes
+				e.clippedBytes = 0
 				releaseBitmap(e.clipped)
 				e.clipped = nil
 			}
+		}
+		tryClipSource := func(e *tailEntry, src *goaring.Bitmap, relLo uint64) (*goaring.Bitmap, bool) {
+			if relLo == 0 || relLo > uint64(math.MaxUint32) {
+				return src, true
+			}
+			clipped, err := clipBitmapRange(src, relLo, uint64(1)<<32)
+			if err != nil {
+				// Fall back to direct range iteration instead of failing OrAll
+				// when aggregate clipped scratch cannot fit.
+				return src, true
+			}
+			if clipped == nil || clipped.IsEmpty() {
+				if clipped != nil {
+					releaseBitmap(clipped)
+				}
+				return nil, false
+			}
+			mem := clipped.MemSize()
+			if mem < 0 || uint64(mem) > maxTotalMaterializedBytes-clipBytesUsed {
+				releaseBitmap(clipped)
+				return src, true
+			}
+			e.clipped = clipped
+			e.clippedBytes = uint64(mem)
+			clipBytesUsed += uint64(mem)
+			return clipped, true
 		}
 		stopAll := func() {
 			for i := range h {
@@ -2761,24 +2824,12 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 				return false
 			case KindRoaring32:
 				if e.pull == nil {
-					src := e.s.epoch0
-					if minLo > 0 {
-						if minLo > uint64(math.MaxUint32) {
-							return false
-						}
-						clipped, err := clipBitmapRange(src, minLo, uint64(1)<<32)
-						if err != nil {
-							tailClipErr = err
-							return false
-						}
-						if clipped == nil || clipped.IsEmpty() {
-							if clipped != nil {
-								releaseBitmap(clipped)
-							}
-							return false
-						}
-						e.clipped = clipped
-						src = clipped
+					if minLo > uint64(math.MaxUint32) {
+						return false
+					}
+					src, ok := tryClipSource(e, e.s.epoch0, minLo)
+					if !ok {
+						return false
 					}
 					e.pull, e.stop = iter.Pull2(src.Ranges())
 				}
@@ -2808,22 +2859,14 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 						continue
 					}
 					if e.pull == nil {
-						src := ep.bm
+						var relLo uint64
 						if minLo > base {
-							clipped, err := clipBitmapRange(src, minLo-base, uint64(1)<<32)
-							if err != nil {
-								tailClipErr = err
-								return false
-							}
-							if clipped == nil || clipped.IsEmpty() {
-								if clipped != nil {
-									releaseBitmap(clipped)
-								}
-								e.epI++
-								continue
-							}
-							e.clipped = clipped
-							src = clipped
+							relLo = minLo - base
+						}
+						src, ok := tryClipSource(e, ep.bm, relLo)
+						if !ok {
+							e.epI++
+							continue
 						}
 						e.pull, e.stop = iter.Pull2(src.Ranges())
 					}

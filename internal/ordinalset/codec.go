@@ -3,6 +3,7 @@ package ordinalset
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 
 	"github.com/jpg/goaring"
@@ -206,57 +207,67 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 		if epochCount == 0 || epochCount > maxEpochsDefault {
 			return nil, ErrCorruptOrdinalSet
 		}
-		off := 4
-		epochs := make([]epochBitmap, 0, int(epochCount))
-		var total uint64
-		var totalBytes uint64
-		var prevHi uint32
-		for i := uint32(0); i < epochCount; i++ {
-			if len(payload)-off < 8 {
+		decodeEpochs := func(fresh bool) (*Set, error) {
+			off := 4
+			epochs := make([]epochBitmap, 0, int(epochCount))
+			var total uint64
+			var totalBytes uint64
+			var prevHi uint32
+			for i := uint32(0); i < epochCount; i++ {
+				if len(payload)-off < 8 {
+					releaseEpochs(epochs)
+					return nil, ErrCorruptOrdinalSet
+				}
+				hi := binary.LittleEndian.Uint32(payload[off:])
+				bmLen := uint64(binary.LittleEndian.Uint32(payload[off+4:]))
+				off += 8
+				if i > 0 && hi <= prevHi {
+					releaseEpochs(epochs)
+					return nil, ErrCorruptOrdinalSet
+				}
+				prevHi = hi
+				if bmLen == 0 || bmLen > uint64(len(payload)-off) {
+					releaseEpochs(epochs)
+					return nil, ErrCorruptOrdinalSet
+				}
+				bm, err := decodeBitmapDirectMode(payload[off:off+int(bmLen)], fresh)
+				if err != nil {
+					releaseEpochs(epochs)
+					return nil, err
+				}
+				if memSize := bm.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes-totalBytes {
+					releaseBitmap(bm)
+					releaseEpochs(epochs)
+					return nil, ErrOrdinalSetMemoryLimit
+				} else {
+					totalBytes += uint64(memSize)
+				}
+				off += int(bmLen)
+				c := bm.Count()
+				if c == 0 {
+					releaseBitmap(bm)
+					releaseEpochs(epochs)
+					return nil, ErrCorruptOrdinalSet
+				}
+				total += c
+				epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
+			}
+			if off != len(payload) || total <= maxSmallSorted || (len(epochs) == 1 && epochs[0].hi32 == 0) {
 				releaseEpochs(epochs)
 				return nil, ErrCorruptOrdinalSet
 			}
-			hi := binary.LittleEndian.Uint32(payload[off:])
-			bmLen := uint64(binary.LittleEndian.Uint32(payload[off+4:]))
-			off += 8
-			if i > 0 && hi <= prevHi {
-				releaseEpochs(epochs)
-				return nil, ErrCorruptOrdinalSet
-			}
-			prevHi = hi
-			if bmLen == 0 || bmLen > uint64(len(payload)-off) {
-				releaseEpochs(epochs)
-				return nil, ErrCorruptOrdinalSet
-			}
-			bm, err := decodeBitmapDirect(payload[off : off+int(bmLen)])
-			if err != nil {
-				releaseEpochs(epochs)
-				return nil, err
-			}
-			if memSize := bm.MemSize(); memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes-totalBytes {
-				releaseBitmap(bm)
-				releaseEpochs(epochs)
-				return nil, ErrOrdinalSetMemoryLimit
-			} else {
-				totalBytes += uint64(memSize)
-			}
-			off += int(bmLen)
-			c := bm.Count()
-			if c == 0 {
-				releaseBitmap(bm)
-				releaseEpochs(epochs)
-				return nil, ErrCorruptOrdinalSet
-			}
-			total += c
-			epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
+			s := AcquireSet()
+			s.setEpochsTake(epochs, total)
+			return s, nil
 		}
-		if off != len(payload) || total <= maxSmallSorted || (len(epochs) == 1 && epochs[0].hi32 == 0) {
-			releaseEpochs(epochs)
-			return nil, ErrCorruptOrdinalSet
+		s, err := decodeEpochs(false)
+		if errors.Is(err, ErrOrdinalSetMemoryLimit) {
+			// Preloaded pooled bitmaps retain prior backing capacity across
+			// goaring.Decode calls. Retry once with fresh bitmaps while
+			// preserving the exact same aggregate memory limit.
+			return decodeEpochs(true)
 		}
-		s := AcquireSet()
-		s.setEpochsTake(epochs, total)
-		return s, nil
+		return s, err
 
 	default:
 		return nil, ErrCorruptOrdinalSet
@@ -267,18 +278,31 @@ func UnmarshalBinary(src []byte) (*Set, error) {
 // non-nil ordinalset-pooled *goaring.Bitmap, bypassing goaring's scratch and
 // opening pools (Guardrail 2).
 func decodeBitmapDirect(data []byte) (*goaring.Bitmap, error) {
+	return decodeBitmapDirectMode(data, false)
+}
+
+func decodeBitmapDirectMode(data []byte, fresh bool) (*goaring.Bitmap, error) {
 	if err := checkEncodedDecodeLimit(is32BitPlatform, len(data)); err != nil {
 		return nil, err
 	}
-	dst := acquireBitmap()
+	var dst *goaring.Bitmap
+	if fresh {
+		dst = new(goaring.Bitmap)
+	} else {
+		dst = acquireBitmap()
+	}
 	r := bytes.NewReader(data)
 	out, err := goaring.Decode(dst, r)
 	if err != nil || out == nil || r.Len() != 0 {
-		releaseBitmap(dst)
+		if !fresh {
+			releaseBitmap(dst)
+		}
 		return nil, ErrCorruptOrdinalSet
 	}
 	if err := checkBitmapMemLimit(out); err != nil {
-		releaseBitmap(out)
+		if !fresh {
+			releaseBitmap(out)
+		}
 		return nil, err
 	}
 	return out, nil

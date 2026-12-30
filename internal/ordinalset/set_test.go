@@ -1878,16 +1878,20 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 	}
 	ReleaseSet(sDup)
 
-	// AndNot clipping exact-256 and 257-value suffixes after a large prefix
-	// must stay exact without losing the seek position.
+	// AndNot clipping exact-256 and 257-value suffixes on a REAL KindRoaring32
+	// operand (FromRange(1, ...)) must stay exact and clamp maskHi to src.Max()+1.
 	for _, tailLen := range []uint64{256, 257} {
-		const prefixHi = uint64(1) << 26
-		allBig, err := FromRange(0, prefixHi)
+		const prefixHi = uint64(1) << 20
+		r32, err := FromRange(1, prefixHi)
 		if err != nil {
-			t.Fatalf("FromRange allBig: %v", err)
+			t.Fatalf("FromRange r32: %v", err)
 		}
-		clipped := AndNot(nil, allBig, All(prefixHi-tailLen))
-		ReleaseSet(allBig)
+		if r32.Kind() != KindRoaring32 {
+			ReleaseSet(r32)
+			t.Fatalf("expected KindRoaring32, got %v", r32.Kind())
+		}
+		clipped := AndNot(nil, r32, All(prefixHi-tailLen))
+		ReleaseSet(r32)
 		if clipped.Count() != tailLen {
 			ReleaseSet(clipped)
 			t.Fatalf("tailLen=%d count=%d want %d", tailLen, clipped.Count(), tailLen)
@@ -1895,17 +1899,63 @@ func TestReviewFix_BuilderBitsetPromotionBudgetAndReset(t *testing.T) {
 		ReleaseSet(clipped)
 	}
 
-	// OrAll with a covering All(maxAll) and a bitmap whose covered prefix is
-	// large must skip the covered prefix and produce the exact extended All.
-	const covMax = uint64(1) << 26
-	withTail, err := FromRange(0, covMax+3)
+	// OrAll with a covering All(maxAll) and repeated references to a REAL
+	// KindRoaring32 operand must deduplicate and never exceed the scratch budget.
+	rFull, err := FromRange(1, uint64(1)<<32)
 	if err != nil {
-		t.Fatalf("FromRange withTail: %v", err)
+		t.Fatalf("FromRange rFull: %v", err)
 	}
-	defer ReleaseSet(withTail)
-	uSkip := OrAll(nil, All(covMax), withTail, All(1))
+	defer ReleaseSet(rFull)
+	if rFull.Kind() != KindRoaring32 {
+		t.Fatalf("expected KindRoaring32 for rFull, got %v", rFull.Kind())
+	}
+	orArgs := make([]*Set, 0, 128)
+	orArgs = append(orArgs, All(2))
+	for i := 0; i < 120; i++ {
+		orArgs = append(orArgs, rFull)
+	}
+	uSkip := OrAll(nil, orArgs...)
 	defer ReleaseSet(uSkip)
-	if uSkip.Kind() != KindAll || uSkip.Count() != covMax+3 {
-		t.Fatalf("uSkip kind=%v count=%d want KindAll/%d", uSkip.Kind(), uSkip.Count(), covMax+3)
+	if uSkip.Kind() != KindAll || uSkip.Count() != uint64(1)<<32 {
+		t.Fatalf("uSkip kind=%v count=%d want KindAll/%d", uSkip.Kind(), uSkip.Count(), uint64(1)<<32)
 	}
+
+	// Multi-epoch UnmarshalBinary must succeed even after large unrelated
+	// bitmaps have been returned to the pool (fresh-bitmap retry on capacity limit).
+	var bEp Builder
+	for e := uint64(0); e < 80; e++ {
+		bEp.Add((e << 32) | 7)
+	}
+	sEp, err := bEp.Build()
+	if err != nil {
+		t.Fatalf("build multi-epoch: %v", err)
+	}
+	frame, err := sEp.MarshalBinaryAppend(nil)
+	ReleaseSet(sEp)
+	if err != nil {
+		t.Fatalf("marshal multi-epoch: %v", err)
+	}
+	// Preload large bitmaps into the pool.
+	var bigs []*goaring.Bitmap
+	for i := 0; i < 70; i++ {
+		var mb goaring.Builder
+		for k := uint64(0); k < 1024; k++ {
+			mb.AddRange(k*65536, k*65536+4096)
+		}
+		bm := acquireBitmap()
+		mb.Bitmap(bm)
+		bigs = append(bigs, bm)
+	}
+	for _, bm := range bigs {
+		releaseBitmap(bm)
+	}
+	decodedEp, err := UnmarshalBinary(frame)
+	if err != nil {
+		t.Fatalf("UnmarshalBinary with preloaded pool failed: %v", err)
+	}
+	if decodedEp.Count() != 80 {
+		ReleaseSet(decodedEp)
+		t.Fatalf("decodedEp count=%d want 80", decodedEp.Count())
+	}
+	ReleaseSet(decodedEp)
 }

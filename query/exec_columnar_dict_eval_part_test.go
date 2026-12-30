@@ -257,7 +257,7 @@ func TestColumnarDictEvalPartitioned_FullParityAndRace(t *testing.T) {
 	mgr, col, cleanup := openDictEvalPartTestCollection(t, 12, 256, 80, true)
 	defer cleanup()
 
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	genReKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(`foo([0-9]+)`)), Lit(StringValue(`bar-\1`)))
 	lenRefExpr := Call("LENGTH", Field("Referer"))
 
@@ -455,7 +455,7 @@ func TestColumnarDictEvalPartitioned_LimitsAndCompaction(t *testing.T) {
 	mgr, col, cleanup := openDictEvalPartTestCollection(t, 20, 128, 12, false)
 	defer cleanup()
 
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("Referer"))
 	plan := QueryPlan{
 		Filter: Neq(Field("Referer"), Lit(StringValue(""))),
@@ -522,7 +522,7 @@ func BenchmarkColumnarDictEvalQ28_AB(b *testing.B) {
 	mgr, col, cleanup := openDictEvalPartTestCollection(b, 32, 4096, 4000, false)
 	defer cleanup()
 
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("Referer"))
 	plan := QueryPlan{
 		Filter: Neq(Field("Referer"), Lit(StringValue(""))),
@@ -581,7 +581,7 @@ func BenchmarkColumnarDictEvalQ28_HighCard_AB(b *testing.B) {
 	mgr, col, cleanup := openDictEvalPartTestCollection(b, 64, 4096, 25000, false)
 	defer cleanup()
 
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("Referer"))
 	plan := QueryPlan{
 		Filter: Neq(Field("Referer"), Lit(StringValue(""))),

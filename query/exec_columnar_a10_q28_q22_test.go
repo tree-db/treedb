@@ -13,7 +13,7 @@ import (
 )
 
 func TestExtractURLHostBytes_RegexParity(t *testing.T) {
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 	repl := []byte("${1}")
 
 	cases := []struct {
@@ -85,23 +85,23 @@ func TestExtractURLHostBytes_RegexParity(t *testing.T) {
 			src := []byte(tc.src)
 			want := re.ReplaceAll(src, repl)
 
-			host, matched := extractURLHostBytes(src)
+			host, matched := testURLHostCapture.Extract(src)
 			got := src
 			if matched {
 				got = host
 			}
 			if !bytes.Equal(got, want) {
-				t.Fatalf("extractURLHostBytes(%q) = %q (matched=%v), want %q", tc.src, got, matched, want)
+				t.Fatalf("Extract(%q) = %q (matched=%v), want %q", tc.src, got, matched, want)
 			}
 
 			if bytes.IndexByte(src, '\n') < 0 {
-				hostNN, matchedNN := extractURLHostBytesNoNewline(src)
+				hostNN, matchedNN := testURLHostCapture.ExtractNoNewline(src)
 				gotNN := src
 				if matchedNN {
 					gotNN = hostNN
 				}
 				if !bytes.Equal(gotNN, want) || matchedNN != matched {
-					t.Fatalf("extractURLHostBytesNoNewline(%q) = %q (matched=%v), want %q (matched=%v)", tc.src, gotNN, matchedNN, want, matched)
+					t.Fatalf("ExtractNoNewline(%q) = %q (matched=%v), want %q (matched=%v)", tc.src, gotNN, matchedNN, want, matched)
 				}
 			}
 		})
@@ -289,7 +289,7 @@ func BenchmarkA10_ExtractURLHostBytes(b *testing.B) {
 	b.Run("NoNewline", func(b *testing.B) {
 		var sink int
 		for i := 0; i < b.N; i++ {
-			h, ok := extractURLHostBytesNoNewline(urls[i&7])
+			h, ok := testURLHostCapture.ExtractNoNewline(urls[i&7])
 			if ok {
 				sink += len(h)
 			}
@@ -302,7 +302,7 @@ func BenchmarkA10_ExtractURLHostBytes(b *testing.B) {
 	b.Run("WithNewlineCheck", func(b *testing.B) {
 		var sink int
 		for i := 0; i < b.N; i++ {
-			h, ok := extractURLHostBytes(urls[i&7])
+			h, ok := testURLHostCapture.Extract(urls[i&7])
 			if ok {
 				sink += len(h)
 			}

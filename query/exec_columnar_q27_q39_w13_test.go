@@ -450,7 +450,7 @@ func TestW13_DictEvalPart_PreFilterGranuleAndLazyMinMaxParity(t *testing.T) {
 	mgr, rowCol, colCol := openW13DictEvalFixture(t, 2, 16384)
 
 	ctx := context.Background()
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("ref_url"))
 
 	queries := []struct {
@@ -631,7 +631,7 @@ func TestW13_DictEvalPart_WorkerCodeCountsSlabResizeParity(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("ref_url"))
 	qOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1}
 
@@ -868,7 +868,7 @@ func BenchmarkW13_DictEvalPart_PreFilterGranuleLazyMinMax(b *testing.B) {
 	mgr, _, colCol := openW13DictEvalFixture(b, 4, 32768)
 
 	ctx := context.Background()
-	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 	lenRefExpr := Call("LENGTH", Field("ref_url"))
 	plan := QueryPlan{
 		Filter: And(Eq(Field("tenant_id"), Lit(Int64Value(62))), Neq(Field("ref_url"), Lit(StringValue("")))),

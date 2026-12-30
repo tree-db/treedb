@@ -16,189 +16,6 @@ import (
 	"treedb.dev/collections"
 )
 
-// clickBenchURLHostPattern is the exact ClickBench Q28 host-extraction regex.
-const clickBenchURLHostPattern = `^https?://(?:www\.)?([^/]+)/.*$`
-
-// isClickBenchURLHostRegexp reports whether (pat, replBytes) matches the exact
-// Q28 URL-host extraction regex with capture group 1 replacement (`\1`,
-// translated by translateSQLRegexpRepl to `${1}`).
-func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
-	return pat == clickBenchURLHostPattern && len(replBytes) == 4 &&
-		replBytes[0] == '$' && replBytes[1] == '{' && replBytes[2] == '1' && replBytes[3] == '}'
-}
-
-const (
-	swarLo01       = uint64(0x0101010101010101)
-	swarSlashMask  = uint64(0x2F2F2F2F2F2F2F2F) // '/'
-	swarNLMask     = uint64(0x0A0A0A0A0A0A0A0A) // '\n'
-	urlHTTPPrefix  = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64(':')<<32 | uint64('/')<<40 | uint64('/')<<48
-	urlHTTPSPrefix = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64('s')<<32 | uint64(':')<<40 | uint64('/')<<48 | uint64('/')<<56
-	urlWWWDotU32   = uint32('w') | uint32('w')<<8 | uint32('w')<<16 | uint32('.')<<24
-)
-
-// extractURLHostBytes implements the exact byte-for-byte semantics of:
-//
-//	regexp.MustCompile(`^https?://(?:www\.)?([^/]+)/.*$`).ReplaceAll(src, []byte(`${1}`))
-//
-// returning (hostSubslice, true) when src matches, or (nil, false) when src
-// does not match (in which case REGEXP_REPLACE returns src unchanged).
-//
-// Edge-case invariants preserved identically to Go's RE2 engine:
-//   - Anchored at start (^) and end ($) of input without (?m) or (?s).
-//   - Scheme must be exact lowercase "http://" or "https://".
-//   - Mandatory '/' after non-empty host: "http://example.com" (no '/') and
-//     "http:///path" (empty host) do not match.
-//   - Greedy optional "(?:www\.)?" backtracks when stripping "www." would leave
-//     an empty host: "http://www./path" matches with host "www.", while
-//     "http://www.a/path" matches with host "a".
-//   - Negated class [^/] matches '\n', whereas '.' in ".*$" does NOT match
-//     '\n': "http://a\nb/c" matches with host "a\nb", while "http://a/b\nc"
-//     does not match.
-//   - UTF-8 and arbitrary non-ASCII bytes are preserved byte-for-byte.
-//
-// extractURLHostBytesNoNewline implements the exact semantics of
-// extractURLHostBytes when the caller has already verified that src contains
-// no '\n' byte (e.g. via a single vectorized bytes.IndexByte(dictArena, '\n')
-// scan across the part's dictionary arena).
-func extractURLHostBytesNoNewline(src []byte) ([]byte, bool) {
-	n := len(src)
-	if n < 9 {
-		return nil, false
-	}
-	w0 := binary.LittleEndian.Uint64(src[:8])
-	var pos int
-	if w0 == urlHTTPSPrefix {
-		if n < 10 {
-			return nil, false
-		}
-		pos = 8
-	} else if w0&0x00FFFFFFFFFFFFFF == urlHTTPPrefix {
-		pos = 7
-	} else {
-		return nil, false
-	}
-
-	// Optional greedy "(?:www\.)?": skip "www." immediately when at least one
-	// non-'/' byte follows (so "http://www./path" backtracks and keeps "www.").
-	if pos+5 < n && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 && src[pos+4] != '/' {
-		pos += 4
-	}
-	if src[pos] == '/' {
-		return nil, false
-	}
-
-	// Single tight SWAR scan for the first '/' after host start (avoids
-	// runtime.indexbytebody setup overhead on short hostnames).
-	i := pos + 1
-	for ; i+8 <= n; i += 8 {
-		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ swarSlashMask
-		if m := (x - swarLo01) &^ x & swarHighBitMask; m != 0 {
-			return src[pos : i+(bits.TrailingZeros64(m)>>3)], true
-		}
-	}
-	for ; i < n; i++ {
-		if src[i] == '/' {
-			return src[pos:i], true
-		}
-	}
-	return nil, false
-}
-
-func extractURLHostBytes(src []byte) ([]byte, bool) {
-	// Shortest possible match is "http://a/" (9 bytes).
-	n := len(src)
-	if n < 9 {
-		return nil, false
-	}
-	w0 := binary.LittleEndian.Uint64(src[:8])
-	var pos int
-	if w0 == urlHTTPSPrefix {
-		// Shortest possible https match is "https://a/" (10 bytes).
-		if n < 10 {
-			return nil, false
-		}
-		pos = 8
-	} else if w0&0x00FFFFFFFFFFFFFF == urlHTTPPrefix {
-		pos = 7
-	} else {
-		return nil, false
-	}
-
-	// Optional greedy "(?:www\.)?": only strip "www." when at least one
-	// non-'/' byte follows so ([^/]+) still matches non-empty (e.g.,
-	// "http://www./path" backtracks to host "www.").
-	if pos+5 < n && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 && src[pos+4] != '/' {
-		pos += 4
-	}
-	if src[pos] == '/' {
-		return nil, false
-	}
-
-	// Single tight SWAR scan for the first '/' after host start (avoids
-	// runtime.indexbytebody setup overhead on short hostnames).
-	slashPos := -1
-	i := pos + 1
-	for ; i+8 <= n; i += 8 {
-		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ swarSlashMask
-		if m := (x - swarLo01) &^ x & swarHighBitMask; m != 0 {
-			slashPos = i + (bits.TrailingZeros64(m) >> 3)
-			break
-		}
-	}
-	if slashPos < 0 {
-		for ; i < n; i++ {
-			if src[i] == '/' {
-				slashPos = i
-				break
-			}
-		}
-		if slashPos < 0 {
-			return nil, false
-		}
-	}
-
-	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
-	// matches only end-of-text. Any '\n' after the first '/' prevents a match.
-	// bytes.IndexByte uses AVX2/NEON assembly for high-throughput tail scanning.
-	if slashPos+1 < n {
-		j := slashPos + 1
-		if n-j <= 32 {
-			for ; j+8 <= n; j += 8 {
-				x := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNLMask
-				if (x-swarLo01)&^x&swarHighBitMask != 0 {
-					return nil, false
-				}
-			}
-			for ; j < n; j++ {
-				if src[j] == '\n' {
-					return nil, false
-				}
-			}
-		} else if bytes.IndexByte(src[j:], '\n') >= 0 {
-			return nil, false
-		}
-	}
-	return src[pos:slashPos], true
-}
-
-// evalFastURLHostRegexpReplace evaluates REGEXP_REPLACE for the compiled Q28
-// URL-host specialization while honoring ByteArena memory limits identically
-// to replaceAllRegexpBounded.
-func evalFastURLHostRegexpReplace(src []byte, arena *ByteArena) (Value, error) {
-	host, matched := extractURLHostBytes(src)
-	if !matched {
-		return StringBytesValue(src), nil
-	}
-	if arena != nil {
-		out, err := arena.CopyBytes(host)
-		if err != nil {
-			return Value{}, err
-		}
-		return StringBytesValue(out), nil
-	}
-	return StringBytesValue(bytes.Clone(host)), nil
-}
-
 // ============================================================================
 // Dictionary Column Access Helpers (supports Flat DictArena+DictOffsets,
 // DictBytes, and Dict slices)
@@ -2366,7 +2183,10 @@ func accumulateSameDictColPart(
 
 	numAggs := len(plan.aggs)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
-	isFastURLHost := isRegexp && plan.keyExpr.fastURLHostExtract
+	var fastCapture *anchoredPrefixCaptureRegexp
+	if isRegexp && plan.keyExpr != nil {
+		fastCapture = plan.keyExpr.fastAnchoredCapture
+	}
 	dictBytes := keyCol.DictBytes
 	dictOffsets := keyCol.DictOffsets
 	dictArena := keyCol.DictArena
@@ -2431,9 +2251,9 @@ func accumulateSameDictColPart(
 			}
 
 			var keyBytes []byte
-			if isFastURLHost {
-				if host, ok := extractURLHostBytes(rawBytes); ok {
-					keyBytes = host
+			if fastCapture != nil {
+				if captured, ok := fastCapture.Extract(rawBytes); ok {
+					keyBytes = captured
 				} else {
 					keyBytes = rawBytes
 				}
@@ -2462,7 +2282,7 @@ func accumulateSameDictColPart(
 			kh := xxh3.Hash(keyBytes)
 			gi, fits, err := local.findOrInsertBytes(keyBytes, kh, tbl)
 			if err != nil {
-				if !isFastURLHost {
+				if fastCapture == nil {
 					scratch.RowArena.Reset()
 				}
 				return true, err
@@ -2472,7 +2292,7 @@ func accumulateSameDictColPart(
 				scratch.GroupKeys[0] = StringBytesValue(keyBytes)
 				entryIdx, err := tbl.findOrCreateGroupWithHash(kh^0x9e3779b97f4a7c15, scratch.GroupKeys)
 				if err != nil {
-					if !isFastURLHost {
+					if fastCapture == nil {
 						scratch.RowArena.Reset()
 					}
 					return true, err
@@ -2489,7 +2309,7 @@ func accumulateSameDictColPart(
 							st.count += cnt
 						case AggMin, AggMax:
 							if err := tbl.updateAggState(st, StringBytesValue(rawBytes)); err != nil {
-								if !isFastURLHost {
+								if fastCapture == nil {
 									scratch.RowArena.Reset()
 								}
 								return true, err
@@ -2503,14 +2323,14 @@ func accumulateSameDictColPart(
 							hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
 							acc := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 							if err := acc.applyToArenaState(tbl, st, a.op); err != nil {
-								if !isFastURLHost {
+								if fastCapture == nil {
 									scratch.RowArena.Reset()
 								}
 								return true, err
 							}
 						case AggMin, AggMax:
 							if err := tbl.updateAggState(st, Int64Value(runeLen)); err != nil {
-								if !isFastURLHost {
+								if fastCapture == nil {
 									scratch.RowArena.Reset()
 								}
 								return true, err
@@ -2518,7 +2338,7 @@ func accumulateSameDictColPart(
 						}
 					}
 				}
-				if !isFastURLHost {
+				if fastCapture == nil {
 					scratch.RowArena.Reset()
 				}
 				continue
@@ -2603,7 +2423,7 @@ func accumulateSameDictColPart(
 					}
 				}
 			}
-			if !isFastURLHost {
+			if fastCapture == nil {
 				scratch.RowArena.Reset()
 			}
 		}

@@ -356,6 +356,7 @@ func (b *GranuleBuilder) BuildInt64(values []int64) (EncodedGranule, error) {
 type GranuleReader struct {
 	raw        []byte
 	values     []int64
+	rleVals    []int64
 	stored64   []int64
 	bools      []bool
 	nulls      []bool
@@ -603,7 +604,7 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 	case EncodingFORBitpack:
 		return countSumFORBitpack(raw, g.Rows)
 	case EncodingInt64RLE:
-		return countSumInt64RLE(raw, g.Rows)
+		return countSumInt64RLEWithScratch(&r.rleVals, raw, g.Rows)
 	case EncodingPCO:
 		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
@@ -650,7 +651,7 @@ func (r *GranuleReader) RangeScanCountInt64(g EncodedGranule, low, high int64) (
 		if err != nil {
 			return 0, err
 		}
-		return countRangeInt64RLE(raw, g.Rows, low, high)
+		return countRangeInt64RLEWithScratch(&r.rleVals, raw, g.Rows, low, high)
 	}
 	values, err := r.DecodeInt64(g)
 	if err != nil {

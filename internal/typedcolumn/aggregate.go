@@ -122,7 +122,7 @@ func (a *AggregateArena) FilteredGroupedCountCodes(codeGranules []EncodedGranule
 			if err != nil {
 				return nil, diagnostics, err
 			}
-			mask, matchCount, err := filterRangeInt64RLE(a.filterMask[:0], filterRaw, filterGranule.Rows, filter.Low, filter.High)
+			mask, matchCount, err := filterRangeInt64RLEWithScratch(a.filterMask[:0], &a.reader.rleVals, filterRaw, filterGranule.Rows, filter.Low, filter.High)
 			if err != nil {
 				return nil, diagnostics, err
 			}

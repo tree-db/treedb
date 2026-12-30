@@ -662,7 +662,7 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 			t.Fatalf("tx1 Begin: %v", err)
 		}
 		before := sqlReadCommittedDeltaRebaseHits.Load()
-		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 100 WHERE id = 1 AND balance >= 100`); err != nil {
+		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 100 WHERE balance >= 100`); err != nil {
 			_ = tx1.Rollback()
 			t.Fatalf("tx1 UPDATE: %v", err)
 		}
@@ -680,7 +680,7 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 				return
 			}
 			close(tx2Started)
-			if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = balance - 50 WHERE id = 1 AND balance >= 100`); err != nil {
+			if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = balance - 50 WHERE balance >= 100`); err != nil {
 				_ = tx2.Rollback()
 				tx2Done <- err
 				return

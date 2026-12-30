@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
+	"treedb.dev/query"
 )
 
 func openDocRebaseTestDB(t *testing.T) (*stdsql.DB, *Connector, func()) {
@@ -661,6 +662,291 @@ func TestDocEngineDeltaRebase_NotNullMissingFieldRejected(t *testing.T) {
 	}
 	if !hasSQLState(err, "23502") {
 		t.Fatalf("missing NOT NULL column: got err=%v, want SQLSTATE 23502", err)
+	}
+}
+
+func TestDocEngineDeltaRebase_NotNullMissingFieldWithSiblingChangeRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "nn_sib_doc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "a", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+					{Name: "b", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("nn_sib_doc")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	pkCol := meta.Options.DocumentConstraints.Columns[0].ToRowColumnDef()
+	id1, err := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 1})
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(1): %v", err)
+	}
+	id2, err := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 2})
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(2): %v", err)
+	}
+	// Bypass SQL to seed row 1 with missing NOT NULL `a` (plus whitespace) and
+	// row 2 with explicit NULL `a`, while `b` is populated on both.
+	if _, err := col.Insert(id1, []byte(`{"id": 1, "b": 10}`)); err != nil {
+		t.Fatalf("col.Insert(1): %v", err)
+	}
+	if _, err := col.Insert(id2, []byte(`{"id": 2, "a": null, "b": 20}`)); err != nil {
+		t.Fatalf("col.Insert(2): %v", err)
+	}
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"point_missing_a_and_inc_b", `UPDATE nn_sib_doc SET a = a + 1, b = b + 1 WHERE id = 1`},
+		{"point_null_a_and_inc_b", `UPDATE nn_sib_doc SET a = a + 1, b = b + 1 WHERE id = 2`},
+		{"point_missing_a_only_whitespace", `UPDATE nn_sib_doc SET a = a + 1 WHERE id = 1`},
+		{"from_values_missing_a_and_inc_b", `UPDATE nn_sib_doc SET a = a + v.d, b = b + v.d FROM (VALUES (1, 1), (2, 1)) AS v(id, d) WHERE nn_sib_doc.id = v.id`},
+		{"from_values_single_missing_a", `UPDATE nn_sib_doc SET a = a + v.d, b = b + v.d FROM (VALUES (1, 1)) AS v(id, d) WHERE nn_sib_doc.id = v.id`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			_, err = tx.ExecContext(ctx, tc.sql)
+			if err == nil {
+				err = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+			if !hasSQLState(err, "23502") {
+				t.Fatalf("%s: got err=%v, want SQLSTATE 23502", tc.name, err)
+			}
+		})
+	}
+	// Verify failed statements rolled back cleanly and left b unchanged.
+	var b1, b2 int64
+	if err := db.QueryRowContext(ctx, `SELECT b FROM nn_sib_doc WHERE id = 1`).Scan(&b1); err != nil {
+		t.Fatalf("SELECT b1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT b FROM nn_sib_doc WHERE id = 2`).Scan(&b2); err != nil {
+		t.Fatalf("SELECT b2: %v", err)
+	}
+	if b1 != 10 || b2 != 20 {
+		t.Fatalf("final b = (%d, %d), want (10, 20)", b1, b2)
+	}
+}
+
+func TestDeltaRebase_WhereGuardReleasesTempRefreshLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	meta := collections.CollectionMeta{
+		Name: "accounts",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "INTEGER", PrimaryKey: true, NotNull: true},
+					{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true},
+				},
+			},
+		},
+	}
+	if _, _, err := conn.mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 0)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	txFund, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx fund: %v", err)
+	}
+	if _, err := txFund.ExecContext(ctx, `UPDATE accounts SET balance = 50 WHERE id = 1`); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txFund UPDATE: %v", err)
+	}
+
+	txDebit, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("BeginTx debit: %v", err)
+	}
+	defer func() { _ = txDebit.Rollback() }()
+	var seen int64
+	if err := txDebit.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&seen); err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit SELECT: %v", err)
+	}
+	if seen != 0 {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit initial balance = %d, want 0", seen)
+	}
+
+	execDone := make(chan error, 1)
+	var affected atomic.Int64
+	go func() {
+		res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
+		if err != nil {
+			execDone <- err
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			execDone <- err
+			return
+		}
+		affected.Store(n)
+		execDone <- nil
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := txFund.Commit(); err != nil {
+		t.Fatalf("txFund Commit: %v", err)
+	}
+	if err := <-execDone; err != nil {
+		t.Fatalf("txDebit Exec: %v", err)
+	}
+	if affected.Load() != 1 {
+		t.Fatalf("txDebit RowsAffected = %d, want 1", affected.Load())
+	}
+
+	// While txDebit is STILL open (having staged a guarded delta rebase after
+	// waiting on txFund and refreshing), verify txDebit did NOT retain
+	// RowLockModeUpdate on id=1.
+	txProbe, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx probe: %v", err)
+	}
+	defer func() { _ = txProbe.Rollback() }()
+	var probeID int64
+	if err := txProbe.QueryRowContext(ctx, `SELECT id FROM accounts WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&probeID); err != nil {
+		t.Fatalf("FOR UPDATE NOWAIT failed (txDebit retained temp refresh lock!): %v", err)
+	}
+	_ = txProbe.Rollback()
+
+	if err := txDebit.Commit(); err != nil {
+		t.Fatalf("txDebit Commit: %v", err)
+	}
+	var finalBal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&finalBal); err != nil {
+		t.Fatalf("SELECT final balance: %v", err)
+	}
+	if finalBal != 40 {
+		t.Fatalf("final balance = %d, want 40", finalBal)
+	}
+}
+
+func TestDeltaRebase_AmbiguousUnqualifiedWhereColumnRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.d FROM (VALUES (1, 10, 0)) AS v(id, d, balance) WHERE accounts.id = v.id AND balance >= 0`)
+	_ = tx.Rollback()
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("sqlReadCommittedDeltaRebaseHits delta = %d, want 0 on ambiguous column", delta)
+	}
+	// Note: pre-existing evalMultiDMLJoin (sql/dml.go, outside #2046 scope) may
+	// resolve the ambiguous unqualified column without erroring; verify our
+	// guard splitter strictly fails closed.
+	where := &BinaryExpr{
+		Op: query.OpAnd,
+		Left: &BinaryExpr{
+			Op:    query.OpEq,
+			Left:  &IdentExpr{Parts: []string{"accounts", "id"}},
+			Right: &IdentExpr{Parts: []string{"v", "id"}},
+		},
+		Right: &BinaryExpr{
+			Op:    query.OpGte,
+			Left:  &IdentExpr{Parts: []string{"balance"}},
+			Right: &LiteralExpr{Val: query.Int64Value(0)},
+		},
+	}
+	fromCols := map[string]struct{}{
+		"id": {}, "d": {}, "balance": {},
+		"v.id": {}, "v.d": {}, "v.balance": {},
+	}
+	if _, _, ok := splitPureTargetPKJoinAndGuard(where, "accounts", "", "id", []string{"id", "balance"}, fromCols); ok {
+		t.Fatalf("splitPureTargetPKJoinAndGuard accepted ambiguous unqualified column balance")
+	}
+	_ = err
+}
+
+func TestDeltaRebase_RLSEnabledExcluded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE rls_accounts (id INT PRIMARY KEY, tenant_id TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO rls_accounts (id, tenant_id, balance) VALUES (1, 't1', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	policy := collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"}
+	conn.mgr.SetCollectionRLSPolicy("rls_accounts", policy)
+	rlsCol, err := conn.mgr.OpenCollection("rls_accounts")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rlsCol.SetRLSPolicy(policy)
+
+	rlsCtx := collections.WithPrincipal(ctx, collections.Principal{SubjectID: "admin", AllowBypass: true})
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(rlsCtx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	_, uErr := tx.ExecContext(rlsCtx, `UPDATE rls_accounts SET balance = balance + 1 WHERE id = 1`)
+	if uErr != nil {
+		_ = tx.Rollback()
+		if !errors.Is(uErr, collections.ErrRLSMissingPrincipal) {
+			t.Fatalf("UPDATE rls_accounts unexpected err: %v", uErr)
+		}
+	} else if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("RLS-enabled table delta rebase hits = %d, want 0", delta)
 	}
 }
 

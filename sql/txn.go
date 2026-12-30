@@ -4826,7 +4826,10 @@ func splitPureTargetPKJoinAndGuard(
 			_, ok := fromCols[id.Parts[1]]
 			return ok
 		}
-		_, ok := fromCols[id.Parts[0]]
+		if _, ok := fromCols[id.Parts[0]]; ok {
+			return true
+		}
+		_, ok := fromCols[strings.ToLower(id.Parts[0])]
 		return ok
 	}
 	resolveJoinIdent := func(id *IdentExpr) (isTargetPK, isTargetNonPK, isFrom bool) {
@@ -4845,7 +4848,13 @@ func splitPureTargetPKJoinAndGuard(
 			return false, false, fromHasIdent(id)
 		case 1:
 			col := id.Parts[0]
-			if _, isTargetCol := targetColSet[col]; isTargetCol {
+			_, isTargetCol := targetColSet[col]
+			if fromCols != nil && isTargetCol && fromHasIdent(id) {
+				// Ambiguous unqualified column present in both target and FROM;
+				// fail closed so evalMultiDMLJoin reports the ambiguity error.
+				return false, false, false
+			}
+			if isTargetCol {
 				if col == pkColName {
 					return true, false, false
 				}
@@ -5219,10 +5228,9 @@ func filterAndLockGuardedCandidates(
 	candidateIDs [][]byte,
 	rowOpsList [][]compiledUpdateOp,
 	guardSpec *sqlRCGuardSpec,
-	lockTracker *pooledStmtRowLockTracker,
-) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, acquiredTracker *pooledStmtRowLockTracker, err error) {
+) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, err error) {
 	if guardSpec == nil || len(candidateIDs) == 0 {
-		return candidateIDs, rowOpsList, nil, lockTracker, nil
+		return candidateIDs, rowOpsList, nil, nil
 	}
 	var sharedEval *txWhereEvaluator
 	defer func() {
@@ -5248,16 +5256,40 @@ func filterAndLockGuardedCandidates(
 		defer ev.close()
 		return ev.evalBool(id, doc)
 	}
+	compact := func(indices []int) ([][]byte, [][]compiledUpdateOp, []Expr) {
+		if len(indices) == 0 {
+			return nil, nil, nil
+		}
+		idsOut := make([][]byte, len(indices))
+		var opsOut [][]compiledUpdateOp
+		if rowOpsList != nil {
+			opsOut = make([][]compiledUpdateOp, len(indices))
+		}
+		var guardsOut []Expr
+		if guardSpec.perRowGuards != nil {
+			guardsOut = make([]Expr, len(indices))
+		}
+		for k, idx := range indices {
+			idsOut[k] = candidateIDs[idx]
+			if rowOpsList != nil {
+				opsOut[k] = rowOpsList[idx]
+			}
+			if guardSpec.perRowGuards != nil {
+				guardsOut[k] = guardSpec.perRowGuards[idx]
+			}
+		}
+		return idsOut, opsOut, guardsOut
+	}
 	var curBuf []byte
 	passedIdx := make([]int, 0, len(candidateIDs))
 	var failedIdx []int
 	for i, id := range candidateIDs {
 		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, lockTracker, cErr
+			return nil, nil, nil, cErr
 		}
 		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
 		if gErr != nil {
-			return nil, nil, nil, lockTracker, gErr
+			return nil, nil, nil, gErr
 		}
 		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
 			curBuf = cur[:0]
@@ -5269,7 +5301,7 @@ func filterAndLockGuardedCandidates(
 		}
 		ok, eErr := evalRow(i, id, cur)
 		if eErr != nil {
-			return nil, nil, nil, lockTracker, eErr
+			return nil, nil, nil, eErr
 		}
 		if ok {
 			passedIdx = append(passedIdx, i)
@@ -5279,41 +5311,26 @@ func filterAndLockGuardedCandidates(
 	}
 	if len(failedIdx) == 0 {
 		if len(passedIdx) == len(candidateIDs) {
-			return candidateIDs, rowOpsList, guardSpec.perRowGuards, lockTracker, nil
+			return candidateIDs, rowOpsList, guardSpec.perRowGuards, nil
 		}
-		keptIDs = make([][]byte, len(passedIdx))
-		if rowOpsList != nil {
-			keptOps = make([][]compiledUpdateOp, len(passedIdx))
-		}
-		if guardSpec.perRowGuards != nil {
-			keptGuards = make([]Expr, len(passedIdx))
-		}
-		for k, idx := range passedIdx {
-			keptIDs[k] = candidateIDs[idx]
-			if rowOpsList != nil {
-				keptOps[k] = rowOpsList[idx]
-			}
-			if guardSpec.perRowGuards != nil {
-				keptGuards[k] = guardSpec.perRowGuards[idx]
-			}
-		}
-		return keptIDs, keptOps, keptGuards, lockTracker, nil
-	}
-	if lockTracker == nil {
-		lockTracker = acquirePooledStmtRowLockTracker(tx, tableName)
-		acquiredTracker = lockTracker
+		keptIDs, keptOps, keptGuards = compact(passedIdx)
+		return keptIDs, keptOps, keptGuards, nil
 	}
 	anyRefreshed := false
-	var refreshedPassedIdx []int
 	for _, fi := range failedIdx {
 		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, acquiredTracker, cErr
+			return nil, nil, nil, cErr
 		}
 		id := candidateIDs[fi]
 		prevMode, hadLock := tx.RowLockInfo(tableName, id)
-		acquired, _, refreshedExists, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, tableName, id, collections.RowLockModeUpdate, false, false)
+		acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, tableName, id, collections.RowLockModeUpdate, false, false)
+		// Immediately release the temporary wait/refresh lock so deferred
+		// delta rebasing never retains RowLockModeUpdate in tx.rowLocks.
+		if acquired {
+			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
+		}
 		if lErr != nil {
-			return nil, nil, nil, acquiredTracker, lErr
+			return nil, nil, nil, lErr
 		}
 		if refreshed {
 			anyRefreshed = true
@@ -5325,16 +5342,21 @@ func filterAndLockGuardedCandidates(
 				sharedEval = nil
 			}
 		}
-		if !acquired || !refreshedExists {
-			if acquired {
-				tx.RestoreRowLock(tableName, id, prevMode, hadLock)
-			}
-			continue
+	}
+	if !anyRefreshed {
+		keptIDs, keptOps, keptGuards = compact(passedIdx)
+		return keptIDs, keptOps, keptGuards, nil
+	}
+	// Re-evaluate all candidates once against the final refreshed snapshot
+	// in original index order.
+	finalIdx := make([]int, 0, len(candidateIDs))
+	for i, id := range candidateIDs {
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, nil, nil, cErr
 		}
 		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
 		if gErr != nil {
-			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
-			return nil, nil, nil, acquiredTracker, gErr
+			return nil, nil, nil, gErr
 		}
 		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
 			curBuf = cur[:0]
@@ -5342,74 +5364,18 @@ func filterAndLockGuardedCandidates(
 			curBuf = nil
 		}
 		if !found {
-			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
 			continue
 		}
-		ok, eErr := evalRow(fi, id, cur)
+		ok, eErr := evalRow(i, id, cur)
 		if eErr != nil {
-			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
-			return nil, nil, nil, acquiredTracker, eErr
+			return nil, nil, nil, eErr
 		}
-		if !ok {
-			tx.RestoreRowLock(tableName, id, prevMode, hadLock)
-			continue
-		}
-		lockTracker.recordKeyCopy(id, prevMode, hadLock)
-		refreshedPassedIdx = append(refreshedPassedIdx, fi)
-	}
-	if anyRefreshed && len(passedIdx) > 0 {
-		stillPassed := passedIdx[:0]
-		for _, pi := range passedIdx {
-			id := candidateIDs[pi]
-			cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
-			if gErr != nil {
-				return nil, nil, nil, acquiredTracker, gErr
-			}
-			if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
-				curBuf = cur[:0]
-			} else {
-				curBuf = nil
-			}
-			if !found {
-				continue
-			}
-			ok, eErr := evalRow(pi, id, cur)
-			if eErr != nil {
-				return nil, nil, nil, acquiredTracker, eErr
-			}
-			if ok {
-				stillPassed = append(stillPassed, pi)
-			}
-		}
-		passedIdx = stillPassed
-	}
-	total := len(passedIdx) + len(refreshedPassedIdx)
-	if total == 0 {
-		return nil, nil, nil, acquiredTracker, nil
-	}
-	keptIDs = make([][]byte, 0, total)
-	if rowOpsList != nil {
-		keptOps = make([][]compiledUpdateOp, 0, total)
-	}
-	if guardSpec.perRowGuards != nil {
-		keptGuards = make([]Expr, 0, total)
-	}
-	appendIdx := func(idx int) {
-		keptIDs = append(keptIDs, candidateIDs[idx])
-		if rowOpsList != nil {
-			keptOps = append(keptOps, rowOpsList[idx])
-		}
-		if guardSpec.perRowGuards != nil {
-			keptGuards = append(keptGuards, guardSpec.perRowGuards[idx])
+		if ok {
+			finalIdx = append(finalIdx, i)
 		}
 	}
-	for _, idx := range passedIdx {
-		appendIdx(idx)
-	}
-	for _, idx := range refreshedPassedIdx {
-		appendIdx(idx)
-	}
-	return keptIDs, keptOps, keptGuards, acquiredTracker, nil
+	keptIDs, keptOps, keptGuards = compact(finalIdx)
+	return keptIDs, keptOps, keptGuards, nil
 }
 
 type sqlRCRebaseBatchState struct {
@@ -5429,6 +5395,7 @@ type sqlRCRebaseBatchState struct {
 	hasDomainInc    bool
 	hasNarrowIntInc bool
 	hasChecks       bool
+	hasNotNullInc   bool
 	incPaths        []string
 	guardSpec       *sqlRCGuardSpec
 
@@ -5516,8 +5483,9 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		}
 		return nil, false, pErr
 	}
+	rowHasNotNullInc := s.hasNotNullInc && (s.single != nil || rowOpsHaveNotNullInc(rowOps))
 	if !chg {
-		if s.schema == nil && s.dc != nil && rowOpsHaveNotNullInc(rowOps) {
+		if rowHasNotNullInc {
 			nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, docBytes, nil, false, id, s.effSchema)
 			if tErr != nil {
 				return nil, false, tErr
@@ -5536,7 +5504,7 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 			return nil, false, dErr
 		}
 	}
-	if rowNarrow || s.hasChecks {
+	if rowNarrow || s.hasChecks || rowHasNotNullInc {
 		effSchema := s.effSchema
 		if effSchema == nil {
 			effSchema = s.schema
@@ -5544,6 +5512,11 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 		if tErr != nil {
 			return nil, false, tErr
+		}
+		if rowHasNotNullInc {
+			if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
+				return nil, false, nnErr
+			}
 		}
 		if rowNarrow {
 			if wErr := checkSignedIntWidthBounds(rowOps, effSchema, nt); wErr != nil {
@@ -5748,6 +5721,7 @@ func execUpdateInTx(
 			}
 		}
 	}
+	rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 	deltaRebaseBaseEligible := tx != nil &&
 		tx.Isolation() == collections.IsolationReadCommitted &&
 		!hasStagedTableDDL &&
@@ -5757,7 +5731,8 @@ func execUpdateInTx(
 		!touchesPK &&
 		partGuard == nil &&
 		!tableHasTriggers(mgr, stmt.Table) &&
-		!hasFKs
+		!hasFKs &&
+		!rlsEnabled
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
@@ -5912,6 +5887,7 @@ func execUpdateInTx(
 					hasDomainInc:    hasDomainInc,
 					hasNarrowIntInc: hasNarrowIntInc,
 					hasChecks:       hasChecks,
+					hasNotNullInc:   hasNotNullInc,
 					incPaths:        incPaths,
 					guardSpec:       guardSpec,
 					stagePatchSlab:  stagePatchSlab,
@@ -6044,10 +6020,15 @@ func execUpdateInTx(
 							return nil, false, dErr
 						}
 					}
-					if rowNarrow || hasChecks {
+					if rowNarrow || hasChecks || rowHasNotNullInc {
 						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 						if tErr != nil {
 							return nil, false, tErr
+						}
+						if rowHasNotNullInc {
+							if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
+								return nil, false, nnErr
+							}
 						}
 						if rowNarrow {
 							if wErr := checkSignedIntWidthBounds(rowOps, effSchema, nt); wErr != nil {
@@ -6126,7 +6107,6 @@ func execUpdateInTx(
 		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
-		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
 		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
 		joinCtx := ctx
 		if !includeDoc {
@@ -6249,26 +6229,13 @@ func execUpdateInTx(
 											if guardSpec != nil && len(stageIDs) > 0 {
 												var (
 													keptGuards []Expr
-													acqTracker *pooledStmtRowLockTracker
 													fErr       error
 												)
-												stageIDs, stageOps, keptGuards, acqTracker, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, stageOps, guardSpec, lockTracker)
-												if acqTracker != nil && lockTracker == nil {
-													lockTracker = acqTracker
-												}
+												stageIDs, stageOps, keptGuards, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
 												if fErr != nil {
-													releasePooledStmtRowLockTracker(acqTracker)
-													if acqTracker != nil {
-														lockTracker = nil
-													}
 													return 0, fErr
 												}
 												if len(stageIDs) == 0 {
-													if acqTracker != nil {
-														acqTracker.commit()
-														releasePooledStmtRowLockTracker(acqTracker)
-														lockTracker = nil
-													}
 													return 0, nil
 												}
 												if guardSpec.perRowGuards != nil {
@@ -6278,12 +6245,8 @@ func execUpdateInTx(
 											affected, err := stageDeltaRebases(stageIDs, nil, stageOps, guardSpec)
 											if err == nil {
 												lockTracker.commit()
-												releasePooledStmtRowLockTracker(lockTracker)
-												lockTracker = nil
 												return affected, nil
 											}
-											releasePooledStmtRowLockTracker(lockTracker)
-											lockTracker = nil
 											if !isCheckViolation(err) {
 												return 0, err
 											}
@@ -6477,39 +6440,20 @@ func execUpdateInTx(
 							qOpts:       qOpts,
 							singleGuard: guardExpr,
 						}
-						var (
-							acqTracker *pooledStmtRowLockTracker
-							fErr       error
-						)
-						stageIDs, _, _, acqTracker, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, nil, guardSpec, lockTracker)
-						if acqTracker != nil && lockTracker == nil {
-							lockTracker = acqTracker
-						}
+						var fErr error
+						stageIDs, _, _, fErr = filterAndLockGuardedCandidates(ctx, conn, tx, meta, col, format, stmt.Table, stmt.Alias, *stagedTemplateJSON, stageIDs, nil, guardSpec)
 						if fErr != nil {
-							releasePooledStmtRowLockTracker(acqTracker)
-							if acqTracker != nil {
-								lockTracker = nil
-							}
 							return 0, fErr
 						}
 						if len(stageIDs) == 0 {
-							if acqTracker != nil {
-								acqTracker.commit()
-								releasePooledStmtRowLockTracker(acqTracker)
-								lockTracker = nil
-							}
 							return 0, nil
 						}
 					}
 					affected, err := stageDeltaRebases(stageIDs, opsCopy, nil, guardSpec)
 					if err == nil {
 						lockTracker.commit()
-						releasePooledStmtRowLockTracker(lockTracker)
-						lockTracker = nil
 						return affected, nil
 					}
-					releasePooledStmtRowLockTracker(lockTracker)
-					lockTracker = nil
 					if !isCheckViolation(err) {
 						return 0, err
 					}

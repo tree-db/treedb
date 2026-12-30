@@ -33740,7 +33740,11 @@ func collectionGetAppendAtCatalogRoot(snap *backenddb.Snapshot, catalog *collect
 // enforcing maxBytes (when > 0) before allocating or decompressing external
 // value-log pointers.
 func collectionGetAppendAtCatalogRootBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, key, dst []byte, maxBytes int64) ([]byte, bool, error) {
-	if maxBytes <= 0 {
+	return collectionGetAppendAtCatalogRootBoundedWithScratch(snap, catalog, rootName, key, dst, maxBytes, nil)
+}
+
+func collectionGetAppendAtCatalogRootBoundedWithScratch(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, key, dst []byte, maxBytes int64, admitScratch func(int64) error) ([]byte, bool, error) {
+	if maxBytes <= 0 && admitScratch == nil {
 		return collectionGetAppendAtCatalogRoot(snap, catalog, rootName, key, dst)
 	}
 	entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, rootName, key)
@@ -33757,16 +33761,20 @@ func collectionGetAppendAtCatalogRootBounded(snap *backenddb.Snapshot, catalog *
 		if snap == nil {
 			return dst[:0], false, backenddb.ErrClosed
 		}
-		out, err := readLegacyValueLogPointerBounded(snap, entry.ValuePtr, dst[:0], maxBytes)
+		var groupedScratch func(int64) error
+		if page.ValuePtrIsGrouped(entry.ValuePtr) && admitScratch != nil {
+			groupedScratch = admitScratch
+		}
+		out, err := readLegacyValueLogPointerBoundedWithScratch(snap, entry.ValuePtr, dst[:0], maxBytes, groupedScratch)
 		if err != nil {
 			return dst[:0], false, err
 		}
-		if int64(len(out)) > maxBytes {
+		if maxBytes > 0 && int64(len(out)) > maxBytes {
 			return dst[:0], false, ErrIndexedRawDocBudgetExceeded
 		}
 		return out, true, nil
 	}
-	if int64(len(entry.Value)) > maxBytes {
+	if maxBytes > 0 && int64(len(entry.Value)) > maxBytes {
 		return dst[:0], false, ErrIndexedRawDocBudgetExceeded
 	}
 	return append(dst[:0], entry.Value...), true, nil

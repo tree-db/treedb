@@ -212,20 +212,28 @@ func (c *Collection) reconstructColumnDocumentAtSnapshot(snap *backenddb.Snapsho
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxOutputBytes, maxBlockDecodeBytes int64) ([]byte, error) {
-	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, nil, maxOutputBytes, maxBlockDecodeBytes)
+	return c.reconstructColumnDocumentAtSnapshotBoundedWithScratch(snap, catalog, documentID, retained, maxOutputBytes, maxBlockDecodeBytes, nil)
+}
+
+func (c *Collection) reconstructColumnDocumentAtSnapshotBoundedWithScratch(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, maxOutputBytes, maxBlockDecodeBytes int64, admitScratch func(int64) error) ([]byte, error) {
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(snap, catalog, documentID, retained, nil, maxOutputBytes, maxBlockDecodeBytes, admitScratch)
 	return out, err
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotWithObjectBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, retainedObj map[string]any, maxOutputBytes int64) ([]byte, error) {
-	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, retainedObj, maxOutputBytes, 0)
+	out, _, err := c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(snap, catalog, documentID, retained, retainedObj, maxOutputBytes, 0, nil)
 	return out, err
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnostics(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte) ([]byte, columnDocumentReconstructionDiagnostics, error) {
-	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap, catalog, documentID, retained, nil, 0, 0)
+	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(snap, catalog, documentID, retained, nil, 0, 0, nil)
 }
 
 func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, retainedObj map[string]any, maxOutputBytes, maxBlockDecodeBytes int64) ([]byte, columnDocumentReconstructionDiagnostics, error) {
+	return c.reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(snap, catalog, documentID, retained, retainedObj, maxOutputBytes, maxBlockDecodeBytes, nil)
+}
+
+func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(snap *backenddb.Snapshot, catalog *collectionCatalog, documentID []byte, retained []byte, retainedObj map[string]any, maxOutputBytes, maxBlockDecodeBytes int64, admitScratch func(int64) error) ([]byte, columnDocumentReconstructionDiagnostics, error) {
 	var diag columnDocumentReconstructionDiagnostics
 	if catalog == nil || catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
 		if maxOutputBytes > 0 && int64(len(retained)) > maxOutputBytes {
@@ -245,7 +253,7 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(s
 		// so bounded reconstruction never marshals an intermediate JSON copy.
 		// Apply maxBlockDecodeBytes (decode/live-memory budget) to the shared
 		// multi-row storage block rather than the returned-row output cap.
-		obj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshotBounded(snap, catalog, cfg, retained, maxBlockDecodeBytes)
+		obj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshotBoundedWithScratch(snap, catalog, cfg, retained, maxBlockDecodeBytes, admitScratch)
 		if err != nil {
 			return nil, diag, err
 		}
@@ -254,7 +262,7 @@ func (c *Collection) reconstructColumnDocumentAtSnapshotWithDiagnosticsBounded(s
 		}
 	}
 	if retainedObj == nil {
-		resolvedRetained, err := resolveColumnRetainedPayloadAtSnapshotBounded(snap, catalog, cfg, retained, maxBlockDecodeBytes)
+		resolvedRetained, err := resolveColumnRetainedPayloadAtSnapshotBoundedWithScratch(snap, catalog, cfg, retained, maxBlockDecodeBytes, admitScratch)
 		if err != nil {
 			return nil, diag, err
 		}
@@ -615,6 +623,11 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolverBounded(arena []byte,
 		if err := columnDeclaredValuesMinJSONBytes(cfg, values, maxBytes); err != nil {
 			return arena[:start], nil, err
 		}
+		if resolver != nil && hasTemplateV1Magic(retained, templateV1StoredMagic) {
+			if _, err := templateV1StoredDocumentJSONLen(retained, resolver, maxBytes); err != nil {
+				return arena[:start], nil, err
+			}
+		}
 	}
 	if projectionActive &&
 		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
@@ -894,7 +907,28 @@ func appendBoundedJSONValue(arena []byte, start int, maxBytes int64, reserveTail
 		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '{'); err != nil {
 			return arena, err
 		}
-		keys := make([]string, 0, len(v))
+		if maxBytes > 0 && len(v) > 0 {
+			// Preflight minimum serialized size before allocating/sorting keys:
+			// closing '}' + (n-1) commas + at least 4 bytes ("":x) + len(k) per entry.
+			rem := maxBytes - int64(len(arena)-start) - reserveTail
+			minNeed := int64(1)
+			if len(v) > 1 {
+				minNeed += int64(len(v) - 1)
+			}
+			for k := range v {
+				minNeed += int64(len(k)) + 4
+				if minNeed > rem {
+					return arena, ErrIndexedRawDocBudgetExceeded
+				}
+			}
+		}
+		var stackKeys [16]string
+		var keys []string
+		if len(v) <= len(stackKeys) {
+			keys = stackKeys[:0]
+		} else {
+			keys = make([]string, 0, len(v))
+		}
 		for k := range v {
 			keys = append(keys, k)
 		}

@@ -109,4 +109,64 @@ func TestReadAppendBoundedWithScratchAdmit_TemplateFallback(t *testing.T) {
 	if peak < 8192 || live != 0 {
 		t.Fatalf("scratch accounting peak=%d live=%d, want peak>=8192 live=0", peak, live)
 	}
+
+	// PRRT_kwDOWSOVKs7Kn3p4: Uncompressed grouped read with dst == nil and
+	// admitScratch != nil must detach the selected sub-record into a
+	// value-sized buffer before refunding scratch (cap == len, not pinning
+	// the full >8 KiB grouped record buffer).
+	valPath := filepath.Join(dir, "value-l0-000002.log")
+	fileID2, err := EncodeFileID(0, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID 2: %v", err)
+	}
+	w2, err := NewWriter(valPath, fileID2)
+	if err != nil {
+		t.Fatalf("NewWriter 2: %v", err)
+	}
+	w2.SetBlockCompression(BlockCodecSnappy, false)
+	smallVal := []byte(`{"id":"small"}`)
+	ptrs2, err := w2.AppendFrame(0, nil, []Record{
+		{RID: 10, Value: smallVal},
+		{RID: 11, Value: bigSibling},
+		{RID: 12, Value: bigSibling},
+	})
+	if err != nil {
+		t.Fatalf("AppendFrame 2: %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close writer 2: %v", err)
+	}
+	f2, err := openFile(valPath, fileID2, nil, nil, templ.DecodeOptions{}, nil)
+	if err != nil {
+		t.Fatalf("openFile 2: %v", err)
+	}
+	defer func() { _ = f2.Close() }()
+	var live2 int64
+	gotSmall, err := f2.ReadAppendBoundedWithScratchAdmit(ptrs2[0], true, nil, 256, func(delta int64) error {
+		live2 += delta
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadAppendBoundedWithScratchAdmit(uncompressed grouped detach): %v", err)
+	}
+	if !bytes.Equal(gotSmall, smallVal) {
+		t.Fatalf("gotSmall = %q, want %q", gotSmall, smallVal)
+	}
+	if cap(gotSmall) > len(smallVal) {
+		t.Fatalf("cap(gotSmall) = %d, want == len(%d) (must not pin >8KiB grouped record buffer)", cap(gotSmall), len(smallVal))
+	}
+	if live2 != 0 {
+		t.Fatalf("live2 after return = %d, want 0", live2)
+	}
+
+	// PRRT_kwDOWSOVKs7Kn3qI: boundedValueLogScratchNeed accounts for Zstd
+	// decode slack and separate FrameCipher power-of-2 decryption scratch.
+	compNeed, err := boundedValueLogScratchNeed(1000, 4096, true, false, true, false)
+	if err != nil || compNeed < 1000+4096+zstdDecodeFastSlack {
+		t.Fatalf("compressed scratch need = (%d, %v), want >= %d", compNeed, err, 1000+4096+zstdDecodeFastSlack)
+	}
+	encCompNeed, err := boundedValueLogScratchNeed(1000, 4096, true, true, true, false)
+	if err != nil || encCompNeed < compNeed+1024 {
+		t.Fatalf("encrypted+compressed scratch need = (%d, %v), want >= %d", encCompNeed, err, compNeed+1024)
+	}
 }

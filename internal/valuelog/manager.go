@@ -2943,20 +2943,21 @@ func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bo
 			scratchNeed = need
 		}
 	} else if admitScratch != nil {
-		switch {
-		case shape.Compressed || shape.Encrypted:
-			scratchNeed = shape.RecordBytes
-			if shape.RawBytes > ^uint64(0)-scratchNeed {
-				return nil, ErrCOWReadCapacity
-			}
-			scratchNeed += shape.RawBytes
-		case verifyCRC || shape.frame.Flags&FrameFlagHasValuePtrSummary != 0:
-			// Uncompressed, unencrypted checksum-verified grouped reads allocate
-			// a single record scratch buffer (RecordBytes) and slice the selected
-			// sub-record directly without a separate decoded-frame buffer.
-			scratchNeed = shape.RecordBytes
+		need, sErr := boundedValueLogScratchNeed(
+			shape.RecordBytes,
+			shape.RawBytes,
+			shape.Compressed,
+			shape.Encrypted,
+			verifyCRC,
+			shape.frame.Flags&FrameFlagHasValuePtrSummary != 0,
+		)
+		if sErr != nil {
+			return nil, sErr
 		}
+		scratchNeed = need
 	}
+	getScratch := f.takeDecodeScratch
+	putScratch := f.releaseDecodeScratch
 	if admitScratch != nil && scratchNeed > 0 {
 		if scratchNeed > uint64(math.MaxInt64) {
 			return nil, ErrCOWReadCapacity
@@ -2966,6 +2967,15 @@ func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bo
 			return nil, err
 		}
 		defer func() { _ = admitScratch(-n) }()
+		// Use exact-capacity scratch buffers when scratch admission is active
+		// so pooled size-class over-allocation can never exceed the admitted charge.
+		getScratch = func(minCap int) []byte {
+			if minCap <= 0 {
+				return nil
+			}
+			return make([]byte, 0, minCap)
+		}
+		putScratch = func([]byte) {}
 	}
 	// Apply tightened template decode limits on BOTH successful inspection
 	// (e.g., compressed grouped template frames whose encoded payload passed
@@ -2984,11 +2994,20 @@ func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bo
 			opts.MaxDecodedBytes = limitInt
 		}
 	}
+	// When scratch admission is active and dst has no capacity, pre-size dst to
+	// the selected value for uncompressed grouped reads so readAtWithDictCipherToScratch
+	// copies out the selected value and releases the full grouped record buffer
+	// instead of returning a sub-slice pinned to the record allocation.
+	if admitScratch != nil && scratchNeed > 0 && oldLen == 0 && cap(dst) == 0 &&
+		inspectErr == nil && !shape.Compressed && !shape.Encrypted &&
+		shape.ValueBytes > 0 && shape.ValueBytes < shape.RecordBytes && shape.ValueBytes <= maxInt {
+		dst = make([]byte, 0, int(shape.ValueBytes))
+	}
 	var tail []byte
 	if oldLen <= cap(dst) {
 		tail = dst[oldLen:cap(dst)]
 	}
-	val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], f.takeDecodeScratch, f.releaseDecodeScratch)
+	val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], getScratch, putScratch)
 	if err != nil {
 		if errors.Is(err, templ.ErrDecodedTooLarge) {
 			return nil, ErrCOWReadCapacity
@@ -3002,11 +3021,82 @@ func (f *File) ReadAppendBoundedWithScratchAdmit(ptr page.ValuePtr, verifyCRC bo
 		return dst[:oldLen+len(val)], nil
 	}
 	if oldLen == 0 {
+		if admitScratch != nil && scratchNeed > 0 && cap(val) > len(val) {
+			// Detach a sub-slice of a larger grouped record buffer before
+			// returning and refunding scratch admission.
+			cp := make([]byte, len(val))
+			copy(cp, val)
+			return cp, nil
+		}
 		return val, nil
 	}
 	dst = grow(dst, len(val))
 	copy(dst[oldLen:], val)
 	return dst, nil
+}
+
+// frameCipherScratchCap mirrors FrameCipher.GetScratch's power-of-2 pooling
+// ceiling (up to 4 MiB, exact above 4 MiB) so encrypted frame admission bounds
+// the separate decryption buffer capacity conservatively.
+func frameCipherScratchCap(minCap uint64) uint64 {
+	if minCap == 0 {
+		return 0
+	}
+	const maxPooled = 4 << 20
+	if minCap > maxPooled {
+		return minCap
+	}
+	capPow2 := uint64(1)
+	for capPow2 < minCap {
+		capPow2 <<= 1
+	}
+	return capPow2
+}
+
+// boundedValueLogScratchNeed computes the conservative peak capacity of all
+// simultaneously live decode scratch buffers acquired by
+// readAtWithDictCipherToScratch (record buffer + decoded frame buffer with
+// Zstd fast-path slack + separate FrameCipher decryption buffer when encrypted).
+func boundedValueLogScratchNeed(recordBytes, rawBytes uint64, compressed, encrypted, verifyCRC, hasSummary bool) (uint64, error) {
+	addCap := func(total, extra uint64) (uint64, error) {
+		if extra > ^uint64(0)-total {
+			return 0, ErrCOWReadCapacity
+		}
+		return total + extra, nil
+	}
+	if compressed || encrypted {
+		total := recordBytes
+		if compressed {
+			rawCap := rawBytes
+			if rawBytes <= math.MaxUint32 {
+				rawCap = uint64(decodeScratchCapForRawLen(uint32(rawBytes)))
+			}
+			var err error
+			total, err = addCap(total, rawCap)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if encrypted {
+			// For compressed encrypted frames, FrameCipher.GetScratch holds the
+			// decrypted compressed payload alongside both recordBytes and rawCap;
+			// for uncompressed encrypted frames, it holds the decrypted frame.
+			decryptNeed := recordBytes
+			if !compressed && rawBytes > decryptNeed {
+				decryptNeed = rawBytes
+			}
+			var err error
+			total, err = addCap(total, frameCipherScratchCap(decryptNeed))
+			if err != nil {
+				return 0, err
+			}
+		}
+		return total, nil
+	}
+	if verifyCRC || hasSummary {
+		return recordBytes, nil
+	}
+	return 0, nil
 }
 
 // inspectFallbackRecordScratchBytes computes the exact temporary decode scratch
@@ -3069,15 +3159,23 @@ func (f *File) inspectFallbackRecordScratchBytes(ptr page.ValuePtr, verifyCRC bo
 			if limits.MaxRecordSize > 0 && rawLen > uint64(limits.MaxRecordSize) {
 				return 0, ErrRecordTooLarge
 			}
-			if rawLen > ^uint64(0)-recordBytes {
-				return 0, ErrCOWReadCapacity
-			}
-			return recordBytes + rawLen, nil
+			return boundedValueLogScratchNeed(
+				recordBytes,
+				rawLen,
+				fFlags&FrameFlagCompressed != 0,
+				fFlags&FrameFlagEncrypted != 0,
+				verifyCRC,
+				fFlags&FrameFlagHasValuePtrSummary != 0,
+			)
 		}
-		if verifyCRC || fFlags&FrameFlagHasValuePtrSummary != 0 {
-			return recordBytes, nil
-		}
-		return 0, nil
+		return boundedValueLogScratchNeed(
+			recordBytes,
+			0,
+			false,
+			false,
+			verifyCRC,
+			fFlags&FrameFlagHasValuePtrSummary != 0,
+		)
 	}
 	if verifyCRC {
 		return recordBytes, nil

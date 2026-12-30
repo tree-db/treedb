@@ -1882,12 +1882,22 @@ func evalRawBSONDollarSuffix(cur bsoncore.Value, suffix []string, arena *ByteAre
 		return v, true, err
 	case bsoncore.TypeBinary:
 		// Check whether the binary payload parses as JSON containing
-		// the literal `$`-prefixed key (including explicit JSON null)
-		// before falling back to the Extended JSON `$binary` wrapper.
+		// the leading literal `$`-prefixed key (including explicit JSON null
+		// or an object missing a deeper descendant) before falling back to the
+		// Extended JSON `$binary` wrapper.
 		_, binData, _ := cur.BinaryOK()
-		if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, suffix, true); rErr == nil && found {
-			v, err := parseJSONParserValue(rawJSON, dt, arena)
-			return v, true, err
+		if len(suffix) > 0 {
+			if rawLead, dtLead, leadFound, lErr := resolveStructuredJSONPathRawBytes(binData, suffix[:1], true); lErr == nil && leadFound {
+				if len(suffix) == 1 {
+					v, err := parseJSONParserValue(rawLead, dtLead, arena)
+					return v, true, err
+				}
+				if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, suffix, true); rErr == nil && found {
+					v, err := parseJSONParserValue(rawJSON, dt, arena)
+					return v, true, err
+				}
+				return NullValue(), true, nil
+			}
 		}
 		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
 		return v, true, err

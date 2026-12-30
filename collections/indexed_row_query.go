@@ -1870,7 +1870,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				if reconCap > 0 && (blockDecodeCap <= 0 || reconCap < blockDecodeCap) {
 					blockDecodeCap = reconCap
 				}
-				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap, blockDecodeCap)
+				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBoundedWithScratch(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap, blockDecodeCap, req.AdmitValueLogScratch)
 				if err != nil {
 					return res, nil, err
 				}

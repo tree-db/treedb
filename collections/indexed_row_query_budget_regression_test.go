@@ -1889,5 +1889,15 @@ func TestAutoreview6565142304_BoundedBSONPackedVectorAndSemanticStream(t *testin
 		if scratchVisited != 4 || scratchPeak <= 4096 || scratchLive != 0 {
 			t.Fatalf("AdmitValueLogScratch stats: visited=%d peak=%d final=%d, want visited=4 peak>4096 final=0", scratchVisited, scratchPeak, scratchLive)
 		}
+
+		// 6. PRRT_kwDOWSOVKs7Kn3qB: wide nested map[string]any rejects before
+		//    allocating sort keys when min serialized size exceeds remaining budget.
+		nestedWide := make(map[string]any, 256)
+		for i := 0; i < 256; i++ {
+			nestedWide[fmt.Sprintf("nk_%04d", i)] = 1
+		}
+		if _, err := appendBoundedJSONValue(nil, 0, 64, 0, nestedWide); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("wide nested map[string]any under 64B cap err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
 	})
 }

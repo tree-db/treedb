@@ -4572,5 +4572,45 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		if len(resBin.Rows) != 1 || resBin.Rows[0].Values[0].I64 != 200 {
 			t.Fatalf("Execute binPlan ok rows = %+v, want 1 row with n=200", resBin.Rows)
 		}
+
+		// Codex P2 PRRT_kwDOWSOVKs7Kn4Wy: Binary payload containing literal
+		// `{"$binary":{}}` must return NULL (not fallback ExtJSON base64) when
+		// extracting missing descendant `$.$binary.base64`.
+		litBinDoc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: "b_lit"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: []byte(`{"$binary":{}}`)}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal litBinDoc: %v", err)
+		}
+		if _, err := binCol.Insert([]byte("b_lit"), litBinDoc); err != nil {
+			t.Fatalf("Insert litBinDoc: %v", err)
+		}
+		litBinPlan := query.QueryPlan{
+			CollectionName: "ar656547_bin_json_container",
+			Filter:         query.Eq(query.Field("_id"), query.Lit(query.StringValue("b_lit"))),
+			PostProject: []query.NamedExpr{
+				{
+					Name: "b64",
+					Expr: query.Call("JSON_EXTRACT",
+						query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))),
+						query.Lit(query.StringValue("$.$binary.base64")),
+					),
+				},
+			},
+		}
+		cpLitBin, err := query.Compile(binCol, mgr, litBinPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+		})
+		if err != nil {
+			t.Fatalf("Compile litBinPlan: %v", err)
+		}
+		resLitBin, err := cpLitBin.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute litBinPlan: %v", err)
+		}
+		if len(resLitBin.Rows) != 1 || !resLitBin.Rows[0].Values[0].IsNullOrMissing() {
+			t.Fatalf("literal Binary {\"$binary\":{}} $.$binary.base64 = %+v, want NULL", resLitBin.Rows)
+		}
 	})
 }

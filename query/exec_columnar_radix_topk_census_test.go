@@ -5420,5 +5420,97 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if curHeld.Load() != 0 || arena.AllocatedBytes() != 0 {
 			t.Fatalf("after Release expected zero charge: curHeld=%d alloc=%d", curHeld.Load(), arena.AllocatedBytes())
 		}
+
+		// Oversized first chunk (> maxPooledArenaChunkBytes) must clear chunks[0]
+		// in its backing array before Reset refunds its capacity.
+		bigArena := NewByteArena(0)
+		var bigHeld atomic.Int64
+		bigArena.SetBudgetHooks(
+			func(delta int64) bool { bigHeld.Add(delta); return true },
+			func(delta int64) { bigHeld.Add(-delta) },
+		)
+		if _, err := bigArena.Alloc(maxPooledArenaChunkBytes + 4096); err != nil {
+			t.Fatalf("Alloc oversized chunk: %v", err)
+		}
+		bigArena.Reset()
+		if bigHeld.Load() != 0 || bigArena.AllocatedBytes() != 0 {
+			t.Fatalf("oversized Reset leak: bigHeld=%d alloc=%d", bigHeld.Load(), bigArena.AllocatedBytes())
+		}
+		if cap(bigArena.chunks) > 0 && bigArena.chunks[:1][0] != nil {
+			t.Fatalf("oversized Reset retained backing slice reference in chunks[0]")
+		}
+	})
+
+	t.Run("non_topk_having_arena_does_not_deadlock_single_worker", func(t *testing.T) {
+		for _, mode := range []radixOutputMode{radixOutAll, radixOutUnorderedLimit} {
+			plan := &radixGroupByPlan{
+				shape:         radixShapeString,
+				hasStrKey:     true,
+				origKeyRole:   []uint8{radixKeyRoleStr},
+				aggs:          []radixAggSpec{{op: AggCountStar}},
+				countStarOnly: true,
+			}
+			var strArena []byte
+			entStr := make([]radixEntryStr, 0, 4)
+			counts := make([]int64, 0, 4)
+			wideKey := strings.Repeat("A", 1024)
+			for i := 0; i < 4; i++ {
+				k := fmt.Sprintf("%s-%d", wideKey, i)
+				off := uint64(len(strArena))
+				strArena = append(strArena, k...)
+				entStr = append(entStr, radixEntryStr{off: off, length: uint32(len(k))})
+				counts = append(counts, 1)
+			}
+			tbl := &radixPartTable{
+				plan:     plan,
+				count:    4,
+				counts:   counts,
+				strArena: strArena,
+				entStr:   entStr,
+			}
+			havingCE, err := CompileExpr(
+				Neq(Call("LOWER", Field("k")), Lit(StringValue(""))),
+				func(path string) int { return 0 },
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("CompileExpr HAVING: %v", err)
+			}
+			cp := &CompiledPlan{
+				havingExpr: havingCE,
+				opts:       QueryOptions{NullSemantics: NullSemanticsSQL},
+			}
+			// Budget fits the RowArena chunk (exact fallback 1026B) for HAVING
+			// but cannot also fit materialized output rows: single worker MUST
+			// fail fast with ErrMemoryLimitExceeded instead of waiting on its
+			// own retained RowArena holder.
+			c := &radixPhase2Collector{
+				cp:     cp,
+				mode:   mode,
+				keep:   10,
+				maxMem: 1500,
+			}
+			scratch := AcquireExecutorScratch(c.maxMem)
+			defer scratch.Release()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- c.harvestTableWithRelease(ctx, tbl, 1, scratch, nil, 0, 0)
+			}()
+			select {
+			case gotErr := <-errCh:
+				cancel()
+				if !errors.Is(gotErr, ErrMemoryLimitExceeded) {
+					t.Fatalf("mode=%v expected ErrMemoryLimitExceeded, got %v", mode, gotErr)
+				}
+			case <-ctx.Done():
+				cancel()
+				t.Fatalf("mode=%v deadlocked waiting on worker's own RowArena holder", mode)
+			}
+			if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+				t.Fatalf("mode=%v leaked activeHTMem=%d memHolders=%d", mode, c.activeHTMem.Load(), c.memHolders.Load())
+			}
+		}
 	})
 }

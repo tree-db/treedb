@@ -15965,19 +15965,29 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				c.releaseActiveMem(localReserved)
 			}
 		}()
+		extraHeldFn = func() (int32, int64) {
+			if localHeld {
+				return 1, localReserved
+			}
+			return 0, localReserved
+		}
 		reserveLocal := func(delta int64) bool {
 			if c.maxMem <= 0 || delta <= 0 {
 				return true
 			}
+			aHolders := int32(0)
+			if arenaHeldFlag {
+				aHolders = 1
+			}
 			if !localHeld {
-				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders, selfHeldBytes) {
+				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
 					localHeld = true
 					localReserved += delta
 					return true
 				}
 				return false
 			}
-			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+1, selfHeldBytes+localReserved) {
+			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
 				localReserved += delta
 				return true
 			}
@@ -17405,6 +17415,23 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				var spillBuf *bufio.Writer
 				var spillWriter io.Writer
 				var spillWriterReserved int64
+				prevExtraHeldFn := extraHeldFn
+				extraHeldFn = func() (int32, int64) {
+					var h int32
+					var b int64
+					if prevExtraHeldFn != nil {
+						h, b = prevExtraHeldFn()
+					}
+					if winnersHeld {
+						h++
+						b += winnersReserved
+					}
+					b += firstRes + spillWriterReserved
+					return h, b
+				}
+				defer func() {
+					extraHeldFn = prevExtraHeldFn
+				}()
 				releaseSpillWriter := func() {
 					spillBuf = nil
 					spillWriter = nil
@@ -17683,19 +17710,29 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				c.releaseActiveMem(localReserved)
 			}
 		}()
+		extraHeldFn = func() (int32, int64) {
+			if localHeld {
+				return 1, localReserved
+			}
+			return 0, localReserved
+		}
 		reserveLocal := func(delta int64) bool {
 			if c.maxMem <= 0 || delta <= 0 {
 				return true
 			}
+			aHolders := int32(0)
+			if arenaHeldFlag {
+				aHolders = 1
+			}
 			if !localHeld {
-				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders, selfHeldBytes) {
+				if c.tryReserveActiveMemHeld(delta) || c.acquireActiveMemWait(ctx, delta, selfHolders+aHolders, selfHeldBytes+arenaHeldBytes) {
 					localHeld = true
 					localReserved += delta
 					return true
 				}
 				return false
 			}
-			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+1, selfHeldBytes+localReserved) {
+			if c.tryReserveActiveMem(delta) || c.acquireActiveMemDeltaWait(ctx, delta, selfHolders+aHolders+1, selfHeldBytes+arenaHeldBytes+localReserved) {
 				localReserved += delta
 				return true
 			}

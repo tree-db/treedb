@@ -253,6 +253,7 @@ func (a *ByteArena) Reset() {
 		a.cur = first
 		a.allocatedBytes = int64(cap(first))
 	} else {
+		a.chunks[0] = nil
 		a.chunks = a.chunks[:0]
 		a.cur = nil
 		a.allocatedBytes = 0

@@ -2061,6 +2061,18 @@ const (
 	columnMetaStringCacheMaxValBytes            = 4096
 )
 
+// columnMetaMaxDictSectionRawBytesOverride allows unit tests to override
+// columnMetaMaxDictSectionRawBytes (when > 0) without allocating >256 MiB
+// under -race.
+var columnMetaMaxDictSectionRawBytesOverride atomic.Int64
+
+func columnMetaDictSectionMaxRawBytes() int {
+	if v := columnMetaMaxDictSectionRawBytesOverride.Load(); v > 0 {
+		return int(v)
+	}
+	return columnMetaMaxDictSectionRawBytes
+}
+
 func columnMetaFrontCodedExpandedBound(rawLen, maxBytes uint64) uint64 {
 	if rawLen > maxBytes/columnMetaDictMaxFrontCodedExpansion {
 		return maxBytes
@@ -2275,10 +2287,30 @@ func extractColumnPartStringDictMinMax(
 	if rawBytes == 0 && sec.Compression == typedcolumn.CompressionNone {
 		rawBytes = sec.Length
 	}
-	if rawBytes <= 0 || rawBytes > columnMetaMaxDictSectionRawBytes {
-		return fmt.Errorf("dictionaries raw bytes=%d invalid or exceeds max=%d", rawBytes, columnMetaMaxDictSectionRawBytes)
-	}
 	payload := raw[sec.Offset : sec.Offset+sec.Length]
+	// Indexed v2 dictionary sections are uncompressed multi-column containers
+	// whose combined byte length can legitimately exceed the per-section
+	// decompression cap (e.g. >256 MiB across dozens of string columns).
+	// Dispatch directly to scanColumnMetaDictIndexedV2, which reads only the
+	// compact v2 index table + requested wantIdx columns and enforces the
+	// per-column raw-byte cap on compressed blocks.
+	if sec.Compression == typedcolumn.CompressionNone &&
+		sec.Encoding == typedcolumn.EncodingDictionaryDense &&
+		len(payload) >= 12 &&
+		binary.LittleEndian.Uint32(payload[0:4]) == columnMetaDictDenseMagic &&
+		binary.LittleEndian.Uint16(payload[4:6]) == columnMetaDictIndexedVersion {
+		if rawBytes <= 0 || len(payload) != rawBytes {
+			return fmt.Errorf("dictionaries section bytes=%d want raw bytes=%d", len(payload), rawBytes)
+		}
+		if reserved := binary.LittleEndian.Uint16(payload[6:8]); reserved != 0 {
+			return fmt.Errorf("dense dictionary reserved=%d want 0", reserved)
+		}
+		return scanColumnMetaDictIndexedV2(payload, wantIdx, out, ws)
+	}
+	maxRawBytes := columnMetaDictSectionMaxRawBytes()
+	if rawBytes <= 0 || rawBytes > maxRawBytes {
+		return fmt.Errorf("dictionaries raw bytes=%d invalid or exceeds max=%d", rawBytes, maxRawBytes)
+	}
 
 	switch sec.Compression {
 	case typedcolumn.CompressionNone:
@@ -2290,7 +2322,7 @@ func extractColumnPartStringDictMinMax(
 		return scanColumnMetaDictZSTDStream(payload, rawBytes, sec.Encoding, wantIdx, out, ws)
 	case typedcolumn.CompressionMinLZ, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4:
 		dst := ws.allocDictScratch(rawBytes)
-		decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, sec.Compression, rawBytes, payload, columnMetaMaxDictSectionRawBytes)
+		decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, sec.Compression, rawBytes, payload, maxRawBytes)
 		if err != nil {
 			ws.trimDictScratch()
 			return fmt.Errorf("dictionaries %s decode: %w", sec.Compression, err)
@@ -2505,6 +2537,7 @@ func scanColumnMetaDictIndexedV2(
 	if uint64(count)*columnMetaDictIndexedMinEntryBytes > uint64(len(data)-off) {
 		return fmt.Errorf("indexed dictionary count=%d exceeds remaining bytes=%d", count, len(data)-off)
 	}
+	maxRawBytes := columnMetaDictSectionMaxRawBytes()
 	entries := make([]columnMetaDictIndexedEntry, 0, int(count))
 	seenNames := make(map[string]struct{}, int(count))
 	for idx := uint32(0); idx < count; idx++ {
@@ -2566,8 +2599,8 @@ func scanColumnMetaDictIndexedV2(
 			if compLen == 0 || rawLen == 0 {
 				return fmt.Errorf("indexed dictionary %q compressed/raw len=(%d,%d) invalid", name, compLen, rawLen)
 			}
-			if rawLen > columnMetaMaxDictSectionRawBytes {
-				return fmt.Errorf("indexed dictionary %q raw bytes=%d exceeds max=%d", name, rawLen, columnMetaMaxDictSectionRawBytes)
+			if rawLen > maxRawBytes {
+				return fmt.Errorf("indexed dictionary %q raw bytes=%d exceeds max=%d", name, rawLen, maxRawBytes)
 			}
 		}
 		switch flags {
@@ -2842,18 +2875,23 @@ func decompressColumnMetaDictV2Block(
 	ws *columnMetaWorkerScratch,
 ) ([]byte, error) {
 	if codec == typedcolumn.CompressionNone {
-		decoded, err := typedcolumn.DecompressSectionPayloadInto(nil, codec, rawLen, payload, columnMetaMaxDictSectionRawBytes)
+		// Uncompressed v2 column blocks are sliced directly with zero allocation
+		// (matching typedcolumn.sectionPayloadBytesWithKnownRawLength and
+		// decodeTypedColumnPreparedDictionarySectionBytes), so do not apply the
+		// compressed-block decompression cap.
+		decoded, err := typedcolumn.DecompressSectionPayloadInto(nil, codec, rawLen, payload, 0)
 		if err != nil {
 			return nil, fmt.Errorf("indexed dictionary %q: %w", name, err)
 		}
 		return decoded, nil
 	}
+	maxRawBytes := columnMetaDictSectionMaxRawBytes()
 	scratchCap := rawLen
 	if codec == typedcolumn.CompressionZSTD {
 		scratchCap = rawLen + zstdDecodeFastSlack
 	}
 	dst := ws.allocDictScratch(scratchCap)
-	decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, codec, rawLen, payload, columnMetaMaxDictSectionRawBytes)
+	decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, codec, rawLen, payload, maxRawBytes)
 	if err != nil {
 		return nil, fmt.Errorf("indexed dictionary %q %s decode: %w", name, codec, err)
 	}

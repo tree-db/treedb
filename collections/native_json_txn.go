@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
@@ -405,6 +406,7 @@ type NativeJSONTxn struct {
 	releaseLogicalInstallFence        func()
 	afterCommitNativeFallback         func(logicalInstalled bool)
 	fromMVCCManager                   *CollectionManager
+	waveRebaseEntries                 []nativeWaveRebaseEntry
 }
 
 const (
@@ -2244,6 +2246,22 @@ type nativeJSONLogicalInsert struct {
 	knownBrandNewKeys bool
 }
 
+type nativeWaveRebaseEntry struct {
+	incarnation uint64
+	key         []byte
+	stagedDoc   []byte
+	rebaseFn    TxnReadCommittedRebaseFunc
+	batch       *txnRebaseBatchHandle
+	batchIdx    int32
+	readOnly    bool
+}
+
+type nativeJSONWaveRebasePlan struct {
+	entries     []nativeWaveRebaseEntry
+	effectFlags []bool
+	depFlags    []bool
+	origMembers []commitlog.CompositeMutationMember
+}
 type nativeJSONLogicalGroup struct {
 	bindings                  []nativeJSONTxnBinding
 	changes                   []nativeJSONPrimaryChange
@@ -2258,6 +2276,7 @@ type nativeJSONLogicalGroup struct {
 	returnCustodyOnInstall    bool
 	reportProjectedGeneration bool
 	participants              []*backenddb.CommandWALIntent
+	rebase                    *nativeJSONWaveRebasePlan
 }
 
 var _ backenddb.NativePrimaryBatchCombinable = (*nativeJSONLogicalGroup)(nil)
@@ -2312,6 +2331,394 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
 	runParallel func(tasks, work int, fn func(int)),
 ) (backenddb.NativeFinalizedPublication, error) {
 	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, runParallel)
+}
+
+var _ backenddb.NativePointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
+
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntry(incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+	if p == nil || p.rebase == nil {
+		return nil
+	}
+	entries := p.rebase.entries
+	for i := range entries {
+		if entries[i].incarnation == incarnation && bytes.Equal(entries[i].key, key) {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func (p *nativeJSONLogicalGroup) HasRebasablePoints() bool {
+	if p == nil || p.rebase == nil || len(p.rebase.entries) == 0 || !p.CanCombineNativePrimaryBatch() {
+		return false
+	}
+	rp := p.rebase
+	if len(rp.origMembers) != p.count {
+		return false
+	}
+	for i := 0; i < p.count; i++ {
+		if rp.origMembers[i].Kind != commitlog.CommandKindCollectionUpdateBatchByID ||
+			rp.origMembers[i].PayloadFormat != commitlog.PayloadFormatCollectionUpdateBatchByIDV1 {
+			return false
+		}
+		g := &p.bindings[i]
+		if !isPrimaryOnlyRebaseMeta(&g.probe.meta) {
+			return false
+		}
+		for j := range g.plan.mutations {
+			if g.plan.mutations[j].Flags != node.FlagInline || g.plan.mutations[j].Remove {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) IsRebasableEffect(effectIdx int) bool {
+	if p == nil || p.rebase == nil || effectIdx < 0 || effectIdx >= len(p.rebase.effectFlags) {
+		return false
+	}
+	return p.rebase.effectFlags[effectIdx]
+}
+
+func (p *nativeJSONLogicalGroup) IsRebasableDependency(depIdx int) bool {
+	if p == nil || p.rebase == nil || depIdx < 0 || depIdx >= len(p.rebase.depFlags) {
+		return false
+	}
+	return p.rebase.depFlags[depIdx]
+}
+
+func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool) bool {
+	if !p.HasRebasablePoints() {
+		return false
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return false
+	}
+	for i := 0; i < p.count; i++ {
+		g := &p.bindings[i]
+		c, cok := base.collections.Get(g.incarnation)
+		named, nok := base.names.Get(g.name)
+		if !cok || !nok || named.incarnation != g.incarnation || c == nil {
+			return false
+		}
+		if c.domains.Len() != 1 || !isPrimaryOnlyRebaseMeta(c.schema.meta) {
+			return false
+		}
+		for j := range g.plan.mutations {
+			mut := &g.plan.mutations[j]
+			if mut.Flags != node.FlagInline || mut.Remove {
+				return false
+			}
+			rebasable := p.findWaveRebaseEntry(g.incarnation, mut.Key) != nil
+			if !visit(g.incarnation, mut.Key, mut.Value, rebasable) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) LookupPrimaryDoc(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, incarnation uint64, key, dst []byte) ([]byte, bool, error) {
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	c, cok := base.collections.Get(incarnation)
+	if !cok || c == nil || c.domains.Len() != 1 || !isPrimaryOnlyRebaseMeta(c.schema.meta) {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	domain, dok := c.domains.Get("primary")
+	if !dok || domain == nil {
+		return nil, false, nil
+	}
+	if domain.pending != nil {
+		if row, found := domain.pending.Get(key); found {
+			if row.Flags&node.FlagTombstone != 0 {
+				return nil, false, nil
+			}
+			if row.Flags != node.FlagInline {
+				return nil, false, backenddb.ErrNativeSemanticUnsupported
+			}
+			return nativeBorrowedStringBytes(row.Value), true, nil
+		}
+	}
+	if row, found := domain.captured.get(key); found {
+		if row.Flags&node.FlagTombstone != 0 {
+			return nil, false, nil
+		}
+		if row.Flags != node.FlagInline {
+			return nil, false, backenddb.ErrNativeSemanticUnsupported
+		}
+		return nativeBorrowedStringBytes(row.Value), true, nil
+	}
+	if domain.baseRoot == 0 || exact == nil {
+		return nil, false, nil
+	}
+	r, err := newNativeDomainRead(domain, exact)
+	if err != nil {
+		return nil, false, err
+	}
+	var readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
+	if p.opening != nil {
+		if lr, ok := p.opening.(backenddb.NativePhysicalLeafReader); ok {
+			for i := 0; i < p.count; i++ {
+				if p.bindings[i].incarnation == incarnation &&
+					p.bindings[i].probe.domain.domain != nil &&
+					p.bindings[i].probe.domain.domain.baseRoot == domain.baseRoot {
+					readLeaf = lr.NativeLeafPage
+					break
+				}
+			}
+		}
+	}
+	var scratch nativeDomainReadScratch
+	entry, err := r.baseEntry(key, &scratch, readLeaf)
+	if err != nil {
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return nil, false, nil
+	}
+	if entry.Flags != node.FlagInline {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	return append(dst[:0], entry.Value...), true, nil
+}
+
+func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
+	e := p.findWaveRebaseEntry(incarnation, key)
+	if e == nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	input := workingDoc
+	if !e.readOnly {
+		input = cloneTxnDocumentBytes(workingDoc)
+	}
+	var (
+		newDoc  []byte
+		changed bool
+		err     error
+	)
+	if e.rebaseFn != nil {
+		newDoc, changed, err = e.rebaseFn(input)
+	} else if e.batch != nil {
+		newDoc, changed, err = e.batch.commitFn(int(e.batchIdx), input)
+	} else {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed || len(newDoc) == 0 {
+		return nil, false, nil
+	}
+	if byteSlicesAlias(newDoc, workingDoc) {
+		newDoc = cloneTxnDocumentBytes(newDoc)
+	}
+	return newDoc, true, nil
+}
+
+func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
+		return backenddb.CommandWALPayloadBackup{}, false, nil
+	}
+	findDoc := func(inc uint64, key []byte) ([]byte, bool) {
+		for i := range rebasedDocs {
+			if rebasedDocs[i].Incarnation == inc && bytes.Equal(rebasedDocs[i].Key, key) {
+				return rebasedDocs[i].Doc, true
+			}
+		}
+		return nil, false
+	}
+	rp := p.rebase
+	if p.count == 1 {
+		g := &p.bindings[0]
+		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		anyChanged := false
+		for j := range g.plan.mutations {
+			mut := &g.plan.mutations[j]
+			doc := mut.Value
+			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+				if len(nextDoc) == 0 {
+					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
+				}
+				doc = nextDoc
+				anyChanged = true
+			}
+			docs[j] = commitlog.CollectionDocument{ID: mut.Key, Document: doc}
+		}
+		if !anyChanged {
+			return backenddb.CommandWALPayloadBackup{}, false, nil
+		}
+		payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		backup, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(payload)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		return backup, true, nil
+	}
+	var memberBuf [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember
+	members := memberBuf[:p.count]
+	anyMemberChanged := false
+	for bi := 0; bi < p.count; bi++ {
+		g := &p.bindings[bi]
+		changed := false
+		for j := range g.plan.mutations {
+			if _, ok := findDoc(g.incarnation, g.plan.mutations[j].Key); ok {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			members[bi] = rp.origMembers[bi]
+			continue
+		}
+		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		for j := range g.plan.mutations {
+			mut := &g.plan.mutations[j]
+			doc := mut.Value
+			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+				if len(nextDoc) == 0 {
+					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
+				}
+				doc = nextDoc
+			}
+			docs[j] = commitlog.CollectionDocument{ID: mut.Key, Document: doc}
+		}
+		memberPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		members[bi] = commitlog.CompositeMutationMember{
+			Kind:          commitlog.CommandKindCollectionUpdateBatchByID,
+			PayloadFormat: commitlog.PayloadFormatCollectionUpdateBatchByIDV1,
+			Payload:       memberPayload,
+		}
+		anyMemberChanged = true
+	}
+	if !anyMemberChanged {
+		return backenddb.CommandWALPayloadBackup{}, false, nil
+	}
+	payload, err := commitlog.EncodeCompositeMutationPayloadTo(nil, members)
+	if err != nil {
+		return backenddb.CommandWALPayloadBackup{}, false, err
+	}
+	backup, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(payload)
+	if err != nil {
+		return backenddb.CommandWALPayloadBackup{}, false, err
+	}
+	return backup, true, nil
+}
+
+func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryRebaseBatch(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	finalDoc func(incarnation uint64, key []byte) ([]byte, bool),
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(latest, exact, plans, finalDoc, runParallel)
+}
+
+func isPrimaryOnlyRebaseMeta(meta *CollectionMeta) bool {
+	if meta == nil || meta.PrivateStaging || meta.RequiresRLS {
+		return false
+	}
+	if len(meta.Indexes) != 0 || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
+		return false
+	}
+	if nativeTypedMeta(*meta) || nativeColumnNeedsReconstruct(meta) {
+		return false
+	}
+	return normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1
+}
+
+func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, members []commitlog.CompositeMutationMember) *nativeJSONWaveRebasePlan {
+	if len(t.waveRebaseEntries) == 0 || len(members) != t.count || t.count <= 0 || t.count > nativeMultiPrimaryFastMax {
+		return nil
+	}
+	for i := 0; i < t.count; i++ {
+		if members[i].Kind != commitlog.CommandKindCollectionUpdateBatchByID ||
+			members[i].PayloadFormat != commitlog.PayloadFormatCollectionUpdateBatchByIDV1 {
+			return nil
+		}
+		g := &t.bindings[i]
+		if g.plan == nil || len(g.plan.additional) != 0 || g.plan.typed != nil || g.plan.prebuiltPrimary != nil || len(g.plan.mutations) == 0 {
+			return nil
+		}
+		if !isPrimaryOnlyRebaseMeta(&g.probe.meta) {
+			return nil
+		}
+		for j := range g.plan.mutations {
+			if g.plan.mutations[j].Flags != node.FlagInline || g.plan.mutations[j].Remove {
+				return nil
+			}
+		}
+	}
+	entries := t.waveRebaseEntries
+	// Verify every waveRebaseEntry matches an actual inline mutation in t.bindings.
+	for i := range entries {
+		matched := false
+		for bi := 0; bi < t.count; bi++ {
+			g := &t.bindings[bi]
+			if g.incarnation != entries[i].incarnation {
+				continue
+			}
+			for j := range g.plan.mutations {
+				if bytes.Equal(g.plan.mutations[j].Key, entries[i].key) {
+					matched = true
+					break
+				}
+			}
+			break
+		}
+		if !matched {
+			return nil
+		}
+	}
+	isRebPoint := func(ns txnhistory.Namespace, key []byte) bool {
+		for bi := 0; bi < t.count; bi++ {
+			g := &t.bindings[bi]
+			if g.namespace() != ns {
+				continue
+			}
+			for i := range entries {
+				if entries[i].incarnation == g.incarnation && bytes.Equal(entries[i].key, key) {
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	}
+	effectFlags := make([]bool, len(effects))
+	for i := range effects {
+		if effects[i].Kind == txnhistory.PointEffect && isRebPoint(effects[i].Namespace, effects[i].Key) {
+			effectFlags[i] = true
+		}
+	}
+	depFlags := make([]bool, len(t.dependencies))
+	for i := range t.dependencies {
+		if t.dependencies[i].Kind == txnhistory.PointEffect && isRebPoint(t.dependencies[i].Namespace, t.dependencies[i].Key) {
+			depFlags[i] = true
+		}
+	}
+	origMembers := make([]commitlog.CompositeMutationMember, len(members))
+	copy(origMembers, members)
+	return &nativeJSONWaveRebasePlan{
+		entries:     entries,
+		effectFlags: effectFlags,
+		depFlags:    depFlags,
+		origMembers: origMembers,
+	}
 }
 
 var _ backenddb.NativeLogicalPlanWithReclaimer = (*nativeJSONLogicalGroup)(nil)
@@ -2950,6 +3357,10 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	}
 	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil}
 	plan := &t.logicalGroup
+	if len(t.waveRebaseEntries) > 0 && !sealed && apply == nil && !typedGroup && !t.rawStaged && memberCount == t.count && t.count <= nativeMultiPrimaryFastMax {
+		plan.rebase = t.buildWaveRebasePlanLocked(effects, members[:memberCount])
+	}
+	t.waveRebaseEntries = nil
 	if t.count <= len(plan.singleChange) {
 		plan.changes = plan.singleChange[:t.count]
 	} else if t.multiBacking != nil && len(t.multiBacking.changes) >= t.count {
@@ -3766,6 +4177,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.commitAfterCommit = nil
 	t.commitHooks = nil
 	t.commitAfterCommitHooks = nil
+	t.waveRebaseEntries = nil
 	clear(t.commitCountCoords)
 	t.commitCountCoords = nil
 	clear(t.commitCountCoordBuf[:])

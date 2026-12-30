@@ -1890,6 +1890,16 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 	plans []backenddb.NativePrimaryBatchCombinable,
 	runParallel func(tasks, work int, fn func(int)),
 ) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(latest, exact, plans, nil, runParallel)
+}
+
+func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	finalDoc func(incarnation uint64, key []byte) ([]byte, bool),
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
 	if exact == nil || len(plans) < 2 {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1987,22 +1997,49 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 			}
 		}
 	}
+	sortAndCompact := func(k int) error {
+		entries := changes[k].entries
+		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+		if finalDoc == nil {
+			for j := 1; j < len(entries); j++ {
+				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+					return backenddb.ErrConcurrentModification
+				}
+			}
+			return nil
+		}
+		inc := changes[k].collection.incarnation
+		write := 0
+		for j := 0; j < len(entries); {
+			end := j + 1
+			for end < len(entries) && bytes.Equal(entries[j].Key, entries[end].Key) {
+				end++
+			}
+			chosen := entries[end-1]
+			if doc, hasFinal := finalDoc(inc, chosen.Key); hasFinal {
+				if len(doc) == 0 || chosen.Flags != node.FlagInline || chosen.Remove {
+					return backenddb.ErrConcurrentModification
+				}
+				chosen.Value = doc
+			} else if end-j > 1 {
+				return backenddb.ErrConcurrentModification
+			}
+			entries[write] = chosen
+			write++
+			j = end
+		}
+		changes[k].entries = entries[:write]
+		return nil
+	}
 	var (
 		next *nativeEngineVersion
 		err  error
 	)
 	if numCols == 1 {
 		sortSingle := func() {
-			entries := changes[0].entries
-			slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-				return bytes.Compare(a.Key, b.Key)
-			})
-			for j := 1; j < len(entries); j++ {
-				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-					err = backenddb.ErrConcurrentModification
-					return
-				}
-			}
+			err = sortAndCompact(0)
 		}
 		if runParallel != nil && totalMuts >= 64 {
 			// Phase 1 overlaps sort/dup-check with sibling journal prep and joins,
@@ -2026,6 +2063,13 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 				true,
 			)
 		}
+	} else if finalDoc != nil {
+		for k := 0; k < numCols; k++ {
+			if err = sortAndCompact(k); err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
+			}
+		}
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, runParallel, true)
 	} else if runParallel != nil {
 		// Defer per-collection sort + dup-key check into the parallel barrier
 		// so sorting, root preparation, and caller-supplied sibling work
@@ -2033,14 +2077,8 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel, true)
 	} else {
 		for k := 0; k < numCols; k++ {
-			entries := changes[k].entries
-			slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-				return bytes.Compare(a.Key, b.Key)
-			})
-			for j := 1; j < len(entries); j++ {
-				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-					return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
-				}
+			if err = sortAndCompact(k); err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
 			}
 		}
 		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, true)

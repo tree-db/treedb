@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -1425,34 +1426,75 @@ type nativeWavePrimaryKey struct {
 	key         string
 }
 
+type nativeWaveWorkingDocEntry struct {
+	key nativeWavePrimaryKey
+	doc []byte
+}
+
+type nativeWaveIntentBackup struct {
+	req    *cowCombinerReq
+	backup backenddb.CommandWALPayloadBackup
+}
+
 type nativeWaveScratch struct {
-	writeKeys              map[nativeWavePointKey]struct{}
-	readKeys               map[nativeWavePointKey]struct{}
-	primaryKeys            map[nativeWavePrimaryKey]struct{}
-	trialPrimary           []nativeWavePrimaryKey
-	combinedEffects        []txnhistory.Effect
-	plans                  []backenddb.NativePrimaryBatchCombinable
-	activeGroup            cowCombinerActiveGroup
-	seqFenceUnlocks        [cowFlatCombinerMaxGroup]func()
-	detachedOpenings       [cowFlatCombinerMaxGroup]*cowReadCut
-	accepted               [cowFlatCombinerMaxGroup]*cowCombinerReq
-	waveMembers            [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
-	combinedCutStorage     cowPreparedCut
-	tickets                [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
-	descs                  [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
-	inspectFn              func(uint64, []byte) bool
-	depRunFn               func(int, int, func(int))
-	stepBRunFn             func(int, int, func(int))
-	stepBCache             *cowCache
-	stepBJournalPending    bool
-	stepBJournalDispatched bool
-	stepBInOuter           bool
-	stepBMutation          txnMutationOwner
-	stepBJournalErr        error
-	trialIncs              [cowNativeFlatCombinerMaxDistinctCollections]uint64
-	trialNumIncs           int
-	memberMuts             int
-	totalMutations         int
+	writeKeys                map[nativeWavePointKey]struct{}
+	nonRebaseWriteKeys       map[nativeWavePointKey]struct{}
+	readKeys                 map[nativeWavePointKey]struct{}
+	primaryKeys              map[nativeWavePrimaryKey]struct{}
+	nonRebasePrimaryKeys     map[nativeWavePrimaryKey]struct{}
+	workingDocs              map[nativeWavePrimaryKey][]byte
+	dedupEffects             map[nativeWavePointKey]struct{}
+	trialPrimary             []nativeWavePrimaryKey
+	trialPrimaryRebasable    []bool
+	trialWorkingDocs         []nativeWaveWorkingDocEntry
+	rebasedBackups           []nativeWaveIntentBackup
+	memberRebasedDocs        []backenddb.NativeWaveRebasedDoc
+	lookupBuf                []byte
+	combinedEffects          []txnhistory.Effect
+	plans                    []backenddb.NativePrimaryBatchCombinable
+	activeGroup              cowCombinerActiveGroup
+	seqFenceUnlocks          [cowFlatCombinerMaxGroup]func()
+	detachedOpenings         [cowFlatCombinerMaxGroup]*cowReadCut
+	accepted                 [cowFlatCombinerMaxGroup]*cowCombinerReq
+	waveMembers              [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
+	combinedCutStorage       cowPreparedCut
+	tickets                  [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
+	descs                    [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
+	inspectFn                func(uint64, []byte) bool
+	finalDocFn               func(uint64, []byte) ([]byte, bool)
+	depRunFn                 func(int, int, func(int))
+	stepBRunFn               func(int, int, func(int))
+	stepBCache               *cowCache
+	stepBJournalPending      bool
+	stepBJournalDispatched   bool
+	stepBInOuter             bool
+	stepBMutation            txnMutationOwner
+	stepBJournalErr          error
+	hasRebaseMember          bool
+	trialRebaseNeedsReencode bool
+	trialIncs                [cowNativeFlatCombinerMaxDistinctCollections]uint64
+	trialNumIncs             int
+	memberMuts               int
+	totalMutations           int
+}
+
+func (s *nativeWaveScratch) lookupFinalDoc(incarnation uint64, key []byte) ([]byte, bool) {
+	if s.workingDocs == nil {
+		return nil, false
+	}
+	doc, ok := s.workingDocs[nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}]
+	return doc, ok
+}
+
+func (s *nativeWaveScratch) restoreRebasedBackups() {
+	for i := len(s.rebasedBackups) - 1; i >= 0; i-- {
+		b := s.rebasedBackups[i]
+		if b.req != nil && b.req.nativeReq != nil && b.req.nativeReq.intent != nil {
+			b.req.nativeReq.intent.RestoreTrustedPayload(b.backup)
+		}
+		s.rebasedBackups[i] = nativeWaveIntentBackup{}
+	}
+	s.rebasedBackups = s.rebasedBackups[:0]
 }
 
 func (s *nativeWaveScratch) runDepsParallel(tasks, work int, fn func(int)) {
@@ -1510,20 +1552,100 @@ func (s *nativeWaveScratch) inspectPrimaryKey(incarnation uint64, key []byte) bo
 		return false
 	}
 	s.trialPrimary = append(s.trialPrimary, pk)
+	s.trialPrimaryRebasable = append(s.trialPrimaryRebasable, false)
+	return true
+}
+
+func (s *nativeWaveScratch) inspectRebaseKey(
+	rebasePlan backenddb.NativePointRebaseCombinable,
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	curVisibleSeq uint64,
+	startSeq uint64,
+	incarnation uint64,
+	key, stagedDoc []byte,
+	rebasable bool,
+) bool {
+	foundInc := false
+	for j := 0; j < s.trialNumIncs; j++ {
+		if s.trialIncs[j] == incarnation {
+			foundInc = true
+			break
+		}
+	}
+	if !foundInc {
+		if s.trialNumIncs >= cowNativeFlatCombinerMaxDistinctCollections {
+			return false
+		}
+		s.trialIncs[s.trialNumIncs] = incarnation
+		s.trialNumIncs++
+	}
+	s.memberMuts++
+	if s.totalMutations+s.memberMuts > cowFlatCombinerMaxGroupEntries {
+		return false
+	}
+	pk := nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}
+	if _, exists := s.primaryKeys[pk]; exists {
+		if !rebasable {
+			return false
+		}
+		if s.nonRebasePrimaryKeys != nil {
+			if _, nonReb := s.nonRebasePrimaryKeys[pk]; nonReb {
+				return false
+			}
+		}
+	}
+	if rebasable {
+		var (
+			baseDoc   []byte
+			inWorking bool
+		)
+		if s.workingDocs != nil {
+			baseDoc, inWorking = s.workingDocs[pk]
+		}
+		if !inWorking && curVisibleSeq == startSeq {
+			s.trialWorkingDocs = append(s.trialWorkingDocs, nativeWaveWorkingDocEntry{key: pk, doc: stagedDoc})
+		} else {
+			if !inWorking {
+				liveDoc, found, err := rebasePlan.LookupPrimaryDoc(latest, exact, incarnation, key, s.lookupBuf[:0])
+				if err != nil || !found {
+					return false
+				}
+				baseDoc = liveDoc
+			}
+			newDoc, changed, err := rebasePlan.RebaseWavePoint(incarnation, key, baseDoc)
+			if err != nil || !changed || len(newDoc) == 0 {
+				return false
+			}
+			s.trialWorkingDocs = append(s.trialWorkingDocs, nativeWaveWorkingDocEntry{key: pk, doc: newDoc})
+			if !bytes.Equal(stagedDoc, newDoc) {
+				s.trialRebaseNeedsReencode = true
+				s.memberRebasedDocs = append(s.memberRebasedDocs, backenddb.NativeWaveRebasedDoc{
+					Incarnation: incarnation,
+					Key:         key,
+					Doc:         newDoc,
+				})
+			}
+		}
+	}
+	s.trialPrimary = append(s.trialPrimary, pk)
+	s.trialPrimaryRebasable = append(s.trialPrimaryRebasable, rebasable)
 	return true
 }
 
 var nativeWaveScratchPool = sync.Pool{
 	New: func() any {
 		s := &nativeWaveScratch{
-			writeKeys:       make(map[nativeWavePointKey]struct{}, 64),
-			readKeys:        make(map[nativeWavePointKey]struct{}, 128),
-			primaryKeys:     make(map[nativeWavePrimaryKey]struct{}, 64),
-			trialPrimary:    make([]nativeWavePrimaryKey, 0, 16),
-			combinedEffects: make([]txnhistory.Effect, 0, 64),
-			plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, cowFlatCombinerMaxGroup),
+			writeKeys:             make(map[nativeWavePointKey]struct{}, 64),
+			readKeys:              make(map[nativeWavePointKey]struct{}, 128),
+			primaryKeys:           make(map[nativeWavePrimaryKey]struct{}, 64),
+			trialPrimary:          make([]nativeWavePrimaryKey, 0, 16),
+			trialPrimaryRebasable: make([]bool, 0, 16),
+			combinedEffects:       make([]txnhistory.Effect, 0, 64),
+			plans:                 make([]backenddb.NativePrimaryBatchCombinable, 0, cowFlatCombinerMaxGroup),
 		}
 		s.inspectFn = s.inspectPrimaryKey
+		s.finalDocFn = s.lookupFinalDoc
 		s.depRunFn = s.runDepsParallel
 		s.stepBRunFn = s.runStepBParallel
 		return s
@@ -1566,24 +1688,49 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	s.stepBInOuter = false
 	s.stepBMutation = txnMutationOwner{}
 	s.stepBJournalErr = nil
+	s.hasRebaseMember = false
+	s.trialRebaseNeedsReencode = false
 	if len(s.writeKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.nonRebaseWriteKeys) > cowNativeFlatCombinerMaxRetainCap ||
 		len(s.readKeys) > cowNativeFlatCombinerMaxRetainCap ||
 		len(s.primaryKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.nonRebasePrimaryKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.workingDocs) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.dedupEffects) > cowNativeFlatCombinerMaxRetainCap ||
 		cap(s.trialPrimary) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.trialPrimaryRebasable) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.trialWorkingDocs) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.rebasedBackups) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.memberRebasedDocs) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.lookupBuf) > 16384 ||
 		cap(s.combinedEffects) > cowNativeFlatCombinerMaxRetainCap ||
 		cap(s.plans) > cowNativeFlatCombinerMaxRetainCap {
 		// Discard oversized scratch rather than pinning bloated map buckets
 		// or slice backing arrays in the sync.Pool across future small waves.
 		s.inspectFn = nil
+		s.finalDocFn = nil
 		s.depRunFn = nil
 		s.stepBRunFn = nil
 		return
 	}
 	clear(s.writeKeys)
+	clear(s.nonRebaseWriteKeys)
 	clear(s.readKeys)
 	clear(s.primaryKeys)
+	clear(s.nonRebasePrimaryKeys)
+	clear(s.workingDocs)
+	clear(s.dedupEffects)
 	clear(s.trialPrimary[:cap(s.trialPrimary)])
 	s.trialPrimary = s.trialPrimary[:0]
+	clear(s.trialPrimaryRebasable[:cap(s.trialPrimaryRebasable)])
+	s.trialPrimaryRebasable = s.trialPrimaryRebasable[:0]
+	clear(s.trialWorkingDocs[:cap(s.trialWorkingDocs)])
+	s.trialWorkingDocs = s.trialWorkingDocs[:0]
+	clear(s.rebasedBackups[:cap(s.rebasedBackups)])
+	s.rebasedBackups = s.rebasedBackups[:0]
+	clear(s.memberRebasedDocs[:cap(s.memberRebasedDocs)])
+	s.memberRebasedDocs = s.memberRebasedDocs[:0]
+	s.lookupBuf = s.lookupBuf[:0]
 	clear(s.combinedEffects[:cap(s.combinedEffects)])
 	s.combinedEffects = s.combinedEffects[:0]
 	clear(s.plans[:cap(s.plans)])
@@ -2107,6 +2254,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			oldCut = nil
 		}
+		if !waveCompleted && assignedCount == 0 && scratch != nil {
+			scratch.restoreRebasedBackups()
+		}
 		releaseNativeWaveScratch(scratch)
 		scratch = nil
 		if failedCleanupSeq != 0 {
@@ -2233,6 +2383,33 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 		}
 		// Validate member's own txnhistory dependencies & write effects against curVisibleSeq.
+		var rebasePlan backenddb.NativePointRebaseCombinable
+		memberHasRebase := false
+		if r.nativeReq != nil && r.nativeReq.intent != nil {
+			if rc, ok := combinable.(backenddb.NativePointRebaseCombinable); ok && rc.HasRebasablePoints() {
+				rebasePlan = rc
+				memberHasRebase = true
+			}
+		}
+		if memberHasRebase && !scratch.hasRebaseMember {
+			scratch.hasRebaseMember = true
+			if len(scratch.writeKeys) > 0 {
+				if scratch.nonRebaseWriteKeys == nil {
+					scratch.nonRebaseWriteKeys = make(map[nativeWavePointKey]struct{}, len(scratch.writeKeys)+8)
+				}
+				for k := range scratch.writeKeys {
+					scratch.nonRebaseWriteKeys[k] = struct{}{}
+				}
+			}
+			if len(scratch.primaryKeys) > 0 {
+				if scratch.nonRebasePrimaryKeys == nil {
+					scratch.nonRebasePrimaryKeys = make(map[nativeWavePrimaryKey]struct{}, len(scratch.primaryKeys)+8)
+				}
+				for pk := range scratch.primaryKeys {
+					scratch.nonRebasePrimaryKeys[pk] = struct{}{}
+				}
+			}
+		}
 		if c.journal != nil {
 			if b.cowState.txn != nil {
 				if err := b.cowState.txn.validateCOWJournal(); err != nil {
@@ -2246,6 +2423,37 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				valErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Dependencies)
 				if valErr == nil {
 					valErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Effects)
+				}
+			} else if memberHasRebase {
+				for i := range plan.Dependencies {
+					if rebasePlan.IsRebasableDependency(i) {
+						continue
+					}
+					ch, err := c.journal.DependenciesChanged(plan.StartSequence, plan.Dependencies[i:i+1])
+					if err != nil {
+						valErr = err
+						break
+					}
+					if ch {
+						changed = true
+						break
+					}
+				}
+				if valErr == nil && !changed {
+					for i := range plan.Effects {
+						if rebasePlan.IsRebasableEffect(i) {
+							continue
+						}
+						ch, err := c.journal.DependenciesChanged(plan.StartSequence, plan.Effects[i:i+1])
+						if err != nil {
+							valErr = err
+							break
+						}
+						if ch {
+							changed = true
+							break
+						}
+					}
 				}
 			} else {
 				if len(plan.Dependencies) >= cowNativeWaveDepParallelMinCount && c.waveWorkersAvailable() {
@@ -2266,9 +2474,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				continue
 			}
 		}
-		// Check cross-member txnhistory read-vs-write and write-vs-write disjointness.
+		// Check cross-member txnhistory read-vs-write and write-vs-write disjointness
+		// (relaxing strictly for effect/dep keys marked rebasable by rebasePlan).
 		conflict := false
 		for i := range plan.Dependencies {
+			if memberHasRebase && rebasePlan.IsRebasableDependency(i) {
+				continue
+			}
 			k := nativeWavePointKey{ns: plan.Dependencies[i].Namespace, key: nativeWaveBorrowedKey(plan.Dependencies[i].Key)}
 			if _, exists := scratch.writeKeys[k]; exists {
 				conflict = true
@@ -2278,13 +2490,22 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if !conflict {
 			for i := range plan.Effects {
 				k := nativeWavePointKey{ns: plan.Effects[i].Namespace, key: nativeWaveBorrowedKey(plan.Effects[i].Key)}
-				if _, exists := scratch.writeKeys[k]; exists {
-					conflict = true
-					break
-				}
 				if _, exists := scratch.readKeys[k]; exists {
 					conflict = true
 					break
+				}
+				isReb := memberHasRebase && rebasePlan.IsRebasableEffect(i)
+				if _, exists := scratch.writeKeys[k]; exists {
+					if !isReb {
+						conflict = true
+						break
+					}
+					if scratch.nonRebaseWriteKeys != nil {
+						if _, nonReb := scratch.nonRebaseWriteKeys[k]; nonReb {
+							conflict = true
+							break
+						}
+					}
 				}
 			}
 		}
@@ -2297,22 +2518,74 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		scratch.trialNumIncs = numIncs
 		scratch.memberMuts = 0
 		scratch.trialPrimary = scratch.trialPrimary[:0]
-		okInspect := combinable.InspectNativePrimaryBatch(latest, scratch.inspectFn)
+		scratch.trialPrimaryRebasable = scratch.trialPrimaryRebasable[:0]
+		scratch.trialWorkingDocs = scratch.trialWorkingDocs[:0]
+		scratch.memberRebasedDocs = scratch.memberRebasedDocs[:0]
+		scratch.trialRebaseNeedsReencode = false
+		var okInspect bool
+		if memberHasRebase {
+			okInspect = rebasePlan.InspectNativePointRebase(latest, func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool {
+				return scratch.inspectRebaseKey(rebasePlan, latest, exact, curVisibleSeq, plan.StartSequence, incarnation, key, stagedDoc, rebasable)
+			})
+		} else {
+			okInspect = combinable.InspectNativePrimaryBatch(latest, scratch.inspectFn)
+		}
 		if !okInspect || scratch.memberMuts == 0 {
 			r.fallbackStandalone = true
 			continue
 		}
+		// All-or-nothing pre-LSN WAL intent re-encoding if any row in this member was rebased.
+		if memberHasRebase && scratch.trialRebaseNeedsReencode {
+			backup, reencoded, encErr := rebasePlan.StageWaveRebasedIntent(r.nativeReq.intent, scratch.memberRebasedDocs)
+			if encErr != nil {
+				r.fallbackStandalone = true
+				continue
+			}
+			if reencoded {
+				scratch.rebasedBackups = append(scratch.rebasedBackups, nativeWaveIntentBackup{req: r, backup: backup})
+			}
+		}
 		// Commit this member into the accepted wave set.
+		if memberHasRebase {
+			scratch.hasRebaseMember = true
+			if len(scratch.trialWorkingDocs) > 0 {
+				if scratch.workingDocs == nil {
+					scratch.workingDocs = make(map[nativeWavePrimaryKey][]byte, 16)
+				}
+				for _, entry := range scratch.trialWorkingDocs {
+					scratch.workingDocs[entry.key] = entry.doc
+				}
+			}
+		}
 		for i := range plan.Dependencies {
+			if memberHasRebase && rebasePlan.IsRebasableDependency(i) {
+				continue
+			}
 			k := nativeWavePointKey{ns: plan.Dependencies[i].Namespace, key: nativeWaveBorrowedKey(plan.Dependencies[i].Key)}
 			scratch.readKeys[k] = struct{}{}
 		}
 		for i := range plan.Effects {
 			k := nativeWavePointKey{ns: plan.Effects[i].Namespace, key: nativeWaveBorrowedKey(plan.Effects[i].Key)}
+			isReb := memberHasRebase && rebasePlan.IsRebasableEffect(i)
 			scratch.writeKeys[k] = struct{}{}
+			if !isReb && scratch.hasRebaseMember {
+				if scratch.nonRebaseWriteKeys == nil {
+					scratch.nonRebaseWriteKeys = make(map[nativeWavePointKey]struct{}, 16)
+				}
+				scratch.nonRebaseWriteKeys[k] = struct{}{}
+			} else if !isReb && len(scratch.nonRebaseWriteKeys) > 0 {
+				scratch.nonRebaseWriteKeys[k] = struct{}{}
+			}
 		}
-		for _, pk := range scratch.trialPrimary {
+		for i, pk := range scratch.trialPrimary {
+			isReb := scratch.trialPrimaryRebasable[i]
 			scratch.primaryKeys[pk] = struct{}{}
+			if !isReb && scratch.hasRebaseMember {
+				if scratch.nonRebasePrimaryKeys == nil {
+					scratch.nonRebasePrimaryKeys = make(map[nativeWavePrimaryKey]struct{}, 16)
+				}
+				scratch.nonRebasePrimaryKeys[pk] = struct{}{}
+			}
 		}
 		distinctIncs = scratch.trialIncs
 		numIncs = scratch.trialNumIncs
@@ -2326,6 +2599,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 
 	if acceptedCount < 2 {
+		scratch.restoreRebasedBackups()
 		fc.nativeFallbacks.Add(uint64(len(group)))
 		for _, r := range group {
 			r.fallbackStandalone = true
@@ -2350,6 +2624,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				deferred.CancelDeferredRoots()
 			}
 		}
+		scratch.restoreRebasedBackups()
 		fc.nativeFallbacks.Add(uint64(m))
 		for i := 0; i < m; i++ {
 			scratch.accepted[i].fallbackStandalone = true
@@ -2395,8 +2670,25 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	if c.journal != nil {
 		scratch.combinedEffects = scratch.combinedEffects[:0]
-		for i := 0; i < m; i++ {
-			scratch.combinedEffects = append(scratch.combinedEffects, scratch.accepted[i].b.cowState.native.plan.Effects...)
+		if scratch.hasRebaseMember {
+			if scratch.dedupEffects == nil {
+				scratch.dedupEffects = make(map[nativeWavePointKey]struct{}, 32)
+			}
+			for i := 0; i < m; i++ {
+				effs := scratch.accepted[i].b.cowState.native.plan.Effects
+				for j := range effs {
+					k := nativeWavePointKey{ns: effs[j].Namespace, key: nativeWaveBorrowedKey(effs[j].Key)}
+					if _, dup := scratch.dedupEffects[k]; dup {
+						continue
+					}
+					scratch.dedupEffects[k] = struct{}{}
+					scratch.combinedEffects = append(scratch.combinedEffects, effs[j])
+				}
+			}
+		} else {
+			for i := 0; i < m; i++ {
+				scratch.combinedEffects = append(scratch.combinedEffects, scratch.accepted[i].b.cowState.native.plan.Effects...)
+			}
 		}
 		// Defense-in-depth: never let a combined wave collapse into a
 		// CapacityBarrierEffect in txnhistory; fall back standalone pre-LSN.
@@ -2409,13 +2701,52 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 	}
 
+	var rebaseComb backenddb.NativePointRebaseCombinable
+	if scratch.hasRebaseMember {
+		for _, p := range scratch.plans {
+			if rc, ok := p.(backenddb.NativePointRebaseCombinable); ok {
+				rebaseComb = rc
+				break
+			}
+		}
+		if rebaseComb == nil {
+			cancelNewlyReserved()
+			failPreLSNFallback()
+			return
+		}
+	}
+
 	var (
 		combinedPub       backenddb.NativeFinalizedPublication
 		prepErr           error
 		journalErr        error
 		usedParallelStepB bool
 	)
-	if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkersAvailable() {
+	if rebaseComb != nil {
+		var runPar func(int, int, func(int))
+		if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkersAvailable() {
+			usedParallelStepB = true
+			runPar = scratch.stepBRunFn
+			scratch.stepBJournalPending = c.journal != nil
+			scratch.stepBJournalDispatched = false
+			scratch.stepBInOuter = false
+			scratch.stepBMutation = txnMutationOwner{}
+			scratch.stepBJournalErr = nil
+		}
+		combinedPub, prepErr = rebaseComb.PrepareCombinedNativePrimaryRebaseBatch(latest, exact, scratch.plans, scratch.finalDocFn, runPar)
+		pendingState = combinedPub.State
+		if usedParallelStepB {
+			mutation = scratch.stepBMutation
+			scratch.stepBMutation = txnMutationOwner{}
+			journalErr = scratch.stepBJournalErr
+			scratch.stepBJournalErr = nil
+			if c.journal != nil && !scratch.stepBJournalDispatched && prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 {
+				mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
+			}
+		} else if prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 && c.journal != nil {
+			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
+		}
+	} else if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkersAvailable() {
 		usedParallelStepB = true
 		if parComb, ok := scratch.plans[0].(backenddb.NativePrimaryBatchParallelCombinable); ok {
 			scratch.stepBJournalPending = c.journal != nil
@@ -2490,7 +2821,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			return
 		}
 		c.releaseIdleWaveWorkers()
-		combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
+		if rebaseComb != nil {
+			combinedPub, prepErr = rebaseComb.PrepareCombinedNativePrimaryRebaseBatch(latest, exact, scratch.plans, scratch.finalDocFn, nil)
+		} else {
+			combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
+		}
 		pendingState = combinedPub.State
 		journalErr = nil
 		if prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 && c.journal != nil {
@@ -2659,6 +2994,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				return
 			}
 			scratch.accepted[0].err = regErr
+			scratch.restoreRebasedBackups()
 			if m > 1 {
 				fc.nativeFallbacks.Add(uint64(m - 1))
 			}
@@ -2690,6 +3026,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				}
 				cancelNewlyReserved()
 				scratch.accepted[0].err = appendErr
+				scratch.restoreRebasedBackups()
 				if m > 1 {
 					fc.nativeFallbacks.Add(uint64(m - 1))
 				}

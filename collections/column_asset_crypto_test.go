@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4594,6 +4595,7 @@ func TestFilteredOnlineQuantizedRouteEvictsOnScorePlaneLoadErrorOnly(t *testing.
 	if afterLoadErr != nil {
 		t.Fatalf("expected failed onlineBaseQuantizedView to be evicted after score-plane load error, got %v", afterLoadErr)
 	}
+	cs.waitBaseQuantizedViewRetirements()
 	v1.mu.RLock()
 	v1Closed := v1.closed
 	v1.mu.RUnlock()
@@ -6221,5 +6223,208 @@ func TestOnlineBaseQuantizedViewRetirementCapWakesOnAnyCompletedSlot(t *testing.
 				t.Fatalf("expected 1 retirement still pinned while waiter succeeded, got %d", stillPending)
 			}
 		})
+	}
+}
+
+func TestPreparedQuantizedReaderPoolGrowthKeepsCapturedCipherPolicy(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	opts := VectorIndexSearchOptions{
+		IndexName:          "embedding_graph",
+		Query:              vectorBenchmarkEmbedding(0, 8),
+		TopK:               4,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(rw)
+	prepared, _, err := col.openCollectionVectorIndexPreparedQuantizedSearchWithCipher(opts, columnVectorGraphNativeSearchQueryModeQuantizedRerank, cipher, cipherBound, cipherStamp)
+	if err != nil {
+		t.Fatalf("openCollectionVectorIndexPreparedQuantizedSearchWithCipher: %v", err)
+	}
+	defer func() { _ = prepared.Close() }()
+
+	prepared.mu.RLock()
+	defer prepared.mu.RUnlock()
+
+	// Check out the initial pooled reader so the next checkout forces pool growth.
+	reader0, idx0, _, err := prepared.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, columnVectorGraphNativeSearchQueryModeQuantizedRerank)
+	if err != nil {
+		t.Fatalf("initial checkout: %v", err)
+	}
+	defer prepared.returnCollectionVectorIndexPreparedQuantizedReader(idx0)
+	if reader0 != prepared.primaryQuantizedReader {
+		t.Fatalf("expected initial checkout to return primaryQuantizedReader")
+	}
+
+	// Remove the live handle cipher registration after acquisition. If pool
+	// growth re-resolved the live policy instead of keeping the primary
+	// reader's captured cipher policy, opening the encrypted assets would fail.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+	reader1, idx1, _, err := prepared.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, columnVectorGraphNativeSearchQueryModeQuantizedRerank)
+	if err != nil {
+		t.Fatalf("pool growth checkout after live cipher change failed: %v", err)
+	}
+	defer prepared.returnCollectionVectorIndexPreparedQuantizedReader(idx1)
+	if idx1 != 1 || reader1 == nil || reader1 == reader0 {
+		t.Fatalf("expected newly grown pooled reader at idx=1, got idx=%d reader=%v", idx1, reader1)
+	}
+	if !reader1.cipherBound || reader1.cipher != reader0.cipher || reader1.cipherStamp != reader0.cipherStamp {
+		t.Fatalf("grown reader did not preserve captured cipher policy: got bound=%t cipher=%p stamp=%+v want bound=%t cipher=%p stamp=%+v",
+			reader1.cipherBound, reader1.cipher, reader1.cipherStamp,
+			reader0.cipherBound, reader0.cipher, reader0.cipherStamp)
+	}
+
+	var scratch columnVectorGraphNativeSearchScratch
+	results, _, err := reader1.SearchCosine(opts.Query, columnVectorGraphNativeSearchOptions{
+		TopK:               opts.TopK,
+		QueryMode:          columnVectorGraphNativeSearchQueryModeQuantizedRerank,
+		QuantizedIndexName: opts.QuantizedIndexName,
+	}, &scratch)
+	if err != nil {
+		t.Fatalf("SearchCosine on grown pooled reader failed: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected non-empty quantized search results from grown pooled reader")
+	}
+}
+
+func TestNonCapturedPreparedSearchInvalidationTrackedByCloseAndReplacement(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	col := &Collection{db: rw}
+	slot := collectionVectorIndexPreparedSearchCacheSlot{
+		family:             collectionVectorIndexPreparedSearchFamilyQuantized,
+		indexName:          "embedding_graph",
+		quantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}
+	var builds atomic.Int32
+	buildFn := func(_ *crypto.FrameCipher, _ bool, _ columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		builds.Add(1)
+		return &collectionVectorIndexPreparedSearch{
+			family:                 collectionVectorIndexPreparedSearchFamilyQuantized,
+			commitSeq:              1,
+			systemRoot:             1,
+			searcher:               &VectorIndexSearcher{snapshot: rw.AcquireSnapshot()},
+			primaryQuantizedReader: &columnVectorGraphPhysicalRowReader{},
+		}, VectorIndexSearchResponse{}, nil
+	}
+
+	oldPrepared, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		1,
+		1,
+		nativeColumnGraphPreparedIdentity{},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("initial buffered search acquire: %v", err)
+	}
+	pinned := true
+	unpin := func() {
+		if pinned {
+			pinned = false
+			oldPrepared.mu.RUnlock()
+		}
+	}
+	defer func() {
+		unpin()
+		_ = col.CloseVectorIndexPreparedSearchCache()
+	}()
+
+	// Trigger exact-object invalidation while an active search holds
+	// oldPrepared.mu.RLock(), so invalidation detaches the slot and blocks on Close.
+	invDone := make(chan struct{})
+	go func() {
+		defer close(invDone)
+		col.invalidateCollectionVectorIndexPreparedSearch(slot, oldPrepared)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		col.vectorBufferedSearchMu.RLock()
+		detached := col.vectorBufferedSearch[slot] == nil
+		col.vectorBufferedSearchMu.RUnlock()
+		if detached {
+			break
+		}
+		if time.Now().After(deadline) {
+			unpin()
+			t.Fatal("timed out waiting for invalidation to detach non-captured slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Concurrent CloseVectorIndexPreparedSearchCache MUST wait until the
+	// invalidation's Close() completes after the pinned reader releases.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- col.CloseVectorIndexPreparedSearchCache()
+	}()
+	select {
+	case err := <-closeDone:
+		unpin()
+		t.Fatalf("CloseVectorIndexPreparedSearchCache returned while invalidated non-captured entry was still pinned (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// A replacement acquire on the same slot MUST also wait cancelably for
+	// invalidation's retirement instead of starting a replacement build early.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(
+		VectorIndexSearchOptions{Context: waitCtx, IndexName: "embedding_graph"},
+		slot,
+		buildFn,
+		rw,
+		2,
+		2,
+		nativeColumnGraphPreparedIdentity{},
+		false,
+	); !errors.Is(err, context.DeadlineExceeded) {
+		unpin()
+		t.Fatalf("expected replacement build to wait for invalidated non-captured entry retirement, got err=%v", err)
+	}
+	if builds.Load() != 1 {
+		unpin()
+		t.Fatalf("replacement build started while invalidated non-captured entry was still closing: builds=%d want 1", builds.Load())
+	}
+
+	// Release the pinned reader: invalidation and CloseVectorIndexPreparedSearchCache
+	// must both finish cleanly with oldPrepared closed.
+	unpin()
+	select {
+	case <-invDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for invalidateCollectionVectorIndexPreparedSearch to finish")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CloseVectorIndexPreparedSearchCache to finish")
+	}
+	oldPrepared.mu.RLock()
+	closed := oldPrepared.closed
+	oldPrepared.mu.RUnlock()
+	if !closed {
+		t.Fatal("expected invalidated non-captured entry to be closed after drain returned")
 	}
 }

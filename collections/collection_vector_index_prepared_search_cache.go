@@ -1470,7 +1470,17 @@ func (p *collectionVectorIndexPreparedSearch) openCollectionVectorIndexPreparedQ
 	if p.hasSharedQuantizedAsset(opts.QuantizedIndexName) {
 		readerOpts.SkipQuantizedAssets = true
 	}
-	reader, err := p.searcher.collection.openColumnVectorGraphPhysicalRowReaderAtSnapshot(p.indexName, p.searcher.snapshot, readerOpts)
+	var (
+		cipher      *crypto.FrameCipher
+		cipherBound bool
+		cipherStamp columnAssetCipherStamp
+	)
+	if p.primaryQuantizedReader != nil {
+		cipher = p.primaryQuantizedReader.cipher
+		cipherBound = p.primaryQuantizedReader.cipherBound
+		cipherStamp = p.primaryQuantizedReader.cipherStamp
+	}
+	reader, err := p.searcher.collection.openColumnVectorGraphPhysicalRowReaderAtSnapshotWithCipher(p.indexName, p.searcher.snapshot, readerOpts, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		return nil, collectionVectorIndexPreparedQuantizedValidationStats(nil, p.routeStats, opts.QuantizedIndexName, queryMode), err
 	}
@@ -1649,16 +1659,22 @@ func (c *Collection) invalidateCollectionVectorIndexPreparedSearch(slot collecti
 			delete(c.vectorBufferedSearch, slot)
 			closePrepared = entry.prepared
 			c.vectorBufferedSearchInvalidations++
-			if closePrepared != nil && slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
-				closeDone = c.registerCapturedBaseClosing(closePrepared)
+			if closePrepared != nil {
+				if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
+					closeDone = c.registerCapturedBaseClosing(closePrepared)
+				} else {
+					closeDone = c.registerBufferedSearchClosing(slot)
+				}
 			}
 		}
 		c.vectorBufferedSearchMu.Unlock()
 		if closePrepared != nil {
-			_ = closePrepared.Close()
-			if closeDone != nil {
-				c.finishCapturedBaseClosing(closeDone)
-			}
+			func() {
+				if closeDone != nil {
+					defer c.finishCapturedBaseClosing(closeDone)
+				}
+				_ = closePrepared.Close()
+			}()
 		}
 		return
 	}
@@ -1707,8 +1723,12 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 		if len(waits) == 0 {
 			closeDones := make(map[collectionVectorIndexPreparedSearchCacheSlot]chan struct{})
 			for slot, entry := range c.vectorBufferedSearch {
-				if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase && entry != nil && entry.prepared != nil {
-					closeDones[slot] = c.registerCapturedBaseClosing(entry.prepared)
+				if entry != nil && entry.prepared != nil {
+					if slot.family == collectionVectorIndexPreparedSearchFamilyCapturedBase {
+						closeDones[slot] = c.registerCapturedBaseClosing(entry.prepared)
+					} else {
+						closeDones[slot] = c.registerBufferedSearchClosing(slot)
+					}
 				}
 				entries = append(entries, entry)
 			}
@@ -1721,10 +1741,12 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 			var closeErr error
 			for slot, entry := range closedSlots {
 				if entry != nil && entry.prepared != nil {
-					closeErr = errors.Join(closeErr, entry.prepared.Close())
-					if done := closeDones[slot]; done != nil {
-						c.finishCapturedBaseClosing(done)
-					}
+					func() {
+						if done := closeDones[slot]; done != nil {
+							defer c.finishCapturedBaseClosing(done)
+						}
+						closeErr = errors.Join(closeErr, entry.prepared.Close())
+					}()
 				}
 			}
 			closeErr = errors.Join(closeErr, c.waitCapturedBaseClosingContext(context.Background(), columnVectorGraphSharedPreparedSearchKey{}))

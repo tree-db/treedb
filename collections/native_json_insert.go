@@ -398,7 +398,14 @@ func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
+	stageReturned := false
+	defer func() {
+		if !stageReturned && next != nil {
+			_ = finishPrivateNative(next.Release())
+		}
+	}()
 	domain, stagedWarm, err := stageNativeDomainUpdateObservedWithAdmitParallel(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk, runParallel)
+	stageReturned = true
 	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
 	}
@@ -1189,6 +1196,12 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 		}
 		warmStagingBuf = acquireNativeMultiPrimaryWarmStaging()
 	}
+	allStaged := false
+	defer func() {
+		if !allStaged {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+		}
+	}()
 	if runParallel != nil && count == 2 && maxEntries >= 512 {
 		// Two-phase fan-out for large 2-collection waves (e.g. accounts + transfers):
 		// Phase 1 overlaps both collection sorts/dup-checks with sibling journal prep
@@ -1209,7 +1222,6 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 			})
 			for i := 0; i < count; i++ {
 				if sortErrs[i] != nil {
-					unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 					return nil, sortErrs[i]
 				}
 			}
@@ -1239,18 +1251,11 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 						schema:   weak.Make(c.schema),
 					}
 				}
-				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return nil, rerr
 			}
 		}
 	} else if runParallel != nil && (count > 1 || sortAndCheck) {
 		var taskErrs [nativeMultiPrimaryFastMax]error
-		parallelDone := false
-		defer func() {
-			if !parallelDone {
-				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			}
-		}()
 		runParallel(count, totalEntries, func(i int) {
 			change := &changes[i]
 			if sortAndCheck {
@@ -1296,11 +1301,8 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 					schema:   weak.Make(c.schema),
 				}
 			}
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			parallelDone = true
 			return nil, rerr
 		}
-		parallelDone = true
 	} else {
 		for i := 0; i < count; i++ {
 			change := &changes[i]
@@ -1312,7 +1314,6 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 				})
 				for j := 1; j < len(entries); j++ {
 					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-						unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 						return nil, backenddb.ErrConcurrentModification
 					}
 				}
@@ -1336,11 +1337,11 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 						schema:   weak.Make(c.schema),
 					}
 				}
-				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return nil, rerr
 			}
 		}
 	}
+	allStaged = true
 
 	// Only take the single batched COW reservation when every map update in
 	// this batch is guaranteed to stay on cowbtree.OwnedMap single-leaf copy

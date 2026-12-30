@@ -2377,8 +2377,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					return
 				}
 				combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
+				// Assign pendingState inside task 1 so defer still releases it
+				// if task 0 panics after task 1 returned a state (waveWorkers.Run
+				// waits for all sibling tasks before re-panicking on the leader).
+				pendingState = combinedPub.State
 			})
-			pendingState = combinedPub.State
 			mutation = scratch.stepBMutation
 			scratch.stepBMutation = txnMutationOwner{}
 			journalErr = scratch.stepBJournalErr

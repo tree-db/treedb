@@ -240,13 +240,18 @@ func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, n
 			stagingLeasePtr: leasePtr,
 			hasStagingVal:   hasVal,
 		}
+		stagedCommitted := false
+		defer func() {
+			if !stagedCommitted {
+				staged.cancel()
+			}
+		}()
 		prepareOpts := memtable.COWPrepareOptions{
 			KnownBrandNewKeys: knownBrandNewKeys,
 			PrebuiltBulk:      prebuiltBulk,
 			RunParallel:       runParallel,
 		}
 		if err := base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection); err != nil {
-			staged.closeLease()
 			return nil, nil, err
 		}
 		staged.active = true
@@ -255,11 +260,11 @@ func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, n
 		// with the root's in-flight preparation peak.
 		refund, err := admitNativeDomainStateRefund(name, allocator, admit)
 		if err != nil {
-			staged.cancel()
 			return nil, nil, err
 		}
 		domain := newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, nil, refund)
 		staged.domain = domain
+		stagedCommitted = true
 		return domain, staged, nil
 	}
 	// Cold root: prepare and publish into a fresh private generation and close

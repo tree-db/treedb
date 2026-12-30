@@ -27,7 +27,7 @@ func BuildCOWPrebuiltBulkParallel(
 	if len(entries) < cowBulkParallelMinEntries || runParallel == nil {
 		return BuildCOWPrebuiltBulk(entries, payloadCharge)
 	}
-	if pb := buildCOWPrebuiltBulkForPrepare(entries, payloadCharge, true, runParallel); pb != nil {
+	if pb := buildCOWPrebuiltBulkForPrepare(entries, payloadCharge, true, nil, runParallel); pb != nil {
 		return pb
 	}
 	return BuildCOWPrebuiltBulk(entries, payloadCharge)
@@ -37,6 +37,7 @@ func buildCOWPrebuiltBulkForPrepare(
 	entries []COWMutation,
 	payloadCharge uint64,
 	withBloom bool,
+	budget *COWBudget,
 	runParallel func(tasks, work int, fn func(int)),
 ) *COWPrebuiltBulk {
 	n := len(entries)
@@ -125,40 +126,75 @@ func buildCOWPrebuiltBulkForPrepare(
 		return nil
 	}
 
-	var valArena, keyArena []byte
+	var (
+		valArena, keyArena []byte
+		needVal, needKey   bool
+		valCharge          uint64
+		keyCharge          uint64
+	)
 	valSide := perValAdmitted
 	if !allEmptyInline && totalValBytes > 0 {
-		valCharge := cowAllocation(totalValBytes)
+		valCharge = cowAllocation(totalValBytes)
 		if valCharge > perValAdmitted || valCharge > payloadCharge {
 			return nil
 		}
-		valArena = make([]byte, totalValBytes)
+		needVal = true
 		valSide = valCharge
 	}
 	if totalKeyBytes > 0 {
 		if valSide >= payloadCharge {
 			return nil
 		}
-		keyCharge := cowAllocation(totalKeyBytes)
+		keyCharge = cowAllocation(totalKeyBytes)
 		if keyCharge > perKeyAdmitted || keyCharge > payloadCharge-valSide {
 			return nil
 		}
-		keyArena = make([]byte, totalKeyBytes)
-	}
-	if !allEmptyInline && totalValBytes > 0 && valArena == nil {
-		return nil
+		needKey = true
 	}
 
-	runEntries := make([]cowDeltaEntry, n)
 	var numWords int
 	var bloomMask uint
 	var scratchBlooms []uint64
+	var bloomScratchLease COWExternalLease
+	hasBloomScratchLease := false
 	if withBloom {
 		numWords = cowBulkBloomWords(n)
 		if numWords > 0 {
 			bloomMask = uint(numWords - 1)
-			scratchBlooms = make([]uint64, numTasks*numWords)
+			totalWords := uint64(numTasks) * uint64(numWords)
+			if totalWords > uint64(math.MaxInt)/8 {
+				return nil
+			}
+			scratchBytes := cowAllocation(totalWords * 8)
+			if budget != nil {
+				var serr error
+				bloomScratchLease, serr = budget.AcquireExternalValue(scratchBytes)
+				if serr != nil {
+					// Fall back to serial cowBulkBuildAppend when temporary
+					// worker-local Bloom scratch cannot be admitted.
+					return nil
+				}
+				hasBloomScratchLease = true
+			}
 		}
+	}
+	if hasBloomScratchLease {
+		defer bloomScratchLease.Close()
+	}
+
+	// Validate both arena bounds (and admit Bloom scratch) before allocating
+	// any arena backing slice.
+	_ = valCharge
+	_ = keyCharge
+	if needVal {
+		valArena = make([]byte, totalValBytes)
+	}
+	if needKey {
+		keyArena = make([]byte, totalKeyBytes)
+	}
+	runEntries := make([]cowDeltaEntry, n)
+	if numWords > 0 {
+		scratchBlooms = make([]uint64, numTasks*numWords)
 	}
 
 	// Ensure pointer arithmetic inside cowCopyKeyBytes matches exact slice bounds.

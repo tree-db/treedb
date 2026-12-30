@@ -60,14 +60,8 @@ func TestPrepareNativeMultiPrimary_ParallelUnwindZeroBudgetLeak(t *testing.T) {
 		t.Fatalf("seed warmBase failed: %v", err)
 	}
 	defer func() {
-		if rec := warmBase.Release(); rec != nil {
-			comp, cerr := rec.Work.FinishSemanticCleanup()
-			if comp.Refund != nil {
-				comp.Refund.Close()
-			}
-			if cerr != nil {
-				t.Error(cerr)
-			}
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
 		}
 	}()
 
@@ -301,4 +295,216 @@ func BenchmarkNativeMultiCollectionWaveScaling_Durable(b *testing.B) {
 
 func BenchmarkNativeMultiCollectionWaveScaling_Relaxed(b *testing.B) {
 	benchmarkNativeMultiCollectionWaveScaling(b, treedb.ProfileCommandWALRelaxed)
+}
+
+func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "w28_single_panic", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	owner, _, cols, _ := w7_1381_openFixture(t, metas)
+	initDoc := w7_1381_marshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture(metas[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		isoBudget.Close()
+		w7_1381_assertIsolatedBudgetZero(t, "single warm panic close", isoBudget, true)
+	}()
+
+	// Seed >= 512 entries so the next sorted batch enters useBulk + RunParallel.
+	seedEntries := make([]memtable.COWMutation, 512)
+	for i := range seedEntries {
+		seedEntries[i] = memtable.COWMutation{
+			Key:   []byte(fmt.Sprintf("a-%06d", i)),
+			Value: initDoc,
+			Flags: node.FlagInline,
+		}
+	}
+	cCold, _ := coldBase.names.Get(metas[0].Name)
+	var zeroPolicy backenddb.OrderedRootStoragePolicy
+	warmBase, _, err := prepareNativeSinglePrimaryUpdateWithDeltaParallel(
+		w7_1381_shallowEngine(coldBase, isoBudget),
+		cCold,
+		seedEntries,
+		zeroPolicy,
+		true,
+		false,
+		true,
+		nil,
+		1,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("seed warmBase: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	bulkEntries := make([]memtable.COWMutation, 256)
+	for i := range bulkEntries {
+		bulkEntries[i] = memtable.COWMutation{
+			Key:   []byte(fmt.Sprintf("z-%06d", i)),
+			Value: initDoc,
+			Flags: node.FlagInline,
+		}
+	}
+	cWarm, _ := warmBase.names.Get(metas[0].Name)
+	before := isoBudget.Stats()
+
+	var panics atomic.Int64
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _ = prepareNativeSinglePrimaryUpdateWithDeltaParallel(
+			w7_1381_shallowEngine(warmBase, isoBudget),
+			cWarm,
+			bulkEntries,
+			zeroPolicy,
+			true,
+			false,
+			true,
+			nil,
+			1,
+			func(int, int, func(int)) {
+				panics.Add(1)
+				panic("single warm runner panic")
+			},
+		)
+	}()
+	if panics.Load() > 0 && recovered != "single warm runner panic" {
+		t.Fatalf("unexpected panic: %v", recovered)
+	}
+	after := isoBudget.Stats()
+	if after.ReservedBytes != before.ReservedBytes ||
+		after.DeferredBytes != before.DeferredBytes ||
+		after.HistoryBytes != before.HistoryBytes ||
+		after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("COWBudget leaked on warm single-collection runner panic:\nbefore=%+v\nafter =%+v", before, after)
+	}
+}
+
+func TestPrepareNativeMultiPrimary_TwoColLargeRunnerPanicZeroBudgetLeak(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "w28_p_acc", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "w28_p_trf", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	owner, _, cols, _ := w7_1381_openFixture(t, metas)
+	initDoc := w7_1381_marshalDoc(t, "v", 1)
+	for i := range cols {
+		if _, err := cols[i].Insert([]byte("k0"), initDoc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture(metas[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		isoBudget.Close()
+		w7_1381_assertIsolatedBudgetZero(t, "two-col large panic close", isoBudget, true)
+	}()
+
+	seedEntries := func(prefix string) []memtable.COWMutation {
+		out := make([]memtable.COWMutation, 512)
+		for i := range out {
+			out[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%06d", prefix, i)),
+				Value: initDoc,
+				Flags: node.FlagInline,
+			}
+		}
+		return out
+	}
+	seedChanges := make([]nativeJSONPrimaryChange, 2)
+	for i := range metas {
+		c, _ := coldBase.names.Get(metas[i].Name)
+		seedChanges[i] = nativeJSONPrimaryChange{collection: c, entries: seedEntries(fmt.Sprintf("a%d", i))}
+	}
+	warmBase, err := prepareNativeMultiPrimaryUpdates(w7_1381_shallowEngine(coldBase, isoBudget), seedChanges, false)
+	if err != nil {
+		t.Fatalf("seed warmBase: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	bulkEntries := func(prefix string) []memtable.COWMutation {
+		out := make([]memtable.COWMutation, 512)
+		for i := range out {
+			out[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%06d", prefix, i)),
+				Value: initDoc,
+				Flags: node.FlagInline,
+			}
+		}
+		return out
+	}
+	acc, _ := warmBase.names.Get(metas[0].Name)
+	trf, _ := warmBase.names.Get(metas[1].Name)
+	changes := []nativeJSONPrimaryChange{
+		{collection: acc, entries: bulkEntries("z0")},
+		{collection: trf, entries: bulkEntries("z1")},
+	}
+	before := isoBudget.Stats()
+
+	var calls atomic.Int64
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = prepareNativeMultiPrimaryUpdatesParallel(
+			w7_1381_shallowEngine(warmBase, isoBudget),
+			changes,
+			false,
+			false,
+			func(tasks, _ int, fn func(int)) {
+				// Let collection 0 succeed completely, then panic on collection 1.
+				if calls.Add(1) == 2 {
+					panic("second collection runner panic")
+				}
+				for i := 0; i < tasks; i++ {
+					fn(i)
+				}
+			},
+		)
+	}()
+	if calls.Load() >= 2 && recovered != "second collection runner panic" {
+		t.Fatalf("unexpected panic: %v (calls=%d)", recovered, calls.Load())
+	}
+
+	after := isoBudget.Stats()
+	if after.ReservedBytes != before.ReservedBytes ||
+		after.DeferredBytes != before.DeferredBytes ||
+		after.HistoryBytes != before.HistoryBytes ||
+		after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("COWBudget leaked on 2-col large runner panic:\nbefore=%+v\nafter =%+v", before, after)
+	}
 }

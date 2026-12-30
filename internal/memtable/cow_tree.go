@@ -352,6 +352,16 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 			retired.Drain()
 			return err
 		}
+		forkCommitted := false
+		defer func() {
+			if !forkCommitted {
+				refundStagedForkCharge(w.generation, forkCharge)
+				wret := w.Close()
+				wret.Drain()
+				retired := r.Release()
+				retired.Drain()
+			}
+		}()
 		var prep *COWPrepared
 		if observeProjected {
 			prep, err = w.PrepareNativeProjectedWithOptions(entries, opts)
@@ -359,11 +369,6 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 			prep, err = w.Prepare(entries, opts)
 		}
 		if err != nil {
-			refundStagedForkCharge(w.generation, forkCharge)
-			wret := w.Close()
-			wret.Drain()
-			retired := r.Release()
-			retired.Drain()
 			return err
 		}
 		prep.moveReservedToStaged()
@@ -371,6 +376,7 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 		dst.forked = w
 		dst.forkCharge = forkCharge
 		dst.prepared = prep
+		forkCommitted = true
 		return nil
 	}
 	dst.owner = r
@@ -389,17 +395,23 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 	if r.tree.Len() > 0 {
 		dst.writer.privateMaxKey, _, dst.writer.hasPrivateMax = r.tree.Max()
 	}
+	prepareCommitted := false
+	defer func() {
+		if !prepareCommitted {
+			dst.owner = nil
+			dst.writer = COWWriter{}
+			dst.prep = COWPrepared{}
+			retired := r.Release()
+			retired.Drain()
+		}
+	}()
 	prepared, err := dst.writer.prepare(&dst.prep, entries, opts, observeProjected)
 	if err != nil {
-		dst.owner = nil
-		dst.writer = COWWriter{}
-		dst.prep = COWPrepared{}
-		retired := r.Release()
-		retired.Drain()
 		return err
 	}
 	prepared.moveReservedToStaged()
 	dst.prepared = prepared
+	prepareCommitted = true
 	return nil
 }
 
@@ -1921,7 +1933,19 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	} else if useBulk {
 		pb := opts.PrebuiltBulk
 		if pb == nil && opts.RunParallel != nil && !bulkPlan.compact && len(entries) >= cowBulkParallelMinEntries && cowEntriesStrictlySortedNonDelete(entries) {
-			pb = buildCOWPrebuiltBulkForPrepare(entries, c.Payload, bulkPlan.bloomCharge > 0, opts.RunParallel)
+			prepDone := false
+			defer func() {
+				if !prepDone {
+					b.mu.Lock()
+					g.subPendingLocked(total)
+					b.stats.ReservedBytes -= total
+					b.stats.TotalBytes -= total
+					b.updateFastHeadroomLocked()
+					b.mu.Unlock()
+				}
+			}()
+			pb = buildCOWPrebuiltBulkForPrepare(entries, c.Payload, bulkPlan.bloomCharge > 0, b, opts.RunParallel)
+			prepDone = true
 		}
 		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, pb)
 		nextDeltaAdded := w.deltaAdded + bulkAdded

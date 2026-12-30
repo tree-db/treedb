@@ -2059,6 +2059,21 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 					}
 					return query.Field(encodedChildPath), nil
 				}
+				if c.isJoinWholeDocumentIdent(id) {
+					a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+					if err != nil {
+						return nil, err
+					}
+					if c.joinIsBSON() {
+						c.joinNeedsRawBSONDoc = true
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(c.joinRawBSONDocAlias()), a1), nil
+					}
+					if isReservedJSONMetadataName(segs[0]) {
+						c.requireJoinRawDocField(segs[0])
+						return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+					}
+					return query.Call("JSON_EXTRACT", query.Field(c.joinAlias), a1), nil
+				}
 				a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
 				if err != nil {
 					return nil, err
@@ -2132,6 +2147,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			}
 			if a0 == nil && c.isPrimaryWholeDocumentIdent(id) {
 				a0 = query.Field(query.PrimaryRawDocField)
+			}
+			if a0 == nil && c.isJoinWholeDocumentIdent(id) {
+				if c.joinIsBSON() {
+					c.joinNeedsRawBSONDoc = true
+					a0 = query.Field(c.joinRawBSONDocAlias())
+					useJoinRawBSON = true
+				} else {
+					c.requireJoinRawDocFull()
+					a0 = query.Field(c.joinRawDocAlias())
+				}
 			}
 		}
 		if a0 == nil {
@@ -3106,17 +3131,38 @@ func (c *selectCompiler) isPrimaryWholeDocumentIdent(id *IdentExpr) bool {
 	return len(stripped) < len(id.Parts) && len(stripped) == 1 && stripped[0] == "_doc"
 }
 
+func (c *selectCompiler) isJoinWholeDocumentIdent(id *IdentExpr) bool {
+	if c == nil || c.joinAlias == "" || id == nil || len(id.Parts) == 0 {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		return id.Parts[0] == c.joinAlias
+	}
+	if len(id.Parts) == 2 && id.Parts[1] == "_doc" {
+		return id.Parts[0] == c.joinAlias || (c.joinTable != "" && id.Parts[0] == c.joinTable)
+	}
+	return false
+}
+
 func (c *selectCompiler) primaryRawBSONDocAlias() string {
 	return "__treedb_primary_raw_bson_doc"
 }
 
 func (c *selectCompiler) isPrimaryWholeDocGroupKey(key query.NamedExpr) bool {
-	return key.Expr != nil && key.Expr.Kind == query.ExprFieldRef &&
-		(key.Expr.Path == "_doc" || key.Expr.Path == query.PrimaryRawDocField)
+	if key.Expr == nil || key.Expr.Kind != query.ExprFieldRef {
+		return false
+	}
+	if c.unnestAlias != "" && key.Expr.Path == c.unnestAlias {
+		return false
+	}
+	return key.Expr.Path == "_doc" || key.Expr.Path == query.PrimaryRawDocField
 }
 
 func (c *selectCompiler) isPrimaryWholeDocPostGroupExpr(e *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
 	if e == nil || e.Kind != query.ExprFieldRef {
+		return false
+	}
+	if c.unnestAlias != "" && e.Path == c.unnestAlias {
 		return false
 	}
 	if e.Path == "_doc" || e.Path == query.PrimaryRawDocField {

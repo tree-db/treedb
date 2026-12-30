@@ -1743,7 +1743,15 @@ func joinSyntheticDocSlots(left, right *memTable, leftAlias, leftTable, rightAli
 	if right != nil {
 		rm = right.syntheticDocSlots
 	}
-	return joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	out := joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	if out != nil && left != nil {
+		if _, leftHasDocSlot := lm[""]; !leftHasDocSlot {
+			if docSlot, leftHasDocCol := left.colIndex["_doc"]; leftHasDocCol && !left.isSyntheticRawDocCol(docSlot) {
+				delete(out, "")
+			}
+		}
+	}
+	return out
 }
 
 func joinSyntheticBSONDocSlots(left, right *memTable, leftAlias, leftTable, rightAlias, rightTable string) map[string]int {
@@ -1760,13 +1768,35 @@ func joinSyntheticBSONDocSlots(left, right *memTable, leftAlias, leftTable, righ
 		rm = right.syntheticBSONDocSlots
 	}
 	out := joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
-	if out != nil && left != nil {
-		_, leftHasBSON := lm[""]
-		_, leftHasDocSlot := left.syntheticDocSlots[""]
-		_, leftHasDocCol := left.colIndex["_doc"]
-		if !leftHasBSON && (leftHasDocSlot || leftHasDocCol) {
-			delete(out, "")
+	if len(out) == 0 {
+		return out
+	}
+	joinedDocs := joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable)
+	for k, bsonSlot := range out {
+		bsonFromRight := bsonSlot >= nLeft
+		if k == "" && left != nil {
+			_, leftHasBSON := lm[""]
+			_, leftHasDocSlot := left.syntheticDocSlots[""]
+			_, leftHasDocCol := left.colIndex["_doc"]
+			if !leftHasBSON && (leftHasDocSlot || leftHasDocCol) {
+				delete(out, "")
+				continue
+			}
 		}
+		if docSlot, hasDoc := joinedDocs[k]; hasDoc {
+			if (docSlot >= nLeft) != bsonFromRight {
+				delete(out, k)
+				continue
+			}
+		} else if bsonFromRight && k != "" && left != nil {
+			if k == leftAlias || k == leftTable || left.rootAliases[k] {
+				delete(out, k)
+				continue
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -7067,6 +7097,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		expr                 Expr
 		compiled             *compiledMemExpr
 		arrayToStringOperand bool
+		rawBSONSlot          int // >= 0 when group key is a BSON whole-document ref
 	}
 	grpKeys := make([]groupKey, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
@@ -7106,7 +7137,26 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 		}
 		kName := fmt.Sprintf("__grp_%d", i)
-		grpKeys[i] = groupKey{name: kName, expr: ge}
+		rawBSONSlot := -1
+		if id, ok := ge.(*IdentExpr); ok {
+			if len(id.Parts) == 1 {
+				base := id.Parts[0]
+				if isRoot, isDoc := src.resolveMemJSONTarget(base); isRoot || isDoc {
+					prefix := ""
+					if isRoot {
+						prefix = base
+					}
+					if bs, ok := src.resolveSyntheticBSONDocSlot(prefix); ok {
+						rawBSONSlot = bs
+					}
+				}
+			} else if len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
+				if bs, ok := src.resolveQualifiedSyntheticBSONDocSlot(id); ok {
+					rawBSONSlot = bs
+				}
+			}
+		}
+		grpKeys[i] = groupKey{name: kName, expr: ge, rawBSONSlot: rawBSONSlot}
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
 			slot, subParts, resolved := src.resolveIdentParts(id)
@@ -7570,9 +7620,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	// Build groups.
 	type groupState struct {
 		keys         []query.Value
+		rawBSON      []query.Value
 		accs         []windowAggAcc
 		extAccs      []*memExtAggState
 		distinctSets []map[uint64][]query.Value
+	}
+	var rawBSONKeyIdxs []int
+	for i, gk := range grpKeys {
+		if gk.rawBSONSlot >= 0 {
+			rawBSONKeyIdxs = append(rawBSONKeyIdxs, i)
+		}
 	}
 	distinctAggCount := 0
 	extAggCount := 0
@@ -7656,6 +7713,15 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				gs, err = newGroupState(kCopy)
 				if err != nil {
 					return nil, nil, nil, err
+				}
+				if len(rawBSONKeyIdxs) > 0 {
+					gs.rawBSON = make([]query.Value, len(rawBSONKeyIdxs))
+					for ri, ki := range rawBSONKeyIdxs {
+						slot := grpKeys[ki].rawBSONSlot
+						if slot >= 0 && slot < len(row) {
+							gs.rawBSON[ri] = row[slot]
+						}
+					}
 				}
 				groups = append(groups, gs)
 				buckets[h] = append(buckets[h], gs)
@@ -7830,14 +7896,28 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 
 	// Build grouped memTable.
-	outCols := make([]string, 0, len(grpKeys)+len(aggs))
+	outCols := make([]string, 0, len(grpKeys)+len(aggs)+len(rawBSONKeyIdxs))
 	for _, key := range grpKeys {
 		outCols = append(outCols, key.name)
 	}
 	for _, a := range aggs {
 		outCols = append(outCols, a.name)
 	}
+	rawBSONOutBase := len(outCols)
+	for range rawBSONKeyIdxs {
+		outCols = append(outCols, memTableRawBSONDocCol)
+	}
 	grpTbl := newMemTable(outCols)
+	if len(rawBSONKeyIdxs) > 0 {
+		grpTbl.hidden = make([]bool, len(outCols))
+		grpTbl.syntheticBSONDocSlots = make(map[string]int, len(rawBSONKeyIdxs))
+		for ri, ki := range rawBSONKeyIdxs {
+			slot := rawBSONOutBase + ri
+			grpTbl.hidden[slot] = true
+			grpTbl.syntheticBSONDocSlots[grpKeys[ki].name] = slot
+		}
+		delete(grpTbl.colIndex, memTableRawBSONDocCol)
+	}
 	for i, key := range grpKeys {
 		if key.compiled != nil && key.compiled.slotOnly {
 			slot := key.compiled.slotIdx
@@ -7933,6 +8013,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				row[len(grpKeys)+i] = val
 			} else {
 				row[len(grpKeys)+i] = gs.accs[i].result()
+			}
+		}
+		for ri := range rawBSONKeyIdxs {
+			if ri < len(gs.rawBSON) {
+				row[rawBSONOutBase+ri] = gs.rawBSON[ri]
 			}
 		}
 		if err := ec.budget.addValues(row); err != nil {
@@ -9073,6 +9158,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				}
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
 					base := id.Parts[0]
+					if strings.HasPrefix(base, "__grp_") {
+						if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(base); ok {
+							a1, err := lowerExprForMem(n.Args[1], tbl, params)
+							if err != nil {
+								return nil, err
+							}
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+						}
+					}
 					isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 					if isRoot || isDoc {
 						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {

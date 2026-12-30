@@ -4997,5 +4997,101 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if remDelID != 1 {
 			t.Fatalf("DELETE USING left id=%d, want 1 (opaque string row must not match u.a.x = 7)", remDelID)
 		}
+
+		// 13. Materialized window-forced GROUP BY _doc on BSON must preserve
+		//     native binary bytes and exact uint64 Decimal128 identically to
+		//     the streaming GROUP BY _doc path.
+		var winGrpBin []byte
+		var winGrpU64 uint64
+		var winGrpRN int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.bin'), JSON_EXTRACT(_doc, '$.u64'), ROW_NUMBER() OVER () FROM ar_bson_grp GROUP BY _doc`).Scan(&winGrpBin, &winGrpU64, &winGrpRN); err != nil {
+			t.Fatalf("window GROUP BY _doc BSON native extraction: %v", err)
+		}
+		if !bytes.Equal(winGrpBin, wantBin) || winGrpU64 != 9223372036854775809 || winGrpRN != 1 {
+			t.Fatalf("window GROUP BY _doc BSON mismatch: bin=%x u64=%d rn=%d", winGrpBin, winGrpU64, winGrpRN)
+		}
+
+		// 14. UNNEST(items) AS _doc on a BSON collection with GROUP BY _doc must
+		//     extract from the unnested element, NOT the outer BSON row.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_unnest_grp",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_unnest_grp: %v", err)
+		}
+		ugCol, err := mgr.OpenCollection("ar_bson_unnest_grp")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_unnest_grp: %v", err)
+		}
+		ugRaw, err := bson.Marshal(bson.D{
+			{Key: "v", Value: int64(100)},
+			{Key: "items", Value: bson.A{bson.D{{Key: "v", Value: int64(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal ugRaw: %v", err)
+		}
+		if _, err := ugCol.Insert([]byte("ug1"), ugRaw); err != nil {
+			t.Fatalf("insert ug1: %v", err)
+		}
+		var unnestV, unnestCnt int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.v'), COUNT(*) FROM ar_bson_unnest_grp, UNNEST(items) AS _doc GROUP BY _doc`).Scan(&unnestV, &unnestCnt); err != nil {
+			t.Fatalf("UNNEST AS _doc GROUP BY _doc: %v", err)
+		}
+		if unnestV != 1 || unnestCnt != 1 {
+			t.Fatalf("UNNEST AS _doc GROUP BY _doc = (v=%d, cnt=%d), want (1, 1)", unnestV, unnestCnt)
+		}
+
+		// 15. Lookup join JSON_EXTRACT(r._doc, '$.x') on BSON with conflicting
+		//     stored _doc field ({x: 10, _doc: {x: 20}}) must match between
+		//     streaming and window-forced materialized execution (both return 10).
+		var streamJoinRDocX, matJoinRDocX int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(r._doc, '$.x') FROM ar_join_left_nested AS l INNER JOIN ar_bson_nested_doc AS r ON l.fk = r.id`).Scan(&streamJoinRDocX); err != nil {
+			t.Fatalf("streaming join JSON_EXTRACT(r._doc, '$.x'): %v", err)
+		}
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(r._doc, '$.x'), ROW_NUMBER() OVER () FROM ar_join_left_nested AS l INNER JOIN ar_bson_nested_doc AS r ON l.fk = r.id`).Scan(&matJoinRDocX, &gotRN); err != nil {
+			t.Fatalf("materialized join JSON_EXTRACT(r._doc, '$.x'): %v", err)
+		}
+		if streamJoinRDocX != 10 || matJoinRDocX != 10 {
+			t.Fatalf("join JSON_EXTRACT(r._doc, '$.x') mismatch: stream=%d mat=%d want=10", streamJoinRDocX, matJoinRDocX)
+		}
+
+		// 16. Mixed-format materialized join where left alias matches right table's
+		//     physical name must keep JSON_EXTRACT(ar_bson_nested_doc, '$.x') bound
+		//     to the left JSON row (77), not the right BSON row (10).
+		var leftAliasX int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(ar_bson_nested_doc, '$.out'), ROW_NUMBER() OVER () FROM ar_join_left_nested AS ar_bson_nested_doc INNER JOIN ar_bson_nested_doc AS r ON ar_bson_nested_doc.fk = r.id`).Scan(&leftAliasX, &gotRN); err != nil {
+			t.Fatalf("left-alias colliding with right BSON table name: %v", err)
+		}
+		if leftAliasX != 77 {
+			t.Fatalf("left-alias JSON_EXTRACT got %d, want 77", leftAliasX)
+		}
+
+		// 17. Joining a derived table with a real _doc column against a BSON
+		//     collection must preserve the left _doc column for unqualified
+		//     JSON_EXTRACT(_doc, '$.arr[0]') (returns 7, not right's 1).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_rhs_arr",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_rhs_arr: %v", err)
+		}
+		rhsArrCol, err := mgr.OpenCollection("ar_bson_rhs_arr")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_rhs_arr: %v", err)
+		}
+		rhsArrRaw, err := bson.Marshal(bson.D{{Key: "arr", Value: bson.A{int64(1)}}})
+		if err != nil {
+			t.Fatalf("marshal rhsArrRaw: %v", err)
+		}
+		if _, err := rhsArrCol.Insert([]byte("a1"), rhsArrRaw); err != nil {
+			t.Fatalf("insert a1: %v", err)
+		}
+		var derivedDocArr0 int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.arr[0]') FROM (SELECT CAST('{"arr":[7]}' AS JSONB) AS _doc) AS l CROSS JOIN ar_bson_rhs_arr AS r`).Scan(&derivedDocArr0); err != nil {
+			t.Fatalf("derived _doc CROSS JOIN BSON: %v", err)
+		}
+		if derivedDocArr0 != 7 {
+			t.Fatalf("derived _doc CROSS JOIN BSON = %d, want 7", derivedDocArr0)
+		}
 	})
 }

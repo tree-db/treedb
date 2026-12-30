@@ -444,7 +444,10 @@ func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) 
 			},
 		)
 	}()
-	if panics.Load() > 0 && recovered != "single warm runner panic" {
+	if panics.Load() != 1 {
+		t.Fatalf("expected runner to execute once and panic, got calls=%d recovered=%v", panics.Load(), recovered)
+	}
+	if recovered != "single warm runner panic" {
 		t.Fatalf("unexpected panic: %v", recovered)
 	}
 	after := isoBudget.Stats()
@@ -552,7 +555,10 @@ func TestPrepareNativeMultiPrimary_TwoColLargeRunnerPanicZeroBudgetLeak(t *testi
 			},
 		)
 	}()
-	if calls.Load() >= 2 && recovered != "second collection runner panic" {
+	if calls.Load() != 2 {
+		t.Fatalf("expected runner to execute twice (panic on col 1), got calls=%d recovered=%v", calls.Load(), recovered)
+	}
+	if recovered != "second collection runner panic" {
 		t.Fatalf("unexpected panic: %v (calls=%d)", recovered, calls.Load())
 	}
 

@@ -15350,6 +15350,9 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		if err := cowOwner.bindAcceptedPrefix(provider); err != nil {
 			return nil, err
 		}
+		// Admit the optional wave worker pool strictly after required startup
+		// allocations and mandatory accepted-prefix binding have succeeded.
+		cowOwner.waveWorkers = newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, cowOwner.budget)
 	}
 	var (
 		indexer        *memtable.HashSortedIndexer
@@ -46596,6 +46599,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
+			}
+			if pressure && b.db.cow.waveWorkers.ReleaseIdle() {
+				rollover, pressure, pressureRollover, err = b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
+				if pressureRollover {
+					pressureRolloverUsed = true
+				}
 			}
 			if pressure {
 				statsNow := b.db.cow.budget.Stats()

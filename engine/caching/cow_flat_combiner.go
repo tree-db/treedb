@@ -2408,6 +2408,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	var cutErr error
 	combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &scratch.combinedCutStorage)
+	if errors.Is(cutErr, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+		combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &scratch.combinedCutStorage)
+	}
 	if cutErr != nil {
 		cancelNewlyReserved()
 		failPreLSNFallback()

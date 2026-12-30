@@ -794,10 +794,6 @@ func newCOWCacheMode(provider backendSnapshotProvider, shards int, limits memtab
 		return nil, err
 	}
 	cut.buildDomains()
-	// Admit the optional wave worker pool only after all required startup
-	// allocations and metadata producer activation have succeeded so it can
-	// never starve startup capacity or leak on startup failure.
-	c.waveWorkers = newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, budget)
 	c.activeCuts.Store(1)
 	c.cut = cut
 	c.liveCut.Store(cut)
@@ -1205,6 +1201,9 @@ func (c *cowCache) prepareNativeOnlyInto(native *cowNativeOwner, dst *cowPrepare
 	shards := len(c.writers)
 	bytes := cowWriteCutCharge(shards) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPreparedCut{})))
 	leaseVal, err := c.budget.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+		leaseVal, err = c.budget.AcquireExternalValue(bytes)
+	}
 	if err != nil {
 		return nil, err
 	}

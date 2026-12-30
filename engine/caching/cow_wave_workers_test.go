@@ -759,7 +759,6 @@ func TestCOWBatchStandaloneWriteReclaimsIdleWaveWorkersOnCapacity(t *testing.T) 
 
 	var attempts atomic.Int64
 	var leasesOnAttempt1 atomic.Int64
-	var leasesOnRetry atomic.Int64
 	plan := &w28ParallelCombinablePlan{
 		cache:        cache.cow,
 		incarnations: []uint64{1},
@@ -770,27 +769,40 @@ func TestCOWBatchStandaloneWriteReclaimsIdleWaveWorkersOnCapacity(t *testing.T) 
 		attempts:         &attempts,
 		budget:           cache.cow.budget,
 		leasesOnAttempt1: &leasesOnAttempt1,
-		leasesOnRetry:    &leasesOnRetry,
 	}
 	pub := &backenddb.NativePreparedPublication{
 		Basis:         tx.State(),
 		StartSequence: tx.LogicalSequence(),
 		Reprepare:     reclaimPlan,
 	}
-	res, err := tx.CommitNative(pub, w10_5_NativeIntent(t, backend, "reclaim-standalone"), false)
-	if err != nil || !res.LogicalInstalled {
-		t.Fatalf("standalone CommitNative failed after idle worker reclaim: res=%+v err=%v", res, err)
+	if _, err := tx.CommitNative(pub, w10_5_NativeIntent(t, backend, "reclaim-standalone"), false); err == nil {
+		t.Fatal("expected ErrCOWCapacity from one-shot plan")
 	}
-	if attempts.Load() != 2 {
-		t.Fatalf("expected 2 PrepareNativePublication attempts (1st ErrCOWCapacity, 2nd after ReleaseIdle), got %d", attempts.Load())
-	}
-	if leasesOnRetry.Load() != leasesOnAttempt1.Load()-1 {
-		t.Fatalf("expected ExternalLeases to drop by 1 after ReleaseIdle before retry: attempt1=%d onRetry=%d", leasesOnAttempt1.Load(), leasesOnRetry.Load())
+	if attempts.Load() != 1 {
+		t.Fatalf("one-shot PrepareNativePublication must NOT be retried: attempts=%d, want 1", attempts.Load())
 	}
 	if cache.cow.waveWorkers.spawnedCount() != 0 {
-		t.Fatalf("expected idle workers reclaimed during standalone write, got %d", cache.cow.waveWorkers.spawnedCount())
+		t.Fatalf("expected idle workers reclaimed on ErrCOWCapacity, got %d", cache.cow.waveWorkers.spawnedCount())
 	}
-	_ = beforeLeases
+	if got := cache.cow.budget.Stats().ExternalLeases; got >= int(beforeLeases) {
+		t.Fatalf("expected ExternalLeases to drop after idle worker reclaim: before=%d after=%d", beforeLeases, got)
+	}
+
+	// A fresh standalone CommitNative succeeds immediately with freed headroom.
+	tx2, err := backend.BeginNativeConditionalTxn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx2.Close()
+	pub2 := &backenddb.NativePreparedPublication{
+		Basis:         tx2.State(),
+		StartSequence: tx2.LogicalSequence(),
+		Reprepare:     plan,
+	}
+	res, err := tx2.CommitNative(pub2, w10_5_NativeIntent(t, backend, "reclaim-standalone-2"), false)
+	if err != nil || !res.LogicalInstalled {
+		t.Fatalf("fresh standalone CommitNative failed after idle worker reclaim: res=%+v err=%v", res, err)
+	}
 }
 
 type cowBatchReclaimTestPlan struct {
@@ -798,7 +810,6 @@ type cowBatchReclaimTestPlan struct {
 	attempts         *atomic.Int64
 	budget           *memtable.COWBudget
 	leasesOnAttempt1 *atomic.Int64
-	leasesOnRetry    *atomic.Int64
 }
 
 func (p *cowBatchReclaimTestPlan) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
@@ -806,6 +817,5 @@ func (p *cowBatchReclaimTestPlan) PrepareNativePublication(latest backenddb.Nati
 		p.leasesOnAttempt1.Store(int64(p.budget.Stats().ExternalLeases))
 		return backenddb.NativeFinalizedPublication{}, memtable.ErrCOWCapacity
 	}
-	p.leasesOnRetry.Store(int64(p.budget.Stats().ExternalLeases))
 	return p.inner.PrepareNativePublication(latest, exact)
 }

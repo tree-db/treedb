@@ -219,6 +219,94 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 	return &collectionQueryReadyGenerationLease{collection: c, entry: entry, prepared: prepared}, nil
 }
 
+// openCollectionQueryReadyGenerationForIdentityWithPolicy opens files using a
+// caller-captured bound cipher policy and stamp. If the live handle cipher
+// stamp still matches policyStamp, it publishes/reuses c.queryReadyGenerationEntry
+// atomically under queryReadyGenerationMu -> explicitColumnAssetCiphersMu.RLock;
+// if the live stamp has moved on, it opens in an uncached temporary entry so it
+// validates the built files under policyStamp without evicting a newer cache entry.
+func (c *Collection) openCollectionQueryReadyGenerationForIdentityWithPolicy(
+	identity ColumnStoreCacheIdentity,
+	files typedcolumn.QueryReadyGenerationOpenFiles,
+	openCipher *crypto.FrameCipher,
+	openCipherBound bool,
+	policyStamp columnAssetCipherStamp,
+) (*collectionQueryReadyGenerationLease, error) {
+	key, ok := collectionQueryReadyGenerationOpenKey(identity)
+	if !ok {
+		return nil, &typedcolumn.QueryReadyGenerationOpenError{State: typedcolumn.QueryReadyOpenAbsentRebuildable, Err: errors.New("collections: incomplete query-ready column-store identity")}
+	}
+	if files.Key != key {
+		return nil, &typedcolumn.QueryReadyGenerationOpenError{State: typedcolumn.QueryReadyOpenUnsupportedOrStale, Err: errors.New("collections: query-ready file set does not match current column-store identity")}
+	}
+
+	files.DecryptFileRange = queryReadyDecryptFileRangeFunc(openCipher, openCipherBound)
+
+	var closeOld *typedcolumn.QueryReadyGenerationOpenCache
+	var entry *collectionQueryReadyGenerationCacheEntry
+	published := false
+	c.queryReadyGenerationMu.Lock()
+	explicitColumnAssetCiphersMu.RLock()
+	liveStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	if liveStamp == policyStamp {
+		existing := c.queryReadyGenerationEntry
+		if existing != nil && existing.identity == identity && existing.cipherStamp == policyStamp && collectionQueryReadyGenerationFileSelectionEqual(existing.files, files) {
+			entry = existing
+			c.queryReadyGenerationHits++
+		} else {
+			if existing != nil {
+				existing.stale = true
+				if existing.refs == 0 {
+					closeOld = existing.cache
+				}
+				c.queryReadyGenerationInvalidations++
+			}
+			entry = &collectionQueryReadyGenerationCacheEntry{
+				identity:    identity,
+				files:       cloneCollectionQueryReadyGenerationOpenFiles(files),
+				cipherStamp: policyStamp,
+				cache:       typedcolumn.NewQueryReadyGenerationOpenCache(key),
+			}
+			c.queryReadyGenerationEntry = entry
+			c.queryReadyGenerationBuilds++
+		}
+		entry.refs++
+		published = true
+	} else {
+		// Policy changed while building: keep existing cache entry intact and
+		// validate using an uncached stale entry that closes on lease release.
+		entry = &collectionQueryReadyGenerationCacheEntry{
+			identity:    identity,
+			files:       cloneCollectionQueryReadyGenerationOpenFiles(files),
+			cipherStamp: policyStamp,
+			cache:       typedcolumn.NewQueryReadyGenerationOpenCache(key),
+			refs:        1,
+			stale:       true,
+		}
+	}
+	explicitColumnAssetCiphersMu.RUnlock()
+	c.queryReadyGenerationMu.Unlock()
+	if closeOld != nil {
+		_ = closeOld.Close()
+	}
+
+	prepared, err := entry.cache.Open(files)
+	if err != nil {
+		return nil, errors.Join(err, c.releaseCollectionQueryReadyGenerationLease(entry))
+	}
+	if published && c.manager != nil && !c.manager.registerCollectionHandleIfOpen(c) {
+		c.queryReadyGenerationMu.Lock()
+		if c.queryReadyGenerationEntry == entry {
+			c.queryReadyGenerationEntry = nil
+			entry.stale = true
+			c.queryReadyGenerationInvalidations++
+		}
+		c.queryReadyGenerationMu.Unlock()
+		return nil, errors.Join(backenddb.ErrClosed, c.releaseCollectionQueryReadyGenerationLease(entry))
+	}
+	return &collectionQueryReadyGenerationLease{collection: c, entry: entry, prepared: prepared}, nil
+}
+
 func parseColumnAssetSegmentFileIDFromPath(path string) (uint32, error) {
 	base := filepath.Base(path)
 	if !strings.HasPrefix(base, columnAssetSegmentFilePrefix) || !strings.HasSuffix(base, columnAssetSegmentFileSuffix) {

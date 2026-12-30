@@ -148,9 +148,10 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 	}
 
 	for {
-		curKey := qrPreparedCacheKey{
-			token:       curTok,
-			cipherStamp: h.col.ColumnAssetCipherPolicyStamp(),
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 		}
 		var staleClose *collections.QueryReadyColumnPreparedGeneration
 		h.qrMu.Lock()
@@ -158,10 +159,23 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			h.qrMu.Unlock()
 			return nil, nil, collections.ErrColumnQueryPlanUnsupported
 		}
+		// Sample the live handle cipher policy stamp under qrMu so lookup,
+		// stale-entry retirement, and per-key inflight registration observe a
+		// consistent stamp (explicitColumnAssetCiphersMu is a leaf lock).
+		curKey := qrPreparedCacheKey{
+			token:       curTok,
+			cipherStamp: h.col.ColumnAssetCipherPolicyStamp(),
+		}
 		if h.qrEntry != nil && h.qrEntry.key == curKey {
 			entry := h.qrEntry
 			entry.refs++
 			h.qrMu.Unlock()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					h.releaseQueryReadyPreparedEntry(entry)
+					return nil, nil, err
+				}
+			}
 			if h.owner != nil {
 				h.owner.qrGenHits.Add(1)
 			}
@@ -174,8 +188,7 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			}
 			h.qrEntry = nil
 		}
-		if h.qrBuild != nil && h.qrBuild.key == curKey {
-			wait := h.qrBuild
+		if wait := h.qrInflight[curKey]; wait != nil {
 			h.qrMu.Unlock()
 			if staleClose != nil {
 				_ = staleClose.Close()
@@ -198,7 +211,11 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			key:  curKey,
 			done: make(chan struct{}),
 		}
-		h.qrBuild = build
+		if h.qrInflight == nil {
+			h.qrInflight = make(map[qrPreparedCacheKey]*qrInflightBuild)
+		}
+		h.qrInflight[curKey] = build
+		prepareFn := h.qrPrepareHook
 		h.qrMu.Unlock()
 		if staleClose != nil {
 			_ = staleClose.Close()
@@ -212,12 +229,19 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 		if ctx != nil {
 			buildCtx = context.WithoutCancel(ctx)
 		}
-		built, buildErr := h.col.PrepareQueryReadyColumnGeneration(buildCtx, prepOpts)
+		var (
+			built    *collections.QueryReadyColumnPreparedGeneration
+			buildErr error
+		)
+		if prepareFn != nil {
+			built, buildErr = prepareFn(buildCtx, prepOpts)
+		} else {
+			built, buildErr = h.col.PrepareQueryReadyColumnGeneration(buildCtx, prepOpts)
+		}
 
-		postStamp := h.col.ColumnAssetCipherPolicyStamp()
 		h.qrMu.Lock()
-		if h.qrBuild == build {
-			h.qrBuild = nil
+		if h.qrInflight[curKey] == build {
+			delete(h.qrInflight, curKey)
 		}
 		if buildErr != nil {
 			build.err = buildErr
@@ -232,11 +256,33 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			_ = built.Close()
 			return nil, nil, collections.ErrColumnQueryPlanUnsupported
 		}
-		if postStamp != curKey.cipherStamp {
+		// Atomically verify under qrMu that the build executed under
+		// curKey.cipherStamp AND that the live handle policy stamp still
+		// matches curKey.cipherStamp before publishing.
+		liveStamp := h.col.ColumnAssetCipherPolicyStamp()
+		builtStamp := built.CipherPolicyStamp()
+		if builtStamp != curKey.cipherStamp || liveStamp != curKey.cipherStamp {
 			close(build.done)
 			h.qrMu.Unlock()
 			_ = built.Close()
 			continue
+		}
+		if h.qrEntry != nil && h.qrEntry.key == curKey {
+			entry := h.qrEntry
+			entry.refs++
+			close(build.done)
+			h.qrMu.Unlock()
+			_ = built.Close()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					h.releaseQueryReadyPreparedEntry(entry)
+					return nil, nil, err
+				}
+			}
+			if h.owner != nil {
+				h.owner.qrGenHits.Add(1)
+			}
+			return entry.prepared, func() { h.releaseQueryReadyPreparedEntry(entry) }, nil
 		}
 		var old *collections.QueryReadyColumnPreparedGeneration
 		if h.qrEntry != nil {
@@ -258,6 +304,12 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 		}
 		if h.owner != nil {
 			h.owner.qrGenMisses.Add(1)
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				h.releaseQueryReadyPreparedEntry(entry)
+				return nil, nil, err
+			}
 		}
 		return built, func() { h.releaseQueryReadyPreparedEntry(entry) }, nil
 	}

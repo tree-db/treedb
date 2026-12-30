@@ -96,10 +96,11 @@ type QueryReadyColumnPreparationStats struct {
 // Close returns ErrQueryReadyColumnGenerationBusy without changing ownership
 // while runners are active, so the owner may retry after they close.
 type QueryReadyColumnPreparedGeneration struct {
-	files    QueryReadyColumnGenerationFiles
-	stats    QueryReadyColumnPreparationStats
-	identity ColumnStoreCacheIdentity
-	lifetime *queryReadyColumnPreparedLifetime
+	files       QueryReadyColumnGenerationFiles
+	stats       QueryReadyColumnPreparationStats
+	identity    ColumnStoreCacheIdentity
+	cipherStamp ColumnAssetCipherPolicyStamp
+	lifetime    *queryReadyColumnPreparedLifetime
 }
 
 // ErrQueryReadyColumnGenerationBusy reports an attempted owner Close while a
@@ -131,6 +132,15 @@ func (p *QueryReadyColumnPreparedGeneration) SnapshotIdentity() ColumnStoreCache
 		return ColumnStoreCacheIdentity{}
 	}
 	return p.identity
+}
+
+// CipherPolicyStamp returns the handle-scoped cipher policy stamp under which
+// this prepared generation's source reads, writes, and initial open executed.
+func (p *QueryReadyColumnPreparedGeneration) CipherPolicyStamp() ColumnAssetCipherPolicyStamp {
+	if p == nil {
+		return ColumnAssetCipherPolicyStamp{}
+	}
+	return p.cipherStamp
 }
 
 // Close releases the owner lease and is idempotent after successful cleanup.
@@ -341,7 +351,11 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
 		}
 	}
-	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity, refs, options, preparationBudget, autoWorkers)
+	// Capture one consistent handle cipher policy (read cipher, write cipher,
+	// and stamp) at the start of preparation and carry it through source reads,
+	// output writes, and initial open.
+	readCipher, writeCipher, cipherBound, policyStamp := resolveHandleColumnAssetPolicyWithStamp(c.db)
+	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, readCipher, writeCipher, cipherBound, key.Identity, refs, options, preparationBudget, autoWorkers)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +390,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	stats.BuildTime, stats.AssetPreparationTime = build.BaseBuildTime, build.AssetPreparationTime
 	stats.ManagerRegistrationTime, stats.PublicationHandoffTime = build.ManagerRegistrationTime, build.HandoffTime
 	openStarted := time.Now()
-	openLease, err := c.openCollectionQueryReadyGenerationForIdentity(identity, selectedFiles)
+	openLease, err := c.openCollectionQueryReadyGenerationForIdentityWithPolicy(identity, selectedFiles, readCipher, cipherBound, policyStamp)
 	stats.GenerationOpenTime = time.Since(openStarted)
 	if err != nil {
 		return nil, err
@@ -397,7 +411,13 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	}
 	files.lifetime = lifetime
 	cleanup = false
-	return &QueryReadyColumnPreparedGeneration{files: files, stats: stats, identity: identity, lifetime: lifetime}, nil
+	return &QueryReadyColumnPreparedGeneration{
+		files:       files,
+		stats:       stats,
+		identity:    identity,
+		cipherStamp: ColumnAssetCipherPolicyStamp{stamp: policyStamp},
+		lifetime:    lifetime,
+	}, nil
 }
 
 func queryReadyPassOneWorkerCount(maxWorkers, sourceParts int) int {
@@ -415,7 +435,8 @@ func (c *Collection) prepareQueryReadyBaseAssetFromRefsWithAutoRetry(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
-	cipher *crypto.FrameCipher,
+	readCipher *crypto.FrameCipher,
+	writeCipher *crypto.FrameCipher,
 	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
@@ -423,13 +444,13 @@ func (c *Collection) prepareQueryReadyBaseAssetFromRefsWithAutoRetry(
 	preparationBudget int64,
 	autoWorkers bool,
 ) (*queryReadyPreparedGeneration, QueryReadyColumnPreparationStats, []int64, error) {
-	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, cipher, cipherBound, baseIdentity, refs, options, preparationBudget)
+	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, readCipher, writeCipher, cipherBound, baseIdentity, refs, options, preparationBudget)
 	var boundErr *QueryReadyColumnPreparationBoundError
 	if err != nil && autoWorkers && options.MaxWorkers > 1 && errors.As(err, &boundErr) {
 		retryOpts := options
 		retryOpts.MaxWorkers = 1
 		if retryCoordinator, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
-			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, cipher, cipherBound, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
+			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, readCipher, writeCipher, cipherBound, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
 		}
 	}
 	return prepared, stats, primaryBases, err
@@ -440,6 +461,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
 	cipher *crypto.FrameCipher,
+	writeCipher *crypto.FrameCipher,
 	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
@@ -637,8 +659,8 @@ func prepareQueryReadyBaseAssetFromRefs(
 	if err != nil {
 		return nil, stats, nil, err
 	}
-	writeCipher, writeCipherBound := cipher, cipherBound
-	if coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
+	writeCipherBound := cipherBound
+	if !cipherBound && coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
 		writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(coordinator.collection.db)
 	}
 	if writeCipher != nil {

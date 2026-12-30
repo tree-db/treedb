@@ -135,10 +135,11 @@ type cachedCollectionHandle struct {
 	ordFilterClock uint64
 	ordFilters     map[cachedVectorOrdinalFilterKey]*cachedVectorOrdinalFilterEntry
 
-	qrMu       sync.Mutex
-	qrEntry    *qrPreparedEntry
-	qrRetiring bool
-	qrBuild    *qrInflightBuild
+	qrMu          sync.Mutex
+	qrEntry       *qrPreparedEntry
+	qrRetiring    bool
+	qrInflight    map[qrPreparedCacheKey]*qrInflightBuild
+	qrPrepareHook func(context.Context, collections.QueryReadyColumnPreparationOptions) (*collections.QueryReadyColumnPreparedGeneration, error)
 }
 
 // VectorOrdinalFilterCacheStats returns cumulative PreparedVectorOrdinalFilter

@@ -271,11 +271,30 @@ func resolveHandleColumnAssetWriteCipher(db *backenddb.DB) (cipher *crypto.Frame
 	return resolveHandleColumnAssetWriteCipherFromIdentity(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
 }
 
+// resolveHandleColumnAssetPolicyWithStamp atomically resolves both the read
+// and write cipher policies together with the authoritative cipher stamp under
+// a single explicitColumnAssetCiphersMu.RLock() acquisition.
+func resolveHandleColumnAssetPolicyWithStamp(db *backenddb.DB) (readCipher, writeCipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
+	if db == nil {
+		return nil, nil, true, columnAssetCipherStamp{}
+	}
+	explicitColumnAssetCiphersMu.RLock()
+	defer explicitColumnAssetCiphersMu.RUnlock()
+	readCipher, bound, stamp = resolveHandleColumnAssetCipherWithStampLocked(db)
+	writeCipher = resolveHandleColumnAssetWriteCipherFromIdentityLocked(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+	return readCipher, writeCipher, bound, stamp
+}
+
 func resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
+	explicitColumnAssetCiphersMu.RLock()
+	defer explicitColumnAssetCiphersMu.RUnlock()
+	return resolveHandleColumnAssetWriteCipherFromIdentityLocked(frameCipher, assetRoot, dbDir), true
+}
+
+func resolveHandleColumnAssetWriteCipherFromIdentityLocked(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) *crypto.FrameCipher {
 	var ciphers []*crypto.FrameCipher
 	var seen [3]string
 	seenN := 0
-	explicitColumnAssetCiphersMu.RLock()
 	appendDir := func(dir string) {
 		if dir == "" {
 			return
@@ -303,14 +322,13 @@ func resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher *crypto.FrameCi
 		}
 	}
 	appendDir(dbDir)
-	explicitColumnAssetCiphersMu.RUnlock()
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
 	}
 	if len(ciphers) == 0 {
-		return nil, true
+		return nil
 	}
-	return crypto.NewCombinedFrameCipher(ciphers...), true
+	return crypto.NewCombinedFrameCipher(ciphers...)
 }
 
 func handleColumnAssetWriteCipher(db *backenddb.DB) *crypto.FrameCipher {

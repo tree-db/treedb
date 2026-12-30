@@ -321,9 +321,14 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 
 	// Recheck the scan view's cipher stamp against the live handle policy
 	// under state.mu -> explicitColumnAssetCiphersMu.RLock before building so
-	// a delayed stale scan view never builds or replaces a newer cached entry.
+	// a delayed stale scan view never builds or replaces a newer cached entry,
+	// and capture the matching write cipher from the exact same policy snapshot.
 	explicitColumnAssetCiphersMu.RLock()
 	curStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	var writeCipher *crypto.FrameCipher
+	if view.cipherStamp == curStamp && c.db != nil {
+		writeCipher = resolveHandleColumnAssetWriteCipherFromIdentityLocked(c.db.FrameCipher(), c.db.ColumnAssetRootDir(), c.db.Dir())
+	}
 	explicitColumnAssetCiphersMu.RUnlock()
 	if view.cipherStamp != curStamp {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, errQueryReadyAutoCipherStampChanged
@@ -455,7 +460,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 				return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation requires insert-only base parts when mutation count is zero", ErrColumnQueryPlanUnsupported)
 			}
 		}
-		prepared, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, key.Identity, refs, opts, preparationBudget, autoWorkers)
+		prepared, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, writeCipher, view.cipherBound, key.Identity, refs, opts, preparationBudget, autoWorkers)
 		if err != nil {
 			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
@@ -498,7 +503,7 @@ func (c *Collection) ensureQueryReadyColumnGenerationOnce(
 	}
 	baseGen := baseRefs[len(baseRefs)-1].Ref.Generation
 	baseIdentity := typedcolumn.QueryReadyBaseIdentity{Generation: baseGen, SchemaHash: key.Identity.SchemaHash}
-	preparedBase, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, view.cipherBound, baseIdentity, baseRefs, opts, preparationBudget, autoWorkers)
+	preparedBase, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, view.cipher, writeCipher, view.cipherBound, baseIdentity, baseRefs, opts, preparationBudget, autoWorkers)
 	if err != nil {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}

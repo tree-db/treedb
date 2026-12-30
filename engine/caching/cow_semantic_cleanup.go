@@ -3,9 +3,12 @@ package caching
 import (
 	"context"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
+
+const semanticCleanupDrainBatch = 32
 
 // Queue metadata is part of the original admitted cowCache control. Only the
 // dedicated semanticCleanupLoop consumes it. The same latch serializes enqueue,
@@ -137,20 +140,74 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 		}
 	}()
 	c.semanticMu.Lock()
-	record := c.semanticHead
-	if record == nil {
-		c.semanticWakePending.Store(false)
+	// Yield when another goroutine (e.g., writer-assist on ErrCOWCapacity)
+	// currently owns the serialized cleanup drain. Nested same-goroutine calls
+	// pass workerGID == 0 and must still enter guard to fail closed.
+	if workerGID != 0 && c.semanticRunning {
 		c.semanticMu.Unlock()
 		return
 	}
-	c.semanticHead = record.Next
+	if c.semanticHead == nil {
+		if !c.semanticRunning {
+			c.semanticWakePending.Store(false)
+		}
+		c.semanticMu.Unlock()
+		return
+	}
+	claimedRunning := !c.semanticRunning
+	if claimedRunning {
+		c.semanticRunning = true
+	}
+	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
+	c.semanticMu.Unlock()
+	for {
+		var completed uint64
+		completed, _, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
+		c.semanticMu.Lock()
+		c.semanticCompleted += completed
+		if c.semanticHead == nil {
+			if claimedRunning {
+				c.semanticRunning = false
+			}
+			c.semanticWakePending.Store(false)
+			if c.semanticWaiters > 0 {
+				c.semanticCond.Broadcast()
+			}
+			c.semanticMu.Unlock()
+			return
+		}
+		if c.semanticWaiters > 0 {
+			c.semanticCond.Broadcast()
+		}
+		head = popSemanticBatchLocked(c, semanticCleanupDrainBatch)
+		c.semanticMu.Unlock()
+	}
+}
+
+// popSemanticBatchLocked splits up to max records off the intrusive semantic
+// cleanup FIFO under c.semanticMu without allocating or copying into a slice.
+func popSemanticBatchLocked(c *cowCache, max int) *rootpublication.SemanticCleanup {
+	head := c.semanticHead
+	if head == nil || max <= 0 {
+		return nil
+	}
+	tail := head
+	for i := 1; i < max && tail.Next != nil; i++ {
+		tail = tail.Next
+	}
+	c.semanticHead = tail.Next
 	if c.semanticHead == nil {
 		c.semanticTail = nil
 	}
-	record.Next = nil
-	c.semanticRunning = true
-	c.semanticMu.Unlock()
-	for {
+	tail.Next = nil
+	return head
+}
+
+func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (completed, succeeded uint64, enteredOut bool) {
+	c := db.cow
+	for record := head; record != nil; {
+		next := record.Next
+		record.Next = nil
 		// Guard actual destruction AND the synchronous NotifyError callback. Close
 		// from this caller must refuse before public/cache waits on this worker.
 		var completion rootpublication.SemanticCleanupCompletion
@@ -194,30 +251,85 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 			record.Next = c.semanticFailed
 			c.semanticFailed = record
 			c.semanticMu.Unlock()
+		} else {
+			succeeded++
 		}
 		// The record can be embedded in the refunded EngineVersion. No record
 		// or Work access may follow completion of the independent receipt.
 		record = nil
 		completion.Complete()
-		c.semanticMu.Lock()
-		c.semanticCompleted++
-		if c.semanticWaiters > 0 {
-			c.semanticCond.Broadcast()
-		}
-		record = c.semanticHead
-		if record == nil {
-			c.semanticRunning = false
-			c.semanticWakePending.Store(false)
-			c.semanticMu.Unlock()
-			return
-		}
-		c.semanticHead = record.Next
-		if c.semanticHead == nil {
-			c.semanticTail = nil
-		}
-		record.Next = nil
-		c.semanticMu.Unlock()
+		completed++
+		record = next
 	}
+	return completed, succeeded, entered
+}
+
+// assistSemanticCleanupOnCapacity performs at most one bounded synchronous
+// drain batch (or waits for one active drain batch to advance) when a writer
+// observes ErrCOWCapacity and retired semantic cleanup records are queued.
+// Callers must NOT hold writerMu, writeMu, or semanticMu. Returns true only
+// when queued semantic cleanup work reclaimed capacity (or an active worker
+// advanced while waiting).
+func (db *DB) assistSemanticCleanupOnCapacity() bool {
+	if db == nil || db.cow == nil {
+		return false
+	}
+	c := db.cow
+	// Never reenter cleanup from inside a cleanup/Finish callback.
+	if err := db.ownedCloseGuard.CheckClose(); err != nil {
+		return false
+	}
+	guard := db.ownedCloseGuard
+	c.semanticMu.Lock()
+	if c.semanticFailed != nil || c.semanticStopped || c.semanticHead == nil {
+		c.semanticMu.Unlock()
+		return false
+	}
+	if c.semanticRunning {
+		if c.flushWake == nil {
+			c.semanticMu.Unlock()
+			return false
+		}
+		startCompleted := c.semanticCompleted
+		c.semanticWaiters++
+		wakeSemanticCleanup(c.flushWake)
+		for c.semanticRunning && c.semanticCompleted == startCompleted && !c.semanticStopped && c.semanticFailed == nil {
+			c.semanticCond.Wait()
+		}
+		c.semanticWaiters--
+		progressed := c.semanticCompleted > startCompleted && c.semanticFailed == nil
+		c.semanticMu.Unlock()
+		return progressed
+	}
+	c.semanticRunning = true
+	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
+	c.semanticMu.Unlock()
+
+	entered := false
+	defer func() {
+		if entered {
+			guard.LeaveCleanup()
+		}
+	}()
+	var completed, succeeded uint64
+	completed, succeeded, entered = db.finishSemanticCleanupBatch(guard, 0, entered, head)
+
+	c.semanticMu.Lock()
+	c.semanticCompleted += completed
+	c.semanticRunning = false
+	needWake := c.semanticHead != nil || c.readClosed.Load()
+	if !needWake {
+		c.semanticWakePending.Store(false)
+	}
+	wake := c.flushWake
+	if c.semanticWaiters > 0 {
+		c.semanticCond.Broadcast()
+	}
+	c.semanticMu.Unlock()
+	if needWake && wake != nil {
+		wakeSemanticCleanup(wake)
+	}
+	return succeeded > 0
 }
 
 // Join only work already transferred after the producer's checkpoint. The

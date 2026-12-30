@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -487,7 +488,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		return err
 	}
 	c := b.db.cow
-	lease, err := c.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
+	lease, err := b.db.acquireExternalValueWithSemanticAssist(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
 	if err != nil {
 		return err
 	}
@@ -553,6 +554,47 @@ func (b *Batch) releaseNativePublication() error {
 	owner.releaseAfterComplete()
 	owner = nil
 	return closeErr
+}
+
+// acquireExternalValueWithSemanticAssist retries a single bounded semantic
+// cleanup drain when ErrCOWCapacity is observed with retired cleanup records
+// queued. Callers must NOT hold writerMu, writeMu, or semanticMu.
+func (db *DB) acquireExternalValueWithSemanticAssist(charge uint64) (memtable.COWExternalLease, error) {
+	lease, err := db.cow.budget.AcquireExternalValue(charge)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.assistSemanticCleanupOnCapacity() {
+		lease, err = db.cow.budget.AcquireExternalValue(charge)
+	}
+	return lease, err
+}
+
+func (db *DB) admitNativeBytesWithSemanticAssist(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
+	receipt, err := db.cow.budget.AdmitNativeBytes(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.assistSemanticCleanupOnCapacity() {
+		receipt, err = db.cow.budget.AdmitNativeBytes(bytes)
+	}
+	return receipt, err
+}
+
+// releaseInstalledStandaloneOpening detaches and releases the standalone
+// transaction's opening snapshot cut (and any lingering native publication
+// owner) strictly after logical cut installation has succeeded and MVCC
+// BeforeDurableWait callbacks have returned, so physical WAL fdatasync waits
+// and exact-seal waits do not pin superseded semanticRootSet cuts.
+// Callers MUST invoke this only when b.COWReceipt().LogicalInstalled is true.
+func (b *Batch) releaseInstalledStandaloneOpening() error {
+	if b == nil || b.cowState == nil {
+		return nil
+	}
+	var err error
+	if b.cowState.native != nil {
+		err = b.releaseNativePublication()
+	}
+	if txn := b.cowState.txn; txn != nil && txn.snap != nil && (txn.cow == nil || txn.cow.iterators == nil) {
+		snap := txn.snap
+		txn.snap = nil
+		err = joinCOWCleanupError(err, snap.Close())
+	}
+	return err
 }
 
 // parkAssignedNative transfers the SAME original adapter to its prebound FIFO
@@ -753,7 +795,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			}
 		}()
 		if sync {
-			lease, admissionErr := db.cow.budget.AdmitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
+			lease, admissionErr := db.admitNativeBytesWithSemanticAssist(backenddb.NativeSealReceiptAllocationBytes())
 			if admissionErr != nil {
 				return result, admissionErr
 			}
@@ -782,10 +824,15 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		receipt := b.COWReceipt()
 		result.LogicalInstalled, result.LogicalSequence = receipt.LogicalInstalled, receipt.LogicalSeq
 		result.OnlyPointConflict = receipt.OnlyPointConflict
+		var openingReleaseErr error
+		if receipt.LogicalInstalled {
+			openingReleaseErr = b.releaseInstalledStandaloneOpening()
+		}
 		if err == nil && sealed != nil {
 			result.Seal = sealed.Receipt()
 			err = result.Seal.Wait(context.Background())
 		}
+		err = joinCOWCleanupError(err, openingReleaseErr)
 		return result, err
 	}
 	if !db.externalCommandWAL {
@@ -832,7 +879,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if bridge != nil {
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
-	completionLease, completionErr := db.cow.budget.AcquireExternalValue(charge)
+	completionLease, completionErr := db.acquireExternalValueWithSemanticAssist(charge)
 	if completionErr != nil {
 		return result, completionErr
 	}
@@ -897,6 +944,10 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		native.BeforeDurableWait = nil
 		fn()
 	}
+	var openingReleaseErr error
+	if b.COWReceipt().LogicalInstalled {
+		openingReleaseErr = b.releaseInstalledStandaloneOpening()
+	}
 	if r.completion != nil {
 		r.result, err = r.completion.CompleteNativeCommandWAL(err)
 		r.completion = nil
@@ -918,6 +969,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			err = result.Seal.Wait(context.Background())
 		}
 	}
+	err = joinCOWCleanupError(err, openingReleaseErr)
 	return result, err
 }
 

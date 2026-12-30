@@ -713,7 +713,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := verifyDBDirMatches(d, localDir); err != nil {
 			return nil, err
 		}
-		if err := d.CheckpointContext(ctx); err != nil {
+		if err := checkpointLiveDB(ctx, d); err != nil {
 			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
 		}
 	}

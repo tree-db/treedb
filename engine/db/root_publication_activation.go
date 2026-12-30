@@ -233,25 +233,12 @@ func (db *DB) loadRootPublicationRuntimeV1() (*rootPublicationRuntimeV1, *rootpu
 }
 
 func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
-	return db.acquireRootPublicationBuilderForRuntimeContextV1(context.Background())
-}
-
-func (db *DB) acquireRootPublicationBuilderForRuntimeContextV1(ctx context.Context) (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
 	runtime, coordinator := db.loadRootPublicationRuntimeV1()
 	if runtime == nil || coordinator == nil {
 		return runtime, nil, nil
 	}
-	builder, err := coordinator.AcquireBuilder(ctx)
+	builder, err := coordinator.AcquireBuilder(context.Background())
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, nil, err
-		}
 		return nil, nil, fmt.Errorf("acquire root-publication builder: %w", publicRootPublicationErrorV1(err))
 	}
 	return runtime, builder, nil
@@ -260,25 +247,17 @@ func (db *DB) acquireRootPublicationBuilderForRuntimeContextV1(ctx context.Conte
 // acquireCommandWALPublicationBuilderV1 returns with writeMu held and the
 // builder bound to the runtime that is still live under that lock.
 func (db *DB) acquireCommandWALPublicationBuilderV1() (*rootpublication.BuilderToken, error) {
-	return db.acquireCommandWALPublicationBuilderContextV1(context.Background())
-}
-
-func (db *DB) acquireCommandWALPublicationBuilderContextV1(ctx context.Context) (*rootpublication.BuilderToken, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		runtime, builder, err := db.acquireRootPublicationBuilderForRuntimeContextV1(ctx)
+		runtime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
 		if err != nil {
 			return nil, err
 		}
 		if hook := db.testCommandWALAfterBuilderAcquireHook; hook != nil {
 			hook()
 		}
-		if err := db.acquireWriteAdmissionContext(ctx); err != nil {
+		db.writeMu.Lock()
+		if err := db.checkWriteAdmissionLocked(); err != nil {
+			db.writeMu.Unlock()
 			if builder != nil {
 				builder.Release()
 			}

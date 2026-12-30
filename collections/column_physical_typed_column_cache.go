@@ -220,17 +220,6 @@ func (c *Collection) hasCollectionTypedColumnOneShotCacheEntries() bool {
 	return len(c.typedColumnOneShot) > 0
 }
 
-func (c *Collection) hasCollectionTypedColumnOneShotCacheEntriesNonBlocking() bool {
-	if c == nil {
-		return false
-	}
-	if !c.typedColumnOneShotMu.TryLock() {
-		return true
-	}
-	defer c.typedColumnOneShotMu.Unlock()
-	return len(c.typedColumnOneShot) > 0
-}
-
 func (c *Collection) closeCollectionTypedColumnOneShotCache() {
 	if c == nil {
 		return

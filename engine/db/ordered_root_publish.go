@@ -2791,20 +2791,12 @@ func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaB
 	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical)
 }
 
-func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{ctx: ctx})
-}
-
 // PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder
 // is like PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder,
 // but assumes the caller already holds the command-WAL raw publish lock and its
 // teardown lease.
 func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
-}
-
-func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, ctx: ctx})
 }
 
 // PublishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder is
@@ -2842,20 +2834,12 @@ func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALContextAndSyste
 	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, nil, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{})
 }
 
-func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, nil, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{ctx: ctx})
-}
-
 // PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder
 // is like PublishOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder,
 // but assumes the caller already holds the command-WAL raw publish lock and its
 // teardown lease.
 func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, nil, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
-}
-
-func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, nil, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, ctx: ctx})
 }
 
 // PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder
@@ -2867,20 +2851,12 @@ func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuil
 	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{})
 }
 
-func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{ctx: ctx})
-}
-
 // PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder
 // is like PublishOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder,
 // but assumes the caller already holds the command-WAL raw publish lock and its
 // teardown lease.
 func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
-}
-
-func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, ctx: ctx})
 }
 
 // PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits
@@ -2893,22 +2869,11 @@ func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRo
 	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, preparedLimits: limits})
 }
 
-func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimitsContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder, limits *PreparedRootPublicationLimits) (uint64, []uint64, error) {
-	if limits == nil {
-		return 0, nil, ErrPreparedRootPointProfileLimit
-	}
-	return db.publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, preparedLimits: limits, ctx: ctx})
-}
-
 // PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder is like
 // PublishOrderedRootDeltaGroupWithSystemDeltaBuilder, but runs preflight under
 // the DB write lock before applying root-local deltas.
 func (db *DB) PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, preflight, nil, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical)
-}
-
-func (db *DB) PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, nil, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{ctx: ctx})
 }
 
 // PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder is like
@@ -3115,20 +3080,12 @@ func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemD
 	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, preflight, intent, buildSystemDeltaIter)
 }
 
-func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{ctx: ctx})
-}
-
 // PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder
 // is like PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder,
 // but assumes the caller already holds the command-WAL raw publish lock and its
 // teardown lease.
 func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
-}
-
-func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, ctx: ctx})
 }
 
 // PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextAndSystemDeltaBuilder
@@ -3147,10 +3104,6 @@ func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRoo
 	return db.publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDeltaBuilderSerialized(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{})
 }
 
-func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootDeltaBatchGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDeltaBuilderSerialized(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{ctx: ctx})
-}
-
 // PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits
 // applies source-admitted prepared publication limits. The caller must fill
 // limits during preflight, before the command WAL append.
@@ -3166,10 +3119,6 @@ func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALCont
 	return db.publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDeltaBuilderSerialized(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
 }
 
-func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootDeltaBatchGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder) (uint64, []uint64, error) {
-	return db.publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDeltaBuilderSerialized(ordered, preflight, intent, buildContextDeltas, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true, ctx: ctx})
-}
-
 // PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits
 // is the staged form of the prepared-limited command-WAL publisher.
 func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits(ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildContextDeltas OrderedRootDeltaBatchGroupCommandWALDeltaBuilder, buildSystemDeltaIter OrderedRootGroupCommandWALSystemBuilder, limits *PreparedRootPublicationLimits) (uint64, []uint64, error) {
@@ -3181,13 +3130,6 @@ func (db *DB) PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALCont
 // under the DB write lock before applying root-local deltas.
 func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
 	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, preflight, nil, buildSystemDeltaIter)
-}
-
-func (db *DB) PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilderContext(ctx context.Context, ordered []OrderedRootDeltaBatchPublishInput, preflight OrderedRootGroupPreflight, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
-	if ctx == nil || ctx.Done() == nil {
-		return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, preflight, nil, buildSystemDeltaIter)
-	}
-	return db.publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, nil, buildSystemDeltaIter, orderedRootCommandWALPublishOptions{ctx: ctx})
 }
 
 func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, commandWALIntent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder, mode orderedRootDeltaGroupSystemPublishMode) (newSystemRoot uint64, rootIDs []uint64, err error) {
@@ -3225,8 +3167,6 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 	if db.closing.Load() {
 		return 0, nil, preApplyErr(ErrClosed)
 	}
-	orderedConsumed := make([]bool, len(ordered))
-	defer closeUnconsumedOrderedRootDeltaPublishIterators(ordered, orderedConsumed)
 
 	unlockPublication, lockErr := db.lockOrderedRootCommandWALPublication(commandWALIntent, false, &opts)
 	if lockErr != nil {
@@ -3234,12 +3174,8 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 	}
 	defer unlockPublication()
 	lockStart := time.Now()
-	if err = db.publishPrepareMu.WaitWhileWriterWaitingContext(opts.ctx); err != nil {
-		return 0, nil, preApplyErr(err)
-	}
-	if err = db.acquireWriteAdmissionContext(opts.ctx); err != nil {
-		return 0, nil, preApplyErr(err)
-	}
+	db.publishPrepareMu.WaitWhileWriterWaiting()
+	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
 	phaseStats := orderedRootDeltaGroupPublishPhaseStats{}
@@ -3263,7 +3199,12 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 		db.observeOrderedRootDeltaGroupPublish(wait, hold, rootsObserved, phaseStats, err)
 	}
 	rootIDs = make([]uint64, len(ordered))
+	orderedConsumed := make([]bool, len(ordered))
+	defer closeUnconsumedOrderedRootDeltaPublishIterators(ordered, orderedConsumed)
 	defer finishPublish()
+	if err = db.checkWriteAdmissionLocked(); err != nil {
+		return 0, nil, preApplyErr(err)
+	}
 
 	if db.readOnly {
 		err = ErrReadOnly
@@ -3288,25 +3229,9 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 		// A predecessor can release writeMu before installing its visible roots.
 		// A caller-supplied preflight must check the installed roots, including
 		// in no-WAL mode. Write admission above first waits out vacuum cutover.
-		if opts.ctx != nil && opts.ctx.Done() != nil {
-			if !db.durablePublishMu.LockContext(opts.ctx) {
-				err = opts.ctx.Err()
-				if err == nil {
-					err = context.Canceled
-				}
-				return 0, nil, preApplyErr(err)
-			}
-			db.durablePublishMu.Unlock()
-		} else {
-			db.durablePublishMu.Lock()
-			db.durablePublishMu.Unlock()
-		}
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
 		if err = db.publicationPoisonedError(); err != nil {
-			return 0, nil, preApplyErr(err)
-		}
-	}
-	if opts.ctx != nil {
-		if err = opts.ctx.Err(); err != nil {
 			return 0, nil, preApplyErr(err)
 		}
 	}
@@ -3518,12 +3443,6 @@ func (db *DB) publishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBui
 	}
 	if db.closing.Load() {
 		return 0, nil, ErrClosed
-	}
-	if opts.ctx != nil {
-		if err := opts.ctx.Err(); err != nil {
-			closeUnconsumedOrderedRootDeltaPublishIterators(ordered, nil)
-			return 0, nil, err
-		}
 	}
 
 	materialize := func(inputs []OrderedRootDeltaPublishInput) ([]OrderedRootDeltaBatchPublishInput, func(), error) {
@@ -4221,12 +4140,8 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 	}
 	defer unlockPublication()
 	lockStart := time.Now()
-	if err = db.publishPrepareMu.WaitWhileWriterWaitingContext(opts.ctx); err != nil {
-		return 0, nil, err
-	}
-	if err = db.acquireWriteAdmissionContext(opts.ctx); err != nil {
-		return 0, nil, err
-	}
+	db.publishPrepareMu.WaitWhileWriterWaiting()
+	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
 	rootsObserved := 0
@@ -4251,6 +4166,9 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 		db.observeOrderedRootDeltaGroupPublish(wait, hold, rootsObserved, phaseStats, err)
 	}
 	defer finishPublish()
+	if err = db.checkWriteAdmissionLocked(); err != nil {
+		return 0, nil, err
+	}
 
 	if db.readOnly {
 		err = ErrReadOnly
@@ -4263,26 +4181,10 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 	}
 	// Fallback from the optimistic batch path also needs the installed
 	// basis when there is no caller-supplied preflight.
-	if opts.ctx != nil && opts.ctx.Done() != nil {
-		if !db.durablePublishMu.LockContext(opts.ctx) {
-			err = opts.ctx.Err()
-			if err == nil {
-				err = context.Canceled
-			}
-			return 0, nil, err
-		}
-		db.durablePublishMu.Unlock()
-	} else {
-		db.durablePublishMu.Lock()
-		db.durablePublishMu.Unlock()
-	}
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
 	if err = db.publicationPoisonedError(); err != nil {
 		return 0, nil, err
-	}
-	if opts.ctx != nil {
-		if err = opts.ctx.Err(); err != nil {
-			return 0, nil, err
-		}
 	}
 	idxGen := db.idx.Load()
 	if idxGen == nil {
@@ -4505,12 +4407,8 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	defer unlockPublication()
 	timing := commandWALIntent.publishTiming
 	lockStart := time.Now()
-	if err = db.publishPrepareMu.WaitWhileWriterWaitingContext(opts.ctx); err != nil {
-		return 0, nil, err
-	}
-	if err = db.acquireWriteAdmissionContext(opts.ctx); err != nil {
-		return 0, nil, err
-	}
+	db.publishPrepareMu.WaitWhileWriterWaiting()
+	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
 	if timing != nil {
@@ -4538,6 +4436,9 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 		db.observeOrderedRootDeltaGroupPublish(wait, hold, rootsObserved, phaseStats, err)
 	}
 	defer finishPublish()
+	if err = db.checkWriteAdmissionLocked(); err != nil {
+		return 0, nil, err
+	}
 
 	if db.readOnly {
 		err = ErrReadOnly
@@ -4554,26 +4455,10 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	// writeMu-released final sync) cannot deadlock. Because writeMu is held
 	// exclusively, no new publisher can enter durablePublishMu until this
 	// publication finalizes.
-	if opts.ctx != nil && opts.ctx.Done() != nil {
-		if !db.durablePublishMu.LockContext(opts.ctx) {
-			err = opts.ctx.Err()
-			if err == nil {
-				err = context.Canceled
-			}
-			return 0, nil, err
-		}
-		db.durablePublishMu.Unlock()
-	} else {
-		db.durablePublishMu.Lock()
-		db.durablePublishMu.Unlock()
-	}
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
 	if err = db.publicationPoisonedError(); err != nil {
 		return 0, nil, err
-	}
-	if opts.ctx != nil {
-		if err = opts.ctx.Err(); err != nil {
-			return 0, nil, err
-		}
 	}
 	idxGen := db.idx.Load()
 	if idxGen == nil {
@@ -5098,24 +4983,14 @@ type orderedRootCommandWALPublishOptions struct {
 	teardownPinned              bool
 	durableResources            *rootpublication.StableResourceSet
 	durableResourceRequirements rootpublication.StableLogicalObligationRequirements
-	ctx                         context.Context
 }
 
 // lockOrderedRootCommandWALPublication acquires the owning pre-build boundary.
 // A staged caller already owns both leases and must never yield them here.
 func (db *DB) lockOrderedRootCommandWALPublication(intent *CommandWALIntent, sync bool, opts *orderedRootCommandWALPublishOptions) (func(), error) {
-	if opts != nil && opts.ctx != nil {
-		if err := opts.ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	var ctx context.Context
-	if opts != nil {
-		ctx = opts.ctx
-	}
 	if opts.teardownPinned {
 		if !opts.rawPublishLocked && db.commandWALIntentNeedsPublicAppendLock(intent, sync) {
-			unlock, err := db.lockCommandWALPublishWithBarriersTeardownPinnedContext(ctx)
+			unlock, err := db.lockCommandWALPublishWithBarriersTeardownPinned()
 			if err == nil {
 				opts.rawPublishLocked = true
 			}
@@ -5124,15 +4999,13 @@ func (db *DB) lockOrderedRootCommandWALPublication(intent *CommandWALIntent, syn
 		return func() {}, nil
 	}
 	if !opts.rawPublishLocked && db.commandWALIntentNeedsPublicAppendLock(intent, sync) {
-		unlock, err := db.lockCommandWALPublishWithBarriersContext(ctx)
+		unlock, err := db.LockCommandWALPublishWithBarriers()
 		if err == nil {
 			opts.rawPublishLocked = true
 		}
 		return unlock, err
 	}
-	if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
-		return nil, err
-	}
+	db.teardownMu.RLock()
 	if db.closing.Load() {
 		db.teardownMu.RUnlock()
 		return nil, ErrClosed

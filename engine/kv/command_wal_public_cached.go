@@ -461,46 +461,21 @@ func (tdb *DB) cleanupPublicCommandWALCheckpoint(sync bool) error {
 }
 
 func (tdb *DB) refreshPublicCommandWALCheckpointFallback() error {
-	return tdb.refreshPublicCommandWALCheckpointFallbackContext(context.Background())
-}
-
-func (tdb *DB) refreshPublicCommandWALCheckpointFallbackContext(ctx context.Context) error {
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil {
 		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	if tdb.cached != nil && tdb.cached.COWMode() {
 		// The cache admission/flush fence excludes its canonical owner. Do not
 		// hold the public operation gate while waiting for admitted writers.
-		return tdb.cached.RefreshCOWCommandWALCheckpointFallbackContext(ctx)
+		return tdb.cached.RefreshCOWCommandWALCheckpointFallback()
 	}
-	if ctx.Done() == nil {
-		tdb.commandWALPublicOperationGate.Lock()
-	} else {
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if tdb.commandWALPublicOperationGate.TryLock() {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ticker.C:
-			}
-		}
-	}
+	tdb.commandWALPublicOperationGate.Lock()
 	defer tdb.commandWALPublicOperationGate.Unlock()
 	first, last := tdb.publicCommandWALPendingRange()
 	if first != 0 || last != 0 {
 		return nil
 	}
-	return tdb.backend.RefreshCommandWALCheckpointFallbackContext(ctx)
+	return tdb.backend.RefreshCommandWALCheckpointFallback()
 }
 
 func (tdb *DB) syncPublicCommandWAL() error {

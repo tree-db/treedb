@@ -653,31 +653,10 @@ func (db *DB) captureReadOwners() (*caching.DB, *db.DB, error) {
 }
 
 func (db *DB) beginPublicOperation() error {
-	return db.beginPublicOperationContext(context.Background())
-}
-
-func (db *DB) beginPublicOperationContext(ctx context.Context) error {
 	if db == nil {
 		return ErrClosed
 	}
-	if ctx == nil || ctx.Done() == nil {
-		db.lifecycleMu.RLock()
-	} else {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !db.lifecycleMu.TryRLock() {
-			ticker := time.NewTicker(time.Millisecond)
-			defer ticker.Stop()
-			for !db.lifecycleMu.TryRLock() {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-ticker.C:
-				}
-			}
-		}
-	}
+	db.lifecycleMu.RLock()
 	if db.cached == nil && db.backend == nil {
 		db.lifecycleMu.RUnlock()
 		return ErrClosed
@@ -3005,12 +2984,6 @@ func (db *DB) Checkpoint() (err error) {
 	return db.checkpointContext(context.Background())
 }
 
-// CheckpointContext is Checkpoint with cooperative cancellation while waiting
-// for checkpoint ownership and durable root publication.
-func (db *DB) CheckpointContext(ctx context.Context) error {
-	return db.checkpointContext(ctx)
-}
-
 func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	start := time.Now()
 	defer func() {
@@ -3022,14 +2995,14 @@ func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := db.beginPublicOperationContext(ctx); err != nil {
+	if err := db.beginPublicOperation(); err != nil {
 		return err
 	}
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		return db.checkpointCachedForPublicCommandWALContext(ctx)
 	}
-	return db.backend.CheckpointAndConvergeCommandWALContext(ctx)
+	return db.backend.CheckpointAndConvergeCommandWAL()
 }
 
 func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
@@ -3043,14 +3016,14 @@ func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := db.beginPublicOperationContext(ctx); err != nil {
+	if err := db.beginPublicOperation(); err != nil {
 		return err
 	}
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		return db.checkpointCachedForPublicCommandWALContextWithOptions(ctx, true)
 	}
-	return db.backend.CheckpointAndConvergeCommandWALContext(ctx)
+	return db.backend.CheckpointAndConvergeCommandWAL()
 }
 
 func (db *DB) checkpointCachedForPublicCommandWAL() error {
@@ -3074,33 +3047,22 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 	if db.commandWALCached && db.backend != nil {
 		var checkpointErr error
 		if skipAutoVacuum {
-			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupNoAutoVacuumContext(ctx)
+			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupNoAutoVacuum()
 		} else {
-			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanupContext(ctx)
+			checkpointErr = db.cached.CheckpointDeferringCommandWALCleanup()
 		}
 		if checkpointErr != nil {
 			return checkpointErr
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		db.clearPublishedPublicCommandWALPending()
 		preScan := db.backend.StartCommandWALClosedSegmentPreScan()
-		refreshErr := db.refreshPublicCommandWALCheckpointFallbackContext(ctx)
+		refreshErr := db.refreshPublicCommandWALCheckpointFallback()
 		if refreshErr != nil {
-			if errors.Is(refreshErr, context.Canceled) || errors.Is(refreshErr, context.DeadlineExceeded) || ctx.Err() != nil {
-				preScan.Abandon()
-			} else {
-				preScan.Close()
-			}
+			preScan.Close()
 			return refreshErr
 		}
-		if err := ctx.Err(); err != nil {
-			preScan.Abandon()
-			return err
-		}
 		if err := db.cached.RunDeferredCommandWALCheckpointCleanup(true, func() error {
-			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(ctx, true, preScan)
+			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
 		}, preScan.Close); err != nil {
 			return err
 		}
@@ -3117,7 +3079,7 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 	}
 	db.clearPublishedPublicCommandWALPending()
 	if !skipAutoVacuum {
-		if err := db.maybeReclaimPrivateCOWValueLogAtCheckpointContext(ctx); err != nil {
+		if err := db.maybeReclaimPrivateCOWValueLogAtCheckpoint(); err != nil {
 			return err
 		}
 	}
@@ -3159,17 +3121,7 @@ func envBoolEnabled(key string) bool {
 // Active-lane rotation and unprotected ValueLogGC run strictly inside the COW
 // maintenance writer fence and only when zero unflushed COW writes exist.
 func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
-	return tdb.maybeReclaimPrivateCOWValueLogAtCheckpointContext(context.Background())
-}
-
-func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpointContext(parentCtx context.Context) error {
 	if tdb == nil || tdb.cached == nil || !tdb.cached.COWMode() || tdb.backend == nil || durabilitycut.Enabled() {
-		return nil
-	}
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	if parentCtx.Err() != nil {
 		return nil
 	}
 	if envBoolEnabled("TREEDB_DISABLE_VLOG_GENERATION_LOOP") ||
@@ -3212,20 +3164,17 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpointContext(parentCtx conte
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(parentCtx, privateCOWCheckpointValueLogReclaimTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), privateCOWCheckpointValueLogReclaimTimeout)
 	defer cancel()
 	decrementsSnapshot := debt.PointerDecrements
 	completed := true
 
 	if needsRewriteCheck && debt.ActiveBytes >= privateCOWCheckpointValueLogRotateActiveMinBytes {
-		if tdb.bgVac.deferredVectorBuildClosed.Load() || ctx.Err() != nil {
+		if tdb.bgVac.deferredVectorBuildClosed.Load() {
 			return nil
 		}
-		rotated, clean, rotErr := tdb.cached.RotateActiveValueLogLanesIfCOWIdleContext(ctx, privateCOWCheckpointValueLogRotateLaneMinBytes)
+		rotated, clean, rotErr := tdb.cached.RotateActiveValueLogLanesIfCOWIdle(privateCOWCheckpointValueLogRotateLaneMinBytes)
 		if rotErr != nil {
-			if errors.Is(rotErr, context.Canceled) || errors.Is(rotErr, context.DeadlineExceeded) {
-				return nil
-			}
 			if errors.Is(rotErr, ErrClosed) || errors.Is(rotErr, db.ErrRecoveryRequired) {
 				return rotErr
 			}
@@ -3248,7 +3197,7 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpointContext(parentCtx conte
 	}
 
 	rewrote := false
-	if needsRewriteCheck && !tdb.bgVac.deferredVectorBuildClosed.Load() && ctx.Err() == nil {
+	if needsRewriteCheck && !tdb.bgVac.deferredVectorBuildClosed.Load() {
 		planOpts := db.ValueLogRewriteOnlineOptions{
 			MinSegmentStaleRatio:         privateCOWCheckpointValueLogRewriteMinStaleRatio,
 			MinSegmentStaleBytes:         privateCOWCheckpointValueLogRewriteMinStaleBytes,
@@ -3283,20 +3232,14 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpointContext(parentCtx conte
 		}
 	}
 
-	if (rewrote || (!tdb.commandWALCached && hasUnref)) && !tdb.bgVac.deferredVectorBuildClosed.Load() && ctx.Err() == nil {
+	if (rewrote || (!tdb.commandWALCached && hasUnref)) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
 		if tdb.commandWALCached {
-			if err := tdb.refreshPublicCommandWALCheckpointFallbackContext(ctx); err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return nil
-				}
+			if err := tdb.refreshPublicCommandWALCheckpointFallback(); err != nil {
 				return err
 			}
 		} else {
-			converged, err := tdb.cached.RefreshCOWNoWALCheckpointFallbackContext(ctx)
+			converged, err := tdb.cached.RefreshCOWNoWALCheckpointFallback()
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return nil
-				}
 				return err
 			}
 			if !converged {
@@ -3305,14 +3248,14 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpointContext(parentCtx conte
 		}
 	}
 
-	if (rewrote || hasUnref) && !tdb.bgVac.deferredVectorBuildClosed.Load() && ctx.Err() == nil {
+	if (rewrote || hasUnref) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
 		if err := tdb.cached.PruneRetainedValueLogsForMaintenanceContext(ctx); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
 			}
 			return err
 		}
-		ran, gcErr := tdb.cached.RunBackendMaintenanceIfCOWIdleContext(ctx, func() error {
+		ran, gcErr := tdb.cached.RunBackendMaintenanceIfCOWIdle(func() error {
 			_, err := tdb.backend.ValueLogGC(ctx, db.ValueLogGCOptions{DryRun: false})
 			return err
 		})

@@ -2154,23 +2154,6 @@ func (p *CommandJournalPool) CaptureCleanupSnapshots() ([]CommandJournalCleanupS
 	return snaps, nil
 }
 
-// TryCaptureCleanupSnapshots opportunistically captures cleanup snapshots for
-// all lanes without blocking if any lane lock is contended.
-func (p *CommandJournalPool) TryCaptureCleanupSnapshots() ([]CommandJournalCleanupSnapshot, bool, error) {
-	if p == nil {
-		return nil, false, errors.New("commitlog: command journal pool is closed")
-	}
-	snaps := make([]CommandJournalCleanupSnapshot, len(p.lanes))
-	for i, lane := range p.lanes {
-		snap, ok, err := lane.TryCaptureCleanupSnapshot()
-		if err != nil || !ok {
-			return nil, false, err
-		}
-		snaps[i] = snap
-	}
-	return snaps, true, nil
-}
-
 // Lane returns the underlying lane journal for laneIdx, or nil if out of range.
 func (p *CommandJournalPool) Lane(laneIdx int) *CommandJournal {
 	if p == nil || laneIdx < 0 || laneIdx >= len(p.lanes) {

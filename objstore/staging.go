@@ -74,9 +74,15 @@ func checkpointLiveDB(ctx context.Context, liveDB CheckpointDB) error {
 		return err
 	}
 	if cdb, ok := liveDB.(ContextCheckpointDB); ok {
-		return cdb.CheckpointContext(ctx)
+		if err := cdb.CheckpointContext(ctx); err != nil {
+			return err
+		}
+		return ctx.Err()
 	}
-	return liveDB.Checkpoint()
+	if err := liveDB.Checkpoint(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // StageDirOptions configures StageSnapshotDir.
@@ -91,15 +97,18 @@ type StageDirOptions struct {
 	MaxBytes int64
 	// LiveDB is an optional live database handle bound to dbDir. When non-nil,
 	// StageSnapshotDir resolves dbDir and verifies LiveDB.Dir() refers to the
-	// same directory before checkpointing (calling CheckpointContext(ctx) when
-	// LiveDB implements ContextCheckpointDB, or falling back to Checkpoint() for
-	// legacy CheckpointDB handles). Required when dbDir is
-	// held exclusively by a live RW store (so acknowledged writes are flushed
-	// out of wal/ before staging); closed or read-only unencrypted stores
-	// verified via db.PrepareSnapshot may leave it nil. Closed encrypted stores
-	// are not supported by verified closed-store staging because
-	// db.PrepareSnapshot opens the source without a key ring; open encrypted
-	// stores with their key ring and pass LiveDB (and VerifySnapshot) instead.
+	// same directory before checkpointing. If LiveDB implements
+	// ContextCheckpointDB (CheckpointContext(context.Context) error), it is
+	// called with ctx; otherwise LiveDB.Checkpoint() runs as a synchronous
+	// durability barrier and ctx cancellation is checked immediately before and
+	// after checkpointing (end-to-end engine CheckpointContext cancellation is
+	// tracked in follow-up issue #2026). Required when dbDir is held
+	// exclusively by a live RW store (so acknowledged writes are flushed out of
+	// wal/ before staging); closed or read-only unencrypted stores verified via
+	// db.PrepareSnapshot may leave it nil. Closed encrypted stores are not
+	// supported by verified closed-store staging because db.PrepareSnapshot
+	// opens the source without a key ring; open encrypted stores with their key
+	// ring and pass LiveDB (and VerifySnapshot) instead.
 	LiveDB CheckpointDB
 	// VerifySnapshot is an optional verifier invoked on the private rebound
 	// stageDir copy (with no LOCK file present) after staging a live or

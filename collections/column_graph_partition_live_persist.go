@@ -2,7 +2,7 @@ package collections
 
 import (
 	"bytes"
-	"context"
+
 	"encoding/binary"
 
 	"encoding/json"
@@ -52,10 +52,6 @@ type columnGraphPartitionLiveLoadStatus struct {
 // TreeDB collection-root content and publishes that root through the collection
 // root descriptor system state.
 func (idx *columnGraphPartitionLiveCarrier) saveColumnGraphPartitionLiveSnapshot() (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveColumnGraphPartitionLiveSnapshotContext(context.Background())
-}
-
-func (idx *columnGraphPartitionLiveCarrier) saveColumnGraphPartitionLiveSnapshotContext(ctx context.Context) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	if idx == nil {
 		return status, errors.New("collections: vector index is nil")
@@ -67,22 +63,11 @@ func (idx *columnGraphPartitionLiveCarrier) saveColumnGraphPartitionLiveSnapshot
 	if c.db == nil {
 		return status, errCollectionDBNil
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-	}
-	unlockAdmission, err := c.lockVectorIndexSynchronousPublicationAdmissionContext(ctx)
-	if err != nil {
-		return status, err
-	}
+	unlockAdmission := c.lockVectorIndexSynchronousPublicationAdmission()
 	defer unlockAdmission()
-	unlockCoverage, err := c.lockVectorIndexCoveragePersistenceContext(ctx)
-	if err != nil {
-		return status, err
-	}
+	unlockCoverage := c.lockVectorIndexCoveragePersistence()
 	defer unlockCoverage()
-	return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(ctx, nil)
+	return idx.saveNativeSnapshotWithCoverageLocked()
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLocked() (columnGraphPartitionLiveLoadStatus, error) {
@@ -90,29 +75,12 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLocked
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLockedAndCommandWALIntent(replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(context.Background(), replay)
-}
-
-func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(ctx context.Context, replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	c := idx.collection
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-	}
-	unlockMutation, err := c.lockMutationWithContext(ctx)
-	if err != nil {
-		return status, err
-	}
+	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
-	if err := c.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, false, true, true, false); err != nil {
+	if err := c.flushBufferedWritesWithCoverageLocked(); err != nil {
 		return status, err
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
 	}
 	if staleStatus, stale, err := staleNativeSnapshotSaveStatus(c, idx); err != nil {
 		return staleStatus, err
@@ -124,12 +92,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotWithCoverageLocked
 		return status, err
 	}
 	idx.recordSourceDocumentState(sourceDocumentGeneration, sourceDocumentState)
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-	}
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx, replay)
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntent(replay)
 }
 
 func staleNativeSnapshotSaveStatus(c *Collection, idx *columnGraphPartitionLiveCarrier) (columnGraphPartitionLiveLoadStatus, bool, error) {
@@ -171,18 +134,10 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPrepared() (column
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntent(replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(context.Background(), replay, nil)
-}
-
-func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx context.Context, replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(ctx, replay, nil)
+	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoff(replay, nil)
 }
 
 func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoff(replay *backenddb.CommandWALIntent, preparePublication func() (bool, error)) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(context.Background(), replay, preparePublication)
-}
-
-func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithCommandWALIntentAndPublicationHandoffContext(ctx context.Context, replay *backenddb.CommandWALIntent, preparePublication func() (bool, error)) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	if idx == nil {
 		return status, errors.New("collections: vector index is nil")
@@ -290,11 +245,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithComman
 		}
 	}
 	publicationMu := idx.nativePublicationLock()
-	if err := tryRWMutexLockWithContext(ctx, publicationMu); err != nil {
-		_ = iter.Close()
-		resetCollectionRunTable(table)
-		return status, err
-	}
+	publicationMu.Lock()
 	newSystemRoot, rootIDs, err := c.publishRootDeltaGroupWithoutColumn([]backenddb.OrderedRootDeltaPublishInput{{
 		// Native vector snapshots are full graph images. Publish a replacement
 		// root so keys removed by rebuild/shrink do not survive from prior roots.
@@ -310,7 +261,6 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithComman
 		baseRootIDs:         baseRootIDs,
 		commandWALIntent:    intent,
 		rawPublishLocked:    rawPublishLocked,
-		publishCtx:          ctx,
 	})
 	if err == nil && len(rootIDs) == 1 {
 		status.Loaded = true
@@ -486,15 +436,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveColumnGraphPartitionLiveDelta() 
 	return idx.saveNativeDeltaSnapshotWithCommandWALIntent(nil)
 }
 
-func (idx *columnGraphPartitionLiveCarrier) saveColumnGraphPartitionLiveDeltaContext(ctx context.Context) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeDeltaSnapshotWithCommandWALIntentContext(ctx, nil)
-}
-
 func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithCommandWALIntent(replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeDeltaSnapshotWithCommandWALIntentContext(context.Background(), replay)
-}
-
-func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithCommandWALIntentContext(ctx context.Context, replay *backenddb.CommandWALIntent) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	if idx == nil {
 		return status, errors.New("collections: vector index is nil")
@@ -506,17 +448,9 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithCommandWA
 	if c.db == nil {
 		return status, errCollectionDBNil
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-	}
-	unlockAdmission, err := c.lockVectorIndexSynchronousPublicationAdmissionContext(ctx)
-	if err != nil {
-		return status, err
-	}
+	unlockAdmission := c.lockVectorIndexSynchronousPublicationAdmission()
 	defer unlockAdmission()
-	return idx.saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntentAndOwnerContext(ctx, replay, nil)
+	return idx.saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntent(replay)
 }
 
 // saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntent persists a
@@ -527,21 +461,10 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 	return idx.saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntentAndOwner(replay, nil)
 }
 func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntentAndOwner(replay *backenddb.CommandWALIntent, owner *CommandWALAdmittedCollection) (columnGraphPartitionLiveLoadStatus, error) {
-	return idx.saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntentAndOwnerContext(context.Background(), replay, owner)
-}
-func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmissionHeldAndCommandWALIntentAndOwnerContext(ctx context.Context, replay *backenddb.CommandWALIntent, owner *CommandWALAdmittedCollection) (columnGraphPartitionLiveLoadStatus, error) {
 	status := columnGraphPartitionLiveLoadStatus{}
 	c := idx.collection
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-	}
 	if owner == nil {
-		unlockCoverage, err := c.lockVectorIndexCoveragePersistenceContext(ctx)
-		if err != nil {
-			return status, err
-		}
+		unlockCoverage := c.lockVectorIndexCoveragePersistence()
 		defer unlockCoverage()
 	} else {
 		if err := owner.validate(); err != nil {
@@ -551,46 +474,29 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 			return status, errors.New("collections: foreign partition persistence owner")
 		}
 	}
-	needsFullSnapshot, err := idx.needsNativeFullSnapshotAutoPersistContext(ctx)
-	if err != nil {
-		return status, err
-	}
-	if owner != nil && needsFullSnapshot {
+	if owner != nil && idx.needsNativeFullSnapshotAutoPersist() {
 		generation, state, err := c.currentVectorIndexDocumentStateWithWriteDomainLockState(false)
 		if err != nil {
 			return status, err
 		}
 		idx.recordSourceDocumentState(generation, state)
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return status, err
-			}
-		}
-		return idx.saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx, replay)
+		return idx.saveNativeSnapshotPreparedWithCommandWALIntent(replay)
 	}
-	if needsFullSnapshot {
-		return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(ctx, replay)
+	if idx.needsNativeFullSnapshotAutoPersist() {
+		return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntent(replay)
 	}
 	if owner == nil {
-		unlockMutation, err := c.lockMutationWithContext(ctx)
-		if err != nil {
-			return status, err
-		}
+		unlockMutation := c.lockMutation()
 		defer unlockMutation.Unlock()
 	}
-	var flushErr error
+	flush := c.flushBufferedWritesWithCoverageLocked
 	if owner != nil {
-		flushErr = c.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, c.commandWALRawPublishLocked || replay.StagedForPublish(), true, true, false)
-	} else {
-		flushErr = c.flushBufferedWritesWithRawPublishStateAndCoverageContext(ctx, false, true, true, false)
-	}
-	if flushErr != nil {
-		return status, flushErr
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return status, err
+		flush = func() error {
+			return c.flushBufferedWritesWithRawPublishStateAndCoverage(c.commandWALRawPublishLocked || replay.StagedForPublish(), true, true, false)
 		}
+	}
+	if err := flush(); err != nil {
+		return status, err
 	}
 	if staleStatus, stale, err := staleNativeSnapshotSaveStatus(c, idx); err != nil {
 		return staleStatus, err
@@ -666,11 +572,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 	}
 	iter := publishTable.NewIterator(nil, nil)
 	publicationMu := idx.nativePublicationLock()
-	if err := tryRWMutexLockWithContext(ctx, publicationMu); err != nil {
-		_ = iter.Close()
-		resetCollectionRunTable(table)
-		return status, err
-	}
+	publicationMu.Lock()
 	newSystemRoot, rootIDs, err := c.publishRootDeltaGroupWithoutColumn([]backenddb.OrderedRootDeltaPublishInput{{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
@@ -682,7 +584,6 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 		rootNames:        []string{rootName},
 		baseRootIDs:      baseRootIDs,
 		commandWALIntent: intent,
-		publishCtx:       ctx,
 	})
 	if err == nil && len(rootIDs) == 1 {
 		status.Loaded = true
@@ -1563,28 +1464,6 @@ func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersist() bool {
 	return idx.dirtyMeta || (idx.mutationSeq != 0 && (idx.persistedEpoch == 0 || idx.persistedSnapshotDirty))
 }
 
-func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersistContext(ctx context.Context) (bool, error) {
-	if idx == nil {
-		return false, nil
-	}
-	if err := tryRWMutexRLockWithContext(ctx, &idx.mu); err != nil {
-		return false, err
-	}
-	defer idx.mu.RUnlock()
-	return idx.dirtyMeta || (idx.mutationSeq != 0 && (idx.persistedEpoch == 0 || idx.persistedSnapshotDirty)), nil
-}
-
-func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersistNonBlocking() bool {
-	if idx == nil {
-		return false
-	}
-	if !idx.mu.TryRLock() {
-		return true
-	}
-	defer idx.mu.RUnlock()
-	return idx.dirtyMeta || (idx.mutationSeq != 0 && (idx.persistedEpoch == 0 || idx.persistedSnapshotDirty))
-}
-
 func (idx *columnGraphPartitionLiveCarrier) needsNativeFullSnapshotAutoPersist() bool {
 	if idx == nil {
 		return false
@@ -1592,17 +1471,6 @@ func (idx *columnGraphPartitionLiveCarrier) needsNativeFullSnapshotAutoPersist()
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return idx.fullSnapshotBaseEpoch != 0 && idx.mutationSeq != 0
-}
-
-func (idx *columnGraphPartitionLiveCarrier) needsNativeFullSnapshotAutoPersistContext(ctx context.Context) (bool, error) {
-	if idx == nil {
-		return false, nil
-	}
-	if err := tryRWMutexRLockWithContext(ctx, &idx.mu); err != nil {
-		return false, err
-	}
-	defer idx.mu.RUnlock()
-	return idx.fullSnapshotBaseEpoch != 0 && idx.mutationSeq != 0, nil
 }
 
 func validateVectorIndexPersistNode(node vectorIndexPersistNode, meta vectorIndexPersistMeta) string {

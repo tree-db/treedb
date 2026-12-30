@@ -2,7 +2,6 @@ package caching
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -118,10 +117,6 @@ type cowOrderedAdmissionCheckpointFailure struct {
 }
 
 func (b *cowOrderedAdmissionCheckpointFailure) Checkpoint() error { return b.err }
-
-func (b *cowOrderedAdmissionCheckpointFailure) CheckpointContext(context.Context) error {
-	return b.err
-}
 
 func TestCOWOrderedInstalledAuthoritySurvivesCheckpointError(t *testing.T) {
 	db, owner := cowOrderedLifecycleFixture(t)

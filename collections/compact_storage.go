@@ -2821,12 +2821,12 @@ func (m *CollectionManager) drainPendingColumnarBuffersWithContext(ctx context.C
 			}
 			return false, openErr
 		}
-		state := lookupTypedColumnL0BufferState(col)
-		if !state.hasUncommittedWork() {
+		state := getTypedColumnL0BufferState(col, false)
+		if state == nil || (state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0) {
 			continue
 		}
 		drainCtx, drainCancel := autoMaintainBoundedSubContext(ctx, lockTimeout)
-		_, flushErr := col.flushColumnarBufferStateWithContext(drainCtx, state)
+		_, flushErr := col.flushColumnarBufferWithContext(drainCtx)
 		if drainCancel != nil {
 			drainCancel()
 		}

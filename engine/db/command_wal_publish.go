@@ -231,31 +231,17 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 }
 
 func (db *DB) publishCommandWALRootsWithConvergence(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
-	return db.publishCommandWALRootsWithConvergenceContext(context.Background(), newRootID, sysRootID, appliedLSN, covered, sync, currentRoots, teardownPinned, forceExactDependencyScan, maintenanceCommit, owner, requireConvergedSlots)
-}
-
-func (db *DB) publishCommandWALRootsWithConvergenceContext(ctx context.Context, newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
 	if db == nil {
 		return ErrClosed
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if !teardownPinned {
-		if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
-			return err
-		}
+		db.teardownMu.RLock()
 		defer db.teardownMu.RUnlock()
 	}
 	if !maintenanceCommit {
-		if err := db.publishPrepareMu.WaitWhileWriterWaitingContext(ctx); err != nil {
-			return err
-		}
+		db.publishPrepareMu.WaitWhileWriterWaiting()
 	}
-	builder, err := db.acquireCommandWALPublicationBuilderContextV1(ctx)
+	builder, err := db.acquireCommandWALPublicationBuilderV1()
 	if err != nil {
 		return err
 	}
@@ -292,27 +278,16 @@ func (db *DB) publishCommandWALRootsWithConvergenceContext(ctx context.Context, 
 	if hook := db.testCommandWALBeforeDurablePublishLockHook; hook != nil {
 		hook()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so
 	// holding writeMu never blocks behind a waiting GC writer and never inverts
 	// against optimistic/rewrite publishers.
-	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNestedContext(ctx)
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
 	if err != nil {
 		return err
 	}
 	defer publishPrepareGuard.Release()
-	if !db.durablePublishMu.LockContext(ctx) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return context.Canceled
-	}
+	db.durablePublishMu.Lock()
 	durablePublishLocked = true
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	idx := db.idx.Load()
 	if currentRoots {
 		// Applied-LSN-only publications carry no constructed root candidate.
@@ -479,23 +454,10 @@ func (db *DB) commandWALCheckpointFallbackNeedsRefreshLocked(appliedLSN uint64, 
 // Checkpoints and root-changing maintenance share this seam. The backend
 // raw-publish lock excludes new command frames while it decides and refreshes.
 func (db *DB) RefreshCommandWALCheckpointFallback() error {
-	return db.RefreshCommandWALCheckpointFallbackContext(context.Background())
-}
-
-// RefreshCommandWALCheckpointFallbackContext is RefreshCommandWALCheckpointFallback
-// with cooperative cancellation while waiting for locks and durable root
-// publication.
-func (db *DB) RefreshCommandWALCheckpointFallbackContext(ctx context.Context) error {
 	if db == nil || !db.commandWAL {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return db.refreshDurableRootFallbackContext(ctx)
+	return db.refreshDurableRootFallback()
 }
 
 var (
@@ -536,14 +498,7 @@ var testConvergeFallbackWriteHook func(fallback uint64) error
 // teardownMu.RLock. Obeys global lock order:
 // teardownMu.RLock -> commandWALRawPublishMu -> writeMu -> durablePublishMu -> runtime.mu.
 func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld bool) error {
-	return db.convergeDurableRootFallbackIfHighRetiredDebtContext(context.Background(), writeLocked, rawPublishHeld)
-}
-
-func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Context, writeLocked, rawPublishHeld bool) error {
 	if db == nil || db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() || db.privateCOWOwner != nil || db.nativeSemanticActive.Load() {
-		return nil
-	}
-	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
 	if !rawPublishHeld && !writeLocked && db.commandWAL {
@@ -553,13 +508,7 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Co
 		defer db.commandWALRawPublishMu.Unlock()
 	}
 	if !writeLocked {
-		if ctx != nil && ctx.Done() != nil {
-			if !db.writeMu.TryLock() {
-				return nil
-			}
-		} else {
-			db.writeMu.Lock()
-		}
+		db.writeMu.Lock()
 		defer db.writeMu.Unlock()
 	}
 	if db.vacuumCutoverInProgress.Load() {
@@ -588,13 +537,7 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Co
 	runtime := db.rootPublication
 	db.mu.RUnlock()
 
-	if ctx != nil && ctx.Done() != nil {
-		if !db.durablePublishMu.TryLock() {
-			return nil
-		}
-	} else {
-		db.durablePublishMu.Lock()
-	}
+	db.durablePublishMu.Lock()
 	if db.durableRoot.pending != nil || len(db.durableRoot.ambiguous) != 0 || db.durableRoot.primary != nil || db.durableRoot.slot > 1 || db.activeSealPin.Load() != nil {
 		db.durablePublishMu.Unlock()
 		return nil
@@ -646,10 +589,6 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Co
 			unlockAll()
 			return err
 		}
-	}
-	if ctx != nil && ctx.Err() != nil {
-		unlockAll()
-		return nil
 	}
 	writeFallback := func() error {
 		if testConvergeFallbackWriteHook != nil {
@@ -717,15 +656,11 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Co
 // index. Both slots then retain the already-durable current closure; independent
 // readers and prepared members keep their own old resources pinned through GC.
 func (db *DB) refreshDurableRootFallback() error {
-	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), nil, nil)
-}
-
-func (db *DB) refreshDurableRootFallbackContext(ctx context.Context) error {
-	return db.refreshDurableRootFallbackWithOwnerAndHookContext(ctx, nil, nil)
+	return db.refreshDurableRootFallbackWithOwner(nil)
 }
 
 func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner) error {
-	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), owner, nil)
+	return db.refreshDurableRootFallbackWithOwnerAndHook(owner, nil)
 }
 
 func durableRootFallbackForwardAdvanceAction(commandWAL, hasOwner bool, want uint64, selected, fallback rootpublication.DurableRootRecordV1, rootsEqual bool) (alreadyConverged, shouldRetry bool) {
@@ -739,18 +674,8 @@ func durableRootFallbackForwardAdvanceAction(commandWAL, hasOwner bool, want uin
 }
 
 func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner.Owner, afterPublish func()) error {
-	return db.refreshDurableRootFallbackWithOwnerAndHookContext(context.Background(), owner, afterPublish)
-}
-
-func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Context, owner *transactionowner.Owner, afterPublish func()) error {
 	if db == nil {
 		return ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	if db.nativeSemanticActive.Load() && owner != db.privateCOWOwner {
 		return nil
@@ -763,35 +688,22 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 	// still publish a strictly forward AppliedCommandLSN across the inner
 	// durablePublishMu release window.
 	var unlockCommandWALPublish func()
-	var lockErr error
 	if db.commandWAL && owner == nil {
-		unlockCommandWALPublish, lockErr = db.lockCommandWALRawPublishWithTeardownContext(ctx)
-		if lockErr != nil {
-			return lockErr
-		}
+		unlockCommandWALPublish = db.lockCommandWALRawPublishWithTeardown()
 	} else {
 		// The command-WAL raw-publish guard is either inactive in this profile
 		// or the authenticated private COW owner already holds its writer fence.
 		// The inner current-root publisher still requires original teardown custody.
-		if lockErr = rlockRWMutexContext(ctx, &db.teardownMu); lockErr != nil {
-			return lockErr
-		}
+		db.teardownMu.RLock()
 		unlockCommandWALPublish = db.teardownMu.RUnlock
 	}
 	defer unlockCommandWALPublish()
 	const maxAttempts = 2
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		// Vacuum replaces the publication runtime while holding writeMu and db.mu.
 		// Keep its cutover out through the matching durable-slot sample.
-		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
-			return err
-		}
-		if err := db.waitForVacuumCutoverReadLockedContext(ctx); err != nil {
-			return err
-		}
+		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime := db.rootPublication
 		visible := db.state.Load()
@@ -801,21 +713,12 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 			return ErrClosed
 		}
 		if runtime != nil && runtime.coordinator != nil {
-			if err := runtime.coordinator.WaitThrough(ctx, visible.CommitSeq); err != nil {
+			if err := runtime.coordinator.WaitThrough(context.Background(), visible.CommitSeq); err != nil {
 				db.writeMu.RUnlock()
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return err
-				}
 				return publicRootPublicationErrorV1(err)
 			}
 		}
-		if !db.durablePublishMu.LockContext(ctx) {
-			db.writeMu.RUnlock()
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return context.Canceled
-		}
+		db.durablePublishMu.Lock()
 		if db.durableRoot.slot > 1 {
 			db.durablePublishMu.Unlock()
 			db.writeMu.RUnlock()
@@ -838,18 +741,14 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 		// Call the inner publisher while retaining the raw-publish guard above;
 		// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
 		// same-root, same-LSN metadata publication and cannot append a WAL frame.
-		if err := db.publishCommandWALRootsWithConvergenceContext(ctx, 0, 0, want, nil, true, true, true, false, true, owner, false); err != nil {
+		if err := db.publishCommandWALRootsWithMode(0, 0, want, nil, true, true, true, false, true, owner); err != nil {
 			return err
 		}
 		if afterPublish != nil {
 			afterPublish()
 		}
-		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
-			return err
-		}
-		if err := db.waitForVacuumCutoverReadLockedContext(ctx); err != nil {
-			return err
-		}
+		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime = db.rootPublication
 		refreshed := db.state.Load()
@@ -859,21 +758,12 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 			return ErrClosed
 		}
 		if runtime != nil && runtime.coordinator != nil {
-			if err := runtime.coordinator.WaitThrough(ctx, refreshed.CommitSeq); err != nil {
+			if err := runtime.coordinator.WaitThrough(context.Background(), refreshed.CommitSeq); err != nil {
 				db.writeMu.RUnlock()
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return err
-				}
 				return publicRootPublicationErrorV1(err)
 			}
 		}
-		if !db.durablePublishMu.LockContext(ctx) {
-			db.writeMu.RUnlock()
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return context.Canceled
-		}
+		db.durablePublishMu.Lock()
 		if db.durableRoot.slot > 1 {
 			slot := db.durableRoot.slot
 			db.durablePublishMu.Unlock()

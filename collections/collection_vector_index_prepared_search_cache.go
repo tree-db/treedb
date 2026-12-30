@@ -1611,26 +1611,6 @@ func (c *Collection) hasCollectionVectorIndexPreparedSearchCacheEntries() bool {
 	return hasClosing
 }
 
-func (c *Collection) hasCollectionVectorIndexPreparedSearchCacheEntriesNonBlocking() bool {
-	if c == nil {
-		return false
-	}
-	if !c.vectorBufferedSearchMu.TryRLock() {
-		return true
-	}
-	hasEntries := len(c.vectorBufferedSearch) > 0
-	c.vectorBufferedSearchMu.RUnlock()
-	if hasEntries {
-		return true
-	}
-	if !c.vectorBufferedCapturedBaseClosingMu.TryLock() {
-		return true
-	}
-	hasClosing := len(c.vectorBufferedCapturedBaseClosing) > 0
-	c.vectorBufferedCapturedBaseClosingMu.Unlock()
-	return hasClosing
-}
-
 // CloseVectorIndexPreparedSearchCache releases prepared no-document vector-index
 // search state retained by this collection handle. Callers that cache collection
 // handles across requests should use it when invalidating the handle for a

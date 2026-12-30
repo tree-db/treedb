@@ -6298,19 +6298,7 @@ func (db *DB) commitManualRootAttempt(newRootID uint64, basis StateToken, condit
 // writes through an unlocked barrier drain. The checkpoint itself does not
 // advance CommitSeq; it seals the resulting previously-published backend state.
 func (db *DB) Checkpoint() error {
-	return db.checkpointContext(context.Background(), false)
-}
-
-// CheckpointContext is Checkpoint with cooperative cancellation while waiting
-// for durable root publication and between retry stages.
-func (db *DB) CheckpointContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return db.checkpointContext(ctx, false)
+	return db.checkpoint(false)
 }
 
 // CheckpointAndConvergeCommandWAL establishes a durable checkpoint boundary
@@ -6320,65 +6308,28 @@ func (db *DB) CheckpointContext(ctx context.Context) error {
 // Close. Callers that require CommitSeq to remain unchanged should call
 // Checkpoint directly.
 func (db *DB) CheckpointAndConvergeCommandWAL() error {
-	return db.CheckpointAndConvergeCommandWALContext(context.Background())
-}
-
-// CheckpointAndConvergeCommandWALContext is CheckpointAndConvergeCommandWAL
-// with cooperative cancellation while waiting for durable root publication and
-// between stages.
-func (db *DB) CheckpointAndConvergeCommandWALContext(ctx context.Context) error {
 	if db == nil {
 		return ErrClosed
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if !db.commandWAL || db.privateCOWOwner != nil {
-		return db.CheckpointContext(ctx)
+		return db.Checkpoint()
 	}
-	if err := db.CheckpointForImmediateCommandWALCleanupContext(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := db.CheckpointForImmediateCommandWALCleanup(); err != nil {
 		return err
 	}
 	preScan := db.StartCommandWALClosedSegmentPreScan()
-	if err := db.RefreshCommandWALCheckpointFallbackContext(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			preScan.Abandon()
-		} else {
-			preScan.Close()
-		}
+	if err := db.RefreshCommandWALCheckpointFallback(); err != nil {
+		preScan.Close()
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		preScan.Abandon()
-		return err
-	}
-	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScanContext(ctx, true, preScan)
+	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
 }
 
 // CheckpointWithoutCommandWALCleanup establishes the same durable boundary as
 // Checkpoint while retaining covered command-WAL segments on disk (for example,
 // for PITR backup export). It preserves full rotated-segment sync barriers.
 func (db *DB) CheckpointWithoutCommandWALCleanup() error {
-	return db.CheckpointWithoutCommandWALCleanupContext(context.Background())
-}
-
-// CheckpointWithoutCommandWALCleanupContext is CheckpointWithoutCommandWALCleanup
-// with cooperative cancellation while waiting for checkpoint locks and durable
-// root publication.
-func (db *DB) CheckpointWithoutCommandWALCleanupContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return db.checkpointWithCommandWALCleanupModeContext(ctx, false, false, false)
+	return db.checkpointWithCommandWALCleanupMode(false, false, false)
 }
 
 // CheckpointForImmediateCommandWALCleanup establishes the durable checkpoint
@@ -6388,19 +6339,7 @@ func (db *DB) CheckpointWithoutCommandWALCleanupContext(ctx context.Context) err
 // DurabilityWALOnRelaxed, once the durable root covers frontier, it may skip
 // fsyncing already-closed rotated WAL segments that cleanup is about to remove.
 func (db *DB) CheckpointForImmediateCommandWALCleanup() error {
-	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), false, false, true)
-}
-
-// CheckpointForImmediateCommandWALCleanupContext is
-// CheckpointForImmediateCommandWALCleanup with cooperative cancellation.
-func (db *DB) CheckpointForImmediateCommandWALCleanupContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return db.checkpointWithCommandWALCleanupModeContext(ctx, false, false, true)
+	return db.checkpointWithCommandWALCleanupMode(false, false, true)
 }
 
 // MaintainCommandWALCoveredPrefix rotates the physical command-WAL prefix and
@@ -6574,58 +6513,36 @@ func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool,
 // maintenance operation such as CompactStorage. Command-WAL cleanup must not
 // recursively acquire maintenanceMu in that case.
 func (db *DB) checkpoint(maintenanceAlreadyHeld bool) error {
-	return db.checkpointContext(context.Background(), maintenanceAlreadyHeld)
-}
-
-func (db *DB) checkpointContext(ctx context.Context, maintenanceAlreadyHeld bool) error {
-	return db.checkpointWithCommandWALCleanupModeContext(ctx, maintenanceAlreadyHeld, true, false)
+	return db.checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, true)
 }
 
 func (db *DB) checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, cleanupCommandWAL bool) error {
-	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, false)
+	return db.checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, false)
 }
 
 func (db *DB) checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
-	return db.checkpointWithCommandWALCleanupModeContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
-}
-
-func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil {
 		return ErrClosed
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if db.stagedSystemOpsCount.Load() > 0 && db.privateCOWOwner == nil {
-		if err := db.flushStagedSystemOpsDirectContext(ctx, true); err != nil {
+		if err := db.flushStagedSystemOpsDirect(true); err != nil {
 			return err
 		}
 	}
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if !db.commandWAL {
-			if err := db.drainNoWALSyncPublishBarriersContext(ctx); err != nil {
+			if err := db.drainNoWALSyncPublishBarriers(); err != nil {
 				return err
 			}
 		}
-		if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
-			return err
-		}
-		err := db.checkpointTeardownPinnedContext(ctx, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
+		db.teardownMu.RLock()
+		err := db.checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
 		db.teardownMu.RUnlock()
 		drain := commandWALPendingDrain(err)
 		if drain == nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := drain.Run(ctx); err != nil {
+		if err := drain.Drain(); err != nil {
 			return err
 		}
 	}
@@ -6633,10 +6550,6 @@ func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, ma
 
 // checkpointTeardownPinned runs while the caller holds teardownMu.RLock.
 func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
-	return db.checkpointTeardownPinnedContext(context.Background(), maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
-}
-
-func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil || db.closing.Load() {
 		return ErrClosed
 	}
@@ -6653,15 +6566,9 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 	// Command publishers take raw-publish before writeMu. Checkpoint must use
 	// the same order so its command-WAL frontier cannot deadlock a writer that
 	// has appended a frame and is waiting to publish the matching root.
-	unlockCommandWALAdmission, err := db.lockCommandWALQuiescentAdmissionContext(ctx)
-	if err != nil {
-		return err
-	}
+	unlockCommandWALAdmission := db.lockCommandWALQuiescentAdmission()
 	defer func() { unlockCommandWALAdmission() }()
-	unlockCommandWALPublish, err := db.lockCommandWALRawPublishContext(ctx)
-	if err != nil {
-		return err
-	}
+	unlockCommandWALPublish := db.lockCommandWALRawPublish()
 	defer func() { unlockCommandWALPublish() }()
 	if db.commandWAL {
 		if err := db.runCommandWALRawPublishBarriers(); err != nil {
@@ -6669,7 +6576,9 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		}
 	}
 
-	if err := db.acquireWriteAdmissionContext(ctx); err != nil {
+	db.writeMu.Lock()
+	if err := db.checkWriteAdmissionLocked(); err != nil {
+		db.writeMu.Unlock()
 		return err
 	}
 	if err := db.commandWALPoisonedError(); err != nil {
@@ -6697,21 +6606,14 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		// Checkpoint is a root durability boundary in every profile. Waiting is
 		// deliberately outside write/commit/root-build locks; Publisher owns the
 		// dependency -> index -> alternate-meta ordering for this exact prefix.
-		if err := runtime.coordinator.WaitThrough(ctx, visibleCommitSeq); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
+		if err := runtime.coordinator.WaitThrough(context.Background(), visibleCommitSeq); err != nil {
 			return publicRootPublicationErrorV1(err)
 		}
 		db.notifySystemOpsSyncedThrough(visibleCommitSeq)
 		if err := db.syncPendingLeafLogDirIfNeeded(); err != nil {
 			return err
 		}
-		unlockCommandWALPublish, err = db.lockCommandWALRawPublishContext(ctx)
-		if err != nil {
-			unlockCommandWALPublish = func() {}
-			return err
-		}
+		unlockCommandWALPublish = db.lockCommandWALRawPublish()
 		skipAppliedLSN := visibleAppliedLSN
 		if deferCoveredRelaxedRotationSync {
 			// Cap the skip frontier by the minimum AppliedCommandLSN across all
@@ -6747,7 +6649,7 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		if maintenanceAlreadyHeld {
 			return nil
 		}
-		return db.convergeDurableRootFallbackIfHighRetiredDebtContext(ctx, false, rawPublishHeld)
+		return db.convergeDurableRootFallbackIfHighRetiredDebt(false, rawPublishHeld)
 	}
 	writeLocked := true
 	defer func() {
@@ -6830,7 +6732,7 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 	if maintenanceAlreadyHeld {
 		return nil
 	}
-	return db.convergeDurableRootFallbackIfHighRetiredDebtContext(ctx, writeLocked, rawPublishHeld)
+	return db.convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld)
 }
 
 // closeCommandWALCheckpointPrefix establishes the dependency-closed physical
@@ -7317,39 +7219,18 @@ func (db *DB) endVacuumCutoverGateLocked() {
 // vacuum syncs a replacement pager without writeMu. The caller must hold
 // writeMu exclusively; it returns with writeMu held exclusively.
 func (db *DB) waitForVacuumCutoverWriteLocked() {
-	_ = db.waitForVacuumCutoverWriteLockedContext(context.Background())
-}
-
-// waitForVacuumCutoverWriteLockedContext is waitForVacuumCutoverWriteLocked
-// with cooperative cancellation. On nil error, db.writeMu remains write-locked.
-// On non-nil error, db.writeMu has been released and the caller must not unlock it.
-func (db *DB) waitForVacuumCutoverWriteLockedContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for db != nil && db.vacuumCutoverInProgress.Load() {
 		db.vacuumCutoverGateMu.Lock()
 		done := db.vacuumCutoverDone
 		active := db.vacuumCutoverInProgress.Load() && done != nil
 		db.vacuumCutoverGateMu.Unlock()
 		if !active {
-			return nil
+			return
 		}
 		db.writeMu.Unlock()
-		if ctx.Done() == nil {
-			<-done
-		} else {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
-			return err
-		}
+		<-done
+		db.writeMu.Lock()
 	}
-	return nil
 }
 
 var testOnWaitForVacuumCutoverReadParked atomic.Pointer[func()]
@@ -7361,43 +7242,21 @@ var testOnWaitForVacuumCutoverReadParked atomic.Pointer[func()]
 // maintenanceMu must call this first to avoid AB-BA lock inversion with
 // vacuum's writeMu.Lock reacquisition.
 func (db *DB) waitForVacuumCutoverReadLocked() {
-	_ = db.waitForVacuumCutoverReadLockedContext(context.Background())
-}
-
-// waitForVacuumCutoverReadLockedContext is waitForVacuumCutoverReadLocked with
-// cooperative cancellation. On success (nil error), db.writeMu remains
-// read-locked. On cancellation (non-nil error), db.writeMu has been released
-// and the caller must not unlock it.
-func (db *DB) waitForVacuumCutoverReadLockedContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for db != nil && db.vacuumCutoverInProgress.Load() {
 		db.vacuumCutoverGateMu.Lock()
 		done := db.vacuumCutoverDone
 		active := db.vacuumCutoverInProgress.Load() && done != nil
 		db.vacuumCutoverGateMu.Unlock()
 		if !active {
-			return nil
+			return
 		}
 		db.writeMu.RUnlock()
 		if hook := testOnWaitForVacuumCutoverReadParked.Load(); hook != nil && *hook != nil {
 			(*hook)()
 		}
-		if ctx.Done() == nil {
-			<-done
-		} else {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if err := rlockRWMutexContext(ctx, &db.writeMu); err != nil {
-			return err
-		}
+		<-done
+		db.writeMu.RLock()
 	}
-	return nil
 }
 
 // checkWriteAdmissionLocked rejects writers that lost the race with Close and
@@ -7413,30 +7272,6 @@ func (db *DB) checkWriteAdmissionLocked() error {
 		return ErrClosed
 	}
 	if err := db.publicationPoisonedError(); err != nil {
-		return err
-	}
-	return nil
-}
-
-// acquireWriteAdmissionContext acquires db.writeMu exclusively and checks write
-// admission with cooperative cancellation. On nil error, db.writeMu is held
-// exclusively; on any error, db.writeMu is not held.
-func (db *DB) acquireWriteAdmissionContext(ctx context.Context) error {
-	if db == nil {
-		return ErrClosed
-	}
-	if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
-		return err
-	}
-	if err := db.waitForVacuumCutoverWriteLockedContext(ctx); err != nil {
-		return err
-	}
-	if db.closing.Load() {
-		db.writeMu.Unlock()
-		return ErrClosed
-	}
-	if err := db.publicationPoisonedError(); err != nil {
-		db.writeMu.Unlock()
 		return err
 	}
 	return nil

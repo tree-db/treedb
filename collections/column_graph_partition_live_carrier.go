@@ -685,31 +685,6 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrier(forceColdCar
 	return release
 }
 
-func tryMutexLockWithContext(ctx context.Context, mu *sync.Mutex) error {
-	if ctx == nil || ctx.Done() == nil {
-		mu.Lock()
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if mu.TryLock() {
-		return nil
-	}
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if mu.TryLock() {
-				return nil
-			}
-		}
-	}
-}
-
 func tryRWMutexRLockWithContext(ctx context.Context, mu *sync.RWMutex) error {
 	if ctx == nil || ctx.Done() == nil {
 		mu.RLock()
@@ -879,92 +854,46 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrierAndContext(ct
 }
 
 func (c *Collection) lockVectorIndexPublicationAdmission() func() {
-	unlock, _ := c.lockVectorIndexPublicationAdmissionContext(context.Background())
-	return unlock
-}
-
-func (c *Collection) lockVectorIndexPublicationAdmissionContext(ctx context.Context) (func(), error) {
 	if c == nil || c.writeDomain == nil {
-		return func() {}, nil
+		return func() {}
 	}
 	domain := c.writeDomain
 	admissionMu := c.nativeVectorAdmissionMutex()
-	if err := tryRWMutexRLockWithContext(ctx, admissionMu); err != nil {
-		return nil, err
-	}
+	admissionMu.RLock()
 	coord := domain.schemaCoordinator
-	hasMaintainedVectorIndexes := coord != nil && coord.hasNativeVectorIndexes.Load()
-	if coord != nil && !hasMaintainedVectorIndexes {
-		hasCarrier, err := coord.hasPartitionLiveCarrierContext(ctx)
-		if err != nil {
-			admissionMu.RUnlock()
-			return nil, err
-		}
-		hasMaintainedVectorIndexes = hasCarrier
-	}
+	hasMaintainedVectorIndexes := coord != nil && (coord.hasNativeVectorIndexes.Load() || coord.hasPartitionLiveCarrier())
+	domain.nativeVectorIndexesMu.RLock()
+	hasMaintainedVectorIndexes = hasMaintainedVectorIndexes || len(domain.nativeVectorIndexes) != 0
+	domain.nativeVectorIndexesMu.RUnlock()
 	if !hasMaintainedVectorIndexes {
-		if err := tryRWMutexRLockWithContext(ctx, &domain.nativeVectorIndexesMu); err != nil {
-			admissionMu.RUnlock()
-			return nil, err
-		}
-		hasMaintainedVectorIndexes = len(domain.nativeVectorIndexes) != 0
-		domain.nativeVectorIndexesMu.RUnlock()
-	}
-	if !hasMaintainedVectorIndexes {
-		return admissionMu.RUnlock, nil
+		return admissionMu.RUnlock
 	}
 	admissionMu.RUnlock()
-	if err := tryRWMutexLockWithContext(ctx, admissionMu); err != nil {
-		return nil, err
-	}
-	return admissionMu.Unlock, nil
+	admissionMu.Lock()
+	return admissionMu.Unlock
 }
 
 func (c *Collection) lockVectorIndexSynchronousPublicationAdmission() func() {
-	unlock, _ := c.lockVectorIndexSynchronousPublicationAdmissionContext(context.Background())
-	return unlock
-}
-
-func (c *Collection) lockVectorIndexSynchronousPublicationAdmissionContext(ctx context.Context) (func(), error) {
 	if c == nil || c.writeDomain == nil {
-		return func() {}, nil
+		return func() {}
 	}
 	domains := []*collectionWriteDomain{c.writeDomain}
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
-		var err error
-		domains, err = coord.snapshotDomainsContext(ctx)
-		if err != nil {
-			return nil, err
-		}
+		domains = coord.snapshotDomains()
 	}
 	for {
 		for _, domain := range domains {
-			if err := domain.waitIndexedAsyncFlushContext(ctx); err != nil {
-				return nil, err
-			}
+			domain.waitIndexedAsyncFlush()
 		}
-		unlock, err := c.lockVectorIndexPublicationAdmissionContext(ctx)
-		if err != nil {
-			return nil, err
-		}
+		unlock := c.lockVectorIndexPublicationAdmission()
 		running := false
 		for _, domain := range domains {
-			r, err := domain.indexedAsyncFlushRunningContext(ctx)
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			running = running || r
+			running = running || domain.indexedAsyncFlushRunning()
 		}
 		if !running {
-			return unlock, nil
+			return unlock
 		}
 		unlock()
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
 	}
 }
 
@@ -1003,16 +932,6 @@ func (c *Collection) lockVectorIndexCoveragePersistence() func() {
 	}
 	c.writeDomain.nativeVectorCoverageMu.Lock()
 	return c.writeDomain.nativeVectorCoverageMu.Unlock
-}
-
-func (c *Collection) lockVectorIndexCoveragePersistenceContext(ctx context.Context) (func(), error) {
-	if c == nil || c.writeDomain == nil {
-		return func() {}, nil
-	}
-	if err := tryRWMutexLockWithContext(ctx, &c.writeDomain.nativeVectorCoverageMu); err != nil {
-		return nil, err
-	}
-	return c.writeDomain.nativeVectorCoverageMu.Unlock, nil
 }
 
 func (c *Collection) recordReconciledVectorIndexCoverage(indexes []*columnGraphPartitionLiveCarrier) error {
@@ -1178,35 +1097,18 @@ func (c *Collection) notifyVectorIndexesBSONSetUpdateBatch(items []BSONSetUpdate
 }
 
 func (c *Collection) persistNativeVectorIndexIfDeclared(index *columnGraphPartitionLiveCarrier) error {
-	return c.persistNativeVectorIndexIfDeclaredContext(context.Background(), index)
-}
-
-func (c *Collection) persistNativeVectorIndexIfDeclaredContext(ctx context.Context, index *columnGraphPartitionLiveCarrier) error {
 	if c == nil || index == nil {
 		return nil
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	nativePersistent, err := index.isNativePersistentContext(ctx)
-	if err != nil {
-		return err
-	}
-	if nativePersistent {
+	if index.isNativePersistent() {
 		runNativeVectorIndexBeforeAutoPersistSaveHookForTest(index.name)
-		_, err := index.saveColumnGraphPartitionLiveDeltaContext(ctx)
+		_, err := index.saveColumnGraphPartitionLiveDelta()
 		if errors.Is(err, errVectorIndexNotDeclared) {
 			return nil
 		}
 		return err
 	}
-	needsAutoPersist, err := index.needsNativeAutoPersistContext(ctx)
-	if err != nil {
-		return err
-	}
-	if !needsAutoPersist {
+	if !index.needsNativeAutoPersist() {
 		return nil
 	}
 	if !collectionMetaDeclaresNativeVectorIndex(c.currentMeta(), index.name) {
@@ -1215,12 +1117,7 @@ func (c *Collection) persistNativeVectorIndexIfDeclaredContext(ctx context.Conte
 			return err
 		}
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	_, err = index.saveColumnGraphPartitionLiveSnapshotContext(ctx)
+	_, err := index.saveColumnGraphPartitionLiveSnapshot()
 	if errors.Is(err, errVectorIndexNotDeclared) {
 		return nil
 	}
@@ -1249,43 +1146,13 @@ func (c *Collection) refreshNativeVectorIndexDeclaration(name string) (bool, err
 }
 
 func (c *Collection) persistDirtyNativeVectorIndexes() error {
-	return c.persistDirtyNativeVectorIndexesContext(context.Background())
-}
-
-func (c *Collection) persistDirtyNativeVectorIndexesContext(ctx context.Context) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	indexes, err := c.registeredColumnGraphPartitionLiveCarriersContext(ctx)
-	if err != nil {
-		return err
-	}
+	indexes := c.registeredColumnGraphPartitionLiveCarriers()
 	for _, index := range indexes {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if err := c.persistNativeVectorIndexIfDeclaredContext(ctx, index); err != nil {
+		if err := c.persistNativeVectorIndexIfDeclared(index); err != nil {
 			return err
 		}
 	}
-	if c.manager == nil {
-		return nil
-	}
-	if ctx != nil && ctx.Done() != nil {
-		if ctx.Err() == nil &&
-			!c.hasDirtyNativeVectorIndexNonBlocking() &&
-			!c.hasCollectionVectorIndexPreparedSearchCacheEntriesNonBlocking() &&
-			!c.hasCollectionTypedColumnOneShotCacheEntriesNonBlocking() &&
-			!c.hasCollectionQueryReadyGenerationCacheNonBlocking() {
-			c.manager.tryUnregisterCollectionHandleNonBlocking(c)
-		}
-		return nil
-	}
-	if !c.hasDirtyNativeVectorIndex() && !c.hasCollectionVectorIndexPreparedSearchCacheEntries() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
+	if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionVectorIndexPreparedSearchCacheEntries() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
 		c.manager.unregisterCollectionHandle(c)
 	}
 	return nil
@@ -1297,39 +1164,6 @@ func (c *Collection) hasDirtyNativeVectorIndex() bool {
 			continue
 		}
 		if index.needsNativeAutoPersist() {
-			return true
-		}
-	}
-	return false
-}
-
-// hasDirtyNativeVectorIndexNonBlocking checks for dirty native vector indexes
-// without blocking on contended locks; contention is treated as dirty so the
-// checkpoint barrier delegates to the context-aware FlushAllContext path.
-func (c *Collection) hasDirtyNativeVectorIndexNonBlocking() bool {
-	if c == nil {
-		return false
-	}
-	coord := c.collectionSchemaCoordinator()
-	if coord == nil {
-		return false
-	}
-	carriers, ok := coord.tryPartitionLiveCarrierList()
-	if !ok {
-		return true
-	}
-	for _, index := range carriers {
-		if index == nil {
-			continue
-		}
-		nativePersistent, ok := index.isNativePersistentNonBlocking()
-		if !ok {
-			return true
-		}
-		if !nativePersistent && !collectionMetaDeclaresNativeVectorIndex(c.currentMeta(), index.name) {
-			continue
-		}
-		if index.needsNativeAutoPersistNonBlocking() {
 			return true
 		}
 	}
@@ -1422,28 +1256,6 @@ func (idx *columnGraphPartitionLiveCarrier) isNativePersistent() bool {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return idx.nativePersistent
-}
-
-func (idx *columnGraphPartitionLiveCarrier) isNativePersistentContext(ctx context.Context) (bool, error) {
-	if idx == nil {
-		return false, nil
-	}
-	if err := tryRWMutexRLockWithContext(ctx, &idx.mu); err != nil {
-		return false, err
-	}
-	defer idx.mu.RUnlock()
-	return idx.nativePersistent, nil
-}
-
-func (idx *columnGraphPartitionLiveCarrier) isNativePersistentNonBlocking() (bool, bool) {
-	if idx == nil {
-		return false, true
-	}
-	if !idx.mu.TryRLock() {
-		return false, false
-	}
-	defer idx.mu.RUnlock()
-	return idx.nativePersistent, true
 }
 
 func (idx *columnGraphPartitionLiveCarrier) nativeSnapshotBaseEpochForFullSave() uint64 {
@@ -1964,17 +1776,6 @@ func (c *Collection) removeColumnGraphPartitionLiveCarrierLocked(name string, co
 
 func (c *Collection) registeredColumnGraphPartitionLiveCarriers() []*columnGraphPartitionLiveCarrier {
 	return c.registeredVectorPartitionLiveCarriersV1()
-}
-
-func (c *Collection) registeredColumnGraphPartitionLiveCarriersContext(ctx context.Context) ([]*columnGraphPartitionLiveCarrier, error) {
-	if c == nil {
-		return nil, nil
-	}
-	coord := c.collectionSchemaCoordinator()
-	if coord == nil {
-		return nil, nil
-	}
-	return coord.partitionLiveCarrierListContext(ctx)
 }
 
 func (c *Collection) ensureDeclaredNativeVectorIndexesLoadedWithMutationHeld() (map[string]struct{}, error) {

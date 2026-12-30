@@ -59,51 +59,6 @@ func (g *publishPrepareGate) RLockNested() {
 	g.mu.Unlock()
 }
 
-func (g *publishPrepareGate) RLockNestedContext(ctx context.Context) error {
-	if ctx == nil || ctx.Done() == nil {
-		g.RLockNested()
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	g.mu.Lock()
-	if !g.writerActive {
-		if err := ctx.Err(); err != nil {
-			g.mu.Unlock()
-			return err
-		}
-		g.readers++
-		g.mu.Unlock()
-		return nil
-	}
-	if g.cond == nil {
-		g.cond = sync.NewCond(&g.mu)
-	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		g.mu.Lock()
-		g.cond.Broadcast()
-		g.mu.Unlock()
-	})
-	defer stopCancel()
-	for g.writerActive {
-		if err := ctx.Err(); err != nil {
-			g.mu.Unlock()
-			return err
-		}
-		g.nestedWaiters++
-		g.cond.Wait()
-		g.nestedWaiters--
-	}
-	if err := ctx.Err(); err != nil {
-		g.mu.Unlock()
-		return err
-	}
-	g.readers++
-	g.mu.Unlock()
-	return nil
-}
-
 // WaitWhileWriterWaiting yields to a queued exclusive writer (such as
 // valueLogGC) before a fresh publisher acquires writeMu or durablePublishMu,
 // preventing sustained nested-read traffic from starving GC without ever
@@ -111,53 +66,17 @@ func (g *publishPrepareGate) RLockNestedContext(ctx context.Context) error {
 // a writer is already active), it returns immediately so callers that enter
 // while GC holds the gate preserve TryLock deferral behavior.
 func (g *publishPrepareGate) WaitWhileWriterWaiting() {
-	_ = g.WaitWhileWriterWaitingContext(context.Background())
-}
-
-// WaitWhileWriterWaitingContext behaves like WaitWhileWriterWaiting while
-// honoring ctx cancellation and deadlines without disturbing queued writers.
-func (g *publishPrepareGate) WaitWhileWriterWaitingContext(ctx context.Context) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
 	g.mu.Lock()
 	if g.writerWaiting == 0 {
 		g.mu.Unlock()
-		return nil
-	}
-	if g.cond == nil {
-		g.cond = sync.NewCond(&g.mu)
-	}
-	var stopCancel func() bool
-	if ctx != nil && ctx.Done() != nil {
-		stopCancel = context.AfterFunc(ctx, func() {
-			g.mu.Lock()
-			g.cond.Broadcast()
-			g.mu.Unlock()
-		})
-		defer stopCancel()
+		return
 	}
 	for g.writerWaiting > 0 || g.writerActive {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				g.mu.Unlock()
-				return err
-			}
-		}
 		g.yieldWaiters++
-		g.cond.Wait()
+		g.waitLocked()
 		g.yieldWaiters--
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			g.mu.Unlock()
-			return err
-		}
-	}
 	g.mu.Unlock()
-	return nil
 }
 
 func (g *publishPrepareGate) RUnlock() {
@@ -681,25 +600,6 @@ func (db *DB) acquireFinalizeCommitPrepareGuard() (*finalizeCommitPrepareGuard, 
 
 func (db *DB) acquireFinalizeCommitPrepareGuardNested() (*finalizeCommitPrepareGuard, error) {
 	return db.acquireFinalizeCommitPrepareGuardMode(true)
-}
-
-func (db *DB) acquireFinalizeCommitPrepareGuardNestedContext(ctx context.Context) (*finalizeCommitPrepareGuard, error) {
-	if db == nil {
-		return nil, ErrClosed
-	}
-	if db.readOnly {
-		return nil, ErrReadOnly
-	}
-	if err := db.commandWALPoisonedError(); err != nil {
-		return nil, err
-	}
-	if db.idx.Load() == nil {
-		return nil, errors.New("missing index")
-	}
-	if err := db.publishPrepareMu.RLockNestedContext(ctx); err != nil {
-		return nil, err
-	}
-	return &finalizeCommitPrepareGuard{db: db}, nil
 }
 
 func (db *DB) acquireFinalizeCommitPrepareGuardMode(nested bool) (*finalizeCommitPrepareGuard, error) {

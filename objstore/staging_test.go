@@ -1868,6 +1868,27 @@ func TestStageSnapshot_CheckpointContextCancellation(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected no staging dir created on canceled checkpoint, got %d", len(entries))
 	}
+
+	// Legacy CheckpointDB (without CheckpointContext) checks ctx immediately
+	// after Checkpoint() completes and aborts staging without leaving residue.
+	ctxLegacy, cancelLegacy := context.WithCancel(context.Background())
+	legacyLive := checkpointHookDB{
+		dir: dbDir,
+		checkpoint: func() error {
+			cancelLegacy()
+			return nil
+		},
+	}
+	_, cleanupLegacy, legacyErr := StageSnapshotDir(ctxLegacy, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      legacyLive,
+	})
+	if cleanupLegacy != nil {
+		cleanupLegacy()
+	}
+	if !errors.Is(legacyErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled after legacy Checkpoint(), got %v", legacyErr)
+	}
 }
 
 func TestStageSnapshot_ReadOnlyLiveDBDoesNotCheckpoint(t *testing.T) {

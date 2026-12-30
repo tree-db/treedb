@@ -1049,11 +1049,7 @@ func (db *DB) applySystemOpsDirect(ops []SystemKVOp, sync bool) error {
 }
 
 func (db *DB) applySystemOpsDirectWithCommitSeq(ops []SystemKVOp, sync bool) (commitSeq uint64, accepted bool, physicallyDurable bool, retErr error) {
-	return db.applySystemOpsDirectWithCommitSeqContext(context.Background(), ops, sync)
-}
-
-func (db *DB) applySystemOpsDirectWithCommitSeqContext(ctx context.Context, ops []SystemKVOp, sync bool) (commitSeq uint64, accepted bool, physicallyDurable bool, retErr error) {
-	commitSeq, accepted, physicallyDurable, _, _, retErr = db.applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx, ops, sync, false, 0, 0, nil, nil, false, false)
+	commitSeq, accepted, physicallyDurable, _, _, retErr = db.applySystemOpsDirectWithCommitSeqGuard(ops, sync, false, 0, 0, nil, nil, false)
 	return commitSeq, accepted, physicallyDurable, retErr
 }
 
@@ -1076,18 +1072,8 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuard(ops []SystemKVOp, sync bool
 }
 
 func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sync bool, checkGuard bool, wantSeq, wantSystemRoot uint64, preCommitCheck func() bool, onAccepted func(), deferPostWork bool, maintenanceCommit bool) (commitSeq uint64, accepted bool, physicallyDurable bool, stale bool, postWork func(), retErr error) {
-	return db.applySystemOpsDirectWithCommitSeqGuardOptionsContext(context.Background(), ops, sync, checkGuard, wantSeq, wantSystemRoot, preCommitCheck, onAccepted, deferPostWork, maintenanceCommit)
-}
-
-func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx context.Context, ops []SystemKVOp, sync bool, checkGuard bool, wantSeq, wantSystemRoot uint64, preCommitCheck func() bool, onAccepted func(), deferPostWork bool, maintenanceCommit bool) (commitSeq uint64, accepted bool, physicallyDurable bool, stale bool, postWork func(), retErr error) {
 	if db == nil {
 		return 0, false, false, false, nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, false, false, false, nil, err
 	}
 	if db.closing.Load() {
 		return 0, false, false, false, nil, ErrClosed
@@ -1117,9 +1103,6 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx context.C
 
 	const maxConcurrentRetries = 8
 	for attempt := 0; attempt <= maxConcurrentRetries; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return 0, false, false, false, nil, err
-		}
 		publishLocked := false
 		unlockPublish := func() {
 			if publishLocked {
@@ -1133,26 +1116,29 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx context.C
 		// already holds this lock and unlocks it inside onAccepted.
 		// Lock order: systemMetaPublishMu -> writeMu -> stagedSystemOpsMu -> db.mu.
 		if !maintenanceCommit {
-			if err := db.publishPrepareMu.WaitWhileWriterWaitingContext(ctx); err != nil {
-				return 0, false, false, false, nil, err
-			}
+			db.publishPrepareMu.WaitWhileWriterWaiting()
 		}
 		if touchesMetaRefs && !maintenanceCommit {
-			if err := lockRWMutexContext(ctx, &db.systemMetaPublishMu); err != nil {
-				return 0, false, false, false, nil, err
-			}
+			db.systemMetaPublishMu.Lock()
 			publishLocked = true
 		}
-		if err := db.acquireWriteAdmissionContext(ctx); err != nil {
-			unlockPublish()
-			return 0, false, false, false, nil, err
-		}
+		db.writeMu.Lock()
 		writeLocked := true
 		unlockWrite := func() {
 			if writeLocked {
 				db.writeMu.Unlock()
 				writeLocked = false
 			}
+		}
+		if db.closing.Load() {
+			unlockWrite()
+			unlockPublish()
+			return 0, false, false, false, nil, ErrClosed
+		}
+		if err := db.checkWriteAdmissionLocked(); err != nil {
+			unlockWrite()
+			unlockPublish()
+			return 0, false, false, false, nil, err
 		}
 		if db.readOnly {
 			unlockWrite()
@@ -1271,14 +1257,6 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptionsContext(ctx context.C
 				onAccepted()
 			}
 			unlockPublish()
-		}
-		if err := ctx.Err(); err != nil {
-			if vlogRefDelta != nil {
-				releaseValueLogRefDelta(vlogRefDelta)
-			}
-			unlockWrite()
-			unlockPublish()
-			return 0, false, false, false, nil, err
 		}
 		forceRefresh := hasPointer || len(touchedValueLogSegments) > 0
 		post, err := db.finalizeCommitReleasingRootSerialization(
@@ -2472,18 +2450,8 @@ func (db *DB) requeuePiggybackedSystemOps(p *piggybackedSystemOps) {
 // systemRootMutationFence (used by direct/legacy Checkpoint callers that
 // already own flush serialization and have no private COW basis to refresh).
 func (db *DB) flushStagedSystemOpsDirect(sync bool) error {
-	return db.flushStagedSystemOpsDirectContext(context.Background(), sync)
-}
-
-func (db *DB) flushStagedSystemOpsDirectContext(ctx context.Context, sync bool) error {
 	if db == nil || db.stagedSystemOpsCount.Load() == 0 {
 		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	drained, token := db.drainStagedSystemOps()
 	if len(drained) == 0 {
@@ -2502,7 +2470,7 @@ func (db *DB) flushStagedSystemOpsDirectContext(ctx context.Context, sync bool) 
 		db.completeStagedSystemOpBatches(drained, token, curSeq, false)
 		return nil
 	}
-	commitSeq, accepted, physicallyDurable, err := db.applySystemOpsDirectWithCommitSeqContext(ctx, allOps, sync)
+	commitSeq, accepted, physicallyDurable, err := db.applySystemOpsDirectWithCommitSeq(allOps, sync)
 	if accepted {
 		db.completeStagedSystemOpBatches(drained, token, commitSeq, physicallyDurable)
 	} else {

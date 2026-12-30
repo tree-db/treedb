@@ -9434,7 +9434,6 @@ func (db *DB) checkpointForBackendMaintenance() error {
 var errBackendMaintenanceSkippedBusy = errors.New("cachingdb: backend maintenance skipped (busy)")
 
 type backendMaintenanceOptions struct {
-	ctx context.Context
 	// completeAdmittedCOW belongs only to the named owner-qualified rewrite.
 	// Once admitted under flushMu, Close waits for reconciliation and refresh.
 	completeAdmittedCOW   bool
@@ -9467,34 +9466,9 @@ func (db *DB) runWithBackendMaintenanceOptionsSplit(opts backendMaintenanceOptio
 		}
 		return nil, nil
 	}
-	maintCtx := opts.ctx
-	if maintCtx == nil {
-		maintCtx = context.Background()
-	}
-	if maintCtx.Done() == nil {
-		db.checkpointMu.Lock()
-		for db.checkpointing.Load() || db.maintenanceActive.Load() {
-			db.checkpointCond.Wait()
-		}
-	} else {
-		if err := maintCtx.Err(); err != nil {
-			return err, nil
-		}
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if db.checkpointMu.TryLock() {
-				if !db.checkpointing.Load() && !db.maintenanceActive.Load() {
-					break
-				}
-				db.checkpointMu.Unlock()
-			}
-			select {
-			case <-maintCtx.Done():
-				return maintCtx.Err(), nil
-			case <-ticker.C:
-			}
-		}
+	db.checkpointMu.Lock()
+	for db.checkpointing.Load() || db.maintenanceActive.Load() {
+		db.checkpointCond.Wait()
 	}
 	if opts.completeAdmittedCOW && db.closing.Load() {
 		db.checkpointMu.Unlock()
@@ -9513,7 +9487,7 @@ func (db *DB) runWithBackendMaintenanceOptionsSplit(opts backendMaintenanceOptio
 		db.checkpointMu.Unlock()
 	}()
 	if !opts.skipCheckpoint {
-		if err := db.CheckpointNoAutoVacuumContext(maintCtx); err != nil {
+		if err := db.CheckpointNoAutoVacuumContext(context.Background()); err != nil {
 			return backendMaintenanceError("checkpoint", err), nil
 		}
 	}
@@ -9521,24 +9495,20 @@ func (db *DB) runWithBackendMaintenanceOptionsSplit(opts backendMaintenanceOptio
 		return errBackendMaintenanceSkippedBusy, nil
 	}
 	if db.cow != nil {
-		if err := lockCheckpointMutexContext(maintCtx, &db.flushMu); err != nil {
-			return err, nil
-		}
+		db.flushMu.Lock()
 		defer db.flushMu.Unlock()
 		if opts.completeAdmittedCOW && db.closing.Load() {
 			return errDBClosing, nil
 		}
 		// maintenanceActive denies new admission; drain writers that crossed the
 		// flag before permitting backend root changes, even for skipCheckpoint.
-		if err := lockCheckpointWriteMutexContext(maintCtx, &db.writeMu); err != nil {
-			return err, nil
-		}
+		db.writeMu.Lock()
 		db.writeMu.Unlock()
 		if err := db.completeCOWHandoff(); err != nil {
 			return backendMaintenanceError("complete COW handoff", err), nil
 		}
 		if opts.cowCheckpointFallback {
-			return backendMaintenanceError("refresh COW checkpoint fallback", db.refreshCOWCheckpointFallbackContext(maintCtx)), nil
+			return backendMaintenanceError("refresh COW checkpoint fallback", db.refreshCOWCheckpointFallback()), nil
 		}
 		db.cow.refreshRequired.Store(true)
 	}
@@ -10138,18 +10108,6 @@ type backendCheckpointer interface {
 	Checkpoint() error
 }
 
-type backendContextCheckpointer interface {
-	CheckpointContext(ctx context.Context) error
-}
-
-type backendContextImmediateCheckpointer interface {
-	CheckpointForImmediateCommandWALCleanupContext(ctx context.Context) error
-}
-
-type backendContextWithoutCleanupCheckpointer interface {
-	CheckpointWithoutCommandWALCleanupContext(ctx context.Context) error
-}
-
 // backendCoveredPrefixMaintainer is the automatic-checkpoint-only boundary.
 // It rotates and cleans a recovery-covered command-WAL prefix without making
 // the current visible root frontier durable.
@@ -10166,25 +10124,8 @@ type backendDeferredCoveredPrefixMaintainer interface {
 }
 
 func backendSyncBoundary(backend BackendDB) error {
-	return backendSyncBoundaryContext(context.Background(), backend)
-}
-
-func backendSyncBoundaryContext(ctx context.Context, backend BackendDB) error {
 	if backend == nil {
 		return errors.New("cachingdb: missing backend")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if checkpointer, ok := backend.(backendContextCheckpointer); ok {
-		err := checkpointer.CheckpointContext(ctx)
-		if errors.Is(err, backenddb.ErrDurableWALCleanupProofStale) {
-			return nil
-		}
-		return err
 	}
 	if checkpointer, ok := backend.(backendCheckpointer); ok {
 		err := checkpointer.Checkpoint()
@@ -31868,16 +31809,7 @@ func (db *DB) clearValueLogGroupedFrameCache() {
 // when the public owner is about to run fallback convergence and authoritative
 // command-WAL cleanup immediately afterwards.
 func (db *DB) CheckpointDeferringCommandWALCleanup() error {
-	return db.checkpointDeferringCommandWALCleanupWithOptions(context.Background(), false)
-}
-
-// CheckpointDeferringCommandWALCleanupContext is
-// CheckpointDeferringCommandWALCleanup with cooperative cancellation.
-func (db *DB) CheckpointDeferringCommandWALCleanupContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return db.checkpointDeferringCommandWALCleanupWithOptions(ctx, false)
+	return db.checkpointDeferringCommandWALCleanupWithOptions(false)
 }
 
 // CheckpointDeferringCommandWALCleanupNoAutoVacuum runs the same durable
@@ -31885,39 +31817,24 @@ func (db *DB) CheckpointDeferringCommandWALCleanupContext(ctx context.Context) e
 // the best-effort synchronous sparse-index auto-vacuum check (for example when
 // CompactStorage is about to run its own audit and vacuum phases).
 func (db *DB) CheckpointDeferringCommandWALCleanupNoAutoVacuum() error {
-	return db.checkpointDeferringCommandWALCleanupWithOptions(context.Background(), true)
+	return db.checkpointDeferringCommandWALCleanupWithOptions(true)
 }
 
-// CheckpointDeferringCommandWALCleanupNoAutoVacuumContext is
-// CheckpointDeferringCommandWALCleanupNoAutoVacuum with cooperative cancellation.
-func (db *DB) CheckpointDeferringCommandWALCleanupNoAutoVacuumContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return db.checkpointDeferringCommandWALCleanupWithOptions(ctx, true)
-}
-
-func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(ctx context.Context, skipAutoVacuum bool) error {
+func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(skipAutoVacuum bool) error {
 	if db == nil {
 		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	if db.closing.Load() {
 		return errDBClosing
 	}
 	if db.cow != nil {
-		err := db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(ctx, skipAutoVacuum)
+		err := db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(context.Background(), skipAutoVacuum)
 		if err == nil {
 			db.clearValueLogGroupedFrameCache()
 		}
 		return err
 	}
-	return db.checkpointContextWithCommandWALCleanupOptions(ctx, false, skipAutoVacuum, true)
+	return db.checkpointContextWithCommandWALCleanupOptions(context.Background(), false, skipAutoVacuum, true)
 }
 
 // CheckpointContext is Checkpoint with cooperative cancellation while waiting
@@ -32013,10 +31930,6 @@ func (db *DB) waitForActiveCheckpointContext(ctx context.Context) error {
 }
 
 func (db *DB) backendCheckpointBoundary(automatic bool) error {
-	return db.backendCheckpointBoundaryContext(context.Background(), automatic)
-}
-
-func (db *DB) backendCheckpointBoundaryContext(ctx context.Context, automatic bool) error {
 	if automatic && db.externalCommandWAL {
 		if maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer); ok {
 			start := time.Now()
@@ -32032,7 +31945,7 @@ func (db *DB) backendCheckpointBoundaryContext(ctx context.Context, automatic bo
 		}
 		return backendAutomaticMaintenanceBoundary(db.backend)
 	}
-	return backendSyncBoundaryContext(ctx, db.backend)
+	return backendSyncBoundary(db.backend)
 }
 
 func (db *DB) defersAutomaticCommandWALCleanup() bool {
@@ -32229,25 +32142,17 @@ func (db *DB) checkpointContextWithCommandWALCleanupOptions(ctx context.Context,
 		cleanupAfterBoundary := !deferCleanupToCaller && canDeferCleanup && !automatic && db.externalCommandWAL && cleanupNeeded && cleanupHook != nil
 		var err error
 		if deferCleanupToCaller {
-			if immediateCtx, ok := db.backend.(backendContextImmediateCheckpointer); ok {
-				err = immediateCtx.CheckpointForImmediateCommandWALCleanupContext(ctx)
-			} else if immediate, ok := db.backend.(interface {
+			if immediate, ok := db.backend.(interface {
 				CheckpointForImmediateCommandWALCleanup() error
 			}); ok {
 				err = immediate.CheckpointForImmediateCommandWALCleanup()
-			} else if withoutCtx, ok := db.backend.(backendContextWithoutCleanupCheckpointer); ok {
-				err = withoutCtx.CheckpointWithoutCommandWALCleanupContext(ctx)
 			} else {
 				err = checkpoint.CheckpointWithoutCommandWALCleanup()
 			}
 		} else if cleanupAfterBoundary {
-			if withoutCtx, ok := db.backend.(backendContextWithoutCleanupCheckpointer); ok {
-				err = withoutCtx.CheckpointWithoutCommandWALCleanupContext(ctx)
-			} else {
-				err = checkpoint.CheckpointWithoutCommandWALCleanup()
-			}
+			err = checkpoint.CheckpointWithoutCommandWALCleanup()
 		} else {
-			err = db.backendCheckpointBoundaryContext(ctx, automatic)
+			err = db.backendCheckpointBoundary(automatic)
 		}
 		return deferCleanupToCaller, err
 	}

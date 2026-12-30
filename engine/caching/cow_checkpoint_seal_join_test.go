@@ -42,24 +42,8 @@ func (b *checkpointRetirementBackend) Checkpoint() error {
 	return b.atPhysicalBoundary(b.DB.Checkpoint)
 }
 
-func (b *checkpointRetirementBackend) CheckpointContext(ctx context.Context) error {
-	return b.atPhysicalBoundary(func() error { return b.DB.CheckpointContext(ctx) })
-}
-
 func (b *checkpointRetirementBackend) CheckpointWithoutCommandWALCleanup() error {
 	return b.atPhysicalBoundary(b.DB.CheckpointWithoutCommandWALCleanup)
-}
-
-func (b *checkpointRetirementBackend) CheckpointWithoutCommandWALCleanupContext(ctx context.Context) error {
-	return b.atPhysicalBoundary(func() error { return b.DB.CheckpointWithoutCommandWALCleanupContext(ctx) })
-}
-
-func (b *checkpointRetirementBackend) CheckpointForImmediateCommandWALCleanup() error {
-	return b.atPhysicalBoundary(b.DB.CheckpointForImmediateCommandWALCleanup)
-}
-
-func (b *checkpointRetirementBackend) CheckpointForImmediateCommandWALCleanupContext(ctx context.Context) error {
-	return b.atPhysicalBoundary(func() error { return b.DB.CheckpointForImmediateCommandWALCleanupContext(ctx) })
 }
 
 func (b *checkpointRetirementBackend) atPhysicalBoundary(checkpoint func() error) error {

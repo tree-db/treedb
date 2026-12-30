@@ -74,10 +74,6 @@ func (a *collectionCommandWALAdmission) unlock() {
 // In particular, neither mutation nor domain.mu may remain held during Drain:
 // synchronous publication can wait for an async publisher in the same domain.
 func (a *collectionCommandWALAdmission) drainBeforeAssignment(intent *backenddb.CommandWALIntent, mutation *collectionMutationUnlock, mutationLocked *bool, drain *commandwalbarrier.PendingDrain, revalidate func() error) error {
-	return a.drainBeforeAssignmentContext(context.Background(), intent, mutation, mutationLocked, drain, revalidate)
-}
-
-func (a *collectionCommandWALAdmission) drainBeforeAssignmentContext(ctx context.Context, intent *backenddb.CommandWALIntent, mutation *collectionMutationUnlock, mutationLocked *bool, drain *commandwalbarrier.PendingDrain, revalidate func() error) error {
 	if a == nil || a.collection == nil || drain == nil || (intent != nil && intent.AssignedLSN() != 0) {
 		return fmt.Errorf("%w: admission handoff requires an owned unassigned operation", backenddb.ErrCommandWALContextMissingFrame)
 	}
@@ -87,7 +83,7 @@ func (a *collectionCommandWALAdmission) drainBeforeAssignmentContext(ctx context
 		*mutationLocked = false
 	}
 	a.unlock()
-	err := drain.Run(ctx)
+	err := drain.Drain()
 	// Restore the owner's leases even on rejection so existing cleanup and
 	// accepted-publication invalidation retain their original ownership.
 	if a.acquire != nil {
@@ -167,45 +163,23 @@ func (c *Collection) lockCommandWALStagingGuardWithAdmission(a *collectionComman
 // The append owner of an assigned intent retains its guard. Only an ordinary
 // unassigned operation can hand a foreign prefix back to its admission owner.
 func (c *Collection) withCommandWALPublishCoordinatorAdmission(intent *backenddb.CommandWALIntent, a *collectionCommandWALAdmission, revalidate func() error, publish func() error) (err error) {
-	return c.withCommandWALPublishCoordinatorAdmissionContext(context.Background(), intent, a, revalidate, publish)
-}
-
-func (c *Collection) withCommandWALPublishCoordinatorAdmissionContext(ctx context.Context, intent *backenddb.CommandWALIntent, a *collectionCommandWALAdmission, revalidate func() error, publish func() error) (err error) {
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
 		return publish()
 	}
 	if a == nil || (intent != nil && intent.StagedForPublish()) {
-		return c.withCommandWALPublishCoordinatorForIntentContext(ctx, intent, publish)
+		return c.withCommandWALPublishCoordinatorForIntent(intent, publish)
 	}
 	defer func() { err = collectionCommandWALPublicationError(c.db, intent, err) }()
 	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		unlockRaw, lockErr := c.db.LockCommandWALPublishContext(ctx)
-		if lockErr != nil {
-			return lockErr
-		}
+		unlockRaw := c.db.LockCommandWALPublish()
 		if err := c.db.CheckCommandWALPublishReady(); err != nil {
 			unlockRaw()
 			return err
 		}
-		unlock, err := c.lockCommandWALPublishCoordinatorWithHeldRawPublishLockContext(ctx)
+		unlock, err := c.lockCommandWALPublishCoordinatorWithHeldRawPublishLock()
 		if err == nil {
 			defer unlockRaw()
 			defer unlock()
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
 			if revalidate != nil {
 				if err := revalidate(); err != nil {
 					return err
@@ -218,7 +192,7 @@ func (c *Collection) withCommandWALPublishCoordinatorAdmissionContext(ctx contex
 		if drain == nil {
 			return err
 		}
-		if err := a.drainBeforeAssignmentContext(ctx, intent, a.mutation, a.mutationLocked, drain, revalidate); err != nil {
+		if err := a.drainBeforeAssignment(intent, a.mutation, a.mutationLocked, drain, revalidate); err != nil {
 			return err
 		}
 	}

@@ -1260,7 +1260,7 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		if pointLoader != nil {
 			targetTbl, err = pointLoader(ec.ctx, col, targetTable, effTargetAlias, nil, ec.budget)
 		} else {
-			targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, nil, ec.budget, !multiDMLOmitDocFromCtx(ec.ctx))
+			targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, nil, ec.budget, !multiDMLShouldOmitTargetDoc(ec.ctx))
 		}
 		if err != nil {
 			return nil, false, err
@@ -1426,7 +1426,7 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	if pointLoader != nil {
 		targetTbl, err = pointLoader(ec.ctx, col, targetTable, effTargetAlias, candIDs, ec.budget)
 	} else {
-		targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, candIDs, ec.budget, !multiDMLOmitDocFromCtx(ec.ctx))
+		targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, candIDs, ec.budget, !multiDMLShouldOmitTargetDoc(ec.ctx))
 	}
 	if err != nil {
 		return nil, false, err
@@ -1455,7 +1455,7 @@ func loadCollectionRowsByIDs(
 	ids [][]byte,
 	budget *memBudget,
 ) (*memTable, error) {
-	return loadCollectionRowsByIDsWithOptions(ctx, col, tx, stagedTemplateJSON, name, alias, ids, budget, !multiDMLOmitDocFromCtx(ctx))
+	return loadCollectionRowsByIDsWithOptions(ctx, col, tx, stagedTemplateJSON, name, alias, ids, budget, !multiDMLShouldOmitTargetDoc(ctx))
 }
 
 const maxPooledLoadRowsRawBufCap = 256 << 10 // 256 KiB

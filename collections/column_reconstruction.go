@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -476,21 +477,69 @@ func columnDeclaredValuesMinJSONBytes(cfg ColumnStoreConfig, values []columnDecl
 			total++ // ','
 		}
 		present++
-		// Top-level key or leaf segment minimum: at least `"k":` (len+3).
-		keyLen := len(col.Path)
+		// Top-level key or leaf segment exact JSON-quoted length + ':'.
+		keyName := col.Path
 		if dot := strings.LastIndexByte(col.Path, '.'); dot >= 0 {
-			keyLen = len(col.Path) - dot - 1
+			keyName = col.Path[dot+1:]
 		}
-		total += int64(keyLen) + 3
+		total += jsonQuotedStringLen(keyName) + 1
 		if v.Null {
 			total += 4 // null
 		} else {
 			switch v.Type {
 			case ColumnStoreValueString:
-				total += int64(len(v.String)) + 2
+				if v.StringBytes != nil {
+					total += jsonQuotedStringLen(string(v.StringBytes))
+				} else {
+					total += jsonQuotedStringLen(v.String)
+				}
 			case ColumnStoreValueFloat32Vector:
-				// At least "[" + "]" + 1 char per element + (n-1) commas.
 				if n := len(v.Float32Vector); n > 0 {
+					total += 2 + int64(n)*2 - 1
+				} else {
+					total += 2
+				}
+			case ColumnStoreValueByteVector, ColumnStoreValueBytes:
+				if n := len(v.Bytes); n > 0 {
+					total += 2 + int64(n)*2 - 1
+				} else {
+					total += 2
+				}
+			case ColumnStoreValueUint8Vector, ColumnStoreValueInt8Vector, ColumnStoreValueUint16Vector, ColumnStoreValueInt16Vector, ColumnStoreValueUint32Vector, ColumnStoreValueInt32Vector, ColumnStoreValueUint64Vector, ColumnStoreValueInt64Vector, ColumnStoreValueFloat16Vector, ColumnStoreValueBFloat16Vector, ColumnStoreValueFloat64Vector:
+				if w, ok := columnStoreDenseNumericVectorWidth(v.Type); ok && w > 0 {
+					if n := len(v.DenseNumericVector) / w; n > 0 {
+						total += 2 + int64(n)*2 - 1
+					} else {
+						total += 2
+					}
+				} else {
+					total += 2
+				}
+			case ColumnStoreValuePackedBitVector, ColumnStoreValuePackedUint2Vector, ColumnStoreValuePackedUint4Vector:
+				if n := v.ElementsPerRow; n > 0 {
+					total += 2 + int64(n)*2 - 1
+				} else {
+					total += 2
+				}
+			case ColumnStoreValueUint32List:
+				if n := len(v.Uint32List); n > 0 {
+					total += 2 + int64(n)*2 - 1
+				} else {
+					total += 2
+				}
+			case ColumnStoreValueStringList:
+				total += 2 // []
+				for si, s := range v.StringList {
+					if si > 0 {
+						total++
+					}
+					total += jsonQuotedStringLen(s)
+					if total > maxBytes {
+						return ErrIndexedRawDocBudgetExceeded
+					}
+				}
+			case ColumnStoreValueAdjacencyList:
+				if n := len(v.AdjacencyList); n > 0 {
 					total += 2 + int64(n)*2 - 1
 				} else {
 					total += 2
@@ -664,6 +713,399 @@ func marshalColumnReconstructedJSONObjectProjectedInto(arena []byte, cfg ColumnS
 	return marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena, cfg, retained, declared, projection, stats, 0)
 }
 
+func appendBoundedJSONBytes(arena []byte, start int, maxBytes int64, reserveTail int64, p []byte) ([]byte, error) {
+	if maxBytes > 0 {
+		used := int64(len(arena) - start)
+		rem := maxBytes - used - reserveTail
+		if int64(len(p)) > rem {
+			return arena, ErrIndexedRawDocBudgetExceeded
+		}
+	}
+	return append(arena, p...), nil
+}
+
+func appendBoundedJSONByte(arena []byte, start int, maxBytes int64, reserveTail int64, b byte) ([]byte, error) {
+	if maxBytes > 0 {
+		used := int64(len(arena) - start)
+		if 1 > maxBytes-used-reserveTail {
+			return arena, ErrIndexedRawDocBudgetExceeded
+		}
+	}
+	return append(arena, b), nil
+}
+
+func appendBoundedJSONString(arena []byte, start int, maxBytes int64, reserveTail int64, s string) ([]byte, error) {
+	if maxBytes > 0 {
+		used := int64(len(arena) - start)
+		if jsonQuotedStringLen(s) > maxBytes-used-reserveTail {
+			return arena, ErrIndexedRawDocBudgetExceeded
+		}
+	}
+	arena = append(arena, '"')
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if templateV1JSONHTMLSafeSet[b] {
+				arena = append(arena, b)
+				i++
+				continue
+			}
+			switch b {
+			case '\\', '"':
+				arena = append(arena, '\\', b)
+			case '\b':
+				arena = append(arena, '\\', 'b')
+			case '\f':
+				arena = append(arena, '\\', 'f')
+			case '\n':
+				arena = append(arena, '\\', 'n')
+			case '\r':
+				arena = append(arena, '\\', 'r')
+			case '\t':
+				arena = append(arena, '\\', 't')
+			default:
+				arena = append(arena, '\\', 'u', '0', '0', templateV1JSONHexDigits[b>>4], templateV1JSONHexDigits[b&0x0f])
+			}
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			arena = append(arena, `\ufffd`...)
+		} else if c == '\u2028' {
+			arena = append(arena, `\u2028`...)
+		} else if c == '\u2029' {
+			arena = append(arena, `\u2029`...)
+		} else {
+			arena = append(arena, s[i:i+size]...)
+		}
+		i += size
+	}
+	arena = append(arena, '"')
+	return arena, nil
+}
+
+func appendBoundedJSONFloat(arena []byte, start int, maxBytes int64, reserveTail int64, f float64, bitSize int) ([]byte, error) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return arena, fmt.Errorf("json: unsupported value: %v", f)
+	}
+	var scratch [64]byte
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (bitSize == 64 && (abs < 1e-6 || abs >= 1e21) || bitSize == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21)) {
+		fmtByte = 'e'
+	}
+	b := strconv.AppendFloat(scratch[:0], f, fmtByte, -1, bitSize)
+	if fmtByte == 'e' {
+		// Match encoding/json exponent formatting: strip leading '+'/'0' from e+07 -> e+7 / e-07 -> e-7.
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && (b[n-3] == '+' || b[n-3] == '-') && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b = b[:n-1]
+		}
+	}
+	return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, b)
+}
+
+func appendBoundedJSONValue(arena []byte, start int, maxBytes int64, reserveTail int64, value any) ([]byte, error) {
+	var err error
+	var numBuf [64]byte
+	switch v := value.(type) {
+	case nil:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+	case bool:
+		if v {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("true"))
+		}
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("false"))
+	case string:
+		return appendBoundedJSONString(arena, start, maxBytes, reserveTail, v)
+	case json.Number:
+		s := v.String()
+		if s == "" {
+			s = "0"
+		}
+		if !json.Valid([]byte(s)) {
+			return arena, fmt.Errorf("json: invalid number literal %q", s)
+		}
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte(s))
+	case int:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendInt(numBuf[:0], int64(v), 10))
+	case int8:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendInt(numBuf[:0], int64(v), 10))
+	case int16:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendInt(numBuf[:0], int64(v), 10))
+	case int32:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendInt(numBuf[:0], int64(v), 10))
+	case int64:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendInt(numBuf[:0], v, 10))
+	case uint:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendUint(numBuf[:0], uint64(v), 10))
+	case uint8:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendUint(numBuf[:0], uint64(v), 10))
+	case uint16:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendUint(numBuf[:0], uint64(v), 10))
+	case uint32:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendUint(numBuf[:0], uint64(v), 10))
+	case uint64:
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, strconv.AppendUint(numBuf[:0], v, 10))
+	case float32:
+		return appendBoundedJSONFloat(arena, start, maxBytes, reserveTail, float64(v), 32)
+	case float64:
+		return appendBoundedJSONFloat(arena, start, maxBytes, reserveTail, v, 64)
+	case map[string]any:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '{'); err != nil {
+			return arena, err
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONString(arena, start, maxBytes, reserveTail+2, k); err != nil {
+				return arena, err
+			}
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ':'); err != nil {
+				return arena, err
+			}
+			if arena, err = appendBoundedJSONValue(arena, start, maxBytes, reserveTail+1, v[k]); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, '}')
+	case []any:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONValue(arena, start, maxBytes, reserveTail+1, el); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []int:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendInt(numBuf[:0], int64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []int8:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendInt(numBuf[:0], int64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []int16:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendInt(numBuf[:0], int64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []int32:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendInt(numBuf[:0], int64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []int64:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendInt(numBuf[:0], el, 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []uint16:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendUint(numBuf[:0], uint64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []uint32:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendUint(numBuf[:0], uint64(el), 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []uint64:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONBytes(arena, start, maxBytes, reserveTail+1, strconv.AppendUint(numBuf[:0], el, 10)); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []float32:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONFloat(arena, start, maxBytes, reserveTail+1, float64(el), 32); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []float64:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONFloat(arena, start, maxBytes, reserveTail+1, el, 64); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	case []string:
+		if v == nil {
+			return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, []byte("null"))
+		}
+		if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, '['); err != nil {
+			return arena, err
+		}
+		for i, el := range v {
+			if i > 0 {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, reserveTail+1, ','); err != nil {
+					return arena, err
+				}
+			}
+			if arena, err = appendBoundedJSONString(arena, start, maxBytes, reserveTail+1, el); err != nil {
+				return arena, err
+			}
+		}
+		return appendBoundedJSONByte(arena, start, maxBytes, reserveTail, ']')
+	default:
+		valueBytes, mErr := json.Marshal(value)
+		if mErr != nil {
+			return arena, mErr
+		}
+		return appendBoundedJSONBytes(arena, start, maxBytes, reserveTail, valueBytes)
+	}
+}
+
 func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg ColumnStoreConfig, retained map[string]any, declared []columnReconstructedDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, maxBytes int64) ([]byte, error) {
 	start := len(arena)
 	if maxBytes > 0 && maxBytes < 2 {
@@ -675,20 +1117,25 @@ func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg 
 	first := true
 	reconstructed := uint64(0)
 	writeField := func(key string, value any) error {
-		sepLen := int64(0)
-		if !first {
-			sepLen = 1
-		}
+		var err error
 		if maxBytes > 0 {
-			writtenNow := int64(len(arena) - start)
-			// Minimum bytes for this field + closing '}' before marshaling.
-			minAdd := sepLen + int64(len(key)) + 3 + 1
-			if s, ok := value.(string); ok {
-				minAdd += int64(len(s)) + 2
+			if !first {
+				if arena, err = appendBoundedJSONByte(arena, start, maxBytes, 1, ','); err != nil {
+					return err
+				}
 			}
-			if minAdd > maxBytes-writtenNow {
-				return ErrIndexedRawDocBudgetExceeded
+			first = false
+			if arena, err = appendBoundedJSONString(arena, start, maxBytes, 2, key); err != nil {
+				return err
 			}
+			if arena, err = appendBoundedJSONByte(arena, start, maxBytes, 1, ':'); err != nil {
+				return err
+			}
+			if arena, err = appendBoundedJSONValue(arena, start, maxBytes, 1, value); err != nil {
+				return err
+			}
+			reconstructed++
+			return nil
 		}
 		keyBytes, err := json.Marshal(key)
 		if err != nil {
@@ -697,13 +1144,6 @@ func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg 
 		valueBytes, err := json.Marshal(value)
 		if err != nil {
 			return err
-		}
-		if maxBytes > 0 {
-			writtenNow := int64(len(arena) - start)
-			need := sepLen + int64(len(keyBytes)) + 1 + int64(len(valueBytes)) + 1 // +1 for closing '}'
-			if need > maxBytes-writtenNow {
-				return ErrIndexedRawDocBudgetExceeded
-			}
 		}
 		if !first {
 			arena = append(arena, ',')

@@ -900,7 +900,10 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						}
 						return res, nil, ErrIndexedScanLimitExceeded
 					}
-					pendingCap := req.MaxDecodeBytes
+					// Keep MaxDecodeBytes scoped to external value-log decodes;
+					// bound in-memory pending typed materialization only by live
+					// query memory headroom (RemainingDecodeBytes).
+					var pendingCap int64
 					if req.RemainingDecodeBytes != nil {
 						unlockRead()
 						rem, remErr := req.RemainingDecodeBytes()
@@ -910,9 +913,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						if rem <= 0 {
 							return res, nil, ErrIndexedRawDocBudgetExceeded
 						}
-						if pendingCap <= 0 || rem < pendingCap {
-							pendingCap = rem
-						}
+						pendingCap = rem
 						if lErr := lockRead(); lErr != nil {
 							return res, nil, lErr
 						}
@@ -1217,7 +1218,9 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						}
 						docs[i].chargedBytes = oldLen
 					}
-					reconCap := req.MaxDecodeBytes
+					// Keep MaxDecodeBytes scoped to external value-log reads;
+					// bound column reconstruction output by live query headroom.
+					var reconCap int64
 					if req.RemainingDecodeBytes != nil {
 						rem, remErr := req.RemainingDecodeBytes()
 						if remErr != nil {
@@ -1226,9 +1229,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						if rem <= 0 {
 							return res, nil, ErrIndexedRawDocBudgetExceeded
 						}
-						if reconCap <= 0 || rem < reconCap {
-							reconCap = rem
-						}
+						reconCap = rem
 					}
 					if lErr := lockRead(); lErr != nil {
 						return res, nil, lErr
@@ -1283,7 +1284,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						reconBytes += int64(len(docs[i].rawDoc))
 						continue
 					}
-					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, req.MaxDecodeBytes)
+					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, 0)
 					if err != nil {
 						return res, nil, err
 					}
@@ -1770,7 +1771,9 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					}
 					docs[i].chargedBytes = oldLen
 				}
-				reconCap := req.MaxDecodeBytes
+				// Keep MaxDecodeBytes scoped to external value-log reads;
+				// bound column reconstruction output by live query headroom.
+				var reconCap int64
 				if req.RemainingDecodeBytes != nil {
 					rem, remErr := req.RemainingDecodeBytes()
 					if remErr != nil {
@@ -1779,9 +1782,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					if rem <= 0 {
 						return res, nil, ErrIndexedRawDocBudgetExceeded
 					}
-					if reconCap <= 0 || rem < reconCap {
-						reconCap = rem
-					}
+					reconCap = rem
 				}
 				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap)
 				if err != nil {
@@ -2306,6 +2307,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				return IndexedRowQueryResult{}, err
 			}
 			maxExtDecodeCap := req.MaxDecodeBytes
+			var maxReconstructCap int64
 			if req.MaxRawDocBytes > 0 {
 				pageRem := req.MaxRawDocBytes - pageRawBytes
 				if pageRem <= 0 {
@@ -2313,8 +2315,11 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				}
 				// Keep stored-value decode admission separate from the returned-page
 				// budget when column reconstruction is enabled (a stored semantic-stream
-				// locator can be larger than the reconstructed JSON returned in RawDoc).
-				if !reconstructedJSON && (maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap) {
+				// locator can be larger than the reconstructed JSON returned in RawDoc),
+				// while bounding the reconstructed output itself by pageRem.
+				if reconstructedJSON {
+					maxReconstructCap = pageRem
+				} else if maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap {
 					maxExtDecodeCap = pageRem
 				}
 			}
@@ -2329,12 +2334,25 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 					// from the live decode headroom before admitting the next external read.
 					return rem - pageRawBytes, nil
 				}
+				if reconstructedJSON {
+					rem, remErr := req.RemainingDecodeBytes()
+					if remErr != nil {
+						return IndexedRowQueryResult{}, remErr
+					}
+					liveRem := rem - pageRawBytes
+					if liveRem <= 0 {
+						return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
+					}
+					if maxReconstructCap <= 0 || liveRem < maxReconstructCap {
+						maxReconstructCap = liveRem
+					}
+				}
 			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
 			// OFFSET/LIMIT. Apply external decode caps ONLY to external pointer
 			// reads so inline documents remain bounded by MaxRawDocBytes.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remExternalDecode)
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remExternalDecode, maxReconstructCap)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}

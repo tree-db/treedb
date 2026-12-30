@@ -780,10 +780,10 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 // getIntoWithFormat reads one document into dst using this pinned native read
 // snapshot without acquiring a new capture.
 func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return r.getIntoWithFormatBounded(id, dst, 0, nil)
+	return r.getIntoWithFormatBounded(id, dst, 0, nil, 0)
 }
 
-func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error)) ([]byte, DocumentFormat, bool, error) {
+func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error), maxReconstructBytes int64) ([]byte, DocumentFormat, bool, error) {
 	if r == nil {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
@@ -801,17 +801,20 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 	}
 	format := r.meta.Options.DocumentFormat
 	typed := nativeTypedMeta(r.meta)
-	if value, handled, err := r.pendingTypedValueLocked(id, typed, nil); handled {
-		if err != nil {
-			if errors.Is(err, tree.ErrKeyNotFound) {
+	if typed {
+		if row, residual, ok := r.lookupPendingTypedLocked(id); ok {
+			if row == nil {
 				return dst[:0], format, false, nil
 			}
-			return dst[:0], format, false, err
+			value, err := r.reconstructPendingTypedBounded(row, residual, maxReconstructBytes)
+			if err != nil {
+				if errors.Is(err, tree.ErrKeyNotFound) {
+					return dst[:0], format, false, nil
+				}
+				return dst[:0], format, false, err
+			}
+			return append(dst[:0], value...), format, true, nil
 		}
-		if value == nil {
-			return dst[:0], format, false, nil
-		}
-		return append(dst[:0], value...), format, true, nil
 	}
 	if r.domain.domain == nil {
 		return dst[:0], format, false, nil
@@ -923,7 +926,7 @@ func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxExternalDec
 		out = append(dst[:0], entry.Value...)
 	}
 	if reconstruct {
-		reconstructed, rerr := r.reconstructColumnDocument(id, out)
+		reconstructed, rerr := r.reconstructColumnDocumentBounded(id, out, maxReconstructBytes)
 		if rerr != nil {
 			return dst[:0], format, false, rerr
 		}

@@ -591,3 +591,199 @@ func TestIndexedRowQuery_PendingTypedMaxScanDocsBeforeMaterialization(t *testing
 		t.Fatalf("MaxScanDocs=1 continue = (visited=%d, err=%v), want (1, ErrIndexedScanLimitExceeded)", visited, err)
 	}
 }
+
+func TestReconstructColumnJSON_BoundedEscapedStringNestedObjectAndByteVector(t *testing.T) {
+	// 1. Codex PRRT_kwDOWSOVKs7KhAkD: Escaped string ('<' expands 6x as \u003c)
+	//    must be rejected before marshaling when escaped JSON exceeds maxBytes.
+	escStr := strings.Repeat("<", 1024) // 1024 raw bytes -> 6146 JSON bytes
+	cfgStr := ColumnStoreConfig{
+		Enabled: true,
+		Columns: []ColumnStoreColumn{{Name: "s", Path: "s", ValueType: ColumnStoreValueString}},
+	}
+	valsStr := []columnDeclaredValue{{Type: ColumnStoreValueString, Present: true, String: escStr}}
+	if _, err := reconstructColumnJSONDocumentBounded(cfgStr, []byte(`{}`), valsStr, 2048); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("escaped string cap=2048 err=%v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	gotEsc, err := reconstructColumnJSONDocumentBounded(cfgStr, []byte(`{}`), valsStr, 8192)
+	if err != nil {
+		t.Fatalf("escaped string sufficient cap: %v", err)
+	}
+	wantEsc, err := reconstructColumnJSONDocument(cfgStr, []byte(`{}`), valsStr)
+	if err != nil || !bytes.Equal(gotEsc, wantEsc) {
+		t.Fatalf("bounded escaped string mismatch vs unbounded: len(got)=%d len(want)=%d err=%v", len(gotEsc), len(wantEsc), err)
+	}
+
+	// 2. Autoreview PRRT_kwDOWSOVKs7KhL0o: Large retained nested object must stop
+	//    encoding before exceeding budget and preserve exact escaping & key order
+	//    when sufficient budget is given.
+	cfgEmpty := ColumnStoreConfig{Enabled: true}
+	bigRetained := []byte(`{"z":"a<b&c>d","nested":{"b":"` + strings.Repeat("v", 2048) + `","a":[1,2,3,"x<y"]}}`)
+	if _, err := reconstructColumnJSONDocumentBounded(cfgEmpty, bigRetained, nil, 128); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("nested object cap=128 err=%v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	gotNested, err := reconstructColumnJSONDocumentBounded(cfgEmpty, bigRetained, nil, 4096)
+	if err != nil {
+		t.Fatalf("nested object sufficient cap: %v", err)
+	}
+	wantNested, err := reconstructColumnJSONDocument(cfgEmpty, bigRetained, nil)
+	if err != nil || !bytes.Equal(gotNested, wantNested) {
+		t.Fatalf("bounded nested object mismatch:\ngot:  %s\nwant: %s\nerr:  %v", gotNested, wantNested, err)
+	}
+
+	// 3. Autoreview PRRT_kwDOWSOVKs7KhL08: Oversized ByteVector must be rejected
+	//    by columnDeclaredValuesMinJSONBytes BEFORE converting into []int.
+	cfgVec := ColumnStoreConfig{
+		Enabled: true,
+		Columns: []ColumnStoreColumn{{Name: "bv", Path: "bv", ValueType: ColumnStoreValueByteVector}},
+	}
+	bigBytes := bytes.Repeat([]byte{42}, 4096)
+	valsVec := []columnDeclaredValue{{Type: ColumnStoreValueByteVector, Present: true, Bytes: bigBytes}}
+	if _, err := reconstructColumnJSONDocumentBounded(cfgVec, []byte(`{}`), valsVec, 512); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("byte vector cap=512 err=%v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	gotVec, err := reconstructColumnJSONDocumentBounded(cfgVec, []byte(`{}`), valsVec, 32768)
+	if err != nil {
+		t.Fatalf("byte vector sufficient cap: %v", err)
+	}
+	wantVec, err := reconstructColumnJSONDocument(cfgVec, []byte(`{}`), valsVec)
+	if err != nil || !bytes.Equal(gotVec, wantVec) {
+		t.Fatalf("bounded byte vector mismatch: len(got)=%d len(want)=%d err=%v", len(gotVec), len(wantVec), err)
+	}
+}
+
+func TestIndexedRowQuery_PendingFullTypedRowIgnoresMaxDecodeBytes(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KhL1D: MaxDecodeBytes is scoped strictly to external
+	// value-log decodes; an in-memory pending Full-retention typed row larger
+	// than MaxDecodeBytes must succeed when MaxRawDocBytes is unlimited.
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold, opts.MaxWALBytes = 1<<30, -1
+	opts.BackgroundCheckpointInterval, opts.BackgroundCheckpointIdleDuration = -1, -1
+	opts.BackgroundIndexVacuumInterval = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "pending_full_ignore_max_decode",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{{
+					Name: "embedding", Path: "embedding", Owner: TypedStorageOwnerColumnPart,
+					ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2,
+				}},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{{
+			Name: "vec", Field: "embedding", Dimensions: 2,
+			Metric: VectorMetricCosine, Strategy: VectorIndexStrategyColumnGraph,
+		}},
+		Indexes: []IndexDefinition{
+			{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	fullDoc := []byte(`{"id":"d1","grp":"g1","embedding":[1,0],"pad":"` + strings.Repeat("P", 1024) + `"}`)
+	if _, err := col.Insert([]byte("d1"), fullDoc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		IncludeRawDoc:  true,
+		MaxDecodeBytes: 64, // strictly smaller than in-memory fullDoc; must NOT reject!
+	})
+	if err != nil || len(res.Rows) != 1 || !bytes.Equal(res.Rows[0].RawDoc, fullDoc) {
+		t.Fatalf("QueryRowsWithIndexes(pending Full, MaxDecodeBytes=64) = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+	}
+}
+
+func TestIndexedRowQuery_OrderedPageBoundsColumnReconstruction(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KhL0y: Ordered second-pass read bounds column reconstruction
+	// output by remaining MaxRawDocBytes independently of MaxDecodeBytes.
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	bigVal := strings.Repeat("Q", 2048)
+	meta := &CollectionMeta{
+		Name: "ord_page_recon_bound",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i, k := range []string{"d1", "d2"} {
+		doc := []byte(`{"grp":"g1","ord":` + string(byte('1'+i)) + `,"big":"` + bigVal + `"}`)
+		if _, err := col.Insert([]byte(k), doc); err != nil {
+			t.Fatalf("Insert %s: %v", k, err)
+		}
+	}
+	if _, err := col.CreateIndex(IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: IndexValueString}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	// Ordered page with MaxRawDocBytes allowing 1 row (~2100B) but not 2 rows (~4200B):
+	_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		OrderBy:        []SortSpec{{Field: "ord"}},
+		Limit:          2,
+		IncludeRawDoc:  true,
+		MaxRawDocBytes: 2500,
+	})
+	if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("ordered page 2-row recon exceeding MaxRawDocBytes err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	// Limit=1 fits inside 2500 bytes and succeeds.
+	res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		OrderBy:        []SortSpec{{Field: "ord"}},
+		Limit:          1,
+		IncludeRawDoc:  true,
+		MaxRawDocBytes: 2500,
+	})
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("ordered page 1-row recon = (rows=%d, err=%v), want (1, nil)", len(res.Rows), err)
+	}
+}

@@ -266,10 +266,10 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 }
 
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil)
+	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil, 0)
 }
 
-func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error)) ([]byte, DocumentFormat, bool, error) {
+func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte, dst []byte, maxExternalDecodeBytes int64, remainingExternalDecodeBytes func() (int64, error), maxReconstructBytes int64) ([]byte, DocumentFormat, bool, error) {
 	if len(documentID) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
@@ -280,7 +280,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		if columnStoreOmitPrimaryKeyIndex(v.nativeRead.meta) {
 			return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 		}
-		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes)
+		return v.nativeRead.getIntoWithFormatBounded(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, maxReconstructBytes)
 	}
 	if err := v.validateOpen(); err != nil {
 		return dst[:0], "", false, err
@@ -345,7 +345,9 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		return value, format, true, nil
 	}
 	var reconstructed []byte
-	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && !nativeSourceImportMetaV2(v.catalog.meta) {
+	if maxReconstructBytes > 0 {
+		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshotBounded(v.snapshot, v.catalog, documentID, value, maxReconstructBytes)
+	} else if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && !nativeSourceImportMetaV2(v.catalog.meta) {
 		reconstructed, err = v.materializeRetainedTypedDocument(documentID, value)
 	} else {
 		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshot(v.snapshot, v.catalog, documentID, value)

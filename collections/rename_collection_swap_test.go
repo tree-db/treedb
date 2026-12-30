@@ -4094,6 +4094,9 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 				if _, err := staleIdxCol.CreateIndex(IndexDefinition{Name: "idx_x", Field: "x", ValueType: IndexValueString}); !errors.Is(err, ErrCollectionNotFound) {
 					t.Fatalf("stale public handle CreateIndex on legacy private staging = %v, want ErrCollectionNotFound", err)
 				}
+				if _, _, err := staleIdxCol.CreateTextIndex(TextIndexDefinition{Name: "txt_x", Fields: []TextIndexField{{Field: "x"}}}); err == nil {
+					t.Fatalf("stale public handle CreateTextIndex on legacy private staging unexpectedly succeeded")
+				}
 			}
 
 			// 2j. Private-replacement swap must NOT leak the private staging source name into public change stream events.
@@ -4135,6 +4138,84 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 				if ev.Collection == "cs_swap_priv_secret_src" || ev.ToCollection == "cs_swap_priv_secret_src" {
 					t.Fatalf("private staging name leaked into change stream event in %s: %+v", mode, ev)
 				}
+			}
+
+			// 2k. Internal review regressions:
+			//     (i) Owner-handle CreateIndex / DropIndex preserves PrivateStaging: true on disk (both native & legacy).
+			//     (ii) Stale public handle cannot read private staging via FindByIndex / FindByIndexRange / InspectNativeMeta / InspectNativeCatalogMetas.
+			//     (iii) Legacy stale public handle cannot CreateTextIndex / DropTextIndex on private staging.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "priv_idx_fence",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection priv_idx_fence: %v", err)
+			}
+			staleFenceCol, err := mgr.OpenCollection("priv_idx_fence")
+			if err != nil {
+				t.Fatalf("OpenCollection priv_idx_fence: %v", err)
+			}
+			if _, err := staleFenceCol.CreateIndex(IndexDefinition{Name: "idx_k", Field: "k", ValueType: IndexValueString}); err != nil {
+				t.Fatalf("staleFenceCol CreateIndex: %v", err)
+			}
+			staleTextCol, err := mgr.OpenCollection("priv_idx_fence")
+			if err != nil {
+				t.Fatalf("OpenCollection staleTextCol: %v", err)
+			}
+			if _, err := mgr.DropCollection("priv_idx_fence"); err != nil {
+				t.Fatalf("DropCollection priv_idx_fence: %v", err)
+			}
+			ownerFenceCol, _, _, fenceLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "priv_idx_fence",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection priv_idx_fence: %v", err)
+			}
+			defer func() { _, _ = fenceLease.Drop() }()
+			if _, err := ownerFenceCol.Insert([]byte("s1"), []byte(`{"k":"secret","body":"alpha beta"}`)); err != nil {
+				t.Fatalf("ownerFenceCol Insert: %v", err)
+			}
+			// Owner handle can CreateIndex and DropIndex, and PrivateStaging remains true!
+			if _, err := ownerFenceCol.CreateIndex(IndexDefinition{Name: "idx_k", Field: "k", ValueType: IndexValueString}); err != nil {
+				t.Fatalf("ownerFenceCol CreateIndex in %s: %v", mode, err)
+			}
+			if !ownerFenceCol.Meta().PrivateStaging {
+				t.Fatalf("ownerFenceCol CreateIndex wiped PrivateStaging=false in %s", mode)
+			}
+			if !legacy {
+				// InspectNativeCatalogMetas must hide private staging collection.
+				handled, iErr := mgr.InspectNativeCatalogMetas(func(name string, meta *CollectionMeta) bool {
+					if name == "priv_idx_fence" {
+						t.Fatalf("InspectNativeCatalogMetas leaked private staging collection %q", name)
+					}
+					return true
+				})
+				if iErr != nil || !handled {
+					t.Fatalf("InspectNativeCatalogMetas = (%v, %v)", handled, iErr)
+				}
+				// Stale public handle InspectNativeMeta must reject private staging.
+				if h, err := staleFenceCol.InspectNativeMeta(func(meta *CollectionMeta) error { return nil }); !h || !errors.Is(err, ErrCollectionNotFound) {
+					t.Fatalf("stale public InspectNativeMeta = (%v, %v), want (true, ErrCollectionNotFound)", h, err)
+				}
+				// Stale public handle FindByIndex / FindByIndexRange must reject private staging.
+				if _, err := staleFenceCol.FindByIndex("idx_k", "secret"); err == nil {
+					t.Fatalf("stale public FindByIndex unexpectedly succeeded on private staging")
+				}
+				if _, _, err := staleFenceCol.FindByIndexRange("idx_k", IndexRangeOptions{Limit: 10}); err == nil {
+					t.Fatalf("stale public FindByIndexRange unexpectedly succeeded on private staging")
+				}
+			} else {
+				// Legacy stale public handle cannot CreateTextIndex on private staging (rejected with ErrCollectionNotFound or closed write domain).
+				if _, _, err := staleTextCol.CreateTextIndex(TextIndexDefinition{Name: "txt_body", Fields: []TextIndexField{{Field: "body"}}}); err == nil {
+					t.Fatalf("legacy stale public CreateTextIndex unexpectedly succeeded on private staging")
+				}
+			}
+			// DropIndex on owner handle also preserves PrivateStaging=true.
+			if _, err := ownerFenceCol.DropIndex("idx_k"); err != nil {
+				t.Fatalf("ownerFenceCol DropIndex in %s: %v", mode, err)
+			}
+			if !ownerFenceCol.Meta().PrivateStaging {
+				t.Fatalf("ownerFenceCol DropIndex wiped PrivateStaging=false in %s", mode)
 			}
 		})
 	}

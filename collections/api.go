@@ -6573,6 +6573,16 @@ func (c *Collection) CachedMeta() *CollectionMeta {
 // independent copy before their fresh original capture closes; MetaView cannot
 // lend a schema slice whose owner has already retired. Their no-error API keeps
 // the opening owned-copy fallback when a new capture is unavailable.
+func (c *Collection) allowsNativeCollectionState(colState *nativeCollectionState) bool {
+	if colState == nil || colState.schema == nil || colState.schema.meta == nil {
+		return false
+	}
+	if !colState.schema.meta.PrivateStaging && !isPrivateStagingCollectionOnDB(c.nativeJSON.db, colState.schema.meta.Name) {
+		return true
+	}
+	return c.privateStagingLease != nil && c.privateStagingLease.matchesDB(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation)
+}
+
 func (c *Collection) nativeMetaCopy() CollectionMeta {
 	name := c.collectionName()
 	if c.nativeJSON.db != nil {
@@ -6584,7 +6594,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 				return false
 			}
 			colState, found := engine.names.Get(name)
-			if !found || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+			if !found || !c.allowsNativeCollectionState(colState) {
 				return false
 			}
 			copied = colState.schema.meta.copyValue()
@@ -6595,7 +6605,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 			return copied
 		}
 	}
-	read, err := c.nativeJSON.captureCatalog(name)
+	read, err := c.nativeJSON.captureCatalogWithLease(name, c.privateStagingLease)
 	if err != nil {
 		return c.loadMetaPtr().copyValue()
 	}
@@ -6607,7 +6617,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 func (c *Collection) withBorrowedNativeMetaView(cut backenddb.NativeSemanticBorrowedCut, fn func(meta *CollectionMeta)) bool {
 	defer cut.Release()
 	if engine, ok := cut.State().(*nativeEngineVersion); ok && engine != nil && engine.inventory == nil {
-		if colState, found := engine.names.Get(c.collectionName()); found && colState != nil && colState.schema != nil && colState.schema.meta != nil {
+		if colState, found := engine.names.Get(c.collectionName()); found && c.allowsNativeCollectionState(colState) {
 			fn(colState.schema.meta)
 			return true
 		}
@@ -6637,7 +6647,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 						return false
 					}
 					colState, ok := engine.names.Get(name)
-					if !ok || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+					if !ok || !c.allowsNativeCollectionState(colState) {
 						return false
 					}
 					fn(colState.schema.meta)
@@ -6648,7 +6658,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 				}
 			}
 		}
-		if read, err := c.nativeJSON.captureCatalog(name); err == nil {
+		if read, err := c.nativeJSON.captureCatalogWithLease(name, c.privateStagingLease); err == nil {
 			defer func() { _ = read.Close() }()
 			fn(read.collection.schema.meta)
 			return
@@ -6686,11 +6696,11 @@ func (c *Collection) SameCachedCatalog(other *Collection) bool {
 		// Native logical roots need no physical catalog root. Compare actual
 		// incarnation and immutable schema identity while BOTH captures are live;
 		// a concurrent schema replacement conservatively declines coalescing.
-		left, err := c.nativeJSON.captureCatalog(c.name)
+		left, err := c.nativeJSON.captureCatalogWithLease(c.name, c.privateStagingLease)
 		if err != nil {
 			return false
 		}
-		right, err := other.nativeJSON.captureCatalog(other.name)
+		right, err := other.nativeJSON.captureCatalogWithLease(other.name, other.privateStagingLease)
 		if err != nil {
 			_ = left.Close()
 			return false
@@ -7540,11 +7550,12 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 		return nil, ErrIndexNotFound
 	}
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
-		Name:          baseMeta.Name,
-		Options:       baseMeta.Options,
-		Indexes:       baseMeta.Indexes,
-		VectorIndexes: nextIndexes,
-		TextIndexes:   baseMeta.TextIndexes,
+		Name:           baseMeta.Name,
+		PrivateStaging: baseMeta.PrivateStaging,
+		Options:        baseMeta.Options,
+		Indexes:        baseMeta.Indexes,
+		VectorIndexes:  nextIndexes,
+		TextIndexes:    baseMeta.TextIndexes,
 	})
 	if err != nil {
 		return nil, err
@@ -7709,11 +7720,12 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 	}
 
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
-		Name:          baseMeta.Name,
-		Options:       baseMeta.Options,
-		Indexes:       nextIndexes,
-		VectorIndexes: baseMeta.VectorIndexes,
-		TextIndexes:   baseMeta.TextIndexes,
+		Name:           baseMeta.Name,
+		PrivateStaging: baseMeta.PrivateStaging,
+		Options:        baseMeta.Options,
+		Indexes:        nextIndexes,
+		VectorIndexes:  baseMeta.VectorIndexes,
+		TextIndexes:    baseMeta.TextIndexes,
 	})
 	if err != nil {
 		return nil, err
@@ -31493,7 +31505,7 @@ func (c *Collection) findByIndexExact(indexName, stringValue string, hasStringVa
 		if hasStringValue {
 			queryValue = stringValue
 		}
-		err := c.nativeJSON.withOneShotRead(c.name, func(read *NativeJSONRead) error {
+		err := c.withNativeOneShotRead(func(read *NativeJSONRead) error {
 			return read.visitIndexValueIDs(indexName, queryValue, func(id []byte) error {
 				if maxResults > 0 && len(result) == maxResults {
 					truncated = true
@@ -35451,11 +35463,12 @@ func addVectorIndexToCollectionMeta(meta CollectionMeta, def VectorIndexDefiniti
 		return CollectionMeta{}, VectorIndexDefinition{}, fmt.Errorf("collections: duplicate index %q", def.Name)
 	}
 	candidate := CollectionMeta{
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       copyIndexDefinitions(meta.Indexes),
-		VectorIndexes: append(append([]VectorIndexDefinition(nil), meta.VectorIndexes...), def),
-		TextIndexes:   copyTextIndexDefinitions(meta.TextIndexes),
+		Name:           meta.Name,
+		PrivateStaging: meta.PrivateStaging,
+		Options:        meta.Options,
+		Indexes:        copyIndexDefinitions(meta.Indexes),
+		VectorIndexes:  append(append([]VectorIndexDefinition(nil), meta.VectorIndexes...), def),
+		TextIndexes:    copyTextIndexDefinitions(meta.TextIndexes),
 	}
 	normalized, err := normalizeCollectionMeta(candidate)
 	if err != nil {
@@ -35482,11 +35495,12 @@ func addIndexToCollectionMeta(meta CollectionMeta, def IndexDefinition) (Collect
 		return CollectionMeta{}, IndexDefinition{}, fmt.Errorf("collections: duplicate index %q", def.Name)
 	}
 	candidate := CollectionMeta{
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       append(copyIndexDefinitions(meta.Indexes), def),
-		VectorIndexes: append([]VectorIndexDefinition(nil), meta.VectorIndexes...),
-		TextIndexes:   copyTextIndexDefinitions(meta.TextIndexes),
+		Name:           meta.Name,
+		PrivateStaging: meta.PrivateStaging,
+		Options:        meta.Options,
+		Indexes:        append(copyIndexDefinitions(meta.Indexes), def),
+		VectorIndexes:  append([]VectorIndexDefinition(nil), meta.VectorIndexes...),
+		TextIndexes:    copyTextIndexDefinitions(meta.TextIndexes),
 	}
 	normalized, err := normalizeCollectionMeta(candidate)
 	if err != nil {

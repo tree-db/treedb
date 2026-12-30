@@ -215,7 +215,7 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	}
 	defer unlockVector()
 
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return 0, false, err
 	}

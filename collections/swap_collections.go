@@ -766,12 +766,6 @@ func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwa
 		if replPrivate {
 			if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
 				m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
-				m.emitChangeEvents([]changeEventDraft{
-					{
-						op:         ChangeOpInvalidate,
-						collection: spec.Target,
-					},
-				})
 			} else {
 				m.emitChangeEvents([]changeEventDraft{
 					{

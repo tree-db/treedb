@@ -1206,10 +1206,6 @@ func (m *NativeJSONManager) beginWithPrivateLease(lease *PrivateStagingLease, na
 	return m.begin(name, additional, false, false, lease, false)
 }
 
-func (m *NativeJSONManager) beginAllowPrivate(name string, additional ...string) (*NativeJSONTxn, error) {
-	return m.begin(name, additional, false, false, nil, true)
-}
-
 // beginPooled opens a pooled transaction for internal callers (such as
 // Transaction.commitNativeLocked) that never expose the handle externally and
 // terminate with a single final releasePooled() call.

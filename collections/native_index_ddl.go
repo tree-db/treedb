@@ -281,7 +281,11 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 }
 
 func (m *NativeJSONManager) mutateIndexFamiliesLockedWithConstraintCheck(owner *Collection, name string, create *IndexDefinition, remove map[string]struct{}, all bool, vector *VectorIndexDefinition, dropVector string, text *nativeTextIndexDDL, expectedConstraints map[string]IndexDefinition) (out *CollectionMeta, resultErr error) {
-	read, err := m.Capture(name)
+	var ownerLease *PrivateStagingLease
+	if owner != nil {
+		ownerLease = owner.privateStagingLease
+	}
+	read, err := m.captureWithPrivateLease(name, ownerLease)
 	if err != nil {
 		return nil, err
 	}

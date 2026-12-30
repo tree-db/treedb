@@ -617,6 +617,17 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, pr
 // stack-local NativeJSONRead without acquiring a redundant handle lease.
 // Callers MUST NOT allow the *NativeJSONRead pointer to escape fn.
 func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead) error) (resultErr error) {
+	return m.withOneShotReadWithLease(name, nil, fn)
+}
+
+func (c *Collection) withNativeOneShotRead(fn func(*NativeJSONRead) error) error {
+	if c == nil || c.nativeJSON == nil {
+		return backenddb.ErrClosed
+	}
+	return c.nativeJSON.withOneShotReadWithLease(c.name, c.privateStagingLease, fn)
+}
+
+func (m *NativeJSONManager) withOneShotReadWithLease(name string, privateLease *PrivateStagingLease, fn func(*NativeJSONRead) error) (resultErr error) {
 	if err := ValidateCollectionName(name); err != nil {
 		return err
 	}
@@ -665,6 +676,11 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 		return err
 	}
 	c := r.collection
+	if c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name) {
+		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
+			return tree.ErrKeyNotFound
+		}
+	}
 	r.meta = *c.schema.meta
 	if d, ok := c.domains.Get("primary"); ok {
 		r.domain, err = newNativeDomainRead(d, capture.Snapshot())

@@ -160,7 +160,7 @@ func (c *Collection) nativeImportVectorPartitionSourceChunkV2(ownership sourcepa
 	if err := sourceImportInputBoundsV2(ids, retained, columns); err != nil {
 		return out, err
 	}
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return out, fmt.Errorf("collections: native source begin: %w", err)
 	}

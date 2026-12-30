@@ -90,14 +90,10 @@ func (c *Collection) WithVectorIndexDDL(definitions []VectorIndexDefinition, fn 
 		if snap == nil {
 			return backenddb.ErrClosed
 		}
-		catalog, err := loadCollectionCatalog(snap, c.collectionName())
+		catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 		if err != nil {
 			_ = snap.Close()
 			return err
-		}
-		if catalog == nil {
-			_ = snap.Close()
-			return errCollectionNotFound
 		}
 		meta = *catalog.meta.copy()
 		if err := snap.Close(); err != nil {

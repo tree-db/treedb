@@ -1044,6 +1044,14 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if dcErr != nil {
 				return nil, dcErr
 			}
+			var existingBindings map[string]string
+			if isUserType && (c.txTypeBindings == nil || c.txTypeBindings[stmt.Table] == nil) {
+				var bErr error
+				existingBindings, bErr = loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+				if bErr != nil {
+					return nil, bErr
+				}
+			}
 			docNonEmptyChecked := false
 			docNonEmpty := false
 			checkDocNonEmpty := func() (bool, error) {
@@ -1103,7 +1111,6 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					c.txTypeBindings = make(map[string]map[string]string)
 				}
 				if c.txTypeBindings[stmt.Table] == nil {
-					existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
 					cp := make(map[string]string, len(existingBindings)+1)
 					for k, v := range existingBindings {
 						cp[k] = v
@@ -1125,6 +1132,14 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		}
 	}
 
+	var existingRowBindings map[string]string
+	if isUserType && (c.txTypeBindings == nil || c.txTypeBindings[stmt.Table] == nil) {
+		var bErr error
+		existingRowBindings, bErr = loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+		if bErr != nil {
+			return nil, bErr
+		}
+	}
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return nil, fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
@@ -1286,9 +1301,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			c.txTypeBindings = make(map[string]map[string]string)
 		}
 		if c.txTypeBindings[stmt.Table] == nil {
-			existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
-			cp := make(map[string]string, len(existingBindings)+1)
-			for k, v := range existingBindings {
+			cp := make(map[string]string, len(existingRowBindings)+1)
+			for k, v := range existingRowBindings {
 				cp[k] = v
 			}
 			c.txTypeBindings[stmt.Table] = cp
@@ -1788,6 +1802,46 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		}
 	}
 
+	// Load persisted user-type bindings before staging any schema/data rewrite
+	// so catalog read failures abort the ALTER cleanly instead of leaving stale
+	// bindings behind after commit.
+	var (
+		updateBindings bool
+		nextBindings   map[string]string
+	)
+	if len(typeChangedCols) > 0 || len(newCols) < len(oldCols) {
+		curBindings, staged := c.txTypeBindings[stmt.Table]
+		if !staged {
+			persisted, bErr := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+			if bErr != nil {
+				return nil, bErr
+			}
+			if len(persisted) > 0 {
+				updateBindings = true
+				nextBindings = make(map[string]string, len(persisted))
+				for k, v := range persisted {
+					nextBindings[k] = v
+				}
+			}
+		} else {
+			updateBindings = true
+			nextBindings = make(map[string]string, len(curBindings))
+			for k, v := range curBindings {
+				nextBindings[k] = v
+			}
+		}
+		if updateBindings {
+			for colName := range typeChangedCols {
+				delete(nextBindings, colName)
+			}
+			for colName := range nextBindings {
+				if _, stillExists := newColByName[colName]; !stillExists {
+					delete(nextBindings, colName)
+				}
+			}
+		}
+	}
+
 	if err := c.activeTx.StageReplaceAllDocuments(stmt.Table, recs); err != nil {
 		return nil, err
 	}
@@ -1804,31 +1858,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	// Clear obsolete domain/user-type bindings for any retyped or dropped columns
 	// so SHOW CREATE (in-tx and post-commit) reflects the new SQL column type.
-	if len(typeChangedCols) > 0 || len(newCols) < len(oldCols) {
+	if updateBindings {
 		if c.txTypeBindings == nil {
 			c.txTypeBindings = make(map[string]map[string]string)
 		}
-		curBindings, staged := c.txTypeBindings[stmt.Table]
-		if !staged {
-			persisted, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
-			if len(persisted) > 0 {
-				curBindings = make(map[string]string, len(persisted))
-				for k, v := range persisted {
-					curBindings[k] = v
-				}
-			}
-		}
-		if len(curBindings) > 0 {
-			for colName := range typeChangedCols {
-				delete(curBindings, colName)
-			}
-			for colName := range curBindings {
-				if _, stillExists := newColByName[colName]; !stillExists {
-					delete(curBindings, colName)
-				}
-			}
-			c.txTypeBindings[stmt.Table] = curBindings
-		}
+		c.txTypeBindings[stmt.Table] = nextBindings
 	}
 	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	return driver.RowsAffected(0), nil

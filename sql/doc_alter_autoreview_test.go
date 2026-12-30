@@ -4354,3 +4354,122 @@ func TestAutoreview6564101772_PublicBuiltinTypesBSONJSONDomainAndRawDocNullStrin
 		t.Fatalf("raw _doc INSERT with JSON string \"null\" into CHECK (VALUE IS NULL) JSON domain unexpectedly succeeded")
 	}
 }
+
+func TestAutoreview6564414176_EmptyDocShowCreateAndTxBindingLookupErrors(t *testing.T) {
+	ctx := context.Background()
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+
+	// 1. Cross-file 2: Adding a nullable domain column to an empty zero-column
+	//    ENGINE = document table preserves column + domain in SHOW CREATE both
+	//    in-tx and post-commit, and replaying SHOW CREATE preserves the domain.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_zero_dom AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_zero_dom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_zero_doc () ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE ar_zero_doc: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE ar_zero_doc ADD COLUMN score ar_zero_dom`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("in-tx ADD COLUMN score ar_zero_dom: %v", err)
+	}
+	var tbl, txDDL string
+	if err := tx.QueryRowContext(ctx, `SHOW CREATE TABLE ar_zero_doc`).Scan(&tbl, &txDDL); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("in-tx SHOW CREATE TABLE ar_zero_doc: %v", err)
+	}
+	if !strings.Contains(txDDL, "score") || !strings.Contains(txDDL, "ar_zero_dom") {
+		_ = tx.Rollback()
+		t.Fatalf("in-tx SHOW CREATE TABLE ar_zero_doc = %q, want score and ar_zero_dom", txDDL)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit ar_zero_doc: %v", err)
+	}
+	var postDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar_zero_doc`).Scan(&tbl, &postDDL); err != nil {
+		t.Fatalf("post-commit SHOW CREATE TABLE ar_zero_doc: %v", err)
+	}
+	if !strings.Contains(postDDL, "score") || !strings.Contains(postDDL, "ar_zero_dom") {
+		t.Fatalf("post-commit SHOW CREATE TABLE ar_zero_doc = %q, want score and ar_zero_dom", postDDL)
+	}
+	replayDDL := strings.Replace(postDDL, "ar_zero_doc", "ar_zero_doc_replay", 1)
+	if _, err := db.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay SHOW CREATE (%s): %v", replayDDL, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_zero_doc_replay (score) VALUES (-5)`); err == nil {
+		t.Fatalf("replayed zero-doc table lost domain CHECK constraint")
+	}
+
+	// 2. Inline PRRT_kwDOWSOVKs7Kka5E + Cross-file 1:
+	//    (a) Transactional DROP COLUMN / ALTER COLUMN TYPE removing the last
+	//        domain binding stages an explicit empty map so DROP DOMAIN succeeds.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_drop_bind_dom AS INT CHECK (VALUE >= 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_drop_bind_dom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_drop_bind_tbl (id INT PRIMARY KEY, v ar_drop_bind_dom) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE ar_drop_bind_tbl: %v", err)
+	}
+	txDrop, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx txDrop: %v", err)
+	}
+	if _, err := txDrop.ExecContext(ctx, `ALTER TABLE ar_drop_bind_tbl DROP COLUMN v`); err != nil {
+		_ = txDrop.Rollback()
+		t.Fatalf("in-tx DROP COLUMN v: %v", err)
+	}
+	if err := txDrop.Commit(); err != nil {
+		t.Fatalf("Commit txDrop: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP DOMAIN ar_drop_bind_dom`); err != nil {
+		t.Fatalf("DROP DOMAIN after transactional DROP COLUMN failed (stale binding?): %v", err)
+	}
+
+	//    (b) When loading persisted bindings from _sys_types fails (simulated by
+	//        enabling RLS on _sys_types without bypass), transactional ADD COLUMN
+	//        (doc & row) and DROP COLUMN / ALTER TYPE abort cleanly without
+	//        staging partial schema mutations or clobbering existing bindings.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_err_dom1 AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_err_dom1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar_err_dom2 AS INT CHECK (VALUE > 10)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_err_dom2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_err_doc (a ar_err_dom1) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE ar_err_doc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_err_row (id INT PRIMARY KEY, a ar_err_dom1) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE ar_err_row: %v", err)
+	}
+	// Trigger a catalog read error on _treedb_sql_types during transactional ALTER.
+	mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+	defer mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{})
+
+	for _, alterSQL := range []string{
+		`ALTER TABLE ar_err_doc ADD COLUMN b ar_err_dom2`,
+		`ALTER TABLE ar_err_row ADD COLUMN b ar_err_dom2`,
+		`ALTER TABLE ar_err_row DROP COLUMN a`,
+		`ALTER TABLE ar_err_row ALTER COLUMN a TYPE TEXT`,
+	} {
+		txErr, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx for %q: %v", alterSQL, err)
+		}
+		if _, err := txErr.ExecContext(ctx, alterSQL); err == nil {
+			_ = txErr.Rollback()
+			t.Fatalf("%q unexpectedly succeeded despite _treedb_sql_types read error", alterSQL)
+		}
+		_ = txErr.Rollback()
+	}
+	// Restore _treedb_sql_types access and verify existing bindings on ar_err_doc / ar_err_row survived intact.
+	mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{})
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_err_doc (a) VALUES (-1)`); err == nil {
+		t.Fatalf("ar_err_doc lost existing ar_err_dom1 binding")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar_err_row (id, a) VALUES (1, -1)`); err == nil {
+		t.Fatalf("ar_err_row lost existing ar_err_dom1 binding")
+	}
+}

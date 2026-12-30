@@ -6459,6 +6459,7 @@ func appendDocumentConstraintForAlter(
 		NotNull:       !colDef.Nullable,
 		AutoIncrement: colDef.AutoIncrement,
 	}
+	isArray := mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]")
 	var nextDC *collections.DocumentConstraints
 	if meta.Options.DocumentConstraints != nil {
 		cols := make([]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns)+1)
@@ -6475,9 +6476,16 @@ func appendDocumentConstraintForAlter(
 		nextDC = &collections.DocumentConstraints{
 			Columns: []collections.DocumentColumnConstraint{newCol},
 		}
+	} else if len(existingDeclared) == 0 && !isArray {
+		// Initialize DocumentConstraints on the first column added to an
+		// empty zero-column ENGINE = document table so SHOW CREATE and
+		// subsequent ALTERs preserve column type/domain metadata.
+		nextDC = &collections.DocumentConstraints{
+			Columns: []collections.DocumentColumnConstraint{newCol},
+		}
 	}
 	if nextDC != nil {
-		if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") {
+		if isArray {
 			return nil, &SQLStateError{
 				Code:    "0A000",
 				Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", colDef.Name),

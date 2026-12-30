@@ -7681,6 +7681,42 @@ func TestAutoreview6564101772_CollectionScanCallbackStopRefreshAndDropRecreate(t
 	if _, err := scan3.NextPage(2, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrTxnConflict) {
 		t.Fatalf("NextPage after drop+recreate err = %v, want ErrTxnConflict", err)
 	}
+
+	// 4. Codex P2 PRRT_kwDOWSOVKs7KkSvS: NextPage revalidates RLS authorization
+	//    when RLS is enabled after cursor creation or a scoped bypass is released.
+	tx4, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx4: %v", err)
+	}
+	defer func() { _ = tx4.Abort() }()
+	scan4, err := tx4.BeginCollectionScan("scan_edge")
+	if err != nil {
+		t.Fatalf("BeginCollectionScan tx4: %v", err)
+	}
+	mgr.SetCollectionRLSPolicy("scan_edge", RLSPolicy{Enabled: true, TenantField: "tenant"})
+	if _, err := scan4.NextPage(2, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("NextPage after RLS enabled err = %v, want ErrRLSMissingPrincipal", err)
+	}
+
+	bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	tx5, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx5: %v", err)
+	}
+	defer func() { _ = tx5.Abort() }()
+	releaseBypass, err := tx5.AuthorizeScopedRLSBypassForCollection(bypassCtx, "scan_edge")
+	if err != nil {
+		t.Fatalf("AuthorizeScopedRLSBypassForCollection: %v", err)
+	}
+	scan5, err := tx5.BeginCollectionScan("scan_edge")
+	if err != nil {
+		releaseBypass()
+		t.Fatalf("BeginCollectionScan tx5: %v", err)
+	}
+	releaseBypass()
+	if _, err := scan5.NextPage(2, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("NextPage after scoped RLS bypass released err = %v, want ErrRLSMissingPrincipal", err)
+	}
 }
 
 func TestCodeRabbitAndCodex_SwapBackupRLSEdgeCasesAndBatchDeleteChangeStream(t *testing.T) {

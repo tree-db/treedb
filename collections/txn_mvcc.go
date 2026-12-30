@@ -5301,12 +5301,20 @@ func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentR
 	if tx.closed {
 		return false, ErrTxnClosed
 	}
+	if tx.manager != nil && tx.manager.CollectionRLSPolicy(s.collectionName).Enabled {
+		if !tx.hasRLSBypassLocked(s.collectionName) {
+			return false, ErrRLSMissingPrincipal
+		}
+	}
 	if tx.snapshotGenLocked() != s.snapshotGen {
 		return false, ErrTxnConflict
 	}
 	st := tx.lookupColLocked(s.collectionName)
 	if st == nil || st != s.colState || st.lifecycleGen != s.lifecycleGen || st.stagedDropped {
 		return false, ErrTxnConflict
+	}
+	if tx.manager != nil && !tx.hasRLSBypassLocked(s.collectionName) && (st.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(st.meta)) {
+		return false, ErrRLSMissingPrincipal
 	}
 	st.scanned = true
 

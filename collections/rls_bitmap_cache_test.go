@@ -1,0 +1,218 @@
+package collections
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+
+	"treedb.dev/internal/ordinalset"
+)
+
+func TestRLSBitmapCache_DomainSeparationAndPolicyInvalidation(t *testing.T) {
+	var cache rlsTenantBitmapCache
+	textSet, err := ordinalset.FromSortedU32([]uint32{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vecSet, err := ordinalset.FromSortedU32([]uint32{10, 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tKey := rlsTextBitmapKey{
+		collectionName:        "docs",
+		collectionIncarnation: 1,
+		indexName:             "idx",
+		textRootGeneration:    5,
+		policyGeneration:      cache.PolicyGeneration("docs"),
+		tenantID:              "tenant-a",
+	}
+	vKey := rlsVectorBitmapKey{
+		collectionName:        "docs",
+		collectionIncarnation: 1,
+		indexName:             "idx",
+		packManifestGen:       5,
+		policyGeneration:      cache.PolicyGeneration("docs"),
+		tenantID:              "tenant-a",
+	}
+	otherKey := rlsTextBitmapKey{
+		collectionName:        "other",
+		collectionIncarnation: 1,
+		indexName:             "idx",
+		textRootGeneration:    5,
+		policyGeneration:      cache.PolicyGeneration("other"),
+		tenantID:              "tenant-a",
+	}
+
+	if !cache.PutText(tKey, textSet) {
+		t.Fatal("PutText failed")
+	}
+	if !cache.PutVector(vKey, rlsVectorBitmapEntry{basePackRows: vecSet}) {
+		t.Fatal("PutVector failed")
+	}
+	if !cache.PutText(otherKey, textSet) {
+		t.Fatal("PutText other failed")
+	}
+
+	gotT, ok := cache.GetText(tKey)
+	if !ok || gotT != textSet || gotT.ContainsU32(10) {
+		t.Fatalf("text domain leaked or mismatch: ok=%v", ok)
+	}
+	gotV, ok := cache.GetVector(vKey)
+	if !ok || gotV.basePackRows != vecSet || gotV.basePackRows.ContainsU32(1) {
+		t.Fatalf("vector domain leaked or mismatch: ok=%v", ok)
+	}
+
+	// Single-tenant union must be zero-copy (exact cached pointer).
+	if got := UnionOrdinalSets([]*ordinalset.Set{gotT}); got != textSet {
+		t.Fatal("single-tenant UnionOrdinalSets copied cached set")
+	}
+	// Multi-tenant union must not mutate inputs.
+	merged := UnionOrdinalSets([]*ordinalset.Set{textSet, vecSet})
+	if merged.Count() != 5 || textSet.Count() != 3 || vecSet.Count() != 2 {
+		t.Fatalf("multi-tenant union mismatch: merged=%d text=%d vec=%d", merged.Count(), textSet.Count(), vecSet.Count())
+	}
+
+	// Policy invalidation bumps epoch, evicts only "docs", and rejects stale puts.
+	cache.InvalidateCollection("docs")
+	if cache.PolicyGeneration("docs") != 1 {
+		t.Fatalf("policy gen=%d want 1", cache.PolicyGeneration("docs"))
+	}
+	if _, ok := cache.GetText(tKey); ok {
+		t.Fatal("stale text entry survived InvalidateCollection")
+	}
+	if _, ok := cache.GetVector(vKey); ok {
+		t.Fatal("stale vector entry survived InvalidateCollection")
+	}
+	if _, ok := cache.GetText(otherKey); !ok {
+		t.Fatal("unrelated collection evicted by InvalidateCollection")
+	}
+	if cache.PutText(tKey, textSet) {
+		t.Fatal("stale policyGeneration put was accepted")
+	}
+	cache.Purge()
+	if cache.Len() != 0 || cache.Bytes() != 0 {
+		t.Fatalf("Purge left len=%d bytes=%d", cache.Len(), cache.Bytes())
+	}
+}
+
+func TestRLSBitmapCache_ByteCapAndConcurrency(t *testing.T) {
+	s1, err := ordinalset.FromSortedU32([]uint32{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1 := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: "t1"}
+	k2 := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: "t2"}
+	entryBytes := rlsTextEntryBytes(k1, s1)
+
+	cache := rlsTenantBitmapCache{maxBytes: entryBytes}
+	if !cache.PutText(k1, s1) {
+		t.Fatal("PutText k1 failed")
+	}
+	if !cache.PutText(k2, s1) {
+		t.Fatal("PutText k2 failed")
+	}
+	if _, ok := cache.GetText(k1); ok {
+		t.Fatal("expected k1 evicted by byte cap")
+	}
+	if _, ok := cache.GetText(k2); !ok {
+		t.Fatal("expected k2 retained")
+	}
+
+	// Oversized entry rejected cleanly without evicting k2.
+	bigOrds := make([]uint32, 200)
+	for i := range bigOrds {
+		bigOrds[i] = uint32(i * 100)
+	}
+	bigSet, err := ordinalset.FromSortedU32(bigOrds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kBig := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: "big"}
+	if cache.PutText(kBig, bigSet) {
+		t.Fatal("oversized entry should have been rejected")
+	}
+	if _, ok := cache.GetText(k2); !ok {
+		t.Fatal("oversized rejection evicted existing k2")
+	}
+
+	// Concurrent read/put/purge race check.
+	var rc rlsTenantBitmapCache
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				k := rlsTextBitmapKey{collectionName: "c", indexName: "i", tenantID: fmt.Sprintf("t-%d-%d", id, i%8)}
+				rc.PutText(k, s1)
+				if got, ok := rc.GetText(k); ok {
+					_ = got.ContainsU32(2)
+				}
+				if i%16 == 0 {
+					rc.Purge()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestRLSBitmapCache_ManagerPurgeReadCaches(t *testing.T) {
+	mgr := &CollectionManager{}
+	if mgr.HasRetainedReadCaches() {
+		t.Fatal("empty manager reported retained read caches")
+	}
+	s, err := ordinalset.FromSortedU32([]uint32{5, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := rlsTextBitmapKey{collectionName: "docs", indexName: "lex", tenantID: "t1"}
+	if !mgr.rlsBitmapCache.PutText(k, s) {
+		t.Fatal("PutText failed")
+	}
+	if !mgr.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == true with cached RLS bitmap")
+	}
+	mgr.PurgeReadCaches()
+	if mgr.rlsBitmapCache.Len() != 0 || mgr.HasRetainedReadCaches() {
+		t.Fatal("expected PurgeReadCaches() to clear RLS bitmap cache")
+	}
+}
+
+func BenchmarkRLSBitmapCache_Lookup(b *testing.B) {
+	var cache rlsTenantBitmapCache
+	sets := make([]*ordinalset.Set, 4)
+	keys := make([]rlsTextBitmapKey, 4)
+	for i := range sets {
+		ords := make([]uint32, 256)
+		for j := range ords {
+			ords[j] = uint32(i*1000 + j*3)
+		}
+		s, err := ordinalset.FromSortedU32(ords)
+		if err != nil {
+			b.Fatal(err)
+		}
+		sets[i] = s
+		keys[i] = rlsTextBitmapKey{collectionName: "docs", indexName: "lex", tenantID: fmt.Sprintf("t%d", i)}
+		cache.PutText(keys[i], s)
+	}
+	b.Run("SingleTenantHit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			s, ok := cache.GetText(keys[0])
+			if !ok || !s.ContainsU32(30) {
+				b.Fatal("miss")
+			}
+		}
+	})
+	b.Run("FourTenantUnion", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			u := UnionOrdinalSets(sets)
+			if u.Count() != 1024 {
+				b.Fatalf("count=%d", u.Count())
+			}
+		}
+	})
+}

@@ -549,6 +549,7 @@ type CollectionManager struct {
 	rlsAnyEnabled        atomic.Bool
 	rlsMu                sync.RWMutex
 	rlsPolicies          map[string]*rlsPolicySlot
+	rlsBitmapCache       rlsTenantBitmapCache
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
 	changeStreamShared   atomic.Pointer[sharedChangeStreamState]

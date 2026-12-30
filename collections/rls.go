@@ -290,6 +290,7 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 	}
 	m.rlsAnyEnabled.Store(anyEnabled)
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 }
 
 // CollectionRLSPolicy returns the effective RLS policy for a named collection.

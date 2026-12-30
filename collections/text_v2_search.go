@@ -550,24 +550,6 @@ func (s *textV2SearchOrdinalAllowSet) minMax() (uint64, uint64, bool) {
 	return lo, hi, ok1 && ok2
 }
 
-func (s textV2SearchOrdinalAllowSet) cloneOwned() textV2SearchOrdinalAllowSet {
-	out := textV2SearchOrdinalAllowSet{
-		count: s.count,
-		all:   s.all,
-	}
-	if s.set != nil {
-		out.set = s.set.Clone()
-	}
-	if len(s.forward) > 0 {
-		out.forward = make([]textV2SearchForwardIdentityEntry, len(s.forward))
-		for i, e := range s.forward {
-			e.documentID = strings.Clone(e.documentID)
-			out.forward[i] = e
-		}
-	}
-	return out
-}
-
 type textV2SearchTopCandidate struct {
 	ordinal       uint64
 	generation    uint64
@@ -1490,7 +1472,7 @@ func newTextV2SearchOrdinalAllowSet(snap *backenddb.Snapshot, catalog *collectio
 	// Reserve conservative Roaring builder scratch (per-container + lookup page
 	// + epoch tracking) plus materialized bitmap envelope before Builder.Add
 	// whenever the ordinal set promotes beyond SmallSorted (>64 entries).
-	if err := admitOrdinalSetBuildSorted(catalog, len(forward), distinctContainers, distinctEpochs); err != nil {
+	if err := admitOrdinalSetBuildSorted(catalog, len(forward), distinctContainers, distinctEpochs, true); err != nil {
 		return nil, err
 	}
 	for i := range forward {
@@ -3283,7 +3265,23 @@ func textV2SearchRemainingPostingBudget(maxPostingsScanned int, stats *TextSearc
 	return maxPostingsScanned - int(stats.TextPostingsScanned)
 }
 
-func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctContainers, distinctEpochs uint64) error {
+func admitOrdinalSetSlice(catalog *collectionCatalog, count int) error {
+	if count <= 0 || catalog == nil || catalog.nativeText == nil {
+		return nil
+	}
+	var sum nativeTextAdmissionSum
+	sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	sum.add(1, uint64(unsafe.Sizeof(ordinalset.Set{}))+uint64(unsafe.Sizeof(textV2SearchOrdinalAllowSet{})))
+	if count <= 64 {
+		sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	}
+	if sum.bad {
+		return memtable.ErrCOWCapacity
+	}
+	return catalog.nativeText.admit(sum.total)
+}
+
+func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctContainers, distinctEpochs uint64, includeSlice bool) error {
 	if count <= 64 || catalog == nil || catalog.nativeText == nil {
 		return nil
 	}
@@ -3294,7 +3292,9 @@ func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctC
 	var sum nativeTextAdmissionSum
 	sum.array(distinctContainers, perContainerBuildBytes)
 	sum.array(distinctEpochs, perEpochBuildBytes)
-	sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	if includeSlice {
+		sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	}
 	if sum.bad {
 		return memtable.ErrCOWCapacity
 	}
@@ -3304,6 +3304,9 @@ func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctC
 func newTextV2SearchCandidateOrdinalFilter(catalog *collectionCatalog, candidates map[uint64]*textV2SearchCandidate) (*textV2SearchOrdinalAllowSet, error) {
 	if len(candidates) == 0 {
 		return nil, nil
+	}
+	if err := admitOrdinalSetSlice(catalog, len(candidates)); err != nil {
+		return nil, err
 	}
 	sorted := make([]uint64, 0, len(candidates))
 	for ordinal := range candidates {
@@ -3324,7 +3327,7 @@ func newTextV2SearchCandidateOrdinalFilter(catalog *collectionCatalog, candidate
 			lastEpoch = eKey
 		}
 	}
-	if err := admitOrdinalSetBuildSorted(catalog, len(sorted), distinctContainers, distinctEpochs); err != nil {
+	if err := admitOrdinalSetBuildSorted(catalog, len(sorted), distinctContainers, distinctEpochs, false); err != nil {
 		return nil, err
 	}
 	var b ordinalset.Builder

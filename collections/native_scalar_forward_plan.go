@@ -7,6 +7,7 @@ import (
 
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/ordinalset"
 )
 
 // Each entry belongs to exactly one immutable nativeCollectionState. That owner
@@ -182,6 +183,13 @@ func (c *nativeCollectionState) scalarForwardGet(q *nativeScalarForwardPlan, sta
 
 // Admission includes complete independent backing before any clone allocation.
 // The maintained map envelope also bounds map metadata, growth and spare slots.
+func ordinalSetRetainedBytes(s *ordinalset.Set) uint64 {
+	if s == nil {
+		return 0
+	}
+	return uint64(unsafe.Sizeof(ordinalset.Set{})) + s.MemBytes()
+}
+
 func nativeScalarForwardCharge(q *nativeScalarForwardPlan, array bool) (uint64, bool) {
 	var sum nativeTextAdmissionSum
 	if array {
@@ -204,9 +212,7 @@ func nativeScalarForwardCharge(q *nativeScalarForwardPlan, array bool) (uint64, 
 	for id := range q.ids.all {
 		sum.array(uint64(len(id)), 1)
 	}
-	if q.forward.set != nil {
-		sum.add(1, q.forward.set.MemBytes())
-	}
+	sum.add(1, ordinalSetRetainedBytes(q.forward.set))
 	sum.array(uint64(len(q.forward.forward)), uint64(unsafe.Sizeof(textV2SearchForwardIdentityEntry{})))
 	for _, entry := range q.forward.forward {
 		sum.array(uint64(len(entry.documentID)), 1)
@@ -233,6 +239,9 @@ func nativeScalarForwardPublish(read *NativeJSONRead, q *nativeScalarForwardPlan
 	if !ok || charge > nativeScalarPlanCacheMaxBytes-c.scalarForwardBytes {
 		return
 	}
+	reservedSetBytes := ordinalSetRetainedBytes(q.forward.set)
+	createdLease := false
+	prevBytes := c.scalarForwardBytes
 	if c.scalarForwardLease == nil {
 		lease, err := read.engine.allocator.AdmitNativeBytes(charge)
 		if err != nil {
@@ -241,8 +250,33 @@ func nativeScalarForwardPublish(read *NativeJSONRead, q *nativeScalarForwardPlan
 		c.scalarForwardLease = lease
 		c.scalarForwardRefund = new(cowbtree.OwnedMapRefund)
 		c.scalarForwardRefund.Init(lease)
-	} else if c.scalarForwardLease.Resize(c.scalarForwardBytes+charge) != nil {
+		createdLease = true
+	} else if c.scalarForwardLease.Resize(prevBytes+charge) != nil {
 		return
+	}
+	rollback := func() {
+		if createdLease {
+			lease := c.scalarForwardLease
+			c.scalarForwardLease = nil
+			c.scalarForwardRefund = nil
+			lease.Close()
+			return
+		}
+		_ = c.scalarForwardLease.Resize(prevBytes)
+	}
+	var clonedSet *ordinalset.Set
+	if q.forward.set != nil {
+		clonedSet = q.forward.set.Clone()
+		actualSetBytes := ordinalSetRetainedBytes(clonedSet)
+		if actualSetBytes > reservedSetBytes {
+			extra := actualSetBytes - reservedSetBytes
+			if extra > nativeScalarPlanCacheMaxBytes-(prevBytes+charge) || c.scalarForwardLease.Resize(prevBytes+charge+extra) != nil {
+				ordinalset.ReleaseSet(clonedSet)
+				rollback()
+				return
+			}
+			charge += extra
+		}
 	}
 	c.scalarForwardBytes += charge
 	if c.scalarForwardPlans == nil {
@@ -264,7 +298,18 @@ func nativeScalarForwardPublish(read *NativeJSONRead, q *nativeScalarForwardPlan
 	}
 	p.ids = nativeScalarIDs(ids)
 	p.status = q.status
-	p.forward = q.forward.cloneOwned()
+	p.forward = textV2SearchOrdinalAllowSet{
+		count: q.forward.count,
+		all:   q.forward.all,
+		set:   clonedSet,
+	}
+	if len(q.forward.forward) > 0 {
+		p.forward.forward = make([]textV2SearchForwardIdentityEntry, len(q.forward.forward))
+		for i, e := range q.forward.forward {
+			e.documentID = strings.Clone(e.documentID)
+			p.forward.forward[i] = e
+		}
+	}
 	p.published = true
 	// Stored IDs have no provenance back-edge; only the returned query adapter
 	// points at this entry. The slot's index and forward map remain read-only.

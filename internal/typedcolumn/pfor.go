@@ -797,21 +797,36 @@ func decodeUint32PFORPackedBody(dstChunk []uint32, raw []byte, pos int, b, maxBW
 		}
 	}
 
-	if base != 0 {
+	// Skip per-element range/wrap check only when bit width proves that
+	// base + maxOffset < cardinality with zero uint32 wraparound.
+	// When base > 0 and needsRangeCheck is true, reject any offset greater than
+	// cardinality-1-base except the exact minority-zero sentinel (-base, which
+	// wraps to code 0); this prevents wraparound to nonzero codes below base
+	// (e.g. base=2, card=4, off=0xffffffff -> code=1).
+	needsRangeCheck := maxBW == 32 || uint64(base)+((uint64(1)<<maxBW)-1) >= uint64(cardinality)
+	if base == 0 {
+		if needsRangeCheck {
+			for _, v := range dstChunk {
+				if v >= cardinality {
+					return 0, errUint32PFORCodeOutOfRange(v, cardinality)
+				}
+			}
+		}
+		return pos, nil
+	}
+	if !needsRangeCheck {
 		for i := range dstChunk {
 			dstChunk[i] += base
 		}
+		return pos, nil
 	}
-
-	// Skip per-element range check only when mathematically impossible for any
-	// reconstructed element to wrap or reach cardinality.
-	needsRangeCheck := maxBW == 32 || uint64(base)+((uint64(1)<<maxBW)-1) >= uint64(cardinality)
-	if needsRangeCheck {
-		for _, v := range dstChunk {
-			if v >= cardinality {
-				return 0, errUint32PFORCodeOutOfRange(v, cardinality)
-			}
+	maxOff := cardinality - 1 - base
+	zeroSentinel := -base
+	for i, off := range dstChunk {
+		if off > maxOff && off != zeroSentinel {
+			return 0, errUint32PFORCodeOutOfRange(off+base, cardinality)
 		}
+		dstChunk[i] = off + base
 	}
 	return pos, nil
 }
@@ -991,12 +1006,239 @@ func decodeUint32PFORv2Chunk(dstChunk []uint32, raw []byte, pos int, cardinality
 	}
 }
 
+// validateUint32PFORPackedBody validates framing, padding, patches, and
+// range/wrap bounds for a packed PFOR/FOR-PFOR body without expanding codes
+// when the bit-width bound proves all values are in range.
+func validateUint32PFORPackedBody(raw []byte, pos int, count int, b, maxBW int, base uint32, cardinality uint32, scratch *[pforChunkSize]uint32) (int, error) {
+	needsRangeCheck := maxBW == 32 || uint64(base)+((uint64(1)<<maxBW)-1) >= uint64(cardinality)
+	if needsRangeCheck {
+		return decodeUint32PFORPackedBody(scratch[:count], raw, pos, b, maxBW, base, cardinality)
+	}
+	packedLen := (count*b + 7) >> 3
+	if b == maxBW {
+		if len(raw)-pos < packedLen {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		if remBits := (count * b) & 7; remBits != 0 && packedLen > 0 {
+			if raw[pos+packedLen-1]>>remBits != 0 {
+				return 0, errUint32PFORNonZeroPadding()
+			}
+		}
+		return pos + packedLen, nil
+	}
+	if len(raw)-pos < uint32PFORPatchHeaderBytes {
+		return 0, errUint32PFORTruncatedPayload()
+	}
+	patchCount := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+	pos += uint32PFORPatchHeaderBytes
+	if patchCount <= 0 || patchCount > count {
+		return 0, errUint32PFORInvalidPatchCount(patchCount, count)
+	}
+	resBits := maxBW - b
+	resBytes := (resBits + 7) >> 3
+	patchEntryBytes := uint32PFORPatchIndexBytes + resBytes
+	patchBytes := patchCount * patchEntryBytes
+	if len(raw)-pos < packedLen {
+		return 0, errUint32PFORTruncatedPayload()
+	}
+	if remBits := (count * b) & 7; remBits != 0 && packedLen > 0 {
+		if raw[pos+packedLen-1]>>remBits != 0 {
+			return 0, errUint32PFORNonZeroPadding()
+		}
+	}
+	pos += packedLen
+	if len(raw)-pos < patchBytes {
+		return 0, errUint32PFORTruncatedPayload()
+	}
+	prevIdx := -1
+	for p := 0; p < patchCount; p++ {
+		idx := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+		pos += 2
+		if idx >= count || idx <= prevIdx {
+			return 0, errUint32PFORInvalidPatchIndex(idx, prevIdx, count)
+		}
+		prevIdx = idx
+		var res uint32
+		switch resBytes {
+		case 1:
+			res = uint32(raw[pos])
+		case 2:
+			res = uint32(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+		case 3:
+			res = uint32(raw[pos]) | uint32(raw[pos+1])<<8 | uint32(raw[pos+2])<<16
+		case 4:
+			res = binary.LittleEndian.Uint32(raw[pos : pos+4])
+		}
+		pos += resBytes
+		if res == 0 {
+			return 0, errUint32PFORZeroPatchResidual()
+		}
+		if resBits < 32 && res >= (uint32(1)<<resBits) {
+			return 0, errUint32PFORNonZeroPadding()
+		}
+	}
+	return pos, nil
+}
+
+func validateUint32PFORv2Chunk(raw []byte, pos int, chunkLen int, cardinality uint32, scratch *[pforChunkSize]uint32) (int, error) {
+	if pos >= len(raw) {
+		return 0, errUint32PFORTruncatedPayload()
+	}
+	mode := raw[pos]
+	pos++
+	switch mode {
+	case uint32PFORv2ModeConst:
+		val64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if val64 >= uint64(cardinality) {
+			return 0, errUint32PFORCodeOutOfRange(uint32(val64), cardinality)
+		}
+		return pos, nil
+
+	case uint32PFORv2ModeFORPFOR:
+		if len(raw)-pos < uint32PFORChunkBaseHeaderBytes {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		b := int(raw[pos])
+		maxBW := int(raw[pos+1])
+		pos += uint32PFORChunkBaseHeaderBytes
+		if b > 32 || maxBW > 32 || maxBW < b {
+			return 0, errUint32PFORInvalidBitWidth(b, maxBW)
+		}
+		base64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if base64 >= uint64(cardinality) {
+			return 0, errUint32PFORCodeOutOfRange(uint32(base64), cardinality)
+		}
+		return validateUint32PFORPackedBody(raw, pos, chunkLen, b, maxBW, uint32(base64), cardinality, scratch)
+
+	case uint32PFORv2ModeRLE:
+		base64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if base64 >= uint64(cardinality) {
+			return 0, errUint32PFORCodeOutOfRange(uint32(base64), cardinality)
+		}
+		rc64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if rc64 == 0 || rc64 > uint64(chunkLen) {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		runCount := int(rc64)
+		maxDelta := uint64(cardinality) - 1 - base64
+		for r := 0; r < runCount; r++ {
+			delta64, vn, vok := readUvarintFast(raw, pos)
+			if !vok {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			pos += vn
+			if delta64 > maxDelta {
+				return 0, errUint32PFORCodeOutOfRange(uint32(base64+delta64), cardinality)
+			}
+		}
+		filled := 0
+		for r := 0; r < runCount; r++ {
+			rl64, ln, lok := readUvarintFast(raw, pos)
+			if !lok || rl64 == 0 || rl64 > uint64(chunkLen-filled) {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			pos += ln
+			filled += int(rl64)
+		}
+		if filled != chunkLen {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		return pos, nil
+
+	case uint32PFORv2ModeRLEPacked:
+		rc64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if rc64 == 0 || rc64 > uint64(chunkLen) {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		runCount := int(rc64)
+		if pos >= len(raw) {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		lenBW := int(raw[pos])
+		pos++
+		if lenBW > 10 {
+			return 0, errUint32PFORInvalidBitWidth(lenBW, 10)
+		}
+		if len(raw)-pos < uint32PFORChunkBaseHeaderBytes {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		b := int(raw[pos])
+		maxBW := int(raw[pos+1])
+		pos += uint32PFORChunkBaseHeaderBytes
+		if b > 32 || maxBW > 32 || maxBW < b {
+			return 0, errUint32PFORInvalidBitWidth(b, maxBW)
+		}
+		base64, n, ok := readUvarintFast(raw, pos)
+		if !ok {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		pos += n
+		if base64 >= uint64(cardinality) {
+			return 0, errUint32PFORCodeOutOfRange(uint32(base64), cardinality)
+		}
+		var err error
+		pos, err = validateUint32PFORPackedBody(raw, pos, runCount, b, maxBW, uint32(base64), cardinality, scratch)
+		if err != nil {
+			return 0, err
+		}
+		packedLensBytes := (runCount*lenBW + 7) >> 3
+		if len(raw)-pos < packedLensBytes {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		if lenBW == 0 {
+			if runCount != chunkLen {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			return pos, nil
+		}
+		if err := unpackUint32Bits(scratch[:runCount], raw[pos:pos+packedLensBytes], lenBW); err != nil {
+			return 0, err
+		}
+		pos += packedLensBytes
+		filled := 0
+		for r := 0; r < runCount; r++ {
+			rl := int(scratch[r]) + 1
+			if rl > chunkLen-filled {
+				return 0, errUint32PFORTruncatedPayload()
+			}
+			filled += rl
+		}
+		if filled != chunkLen {
+			return 0, errUint32PFORTruncatedPayload()
+		}
+		return pos, nil
+
+	default:
+		return 0, fmt.Errorf("typedcolumn: uint32_pfor invalid v2 chunk mode %d", mode)
+	}
+}
+
 func validateUint32PFORV2Chunks(raw []byte, pos int, rows int, cardinality uint32) error {
 	var chunkScratch [pforChunkSize]uint32
 	for off := 0; off < rows; off += pforChunkSize {
 		chunkLen := min(pforChunkSize, rows-off)
 		var err error
-		pos, err = decodeUint32PFORv2Chunk(chunkScratch[:chunkLen], raw, pos, cardinality)
+		pos, err = validateUint32PFORv2Chunk(raw, pos, chunkLen, cardinality, &chunkScratch)
 		if err != nil {
 			return err
 		}

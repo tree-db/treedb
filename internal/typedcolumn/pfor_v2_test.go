@@ -286,6 +286,43 @@ func TestUint32PFORv2FailClosedCorruptInputs(t *testing.T) {
 			b = append(b, 4)
 			return b
 		}(), rows: 4},
+		{name: "v2_for_uint32_wrap_nonzero_below_base", raw: func() []byte {
+			// base=2, cardinality=4, b=32, maxBW=32, off=0xffffffff -> base+off wraps to 1 (< card)
+			b := append(makeV2Header(4), uint32PFORv2ModeFORPFOR, 32, 32, 2)
+			b = binary.LittleEndian.AppendUint32(b, 0xffffffff)
+			return b
+		}(), rows: 1},
+		{name: "v2_for_patched_uint32_wrap_nonzero_below_base", raw: func() []byte {
+			// base=2, cardinality=4, b=0, maxBW=32, patch idx=0 res=0xffffffff -> wraps to 1 (< card)
+			b := append(makeV2Header(4), uint32PFORv2ModeFORPFOR, 0, 32, 2)
+			b = binary.LittleEndian.AppendUint16(b, 1) // 1 patch
+			b = binary.LittleEndian.AppendUint16(b, 0) // idx=0
+			b = binary.LittleEndian.AppendUint32(b, 0xffffffff)
+			return b
+		}(), rows: 2},
+		{name: "v2_rle_packed_uint32_wrap_nonzero_below_base", raw: func() []byte {
+			// runCount=1, lenBW=2, b=32, maxBW=32, base=2, card=4, off=0xffffffff -> wraps to 1, lenM1=3 (len=4)
+			b := append(makeV2Header(4), uint32PFORv2ModeRLEPacked, 1, 2, 32, 32, 2)
+			b = binary.LittleEndian.AppendUint32(b, 0xffffffff)
+			b = append(b, 0x03) // lenM1=3 => runLen=4
+			return b
+		}(), rows: 4},
+		{name: "v2_for_inrange_fast_validate_bad_pad_bit", raw: func() []byte {
+			// base=1, card=16, b=2, maxBW=2 (1+3=4 < 16 => fast-path skips unpack), 3 rows => 6 bits, bit 6 set
+			b := append(makeV2Header(16), uint32PFORv2ModeFORPFOR, 2, 2, 1, 0x40)
+			return b
+		}(), rows: 3},
+		{name: "v2_for_inrange_fast_validate_bad_patch_order", raw: func() []byte {
+			// base=1, card=64, b=2, maxBW=4 (1+15=16 < 64 => fast-path skips unpack), 3 rows, 2 patches out of order
+			b := append(makeV2Header(64), uint32PFORv2ModeFORPFOR, 2, 4, 1)
+			b = binary.LittleEndian.AppendUint16(b, 2) // 2 patches
+			b = append(b, 0x00)                        // 6 low bits
+			b = binary.LittleEndian.AppendUint16(b, 2) // idx=2
+			b = append(b, 1)
+			b = binary.LittleEndian.AppendUint16(b, 1) // idx=1 <= prevIdx=2
+			b = append(b, 1)
+			return b
+		}(), rows: 3},
 	}
 
 	for _, tc := range cases {
@@ -296,6 +333,52 @@ func TestUint32PFORv2FailClosedCorruptInputs(t *testing.T) {
 			if _, err := parseUint32PFORCardinality(tc.raw, tc.rows); err == nil {
 				t.Fatalf("parseUint32PFORCardinality accepted corrupt input %s", tc.name)
 			}
+			if tc.rows > 0 {
+				var arena AggregateArena
+				g := EncodedGranule{
+					Rows:        tc.rows,
+					Encoding:    EncodingUint32PFOR,
+					Compression: CompressionNone,
+					RawBytes:    len(tc.raw),
+					StoredBytes: len(tc.raw),
+					PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(tc.raw)},
+					Payload:     tc.raw,
+				}
+				sel, err := NewAllRowSelection(tc.rows)
+				if err == nil {
+					if _, err := arena.ExactDistinctCodesSelected([]EncodedGranule{g}, []RowSelection{sel}, 0); err == nil {
+						t.Fatalf("ExactDistinctCodesSelected accepted corrupt input %s", tc.name)
+					}
+				}
+			}
 		})
 	}
+
+	// Verify exact minority-zero sentinel (-base => code 0) remains valid in both ModeFORPFOR and ModeRLEPacked.
+	t.Run("v2_valid_minority_zero_sentinel", func(t *testing.T) {
+		base := uint32(2)
+		zeroSentinel := -base
+		rawFOR := append(makeV2Header(4), uint32PFORv2ModeFORPFOR, 32, 32, byte(base))
+		rawFOR = binary.LittleEndian.AppendUint32(rawFOR, zeroSentinel) // wraps cleanly to 0
+		rawFOR = binary.LittleEndian.AppendUint32(rawFOR, 1)            // 2+1 = 3 < 4
+		got, card, err := DecodeUint32PFOR(rawFOR, 2)
+		if err != nil || card != 4 || !slices.Equal(got, []uint32{0, 3}) {
+			t.Fatalf("valid minority-zero FOR got=(%v,%d,%v) want ([0 3],4,nil)", got, card, err)
+		}
+		if c, err := parseUint32PFORCardinality(rawFOR, 2); err != nil || c != 4 {
+			t.Fatalf("parseUint32PFORCardinality(valid minority-zero FOR)=(%d,%v)", c, err)
+		}
+
+		rawRLE := append(makeV2Header(4), uint32PFORv2ModeRLEPacked, 2, 1, 32, 32, byte(base))
+		rawRLE = binary.LittleEndian.AppendUint32(rawRLE, zeroSentinel) // code 0
+		rawRLE = binary.LittleEndian.AppendUint32(rawRLE, 1)            // code 3
+		rawRLE = append(rawRLE, 0x03)                                   // two runs of len 2 (lenM1 = 1, 1)
+		got, card, err = DecodeUint32PFOR(rawRLE, 4)
+		if err != nil || card != 4 || !slices.Equal(got, []uint32{0, 0, 3, 3}) {
+			t.Fatalf("valid minority-zero RLEPacked got=(%v,%d,%v) want ([0 0 3 3],4,nil)", got, card, err)
+		}
+		if c, err := parseUint32PFORCardinality(rawRLE, 4); err != nil || c != 4 {
+			t.Fatalf("parseUint32PFORCardinality(valid minority-zero RLEPacked)=(%d,%v)", c, err)
+		}
+	})
 }

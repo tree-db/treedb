@@ -225,6 +225,71 @@ func TestInt64RLEv2AllModesParityAndCompressionWins(t *testing.T) {
 		verifyAllReaders(t, makeV2(int64RLEValModeFORBitpack, encodeFORBitpack(nil, runVals)), want, 1000005, 1000020)
 		verifyAllReaders(t, makeV2(int64RLEValModeDeltaBitpack, encodeDeltaBitpack(nil, runVals)), want, 1000005, 1000020)
 	})
+
+	t.Run("point_read_over_1024_runs_zero_alloc_all_v2_modes", func(t *testing.T) {
+		const runs = 2048
+		const runLen = 4
+		const rows = runs * runLen
+		runVals := make([]int64, runs)
+		for i := range runVals {
+			runVals[i] = 1_000_000_000 + int64(i)*37
+		}
+		makeV2 := func(mode byte, valPayload []byte) []byte {
+			var b []byte
+			b = append(b, int64RLEVersionV2, mode)
+			b = appendUvarintFast(b, uint64(runs))
+			b = appendUvarintFast(b, uint64(len(valPayload)))
+			b = append(b, valPayload...)
+			for i := 0; i < runs; i++ {
+				b = appendUvarintFast(b, runLen)
+			}
+			return b
+		}
+		var dz []byte
+		dz = appendZigzagVarint(dz, runVals[0])
+		for i := 1; i < len(runVals); i++ {
+			dz = appendZigzagVarint(dz, runVals[i]-runVals[i-1])
+		}
+		modes := []struct {
+			name string
+			raw  []byte
+		}{
+			{"delta_zigzag", makeV2(int64RLEValModeDeltaZigzag, dz)},
+			{"for_bitpack", makeV2(int64RLEValModeFORBitpack, encodeFORBitpack(nil, runVals))},
+			{"delta_bitpack", makeV2(int64RLEValModeDeltaBitpack, encodeDeltaBitpack(nil, runVals))},
+		}
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				for _, targetRow := range []int{0, 3, 4, 4097, rows - 1} {
+					got, err := decodeInt64RLEAt(m.raw, rows, targetRow)
+					want := runVals[targetRow/runLen]
+					if err != nil || got != want {
+						t.Fatalf("decodeInt64RLEAt(%d)=(%d,%v) want (%d,nil)", targetRow, got, err, want)
+					}
+				}
+				allocs := testing.AllocsPerRun(50, func() {
+					v, err := decodeInt64RLEAt(m.raw, rows, 5000)
+					if err != nil || v != runVals[5000/runLen] {
+						t.Fatalf("decodeInt64RLEAt(5000)=(%d,%v)", v, err)
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("decodeInt64RLEAt(%s, %d runs) allocs=%.1f want 0", m.name, runs, allocs)
+				}
+			})
+		}
+
+		// Corrupt value bytes AFTER the requested early targetRun=0 must still be rejected fail-closed.
+		corruptDZ := append(slices.Clone(dz), 0x80) // trailing truncated varint
+		if _, err := decodeInt64RLEAt(makeV2(int64RLEValModeDeltaZigzag, corruptDZ), rows, 0); err == nil {
+			t.Fatal("decodeInt64RLEAt accepted corrupt trailing delta_zigzag bytes after target")
+		}
+		dbp := encodeDeltaBitpack(nil, runVals)
+		corruptDBP := append(slices.Clone(dbp), 0xff) // trailing byte after last mini-block
+		if _, err := decodeInt64RLEAt(makeV2(int64RLEValModeDeltaBitpack, corruptDBP), rows, 0); err == nil {
+			t.Fatal("decodeInt64RLEAt accepted corrupt trailing delta_bitpack bytes after target")
+		}
+	})
 }
 
 func TestInt64RLEv2FailClosedCorruptInputs(t *testing.T) {

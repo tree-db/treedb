@@ -946,6 +946,117 @@ func setBitRangeLSB(dst []byte, start, end int) {
 	dst[lastByte] |= byte((uint16(1) << (endBit + 1)) - 1)
 }
 
+// decodeInt64RLEv2ValueAt validates the entire v2 value payload fail-closed and
+// returns only the value at targetRun without heap-allocating an int64 slice
+// proportional to runCount.
+func decodeInt64RLEv2ValueAt(valMode byte, valBytes []byte, runCount int, targetRun int) (int64, error) {
+	if targetRun < 0 || targetRun >= runCount {
+		return 0, fmt.Errorf("typedcolumn: int64_rle target run %d outside runCount=%d", targetRun, runCount)
+	}
+	switch valMode {
+	case int64RLEValModeDeltaZigzag:
+		pos := 0
+		var prev int64
+		var targetVal int64
+		for i := 0; i < runCount; i++ {
+			u, n, ok := readUvarintFast(valBytes, pos)
+			if !ok {
+				return 0, errInt64RLEMalformedValue()
+			}
+			pos += n
+			d := unzigzag(u)
+			if i == 0 {
+				prev = d
+			} else {
+				prev += d
+			}
+			if i == targetRun {
+				targetVal = prev
+			}
+		}
+		if pos != len(valBytes) {
+			return 0, errInt64RLETrailingBytes()
+		}
+		return targetVal, nil
+
+	case int64RLEValModeFORBitpack:
+		bitWidth, minVal, payload, err := parseFORBitpackHeader(valBytes, runCount)
+		if err != nil {
+			return 0, err
+		}
+		if err := validateFORBitpackOffsets(payload, runCount, bitWidth, minVal); err != nil {
+			return 0, err
+		}
+		return decodeFORBitpackAt(valBytes, runCount, targetRun)
+
+	case int64RLEValModeDeltaBitpack:
+		if err := validateGranuleDecodeRows(runCount); err != nil {
+			return 0, err
+		}
+		if len(valBytes) < deltaBitpackHeaderBytes {
+			return 0, errDeltaBitpackTruncatedHeader()
+		}
+		if valBytes[0] != deltaBitpackVersion {
+			return 0, errDeltaBitpackInvalidVersion(valBytes[0])
+		}
+		prev := int64(binary.LittleEndian.Uint64(valBytes[1:9]))
+		var targetVal int64
+		if targetRun == 0 {
+			targetVal = prev
+		}
+		pos := deltaBitpackHeaderBytes
+		idx := 1
+		var blockBuf [deltaBitpackBlockSize]int64
+		for idx < runCount {
+			if pos+deltaBitpackBlockHeaderBytes > len(valBytes) {
+				return 0, errDeltaBitpackTruncatedBlockHeader()
+			}
+			bitWidth := valBytes[pos]
+			if bitWidth > 64 {
+				return 0, errDeltaBitpackInvalidBitWidth(bitWidth)
+			}
+			minDelta := int64(binary.LittleEndian.Uint64(valBytes[pos+1 : pos+9]))
+			pos += deltaBitpackBlockHeaderBytes
+			n := runCount - idx
+			if n > deltaBitpackBlockSize {
+				n = deltaBitpackBlockSize
+			}
+			if bitWidth == 0 {
+				if targetRun >= idx && targetRun < idx+n {
+					targetVal = prev + int64(targetRun-idx+1)*minDelta
+				}
+				prev += int64(n) * minDelta
+				idx += n
+				continue
+			}
+			payloadBytes := (n*int(bitWidth) + 7) / 8
+			if pos+payloadBytes > len(valBytes) {
+				return 0, errDeltaBitpackTruncatedPayload()
+			}
+			payload := valBytes[pos : pos+payloadBytes]
+			pos += payloadBytes
+			blockOut := blockBuf[:n]
+			if err := unpackDeltaBitpackBlock(blockOut, payload, n, bitWidth, minDelta); err != nil {
+				return 0, err
+			}
+			blockOut[0] += prev
+			prefixSumInt64Order1(blockOut)
+			if targetRun >= idx && targetRun < idx+n {
+				targetVal = blockOut[targetRun-idx]
+			}
+			prev = blockOut[n-1]
+			idx += n
+		}
+		if pos != len(valBytes) {
+			return 0, errDeltaBitpackTrailingBytes()
+		}
+		return targetVal, nil
+
+	default:
+		return 0, errInt64RLEInvalidValMode(valMode)
+	}
+}
+
 // decodeInt64RLEAt returns the int64 value at row without materializing the full
 // granule slice, while still validating the full payload structure fail-closed.
 func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
@@ -961,12 +1072,8 @@ func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
 	var targetVal int64
 	found := false
 	if hdr.version == int64RLEVersionV2 {
-		var stackVals [1024]int64
-		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
-		if err != nil {
-			return 0, err
-		}
 		lenPos := hdr.lengthsOffset
+		targetRun := -1
 		for i := 0; i < hdr.runCount; i++ {
 			uLen, nLen, ok := readUvarintFast(raw, lenPos)
 			if !ok {
@@ -979,9 +1086,8 @@ func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
 			if uLen > uint64(rows)-totalRows {
 				return 0, errInt64RLERunSumOverflow(rows)
 			}
-			if !found && target < totalRows+uLen {
-				targetVal = runVals[i]
-				found = true
+			if targetRun < 0 && target < totalRows+uLen {
+				targetRun = i
 			}
 			totalRows += uLen
 		}
@@ -991,10 +1097,10 @@ func decodeInt64RLEAt(raw []byte, rows int, row int) (int64, error) {
 		if lenPos != len(raw) {
 			return 0, errInt64RLETrailingBytes()
 		}
-		if !found {
+		if targetRun < 0 {
 			return 0, fmt.Errorf("typedcolumn: row %d not found in int64_rle rows=%d", row, rows)
 		}
-		return targetVal, nil
+		return decodeInt64RLEv2ValueAt(hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount, targetRun)
 	}
 	valPos, lenPos := hdr.valuesOffset, hdr.lengthsOffset
 	for i := 0; i < hdr.runCount; i++ {

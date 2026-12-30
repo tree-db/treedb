@@ -1150,8 +1150,9 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		for k := 0; k < assignedCount; k++ {
 			combinedEntries = append(combinedEntries, group[k].b.entries...)
 		}
+		reclaimGen := c.reclaimGen()
 		mutation, err = c.journal.Prepare(combinedEntries, nil, false)
-		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 			mutation, err = c.journal.Prepare(combinedEntries, nil, false)
 		}
 		if err != nil {

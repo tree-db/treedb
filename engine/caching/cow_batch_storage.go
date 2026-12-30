@@ -371,8 +371,12 @@ func (b *Batch) cowAdmitStorage(bytes uint64) error {
 	if storageBytes > ^uint64(0)-baseBytes {
 		return memtable.ErrCOWCapacity
 	}
+	var reclaimGen uint64
+	if b.db != nil && b.db.cow != nil {
+		reclaimGen = b.db.cow.reclaimGen()
+	}
 	if err := b.cowState.lease.Resize(baseBytes + storageBytes); err != nil {
-		if !errors.Is(err, memtable.ErrCOWCapacity) || b.db == nil || b.db.cow == nil || !b.db.cow.releaseIdleWaveWorkers() {
+		if !errors.Is(err, memtable.ErrCOWCapacity) || b.db == nil || b.db.cow == nil || !b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
 			return err
 		}
 		if retryErr := b.cowState.lease.Resize(baseBytes + storageBytes); retryErr != nil {

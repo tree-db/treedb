@@ -111,11 +111,11 @@ func (t *NativeJSONTxn) validateNativeTypedUpdateReplacement(g *nativeJSONTxnBin
 	if err != nil {
 		return err
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(retained)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(retained)
 	if err != nil {
 		return err
 	}
-	work, err := t.core.NativeAllocator().AdmitNativeBytes(scratch)
+	work, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(scratch)
 	if err != nil {
 		lease.Close()
 		return err

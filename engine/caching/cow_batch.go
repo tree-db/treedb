@@ -175,20 +175,22 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			if plan.Basis != c.cut.semanticRootSet {
 				return backenddb.ErrRootPublicationBasisMismatch
 			}
+			reclaimGen := c.reclaimGen()
 			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
 				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
-				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 					mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
 				}
 			} else {
 				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
-				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 					mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
 				}
 			}
 		} else {
+			reclaimGen := c.reclaimGen()
 			mutation, err = c.journal.Prepare(b.entries, nil, false)
-			if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+			if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 				mutation, err = c.journal.Prepare(b.entries, nil, false)
 			}
 		}

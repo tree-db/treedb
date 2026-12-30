@@ -284,6 +284,20 @@ func (c *NativeSemanticCapture) AcquireExternalResizableValue(bytes uint64) (mem
 	return c.cache.acquireExternalResizableValue(bytes)
 }
 
+func (c *NativeSemanticCapture) WaveWorkerReclaimGen() uint64 {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.reclaimGen()
+}
+
+func (c *NativeSemanticCapture) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return false
+	}
+	return c.cache.releaseIdleWaveWorkersSince(gen)
+}
+
 func (c *NativeSemanticCapture) NativeAllocator() backenddb.NativeSemanticAllocator {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil
@@ -686,6 +700,20 @@ func (c *cowReadCut) NativeAllocator() backenddb.NativeSemanticAllocator {
 		return nil
 	}
 	return c.cache.budget
+}
+
+func (c *cowReadCut) WaveWorkerReclaimGen() uint64 {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.reclaimGen()
+}
+
+func (c *cowReadCut) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	if c == nil || c.cache == nil {
+		return false
+	}
+	return c.cache.releaseIdleWaveWorkersSince(gen)
 }
 
 func (c *cowReadCut) Release() error {

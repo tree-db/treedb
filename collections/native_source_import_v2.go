@@ -190,7 +190,7 @@ func (c *Collection) nativeImportVectorPartitionSourceChunkV2(ownership sourcepa
 	if err != nil {
 		return out, err
 	}
-	lease, err := tx.core.NativeAllocator().AdmitNativeBytes(owned)
+	lease, err := reclaimAwareAllocator(tx.core, tx.core.NativeAllocator()).AdmitNativeBytes(owned)
 	if err != nil {
 		return out, fmt.Errorf("collections: native source owned bytes=%d: %w", owned, err)
 	}

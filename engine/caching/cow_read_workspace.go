@@ -100,8 +100,9 @@ func newCOWReadWorkspace(s *Snapshot) (*cowReadWorkspace, error) {
 		w.limits = s.cowCache.readLimits()
 		return w, nil
 	}
+	reclaimGen := s.cowCache.reclaimGen()
 	w, err := admitCOWReadWorkspace(s.cowCache.budget, s.cowCache.readLimits())
-	if errors.Is(err, memtable.ErrCOWCapacity) && s.cowCache.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && s.cowCache.releaseIdleWaveWorkersSince(reclaimGen) {
 		w, err = admitCOWReadWorkspace(s.cowCache.budget, s.cowCache.readLimits())
 	}
 	if err == nil {

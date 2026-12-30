@@ -141,8 +141,12 @@ func (tx *ConditionalTxn) cowAdmit(bytes uint64) error {
 	if bytes > ^uint64(0)-tx.cow.charged {
 		return memtable.ErrCOWCapacity
 	}
+	var reclaimGen uint64
+	if tx.db != nil && tx.db.cow != nil {
+		reclaimGen = tx.db.cow.reclaimGen()
+	}
 	if err := tx.cow.lease.Resize(tx.cow.charged + bytes); err != nil {
-		if !errors.Is(err, memtable.ErrCOWCapacity) || tx.db == nil || tx.db.cow == nil || !tx.db.cow.releaseIdleWaveWorkers() {
+		if !errors.Is(err, memtable.ErrCOWCapacity) || tx.db == nil || tx.db.cow == nil || !tx.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
 			return err
 		}
 		if retryErr := tx.cow.lease.Resize(tx.cow.charged + bytes); retryErr != nil {

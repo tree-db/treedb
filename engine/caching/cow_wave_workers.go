@@ -508,11 +508,21 @@ func (c *cowCache) runWave(numTasks, totalWork int, fn func(taskIdx int)) {
 	p.Run(numTasks, totalWork, fn)
 }
 
+func (c *cowCache) reclaimGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.waveWorkersReclaimGen.Load()
+}
+
 func (c *cowCache) releaseIdleWaveWorkers() bool {
+	return c.releaseIdleWaveWorkersSince(c.reclaimGen())
+}
+
+func (c *cowCache) releaseIdleWaveWorkersSince(genBefore uint64) bool {
 	if c == nil {
 		return false
 	}
-	genBefore := c.waveWorkersReclaimGen.Load()
 	if c.waveWorkers.Load() == nil && c.waveWorkersReclaiming.Load() == 0 {
 		return c.waveWorkersReclaimGen.Load() != genBefore
 	}
@@ -554,32 +564,36 @@ func (c *cowCache) closeWaveWorkers() {
 }
 
 func (c *cowCache) acquireExternal(bytes uint64) (*memtable.COWExternalLease, error) {
+	gen := c.reclaimGen()
 	lease, err := c.budget.AcquireExternal(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
 		lease, err = c.budget.AcquireExternal(bytes)
 	}
 	return lease, err
 }
 
 func (c *cowCache) acquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := c.reclaimGen()
 	lease, err := c.budget.AcquireExternalValue(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
 		lease, err = c.budget.AcquireExternalValue(bytes)
 	}
 	return lease, err
 }
 
 func (c *cowCache) acquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	gen := c.reclaimGen()
 	lease, err := c.budget.AcquireExternalResizableValue(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
 		lease, err = c.budget.AcquireExternalResizableValue(bytes)
 	}
 	return lease, err
 }
 
 func (c *cowCache) admitNativeBytes(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
+	gen := c.reclaimGen()
 	lease, err := c.budget.AdmitNativeBytes(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
 		lease, err = c.budget.AdmitNativeBytes(bytes)
 	}
 	return lease, err

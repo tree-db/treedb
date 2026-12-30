@@ -1286,7 +1286,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			charge += memtable.COWAllocationCharge(n)
 		}
 	}
-	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(core.NativeAllocator(), charge)
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(reclaimAwareAllocator(core, core.NativeAllocator()), charge)
 	if err != nil {
 		return nil, joinErrors(err, releaseNativeConditionalCore(core))
 	}
@@ -1347,7 +1347,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 	if base.inventory != nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	t.custody, err = newNativeMutationCustody(0, count, core.NativeAllocator())
+	t.custody, err = newNativeMutationCustody(0, count, reclaimAwareAllocator(core, core.NativeAllocator()))
 	if err != nil {
 		return nil, err
 	}
@@ -1522,7 +1522,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 		}
 	}
 	if backing+keyCharge != 0 {
-		if err := t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+		if err := t.resizeLease(t.charge + backing + keyCharge); err != nil {
 			if useNewSlab && errors.Is(err, memtable.ErrCOWCapacity) {
 				useNewSlab = false
 				idCharge := memtable.COWAllocationCharge(uint64(len(id)))
@@ -1534,7 +1534,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 				if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
 					return memtable.ErrCOWCapacity
 				}
-				if err = t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+				if err = t.resizeLease(t.charge + backing + keyCharge); err != nil {
 					return err
 				}
 			} else {
@@ -1809,7 +1809,7 @@ func (t *NativeJSONTxn) trackPointDependenciesSliceInto(namespace txnhistory.Nam
 		return memtable.ErrCOWCapacity
 	}
 	if backing != 0 {
-		if err := t.lease.Resize(t.charge + backing); err != nil {
+		if err := t.resizeLease(t.charge + backing); err != nil {
 			return err
 		}
 		t.charge += backing
@@ -1971,7 +1971,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		return memtable.ErrCOWCapacity
 	}
 	if backing+keySlabCharge != 0 {
-		if err := t.lease.Resize(t.charge + backing + keySlabCharge); err != nil {
+		if err := t.resizeLease(t.charge + backing + keySlabCharge); err != nil {
 			return err
 		}
 		t.charge += backing + keySlabCharge
@@ -2533,7 +2533,7 @@ func (t *NativeJSONTxn) admitCommit(bytes uint64) error {
 	if charge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + charge); err != nil {
+	if err := t.resizeLease(t.charge + charge); err != nil {
 		return err
 	}
 	t.charge += charge
@@ -2795,7 +2795,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	if commitCharge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + commitCharge); err != nil {
+	if err := t.resizeLease(t.charge + commitCharge); err != nil {
 		return err
 	}
 	t.charge += commitCharge
@@ -2989,7 +2989,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		return joinErrors(err, cancelPrivateNativePublication(native))
 	}
 	if sealed {
-		if err = intent.PrepareSealedReceiptWithAdmission(t.core.NativeAllocator()); err != nil {
+		if err = intent.PrepareSealedReceiptWithAdmission(reclaimAwareAllocator(t.core, t.core.NativeAllocator())); err != nil {
 			if pooledIntent {
 				intent.Release()
 			}

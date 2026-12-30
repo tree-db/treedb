@@ -824,6 +824,180 @@ func TestCOWWaveWorkerPoolConcurrentReleaseIdleJoinsInFlightReclaim(t *testing.T
 	}
 }
 
+func TestCOWWaveWorkerPoolReleaseIdleSinceDetectsCompletedReclaim(t *testing.T) {
+	c := &cowCache{}
+	gen := c.reclaimGen()
+	// Simulate another goroutine completing a reclaim between the caller's
+	// pre-admission gen sample and its call to releaseIdleWaveWorkersSince.
+	c.waveWorkersReclaimGen.Add(1)
+	if !c.releaseIdleWaveWorkersSince(gen) {
+		t.Fatal("expected releaseIdleWaveWorkersSince(gen) to return true when reclaimGen already advanced")
+	}
+	// With an up-to-date gen and no active pool, it returns false.
+	if c.releaseIdleWaveWorkersSince(c.reclaimGen()) {
+		t.Fatal("expected releaseIdleWaveWorkersSince(current) to return false with nil pool")
+	}
+}
+
+func TestCOWPreflightReclaimsIdleWaveWorkersBeforeOptionalRollover(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 512 << 20
+	limits.MaxInFlightBytes = 64 << 20
+	cache, _ := nativeBridgeFixtureWithLimits(t, false, limits)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Seed a dirty shard so usefulPressureRollover can trigger if a successor is parked.
+	seed := cache.NewBatch()
+	if err := seed.Set([]byte("pf-seed"), []byte("pf-val")); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Write(); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	_ = seed.Close()
+
+	// Warm the lazy wave worker pool so both poolLease and workersLease are active.
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers")
+	}
+	poolAndWorkersCharge := cowWaveWorkerPoolStructCharge() + cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
+
+	// Prepare a small batch on the same shard and compute its exact estimate.
+	b := cache.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := b.Set([]byte("pf-k"), []byte("pf-v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.cowPrepareWriteStorage(); err != nil {
+		t.Fatal(err)
+	}
+	groups, n, pointers := b.cowPopulatePredictionGroups(false, nil, false)
+	control, err := b.cowKnownControlChargeWithPreflight(groups, n, pointers, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	need := control
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		est, err := cache.cow.writers[i].Estimate(g, memtable.COWPrepareOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		need += est.Total()
+	}
+
+	// Ensure at least one dirty shard has a parked successor so an optional
+	// pressure rollover WOULD run if idle workers were not reclaimed first.
+	cache.cow.writerMu.Lock()
+	var parked bool
+	for i, g := range groups {
+		if len(g) > 0 && cache.cow.cut.shards[i].Len() > 0 && cache.cow.successors[i].writer != nil {
+			parked = true
+			break
+		}
+	}
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	used := cache.cow.budget.Stats().ReservedBytes
+	if maxInFlight <= used+need {
+		cache.cow.writerMu.Unlock()
+		t.Fatalf("unexpectedly tight fixture budget: max=%d used=%d need=%d", maxInFlight, used, need)
+	}
+	bump := need / 2
+	if half := poolAndWorkersCharge / 2; half < bump {
+		bump = half
+	}
+	if bump == 0 {
+		bump = 1
+	}
+	fillBytes := maxInFlight - used - need + bump
+	filler, err := cache.cow.budget.AcquireExternalValue(fillBytes)
+	if err != nil {
+		cache.cow.writerMu.Unlock()
+		t.Fatalf("acquire filler: %v", err)
+	}
+	defer filler.Close()
+
+	rollover, pressure, pressureRollover, pfErr := b.cowGenerationRolloverWithPreflight(true, nil)
+	if rollover != nil {
+		rollover.install()
+	}
+	cache.cow.writerMu.Unlock()
+	if rollover != nil {
+		_ = rollover.drain()
+	}
+	if pfErr != nil {
+		t.Fatalf("cowGenerationRolloverWithPreflight: %v", pfErr)
+	}
+	if pressureRollover {
+		t.Fatalf("expected idle workers reclaimed BEFORE preparing optional pressureRollover (parked=%v)", parked)
+	}
+	if pressure {
+		t.Fatalf("expected in-flight pressure cleared after reclaiming idle workers")
+	}
+	if cache.cow.waveWorkers.Load() != nil {
+		t.Fatalf("expected idle waveWorkers reclaimed by preflight")
+	}
+}
+
+func TestNativeConditionalTxn_ReclaimMethods(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	cache, backend := nativeBridgeFixture(t, true)
+	defer func() { _ = cache.Close() }()
+	w10_5_SeedSemanticRoot(t, cache, backend)
+
+	tx, err := backend.BeginNativeConditionalTxn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	type reclaimCapable interface {
+		AcquireExternalResizableValue(uint64) (memtable.COWExternalLease, error)
+		WaveWorkerReclaimGen() uint64
+		ReleaseIdleWaveWorkersSince(uint64) bool
+	}
+	rc, ok := tx.(reclaimCapable)
+	if !ok {
+		t.Fatalf("expected *nativeConditionalTxn (%T) to expose reclaim-aware methods", tx)
+	}
+	if _, ok := tx.NativeAllocator().(*memtable.COWBudget); !ok {
+		t.Fatalf("expected NativeAllocator() to remain *memtable.COWBudget, got %T", tx.NativeAllocator())
+	}
+
+	cache.cow.runWave(4, 64, func(int) {})
+	if cache.cow.waveWorkers.Load() == nil {
+		t.Fatal("expected spawned wave workers")
+	}
+	gen := rc.WaveWorkerReclaimGen()
+	if !rc.ReleaseIdleWaveWorkersSince(gen) {
+		t.Fatal("expected ReleaseIdleWaveWorkersSince to reclaim idle wave workers")
+	}
+	if cache.cow.waveWorkers.Load() != nil {
+		t.Fatal("expected waveWorkers nil after ReleaseIdleWaveWorkersSince")
+	}
+	lease, err := rc.AcquireExternalResizableValue(256)
+	if err != nil {
+		t.Fatalf("AcquireExternalResizableValue: %v", err)
+	}
+	lease.Close()
+}
+
 func TestCOWSnapshotFromCutReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		return

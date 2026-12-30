@@ -478,7 +478,7 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 		return out, false, fmt.Errorf("collections: native graph source preflight: %w", err)
 	}
 	owned := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeVectorGraphRecipe{}))) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTypedRows{}))) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowbtree.OwnedMapRefund{})))
-	lease, err := tx.core.NativeAllocator().AdmitNativeBytes(owned)
+	lease, err := reclaimAwareAllocator(tx.core, tx.core.NativeAllocator()).AdmitNativeBytes(owned)
 	if err != nil {
 		return out, false, fmt.Errorf("collections: native graph retained recipe: %w", err)
 	}

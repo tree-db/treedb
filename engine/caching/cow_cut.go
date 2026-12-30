@@ -934,8 +934,9 @@ func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *boundedCachingSnapsho
 		}
 		extra += domBytes
 	}
+	reclaimGen := db.cow.reclaimGen()
 	pin, err := cut.shards[0].root.Acquire(extra)
-	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.releaseIdleWaveWorkers() {
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
 		pin, err = cut.shards[0].root.Acquire(extra)
 	}
 	if err != nil {
@@ -1114,8 +1115,9 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 				return p, err
 			}
 		}
+		reclaimGen := c.reclaimGen()
 		staged, err := c.writers[i].Prepare(groups[i], opts[i])
-		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 			staged, err = c.writers[i].Prepare(groups[i], opts[i])
 		}
 		if err != nil {

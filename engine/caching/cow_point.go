@@ -218,8 +218,9 @@ func (st *cowPointStaging) prepareInlinePointLocked() (err error) {
 				c.updateTxnStats()
 			}
 		}()
+		reclaimGen := c.reclaimGen()
 		mutation, prepErr := c.journal.Prepare(st.entries[:], nil, false)
-		if errors.Is(prepErr, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		if errors.Is(prepErr, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
 			mutation, prepErr = c.journal.Prepare(st.entries[:], nil, false)
 		}
 		if prepErr != nil {

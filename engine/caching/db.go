@@ -46525,8 +46525,9 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			}
 			return err
 		}
+		reclaimGen := b.db.cow.reclaimGen()
 		err := b.cowPrepareWriteStorage()
-		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.releaseIdleWaveWorkers() {
+		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
 			err = b.cowPrepareWriteStorage()
 		}
 		if err != nil {
@@ -46604,11 +46605,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			} else {
 				b.db.cow.writerMu.Lock()
 			}
+			reclaimGen := b.db.cow.reclaimGen()
 			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
 			}
-			if pressure && b.db.cow.releaseIdleWaveWorkers() {
+			if pressure && b.db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
 				rollover, pressure, pressureRollover, err = b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 				if pressureRollover {
 					pressureRolloverUsed = true

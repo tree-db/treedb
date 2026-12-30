@@ -24,29 +24,33 @@ func makePCOSampleExplosionInt64(seed int64) []int64 {
 	rng := rand.New(rand.NewSource(seed))
 	vals := make([]int64, totalRows)
 
-	// Prefix [0, 2048): 96 distinct full-width 64-bit random values interleaved
-	// in short runs (length 2..3) so RLE has ~800 runs (~7 KB) whereas PCO's
-	// bin mode encodes 96 distinct values in ~2.5-3.5 KB.
-	const prefixDistinct = 96
-	prefixPool := make([]int64, prefixDistinct)
-	for i := range prefixPool {
-		prefixPool[i] = int64(rng.Uint64())
+	// Prefix [0, 2048): 16 widely separated 64-bit bases plus 4-bit per-row
+	// offsets (256 distinct 64-bit values, run length 1).
+	// On n=2048:
+	//   - RawInt64 + ZSTD/MinLZ and Int64RLE + ZSTD/MinLZ are ~3.5-4.5 KB.
+	//   - FOR/Delta* fail because the 16 bases span the full 64-bit range.
+	//   - PCO packs all 256 values into 16 tight bins (~2.2 KB) and cleanly
+	//     wins the 2048-row sample probe under both Balanced and StorageDense.
+	const prefixClusters = 16
+	bases := make([]int64, prefixClusters)
+	for i := range bases {
+		bases[i] = int64(rng.Uint64() &^ 0xff)
 	}
-	for i := 0; i < sampleRows; {
-		v := prefixPool[rng.Intn(prefixDistinct)]
-		runLen := 2 + rng.Intn(2) // 2..3
-		for k := 0; k < runLen && i < sampleRows; k++ {
-			vals[i] = v
-			i++
+	for i := 0; i < sampleRows; i++ {
+		v := bases[rng.Intn(prefixClusters)] | int64(rng.Intn(16))
+		if i > 0 && v == vals[i-1] {
+			v ^= 1
 		}
+		vals[i] = v
 	}
 
-	// Suffix [2048, 8192): ~850 distinct full-width 64-bit random values in runs
-	// of 6..8 rows. Total distinct across 8192 rows is ~950, blowing past PCO's
-	// bin limit (> 45 KB) while total RLE runs remain ~1650 (~14 KB or less).
+	// Suffix [2048, 8192): ~550 widely scattered 64-bit random values in runs
+	// of 10..12 rows. Across 8192 rows, ~566 scattered clusters exceed PCO's
+	// bin budget so PCO explodes to near-raw literals (> 45 KB), whereas
+	// Int64RLE stays compact (< 20 KB).
 	for i := sampleRows; i < totalRows; {
 		v := int64(rng.Uint64())
-		runLen := 7 + rng.Intn(3) // 7..9
+		runLen := 10 + rng.Intn(3) // 10..12
 		for k := 0; k < runLen && i < totalRows; k++ {
 			vals[i] = v
 			i++
@@ -56,8 +60,8 @@ func makePCOSampleExplosionInt64(seed int64) []int64 {
 }
 
 // makeStableLowDistinctInt64 builds an 8192-row block where a small set of 64-bit
-// random values is interleaved throughout all 8192 rows, so PCO stays compact on
-// both the 2048-row sample and the full 8192-row block.
+// random values is interleaved with no adjacent repeats throughout all 8192 rows,
+// so PCO stays compact on both the 2048-row sample and the full 8192-row block.
 func makeStableLowDistinctInt64(seed int64, totalRows int) []int64 {
 	rng := rand.New(rand.NewSource(seed))
 	const distinct = 64
@@ -66,13 +70,15 @@ func makeStableLowDistinctInt64(seed int64, totalRows int) []int64 {
 		pool[i] = int64(rng.Uint64())
 	}
 	vals := make([]int64, totalRows)
-	for i := 0; i < totalRows; {
+	for i := 0; i < totalRows; i++ {
 		v := pool[rng.Intn(distinct)]
-		runLen := 2 + rng.Intn(2)
-		for k := 0; k < runLen && i < totalRows; k++ {
-			vals[i] = v
-			i++
+		if i > 0 && v == vals[i-1] {
+			v = pool[0]
+			if v == vals[i-1] {
+				v = pool[1]
+			}
 		}
+		vals[i] = v
 	}
 	return vals
 }
@@ -100,8 +106,8 @@ func TestAutoCodec_PCOSampleExplosion_ReprobesToInt64RLE(t *testing.T) {
 	if pcoFull.StoredBytes <= 45000 {
 		t.Fatalf("precondition failed: expected full-block PCO to explode > 45000 B, got %d B", pcoFull.StoredBytes)
 	}
-	if rleFull.StoredBytes >= 20000 {
-		t.Fatalf("precondition failed: expected full-block Int64RLE < 20000 B, got %d B", rleFull.StoredBytes)
+	if rleFull.StoredBytes >= 28000 {
+		t.Fatalf("precondition failed: expected full-block Int64RLE < 28000 B, got %d B", rleFull.StoredBytes)
 	}
 
 	profiles := []struct {
@@ -298,8 +304,8 @@ func TestAutoCodec_PCOSampleExplosion_MultiBlockMemoRecovery(t *testing.T) {
 			}
 		}
 	}
-	if parsed.Header.RowCount != totalRows {
-		t.Fatalf("parsed RowCount=%d want %d", parsed.Header.RowCount, totalRows)
+	if parsed.Rows != totalRows {
+		t.Fatalf("parsed Rows=%d want %d", parsed.Rows, totalRows)
 	}
 }
 

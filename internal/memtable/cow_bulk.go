@@ -1351,17 +1351,20 @@ func (b *cowBulkRuns) getRecord(key []byte) (COWRecord, bool) {
 
 // advanceGet searches bulk runs from newest (len-1) to oldest (0) for key
 // using per-run lower-bound cursors, run [minKey, maxKey] range pruning,
-// entered/exhausted bitmasks, shared-prefix skipping, and Bloom filter fast
+// entered/exhausted bitmasks, lazy per-run revalidation via revalMask (for
+// >64B / truncated-prefix keys), shared-prefix skipping, and Bloom filter fast
 // negative skips. Callers must guarantee key >= previous query key (or pass
-// zeroed state).
-func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered *uint32, bulkSkip int, key []byte) (COWRecord, bool, bool) {
+// non-zero revalMask bits for any runs requiring lazy revalidation).
+func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered, revalMask *uint32, bulkSkip int, key []byte) (COWRecord, bool, bool) {
 	if b == nil || len(b.runs) == 0 {
+		*revalMask = 0
 		return COWRecord{}, true, false
 	}
 	if cowKeyCompare(b.maxKey, key) < 0 {
+		*revalMask = 0
 		return COWRecord{}, true, false
 	}
-	if *entered == 0 && cowKeyCompare(b.minKey, key) > 0 {
+	if (*entered == 0 || *revalMask != 0) && cowKeyCompare(b.minKey, key) > 0 {
 		return COWRecord{}, false, false
 	}
 	// b.minKey <= key <= b.maxKey is now established; every run's minKey and
@@ -1380,6 +1383,20 @@ func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered *u
 		run := &b.runs[i]
 		if i < cowBulkMaxRuns {
 			bit := uint32(1) << uint(i)
+			if *revalMask&bit != 0 {
+				*revalMask &^= bit
+				if *exhausted&bit != 0 && cowCompareShortTail(run.maxKey[bulkSkip:], rem) >= 0 {
+					*exhausted &^= bit
+					*entered &^= bit
+					pos[i] = 0
+				} else if *entered&bit != 0 && cowCompareShortTail(run.minKey[bulkSkip:], rem) > 0 {
+					*entered &^= bit
+					pos[i] = 0
+				} else if pos[i] > 0 && pos[i] <= len(run.entries) &&
+					cowKeyCompareFast(run.entries[pos[i]-1].key, key) >= 0 {
+					pos[i] = 0
+				}
+			}
 			if *exhausted&bit != 0 {
 				continue
 			}
@@ -1441,7 +1458,7 @@ func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered *u
 			return e.value.record(e.key), false, true
 		}
 	}
-	allExhausted := len(b.runs) <= cowBulkMaxRuns && *exhausted == (uint32(1)<<uint(len(b.runs)))-1
+	allExhausted := *revalMask == 0 && len(b.runs) <= cowBulkMaxRuns && *exhausted == (uint32(1)<<uint(len(b.runs)))-1
 	return COWRecord{}, allExhausted, false
 }
 

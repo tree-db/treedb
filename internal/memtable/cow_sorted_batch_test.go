@@ -596,8 +596,8 @@ func TestCOWSortedBatchCursorDeferredBulkRevalidation(t *testing.T) {
 	if _, ok := cur.LookupRaw([]byte(makeLong(999))); ok {
 		t.Fatal("expected miss past bulk maxKey")
 	}
-	if !cur.bulkAllExhausted || cur.bulkNeedReval {
-		t.Fatalf("expected bulkAllExhausted=true bulkNeedReval=false, got all=%v needReval=%v", cur.bulkAllExhausted, cur.bulkNeedReval)
+	if !cur.bulkAllExhausted || cur.bulkNeedRevalMask != 0 {
+		t.Fatalf("expected bulkAllExhausted=true bulkNeedRevalMask=0, got all=%v mask=%#x", cur.bulkAllExhausted, cur.bulkNeedRevalMask)
 	}
 
 	// 2. Truncated >64B key hitting L0 defers bulk revalidation without touching bulk state.
@@ -605,38 +605,120 @@ func TestCOWSortedBatchCursorDeferredBulkRevalidation(t *testing.T) {
 	if !ok || rec.Value != "l0-10" {
 		t.Fatalf("expected L0 hit, got (%+v, %v)", rec, ok)
 	}
-	if !cur.bulkNeedReval || !cur.bulkAllExhausted {
-		t.Fatalf("expected deferred bulk revalidation while L0 hit: needReval=%v all=%v", cur.bulkNeedReval, cur.bulkAllExhausted)
+	if cur.bulkNeedRevalMask != 1 || !cur.bulkAllExhausted {
+		t.Fatalf("expected deferred bulk revalidation while L0 hit: mask=%#x all=%v", cur.bulkNeedRevalMask, cur.bulkAllExhausted)
 	}
 
-	// 3. A subsequent shorter (<=64B) key with identical prefix still triggers
-	//    deferred bulk revalidation when it misses L0 and reaches bulk.
+	// 3. A subsequent shorter (<=64B) key strictly before bulk.minKey leaves
+	//    pending revalidation intact; the next key inside bulk range revalidates
+	//    and finds the entry.
 	if _, ok := cur.LookupRaw([]byte(longPfx[:64])); ok {
 		t.Fatal("expected miss on 64B prefix")
 	}
-	if cur.bulkNeedReval || cur.bulkAllExhausted {
-		t.Fatalf("expected bulk revalidated and un-exhausted after reaching bulk: needReval=%v all=%v", cur.bulkNeedReval, cur.bulkAllExhausted)
+	if cur.bulkNeedRevalMask != 1 || cur.bulkAllExhausted {
+		t.Fatalf("expected pending reval preserved and allExhausted cleared when key < bulk.minKey: mask=%#x all=%v", cur.bulkNeedRevalMask, cur.bulkAllExhausted)
 	}
-
-	// 4. Advance bulk mid-way, hit L0 with >64B out-of-order key (defers), then
-	//    miss L0 with an earlier >64B bulk key to verify exact revalidation.
 	if rec, ok := cur.LookupRaw([]byte(makeLong(40))); !ok || rec.Value != "b-40" {
 		t.Fatalf("expected bulk hit b-40, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkNeedRevalMask != 0 || cur.bulkAllExhausted {
+		t.Fatalf("expected bulk revalidated and un-exhausted after hitting bulk: mask=%#x all=%v", cur.bulkNeedRevalMask, cur.bulkAllExhausted)
 	}
 	if cur.bulkPos[0] == 0 {
 		t.Fatal("expected bulkPos[0] advanced")
 	}
+
+	// 4. Hit L0 with >64B out-of-order key (defers), then miss L0 with an
+	//    earlier >64B bulk key to verify exact revalidation.
 	if rec, ok := cur.LookupRaw([]byte(makeLong(10))); !ok || rec.Value != "l0-10" {
 		t.Fatalf("expected L0 hit l0-10, got (%+v, %v)", rec, ok)
 	}
-	if !cur.bulkNeedReval || cur.bulkPos[0] == 0 {
-		t.Fatalf("expected deferred bulk revalidation leaving bulkPos[0] untouched: needReval=%v pos=%d", cur.bulkNeedReval, cur.bulkPos[0])
+	if cur.bulkNeedRevalMask != 1 || cur.bulkPos[0] == 0 {
+		t.Fatalf("expected deferred bulk revalidation leaving bulkPos[0] untouched: mask=%#x pos=%d", cur.bulkNeedRevalMask, cur.bulkPos[0])
 	}
 	if rec, ok := cur.LookupRaw([]byte(makeLong(12))); !ok || rec.Value != "b-12" {
 		t.Fatalf("expected bulk hit b-12 after deferred revalidation, got (%+v, %v)", rec, ok)
 	}
-	if cur.bulkNeedReval {
-		t.Fatal("expected bulkNeedReval cleared after reaching bulk layer")
+	if cur.bulkNeedRevalMask != 0 {
+		t.Fatalf("expected bulkNeedRevalMask cleared after reaching bulk layer, got %#x", cur.bulkNeedRevalMask)
+	}
+}
+
+func TestCOWSortedBatchCursorLazyPerRunBulkRevalidation(t *testing.T) {
+	longPfx := strings.Repeat("Q", 80) + "/"
+	makeLong := func(n int) string { return fmt.Sprintf("%s%04d", longPfx, n) }
+
+	makeRun := func(prefixVal string, start, count int) cowBulkRun {
+		entries := make([]cowDeltaEntry, count)
+		for i := range entries {
+			k := makeLong(start + i*2)
+			entries[i] = cowDeltaEntry{key: k, value: cowValue(fmt.Sprintf("%s-%d", prefixVal, start+i*2))}
+		}
+		return cowBulkRun{
+			minKey:       entries[0].key,
+			maxKey:       entries[len(entries)-1].key,
+			entries:      entries,
+			sharedPrefix: cowSharedPrefixU16(entries[0].key, entries[len(entries)-1].key),
+			rawInline:    true,
+			bloom:        cowBulkBloomBuildEntries(entries),
+		}
+	}
+
+	// 3 overlapping runs: run 0 (oldest), run 1 (middle), run 2 (newest).
+	runs := []cowBulkRun{
+		makeRun("r0", 0, 64),
+		makeRun("r1", 20, 64),
+		makeRun("r2", 40, 64),
+	}
+	root := &COWRoot{
+		bulk: &cowBulkRuns{
+			runs:   runs,
+			count:  192,
+			minKey: runs[0].minKey,
+			maxKey: runs[2].maxKey,
+		},
+	}
+
+	var cur COWSortedBatchCursor
+	cur.Init(root)
+
+	// Advance all runs forward first.
+	if rec, ok := cur.LookupRaw([]byte(makeLong(12))); !ok || rec.Value != "r0-12" {
+		t.Fatalf("expected r0-12, got (%+v, %v)", rec, ok)
+	}
+	if rec, ok := cur.LookupRaw([]byte(makeLong(30))); !ok || rec.Value != "r1-30" {
+		t.Fatalf("expected r1-30, got (%+v, %v)", rec, ok)
+	}
+	if rec, ok := cur.LookupRaw([]byte(makeLong(100))); !ok || rec.Value != "r2-100" {
+		t.Fatalf("expected r2-100, got (%+v, %v)", rec, ok)
+	}
+
+	// Backtrack with a >64B same-prefix key that hits newest run (run 2):
+	// ONLY bit 2 should clear; older run bits 0 and 1 must stay pending!
+	if rec, ok := cur.LookupRaw([]byte(makeLong(42))); !ok || rec.Value != "r2-42" {
+		t.Fatalf("expected r2-42, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkNeedRevalMask&(1<<2) != 0 {
+		t.Fatalf("expected newest run bit 2 cleared, got mask=%#x", cur.bulkNeedRevalMask)
+	}
+	if cur.bulkNeedRevalMask&(1<<0|1<<1) != (1<<0 | 1<<1) {
+		t.Fatalf("expected older run bits 0 and 1 still pending, got mask=%#x", cur.bulkNeedRevalMask)
+	}
+
+	// Lookup in run 1 clears bit 1 while leaving bit 0 pending.
+	if rec, ok := cur.LookupRaw([]byte(makeLong(22))); !ok || rec.Value != "r1-22" {
+		t.Fatalf("expected r1-22, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkNeedRevalMask&(1<<1) != 0 || cur.bulkNeedRevalMask&(1<<0) == 0 {
+		t.Fatalf("expected bit 1 cleared and bit 0 pending, got mask=%#x", cur.bulkNeedRevalMask)
+	}
+
+	// Lookup in run 0 revalidates run 0 and clears bit 0.
+	if rec, ok := cur.LookupRaw([]byte(makeLong(4))); !ok || rec.Value != "r0-4" {
+		t.Fatalf("expected r0-4, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkNeedRevalMask != 0 {
+		t.Fatalf("expected all reval bits cleared, got mask=%#x", cur.bulkNeedRevalMask)
 	}
 }
 

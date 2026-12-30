@@ -25,23 +25,23 @@ const cowSortedBatchPrevBufSize = 64
 // key (key < prevKey) is supplied, layer cursors reset transparently without
 // panicking or corrupting results. Caller []byte slices are never retained.
 type COWSortedBatchCursor struct {
-	root             *COWRoot
-	treeCursor       btree.BytesLeafCursor[cowValue]
-	bulkPos          [cowBulkMaxRuns]int
-	l0Pos            int
-	l1Chunk          int
-	l1Entry          int
-	bulkExhausted    uint32
-	bulkEntered      uint32
-	bulkSkip         uint16
-	prevLen          int
-	l0Exhausted      bool
-	l1Exhausted      bool
-	bulkAllExhausted bool
-	bulkNeedReval    bool
-	hasPrev          bool
-	prevTruncated    bool
-	prevBuf          [cowSortedBatchPrevBufSize]byte
+	root              *COWRoot
+	treeCursor        btree.BytesLeafCursor[cowValue]
+	bulkPos           [cowBulkMaxRuns]int
+	l0Pos             int
+	l1Chunk           int
+	l1Entry           int
+	bulkExhausted     uint32
+	bulkEntered       uint32
+	bulkNeedRevalMask uint32
+	bulkSkip          uint16
+	prevLen           int
+	l0Exhausted       bool
+	l1Exhausted       bool
+	bulkAllExhausted  bool
+	hasPrev           bool
+	prevTruncated     bool
+	prevBuf           [cowSortedBatchPrevBufSize]byte
 }
 
 // Init binds c to an immutable COWRoot and resets all layer cursor state.
@@ -80,7 +80,7 @@ func (c *COWSortedBatchCursor) resetLayers() {
 	c.bulkExhausted = 0
 	c.bulkEntered = 0
 	c.bulkAllExhausted = false
-	c.bulkNeedReval = false
+	c.bulkNeedRevalMask = 0
 	if c.root != nil && c.root.bulk != nil {
 		n := len(c.root.bulk.runs)
 		if n > cowBulkMaxRuns {
@@ -95,8 +95,8 @@ func (c *COWSortedBatchCursor) resetLayers() {
 
 // revalidateTruncatedL0L1 validates L0/L1 immutable owned string bounds when
 // the previous or current key exceeds cowSortedBatchPrevBufSize. Bulk-run
-// revalidation is deferred via bulkNeedReval until a lookup actually reaches
-// the bulk layer, avoiding O(runs) work on L0/L1 hits.
+// revalidation is deferred per-run via bulkNeedRevalMask inside advanceGet,
+// avoiding O(runs) work on L0/L1 hits and newer-run hits.
 func (c *COWSortedBatchCursor) revalidateTruncatedL0L1(r *COWRoot, key []byte) {
 	if len(r.delta) > 0 {
 		if c.l0Exhausted && cowKeyCompareFast(r.delta[len(r.delta)-1].key, key) >= 0 {
@@ -118,36 +118,6 @@ func (c *COWSortedBatchCursor) revalidateTruncatedL0L1(r *COWRoot, key []byte) {
 			} else if c.l1Entry > 0 && c.l1Entry <= len(r.l1.chunks[c.l1Chunk].entries) &&
 				cowKeyCompareFast(r.l1.chunks[c.l1Chunk].entries[c.l1Entry-1].key, key) >= 0 {
 				c.l1Entry = 0
-			}
-		}
-	}
-}
-
-func (c *COWSortedBatchCursor) revalidateBulk(r *COWRoot, key []byte) {
-	if r.bulk == nil || len(r.bulk.runs) == 0 {
-		return
-	}
-	if c.bulkAllExhausted && cowKeyCompareFast(r.bulk.maxKey, key) >= 0 {
-		c.bulkAllExhausted = false
-	}
-	n := len(r.bulk.runs)
-	if n > cowBulkMaxRuns {
-		n = cowBulkMaxRuns
-	}
-	for i := 0; i < n; i++ {
-		run := &r.bulk.runs[i]
-		bit := uint32(1) << uint(i)
-		if c.bulkExhausted&bit != 0 && cowKeyCompareFast(run.maxKey, key) >= 0 {
-			c.bulkExhausted &^= bit
-			c.bulkEntered &^= bit
-			c.bulkPos[i] = 0
-		} else {
-			if c.bulkEntered&bit != 0 && cowKeyCompareFast(run.minKey, key) > 0 {
-				c.bulkEntered &^= bit
-				c.bulkPos[i] = 0
-			} else if c.bulkPos[i] > 0 && c.bulkPos[i] <= len(run.entries) &&
-				cowKeyCompareFast(run.entries[c.bulkPos[i]-1].key, key) >= 0 {
-				c.bulkPos[i] = 0
 			}
 		}
 	}
@@ -185,7 +155,13 @@ func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 				c.resetLayers()
 			} else if c.prevTruncated || len(key) > cowSortedBatchPrevBufSize {
 				c.revalidateTruncatedL0L1(r, key)
-				c.bulkNeedReval = true
+				if r.bulk != nil && len(r.bulk.runs) > 0 {
+					n := len(r.bulk.runs)
+					if n > cowBulkMaxRuns {
+						n = cowBulkMaxRuns
+					}
+					c.bulkNeedRevalMask = (uint32(1) << uint(n)) - 1
+				}
 			}
 			if len(key) <= cowSortedBatchPrevBufSize {
 				c.prevLen = copy(c.prevBuf[:], key)
@@ -230,18 +206,13 @@ func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 		}
 	}
 
-	// Layer 3: bulk runs (newest to oldest) with entered/exhausted bitmasks & bloom pruning.
-	if r.bulk != nil {
-		if c.bulkNeedReval {
-			c.revalidateBulk(r, key)
-			c.bulkNeedReval = false
-		}
-		if !c.bulkAllExhausted {
-			rec, allExhausted, ok := r.bulk.advanceGet(&c.bulkPos, &c.bulkExhausted, &c.bulkEntered, int(c.bulkSkip), key)
-			c.bulkAllExhausted = allExhausted
-			if ok {
-				return rec, true
-			}
+	// Layer 3: bulk runs (newest to oldest) with entered/exhausted bitmasks,
+	// lazy per-run revalidation (bulkNeedRevalMask), and Bloom pruning.
+	if r.bulk != nil && (!c.bulkAllExhausted || c.bulkNeedRevalMask != 0) {
+		rec, allExhausted, ok := r.bulk.advanceGet(&c.bulkPos, &c.bulkExhausted, &c.bulkEntered, &c.bulkNeedRevalMask, int(c.bulkSkip), key)
+		c.bulkAllExhausted = allExhausted
+		if ok {
+			return rec, true
 		}
 	}
 

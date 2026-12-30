@@ -1296,6 +1296,9 @@ func (w *Writer) ensureStreamBufioCapacity(incomingBytes int) error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
+	if w.fixed == nil {
+		w.lastCompleteRecordEnd = w.size
+	}
 	if w.bwPooledSize > 0 {
 		releaseWriterBufio(w.bw, w.bwPooledSize)
 	}
@@ -2587,6 +2590,9 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		if w.fixed == nil {
+			w.lastCompleteRecordEnd = w.size
+		}
 		parts := [2][]byte{prefix[:], payload}
 		if err := w.writev(parts[:]); err != nil {
 			return w.poisonCommandBuffer(err)
@@ -2650,6 +2656,9 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	binary.LittleEndian.PutUint32(prefix[4:8], sum)
 	if err := w.bw.Flush(); err != nil {
 		return err
+	}
+	if w.fixed == nil {
+		w.lastCompleteRecordEnd = w.size
 	}
 	if err := w.writeFull(prefix[:]); err != nil {
 		return w.poisonCommandBuffer(err)
@@ -2727,6 +2736,9 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 	if len(payload) >= directCommandPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err
+		}
+		if w.fixed == nil {
+			w.lastCompleteRecordEnd = w.size
 		}
 		parts := [2][]byte{prefix[:], payload}
 		if err := w.writev(parts[:]); err != nil {
@@ -3056,6 +3068,9 @@ func (w *Writer) writeSegment(payload []byte) error {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		if w.fixed == nil {
+			w.lastCompleteRecordEnd = w.size
+		}
 		if writeRawLenPrefix {
 			if err := w.writev([][]byte{header, rawLenPrefix, stored}); err != nil {
 				return err
@@ -3165,6 +3180,9 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 	if segmentHeaderSize+storedLen >= directSegmentPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err
+		}
+		if w.fixed == nil {
+			w.lastCompleteRecordEnd = w.size
 		}
 		if err := w.writev([][]byte{header, payload}); err != nil {
 			return err

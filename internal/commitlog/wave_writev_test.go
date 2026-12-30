@@ -1151,6 +1151,78 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
 		}
 	})
+
+	t.Run("ensure_stream_bufio_growth_advances_last_complete_record_end", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{BufferSize: 128 << 10})
+		path := j.Path()
+
+		// Buffer frame 1 inside the initial small bufio buffer (do not call Flush yet).
+		frame1 := makeWaveTestItems(t, 1, 16, CommandDurabilityRelaxed)[0]
+		f1Env := frame1.Env
+		f1Env.LSN = 1
+		if err := j.writer.AppendCommandV2(f1Env); err != nil {
+			t.Fatalf("AppendCommandV2(frame1): %v", err)
+		}
+		frame1End := j.writer.size
+		if j.writer.bw.Buffered() == 0 || frame1End <= 0 {
+			t.Fatalf("expected frame1 buffered (buffered=%d size=%d)", j.writer.bw.Buffered(), frame1End)
+		}
+		if j.writer.lastCompleteRecordEnd != 0 {
+			t.Fatalf("expected lastCompleteRecordEnd=0 before growth flush, got %d", j.writer.lastCompleteRecordEnd)
+		}
+
+		// Grow the buffer; ensureStreamBufioCapacity flushes frame 1 and must
+		// advance lastCompleteRecordEnd to frame1End.
+		initialSize := j.writer.bw.Size()
+		if err := j.writer.ensureStreamBufioCapacity(initialSize + 1024); err != nil {
+			t.Fatalf("ensureStreamBufioCapacity: %v", err)
+		}
+		if j.writer.bw.Size() <= initialSize {
+			t.Fatalf("expected bufio buffer to grow: initial=%d after=%d", initialSize, j.writer.bw.Size())
+		}
+		if j.writer.lastCompleteRecordEnd != frame1End {
+			t.Fatalf("lastCompleteRecordEnd = %d after growth flush, want %d", j.writer.lastCompleteRecordEnd, frame1End)
+		}
+
+		// Now fail a subsequent buffered flush; frame 1 must survive rollback.
+		simErr := errors.New("simulated short post-growth flush")
+		j.writer.bw = bufio.NewWriterSize(&partialStoreIDWriter{
+			f:     j.writer.f,
+			limit: 8,
+			err:   simErr,
+		}, 512)
+		frame2 := makeWaveTestItems(t, 1, 32, CommandDurabilityRelaxed)[0]
+		f2Env := frame2.Env
+		f2Env.LSN = 2
+		if err := j.writer.AppendCommandV2(f2Env); err != nil {
+			t.Fatalf("AppendCommandV2(frame2): %v", err)
+		}
+		wave := makeWaveTestItems(t, 2, 32, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(wave, false, nil)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got res=%+v err=%v", simErr, res, err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != frame1End {
+			t.Fatalf("segment size = %d after post-growth short flush, want %d", info.Size(), frame1End)
+		}
+		_ = j.Close()
+
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after post-growth rollback: %v", err)
+		}
+		if len(frames) != 1 || frames[0].LSN != 1 {
+			t.Fatalf("expected 1 recovered frame (LSN=1), got %d frames", len(frames))
+		}
+	})
 }
 
 type failOnWriteWriter struct {

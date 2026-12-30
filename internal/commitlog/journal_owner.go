@@ -1512,6 +1512,7 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	j.writer.fileSink.file = prepared
 	j.writer.size = activeInfo.Size()
 	j.writer.writtenFileBytes = activeInfo.Size()
+	j.writer.lastCompleteRecordEnd = activeInfo.Size()
 	j.writer.writebackHintOffset = activeInfo.Size()
 	oldFixed := j.writer.fixed
 	oldFixed.closeMmap()

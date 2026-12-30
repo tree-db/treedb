@@ -71,6 +71,7 @@ func openWriterWithWorld(path string, opts Options) (*Writer, error) {
 	w.commandBufLimit = commandBufLimit
 	w.commandBufRetain = normalizeCommandBufferRetainSize(opts.DeferredCommandBufferRetainSize, commandBufLimit)
 	w.size = info.Size()
+	w.lastCompleteRecordEnd = info.Size()
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
 	w.cipher = opts.Cipher
@@ -209,6 +210,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	w.dstFile = successor
 	w.fileSink.dstFile = successor
 	w.size = info.Size()
+	w.lastCompleteRecordEnd = info.Size()
 	w.writtenFileBytes = 0
 	w.dirSyncPending = dirSyncPending
 	w.cleanEmptySynced = info.Size() == 0

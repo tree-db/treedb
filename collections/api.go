@@ -9477,6 +9477,7 @@ func (c *Collection) shouldBufferIndexedInserts(meta CollectionMeta) bool {
 func (c *Collection) shouldBufferIndexedDeletes(meta CollectionMeta) bool {
 	return c != nil &&
 		c.writeDomain != nil &&
+		!c.RLSEnabled() &&
 		meta.Options.BufferedIndexedWrites &&
 		len(meta.Indexes) > 0 &&
 		len(meta.TextIndexes) == 0 &&
@@ -9484,7 +9485,7 @@ func (c *Collection) shouldBufferIndexedDeletes(meta CollectionMeta) bool {
 }
 
 func (c *Collection) shouldBufferDeletes(meta CollectionMeta, commandWALIntent *backenddb.CommandWALIntent) bool {
-	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil {
+	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil || c.RLSEnabled() {
 		return false
 	}
 	if columnStoreWriteEnabled(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
@@ -19809,7 +19810,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			*deletedIDsOut = out
 		}
 	}
-	if !isReplay && !c.RLSEnabled() && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
+	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
 		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), deleteIDs, deleteIDs, loadDeletePriorsIfActive, commandWALIntent, admission); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
@@ -20216,7 +20217,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 		return [][]byte{bytes.Clone(priorDoc)}, nil
 	}
-	if !isReplay && !c.RLSEnabled() && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
+	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
 		var singleID [1][]byte
 		singleID[0] = documentID
 		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, singleID[:], singleID[:], loadSingleDeletePriorIfActive, commandWALIntent, admission); buffered || err != nil {
